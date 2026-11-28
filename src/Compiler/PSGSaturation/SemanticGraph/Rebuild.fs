@@ -262,8 +262,25 @@ let rebuildSelective baseline candidate =
                             failures
                             |> List.map (fun (id, reason) -> SegmentationFailure.InvalidGraph(Some id, reason))
                         Result.Error(RebuildFailure.InvalidReturnedGraph invalid)
-                    | Result.Ok (reconciled, _) ->
-                        match Clef.Compiler.Nanopass.PremiseEstablishment.settleRebuildSentinels (scopedRebuildRefolded scoped) reconciled with
+                    | Result.Ok (reconciled, assignment) ->
+                        // Extinguished addresses begin in baseline coordinates.
+                        // Compare only current occurrences transported through the checked pair and SSA.
+                        let extinguished =
+                            schedule.Receipt.Cone.ExtinguishedNodes
+                            |> Seq.choose schedule.Receipt.Alignment.TryFind
+                        let dormantMembers =
+                            schedule.Candidate.Regions
+                            |> Map.toSeq
+                            |> Seq.collect (fun (identity, region) ->
+                                match schedule.Regions.TryFind identity with
+                                | Some (RegionDisposition.Retired | RegionDisposition.Dormant) -> Set.toSeq region.Members
+                                | _ -> Seq.empty)
+                        let retiredOwners =
+                            Seq.append extinguished dormantMembers
+                            |> Seq.choose assignment.NodeRemap.TryFind
+                            |> Seq.filter (fun id -> reconciled.Nodes.TryFind id |> Option.exists (fun node -> not node.IsReachable))
+                            |> Set.ofSeq
+                        match Clef.Compiler.Nanopass.PremiseEstablishment.settleRebuildSentinels retiredOwners (scopedRebuildRefolded scoped) reconciled with
                         | Result.Ok settled ->
                             Result.Ok(settled, { schedule with RelationAlignment = relations }, recipes)
                         | Result.Error (site, reason) ->

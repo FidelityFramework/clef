@@ -22,6 +22,7 @@ open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Clef.Compiler.PSGSaturation.SemanticGraph.Core
 open Clef.Compiler.PSGSaturation.SemanticGraph.Elaboration
 open Clef.Compiler.Baker.Ingredients.Obligations
+module Boundaries = Clef.Compiler.Baker.Ingredients.Boundaries
 module Recipes = Clef.Compiler.Baker.Recipes.ObligationRecipes
 
 /// The reachable string literals among the new nodes, grouped by text in the
@@ -252,6 +253,74 @@ let internal tryExtendFrom (priorStorage: SemanticGraph) (graph: SemanticGraph) 
 let tryExtend (graph: SemanticGraph) (newNodes: NodeId seq) =
     tryExtendFrom graph graph newNodes
 
+let private viewObligations (viewUse: BoundarySharedBufferViewUse) =
+    [ viewUse.ExtentObligation; viewUse.LayoutObligation; viewUse.LifetimeObligation
+      viewUse.ExclusivityObligation; viewUse.SpaceExtentObligation ]
+
+let private stripAnchors (drops: Map<NodeId, Set<string>>) (nodes: Map<NodeId, SemanticNode>) =
+    drops |> Map.fold (fun current id names ->
+        match Map.tryFind id current with
+        | Some node ->
+            match node.Metadata.TryFind ObligationMetadata.Anchors with
+            | Some (MetadataValue.StringList held) ->
+                let kept = held |> List.filter (names.Contains >> not)
+                if kept = held then current
+                else
+                    let metadata =
+                        if kept.IsEmpty then node.Metadata.Remove ObligationMetadata.Anchors
+                        else node.Metadata.Add(ObligationMetadata.Anchors, MetadataValue.StringList kept)
+                    Map.add id { node with Metadata = metadata } current
+            | _ -> current
+        | None -> current) nodes
+
+let private withdrawEdges (retired: Set<NodeId>) (retiredViews: Set<NodeId>) (edges: Hyperedge list) =
+    if retired.IsEmpty && retiredViews.IsEmpty then edges
+    else
+        let referencesRetired ids = List.exists retired.Contains ids
+        let boundaryDomains =
+            edges |> List.choose (fun edge ->
+                match edge.Role with
+                | EdgeRole.BoundaryDomain domain ->
+                    let premises = domain.Premises |> Map.filter (fun id _ -> not (retired.Contains id))
+                    let views =
+                        domain.SharedBufferViewUses
+                        |> List.filter (fun row -> not (retiredViews.Contains row.Site))
+                    let retainedPlacements = views |> List.map _.PlacementDeclaration |> Set.ofList
+                    let retiredPlacements =
+                        domain.SharedBufferViewUses
+                        |> List.choose (fun row ->
+                            if retiredViews.Contains row.Site && not (retainedPlacements.Contains row.PlacementDeclaration) then
+                                Some row.PlacementDeclaration
+                            else None)
+                        |> Set.ofList
+                    let placements =
+                        domain.SharedBufferPlacements
+                        |> List.filter (fun row -> not (retiredPlacements.Contains row.Identity || referencesRetired row.Obligations))
+                    if premises.Count = domain.Premises.Count
+                       && placements.Length = domain.SharedBufferPlacements.Length
+                       && views.Length = domain.SharedBufferViewUses.Length then None
+                    else
+                        let revised =
+                            { domain with
+                                Premises = premises
+                                SharedBufferPlacements = placements
+                                SharedBufferViewUses = views }
+                        Some (edge.Target, (domain, revised))
+                | _ -> None)
+            |> Map.ofList
+        edges |> List.choose (fun edge ->
+            if retired.Contains edge.Target then None
+            else
+                match edge.Role, boundaryDomains.TryFind edge.Target with
+                | EdgeRole.BoundaryDomain _, Some (_, domain) -> Some (Boundaries.domainRow edge.Target domain)
+                | EdgeRole.EnrichedWith, Some (prior, domain)
+                    when edge.Class = EdgeClass.Provenance && edge.Ordinal = 0
+                         && edge.Sources = (Boundaries.domainRewrite edge.Target prior).Sources ->
+                    Some (Boundaries.domainRewrite edge.Target domain)
+                | EdgeRole.NumericCarrier carrier, _ when referencesRetired carrier.Obligations -> None
+                | _ when referencesRetired edge.Sources -> None
+                | _ -> Some edge)
+
 /// Reconcile resident literal obligation triples against subject reachability
 /// (never obligationNode.IsReachable, which is off-spine per PHG preamble):
 /// - Full withdrawal: when zero constrained literal subjects remain reachable,
@@ -260,25 +329,9 @@ let tryExtend (graph: SemanticGraph) (newNodes: NodeId seq) =
 /// - Partial withdrawal: when a live sibling still shares the text, narrow each
 ///   claim's Constrains sources, Range/Source, and dead-literal anchors cleanly,
 ///   and reset sentinel_* to Pending so settlement binds the narrowed pool entry.
-let internal reconcileLiteralClaimsWithStatus (graph: SemanticGraph) : SemanticGraph * bool =
+let private reconcileLiteralClaimsWithStatus canWithdraw (graph: SemanticGraph) : SemanticGraph * bool =
     let incoming = graph.Edges |> List.groupBy _.Target |> Map.ofList
     let orderBy = sourceOrder graph
-    let stripAnchors (toRemove: Map<NodeId, Set<string>>) (nodes: Map<NodeId, SemanticNode>) =
-        toRemove
-        |> Map.fold (fun current litId dropNames ->
-            match Map.tryFind litId current with
-            | Some node ->
-                match node.Metadata.TryFind ObligationMetadata.Anchors with
-                | Some (MetadataValue.StringList held) ->
-                    let kept = held |> List.filter (fun name -> not (dropNames.Contains name))
-                    if kept = held then current
-                    else
-                        let metadata =
-                            if kept.IsEmpty then node.Metadata.Remove ObligationMetadata.Anchors
-                            else node.Metadata.Add(ObligationMetadata.Anchors, MetadataValue.StringList kept)
-                        Map.add litId { node with Metadata = metadata } current
-                | _ -> current
-            | None -> current) nodes
     let addDrops (drops: Map<NodeId, Set<string>>) (litIds: NodeId list) (anchorName: string) =
         litIds
         |> List.fold (fun (acc: Map<NodeId, Set<string>>) litId ->
@@ -298,7 +351,7 @@ let internal reconcileLiteralClaimsWithStatus (graph: SemanticGraph) : SemanticG
                         match literal head with
                         | Some text when resolved |> List.forall (fun n -> literal n = Some text) ->
                             let liveNodes, deadNodes = resolved |> List.partition _.IsReachable
-                            if deadNodes.IsEmpty then
+                            if deadNodes.IsEmpty || not (deadNodes |> List.forall (fun node -> canWithdraw node.Id)) then
                                 retiredIds, updatedClaims, updatedEdges, anchorDrops
                             elif liveNodes.IsEmpty then
                                 let deadIds = deadNodes |> List.map _.Id
@@ -333,18 +386,16 @@ let internal reconcileLiteralClaimsWithStatus (graph: SemanticGraph) : SemanticG
             |> fun m -> updatedClaims |> Map.fold (fun acc id n -> Map.add id n acc) m
             |> stripAnchors anchorDrops
         let edges =
-            graph.Edges
-            |> List.choose (fun edge ->
-                if retiredIds.Contains edge.Target then None
-                else
-                    match updatedEdges.TryFind edge.Target with
-                    | Some replacement when edge.Class = EdgeClass.Obligation && edge.Role = EdgeRole.Constrains && edge.Ordinal = 0 ->
-                        Some replacement
-                    | _ -> Some edge)
+            withdrawEdges retiredIds Set.empty graph.Edges
+            |> List.map (fun edge ->
+                match updatedEdges.TryFind edge.Target with
+                | Some replacement when edge.Class = EdgeClass.Obligation && edge.Role = EdgeRole.Constrains && edge.Ordinal = 0 ->
+                    replacement
+                | _ -> edge)
         { graph with Nodes = nodes; Edges = edges } |> SemanticGraph.invalidateWitness, true
 
 let internal reconcileLiteralClaims (graph: SemanticGraph) : SemanticGraph =
-    reconcileLiteralClaimsWithStatus graph |> fst
+    reconcileLiteralClaimsWithStatus (fun _ -> true) graph |> fst
 
 /// Per-obligation reachability authorization over the graph's own reachability marks
 /// and explicit provenance, residence, spatial, and shared-buffer view-use relations.
@@ -409,8 +460,7 @@ let internal obligationReachabilityChecker (graph: SemanticGraph) =
                 domain.SharedBufferViewUses
                 |> List.collect (fun viewUse ->
                     if isNodeReachable viewUse.Site || isNodeReachable viewUse.RegionAcquisitionCall then
-                        [ viewUse.ExtentObligation; viewUse.LayoutObligation; viewUse.LifetimeObligation
-                          viewUse.ExclusivityObligation; viewUse.SpaceExtentObligation ]
+                        viewObligations viewUse
                     else [])
             | _ -> [])
         |> Set.ofList
@@ -444,67 +494,103 @@ let internal obligationReachabilityChecker (graph: SemanticGraph) =
                     |> Option.exists (Set.exists (fun target -> subjectSet.Contains target && isReachableNonObligation target)))
             hasContinuationBacking || hasResidesBacking || hasSpatialBacking
 
-/// Selective-rebuild obligation reconciliation:
-/// 1. Full and partial literal claim withdrawal (storage/view/sentinel triples).
-/// 2. Withdrawal of any non-literal obligation whose Constrains subjects are no longer
-///    authorized under the per-obligation reachability contract.
-/// Used strictly on the selective rebuild path; cold builds remain fail-closed at dispatch.
-let internal reconcileSelectiveObligationsWithStatus (graph: SemanticGraph) : SemanticGraph * bool =
-    let afterLiterals, literalsChanged = reconcileLiteralClaimsWithStatus graph
+let internal unreachableObligationFailure id (info: ObligationInfo) subjects =
+    { Kind = WitnessProjectionFailureKind.Settlement
+      Occurrence = Some id
+      Participants = Set.ofList subjects
+      Reason = sprintf "Proof dispatch rendering failed: obligation '%s' constrains only unreachable occurrences." info.Id }
+
+/// Only the checked retirement of the owning occurrence permits withdrawal.
+/// Cold and selective settlement use the same refusal for a surviving unauthorized claim.
+let internal reconcileSelectiveObligationsWithStatus (retiredOwners: Set<NodeId>) (graph: SemanticGraph)
+    : Result<SemanticGraph * bool, WitnessProjectionFailure> =
+    let afterLiterals, literalsChanged = reconcileLiteralClaimsWithStatus retiredOwners.Contains graph
     let isAuthorized = obligationReachabilityChecker afterLiterals
     let constrainsByTarget =
         afterLiterals.Edges
-        |> List.fold (fun (acc: Map<NodeId, NodeId list>) edge ->
-            if edge.Role = EdgeRole.Constrains then
-                let prev = acc.TryFind edge.Target |> Option.defaultValue []
-                Map.add edge.Target (prev @ edge.Sources) acc
-            else acc) Map.empty
-    let retiredIds, anchorDrops =
-        SemanticGraph.obligations afterLiterals
-        |> List.fold (fun (retired: Set<NodeId>, drops: Map<NodeId, Set<string>>) (node, info) ->
-            let subjects = constrainsByTarget.TryFind node.Id |> Option.defaultValue []
-            if isAuthorized node.Id info subjects then retired, drops
-            else
-                let drops =
-                    subjects
-                    |> List.fold (fun (acc: Map<NodeId, Set<string>>) subjId ->
-                        let prev = acc.TryFind subjId |> Option.defaultValue Set.empty
-                        Map.add subjId (Set.add info.Id prev) acc) drops
-                Set.add node.Id retired, drops) (Set.empty, Map.empty)
-    if retiredIds.IsEmpty then
-        afterLiterals, literalsChanged
-    else
-        let stripAnchors (toRemove: Map<NodeId, Set<string>>) (nodes: Map<NodeId, SemanticNode>) =
-            toRemove
-            |> Map.fold (fun current subjId dropNames ->
-                match Map.tryFind subjId current with
-                | Some node ->
-                    match node.Metadata.TryFind ObligationMetadata.Anchors with
-                    | Some (MetadataValue.StringList held) ->
-                        let kept = held |> List.filter (fun name -> not (dropNames.Contains name))
-                        if kept = held then current
-                        else
-                            let metadata =
-                                if kept.IsEmpty then node.Metadata.Remove ObligationMetadata.Anchors
-                                else node.Metadata.Add(ObligationMetadata.Anchors, MetadataValue.StringList kept)
-                            Map.add subjId { node with Metadata = metadata } current
-                    | _ -> current
-                | None -> current) nodes
-        let nodes =
-            retiredIds
-            |> Set.fold (fun acc id -> Map.remove id acc) afterLiterals.Nodes
-            |> stripAnchors anchorDrops
-        let edges =
-            afterLiterals.Edges
-            |> List.filter (fun edge -> not (retiredIds.Contains edge.Target))
-        let currentCodata = afterLiterals.Codata.Value
-        let initOrders =
-            currentCodata.ProgramInitializationOrders
-            |> Map.filter (fun _ account -> not (retiredIds.Contains account.Claim))
-        let codata =
-            if initOrders.Count = currentCodata.ProgramInitializationOrders.Count then afterLiterals.Codata
-            else SemanticGraph.materializedCodata { currentCodata with ProgramInitializationOrders = initOrders }
-        { afterLiterals with Nodes = nodes; Edges = edges; Codata = codata } |> SemanticGraph.invalidateWitness, true
+        |> List.filter (fun edge -> edge.Role = EdgeRole.Constrains)
+        |> List.groupBy _.Target
+        |> Map.ofList
+    let viewUses =
+        afterLiterals.Edges
+        |> List.collect (fun edge ->
+            match edge.Role with
+            | EdgeRole.BoundaryDomain domain -> domain.SharedBufferViewUses
+            | _ -> [])
+    let retiredViews =
+        viewUses |> List.choose (fun row -> if retiredOwners.Contains row.Site then Some row.Site else None) |> Set.ofList
+    let viewsByClaim =
+        viewUses
+        |> List.collect (fun viewUse -> viewObligations viewUse |> List.map (fun id -> id, viewUse.Site))
+        |> List.groupBy fst
+        |> List.map (fun (claim, views) -> claim, List.map snd views)
+        |> Map.ofList
+    let carriersByClaim =
+        afterLiterals.Edges
+        |> List.collect (fun edge ->
+            match edge.Role with
+            | EdgeRole.NumericCarrier carrier when edge.Target = carrier.Site ->
+                carrier.Obligations |> List.map (fun claim -> claim, carrier.Site)
+            | _ -> [])
+        |> List.groupBy fst
+        |> List.map (fun (claim, carriers) -> claim, List.map snd carriers)
+        |> Map.ofList
+    let classify (node: SemanticNode, info: ObligationInfo) =
+        let rows = constrainsByTarget.TryFind node.Id |> Option.defaultValue []
+        let subjects = List.collect (fun (edge: Hyperedge) -> edge.Sources) rows
+        if subjects.IsEmpty then Result.Ok None
+        else
+            let withdraw = Result.Ok (Some (node.Id, info.Id, subjects))
+            let refuse () = Result.Error (unreachableObligationFailure node.Id info subjects)
+            match info.Body with
+            | ObligationBody.SharedBufferPlacementObligation _ ->
+                let owners = viewsByClaim.TryFind node.Id
+                if owners |> Option.exists (List.forall retiredViews.Contains) then withdraw
+                elif isAuthorized node.Id info subjects then Result.Ok None
+                else refuse ()
+            | ObligationBody.IntegerRepresentationCoverage _ when
+                carriersByClaim.TryFind node.Id
+                |> Option.exists (function
+                    | [site] -> retiredOwners.Contains site && List.contains site subjects
+                    | _ -> false) ->
+                withdraw
+            | _ ->
+                // A generic Constrains row enumerates the proposition's scope.
+                // Without a typed owner, every participant must have retired.
+                if isAuthorized node.Id info subjects then Result.Ok None
+                elif subjects |> List.forall retiredOwners.Contains then withdraw
+                else refuse ()
+    let rec retiredClaims retired = function
+        | [] -> Result.Ok (List.rev retired)
+        | claim :: tail ->
+            match classify claim with
+            | Result.Error failure -> Result.Error failure
+            | Result.Ok None -> retiredClaims retired tail
+            | Result.Ok (Some withdrawn) -> retiredClaims (withdrawn :: retired) tail
+    retiredClaims [] (SemanticGraph.obligations afterLiterals)
+    |> Result.map (function
+        | [] when retiredViews.IsEmpty -> afterLiterals, literalsChanged
+        | retired ->
+            let retiredIds = retired |> List.map (fun (id, _, _) -> id) |> Set.ofList
+            let anchorDrops =
+                retired
+                |> List.fold (fun drops (_, name, subjects) ->
+                    subjects |> List.fold (fun (current: Map<NodeId, Set<string>>) subject ->
+                        let names = current.TryFind subject |> Option.defaultValue Set.empty
+                        Map.add subject (Set.add name names) current) drops) Map.empty
+            let nodes =
+                retiredIds
+                |> Set.fold (fun current id -> Map.remove id current) afterLiterals.Nodes
+                |> stripAnchors anchorDrops
+            let currentCodata = afterLiterals.Codata.Value
+            let initOrders =
+                currentCodata.ProgramInitializationOrders
+                |> Map.filter (fun _ account -> not (retiredIds.Contains account.Claim))
+            let codata =
+                if initOrders.Count = currentCodata.ProgramInitializationOrders.Count then afterLiterals.Codata
+                else SemanticGraph.materializedCodata { currentCodata with ProgramInitializationOrders = initOrders }
+            let edges = withdrawEdges retiredIds retiredViews afterLiterals.Edges
+            { afterLiterals with Nodes = nodes; Edges = edges; Codata = codata } |> SemanticGraph.invalidateWitness, true)
 
 /// Complete the existing sentinel claims from checked storage. Retain the anchor,
 /// claim identity and ordered live sources in every disposition, and never leave

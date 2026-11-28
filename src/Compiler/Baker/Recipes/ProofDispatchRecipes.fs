@@ -66,7 +66,7 @@ let materialize (graph: SemanticGraph) : Result<ProofDispatchPlan, WitnessProjec
             let subjects = sources.TryFind id |> Option.defaultValue [] |> List.concat
             if subjects.IsEmpty then None
             elif isAuthorized id info subjects then None
-            else Some (failure (Some id) (sprintf "obligation '%s' constrains only unreachable occurrences." info.Id)))
+            else Some (Clef.Compiler.Nanopass.NodeProofs.unreachableObligationFailure id info subjects))
     if not unreachableObligations.IsEmpty then
         Error unreachableObligations
     else

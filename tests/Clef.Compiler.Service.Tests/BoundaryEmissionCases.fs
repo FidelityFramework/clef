@@ -4073,6 +4073,56 @@ let main _ =
             | _ -> Assert.Fail("Expected one SharedBufferViewUse row per placement identity.")
         | _ -> Assert.Fail("Expected both 'ring_slot' and 'ring_slot_aux' placement declarations.")
 
+        let scopedPlacementSource entry source =
+            let both = multiPlacementSource source
+            let entryStart = both.IndexOf("[<EntryPoint>]")
+            let program = """
+let usePrimary () =
+    let slot = mmapRing 3
+    let projected = slot.Seq
+    msyncRing slot
+    munmapRing slot
+    if projected = 0 then 0 else 1
+
+let useAuxiliary () =
+    let slot = mmapRingAux 4
+    let projected = slot.Payload
+    msyncRingAux slot
+    munmapRingAux slot
+    if projected = 0 then 0 else 1
+
+[<EntryPoint>]
+let main _ =
+"""
+            both.Substring(0, entryStart) + program + entry
+        let activePlacement = runCase (scopedPlacementSource "    let _ = useAuxiliary ()\n    usePrimary ()\n")
+        let dormantPlacement = runCase (scopedPlacementSource "    usePrimary ()\n")
+        DimensionalCases.noErrors activePlacement
+        DimensionalCases.noErrors dormantPlacement
+        let warmPlacement =
+            match Clef.Compiler.PSGSaturation.SemanticGraph.Rebuild.rebuildSelective activePlacement.Graph dormantPlacement.Graph with
+            | Result.Ok (graph, _, _) -> graph
+            | Result.Error failure -> failwithf "Selective shared-buffer retirement failed: %A" failure
+        let preparedPlacement =
+            match Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.prepare warmPlacement with
+            | Result.Ok graph -> graph
+            | Result.Error failures -> failwithf "Retired shared-buffer view invalidated the witness: %A" failures
+        let warmRevision =
+            match Clef.Compiler.PSGSaturation.Publication.RevisionPublication.publish preparedPlacement with
+            | Result.Ok revision -> revision
+            | Result.Error failures -> failwithf "Shared-buffer retirement could not publish: %A" failures
+        Assert.Empty(Fidelity.PSG.Integrity.check warmRevision)
+        let warmView = Assert.Single warmRevision.Emission.Boundary.SharedBufferViewUses.Values
+        let warmPlacementRow = Assert.Single warmRevision.Emission.Boundary.SharedBufferPlacements.Values
+        Assert.Equal("ring_slot", warmPlacementRow.Placement.Name)
+        Assert.Equal(warmPlacementRow.Identity, warmView.PlacementDeclaration)
+        let canonicalClaims graph =
+            sharedClaimsOf graph
+            |> List.map (fun claim -> claim.Id, claim.Logic, claim.Statement, claim.Refs)
+            |> List.sort
+        Assert.Equal<(string * string * string * string list) list>(
+            canonicalClaims dormantPlacement.Graph, canonicalClaims preparedPlacement)
+
         let barePlat : BAREWire.Platform.PlatformDescription =
             { Id = "linux_x86_64"
               DisplayName = "linux_x86_64"

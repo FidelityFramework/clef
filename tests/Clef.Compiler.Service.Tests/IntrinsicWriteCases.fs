@@ -683,7 +683,7 @@ let main _ =
         | SemanticKind.Obligation { Body = ObligationBody.Pending _ } -> ()
         | other -> failwithf "Orphaned sentinel retained a non-Pending body: %A" other
         let selectiveCleaned =
-            Clef.Compiler.Nanopass.PremiseEstablishment.settleRebuildSentinels true orphanedGraph
+            Clef.Compiler.Nanopass.PremiseEstablishment.settleRebuildSentinels (Set.singleton occurrence) true orphanedGraph
             |> Result.defaultWith (fun f -> failwithf "Selective orphaned sentinel withdrawal failed: %A" f)
         Assert.False(selectiveCleaned.Nodes.ContainsKey sentinelNode, "Selective withdrawal must remove extinguished literal sentinel.")
         let remainingAnchors =

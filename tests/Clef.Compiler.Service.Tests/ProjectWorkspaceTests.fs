@@ -2015,6 +2015,53 @@ let main _ =
         | Result.Ok _ -> failwith "WitnessEmission.prepare admitted changed callable aggregate support."
 
     [<Fact>]
+    member _.``Selective withdrawal refuses an unauthorized owner despite a retired participant``() =
+        let source = """
+module SelectiveWithdrawal210
+let unrelated () : int = 29
+[<EntryPoint>]
+let main _ = 7
+"""
+        let parsed =
+            match NativeService.parseStringWithDefaults source "selective-withdrawal.clef" with
+            | NativeService.ParseSuccess input -> input
+            | NativeService.ParseError errors -> failwithf "Selective withdrawal fixture did not parse: %A" errors
+        let checkedGraph = (NativeService.checkParsedInputsWithPlatform [parsed] None).Graph
+        let literal value =
+            checkedGraph.Nodes.Values |> Seq.find (fun node ->
+                match node.Kind with
+                | SemanticKind.Literal (NativeLiteral.Int (actual, _)) -> actual = value
+                | _ -> false)
+        let owner = literal 7L
+        let retiredSupport = literal 29L
+        let info : ObligationInfo =
+            { Id = "selective-withdrawal-210"
+              Kind = "representation-coverage"
+              Logic = "QF_LIA"
+              Statement = "the source integer fits its representation"
+              Source = "selective-withdrawal.clef:5"
+              Refs = []
+              Body = ObligationBody.IntegerRepresentationCoverage(7I, 7I, -128I, 127I) }
+        let claim = Clef.Compiler.Baker.Ingredients.Obligations.obligationNode owner 0 info
+        let incidence = Clef.Compiler.Baker.Ingredients.Obligations.constrains [owner.Id; retiredSupport.Id] claim
+        let unreachable (node: SemanticNode) = { node with IsReachable = false; Children = []; Parent = None }
+        let candidate =
+            { Clef.Compiler.PSGSaturation.SemanticGraph.Core.SemanticGraph.empty with
+                Nodes = Map.ofList [owner.Id, unreachable owner; retiredSupport.Id, unreachable retiredSupport; claim.Id, claim]
+                Edges = [incidence] }
+        let coldFailure =
+            match Clef.Compiler.Baker.Recipes.ProofDispatchRecipes.materialize candidate with
+            | Result.Error failures -> Assert.Single(failures |> List.filter (fun failure -> failure.Occurrence = Some claim.Id))
+            | Result.Ok _ -> failwith "Cold dispatch admitted the unauthorized occurrence."
+        let warmResult =
+            Clef.Compiler.Nanopass.PremiseEstablishment.settleRebuildSentinels (Set.singleton retiredSupport.Id) false candidate
+        match warmResult with
+        | Result.Error (occurrence, reason) ->
+            Assert.Equal(coldFailure.Occurrence, occurrence)
+            Assert.Equal(coldFailure.Reason, reason)
+        | Result.Ok _ -> failwith "An unrelated retirement concealed the unauthorized occurrence."
+
+    [<Fact>]
     member _.``clef #174: selective dormant -> live -> dormant enforces reachability, literal withdrawal, live-sibling stability, and proof-dispatch refusal``() =
         use files = new WorkspaceFiles()
         let app = "[package]\nname = \"App\"\n[compilation]\ntarget = \"cpu\"\n[build]\noutput_kind = \"console\"\nsources = [\"App.clef\"]\n"
@@ -2529,7 +2576,8 @@ let main _ = 0
         //     - Partial withdrawal narrows storage_shared_text, view_shared_text, sentinel_shared_text to the live sibling
         //       literal, removes anchors from the dead copies, and re-settles sentinel_shared_text.
         let settledWithdrawn =
-            Clef.Compiler.Nanopass.PremiseEstablishment.settleRebuildSentinels true extinguishedLiteralsB |> WorkspaceCases.need
+            Clef.Compiler.Nanopass.PremiseEstablishment.settleRebuildSentinels dormantStringLiteralIdsB true extinguishedLiteralsB
+            |> WorkspaceCases.need
         let anchorsOf (g: SemanticGraph) (id: NodeId) =
             match g.Nodes[id].Metadata.TryFind ObligationMetadata.Anchors with
             | Some (MetadataValue.StringList names) -> names

@@ -118,37 +118,39 @@ let private storageMatches (deferrals: Map<NodeId, Set<OrdinaryOmission>>) (expe
 
 /// Re-settle obligation reachability, string literal storage premises, and sentinel claims
 /// after a selective rebuild step so warm rebuilds match cold settlement bit-for-bit.
-let internal settleRebuildSentinels (refolded: bool) (graph: SemanticGraph) : Result<SemanticGraph, NodeId option * string> =
-    let reconciled, claimsChanged = NodeProofs.reconcileSelectiveObligationsWithStatus graph
-    if not (hasStringLiteralOrSentinel reconciled) || reconciled.Platform.IsNone then
-        Result.Ok reconciled
-    else
-        match Demand.tryDeferrals reconciled with
-        | Result.Error failures ->
-            let diagnostics = Demand.diagnostics reconciled failures
-            let first = diagnostics |> List.tryHead
-            let site = first |> Option.bind (fun d -> d.RelatedNodes |> List.tryHead)
-            let message = first |> Option.map _.Message |> Option.defaultValue "Demand reading failed during selective sentinel settlement."
-            Result.Error (site, message)
-        | Result.Ok deferrals ->
-            let expectedPool, layoutDiagnostics = StaticStrings.settle reconciled
-            match layoutDiagnostics with
-            | first :: _ ->
-                Result.Error (first.RelatedNodes |> List.tryHead, first.Message)
-            | [] when not refolded && not claimsChanged && storageMatches deferrals expectedPool reconciled ->
-                match NodeProofs.settleSentinels reconciled with
-                | Result.Ok settled -> Result.Ok settled
-                | Result.Error failure -> Result.Error (failure.Occurrence, failure.Reason)
-            | [] ->
-                let refreshedPool =
-                    { expectedPool with
-                        Edges =
-                            expectedPool.Edges
-                            |> List.filter (fun edge -> match edge.Role with EdgeRole.LiteralStorageHistory _ -> false | _ -> true) }
-                let established, diagnostics = storage deferrals refreshedPool
-                match diagnostics with
-                | [] -> Result.Ok established
-                | first :: _ -> Result.Error (first.RelatedNodes |> List.tryHead, first.Message)
+let internal settleRebuildSentinels retiredOwners (refolded: bool) (graph: SemanticGraph) : Result<SemanticGraph, NodeId option * string> =
+    match NodeProofs.reconcileSelectiveObligationsWithStatus retiredOwners graph with
+    | Result.Error failure -> Result.Error (failure.Occurrence, failure.Reason)
+    | Result.Ok (reconciled, claimsChanged) ->
+        if not (hasStringLiteralOrSentinel reconciled) || reconciled.Platform.IsNone then
+            Result.Ok reconciled
+        else
+            match Demand.tryDeferrals reconciled with
+            | Result.Error failures ->
+                let diagnostics = Demand.diagnostics reconciled failures
+                let first = diagnostics |> List.tryHead
+                let site = first |> Option.bind (fun d -> d.RelatedNodes |> List.tryHead)
+                let message = first |> Option.map _.Message |> Option.defaultValue "Demand reading failed during selective sentinel settlement."
+                Result.Error (site, message)
+            | Result.Ok deferrals ->
+                let expectedPool, layoutDiagnostics = StaticStrings.settle reconciled
+                match layoutDiagnostics with
+                | first :: _ ->
+                    Result.Error (first.RelatedNodes |> List.tryHead, first.Message)
+                | [] when not refolded && not claimsChanged && storageMatches deferrals expectedPool reconciled ->
+                    match NodeProofs.settleSentinels reconciled with
+                    | Result.Ok settled -> Result.Ok settled
+                    | Result.Error failure -> Result.Error (failure.Occurrence, failure.Reason)
+                | [] ->
+                    let refreshedPool =
+                        { expectedPool with
+                            Edges =
+                                expectedPool.Edges
+                                |> List.filter (fun edge -> match edge.Role with EdgeRole.LiteralStorageHistory _ -> false | _ -> true) }
+                    let established, diagnostics = storage deferrals refreshedPool
+                    match diagnostics with
+                    | [] -> Result.Ok established
+                    | first :: _ -> Result.Error (first.RelatedNodes |> List.tryHead, first.Message)
 
 let private byteRanges (graph: SemanticGraph) =
     // The two producers can share a target. Renew each producer's exact row,
