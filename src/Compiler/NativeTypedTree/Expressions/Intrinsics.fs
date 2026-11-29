@@ -687,34 +687,39 @@ let private integer (d: Dimension) : NativeType = NativeType.TNum(CarrierRef.Car
 ///   sqrt                            ρ<'u^2> -> ρ<'u>     (`sqrt 1.0<m>` is CCS8041 through solveDim)
 ///   atan2                           ρ<'u> -> ρ<'u> -> ρ<1>
 ///   floor, ceiling, round, truncate ρ<'u> -> int<'u>     (a real becomes an integer through these, §5)
-let private librarySchemeType (name: string) (range: SourceRange) : NativeType option =
+let private libraryScheme (name: string) : (SourceRange -> NativeType) option =
     match name with
-    | "abs" ->
+    | "abs" -> Some (fun range ->
         let k = freshCarrierFor name range
         let u = freshDimension ()
-        Some (NativeType.TFun(numeric k u, numeric k u))
-    | "sign" ->
+        NativeType.TFun(numeric k u, numeric k u))
+    | "sign" -> Some (fun range ->
         let k = freshCarrierFor name range
         let u = freshDimension ()
-        Some (NativeType.TFun(numeric k u, integer Dimension.one))
-    | "min" | "max" ->
+        NativeType.TFun(numeric k u, integer Dimension.one))
+    | "min" | "max" -> Some (fun range ->
         let k = freshCarrierFor name range
         let u = freshDimension ()
-        Some (NativeType.TFun(numeric k u, NativeType.TFun(numeric k u, numeric k u)))
-    | "clamp" ->
+        NativeType.TFun(numeric k u, NativeType.TFun(numeric k u, numeric k u)))
+    | "clamp" -> Some (fun range ->
         let k = freshCarrierFor name range
         let u = freshDimension ()
-        Some (NativeType.TFun(numeric k u, NativeType.TFun(numeric k u, NativeType.TFun(numeric k u, numeric k u))))
-    | "sqrt" ->
+        NativeType.TFun(numeric k u, NativeType.TFun(numeric k u, NativeType.TFun(numeric k u, numeric k u))))
+    | "sqrt" -> Some (fun _ ->
         let u = freshDimension ()
-        Some (NativeType.TFun(real (Dimension.pow 2 u), real u))
-    | "atan2" ->
+        NativeType.TFun(real (Dimension.pow 2 u), real u))
+    | "atan2" -> Some (fun _ ->
         let u = freshDimension ()
-        Some (NativeType.TFun(real u, NativeType.TFun(real u, real Dimension.one)))
-    | "floor" | "ceiling" | "round" | "truncate" ->
+        NativeType.TFun(real u, NativeType.TFun(real u, real Dimension.one)))
+    | "floor" | "ceiling" | "round" | "truncate" -> Some (fun _ ->
         let u = freshDimension ()
-        Some (NativeType.TFun(real u, integer u))
+        NativeType.TFun(real u, integer u))
     | _ -> None
+
+let private librarySchemeType name range =
+    libraryScheme name |> Option.map (fun instantiate -> instantiate range)
+
+let internal hasLibraryScheme name = (libraryScheme name).IsSome
 
 /// Try to resolve a bare library name to its intrinsic and scheme: the step after binding
 /// lookup fails, so a binding of the same name wins (the CS-6 review's shadowing rule).
@@ -1246,7 +1251,7 @@ let tryResolveOperator (name: string) (range: SourceRange) : (IntrinsicInfo * Na
 /// Check if a name is an operator that should be an intrinsic
 /// Used for hard error reporting when an operator is not recognized
 let isOperatorName (name: string) : bool =
-    name.StartsWith("op_") || name = "not" || name = "ignore"
+    name.StartsWith("op_") || List.contains name ["not"; "ignore"; "fst"; "snd"]
 
 //-------------------------------------------------------------------------
 // Conversion Intrinsics
@@ -1254,16 +1259,21 @@ let isOperatorName (name: string) : bool =
 
 /// Kind-changing arithmetic preserves dimensions. Width/representation conversion
 /// spellings are not Clef source intrinsics; rounding operations select the integer kind.
-let tryResolveConversion (name: string) (_range: SourceRange) : (IntrinsicInfo * NativeType) option =
+let private conversionScheme (name: string) : (unit -> IntrinsicInfo * NativeType) option =
     match name with
-    | "float" ->
+    | "float" -> Some (fun () ->
         let u = freshDimension ()
         let info = mkIntrinsic IntrinsicModule.Convert "toFloat" IntrinsicCategory.Arithmetic name
-        Some (info, NativeType.TFun(integer u, real u))
-    | "char" ->
+        info, NativeType.TFun(integer u, real u))
+    | "char" -> Some (fun () ->
         let info = mkIntrinsic IntrinsicModule.Convert "toChar" IntrinsicCategory.Conversion name
-        Some (info, NativeType.TFun(Types.intType, Types.charType))
+        info, NativeType.TFun(Types.intType, Types.charType))
     | _ -> None
+
+let tryResolveConversion name (_range: SourceRange) =
+    conversionScheme name |> Option.map (fun instantiate -> instantiate ())
+
+let internal hasConversionScheme name = (conversionScheme name).IsSome
 
 //-------------------------------------------------------------------------
 // The declared range sources (Dimensional_Range_Design.md §1.1 last bullet, §3.3, §4.1; CS-11)

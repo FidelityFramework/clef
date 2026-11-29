@@ -2,7 +2,9 @@
 module Clef.Compiler.Service.Tests.ModuleScopeCases
 
 open System
+open System.IO
 open Clef.Compiler.NativeService
+open Clef.Compiler.Project
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics
@@ -14,6 +16,25 @@ let private check (files: (string * string) list) =
         | ParseSuccess input -> input
         | ParseError errors -> failwithf "Parse failed for %s: %A" file errors)
     |> checkParsedInputs
+
+let private checkLibraryProject (files: (string * string) list) =
+    let directory = Directory.CreateTempSubdirectory("clef-module-scope-")
+    try
+        let sourceNames =
+            files |> List.map (fun (name, source) ->
+                File.WriteAllText(Path.Combine(directory.FullName, name), source)
+                sprintf "\"%s\"" name)
+            |> String.concat ", "
+        let manifest = Path.Combine(directory.FullName, "App.fidproj")
+        File.WriteAllText(manifest,
+            "[package]\nname = \"ModuleScope\"\n[compilation]\ntarget = \"library\"\n"
+            + "[build]\noutput_kind = \"library\"\nsources = [" + sourceNames + "]\n")
+        match ProjectChecker.checkProject manifest with
+        | Ok result when not (ProjectChecker.hasErrors result) -> result
+        | Ok result -> failwithf "Unexpected project diagnostics: %A" (ProjectChecker.getErrorMessages result)
+        | Result.Error error -> failwithf "Could not check the module-scope project: %A" error
+    finally
+        directory.Delete true
 
 let private noErrors (result: CheckResult) =
     let errors = result.Diagnostics |> List.filter (fun d -> d.Severity = NativeDiagnosticSeverity.Error)
@@ -74,8 +95,47 @@ let private unresolved position result =
         failwithf "Unavailable name at %A retained definition edges %A" position references
     diagnostic
 
+// clef #211: same-module callable dependency groups are discovered from source,
+// so the mutual/self controls belong with the other module-scope name-resolution
+// cases. Growth reason: one existing owner carries the whole module-scope family;
+// no new test file or owner is introduced.
+let private settledMembers (result: CheckResult) =
+    result.Graph.Nodes.Values |> Seq.collect (fun node ->
+        match node.Kind with
+        | SemanticKind.ModuleDef(_, members) | SemanticKind.Sequential members -> members :> seq<_>
+        | _ -> Seq.empty) |> Set.ofSeq
+
+let private declaration name (result: CheckResult) =
+    let members = settledMembers result
+    let found =
+        result.Graph.Nodes.Values |> Seq.filter (fun node ->
+            Set.contains node.Id members
+            && match node.Kind with SemanticKind.Binding(declared, _, _, _) -> declared = name | _ -> false)
+    match Seq.toList found with
+    | [node] -> node
+    | _ -> failwithf "Expected exactly one settled declaration of '%s': %A" name (Seq.toList found)
+
+let private nodeOf id (result: CheckResult) =
+    result.Graph.Nodes.Values |> Seq.find (fun node -> node.Id = id)
+
+let private settlesAsCheckedGroup (node: SemanticNode) =
+    match node.Kind with
+    | SemanticKind.Binding(_, _, true, _) -> true
+    | _ -> false
+
+let private referenceToNode node position (result: CheckResult) =
+    let actual = referencesAt position result
+    if actual <> [node.Id] then
+        failwithf "Expected the reference at %A to bind declaration %A, got %A" position node.Id actual
+
+let private mutualSource =
+    "module ImplicitScc\n\nlet even (n : int) : bool =\n    if n = 0 then\n        true\n    else\n        odd (n - 1)\n\nlet odd (n : int) : bool =\n    if n = 0 then\n        false\n    else\n        even (n - 1)\n\nlet reached () : bool = even 4\n"
+
 let private units =
     "module Demo.Units\n[<Measure>] type m\n[<Measure>] type s\nlet speed (distance: float<m>) (elapsed: float<s>) = distance / elapsed\n"
+
+let private interleavedSource =
+    "module LexicalControl\n\nlet even (n: int): bool =\n    if n = 0 then true else odd (n - 1)\n\nlet threshold = 0\n\nlet odd (n: int): bool =\n    if n = threshold then false else even (n - 1)\n\nlet reached () : bool = even 4\n"
 
 let private simpleUnits =
     "module Demo.Units\nlet speed distance elapsed = distance / elapsed\n"
@@ -239,6 +299,211 @@ let tests = [
         match (bindingAt "Main.clef" 4 result).Type with
         | NativeType.TFun(domain, _) when formatType domain = "bool" -> ()
         | ty -> failwithf "Imported nominal declaration displaced the local alias: %A" ty
+
+    "keyword-free mutual callables settle as one checked dependency group", fun () ->
+        let result = check ["App.clef", mutualSource]
+        noErrors result
+        let even = declaration "even" result
+        let odd = declaration "odd" result
+        let reached = declaration "reached" result
+        if even.Id = odd.Id then failwith "The mutual pair settled on one declaration node"
+        if not (settlesAsCheckedGroup even && settlesAsCheckedGroup odd) then
+            failwithf "The mutual pair did not settle as a checked group: %A / %A" even.Kind odd.Kind
+        if settlesAsCheckedGroup reached then
+            failwith "The reached caller was pulled into the callable group's settlement"
+        referenceToNode odd (site "App.clef" mutualSource 7 "odd") result
+        referenceToNode even (site "App.clef" mutualSource 13 "even") result
+        referenceToNode even (site "App.clef" mutualSource 15 "even") result
+        // Declaration provenance is kept per member, not per group.
+        for name, node in [("even", even); ("odd", odd)] do
+            match node.Metadata.TryFind "SourceBinding.NameRange" with
+            | Some (MetadataValue.SourceRange range) ->
+                if range.File <> "App.clef" || range.Start.Line <> (if name = "even" then 3 else 9) then
+                    failwithf "%s lost its own declaration range: %A" name range
+            | _ -> failwithf "%s lost its declaration provenance" name
+
+    "a keyword-free self call settles with its own checked reference", fun () ->
+        let self =
+            "module SelfControl\n\nlet count (n : int) : int =\n    if n = 0 then\n        0\n    else\n        count (n - 1)\n\nlet reached () : int = count 3\n"
+        let result = check ["App.clef", self]
+        noErrors result
+        let count = declaration "count" result
+        if not (settlesAsCheckedGroup count) then
+            failwithf "The self call did not settle as a checked group: %A" count.Kind
+        referenceToNode count (site "App.clef" self 7 "count") result
+        referenceToNode count (site "App.clef" self 9 "count") result
+
+    "a formal named like a sibling binds its own checked symbol", fun () ->
+        let shadow =
+            "module ShadowingControl\n\nlet even (n : int) : bool =\n    if n = 0 then true else odd (n - 1)\n\nlet odd (n : int) : bool =\n    if n = 0 then false else even (n - 1)\n\nlet usesEven even (n : int) : bool = even n\n\nlet reached () : bool = usesEven (fun x -> x = 0) 3\n"
+        let result = check ["App.clef", shadow]
+        noErrors result
+        let groupEven = declaration "even" result
+        let groupOdd = declaration "odd" result
+        let usesEven = declaration "usesEven" result
+        match referencesAt (site "App.clef" shadow 9 "even n") result with
+        | [target] ->
+            if target = groupEven.Id then
+                failwith "The formal named like a sibling bound the sibling declaration"
+            match (nodeOf target result).Kind with
+            | SemanticKind.PatternBinding "even" -> ()
+            | kind -> failwithf "The shadowing formal settled as %A" kind
+        | other -> failwithf "Expected one checked reference for the formal at line 9, got %A" other
+        referenceToNode groupOdd (site "App.clef" shadow 4 "odd") result
+        referenceToNode groupEven (site "App.clef" shadow 7 "even") result
+        referenceToNode usesEven (site "App.clef" shadow 11 "usesEven") result
+        if settlesAsCheckedGroup usesEven then failwith "A non-cycle declaration joined the callable group"
+
+    "an acyclic forward call remains out of scope", fun () ->
+        // Removing the reciprocal call leaves an ordinary unresolved forward use.
+        let bypass = mutualSource.Replace("        even (n - 1)", "        n - 1 > 0")
+        let failing = check ["App.clef", bypass]
+        let diagnostic = unresolved (site "App.clef" bypass 7 "odd") failing
+        if diagnostic.Code <> "CCS8009" then
+            failwithf "Bypassing the group gave %A instead of CCS8009: %A" diagnostic.Code diagnostic
+        if not (diagnostic.Message.Contains("'odd'", StringComparison.Ordinal)) then
+            failwithf "Raw failure did not name the missing later member: %A" diagnostic.Message
+        let restored = check ["App.clef", mutualSource]
+        noErrors restored
+        referenceToNode (declaration "odd" restored) (site "App.clef" mutualSource 7 "odd") restored
+
+    "a genuinely absent name still yields the exact existing diagnostic", fun () ->
+        let absent = mutualSource.Replace("        odd (n - 1)", "        oddNotDeclared (n - 1)")
+        let diagnostic = unresolved (site "App.clef" absent 7 "oddNotDeclared") (check ["App.clef", absent])
+        if diagnostic.Code <> "CCS8009" then failwithf "Absent name gave %A: %A" diagnostic.Code diagnostic
+        if not (diagnostic.Message.Contains("oddNotDeclared", StringComparison.Ordinal)) then
+            failwithf "Absent name diagnostic did not name the occurrence: %A" diagnostic.Message
+
+    "a later SCC member sees its own intervening module declaration", fun () ->
+        let result = check ["App.clef", interleavedSource]
+        noErrors result
+        let even = declaration "even" result
+        let odd = declaration "odd" result
+        if not (settlesAsCheckedGroup even && settlesAsCheckedGroup odd) then
+            failwith "The mutually recursive pair did not settle as one group"
+        referenceToNode odd (site "App.clef" interleavedSource 4 "odd") result
+        referenceToNode even (site "App.clef" interleavedSource 9 "even") result
+        referenceToNode (declaration "threshold" result) (site "App.clef" interleavedSource 9 "threshold") result
+
+    "an earlier SCC member cannot see a later unrelated binding", fun () ->
+        let source = interleavedSource.Replace("if n = 0 then true", "if n = threshold then true")
+        let result = check ["App.clef", source]
+        let diagnostic = unresolved (site "App.clef" source 4 "threshold") result
+        if diagnostic.Code <> "CCS8009" || diagnostic.Message <> "The value or constructor 'threshold' is not defined." then
+            failwithf "Expected the exact threshold refusal, got %A" diagnostic
+        referenceToNode (declaration "threshold" result) (site "App.clef" source 9 "threshold") result
+
+    "a caller between recursive members stays outside the component", fun () ->
+        let source =
+            interleavedSource.Replace("let odd (n: int): bool =", "let caller () : bool = even 4\n\nlet odd (n: int): bool =")
+                .Replace("let reached () : bool = even 4", "let reached () : bool = caller ()")
+        let result = check ["App.clef", source]
+        noErrors result
+        let caller = declaration "caller" result
+        if settlesAsCheckedGroup caller then failwith "The SCC captured its one-way caller"
+        referenceToNode (declaration "even" result) (site "App.clef" source 8 "even") result
+        referenceToNode caller (site "App.clef" source 13 "caller") result
+
+    "an intervening ordinary caller uses the settled polymorphic scheme", fun () ->
+        let original =
+            "module PolymorphicInterleave\n\nlet left x = right x\nlet asInt : int = left 1\nlet asBool : bool = left true\nlet right x = if true then x else left x\n"
+        let combined =
+            original.Replace("let asBool", "let threshold = 0\nlet asBool").Replace("if true then", "if threshold = 0 then")
+        // Each annotated consumer must type-check at its own instantiation.
+        // Generic declarations need not survive executable specialization.
+        for source in [original; combined] do
+            check ["App.clef", source] |> noErrors
+
+    "implicit SCC bodies preserve an already visible imported name", fun () ->
+        let provider = "module Demo.Lib\nlet step (n: int) : int = n - 1\n"
+        let main =
+            "module Demo.Main\nopen Demo.Lib\nlet step (n: int) : int = if n > 10 then step (n - 1) else back n\nlet back (n: int) : int = if n = 0 then 0 else step (n - 1)\n"
+        let run source = check ["Lib.clef", provider; "Main.clef", source]
+        let result = run main
+        noErrors result
+        let step = bindingAt "Main.clef" 3 result
+        let back = bindingAt "Main.clef" 4 result
+        if not (settlesAsCheckedGroup step && settlesAsCheckedGroup back) then
+            failwith "The imported name displaced the mutual component"
+        referenceTo (site "Main.clef" main 3 "step (n - 1)") "Lib.clef" 2 result
+        referenceToNode back (site "Main.clef" main 3 "back n") result
+        referenceToNode step (site "Main.clef" main 4 "step (n - 1)") result
+
+        let qualified = main.Replace("else back n", "else if n > 0 then Demo.Main.back n else back n")
+        let qualifiedResult = run qualified
+        noErrors qualifiedResult
+        referenceTo (site "Main.clef" qualified 3 "Demo.Main.back") "Main.clef" 4 qualifiedResult
+
+    "literal patterns preserve the earlier declaration of each implicit member", fun () ->
+        let provider = "module Demo.Lib\n[<Literal>]\nlet Limit = 1\n"
+        let grouped =
+            "module Demo.Main\nopen Demo.Lib\nlet even (n: int) : bool = if n = 0 then true else odd (n - 1)\n[<Literal>]\nlet Limit = 5\nlet odd (n: int) : bool =\n    match n with\n    | Limit -> false\n    | _ -> even (n - 1)\n"
+        let control = grouped.Replace("else odd (n - 1)", "else false")
+        for source, expectedGroup in [grouped, true; control, false] do
+            let project = checkLibraryProject ["Lib.clef", provider; "Main.clef", source]
+            let result = project.CheckResult
+            let main =
+                project.InputFiles |> List.map fst |> List.find (fun path -> Path.GetFileName path = "Main.clef")
+            let odd = bindingAt main 6 result
+            if settlesAsCheckedGroup odd <> expectedGroup then
+                failwithf "Unexpected callable group membership for odd: %A" odd.Kind
+            let actual =
+                result.Graph.Nodes.Values |> Seq.choose (fun node ->
+                    match node.Kind with
+                    | SemanticKind.Application(callee, [_; rhs])
+                        when node.Range.File = main && node.Range.Start.Line = 7 ->
+                        match (nodeOf callee result).Kind, (nodeOf rhs result).Kind with
+                        | SemanticKind.Intrinsic { Operation = "op_Equality" },
+                          SemanticKind.Literal (NativeLiteral.Int (value, _)) -> Some value
+                        | _ -> None
+                    | _ -> None) |> Seq.toList
+            if actual <> [5L] then
+                failwithf "Expected local literal 5L at Main.clef:8, got %A" actual
+            let referenceToWritten name occurrenceLine definitionLine =
+                let _, line, column = site main source occurrenceLine name
+                let expected = (bindingAt main definitionLine result).Id
+                let actual =
+                    result.Graph.Nodes.Values |> Seq.choose (fun node ->
+                        match node.Kind with
+                        | SemanticKind.VarRef(written, Some target)
+                            when written = name && node.Range.File = main &&
+                                 node.Range.Start.Line = line && node.Range.Start.Column = column -> Some target
+                        | _ -> None) |> Seq.toList
+                if actual <> [expected] then
+                    failwithf "Expected written %s at line %d to bind %A, got %A" name line expected actual
+            referenceToWritten "even" 9 3
+            if expectedGroup then referenceToWritten "odd" 3 6
+
+    "a qualified root binding precedes forward peer admission", fun () ->
+        let provider = "module Main\nlet back (n: int) : int = 100\n"
+        let grouped =
+            "module Demo.Main\nlet step (n: int) : int = if n > 10 then Main.back n else back n\nlet back (n: int) : int = if n = 0 then 0 else step (n - 1)\n"
+        let control = grouped.Replace("else back n", "else 0")
+        for source, expectedGroup in [grouped, true; control, false] do
+            let result = check ["Main.clef", provider; "App.clef", source]
+            noErrors result
+            let step = bindingAt "App.clef" 2 result
+            if settlesAsCheckedGroup step <> expectedGroup then
+                failwithf "Unexpected callable group membership for step: %A" step.Kind
+            referenceTo (site "App.clef" source 2 "Main.back") "Main.clef" 2 result
+            referenceToNode step (site "App.clef" source 3 "step") result
+            if expectedGroup then
+                referenceTo (site "App.clef" source 2 "else back" |> fun (file, line, column) -> file, line, column + 5)
+                    "App.clef" 3 result
+
+    "an ordinary library scheme cannot create a phantom callable component", fun () ->
+        let source = "module IntrinsicScope\nlet first (n: int) : int = abs n\nlet abs (n: int) : int = first n\n"
+        let result = check ["App.clef", source]
+        noErrors result
+        for name in ["first"; "abs"] do
+            if settlesAsCheckedGroup (declaration name result) then
+                failwithf "Ordinary abs lookup gave %s a phantom SCC" name
+        let intrinsic =
+            result.Graph.Nodes.Values |> Seq.exists (fun node ->
+                node.Range.File = "App.clef" && node.Range.Start.Line = 2 &&
+                match node.Kind with SemanticKind.Intrinsic { Operation = "abs" } -> true | _ -> false)
+        if not intrinsic then failwith "The earlier abs call did not retain its ordinary library binding"
+        referenceToNode (declaration "first" result) (site "App.clef" source 3 "first") result
 
     "module abbreviations cannot replace bare value parameters", fun () ->
         let provider = "module Lib\nlet item = 1\n"

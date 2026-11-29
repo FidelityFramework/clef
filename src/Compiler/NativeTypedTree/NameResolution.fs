@@ -289,12 +289,27 @@ let leaveModule (path: string list) (outer: ResolutionContext) (inner: Resolutio
     { outer with BaseResolver = newBase; ComposedResolver = compose newBase opens
                  ModulesAndNamespaces = inner.ModulesAndNamespaces }
 
-/// Resolve a name using the full composed resolver
-let resolve (name: string) (ctx: ResolutionContext) : ResolvedBinding option =
+/// Use lexical precedence with a caller-provided exact-name table.
+let internal resolveFrom lookup (name: string) (ctx: ResolutionContext) =
     // A module abbreviation prefixes qualified names; it cannot replace a bare
     // value binding or parameter with the same spelling.
-    let local = if name.Contains('.') then None else ctx.BaseResolver name
-    local |> Option.orElseWith (fun () -> candidateNames name ctx |> List.tryPick ctx.BaseResolver)
+    let local = if name.Contains('.') then None else lookup name
+    local |> Option.orElseWith (fun () -> candidateNames name ctx |> List.tryPick lookup)
+
+/// Resolve a name using the full composed resolver.
+let resolve (name: string) (ctx: ResolutionContext) : ResolvedBinding option =
+    resolveFrom ctx.BaseResolver name ctx
+
+/// A parsed long identifier may denote an ordinary binding followed by a member path.
+let internal tryResolveReceiver lookup parts =
+    let rec tryPrefix count =
+        if count < 1 then None
+        else
+            let prefix = parts |> List.take count |> String.concat "."
+            match lookup prefix with
+            | Some binding -> Some (binding, prefix, List.skip count parts)
+            | None -> tryPrefix (count - 1)
+    tryPrefix (List.length parts - 1)
 
 /// Resolve with diagnostics about what was tried
 type ResolutionResult =

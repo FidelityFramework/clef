@@ -27,6 +27,12 @@ let listNilPattern (listTy: NativeType) = Pattern.Union("[]", 0, None, listTy)
 let listConsPattern (head: Pattern) (tail: Pattern) (listTy: NativeType) =
     Pattern.Union("::", 1, Some(Pattern.Tuple [head; tail]), listTy)
 
+/// The long identifier head is a lookup except when it binds a bare lowercase name.
+let internal patternHeadReference (idents: Ident list) argPats =
+    match idents, argPats with
+    | [ident], SynArgPats.Pats [] when not (System.Char.IsUpper(ident.idText.[0])) -> None
+    | _ -> Some (idents |> List.map (fun ident -> ident.idText))
+
 /// Check a pattern and return (Pattern, bindings)
 let rec checkPattern
     (env: TypeEnv)
@@ -81,23 +87,26 @@ let rec checkPattern
 
     | SynPat.LongIdent(SynLongIdent(idents, _, _), _, _, argPats, _, _) ->
         // Constructor or identifier pattern
-        let caseName = idents |> List.map (fun id -> id.idText) |> String.concat "."
+        let reference = patternHeadReference idents argPats
+        let caseName =
+            reference |> Option.defaultWith (fun () -> idents |> List.map (fun ident -> ident.idText))
+            |> String.concat "."
+        let binding = reference |> Option.bind (fun _ -> tryLookupBinding caseName env)
         // A name bound to a [<Literal>] is a constant pattern: the scrutinee equals that value.
         let literal =
             match argPats with
             | SynArgPats.Pats [] ->
-                tryLookupBinding caseName env
-                |> Option.bind (fun binding -> binding.NativeLiteral |> Option.map (fun value -> value, binding.Type))
+                binding |> Option.bind (fun resolved -> resolved.NativeLiteral |> Option.map (fun value -> value, resolved.Type))
             | _ -> None
-        match idents, argPats, literal with
-        | [ident], SynArgPats.Pats [], _ when not (System.Char.IsUpper(ident.idText.[0])) ->
+        match reference, literal with
+        | None, _ ->
             (Pattern.Var(caseName, expectedTy), [(caseName, expectedTy)])
-        | _, _, Some(value, literalTy) ->
+        | Some _, Some(value, literalTy) ->
             addConstraint (Constraint.Equals(expectedTy, literalTy, range)) env
             (Pattern.Const value, [])
-        | _ ->
+        | Some _, None ->
             let payloadTypes, tagIndex =
-                match tryLookupBinding caseName env |> Option.map (fun binding -> binding, binding.UnionCaseInfo) with
+                match binding |> Option.map (fun resolved -> resolved, resolved.UnionCaseInfo) with
                 | Some(_, None) ->
                     // A bound value that is neither a union case nor a [<Literal>] has no
                     // constructor tag; it is never read as a test of tag 0.

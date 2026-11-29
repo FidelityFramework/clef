@@ -2374,133 +2374,446 @@ let private checkModuleAttributes (attrs: SynAttributes) (at: range) (env: TypeE
         addNativeError DiagnosticCodes.CCS8401_UnsupportedConstruct at
             "Clef does not support AutoOpen. Import the module explicitly with 'open'." env
 
+//-------------------------------------------------------------------------
+// Same-module callable dependency discovery (clef #211).
+// Namespaces and Modules (spec, normative): mutual references between values
+// within a module are resolved by CCS's syntactic dependency analysis, not by
+// recursion keywords. A declaration group is settled by the checked callable
+// group when its members form a genuine cycle in that relation - a mutual pair,
+// or a binding whose own name is the callee of a call in its right side. Every
+// other binding keeps its ordinary sequential settlement.
+//-------------------------------------------------------------------------
+
+/// The right side of a source binding, read syntactically.
+let private bindingRhs (binding: SynBinding) : SynExpr =
+    let (SynBinding(_, _, _, _, _, _, _, _, _, rhs, _, _, _)) = binding
+    rhs
+
+/// A pattern both introduces local names and reads constructor or literal heads.
+let rec private patternNames (pattern: SynPat) : string list * string list list =
+    let collect patterns =
+        patterns |> List.fold (fun (names, heads) child ->
+            let introduced, referenced = patternNames child
+            names @ introduced, heads @ referenced) ([], [])
+    let fieldPatterns fields = fields |> List.map (fun (NamePatPairField(pat = pat)) -> pat)
+    match pattern with
+    | SynPat.Named(SynIdent(ident, _), _, _, _) -> [ident.idText], []
+    | SynPat.LongIdent(SynLongIdent(idents, _, _), _, _, argPats, _, _) ->
+        match Patterns.patternHeadReference idents argPats with
+        | None -> idents |> List.map (fun ident -> ident.idText), []
+        | Some head ->
+            let names, heads =
+                match argPats with
+                | SynArgPats.Pats pats -> collect pats
+                | SynArgPats.NamePatPairs(fields, _, _) -> collect (fieldPatterns fields)
+            names, head :: heads
+    | SynPat.Tuple(_, patterns, _, _) | SynPat.ArrayOrList(_, patterns, _) | SynPat.Ands(patterns, _) -> collect patterns
+    | SynPat.Paren(inner, _) | SynPat.Typed(inner, _, _) | SynPat.Attrib(inner, _, _) -> patternNames inner
+    | SynPat.Or(lhs, rhs, _, _) | SynPat.ListCons(lhs, rhs, _, _) | SynPat.As(lhs, rhs, _) -> collect [lhs; rhs]
+    | SynPat.Record(fields, _) -> collect (fieldPatterns fields)
+    | SynPat.OptionalVal(ident, _) -> [ident.idText], []
+    | _ -> [], []
+
+type private BindingReference =
+    | ExpressionName of string list
+    | PatternHead of string list
+
+let rec private simplePatNames (pats: SynSimplePat) : string list =
+    match pats with
+    | SynSimplePat.Id(ident, _, _, _, _, _) -> [ident.idText]
+    | SynSimplePat.Typed(inner, _, _) -> simplePatNames inner
+    | SynSimplePat.Attrib(inner, _, _) -> simplePatNames inner
+
+/// Names the head pattern's own parameters bind. They are closer binders than the
+/// declaration group, so a formal named like a sibling never becomes a group edge.
+let private bindingPatternUses (binding: SynBinding) =
+    let (SynBinding(_, _, _, _, _, _, _, headPat, _, _, _, _, _)) = binding
+    match headPat with
+    | SynPat.LongIdent(_, _, _, argPats, _, _) ->
+        let names, references = argPats.Patterns |> List.map patternNames |> List.unzip
+        List.concat names, List.concat references
+    | _ -> [], snd (patternNames headPat)
+
+let private patternTargets bound heads =
+    heads |> List.choose (function
+        | [name] when Set.contains name bound -> None
+        | head -> Some (PatternHead head)) |> Set.ofList
+
+/// Bare names a right side calls. Only a name in a callee position is a callable
+/// dependency; a name bound by a closer binder is not a reference to the sibling.
+/// Forms the traversal does not read contribute no callable edge, so such a
+/// binding keeps its sequential settlement rather than being grouped on a guess.
+let rec private moduleBindingReferences includeValues (bound: Set<string>) (expr: SynExpr) : Set<BindingReference> =
+    let bareName (ident: Ident) =
+        if Set.contains ident.idText bound then Set.empty else Set.singleton (ExpressionName [ident.idText])
+    let rec calleeHead callee =
+        match callee with
+        | SynExpr.Ident ident -> bareName ident
+        | SynExpr.LongIdent(longDotId = path) ->
+            match path.LongIdent with
+            | [ident] -> bareName ident
+            | _ -> Set.empty
+        | SynExpr.Paren(expr = inner) | SynExpr.TypeApp(expr = inner) -> calleeHead inner
+        | SynExpr.App(funcExpr = inner) -> calleeHead inner
+        | _ -> Set.empty
+    let visit inner = moduleBindingReferences includeValues bound inner
+    let visitWith innerBound inner = moduleBindingReferences includeValues innerBound inner
+    let valuePath path =
+        match path with
+        | [] -> Set.empty
+        | [ident] -> bareName ident
+        | first :: _ when not (Set.contains first.idText bound) ->
+            path |> List.map (fun (ident: Ident) -> ident.idText) |> ExpressionName |> Set.singleton
+        | _ -> Set.empty
+    let union = Set.union
+    let patternPrerequisites bound heads =
+        if includeValues then patternTargets bound heads else Set.empty
+    let clauseTargets (SynMatchClause(pat = pat; whenExpr = guard; resultExpr = result)) =
+        let names, heads = patternNames pat
+        let clauseBound = bound |> Set.union (Set.ofList names)
+        let guardTargets = match guard with Some g -> visitWith clauseBound g | None -> Set.empty
+        patternPrerequisites bound heads |> union guardTargets |> union (visitWith clauseBound result)
+    match expr with
+    | SynExpr.Ident ident when includeValues -> bareName ident
+    | SynExpr.LongIdent(longDotId = path) when includeValues -> valuePath path.LongIdent
+    | SynExpr.Paren(expr = inner) | SynExpr.TypeApp(expr = inner) -> visit inner
+    | SynExpr.App(funcExpr = callee; argExpr = argument) ->
+        calleeHead callee |> union (visit callee) |> union (visit argument)
+    | SynExpr.Lambda(args = args; body = body) ->
+        match args with
+        | SynSimplePats.SimplePats(pats = pats) ->
+            visitWith (bound |> Set.union (pats |> List.collect simplePatNames |> Set.ofList)) body
+    | SynExpr.LetOrUse(letOrUse) ->
+        let declare scope binding =
+            Bindings.sourceBindingNames binding
+            |> List.fold (fun visible (name, _, _) -> Set.add name visible) scope
+        let bodyScope = List.fold declare bound letOrUse.Bindings
+        let rhsScope = if letOrUse.IsRecursive then bodyScope else bound
+        let bindingTargets =
+            letOrUse.Bindings |> List.fold (fun targets binding ->
+                let formals, heads = bindingPatternUses binding
+                targets
+                |> union (patternPrerequisites rhsScope heads)
+                |> union (visitWith (Set.union rhsScope (Set.ofList formals)) (bindingRhs binding))) Set.empty
+        union bindingTargets (visitWith bodyScope letOrUse.Body)
+    | SynExpr.Match(expr = scrutinee; clauses = clauses) ->
+        clauses |> List.fold (fun acc clause -> union acc (clauseTargets clause)) (visit scrutinee)
+    | SynExpr.MatchLambda(matchClauses = clauses) ->
+        clauses |> List.fold (fun acc clause -> union acc (clauseTargets clause)) Set.empty
+    | SynExpr.TryWith(tryExpr = tryExpr; withCases = cases) ->
+        visit tryExpr |> union (cases |> List.fold (fun acc clause -> union acc (clauseTargets clause)) Set.empty)
+    | SynExpr.TryFinally(tryExpr = tryExpr; finallyExpr = finallyExpr) ->
+        union (visit tryExpr) (visit finallyExpr)
+    | SynExpr.IfThenElse(ifExpr = ifExpr; thenExpr = thenExpr; elseExpr = elseExpr) ->
+        [ ifExpr; thenExpr ] |> List.fold (fun acc e -> union acc (visit e)) Set.empty
+        |> (fun acc -> match elseExpr with Some e -> union acc (visit e) | None -> acc)
+    | SynExpr.Sequential(expr1 = first; expr2 = second) ->
+        union (visit first) (visit second)
+    | SynExpr.Tuple(exprs = exprs) | SynExpr.ArrayOrList(exprs = exprs) ->
+        exprs |> List.fold (fun acc e -> union acc (visit e)) Set.empty
+    | SynExpr.ArrayOrListComputed(expr = body) -> visit body
+    | SynExpr.Record(baseInfo = baseInfo; copyInfo = copy; recordFields = fields) ->
+        let sourced =
+            match baseInfo, copy with
+            | Some (_, e, _, _, _), _ | _, Some (e, _) -> visit e
+            | _ -> Set.empty
+        fields |> List.fold (fun acc (SynExprRecordField(expr = e)) ->
+            match e with Some inner -> union acc (visit inner) | None -> acc) sourced
+    | SynExpr.AnonRecd(copyInfo = copy; recordFields = fields) ->
+        let sourced = match copy with Some (e, _) -> visit e | None -> Set.empty
+        fields |> List.fold (fun acc (_, _, e) -> union acc (visit e)) sourced
+    | SynExpr.InterpolatedString(parts, _, _) ->
+        parts |> List.fold (fun acc part ->
+            match part with
+            | SynInterpolatedStringPart.FillExpr(inner, _) -> union acc (visit inner)
+            | _ -> acc) Set.empty
+    | SynExpr.While(whileExpr = guard; doExpr = body) -> union (visit guard) (visit body)
+    | SynExpr.For(ident = loopIdent; identBody = fromExpr; toBody = toExpr; doBody = bodyExpr) ->
+        let loopBound = bound |> Set.union (Set.ofList [loopIdent.idText])
+        union (visit fromExpr) (union (visit toExpr) (visitWith loopBound bodyExpr))
+    | SynExpr.ForEach(pat = elementPat; enumExpr = enumExpr; bodyExpr = bodyExpr) ->
+        let names, heads = patternNames elementPat
+        patternPrerequisites bound heads |> union (visit enumExpr)
+        |> union (visitWith (bound |> Set.union (Set.ofList names)) bodyExpr)
+    | SynExpr.ComputationExpr(expr = body) | SynExpr.Lazy(expr = body) | SynExpr.Eager(expr = body)
+    | SynExpr.Typed(expr = body) | SynExpr.Do(expr = body) | SynExpr.Assert(expr = body) -> visit body
+    | SynExpr.IndexRange(expr1 = first; expr2 = second) ->
+        [ first; second ] |> List.fold (fun acc e -> match e with Some inner -> union acc (visit inner) | None -> acc) Set.empty
+    | SynExpr.IndexFromEnd(body, _) -> visit body
+    | SynExpr.DotGet(body, _, _, _) -> visit body
+    | SynExpr.DotIndexedGet(body, indices, _, _) ->
+        union (visit body) (visit indices)
+    | SynExpr.DotIndexedSet(body, indices, value, _, _, _)
+    | SynExpr.DotNamedIndexedPropertySet(body, _, indices, value, _) ->
+        union (visit body) (union (visit indices) (visit value))
+    | SynExpr.Set(target, value, _) | SynExpr.DotSet(target, _, value, _) ->
+        union (visit target) (visit value)
+    | SynExpr.LongIdentSet(SynLongIdent(path, _, _), value, _) ->
+        union (if includeValues then valuePath path else Set.empty) (visit value)
+    | SynExpr.Quote(_, _, inner, _, _) | SynExpr.AddressOf(_, inner, _, _)
+    | SynExpr.InferredUpcast(inner, _) | SynExpr.InferredDowncast(inner, _)
+    | SynExpr.YieldOrReturn(_, inner, _, _) | SynExpr.YieldOrReturnFrom(_, inner, _, _)
+    | SynExpr.DoBang(inner, _, _) | SynExpr.DebugPoint(_, _, inner)
+    | SynExpr.FromParseError(inner, _) | SynExpr.DiscardAfterMissingQualificationAfterDot(inner, _, _) -> visit inner
+    | SynExpr.SequentialOrImplicitYield(_, first, second, _, _) -> union (visit first) (visit second)
+    | SynExpr.TraitCall(_, _, inner, _) -> visit inner
+    | SynExpr.New(_, _, body, _) | SynExpr.Downcast(body, _, _) | SynExpr.Upcast(body, _, _) | SynExpr.TypeTest(body, _, _) -> visit body
+    | _ -> Set.empty
+
+/// Maximal mutually reachable components of a syntactic relation (Kosaraju).
+let private stronglyConnectedComponents (vertexCount: int) (adjacency: int -> int list) : int list list =
+    let vertices = [0 .. vertexCount - 1]
+    let reverse =
+        vertices |> List.fold (fun incoming source ->
+            adjacency source |> List.fold (fun edges target ->
+                edges |> Map.change target (fun sources -> Some (source :: Option.defaultValue [] sources))) incoming) Map.empty
+
+    let rec finish (visited, order) vertex =
+        if Set.contains vertex visited then visited, order
+        else
+            let visited, order = adjacency vertex |> List.fold finish (Set.add vertex visited, order)
+            visited, vertex :: order
+    let _, finishOrder = vertices |> List.fold finish (Set.empty, [])
+
+    let rec collect (assigned, group) = function
+        | [] -> assigned, group
+        | vertex :: rest when Set.contains vertex assigned -> collect (assigned, group) rest
+        | vertex :: rest ->
+            let predecessors = Map.tryFind vertex reverse |> Option.defaultValue []
+            collect (Set.add vertex assigned, vertex :: group) (predecessors @ rest)
+    // finish already prepends a vertex after its descendants, giving decreasing finish order.
+    let _, groups =
+        finishOrder |> List.fold (fun (assigned, groups) vertex ->
+            if Set.contains vertex assigned then assigned, groups
+            else
+                let assigned, group = collect (assigned, []) [vertex]
+                assigned, group :: groups) (Set.empty, [])
+    List.rev groups
+
+/// A declaration settles as a callable group member only when it declares exactly
+/// one name and is itself callable; a tuple or discard head has no group identity
+/// and a mutable cell is not a callable settlement member.
+let private isCallableGroupMember (binding: SynBinding) : bool =
+    let (SynBinding(_, _, _, isMutable, _, _, _, headPat, _, rhs, _, _, _)) = binding
+    if isMutable then false
+    else
+        match Bindings.sourceBindingNames binding with
+        | [_, _, _] ->
+            match headPat with
+            | SynPat.LongIdent(_, _, _, argPats, _, _) -> argPats.Patterns |> List.length > 0
+            | _ -> match rhs with SynExpr.Lambda _ -> true | _ -> false
+        | _ -> false
+
+/// Earlier peers occupy their ordinary lexical slot. A forward or self edge
+/// requires that the written bare call has no ordinary resolution.
+let private implicitPeerVisible (initial: TypeEnv) memberOrdinal peerOrdinal name =
+    if peerOrdinal < memberOrdinal then not (Identity.isReservedBareUse name)
+    else Identity.canConsiderForwardBarePeer name initial
+
+/// Checked components of one lexical run of ordinary declarations. A name with
+/// multiple declarations or an already visible binding does not justify a forward edge.
+let private callableComponents peerVisible (bindings: SynBinding array) : int list list =
+    let slots =
+        bindings |> Array.mapi (fun index binding ->
+            Bindings.sourceBindingNames binding |> List.map (fun (name, _, _) -> name, index))
+        |> Array.toList |> List.concat |> List.groupBy fst |> Map.ofList
+    let eligible = bindings |> Array.map isCallableGroupMember
+    let adjacency =
+        bindings |> Array.mapi (fun index binding ->
+            if eligible.[index] then
+                moduleBindingReferences false (Set.ofList (fst (bindingPatternUses binding))) (bindingRhs binding)
+                |> Seq.choose (function
+                    | ExpressionName [name] ->
+                        match Map.tryFind name slots with
+                        | Some [(_, target)] when eligible.[target] && peerVisible index target name -> Some target
+                        | _ -> None
+                    | _ -> None)
+                |> Seq.toList
+            else [])
+    stronglyConnectedComponents bindings.Length (fun index -> adjacency.[index])
+    |> List.filter (function
+        | [only] -> List.contains only adjacency.[only]
+        | group -> List.length group > 1)
+    |> List.map List.sort
+
+let private moduleBindingNames (ctx: ModuleContext) simpleName =
+    match ctx.Path with
+    | [] -> [simpleName]  // No module path - just the simple name
+    | path ->
+        // Compute all suffix paths from the module path
+        let rec allSuffixes = function
+            | [] -> [[]]
+            | x :: xs -> (x :: xs) :: allSuffixes xs
+        path
+        |> allSuffixes
+        |> List.map (fun modPath ->
+            match modPath with
+            | [] -> simpleName
+            | _ -> (modPath |> String.concat ".") + "." + simpleName)
+
+// Enter what a checked module binding declares, under every module-path suffix. The
+// binding node's own name carries `nameType` (its generalized scheme); tuple components
+// are ordinary module values at their own Binding nodes; a discard declares nothing.
+let private declareModuleBinding ctx (checkedBinding: Bindings.CheckedBinding) (nameType: NativeType) env =
+    let node = checkedBinding.Node
+    match checkedBinding.Declares with
+    | Bindings.Declared.Nothing -> env
+    | Bindings.Declared.Components components ->
+        components |> List.fold (fun env (name, (declared: SemanticNode)) ->
+            moduleBindingNames ctx name |> List.fold (fun env qname ->
+                addBinding qname declared.Type checkedBinding.IsMutable (Some declared.Id) true env) env) env
+    | Bindings.Declared.Name name ->
+        moduleBindingNames ctx name |> List.fold (fun env qname ->
+            match checkedBinding.InlineBody, checkedBinding.Literal with
+            | Some inlineBody, _ -> addInlineBinding qname nameType (Some node.Id) inlineBody env
+            | None, Some litVal -> addLiteralBinding qname nameType (Some node.Id) litVal env
+            | None, None -> addBinding qname nameType checkedBinding.IsMutable (Some node.Id) true env) env
+
+
+type private RecursiveModuleBinding =
+    { Source: SynBinding
+      Head: Bindings.BindingHead
+      Placeholder: NativeType
+      Range: SourceRange
+      Node: SemanticNode }
+
+let private reserveRecursiveModuleBinding (env: TypeEnv) (builder: NodeBuilder) groupRange binding =
+    let head = Bindings.getRecursiveBindingHead env binding
+    let (SynBinding(_, _, _, isMutable, attrs, _, _, _, _, _, bindingRange, _, _)) = binding
+    let memberRange = groupRange |> Option.defaultWith (fun () -> rangeToSourceRange bindingRange)
+    let placeholder = freshTypeVar memberRange
+    let root =
+        if hasEntryPointAttribute attrs then Some DeclRoot.EntryPoint
+        elif hasHardwareModuleAttribute attrs then Some DeclRoot.HardwareModule
+        elif hasKernelModuleAttribute attrs then Some DeclRoot.KernelModule
+        else None
+    let node = builder.Create(
+        SemanticKind.Binding(Bindings.bindingNodeName head, isMutable, true, root),
+        placeholder, memberRange, children = [])
+    { Source = binding; Head = head; Placeholder = placeholder; Range = memberRange; Node = node }
+
+/// Peer placeholders are local to an SCC member's RHS. The ordinary declaration
+/// fold still introduces names at their original source positions.
+let private checkRecursiveModuleBinding (env: TypeEnv) builder ctx implicitOrdinal peers memberBinding =
+    let rhsEnv =
+        peers |> List.fold (fun current (ordinal, peer) ->
+            match peer.Head with
+            | Bindings.BindingHead.Named name ->
+                match implicitOrdinal with
+                | Some sourceOrdinal when ordinal >= sourceOrdinal ->
+                    let canonicalName = String.concat "." (ctx.Path @ [name])
+                    [name; canonicalName] |> List.distinct |> List.fold (fun scope spelling ->
+                        addImplicitPeerBinding spelling peer.Placeholder peer.Node.Id scope) current
+                | _ ->
+                    moduleBindingNames ctx name |> List.fold (fun scope qualifiedName ->
+                        addBinding qualifiedName peer.Placeholder false (Some peer.Node.Id) true scope) current
+            | _ -> current) env
+    let checkedBinding =
+        Bindings.checkBinding checkExpr rhsEnv builder memberBinding.Source memberBinding.Head (Some memberBinding.Node)
+    Bindings.recordSourceBinding false builder memberBinding.Source checkedBinding.Node
+        (checkedBinding.InlineBody.IsSome || checkedBinding.Literal.IsSome)
+    recordModuleDeclaration ctx env builder memberBinding.Source checkedBinding
+    addConstraint (Constraint.Equals(memberBinding.Placeholder, checkedBinding.Node.Type, memberBinding.Range)) env
+    checkedBinding
+
+let private generalizeRecursiveModuleBinding captureEnv builder (binding: Bindings.CheckedBinding) =
+    let node = Bindings.generalizeRecursiveBinding captureEnv builder binding.Node
+    { binding with Node = node; Literal = None; IsMutable = false }, node.Type
+
+let private checkOrdinaryModuleBinding (env: TypeEnv) builder ctx binding =
+    let checkedBinding = Bindings.checkBinding checkExpr env builder binding (Bindings.getBindingHead env binding) None
+    let node = checkedBinding.Node
+    Bindings.recordSourceBinding false builder binding node
+        (checkedBinding.InlineBody.IsSome || checkedBinding.Literal.IsSome)
+    recordModuleDeclaration ctx env builder binding checkedBinding
+    let scheme = generalizeTopLevelFunction builder env node checkedBinding.InlineBody.IsSome
+    checkedBinding, scheme
+
+let private declareCheckedBindings ctx env bindings =
+    bindings |> List.fold (fun current (binding, scheme) -> declareModuleBinding ctx binding scheme current) env
+
+let private checkedBindingNodes (bindings: (Bindings.CheckedBinding * NativeType) list) =
+    bindings |> List.map (fun (binding, _) -> binding.Node)
+
+/// Resolve ordinary prerequisites at the source ordinal using the same precedence
+/// as the checked identifier or pattern. The initial environment can satisfy a
+/// lookup without adding an edge to another declaration in this run.
+let private moduleBindingPrerequisites (ctx: ModuleContext) (env: TypeEnv) (bindings: SynBinding array) =
+    let slots =
+        bindings |> Array.mapi (fun index binding ->
+            Bindings.sourceBindingNames binding |> List.collect (fun (name, _, _) ->
+                moduleBindingNames ctx name |> List.map (fun alias -> alias, index)))
+        |> Array.toList |> List.concat |> List.groupBy fst |> Map.ofList
+    let before ordinal name =
+        Map.tryFind name slots
+        |> Option.bind (List.tryFindBack (fun (_, index) -> index < ordinal))
+        |> Option.map snd
+    let isLiteral =
+        bindings |> Array.map (fun (SynBinding(_, _, _, _, attrs, _, _, _, _, _, _, _, _)) ->
+            hasLiteralAttribute attrs)
+    bindings |> Array.mapi (fun ordinal binding ->
+        let lookup name =
+            let findOrdinary candidate =
+                match before ordinal candidate with
+                | Some index -> Some (Some index, isLiteral.[index])
+                | None ->
+                    env.Resolution.BaseResolver candidate
+                    |> Option.map (fun resolved -> None, resolved.NativeLiteral.IsSome)
+            NameResolution.resolveFrom findOrdinary name env.Resolution
+        let formals, heads = bindingPatternUses binding
+        moduleBindingReferences true (Set.ofList formals) (bindingRhs binding)
+        |> Set.union (patternTargets Set.empty heads)
+        |> Seq.choose (fun reference ->
+            let parts = match reference with ExpressionName parts | PatternHead parts -> parts
+            match lookup (String.concat "." parts), reference with
+            | Some (index, _), _ -> index
+            | None, PatternHead _ -> None
+            | None, ExpressionName _ ->
+                NameResolution.tryResolveReceiver (fun prefix -> lookup prefix |> Option.filter (snd >> not)) parts
+                |> Option.bind (fun ((index, _), _, _) -> index))
+        |> Set.ofSeq)
+
+/// Place each callable component after its external prerequisites and before
+/// ordinary consumers, keeping unconstrained jobs in source order.
+let private moduleBindingOrder (jobs: int list array) (prerequisites: Set<int> array) =
+    let jobOf =
+        jobs |> Array.indexed |> Array.toList |> List.collect (fun (job, ordinals) ->
+            ordinals |> List.map (fun ordinal -> ordinal, job)) |> Map.ofList
+    let dependencies =
+        jobs |> Array.mapi (fun job ordinals ->
+            ordinals |> List.map (fun ordinal -> prerequisites.[ordinal]) |> Set.unionMany
+            |> Set.map (fun ordinal -> jobOf.[ordinal]) |> Set.remove job)
+    let rec visit active (visited, ordered) job =
+        if Set.contains job active then None
+        elif Set.contains job visited then Some (visited, ordered)
+        else
+            let active = Set.add job active
+            dependencies.[job]
+            |> Set.fold (fun progress prerequisite -> progress |> Option.bind (fun state -> visit active state prerequisite)) (Some (visited, ordered))
+            |> Option.map (fun (settled, result) -> Set.add job settled, job :: result)
+    [0 .. jobs.Length - 1]
+    |> List.fold (fun progress job -> progress |> Option.bind (fun state -> visit Set.empty state job)) (Some (Set.empty, []))
+    |> Option.map (fun (_, ordered) -> List.rev ordered |> List.map (fun job -> jobs.[job]))
+
 /// Check a single module declaration, returning updated environment and nodes
 /// Environment threading is critical so that later declarations can see earlier bindings
-let rec private checkModuleDecl (env: TypeEnv) (builder: NodeBuilder) (ctx: ModuleContext) (decl: SynModuleDecl) : TypeEnv * SemanticNode list =
+let rec private checkModuleDecl (env: TypeEnv) (builder: NodeBuilder) (ctx: ModuleContext)
+    (decl: SynModuleDecl) : TypeEnv * SemanticNode list =
     match decl with
-    | SynModuleDecl.Let(isRec, bindings, bindingRange, _trivia) ->
-        // Let bindings - check each binding and add to environment
-        // isRec affects how bindings can reference each other
-        let range = rangeToSourceRange bindingRange
-        let _ = range  // Range captured in individual bindings
-
-        // Compute qualified name suffixes for bindings (like we do for types)
-        // This enables lookups like "Console.write" for a binding in Console module
-        // and "Platform.Bindings.foo" for nested modules
-        //
-        // For path = ["Console"], produces: ["Console.write", "write"]
-        // For path = ["Platform"; "Console"], produces:
-        //   ["Platform.Console.write", "Console.write", "write"]
-        let bindingNameSuffixes simpleName =
-            match ctx.Path with
-            | [] -> [simpleName]  // No module path - just the simple name
-            | path ->
-                // Compute all suffix paths from the module path
-                let rec allSuffixes = function
-                    | [] -> [[]]
-                    | x :: xs -> (x :: xs) :: allSuffixes xs
-                path
-                |> allSuffixes
-                |> List.map (fun modPath ->
-                    match modPath with
-                    | [] -> simpleName
-                    | _ -> (modPath |> String.concat ".") + "." + simpleName)
-
-        // Enter what a checked module binding declares, under every module-path suffix. The
-        // binding node's own name carries `nameType` (its generalized scheme); tuple components
-        // are ordinary module values at their own Binding nodes; a discard declares nothing.
-        let declareModuleBinding (checkedBinding: Bindings.CheckedBinding) (nameType: NativeType) env =
-            let node = checkedBinding.Node
-            match checkedBinding.Declares with
-            | Bindings.Declared.Nothing -> env
-            | Bindings.Declared.Components components ->
-                components |> List.fold (fun env (name, (declared: SemanticNode)) ->
-                    bindingNameSuffixes name |> List.fold (fun env qname ->
-                        addBinding qname declared.Type checkedBinding.IsMutable (Some declared.Id) true env) env) env
-            | Bindings.Declared.Name name ->
-                bindingNameSuffixes name |> List.fold (fun env qname ->
-                    match checkedBinding.InlineBody, checkedBinding.Literal with
-                    | Some inlineBody, _ -> addInlineBinding qname nameType (Some node.Id) inlineBody env
-                    | None, Some litVal -> addLiteralBinding qname nameType (Some node.Id) litVal env
-                    | None, None -> addBinding qname nameType checkedBinding.IsMutable (Some node.Id) true env) env
-
-        let (finalEnv, nodes) =
-            match isRec with
-            | true ->
-                // PRD-13: RECURSIVE BINDINGS - Pre-create Binding nodes for NodeIds
-                // This enables self-referential VarRefs to resolve correctly
-                let preCreatedBindings =
-                    bindings
-                    |> List.map (fun binding ->
-                        let head = Bindings.getRecursiveBindingHead env binding
-                        let placeholderTy = freshTypeVar range
-                        let (SynBinding(_, _, _, isMutable, attrs, _, _, _, _, _, _, _, _)) = binding
-                        let declRoot =
-                            if hasEntryPointAttribute attrs then Some DeclRoot.EntryPoint
-                            elif hasHardwareModuleAttribute attrs then Some DeclRoot.HardwareModule
-                            elif hasKernelModuleAttribute attrs then Some DeclRoot.KernelModule
-                            else None
-                        let node = builder.Create(
-                            SemanticKind.Binding(Bindings.bindingNodeName head, isMutable, true, declRoot),
-                            placeholderTy,
-                            range,
-                            children = [])
-                        (binding, head, placeholderTy, node))
-
-                // Add every named member to the environment WITH its NodeId
-                let envWithAllNames =
-                    preCreatedBindings
-                    |> List.fold (fun accEnv (_, head, placeholderTy, (preCreatedNode: SemanticNode)) ->
-                        match head with
-                        | Bindings.BindingHead.Named simpleName ->
-                            bindingNameSuffixes simpleName
-                            |> List.fold (fun env qname ->
-                                addBinding qname placeholderTy false (Some preCreatedNode.Id) true env  // Module-level bindings
-                            ) accEnv
-                        | Bindings.BindingHead.Tuple | Bindings.BindingHead.Discard -> accEnv
-                    ) env
-
-                // Check all bodies - VarRefs now resolve to pre-created NodeIds
-                let (updatedEnv, checkedBindings) =
-                    preCreatedBindings
-                    |> List.fold (fun (accEnv, accResults) (binding, head, placeholderTy, preCreatedNode) ->
-                        let checkedBinding = Bindings.checkBinding checkExpr envWithAllNames builder binding head (Some preCreatedNode)
-                        let node = checkedBinding.Node
-                        Bindings.recordSourceBinding false builder binding node
-                            (checkedBinding.InlineBody.IsSome || checkedBinding.Literal.IsSome)
-                        recordModuleDeclaration ctx accEnv builder binding checkedBinding
-
-                        // Unify placeholder type with inferred type
-                        addConstraint (Constraint.Equals(placeholderTy, node.Type, range)) accEnv
-
-                        (declareModuleBinding checkedBinding node.Type accEnv, checkedBinding :: accResults)
-                    ) (envWithAllNames, [])
-
-                // The group is generalized once every body is checked; each member is then
-                // re-entered at its scheme.
-                let updatedEnv, nodes =
-                    checkedBindings |> List.rev |> List.fold (fun (current, nodes) (checkedBinding: Bindings.CheckedBinding) ->
-                        let node = Bindings.generalizeRecursiveBinding env builder checkedBinding.Node
-                        let current = declareModuleBinding { checkedBinding with Node = node; Literal = None; IsMutable = false } node.Type current
-                        current, nodes @ [node]) (updatedEnv, [])
-                (updatedEnv, nodes)
-            | false ->
-                // NON-RECURSIVE BINDINGS: Sequential processing
-                // Each binding can only reference bindings that came before it
-                bindings |> List.fold (fun (accEnv, accNodes) binding ->
-                    let checkedBinding = Bindings.checkBinding checkExpr accEnv builder binding (Bindings.getBindingHead accEnv binding) None
-                    let node = checkedBinding.Node
-                    Bindings.recordSourceBinding false builder binding node
-                        (checkedBinding.InlineBody.IsSome || checkedBinding.Literal.IsSome)
-                    recordModuleDeclaration ctx accEnv builder binding checkedBinding
-                    // Let-polymorphism: a top-level function with free type variables left after
-                    // solving the constraints so far becomes a TForall scheme (Binding node + env).
-                    // [<Literal>] bindings are registered for compile-time substitution.
-                    let bindingType = generalizeTopLevelFunction builder accEnv node checkedBinding.InlineBody.IsSome
-                    (declareModuleBinding checkedBinding bindingType accEnv, node :: accNodes)
-                ) (env, [])
-                |> fun (finalEnv, nodes) -> (finalEnv, List.rev nodes)
-        (finalEnv, nodes)
+    | SynModuleDecl.Let(isRec, bindings, bindingRange, _) ->
+        if isRec then
+            let groupRange = Some (rangeToSourceRange bindingRange)
+            let reserved = List.map (reserveRecursiveModuleBinding env builder groupRange) bindings
+            let peers = List.indexed reserved
+            let bindingResult = reserved |> List.map (checkRecursiveModuleBinding env builder ctx None peers)
+            let settled = List.map (generalizeRecursiveModuleBinding env builder) bindingResult
+            declareCheckedBindings ctx env settled, checkedBindingNodes settled
+        else
+            let finalEnv, nodes =
+                bindings |> List.fold (fun (current, nodes) binding ->
+                    let bindingResult, scheme = checkOrdinaryModuleBinding current builder ctx binding
+                    declareModuleBinding ctx bindingResult scheme current, bindingResult.Node :: nodes) (env, [])
+            finalEnv, List.rev nodes
 
     | SynModuleDecl.Expr(expr, _) ->
         // Module-level expression (e.g., do expr)
@@ -2976,12 +3289,78 @@ let rec private checkModuleDecl (env: TypeEnv) (builder: NodeBuilder) (ctx: Modu
 
 /// Check a list of module declarations, threading environment through
 and private checkModuleDecls (env: TypeEnv) (builder: NodeBuilder) (ctx: ModuleContext) (decls: SynModuleDecl list) : TypeEnv * SemanticNode list =
-    let (finalEnv, allNodes) =
-        decls |> List.fold (fun (accEnv, accNodes) decl ->
-            let (updatedEnv, nodes) = checkModuleDecl accEnv builder ctx decl
-            (updatedEnv, accNodes @ nodes)
-        ) (env, [])
-    (finalEnv, allNodes)
+    // Non-let declarations and explicit groups establish the next lexical
+    // environment before ordinary sibling binding candidates are considered.
+    let rec takeRun acc = function
+        | (SynModuleDecl.Let(false, [binding], _, _) as decl) :: rest ->
+            takeRun ((decl, binding) :: acc) rest
+        | rest -> List.rev acc |> List.toArray, rest
+
+    let rec checkDecls current nodes = function
+        | [] -> current, nodes
+        | (SynModuleDecl.Let(false, [_], _, _) :: _) as remaining ->
+            let run, rest = takeRun [] remaining
+            let bindings = Array.map snd run
+            let peerVisible = implicitPeerVisible current
+            let components = callableComponents peerVisible bindings
+            let sourceOrder () =
+                run |> Array.fold (fun (scope, reverseNodes) (decl, _) ->
+                    let after, checkedNodes = checkModuleDecl scope builder ctx decl
+                    after, List.rev checkedNodes @ reverseNodes) (current, [])
+                |> fun (scope, reverseNodes) -> scope, List.rev reverseNodes
+            let next, settled =
+                match components with
+                | [] -> sourceOrder ()
+                | _ ->
+                    let members = components |> List.concat |> Set.ofList
+                    let singles =
+                        [0 .. bindings.Length - 1]
+                        |> List.choose (fun ordinal -> if Set.contains ordinal members then None else Some [ordinal])
+                    let jobs =
+                        components @ singles
+                        |> List.choose (function
+                            | first :: _ as ordinals -> Some (first, ordinals)
+                            | [] -> None)
+                        |> List.sortBy fst
+                        |> List.map snd
+                        |> List.toArray
+                    let prerequisites = moduleBindingPrerequisites ctx current bindings
+                    match moduleBindingOrder jobs prerequisites with
+                    | None -> sourceOrder ()
+                    | Some ordered ->
+                        let scopeBefore ordinal bindingsByOrdinal =
+                            bindingsByOrdinal |> Map.fold (fun scope index (binding, scheme) ->
+                                if index < ordinal then declareModuleBinding ctx binding scheme scope else scope) current
+                        let settledBindings =
+                            ordered |> List.fold (fun settled ordinals ->
+                                match ordinals with
+                                | [ordinal] when not (Set.contains ordinal members) ->
+                                    let scope = scopeBefore ordinal settled
+                                    Map.add ordinal (checkOrdinaryModuleBinding scope builder ctx bindings.[ordinal]) settled
+                                | _ ->
+                                    let scoped = ordinals |> List.map (fun ordinal -> ordinal, scopeBefore ordinal settled)
+                                    let reserved =
+                                        scoped |> List.map (fun (ordinal, scope) ->
+                                            ordinal, scope, reserveRecursiveModuleBinding scope builder None bindings.[ordinal])
+                                    let peers = reserved |> List.map (fun (ordinal, _, memberBinding) -> ordinal, memberBinding)
+                                    let bindingResult =
+                                        reserved |> List.map (fun (ordinal, scope, memberBinding) ->
+                                            ordinal, checkRecursiveModuleBinding scope builder ctx (Some ordinal) peers memberBinding)
+                                    let captures =
+                                        scoped |> List.collect (fun (_, scope) -> scope.BindingTypes |> Map.values |> Seq.toList)
+                                    let captureEnv =
+                                        { current with BindingTypes = captures |> List.mapi (fun index ty -> string index, ty) |> Map.ofList }
+                                    bindingResult |> List.fold (fun result (ordinal, binding) ->
+                                        Map.add ordinal (generalizeRecursiveModuleBinding captureEnv builder binding) result) settled
+                            ) Map.empty
+                        let bindingResult = settledBindings |> Map.values |> Seq.toList
+                        declareCheckedBindings ctx current bindingResult, checkedBindingNodes bindingResult
+            checkDecls next (nodes @ settled) rest
+        | decl :: rest ->
+            let next, settled = checkModuleDecl current builder ctx decl
+            checkDecls next (nodes @ settled) rest
+
+    checkDecls env [] decls
 
 /// Check a list of module declarations (public API)
 let checkModuleDeclarations (decls: SynModuleDecl list) : CheckResult =

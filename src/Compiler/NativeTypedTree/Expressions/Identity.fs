@@ -42,6 +42,27 @@ type private IdentifierResolution =
 // Core Resolution Logic
 //-------------------------------------------------------------------------
 
+let private resolvedBinding name (binding: NR.ResolvedBinding) env range =
+    match binding.NativeLiteral, binding.UnionCaseInfo with
+    | Some literal, _ -> LiteralSubstitution (literal, binding.Type)
+    | None, Some caseInfo -> UnionCaseNode (name, instantiateTForall binding.Type range, caseInfo)
+    | None, None ->
+        let actualType, instance = instantiateSchemeWithArguments env binding.Type range
+        BindingNode (name, actualType, binding.NodeId, instance)
+
+/// Discovery checks only the availability of ordinary resolution and allocates no inference variables.
+let internal isReservedBareUse name =
+    isBclReference name || isOperatorName name || hasConversionScheme name
+
+let internal canConsiderForwardBarePeer name env =
+    not (isReservedBareUse name || hasLibraryScheme name)
+    && (tryLookupBinding name env).IsNone
+
+let private resolveImplicitPeer name env range =
+    match tryLookupImplicitPeerBinding name env with
+    | Some binding -> resolvedBinding name binding env range
+    | None -> ErrorNode ($"The value or constructor '{name}' is not defined.", NativeType.TError $"Undefined: {name}")
+
 /// Resolve an identifier to its meaning.
 /// This is the SINGLE code path for both Ident and LongIdent.
 let rec private resolveIdentifierCore
@@ -84,26 +105,13 @@ let rec private resolveIdentifierCore
         // 2d. Binding lookup
         else
             match tryLookupBinding name env with
-            | Some binding ->
-                // Check for [<Literal>] substitution
-                match binding.NativeLiteral with
-                | Some litVal -> LiteralSubstitution (litVal, binding.Type)
-                | None ->
-                    // Check for union case
-                    match binding.UnionCaseInfo with
-                    | Some caseInfo ->
-                        UnionCaseNode (name, instantiateTForall binding.Type range, caseInfo)
-                    | None ->
-                        // Regular binding - instantiate TForall for polymorphism
-                        let actualType, instance = instantiateSchemeWithArguments env binding.Type range
-                        BindingNode (name, actualType, binding.NodeId, instance)
+            | Some binding -> resolvedBinding name binding env range
             | None ->
                 // 2e. Library schemes (abs, sign, min, max, clamp, sqrt, atan2, floor, ceiling,
                 // round, truncate): after binding lookup, so a user's binding of the same name wins.
                 match tryResolveLibraryScheme name range with
                 | Some (info, ty) -> IntrinsicNode (info, ty)
-                | None ->
-                    ErrorNode ($"The value or constructor '{name}' is not defined.", NativeType.TError $"Undefined: {name}")
+                | None -> resolveImplicitPeer name env range
 
     // 3. Two-part identifier (Module.operation) - check for module intrinsics
     elif parts.Length = 2 then
@@ -164,39 +172,14 @@ let rec private resolveIdentifierCore
 /// Resolve a name as a binding, with member access handling for parser ambiguity
 and private resolveBinding (parts: string list) (fullName: string) (env: TypeEnv) (range: SourceRange) : IdentifierResolution =
     match tryLookupBinding fullName env with
-    | Some binding ->
-        match binding.NativeLiteral with
-        | Some litVal -> LiteralSubstitution (litVal, binding.Type)
-        | None ->
-            match binding.UnionCaseInfo with
-            | Some caseInfo ->
-                UnionCaseNode (fullName, instantiateTForall binding.Type range, caseInfo)
-            | None ->
-                let actualType, instance = instantiateSchemeWithArguments env binding.Type range
-                BindingNode (fullName, actualType, binding.NodeId, instance)
+    | Some binding -> resolvedBinding fullName binding env range
     | None ->
-        // PARSER AMBIGUITY: LongIdent might be member access on a binding.
-        // The parser produces LongIdent ["r"; "Length"] or ["Spaces"; "rodata"; "Name"]
-        // instead of DotGet when it cannot tell modules from values. Try the longest
-        // proper prefix that names a binding (module-qualified values first), with the
-        // remaining parts as a member path.
-        let rec tryPrefix (k: int) =
-            if k < 1 then
-                ErrorNode ($"The value or constructor '{fullName}' is not defined.", NativeType.TError $"Undefined: {fullName}")
-            else
-                let prefixParts = parts |> List.take k
-                let prefix = String.concat "." prefixParts
-                let restParts = parts |> List.skip k
-                match tryLookupBinding prefix env with
-                | Some binding when binding.NativeLiteral.IsNone ->
-                    // Found base binding - resolve member path to get types at each step
-                    let resolvedType = applySubst binding.Type
-                    let resultTypes = resolveMemberPath resolvedType restParts env range
-                    MemberAccessNode (binding, prefix, restParts, resultTypes)
-                | _ -> tryPrefix (k - 1)
-        if parts.Length >= 2 then tryPrefix (parts.Length - 1)
-        else
-            ErrorNode ($"The value or constructor '{fullName}' is not defined.", NativeType.TError $"Undefined: {fullName}")
+        let lookup prefix = tryLookupBinding prefix env |> Option.filter (fun binding -> binding.NativeLiteral.IsNone)
+        match NR.tryResolveReceiver lookup parts with
+        | Some (binding, prefix, restParts) ->
+            let resultTypes = resolveMemberPath (applySubst binding.Type) restParts env range
+            MemberAccessNode (binding, prefix, restParts, resultTypes)
+        | None -> resolveImplicitPeer fullName env range
 
 /// Determine the type of a member access.
 /// Delegates to Types.resolveFieldType which handles:

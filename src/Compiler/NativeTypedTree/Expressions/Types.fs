@@ -220,6 +220,8 @@ type TypeEnv = {
     /// Compositional name resolution context
     /// BCL is structurally impossible - only source-defined bindings exist
     Resolution: NR.ResolutionContext
+    /// Forward and self placeholders in the current implicit recursive RHS.
+    ImplicitPeerBindings: Map<string, NR.ResolvedBinding>
     /// Visible binding schemes, used to retain captured storage identities during generalization.
     BindingTypes: Map<string, NativeType>
     /// Type parameters belonging to this declaration or binding scope.
@@ -329,6 +331,7 @@ let internal resultTycon  : TypeConRef = mkTypeConRef "Result"  2 TypeLayout.Opa
 let createTypeEnv () : TypeEnv =
     let baseEnv = {
         Resolution = NR.createContext ()
+        ImplicitPeerBindings = Map.empty
         BindingTypes = Map.empty
         TypeParameters = ref Map.empty
         TypeDefs = Map.empty
@@ -508,6 +511,16 @@ let addNullWarning (r: range) (env: TypeEnv) : unit =
 // Binding Management
 //-------------------------------------------------------------------------
 
+let private bindingInfo name ty isMutable nodeId isModuleLevel : NR.ResolvedBinding =
+    { QualifiedName = name
+      Type = ty
+      IsMutable = isMutable
+      NodeId = nodeId
+      InlineBody = None
+      UnionCaseInfo = None
+      NativeLiteral = None
+      IsModuleLevel = isModuleLevel }
+
 /// Add a binding to the environment using compositional resolution
 /// PRD-14: Tracks IsModuleLevel for correct capture analysis
 /// isModuleLevel must be explicitly specified by the caller based on binding semantics:
@@ -516,17 +529,15 @@ let addNullWarning (r: range) (env: TypeEnv) : unit =
 /// - Module declarations → true
 /// - Type definitions → true (always module-level)
 let addBinding (name: string) (ty: NativeType) (isMutable: bool) (nodeId: NodeId option) (isModuleLevel: bool) (env: TypeEnv) : TypeEnv =
-    let binding: NR.ResolvedBinding = {
-        QualifiedName = name
-        Type = ty
-        IsMutable = isMutable
-        NodeId = nodeId
-        InlineBody = None
-        UnionCaseInfo = None
-        NativeLiteral = None
-        IsModuleLevel = isModuleLevel
-    }
+    let binding = bindingInfo name ty isMutable nodeId isModuleLevel
     { env with Resolution = NR.registerBinding name binding env.Resolution; BindingTypes = Map.add name ty env.BindingTypes }
+
+let internal addImplicitPeerBinding name ty nodeId (env: TypeEnv) =
+    let peer = bindingInfo name ty false (Some nodeId) true
+    { env with ImplicitPeerBindings = Map.add name peer env.ImplicitPeerBindings }
+
+let internal tryLookupImplicitPeerBinding name (env: TypeEnv) =
+    NR.resolveFrom (fun candidate -> env.ImplicitPeerBindings.TryFind candidate) name env.Resolution
 
 /// Add a binding with inline body for transparent function expansion
 /// Only functions explicitly marked `inline` get their bodies captured
@@ -1011,7 +1022,8 @@ let memberGeneralizationExclusions (env: TypeEnv) allowMembers excluded =
 let private generalizeWithMembers allowMembers (env: TypeEnv) ty =
     let pending = pendingMembers env
     let excluded =
-        env.BindingTypes |> Map.toSeq |> Seq.map (snd >> inferenceIds) |> Set.unionMany
+        Seq.append (Map.values env.BindingTypes) (Map.values env.ImplicitPeerBindings |> Seq.map _.Type)
+        |> Seq.map inferenceIds |> Set.unionMany
         |> memberGeneralizationExclusions env allowMembers
     // A chained relation can contain an intermediate variable absent from the public arrow.
     // It remains quantified with the relation rather than escaping as shared scratch state.
