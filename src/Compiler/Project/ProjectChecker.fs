@@ -215,7 +215,7 @@ module ProjectChecker =
         Codata = lazy Codata.empty; Edges = []; WitnessProvenance = None; SequenceRangeProvenance = None; RangeContextFacts = None
     }
 
-    let private checkPreparedWithIdentity identify phaseSink observations (prepared: PreparedProject) : ProjectCheckResult =
+    let private checkPreparedWithIdentity identify phaseSink observations rangeCheck (prepared: PreparedProject) : ProjectCheckResult =
         Clef.Compiler.CheckExecution.synchronized (fun () ->
             let projectMemoryPolicy =
                 prepared.Inputs
@@ -238,7 +238,7 @@ module ProjectChecker =
                     // Complete parsing is the observation boundary, independent
                     // of whether the subsequent semantic check succeeds.
                     let identities = identify |> Option.map (fun observe -> observe units)
-                    checkParsedInputsWithDeclarationsAndPhaseSink phaseSink observations (List.map snd units)
+                    checkProjectInputs phaseSink observations rangeCheck (List.map snd units)
                         (buildPlatformContext prepared.Options prepared.PlatformTarget prepared.PlatformSources projectMemoryPolicy)
                         (ownedApplicationSources prepared.Options)
                         (ownedLibrarySources prepared.Options) identities
@@ -247,14 +247,17 @@ module ProjectChecker =
               SourceFiles = prepared.Sources; InputFiles = prepared.Inputs
               PlatformTarget = prepared.PlatformTarget; ParseErrors = errors })
 
-    let internal checkPreparedWithDeclarations identify prepared =
-        checkPreparedWithIdentity (Some identify) None None prepared
+    let internal checkPreparedWithDeclarations identify observations prior prepared =
+        let mutable receipt = None
+        let request = { Prior = prior; Record = fun value -> receipt <- value }
+        let checkedProject = checkPreparedWithIdentity (Some identify) None observations (Some request) prepared
+        checkedProject, receipt
 
     /// Stateless checks open a fresh declaration epoch in the source checker.
-    let internal checkPrepared prepared = checkPreparedWithIdentity None None None prepared
+    let internal checkPrepared prepared = checkPreparedWithIdentity None None None None prepared
 
     let private checkProjectWith phaseSink observations fidprojPath volatileContent =
-        prepare fidprojPath volatileContent |> Result.map (checkPreparedWithIdentity None phaseSink observations)
+        prepare fidprojPath volatileContent |> Result.map (checkPreparedWithIdentity None phaseSink observations None)
 
     /// Existing synchronous API uses the same immutable capture and process gate.
     let checkProjectWithVolatile fidprojPath volatileContent : Result<ProjectCheckResult, string> =

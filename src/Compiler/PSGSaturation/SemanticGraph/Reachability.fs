@@ -405,6 +405,123 @@ type ReachableDeltaCone = {
     RetainedReachable: Set<NodeId>
 }
 
+let private isModuleDef (node: SemanticNode) =
+    match node.Kind with
+    | SemanticKind.ModuleDef _ -> true
+    | _ -> false
+
+let private shadowModuleMemberPairs (graph: SemanticGraph) =
+    graph.Nodes
+    |> Map.fold (fun acc id node ->
+        match node.Kind with
+        | SemanticKind.ModuleDef(_, members) ->
+            (node.Children @ members)
+            |> List.fold (fun a childId -> if childId <> id then Set.add (id, childId) a else a) acc
+        | _ ->
+            match node.Parent with
+            | Some parentId when parentId <> id ->
+                match graph.Nodes.TryFind parentId with
+                | Some parentNode when isModuleDef parentNode -> Set.add (parentId, id) acc
+                | _ -> acc
+            | _ -> acc) Set.empty
+
+/// The checked graph's explicit rows, grouped by target without altering source
+/// positions or multiplicity. Kind-derived references stay in the causal walk.
+let internal shadowIncidence (graph: SemanticGraph) =
+    graph.Edges
+    |> List.fold (fun index edge ->
+        let previous = Map.tryFind edge.Target index |> Option.defaultValue []
+        Map.add edge.Target (edge :: previous) index) Map.empty
+
+let private causalSuccessors allModuleMemberPairs (graph: SemanticGraph) (incidence: Map<NodeId, Hyperedge list>) =
+    let addDirected fromId toId index =
+        if not (graph.Nodes.ContainsKey fromId) || not (graph.Nodes.ContainsKey toId) || fromId = toId then
+            index
+        else
+            let held = Map.tryFind fromId index |> Option.defaultValue Set.empty
+            Map.add fromId (Set.add toId held) index
+    let addStructuralContainment parentId childId index =
+        let index = addDirected parentId childId index
+        if Set.contains (parentId, childId) allModuleMemberPairs then
+            index
+        else
+            addDirected childId parentId index
+    let qualifiedIndex = buildQualifiedBindingIndex graph
+    let bindingByName =
+        graph.Nodes |> Map.fold (fun index id node ->
+            match node.Kind with
+            | SemanticKind.Binding(name, _, _, _) when not (Map.containsKey name index) -> Map.add name id index
+            | _ -> index) Map.empty
+    graph.Nodes
+    |> Map.fold (fun index id node ->
+        let structuralChildren =
+            node.Children @
+            (kindEdges id node.Kind
+             |> List.filter Hyperedge.isStructural
+             |> List.map Hyperedge.soleSource)
+        let index =
+            structuralChildren
+            |> List.fold (fun acc childId -> addStructuralContainment id childId acc) index
+        let index =
+            match node.Parent with
+            | Some parentId -> addStructuralContainment parentId id index
+            | None -> index
+        let intrinsic =
+            match node.Kind with
+            | SemanticKind.Intrinsic info -> Map.tryFind (intrinsicImplementationName info) bindingByName |> Option.toList
+            | _ -> []
+        let referencedDefs =
+            (kindEdges id node.Kind
+             |> List.filter (fun edge -> Hyperedge.isReference edge && edge.Role <> EdgeRole.Member)
+             |> List.map Hyperedge.soleSource)
+            @ getTypeDefRefs node graph
+            @ intrinsic
+            @ (getStringLiteralBindingRef node qualifiedIndex |> Option.toList)
+        referencedDefs
+        |> List.fold (fun acc defId -> addDirected defId id acc) index) Map.empty
+    |> fun index ->
+        incidence |> Map.fold (fun index target rows ->
+            rows |> List.fold (fun index edge ->
+                edge.Sources |> List.fold (fun acc sourceId -> addDirected sourceId target acc) index) index) index
+
+let private affectedFromSeeds allModuleMemberPairs current incidence reachable seeds =
+    let successors = causalSuccessors allModuleMemberPairs current incidence
+
+    let rec visit pending seen =
+        match pending with
+        | [] -> seen
+        | id :: rest when Set.contains id seen -> visit rest seen
+        | id :: rest when not (Set.contains id reachable) && not (Set.contains id seeds) -> visit rest seen
+        | id :: rest ->
+            let next = Map.tryFind id successors |> Option.defaultValue Set.empty
+            visit (Set.toList next @ rest) (Set.add id seen)
+
+    let visited = visit (Set.toList seeds) Set.empty
+    Set.intersect visited reachable
+
+type internal ShadowEdgeRow = EdgeClass * EdgeRole * int * NodeId * NodeId list
+
+let internal shadowEdgeRow (edge: Hyperedge) : ShadowEdgeRow =
+    edge.Class, edge.Role, edge.Ordinal, edge.Target, edge.Sources
+
+let internal sameShadowEdgeRows (xs: ShadowEdgeRow list) ys =
+    let rec loop remaining = function
+        | [] -> List.isEmpty remaining
+        | h :: t ->
+            let rec removeFirst acc = function
+                | [] -> None
+                | x :: rest when x = h -> Some(List.rev acc @ rest)
+                | x :: rest -> removeFirst (x :: acc) rest
+            match removeFirst [] remaining with
+            | Some remaining' -> loop remaining' t
+            | None -> false
+    List.length xs = List.length ys && loop ys xs
+
+/// Propagate a current scope's admitted seed through the checked causal graph.
+let internal affectedFromShadowSeeds (graph: SemanticGraph) incidence seeds =
+    let reachable = graph.Nodes |> Map.fold (fun ids id node -> if node.IsReachable then Set.add id ids else ids) Set.empty
+    affectedFromSeeds (shadowModuleMemberPairs graph) graph incidence reachable seeds
+
 /// Compare two already-marked graphs. Within a declaration, parent/child
 /// structure is bidirectional; across declarations and hyperedges, invalidation
 /// propagates forward along directed causal dependencies (from definitions and
@@ -412,28 +529,8 @@ type ReachableDeltaCone = {
 /// ModuleDef containers propagate parent-to-child containment without lifting
 /// child edits back into sibling declarations.
 let computeShadowCone (baseline: SemanticGraph) (current: SemanticGraph) : ReachableDeltaCone =
-    let isModuleDef (node: SemanticNode) =
-        match node.Kind with
-        | SemanticKind.ModuleDef _ -> true
-        | _ -> false
-
-    let moduleMemberPairs (graph: SemanticGraph) =
-        graph.Nodes
-        |> Map.fold (fun acc id node ->
-            match node.Kind with
-            | SemanticKind.ModuleDef(_, members) ->
-                (node.Children @ members)
-                |> List.fold (fun a childId -> if childId <> id then Set.add (id, childId) a else a) acc
-            | _ ->
-                match node.Parent with
-                | Some parentId when parentId <> id ->
-                    match graph.Nodes.TryFind parentId with
-                    | Some parentNode when isModuleDef parentNode -> Set.add (parentId, id) acc
-                    | _ -> acc
-                | _ -> acc) Set.empty
-
     let allModuleMemberPairs =
-        Set.union (moduleMemberPairs baseline) (moduleMemberPairs current)
+        Set.union (shadowModuleMemberPairs baseline) (shadowModuleMemberPairs current)
 
     let sameNode (a: SemanticNode) (b: SemanticNode) =
         match a.Kind, b.Kind with
@@ -449,31 +546,8 @@ let computeShadowCone (baseline: SemanticGraph) (current: SemanticGraph) : Reach
             a.Metadata = b.Metadata && a.EmissionStrategy = b.EmissionStrategy &&
             a.ValueRange = b.ValueRange
 
-    let edgeKey (edge: Hyperedge) =
-        edge.Class, edge.Role, edge.Ordinal, edge.Target, edge.Sources
-
-    let sameEdgeMultiset xs ys =
-        let rec loop remaining = function
-            | [] -> List.isEmpty remaining
-            | h :: t ->
-                let rec removeFirst acc = function
-                    | [] -> None
-                    | x :: rest when x = h -> Some(List.rev acc @ rest)
-                    | x :: rest -> removeFirst (x :: acc) rest
-                match removeFirst [] remaining with
-                | Some remaining' -> loop remaining' t
-                | None -> false
-        List.length xs = List.length ys && loop ys xs
-
-    let incidentEdges (graph: SemanticGraph) =
-        graph.Edges
-        |> List.fold (fun index edge ->
-            let key = edgeKey edge
-            let previous = Map.tryFind edge.Target index |> Option.defaultValue []
-            Map.add edge.Target (key :: previous) index) Map.empty
-
-    let oldIncident = incidentEdges baseline
-    let newIncident = incidentEdges current
+    let oldIncident = shadowIncidence baseline
+    let newIncident = shadowIncidence current
 
     let baselineReachable =
         baseline.Nodes
@@ -499,9 +573,9 @@ let computeShadowCone (baseline: SemanticGraph) (current: SemanticGraph) : Reach
         Set.union (oldIncident |> Map.keys |> Set.ofSeq) (newIncident |> Map.keys |> Set.ofSeq)
         |> Set.filter (fun id ->
             Set.contains id reachable &&
-            let oldEdges = Map.tryFind id oldIncident |> Option.defaultValue []
-            let newEdges = Map.tryFind id newIncident |> Option.defaultValue []
-            not (sameEdgeMultiset oldEdges newEdges))
+            let oldEdges = Map.tryFind id oldIncident |> Option.defaultValue [] |> List.map shadowEdgeRow
+            let newEdges = Map.tryFind id newIncident |> Option.defaultValue [] |> List.map shadowEdgeRow
+            not (sameShadowEdgeRows oldEdges newEdges))
 
     let changedRoots =
         let oldRoots = Set.ofList baseline.DeclarationRoots
@@ -545,72 +619,8 @@ let computeShadowCone (baseline: SemanticGraph) (current: SemanticGraph) : Reach
             Set.contains id reachable &&
             Map.tryFind id oldLinks <> Map.tryFind id newLinks)
 
-    let causalSuccessors (graph: SemanticGraph) =
-        let addDirected fromId toId index =
-            if not (graph.Nodes.ContainsKey fromId) || not (graph.Nodes.ContainsKey toId) || fromId = toId then
-                index
-            else
-                let held = Map.tryFind fromId index |> Option.defaultValue Set.empty
-                Map.add fromId (Set.add toId held) index
-        let addStructuralContainment parentId childId index =
-            let index = addDirected parentId childId index
-            if Set.contains (parentId, childId) allModuleMemberPairs then
-                index
-            else
-                addDirected childId parentId index
-        let qualifiedIndex = buildQualifiedBindingIndex graph
-        let bindingByName =
-            graph.Nodes |> Map.fold (fun index id node ->
-                match node.Kind with
-                | SemanticKind.Binding(name, _, _, _) when not (Map.containsKey name index) -> Map.add name id index
-                | _ -> index) Map.empty
-        graph.Nodes
-        |> Map.fold (fun index id node ->
-            let structuralChildren =
-                node.Children @
-                (kindEdges id node.Kind
-                 |> List.filter Hyperedge.isStructural
-                 |> List.map Hyperedge.soleSource)
-            let index =
-                structuralChildren
-                |> List.fold (fun acc childId -> addStructuralContainment id childId acc) index
-            let index =
-                match node.Parent with
-                | Some parentId -> addStructuralContainment parentId id index
-                | None -> index
-            let intrinsic =
-                match node.Kind with
-                | SemanticKind.Intrinsic info -> Map.tryFind (intrinsicImplementationName info) bindingByName |> Option.toList
-                | _ -> []
-            let referencedDefs =
-                (kindEdges id node.Kind
-                 |> List.filter (fun edge -> Hyperedge.isReference edge && edge.Role <> EdgeRole.Member)
-                 |> List.map Hyperedge.soleSource)
-                @ getTypeDefRefs node graph
-                @ intrinsic
-                @ (getStringLiteralBindingRef node qualifiedIndex |> Option.toList)
-            referencedDefs
-            |> List.fold (fun acc defId -> addDirected defId id acc) index) Map.empty
-        |> fun index ->
-            graph.Edges
-            |> List.fold (fun index edge ->
-                edge.Sources
-                |> List.fold (fun acc sourceId -> addDirected sourceId edge.Target acc) index) index
-
     let seeds = Set.unionMany [changedNodes; newlyLit; extinguished; incidenceChanged; changedRoots; linksChanged]
-    let successors = causalSuccessors current
-
-    let rec visit pending seen =
-        match pending with
-        | [] -> seen
-        | id :: rest when Set.contains id seen -> visit rest seen
-        | id :: rest when not (Set.contains id reachable) && not (Set.contains id seeds) -> visit rest seen
-        | id :: rest ->
-            let next = Map.tryFind id successors |> Option.defaultValue Set.empty
-            visit (Set.toList next @ rest) (Set.add id seen)
-
-    let visited = visit (Set.toList seeds) Set.empty
-    let affected = Set.intersect visited reachable
+    let affected = affectedFromSeeds allModuleMemberPairs current newIncident reachable seeds
     { SeedRoots = seeds
       NewlyLitNodes = newlyLit
       ExtinguishedNodes = extinguished

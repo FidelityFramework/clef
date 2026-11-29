@@ -980,10 +980,15 @@ type CheckPhaseEvent =
     | PhaseCompleted of CheckPhase * CheckPhaseOutcome
 
 module Observation = Clef.Compiler.ObservationPort
+module RangeScopes = Clef.Compiler.PSGSaturation.SemanticGraph.Segmentation
+
+type internal RangeCheck =
+    { Prior: RangeScopes.AcceptedRangeScope option
+      Record: RangeScopes.AcceptedRangeScope option -> unit }
 
 /// Build a CheckResult from builder state and diagnostics
 /// platformContext: Optional platform context for freestanding builds (enables entry point elaboration)
-let private buildResult (phaseSink: (CheckPhaseEvent -> unit) option) (observations: Observation.ObservationPort option) (builder: NodeBuilder) (topLevelNodes: SemanticNode list) (modulePaths: Map<ModulePath, NodeId list>) (diagnostics: Diagnostic list) (platformContext: PlatformContext option) (ownedSources: Set<string>) (libraryOutput: bool) (libraryExports: Set<NodeId>) : CheckResult =
+let private buildResult (phaseSink: (CheckPhaseEvent -> unit) option) (observations: Observation.ObservationPort option) (rangeCheck: RangeCheck option) (builder: NodeBuilder) (topLevelNodes: SemanticNode list) (modulePaths: Map<ModulePath, NodeId list>) (diagnostics: Diagnostic list) (platformContext: PlatformContext option) (ownedSources: Set<string>) (libraryOutput: bool) (libraryExports: Set<NodeId>) : CheckResult =
     // The driver reports what it settled. It keeps no clock, reads no host
     // variable and writes to no console: every observation goes through the
     // optional port the Zone B host adapter supplied (`ProjectChecker.containObservationPort`
@@ -1228,7 +1233,25 @@ let private buildResult (phaseSink: (CheckPhaseEvent -> unit) option) (observati
     // platform has filled the context (its representations are the widening
     // thresholds) and before the declaration is checked.
     //=========================================================================
-    let finalGraph, rangeDiagnostics = RangeAnalysis.run platformContext finalGraph
+    let checkedRangeScope =
+        rangeCheck |> Option.bind (fun _ ->
+            if libraryOutput then None else RangeScopes.tryCheckedRangeScope finalGraph)
+    let rangePoint =
+        match checkedRangeScope, rangeCheck |> Option.bind _.Prior with
+        | Some (current, incidence), Some prior ->
+            match RangeScopes.tryRangeNarrowingPoint prior current incidence finalGraph with
+            | Ok point -> point
+            | Result.Error RangeScopes.RangeScopeRefusal.MissingForwardReference ->
+                tracePhase "range-scope-missing-forward-reference"
+                None
+        | _ -> None
+    let finalGraph, rangeDiagnostics =
+        match rangePoint with
+        | Some prior ->
+            let settled, reused = RangeAnalysis.runWithNarrowingPoint prior platformContext finalGraph
+            if reused then tracePhase "range-narrowing-point-reused"
+            settled
+        | None -> RangeAnalysis.run platformContext finalGraph
     tracePhase "ranges"
     let formatted = BakerSaturation.formatIntegers finalGraph
     let finalGraph, rangeDiagnostics, literalProofDiagnostics =
@@ -1686,6 +1709,8 @@ let private buildResult (phaseSink: (CheckPhaseEvent -> unit) option) (observati
     // Walks the final PSG bottom-up, counting weighted operation depth.
     // Reports paths exceeding threshold as Info diagnostics.
     let depthDiagnostics = DepthAnalysis.analyze platformContext finalGraph
+    rangeCheck |> Option.iter (fun request ->
+        request.Record (checkedRangeScope |> Option.bind (fun (scope, _) -> RangeScopes.admitRangeScope scope finalGraph)))
 
     {
         Graph = finalGraph
@@ -3376,7 +3401,7 @@ let checkModuleDeclarations (decls: SynModuleDecl list) : CheckResult =
         let reported = solveAndGetDiagnostics finalEnv !(env.Constraints) @ List.rev !(env.Diagnostics)
         let diagnostics = reported @ residualDiagnostics builder reported
 
-        buildResult None None builder nodes Map.empty diagnostics None Set.empty false Set.empty
+        buildResult None None None builder nodes Map.empty diagnostics None Set.empty false Set.empty
 
     //-------------------------------------------------------------------------
     // Type Checking: Module or Namespace Level
@@ -3468,10 +3493,10 @@ let checkImplFile (implFile: ParsedImplFileInput) : CheckResult =
         let reported = solved @ List.rev !(initialEnv.Diagnostics)
         let diagnostics = reported @ residualDiagnostics builder reported
 
-        buildResult None None builder allNodes modulePaths diagnostics None Set.empty false Set.empty
+        buildResult None None None builder allNodes modulePaths diagnostics None Set.empty false Set.empty
     )
 
-let internal checkParsedInputsWithDeclarationsAndPhaseSink phaseSink (observations: Observation.ObservationPort option) (inputs: ParsedInput list) (platformContext: PlatformContext option) (ownedSources: Set<string>) (librarySources: Set<string> option) (identities: Map<SourceRange, string> option) : CheckResult =
+let internal checkProjectInputs phaseSink (observations: Observation.ObservationPort option) rangeCheck (inputs: ParsedInput list) (platformContext: PlatformContext option) (ownedSources: Set<string>) (librarySources: Set<string> option) (identities: Map<SourceRange, string> option) : CheckResult =
     Clef.Compiler.CheckExecution.synchronized (fun () ->
         let initialEnv = createTypeEnv()
         let builder = NodeBuilder()
@@ -3528,6 +3553,7 @@ let internal checkParsedInputsWithDeclarationsAndPhaseSink phaseSink (observatio
         buildResult
             phaseSink
             observations
+            rangeCheck
             builder
             allNodes
             modulePaths
@@ -3537,6 +3563,9 @@ let internal checkParsedInputsWithDeclarationsAndPhaseSink phaseSink (observatio
             librarySources.IsSome
             sourceContext.LibraryExports.Value
     )
+
+let internal checkParsedInputsWithDeclarationsAndPhaseSink phaseSink observations inputs platformContext ownedSources librarySources identities =
+    checkProjectInputs phaseSink observations None inputs platformContext ownedSources librarySources identities
 
 /// Check multiple parsed implementation files together with optional platform context.
 /// Files are processed in order, with earlier files' bindings available to later files.

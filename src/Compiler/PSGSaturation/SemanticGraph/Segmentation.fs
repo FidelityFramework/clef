@@ -45,6 +45,159 @@ let regions plan = plan.Regions |> Map.values |> Seq.toList
 let dependencies identity plan = plan.Dependencies |> List.filter (fun edge -> edge.Consumer = identity)
 let supportEdges identity plan = plan.SupportEdges |> List.filter (fun edge -> edge.Consumer = identity)
 let internal hash (text: string) = WitnessSegmentation.hash text
+
+type internal CheckedRangeOccurrence =
+    { Address: NodeId * SourceRange
+      Premise: BoundarySourcePremise
+      Affinity: ArenaAffinity
+      Layout: TypeLayout option
+      Strategy: EmissionStrategy
+      Derived: Reachability.ShadowEdgeRow list }
+
+type internal CheckedRangeScope =
+    { Support: (CheckedRangeOccurrence * Reachability.ShadowEdgeRow list) list
+      Roots: (NodeId * DeclRoot) list
+      Platform: BoundaryPlatformPremise option
+      Provider: NodeId
+      Reference: NodeId
+      Call: NodeId
+      Selector: NodeId
+      Choice: NodeId
+      StableRead: NodeId
+      StableLiteral: NodeId }
+
+type internal AcceptedRangeScope =
+    { Scope: CheckedRangeScope
+      Point: RangeAnalysis.AdmittedNarrowingPoint }
+
+[<RequireQualifiedAccess>]
+type internal RangeScopeRefusal =
+    | MissingForwardReference
+
+// Only these existing early demand rows have plain payloads in this scope.
+let private isCheckedRangeDemand (edge: Hyperedge) =
+    edge.Class = EdgeClass.Demand &&
+    match edge.Role with
+    | EdgeRole.EagerDemand _ | EdgeRole.EagerDemandPending
+    | EdgeRole.OrdinaryUnusedFormal | EdgeRole.OrdinaryUnusedActual
+    | EdgeRole.OrdinaryUnusedBindingInitializer | EdgeRole.OrdinaryInactiveImplementation
+    | EdgeRole.OrdinaryBindingDemand _ | EdgeRole.OrdinaryBindingDemandPending _
+    | EdgeRole.OrdinaryBindingDemandHistory _ -> true
+    | _ -> false
+
+let private tryRangeOccurrence (graph: SemanticGraph) (incidence: Map<NodeId, Hyperedge list>) selector id =
+    graph.Nodes.TryFind id |> Option.bind (fun node ->
+        let supportedKind =
+            match node.Kind with
+            | SemanticKind.Application _ | SemanticKind.VarRef _
+            | SemanticKind.Binding _ | SemanticKind.Lambda _
+            | SemanticKind.PatternBinding _ | SemanticKind.IfThenElse _
+            | SemanticKind.Literal (NativeLiteral.Bool _ | NativeLiteral.Int _) -> true
+            | _ -> false
+        let supportedMetadata =
+            node.Metadata |> Map.forall (fun _ value ->
+                match value with
+                | MetadataValue.String _ | MetadataValue.StringList _ | MetadataValue.Int _
+                | MetadataValue.Int64 _ | MetadataValue.Bool _ | MetadataValue.NodeId _
+                | MetadataValue.NodeIdList _ | MetadataValue.Type _ | MetadataValue.SourceRange _ -> true
+                | _ -> false)
+        let explicit = incidence.TryFind id |> Option.defaultValue []
+        if supportedKind && supportedMetadata && node.SRTPResolution.IsNone &&
+           not (node.Metadata.ContainsKey ObligationMetadata.Anchors) &&
+           List.forall isCheckedRangeDemand explicit then
+            let source = Clef.Compiler.Baker.Ingredients.Boundaries.premise node
+            let normalized = { source with Metadata = WitnessSegmentation.normalizePremiseMetadata source.Metadata }
+            let derived = Clef.Compiler.Baker.Ingredients.Closures.structuralIncidence node
+            // The selector's written name and typed Definition are the admitted edit.
+            let premise, derived =
+                if id = selector then
+                    { normalized with Shape = { normalized.Shape with Text = []; References = [] } },
+                    derived |> List.filter (fun edge -> edge.Class <> EdgeClass.Reference || edge.Role <> EdgeRole.Definition)
+                else normalized, derived
+            Some ({ Address = id, node.Range; Premise = premise
+                    Affinity = node.ArenaAffinity; Layout = node.LayoutHint; Strategy = node.EmissionStrategy
+                    Derived = List.map Reachability.shadowEdgeRow derived },
+                  List.map Reachability.shadowEdgeRow explicit)
+        else None)
+
+/// This first scope admits one checked cross-source call with a consumed
+/// boolean, and a provider choosing between two ordinary immutable literals.
+let internal tryCheckedRangeScope (graph: SemanticGraph) =
+    let calls =
+        graph.Nodes.Values |> Seq.choose (fun call ->
+            match call.Kind with
+            | SemanticKind.Application(callee, [actual]) when call.IsReachable ->
+                match graph.Nodes.TryFind callee, graph.Nodes.TryFind actual with
+                | Some { Kind = SemanticKind.VarRef(_, Some provider); IsReachable = true },
+                  Some { Kind = SemanticKind.Literal (NativeLiteral.Bool _) } ->
+                    match graph.Nodes.TryFind provider with
+                    | Some ({ Kind = SemanticKind.Binding(_, false, _, _); Children = [implementation]; IsReachable = true } as target)
+                        when target.Range.File <> call.Range.File ->
+                        match graph.Nodes.TryFind implementation with
+                        | Some { Kind = SemanticKind.Lambda([(_, _, formal)], _, [], _, LambdaContext.RegularClosure) } ->
+                            Some (call.Id, callee, actual, target, implementation, formal)
+                        | _ -> None
+                    | _ -> None
+                | _ -> None
+            | _ -> None) |> Seq.toList
+    match calls with
+    | [call, reference, actual, provider, implementation, formal] ->
+        let source = graph.Nodes.Values |> Seq.filter (fun node -> node.IsReachable && node.Range.File = provider.Range.File)
+        let literals =
+            source |> Seq.choose (fun node ->
+                match node.Kind, node.Children with
+                | SemanticKind.Binding(_, false, _, _), [input] ->
+                    match graph.Nodes.TryFind input with
+                    | Some { Kind = SemanticKind.Literal (NativeLiteral.Int _) } -> Some (node.Id, input)
+                    | _ -> None
+                | _ -> None) |> Seq.toList
+        let selectors =
+            source |> Seq.choose (fun node ->
+                match node.Kind with
+                | SemanticKind.IfThenElse(guard, thenSite, _) ->
+                    match graph.Nodes.TryFind guard, graph.Nodes.TryFind thenSite with
+                    | Some { Kind = SemanticKind.VarRef(_, Some parameter) },
+                      Some { Kind = SemanticKind.VarRef(_, Some choice) } when parameter = formal ->
+                        Some (node.Id, guard, thenSite, choice)
+                    | _ -> None
+                | _ -> None) |> Seq.toList
+        match literals, selectors with
+        | [(left, literal); (right, otherLiteral)], [conditional, guard, selector, choice] when choice = left || choice = right ->
+            let incidence = Reachability.shadowIncidence graph
+            let supportIds =
+                [ call; reference; actual; provider.Id; implementation; formal
+                  conditional; guard; selector; left; literal; right; otherLiteral ]
+            let support = supportIds |> List.choose (tryRangeOccurrence graph incidence selector)
+            if support.Length <> supportIds.Length then None
+            else
+                Some ({ Support = support; Roots = graph.DeclarationRoots
+                        Platform = Clef.Compiler.Baker.Ingredients.Boundaries.platformPremise graph.Platform
+                        Provider = provider.Id; Reference = reference; Call = call; Selector = selector
+                        Choice = choice; StableRead = left; StableLiteral = literal }, incidence)
+        | _ -> None
+    | _ -> None
+
+let internal tryRangeNarrowingPoint (accepted: AcceptedRangeScope) (current: CheckedRangeScope) incidence (graph: SemanticGraph) =
+    let old = accepted.Scope
+    let sameSupport (oldOccurrence, oldRows) (currentOccurrence, currentRows) =
+        oldOccurrence = currentOccurrence && Reachability.sameShadowEdgeRows oldRows currentRows
+    if old.Provider <> current.Provider || old.Reference <> current.Reference || old.Call <> current.Call ||
+       old.Selector <> current.Selector || old.Choice = current.Choice ||
+       old.StableRead <> current.StableRead || old.StableLiteral <> current.StableLiteral ||
+       old.Roots <> current.Roots || old.Platform <> current.Platform ||
+       old.Support.Length <> current.Support.Length ||
+       not (List.forall2 sameSupport old.Support current.Support) then Ok None
+    else
+        let affected = Reachability.affectedFromShadowSeeds graph incidence (Set.singleton current.Selector)
+        if affected.Contains current.Provider && affected.Contains current.Reference && affected.Contains current.Call then
+            Ok (Some accepted.Point)
+        else
+            Result.Error RangeScopeRefusal.MissingForwardReference
+
+let internal admitRangeScope scope (graph: SemanticGraph) =
+    RangeAnalysis.tryAdmitNarrowingPoint scope.StableRead scope.StableLiteral graph
+    |> Option.map (fun point -> { Scope = scope; Point = point })
+
 let private flags = BindingFlags.Public ||| BindingFlags.NonPublic
 let private property (ty: Type) name =
     ty.GetProperty name |> Option.ofObj |> Option.defaultWith (fun () -> invalidOp ("Missing source row field " + name))

@@ -8,6 +8,7 @@ open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.NativeTypedTree.Infrastructure
 open Fidelity.FSharp.Incremental
 open Fidelity.FSharp.Incremental.Hosting
+module ScopedRange = Clef.Compiler.PSGSaturation.SemanticGraph.Segmentation
 
 [<RequireQualifiedAccess>]
 type ProjectWorkspaceError =
@@ -56,7 +57,8 @@ type private ProjectGeneration<'View> = {
     Overrides: Map<string, string>
     mutable Prepared: PreparedProject option
     Setup: AsyncMailbox.Operation list
-    mutable Output: (ValueToken * Result<'View, ProjectWorkspaceError>) option
+    mutable PriorRange: ScopedRange.AcceptedRangeScope option
+    mutable Output: (ValueToken * Result<'View, ProjectWorkspaceError> * ScopedRange.AcceptedRangeScope option) option
 }
 
 /// Source addresses describe declarations, not their current graph allocation,
@@ -145,15 +147,16 @@ module internal DeclarationLineage =
             current |> Map.add address lifetime) Map.empty
         { state with Revision = revision; Active = active; Tombstones = tombstones }
 
-/// A cold, CCS-owned whole-project coordinator. A generation has one immutable
-/// capture, shared checks and consumer demands; a reserved edit never reuses a
-/// prior generation's result or proof. Projectors must freeze their public view
+/// A CCS-owned whole-project coordinator. A generation has one immutable
+/// capture, shared checks and consumer demands. Its accepted range receipt
+/// may authorize numeric work in the next check. Projectors freeze their public view
 /// while the process-wide compiler gate is held. Close and create a new workspace
 /// after 4,096 reservations or 65,536 demands; retained protocol identifiers are
 /// never recycled within an epoch, and their lifetime storage is therefore bounded.
 type ProjectWorkspace<'View> internal
     (projectPath: string, project: ProjectCheckResult -> 'View, configuration: PhaseConfig.ArtifactConfig,
-     prepare: string -> Map<string, string> -> Result<PreparedProject, string>) =
+     prepare: string -> Map<string, string> -> Result<PreparedProject, string>,
+     ?observations: Clef.Compiler.ObservationPort.ObservationPort) =
 
     let gate = obj()
     let epoch = Guid.NewGuid()
@@ -166,7 +169,9 @@ type ProjectWorkspace<'View> internal
     let mutable activeDemands = 0
     let mutable closing = false
     let mutable generation: ProjectGeneration<'View> option = None
+    let mutable pendingRange: (int64 * ScopedRange.AcceptedRangeScope) option = None
     let mutable declarations = DeclarationLineage.empty identity
+    let observations = observations |> Option.map (ProjectChecker.containObservationPort None)
     let work value = WorkId(uint64 value)
 
     let evaluate invocation cancellation = async {
@@ -183,6 +188,10 @@ type ProjectWorkspace<'View> internal
                 // The synchronous checker cannot be interrupted. Explicit work
                 // cancellation revokes eligibility; ownership continues through
                 // checking, projection and configuration restoration.
+                let prior = lock gate (fun () ->
+                    let accepted = captured.PriorRange
+                    captured.PriorRange <- None
+                    accepted)
                 let result =
                     if WorkCancellation.isRequested cancellation then None
                     else
@@ -204,7 +213,7 @@ type ProjectWorkspace<'View> internal
                                         | Some existing -> existing
                                         | None -> captured.Prepared <- Some prepared; prepared))
                         match prepared with
-                        | Error message -> Some(Error(ProjectWorkspaceError.CheckFailed message))
+                        | Error message -> Some(Error(ProjectWorkspaceError.CheckFailed message), None)
                         | Ok _ when WorkCancellation.isRequested cancellation -> None
                         | Ok prepared ->
                             Clef.Compiler.CheckExecution.run configuration (fun () ->
@@ -222,16 +231,24 @@ type ProjectWorkspace<'View> internal
                                                     epoch lifetime.BirthRevision address.SourceUnit (address.Owner @ [address.Name])) |> Map.ofList
                                             declarations <- observed
                                             identities)
-                                    try Some(Ok(project (ProjectChecker.checkPreparedWithDeclarations identify prepared)))
+                                    try
+                                        let checkedProject, receipt =
+                                            ProjectChecker.checkPreparedWithDeclarations identify observations prior prepared
+                                        let accepted = if ProjectChecker.hasErrors checkedProject then None else receipt
+                                        Some(Ok(project checkedProject), accepted)
                                     with
                                     | :? OperationCanceledException -> None
-                                    | error -> Some(Error(ProjectWorkspaceError.CheckFailed error.Message)))
+                                    | error -> Some(Error(ProjectWorkspaceError.CheckFailed error.Message), None))
                 match result with
                 | None -> return StepOutcome.Complete Completion.Cancelled
-                | Some result ->
+                | Some (result, receipt) ->
                     let (AttemptId attempt) = request.Attempt
                     let value = ValueToken attempt
-                    lock gate (fun () -> captured.Output <- Some(value, result))
+                    lock gate (fun () ->
+                        let accepted =
+                            if closing || captured.Revision <> revision || WorkCancellation.isRequested cancellation then None
+                            else receipt
+                        captured.Output <- Some(value, result, accepted))
                     return StepOutcome.Complete(
                         match result with
                         | Ok _ -> Completion.Succeeded value
@@ -249,8 +266,8 @@ type ProjectWorkspace<'View> internal
         match generation with
         | Some current when not closing ->
             match AsyncMailbox.tryResult (work current.Revision) host, current.Output with
-            | Some handle, Some(token, Ok result) when handle.Value = token && AsyncMailbox.isEligible handle host ->
-                Some(current.Revision, result)
+            | Some handle, Some(token, Ok result, receipt) when handle.Value = token && AsyncMailbox.isEligible handle host ->
+                Some(current.Revision, result, receipt)
             | _ -> None
         | _ -> None
 
@@ -261,7 +278,7 @@ type ProjectWorkspace<'View> internal
     member _.Identity = identity
     /// Source-provenance history only. It conveys no discharge or reuse authority.
     member internal _.DeclarationLineage = lock gate (fun () -> declarations)
-    member _.Current = lock gate currentOutput
+    member _.Current = lock gate (fun () -> currentOutput () |> Option.map (fun (revision, result, _) -> revision, result))
     /// Includes failures from withdrawn work; a successful close is a cleanup
     /// receipt and does not erase evaluation diagnostics.
     member _.DrainDiagnostics() = AsyncMailbox.drainDiagnostics host
@@ -276,10 +293,12 @@ type ProjectWorkspace<'View> internal
             else
                 start () |> Result.bind (fun () ->
                     let requested = revision + 1L
+                    let prior = currentOutput () |> Option.bind (fun (_, _, receipt) -> receipt)
                     admit (Action.ReserveScope(ScopeId 1UL, RevisionId(uint64 requested)))
                     |> Result.map (fun operation ->
                         revision <- requested
                         generation <- None
+                        pendingRange <- prior |> Option.map (fun receipt -> requested, receipt)
                         ProjectReservation(requested, operation))))
 
     member this.ReserveAsync() = async {
@@ -314,8 +333,12 @@ type ProjectWorkspace<'View> internal
                                     Work = work requested; Stamp = DefinitionStamp stamp
                                     Reads = [{ Slot = ReadSlotId 1UL; Source = ReadSource.Input(InputId 1UL) }] }]))
                                 |> Result.map (fun definition ->
+                                    let prior =
+                                        pendingRange |> Option.bind (fun (reserved, receipt) ->
+                                            if reserved = requested then Some receipt else None)
+                                    pendingRange <- None
                                     let value = { Revision = requested; Overrides = overrides; Prepared = None
-                                                  Setup = [input; definition]; Output = None }
+                                                  Setup = [input; definition]; Output = None; PriorRange = prior }
                                     generation <- Some value
                                     value))
                     requestedGeneration |> Result.bind (fun captured ->
@@ -351,7 +374,7 @@ type ProjectWorkspace<'View> internal
                                     elif closing then Some(Error ProjectWorkspaceError.Closed)
                                     else
                                         match AsyncMailbox.tryResult (work requested) host, captured.Output with
-                                        | Some handle, Some(token, result) when handle.Value = token && AsyncMailbox.isEligible handle host -> Some result
+                                        | Some handle, Some(token, result, _) when handle.Value = token && AsyncMailbox.isEligible handle host -> Some result
                                         | _ -> None)
                                 match result with
                                 | Some result -> return result
@@ -403,6 +426,7 @@ type ProjectWorkspace<'View> internal
     member _.BeginClose() = lock gate (fun () ->
         closing <- true
         generation <- None
+        pendingRange <- None
         AsyncMailbox.beginClose host)
 
     member this.CloseAsync() = async {

@@ -3256,7 +3256,26 @@ type private NodeTransferPlan =
     | IntrinsicApp of info: IntrinsicInfo * args: IntrinsicArgPlan[] * fallback: ValueRange * carrier: ValueRange voption
     | General of node: SemanticNode
 
-let private fixpoint (program: Program) (contexts: ContextProgram) : State * RangeContextFacts =
+type internal AdmittedNarrowingPoint =
+    private {
+        Read: NodeId * BoundarySourcePremise
+        Literal: NodeId * BoundarySourcePremise
+        Range: ValueRange
+    }
+
+let internal tryAdmitNarrowingPoint read literal (graph: SemanticGraph) =
+    graph.RangeContextFacts
+    |> Option.bind (fun facts ->
+        let readKey, literalKey = (RangeContext.Shared, read), (RangeContext.Shared, literal)
+        match facts.Premises.TryFind read, facts.Premises.TryFind literal,
+              facts.Values.TryFind readKey, facts.Values.TryFind literalKey with
+        | Some readPremise, Some literalPremise, Some (ValueRange.Bounded(lo, hi) as value), Some input
+            when lo = hi && value = input && Result.isOk facts.SourceRelations &&
+                 facts.Reads.TryFind readKey = Some (Set.singleton literalKey) ->
+            Some { Read = read, readPremise; Literal = literal, literalPremise; Range = value }
+        | _ -> None)
+
+let private fixpoint retained (program: Program) (contexts: ContextProgram) =
     let ctxToId = System.Collections.Generic.Dictionary<RangeContext, int>()
     let idToCtxList = ResizeArray<RangeContext>()
     let getOrAddCtx (ctx: RangeContext) =
@@ -4445,9 +4464,33 @@ let private fixpoint (program: Program) (contexts: ContextProgram) : State * Ran
                 descend (round + 1) nextMinActive nextMaxActive
     if coords.Length > 0 then
         climb 1 0 (coords.Length - 1)
+    let retainedCoordinate =
+        retained |> Option.bind (fun (point: AdmittedNarrowingPoint) ->
+            let read, readPremise = point.Read
+            let literal, literalPremise = point.Literal
+            let index id =
+                coords |> Array.tryFindIndex (fun struct(context, _, node) -> context = 0 && node.Id = id)
+            match index read, index literal with
+            | Some reader, Some input ->
+                let struct(_, readKey, readNode) = coords.[reader]
+                let struct(_, literalKey, literalNode) = coords.[input]
+                let samePremise node premise =
+                    let current = Clef.Compiler.Baker.Ingredients.Boundaries.premise node
+                    { current with Range = None } = premise
+                match readNode.Kind, literalNode.Kind, coordConstValue.[input] with
+                | SemanticKind.Binding (_, false, _, _), SemanticKind.Literal (NativeLiteral.Int _), ValueSome value
+                    when readKey <> literalKey && coordDirectReadKey.[reader] = literalKey &&
+                         samePremise readNode readPremise && samePremise literalNode literalPremise &&
+                         hasValueArr.[readKey] && hasValueArr.[literalKey] &&
+                         valuesArr.[readKey] = value && valuesArr.[literalKey] = value && value = point.Range ->
+                    Some reader
+                | _ -> None
+            | _ -> None)
     if coords.Length > 0 then
         for i = 0 to coords.Length - 1 do
-            activeThis.[i] <- not coordNotRanged.[i] && coordConstValue.[i].IsNone
+            // The existing direct plan registered its exact read. That literal
+            // cannot change during narrowing, so the prior point needs no visit.
+            activeThis.[i] <- not coordNotRanged.[i] && coordConstValue.[i].IsNone && retainedCoordinate <> Some i
         System.Array.Fill(activeNext, false)
         descend 1 0 (coords.Length - 1)
     let keyToPair = keyToPairList.ToArray()
@@ -4515,7 +4558,8 @@ let private fixpoint (program: Program) (contexts: ContextProgram) : State * Ran
     shared,
     { ContextDepth = InvocationContextDepth; Invocations = contexts.Invocations
       Values = valuesMap; Reads = readsMap; Premises = Map.empty
-      CaptureRelations = []; SourceRelations = Ok []; Platform = None; Roots = [] }
+      CaptureRelations = []; SourceRelations = Ok []; Platform = None; Roots = [] },
+    retainedCoordinate.IsSome
 
 /// Diagnostics follow issued read incidence; they never replay the solver.
 let private contextProvenance (facts: RangeContextFacts) (diagnostics: Diagnostic list) =
@@ -5094,7 +5138,7 @@ let private retainSupport (graph: SemanticGraph) (facts: RangeContextFacts) =
         Platform = Clef.Compiler.Baker.Ingredients.Boundaries.platformPremise graph.Platform
         Roots = graph.DeclarationRoots }
 
-let private runValidated (context: PlatformContext option) (graph: SemanticGraph) : SemanticGraph * Diagnostic list =
+let private runValidated retained (context: PlatformContext option) (graph: SemanticGraph) =
     let program = readProgram context graph
     let graph = program.Graph
     // The check-time pass reads the graph the checker built; a lexical body
@@ -5104,7 +5148,7 @@ let private runValidated (context: PlatformContext option) (graph: SemanticGraph
         match contextProgram program with
         | Result.Ok contexts -> contexts
         | Result.Error (_, reason) -> invalidOp reason
-    let state, contextFacts = fixpoint program contexts
+    let state, contextFacts, reused = fixpoint retained program contexts
     let nodes =
         graph.Nodes
         |> Map.map (fun id node ->
@@ -5185,7 +5229,7 @@ let private runValidated (context: PlatformContext option) (graph: SemanticGraph
     let graph = FiniteCellRanges.settle (program.FiniteCells.Values |> Seq.distinctBy _.Cell |> Seq.toList) graph
     let graph = LoopRanges.saturate (current state) program.LoopRecognition graph
     let graph = SequenceAccumulations.saturate (current state) program.SequenceAccumulations graph
-    { graph with RangeContextFacts = Some(retainSupport graph contextFacts) }, diagnostics
+    ({ graph with RangeContextFacts = Some(retainSupport graph contextFacts) }, diagnostics), reused
 
 /// Issue the owner's fixed-point facts for this graph revision. A consumer may
 /// request renewal after rewriting passes, but the held annotations, widths,
@@ -5198,7 +5242,7 @@ let issue (graph: SemanticGraph) : Result<RangeContextFacts, string> =
         match contextProgram program with
         | Result.Error (_, reason) -> Result.Error reason
         | Result.Ok contexts ->
-            let _, facts = fixpoint program contexts
+            let _, facts, _ = fixpoint None program contexts
             let facts = retainSupport graph facts
             facts.SourceRelations |> Result.map (fun _ -> facts)
 
@@ -5347,7 +5391,7 @@ let sequenceAccumulationFacts (graph: SemanticGraph) : SequenceAccumulation.Accu
 /// A demand relation that disagrees with the current use proof is reported
 /// (CCS8403/CCS8415). Withdraw this owner's earlier ranges; no new range is
 /// settled over rejected demand, and a former Empty is not current authority.
-let run (context: PlatformContext option) (graph: SemanticGraph) : SemanticGraph * Diagnostic list =
+let private runCore retained (context: PlatformContext option) (graph: SemanticGraph) =
     SemanticGraph.withEnrichment graph (fun () ->
         match OrdinaryDemand.tryRead graph with
         | Result.Error failures ->
@@ -5356,8 +5400,12 @@ let run (context: PlatformContext option) (graph: SemanticGraph) : SemanticGraph
             let withdrawn =
                 { graph with Nodes = nodes; FieldRanges = lazy Map.empty
                              ElementRanges = lazy Map.empty; Escaping = lazy Map.empty; RangeContextFacts = None }
-            withdrawn, OrdinaryDemand.diagnostics graph failures
-        | Result.Ok _ -> runValidated context graph)
+            (withdrawn, OrdinaryDemand.diagnostics graph failures), false
+        | Result.Ok _ -> runValidated retained context graph)
+
+let internal runWithNarrowingPoint point context graph = runCore (Some point) context graph
+
+let run context graph = runCore None context graph |> fst
 
 //-------------------------------------------------------------------------
 // Reads for the witnesses (Composer transcribes; it computes no range and no width)

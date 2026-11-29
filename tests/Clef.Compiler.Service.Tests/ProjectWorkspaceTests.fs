@@ -183,6 +183,172 @@ type ProjectWorkspaceCollection() = class end
 [<Collection("ProjectWorkspace"); Trait("Category", "Compiler.Service"); Trait("Subcategory", "ProjectWorkspace")>]
 type ProjectWorkspaceTests() =
     [<Fact>]
+    member _.``Workspace scoped range follows the checked provider reference and matches cold``() =
+        let projectKey = "CLEF_TEST_SCOPED_RANGE_COLD_PROJECT"
+        let outputKey = "CLEF_TEST_SCOPED_RANGE_COLD_OUTPUT"
+        let cutKey = "CLEF_TEST_RANGE_REFERENCE_CUT"
+        let hash bytes = System.Security.Cryptography.SHA256.HashData(bytes: byte array) |> Convert.ToHexString
+        let sourceHash (text: string) = System.Text.Encoding.UTF8.GetBytes text |> hash
+        let publish project =
+            Assert.False(ProjectChecker.hasErrors project, String.concat "\n" (ProjectChecker.getErrorMessages project))
+            ProjectChecker.publish project |> WorkspaceCases.need
+        let writeEvidence stem (project: ProjectCheckResult) (revision: Fidelity.PSG.Revision) =
+            let graph = project.CheckResult.Graph
+            let plan = graph.Codata.Value.ProofDispatch |> Option.get
+            Assert.True(Clef.Compiler.Baker.Recipes.ProofDispatchRecipes.matchesInventory graph plan)
+            let nodeId = Clef.Compiler.Baker.Ingredients.PublishedFactRows.nodeId
+            let obligation = Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo
+            let claims = plan.Required |> List.map (fun (id, info) -> nodeId id, obligation info)
+            Assert.Equal<Fidelity.PSG.ObligationInfo list>(List.map snd claims, revision.Obligations)
+            Assert.Equal<Map<Fidelity.PSG.NodeId, Fidelity.PSG.ObligationInfo>>(Map.ofList claims, revision.CurrentClaims)
+            let sourceGroups =
+                plan.SourceGroups |> Map.toList |> List.map (fun (id, groups) -> nodeId id, List.map (List.map nodeId) groups) |> Map.ofList
+            Assert.Equal<Map<Fidelity.PSG.NodeId, Fidelity.PSG.NodeId list list>>(sourceGroups, revision.ObligationSources)
+            Assert.Equal<string>(WorkspaceCases.need plan.Query, revision.ObligationQuery)
+            Assert.Equal(plan.Required.Length, revision.ObligationQuery.Split('\n') |> Array.filter (fun line -> line.Trim() = "(check-sat)") |> Array.length)
+            let addresses, _, _ =
+                Clef.Compiler.PSGSaturation.SemanticGraph.WitnessSegmentation.canonicalAddresses graph
+                    (Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.read graph)
+                |> WorkspaceCases.need
+            let encode = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessSegmentation.encoder addresses
+            let incoming = plan.Constrains |> List.groupBy _.Target |> Map.ofList
+            let rows =
+                plan.Required
+                |> List.map (fun (id, (info: ObligationInfo)) ->
+                    let edges =
+                        incoming.TryFind id |> Option.defaultValue [] |> List.map (fun edge -> edge.Class, edge.Role, edge.Ordinal, edge.Sources)
+                    encode (box (id, info.Statement, info, edges, plan.SourceGroups.TryFind id)))
+                |> List.sort
+            Assert.Equal(36, rows.Length)
+            File.WriteAllLines(stem + ".inputs", project.InputFiles |> List.map (fun (path, text) -> sourceHash text + "\t" + path))
+            File.WriteAllLines(stem + ".runtime",
+                [ typeof<ProjectWorkspaceTests>.Assembly; typeof<SemanticGraph>.Assembly
+                  typeof<Fidelity.PSG.Revision>.Assembly; typeof<int option>.Assembly ]
+                |> List.map (fun assembly -> hash (File.ReadAllBytes assembly.Location) + "\t" + assembly.Location))
+            File.WriteAllText(stem + ".smt2", revision.ObligationQuery)
+            let limits : Fidelity.PSG.Binary.Limits =
+                { MaxBytes = 16 * 1024 * 1024; MaxCollectionLength = 100000; MaxDepth = 128
+                  MaxStringBytes = 4 * 1024 * 1024; MaxBigIntegerBytes = 4096; MaxValues = 2000000 }
+            File.WriteAllBytes(stem + ".fpsg", Fidelity.PSG.Binary.encode limits revision |> WorkspaceCases.need)
+            use writer = new BinaryWriter(File.Create(stem + ".proofs"))
+            writer.Write rows.Length
+            for row in rows do writer.Write row
+        match Environment.GetEnvironmentVariable projectKey |> Option.ofObj,
+              Environment.GetEnvironmentVariable outputKey |> Option.ofObj with
+        | Some projectFile, Some output ->
+            let current = ProjectChecker.checkProject projectFile |> WorkspaceCases.need
+            writeEvidence output current (publish current)
+            File.WriteAllText(output + ".pid", string Environment.ProcessId)
+        | None, None ->
+            let scratch = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/scratch/clef-213"))
+            let evidence = Directory.CreateDirectory(Path.Combine(scratch, "workspace-range-" + Guid.NewGuid().ToString("N"))).FullName
+            use files = new WorkspaceFiles(scratchRoot = evidence)
+            let projectDirectory = Directory.CreateDirectory(Path.Combine(files.Directory, "pair")).FullName
+            let projectFile = Path.Combine(projectDirectory, "App.fidproj")
+            let provider = Path.Combine(projectDirectory, "Types.clef")
+            let main = Path.Combine(projectDirectory, "Main.clef")
+            let providerA = """module Demo.Types
+
+type Count = int
+let marker (choose: bool) : int =
+    let one = 41
+    let two = 42
+    if choose then one else one + two
+"""
+            let mainSource = """module Client
+
+[<EntryPoint>]
+let main _ =
+    let absolute: global.Demo.Types.Count = global.Demo.Types.marker true
+    if absolute < (absolute + absolute) then 0 else 1
+"""
+            let authority =
+                SourcePlatformFixture.authority.Replace("Representations = [| ",
+                    """Representations = [| { Name = "float64"; Capability = "native"; Family = "ieee"; Bits = 64; MinMagnitude = "-1.7976931348623157e308"; MaxMagnitude = "1.7976931348623157e308"; Boundary = "wrap" }; { Name = "int8"; Capability = "native"; Family = "int"; Bits = 8; MinMagnitude = "-128"; MaxMagnitude = "126"; Boundary = "wrap" }; """)
+            File.WriteAllText(Path.Combine(files.Directory, "Platform.clef"), authority)
+            File.WriteAllText(Path.Combine(files.Directory, "Platform.fidproj"),
+                "[package]\nname = \"Platform\"\n[compilation]\ntarget = \"cpu\"\n[build]\noutput_kind = \"library\"\nsources = [\"Platform.clef\"]\n[platform]\nruntime_model = \"freestanding\"\ndescription = \"WriteAuthority.description\"\n")
+            File.WriteAllText(projectFile,
+                "[package]\nname = \"App\"\n[compilation]\ntarget = \"cpu\"\n[build]\noutput_kind = \"executable\"\nsources = [\"Types.clef\", \"Main.clef\"]\n[dependencies]\nplatform = { path = \"../Platform.fidproj\" }\n")
+            File.WriteAllText(main, mainSource)
+            File.WriteAllText(provider, providerA.Replace("then one else", "then two else"))
+            let passes = ResizeArray<string>()
+            let observe = Clef.Compiler.ObservationPort.observationPort (function
+                | Clef.Compiler.ObservationPort.CompilerObservation.Pass pass -> passes.Add pass
+                | _ -> ())
+            let workspace =
+                new ProjectWorkspace<ProjectCheckResult>(projectFile, id, PhaseConfig.defaultConfig, ProjectChecker.prepare, observations = observe)
+            let check inputs = WorkspaceCases.run (workspace.CheckAsync inputs) |> WorkspaceCases.need
+            let ranges minimum sum (revision: Fidelity.PSG.Revision) =
+                let reference =
+                    revision.Nodes.Values |> Seq.choose (fun node ->
+                        match node.Kind with
+                        | Fidelity.PSG.SemanticKind.VarRef(name, Some target) when node.IsReachable && node.Range.File = main && name.EndsWith(".Demo.Types.marker", StringComparison.Ordinal) ->
+                            Assert.Equal(provider, revision.Nodes[target].Range.File)
+                            Some node.Id
+                        | _ -> None) |> Assert.Single
+                let call =
+                    revision.Nodes.Values |> Seq.filter (fun node ->
+                        match node.Kind with
+                        | Fidelity.PSG.SemanticKind.Application(callee, [_]) -> node.IsReachable && callee = reference
+                        | _ -> false) |> Assert.Single
+                let numeric = revision.Emission.Numeric
+                let add =
+                    numeric.Operations.Values |> Seq.filter (fun operation ->
+                        operation.Kind = Fidelity.PSG.NumericOperationKind.Add && revision.Nodes[operation.Site].Range.File = main) |> Assert.Single
+                for site, lo, hi in [call.Id, minimum, 83I; add.Site, sum, 166I] do
+                    let carrier = numeric.Values[site]
+                    Assert.Equal(Fidelity.PSG.SettledSlot.Integer(8, Some "octet"), carrier.Slot)
+                    Assert.Equal(Fidelity.PSG.ValueRange.Bounded(lo, hi), carrier.Range)
+                    Assert.Equal<Fidelity.PSG.ObligationBody list>(
+                        [Fidelity.PSG.ObligationBody.IntegerRepresentationCoverage(lo, hi, 0I, 255I)],
+                        carrier.Obligations |> List.map (fun id -> revision.CurrentClaims[id].Body))
+            try
+                let prior = check (Map.empty.Add(provider, providerA))
+                ranges 41I 82I (publish prior)
+                Assert.Equal(1L, workspace.Current.Value |> fst)
+                passes.Clear()
+                let current = check Map.empty
+                let warm = publish current
+                ranges 42I 84I warm
+                Assert.Equal(2L, workspace.Current.Value |> fst)
+                let input (project: ProjectCheckResult) = List.find (fst >> (=) main) project.InputFiles
+                Assert.Equal<string * string>(input prior, input current)
+                let wanted =
+                    if Environment.GetEnvironmentVariable cutKey = "1" then "range-scope-missing-forward-reference"
+                    else "range-narrowing-point-reused"
+                let signal = passes |> Seq.filter (fun pass ->
+                    pass = "range-narrowing-point-reused" || pass = "range-scope-missing-forward-reference") |> Seq.toList
+                Assert.Equal<string list>([wanted], signal)
+                File.WriteAllLines(Path.Combine(evidence, "warm.passes"), passes)
+                let parent = Path.Combine(evidence, "warm")
+                let child = Path.Combine(evidence, "cold")
+                writeEvidence parent current warm
+                let start = System.Diagnostics.ProcessStartInfo("dotnet", UseShellExecute = false,
+                    RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = evidence)
+                for argument in
+                    [ "vstest"; typeof<ProjectWorkspaceTests>.Assembly.Location
+                      "/TestCaseFilter:FullyQualifiedName~Workspace scoped range follows the checked provider reference and matches cold"
+                      "/Logger:trx;LogFileName=standalone-cold.trx"; "/ResultsDirectory:" + evidence ] do
+                    start.ArgumentList.Add argument
+                start.Environment[projectKey] <- projectFile
+                start.Environment[outputKey] <- child
+                start.Environment.Remove cutKey |> ignore
+                File.WriteAllLines(child + ".argv", start.FileName :: Seq.toList start.ArgumentList)
+                use childProcess = System.Diagnostics.Process.Start start |> Option.ofObj |> Option.get
+                let stdout, stderr = childProcess.StandardOutput.ReadToEndAsync(), childProcess.StandardError.ReadToEndAsync()
+                childProcess.WaitForExit()
+                File.WriteAllText(child + ".stdout", stdout.GetAwaiter().GetResult())
+                File.WriteAllText(child + ".stderr", stderr.GetAwaiter().GetResult())
+                Assert.True(childProcess.ExitCode = 0, "Cold VSTest failed. Evidence " + evidence)
+                Assert.NotEqual(Environment.ProcessId, File.ReadAllText(child + ".pid") |> Int32.Parse)
+                for suffix in [".inputs"; ".runtime"; ".proofs"] do
+                    Assert.True(File.ReadAllBytes(parent + suffix) = File.ReadAllBytes(child + suffix), suffix + " mismatch. Evidence " + evidence)
+            finally
+                WorkspaceCases.close workspace
+        | _ -> failwith "Scoped range cold mode requires both the checked project and the output stem."
+
+    [<Fact>]
     member _.``A revised divisor publishes all ordered domain companions and keeps the two startup claim roles``() =
         let _, candidate, graph, _ = LibraryClaimCases.receivingEdit ()
         let ready = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.prepare graph |> WorkspaceCases.need
