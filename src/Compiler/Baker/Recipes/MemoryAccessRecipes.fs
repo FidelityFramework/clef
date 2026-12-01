@@ -198,11 +198,11 @@ let private materializeCore (ctx: Context) (graph: SemanticGraph) (source: Seman
                 | SemanticKind.AddressOf _, _ | SemanticKind.ElementAddress _, _ -> SemanticKind.ElementAddress(buffer, index), [buffer; index]
                 | _, None -> SemanticKind.IndexGet(buffer, index), [buffer; index]
                 | _, Some value -> SemanticKind.IndexSet(buffer, index, value), [buffer; index; value]
+            let accessOperation = mkNode current kind source.Type children
+            let metadata = SchemeMetadata.deriveSpecializationSite "memory-guard-access" source.Id accessOperation.Id source.Metadata
             let operation =
-                { mkNode current kind source.Type children with
-                    // The guarded operation has only transient claims; the
-                    // original source access retains the ordered operand evaluation.
-                    Metadata = source.Metadata.Remove("Source.ObligationSite").Remove("Source.DeclarationIncarnation").Add("Baker.MemoryGuarded", MetadataValue.Bool true)
+                { accessOperation with
+                    Metadata = metadata.Add("Baker.MemoryGuarded", MetadataValue.Bool true)
                     Parent = Some source.Id; ArenaAffinity = source.ArenaAffinity }
             do! emit operation
             let ordered = children @ [required; operation.Id]

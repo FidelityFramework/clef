@@ -7,6 +7,7 @@ open Clef.Compiler.NativeTypedTree.UnionFind
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Clef.Compiler.PSGSaturation.SemanticGraph
 open Clef.Compiler.Baker.Ingredients.Obligations
+module C = Clef.Compiler.Baker.Ingredients.Continuations
 module Numeric = Clef.Compiler.Baker.Ingredients.NumericValues
 module Boundary = Clef.Compiler.Baker.Ingredients.Boundaries
 module RangeSources = Clef.Compiler.NativeTypedTree.Expressions.Intrinsics.RangeSources
@@ -68,14 +69,55 @@ let internal coverageSource (graph: SemanticGraph) =
             "numeric-carrier-coverage/" + role, graph.Nodes[startup.SourceBinding]
         | _ -> "numeric-carrier-coverage", node
 
-let private coverageId source (node: SemanticNode) =
-    let role, subject = source node
-    sourceClaimId role subject
-    |> Option.defaultValue ($"numeric_carrier_{NodeId.value node.Id}")
+let internal carrierCoverageId graph =
+    let source = coverageSource graph
+    fun (node: SemanticNode) ->
+        let role, subject = source node
+        match subject.Metadata.TryFind SchemeMetadata.Specialization,
+              subject.Metadata.TryFind SchemeMetadata.SpecializationSite,
+              subject.Metadata.TryFind SchemeMetadata.SpecializationSiteOwner with
+        | None, None, None ->
+            sourceClaimId role subject
+            |> Option.defaultValue ($"numeric_carrier_{NodeId.value node.Id}")
+            |> Ok
+        | _ ->
+            specializationClaimId role subject
+            |> Option.map Ok
+            |> Option.defaultValue (Error "Numeric carrier coverage: missing or ambiguous specialization occurrence identity.")
 
-let private indexId (node: SemanticNode) =
-    sourceClaimId "numeric-index-coverage" node
-    |> Option.defaultValue ($"numeric_index_{NodeId.value node.Id}")
+let private indexId (graph: SemanticGraph) (node: SemanticNode) operand =
+    let refused = "Numeric index coverage: missing or ambiguous source dispatch identity."
+    match C.indexDispatchSource node with
+    | Error () -> Error refused
+    | Ok None ->
+        // Direct semantic dispatch graphs retain their existing naming path.
+        sourceClaimId "numeric-index-coverage" node
+        |> Option.defaultValue ($"numeric_index_{NodeId.value node.Id}")
+        |> Ok
+    | Ok (Some (role, origin, callable)) ->
+        let exactSource =
+            match graph.Nodes.TryFind origin, graph.Nodes.TryFind callable, graph.Nodes.TryFind operand with
+            | Some source, Some { Kind = SemanticKind.Lambda(_, _, _, _, context) }, Some selector ->
+                match role, source.Kind, selector.Kind with
+                | C.IndexDispatchRole.SequenceAction, SemanticKind.SeqExpr (generator, _), SemanticKind.VarRef (_, Some _)
+                | C.IndexDispatchRole.SequenceResume, SemanticKind.SeqExpr (generator, _), SemanticKind.FrameRead _
+                    when generator = callable && context = LambdaContext.SeqGenerator -> Some source
+                | C.IndexDispatchRole.AsyncResume, _, SemanticKind.FrameRead _ -> Some source
+                | _ -> None
+            | _ -> None
+        let role = "numeric-index-coverage/" + C.indexDispatchRoleName role
+        exactSource
+        |> Option.bind (fun source ->
+            match source.Metadata.TryFind SchemeMetadata.Specialization,
+                  source.Metadata.TryFind SchemeMetadata.SpecializationSite,
+                  source.Metadata.TryFind SchemeMetadata.SpecializationSiteOwner with
+            | None, None, None ->
+                match source.Metadata.TryFind "Source.ObligationSite" with
+                | Some (MetadataValue.String site) -> checkedClaimAtSite role site
+                | _ -> None
+            | _ -> specializationClaimId role source)
+        |> Option.map Ok
+        |> Option.defaultValue (Error refused)
 
 /// Claim provenance follows the declaration, source call and role. Current
 /// graph numbers locate citizens; they never supply the claim's identity.
@@ -400,20 +442,20 @@ let private elaborateWithRangeReviewCore (inheritedFiniteReview: bool) (inherite
             | None -> Error "The real scalar carrier has no unique source width declaration."
         | Some(NTUKind.NTUposit _) -> Error "The posit carrier requires its exact source format identity; IEEE width alone cannot authorize a posit representation."
         | _ -> Error "The required scalar carrier has no source settlement rule."
-    let coverageId = coverageId (coverageSource graph)
-    let pendingCoverage id reason =
-        match Types.tryGetNTUKind graph.Nodes[id].Type with
-        | Some kind when NTUKind.isInteger kind ->
+    let coverageId = carrierCoverageId graph
+    let pendingCoverage (site: SemanticNode) claimId reason =
+        match claimId with
+        | Some name ->
             let node =
                 obligationNode
-                    graph.Nodes[id]
+                    site
                     enrichId
                     {
-                        Id = coverageId graph.Nodes[id]
+                        Id = name
                         Kind = "numeric-carrier-coverage"
                         Logic = "QF_LIA"
                         Statement = "the held scalar carrier covers its exact source range under the retained source domain"
-                        Source = fmtRange graph.Nodes[id].Range
+                        Source = fmtRange site.Range
                         Refs = []
                         Body = ObligationBody.Pending [ reason ]
                     }
@@ -422,28 +464,35 @@ let private elaborateWithRangeReviewCore (inheritedFiniteReview: bool) (inherite
             {
                 NewNodes = [ node ]
                 Annotated = []
-                NewEdges = [ constrains [ id; anchor.Id ] node ]
+                NewEdges = [ constrains [ site.Id; anchor.Id ] node ]
             }
-        | _ -> Enrichment.empty
+        | None -> Enrichment.empty
     let values, unresolved, proofs = required |> Set.fold (fun (values, unresolved, proofs) id ->
-        match select graph.Nodes[id] with
-        | Error reason -> values, Map.add id reason unresolved, Enrichment.combine proofs (pendingCoverage id reason)
-        | Ok carrier ->
-            match carrier.Slot, Numeric.coverage carrier with
-            | SettledSlot.Integer _, Some body ->
-                let unresolved =
-                    if Clef.Compiler.Baker.Ingredients.StringBytes.proofOutcome body = BoundaryProofOutcome.Proven then unresolved
-                    else Map.add id "The selected scalar carrier does not cover its established source range." unresolved
-                let node = obligationNode graph.Nodes[id] enrichId
-                               { Id = coverageId graph.Nodes[id]; Kind = "numeric-carrier-coverage"; Logic = "QF_LIA"
-                                 Statement = "the held scalar carrier covers its exact source range under the retained source domain"
-                                 Source = fmtRange graph.Nodes[id].Range; Refs = []; Body = body } |> Numeric.markOwned
-                let carrier = { carrier with Obligations = [node.Id] }
-                carrier :: values, unresolved, Enrichment.combine proofs { NewNodes = [node]; Annotated = []; NewEdges = Numeric.proofRows carrier node.Id body }
-            | SettledSlot.Integer _, None ->
-                let reason = "The required scalar coverage obligation is unavailable."
-                values, Map.add id reason unresolved, Enrichment.combine proofs (pendingCoverage id reason)
-            | _ -> carrier :: values, unresolved, proofs) ([], Map.empty, Enrichment.empty)
+        let site = graph.Nodes[id]
+        let name =
+            if Types.tryGetNTUKind site.Type |> Option.exists NTUKind.isInteger then coverageId site |> Result.map Some
+            else Ok None
+        match name with
+        | Error reason -> values, Map.add id reason unresolved, proofs
+        | Ok claimId ->
+            match select site with
+            | Error reason -> values, Map.add id reason unresolved, Enrichment.combine proofs (pendingCoverage site claimId reason)
+            | Ok carrier ->
+                match carrier.Slot, Numeric.coverage carrier, claimId with
+                | SettledSlot.Integer _, Some body, Some name ->
+                    let unresolved =
+                        if Clef.Compiler.Baker.Ingredients.StringBytes.proofOutcome body = BoundaryProofOutcome.Proven then unresolved
+                        else Map.add id "The selected scalar carrier does not cover its established source range." unresolved
+                    let node = obligationNode site enrichId
+                                   { Id = name; Kind = "numeric-carrier-coverage"; Logic = "QF_LIA"
+                                     Statement = "the held scalar carrier covers its exact source range under the retained source domain"
+                                     Source = fmtRange site.Range; Refs = []; Body = body } |> Numeric.markOwned
+                    let carrier = { carrier with Obligations = [node.Id] }
+                    carrier :: values, unresolved, Enrichment.combine proofs { NewNodes = [node]; Annotated = []; NewEdges = Numeric.proofRows carrier node.Id body }
+                | SettledSlot.Integer _, _, _ ->
+                    let reason = "The required scalar coverage obligation is unavailable."
+                    values, Map.add id reason unresolved, Enrichment.combine proofs (pendingCoverage site claimId reason)
+                | _ -> carrier :: values, unresolved, proofs) ([], Map.empty, Enrichment.empty)
     let classifyView = Clef.Compiler.Baker.Ingredients.ArrayShapes.readOnlyViewClassifier graph
     let elements = graph.Nodes |> Map.toList |> List.choose (fun (id, node) -> elementSlot graph classifyView node |> Option.map (fun slot -> id, slot)) |> Map.ofList
     let elementTypes =
@@ -482,13 +531,13 @@ let private elaborateWithRangeReviewCore (inheritedFiniteReview: bool) (inherite
     let bySite = values |> List.map (fun value -> value.Site, value) |> Map.ofList
     let indexEnrichment, indexTransports, unresolved =
         indexSites |> List.fold (fun (enrichment, transports, failures) (node, operand) ->
-            let refuse reason =
+            let refuse id reason =
                 let proof =
                     obligationNode
                         node
                         enrichId
                         {
-                            Id = indexId node
+                            Id = id
                             Kind = "numeric-index-coverage"
                             Logic = "QF_LIA"
                             Statement = "the exact dispatch selector range fits the declared platform index transport"
@@ -506,19 +555,20 @@ let private elaborateWithRangeReviewCore (inheritedFiniteReview: bool) (inherite
                     }
 
                 Enrichment.combine enrichment own, transports, Map.add node.Id reason failures
-            match pointer, bySite.TryFind operand with
-            | Some width, Some carrier ->
+            match indexId graph node operand, pointer, bySite.TryFind operand with
+            | Error reason, _, _ -> enrichment, transports, Map.add node.Id reason failures
+            | Ok id, Some width, Some carrier ->
                 match carrier.Slot, carrier.Range with
                 | (SettledSlot.Integer _ | SettledSlot.Bool | SettledSlot.Char), ValueRange.Bounded(lo, hi) when lo <= hi ->
                     let unsigned = lo >= 0I
                     let capacity = if unsigned then ValueRange.unsignedOf width.Bits else ValueRange.twosComplement width.Bits
                     if not(ValueRange.contains capacity carrier.Range) then
-                        refuse "The dispatch selector range is not representable in the selected platform's index domain."
+                        refuse id "The dispatch selector range is not representable in the selected platform's index domain."
                     else
                         let minimum, maximum = match capacity with ValueRange.Bounded(a,b) -> a,b | _ -> 0I, -1I
                         let body = ObligationBody.IntegerRepresentationCoverage(lo, hi, minimum, maximum)
                         let proof = obligationNode node enrichId
-                                        { Id = indexId node; Kind = "numeric-index-coverage"; Logic = "QF_LIA"
+                                        { Id = id; Kind = "numeric-index-coverage"; Logic = "QF_LIA"
                                           Statement = "the exact dispatch selector range fits the declared platform index transport"
                                           Source = fmtRange node.Range; Refs = []; Body = body } |> Numeric.markOwned
                         let transport =
@@ -527,8 +577,8 @@ let private elaborateWithRangeReviewCore (inheritedFiniteReview: bool) (inherite
                               Participants = carrier.Participants |> Set.add node.Id |> Set.add width.Node }
                         let own = { NewNodes = [proof]; Annotated = []; NewEdges = Numeric.indexRows transport }
                         Enrichment.combine enrichment own, transport :: transports, failures
-                | _ -> refuse "The dispatch selector lacks a finite source integer carrier for index transport."
-            | _ -> refuse "The dispatch selector lacks its source carrier or selected platform Pointer declaration.")
+                | _ -> refuse id "The dispatch selector lacks a finite source integer carrier for index transport."
+            | Ok id, _, _ -> refuse id "The dispatch selector lacks its source carrier or selected platform Pointer declaration.")
             (Enrichment.empty, [], unresolved)
     let unresolved =
         match finiteRelations with
@@ -589,36 +639,40 @@ let elaborate graph = elaborateWithRangeReview false false false None None graph
 /// be accepted. Deleting a requirement row together with its claim cannot make
 /// the surviving ledger appear complete.
 let completeness (graph: SemanticGraph) : (NodeId * string) list =
-    let coverageId = coverageId (coverageSource graph)
+    let coverageId = carrierCoverageId graph
     let required, indices = requiredSites graph
+    let indexClaims, indexIdentityFailures =
+        indices |> List.fold (fun (claims, failures) (node, operand) ->
+            match indexId graph node operand with
+            | Ok id -> (node.Id, id, "numeric-index-coverage") :: claims, failures
+            | Error reason -> claims, (node.Id, reason) :: failures) ([], [])
     let foreignApplications = RangeAnalysis.foreignResultApplications graph graph.RangeContextFacts
     let values =
         graph.Edges |> List.choose(fun edge -> match edge.Role with EdgeRole.NumericDomain domain -> Some domain.Values | _ -> None)
         |> function [values] -> values | _ -> []
 
+    let requiredClaims =
+        required |> Set.toList |> List.collect (fun id ->
+            let node = graph.Nodes[id]
+            let carrier =
+                if Types.tryGetNTUKind node.Type |> Option.exists NTUKind.isInteger then
+                    [coverageId node
+                     |> Result.map (fun key -> id, key, "numeric-carrier-coverage")
+                     |> Result.mapError (fun reason -> id, reason)]
+                else []
+            let operations =
+                Clef.Compiler.Baker.Ingredients.NumericOperations.operation graph node
+                |> Option.map (fun recipe ->
+                    Clef.Compiler.Baker.Ingredients.NumericOperations.obligationRoles graph recipe
+                    |> List.mapi (fun ordinal role ->
+                        Ok (id, Clef.Compiler.Baker.Ingredients.NumericOperations.claimId node ordinal role, "numeric-operation-proof")))
+                |> Option.defaultValue []
+            carrier @ operations)
+    let carrierIdentityFailures =
+        requiredClaims |> List.choose (function Error failure -> Some failure | Ok _ -> None)
     let expected =
-        (required
-         |> Set.toList
-         |> List.collect (fun id ->
-             let node = graph.Nodes[id]
-
-             let carrier =
-                 if Types.tryGetNTUKind node.Type |> Option.exists NTUKind.isInteger then
-                     [ id, coverageId node, "numeric-carrier-coverage" ]
-                 else
-                     []
-
-             let operations =
-                 Clef.Compiler.Baker.Ingredients.NumericOperations.operation graph node
-                 |> Option.map (fun recipe ->
-                     Clef.Compiler.Baker.Ingredients.NumericOperations.obligationRoles graph recipe
-                     |> List.mapi (fun ordinal role ->
-                         id, Clef.Compiler.Baker.Ingredients.NumericOperations.claimId node ordinal role, "numeric-operation-proof"))
-                 |> Option.defaultValue []
-
-             carrier @ operations))
-        @ (indices
-           |> List.map (fun (node, _) -> node.Id, indexId node, "numeric-index-coverage"))
+        (requiredClaims |> List.choose Result.toOption)
+        @ List.rev indexClaims
         @ (match foreignApplications with
            | Ok applications -> applications |> List.collect (fun evidence ->
                foreignResultModels graph values evidence
@@ -683,4 +737,4 @@ let completeness (graph: SemanticGraph) : (NodeId * string) list =
         match foreignApplications with
         | Ok _ -> []
         | Error (site, reason) -> [site, "Numeric obligation completeness: foreign-result source census is unavailable: " + reason]
-    foreignCensusFailures @ collisions @ missing @ unexpected
+    carrierIdentityFailures @ List.rev indexIdentityFailures @ foreignCensusFailures @ collisions @ missing @ unexpected

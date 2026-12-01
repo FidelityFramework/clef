@@ -225,6 +225,7 @@ let private needsSaturationBasic (node: SemanticNode) : bool =
 /// Apply the appropriate recipe for an HOF intrinsic
 let private applyIntrinsicRecipe
     (graph: SemanticGraph)
+    (source: SemanticNode)
     (ctx: Context)
     (info: IntrinsicInfo)
     (args: NodeId list)
@@ -337,7 +338,7 @@ let private applyIntrinsicRecipe
         let enclosing = enclosingFunctionName graph ctx.InspiringNode
         let partial =
             if supplied.Length <> args.Length then None
-            else SeqRecipes.tryDecomposePartial ctx info.Operation supplied returnType enclosing
+            else SeqRecipes.tryDecomposePartial source ctx info.Operation supplied returnType enclosing
         match partial with
         | Some result -> Some result
         | None ->
@@ -367,7 +368,7 @@ let private applyIntrinsicRecipe
                             | NativeType.TFun (_, key) -> Some key
                             | _ -> None)
                     | _ -> None
-                SeqRecipes.tryDecompose ctx info.Operation args elemType outputElemType stateType
+                SeqRecipes.tryDecomposeAt source ctx info.Operation args elemType outputElemType stateType
                     (enclosingFunctionName graph ctx.InspiringNode)
             | None -> None
 
@@ -432,9 +433,11 @@ let private createSaturationRecipe (node: SemanticNode) (graph: SemanticGraph) :
                 | IntrinsicModule.Option -> OptionRecipes.tryReifyValue
                 | IntrinsicModule.Result -> ResultRecipes.tryReifyValue
                 | IntrinsicModule.String -> StringRecipes.tryReifyValue
-                | _ -> SeqRecipes.tryReifyValue
+                | _ -> SeqRecipes.tryReifyValue node
             match reify ctx info.Operation node.Type (enclosingFunctionName graph node.Id) with
-            | Some result -> toRecipeResult node.Id name [] result
+            | Some result ->
+                let result = if info.Module = IntrinsicModule.Seq then SeqRecipes.bindSourceOccurrence node result else result
+                toRecipeResult node.Id name [] result
             | None ->
                 CreationFailed (
                     sprintf "CCS source checking did not settle a callable instance for library value %s at node %d: its type %s has no reifiable function shape" name (NodeId.value node.Id) (formatType node.Type),
@@ -465,8 +468,9 @@ let private createSaturationRecipe (node: SemanticNode) (graph: SemanticGraph) :
                 let hofName = sprintf "%s.%s" (IntrinsicModule.describe info.Module) info.Operation
                 let ctx = mkContext node.Range Types.unitType graph.Platform hofName node.Id
 
-                match applyIntrinsicRecipe graph ctx info argNodeIds node.Type with
+                match applyIntrinsicRecipe graph node ctx info argNodeIds node.Type with
                 | Some result ->
+                    let result = if info.Module = IntrinsicModule.Seq then SeqRecipes.bindSourceOccurrence node result else result
                     toRecipeResult node.Id hofName [] result
                 | None ->
                     let argTypes =

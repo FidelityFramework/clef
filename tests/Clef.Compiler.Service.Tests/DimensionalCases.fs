@@ -494,16 +494,29 @@ let main _ = true
               "missing epoch separator", role, malformed ("decl_" + alphabet + "!7_41/0") ]
         for label, candidateRole, (subject, name) in refusals do
             if (read candidateRole name subject).IsSome then failwithf "Unexpected common source claim for %s" label
-        let generatedKeys = instances |> Set.toList |> List.collect (fun declaration ->
-            for node in subtree declaration do
-                if node.Metadata.ContainsKey "Source.ObligationSite" || node.Metadata.ContainsKey "Source.DeclarationIncarnation" then
-                    failwithf "Generated node %A retained source declaration or occurrence identity" node.Id
-                for role in ["numeric-carrier-coverage"; "numeric-operation-coverage"] do
-                    if (Clef.Compiler.Baker.Ingredients.Obligations.sourceClaimId role node).IsSome then
-                        failwith "A generated specialization subtree borrowed its template's claim identity"
-            let parameter, operation = sites declaration
-            [ claim (sprintf "numeric_carrier_%d" (NodeId.value parameter.Id)) "numeric-carrier-coverage" parameter
-              claim (sprintf "numeric_operation_%d_0" (NodeId.value operation.Id)) "numeric-operation-proof" operation ])
+        let pendingCarrierProof (current: SemanticGraph) subject =
+            current.Edges |> List.choose (fun edge ->
+                match edge.Class, edge.Role, edge.Ordinal, edge.Sources, current.Nodes.TryFind edge.Target with
+                | EdgeClass.Obligation, EdgeRole.Constrains, 0, [site; _], Some { Kind = SemanticKind.Obligation info }
+                    when site = subject && info.Kind = "numeric-carrier-coverage" ->
+                    match info.Body with
+                    | ObligationBody.Pending _ -> Some (info, edge)
+                    | _ -> None
+                | _ -> None)
+            |> List.exactlyOne
+        let generated =
+            instances |> Set.toList |> List.map (fun declaration ->
+                for node in subtree declaration do
+                    if node.Metadata.ContainsKey "Source.ObligationSite" || node.Metadata.ContainsKey "Source.DeclarationIncarnation" then
+                        failwithf "Generated node %A retained source declaration or occurrence identity" node.Id
+                    for role in ["numeric-carrier-coverage"; "numeric-operation-coverage"] do
+                        if (Clef.Compiler.Baker.Ingredients.Obligations.sourceClaimId role node).IsSome then
+                            failwith "A generated specialization subtree borrowed its template's claim identity"
+                sites declaration)
+        let generatedKeys =
+            generated |> List.collect (fun (parameter, operation) ->
+                let info, _ = pendingCarrierProof graph parameter.Id
+                [ info.Id; claim (sprintf "numeric_operation_%d_0" (NodeId.value operation.Id)) "numeric-operation-proof" operation ])
         let selectedKeys = templateKeys @ generatedKeys
         if (List.distinct selectedKeys).Length <> 6 then
             failwithf "Template or clone carrier/operation identities collide: %A" selectedKeys
@@ -518,6 +531,46 @@ let main _ = true
             failwithf "Numeric specialization claims are absent or collide: %A" claims
         if not (Clef.Compiler.Baker.Recipes.NumericCarrierRecipes.completeness graph).IsEmpty then
             failwith "Source template and generated specialization census disagree"
+
+        let moved, peer =
+            match generated |> List.map fst |> List.sortBy _.Id with
+            | [moved; peer] when moved.IsReachable && peer.IsReachable -> moved, peer
+            | _ -> failwith "Expected two reached specialized parameters"
+        let allIds = graph.Nodes.Keys |> Set.ofSeq
+        let alignment = allIds |> Seq.map (fun id -> id, id) |> Map.ofSeq
+        let remapped, plan =
+            match reconcileCheckedPhysical graph alignment (Set.remove moved.Id allIds) graph with
+            | Result.Ok pair -> pair
+            | Result.Error reason -> failwithf "Checked specialized carrier remap refused: %A" reason
+        let transport id = plan.NodeRemap[id]
+        if not (moved.Id < peer.Id && transport peer.Id = peer.Id && transport moved.Id > peer.Id) then
+            failwithf "Specialized carrier remap did not reverse the selected parameter order: %A -> %A" moved.Id (transport moved.Id)
+        if generated |> List.exists (fun (_, operation) -> transport operation.Id <> operation.Id) then
+            failwith "A numeric operation moved during the carrier-only remap control"
+        let failures = Clef.Compiler.Baker.Recipes.NumericCarrierRecipes.completeness remapped
+        if not failures.IsEmpty then failwithf "Remapped numeric carrier census refused: %A" failures
+
+        let checkClaim (site: SemanticNode) =
+            let oldInfo, oldEdge = pendingCarrierProof graph site.Id
+            let currentInfo, currentEdge = pendingCarrierProof remapped (transport site.Id)
+            let expected =
+                { oldEdge with Target = transport oldEdge.Target
+                               Sources = List.map transport oldEdge.Sources }
+            let edgeRow = Clef.Compiler.PSGSaturation.SemanticGraph.Reachability.shadowEdgeRow
+            if oldInfo <> currentInfo || edgeRow currentEdge <> edgeRow expected then
+                failwithf "Remap changed the carrier claim body, identity or ordered binding at %A" site.Id
+            currentInfo, currentEdge.Target
+        let movedInfo, movedClaim = checkClaim moved
+        let peerInfo, _ = checkClaim peer
+        if movedInfo.Id = peerInfo.Id then failwith "Distinct specialized parameters share a carrier claim"
+
+        let tampered = { remapped.Nodes[movedClaim] with Kind = SemanticKind.Obligation { movedInfo with Id = peerInfo.Id } }
+        let duplicated = { remapped with Nodes = remapped.Nodes.Add(movedClaim, tampered) }
+        let failures = Clef.Compiler.Baker.Recipes.NumericCarrierRecipes.completeness duplicated
+        let refusal site key = site, "Numeric obligation completeness: missing or duplicate claim " + key
+        if not (List.contains (refusal (transport moved.Id) movedInfo.Id) failures &&
+                List.contains (refusal (transport peer.Id) peerInfo.Id) failures) then
+            failwithf "Duplicate carrier identity did not refuse both exact subjects: %A" failures
 
     "measured real literals retain exact source points beside their numeric carrier", fun () ->
         let result = check "let distance = 12.0<m>\nlet elapsed = 3.0<s>\n"

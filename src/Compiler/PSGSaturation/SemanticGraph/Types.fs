@@ -3445,6 +3445,63 @@ module SchemeMetadata =
     /// Definition/ImplementationDeclaration, its identities are not remapped.
     [<Literal>]
     let Specialization = "Scheme.Specialization"
+    /// Live specialized occurrence identity, independent of the historical trace.
+    [<Literal>]
+    let SpecializationSite = "Source.SpecializationObligationSite"
+
+    /// Validate a source stamp and return its address without the lifetime fields.
+    let checkedSourceAddress (site: string) =
+        let size = String.length site
+        let digit c = c >= '0' && c <= '9'
+        let lowerHex c = digit c || (c >= 'a' && c <= 'f')
+        let upperHex c = digit c || (c >= 'A' && c <= 'F')
+        let rec scan (accepts: char -> bool) index =
+            if index < size && accepts site[index] then scan accepts (index + 1) else index
+        let canonicalNumber first last =
+            last > first && (last = first + 1 || site[first] <> '0')
+        let rec occurrenceSuffix index =
+            if index = size then true
+            elif site[index] <> '/' then false
+            else
+                let last = scan digit (index + 1)
+                canonicalNumber (index + 1) last && occurrenceSuffix last
+        if size <= 40 || site[..4] <> "decl_" || site[37] <> '_' ||
+           not (String.forall lowerHex site[5..36]) then None
+        else
+            let birthEnd = scan digit 38
+            if not (canonicalNumber 38 birthEnd) || birthEnd = size || site[birthEnd] <> '_' then None
+            else
+                let address = birthEnd + 1
+                let addressEnd = scan upperHex address
+                if addressEnd = address || (addressEnd - address) % 2 <> 0 || not (occurrenceSuffix addressEnd) then None
+                else Some site[address..]
+
+    /// Current graph attachment for the specialization stamp.
+    [<Literal>]
+    let SpecializationSiteOwner = "Source.SpecializationObligationOwner"
+
+    let trySpecializationSite (occurrence: NodeId) (metadata: Map<string, MetadataValue>) =
+        match metadata.TryFind Specialization, metadata.TryFind SpecializationSite, metadata.TryFind SpecializationSiteOwner with
+        | Some (MetadataValue.Specialization _), Some (MetadataValue.StringList (origin :: key :: rest)), Some (MetadataValue.NodeId owner)
+            when owner = occurrence -> Some (origin :: key :: rest)
+        | _ -> None
+
+    let bindSpecializationSite occurrence path metadata =
+        metadata
+        |> Map.add SpecializationSite (MetadataValue.StringList path)
+        |> Map.add SpecializationSiteOwner (MetadataValue.NodeId occurrence)
+
+    /// A derived operation has a separate site under its checked producer.
+    let deriveSpecializationSite role source target metadata =
+        let derived =
+            metadata
+            |> Map.remove "Source.ObligationSite"
+            |> Map.remove "Source.DeclarationIncarnation"
+            |> Map.remove SpecializationSite
+            |> Map.remove SpecializationSiteOwner
+        match trySpecializationSite source metadata with
+        | Some path -> bindSpecializationSite target (path @ ["derived:" + role]) derived
+        | None -> derived
 
     /// This node is retained solely for historical correspondence after its
     /// executable membership was replaced. Its Children no longer establish

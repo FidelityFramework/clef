@@ -71,9 +71,53 @@ let write frame slot value = create (SemanticKind.FrameWrite(frame, slot, value)
 
 let block actions ty = create (SemanticKind.Sequential actions) ty actions
 
-let dispatch selector cases otherwise =
-    create (SemanticKind.ContinuationDispatch(selector, cases, otherwise)) Types.unitType
-        (selector :: (cases |> List.map snd) @ [otherwise])
+[<RequireQualifiedAccess>]
+type internal IndexDispatchRole =
+    | SequenceAction
+    | SequenceResume
+    | AsyncResume
+
+let internal sequenceMachine = "Seq.resume"
+let internal asyncMachine = "Async.frame"
+
+let internal indexDispatchRoleName = function
+    | IndexDispatchRole.SequenceAction -> "sequence-action"
+    | IndexDispatchRole.SequenceResume -> "sequence-resume"
+    | IndexDispatchRole.AsyncResume -> "async-resume"
+
+let private sourceKey role = "Continuation.IndexSource/" + indexDispatchRoleName role
+
+let private producingMachine = function
+    | IndexDispatchRole.AsyncResume -> asyncMachine
+    | IndexDispatchRole.SequenceAction | IndexDispatchRole.SequenceResume -> sequenceMachine
+
+/// Ordered producer provenance: the checked source occurrence, then its callable.
+let internal indexDispatchSource (node: SemanticNode) =
+    let producer =
+        match node.Metadata.TryFind ElaborationMetadata.For with
+        | Some (MetadataValue.String owner) -> Some owner
+        | _ -> None
+    [IndexDispatchRole.SequenceAction; IndexDispatchRole.SequenceResume; IndexDispatchRole.AsyncResume]
+    |> List.choose (fun role -> node.Metadata.TryFind (sourceKey role) |> Option.map (fun value -> role, value))
+    |> function
+    | [role, MetadataValue.NodeIdList [origin; callable]]
+        when origin <> callable && producer = Some (producingMachine role) ->
+        Ok (Some (role, origin, callable))
+    | [] ->
+        match producer with
+        | Some owner when owner = sequenceMachine || owner = asyncMachine -> Error ()
+        | _ -> Ok None
+    | _ -> Error ()
+
+let internal dispatch role origin callable selector cases otherwise =
+    saturation {
+        let! state = getUserState
+        let children = selector :: (cases |> List.map snd) @ [otherwise]
+        let node = mkNode state (SemanticKind.ContinuationDispatch(selector, cases, otherwise)) Types.unitType children
+        let source = MetadataValue.NodeIdList [origin; callable]
+        do! emit { node with Metadata = node.Metadata.Add(sourceKey role, source) }
+        return node.Id
+    }
 
 let rec collect make = function
     | [] -> saturation { return [] }

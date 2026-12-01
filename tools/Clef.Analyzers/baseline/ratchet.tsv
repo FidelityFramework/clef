@@ -357,7 +357,7 @@ PSGSaturation/SemanticGraph/Escape.fs	AXC011	27
 PSGSaturation/SemanticGraph/FiniteCellRanges.fs	AXC002	31
 PSGSaturation/SemanticGraph/FiniteCellRanges.fs	AXC003	2
 PSGSaturation/SemanticGraph/FiniteCellRanges.fs	AXC008	5
-PSGSaturation/SemanticGraph/FiniteCellRanges.fs	AXC011	11
+PSGSaturation/SemanticGraph/FiniteCellRanges.fs	AXC011	9
 PSGSaturation/SemanticGraph/FunctionPointers.fs	AXC011	3
 PSGSaturation/SemanticGraph/LazyEffectRanges.fs	AXC002	5
 PSGSaturation/SemanticGraph/LazyEffectRanges.fs	AXC003	2

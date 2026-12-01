@@ -36,10 +36,13 @@ let core = { Widths = [| { Name = "Pointer"; Bits = 64 }; { Name = "Register"; B
 let description = { Id = "sequence-program"; Core = Some core; Spaces = [| image; state |]; ProgramLifetime = Some { Immutable = "image"; Mutable = Some "state" } }
 [<Measure>] type m
 """
-    let check body =
+    let checkResult body =
         let source = header + body
         let input = match parseStringWithDefaults source file with ParseSuccess input -> input | ParseError errors -> failwithf "%A" errors
-        let result = checkParsedInputsWithPlatform [input] (Some context)
+        checkParsedInputsWithPlatform [input] (Some context)
+
+    let check body =
+        let result = checkResult body
         Assert.Empty(result.Diagnostics |> List.filter (fun diagnostic -> Diagnostic.effectiveSeverity diagnostic = NativeDiagnosticSeverity.Error))
         result.Graph
 
@@ -75,7 +78,7 @@ type SequenceProgramCases() =
         let counters = graph.Nodes.Values |> Seq.filter (fun node ->
             node.IsReachable && match node.Kind with SemanticKind.Binding("__continuation_pc", true, _, _) -> true | _ -> false) |> Seq.toList
         Assert.Equal(2, counters.Length)
-        for counter in counters do
+        let checkedTransport (counter: SemanticNode) =
             let sites = graph.Nodes.Values |> Seq.filter (fun node ->
                 node.IsReachable && (node.Id = counter.Id || match node.Kind with SemanticKind.VarRef(_, Some binding) -> binding = counter.Id | _ -> false))
             for node in sites do
@@ -93,6 +96,79 @@ type SequenceProgramCases() =
             Assert.Equal(64, transport.PointerBits)
             Assert.Contains(transport.PointerDeclaration, transport.Participants)
             Assert.Equal(numeric.Values[transport.Operand], transport.Carrier)
+            transport
+
+        let selected, held =
+            match counters |> List.map checkedTransport |> List.sortBy _.Site with
+            | [selected; held] -> selected, held
+            | _ -> failwith "Expected two source-derived dispatch transports"
+        let allIds = graph.Nodes.Keys |> Set.ofSeq
+        let alignment = allIds |> Seq.map (fun id -> id, id) |> Map.ofSeq
+        let remapped, plan =
+            match DimensionalCases.reconcileCheckedPhysical graph alignment (Set.remove selected.Site allIds) graph with
+            | Result.Ok pair -> pair
+            | Result.Error reason -> failwithf "Checked source dispatch remap refused: %A" reason
+        let remap id = plan.NodeRemap[id]
+        Assert.True(selected.Site < held.Site && remap selected.Site > held.Site)
+        let heldIds = Set.remove selected.Site allIds
+        Assert.True(heldIds |> Set.forall (fun id -> remap id = id))
+
+        let failures = Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.completeness remapped
+        if not failures.IsEmpty then failwithf "Remapped index census refused: %A" failures
+        let current =
+            Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project remapped
+            |> Result.defaultWith (fun failures -> failwithf "Remapped index publication refused: %A" failures)
+
+        let claim (input: SemanticGraph) id =
+            match input.Nodes[id].Kind with
+            | SemanticKind.Obligation ({ Kind = "numeric-index-coverage" } as info) -> info
+            | _ -> failwithf "Expected the dispatch index proof citizen at %A" id
+        let checkIdentity (previous: NumericIndexTransport) =
+            let carrier = previous.Carrier
+            let expected =
+                { previous with
+                    Site = remap previous.Site
+                    Operand = remap previous.Operand
+                    Carrier =
+                        { carrier with Site = remap carrier.Site
+                                       Declaration = Option.map remap carrier.Declaration
+                                       Participants = Set.map remap carrier.Participants
+                                       Obligations = List.map remap carrier.Obligations }
+                    PointerDeclaration = remap previous.PointerDeclaration
+                    Obligation = remap previous.Obligation
+                    Participants = Set.map remap previous.Participants }
+            let actual = current.IndexTransports[expected.Site]
+            Assert.Equal(expected, actual)
+            let info = claim remapped actual.Obligation
+            Assert.Equal(claim graph previous.Obligation, info)
+            Assert.Equal(Some info.Body, Clef.Compiler.Baker.Ingredients.NumericValues.indexBody expected)
+            let rows = remapped.Edges |> List.filter (fun edge ->
+                match edge.Role with
+                | EdgeRole.NumericIndexTransport _ -> edge.Target = expected.Site
+                | EdgeRole.Constrains | EdgeRole.EnrichedWith -> edge.Target = expected.Obligation
+                | _ -> false)
+            // This producer owns a participant set for these three rows.
+            let indexRows = Clef.Compiler.Baker.Ingredients.NumericValues.indexRows expected
+            Assert.True(Clef.Compiler.Baker.Ingredients.NumericValues.sameRows indexRows rows)
+            actual, info
+
+        let moved, movedClaim = checkIdentity selected
+        let peer, peerClaim = checkIdentity held
+        Assert.NotEqual(movedClaim.Id, peerClaim.Id)
+        Assert.NotEqual(sprintf "numeric_index_%d" (NodeId.value selected.Site), movedClaim.Id)
+        let proof = remapped.Nodes[moved.Obligation]
+        let mislabeled = { proof with Kind = SemanticKind.Obligation { movedClaim with Id = peerClaim.Id } }
+        let duplicated = { remapped with Nodes = remapped.Nodes.Add(proof.Id, mislabeled) }
+        match Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project duplicated with
+        | Result.Ok _ -> failwith "A borrowed dispatch index claim identity escaped publication"
+        | Result.Error failures ->
+            let requireRefusal site id =
+                Assert.Contains<WitnessProjectionFailure>(failures, fun (failure: WitnessProjectionFailure) ->
+                    failure.Kind = WitnessProjectionFailureKind.Settlement &&
+                    failure.Occurrence = Some site &&
+                    failure.Reason = "Numeric obligation completeness: missing or duplicate claim " + id)
+            requireRefusal moved.Site movedClaim.Id
+            requireRefusal peer.Site peerClaim.Id
 
     [<Fact>]
     member _.``Program aliases retain one template while independent values retain distinct allocations``() =
@@ -314,6 +390,31 @@ let main _ =
 
 [<Trait("Category", "Compiler.Service"); Trait("Subcategory", "SequenceNumericFreshness")>]
 type SequenceNumericPublicationCases() =
+    [<Fact>]
+    member _.FixedSequenceLengthRetainsItsCheckedFiniteEnclosure() =
+        let result = SequenceProgramFixture.checkResult """
+let observed = Seq.length (seq { yield 1; yield 2 })
+[<EntryPoint>]
+let main _ = if observed = 2 then 0 else 1
+"""
+        let graph = result.Graph
+        let bound =
+            Clef.Compiler.PSGSaturation.SemanticGraph.FiniteCellRanges.recognize graph
+            |> Assert.Single
+        let cell = graph.Nodes[bound.Cell]
+        Assert.True(cell.IsReachable)
+        Assert.Equal(Some (ValueRange.Bounded (0I, 2I)), cell.ValueRange)
+        let claim =
+            graph.Nodes.Values
+            |> Seq.choose (fun node ->
+                match node.Kind with
+                | SemanticKind.Obligation info when info.Kind = "finite-cell-effects" -> Some info
+                | _ -> None)
+            |> Assert.Single
+        Assert.DoesNotMatch(@"^finite_cell_\d+$", claim.Id)
+        Assert.True(Clef.Compiler.PSGSaturation.SemanticGraph.FiniteCellRanges.evidenceCurrent graph)
+        SequenceNumericFreshnessFixture.admitted graph
+
     [<Theory>]
     [<InlineData("product")>]
     [<InlineData("evaluation")>]

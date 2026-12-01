@@ -61,6 +61,39 @@ let private runSaturation (ctx: Context) (parser: SaturationParser<NodeId>) : Re
     | NoMatch reason ->
         mkFailedResult ctx.InspiringNode ("Saturation failed: " + reason)
 
+let private bindCheckedOccurrence role (source: SemanticNode) (owner: SemanticNode) =
+    let metadata =
+        match source.Metadata.TryFind SchemeMetadata.Specialization,
+              source.Metadata.TryFind SchemeMetadata.SpecializationSite,
+              source.Metadata.TryFind SchemeMetadata.SpecializationSiteOwner with
+        | None, None, None ->
+            match source.Metadata.TryFind "Source.ObligationSite" with
+            | Some (MetadataValue.String site as stamp) when (SchemeMetadata.checkedSourceAddress site).IsSome ->
+                Map.add "Source.ObligationSite" stamp owner.Metadata
+            | _ -> owner.Metadata
+        | Some trace, _, _ ->
+            let derived = SchemeMetadata.deriveSpecializationSite role source.Id owner.Id source.Metadata
+            match SchemeMetadata.trySpecializationSite owner.Id derived with
+            | Some site ->
+                owner.Metadata |> Map.add SchemeMetadata.Specialization trace |> SchemeMetadata.bindSpecializationSite owner.Id site
+            | None -> owner.Metadata
+        | _ -> owner.Metadata
+    { owner with Metadata = metadata }
+
+/// Associate a unique constructed sequence with its checked forming occurrence.
+let internal bindSourceOccurrence (source: SemanticNode) (result: Result) =
+    let sequences =
+        result.NewNodes |> List.filter (fun node ->
+            match node.Kind with SemanticKind.SeqExpr _ -> true | _ -> false)
+    match sequences with
+    | [owner] ->
+        let nodes =
+            result.NewNodes
+            |> List.map (fun node ->
+                if node.Id = owner.Id then bindCheckedOccurrence "sequence-producer" source node else node)
+        { result with NewNodes = nodes }
+    | _ -> result
+
 /// A consumer that reads its first element requires its first pull to succeed:
 /// `current` after an unsuccessful pull has no value. That pull's result is the
 /// source requirement, never a discarded value.
@@ -77,6 +110,7 @@ let private requireFirstPull (operation: string) (pulled: NodeId) : SaturationPa
 
 /// Generate an enumerator-based iteration over a seq.
 let private seqFoldLeft
+    (bindAccumulator: SemanticNode -> SemanticNode)
     (initialAcc: SaturationParser<NodeId>)
     (combine: NodeId -> NodeId -> SaturationParser<NodeId>)
     (inputSeqId: NodeId)
@@ -89,6 +123,12 @@ let private seqFoldLeft
         let name = sprintf "__seq_accumulator_%d" expansion
         let! initial = initialAcc
         let! accumulator = Continuations.mutableBinding name initial accType
+        // Preserve the checked occurrence on the exact state cell of this fold.
+        do! updateUserState (fun state ->
+            { state with
+                EmittedNodes =
+                    state.EmittedNodes |> List.map (fun node ->
+                        if node.Id = accumulator then bindAccumulator node else node) })
         let! loop = Sequences.iterate inputSeqId elemType (fun current -> saturation {
             let! previous = varRef name (Some accumulator) accType
             let! updated = combine previous current
@@ -251,7 +291,7 @@ let seqToListRecipe
 
     saturation {
         let! reversedList =
-            seqFoldLeft (emptyList elemType) consToAcc inputSeqId elemType listType
+            seqFoldLeft id (emptyList elemType) consToAcc inputSeqId elemType listType
 
         // Reverse the accumulated list
         let revInfo = {
@@ -285,7 +325,7 @@ let private seqToArrayRecipe
     saturation {
         // First convert to list
         let! listId =
-            seqFoldLeft (emptyList elemType) consToAcc inputSeqId elemType listType
+            seqFoldLeft id (emptyList elemType) consToAcc inputSeqId elemType listType
 
         // Reverse the list
         let revInfo = {
@@ -315,6 +355,7 @@ let private seqToArrayRecipe
 //=============================================================================
 
 let private seqFoldRecipe
+    bindAccumulator
     (folderNodeId: NodeId)
     (stateNodeId: NodeId)
     (inputSeqId: NodeId)
@@ -326,7 +367,7 @@ let private seqFoldRecipe
     consumer [folderNodeId, folderType; stateNodeId, stateType; inputSeqId, NativeType.TSeq elemType] stateType (fun operands ->
         match operands with
         | [folder; initial; input] ->
-            seqFoldLeft (preturn initial) (fun accumulator current -> app2 folder accumulator current stateType) input elemType stateType
+            seqFoldLeft bindAccumulator (preturn initial) (fun accumulator current -> app2 folder accumulator current stateType) input elemType stateType
         | operands -> fail (XParsec.ErrorType.Message (sprintf "Baker Seq recipe did not settle its operand snapshots: Sequence fold requires its folder, initial state and input, got %d" (List.length operands))))
 
 let private seqIterRecipe action input elementType =
@@ -357,11 +398,12 @@ let private seqForallRecipe predicate input elementType =
 //=============================================================================
 
 let private seqLengthRecipe
+    bindAccumulator
     (inputSeqId: NodeId)
     (elemType: NativeType)
     : SaturationParser<NodeId> =
 
-    seqFoldLeft
+    seqFoldLeft bindAccumulator
         (intLit 0)
         (fun accId _elemId ->
             saturation {
@@ -865,6 +907,7 @@ let private seqMaxByRecipe
 /// Direct applications and retained operations compose the same body in one
 /// saturation firing; a residual must not leave a fresh Seq HOF for Alex.
 let private operationRecipe
+    bindAccumulator
     (operation: string)
     (args: NodeId list)
     (elemType: NativeType)
@@ -902,7 +945,7 @@ let private operationRecipe
         Some (seqToArrayRecipe xs elemType)
 
     | "fold", [folder; state; xs] ->
-        stateType |> Option.map (fun stTy -> seqFoldRecipe folder state xs elemType stTy)
+        stateType |> Option.map (fun stTy -> seqFoldRecipe bindAccumulator folder state xs elemType stTy)
 
     | "exists", [predicate; xs] ->
         Some (seqExistsRecipe predicate xs elemType)
@@ -911,7 +954,7 @@ let private operationRecipe
         Some (seqForallRecipe predicate xs elemType)
 
     | "length", [xs] ->
-        Some (seqLengthRecipe xs elemType)
+        Some (seqLengthRecipe bindAccumulator xs elemType)
 
     | "isEmpty", [xs] ->
         Some (seqIsEmptyRecipe xs elemType)
@@ -944,9 +987,15 @@ let private operationRecipe
     | _ -> None
 
 /// Existing fully supplied forms keep their operation-specific ingredients.
-let tryDecompose ctx operation args elemType outputElemType stateType enclosingFunction : Result option =
-    operationRecipe operation args elemType outputElemType stateType enclosingFunction
+let private decompose bindAccumulator ctx operation args elemType outputElemType stateType enclosingFunction : Result option =
+    operationRecipe bindAccumulator operation args elemType outputElemType stateType enclosingFunction
     |> Option.map (runSaturation ctx)
+
+let tryDecompose ctx operation args elemType outputElemType stateType enclosingFunction =
+    decompose id ctx operation args elemType outputElemType stateType enclosingFunction
+
+let internal tryDecomposeAt source =
+    decompose (bindCheckedOccurrence "sequence-fold-accumulator" source)
 
 /// These are source operation boundaries, not the length of a callable type.
 /// In particular a fold state or a mapped element may itself be a function.
@@ -984,8 +1033,8 @@ let private operationShape operation functionType =
 
 /// The completed frontier composes the operation body; a body the recipe
 /// cannot construct from the checked shape is a failure, never an empty value.
-let private settledOperation (ctx: Context) operation arguments elemType outputElemType stateType enclosing =
-    match operationRecipe operation arguments elemType outputElemType stateType enclosing with
+let private settledOperation bindAccumulator (ctx: Context) operation arguments elemType outputElemType stateType enclosing =
+    match operationRecipe bindAccumulator operation arguments elemType outputElemType stateType enclosing with
     | Some recipe -> recipe
     | None ->
         let outStr = outputElemType |> Option.map formatType |> Option.defaultValue "None"
@@ -995,7 +1044,7 @@ let private settledOperation (ctx: Context) operation arguments elemType outputE
 /// Snapshot supplied values at each formation frontier. Later invocations use
 /// local capture references, never replay the original supplied expressions.
 /// One parameter per closure preserves both retained fold frontiers.
-let rec private partialRecipe (ctx: Context) operation supplied parameters elemType outputElemType stateType resultType enclosing =
+let rec private partialRecipe bindAccumulator (ctx: Context) operation supplied parameters elemType outputElemType stateType resultType enclosing =
     saturation {
         let! snapshots =
             supplied |> List.mapi (fun index (value, valueType) -> saturation {
@@ -1009,27 +1058,29 @@ let rec private partialRecipe (ctx: Context) operation supplied parameters elemT
             let body arguments captures =
                 let suppliedValues = List.zip captures (List.map snd supplied) @ List.zip arguments [parameterType]
                 if List.isEmpty remaining then
-                    settledOperation ctx operation (List.map fst suppliedValues) elemType outputElemType stateType enclosing
+                    settledOperation bindAccumulator ctx operation (List.map fst suppliedValues) elemType outputElemType stateType enclosing
                 else
-                    partialRecipe ctx operation suppliedValues remaining elemType outputElemType stateType resultType enclosing
+                    partialRecipe bindAccumulator ctx operation suppliedValues remaining elemType outputElemType stateType resultType enclosing
             let! value = closure [(name, parameterType)] (List.map snd snapshots) enclosing body residualType
             if List.isEmpty snapshots then return value
             else return! evaluateBefore (List.map fst snapshots) value (NativeType.TFun (parameterType, residualType))
         | [] ->
-            return! settledOperation ctx operation (List.map fst supplied) elemType outputElemType stateType enclosing
+            return! settledOperation bindAccumulator ctx operation (List.map fst supplied) elemType outputElemType stateType enclosing
     }
 
 /// Partial applications retain checked operand values and a typed next frontier.
-let tryDecomposePartial ctx operation supplied residualType enclosing : Result option =
+let internal tryDecomposePartial source ctx operation supplied residualType enclosing : Result option =
+    let bindAccumulator = bindCheckedOccurrence "sequence-fold-accumulator" source
     let functionType = List.foldBack (fun (_, ty) result -> NativeType.TFun (ty, result)) supplied residualType
     operationShape operation functionType |> Option.bind (fun (parameters, elemType, outputElemType, stateType, resultType) ->
         if List.isEmpty supplied || supplied.Length >= parameters.Length then None
         else
-            partialRecipe ctx operation supplied (List.skip supplied.Length parameters) elemType outputElemType stateType resultType enclosing
+            partialRecipe bindAccumulator ctx operation supplied (List.skip supplied.Length parameters) elemType outputElemType stateType resultType enclosing
             |> runSaturation ctx |> Some)
 
 /// Bare operation values share the same staged construction as stored partials.
-let tryReifyValue ctx operation functionType enclosing : Result option =
+let internal tryReifyValue source ctx operation functionType enclosing : Result option =
+    let bindAccumulator = bindCheckedOccurrence "sequence-fold-accumulator" source
     operationShape operation functionType |> Option.map (fun (parameters, elemType, outputElemType, stateType, resultType) ->
-        partialRecipe ctx operation [] parameters elemType outputElemType stateType resultType enclosing
+        partialRecipe bindAccumulator ctx operation [] parameters elemType outputElemType stateType resultType enclosing
         |> runSaturation ctx)

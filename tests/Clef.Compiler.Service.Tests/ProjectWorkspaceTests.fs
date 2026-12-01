@@ -183,6 +183,178 @@ type ProjectWorkspaceCollection() = class end
 [<Collection("ProjectWorkspace"); Trait("Category", "Compiler.Service"); Trait("Subcategory", "ProjectWorkspace")>]
 type ProjectWorkspaceTests() =
     [<Fact>]
+    member _.``Specialized integer carrier evidence publishes exact current source claims``() =
+        let mode = Environment.GetEnvironmentVariable "CLEF_TEST_SETTLED_CARRIER_MODE" |> Option.ofObj
+        let evidence = Environment.GetEnvironmentVariable "CLEF_TEST_SETTLED_CARRIER_EVIDENCE" |> Option.ofObj
+        let hash (bytes: byte array) = System.Security.Cryptography.SHA256.HashData bytes |> Convert.ToHexString
+        let publish (project: ProjectCheckResult) =
+            Assert.False(ProjectChecker.hasErrors project, String.concat "\n" (ProjectChecker.getErrorMessages project))
+            ProjectChecker.publish project |> WorkspaceCases.need
+        let read checkReversedIncidence (project: ProjectCheckResult) =
+            let graph = project.CheckResult.Graph
+            let numeric = Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project graph |> WorkspaceCases.need
+            let revision = publish project
+            let plan = graph.Codata.Value.ProofDispatch |> Option.get
+            Assert.True(Clef.Compiler.Baker.Recipes.ProofDispatchRecipes.matchesInventory graph plan)
+            Assert.Equal<string>(WorkspaceCases.need plan.Query, revision.ObligationQuery)
+            let nodeId = Clef.Compiler.Baker.Ingredients.PublishedFactRows.nodeId
+            let obligation = Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo
+            let sourcePlatform = Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.read graph
+            Assert.Empty sourcePlatform.Findings
+            let core = sourcePlatform.Platform |> Option.bind _.Core |> Option.get
+            let octet = core.Representations |> List.filter (fun declaration -> declaration.Representation.Name = "octet") |> Assert.Single
+            let domain = graph.Edges |> List.choose (fun edge -> match edge.Role with EdgeRole.NumericDomain _ -> Some edge.Target | _ -> None) |> Assert.Single
+            let addresses, _, _ =
+                Clef.Compiler.PSGSaturation.SemanticGraph.WitnessSegmentation.canonicalAddresses graph
+                    sourcePlatform |> WorkspaceCases.need
+            let encode = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessSegmentation.encoder addresses
+            let normalize = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessSegmentation.normalizeMetadataValue
+            let sites =
+                graph.Nodes.Values
+                |> Seq.choose (fun node ->
+                    match node.Kind, node.Metadata.TryFind SchemeMetadata.SpecializationSite with
+                    | SemanticKind.Lambda(formals, _, _, _, _), Some (MetadataValue.StringList _) when node.IsReachable ->
+                        formals |> List.tryPick (fun (name, _, id) -> if name = "x" then Some id else None)
+                    | _ -> None)
+                |> Set.ofSeq |> Set.toList
+            Assert.Equal(2, sites.Length)
+            let checkSite site =
+                let node = graph.Nodes[site]
+                Assert.True(node.IsReachable)
+                let carrier = numeric.Values[site]
+                let published = revision.Emission.Numeric.Values[nodeId site]
+                let claimId = Assert.Single carrier.Obligations
+                Assert.Equal(nodeId claimId, Assert.Single published.Obligations)
+                let point =
+                    match carrier.Range with
+                    | ValueRange.Bounded(lo, hi) when lo = hi -> lo
+                    | range -> failwithf "A specialized formal lacks its closed invocation point: %A" range
+                Assert.Equal(Fidelity.PSG.SettledSlot.Integer(8, Some "octet"), published.Slot)
+                Assert.Equal(Fidelity.PSG.ValueRange.Bounded(point, point), published.Range)
+                let raw = node.Metadata[SchemeMetadata.SpecializationSite]
+                let sourceGroups = [Set.toList carrier.Participants]
+                Assert.Equal(Some octet.Node, carrier.Declaration)
+                Assert.Equal(Some octet.Representation, carrier.Representation)
+                let roleParticipants = site, domain, octet.Node
+                let expectedParticipants = kindEdges site node.Kind |> List.collect _.Sources |> List.append [site; domain; octet.Node] |> Set.ofList
+                Assert.Equal<Set<NodeId>>(expectedParticipants, carrier.Participants)
+                let info =
+                    match graph.Nodes[claimId].Kind with
+                    | SemanticKind.Obligation claim -> claim
+                    | kind -> failwithf "Expected a current carrier obligation, got %A" kind
+                Assert.Equal("numeric-carrier-coverage", info.Kind)
+                Assert.StartsWith("claim_", info.Id)
+                Assert.Equal(ObligationBody.IntegerRepresentationCoverage(point, point, 0I, 255I), info.Body)
+                Assert.Equal(obligation info, revision.CurrentClaims[nodeId claimId])
+                Assert.Contains((claimId, info), plan.Required)
+                let edge = plan.Constrains |> List.filter (fun edge -> edge.Target = claimId) |> Assert.Single
+                Assert.Equal(EdgeClass.Obligation, edge.Class)
+                Assert.Equal(EdgeRole.Constrains, edge.Role)
+                Assert.Equal(0, edge.Ordinal)
+                Assert.Equal<NodeId list list>(sourceGroups, [edge.Sources])
+                Assert.Equal<NodeId list list>(sourceGroups, plan.SourceGroups[claimId])
+                Assert.Equal<Fidelity.PSG.NodeId list list>(List.map (List.map nodeId) sourceGroups, revision.ObligationSources[nodeId claimId])
+                let current = sprintf "%A" (site, claimId, raw, info, roleParticipants, edge.Class, edge.Role, edge.Ordinal, edge.Sources)
+                let canonical =
+                    encode (box (site, claimId, roleParticipants, normalize raw, normalize (MetadataValue.String info.Id), carrier.SourceType,
+                                 carrier.Slot, carrier.Range, info.Statement, info, edge.Class, edge.Role, edge.Ordinal, edge.Sources,
+                                 plan.SourceGroups[claimId]))
+                point, info.Id, raw, canonical, current, claimId
+            let rows = sites |> List.map checkSite |> List.sortBy (fun (point, _, _, _, _, _) -> point)
+            Assert.Equal<bigint list>([3I; 7I], rows |> List.map (fun (point, _, _, _, _, _) -> point))
+            let bindings = rows |> List.map (fun (_, key, raw, _, _, _) -> key, raw)
+            Assert.Equal(2, bindings |> List.map fst |> Set.ofList |> Set.count)
+            Assert.Equal(2, bindings |> List.map (snd >> normalize) |> List.distinct |> List.length)
+            if checkReversedIncidence then
+                let _, _, _, _, _, claim = List.head rows
+                let edges =
+                    graph.Edges
+                    |> List.map (fun edge ->
+                        if edge.Target = claim && edge.Role = EdgeRole.Constrains then
+                            { edge with Sources = List.rev edge.Sources }
+                        else edge)
+                let changed = { graph with Edges = edges }
+                match Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project changed with
+                | Ok _ -> failwith "Numeric publication accepted reversed current carrier source incidence"
+                | Error failures ->
+                    let failure = Assert.Single failures
+                    Assert.Equal(Some domain, failure.Occurrence)
+                    Assert.Equal("NumericPublication: The numeric carrier, joint premises, rewrite record or checked coverage obligation is inconsistent.", failure.Reason)
+            let rows = rows |> List.map (fun (_, _, _, canonical, current, _) -> canonical, current)
+            bindings, rows, revision
+
+        let write stem (project: ProjectCheckResult) (_, rows, (revision: Fidelity.PSG.Revision)) =
+            File.WriteAllLines(stem + ".inputs", project.InputFiles |> List.map (fun (path, text) ->
+                hash (System.Text.Encoding.UTF8.GetBytes text) + "\t" + path))
+            File.WriteAllLines(stem + ".runtime",
+                [ typeof<ProjectWorkspaceTests>.Assembly; typeof<SemanticGraph>.Assembly
+                  typeof<Fidelity.PSG.Revision>.Assembly; typeof<int option>.Assembly ]
+                |> List.map (fun assembly -> hash (File.ReadAllBytes assembly.Location) + "\t" + assembly.Location))
+            File.WriteAllText(stem + ".pid", string Environment.ProcessId)
+            File.WriteAllText(stem + ".smt2", revision.ObligationQuery)
+            let limits : Fidelity.PSG.Binary.Limits =
+                { MaxBytes = 16 * 1024 * 1024; MaxCollectionLength = 100000; MaxDepth = 128
+                  MaxStringBytes = 4 * 1024 * 1024; MaxBigIntegerBytes = 4096; MaxValues = 2000000 }
+            File.WriteAllBytes(stem + ".fpsg", Fidelity.PSG.Binary.encode limits revision |> WorkspaceCases.need)
+            File.WriteAllLines(stem + ".bindings", rows |> List.map snd)
+            File.WriteAllLines(stem + ".canonical", rows |> List.map fst)
+
+        let warm root =
+            let files = new WorkspaceFiles(scratchRoot = root)
+            LibraryClaimCases.configurePlatform files |> ignore
+            let platform = Path.Combine(files.Directory, "Platform.clef")
+            File.WriteAllText(platform,
+                SourcePlatformFixture.authority.Replace("Representations = [| ",
+                    """Representations = [| { Name = "float64"; Capability = "native"; Family = "ieee"; Bits = 64; MinMagnitude = "-1.7976931348623157e308"; MaxMagnitude = "1.7976931348623157e308"; Boundary = "wrap" }; { Name = "int8"; Capability = "native"; Family = "int"; Bits = 8; MinMagnitude = "-128"; MaxMagnitude = "126"; Boundary = "wrap" }; """))
+            let manifest = "[package]\nname = \"App\"\n[compilation]\ntarget = \"cpu\"\n[build]\noutput_kind = \"executable\"\nsources = [\"App.clef\"]\n"
+            LibraryClaimCases.selectPlatform files manifest true
+            let source = """module Library
+let scale (x: int) tag = x * 2
+[<EntryPoint>]
+let main _ =
+    let firstValue = scale 3 true
+    let secondValue = scale 7 ()
+    if firstValue < secondValue then 0 else 1
+"""
+            let current = source + "// Checked source generation two.\n"
+            File.WriteAllText(files.Source, current)
+            let workspace = new ProjectWorkspace<ProjectCheckResult>(files.Project, id, PhaseConfig.defaultConfig, ProjectChecker.prepare)
+            try
+                let initial = workspace.CheckAsync(Map.ofList [files.Source, source]) |> WorkspaceCases.run |> WorkspaceCases.need
+                Assert.Equal(1L, workspace.Current.Value |> fst)
+                let next = workspace.CheckAsync Map.empty |> WorkspaceCases.run |> WorkspaceCases.need
+                Assert.Equal(2L, workspace.Current.Value |> fst)
+                let prior, final = read false initial, read true next
+                let priorBindings, _, _ = prior
+                let finalBindings, _, _ = final
+                Assert.Equal<(string * MetadataValue) list>(priorBindings, finalBindings)
+                Assert.Equal(current, next.InputFiles |> List.find (fst >> (=) files.Source) |> snd)
+                write (Path.Combine(root, "prior")) initial prior
+                write (Path.Combine(root, "warm")) next final
+                File.WriteAllText(Path.Combine(root, "cold.project"), files.Project)
+            finally WorkspaceCases.close workspace
+
+        let cold root project =
+            let result = ProjectChecker.checkProject project |> WorkspaceCases.need
+            write (Path.Combine(root, "cold")) result (read false result)
+
+        match mode, evidence with
+        | Some "warm", Some root -> warm root
+        | Some "cold", Some root ->
+            let project = Environment.GetEnvironmentVariable "CLEF_TEST_SETTLED_CARRIER_PROJECT" |> Option.ofObj |> Option.get
+            cold root project
+        | None, None ->
+            let scratch = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/scratch/clef-200"))
+            let root = Directory.CreateDirectory(Path.Combine(scratch, "settled-carrier-" + Guid.NewGuid().ToString("N"))).FullName
+            warm root
+            cold root (File.ReadAllText(Path.Combine(root, "cold.project")))
+            for suffix in [".inputs"; ".runtime"; ".canonical"] do
+                let warmBytes = File.ReadAllBytes(Path.Combine(root, "warm" + suffix))
+                let coldBytes = File.ReadAllBytes(Path.Combine(root, "cold" + suffix))
+                Assert.True((warmBytes = coldBytes), suffix + " mismatch. Evidence " + root)
+        | _ -> failwith "Carrier publication mode requires warm or cold with an explicit ignored evidence directory."
+
+    [<Fact>]
     member _.``Workspace scoped range follows the checked provider reference and matches cold``() =
         let projectKey = "CLEF_TEST_SCOPED_RANGE_COLD_PROJECT"
         let outputKey = "CLEF_TEST_SCOPED_RANGE_COLD_OUTPUT"

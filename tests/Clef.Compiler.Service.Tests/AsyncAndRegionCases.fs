@@ -1287,6 +1287,106 @@ let main _ =
         Assert.True(loops >= 2, "Each array iteration must be a loop over every element.")
         AsyncAndRegionFixture.wellFormed revision
 
+    [<Fact>]
+    member _.``Specialized scalar region exits keep distinct current carrier claims``() =
+        let source = """
+module SpecializedRegionExit
+
+let processInRegion tag : int =
+    let region = Region.create 4
+    let buffer = Region.alloc<int> region 100
+    buffer.[0] <- 42
+    let v = buffer.[0]
+    v
+
+[<EntryPoint>]
+let main _ =
+    processInRegion true
+"""
+        let result = AsyncAndRegionFixture.checkRaw "20_BasicRegion_specialized_exit" source
+        let graph = result.Graph
+        let releaseOf = Clef.Compiler.Nanopass.RegionReleaseConstruction.ScopeExitReleaseOf
+        let exitPath = Clef.Compiler.Nanopass.RegionReleaseConstruction.ScopeExitPath
+        let candidates =
+            graph.Nodes.Values
+            |> Seq.choose (fun release ->
+                match release.Kind, release.Metadata.TryFind exitPath, release.Metadata.TryFind releaseOf with
+                | SemanticKind.Application(intrinsic, [_]), Some (MetadataValue.NodeId site), Some (MetadataValue.NodeId creation)
+                    when release.IsReachable ->
+                    let frontier = graph.Nodes[site]
+                    match graph.Nodes[intrinsic].Kind, frontier.Kind with
+                    | SemanticKind.Intrinsic info, SemanticKind.Sequential [first; relocated]
+                        when info.FullName = "Region.release" && first = release.Id && frontier.IsReachable &&
+                             frontier.Metadata.ContainsKey SchemeMetadata.Specialization ->
+                        Some (frontier, graph.Nodes[relocated], release, creation)
+                    | _ -> None
+                | _ -> None)
+            |> Seq.toList
+        let frontier, relocated, release, creation =
+            match candidates with
+            | [candidate] -> candidate
+            | _ -> failwithf "Expected one reached specialized scalar scope exit, found %d. Diagnostics: %A" candidates.Length result.Diagnostics
+        Assert.True(relocated.IsReachable)
+        Assert.Equal(Some frontier.Id, relocated.Parent)
+        match relocated.Kind with
+        | SemanticKind.VarRef("v", Some binding) ->
+            match graph.Nodes[binding].Kind with
+            | SemanticKind.Binding(name = "v") -> ()
+            | kind -> failwithf "Scope exit does not return its copied scalar binding: %A" kind
+        | kind -> failwithf "Expected a scalar binding read after release, found %A" kind
+        let failures = Clef.Compiler.Baker.Recipes.NumericCarrierRecipes.completeness graph
+        if not failures.IsEmpty then
+            failwithf "Numeric census for scope exit %A and relocated value %A refused: %A"
+                frontier.Id relocated.Id failures
+        DimensionalCases.noErrors result
+        let stamp (node: SemanticNode) =
+            SchemeMetadata.trySpecializationSite node.Id node.Metadata
+            |> Option.defaultWith (fun () -> failwithf "Missing current specialization attachment at %A" node.Id)
+        Assert.Equal<string list>(stamp frontier @ ["derived:region-release-exit"], stamp relocated)
+        let numeric =
+            Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project graph
+            |> Result.defaultWith (sprintf "%A" >> failwith)
+        let revision = AsyncAndRegionFixture.publish graph
+        let psgId = AsyncAndRegionFixture.psgId
+        let region = revision.Codata.RegionAllocations[psgId creation]
+        Assert.Equal<Fidelity.PSG.NodeId list>([psgId frontier.Id], region.ScopeExitPaths)
+        Assert.Equal<(Fidelity.PSG.NodeId * Fidelity.PSG.NodeId) list>(
+            [psgId frontier.Id, psgId release.Id], region.ScopeExitReleases)
+        let coverage = Clef.Compiler.Baker.Recipes.NumericCarrierRecipes.carrierCoverageId graph
+        let current (node: SemanticNode) =
+            let carrier = numeric.Values[node.Id]
+            let citizen = Assert.Single carrier.Obligations
+            match graph.Nodes[citizen].Kind with
+            | SemanticKind.Obligation info ->
+                match info.Body with
+                | ObligationBody.IntegerRepresentationCoverage(lo, hi, minimum, maximum) ->
+                    Assert.True(minimum <= lo && lo <= 42I && 42I <= hi && hi <= maximum)
+                | body -> failwithf "Expected current integer carrier coverage, found %A" body
+                Assert.Equal("numeric-carrier-coverage", info.Kind)
+                Assert.Equal(Ok info.Id, coverage node)
+                Assert.Equal(Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo info, revision.CurrentClaims[psgId citizen])
+                let edge =
+                    graph.Edges
+                    |> List.filter (fun edge -> edge.Target = citizen && edge.Role = EdgeRole.Constrains)
+                    |> Assert.Single
+                Assert.Equal(EdgeClass.Obligation, edge.Class)
+                Assert.Equal(0, edge.Ordinal)
+                Assert.Equal<NodeId list>(Set.toList carrier.Participants, edge.Sources)
+                Assert.Contains(node.Id, edge.Sources)
+                Assert.Equal<Fidelity.PSG.NodeId list list>([List.map psgId edge.Sources], revision.ObligationSources[psgId citizen])
+                info.Id, info.Body
+            | kind -> failwithf "A settled numeric carrier lacks its current obligation: %A" kind
+        let originalName, originalBody = current frontier
+        let derivedName, derivedBody = current relocated
+        Assert.NotEqual<string>(originalName, derivedName)
+        Assert.Equal(originalBody, derivedBody)
+        let copiedMetadata =
+            relocated.Metadata
+            |> Map.add SchemeMetadata.SpecializationSite frontier.Metadata[SchemeMetadata.SpecializationSite]
+            |> Map.add SchemeMetadata.SpecializationSiteOwner frontier.Metadata[SchemeMetadata.SpecializationSiteOwner]
+        Assert.Equal(Error "Numeric carrier coverage: missing or ambiguous specialization occurrence identity.",
+                     coverage { relocated with Metadata = copiedMetadata })
+
     [<Theory>]
     [<InlineData(false)>]
     [<InlineData(true)>]

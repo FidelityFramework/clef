@@ -175,6 +175,137 @@ let main _ = if value = 2.0<m> then 0 else 1
         Assert.Equal(2, occurrences.Length)
         for occurrence in occurrences do Assert.True(MixedInstances.reader result.Graph occurrence.Id |> Option.isSome)
 
+    [<Fact>]
+    member _.``Residual physical measure arguments preserve their checked lexical binders``() =
+        let result = DimensionalCases.check """
+let pick flag (a: 'T) (b: 'T) = if flag then a else b
+let choose flag (x: int<'u>) (y: int<'u>) = pick flag (pick flag x y) y
+let other flag (x: int<'u>) (y: int<'u>) = pick flag x y
+let distance = choose true 3<m> 7<m>
+let duration = choose true 8<s> 9<s>
+let alternate = other false 11<m> 12<m>
+
+[<EntryPoint>]
+let main _ = if distance = 3<m> && duration = 8<s> && alternate = 12<m> then 0 else 1
+"""
+        DimensionalCases.noErrors result
+        Assert.Equal(DimensionalCases.measuredInt DimensionalCases.metre, DimensionalCases.bindingType "distance" result)
+        Assert.Equal(DimensionalCases.measuredInt DimensionalCases.second, DimensionalCases.bindingType "duration" result)
+        Assert.Equal(DimensionalCases.measuredInt DimensionalCases.metre, DimensionalCases.bindingType "alternate" result)
+        let graph = result.Graph
+        let binding name =
+            graph.Nodes.Values |> Seq.filter (fun node ->
+                match node.Kind with SemanticKind.Binding(current, _, _, _) -> current = name | _ -> false)
+            |> Assert.Single
+        let template = (binding "pick").Id
+        let groups =
+            graph.Edges |> List.choose (fun edge ->
+                match edge.Role, edge.Sources with
+                | EdgeRole.SchemeSpecialization, declaration :: source :: cloneDeclaration :: clone :: requests
+                    when declaration = template && source = template && cloneDeclaration = clone && edge.Target = clone &&
+                         graph.Nodes[clone].IsReachable ->
+                    Some (graph.Nodes[clone], requests)
+                | _ -> None)
+        Assert.Equal(2, groups.Length)
+        let measure (node: SemanticNode) = (Assert.Single(freeMeasureVars node.Type)).Id
+        let group owner expectedRequests =
+            let cell = measure (binding owner)
+            let clone, requests = groups |> List.filter (fun (node, _) -> measure node = cell) |> Assert.Single
+            Assert.Equal(expectedRequests, requests.Length)
+            for occurrence in requests do
+                match graph.Nodes[occurrence].Kind with
+                | SemanticKind.VarRef(_, Some target) -> Assert.Equal(clone.Id, target)
+                | _ -> failwith "Lost the checked specialization request"
+            match clone.Metadata.TryFind SchemeMetadata.SpecializationSite with
+            | Some (MetadataValue.StringList [_; key]) -> key
+            | _ -> failwith "Missing checked specialization site"
+        Assert.NotEqual<string>(group "choose" 2, group "other" 1)
+
+    [<Fact>]
+    member _.``Forwarded physical measures keep their lexical binder through successive clones``() =
+        let result = DimensionalCases.check """
+let pick flag (a: 'T) (b: 'T) = if flag then a else b
+let wrap flag (a: 'V) (b: 'V) = pick flag a b
+let forward flag (a: 'W) (b: 'W) = wrap flag a b
+let choose flag (x: int<'u>) (y: int<'u>) = wrap flag x y
+let other flag (x: int<'u>) (y: int<'u>) = forward flag x y
+let distance = choose true 3<m> 7<m>
+let duration = other false 8<s> 9<s>
+
+[<EntryPoint>]
+let main _ = if distance = 3<m> && duration = 9<s> then 0 else 1
+"""
+        DimensionalCases.noErrors result
+        Assert.Equal(DimensionalCases.measuredInt DimensionalCases.metre, DimensionalCases.bindingType "distance" result)
+        Assert.Equal(DimensionalCases.measuredInt DimensionalCases.second, DimensionalCases.bindingType "duration" result)
+        let graph = result.Graph
+        let template =
+            graph.Nodes.Values
+            |> Seq.filter (fun node ->
+                match node.Kind with SemanticKind.Binding("pick", _, _, _) -> true | _ -> false)
+            |> Assert.Single
+        let instances =
+            graph.Edges |> List.choose (fun edge ->
+                match edge.Role, edge.Sources with
+                | EdgeRole.SchemeSpecialization, declaration :: source :: cloneDeclaration :: clone :: [request]
+                    when declaration = template.Id && source = declaration && cloneDeclaration = clone &&
+                         edge.Target = clone && graph.Nodes[clone].IsReachable ->
+                    let requestNode = graph.Nodes[request]
+                    let cloneNode = graph.Nodes[clone]
+                    Assert.True(requestNode.Metadata.ContainsKey SchemeMetadata.SpecializationSite)
+                    match cloneNode.Metadata.TryFind SchemeMetadata.SpecializationSite with
+                    | Some (MetadataValue.StringList [_; key]) -> Some key
+                    | _ -> failwith "Forwarded specialization lost its checked binders"
+                | _ -> None)
+        Assert.Equal(2, instances.Length)
+        Assert.Equal(2, List.distinct instances |> List.length)
+
+    [<Fact>]
+    member _.``Nested captures retain the checked measure binder through clone lineage``() =
+        let result = DimensionalCases.check """
+let outer (x: 'T) =
+    let inner (z: 't) = z
+    let mid (y: 'a) = (inner x, y)
+    mid 1
+
+let entry (w: int<'v>) = outer w
+let opened = entry 7<m>
+
+[<EntryPoint>]
+let main _ =
+    let (value, marker) = opened
+    if value = 7<m> && marker = 1 then 0 else 1
+"""
+        DimensionalCases.noErrors result
+        let graph = result.Graph
+        let entryAddress =
+            graph.Nodes.Values
+            |> Seq.choose (fun node ->
+                match node.Kind, node.Metadata.TryFind "Source.ObligationSite" with
+                | SemanticKind.Binding("entry", _, _, _), Some (MetadataValue.String site)
+                    when node.IsReachable -> SchemeMetadata.checkedSourceAddress site
+                | _ -> None)
+            |> Assert.Single
+        let inner =
+            graph.Edges
+            |> List.choose (fun edge ->
+                match edge.Role, edge.Sources with
+                | EdgeRole.SchemeSpecialization, declaration :: source :: cloneDeclaration :: clone :: _
+                    when declaration = source && cloneDeclaration = clone && edge.Target = clone &&
+                         graph.Nodes[clone].IsReachable ->
+                    match graph.Nodes[declaration].Kind with
+                    | SemanticKind.Binding("inner", _, _, _) -> Some graph.Nodes[clone]
+                    | _ -> None
+                | _ -> None)
+            |> Assert.Single
+        let frame =
+            ["lexical-variable"; entryAddress; "0"; "1"]
+            |> List.map (fun value -> string (String.length value) + ":" + value)
+            |> String.concat ""
+        match SchemeMetadata.trySpecializationSite inner.Id inner.Metadata with
+        | Some path -> Assert.Contains(frame, List.last path)
+        | _ -> failwith "Reached inner specialization lost its checked lexical measure owner"
+
     [<Theory>]
     [<InlineData("missing")>]
     [<InlineData("wrong-kind")>]

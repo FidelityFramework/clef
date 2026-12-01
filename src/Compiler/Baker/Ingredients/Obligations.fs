@@ -95,6 +95,32 @@ let annotateSourceClaims (nodes: Map<NodeId, SemanticNode>) : Map<NodeId, Semant
 let private claimAtSite role (site: string) =
     "claim_" + System.Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(site + ":" + role))
 
+let private hexCodeUnits shifts =
+    let digits = "0123456789ABCDEF"
+    String.collect (fun character ->
+        shifts |> List.map (fun shift -> string (digits[(int character >>> shift) &&& 15])) |> String.concat "")
+
+let private hasClaimRole (role: string) =
+    String.length role > 0 && String.forall (fun c -> c > ' ' && c <= '~' && c <> ':') role
+
+/// Encode an occurrence from the checked source stamp.
+let internal checkedClaimAtSite (role: string) (site: string) : string option =
+    if hasClaimRole role then
+        SchemeMetadata.checkedSourceAddress site
+        |> Option.map (fun _ -> "claim_" + hexCodeUnits [4; 0] (site + ":" + role))
+    else None
+
+/// Consume the live specialization producer's checked occurrence and ordered
+/// physical keys. The historical specialization trace supplies no identity.
+let internal specializationClaimId (role: string) (subject: SemanticNode) : string option =
+    match SchemeMetadata.trySpecializationSite subject.Id subject.Metadata with
+    | Some (origin :: key :: rest)
+        when hasClaimRole role && (SchemeMetadata.checkedSourceAddress origin).IsSome &&
+             (key :: rest |> List.forall (fun part -> String.length part > 0)) ->
+        let instances = key :: rest |> List.map (hexCodeUnits [12; 8; 4; 0]) |> String.concat "/"
+        Some ("claim_" + hexCodeUnits [4; 0] (origin + "/specialization/" + instances + ":" + role))
+    | _ -> None
+
 let private sourceSite (subject: SemanticNode) =
     match subject.Metadata.TryFind SchemeMetadata.Specialization, subject.Metadata.TryFind "Source.ObligationSite" with
     // Generated specializations have their own trace and transient claims.

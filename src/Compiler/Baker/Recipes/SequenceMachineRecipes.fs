@@ -85,7 +85,7 @@ let build (graph: SemanticGraph) (control: Control.Control) (frame: Continuation
     let persistent = frame.Slots |> List.map _.Source |> Set.ofList
     let scratch = frame.ScratchSlots |> List.map _.Source |> Set.ofList
     let range = { owner.Range with End = owner.Range.Start }
-    let state = SaturationState.create range "Seq.resume" (NodeId.value owner.Id) owner.Id graph.Platform
+    let state = SaturationState.create range C.sequenceMachine (NodeId.value owner.Id) owner.Id graph.Platform
     let aggregateEvidence = ResizeArray<Hyperedge>()
     let rec destination seen label =
         if Set.contains label seen then label else
@@ -302,7 +302,7 @@ let build (graph: SemanticGraph) (control: Control.Control) (frame: Continuation
         })
         let! exhausted = stop false
         let! pcValue = C.referenceWithin pcRange "__continuation_pc" pc Types.nintType
-        let! selection = C.dispatch pcValue cases exhausted
+        let! selection = C.dispatch C.IndexDispatchRole.SequenceAction owner.Id generator.Id pcValue cases exhausted
         let! guard = varRef "__continuation_running" (Some running) Types.boolType
         let! loop = C.create (SemanticKind.WhileLoop(guard, selection)) Types.unitType [guard; selection]
 
@@ -315,7 +315,7 @@ let build (graph: SemanticGraph) (control: Control.Control) (frame: Continuation
         })
         let! stateValue = read frame.State
         let! alreadyDone = stop false
-        let! enter = C.dispatch stateValue entries alreadyDone
+        let! enter = C.dispatch C.IndexDispatchRole.SequenceResume owner.Id generator.Id stateValue entries alreadyDone
         let! result = varRef "__continuation_produced" (Some produced) Types.boolType
         let! body = C.block [storageBinding; pc; running; produced; enter; loop; result] Types.boolType
         do! emit { formal with Type = envType }

@@ -12,6 +12,7 @@ open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 module Incidence = Clef.Compiler.Baker.Ingredients.Closures
 module Certificates = Clef.Compiler.Baker.Recipes.LoopRangeRecipes
 module Borrows = Clef.Compiler.Baker.Ingredients.SourceStorageBorrows
+module Obligations = Clef.Compiler.Baker.Ingredients.Obligations
 
 type Write = { Store: NodeId; Value: NodeId; MaximumActivations: bigint; Scale: bigint; Offset: bigint }
 type Bound = {
@@ -699,78 +700,123 @@ let recognize (graph: SemanticGraph) : Bound list =
             | _ -> None
         | _ -> None)
 
+let private finiteClaimName (graph: SemanticGraph) cell =
+    let role = "finite-cell-effects"
+    graph.Nodes.TryFind cell
+    |> Option.bind (fun node ->
+        match node.Metadata.TryFind "Source.ObligationSite",
+              node.Metadata.TryFind SchemeMetadata.Specialization,
+              node.Metadata.TryFind SchemeMetadata.SpecializationSite with
+        | Some (MetadataValue.String origin), None, None ->
+            Obligations.checkedClaimAtSite role origin
+        | None, _, _ -> Obligations.specializationClaimId role node
+        | _ -> None)
+
+let private namedBounds (bounds: Bound list) (graph: SemanticGraph) =
+    let names = bounds |> List.map (fun bound -> bound, finiteClaimName graph bound.Cell)
+    let counts = names |> List.choose snd |> List.countBy id |> Map.ofList
+    names |> List.map (fun (bound, name) -> bound, name |> Option.filter (fun key -> counts.TryFind key = Some 1))
+
+let private claimInfo (node: SemanticNode) =
+    match node.Kind with
+    | SemanticKind.Obligation info when info.Kind = "finite-cell-effects" -> Some info
+    | _ -> None
+
+// Only these finite rows are authored from Bound.Participants. Include
+// cardinality and every other incidence coordinate, and keep raw source order.
+let private supportKey (row: Hyperedge) =
+    row.Class, row.Role, row.Ordinal, row.Target, List.length row.Sources, Set.ofList row.Sources
+
+let private rangeRows (bound: Bound) =
+    let sources = Set.toList bound.Participants
+    bound.Cell :: (bound.Writes |> List.map _.Value)
+    |> List.map (fun target ->
+        { Class = EdgeClass.Range; Role = EdgeRole.FiniteCellRange; Ordinal = 0
+          Sources = sources; Target = target })
+
+let private constrainsRows (graph: SemanticGraph) =
+    graph.Edges
+    |> List.filter (fun row -> row.Role = EdgeRole.Constrains)
+    |> List.groupBy _.Target |> Map.ofList
+
+let private matchingConstraint (constraints: Map<NodeId, Hyperedge list>) (bound: Bound) target =
+    match constraints.TryFind target with
+    | Some [row] ->
+        row.Class = EdgeClass.Obligation && row.Ordinal = 0 &&
+        row.Sources = Set.toList bound.Participants
+    | _ -> false
+
 /// A resident arithmetic certificate remains tied to its source transition,
 /// complete call ingress, startup authority, every writer and activation path.
 let private settleCore (bounds: Bound list) (graph: SemanticGraph) =
-    let owned (node: SemanticNode) =
-        match node.Kind with SemanticKind.Obligation info -> info.Kind = "finite-cell-effects" | _ -> false
-    let old = graph.Nodes |> Map.filter (fun _ node -> owned node)
-    let oldIds = old.Keys |> Set.ofSeq
-    let oldNames = old.Values |> Seq.choose (fun node -> match node.Kind with SemanticKind.Obligation info -> Some info.Id | _ -> None) |> Set.ofSeq
-    let mutable nodes = graph.Nodes |> Map.filter (fun id _ -> not (oldIds.Contains id)) |> Map.map (fun _ node ->
+    let old = graph.Nodes.Values |> Seq.choose (fun node -> claimInfo node |> Option.map (fun info -> node, info)) |> Seq.toList
+    let oldIds = old |> List.map (fun (node, _) -> node.Id) |> Set.ofList
+    let oldNames = old |> List.map (fun (_, info) -> info.Id) |> Set.ofList
+    let nodes = graph.Nodes |> Map.filter (fun id _ -> not (oldIds.Contains id)) |> Map.map (fun _ node ->
         match node.Metadata.TryFind ObligationMetadata.Anchors with
         | Some(MetadataValue.StringList names) -> { node with Metadata = node.Metadata.Add(ObligationMetadata.Anchors, MetadataValue.StringList(names |> List.filter (oldNames.Contains >> not))) }
         | _ -> node)
-    let mutable edges = graph.Edges |> List.filter (fun edge ->
+    let edges = graph.Edges |> List.filter (fun edge ->
         edge.Role <> EdgeRole.FiniteCellRange && not (oldIds.Contains edge.Target) && not (edge.Sources |> List.exists oldIds.Contains))
-    for bound in bounds do
-        let sources = Set.toList bound.Participants
-        let name = sprintf "finite_cell_%d" (NodeId.value bound.Cell)
-        let body = ObligationBody.FiniteLinearRecurrence bound.Certificate
-        let existing = old.Values |> Seq.tryFind (fun node ->
-            match node.Kind with
-            | SemanticKind.Obligation info when info.Id = name && info.Body = body ->
-                match graph.Edges |> List.filter (fun edge -> edge.Target = node.Id && edge.Role = EdgeRole.Constrains) with
-                | [edge] -> edge.Class = EdgeClass.Obligation && edge.Sources = sources
-                | _ -> false
-            | _ -> false)
-        let obligation = existing |> Option.defaultWith (fun () ->
-            Clef.Compiler.Baker.Ingredients.Obligations.obligationNode nodes[bound.Cell] 0
-                { Id = name; Kind = "finite-cell-effects"; Logic = "QF_LIA"
-                  Statement = "Absolute cell magnitude at every store is enclosed by a finite monotone affine trajectory; exact source transitions and complete activation bounds are joint premises."
-                  Source = Clef.Compiler.Baker.Ingredients.Obligations.fmtRange nodes[bound.Cell].Range; Refs = []; Body = body })
-        nodes <- nodes.Add(obligation.Id, obligation)
-        edges <- Clef.Compiler.Baker.Ingredients.Obligations.constrains sources obligation :: edges
-        for target in bound.Cell :: (bound.Writes |> List.map _.Value) do
-            edges <- { Class = EdgeClass.Range; Role = EdgeRole.FiniteCellRange; Sources = sources; Target = target; Ordinal = 0 } :: edges
+    let heldRanges =
+        graph.Edges |> List.filter (fun row -> row.Role = EdgeRole.FiniteCellRange)
+        |> List.groupBy supportKey |> List.map (fun (key, rows) -> key, List.rev rows) |> Map.ofList
+    let oldConstraints = constrainsRows graph
+    let nodes, edges, _ =
+        ((nodes, edges, heldRanges), namedBounds bounds graph)
+        ||> List.fold (fun (nodes, edges, held) (bound, name) ->
+            let nodes, edges =
+                match name, nodes.TryFind bound.Cell with
+                | Some name, Some cell ->
+                    let body = ObligationBody.FiniteLinearRecurrence bound.Certificate
+                    let existing =
+                        match old |> List.filter (fun (_, info) -> info.Id = name) with
+                        | [node, info] when info.Logic = "QF_LIA" && info.Body = body && matchingConstraint oldConstraints bound node.Id ->
+                            Some node
+                        | _ -> None
+                    let obligation =
+                        existing |> Option.defaultWith (fun () ->
+                            Obligations.obligationNode cell 0
+                                { Id = name; Kind = "finite-cell-effects"; Logic = "QF_LIA"
+                                  Statement = "Absolute cell magnitude at every store is enclosed by a finite monotone affine trajectory; exact source transitions and complete activation bounds are joint premises."
+                                  Source = Obligations.fmtRange cell.Range; Refs = []; Body = body })
+                    let sources = Set.toList bound.Participants
+                    nodes.Add(obligation.Id, obligation), Obligations.constrains sources obligation :: edges
+                | _ -> nodes, edges
+            // A recognized range still requires a certificate when its origin
+            // is missing. These rows keep that requirement active for the
+            // existing numeric settlement refusal.
+            ((nodes, edges, held), rangeRows bound)
+            ||> List.fold (fun (nodes, edges, held) row ->
+                let key = supportKey row
+                match held.TryFind key with
+                | Some (current :: rest) -> nodes, current :: edges, held.Add(key, rest)
+                | _ -> nodes, row :: edges, held))
     { graph with Nodes = nodes; Edges = edges }
 
 let settle bounds graph =
-  Clef.Compiler.PSGSaturation.SemanticGraph.Core.SemanticGraph.withEnrichment graph (fun () -> settleCore bounds graph)
-
+    Clef.Compiler.PSGSaturation.SemanticGraph.Core.SemanticGraph.withEnrichment graph (fun () -> settleCore bounds graph)
 
 /// Re-establish the complete current finite-cell certificate/row inventory in
 /// Baker before another owner may retain held ranges. This invokes source
 /// recognition, so publication must not call it.
-let private evidenceMatches (bounds: Bound list) (graph: SemanticGraph) =
-    let obligations =
-        graph.Nodes |> Map.toList |> List.choose (fun (id, node) ->
-            match node.Kind with
-            | SemanticKind.Obligation info when info.Kind = "finite-cell-effects" -> Some(id, info)
-            | _ -> None)
-    let sameRows expected actual =
-        let key (edge: Hyperedge) = edge.Class, edge.Role, edge.Ordinal, edge.Sources, edge.Target
-        (expected |> List.map key |> List.sort) = (actual |> List.map key |> List.sort)
-    let expectedRangeRows =
-        bounds |> List.collect (fun bound ->
-            let sources = Set.toList bound.Participants
-            bound.Cell :: (bound.Writes |> List.map _.Value)
-            |> List.map (fun target ->
-                { Class = EdgeClass.Range; Role = EdgeRole.FiniteCellRange; Ordinal = 0
-                  Sources = sources; Target = target }))
-    bounds.Length = obligations.Length &&
-    sameRows expectedRangeRows (graph.Edges |> List.filter (fun edge -> edge.Role = EdgeRole.FiniteCellRange)) &&
-    (bounds |> List.forall (fun bound ->
-        let name = sprintf "finite_cell_%d" (NodeId.value bound.Cell)
-        match obligations |> List.filter (fun (_, info) -> info.Id = name) with
-        | [id, info] when info.Logic = "QF_LIA" && info.Body = ObligationBody.FiniteLinearRecurrence bound.Certificate ->
-            let expected : Hyperedge =
-                { Class = EdgeClass.Obligation; Role = EdgeRole.Constrains; Ordinal = 0
-                  Sources = Set.toList bound.Participants; Target = id }
-            sameRows [expected] (graph.Edges |> List.filter (fun edge -> edge.Role = EdgeRole.Constrains && edge.Target = id))
+let private evidenceMatches (named: (Bound * string option) list) (graph: SemanticGraph) =
+    let obligations = graph.Nodes |> Map.toList |> List.choose (fun (id, node) ->
+        claimInfo node |> Option.map (fun info -> info.Id, (id, info)))
+    let byName = obligations |> List.groupBy fst |> Map.ofList
+    let constraints = constrainsRows graph
+    let expected = named |> List.collect (fst >> rangeRows) |> List.map supportKey |> List.sort
+    let observed =
+        graph.Edges |> List.filter (fun edge -> edge.Role = EdgeRole.FiniteCellRange) |> List.map supportKey |> List.sort
+    named.Length = obligations.Length && expected = observed &&
+    (named |> List.forall (fun (bound, name) ->
+        match name |> Option.bind (fun key -> byName.TryFind key) with
+        | Some [_, (id, info)] ->
+            info.Logic = "QF_LIA" && info.Body = ObligationBody.FiniteLinearRecurrence bound.Certificate &&
+            matchingConstraint constraints bound id
         | _ -> false))
 
-let evidenceCurrent (graph: SemanticGraph) = evidenceMatches (recognize graph) graph
+let evidenceCurrent (graph: SemanticGraph) = evidenceMatches (namedBounds (recognize graph) graph) graph
 
 type RepresentationChange = {
     Bound: Bound
@@ -796,22 +842,21 @@ let private representationInventory (graph: SemanticGraph) =
 /// earns renewal only with the original inventory intact and the same complete
 /// writer/activation certificate. The owning nanopass performs any settlement.
 let tryRepresentationRenewal (before: SemanticGraph) (graph: SemanticGraph) =
-    let previousBounds = recognize before
+    let previous = namedBounds (recognize before) before
     let inventory = representationInventory before
-    if previousBounds.IsEmpty || not (evidenceMatches previousBounds before) ||
+    if previous.IsEmpty || not (evidenceMatches previous before) ||
        inventory <> representationInventory graph then None
     else
-        let current = recognize graph
-        let recurrence (bound: Bound) = bound.Cell, bound.Writes, bound.Certificate
-        if (previousBounds |> List.map recurrence) <> (current |> List.map recurrence) then None
+        let current = namedBounds (recognize graph) graph
+        let recurrence (bound, name) = bound.Cell, bound.Writes, bound.Certificate, name
+        if (previous |> List.map recurrence) <> (current |> List.map recurrence) then None
         else
             let proofs, _ = inventory
-            let previous = previousBounds |> List.map (fun bound -> bound.Cell, bound) |> Map.ofList
-            let changed = current |> List.choose (fun bound ->
-                let old = previous[bound.Cell]
-                if old.Participants = bound.Participants then None
-                else
-                    let name = sprintf "finite_cell_%d" (NodeId.value bound.Cell)
-                    let obligation = proofs |> List.find (fun (_, info) -> info.Id = name) |> fst
-                    Some { Bound = bound; PreviousParticipants = old.Participants; Obligation = obligation })
+            let proofIds = proofs |> List.map (fun (id, info) -> info.Id, id) |> Map.ofList
+            let previousByCell = previous |> List.map (fun (bound, _) -> bound.Cell, bound) |> Map.ofList
+            let changed = current |> List.choose (fun (bound, name) ->
+                match previousByCell.TryFind bound.Cell, name |> Option.bind proofIds.TryFind with
+                | Some old, Some obligation when old.Participants <> bound.Participants ->
+                    Some { Bound = bound; PreviousParticipants = old.Participants; Obligation = obligation }
+                | _ -> None)
             if changed.IsEmpty then None else Some changed

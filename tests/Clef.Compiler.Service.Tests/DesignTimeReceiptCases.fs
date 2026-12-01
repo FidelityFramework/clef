@@ -1042,19 +1042,77 @@ let main _ = if toggle true then 0 else 1
                     (Some { SourcePlatformFixture.platform with RuntimeModel = Some RuntimeModel.Libc })
             DimensionalCases.noErrors r
             r.Graph
-        let fcDomain =
-            finiteCompiled.Edges |> List.pick (fun e -> match e.Role with EdgeRole.NumericDomain d -> Some d | _ -> None)
+        let recognizeCell graph =
+            Clef.Compiler.PSGSaturation.SemanticGraph.FiniteCellRanges.recognize graph |> Assert.Single
+        let evidenceCurrent = Clef.Compiler.PSGSaturation.SemanticGraph.FiniteCellRanges.evidenceCurrent
+        let numericDomain (graph: SemanticGraph) =
+            graph.Edges |> List.choose (fun row ->
+                match row.Role with EdgeRole.NumericDomain domain -> Some domain | _ -> None) |> Assert.Single
+        let fcDomain = numericDomain finiteCompiled
         let fcRows =
             fcDomain.FiniteCellRelations
             |> Option.defaultWith (fun () -> failwith "Expected FiniteCellRelations = Some _ on mutable-cell fixture.")
         Assert.NotEmpty fcRows
+        Assert.True(evidenceCurrent finiteCompiled, "Expected a current source finite-cell certificate before remapping.")
+        let previousBound = recognizeCell finiteCompiled
+        let cell = previousBound.Cell
+        Assert.Contains(cell, previousBound.Participants)
+        Assert.True(finiteCompiled.Nodes[cell].IsReachable)
+        let peer =
+            previousBound.Participants
+            |> Seq.tryFind (fun id -> id > cell && (finiteCompiled.Nodes.TryFind id |> Option.exists _.IsReachable))
+            |> Option.defaultWith (fun () -> failwith "Expected a reached finite-cell support participant above the actual cell.")
+        let proof, info = Assert.Single fcDomain.FiniteCellObligations
+        Assert.Equal("finite-cell-effects", info.Kind)
+        Assert.Equal("QF_LIA", info.Logic)
+        Assert.Equal(ObligationBody.FiniteLinearRecurrence previousBound.Certificate, info.Body)
+
         let fcAllIds = finiteCompiled.Nodes.Keys |> Set.ofSeq
         let fcAlign = fcAllIds |> Seq.map (fun id -> id, id) |> Map.ofSeq
-        let fcMinId = fcAllIds |> Set.minElement
-        let fcClean, _ =
-            match DimensionalCases.reconcileCheckedPhysical finiteCompiled fcAlign (Set.remove fcMinId fcAllIds) finiteCompiled with
+        let fcRetained = Set.remove cell fcAllIds
+        let fcClean, fcPlan =
+            match DimensionalCases.reconcileCheckedPhysical finiteCompiled fcAlign fcRetained finiteCompiled with
             | Result.Ok pair -> pair
             | Result.Error failure -> failwithf "Clean finite-cell non-monotone SSA remap refused: %A" failure
+        let transport id = fcPlan.NodeRemap[id]
+        let currentBound = recognizeCell fcClean
+        Assert.Equal(transport cell, currentBound.Cell)
+        Assert.True(transport cell > peer && transport peer = peer, "The actual finite cell must cross retained support.")
+        Assert.Equal(previousBound.Certificate, currentBound.Certificate)
+        Assert.Equal<Set<NodeId>>(Set.map transport previousBound.Participants, currentBound.Participants)
+        Assert.Equal<(NodeId * ObligationInfo) list>([transport proof, info], (numericDomain fcClean).FiniteCellObligations)
+        match fcClean.Nodes[transport proof].Kind with
+        | SemanticKind.Obligation actual -> Assert.Equal<ObligationInfo>(info, actual)
+        | kind -> failwithf "Remapped finite-cell certificate disappeared: %A" kind
+
+        let constrains (graph: SemanticGraph) target =
+            graph.Edges |> List.filter (fun row -> row.Role = EdgeRole.Constrains && row.Target = target) |> Assert.Single
+        let edgeRow = Clef.Compiler.PSGSaturation.SemanticGraph.Reachability.shadowEdgeRow
+        let originalClaim = constrains finiteCompiled proof
+        Assert.Equal<NodeId list>(Set.toList previousBound.Participants, originalClaim.Sources)
+        // This exact claim has a producer-attested participant set. SSA canonicalizes
+        // its membership order. Range rows still preserve all transported positions.
+        let canonicalClaimSources = Set.toList currentBound.Participants
+        Assert.NotEqual<NodeId list>(List.map transport originalClaim.Sources, canonicalClaimSources)
+        let expectedClaim = { originalClaim with Target = transport proof; Sources = canonicalClaimSources }
+        Assert.Equal(edgeRow expectedClaim, edgeRow (constrains fcClean (transport proof)))
+        let ranges (graph: SemanticGraph) =
+            graph.Edges |> List.filter (fun row -> row.Role = EdgeRole.FiniteCellRange)
+        let expectedRanges =
+            ranges finiteCompiled |> List.map (fun row ->
+                { row with Target = transport row.Target; Sources = List.map transport row.Sources } |> edgeRow)
+        Assert.NotEmpty expectedRanges
+        Assert.Equal<Clef.Compiler.PSGSaturation.SemanticGraph.Reachability.ShadowEdgeRow list>(expectedRanges, ranges fcClean |> List.map edgeRow)
+        if not (evidenceCurrent fcClean) then
+            failwithf "Remapped finite-cell certificate refused for cell %A -> %A with retained claim '%s'." cell (transport cell) info.Id
+
+        let transientName = $"finite_cell_{NodeId.value cell}"
+        Assert.NotEqual(transientName, info.Id)
+        let retainedProof = fcClean.Nodes[transport proof]
+        let staleProof = { retainedProof with Kind = SemanticKind.Obligation { info with Id = transientName } }
+        let staleGraph = { fcClean with Nodes = fcClean.Nodes.Add(staleProof.Id, staleProof) }
+        Assert.False(evidenceCurrent staleGraph, "Baker admitted the old counter-derived finite-cell claim.")
+
         let fcPrepared =
             Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.prepare fcClean
             |> Result.defaultWith (fun f -> failwithf "Post-remap finite-cell prepare refused: %A" f)
@@ -1074,7 +1132,7 @@ let main _ = if toggle true then 0 else 1
                         match e.Role with
                         | EdgeRole.NumericDomain d -> { e with Role = EdgeRole.NumericDomain { d with FiniteCellRelations = Some corruptedFcRows } }
                         | _ -> e) }
-        match DimensionalCases.reconcileCheckedPhysical finiteCompiled fcAlign (Set.remove fcMinId fcAllIds) preFaultedFinite with
+        match DimensionalCases.reconcileCheckedPhysical finiteCompiled fcAlign (fcRetained) preFaultedFinite with
         | Result.Error (DimensionalCases.CheckedPhysicalReconciliationFailure.Reconciliation (Clef.Compiler.Nanopass.SSAAssignment.ReconciliationFailure.InvalidReturnedIdentities [ _, reason ])) ->
             Assert.Equal("SSAAssignment: Finite-cell relation premises are not current before SSA remapping.", reason)
         | other -> failwithf "Expected direct SSA refusal on pre-faulted FiniteCellRelations, got %A" other

@@ -173,10 +173,9 @@ let private construct (graph: SemanticGraph) (region: RegionScope) (tail: Semant
                             .Add(ScopeExitPath, MetadataValue.NodeId tail.Id) }
             do! emit release
             let! current = getUserState
-            // The relocated exit value keeps its kind and operands; its source
-            // obligation identity stays with the original exit occurrence.
-            let exitMetadata = tail.Metadata.Remove("Source.ObligationSite").Remove("Source.DeclarationIncarnation")
-            let exitValue = { mkNode current tail.Kind tail.Type tail.Children with Metadata = exitMetadata; Parent = Some tail.Id }
+            let relocated = mkNode current tail.Kind tail.Type tail.Children
+            let metadata = SchemeMetadata.deriveSpecializationSite "region-release-exit" tail.Id relocated.Id tail.Metadata
+            let exitValue = { relocated with Metadata = metadata; Parent = Some tail.Id }
             do! emit exitValue
             let ordered = if isUnit tail.Type then [ exitValue.Id; release.Id ] else [ release.Id; exitValue.Id ]
             do! enrich tail (SemanticKind.Sequential ordered) tail.Type ordered tail.EmissionStrategy false

@@ -26,6 +26,67 @@ module MemoryAccessFixture =
     let fieldAddress = "module MemoryFixture\ntype Cell = { Other: int; mutable Value: int }\n[<EntryPoint>]\nlet main _ =\n    let cell = { Other = 11; Value = 7 }\n    let _ = eager (&cell.Value)\n    cell.Value\n"
 
 type MemoryAccessCases() =
+    [<Fact>]
+    member _.``Specialized integer array reads retain current carrier provenance``() =
+        let source = """module SpecializedRead
+
+let first (xs: 'T array) (i: int) = xs.[i]
+
+[<EntryPoint>]
+let main _ =
+    let values = [| 7; 11 |]
+    first values 1
+"""
+        let result = IntrinsicWriteFixture.checkSource MemoryAccessFixture.stackAuthority source
+        let graph = result.Graph
+        let pairs =
+            graph.Edges |> List.choose (fun edge ->
+                match edge.Class, edge.Role, edge.Ordinal, edge.Sources with
+                | EdgeClass.Provenance, EdgeRole.MemoryAccessGuard, 0, [buffer; index; _; _; _; _; _; _; frontier] ->
+                    let wrapper, guarded = graph.Nodes[frontier], graph.Nodes[edge.Target]
+                    if wrapper.IsReachable && guarded.IsReachable &&
+                       wrapper.Metadata.ContainsKey SchemeMetadata.Specialization &&
+                       (match wrapper.Kind, guarded.Kind with
+                        | SemanticKind.Sequential items, SemanticKind.IndexGet(actualBuffer, actualIndex) ->
+                            List.tryLast items = Some guarded.Id && actualBuffer = buffer && actualIndex = index
+                        | _ -> false) &&
+                       (Types.tryGetNTUKind wrapper.Type |> Option.exists NTUKind.isInteger) &&
+                       (Types.tryGetNTUKind guarded.Type |> Option.exists NTUKind.isInteger) then
+                        Some (wrapper, guarded, edge)
+                    else None
+                | _ -> None)
+        let wrapper, guarded, guard =
+            match pairs with
+            | [pair] -> pair
+            | _ -> failwithf "Expected one live specialized integer guard, observed %d. Diagnostics: %A" pairs.Length result.Diagnostics
+        let failures = Clef.Compiler.Baker.Recipes.NumericCarrierRecipes.completeness graph
+        if not failures.IsEmpty then
+            let exact = failures |> List.filter (fun (site, _) -> site = wrapper.Id || site = guarded.Id)
+            let stamp (node: SemanticNode) = node.Metadata.TryFind SchemeMetadata.SpecializationSite
+            let equalLiveStamp = (stamp wrapper).IsSome && stamp wrapper = stamp guarded
+            failwithf "F1 guarded integer carrier: frontier=%d helper=%d equalLiveStamp=%b guard=%A exactCensus=%A allCensus=%A"
+                (NodeId.value wrapper.Id) (NodeId.value guarded.Id) equalLiveStamp guard.Sources exact failures
+        DimensionalCases.noErrors result
+        let numeric =
+            Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project graph
+            |> Result.defaultWith (sprintf "%A" >> failwith)
+        let carrier (node: SemanticNode) = numeric.Values[node.Id]
+        let settledClaim (node: SemanticNode) =
+            let claimId = Assert.Single((carrier node).Obligations)
+            match graph.Nodes[claimId].Kind with
+            | SemanticKind.Obligation obligation -> obligation.Id
+            | _ -> failwith "A settled numeric carrier lacks its current obligation."
+
+        let wrapperClaim = settledClaim wrapper
+        let guardedClaim = settledClaim guarded
+        Assert.NotEqual<string>(wrapperClaim, guardedClaim)
+
+        let coverage = Clef.Compiler.Baker.Recipes.NumericCarrierRecipes.carrierCoverageId graph
+        Assert.Equal(Ok wrapperClaim, coverage wrapper)
+        Assert.Equal(Ok guardedClaim, coverage guarded)
+        let copied = { guarded with Metadata = wrapper.Metadata }
+        Assert.Equal(Error "Numeric carrier coverage: missing or ambiguous specialization occurrence identity.", coverage copied)
+
     [<Theory>]
     [<InlineData("for index = 3 to 2 do", "        values.[index] <- 300")>]
     [<InlineData("for index = 0 downto 1 do", "        values.[index] <- 300")>]

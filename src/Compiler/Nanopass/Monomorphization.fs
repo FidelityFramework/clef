@@ -22,6 +22,8 @@
 /// the unresolved variable then surfaces at emission, exactly as before this pass.
 module Clef.Compiler.Nanopass.Monomorphization
 
+module TypeIdentities = Clef.Compiler.NativeTypedTree.TypeIdentities
+
 open Clef.Compiler.NativeTypedTree.DimensionAlgebra
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.NativeTypedTree.UnionFind
@@ -227,12 +229,13 @@ let private collectSubtree (nodes: Map<NodeId, SemanticNode>) (rootId: NodeId) :
     walk rootId
     List.ofSeq acc
 
-/// Generated instances keep specialization provenance, not source declaration
-/// or occurrence identity; stable specialization claim identity is separate work.
+/// The clone producer establishes the new occurrence identity after cloning.
 let private generatedMetadata metadata =
     metadata
     |> Map.remove "Source.ObligationSite"
     |> Map.remove "Source.DeclarationIncarnation"
+    |> Map.remove SchemeMetadata.SpecializationSite
+    |> Map.remove SchemeMetadata.SpecializationSiteOwner
 
 /// Clone the subtree rooted at `rootId` with fresh NodeIds, substituting `f` into every
 /// type, remapping internal references, and re-parenting the clone under `newParent`.
@@ -426,7 +429,100 @@ let private snapshot (node: SemanticNode) : SpecializationNodeSnapshot =
     { Kind = SemanticKind.describe node.Kind; Type = formatType node.Type
       Children = node.Children; Parent = node.Parent }
 
-let private recordDerivation retiresSource sourceDeclaration cloneDeclaration parameters arguments requests
+let private checkedMeasureScope (nodes: Map<NodeId, SemanticNode>) =
+    let sourceSite (node: SemanticNode) =
+        match node.Metadata.TryFind "Source.ObligationSite" with
+        | Some (MetadataValue.String site) -> SchemeMetadata.checkedSourceAddress site |> Option.map (fun address -> site, address)
+        | _ -> None
+    let owners =
+        nodes |> Map.toList |> List.collect (fun (id, node) ->
+            match node.Kind, node.Type with
+            | SemanticKind.Binding _, NativeType.TForall (parameters, _) ->
+                let site = sourceSite node
+                parameters |> List.indexed |> List.choose (fun (ordinal, parameter) ->
+                    if parameter.Kind <> TypeParamKind.Measure then None
+                    else Some ((find parameter |> fst).Id, (id, site, ordinal)))
+            | _ -> [])
+        |> List.groupBy fst
+        |> List.map (fun (cell, declarations) -> cell, List.map snd declarations)
+        |> Map.ofList
+    let rec ancestors seen id =
+        if Set.contains id seen then seen
+        else
+            let seen = Set.add id seen
+            match nodes.TryFind id |> Option.bind _.Parent with
+            | Some parent -> ancestors seen parent
+            | None -> seen
+    let enclosed owner occurrence =
+        let size = String.length owner
+        String.length occurrence > size && occurrence[size] = '/' && occurrence[..size - 1] = owner
+    fun occurrence cell ->
+        let containing = ancestors Set.empty occurrence
+        let at = nodes.TryFind occurrence |> Option.bind sourceSite |> Option.map fst
+        let inScope (owner, site, _) =
+            Set.contains owner containing || (Option.map2 enclosed (Option.map fst site) at = Some true)
+        match owners.TryFind cell |> Option.defaultValue [] |> List.filter inScope with
+        | [] -> Result.Ok None
+        | [(_, Some (_, address), ordinal)] -> Result.Ok (Some (address, ordinal))
+        | _ -> Result.Error ()
+
+type private RequestLineage =
+    { Clones: Map<NodeId, NodeId * NodeId * Set<int>>
+      Requests: Map<NodeId, NodeId list> }
+
+let private addRequestLineage caller key mapping sites lineage =
+    let cells =
+        key |> List.choose id |> List.collect freeMeasureVars
+        |> List.map _.Id |> Set.ofList
+    let clones =
+        (lineage.Clones, mapping)
+        ||> Map.fold (fun clones source clone -> Map.add clone (source, caller, cells) clones)
+    { Clones = clones; Requests = Map.add caller sites lineage.Requests }
+
+/// A cloned request either has a checked lexical binder at its source
+/// occurrence, or consumes the same cell carried in the caller's physical key.
+let private measureKeyBinder checkedScope lineage occurrences cell =
+    let combine from sites =
+        (Some Set.empty, sites) ||> List.fold (fun owners site -> Option.map2 Set.union owners (from site))
+    let rec template occurrence =
+        match Map.tryFind occurrence lineage.Clones with
+        | Some (source, _, _) -> template source
+        | None -> occurrence
+    let rec prove seen occurrence =
+        match checkedScope (template occurrence) cell with
+        | Result.Ok (Some owner) -> Some (Set.singleton owner)
+        | Result.Error _ -> None
+        | Result.Ok None ->
+            match Map.tryFind occurrence lineage.Clones with
+            | Some (_, caller, cells) when Set.contains cell cells ->
+                if Set.contains caller seen then Some Set.empty
+                else Map.tryFind caller lineage.Requests |> Option.bind (combine (prove (Set.add caller seen)))
+            | Some (source, _, _) -> prove seen source
+            | _ -> None
+    match combine (prove Set.empty) occurrences |> Option.map Set.toList with
+    | Some [owner] -> Some owner
+    | _ -> None
+
+let private specializationKeys resolveMeasure (instances: (NodeId * 'slot * NativeType option list * NodeId list) list) =
+    instances
+    |> List.choose (fun (owner, slot, arguments, occurrences) ->
+        TypeIdentities.specializationKey (resolveMeasure occurrences) arguments |> Option.map (fun key -> (owner, key), slot))
+    |> List.groupBy fst
+    |> List.choose (function
+        | (_, key), [(_, slot)] -> Some (slot, key)
+        | _ -> None)
+    |> Map.ofList
+
+let private specializationOrigin (node: SemanticNode) =
+    match node.Metadata.TryFind "Source.ObligationSite" with
+    | Some (MetadataValue.String site)
+        when not (node.Metadata.ContainsKey SchemeMetadata.Specialization ||
+                  node.Metadata.ContainsKey SchemeMetadata.SpecializationSite ||
+                  node.Metadata.ContainsKey SchemeMetadata.SpecializationSiteOwner) -> Some [site]
+    | None -> SchemeMetadata.trySpecializationSite node.Id node.Metadata
+    | _ -> None
+
+let private recordDerivation retiresSource sourceDeclaration cloneDeclaration parameters arguments physicalKey requests
                              (before: Map<NodeId, SemanticNode>) (mapping: Map<NodeId, NodeId>)
                              (after: Map<NodeId, SemanticNode>) =
     let scheme = formatType (NativeType.TForall(parameters, before[sourceDeclaration].Type |> function NativeType.TForall(_, body) -> body | ty -> ty))
@@ -439,7 +535,12 @@ let private recordDerivation retiresSource sourceDeclaration cloneDeclaration pa
             Requests = requests; RetiresSource = retiresSource
             Input = snapshot before[source]; Output = snapshot after[clone] }
         let node = nodes[clone]
-        let node = { node with Metadata = node.Metadata.Add(SchemeMetadata.Specialization, MetadataValue.Specialization trace) }
+        let metadata = node.Metadata.Add(SchemeMetadata.Specialization, MetadataValue.Specialization trace)
+        let metadata =
+            match specializationOrigin before[source], physicalKey with
+            | Some path, Some key -> SchemeMetadata.bindSpecializationSite clone (path @ [key]) metadata
+            | _ -> metadata
+        let node = { node with Metadata = metadata }
         let edge = {
             Class = EdgeClass.Provenance; Role = EdgeRole.SchemeSpecialization; Ordinal = 0
             Sources = [sourceDeclaration; source; cloneDeclaration; clone] @ (requests |> List.map fst)
@@ -449,7 +550,7 @@ let private recordDerivation retiresSource sourceDeclaration cloneDeclaration pa
 /// Recursive declarations are specialized together: reserve each requested
 /// declaration before visiting its body, then redirect self/peer references
 /// through that reservation. No partially rewritten component is installed.
-let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>) (nodes: Map<NodeId, SemanticNode>) =
+let rec private specializeRecursiveComponents checkedScope (retainedDeclarations: Set<NodeId>) lineage (nodes: Map<NodeId, SemanticNode>) =
     let declarations =
         nodes |> Map.toList |> List.choose (fun (id, node) ->
             match node.Kind, node.Children with
@@ -473,7 +574,7 @@ let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>
     let closure = members |> Seq.map (fun id -> id, reachable id) |> Map.ofSeq
     let mutable remaining = members
     let mutable current = nodes
-    let mutable evidence = []
+    let mutable settled = [], lineage
     let mutable changed = false
     while not remaining.IsEmpty do
         let first = Set.minElement remaining
@@ -497,7 +598,7 @@ let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>
             if not uses.IsEmpty then
                 let reserved = System.Collections.Generic.Dictionary<NodeId * NativeType option list, NodeId * string>()
                 let requests = System.Collections.Generic.Dictionary<NodeId, ResizeArray<NodeId * string>>()
-                let pending = System.Collections.Generic.Queue<NodeId * Map<int, NativeType> * NodeId * string>()
+                let pending = System.Collections.Generic.Queue<NodeId * Map<int, NativeType> * NodeId * string * NativeType option list>()
                 let cloneSchemes = System.Collections.Generic.Dictionary<NodeId, TypeParam list * TypeParam list * NativeType>()
                 let itself (parameter: TypeParam) =
                     match parameter.Kind with
@@ -511,7 +612,8 @@ let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>
                     | Some substitution when parameters |> List.forall (fun parameter ->
                         parameter.Kind = TypeParamKind.Measure ||
                         (substitution.TryFind parameter.Id |> Option.exists (hasUnboundVars >> not))) ->
-                        let key = declaration, instanceKey parameters substitution
+                        let physicalKey = instanceKey parameters substitution
+                        let key = declaration, physicalKey
                         let id =
                             match reserved.TryGetValue key with
                             | true, (id, _) -> id
@@ -526,7 +628,7 @@ let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>
                                 let signature = instantiate parameters arguments body
                                 let residual = parameters |> List.filter (fun parameter -> parameter.Kind = TypeParamKind.Measure)
                                 cloneSchemes.Add(id, (parameters, residual, signature))
-                                pending.Enqueue(declaration, substitution, id, symbol)
+                                pending.Enqueue(declaration, substitution, id, symbol, physicalKey)
                                 id
                         requests[id].Add(occurrence, formatType actual)
                         id
@@ -536,7 +638,7 @@ let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>
                 let mutable replacements = Map.empty<NodeId, NodeId list>
                 let mutable derivations = []
                 while valid && pending.Count > 0 do
-                    let originalId, substitution, bindingId, symbol = pending.Dequeue()
+                    let originalId, substitution, bindingId, symbol, physicalKey = pending.Dequeue()
                     let original, lambda = declarations[originalId]
                     let parameters, body = schemes[originalId]
                     let ownerIds = parameters |> List.map _.Id |> Set.ofList
@@ -599,10 +701,20 @@ let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>
                                         Type = substitute body; Children = [root]
                                         Metadata = residualMetadata bindingId residual signature (generatedMetadata original.Metadata) }
                     created <- created.Add(bindingId, binding)
-                    derivations <- (originalId, bindingId, parameters, arguments, mapping.Add(originalId, bindingId)) :: derivations
+                    derivations <- (originalId, bindingId, parameters, arguments, physicalKey, mapping.Add(originalId, bindingId)) :: derivations
                     replacements <- replacements.Add(originalId, (replacements.TryFind originalId |> Option.defaultValue []) @ [bindingId])
                 if valid then
-                    for original, clone, parameters, arguments, mapping in derivations do
+                    let requestSites = requests |> Seq.map (fun (KeyValue (id, sites)) ->
+                        id, (sites |> Seq.map fst |> Seq.distinct |> Seq.toList)) |> Map.ofSeq
+                    let evidence, lineage = settled
+                    let lineage =
+                        (lineage, derivations) ||> List.fold (fun lineage (_, clone, _, _, key, mapping) ->
+                            addRequestLineage clone key mapping requestSites[clone] lineage)
+                    settled <- evidence, lineage
+                    let keys =
+                        derivations |> List.map (fun (original, clone, _, _, key, _) -> original, clone, key, requestSites[clone])
+                        |> specializationKeys (measureKeyBinder checkedScope lineage)
+                    for original, clone, parameters, arguments, _, mapping in derivations do
                         let updated, edges =
                             recordDerivation
                                 (not retainSource)
@@ -610,12 +722,13 @@ let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>
                                 clone
                                 parameters
                                 arguments
+                                (keys.TryFind clone)
                                 (requests[clone] |> Seq.distinct |> Seq.toList)
                                 current
                                 mapping
                                 created
                         created <- updated
-                        evidence <- edges @ evidence
+                        settled <- edges @ fst settled, lineage
                     let retired = Set.union group inside
                     // Flattened source applications outside the executable
                     // subtree can still cite these original identities. Keep
@@ -644,10 +757,11 @@ let rec private specializeRecursiveComponents (retainedDeclarations: Set<NodeId>
                                 replacements
 
                         current <- replaceBindingMembership original replacements true current
-    if not changed then current, evidence
+    let evidence, lineage = settled
+    if not changed then current, evidence, lineage
     else
-        let result, subsequent = specializeRecursiveComponents retainedDeclarations current
-        result, evidence @ subsequent
+        let result, subsequent, lineage = specializeRecursiveComponents checkedScope retainedDeclarations lineage current
+        result, evidence @ subsequent, lineage
 
 type Result = { Nodes: Map<NodeId, SemanticNode>; Derivations: Hyperedge list }
 
@@ -656,6 +770,7 @@ let private runWithEvidenceCore (retainedDeclarations: Set<NodeId>) (nodes: Map<
     // Preserve the checked binders and their actual implementation ownership.
     // Measures do not split native bodies, but their occurrence substitutions
     // remain source facts; erasing TForall must not erase that authority.
+    let checkedScope = checkedMeasureScope nodes
     let mutable current = nodes
     for KeyValue(id, node) in nodes do
         match node.Kind, node.Type with
@@ -677,10 +792,10 @@ let private runWithEvidenceCore (retainedDeclarations: Set<NodeId>) (nodes: Map<
                 | _ -> ()
             | _ -> ()
         | _ -> ()
-    let recursiveNodes, recursiveEvidence =
-        specializeRecursiveComponents retainedDeclarations current
+    let recursiveNodes, recursiveEvidence, recursiveLineage =
+        specializeRecursiveComponents checkedScope retainedDeclarations { Clones = Map.empty; Requests = Map.empty } current
     current <- recursiveNodes
-    let mutable evidence = recursiveEvidence
+    let mutable settled = recursiveEvidence, recursiveLineage
     let mutable progress = true
     let mutable rounds = 0
     // Clones can reference other generic functions at new instantiations, so iterate to a fixpoint.
@@ -757,7 +872,7 @@ let private runWithEvidenceCore (retainedDeclarations: Set<NodeId>) (nodes: Map<
                     // earlier derivation participants or source navigation.
                     progress <- true
                     current <- replaceBindingMembership bindingId [] true current
-                    let retained = evidence |> List.collect (fun edge -> edge.Target :: edge.Sources) |> Set.ofList
+                    let retained = fst settled |> List.collect (fun edge -> edge.Target :: edge.Sources) |> Set.ofList
                     for id in collectSubtree current bindingId do
                         if retained.Contains id then
                             current <- current.Add(id, { current[id] with IsReachable = false; Metadata = current[id].Metadata.Add(SchemeMetadata.HistoricalOnly, MetadataValue.Bool true) })
@@ -788,10 +903,14 @@ let private runWithEvidenceCore (retainedDeclarations: Set<NodeId>) (nodes: Map<
                         matched
                         |> List.choose id
                         |> List.groupBy (fun (key, _, _) -> key)
+                    let keys =
+                        groups |> List.mapi (fun slot (key, members) ->
+                            bindingId, slot, key, (members |> List.map (fun (_, _, occurrence) -> occurrence)))
+                        |> specializationKeys (measureKeyBinder checkedScope (snd settled))
                     let mutable cloneIds : NodeId list = []
                     let mutable redirect : Map<NodeId, NodeId> = Map.empty
                     let mutable instanceMetadata : Map<NodeId, Map<string, MetadataValue>> = Map.empty
-                    groups |> List.iteri (fun gi (_, members) ->
+                    groups |> List.iteri (fun gi (physicalKey, members) ->
                         let (_, subst, _) = List.head members
                         let checkedInstances = members |> List.map (fun (_, _, id) ->
                             id, checkedArguments bindingId typars schemeBody current[id])
@@ -842,6 +961,7 @@ let private runWithEvidenceCore (retainedDeclarations: Set<NodeId>) (nodes: Map<
                             current <- Map.add node.Id node current
                         current <- Map.add newBindingId newBinding current
                         let requests = members |> List.map (fun (_, _, useId) -> useId, formatType before[useId].Type)
+                        let mapping = Map.add bindingId newBindingId mapping
                         let updated, edges =
                             recordDerivation
                                 (not (retainedDeclarations.Contains bindingId))
@@ -849,12 +969,15 @@ let private runWithEvidenceCore (retainedDeclarations: Set<NodeId>) (nodes: Map<
                                 newBindingId
                                 typars
                                 args
+                                (keys.TryFind gi)
                                 requests
                                 before
-                                (mapping.Add(bindingId, newBindingId))
+                                mapping
                                 current
                         current <- updated
-                        evidence <- edges @ evidence
+                        let evidence, lineage = settled
+                        let lineage = addRequestLineage newBindingId physicalKey mapping (List.map fst requests) lineage
+                        settled <- edges @ evidence, lineage
                         cloneIds <- cloneIds @ [newBindingId]
                         for (useId, actualArguments) in checkedInstances do
                             redirect <- Map.add useId newBindingId redirect
@@ -879,7 +1002,7 @@ let private runWithEvidenceCore (retainedDeclarations: Set<NodeId>) (nodes: Map<
                     if not retainSource then
                         for id in collectSubtree current bindingId do
                             current <- current.Add(id, { current[id] with IsReachable = false; Metadata = current[id].Metadata.Add(SchemeMetadata.HistoricalOnly, MetadataValue.Bool true) })
-    { Nodes = current; Derivations = evidence }
+    { Nodes = current; Derivations = fst settled }
 
 let runWithEvidencePreserving retainedDeclarations nodes =
   Clef.Compiler.CheckExecution.enrich (NodeId.withReservation (Clef.Compiler.PSGSaturation.SemanticGraph.Core.SemanticGraph.maxNodeIdIn nodes [])) (fun () -> runWithEvidenceCore retainedDeclarations nodes)

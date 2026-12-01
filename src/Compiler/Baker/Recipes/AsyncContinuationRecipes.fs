@@ -155,7 +155,7 @@ let build (graph: SemanticGraph) (plan: Plan) : Result<Elaboration, Residual> =
                 | cut :: _ -> Some cut
                 | [] -> None
         let range = { owner.Range with End = owner.Range.Start }
-        let state = SaturationState.create range "Async.frame" (NodeId.value owner.Id) owner.Id graph.Platform
+        let state = SaturationState.create range C.asyncMachine (NodeId.value owner.Id) owner.Id graph.Platform
         let storage = Types.internalStorageType
         let unsettled (reason: string) = fail (XParsec.ErrorType.Message reason)
         let aggregateWrites = ResizeArray<NodeId * NodeId * NodeId>()
@@ -363,7 +363,7 @@ let build (graph: SemanticGraph) (plan: Plan) : Result<Elaboration, Residual> =
                                         let! selectorFrame = frame
                                         let! selector = C.read selectorFrame stateSlot
                                         let! otherwise = unitLit
-                                        let! dispatch = C.dispatch selector [ cut.Ordinal, region ] otherwise
+                                        let! dispatch = C.dispatch C.IndexDispatchRole.AsyncResume cut.Site callable.Id selector [ cut.Ordinal, region ] otherwise
                                         match result with
                                         | Some(tailNode, _) ->
                                             let! source = frame
