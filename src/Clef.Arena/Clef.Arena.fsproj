@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>Clef.Arena</AssemblyName>
+    <Optimize>true</Optimize>
+    <NuGetAudit>false</NuGetAudit>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="GeneratedPlan.fs" />
+    <Compile Include="SyntaxKinds.fs" />
+    <Compile Include="SimdStage1.fs" />
+    <Compile Include="Utf8Lexer.fs" />
+    <Compile Include="ArenaBuilder.fs" />
+    <Compile Include="ClefParser.fs" />
+    <Compile Include="IncrementalArena.fs" />
+    <Compile Include="ParallelParser.fs" />
+    <Compile Include="ArenaCursor.fs" />
+  </ItemGroup>
+</Project>
