@@ -111,32 +111,46 @@ module private Ansi =
         else
             let execStr =
                 match session.LastExecutedRev with
-                | Some r -> green (sprintf "rev#%d" r)
+                | Some r -> green $"rev#{r}"
                 | None -> dim "none"
             let chkStr =
                 if session.LastCheckOk then green "True"
                 else yellow "False"
-            let tgt = cyan (sprintf "%s(%s,%db)" (targetName session.Target) session.Target.PlatformId session.Target.RegisterBits)
-            sprintf "%s%s %s%s %s%s %s%s"
-                (dim "rev=") (bold (string session.Revision))
-                (dim "target=") tgt
-                (dim "checked=") chkStr
-                (dim "executed=") execStr
+            let tgt = cyan $"{targetName session.Target}({session.Target.PlatformId},{session.Target.RegisterBits}b)"
+            let revLbl = dim "rev="
+            let tgtLbl = dim "target="
+            let chkLbl = dim "checked="
+            let excLbl = dim "executed="
+            $"{revLbl}{bold (string session.Revision)} {tgtLbl}{tgt} {chkLbl}{chkStr} {excLbl}{execStr}"
 
     let styleDeclItem (indent: string) (kindLabel: string) (nm: string) (tyStr: string) : string =
         if kindLabel = "val" then
-            sprintf "%s%s %s %s %s" indent (magenta "val") (boldWhite nm) (dim ":") (yellow tyStr)
+            let kw = magenta "val"
+            let colon = dim ":"
+            $"{indent}{kw} {boldWhite nm} {colon} {yellow tyStr}"
         else
-            sprintf "%s%s %s" indent (magenta kindLabel) (boldWhite nm)
+            $"{indent}{magenta kindLabel} {boldWhite nm}"
 
     let styleTypedValue (exprKind: byte) (tyStr: string) (sentinelVal: string option) : string =
-        let lhs = sprintf "%s %s %s %s %s" (magenta "val") (boldWhite "it") (dim ":") (yellow tyStr) (dim "=")
+        let kw = magenta "val"
+        let itNm = boldWhite "it"
+        let colon = dim ":"
+        let eq = dim "="
+        let lhs = $"{kw} {itNm} {colon} {yellow tyStr} {eq}"
         match exprKind, sentinelVal with
-        | PhgTypeKind.Unit, _ -> sprintf "%s %s" lhs (dim "()")
-        | PhgTypeKind.String, Some v -> sprintf "%s %s" lhs (green (sprintf "\"%s\"" v))
-        | _, Some v -> sprintf "%s %s" lhs (brightGreen v)
-        | PhgTypeKind.Fun, None -> sprintf "%s %s" lhs (dim "<native fun>")
-        | _, None -> sprintf "%s %s" lhs (dim "<native value>")
+        | PhgTypeKind.Unit, _ ->
+            let u = dim "()"
+            $"{lhs} {u}"
+        | PhgTypeKind.String, Some v ->
+            let q = "\"" + v + "\""
+            $"{lhs} {green q}"
+        | _, Some v -> $"{lhs} {brightGreen v}"
+        | PhgTypeKind.Fun, None ->
+            let f = dim "<native fun>"
+            $"{lhs} {f}"
+        | _, None ->
+            let nv = dim "<native value>"
+            $"{lhs} {nv}"
 
     let styleDiagnostic (msg: string) : string =
         if not errEnabled then msg
@@ -184,34 +198,35 @@ type private CliOptions =
       ColorOverride: bool option }
 
 let private printCliHelp () =
-    printfn "%s %s" (Ansi.boldCyan "clefx") (Ansi.dim "— Clef Native Interactive CLI & .clefx Script Runner")
-    printfn ""
-    printfn "%s" (Ansi.bold "Usage:")
-    printfn "  %s <script.clefx> [--target cpu|jsir|gpu|fpga|npu|mcu] [--check-only] [--emit-ir]" (Ansi.cyan "clefx")
-    printfn "  %s --eval \"<clef code>\" [--target cpu|jsir|gpu|fpga|npu|mcu] [--check-only] [--emit-ir]" (Ansi.cyan "clefx")
-    printfn "  %s [--target cpu|jsir|gpu|fpga|npu|mcu]    %s" (Ansi.cyan "clefx") (Ansi.dim "(interactive native REPL)")
-    printfn ""
-    printfn "%s" (Ansi.bold "Options:")
-    printfn "  %s   Target substrate: cpu (default), jsir, gpu, fpga, npu, mcu" (Ansi.green "-t, --target <t>")
-    printfn "  %s  One-shot native compilation and evaluation of Clef code" (Ansi.green "-e, --eval <code>")
-    printfn "  %s       Run CCS parse/typecheck/saturation only (no native execution)" (Ansi.green "--check-only")
-    printfn "  %s          Emit target IR (portable MLIR, ES2022 JSIR, GPU/CIRCT/AIE MLIR)" (Ansi.green "--emit-ir")
-    printfn "  %s            Force ANSI color output" (Ansi.green "--color")
-    printfn "  %s         Disable ANSI color output (also respects NO_COLOR)" (Ansi.green "--no-color")
-    printfn "  %s         Show this help message" (Ansi.green "-h, --help")
+    Console.WriteLine(Ansi.boldCyan "clefx" + " " + Ansi.dim "— Clef Native Interactive CLI & .clefx Script Runner")
+    Console.WriteLine()
+    Console.WriteLine(Ansi.bold "Usage:")
+    let cx = Ansi.cyan "clefx"
+    Console.WriteLine("  " + cx + " <script.clefx> [--target cpu|jsir|gpu|fpga|npu|mcu] [--check-only] [--emit-ir]")
+    Console.WriteLine("  " + cx + " --eval \"<clef code>\" [--target cpu|jsir|gpu|fpga|npu|mcu] [--check-only] [--emit-ir]")
+    Console.WriteLine("  " + cx + " [--target cpu|jsir|gpu|fpga|npu|mcu]    " + Ansi.dim "(interactive native REPL)")
+    Console.WriteLine()
+    Console.WriteLine(Ansi.bold "Options:")
+    Console.WriteLine("  " + Ansi.green "-t, --target <t>" + "   Target substrate: cpu (default), jsir, gpu, fpga, npu, mcu")
+    Console.WriteLine("  " + Ansi.green "-e, --eval <code>" + "  One-shot native compilation and evaluation of Clef code")
+    Console.WriteLine("  " + Ansi.green "--check-only" + "       Run CCS parse/typecheck/saturation only (no native execution)")
+    Console.WriteLine("  " + Ansi.green "--emit-ir" + "          Emit target IR (portable MLIR, ES2022 JSIR, GPU/CIRCT/AIE MLIR)")
+    Console.WriteLine("  " + Ansi.green "--color" + "            Force ANSI color output")
+    Console.WriteLine("  " + Ansi.green "--no-color" + "         Disable ANSI color output (also respects NO_COLOR)")
+    Console.WriteLine("  " + Ansi.green "-h, --help" + "         Show this help message")
 
 let private printReplHelp () =
-    printfn "%s" (Ansi.boldCyan "clefx REPL directives:")
-    printfn "  %s              Show this directive list" (Ansi.green "#help")
-    printfn "  %s             Show accumulated bindings/types and session provenance" (Ansi.green "#types")
-    printfn "  %s                Emit target IR for the current session" (Ansi.green "#ir")
-    printfn "  %s        Switch target (cpu|jsir|gpu|fpga|npu|mcu); invalidates session products" (Ansi.green "#target <t>")
-    printfn "  %s             Re-check accumulated declarations (does not fabricate execution)" (Ansi.green "#check")
-    printfn "  %s             Clear accumulated declarations and advance revision" (Ansi.green "#reset")
-    printfn "  %s     Load a .clefx/.clef file into the session" (Ansi.green "#load \"<file>\"")
-    printfn "  %s     Toggle or inspect ANSI color markup" (Ansi.green "#color [on|off]")
-    printfn "  %s             Show discovered non-LLVM & hardware target bridges" (Ansi.green "#tools")
-    printfn "  %s              Exit clefx" (Ansi.green "#quit")
+    Console.WriteLine(Ansi.boldCyan "clefx REPL directives:")
+    Console.WriteLine("  " + Ansi.green "#help" + "              Show this directive list")
+    Console.WriteLine("  " + Ansi.green "#types" + "             Show accumulated bindings/types and session provenance")
+    Console.WriteLine("  " + Ansi.green "#ir" + "                Emit target IR for the current session")
+    Console.WriteLine("  " + Ansi.green "#target <t>" + "        Switch target (cpu|jsir|gpu|fpga|npu|mcu); invalidates session products")
+    Console.WriteLine("  " + Ansi.green "#check" + "             Re-check accumulated declarations (does not fabricate execution)")
+    Console.WriteLine("  " + Ansi.green "#reset" + "             Clear accumulated declarations and advance revision")
+    Console.WriteLine("  " + Ansi.green "#load \"<file>\"" + "     Load a .clefx/.clef file into the session")
+    Console.WriteLine("  " + Ansi.green "#color [on|off]" + "     Toggle or inspect ANSI color markup")
+    Console.WriteLine("  " + Ansi.green "#tools" + "             Show discovered non-LLVM & hardware target bridges")
+    Console.WriteLine("  " + Ansi.green "#quit" + "              Exit clefx")
 
 let private parseArgs (argv: string[]) : Result<CliOptions, string> =
     let mutable scriptPath : string option = None
@@ -284,16 +299,17 @@ let private parseArgs (argv: string[]) : Result<CliOptions, string> =
 
 let private printDiagnostics (res: CheckResult) =
     for msg in formatDiagnostics res do
-        eprintfn "%s" (Ansi.styleDiagnostic msg)
+        Console.Error.WriteLine(Ansi.styleDiagnostic msg)
 
 let private printError (prefix: string) (msg: string) =
-    eprintfn "%s %s" (Ansi.errBoldRed prefix) (Ansi.errRed msg)
+    Console.Error.WriteLine($"{Ansi.errBoldRed prefix} {Ansi.errRed msg}")
 
 let private printExecOutcome (session: ClefxSession) (isEvalMode: bool) (outcome: ExecOutcome) : int =
     match outcome with
     | CheckedOnly res ->
-        printfn "%s (%s, nodes=%d, typed=%d, obligations=%d)"
-            (Ansi.green "check ok") (Ansi.styleSessionStatus session) res.Stats.SyntaxNodes res.Stats.TypedNodes res.Stats.ObligationsTotal
+        let okLbl = Ansi.green "check ok"
+        let st = Ansi.styleSessionStatus session
+        Console.WriteLine($"{okLbl} ({st}, nodes={res.Stats.SyntaxNodes}, typed={res.Stats.TypedNodes}, obligations={res.Stats.ObligationsTotal})")
         0
     | EmittedIr (_, ir) ->
         let outIr = Ansi.styleIr ir
@@ -301,7 +317,8 @@ let private printExecOutcome (session: ClefxSession) (isEvalMode: bool) (outcome
         if not (ir.EndsWith("\n", StringComparison.Ordinal)) then Console.WriteLine()
         0
     | HardwareBridged (_, hw) ->
-        printfn "%s %s" (Ansi.green $"[{hw.TargetName}]") hw.Summary
+        let tag = Ansi.green $"[{hw.TargetName}]"
+        Console.WriteLine($"{tag} {hw.Summary}")
         if not (String.IsNullOrWhiteSpace(hw.OutputArtifact)) then
             let outIr = Ansi.styleIr hw.OutputArtifact
             Console.Write(outIr)
@@ -315,11 +332,11 @@ let private printExecOutcome (session: ClefxSession) (isEvalMode: bool) (outcome
             Console.Write(userOut)
         match sentinelVal, lastExprInfo with
         | Some v, Some (struct (k, tyStr)) when isEvalMode ->
-            printfn "%s" (Ansi.styleTypedValue k tyStr (Some v))
+            Console.WriteLine(Ansi.styleTypedValue k tyStr (Some v))
         | Some v, _ ->
-            printfn "%s" v
+            Console.WriteLine(v)
         | None, Some (struct (k, tyStr)) when isEvalMode ->
-            printfn "%s" (Ansi.styleTypedValue k tyStr None)
+            Console.WriteLine(Ansi.styleTypedValue k tyStr None)
         | None, _ -> ()
         runRes.ExitCode
     | CheckFailed res ->
@@ -352,9 +369,11 @@ let private handleLoadDirective (session: ClefxSession) (arg: string) : unit =
             let declBlock = String.Join("\n", analysis.DeclChunks)
             match submitReplInput session declBlock with
             | DeclCommitted (_, items) ->
-                printfn "%s %s (%d declarations, %s)" (Ansi.green "loaded") (Ansi.cyan path) items.Length (Ansi.styleSessionStatus session)
+                let ldLbl = Ansi.green "loaded"
+                let st = Ansi.styleSessionStatus session
+                Console.WriteLine($"{ldLbl} {Ansi.cyan path} ({items.Length} declarations, {st})")
                 for (kindLabel, nm, tyStr) in items do
-                    printfn "%s" (Ansi.styleDeclItem "  " kindLabel nm tyStr)
+                    Console.WriteLine(Ansi.styleDeclItem "  " kindLabel nm tyStr)
             | SubmitCheckFailed res ->
                 printError "clefx:" $"failed to load {path}:"
                 printDiagnostics res
@@ -368,7 +387,7 @@ let private handleLoadDirective (session: ClefxSession) (arg: string) : unit =
                 if not (String.IsNullOrEmpty(runRes.Stderr)) then Console.Error.Write(runRes.Stderr)
                 let struct (userOut, sentinelVal) = splitSentinelOutput runRes.Stdout
                 if not (String.IsNullOrEmpty(userOut)) then Console.Write(userOut)
-                printfn "%s" (Ansi.styleTypedValue k tyStr sentinelVal)
+                Console.WriteLine(Ansi.styleTypedValue k tyStr sentinelVal)
             | SubmitCheckFailed res -> printDiagnostics res
             | SubmitTargetCannotExecute msg -> printError "clefx:" msg
             | SubmitError msg -> printError "clefx:" msg
@@ -386,74 +405,82 @@ let private handleReplDirective (session: ClefxSession) (line: string) : bool =
         printReplHelp ()
         true
     | "#tools" ->
-        printfn "%s" (formatHardwareBridgeReport ())
+        Console.WriteLine(formatHardwareBridgeReport ())
         true
     | "#color" ->
         match arg.ToLowerInvariant() with
         | "" ->
             let state = if Ansi.outEnabled then Ansi.green "on" else "off"
-            printfn "color markup: %s" state
+            Console.WriteLine($"color markup: {state}")
         | "on" | "true" | "1" ->
             Ansi.configure (Some true)
-            printfn "color markup: %s" (Ansi.green "on")
+            let onLbl = Ansi.green "on"
+            Console.WriteLine($"color markup: {onLbl}")
         | "off" | "false" | "0" ->
             Ansi.configure (Some false)
-            printfn "color markup: off"
+            Console.WriteLine("color markup: off")
         | "auto" ->
             Ansi.configure None
             let state = if Ansi.outEnabled then Ansi.green "on" else "off"
-            printfn "color markup (auto): %s" state
+            Console.WriteLine($"color markup (auto): {state}")
         | other ->
             printError "clefx:" $"Unknown #color mode '{other}'. Use: #color [on|off|auto]"
         true
     | "#reset" ->
         resetSession session
-        printfn "%s (%s)" (Ansi.yellow "session reset") (Ansi.styleSessionStatus session)
+        let rst = Ansi.yellow "session reset"
+        Console.WriteLine($"{rst} ({Ansi.styleSessionStatus session})")
         true
     | "#target" ->
         if String.IsNullOrWhiteSpace(arg) then
-            printfn "%s %s" (Ansi.dim "current target:") (Ansi.styleSessionStatus session)
+            let cur = Ansi.dim "current target:"
+            Console.WriteLine($"{cur} {Ansi.styleSessionStatus session}")
         else
             match parseTarget arg with
             | Ok newTarget ->
                 setTarget session newTarget
-                printfn "%s (%s)" (Ansi.yellow "target switched and session invalidated") (Ansi.styleSessionStatus session)
+                let sw = Ansi.yellow "target switched and session invalidated"
+                Console.WriteLine($"{sw} ({Ansi.styleSessionStatus session})")
             | Error e ->
                 printError "clefx:" e
         true
     | "#check" ->
         match recheckSession session with
         | Error msg ->
-            printfn "%s (%s)" (Ansi.yellow msg) (Ansi.styleSessionStatus session)
+            Console.WriteLine($"{Ansi.yellow msg} ({Ansi.styleSessionStatus session})")
         | Ok res when res.HasErrors ->
             printDiagnostics res
-            printfn "%s (%s)" (Ansi.red "check failed") (Ansi.styleSessionStatus session)
+            let fl = Ansi.red "check failed"
+            Console.WriteLine($"{fl} ({Ansi.styleSessionStatus session})")
         | Ok res ->
-            printfn "%s (%s, nodes=%d, typed=%d, obligations=%d)"
-                (Ansi.green "check ok") (Ansi.styleSessionStatus session) res.Stats.SyntaxNodes res.Stats.TypedNodes res.Stats.ObligationsTotal
+            let okLbl = Ansi.green "check ok"
+            let st = Ansi.styleSessionStatus session
+            Console.WriteLine($"{okLbl} ({st}, nodes={res.Stats.SyntaxNodes}, typed={res.Stats.TypedNodes}, obligations={res.Stats.ObligationsTotal})")
         true
     | "#types" ->
-        printfn "%s %s %s" (Ansi.dim "session:") (Ansi.styleSessionStatus session) (Ansi.dim $"(origin={session.SourceOrigin})")
+        let sessLbl = Ansi.dim "session:"
+        let origLbl = Ansi.dim $"(origin={session.SourceOrigin})"
+        Console.WriteLine($"{sessLbl} {Ansi.styleSessionStatus session} {origLbl}")
         match session.LastCheckResult with
         | Some res when session.LastCheckOk ->
             let items = extractTopLevelTypes res
             if items.Length = 0 then
-                printfn "  %s" (Ansi.dim "(no top-level bindings)")
+                Console.WriteLine("  " + Ansi.dim "(no top-level bindings)")
             else
                 for (kindLabel, nm, tyStr) in items do
-                    printfn "%s" (Ansi.styleDeclItem "  " kindLabel nm tyStr)
+                    Console.WriteLine(Ansi.styleDeclItem "  " kindLabel nm tyStr)
         | _ ->
             if session.AccumulatedDecls.Count = 0 then
-                printfn "  %s" (Ansi.dim "(no top-level bindings)")
+                Console.WriteLine("  " + Ansi.dim "(no top-level bindings)")
             else
-                printfn "  %s"
-                    (Ansi.yellow $"(session invalidated; run #check to re-verify {session.AccumulatedDecls.Count} declaration(s) for target {targetName session.Target})")
+                let inv = Ansi.yellow $"(session invalidated; run #check to re-verify {session.AccumulatedDecls.Count} declaration(s) for target {targetName session.Target})"
+                Console.WriteLine("  " + inv)
         true
     | "#ir" ->
         match emitSessionIr session with
         | Ok (ir, wasInvalidated) ->
             if wasInvalidated then
-                printfn "%s" (Ansi.dim $"// re-checked for {formatSessionStatus session}")
+                Console.WriteLine(Ansi.dim $"// re-checked for {formatSessionStatus session}")
             let outIr = Ansi.styleIr ir
             Console.Write(outIr)
             if not (ir.EndsWith("\n", StringComparison.Ordinal)) then Console.WriteLine()
@@ -471,16 +498,20 @@ let private executeReplSubmission (session: ClefxSession) (snippet: string) : un
     match submitReplInput session snippet with
     | DeclCommitted (_, items) ->
         for (kindLabel, nm, tyStr) in items do
-            printfn "%s" (Ansi.styleDeclItem "" kindLabel nm tyStr)
-        printfn "%s%s%s" (Ansi.dim "[") (Ansi.styleSessionStatus session) (Ansi.dim "]")
+            Console.WriteLine(Ansi.styleDeclItem "" kindLabel nm tyStr)
+        let lb = Ansi.dim "["
+        let rb = Ansi.dim "]"
+        Console.WriteLine($"{lb}{Ansi.styleSessionStatus session}{rb}")
     | ExprEvaluated (_, runRes, struct (exprKind, tyStr)) ->
         if not (String.IsNullOrEmpty(runRes.Stderr)) then
             Console.Error.Write(runRes.Stderr)
         let struct (userOut, sentinelVal) = splitSentinelOutput runRes.Stdout
         if not (String.IsNullOrEmpty(userOut)) then
             Console.Write(userOut)
-        printfn "%s" (Ansi.styleTypedValue exprKind tyStr sentinelVal)
-        printfn "%s%s%s" (Ansi.dim "[") (Ansi.styleSessionStatus session) (Ansi.dim "]")
+        Console.WriteLine(Ansi.styleTypedValue exprKind tyStr sentinelVal)
+        let lb = Ansi.dim "["
+        let rb = Ansi.dim "]"
+        Console.WriteLine($"{lb}{Ansi.styleSessionStatus session}{rb}")
     | SubmitCheckFailed res ->
         printDiagnostics res
     | SubmitTargetCannotExecute msg ->
@@ -509,10 +540,10 @@ let private runRepl (target: PlatformProfile) : int =
     let session = createSession target "<repl>"
     let interactive = not Console.IsInputRedirected
     if interactive then
-        printfn "%s (%s) %s"
-            (Ansi.boldCyan "clefx native interactive")
-            (Ansi.styleSessionStatus session)
-            (Ansi.dim "— type #help for directives, #quit to exit")
+        let title = Ansi.boldCyan "clefx native interactive"
+        let st = Ansi.styleSessionStatus session
+        let hint = Ansi.dim "— type #help for directives, #quit to exit"
+        Console.WriteLine($"{title} ({st}) {hint}")
 
     let pending = StringBuilder()
     let flushPending () =

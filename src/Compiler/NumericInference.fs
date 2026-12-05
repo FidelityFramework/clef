@@ -152,8 +152,16 @@ let private isFloatPhgType (ts: PhgTypeStore) (tyId: int) : bool =
 let private isIntArrayPhgType (ts: PhgTypeStore) (tyId: int) : bool =
     if tyId < 0 || tyId >= ts.Count then false
     else
-        let r = ts.Find(tyId)
-        ts.Kinds.[r] = PhgTypeKind.Array && isIntPhgType ts ts.Data0.[r]
+        let rec check (id: int) (d: int) =
+            if id < 0 || id >= ts.Count || d > 4 then false
+            else
+                let r = ts.Find(id)
+                match ts.Kinds.[r] with
+                | PhgTypeKind.Array | PhgTypeKind.ReadOnlyView | PhgTypeKind.View | PhgTypeKind.Arena ->
+                    isIntPhgType ts ts.Data0.[r]
+                | PhgTypeKind.ByRef -> check ts.Data0.[r] (d + 1)
+                | _ -> false
+        check tyId 0
 
 let inline private safeFindTy (ts: PhgTypeStore) (tyId: int) : int =
     if tyId >= 0 && tyId < ts.Count then ts.Find(tyId) else -1
@@ -530,6 +538,22 @@ let settle
                                 handledBuiltin <- true
                             elif spanEq ms "Array" then
                                 ignore (ufMarkUnknown g); handledBuiltin <- true
+                            elif (spanEq ms "Arena" && (spanEq os "fromArray" || spanEq os "alloc" || spanEq os "allocAligned"))
+                                 || (spanEq ms "View" && (spanEq os "ofArray" || spanEq os "asReadOnly" || spanEq os "asWriteOnly" || spanEq os "asReadWrite" || spanEq os "slice"))
+                                 || (spanEq ms "ReadOnlyView" && spanEq os "slice") then
+                                if cnt >= 1 && callArgBuf.[0] >= 0 && callArgBuf.[0] < sn then
+                                    let mutable srcG = callArgBuf.[0]
+                                    if nk.[srcG] = NodeKind.ExprAddressOf then
+                                        let sf = int nf.[srcG]
+                                        let sa = arenas.[sf]
+                                        let snNode = sa.Nodes.[so.[srcG]]
+                                        if snNode.Left >= 0 && snNode.Left < sa.NodeCount then
+                                            srcG <- rev.FileNodeBases.[sf] + snNode.Left
+                                    if srcG >= 0 && srcG < sn && isIntArrayPhgType ts nodeTy.[srcG] then
+                                        ufUnion g srcG
+                                        let d = refT.[srcG]
+                                        if d >= 0 && d < sn && isIntArrayPhgType ts nodeTy.[d] then ufUnion g d
+                                handledBuiltin <- true
                         if not handledBuiltin then
                             let defG = refT.[hG]
                             if defG >= 0 && defG < sn && fnParamCount.[defG] = cnt && fnBodyNode.[defG] >= 0 then

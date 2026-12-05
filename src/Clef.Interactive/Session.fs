@@ -728,26 +728,39 @@ let submitReplInput (session: ClefxSession) (rawSnippet: string) : ReplSubmitOut
         let revFile = $"<repl:rev{session.Revision + 1}>"
 
         if analysis.DoExprChunks.Length = 0 && analysis.DeclChunks.Length > 0 && analysis.ParseOk then
-            // Pure declaration submission: check accumulated + new decl, commit only on success.
+            // Pure declaration submission: check accumulated + new decl (including Option A CCS8350 SMT gate!),
+            // committing into `AccumulatedDecls` ONLY on clean admission so failing decls never poison the session.
             let candidateDecls = Array.append priorDecls [| snippet |]
             let combinedSrc = String.Join("\n", candidateDecls)
             let checkRes = parseAndCheckWithPlatform (Encoding.UTF8.GetBytes(combinedSrc)) revFile session.Target
-            recordCheck session (not checkRes.HasErrors) (Some checkRes)
             if checkRes.HasErrors then
+                recordCheck session false (Some checkRes)
                 SubmitCheckFailed checkRes
             else
-                session.AccumulatedDecls.Add(snippet)
-                let allTypes = extractTopLevelTypes checkRes
-                // Report newly introduced items (from standalone parse count or tail slice)
-                let newAnalysisRes = parseAndCheckWithPlatform (Encoding.UTF8.GetBytes(snippet)) revFile session.Target
-                let newNames =
-                    if not newAnalysisRes.HasErrors then
-                        extractTopLevelTypes newAnalysisRes |> Array.map (fun (_, nm, _) -> nm) |> Set.ofArray
-                    else Set.empty
-                let reported =
-                    if newNames.IsEmpty then allTypes
-                    else allTypes |> Array.filter (fun (_, nm, _) -> newNames.Contains nm)
-                DeclCommitted (checkRes, if reported.Length > 0 then reported else allTypes)
+                let smtTrap =
+                    if checkRes.Revision.Obligations.Count > 0 then
+                        match runSmtElisionGate checkRes.Revision with
+                        | Ok s -> enforceFrontendSatTrap s
+                        | Error _ -> Ok SmtElisionResult.Empty
+                    else Ok SmtElisionResult.Empty
+                match smtTrap with
+                | Error trapMsg ->
+                    recordCheck session false (Some checkRes)
+                    SubmitError trapMsg
+                | Ok _ ->
+                    recordCheck session true (Some checkRes)
+                    session.AccumulatedDecls.Add(snippet)
+                    let allTypes = extractTopLevelTypes checkRes
+                    // Report newly introduced items (from standalone parse count or tail slice)
+                    let newAnalysisRes = parseAndCheckWithPlatform (Encoding.UTF8.GetBytes(snippet)) revFile session.Target
+                    let newNames =
+                        if not newAnalysisRes.HasErrors then
+                            extractTopLevelTypes newAnalysisRes |> Array.map (fun (_, nm, _) -> nm) |> Set.ofArray
+                        else Set.empty
+                    let reported =
+                        if newNames.IsEmpty then allTypes
+                        else allTypes |> Array.filter (fun (_, nm, _) -> newNames.Contains nm)
+                    DeclCommitted (checkRes, if reported.Length > 0 then reported else allTypes)
         else
             // Expression (or mixed decl + expr) submission: check first, then execute natively once.
             let isLocalExpr = not analysis.ParseOk && parsesAsLocalExpr snippet

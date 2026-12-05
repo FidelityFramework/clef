@@ -534,7 +534,8 @@ let private freezeDiagnostics (res: CheckResult) : LspDiagnostic[] =
                 | CompilerSeverity.Error -> DiagnosticSeverity.Error
                 | CompilerSeverity.Warning -> DiagnosticSeverity.Warning
                 | _ -> DiagnosticSeverity.Information
-            let codeStr = sprintf "CCS%04d" d.Code
+            let codePad = d.Code.ToString("D4")
+            let codeStr = $"CCS{codePad}"
             out.[i] <-
                 { Range = range
                   Severity = sev

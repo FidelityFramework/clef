@@ -228,4 +228,5 @@ type CheckResult =
                     a.LineCol(a.Tokens.[d.Aux].Start)
                 else struct (1, 0)
             else struct (1, 0)
-        sprintf "CCS%04d: %s(%d,%d): severity=%d" d.Code fileName ln (col + 1) d.Severity
+        let codePad = d.Code.ToString("D4")
+        $"CCS{codePad}: {fileName}({ln},{col + 1}): severity={d.Severity}"
