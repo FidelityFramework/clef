@@ -50,8 +50,8 @@ type CompilerWorkspace(?initialNodes: int) =
 
     let mutable revisionId = 0L
 
-    // Pre-intern Clef / NTU prelude types & polymorphic intrinsics ONCE per workspace!
-    let preludeSymCount, preludeTypeCount, preludeArgCount, ptrTypeSym, regionTypeSym, placedArrayTypeSym, readOnlyTyId, writeOnlyTyId, readWriteTyId =
+    // Pre-intern Clef / pure NTU prelude types & polymorphic intrinsics ONCE per workspace!
+    let preludeSymCount, preludeTypeCount, preludeArgCount, regionTypeSym, placedArrayTypeSym, readOnlyTyId, writeOnlyTyId, readWriteTyId =
         let ts = revWs.Types
         let inline addTy (name: byte[]) (tyId: int) =
             syms.AddBuiltin(name, SymKind.Type, tyId, 0) |> ignore
@@ -67,36 +67,19 @@ type CompilerWorkspace(?initialNodes: int) =
         let inline addMod (name: byte[]) =
             syms.AddBuiltin(name, SymKind.Module, PrimType.Unit, 0) |> ignore
 
-        // Primitive & NTU Seal Types
+        // Pure NTU Primitive Types (`spec/ntu-types.md` §2.2, §4, §9.1: zero width-named numeric types!)
         addTy "unit"B PrimType.Unit
         addTy "bool"B PrimType.Bool
         addTy "char"B PrimType.Char
         addTy "string"B PrimType.String
-        addTy "sbyte"B PrimType.Int8
-        addTy "int8"B PrimType.Int8
-        addTy "byte"B PrimType.UInt8
-        addTy "uint8"B PrimType.UInt8
-        addTy "int16"B PrimType.Int16
-        addTy "uint16"B PrimType.UInt16
-        addTy "int32"B PrimType.Int32
-        addTy "uint32"B PrimType.UInt32
-        addTy "int64"B PrimType.Int64
-        addTy "uint64"B PrimType.UInt64
-        addTy "nativeint"B PrimType.NativeInt
-        addTy "unativeint"B PrimType.UNativeInt
         addTy "int"B PrimType.Int
-        addTy "uint"B PrimType.UInt
-        addTy "float32"B PrimType.Float32
-        addTy "single"B PrimType.Float32
         addTy "float"B PrimType.Float64
-        addTy "double"B PrimType.Float64
         addTy "decimal"B PrimType.Decimal
         addTy "void"B PrimType.Void
         addTy "obj"B PrimType.Unknown
         addTy "exn"B PrimType.Unknown
 
-        // Clef Memory-Space / Access-Mode / Region phantom types (invariant NamedApp tags)
-        let ptrTypeSym, _ = addPhantomTy "Ptr"B
+        // Clef Memory-Space / Access-Mode / Region phantom types (Ptr surface retired!)
         let regionTypeSym, _ = addPhantomTy "Region"B
         let placedArrayTypeSym, _ = addPhantomTy "__placed_array"B
         addPhantomTy "Stack"B |> ignore
@@ -160,23 +143,7 @@ type CompilerWorkspace(?initialNodes: int) =
         let a8 = ts.FreshVar(1)
         addVal "string"B (ts.MakeFun(a8, PrimType.String))
         addVal "int"B (ts.MakeFun(a8, PrimType.Int))
-        addVal "int8"B (ts.MakeFun(a8, PrimType.Int8))
-        addVal "sbyte"B (ts.MakeFun(a8, PrimType.Int8))
-        addVal "byte"B (ts.MakeFun(a8, PrimType.UInt8))
-        addVal "uint8"B (ts.MakeFun(a8, PrimType.UInt8))
-        addVal "int16"B (ts.MakeFun(a8, PrimType.Int16))
-        addVal "uint16"B (ts.MakeFun(a8, PrimType.UInt16))
-        addVal "int32"B (ts.MakeFun(a8, PrimType.Int32))
-        addVal "uint32"B (ts.MakeFun(a8, PrimType.UInt32))
-        addVal "uint"B (ts.MakeFun(a8, PrimType.UInt))
-        addVal "int64"B (ts.MakeFun(a8, PrimType.Int64))
-        addVal "uint64"B (ts.MakeFun(a8, PrimType.UInt64))
-        addVal "nativeint"B (ts.MakeFun(a8, PrimType.NativeInt))
-        addVal "unativeint"B (ts.MakeFun(a8, PrimType.UNativeInt))
         addVal "float"B (ts.MakeFun(a8, PrimType.Float64))
-        addVal "double"B (ts.MakeFun(a8, PrimType.Float64))
-        addVal "float32"B (ts.MakeFun(a8, PrimType.Float32))
-        addVal "single"B (ts.MakeFun(a8, PrimType.Float32))
         addVal "decimal"B (ts.MakeFun(a8, PrimType.Decimal))
         addVal "char"B (ts.MakeFun(a8, PrimType.Char))
         addVal "sizeof"B PrimType.Int
@@ -224,8 +191,6 @@ type CompilerWorkspace(?initialNodes: int) =
         addMod "Lazy"B
         addMod "Arena"B
         addMod "Region"B
-        addMod "Ptr"B
-        addMod "NativePtr"B
         addMod "Console"B
         addMod "Environment"B
         addMod "System"B
@@ -238,9 +203,8 @@ type CompilerWorkspace(?initialNodes: int) =
         addMod "Vector128"B
         addMod "Vector256"B
 
-        syms.Count, ts.Count, ts.ArgCount, ptrTypeSym, regionTypeSym, placedArrayTypeSym, readOnlyTyId, writeOnlyTyId, readWriteTyId
+        syms.Count, ts.Count, ts.ArgCount, regionTypeSym, placedArrayTypeSym, readOnlyTyId, writeOnlyTyId, readWriteTyId
 
-    member _.PtrTypeSym = ptrTypeSym
     member _.RegionTypeSym = regionTypeSym
     member _.PlacedArrayTypeSym = placedArrayTypeSym
     member _.ReadOnlyTypeId = readOnlyTyId
@@ -387,7 +351,48 @@ type CompilerWorkspace(?initialNodes: int) =
 let inline private spanEq (s: ReadOnlySpan<byte>) (lit: byte[]) : bool =
     s.Length = lit.Length && s.SequenceEqual(ReadOnlySpan<byte>(lit))
 
-/// Zero-allocation UTF-8 classification for all 27 canonical Clef intrinsic modules.
+/// Pure NTU enforcement (`spec/ntu-types.md` §2.2, §9.1): returns true for forbidden width-named numeric types & conversions (`CCS8706`).
+let private isForbiddenWidthType (s: ReadOnlySpan<byte>) : bool =
+    match s.Length with
+    | 4 ->
+        spanEq s "int8"B || spanEq s "byte"B || spanEq s "uint"B
+    | 5 ->
+        spanEq s "sbyte"B || spanEq s "uint8"B || spanEq s "int16"B || spanEq s "int32"B || spanEq s "int64"B
+    | 6 ->
+        spanEq s "uint16"B || spanEq s "uint32"B || spanEq s "uint64"B || spanEq s "single"B || spanEq s "double"B || spanEq s "Posit8"B
+    | 7 ->
+        spanEq s "float32"B || spanEq s "float64"B || spanEq s "Posit16"B || spanEq s "Posit32"B || spanEq s "Posit64"B
+    | 9 ->
+        spanEq s "nativeint"B
+    | 10 ->
+        spanEq s "unativeint"B
+    | _ -> false
+
+/// Retired raw pointer surface (`spec/ffi-boundary.md`, `spec/ntu-types.md` §4): returns true for forbidden `Ptr`/`NativePtr`/`nativeptr`/`voidptr` (`CCS8209`).
+let private isRetiredPtrName (s: ReadOnlySpan<byte>) : bool =
+    match s.Length with
+    | 3 -> spanEq s "Ptr"B
+    | 7 -> spanEq s "voidptr"B
+    | 9 -> spanEq s "NativePtr"B || spanEq s "nativeptr"B
+    | _ -> false
+
+/// Pure NTU enforcement (`spec/ntu-types.md` §2.2, §9.1): returns true iff a numeric/char literal token carries a forbidden width suffix (`CCS8018`).
+let private hasForbiddenNumericSuffix (src: byte[]) (start: int) (len: int) (tokKind: byte) : bool =
+    if len <= 0 || start < 0 || start + len > src.Length then false
+    else
+        let last = src.[start + len - 1]
+        if tokKind = TokKind.Int then
+            let isHex = len >= 2 && src.[start] = '0'B && (src.[start + 1] = 'x'B || src.[start + 1] = 'X'B)
+            if last = 'y'B || last = 's'B || last = 'u'B || last = 'U'B || last = 'l'B || last = 'L'B || last = 'n'B || last = 'I'B then true
+            elif not isHex && (last = 'f'B || last = 'F'B) then true
+            else false
+        elif tokKind = TokKind.Float then
+            last = 'f'B || last = 'F'B
+        elif tokKind = TokKind.Char then
+            last = 'B'B
+        else false
+
+/// Zero-allocation UTF-8 classification for canonical Clef intrinsic modules (`Ptr` retired!).
 let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
     match s.Length with
     | 3 ->
@@ -395,7 +400,6 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Seq"B then PhgIntrinsicModule.Seq
         elif spanEq s "Map"B then PhgIntrinsicModule.Map
         elif spanEq s "Set"B then PhgIntrinsicModule.Set
-        elif spanEq s "Ptr"B then PhgIntrinsicModule.Ptr
         else 0uy
     | 4 ->
         if spanEq s "Math"B then PhgIntrinsicModule.Math
@@ -445,31 +449,24 @@ let private classifyIntrinsicOp (s: ReadOnlySpan<byte>) : byte =
     else
         match s.[0] with
         | 'a'B -> if spanEq s "alloc"B || spanEq s "append"B then PhgIntrinsicOp.Alloc else PhgIntrinsicOp.Generic
-        | 'b'B -> if spanEq s "bind"B then PhgIntrinsicOp.BindOp elif spanEq s "byte"B then PhgIntrinsicOp.CastInt else PhgIntrinsicOp.Generic
+        | 'b'B -> if spanEq s "bind"B then PhgIntrinsicOp.BindOp else PhgIntrinsicOp.Generic
         | 'c'B -> if spanEq s "create"B then PhgIntrinsicOp.Alloc else PhgIntrinsicOp.Generic
-        | 'd'B -> if spanEq s "double"B then PhgIntrinsicOp.CastFloat else PhgIntrinsicOp.Generic
         | 'f'B ->
             if spanEq s "fold"B || spanEq s "foldBack"B then PhgIntrinsicOp.FoldOp
-            elif spanEq s "float"B || spanEq s "float32"B then PhgIntrinsicOp.CastFloat
+            elif spanEq s "float"B then PhgIntrinsicOp.CastFloat
             else PhgIntrinsicOp.Generic
         | 'i'B ->
-            if spanEq s "int"B || spanEq s "int8"B || spanEq s "int16"B || spanEq s "int32"B || spanEq s "int64"B then PhgIntrinsicOp.CastInt
+            if spanEq s "int"B then PhgIntrinsicOp.CastInt
             else PhgIntrinsicOp.Generic
         | 'l'B -> if spanEq s "length"B then PhgIntrinsicOp.LengthOp else PhgIntrinsicOp.Generic
         | 'L'B -> if spanEq s "Length"B then PhgIntrinsicOp.LengthOp else PhgIntrinsicOp.Generic
         | 'm'B -> if spanEq s "map"B then PhgIntrinsicOp.MapOp else PhgIntrinsicOp.Generic
         | 'n'B ->
             if spanEq s "not"B then PhgIntrinsicOp.LogNot
-            elif spanEq s "nativeint"B then PhgIntrinsicOp.CastInt
             else PhgIntrinsicOp.Generic
         | 's'B ->
             if spanEq s "sizeof"B then PhgIntrinsicOp.SizeOfOp
             elif spanEq s "string"B then PhgIntrinsicOp.CastStr
-            elif spanEq s "sbyte"B then PhgIntrinsicOp.CastInt
-            elif spanEq s "single"B then PhgIntrinsicOp.CastFloat
-            else PhgIntrinsicOp.Generic
-        | 'u'B ->
-            if spanEq s "uint"B || spanEq s "uint8"B || spanEq s "uint16"B || spanEq s "uint32"B || spanEq s "uint64"B || spanEq s "unativeint"B then PhgIntrinsicOp.CastInt
             else PhgIntrinsicOp.Generic
         | 'w'B ->
             if spanEq s "write"B || spanEq s "writeLine"B || spanEq s "writeErr"B then PhgIntrinsicOp.Write
@@ -497,29 +494,16 @@ let private classifyPreludeIdentTag (s: ReadOnlySpan<byte>) : uint16 =
             if spanEq s "sizeof"B then PhgIntrinsicTag.pack PhgIntrinsicModule.NativeDefault PhgIntrinsicOp.SizeOfOp
             elif spanEq s "sprintf"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Format PhgIntrinsicOp.CastStr
             elif spanEq s "string"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastStr
-            elif spanEq s "sbyte"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastInt
-            elif spanEq s "single"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastFloat
             else 0us
         | 'i'B ->
-            if spanEq s "int"B || spanEq s "int8"B || spanEq s "int16"B || spanEq s "int32"B || spanEq s "int64"B then
+            if spanEq s "int"B then
                 PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastInt
-            else 0us
-        | 'u'B ->
-            if spanEq s "uint"B || spanEq s "uint8"B || spanEq s "uint16"B || spanEq s "uint32"B || spanEq s "uint64"B || spanEq s "unativeint"B then
-                PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastInt
-            else 0us
-        | 'b'B ->
-            if spanEq s "byte"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastInt
             else 0us
         | 'n'B ->
-            if spanEq s "nativeint"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastInt
-            elif spanEq s "not"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Operators PhgIntrinsicOp.LogNot
+            if spanEq s "not"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Operators PhgIntrinsicOp.LogNot
             else 0us
         | 'f'B ->
-            if spanEq s "float"B || spanEq s "float32"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastFloat
-            else 0us
-        | 'd'B ->
-            if spanEq s "double"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastFloat
+            if spanEq s "float"B then PhgIntrinsicTag.pack PhgIntrinsicModule.Convert PhgIntrinsicOp.CastFloat
             else 0us
         | _ -> 0us
 
@@ -616,49 +600,20 @@ let private tryParseSmallIntUtf8 (src: byte[]) (start: int) (len: int) (outVal: 
             i <- i + 1
         if ok then outVal <- acc; true else outVal <- 0; false
 
-/// Decode exact Clef numeric/string/char literal type directly from UTF-8 token bytes (0 bytes allocated!).
+/// Decode exact pure-NTU literal type directly from UTF-8 token bytes (0 bytes allocated!).
 let private inferLiteralType (a: inref<ParseArena>) (tokIdx: int) : int =
     if tokIdx < 0 || tokIdx >= a.TokenCount then PrimType.Unknown
     else
         let t = a.Tokens.[tokIdx]
         match t.Kind with
-        | TokKind.Int ->
-            let src = a.Source
-            let s = t.Start
-            let l = t.Length
-            if l = 0 then PrimType.Int
-            else
-                let last = src.[s + l - 1]
-                let prev = if l >= 2 then src.[s + l - 2] else 0uy
-                if last = 'y'B then
-                    if prev = 'u'B then PrimType.UInt8 else PrimType.Int8
-                elif last = 's'B then
-                    if prev = 'u'B then PrimType.UInt16 else PrimType.Int16
-                elif last = 'L'B then
-                    if prev = 'U'B || prev = 'u'B then PrimType.UInt64 else PrimType.Int64
-                elif last = 'l'B then
-                    if prev = 'u'B then PrimType.UInt32 else PrimType.Int32
-                elif last = 'u'B then
-                    PrimType.UInt32
-                elif last = 'n'B then
-                    if prev = 'u'B then PrimType.UNativeInt else PrimType.NativeInt
-                elif last = 'I'B then PrimType.Int64
-                elif last = 'f'B || last = 'F'B then PrimType.Float32
-                else PrimType.Int
+        | TokKind.Int -> PrimType.Int
         | TokKind.Float ->
             let src = a.Source
             let s = t.Start
             let l = t.Length
-            if l > 0 then
-                let last = src.[s + l - 1]
-                if last = 'f'B || last = 'F'B then PrimType.Float32
-                elif last = 'm'B || last = 'M'B then PrimType.Decimal
-                else PrimType.Float64
+            if l > 0 && (src.[s + l - 1] = 'm'B || src.[s + l - 1] = 'M'B) then PrimType.Decimal
             else PrimType.Float64
-        | TokKind.Char ->
-            let src = a.Source
-            if t.Length > 0 && src.[t.Start + t.Length - 1] = 'B'B then PrimType.UInt8
-            else PrimType.Char
+        | TokKind.Char -> PrimType.Char
         | TokKind.String | TokKind.InterpFull | TokKind.InterpStart | TokKind.InterpPart | TokKind.InterpEnd | TokKind.KeywordString ->
             PrimType.String
         | TokKind.ByteArray -> PrimType.ByteArray
@@ -1078,21 +1033,26 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                 | NodeKind.TypeLongIdent ->
                     if n.Right = 0 then PrimType.Unit
                     else
-                        let sym = this.ResolveLongIdentTokens(n.Left, n.Right, SymKind.Type)
-                        if sym >= 0 then
-                            let e = syms.Entries.[sym]
-                            if e.GlobalNodeId >= 0 then
-                                revWs.RefTarget.[curBase + nodeId] <- e.GlobalNodeId
-                            e.TypeId
+                        let lastSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
+                        if isForbiddenWidthType lastSpan then
+                            ws.AddDiag(CompilerDiagCode.WidthNamedTypeForbidden, CompilerSeverity.Error, curFileIdx, nodeId, 0)
+                            PrimType.Error
+                        elif isRetiredPtrName lastSpan then
+                            ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, nodeId, 0)
+                            PrimType.Error
                         else
-                            let lastSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            if spanEq lastSpan "nativeint"B then PrimType.NativeInt
-                            elif spanEq lastSpan "unativeint"B then PrimType.UNativeInt
-                            elif spanEq lastSpan "int"B then PrimType.Int
-                            elif spanEq lastSpan "string"B then PrimType.String
-                            elif spanEq lastSpan "bool"B then PrimType.Bool
-                            elif spanEq lastSpan "unit"B then PrimType.Unit
-                            else ts.FreshVar(curLevel)
+                            let sym = this.ResolveLongIdentTokens(n.Left, n.Right, SymKind.Type)
+                            if sym >= 0 then
+                                let e = syms.Entries.[sym]
+                                if e.GlobalNodeId >= 0 then
+                                    revWs.RefTarget.[curBase + nodeId] <- e.GlobalNodeId
+                                e.TypeId
+                            else
+                                if spanEq lastSpan "int"B then PrimType.Int
+                                elif spanEq lastSpan "string"B then PrimType.String
+                                elif spanEq lastSpan "bool"B then PrimType.Bool
+                                elif spanEq lastSpan "unit"B then PrimType.Unit
+                                else ts.FreshVar(curLevel)
                 | NodeKind.TypeVar ->
                     let span = this.TokSpan(n.Token)
                     let sym = syms.TryFind(span, SymKind.Type)
@@ -1170,7 +1130,12 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         elif spanEq headSpan "option"B || spanEq headSpan "voption"B then ts.MakeUnary(PhgTypeKind.Option, arg0, 0)
                         elif spanEq headSpan "byref"B || spanEq headSpan "outref"B then ts.MakeUnary(PhgTypeKind.ByRef, arg0, 0)
                         elif spanEq headSpan "inref"B then ts.MakeUnary(PhgTypeKind.ByRef, arg0, 1)
-                        elif spanEq headSpan "nativeptr"B then ts.MakeUnary(PhgTypeKind.NativePtr, arg0, 0)
+                        elif isRetiredPtrName headSpan then
+                            ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, nodeId, 0)
+                            PrimType.Error
+                        elif isForbiddenWidthType headSpan then
+                            ws.AddDiag(CompilerDiagCode.WidthNamedTypeForbidden, CompilerSeverity.Error, curFileIdx, nodeId, 0)
+                            PrimType.Error
                         elif spanEq headSpan "Result"B && n.Right >= 3 then
                             let arg1 = this.ResolveTypeNode(curExtra.[n.Left + 2], depth + 1)
                             ts.MakeResult(arg0, arg1)
@@ -1420,7 +1385,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     let litTok = if fl = 1uy && p.Left >= 0 then p.Left else p.Token
                     if litTok >= 0 && litTok < curTokenCount then
                         let t = curTokens.[litTok]
-                        if t.Kind = TokKind.String || t.Kind = TokKind.InterpFull then
+                        if hasForbiddenNumericSuffix curSource t.Start t.Length t.Kind then
+                            ws.AddDiag(CompilerDiagCode.LiteralSuffixForbidden, CompilerSeverity.Error, curFileIdx, patId, 0)
+                        elif t.Kind = TokKind.String || t.Kind = TokKind.InterpFull then
                             let inner = unquoteStringSpan curSource t.Start t.Length
                             revWs.StringPoolId.[curBase + patId] <- revWs.Strings.Intern(inner)
                     let litTy = inferLiteralType &arenas.[curFileIdx] litTok
@@ -2013,46 +1980,6 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                     else true
                             if isInvalidCallback then
                                 ws.AddDiag(CompilerDiagCode.FnPtrRequiresTopLevel, CompilerSeverity.Error, curFileIdx, appId, 0)
-                        elif headModId = PhgIntrinsicModule.Ptr then
-                            if spanEq headIdentSpan "read"B then
-                                // Ptr.read : Ptr<T, Space, Access> -> T (forbidden on WriteOnly!)
-                                if ts.Kinds.[rArg] = PhgTypeKind.NamedApp && ts.Data0.[rArg] = ws.PtrTypeSym then
-                                    let p = ts.Data1.[rArg]
-                                    let s, n = p >>> 8, p &&& 0xFF
-                                    if n >= 3 && ts.Find(ts.Args.[s + 2]) = ws.WriteOnlyTypeId then
-                                        ws.AddDiag(CompilerDiagCode.TypeMismatch, CompilerSeverity.Error, curFileIdx, appId, 0)
-                                    fnTy <- if n >= 1 then ts.Args.[s] else retTy
-                                    handledSpecial <- true
-                            elif spanEq headIdentSpan "write"B then
-                                // Ptr.write : Ptr<T, Space, Access> -> T -> unit (forbidden on ReadOnly!)
-                                if ts.Kinds.[rArg] = PhgTypeKind.NamedApp && ts.Data0.[rArg] = ws.PtrTypeSym then
-                                    let p = ts.Data1.[rArg]
-                                    let s, n = p >>> 8, p &&& 0xFF
-                                    if n >= 3 && ts.Find(ts.Args.[s + 2]) = ws.ReadOnlyTypeId then
-                                        ws.AddDiag(CompilerDiagCode.TypeMismatch, CompilerSeverity.Error, curFileIdx, appId, 0)
-                                    let elemTy = if n >= 1 then ts.Args.[s] else ts.FreshVar(curLevel)
-                                    fnTy <- ts.MakeFun(elemTy, PrimType.Unit)
-                                    handledSpecial <- true
-                            elif spanEq headIdentSpan "ofArray"B then
-                                // Ptr.ofArray : array<T, N, Space> -> Ptr<T, Space, ReadWrite>
-                                if ts.Kinds.[rArg] = PhgTypeKind.NamedApp && ts.Data0.[rArg] = ws.PlacedArrayTypeSym then
-                                    let p = ts.Data1.[rArg]
-                                    let s, n = p >>> 8, p &&& 0xFF
-                                    let elemTy = if n >= 1 then ts.Args.[s] else ts.FreshVar(curLevel)
-                                    let spaceTy = if n >= 3 then ts.Args.[s + 2] else ts.FreshVar(curLevel)
-                                    let ptrArgs = [| elemTy; spaceTy; ws.ReadWriteTypeId |]
-                                    fnTy <- ts.MakeNamedApp(ws.PtrTypeSym, ReadOnlySpan<int>(ptrArgs))
-                                    handledSpecial <- true
-                            elif spanEq headIdentSpan "asReadOnly"B then
-                                // Ptr.asReadOnly : Ptr<T, Space, Access> -> Ptr<T, Space, ReadOnly>
-                                if ts.Kinds.[rArg] = PhgTypeKind.NamedApp && ts.Data0.[rArg] = ws.PtrTypeSym then
-                                    let p = ts.Data1.[rArg]
-                                    let s, n = p >>> 8, p &&& 0xFF
-                                    let elemTy = if n >= 1 then ts.Args.[s] else ts.FreshVar(curLevel)
-                                    let spaceTy = if n >= 2 then ts.Args.[s + 1] else ts.FreshVar(curLevel)
-                                    let ptrArgs = [| elemTy; spaceTy; ws.ReadOnlyTypeId |]
-                                    fnTy <- ts.MakeNamedApp(ws.PtrTypeSym, ReadOnlySpan<int>(ptrArgs))
-                                    handledSpecial <- true
                         elif headModId = 0uy && spanEq headIdentSpan "abs"B then
                             let ak = ts.Kinds.[rArg]
                             if ak <> PhgTypeKind.TypeVar && ak <> PhgTypeKind.Unknown && ak <> PhgTypeKind.Error && ak <> PhgTypeKind.Measure && not (isNumericKind ak) then
@@ -2111,11 +2038,17 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     | NodeKind.ExprConst ->
                         if n.Token >= 0 && n.Token < curTokenCount then
                             let t = curTokens.[n.Token]
-                            if t.Kind = TokKind.String || t.Kind = TokKind.InterpFull then
+                            if hasForbiddenNumericSuffix curSource t.Start t.Length t.Kind then
+                                ws.AddDiag(CompilerDiagCode.LiteralSuffixForbidden, CompilerSeverity.Error, curFileIdx, cur, 0)
+                            elif t.Kind = TokKind.String || t.Kind = TokKind.InterpFull then
                                 let inner = unquoteStringSpan curSource t.Start t.Length
                                 revWs.StringPoolId.[curBase + cur] <- revWs.Strings.Intern(inner)
                         inferLiteralType &arenas.[curFileIdx] n.Token
                     | NodeKind.ExprConstMeasure ->
+                        if n.Token >= 0 && n.Token < curTokenCount then
+                            let t = curTokens.[n.Token]
+                            if hasForbiddenNumericSuffix curSource t.Start t.Length t.Kind then
+                                ws.AddDiag(CompilerDiagCode.LiteralSuffixForbidden, CompilerSeverity.Error, curFileIdx, cur, 0)
                         let baseTy = inferLiteralType &arenas.[curFileIdx] n.Token
                         let dimId = this.ResolveMeasureExpr(n.Right, 0)
                         if dimId = 0 then baseTy else ts.MakeMeasure(baseTy, dimId)
@@ -2136,26 +2069,38 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 this.AddEdge(PhgEdgeClass.Reference, role, 0, e.GlobalNodeId, g)
                                 referenceEdgeCount <- referenceEdgeCount + 1
                             ts.Instantiate(e.TypeId, e.GenLevel, curLevel)
+                        elif isForbiddenWidthType span then
+                            ws.AddDiag(CompilerDiagCode.WidthNamedTypeForbidden, CompilerSeverity.Error, curFileIdx, cur, 0)
+                            PrimType.Error
+                        elif isRetiredPtrName span then
+                            ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, cur, 0)
+                            PrimType.Error
                         else
                             ts.FreshVar(curLevel)
                     | NodeKind.ExprLongIdent ->
                         let mutable intrinsicModId = 0uy
+                        let mutable retiredPtrHit = false
                         if n.Right >= 2 then
+                            let firstSpan = this.TokSpan(curExtra.[n.Left])
                             let mSpan = this.TokSpan(curExtra.[n.Left + n.Right - 2])
+                            if isRetiredPtrName firstSpan || isRetiredPtrName mSpan then
+                                ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, cur, 0)
+                                retiredPtrHit <- true
                             let mId = classifyIntrinsicModule mSpan
                             intrinsicModId <- mId
                             if mId <> 0uy then
                                 let opId = classifyIntrinsicOp (this.TokSpan(curExtra.[n.Left + n.Right - 1]))
                                 revWs.IntrinsicTag.[curBase + cur] <- PhgIntrinsicTag.pack mId opId
                             // If receiver (first ident) is an in-scope value (e.g. `p1.X`), record its LexicalRef edge for reachability!
-                            let recvSym = this.LookupUnqualified(this.TokSpan(curExtra.[n.Left]), SymKind.Value)
+                            let recvSym = this.LookupUnqualified(firstSpan, SymKind.Value)
                             if recvSym >= 0 then
                                 let re = syms.Entries.[recvSym]
                                 if re.GlobalNodeId >= 0 then
                                     revWs.RefTarget.[curBase + cur] <- re.GlobalNodeId
                                     this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, re.GlobalNodeId, curBase + cur)
                                     referenceEdgeCount <- referenceEdgeCount + 1
-                        if intrinsicModId = PhgIntrinsicModule.Format && n.Right >= 2 then
+                        if retiredPtrHit then PrimType.Error
+                        elif intrinsicModId = PhgIntrinsicModule.Format && n.Right >= 2 then
                             // Format.int / Format.float / Format.bool / Format.hex -> 'a -> string (never resolve to prelude `int`/`float`!)
                             ts.MakeFun(ts.FreshVar(curLevel), PrimType.String)
                         elif intrinsicModId = PhgIntrinsicModule.NativeDefault && n.Right >= 2 then
@@ -2179,21 +2124,21 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             else ts.FreshVar(curLevel)
                         elif intrinsicModId = PhgIntrinsicModule.Bits && n.Right >= 2 then
                             let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            if spanEq memSpan "float32ToInt32Bits"B then
-                                ts.MakeFun(PrimType.Float32, PrimType.Int32)
-                            elif spanEq memSpan "int32BitsToFloat32"B then
-                                ts.MakeFun(PrimType.Int32, PrimType.Float32)
-                            elif spanEq memSpan "float64ToInt64Bits"B then
-                                ts.MakeFun(PrimType.Float64, PrimType.Int64)
-                            elif spanEq memSpan "int64BitsToFloat64"B then
-                                ts.MakeFun(PrimType.Int64, PrimType.Float64)
+                            if spanEq memSpan "float32ToInt32Bits"B || spanEq memSpan "float64ToInt64Bits"B then
+                                ts.MakeFun(PrimType.Float64, PrimType.Int)
+                            elif spanEq memSpan "int32BitsToFloat32"B || spanEq memSpan "int64BitsToFloat64"B then
+                                ts.MakeFun(PrimType.Int, PrimType.Float64)
+                            elif spanEq memSpan "shrUnsigned"B || spanEq memSpan "divUnsigned"B || spanEq memSpan "remUnsigned"B then
+                                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int))
+                            elif spanEq memSpan "ltUnsigned"B || spanEq memSpan "leUnsigned"B || spanEq memSpan "gtUnsigned"B || spanEq memSpan "geUnsigned"B then
+                                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Bool))
                             else ts.FreshVar(curLevel)
                         elif intrinsicModId = PhgIntrinsicModule.BorrowedView && n.Right >= 2 then
                             let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
                             let e0 = ts.FreshVar(curLevel)
                             let rv = ts.MakeUnary(PhgTypeKind.ReadOnlyView, e0, 0)
                             if spanEq memSpan "ofString"B then
-                                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.ReadOnlyView, PrimType.UInt8, 0))
+                                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.ReadOnlyView, PrimType.Int, 0))
                             elif spanEq memSpan "ofArray"B then
                                 ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), rv)
                             elif spanEq memSpan "length"B then
@@ -2203,14 +2148,6 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             elif spanEq memSpan "slice"B then
                                 ts.MakeFun(rv, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, rv)))
                             else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Ptr && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            if spanEq memSpan "write"B then
-                                ts.MakeFun(ts.FreshVar(curLevel), ts.MakeFun(ts.FreshVar(curLevel), PrimType.Unit))
-                            elif spanEq memSpan "read"B || spanEq memSpan "ofArray"B || spanEq memSpan "ofAddress"B || spanEq memSpan "asReadOnly"B then
-                                ts.MakeFun(ts.FreshVar(curLevel), ts.FreshVar(curLevel))
-                            else
-                                ts.FreshVar(curLevel)
                         elif intrinsicModId = PhgIntrinsicModule.Region && n.Right >= 2 then
                             let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
                             let regTy = syms.Entries.[ws.RegionTypeSym].TypeId
@@ -2346,7 +2283,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             elif spanEq memSpan "charAt"B then
                                 ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Int, PrimType.Char))
                             elif spanEq memSpan "toBytes"B then
-                                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.Array, PrimType.UInt8, 1))
+                                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.Array, PrimType.Int, 1))
                             elif spanEq memSpan "fromBytes"B then
                                 ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, ts.FreshVar(curLevel), 1), PrimType.String)
                             elif spanEq memSpan "substring"B then
@@ -2658,7 +2595,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         match ts.Kinds.[rTgt] with
                         | PhgTypeKind.Array | PhgTypeKind.List -> ts.Data0.[rTgt]
                         | PhgTypeKind.String -> PrimType.Char
-                        | PhgTypeKind.ByteArray -> PrimType.UInt8
+                        | PhgTypeKind.ByteArray -> PrimType.Int
                         | _ -> ts.FreshVar(curLevel)
                     | NodeKind.ExprIndexRange ->
                         if byte ((n.Header >>> 8) &&& 0xFF) = 1uy then
@@ -2760,7 +2697,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     | NodeKind.ExprAddressOf ->
                         let innerTy = this.CheckExpr(n.Left, depth + 1)
                         let isNative = byte ((n.Header >>> 8) &&& 0xFF) <> 0uy
-                        if isNative then ts.MakeUnary(PhgTypeKind.NativePtr, innerTy, 0)
+                        if isNative then
+                            ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, cur, 0)
+                            PrimType.Error
                         else ts.MakeUnary(PhgTypeKind.ByRef, innerTy, 0)
                     | NodeKind.ExprNew ->
                         let tTy = this.ResolveTypeNode(n.Left, 0)

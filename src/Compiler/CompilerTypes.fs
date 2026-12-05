@@ -29,6 +29,7 @@ module CompilerDiagCode =
     let [<Literal>] NullLiteralForbidden  = 8010  // CCS8010: Null literal disallowed (Clef is null-free)
     let [<Literal>] UnresolvedMeasure     = 8045  // CCS8045: Unresolved measure
     let [<Literal>] RangeOverflow         = 8011  // CCS8011: Integer range coeffect overflow
+    let [<Literal>] LiteralSuffixForbidden = 8018 // CCS8018: Width-bearing numeric literal suffix forbidden (pure NTU)
     let [<Literal>] AccessKindWidening    = 8022  // CCS8022: Access kind widening or incompatible permission at boundary
     let [<Literal>] MeasureMismatch       = 8040  // CCS8040: Measure dimension mismatch
     let [<Literal>] MeasureNoIntSolution  = 8041  // CCS8041: No integer measure solution
@@ -46,6 +47,7 @@ module CompilerDiagCode =
     let [<Literal>] FnPtrRequiresTopLevel = 8420  // CCS8420: FnPtr.ofFunction requires a closed top-level function
     let [<Literal>] OwnedHandleLeakOrDoubleFree = 8424 // CCS8424: Owned foreign handle leaked, double-released, or released on None
     let [<Literal>] BorrowedViewInvalidated = 8425 // CCS8425: Borrowed foreign view read after invalidator or owner release
+    let [<Literal>] WidthNamedTypeForbidden = 8706 // CCS8706: Width-named numeric type or conversion forbidden (pure NTU)
     let [<Literal>] UnresolvedSrtp        = 8711  // CCS8711: Unresolved SRTP / member constraint
 
 /// Source file ownership tier within a multi-file project compilation.

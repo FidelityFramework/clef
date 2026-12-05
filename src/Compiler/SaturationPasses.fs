@@ -473,12 +473,29 @@ let saturate (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformP
                             rMin.[i] <- 0L
                             rMax.[i] <- min rMax.[lg] rMax.[rg]
                             Bitset.set rVal i
+                        elif opK = TokKind.OpCompare && a.Tokens.[n.Token].Length = 3 && a.Source.[a.Tokens.[n.Token].Start] = '>'B &&
+                             rMin.[lg] >= 0L && rMin.[rg] >= 0L && rMax.[rg] <= 63L then
+                            rMin.[i] <- rMin.[lg] >>> int rMax.[rg]
+                            rMax.[i] <- rMax.[lg] >>> int rMin.[rg]
+                            Bitset.set rVal i
                     elif lg >= 0 && lg < i && rg >= 0 && rg < i && Bitset.test rVal rg then
-                        // Even when LHS is symbolic, `x % c` (c > 0) bounds result to [-(c-1), c-1]
+                        // Even when LHS is symbolic:
+                        //   `x % c` (c > 0) bounds result to [-(c-1), c-1]
+                        //   `x &&& m` (m >= 0) clears the sign bit and all bits above m -> [0, m]
                         let opK = a.Tokens.[n.Token].Kind
                         if opK = TokKind.Percent && rMin.[rg] > 0L && rMax.[rg] > 0L then
                             rMin.[i] <- -(rMax.[rg] - 1L)
                             rMax.[i] <- rMax.[rg] - 1L
+                            Bitset.set rVal i
+                        elif opK = TokKind.OpAmp && a.Tokens.[n.Token].Length = 3 && rMin.[rg] >= 0L then
+                            rMin.[i] <- 0L
+                            rMax.[i] <- rMax.[rg]
+                            Bitset.set rVal i
+                    elif lg >= 0 && lg < i && rg >= 0 && rg < i && Bitset.test rVal lg then
+                        let opK = a.Tokens.[n.Token].Kind
+                        if opK = TokKind.OpAmp && a.Tokens.[n.Token].Length = 3 && rMin.[lg] >= 0L then
+                            rMin.[i] <- 0L
+                            rMax.[i] <- rMax.[lg]
                             Bitset.set rVal i
             | NodeKind.ExprApp ->
                 // Tier 1 range tightening for `abs x` and `clamp lo hi x`
@@ -496,10 +513,26 @@ let saturate (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformP
                                 let loA = if rMin.[ag] <= 0L && rMax.[ag] >= 0L then 0L else min (abs rMin.[ag]) (abs rMax.[ag])
                                 let hiA = max (abs rMin.[ag]) (abs rMax.[ag])
                                 rMin.[i] <- loA; rMax.[i] <- hiA; Bitset.set rVal i
+                    elif byte (fn.Header &&& 0xFF) = NodeKind.ExprLongIdent && fn.Right >= 2 then
+                        let opTok = a.Extra.[fn.Left + fn.Right - 1]
+                        if opTok >= 0 && opTok < a.TokenCount then
+                            let sp = a.TokenSpan(opTok)
+                            if sp.Length = 6 && sp.[0] = 'l'B && sp.[1] = 'e'B && sp.[2] = 'n'B && sp.[3] = 'g'B && sp.[4] = 't'B && sp.[5] = 'h'B then
+                                rMin.[i] <- 0L; rMax.[i] <- Int64.MaxValue; Bitset.set rVal i
                     elif byte (fn.Header &&& 0xFF) = NodeKind.ExprApp && fn.Left >= 0 && fn.Left < a.NodeCount then
-                        // `clamp lo hi x` = App(App(App(clamp, lo), hi), x)
+                        // `clamp lo hi x` = App(App(App(clamp, lo), hi), x) and `ReadOnlyView.get v idx` = App(App(ReadOnlyView.get, v), idx)
                         let fn2 = a.Nodes.[fn.Left]
-                        if byte (fn2.Header &&& 0xFF) = NodeKind.ExprApp && fn2.Left >= 0 && fn2.Left < a.NodeCount then
+                        if byte (fn2.Header &&& 0xFF) = NodeKind.ExprLongIdent && fn2.Right >= 2 then
+                            let modTok = a.Extra.[fn2.Left + fn2.Right - 2]
+                            let opTok = a.Extra.[fn2.Left + fn2.Right - 1]
+                            if modTok >= 0 && modTok < a.TokenCount && opTok >= 0 && opTok < a.TokenCount then
+                                let msp = a.TokenSpan(modTok)
+                                let osp = a.TokenSpan(opTok)
+                                if msp.Length = 12 && msp.[0] = 'R'B && msp.[8] = 'V'B &&
+                                   ((osp.Length = 3 && osp.[0] = 'g'B && osp.[1] = 'e'B && osp.[2] = 't'B) ||
+                                    (osp.Length = 4 && osp.[0] = 'i'B && osp.[1] = 't'B && osp.[2] = 'e'B && osp.[3] = 'm'B)) then
+                                    rMin.[i] <- 0L; rMax.[i] <- 255L; Bitset.set rVal i
+                        elif byte (fn2.Header &&& 0xFF) = NodeKind.ExprApp && fn2.Left >= 0 && fn2.Left < a.NodeCount then
                             let head = a.Nodes.[fn2.Left]
                             if byte (head.Header &&& 0xFF) = NodeKind.ExprIdent && head.Token >= 0 && head.Token < a.TokenCount then
                                 let sp = a.TokenSpan(head.Token)
