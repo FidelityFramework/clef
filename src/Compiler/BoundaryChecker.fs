@@ -6,6 +6,7 @@ open System.Text
 open ClefArena.SyntaxKinds
 open ClefArena.ArenaBuilder
 open Fidelity.PHG.GeneratedBoundaryPlan
+open Fidelity.PHG.GeneratedAccessLattice
 open Fidelity.PHG.PhgTypeStore
 open Fidelity.PHG.PhgBehavioralStores
 open Fidelity.PHG.PhgBoundaryStore
@@ -160,6 +161,26 @@ type private BoundaryCheckCtx
         else
             let g = fileNodeBases.[fIdx] + cur
             if g >= 0 && g < sn then revWs.RefTarget.[g] else -1
+
+    member private this.CheckArgAccessKind(fIdx: int, argLocal: int, param: PhgBoundaryParam) =
+        if param.RoleTag = BoundaryRoleTag.ByRef then
+            let argG = fileNodeBases.[fIdx] + argLocal
+            if argG >= 0 && argG < sn then
+                let tyRoot = ts.Find(revWs.NodeType.[argG])
+                if tyRoot >= 0 && tyRoot < ts.Count then
+                    let callerMask =
+                        match ts.Kinds.[tyRoot] with
+                        | PhgTypeKind.ReadOnlyView
+                        | PhgTypeKind.String -> AccessMaskBits.ReadOnly
+                        | PhgTypeKind.ByRef when ts.Data1.[tyRoot] = 1 -> AccessMaskBits.ReadOnly
+                        | PhgTypeKind.Array
+                        | PhgTypeKind.ByteArray
+                        | PhgTypeKind.ByRef -> AccessMaskBits.ReadWrite
+                        | _ -> AccessMaskBits.Neither
+                    if callerMask <> AccessMaskBits.Neither then
+                        let targetMask = boundaryAccessToMask param.AccessTag
+                        if not (canConvertMask callerMask targetMask) then
+                            this.AddDiag(CompilerDiagCode.AccessKindWidening, fIdx, argLocal)
 
     member private this.CheckArgAbiWidth(fIdx: int, siteLocal: int, argLocal: int, param: PhgBoundaryParam) =
         let struct (isInt, minAllowed, maxAllowed, targetBits) = tryCarrierIntBounds param.CarrierTag param.WidthOrAux
@@ -484,6 +505,7 @@ type private BoundaryCheckCtx
                             let argLocal = cSlotArgLocal.[ci]
                             if argLocal >= 0 then
                                 this.CheckArgAbiWidth(fIdx, nid, argLocal, p)
+                                this.CheckArgAccessKind(fIdx, argLocal, p)
                                 let argDefG = this.TryResolveVarDefG(fIdx, argLocal)
                                 let mutable handledAsRelease = false
                                 if argDefG >= 0 then

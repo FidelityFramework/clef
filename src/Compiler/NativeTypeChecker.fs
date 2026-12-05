@@ -2673,12 +2673,14 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         this.CheckExpr(n.Right, depth + 1) |> ignore
                         PrimType.Unit
                     | NodeKind.ExprTryWith ->
+                        ws.AddDiag(CompilerDiagCode.ExceptionSyntaxDisallowed, CompilerSeverity.Error, curFileIdx, cur, 0)
                         let bodyTy = this.CheckExpr(n.Left, depth + 1)
                         if n.Right >= 0 then
                             let catchTy = this.CheckMatchClauses(n.Right, PrimType.Unknown, depth + 1)
                             this.UnifyOrDiag(cur, bodyTy, catchTy, CompilerDiagCode.TypeMismatch)
                         bodyTy
                     | NodeKind.ExprTryFinally ->
+                        ws.AddDiag(CompilerDiagCode.ExceptionSyntaxDisallowed, CompilerSeverity.Error, curFileIdx, cur, 0)
                         let bodyTy = this.CheckExpr(n.Left, depth + 1)
                         this.CheckExpr(n.Right, depth + 1) |> ignore
                         bodyTy

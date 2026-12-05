@@ -28,6 +28,7 @@ module CompilerDiagCode =
     let [<Literal>] ByrefMismatch         = 8007  // CCS8007: Byref/inref kind mismatch
     let [<Literal>] UnresolvedMeasure     = 8010  // CCS8010: Unresolved measure
     let [<Literal>] RangeOverflow         = 8011  // CCS8011: Integer range coeffect overflow
+    let [<Literal>] AccessKindWidening    = 8022  // CCS8022: Access kind widening or incompatible permission at boundary
     let [<Literal>] MeasureMismatch       = 8040  // CCS8040: Measure dimension mismatch
     let [<Literal>] MeasureNoIntSolution  = 8041  // CCS8041: No integer measure solution
     let [<Literal>] MeasureNotInScope     = 8042  // CCS8042: Undeclared measure name
@@ -39,6 +40,7 @@ module CompilerDiagCode =
     let [<Literal>] InvalidAbiWidth       = 8207  // CCS8207: Extern ABI width <= 0 or malformed
     let [<Literal>] ExternDescriptorMismatch = 8208 // CCS8208: Extern boundary contract mismatch
     let [<Literal>] BoundaryContractViolation = 8209 // CCS8209: Boundary contract violation
+    let [<Literal>] ExceptionSyntaxDisallowed = 8300 // CCS8300: Exception-style error handling disallowed in native Clef
     let [<Literal>] UnsupportedSigFile    = 8401  // CCS8401: Signature file check unsupported
     let [<Literal>] FnPtrRequiresTopLevel = 8420  // CCS8420: FnPtr.ofFunction requires a closed top-level function
     let [<Literal>] OwnedHandleLeakOrDoubleFree = 8424 // CCS8424: Owned foreign handle leaked, double-released, or released on None
