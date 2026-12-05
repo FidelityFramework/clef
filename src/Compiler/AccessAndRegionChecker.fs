@@ -594,6 +594,27 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
                             checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
                         elif spanEq ms "Array" && spanEq os "set" && cnt = 3 then
                             checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
+                        elif cnt >= 1 && nk.[hG] = NodeKind.ExprLongIdent then
+                            let qhn = qa.Nodes.[so.[hG]]
+                            if qhn.Right >= 3 && spanEq (qa.TokenSpan(qa.Extra.[qhn.Left])) "Atomic" then
+                                let mutable tgtG = callArgBuf.[0]
+                                if tgtG >= 0 && tgtG < sn && nk.[tgtG] = NodeKind.ExprAddressOf then
+                                    let tf = int nf.[tgtG]
+                                    let ta = arenas.[tf]
+                                    let tn = ta.Nodes.[so.[tgtG]]
+                                    if tn.Left >= 0 && tn.Left < ta.NodeCount then
+                                        tgtG <- rev.FileNodeBases.[tf] + tn.Left
+                                if spanEq os "load" then
+                                    checkDemand g callArgBuf.[0] AccessMaskBits.ReadOnly
+                                    checkDemand g tgtG AccessMaskBits.ReadOnly
+                                elif spanEq os "store" then
+                                    checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
+                                    checkDemand g tgtG AccessMaskBits.WriteOnly
+                                elif spanEq os "exchange" || spanEq os "compareExchange" ||
+                                     spanEq os "fetchAdd" || spanEq os "fetchSub" ||
+                                     spanEq os "fetchAnd" || spanEq os "fetchOr" || spanEq os "fetchXor" then
+                                    checkDemand g callArgBuf.[0] AccessMaskBits.ReadWrite
+                                    checkDemand g tgtG AccessMaskBits.ReadWrite
             | _ -> ()
 
         // --------------------------------------------------------------------

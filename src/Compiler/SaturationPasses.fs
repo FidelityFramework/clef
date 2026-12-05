@@ -937,6 +937,7 @@ let saturate (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformP
                 revWs.Boundaries,
                 revWs.Grades,
                 revWs.AccessRegions,
+                rev.Reactive,
                 rev.SourceFingerprint
             )
         struct (finalRev, capturedDefs)

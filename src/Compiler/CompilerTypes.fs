@@ -52,6 +52,7 @@ module CompilerDiagCode =
     let [<Literal>] FnPtrRequiresTopLevel = 8420  // CCS8420: FnPtr.ofFunction requires a closed top-level function
     let [<Literal>] OwnedHandleLeakOrDoubleFree = 8424 // CCS8424: Owned foreign handle leaked, double-released, or released on None
     let [<Literal>] BorrowedViewInvalidated = 8425 // CCS8425: Borrowed foreign view read after invalidator or owner release
+    let [<Literal>] ReactiveStaticCycle   = 8430  // CCS8430: Static circular dependency in Ranvier reactive Incremental/Memo graph
     let [<Literal>] WidthNamedTypeForbidden = 8706 // CCS8706: Width-named numeric type or conversion forbidden (pure NTU)
     let [<Literal>] UnresolvedSrtp        = 8711  // CCS8711: Unresolved SRTP / member constraint
     let [<Literal>] GradeParityMismatch   = 9620  // CLEF9620: Geometric algebra parity constraint mismatch (exact)

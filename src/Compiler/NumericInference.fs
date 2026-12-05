@@ -257,6 +257,20 @@ let settle
                     if defG >= 0 && defG < sn then
                         isMutableDef.[defG] <- true
                         mutAssignCount.[defG] <- mutAssignCount.[defG] + 1
+            elif nk.[g] = NodeKind.ExprAddressOf then
+                let f = int nf.[g]
+                let a = arenas.[f]
+                let n = a.Nodes.[so.[g]]
+                if n.Left >= 0 && n.Left < a.NodeCount then
+                    let innerG = rev.FileNodeBases.[f] + n.Left
+                    let defG = if innerG >= 0 && innerG < sn then refT.[innerG] else -1
+                    if defG >= 0 && defG < sn then
+                        isMutableDef.[defG] <- true
+                        isUnboundedDef.[defG] <- true
+                        let pDef = par.[defG]
+                        if pDef >= 0 && pDef < sn && nk.[pDef] = NodeKind.Binding then
+                            isMutableDef.[pDef] <- true
+                            isUnboundedDef.[pDef] <- true
             elif nk.[g] = NodeKind.ExprLongIdent || nk.[g] = NodeKind.ExprIdent then
                 let defG = refT.[g]
                 if defG >= 0 && defG < sn && fnParamCount.[defG] > 0 then

@@ -204,6 +204,20 @@ type CompilerWorkspace(?initialNodes: int) =
         addMod "BitOperations"B
         addMod "Vector128"B
         addMod "Vector256"B
+        addMod "Signal"B
+        addMod "Memo"B
+        addMod "Incremental"B
+        addMod "Effect"B
+        addMod "Store"B
+        addMod "Batch"B
+        addMod "Untrack"B
+        addMod "Owner"B
+        addMod "AsyncSource"B
+        addMod "Boundary"B
+        addMod "MemoTable"B
+        addMod "Ranvier"B
+        addMod "Atomic"B
+        addMod "Cryptography"B
 
         syms.Count, ts.Count, ts.ArgCount, regionTypeSym, placedArrayTypeSym, readOnlyTyId, writeOnlyTyId, readWriteTyId
 
@@ -412,12 +426,14 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Lazy"B then PhgIntrinsicModule.Lazy
         elif spanEq s "List"B then PhgIntrinsicModule.List
         elif spanEq s "View"B then PhgIntrinsicModule.View
+        elif spanEq s "Memo"B then PhgIntrinsicModule.Reactive
         else 0uy
     | 5 ->
         if spanEq s "Array"B then PhgIntrinsicModule.Array
         elif spanEq s "Parse"B then PhgIntrinsicModule.Parse
         elif spanEq s "FnPtr"B then PhgIntrinsicModule.FnPtr
         elif spanEq s "Arena"B then PhgIntrinsicModule.Arena
+        elif spanEq s "Batch"B || spanEq s "Owner"B || spanEq s "Store"B then PhgIntrinsicModule.Reactive
         else 0uy
     | 6 ->
         if spanEq s "String"B then PhgIntrinsicModule.String
@@ -426,22 +442,31 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Option"B then PhgIntrinsicModule.Option
         elif spanEq s "Result"B then PhgIntrinsicModule.Result
         elif spanEq s "Region"B then PhgIntrinsicModule.Region
+        elif spanEq s "Atomic"B then PhgIntrinsicModule.Atomic
+        elif spanEq s "Signal"B || spanEq s "Effect"B then PhgIntrinsicModule.Reactive
         else 0uy
     | 7 ->
         if spanEq s "Convert"B then PhgIntrinsicModule.Convert
+        elif spanEq s "Untrack"B || spanEq s "Ranvier"B then PhgIntrinsicModule.Reactive
         else 0uy
     | 8 ->
         if spanEq s "DateTime"B then PhgIntrinsicModule.DateTime
         elif spanEq s "TimeSpan"B then PhgIntrinsicModule.TimeSpan
         elif spanEq s "Platform"B then PhgIntrinsicModule.Platform
         elif spanEq s "Clifford"B then PhgIntrinsicModule.Clifford
+        elif spanEq s "Boundary"B then PhgIntrinsicModule.Reactive
         else 0uy
     | 9 ->
         if spanEq s "Unchecked"B then PhgIntrinsicModule.Unchecked
         elif spanEq s "Operators"B then PhgIntrinsicModule.Operators
+        elif spanEq s "MemoTable"B then PhgIntrinsicModule.Reactive
+        else 0uy
+    | 11 ->
+        if spanEq s "AsyncSource"B || spanEq s "Incremental"B then PhgIntrinsicModule.Reactive
         else 0uy
     | 12 ->
         if spanEq s "BorrowedView"B || spanEq s "ReadOnlyView"B then PhgIntrinsicModule.BorrowedView
+        elif spanEq s "Cryptography"B then PhgIntrinsicModule.Crypto
         else 0uy
     | 13 ->
         if spanEq s "NativeDefault"B then PhgIntrinsicModule.NativeDefault
@@ -1108,6 +1133,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 elif spanEq lastSpan "string"B then PrimType.String
                                 elif spanEq lastSpan "bool"B then PrimType.Bool
                                 elif spanEq lastSpan "unit"B then PrimType.Unit
+                                elif spanEq lastSpan "Effect"B then ts.MakeNamed(PhgTypeKind.Effect, 0, 0)
+                                elif spanEq lastSpan "Owner"B then ts.MakeNamed(PhgTypeKind.Owner, 0, 0)
                                 else ts.FreshVar(curLevel)
                 | NodeKind.TypeVar ->
                     let span = this.TokSpan(n.Token)
@@ -1207,6 +1234,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         elif spanEq headSpan "View"B then ts.MakeUnary(PhgTypeKind.View, arg0, 3)
                         elif spanEq headSpan "WriteOnlyView"B then ts.MakeUnary(PhgTypeKind.View, arg0, 2)
                         elif spanEq headSpan "Arena"B then ts.MakeUnary(PhgTypeKind.Arena, arg0, 0)
+                        elif spanEq headSpan "Incremental"B || spanEq headSpan "Memo"B then ts.MakeUnary(PhgTypeKind.Incremental, arg0, 0)
+                        elif spanEq headSpan "Signal"B then ts.MakeUnary(PhgTypeKind.Signal, arg0, 0)
+                        elif spanEq headSpan "Store"B then ts.MakeUnary(PhgTypeKind.Store, arg0, 0)
                         elif spanEq headSpan "Multivector"B then
                             // `Multivector<'A, 'P>`: resolve algebra ID & parity measure (`1`=0, `parity`=dimId, `_`=-1)
                             let rAlg = ts.Find(arg0)
@@ -2002,7 +2032,10 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             let rhsTy = this.CheckExpr(rhsId, depth + 1)
                             let rRhs = ts.Find(rhsTy)
                             let elemTy =
-                                if ts.Kinds.[rRhs] = PhgTypeKind.Async then ts.Data0.[rRhs]
+                                if ts.Kinds.[rRhs] = PhgTypeKind.Async ||
+                                   ts.Kinds.[rRhs] = PhgTypeKind.Incremental ||
+                                   ts.Kinds.[rRhs] = PhgTypeKind.Signal ||
+                                   ts.Kinds.[rRhs] = PhgTypeKind.Store then ts.Data0.[rRhs]
                                 elif ts.Kinds.[rRhs] = PhgTypeKind.TypeVar then
                                     let ev = ts.FreshVar(curLevel)
                                     ts.Unify(rRhs, ts.MakeUnary(PhgTypeKind.Async, ev, 0)) |> ignore
@@ -2203,362 +2236,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         else
                             ts.FreshVar(curLevel)
                     | NodeKind.ExprLongIdent ->
-                        let mutable intrinsicModId = 0uy
-                        let mutable retiredPtrHit = false
-                        if n.Right >= 2 then
-                            let firstSpan = this.TokSpan(curExtra.[n.Left])
-                            let mSpan = this.TokSpan(curExtra.[n.Left + n.Right - 2])
-                            if isRetiredPtrName firstSpan || isRetiredPtrName mSpan then
-                                ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, cur, 0)
-                                retiredPtrHit <- true
-                            let mId = classifyIntrinsicModule mSpan
-                            intrinsicModId <- mId
-                            if mId <> 0uy then
-                                let opId = classifyIntrinsicOp (this.TokSpan(curExtra.[n.Left + n.Right - 1]))
-                                revWs.IntrinsicTag.[curBase + cur] <- PhgIntrinsicTag.pack mId opId
-                            // If receiver (first ident) is an in-scope value (e.g. `p1.X`), record its LexicalRef edge for reachability!
-                            let recvSym = this.LookupUnqualified(firstSpan, SymKind.Value)
-                            if recvSym >= 0 then
-                                let re = syms.Entries.[recvSym]
-                                if re.GlobalNodeId >= 0 then
-                                    revWs.RefTarget.[curBase + cur] <- re.GlobalNodeId
-                                    this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, re.GlobalNodeId, curBase + cur)
-                                    referenceEdgeCount <- referenceEdgeCount + 1
-                        if retiredPtrHit then PrimType.Error
-                        elif intrinsicModId = PhgIntrinsicModule.Format && n.Right >= 2 then
-                            // Format.int / Format.float / Format.bool / Format.hex -> 'a -> string (never resolve to prelude `int`/`float`!)
-                            ts.MakeFun(ts.FreshVar(curLevel), PrimType.String)
-                        elif intrinsicModId = PhgIntrinsicModule.NativeDefault && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            if spanEq memSpan "zeroed"B then
-                                ts.MakeFun(PrimType.Unit, ts.FreshVar(curLevel))
-                            elif spanEq memSpan "sizeof"B then
-                                ts.MakeFun(PrimType.Unit, PrimType.Int)
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.FnPtr && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let f0 = ts.FreshVar(curLevel)
-                            if spanEq memSpan "ofFunction"B || spanEq memSpan "ofExtern"B then
-                                ts.MakeFun(f0, ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0))
-                            elif spanEq memSpan "fromSymbol"B then
-                                // spec/ffi-boundary.md §3.2: FnPtr.fromSymbol is retired; use FnPtr.ofExtern.
-                                ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, cur, 0)
-                                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0))
-                            elif spanEq memSpan "invoke"B then
-                                ts.MakeFun(ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0), f0)
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Bits && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            if spanEq memSpan "float32ToInt32Bits"B || spanEq memSpan "float64ToInt64Bits"B then
-                                ts.MakeFun(PrimType.Float64, PrimType.Int)
-                            elif spanEq memSpan "int32BitsToFloat32"B || spanEq memSpan "int64BitsToFloat64"B then
-                                ts.MakeFun(PrimType.Int, PrimType.Float64)
-                            elif spanEq memSpan "shrUnsigned"B || spanEq memSpan "divUnsigned"B || spanEq memSpan "remUnsigned"B then
-                                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int))
-                            elif spanEq memSpan "ltUnsigned"B || spanEq memSpan "leUnsigned"B || spanEq memSpan "gtUnsigned"B || spanEq memSpan "geUnsigned"B then
-                                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Bool))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.BorrowedView && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let e0 = ts.FreshVar(curLevel)
-                            let rv = ts.MakeUnary(PhgTypeKind.ReadOnlyView, e0, 0)
-                            if spanEq memSpan "ofString"B then
-                                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.ReadOnlyView, PrimType.Int, 0))
-                            elif spanEq memSpan "ofArray"B then
-                                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), rv)
-                            elif spanEq memSpan "length"B then
-                                ts.MakeFun(rv, PrimType.Int)
-                            elif spanEq memSpan "item"B || spanEq memSpan "get"B then
-                                ts.MakeFun(rv, ts.MakeFun(PrimType.Int, e0))
-                            elif spanEq memSpan "slice"B then
-                                ts.MakeFun(rv, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, rv)))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.View && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let e0 = ts.FreshVar(curLevel)
-                            let vw = ts.MakeUnary(PhgTypeKind.View, e0, 3)
-                            let ro = ts.MakeUnary(PhgTypeKind.ReadOnlyView, e0, 0)
-                            let wo = ts.MakeUnary(PhgTypeKind.View, e0, 2)
-                            if spanEq memSpan "ofArray"B then
-                                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), vw)
-                            elif spanEq memSpan "asReadOnly"B then
-                                ts.MakeFun(vw, ro)
-                            elif spanEq memSpan "asWriteOnly"B then
-                                ts.MakeFun(vw, wo)
-                            elif spanEq memSpan "asReadWrite"B then
-                                // Widening `ReadOnlyView`/`WriteOnlyView` -> `View` caught by AccessAndRegionChecker (CCS8022)
-                                let anyV = ts.FreshVar(curLevel)
-                                ts.MakeFun(anyV, vw)
-                            elif spanEq memSpan "length"B then
-                                let anyV = ts.FreshVar(curLevel)
-                                ts.MakeFun(anyV, PrimType.Int)
-                            elif spanEq memSpan "get"B || spanEq memSpan "item"B then
-                                let anyV = ts.FreshVar(curLevel)
-                                ts.MakeFun(anyV, ts.MakeFun(PrimType.Int, e0))
-                            elif spanEq memSpan "set"B then
-                                let anyV = ts.FreshVar(curLevel)
-                                ts.MakeFun(anyV, ts.MakeFun(PrimType.Int, ts.MakeFun(e0, PrimType.Unit)))
-                            elif spanEq memSpan "slice"B then
-                                ts.MakeFun(vw, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, vw)))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Arena && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let e0 = ts.FreshVar(curLevel)
-                            let ar = ts.MakeUnary(PhgTypeKind.Arena, e0, 0)
-                            let arRef = ts.MakeUnary(PhgTypeKind.ByRef, ar, 0)
-                            let vw = ts.MakeUnary(PhgTypeKind.View, e0, 3)
-                            if spanEq memSpan "fromArray"B then
-                                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), ar)
-                            elif spanEq memSpan "alloc"B then
-                                ts.MakeFun(arRef, ts.MakeFun(PrimType.Int, vw))
-                            elif spanEq memSpan "allocAligned"B then
-                                ts.MakeFun(arRef, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, vw)))
-                            elif spanEq memSpan "remaining"B then
-                                ts.MakeFun(ar, PrimType.Int)
-                            elif spanEq memSpan "reset"B then
-                                ts.MakeFun(arRef, PrimType.Unit)
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Clifford && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let m0 = ts.FreshVar(curLevel)
-                            let m1 = ts.FreshVar(curLevel)
-                            let m2 = ts.FreshVar(curLevel)
-                            if spanEq memSpan "scalar"B then
-                                ts.MakeFun(PrimType.Float64, m0)
-                            elif spanEq memSpan "basis"B then
-                                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Float64, m0))
-                            elif spanEq memSpan "add"B || spanEq memSpan "sub"B then
-                                // Exact parity & algebra equality checked both by HM (`UnifyEx`) and `GradeDiscipline`!
-                                ts.MakeFun(m0, ts.MakeFun(m0, m0))
-                            elif spanEq memSpan "gp"B || spanEq memSpan "outer"B || spanEq memSpan "inner"B || spanEq memSpan "regressive"B then
-                                ts.MakeFun(m0, ts.MakeFun(m1, m2))
-                            elif spanEq memSpan "rev"B || spanEq memSpan "involute"B then
-                                ts.MakeFun(m0, m0)
-                            elif spanEq memSpan "dual"B then
-                                ts.MakeFun(m0, m1)
-                            elif spanEq memSpan "scale"B then
-                                ts.MakeFun(PrimType.Float64, ts.MakeFun(m0, m0))
-                            elif spanEq memSpan "grade"B then
-                                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, m1))
-                            elif spanEq memSpan "coeff"B then
-                                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, PrimType.Float64))
-                            elif spanEq memSpan "expectSupport"B then
-                                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, m0))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Region && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let regTy = syms.Entries.[ws.RegionTypeSym].TypeId
-                            if spanEq memSpan "create"B then
-                                ts.MakeFun(PrimType.Int, regTy)
-                            elif spanEq memSpan "release"B then
-                                ts.MakeFun(regTy, PrimType.Unit)
-                            elif spanEq memSpan "alloc"B then
-                                ts.MakeFun(regTy, ts.MakeFun(PrimType.Int, ts.MakeUnary(PhgTypeKind.Array, ts.FreshVar(curLevel), 1)))
-                            elif spanEq memSpan "copyOut"B then
-                                let elem = ts.FreshVar(curLevel)
-                                let arr = ts.MakeUnary(PhgTypeKind.Array, elem, 1)
-                                ts.MakeFun(arr, ts.MakeFun(PrimType.Int, arr))
-                            elif spanEq memSpan "copyTo"B then
-                                let elem = ts.FreshVar(curLevel)
-                                let arr = ts.MakeUnary(PhgTypeKind.Array, elem, 1)
-                                ts.MakeFun(arr, ts.MakeFun(regTy, ts.MakeFun(PrimType.Int, arr)))
-                            else
-                                ts.FreshVar(curLevel)
-                        elif n.Right >= 2 && spanEq (this.TokSpan(curExtra.[n.Left + n.Right - 2])) "Async"B then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let a0 = ts.FreshVar(curLevel)
-                            let asA = ts.MakeUnary(PhgTypeKind.Async, a0, 0)
-                            if spanEq memSpan "RunSynchronously"B then ts.MakeFun(asA, a0)
-                            elif spanEq memSpan "Parallel"B then
-                                let arrAs = ts.MakeUnary(PhgTypeKind.Array, asA, 1)
-                                let arrA = ts.MakeUnary(PhgTypeKind.Array, a0, 1)
-                                ts.MakeFun(arrAs, ts.MakeUnary(PhgTypeKind.Async, arrA, 0))
-                            elif spanEq memSpan "Return"B then ts.MakeFun(a0, asA)
-                            else ts.FreshVar(curLevel)
-                        elif n.Right >= 2 && spanEq (this.TokSpan(curExtra.[n.Left + n.Right - 2])) "Console"B then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            if spanEq memSpan "write"B || spanEq memSpan "writeln"B || spanEq memSpan "writeLine"B
-                               || spanEq memSpan "ewrite"B || spanEq memSpan "ewriteln"B || spanEq memSpan "ewriteLine"B then
-                                ts.MakeFun(PrimType.String, PrimType.Unit)
-                            elif spanEq memSpan "readln"B || spanEq memSpan "readLine"B then
-                                ts.MakeFun(PrimType.Unit, PrimType.String)
-                            else
-                                ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.List && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let a0 = ts.FreshVar(curLevel)
-                            let lA = ts.MakeUnary(PhgTypeKind.List, a0, 0)
-                            if spanEq memSpan "empty"B then lA
-                            elif spanEq memSpan "length"B then ts.MakeFun(lA, PrimType.Int)
-                            elif spanEq memSpan "head"B then ts.MakeFun(lA, a0)
-                            elif spanEq memSpan "tail"B || spanEq memSpan "rev"B then ts.MakeFun(lA, lA)
-                            elif spanEq memSpan "isEmpty"B then ts.MakeFun(lA, PrimType.Bool)
-                            elif spanEq memSpan "contains"B then ts.MakeFun(a0, ts.MakeFun(lA, PrimType.Bool))
-                            elif spanEq memSpan "map"B then
-                                let b0 = ts.FreshVar(curLevel)
-                                ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(lA, ts.MakeUnary(PhgTypeKind.List, b0, 0)))
-                            elif spanEq memSpan "filter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(lA, lA))
-                            elif spanEq memSpan "fold"B then
-                                let s0 = ts.FreshVar(curLevel)
-                                ts.MakeFun(ts.MakeFun(s0, ts.MakeFun(a0, s0)), ts.MakeFun(s0, ts.MakeFun(lA, s0)))
-                            elif spanEq memSpan "exists"B || spanEq memSpan "forall"B then
-                                ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(lA, PrimType.Bool))
-                            elif spanEq memSpan "forall2"B then
-                                let b0 = ts.FreshVar(curLevel)
-                                let lB = ts.MakeUnary(PhgTypeKind.List, b0, 0)
-                                ts.MakeFun(ts.MakeFun(a0, ts.MakeFun(b0, PrimType.Bool)), ts.MakeFun(lA, ts.MakeFun(lB, PrimType.Bool)))
-                            elif spanEq memSpan "sumBy"B then
-                                ts.MakeFun(ts.MakeFun(a0, PrimType.Int), ts.MakeFun(lA, PrimType.Int))
-                            elif spanEq memSpan "toSeq"B then ts.MakeFun(lA, ts.MakeUnary(PhgTypeKind.Seq, a0, 0))
-                            elif spanEq memSpan "append"B then ts.MakeFun(lA, ts.MakeFun(lA, lA))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Map && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let k0 = ts.FreshVar(curLevel)
-                            let v0 = ts.FreshVar(curLevel)
-                            let mKV = ts.MakeMap(k0, v0)
-                            if spanEq memSpan "empty"B then mKV
-                            elif spanEq memSpan "isEmpty"B then ts.MakeFun(mKV, PrimType.Bool)
-                            elif spanEq memSpan "count"B then ts.MakeFun(mKV, PrimType.Int)
-                            elif spanEq memSpan "add"B then ts.MakeFun(k0, ts.MakeFun(v0, ts.MakeFun(mKV, mKV)))
-                            elif spanEq memSpan "tryFind"B then ts.MakeFun(k0, ts.MakeFun(mKV, ts.MakeUnary(PhgTypeKind.Option, v0, 0)))
-                            elif spanEq memSpan "containsKey"B then ts.MakeFun(k0, ts.MakeFun(mKV, PrimType.Bool))
-                            elif spanEq memSpan "remove"B then ts.MakeFun(k0, ts.MakeFun(mKV, mKV))
-                            elif spanEq memSpan "keys"B then ts.MakeFun(mKV, ts.MakeUnary(PhgTypeKind.Seq, k0, 0))
-                            elif spanEq memSpan "values"B then ts.MakeFun(mKV, ts.MakeUnary(PhgTypeKind.Seq, v0, 0))
-                            elif spanEq memSpan "forall"B then ts.MakeFun(ts.MakeFun(k0, ts.MakeFun(v0, PrimType.Bool)), ts.MakeFun(mKV, PrimType.Bool))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Set && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let a0 = ts.FreshVar(curLevel)
-                            let sA = ts.MakeUnary(PhgTypeKind.Set, a0, 0)
-                            if spanEq memSpan "empty"B then sA
-                            elif spanEq memSpan "isEmpty"B then ts.MakeFun(sA, PrimType.Bool)
-                            elif spanEq memSpan "count"B then ts.MakeFun(sA, PrimType.Int)
-                            elif spanEq memSpan "add"B || spanEq memSpan "remove"B then ts.MakeFun(a0, ts.MakeFun(sA, sA))
-                            elif spanEq memSpan "contains"B then ts.MakeFun(a0, ts.MakeFun(sA, PrimType.Bool))
-                            elif spanEq memSpan "union"B || spanEq memSpan "intersect"B then ts.MakeFun(sA, ts.MakeFun(sA, sA))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Seq && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let a0 = ts.FreshVar(curLevel)
-                            let sqA = ts.MakeUnary(PhgTypeKind.Seq, a0, 0)
-                            if spanEq memSpan "empty"B then sqA
-                            elif spanEq memSpan "toList"B then ts.MakeFun(sqA, ts.MakeUnary(PhgTypeKind.List, a0, 0))
-                            elif spanEq memSpan "map"B then
-                                let b0 = ts.FreshVar(curLevel)
-                                ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(sqA, ts.MakeUnary(PhgTypeKind.Seq, b0, 0)))
-                            elif spanEq memSpan "filter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(sqA, sqA))
-                            elif spanEq memSpan "take"B then ts.MakeFun(PrimType.Int, ts.MakeFun(sqA, sqA))
-                            elif spanEq memSpan "append"B then ts.MakeFun(sqA, ts.MakeFun(sqA, sqA))
-                            elif spanEq memSpan "collect"B then
-                                let b0 = ts.FreshVar(curLevel)
-                                let sqB = ts.MakeUnary(PhgTypeKind.Seq, b0, 0)
-                                ts.MakeFun(ts.MakeFun(a0, sqB), ts.MakeFun(sqA, sqB))
-                            elif spanEq memSpan "fold"B then
-                                let s0 = ts.FreshVar(curLevel)
-                                ts.MakeFun(ts.MakeFun(s0, ts.MakeFun(a0, s0)), ts.MakeFun(s0, ts.MakeFun(sqA, s0)))
-                            elif spanEq memSpan "tryPick"B then
-                                let b0 = ts.FreshVar(curLevel)
-                                let optB = ts.MakeUnary(PhgTypeKind.Option, b0, 0)
-                                ts.MakeFun(ts.MakeFun(a0, optB), ts.MakeFun(sqA, optB))
-                            elif spanEq memSpan "max"B then ts.MakeFun(sqA, a0)
-                            elif spanEq memSpan "minBy"B then
-                                let k0 = ts.FreshVar(curLevel)
-                                ts.MakeFun(ts.MakeFun(a0, k0), ts.MakeFun(sqA, a0))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.String && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            if spanEq memSpan "concat"B then
-                                ts.MakeFun(PrimType.String, ts.MakeFun(ts.MakeUnary(PhgTypeKind.Seq, PrimType.String, 0), PrimType.String))
-                            elif spanEq memSpan "concat2"B then
-                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.String, PrimType.String))
-                            elif spanEq memSpan "length"B then
-                                ts.MakeFun(PrimType.String, PrimType.Int)
-                            elif spanEq memSpan "contains"B then
-                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Char, PrimType.Bool))
-                            elif spanEq memSpan "charAt"B then
-                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Int, PrimType.Char))
-                            elif spanEq memSpan "toBytes"B then
-                                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.Array, PrimType.Int, 1))
-                            elif spanEq memSpan "fromBytes"B then
-                                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, ts.FreshVar(curLevel), 1), PrimType.String)
-                            elif spanEq memSpan "substring"B then
-                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.String)))
-                            elif spanEq memSpan "startsWith"B || spanEq memSpan "endsWith"B then
-                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.String, PrimType.Bool))
-                            elif spanEq memSpan "indexOf"B then
-                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Char, PrimType.Int))
-                            elif spanEq memSpan "trim"B then
-                                ts.MakeFun(PrimType.String, PrimType.String)
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId = PhgIntrinsicModule.Array && n.Right >= 2 then
-                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            let a0 = ts.FreshVar(curLevel)
-                            let arrA = ts.MakeUnary(PhgTypeKind.Array, a0, 1)
-                            if spanEq memSpan "zeroCreate"B then ts.MakeFun(PrimType.Int, arrA)
-                            elif spanEq memSpan "empty"B then arrA
-                            elif spanEq memSpan "length"B then ts.MakeFun(arrA, PrimType.Int)
-                            elif spanEq memSpan "isEmpty"B then ts.MakeFun(arrA, PrimType.Bool)
-                            elif spanEq memSpan "get"B || spanEq memSpan "item"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, a0))
-                            elif spanEq memSpan "set"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(a0, PrimType.Unit)))
-                            elif spanEq memSpan "copy"B || spanEq memSpan "rev"B || spanEq memSpan "tail"B then ts.MakeFun(arrA, arrA)
-                            elif spanEq memSpan "sub"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, arrA)))
-                            elif spanEq memSpan "head"B || spanEq memSpan "last"B then ts.MakeFun(arrA, a0)
-                            elif spanEq memSpan "init"B then ts.MakeFun(PrimType.Int, ts.MakeFun(ts.MakeFun(PrimType.Int, a0), arrA))
-                            elif spanEq memSpan "blit"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit)))))
-                            elif spanEq memSpan "append"B then ts.MakeFun(arrA, ts.MakeFun(arrA, arrA))
-                            elif spanEq memSpan "concat"B then ts.MakeFun(ts.MakeUnary(PhgTypeKind.Seq, arrA, 0), arrA)
-                            elif spanEq memSpan "contains"B then ts.MakeFun(a0, ts.MakeFun(arrA, PrimType.Bool))
-                            elif spanEq memSpan "filter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, arrA))
-                            elif spanEq memSpan "exists"B || spanEq memSpan "forall"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, PrimType.Bool))
-                            elif spanEq memSpan "tryFind"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, ts.MakeUnary(PhgTypeKind.Option, a0, 0)))
-                            elif spanEq memSpan "iter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Unit), ts.MakeFun(arrA, PrimType.Unit))
-                            elif spanEq memSpan "map"B then
-                                let b0 = ts.FreshVar(curLevel)
-                                ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(arrA, ts.MakeUnary(PhgTypeKind.Array, b0, 1)))
-                            elif spanEq memSpan "collect"B then
-                                let b0 = ts.FreshVar(curLevel)
-                                let arrB = ts.MakeUnary(PhgTypeKind.Array, b0, 1)
-                                ts.MakeFun(ts.MakeFun(a0, arrB), ts.MakeFun(arrA, arrB))
-                            elif spanEq memSpan "fold"B then
-                                let s0 = ts.FreshVar(curLevel)
-                                ts.MakeFun(ts.MakeFun(s0, ts.MakeFun(a0, s0)), ts.MakeFun(s0, ts.MakeFun(arrA, s0)))
-                            elif spanEq memSpan "tryPick"B then
-                                let b0 = ts.FreshVar(curLevel)
-                                let optB = ts.MakeUnary(PhgTypeKind.Option, b0, 0)
-                                ts.MakeFun(ts.MakeFun(a0, optB), ts.MakeFun(arrA, optB))
-                            else ts.FreshVar(curLevel)
-                        elif intrinsicModId <> 0uy && n.Right >= 2 then
-                            // Walk explicit module members only; never fall back to unrelated unqualified prelude names (e.g. `Seq.int`, `Array.float`)
-                            let mutable owner = this.LookupUnqualified(this.TokSpan(curExtra.[n.Left]), 255uy)
-                            let mutable i = 1
-                            while i < n.Right && owner >= 0 do
-                                let seg = this.TokSpan(curExtra.[n.Left + i])
-                                owner <- syms.TryFindOwned(owner, seg)
-                                i <- i + 1
-                            if owner >= 0 then
-                                let e = syms.Entries.[owner]
-                                if e.GlobalNodeId >= 0 && (e.Kind <> SymKind.Field || revWs.RefTarget.[curBase + cur] < 0) then
-                                    let g = curBase + cur
-                                    revWs.RefTarget.[g] <- e.GlobalNodeId
-                                    this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, e.GlobalNodeId, g)
-                                    referenceEdgeCount <- referenceEdgeCount + 1
-                                ts.Instantiate(e.TypeId, e.GenLevel, curLevel)
-                            else
-                                ts.FreshVar(curLevel)
-                        else
-                            let sym = this.ResolveLongIdentTokens(n.Left, n.Right, 255uy)
-                            if sym >= 0 then
-                                let e = syms.Entries.[sym]
-                                if e.GlobalNodeId >= 0 && (e.Kind <> SymKind.Field || revWs.RefTarget.[curBase + cur] < 0) then
-                                    let g = curBase + cur
-                                    revWs.RefTarget.[g] <- e.GlobalNodeId
-                                    this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, e.GlobalNodeId, g)
-                                    referenceEdgeCount <- referenceEdgeCount + 1
-                                ts.Instantiate(e.TypeId, e.GenLevel, curLevel)
-                            else
-                                ts.FreshVar(curLevel)
+                        this.CheckExprLongIdent(cur, n.Left, n.Right)
                     | NodeKind.ExprParen ->
                         this.CheckExpr(n.Left, depth + 1)
                     | NodeKind.ExprTyped ->
@@ -2950,12 +2628,14 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     | NodeKind.ExprCompExpr ->
                         let mutable isSeqBuilder = false
                         let mutable isAsyncBuilder = false
+                        let mutable isIncrBuilder = false
                         if n.Left >= 0 && n.Left < curNodeCount then
                             let bn = curNodes.[n.Left]
                             if byte (bn.Header &&& 0xFF) = NodeKind.ExprIdent then
                                 let bSp = this.TokSpan(bn.Token)
                                 if spanEq bSp "seq"B then isSeqBuilder <- true
                                 elif spanEq bSp "async"B then isAsyncBuilder <- true
+                                elif spanEq bSp "incremental"B then isIncrBuilder <- true
                             this.CheckExpr(n.Left, depth + 1) |> ignore
                         if isSeqBuilder then
                             let prevElem = compElemTy
@@ -2970,6 +2650,12 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             let bodyTy = if n.Right >= 0 then this.CheckExpr(n.Right, depth + 1) else PrimType.Unit
                             compElemTy <- prevElem
                             ts.MakeUnary(PhgTypeKind.Async, bodyTy, 0)
+                        elif isIncrBuilder then
+                            let prevElem = compElemTy
+                            compElemTy <- -1
+                            let bodyTy = if n.Right >= 0 then this.CheckExpr(n.Right, depth + 1) else PrimType.Unit
+                            compElemTy <- prevElem
+                            ts.MakeUnary(PhgTypeKind.Incremental, bodyTy, 0)
                         elif n.Right >= 0 then this.CheckExpr(n.Right, depth + 1)
                         else ts.FreshVar(curLevel)
                     | NodeKind.ExprDotLambda ->
@@ -2980,6 +2666,439 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         ty
                     | _ -> PrimType.Unknown
                 this.RecordType(cur, ty)
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    member private this.CheckExprLongIdent(cur: int, nLeft: int, nRight: int) : int =
+        let mutable intrinsicModId = 0uy
+        let mutable retiredPtrHit = false
+        if nRight >= 2 then
+            let firstSpan = this.TokSpan(curExtra.[nLeft])
+            let mSpan = this.TokSpan(curExtra.[nLeft + nRight - 2])
+            if isRetiredPtrName firstSpan || isRetiredPtrName mSpan then
+                ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, cur, 0)
+                retiredPtrHit <- true
+            let mId =
+                let m0 = classifyIntrinsicModule mSpan
+                if m0 <> 0uy then m0
+                elif nRight >= 3 && spanEq firstSpan "Atomic"B then PhgIntrinsicModule.Atomic
+                else 0uy
+            intrinsicModId <- mId
+            if mId <> 0uy then
+                let opId = classifyIntrinsicOp (this.TokSpan(curExtra.[nLeft + nRight - 1]))
+                revWs.IntrinsicTag.[curBase + cur] <- PhgIntrinsicTag.pack mId opId
+            // If receiver (first ident) is an in-scope value (e.g. `p1.X`), record its LexicalRef edge for reachability!
+            let recvSym = this.LookupUnqualified(firstSpan, SymKind.Value)
+            if recvSym >= 0 then
+                let re = syms.Entries.[recvSym]
+                if re.GlobalNodeId >= 0 then
+                    revWs.RefTarget.[curBase + cur] <- re.GlobalNodeId
+                    this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, re.GlobalNodeId, curBase + cur)
+                    referenceEdgeCount <- referenceEdgeCount + 1
+        if retiredPtrHit then PrimType.Error
+        elif intrinsicModId = PhgIntrinsicModule.Format && nRight >= 2 then
+            // Format.int / Format.float / Format.bool / Format.hex -> 'a -> string (never resolve to prelude `int`/`float`!)
+            ts.MakeFun(ts.FreshVar(curLevel), PrimType.String)
+        elif intrinsicModId = PhgIntrinsicModule.NativeDefault && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            if spanEq memSpan "zeroed"B then
+                ts.MakeFun(PrimType.Unit, ts.FreshVar(curLevel))
+            elif spanEq memSpan "sizeof"B then
+                ts.MakeFun(PrimType.Unit, PrimType.Int)
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.FnPtr && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let f0 = ts.FreshVar(curLevel)
+            if spanEq memSpan "ofFunction"B || spanEq memSpan "ofExtern"B then
+                ts.MakeFun(f0, ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0))
+            elif spanEq memSpan "fromSymbol"B then
+                // spec/ffi-boundary.md §3.2: FnPtr.fromSymbol is retired; use FnPtr.ofExtern.
+                ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, cur, 0)
+                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0))
+            elif spanEq memSpan "invoke"B then
+                ts.MakeFun(ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0), f0)
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Bits && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            if spanEq memSpan "float32ToInt32Bits"B || spanEq memSpan "float64ToInt64Bits"B then
+                ts.MakeFun(PrimType.Float64, PrimType.Int)
+            elif spanEq memSpan "int32BitsToFloat32"B || spanEq memSpan "int64BitsToFloat64"B then
+                ts.MakeFun(PrimType.Int, PrimType.Float64)
+            elif spanEq memSpan "shrUnsigned"B || spanEq memSpan "divUnsigned"B || spanEq memSpan "remUnsigned"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int))
+            elif spanEq memSpan "ltUnsigned"B || spanEq memSpan "leUnsigned"B || spanEq memSpan "gtUnsigned"B || spanEq memSpan "geUnsigned"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Bool))
+            elif spanEq memSpan "htons"B || spanEq memSpan "ntohs"B || spanEq memSpan "htonl"B || spanEq memSpan "ntohl"B then
+                ts.MakeFun(PrimType.Int, PrimType.Int)
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Crypto && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let byteArr = ts.MakeUnary(PhgTypeKind.Array, PrimType.Int, 1)
+            if spanEq memSpan "sha1"B then
+                ts.MakeFun(ts.FreshVar(curLevel), byteArr)
+            elif spanEq memSpan "base64Encode"B then
+                ts.MakeFun(ts.FreshVar(curLevel), PrimType.String)
+            elif spanEq memSpan "base64Decode"B then
+                ts.MakeFun(PrimType.String, byteArr)
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Atomic && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let v0 = ts.FreshVar(curLevel)
+            let r0 = ts.FreshVar(curLevel)
+            if spanEq memSpan "load"B then
+                ts.MakeFun(r0, v0)
+            elif spanEq memSpan "store"B then
+                ts.MakeFun(r0, ts.MakeFun(v0, PrimType.Unit))
+            elif spanEq memSpan "exchange"B || spanEq memSpan "fetchAdd"B || spanEq memSpan "fetchSub"B ||
+                 spanEq memSpan "fetchAnd"B || spanEq memSpan "fetchOr"B || spanEq memSpan "fetchXor"B then
+                ts.MakeFun(r0, ts.MakeFun(v0, v0))
+            elif spanEq memSpan "compareExchange"B then
+                ts.MakeFun(r0, ts.MakeFun(v0, ts.MakeFun(v0, v0)))
+            elif spanEq memSpan "fenceAcquire"B || spanEq memSpan "fenceRelease"B || spanEq memSpan "fenceSeqCst"B then
+                ts.MakeFun(PrimType.Unit, PrimType.Unit)
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Reactive && nRight >= 2 then
+            let mSpan = this.TokSpan(curExtra.[nLeft + nRight - 2])
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let a0 = ts.FreshVar(curLevel)
+            let fn0 = ts.FreshVar(curLevel)
+            let sigA = ts.MakeUnary(PhgTypeKind.Signal, a0, 0)
+            let incA = ts.MakeUnary(PhgTypeKind.Incremental, a0, 0)
+            let stA = ts.MakeUnary(PhgTypeKind.Store, a0, 0)
+            let effTy = ts.MakeNamed(PhgTypeKind.Effect, 0, 0)
+            let ownTy = ts.MakeNamed(PhgTypeKind.Owner, 0, 0)
+            if spanEq mSpan "Signal"B then
+                if spanEq memSpan "create"B then ts.MakeFun(a0, sigA)
+                elif spanEq memSpan "get"B then ts.MakeFun(sigA, a0)
+                elif spanEq memSpan "set"B then ts.MakeFun(sigA, ts.MakeFun(a0, PrimType.Unit))
+                elif spanEq memSpan "update"B then ts.MakeFun(sigA, ts.MakeFun(fn0, PrimType.Unit))
+                else ts.FreshVar(curLevel)
+            elif spanEq mSpan "Memo"B || spanEq mSpan "Incremental"B then
+                if spanEq memSpan "create"B then ts.MakeFun(fn0, incA)
+                elif spanEq memSpan "createOn"B then ts.MakeFun(fn0, ts.MakeFun(ts.FreshVar(curLevel), incA))
+                elif spanEq memSpan "get"B then ts.MakeFun(incA, a0)
+                else ts.FreshVar(curLevel)
+            elif spanEq mSpan "Effect"B then
+                if spanEq memSpan "create"B || spanEq memSpan "createWithCleanup"B then ts.MakeFun(fn0, effTy)
+                elif spanEq memSpan "createOn"B then ts.MakeFun(fn0, ts.MakeFun(ts.FreshVar(curLevel), effTy))
+                elif spanEq memSpan "detach"B then ts.MakeFun(effTy, PrimType.Unit)
+                else ts.FreshVar(curLevel)
+            elif spanEq mSpan "Store"B then
+                if spanEq memSpan "create"B then ts.MakeFun(a0, stA)
+                elif spanEq memSpan "state"B then ts.MakeFun(stA, a0)
+                elif spanEq memSpan "setState"B then ts.MakeFun(stA, ts.MakeFun(a0, PrimType.Unit))
+                elif spanEq memSpan "subscribe"B then ts.MakeFun(stA, ts.MakeFun(fn0, effTy))
+                else ts.FreshVar(curLevel)
+            elif spanEq mSpan "Batch"B then
+                if spanEq memSpan "run"B then ts.MakeFun(fn0, PrimType.Unit) else ts.FreshVar(curLevel)
+            elif spanEq mSpan "Untrack"B then
+                if spanEq memSpan "run"B then ts.MakeFun(fn0, a0) else ts.FreshVar(curLevel)
+            elif spanEq mSpan "Owner"B then
+                if spanEq memSpan "createRoot"B then ts.MakeFun(fn0, ownTy)
+                elif spanEq memSpan "dispose"B then ts.MakeFun(ownTy, PrimType.Unit)
+                elif spanEq memSpan "onCleanup"B then ts.MakeFun(fn0, PrimType.Unit)
+                else ts.FreshVar(curLevel)
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.BorrowedView && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let e0 = ts.FreshVar(curLevel)
+            let rv = ts.MakeUnary(PhgTypeKind.ReadOnlyView, e0, 0)
+            if spanEq memSpan "ofString"B then
+                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.ReadOnlyView, PrimType.Int, 0))
+            elif spanEq memSpan "ofArray"B then
+                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), rv)
+            elif spanEq memSpan "length"B then
+                ts.MakeFun(rv, PrimType.Int)
+            elif spanEq memSpan "item"B || spanEq memSpan "get"B then
+                ts.MakeFun(rv, ts.MakeFun(PrimType.Int, e0))
+            elif spanEq memSpan "slice"B then
+                ts.MakeFun(rv, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, rv)))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.View && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let e0 = ts.FreshVar(curLevel)
+            let vw = ts.MakeUnary(PhgTypeKind.View, e0, 3)
+            let ro = ts.MakeUnary(PhgTypeKind.ReadOnlyView, e0, 0)
+            let wo = ts.MakeUnary(PhgTypeKind.View, e0, 2)
+            if spanEq memSpan "ofArray"B then
+                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), vw)
+            elif spanEq memSpan "asReadOnly"B then
+                ts.MakeFun(vw, ro)
+            elif spanEq memSpan "asWriteOnly"B then
+                ts.MakeFun(vw, wo)
+            elif spanEq memSpan "asReadWrite"B then
+                // Widening `ReadOnlyView`/`WriteOnlyView` -> `View` caught by AccessAndRegionChecker (CCS8022)
+                let anyV = ts.FreshVar(curLevel)
+                ts.MakeFun(anyV, vw)
+            elif spanEq memSpan "length"B then
+                let anyV = ts.FreshVar(curLevel)
+                ts.MakeFun(anyV, PrimType.Int)
+            elif spanEq memSpan "get"B || spanEq memSpan "item"B then
+                let anyV = ts.FreshVar(curLevel)
+                ts.MakeFun(anyV, ts.MakeFun(PrimType.Int, e0))
+            elif spanEq memSpan "set"B then
+                let anyV = ts.FreshVar(curLevel)
+                ts.MakeFun(anyV, ts.MakeFun(PrimType.Int, ts.MakeFun(e0, PrimType.Unit)))
+            elif spanEq memSpan "slice"B then
+                ts.MakeFun(vw, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, vw)))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Arena && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let e0 = ts.FreshVar(curLevel)
+            let ar = ts.MakeUnary(PhgTypeKind.Arena, e0, 0)
+            let arRef = ts.MakeUnary(PhgTypeKind.ByRef, ar, 0)
+            let vw = ts.MakeUnary(PhgTypeKind.View, e0, 3)
+            if spanEq memSpan "fromArray"B then
+                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), ar)
+            elif spanEq memSpan "alloc"B then
+                ts.MakeFun(arRef, ts.MakeFun(PrimType.Int, vw))
+            elif spanEq memSpan "allocAligned"B then
+                ts.MakeFun(arRef, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, vw)))
+            elif spanEq memSpan "remaining"B then
+                ts.MakeFun(ar, PrimType.Int)
+            elif spanEq memSpan "reset"B then
+                ts.MakeFun(arRef, PrimType.Unit)
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Clifford && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let m0 = ts.FreshVar(curLevel)
+            let m1 = ts.FreshVar(curLevel)
+            let m2 = ts.FreshVar(curLevel)
+            if spanEq memSpan "scalar"B then
+                ts.MakeFun(PrimType.Float64, m0)
+            elif spanEq memSpan "basis"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Float64, m0))
+            elif spanEq memSpan "add"B || spanEq memSpan "sub"B then
+                // Exact parity & algebra equality checked both by HM (`UnifyEx`) and `GradeDiscipline`!
+                ts.MakeFun(m0, ts.MakeFun(m0, m0))
+            elif spanEq memSpan "gp"B || spanEq memSpan "outer"B || spanEq memSpan "inner"B || spanEq memSpan "regressive"B then
+                ts.MakeFun(m0, ts.MakeFun(m1, m2))
+            elif spanEq memSpan "rev"B || spanEq memSpan "involute"B then
+                ts.MakeFun(m0, m0)
+            elif spanEq memSpan "dual"B then
+                ts.MakeFun(m0, m1)
+            elif spanEq memSpan "scale"B then
+                ts.MakeFun(PrimType.Float64, ts.MakeFun(m0, m0))
+            elif spanEq memSpan "grade"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, m1))
+            elif spanEq memSpan "coeff"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, PrimType.Float64))
+            elif spanEq memSpan "expectSupport"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, m0))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Region && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let regTy = syms.Entries.[ws.RegionTypeSym].TypeId
+            if spanEq memSpan "create"B then
+                ts.MakeFun(PrimType.Int, regTy)
+            elif spanEq memSpan "release"B then
+                ts.MakeFun(regTy, PrimType.Unit)
+            elif spanEq memSpan "alloc"B then
+                ts.MakeFun(regTy, ts.MakeFun(PrimType.Int, ts.MakeUnary(PhgTypeKind.Array, ts.FreshVar(curLevel), 1)))
+            elif spanEq memSpan "copyOut"B then
+                let elem = ts.FreshVar(curLevel)
+                let arr = ts.MakeUnary(PhgTypeKind.Array, elem, 1)
+                ts.MakeFun(arr, ts.MakeFun(PrimType.Int, arr))
+            elif spanEq memSpan "copyTo"B then
+                let elem = ts.FreshVar(curLevel)
+                let arr = ts.MakeUnary(PhgTypeKind.Array, elem, 1)
+                ts.MakeFun(arr, ts.MakeFun(regTy, ts.MakeFun(PrimType.Int, arr)))
+            else
+                ts.FreshVar(curLevel)
+        elif nRight >= 2 && spanEq (this.TokSpan(curExtra.[nLeft + nRight - 2])) "Async"B then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let a0 = ts.FreshVar(curLevel)
+            let asA = ts.MakeUnary(PhgTypeKind.Async, a0, 0)
+            if spanEq memSpan "RunSynchronously"B then ts.MakeFun(asA, a0)
+            elif spanEq memSpan "Parallel"B then
+                let arrAs = ts.MakeUnary(PhgTypeKind.Array, asA, 1)
+                let arrA = ts.MakeUnary(PhgTypeKind.Array, a0, 1)
+                ts.MakeFun(arrAs, ts.MakeUnary(PhgTypeKind.Async, arrA, 0))
+            elif spanEq memSpan "Return"B then ts.MakeFun(a0, asA)
+            else ts.FreshVar(curLevel)
+        elif nRight >= 2 && spanEq (this.TokSpan(curExtra.[nLeft + nRight - 2])) "Console"B then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            if spanEq memSpan "write"B || spanEq memSpan "writeln"B || spanEq memSpan "writeLine"B
+               || spanEq memSpan "ewrite"B || spanEq memSpan "ewriteln"B || spanEq memSpan "ewriteLine"B then
+                ts.MakeFun(PrimType.String, PrimType.Unit)
+            elif spanEq memSpan "readln"B || spanEq memSpan "readLine"B then
+                ts.MakeFun(PrimType.Unit, PrimType.String)
+            else
+                ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.List && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let a0 = ts.FreshVar(curLevel)
+            let lA = ts.MakeUnary(PhgTypeKind.List, a0, 0)
+            if spanEq memSpan "empty"B then lA
+            elif spanEq memSpan "length"B then ts.MakeFun(lA, PrimType.Int)
+            elif spanEq memSpan "head"B then ts.MakeFun(lA, a0)
+            elif spanEq memSpan "tail"B || spanEq memSpan "rev"B then ts.MakeFun(lA, lA)
+            elif spanEq memSpan "isEmpty"B then ts.MakeFun(lA, PrimType.Bool)
+            elif spanEq memSpan "contains"B then ts.MakeFun(a0, ts.MakeFun(lA, PrimType.Bool))
+            elif spanEq memSpan "map"B then
+                let b0 = ts.FreshVar(curLevel)
+                ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(lA, ts.MakeUnary(PhgTypeKind.List, b0, 0)))
+            elif spanEq memSpan "filter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(lA, lA))
+            elif spanEq memSpan "fold"B then
+                let s0 = ts.FreshVar(curLevel)
+                ts.MakeFun(ts.MakeFun(s0, ts.MakeFun(a0, s0)), ts.MakeFun(s0, ts.MakeFun(lA, s0)))
+            elif spanEq memSpan "exists"B || spanEq memSpan "forall"B then
+                ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(lA, PrimType.Bool))
+            elif spanEq memSpan "forall2"B then
+                let b0 = ts.FreshVar(curLevel)
+                let lB = ts.MakeUnary(PhgTypeKind.List, b0, 0)
+                ts.MakeFun(ts.MakeFun(a0, ts.MakeFun(b0, PrimType.Bool)), ts.MakeFun(lA, ts.MakeFun(lB, PrimType.Bool)))
+            elif spanEq memSpan "sumBy"B then
+                ts.MakeFun(ts.MakeFun(a0, PrimType.Int), ts.MakeFun(lA, PrimType.Int))
+            elif spanEq memSpan "toSeq"B then ts.MakeFun(lA, ts.MakeUnary(PhgTypeKind.Seq, a0, 0))
+            elif spanEq memSpan "append"B then ts.MakeFun(lA, ts.MakeFun(lA, lA))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Map && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let k0 = ts.FreshVar(curLevel)
+            let v0 = ts.FreshVar(curLevel)
+            let mKV = ts.MakeMap(k0, v0)
+            if spanEq memSpan "empty"B then mKV
+            elif spanEq memSpan "isEmpty"B then ts.MakeFun(mKV, PrimType.Bool)
+            elif spanEq memSpan "count"B then ts.MakeFun(mKV, PrimType.Int)
+            elif spanEq memSpan "add"B then ts.MakeFun(k0, ts.MakeFun(v0, ts.MakeFun(mKV, mKV)))
+            elif spanEq memSpan "tryFind"B then ts.MakeFun(k0, ts.MakeFun(mKV, ts.MakeUnary(PhgTypeKind.Option, v0, 0)))
+            elif spanEq memSpan "containsKey"B then ts.MakeFun(k0, ts.MakeFun(mKV, PrimType.Bool))
+            elif spanEq memSpan "remove"B then ts.MakeFun(k0, ts.MakeFun(mKV, mKV))
+            elif spanEq memSpan "keys"B then ts.MakeFun(mKV, ts.MakeUnary(PhgTypeKind.Seq, k0, 0))
+            elif spanEq memSpan "values"B then ts.MakeFun(mKV, ts.MakeUnary(PhgTypeKind.Seq, v0, 0))
+            elif spanEq memSpan "forall"B then ts.MakeFun(ts.MakeFun(k0, ts.MakeFun(v0, PrimType.Bool)), ts.MakeFun(mKV, PrimType.Bool))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Set && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let a0 = ts.FreshVar(curLevel)
+            let sA = ts.MakeUnary(PhgTypeKind.Set, a0, 0)
+            if spanEq memSpan "empty"B then sA
+            elif spanEq memSpan "isEmpty"B then ts.MakeFun(sA, PrimType.Bool)
+            elif spanEq memSpan "count"B then ts.MakeFun(sA, PrimType.Int)
+            elif spanEq memSpan "add"B || spanEq memSpan "remove"B then ts.MakeFun(a0, ts.MakeFun(sA, sA))
+            elif spanEq memSpan "contains"B then ts.MakeFun(a0, ts.MakeFun(sA, PrimType.Bool))
+            elif spanEq memSpan "union"B || spanEq memSpan "intersect"B then ts.MakeFun(sA, ts.MakeFun(sA, sA))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Seq && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let a0 = ts.FreshVar(curLevel)
+            let sqA = ts.MakeUnary(PhgTypeKind.Seq, a0, 0)
+            if spanEq memSpan "empty"B then sqA
+            elif spanEq memSpan "toList"B then ts.MakeFun(sqA, ts.MakeUnary(PhgTypeKind.List, a0, 0))
+            elif spanEq memSpan "map"B then
+                let b0 = ts.FreshVar(curLevel)
+                ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(sqA, ts.MakeUnary(PhgTypeKind.Seq, b0, 0)))
+            elif spanEq memSpan "filter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(sqA, sqA))
+            elif spanEq memSpan "take"B then ts.MakeFun(PrimType.Int, ts.MakeFun(sqA, sqA))
+            elif spanEq memSpan "append"B then ts.MakeFun(sqA, ts.MakeFun(sqA, sqA))
+            elif spanEq memSpan "collect"B then
+                let b0 = ts.FreshVar(curLevel)
+                let sqB = ts.MakeUnary(PhgTypeKind.Seq, b0, 0)
+                ts.MakeFun(ts.MakeFun(a0, sqB), ts.MakeFun(sqA, sqB))
+            elif spanEq memSpan "fold"B then
+                let s0 = ts.FreshVar(curLevel)
+                ts.MakeFun(ts.MakeFun(s0, ts.MakeFun(a0, s0)), ts.MakeFun(s0, ts.MakeFun(sqA, s0)))
+            elif spanEq memSpan "tryPick"B then
+                let b0 = ts.FreshVar(curLevel)
+                let optB = ts.MakeUnary(PhgTypeKind.Option, b0, 0)
+                ts.MakeFun(ts.MakeFun(a0, optB), ts.MakeFun(sqA, optB))
+            elif spanEq memSpan "max"B then ts.MakeFun(sqA, a0)
+            elif spanEq memSpan "minBy"B then
+                let k0 = ts.FreshVar(curLevel)
+                ts.MakeFun(ts.MakeFun(a0, k0), ts.MakeFun(sqA, a0))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.String && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            if spanEq memSpan "concat"B then
+                ts.MakeFun(PrimType.String, ts.MakeFun(ts.MakeUnary(PhgTypeKind.Seq, PrimType.String, 0), PrimType.String))
+            elif spanEq memSpan "concat2"B then
+                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.String, PrimType.String))
+            elif spanEq memSpan "length"B then
+                ts.MakeFun(PrimType.String, PrimType.Int)
+            elif spanEq memSpan "contains"B then
+                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Char, PrimType.Bool))
+            elif spanEq memSpan "charAt"B then
+                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Int, PrimType.Char))
+            elif spanEq memSpan "toBytes"B then
+                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.Array, PrimType.Int, 1))
+            elif spanEq memSpan "fromBytes"B then
+                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, ts.FreshVar(curLevel), 1), PrimType.String)
+            elif spanEq memSpan "substring"B then
+                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.String)))
+            elif spanEq memSpan "startsWith"B || spanEq memSpan "endsWith"B then
+                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.String, PrimType.Bool))
+            elif spanEq memSpan "indexOf"B then
+                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Char, PrimType.Int))
+            elif spanEq memSpan "trim"B then
+                ts.MakeFun(PrimType.String, PrimType.String)
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Array && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            let a0 = ts.FreshVar(curLevel)
+            let arrA = ts.MakeUnary(PhgTypeKind.Array, a0, 1)
+            if spanEq memSpan "zeroCreate"B then ts.MakeFun(PrimType.Int, arrA)
+            elif spanEq memSpan "empty"B then arrA
+            elif spanEq memSpan "length"B then ts.MakeFun(arrA, PrimType.Int)
+            elif spanEq memSpan "isEmpty"B then ts.MakeFun(arrA, PrimType.Bool)
+            elif spanEq memSpan "get"B || spanEq memSpan "item"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, a0))
+            elif spanEq memSpan "set"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(a0, PrimType.Unit)))
+            elif spanEq memSpan "copy"B || spanEq memSpan "rev"B || spanEq memSpan "tail"B then ts.MakeFun(arrA, arrA)
+            elif spanEq memSpan "sub"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, arrA)))
+            elif spanEq memSpan "head"B || spanEq memSpan "last"B then ts.MakeFun(arrA, a0)
+            elif spanEq memSpan "init"B then ts.MakeFun(PrimType.Int, ts.MakeFun(ts.MakeFun(PrimType.Int, a0), arrA))
+            elif spanEq memSpan "blit"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit)))))
+            elif spanEq memSpan "append"B then ts.MakeFun(arrA, ts.MakeFun(arrA, arrA))
+            elif spanEq memSpan "concat"B then ts.MakeFun(ts.MakeUnary(PhgTypeKind.Seq, arrA, 0), arrA)
+            elif spanEq memSpan "contains"B then ts.MakeFun(a0, ts.MakeFun(arrA, PrimType.Bool))
+            elif spanEq memSpan "filter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, arrA))
+            elif spanEq memSpan "exists"B || spanEq memSpan "forall"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, PrimType.Bool))
+            elif spanEq memSpan "tryFind"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, ts.MakeUnary(PhgTypeKind.Option, a0, 0)))
+            elif spanEq memSpan "iter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Unit), ts.MakeFun(arrA, PrimType.Unit))
+            elif spanEq memSpan "map"B then
+                let b0 = ts.FreshVar(curLevel)
+                ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(arrA, ts.MakeUnary(PhgTypeKind.Array, b0, 1)))
+            elif spanEq memSpan "collect"B then
+                let b0 = ts.FreshVar(curLevel)
+                let arrB = ts.MakeUnary(PhgTypeKind.Array, b0, 1)
+                ts.MakeFun(ts.MakeFun(a0, arrB), ts.MakeFun(arrA, arrB))
+            elif spanEq memSpan "fold"B then
+                let s0 = ts.FreshVar(curLevel)
+                ts.MakeFun(ts.MakeFun(s0, ts.MakeFun(a0, s0)), ts.MakeFun(s0, ts.MakeFun(arrA, s0)))
+            elif spanEq memSpan "tryPick"B then
+                let b0 = ts.FreshVar(curLevel)
+                let optB = ts.MakeUnary(PhgTypeKind.Option, b0, 0)
+                ts.MakeFun(ts.MakeFun(a0, optB), ts.MakeFun(arrA, optB))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId <> 0uy && nRight >= 2 then
+            // Walk explicit module members only; never fall back to unrelated unqualified prelude names (e.g. `Seq.int`, `Array.float`)
+            let mutable owner = this.LookupUnqualified(this.TokSpan(curExtra.[nLeft]), 255uy)
+            let mutable i = 1
+            while i < nRight && owner >= 0 do
+                let seg = this.TokSpan(curExtra.[nLeft + i])
+                owner <- syms.TryFindOwned(owner, seg)
+                i <- i + 1
+            if owner >= 0 then
+                let e = syms.Entries.[owner]
+                if e.GlobalNodeId >= 0 && (e.Kind <> SymKind.Field || revWs.RefTarget.[curBase + cur] < 0) then
+                    let g = curBase + cur
+                    revWs.RefTarget.[g] <- e.GlobalNodeId
+                    this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, e.GlobalNodeId, g)
+                    referenceEdgeCount <- referenceEdgeCount + 1
+                ts.Instantiate(e.TypeId, e.GenLevel, curLevel)
+            else
+                ts.FreshVar(curLevel)
+        else
+            let sym = this.ResolveLongIdentTokens(nLeft, nRight, 255uy)
+            if sym >= 0 then
+                let e = syms.Entries.[sym]
+                if e.GlobalNodeId >= 0 && (e.Kind <> SymKind.Field || revWs.RefTarget.[curBase + cur] < 0) then
+                    let g = curBase + cur
+                    revWs.RefTarget.[g] <- e.GlobalNodeId
+                    this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, e.GlobalNodeId, g)
+                    referenceEdgeCount <- referenceEdgeCount + 1
+                ts.Instantiate(e.TypeId, e.GenLevel, curLevel)
+            else
+                ts.FreshVar(curLevel)
 
     member private this.CheckMatchClauses(clausesNodeId: int, scrutTy: int, depth: int) : int =
         if clausesNodeId < 0 || clausesNodeId >= curNodeCount then PrimType.Unit
@@ -3195,6 +3314,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             revWs.Boundaries,
             revWs.Grades,
             revWs.AccessRegions,
+            Fidelity.PHG.PhgReactiveStore.PhgReactiveStore.Empty,
             fp
         )
 

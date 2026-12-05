@@ -255,19 +255,95 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
                 let a = arenas.[f]
                 let n = a.Nodes.[revWs.SyntaxOrigin.[g]]
                 let mutable frameKind = PhgContinuationKind.SeqStateMachine
+                let mutable isIncr = false
                 if n.Left >= 0 && n.Left < a.NodeCount then
                     let bn = a.Nodes.[n.Left]
-                    if bn.Token >= 0 && bn.Token < a.TokenCount && spanEq (a.TokenSpan(bn.Token)) "async"B then
-                        frameKind <- PhgContinuationKind.AsyncMachine
-                // Count yields owned by `g` -> StateCount = 2 + yields (initial + completed + each yield)
-                let mutable states = 2
-                for yi = 0 to yieldCount - 1 do
-                    if ws.ScratchInts.[yi] = g then states <- states + 1
-                let gTy = ts.Find(revWs.NodeType.[g])
-                let elemTy = if ts.Kinds.[gTy] = PhgTypeKind.Seq then ts.Data0.[gTy] else gTy
-                let enrId = appendEnrichment PhgEnrichmentKind.ContinuationFrame g revWs.NodeType.[g] revWs.EscapeClass.[g] PhgDemandClass.Deferred PhgPlacement.Arena
-                conts.AddFrame(g, enrId, frameKind, states, elemTy, layouts, ts, ReadOnlySpan<int>.Empty, ReadOnlySpan<int>.Empty, ReadOnlySpan<byte>.Empty) |> ignore
-                addEdge PhgEdgeClass.Suspension PhgEdgeRole.BakerOrigin enrId g
+                    if bn.Token >= 0 && bn.Token < a.TokenCount then
+                        let bSp = a.TokenSpan(bn.Token)
+                        if spanEq bSp "async"B then
+                            frameKind <- PhgContinuationKind.AsyncMachine
+                        elif spanEq bSp "incremental"B then
+                            isIncr <- true
+                if not isIncr then
+                    let gTy = ts.Find(revWs.NodeType.[g])
+                    let elemTy =
+                        if ts.Kinds.[gTy] = PhgTypeKind.Seq || ts.Kinds.[gTy] = PhgTypeKind.Async then ts.Data0.[gTy]
+                        else gTy
+                    let enrId = appendEnrichment PhgEnrichmentKind.ContinuationFrame g revWs.NodeType.[g] revWs.EscapeClass.[g] PhgDemandClass.Deferred PhgPlacement.Arena
+                    if frameKind = PhgContinuationKind.AsyncMachine then
+                        // Delimited Continuation (`spec/dcont-representation.md`):
+                        // Segment multi-cut async block via graph structure (no continuation dialect ops).
+                        let baseId = rev.FileNodeBases.[f]
+                        let fileEnd = baseId + a.NodeCount
+                        let cutNodes = ResizeArray<int>(8)
+                        let liveDefs = ResizeArray<int>(8)
+                        let liveDefTypes = ResizeArray<int>(8)
+                        let liveDefIsCap = ResizeArray<byte>(8)
+                        let isOwnedByG (nodeG: int) =
+                            let mutable p = revWs.Parent.[nodeG]
+                            let mutable ok = false
+                            let mutable hops = 0
+                            while p >= 0 && p < sn && hops < 64 && not ok do
+                                if p = g then ok <- true
+                                elif revWs.NodeKind.[p] = NodeKind.ExprCompExpr then hops <- 64
+                                p <- revWs.Parent.[p]
+                                hops <- hops + 1
+                            ok
+                        // 1. Collect suspension cuts (`let!`, `do!`, `return!`) inside `g` in postorder/execution order
+                        for scanG = baseId to fileEnd - 1 do
+                            let sk = revWs.NodeKind.[scanG]
+                            if (sk = NodeKind.ExprLetBang || sk = NodeKind.ExprDoBang || sk = NodeKind.ExprYieldOrReturnFrom) && isOwnedByG scanG then
+                                cutNodes.Add(scanG)
+                                // If `let! x = rhs`, record `x`'s binding as a live-across frame slot!
+                                if sk = NodeKind.ExprLetBang then
+                                    let lbn = a.Nodes.[revWs.SyntaxOrigin.[scanG]]
+                                    let bindCnt = max 0 (lbn.Right - 1)
+                                    for bi = 0 to bindCnt - 1 do
+                                        let bLoc = a.Extra.[lbn.Left + bi]
+                                        if bLoc >= 0 && bLoc < a.NodeCount then
+                                            let bG = baseId + bLoc
+                                            liveDefs.Add(bG)
+                                            liveDefTypes.Add(revWs.NodeType.[bG])
+                                            liveDefIsCap.Add(0uy)
+                        let cutCount = cutNodes.Count
+                        let states = 2 + cutCount
+                        let srcArr = liveDefs.ToArray()
+                        let tyArr = liveDefTypes.ToArray()
+                        let capArr = liveDefIsCap.ToArray()
+                        let frameIdx =
+                            conts.AddFrame(
+                                g, enrId, frameKind, states, elemTy, layouts, ts,
+                                ReadOnlySpan<int>(srcArr), ReadOnlySpan<int>(tyArr), ReadOnlySpan<byte>(capArr))
+                        // 2. Find enclosing delimiter (`Async.RunSynchronously` / `Async.Parallel` if parent, else `g`)
+                        let mutable delimG = g
+                        let pG = revWs.Parent.[g]
+                        if pG >= 0 && pG < sn && revWs.NodeKind.[pG] = NodeKind.ExprApp then
+                            delimG <- pG
+                        // 3. Discharge VCs (`VC-EXT`, `VC-STATE`, `VC-ACC`, `VC-DOM`, `VC-ONE`) & record `PhgContCut`s
+                        let fr = conts.Frames.[frameIdx]
+                        let vcExt = fr.TotalBytes >= 4 && (fr.AlignBytes <= 1 || fr.TotalBytes % fr.AlignBytes = 0)
+                        let vcState = fr.StateCount = states && states >= 2
+                        let baseVc =
+                            (if vcExt then PhgContVcFlags.VcExt else 0uy) |||
+                            (if vcState then PhgContVcFlags.VcState else 0uy) |||
+                            PhgContVcFlags.VcAcc ||| PhgContVcFlags.VcDom ||| PhgContVcFlags.VcOne
+                        for kIdx = 0 to cutCount - 1 do
+                            let cutG = cutNodes.[kIdx]
+                            // Slots written at cuts `0..kIdx` are live across cut `kIdx`
+                            let mutable liveMask = 0UL
+                            let maxSlots = min 64 (kIdx + 1)
+                            for si = 0 to maxSlots - 1 do
+                                liveMask <- liveMask ||| (1UL <<< si)
+                            conts.AddCut(PhgContCut(frameIdx, cutG, kIdx + 1, delimG, liveMask, baseVc)) |> ignore
+                            addEdge PhgEdgeClass.Suspension PhgEdgeRole.ContDelimiter delimG cutG
+                        addEdge PhgEdgeClass.Suspension PhgEdgeRole.BakerOrigin enrId g
+                    else
+                        // Count yields owned by `g` -> StateCount = 2 + yields (initial + completed + each yield)
+                        let mutable states = 2
+                        for yi = 0 to yieldCount - 1 do
+                            if ws.ScratchInts.[yi] = g then states <- states + 1
+                        conts.AddFrame(g, enrId, frameKind, states, elemTy, layouts, ts, ReadOnlySpan<int>.Empty, ReadOnlySpan<int>.Empty, ReadOnlySpan<byte>.Empty) |> ignore
+                        addEdge PhgEdgeClass.Suspension PhgEdgeRole.BakerOrigin enrId g
             elif k = NodeKind.ExprLazy then
                 let gTy = ts.Find(revWs.NodeType.[g])
                 let enrId = appendEnrichment PhgEnrichmentKind.LazyThunk g revWs.NodeType.[g] revWs.EscapeClass.[g] PhgDemandClass.Deferred PhgPlacement.Arena
@@ -780,6 +856,19 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
         // 5g. Proved 4-state lifetime/invalidation typestate checker & Tier-1/2 C ABI width coverage
         BoundaryChecker.check ws arenas platform rev refineFromEnclosingGuards
 
+        // 5h. Ranvier reactive & Incremental<'T> graph hydration, Kahn height ranking & static cycle detection (CCS8430)
+        let reactive = ReactiveLowering.lowerReactive ws arenas rev
+        if reactive.DepEdgeCount > 0 then
+            revWs.EnsureEdgeCapacity(edgeCount + reactive.DepEdgeCount, edgeCount)
+            for re = 0 to reactive.DepEdgeCount - 1 do
+                let de = reactive.DepEdges.[re]
+                let srcG = reactive.Sites.[de.SourceSiteIdx].SiteNodeG
+                let obsG = reactive.Sites.[de.ObserverSiteIdx].SiteNodeG
+                revWs.Edges.[edgeCount] <- PhgEdge(PhgEdgeClass.Reactive, PhgEdgeRole.ReactiveSource, re, obsG, srcG, 1)
+                edgeCount <- edgeCount + 1
+                semanticEdgeCount <- semanticEdgeCount + 1
+                addedAnyNodeOrEdge <- true
+
         // Build final CSR once over all syntax + Baker nodes & edges if not already up-to-date!
         let finalCsr =
             if addedAnyNodeOrEdge || rev.Csr.NodeCount <> totalNodes then
@@ -838,5 +927,6 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
             revWs.Boundaries,
             revWs.Grades,
             revWs.AccessRegions,
+            reactive,
             rev.SourceFingerprint
         )

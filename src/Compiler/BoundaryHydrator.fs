@@ -436,6 +436,7 @@ let hydrate
                     let mutable mayAlias = false
                     let mutable sSize = 0
                     let mutable sAlign = 0
+                    let mutable aliasName = ""
                     let mutable hasLayout = false
                     for i = 0 to al.Right - 1 do
                         let attrId = a.Extra.[al.Left + i]
@@ -445,12 +446,17 @@ let hydrate
                             isUnion <- (nm = Some "AbiUnion")
                             hasLayout <- true
                             decomposeAttrArgs &a a.Nodes.[attrId].Right posArgs namedArgs
+                            let mutable posIdx = 0
+                            if posArgs.Count >= 1 then
+                                match tryReadString &a posArgs.[0] with
+                                | Some s -> aliasName <- s; posIdx <- 1
+                                | None -> ()
                             match namedArgs.TryGetValue("Size") with
                             | true, v -> match tryReadInt64 &a v with Some x -> sSize <- int x | None -> ()
-                            | _ -> if posArgs.Count >= 1 then match tryReadInt64 &a posArgs.[0] with Some x -> sSize <- int x | None -> ()
+                            | _ -> if posArgs.Count > posIdx then match tryReadInt64 &a posArgs.[posIdx] with Some x -> sSize <- int x | None -> ()
                             match namedArgs.TryGetValue("Align") with
                             | true, v -> match tryReadInt64 &a v with Some x -> sAlign <- int x | None -> ()
-                            | _ -> if posArgs.Count >= 2 then match tryReadInt64 &a posArgs.[1] with Some x -> sAlign <- int x | None -> ()
+                            | _ -> if posArgs.Count > posIdx + 1 then match tryReadInt64 &a posArgs.[posIdx + 1] with Some x -> sAlign <- int x | None -> ()
                             match namedArgs.TryGetValue("MayAlias") with
                             | true, v -> match tryReadBool &a v with Some b -> mayAlias <- b | None -> ()
                             | _ -> ()
@@ -460,6 +466,8 @@ let hydrate
                         let reprId = a.Extra.[td.Left + 1]
                         let typeName = defaultArg (tryReadIdentTail &a nameId) ""
                         let fieldList = ResizeArray<PhgBoundaryField>(8)
+                        let mutable autoOff = 0
+                        let mutable autoMaxAl = 1
                         if reprId >= 0 && reprId < a.NodeCount && byte (a.Nodes.[reprId].Header &&& 0xFF) = NodeKind.ReprRecord then
                             let rn = a.Nodes.[reprId]
                             for j = 0 to rn.Right - 1 do
@@ -480,7 +488,8 @@ let hydrate
                                         let fal = a.Nodes.[fAttrs]
                                         for k = 0 to fal.Right - 1 do
                                             let faId = a.Extra.[fal.Left + k]
-                                            if getAttrName &a faId = Some "AbiField" then
+                                            match getAttrName &a faId with
+                                            | Some "AbiField" ->
                                                 hasFieldSpec <- true
                                                 decomposeAttrArgs &a a.Nodes.[faId].Right posArgs namedArgs
                                                 match namedArgs.TryGetValue("Offset") with
@@ -498,10 +507,42 @@ let hydrate
                                                     | Ok (struct (ct, aux)) -> fCTag <- ct; fAux <- aux
                                                     | Error _ -> diagErr CompilerDiagCode.InvalidAbiWidth f rfId
                                                 | _ -> ()
+                                            | Some "Abi" ->
+                                                hasFieldSpec <- true
+                                                decomposeAttrArgs &a a.Nodes.[faId].Right posArgs namedArgs
+                                                if posArgs.Count >= 1 then
+                                                    match tryParseCarrierExpr &a posArgs.[0] structByName with
+                                                    | Ok (struct (ct, aux)) ->
+                                                        fCTag <- ct; fAux <- aux
+                                                        let bits =
+                                                            match ct with
+                                                            | BoundaryCarrierTag.Sint | BoundaryCarrierTag.Uint | BoundaryCarrierTag.Float ->
+                                                                match byte aux with
+                                                                | BoundaryWidthTag.W8 -> 8 | BoundaryWidthTag.W16 -> 16 | BoundaryWidthTag.W32 -> 32 | _ -> 64
+                                                            | BoundaryCarrierTag.Bool -> 8
+                                                            | _ -> platform.PointerBits
+                                                        let sz = max 1 (bits / 8)
+                                                        fSz <- sz; fAl <- sz
+                                                        let al = max 1 fAl
+                                                        if not isUnion then
+                                                            autoOff <- (autoOff + al - 1) &&& ~~~(al - 1)
+                                                            fOff <- autoOff
+                                                            autoOff <- autoOff + fSz
+                                                        else
+                                                            fOff <- 0
+                                                            if fSz > autoOff then autoOff <- fSz
+                                                        if al > autoMaxAl then autoMaxAl <- al
+                                                    | Error _ -> diagErr CompilerDiagCode.InvalidAbiWidth f rfId
+                                            | _ -> ()
                                     if hasFieldSpec then
                                         fieldList.Add(PhgBoundaryField(fName, fOff, fSz, fAl, fCTag, fAux, fAcc))
-                        let sid = boundaries.AddStruct(typeName, sSize, sAlign, isUnion, mayAlias, fieldList.ToArray())
+                        if sSize = 0 && autoOff > 0 then
+                            sAlign <- max 1 autoMaxAl
+                            sSize <- (autoOff + sAlign - 1) &&& ~~~(sAlign - 1)
+                        let canonName = if not (String.IsNullOrEmpty aliasName) then aliasName else typeName
+                        let sid = boundaries.AddStruct(canonName, sSize, sAlign, isUnion, mayAlias, fieldList.ToArray())
                         if not (String.IsNullOrEmpty typeName) then structByName.[typeName] <- sid
+                        if not (String.IsNullOrEmpty aliasName) then structByName.[aliasName] <- sid
 
     // ------------------------------------------------------------------------
     // Pass 1b: Hydrate `[<FidelityExtern(...)>]` bindings + 5-primitive attrs
@@ -757,6 +798,18 @@ let hydrate
                                                 | _ -> diagErr CompilerDiagCode.InvalidAbiWidth f paId
                                             else
                                                 diagErr CompilerDiagCode.InvalidAbiWidth f paId
+                                        | Some "ByValue" ->
+                                            pRole <- BoundaryRoleTag.ByValue
+                                        | Some "AbiStruct" ->
+                                            decomposeAttrArgs &a paArg posArgs namedArgs
+                                            if posArgs.Count >= 1 then
+                                                match tryReadString &a posArgs.[0] with
+                                                | Some nm ->
+                                                    match structByName.TryGetValue(nm) with
+                                                    | true, sid -> pCarrier <- BoundaryCarrierTag.Struct; pAux <- sid
+                                                    | false, _ -> diagErr CompilerDiagCode.ExternDescriptorMismatch f paId
+                                                | None -> diagErr CompilerDiagCode.ExternDescriptorMismatch f paId
+                                            else diagErr CompilerDiagCode.ExternDescriptorMismatch f paId
                                         | Some "ByRef" ->
                                             pRole <- BoundaryRoleTag.ByRef
                                             decomposeAttrArgs &a paArg posArgs namedArgs

@@ -22,6 +22,7 @@
     <Compile Include="GradeDiscipline.fs" />
     <Compile Include="AccessAndRegionChecker.fs" />
     <Compile Include="BoundaryChecker.fs" />
+    <Compile Include="ReactiveLowering.fs" />
     <Compile Include="BehavioralLowering.fs" />
     <Compile Include="ProjectService.fs" />
   </ItemGroup>
