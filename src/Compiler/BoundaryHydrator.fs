@@ -151,7 +151,7 @@ let private tryParseCarrierExpr
         | Some "Uint64" | Some "UInt64" | Some "U64" -> Ok (struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64))
         | Some "Float32" | Some "F32"                -> Ok (struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W32))
         | Some "Float64" | Some "F64"                -> Ok (struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W64))
-        | Some "OpaqueHandle" | Some "Handle" | Some "Ptr" -> Ok (struct (BoundaryCarrierTag.OpaqueHandle, 0))
+        | Some "OpaqueHandle" | Some "Handle"        -> Ok (struct (BoundaryCarrierTag.OpaqueHandle, 0))
         | Some "Bool"                                -> Ok (struct (BoundaryCarrierTag.Bool, 0))
         | Some "Void" | Some "Unit"                  -> Ok (struct (BoundaryCarrierTag.Void, 0))
         | Some other -> Error $"CCS8207: Unknown Abi carrier '{other}'"

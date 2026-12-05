@@ -16,6 +16,7 @@ open Fidelity.PHG.Mlir.SmtElisionGate
 open Fidelity.PHG.Mlir.PhgMlirEmitter
 open Fidelity.PHG.Mlir.NonLlvmEmitters
 open Fidelity.PHG.Mlir.NativeToolchainRunner
+open Clef.Interactive.HardwareBridge
 
 /// Marker emitted once by compiler-typed native display wrappers (zero reflection, zero double-evaluation).
 let [<Literal>] ValueSentinel = "__CLEFX_VAL__:"
@@ -419,20 +420,23 @@ let emitTargetIr (res: CheckResult) (target: PlatformProfile) (moduleName: strin
     else
         match target.Substrate with
         | TargetSubstrate.Cpu | TargetSubstrate.Mcu | TargetSubstrate.Library ->
-            let smtRes =
+            let smtOutcome =
                 if res.Revision.Obligations.Count > 0 then
                     match runSmtElisionGate res.Revision with
-                    | Ok s -> s
-                    | Error _ -> SmtElisionResult.Empty
-                else SmtElisionResult.Empty
-            let mutable smt = smtRes
-            let bundle = emitPortableMlirDetailed res target &smt moduleName
-            if bundle.UnsupportedDiagnostics.Length > 0 then
-                Error ("Unsupported MLIR lowering constructs:\n" + String.Join("\n", bundle.UnsupportedDiagnostics))
-            else
-                match verifyPortableMlirNoLlvmDialect (ReadOnlySpan<byte>(bundle.PortableMlir)) with
-                | Error e -> Error e
-                | Ok () -> Ok (Encoding.UTF8.GetString(bundle.PortableMlir))
+                    | Ok s -> enforceFrontendSatTrap s
+                    | Error _ -> Ok SmtElisionResult.Empty
+                else Ok SmtElisionResult.Empty
+            match smtOutcome with
+            | Error trapMsg -> Error trapMsg
+            | Ok smtRes ->
+                let mutable smt = smtRes
+                let bundle = emitPortableMlirDetailed res target &smt moduleName
+                if bundle.UnsupportedDiagnostics.Length > 0 then
+                    Error ("Unsupported MLIR lowering constructs:\n" + String.Join("\n", bundle.UnsupportedDiagnostics))
+                else
+                    match verifyPortableMlirNoLlvmDialect (ReadOnlySpan<byte>(bundle.PortableMlir)) with
+                    | Error e -> Error e
+                    | Ok () -> Ok (Encoding.UTF8.GetString(bundle.PortableMlir))
         | TargetSubstrate.Jsir ->
             match emitJsirModule res with
             | Ok art -> Ok art.ModuleCode
@@ -518,30 +522,33 @@ let private runJsirOnNode (artifact: JsirArtifact) (isEvalMode: bool) : Result<N
 
 /// Compile and natively execute a checked CPU `CheckResult` via `PhgMlirEmitter` + `NativeToolchainRunner`.
 let private compileAndExecuteCpu (res: CheckResult) (target: PlatformProfile) (moduleName: string) : Result<NativeRunResult, string> =
-    let smtRes =
+    let smtOutcome =
         if res.Revision.Obligations.Count > 0 then
             match runSmtElisionGate res.Revision with
-            | Ok s -> s
-            | Error _ -> SmtElisionResult.Empty
-        else SmtElisionResult.Empty
-    let mutable smt = smtRes
-    let bundle = emitPortableMlirDetailed res target &smt moduleName
-    if bundle.UnsupportedDiagnostics.Length > 0 then
-        Error ("Unsupported native lowering constructs:\n" + String.Join("\n", bundle.UnsupportedDiagnostics))
-    else
-        match verifyPortableMlirNoLlvmDialect (ReadOnlySpan<byte>(bundle.PortableMlir)) with
-        | Error e -> Error e
-        | Ok () ->
-            match discoverToolchain () with
+            | Ok s -> enforceFrontendSatTrap s
+            | Error _ -> Ok SmtElisionResult.Empty
+        else Ok SmtElisionResult.Empty
+    match smtOutcome with
+    | Error trapMsg -> Error trapMsg
+    | Ok smtRes ->
+        let mutable smt = smtRes
+        let bundle = emitPortableMlirDetailed res target &smt moduleName
+        if bundle.UnsupportedDiagnostics.Length > 0 then
+            Error ("Unsupported native lowering constructs:\n" + String.Join("\n", bundle.UnsupportedDiagnostics))
+        else
+            match verifyPortableMlirNoLlvmDialect (ReadOnlySpan<byte>(bundle.PortableMlir)) with
             | Error e -> Error e
-            | Ok tools ->
-                match lowerMlirToLlvmIr tools bundle.PortableMlir bundle.PointerBits with
+            | Ok () ->
+                match discoverToolchain () with
                 | Error e -> Error e
-                | Ok llvmIr ->
-                    if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
-                        compileAndRunWindowsEx tools llvmIr ""
-                    else
-                        compileAndRunLinuxElf tools llvmIr ""
+                | Ok tools ->
+                    match lowerMlirToLlvmIr tools bundle.PortableMlir bundle.PointerBits with
+                    | Error e -> Error e
+                    | Ok llvmIr ->
+                        if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
+                            compileAndRunWindowsEx tools llvmIr ""
+                        else
+                            compileAndRunLinuxElf tools llvmIr ""
 
 /// Split captured stdout into `(userStdout, formattedSentinelValue option)`.
 let splitSentinelOutput (rawStdout: string) : struct (string * string option) =
@@ -557,6 +564,7 @@ let splitSentinelOutput (rawStdout: string) : struct (string * string option) =
 type ExecOutcome =
     | CheckedOnly of CheckResult
     | EmittedIr of CheckResult * string
+    | HardwareBridged of CheckResult * HardwareBridgeResult
     | Executed of CheckResult * NativeRunResult * struct (byte * string) option
     | CheckFailed of CheckResult
     | TargetUnsupported of string
@@ -685,10 +693,14 @@ let runProgram
                         Executed (effectiveCheck, runRes, lastExprInfo)
                     | Error e -> PipelineError e
             | TargetSubstrate.Gpu | TargetSubstrate.Fpga | TargetSubstrate.Npu | TargetSubstrate.Mcu ->
-                // Accelerator / MCU targets cannot execute natively on host; emit IR honestly without fabricating execution.
-                match emitTargetIr effectiveCheck target (Path.GetFileNameWithoutExtension(fileName)) with
-                | Ok ir -> EmittedIr (effectiveCheck, ir)
+                // Run the real hardware verification/lowering bridge honestly without fabricating execution.
+                let modName = Path.GetFileNameWithoutExtension(fileName)
+                match emitTargetIr effectiveCheck target modName with
                 | Error e -> TargetUnsupported e
+                | Ok ir ->
+                    match runHardwareBridge target ir modName with
+                    | Ok hw -> HardwareBridged (effectiveCheck, hw)
+                    | Error e -> PipelineError e
             | TargetSubstrate.Library ->
                 TargetUnsupported "Target 'library' has no executable entry point."
 

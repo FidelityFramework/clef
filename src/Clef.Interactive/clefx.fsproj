@@ -6,14 +6,9 @@
     <Optimize>true</Optimize>
     <NuGetAudit>false</NuGetAudit>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
-    <AlexProject Condition="'$(AlexProject)' == ''">../../../Alex/src/Alex/Alex.fsproj</AlexProject>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../Clef.Arena/Clef.Arena.fsproj" />
-    <ProjectReference Include="../Compiler/Clef.Compiler.Service.fsproj" />
-    <ProjectReference Include="$(FidelityPhgProject)" />
-    <ProjectReference Include="$(AlexProject)" />
-    <Compile Include="Session.fs" />
+    <ProjectReference Include="Clef.Interactive.Lib.fsproj" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 </Project>

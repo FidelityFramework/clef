@@ -51,6 +51,7 @@ module CompilerDiagCode =
     let [<Literal>] BoundaryContractViolation = 8209 // CCS8209: Boundary contract or platform predicate declaration malformed
     let [<Literal>] MmioAccessNotEstablished  = 8210 // CCS8210: Static MMIO access missing, false, or pending predicate/grant evidence
     let [<Literal>] ExceptionSyntaxDisallowed = 8300 // CCS8300: Exception-style error handling disallowed in native Clef
+    let [<Literal>] ObligationCounterexampleSat = 8350 // CCS8350: Decidable obligation solver counterexample (sat) traps in front end
     let [<Literal>] UnsupportedSigFile    = 8401  // CCS8401: Signature file check unsupported
     let [<Literal>] FnPtrRequiresTopLevel = 8420  // CCS8420: FnPtr.ofFunction requires a closed top-level function
     let [<Literal>] OwnedHandleLeakOrDoubleFree = 8424 // CCS8424: Owned foreign handle leaked, double-released, or released on None

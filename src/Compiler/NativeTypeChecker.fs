@@ -1293,7 +1293,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 let dimId = this.ResolveMeasureExpr(curExtra.[n.Left + 1], 0)
                                 if dimId = 0 then baseTy else ts.MakeMeasure(baseTy, dimId)
                             elif bk = PhgTypeKind.NamedApp && n.Right >= 2 then
-                                // Parameterized nominal / phantom type: `Ptr<int, Stack, ReadWrite>`
+                                // Parameterized nominal / phantom type: `CHandle<FdTag, Owned>` / `MemView<int, ReadOnly>`
                                 let argCnt = n.Right - 1
                                 let baseSp = scratchSp
                                 ws.EnsureScratch(baseSp + argCnt, baseSp)
