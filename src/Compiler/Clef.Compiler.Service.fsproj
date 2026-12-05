@@ -25,6 +25,7 @@
     <Compile Include="ReactiveLowering.fs" />
     <Compile Include="PlatformPredicates.fs" />
     <Compile Include="JsBoundaryAndStorageChecker.fs" />
+    <Compile Include="InlineSignatureAndActorChecker.fs" />
     <Compile Include="BehavioralLowering.fs" />
     <Compile Include="ProjectService.fs" />
   </ItemGroup>

@@ -2126,6 +2126,34 @@ and private parseModuleDecl (st: ParserState) (declCol: int) : int =
     | TokKind.SemicolonSemi ->
         st.Advance() |> ignore
         st.EmitLeaf(NodeKind.HashDirective, dTok)
+    | TokKind.Ident when st.TokEquals(st.Pos, "signature"B) &&
+                         (let nk = st.PeekKind(1) in
+                          nk = TokKind.KwBegin || nk = TokKind.KwVal || nk = TokKind.KwType ||
+                          nk = TokKind.KwOpen || nk = TokKind.KwModule || nk = TokKind.KwEnd ||
+                          nk = TokKind.Equals || (nk = TokKind.Ident && st.PeekKind(2) = TokKind.Equals)) ->
+        // Inline module signature (`spec/namespace-and-module-signatures.md`):
+        //   `signature [Name =] [begin] <sig-elements> [end]`
+        let sTok = st.Advance()
+        let mutable sigNameTok = -1
+        if st.CurKind() = TokKind.Ident && st.PeekKind(1) = TokKind.Equals then
+            sigNameTok <- st.Advance()
+            st.Advance() |> ignore
+        elif st.CurKind() = TokKind.Equals then
+            st.Advance() |> ignore
+        let hasBegin =
+            if st.CurKind() = TokKind.KwBegin then st.Advance() |> ignore; true
+            else false
+        let sigCol = if st.HasNewlineBefore() then st.CurCol() else curCol + 1
+        let mark = st.MarkScratch()
+        st.PushScratch(attrs)
+        while st.CurKind() <> TokKind.Eof && st.CurKind() <> TokKind.KwEnd &&
+              (hasBegin || not (st.HasNewlineBefore()) || st.CurCol() >= sigCol) &&
+              not (not hasBegin && st.CurKind() = TokKind.KwModule && st.HasNewlineBefore() && st.CurCol() <= curCol) do
+            let before = st.Pos
+            st.PushScratch(parseModuleDecl st sigCol)
+            if st.Pos = before then st.MarkError(); st.Advance() |> ignore
+        if st.CurKind() = TokKind.KwEnd then st.Advance() |> ignore
+        st.EmitNary(NodeKind.SignatureDecl, (if hasBegin then 1uy else 0uy), sigNameTok, sTok, mark)
     | _ ->
         if attrs >= 0 && (st.CurKind() = TokKind.Eof || st.HasNewlineBefore()) then
             // Standalone assembly/module attribute `[<assembly: ...>]`

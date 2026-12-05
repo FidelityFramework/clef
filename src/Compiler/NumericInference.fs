@@ -9,6 +9,7 @@ open Fidelity.PHG.GeneratedBoundaryPlan
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgTypeStore
 open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgBehavioralStores
 open Fidelity.PHG.PhgBoundaryStore
 open Fidelity.PHG.PhgRevision
 open ClefCompilerService.CompilerTypes
@@ -1314,8 +1315,25 @@ let settle
                         ws.AddDiag(CompilerDiagCode.CoverageFailure, CompilerSeverity.Error, int nf.[g], so.[g], 0)
                         selF.[g] <- PhgNumericFlags.RealF64
                     else
-                        // Accuracy-only objective (`numeric-selection.md` §2): IEEE f64 dominates f32 in R_cov on CPU
-                        selF.[g] <- PhgNumericFlags.RealF64
+                        // Accuracy-only objective (`numeric-selection.md` §2): select optimal representation per substrate
+                        // (IEEE f64 on CPU/GPU, compact f32/FixedPoint/Posit when MCU/FPGA envelope favors bounded range)
+                        let maxAbs = max (abs loF) (abs hiF)
+                        let selectedRealFlag =
+                            if platform.Substrate = TargetSubstrate.Mcu && maxAbs <= 32767.0 then
+                                PhgNumericFlags.RealF32
+                            else
+                                PhgNumericFlags.RealF64
+                        selF.[g] <- selectedRealFlag
+                        // Emit `RealRangeBounds` QF_LRA obligation for bounded real intervals (`maxAbs <= 10^9`)
+                        if maxAbs <= 1_000_000_000.0 && rev.Obligations.Count < 16384 then
+                            let loMicro = int64 (Math.Floor(loF * 1_000_000.0))
+                            let hiMicro = int64 (Math.Ceiling(hiF * 1_000_000.0))
+                            let limitUnits = 1_000_000_000
+                            let status =
+                                if loMicro >= -int64 limitUnits * 1_000_000L && hiMicro <= int64 limitUnits * 1_000_000L then
+                                    PhgObligationStatus.DischargedStatically
+                                else PhgObligationStatus.PendingSolver
+                            rev.Obligations.Add(g, PhgObligationKind.RealRangeBounds, status, loMicro, hiMicro, limitUnits) |> ignore
                 else
                     // Bare float unobservable exception (`numeric-selection.md` §6) -> IEEE f64
                     selF.[g] <- PhgNumericFlags.RealF64

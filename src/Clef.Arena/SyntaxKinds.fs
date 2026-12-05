@@ -191,6 +191,7 @@ module NodeKind =
     let [<Literal>] ValDecl = 14uy
     let [<Literal>] Attribute = 15uy
     let [<Literal>] AttributeList = 16uy
+    let [<Literal>] SignatureDecl = 17uy
 
     // Type Defn Reprs & Members (20..39)
     let [<Literal>] ReprNone = 20uy

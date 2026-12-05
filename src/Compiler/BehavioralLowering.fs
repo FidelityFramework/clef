@@ -864,6 +864,9 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
 
         // 5j. Phase 4: JavaScript foreign boundary grade (`CCS8440`/`CCS8441`) & MBS/NSS/CredAuth durability (`CCS8450`/`CCS8451`)
         JsBoundaryAndStorageChecker.check ws arenas platform rev
+
+        // 5k. Phase 5: Inline module signatures (`CCS8460`/`CCS8461`), Observable<'T> fusion, Actor RPC wait-for (`CCS8030`-`CCS8033`) & Ariel (`CCS8465`)
+        InlineSignatureAndActorChecker.check ws arenas rev
         if reactive.DepEdgeCount > 0 then
             revWs.EnsureEdgeCapacity(edgeCount + reactive.DepEdgeCount, edgeCount)
             for re = 0 to reactive.DepEdgeCount - 1 do

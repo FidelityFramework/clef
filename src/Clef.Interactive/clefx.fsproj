@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>clefx</AssemblyName>
+    <TargetFramework>net10.0</TargetFramework>
+    <Optimize>true</Optimize>
+    <NuGetAudit>false</NuGetAudit>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <AlexProject Condition="'$(AlexProject)' == ''">../../../Alex/src/Alex/Alex.fsproj</AlexProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Clef.Arena/Clef.Arena.fsproj" />
+    <ProjectReference Include="../Compiler/Clef.Compiler.Service.fsproj" />
+    <ProjectReference Include="$(FidelityPhgProject)" />
+    <ProjectReference Include="$(AlexProject)" />
+    <Compile Include="Session.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>

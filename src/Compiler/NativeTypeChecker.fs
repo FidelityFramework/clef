@@ -440,6 +440,8 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Parse"B then PhgIntrinsicModule.Parse
         elif spanEq s "FnPtr"B then PhgIntrinsicModule.FnPtr
         elif spanEq s "Arena"B then PhgIntrinsicModule.Arena
+        elif spanEq s "Actor"B then PhgIntrinsicModule.Actor
+        elif spanEq s "Ariel"B then PhgIntrinsicModule.Ariel
         elif spanEq s "Batch"B || spanEq s "Owner"B || spanEq s "Store"B then PhgIntrinsicModule.Reactive
         else 0uy
     | 6 ->
@@ -469,12 +471,16 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Operators"B then PhgIntrinsicModule.Operators
         elif spanEq s "MemoTable"B then PhgIntrinsicModule.Reactive
         else 0uy
+    | 10 ->
+        if spanEq s "Observable"B then PhgIntrinsicModule.Observable
+        else 0uy
     | 11 ->
         if spanEq s "AsyncSource"B || spanEq s "Incremental"B then PhgIntrinsicModule.Reactive
         else 0uy
     | 12 ->
         if spanEq s "BorrowedView"B || spanEq s "ReadOnlyView"B then PhgIntrinsicModule.BorrowedView
         elif spanEq s "Cryptography"B then PhgIntrinsicModule.Crypto
+        elif spanEq s "Subscription"B then PhgIntrinsicModule.Subscription
         else 0uy
     | 13 ->
         if spanEq s "NativeDefault"B then PhgIntrinsicModule.NativeDefault
@@ -988,6 +994,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             if fl = 1uy then
                                 for j = 0 to n.Right - 1 do linkChild extra.[n.Left + j] j
                             else linkChild n.Left 0
+                        elif k = NodeKind.SignatureDecl then
+                            for j = 0 to n.Right - 1 do linkChild extra.[n.Left + j] j
                         elif k = NodeKind.ValDecl then
                             if (fl &&& 128uy) <> 0uy then
                                 for j = 0 to n.Right - 1 do linkChild extra.[n.Left + j] j
@@ -1145,6 +1153,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 elif spanEq lastSpan "Owner"B then ts.MakeNamed(PhgTypeKind.Owner, 0, 0)
                                 elif spanEq lastSpan "JsValue"B then ts.MakeNamed(PhgTypeKind.JsValue, 0, 0)
                                 elif spanEq lastSpan "CredToken"B then ts.MakeNamed(PhgTypeKind.CredToken, 0, 0)
+                                elif spanEq lastSpan "Subscription"B then ts.MakeNamed(PhgTypeKind.Subscription, 0, 0)
                                 else ts.FreshVar(curLevel)
                 | NodeKind.TypeVar ->
                     let span = this.TokSpan(n.Token)
@@ -1250,6 +1259,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         elif spanEq headSpan "JsRef"B then ts.MakeUnary(PhgTypeKind.JsRef, arg0, 0)
                         elif spanEq headSpan "Handle"B then ts.MakeUnary(PhgTypeKind.MbsHandle, arg0, 0)
                         elif spanEq headSpan "MBS"B then ts.MakeUnary(PhgTypeKind.MbsHandle, arg0, 1)
+                        elif spanEq headSpan "Observable"B then ts.MakeUnary(PhgTypeKind.Observable, arg0, 0)
+                        elif spanEq headSpan "ActorRef"B then ts.MakeUnary(PhgTypeKind.ActorRef, arg0, 0)
+                        elif spanEq headSpan "ReplyChannel"B then ts.MakeUnary(PhgTypeKind.ReplyChannel, arg0, 0)
                         elif spanEq headSpan "Multivector"B then
                             // `Multivector<'A, 'P>`: resolve algebra ID & parity measure (`1`=0, `parity`=dimId, `_`=-1)
                             let rAlg = ts.Find(arg0)
@@ -2048,7 +2060,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 if ts.Kinds.[rRhs] = PhgTypeKind.Async ||
                                    ts.Kinds.[rRhs] = PhgTypeKind.Incremental ||
                                    ts.Kinds.[rRhs] = PhgTypeKind.Signal ||
-                                   ts.Kinds.[rRhs] = PhgTypeKind.Store then ts.Data0.[rRhs]
+                                   ts.Kinds.[rRhs] = PhgTypeKind.Store ||
+                                   ts.Kinds.[rRhs] = PhgTypeKind.Observable then ts.Data0.[rRhs]
                                 elif ts.Kinds.[rRhs] = PhgTypeKind.TypeVar then
                                     let ev = ts.FreshVar(curLevel)
                                     ts.Unify(rRhs, ts.MakeUnary(PhgTypeKind.Async, ev, 0)) |> ignore
@@ -2735,6 +2748,35 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             elif spanEq memSpan "add"B || spanEq memSpan "sub"B || spanEq memSpan "andBit"B || spanEq memSpan "orBit"B || spanEq memSpan "xorBit"B then
                 ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int))
             else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Observable ->
+            let a0 = ts.FreshVar(curLevel)
+            let b0 = ts.FreshVar(curLevel)
+            let obsA = ts.MakeUnary(PhgTypeKind.Observable, a0, 0)
+            let obsB = ts.MakeUnary(PhgTypeKind.Observable, b0, 0)
+            let subTy = ts.MakeNamed(PhgTypeKind.Subscription, 0, 0)
+            if spanEq memSpan "create"B then ts.MakeFun(PrimType.Unit, obsA)
+            elif spanEq memSpan "emit"B then ts.MakeFun(obsA, ts.MakeFun(a0, PrimType.Unit))
+            elif spanEq memSpan "subscribe"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Unit), ts.MakeFun(obsA, subTy))
+            elif spanEq memSpan "unsubscribe"B then ts.MakeFun(subTy, PrimType.Unit)
+            elif spanEq memSpan "map"B then ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(obsA, obsB))
+            elif spanEq memSpan "filter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(obsA, obsA))
+            elif spanEq memSpan "scan"B then ts.MakeFun(ts.MakeFun(b0, ts.MakeFun(a0, b0)), ts.MakeFun(b0, ts.MakeFun(obsA, obsB)))
+            elif spanEq memSpan "distinctUntilChanged"B then ts.MakeFun(obsA, obsA)
+            elif spanEq memSpan "merge"B then ts.MakeFun(obsA, ts.MakeFun(obsA, obsA))
+            elif spanEq memSpan "toIncremental"B then ts.MakeFun(a0, ts.MakeFun(obsA, ts.MakeUnary(PhgTypeKind.Incremental, a0, 0)))
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Subscription ->
+            let subTy = ts.MakeNamed(PhgTypeKind.Subscription, 0, 0)
+            if spanEq memSpan "dispose"B then ts.MakeFun(subTy, PrimType.Unit)
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Actor ->
+            let a0 = ts.FreshVar(curLevel)
+            let r0 = ts.FreshVar(curLevel)
+            if spanEq memSpan "tell"B then ts.MakeFun(a0, ts.MakeFun(r0, PrimType.Unit))
+            elif spanEq memSpan "postAndReply"B || spanEq memSpan "ask"B then ts.MakeFun(a0, ts.MakeFun(r0, ts.FreshVar(curLevel)))
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Ariel ->
+            ts.MakeFun(PrimType.Unit, PrimType.Unit)
         | _ -> ts.FreshVar(curLevel)
 
     [<MethodImpl(MethodImplOptions.NoInlining)>]
@@ -2835,7 +2877,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             elif spanEq memSpan "write8"B || spanEq memSpan "write16"B || spanEq memSpan "write32"B then
                 ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit))
             else ts.FreshVar(curLevel)
-        elif intrinsicModId >= PhgIntrinsicModule.Js && intrinsicModId <= PhgIntrinsicModule.Hw && nRight >= 2 then
+        elif intrinsicModId >= PhgIntrinsicModule.Js && intrinsicModId <= PhgIntrinsicModule.Ariel && nRight >= 2 then
             this.TypePhase4Intrinsic(intrinsicModId, curExtra.[nLeft + nRight - 1])
         elif intrinsicModId = PhgIntrinsicModule.Reactive && nRight >= 2 then
             let mSpan = this.TokSpan(curExtra.[nLeft + nRight - 2])
