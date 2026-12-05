@@ -623,12 +623,17 @@ let saturate (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformP
             let newWc = Bitset.wordCount (sn + enrichNeeded)
             if newWc > oldWc then
                 Array.Clear(revWs.RangeValid, oldWc, newWc - oldWc)
+                Array.Clear(revWs.RealRangeValid, oldWc, newWc - oldWc)
                 Array.Clear(revWs.Reachable, oldWc, newWc - oldWc)
+            Array.Clear(revWs.SelectedWidth, sn, enrichNeeded)
+            Array.Clear(revWs.SelectedFlags, sn, enrichNeeded)
+            Array.Clear(revWs.ElemSelectedWidth, sn, enrichNeeded)
             // Clear any bits >= sn inside the last shared word for deterministic pooled reuse
             let remBits = sn &&& 63
             if remBits <> 0 then
                 let mask = (1UL <<< remBits) - 1UL
                 revWs.RangeValid.[oldWc - 1] <- revWs.RangeValid.[oldWc - 1] &&& mask
+                revWs.RealRangeValid.[oldWc - 1] <- revWs.RealRangeValid.[oldWc - 1] &&& mask
                 revWs.Reachable.[oldWc - 1] <- revWs.Reachable.[oldWc - 1] &&& mask
             let nk2 = revWs.NodeKind
             let nf2 = revWs.NodeFile
@@ -902,6 +907,12 @@ let saturate (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformP
                 revWs.RangeMin,
                 revWs.RangeMax,
                 revWs.RangeValid,
+                revWs.SelectedWidth,
+                revWs.SelectedFlags,
+                revWs.ElemSelectedWidth,
+                revWs.RealRangeMin,
+                revWs.RealRangeMax,
+                revWs.RealRangeValid,
                 revWs.Reachable,
                 revWs.IntrinsicTag,
                 revWs.StringPoolId,

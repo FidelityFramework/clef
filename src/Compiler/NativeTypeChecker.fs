@@ -833,8 +833,12 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             Array.Clear(revWs.IntrinsicTag, 0, totalN)
             Array.Fill(revWs.StringPoolId, -1, 0, totalN)
             Array.Clear(revWs.NumericMeet, 0, totalN)
+            Array.Clear(revWs.SelectedWidth, 0, totalN)
+            Array.Clear(revWs.SelectedFlags, 0, totalN)
+            Array.Clear(revWs.ElemSelectedWidth, 0, totalN)
             let wc = Bitset.wordCount totalN
             Array.Clear(revWs.RangeValid, 0, wc)
+            Array.Clear(revWs.RealRangeValid, 0, wc)
             Array.Clear(revWs.Reachable, 0, wc)
 
             let nkArr = revWs.NodeKind
@@ -2945,6 +2949,12 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             revWs.RangeMin,
             revWs.RangeMax,
             revWs.RangeValid,
+            revWs.SelectedWidth,
+            revWs.SelectedFlags,
+            revWs.ElemSelectedWidth,
+            revWs.RealRangeMin,
+            revWs.RealRangeMax,
+            revWs.RealRangeValid,
             revWs.Reachable,
             revWs.IntrinsicTag,
             revWs.StringPoolId,

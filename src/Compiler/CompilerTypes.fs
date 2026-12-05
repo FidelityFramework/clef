@@ -28,7 +28,8 @@ module CompilerDiagCode =
     let [<Literal>] ByrefMismatch         = 8007  // CCS8007: Byref/inref kind mismatch
     let [<Literal>] NullLiteralForbidden  = 8010  // CCS8010: Null literal disallowed (Clef is null-free)
     let [<Literal>] UnresolvedMeasure     = 8045  // CCS8045: Unresolved measure
-    let [<Literal>] RangeOverflow         = 8011  // CCS8011: Integer range coeffect overflow
+    let [<Literal>] RangeOverflow         = 8011  // CCS8011: Integer range coeffect overflow / unobservable range
+    let [<Literal>] CoverageFailure       = 8012  // CCS8012: Numeric representation coverage failure (R_cov = ∅)
     let [<Literal>] LiteralSuffixForbidden = 8018 // CCS8018: Width-bearing numeric literal suffix forbidden (pure NTU)
     let [<Literal>] AccessKindWidening    = 8022  // CCS8022: Access kind widening or incompatible permission at boundary
     let [<Literal>] MeasureMismatch       = 8040  // CCS8040: Measure dimension mismatch

@@ -18,6 +18,7 @@
     <Compile Include="NativeTypeChecker.fs" />
     <Compile Include="SaturationPasses.fs" />
     <Compile Include="BoundaryHydrator.fs" />
+    <Compile Include="NumericInference.fs" />
     <Compile Include="BoundaryChecker.fs" />
     <Compile Include="BehavioralLowering.fs" />
     <Compile Include="ProjectService.fs" />

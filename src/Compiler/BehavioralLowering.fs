@@ -768,6 +768,9 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
         semanticEdgeCount <- secAfterBnd
         if edgeCount <> edgeCountBeforeBoundary then addedAnyNodeOrEdge <- true
 
+        // 5f'. Full fixed-point numeric width inference, octet i8 array cell-range inference & real representation selection
+        NumericInference.settle ws arenas platform rev refineFromEnclosingGuards
+
         // 5g. Proved 4-state lifetime/invalidation typestate checker & Tier-1/2 C ABI width coverage
         BoundaryChecker.check ws arenas platform rev refineFromEnclosingGuards
 
@@ -799,6 +802,12 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
             revWs.RangeMin,
             revWs.RangeMax,
             revWs.RangeValid,
+            revWs.SelectedWidth,
+            revWs.SelectedFlags,
+            revWs.ElemSelectedWidth,
+            revWs.RealRangeMin,
+            revWs.RealRangeMax,
+            revWs.RealRangeValid,
             revWs.Reachable,
             revWs.IntrinsicTag,
             revWs.StringPoolId,
