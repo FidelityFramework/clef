@@ -771,6 +771,12 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
         // 5f'. Full fixed-point numeric width inference, octet i8 array cell-range inference & real representation selection
         NumericInference.settle ws arenas platform rev refineFromEnclosingGuards
 
+        // 5f''. Geometric algebra grade discipline (`spec/grade-discipline.md`; zero cost when AlgebraCount = 0)
+        GradeDiscipline.settle ws arenas rev
+
+        // 5f'''. 2-bit access-kind lattice (deep ReadOnly projection, WriteOnly, conversions) & memory-region lifetime discharge
+        AccessAndRegionChecker.check ws arenas platform rev
+
         // 5g. Proved 4-state lifetime/invalidation typestate checker & Tier-1/2 C ABI width coverage
         BoundaryChecker.check ws arenas platform rev refineFromEnclosingGuards
 
@@ -830,5 +836,7 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
             regions,
             obligations,
             revWs.Boundaries,
+            revWs.Grades,
+            revWs.AccessRegions,
             rev.SourceFingerprint
         )

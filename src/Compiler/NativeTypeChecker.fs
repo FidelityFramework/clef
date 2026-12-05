@@ -188,6 +188,8 @@ type CompilerWorkspace(?initialNodes: int) =
         addMod "Mmio"B
         addMod "BorrowedView"B
         addMod "ReadOnlyView"B
+        addMod "View"B
+        addMod "Clifford"B
         addMod "Lazy"B
         addMod "Arena"B
         addMod "Region"B
@@ -281,6 +283,8 @@ type CompilerWorkspace(?initialNodes: int) =
         revWs.Regions.Reset()
         revWs.Obligations.Reset()
         revWs.Boundaries.Reset()
+        revWs.Grades.Reset()
+        revWs.AccessRegions.Reset()
         syms.PopTo(preludeSymCount)
         diagCount <- 0
         hasErrors <- false
@@ -407,6 +411,7 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Mmio"B then PhgIntrinsicModule.Mmio
         elif spanEq s "Lazy"B then PhgIntrinsicModule.Lazy
         elif spanEq s "List"B then PhgIntrinsicModule.List
+        elif spanEq s "View"B then PhgIntrinsicModule.View
         else 0uy
     | 5 ->
         if spanEq s "Array"B then PhgIntrinsicModule.Array
@@ -429,6 +434,7 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         if spanEq s "DateTime"B then PhgIntrinsicModule.DateTime
         elif spanEq s "TimeSpan"B then PhgIntrinsicModule.TimeSpan
         elif spanEq s "Platform"B then PhgIntrinsicModule.Platform
+        elif spanEq s "Clifford"B then PhgIntrinsicModule.Clifford
         else 0uy
     | 9 ->
         if spanEq s "Unchecked"B then PhgIntrinsicModule.Unchecked
@@ -643,6 +649,50 @@ let internal hasAttributeName (a: inref<ParseArena>) (attrListId: int) (targetNa
                 i <- i + 1
             hit
 
+let private parseConstByte (a: inref<ParseArena>) (nid: int) : byte =
+    let mutable v = 0
+    if nid >= 0 && nid < a.NodeCount && byte (a.Nodes.[nid].Header &&& 0xFF) = NodeKind.ExprConst then
+        let t = a.Tokens.[a.Nodes.[nid].Token]
+        tryParseSmallIntUtf8 a.Source t.Start t.Length &v |> ignore
+    byte (max 0 (min 6 v))
+
+/// Extract integer arguments of `[<Algebra(p, q, r)>]` attribute if present (`spec/grade-discipline.md`).
+let internal tryParseAlgebraAttr (a: inref<ParseArena>) (attrListId: int) : struct (bool * byte * byte * byte) =
+    if attrListId < 0 || attrListId >= a.NodeCount then struct (false, 0uy, 0uy, 0uy)
+    else
+        let al = a.Nodes.[attrListId]
+        if byte (al.Header &&& 0xFF) <> NodeKind.AttributeList then struct (false, 0uy, 0uy, 0uy)
+        else
+            let mutable found = false
+            let mutable p, q, r = 0uy, 0uy, 0uy
+            let mutable i = 0
+            while i < al.Right && not found do
+                let attrId = a.Extra.[al.Left + i]
+                if attrId >= 0 && attrId < a.NodeCount then
+                    let an = a.Nodes.[attrId]
+                    let idNodeId = an.Left
+                    if idNodeId >= 0 && idNodeId < a.NodeCount then
+                        let idn = a.Nodes.[idNodeId]
+                        if byte (idn.Header &&& 0xFF) = NodeKind.ExprLongIdent && idn.Right >= 1 then
+                            let tokIdx = a.Extra.[idn.Left + idn.Right - 1]
+                            if tokIdx >= 0 && tokIdx < a.TokenCount && spanEq (a.TokenSpan(tokIdx)) "Algebra"B then
+                                // Unwrap paren/tuple arg `(p, q, r)`
+                                let mutable argId = an.Right
+                                if argId >= 0 && argId < a.NodeCount && byte (a.Nodes.[argId].Header &&& 0xFF) = NodeKind.ExprParen then
+                                    argId <- a.Nodes.[argId].Left
+                                if argId >= 0 && argId < a.NodeCount && byte (a.Nodes.[argId].Header &&& 0xFF) = NodeKind.ExprTuple then
+                                    let tn = a.Nodes.[argId]
+                                    if tn.Right >= 2 then
+                                        p <- parseConstByte &a a.Extra.[tn.Left]
+                                        q <- parseConstByte &a a.Extra.[tn.Left + 1]
+                                        r <- if tn.Right >= 3 then parseConstByte &a a.Extra.[tn.Left + 2] else 0uy
+                                        found <- (int p + int q + int r) > 0 && (int p + int q + int r) <= 6
+                                elif argId >= 0 && argId < a.NodeCount then
+                                    p <- parseConstByte &a argId
+                                    found <- p > 0uy && p <= 6uy
+                i <- i + 1
+            struct (found, p, q, r)
+
 // ============================================================================
 // Direct-Arena Type Checker Context (zero ParsedInput DU materialization!)
 // ============================================================================
@@ -719,6 +769,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                 | UnifyStatus.TupleMismatch -> CompilerDiagCode.TupleMismatch
                 | UnifyStatus.ByrefMismatch -> CompilerDiagCode.ByrefMismatch
                 | UnifyStatus.MeasureMismatch -> CompilerDiagCode.MeasureMismatch
+                | UnifyStatus.ParityMismatch -> CompilerDiagCode.GradeParityMismatch
+                | UnifyStatus.AccessMismatch -> CompilerDiagCode.AccessKindWidening
                 | _ -> diagCode
             ws.AddDiag(code, CompilerSeverity.Error, curFileIdx, localNodeId, 0)
 
@@ -1132,8 +1184,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             else ts.MakeUnary(PhgTypeKind.Array, arg0, 1)
                         elif spanEq headSpan "seq"B then ts.MakeUnary(PhgTypeKind.Seq, arg0, 0)
                         elif spanEq headSpan "option"B || spanEq headSpan "voption"B then ts.MakeUnary(PhgTypeKind.Option, arg0, 0)
-                        elif spanEq headSpan "byref"B || spanEq headSpan "outref"B then ts.MakeUnary(PhgTypeKind.ByRef, arg0, 0)
+                        elif spanEq headSpan "byref"B then ts.MakeUnary(PhgTypeKind.ByRef, arg0, 0)
                         elif spanEq headSpan "inref"B then ts.MakeUnary(PhgTypeKind.ByRef, arg0, 1)
+                        elif spanEq headSpan "outref"B then ts.MakeUnary(PhgTypeKind.ByRef, arg0, 2)
                         elif isRetiredPtrName headSpan then
                             ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, nodeId, 0)
                             PrimType.Error
@@ -1151,6 +1204,30 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         elif spanEq headSpan "CHandle"B then ts.MakeUnary(PhgTypeKind.CHandle, arg0, 0)
                         elif spanEq headSpan "FnPtr"B then ts.MakeUnary(PhgTypeKind.FnPtr, arg0, 0)
                         elif spanEq headSpan "ReadOnlyView"B then ts.MakeUnary(PhgTypeKind.ReadOnlyView, arg0, 0)
+                        elif spanEq headSpan "View"B then ts.MakeUnary(PhgTypeKind.View, arg0, 3)
+                        elif spanEq headSpan "WriteOnlyView"B then ts.MakeUnary(PhgTypeKind.View, arg0, 2)
+                        elif spanEq headSpan "Arena"B then ts.MakeUnary(PhgTypeKind.Arena, arg0, 0)
+                        elif spanEq headSpan "Multivector"B then
+                            // `Multivector<'A, 'P>`: resolve algebra ID & parity measure (`1`=0, `parity`=dimId, `_`=-1)
+                            let rAlg = ts.Find(arg0)
+                            let algId =
+                                if rAlg >= 0 && ts.Kinds.[rAlg] = PhgTypeKind.NamedApp then
+                                    let symId = ts.Data0.[rAlg]
+                                    if symId >= 0 && symId < syms.Count then
+                                        let gDecl = syms.Entries.[symId].GlobalNodeId
+                                        let mutable foundAlg = -1
+                                        for ai = 0 to revWs.Grades.AlgebraCount - 1 do
+                                            if revWs.Grades.Algebras.[ai].DeclNodeG = gDecl then foundAlg <- ai
+                                        foundAlg
+                                    else -1
+                                else -1
+                            let parDim =
+                                if n.Right >= 3 then
+                                    let pNode = curExtra.[n.Left + 2]
+                                    if pNode >= 0 && pNode < curNodeCount && byte (curNodes.[pNode].Header &&& 0xFF) = NodeKind.TypeAnon then -1
+                                    else this.ResolveMeasureExpr(pNode, 0)
+                                else -1
+                            ts.MakeUnary(PhgTypeKind.Multivector, algId, parDim)
                         elif spanEq headSpan "Expr"B then ts.MakeUnary(PhgTypeKind.ExprQuote, arg0, 0)
                         else
                             let baseTy = this.ResolveTypeNode(headId, depth + 1)
@@ -1200,6 +1277,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         let tokIdx = curExtra.[nn.Left + nn.Right - 1]
                         let tok = curTokens.[tokIdx]
                         let isMeasure = hasAttributeName &arenas.[curFileIdx] attrsId "Measure"B
+                        let struct (isAlg, algP, algQ, algR) = tryParseAlgebraAttr &arenas.[curFileIdx] attrsId
                         if isMeasure then
                             let isAbbrev = reprId >= 0 && reprId < curNodeCount && byte (curNodes.[reprId].Header &&& 0xFF) = NodeKind.ReprAbbrev
                             if isAbbrev then
@@ -1209,9 +1287,28 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                     else syms.Add(curFileIdx, tok.Start, tok.Length, curBase + tdId, -2, 0, ownerModSym, SymKind.Measure, 0uy)
                                 this.ResolveMeasureAbbrevSym(mSym, 0) |> ignore
                             else
-                                let dimId = revWs.Measures.AllocBaseDim()
+                                let mName = ReadOnlySpan<byte>(curSource, tok.Start, tok.Length)
+                                // `parity` measure generator carries Z_2 torsion (`parity * parity ≡ 1`, `grade-discipline.md` §2.2)
+                                let dimId =
+                                    if spanEq mName "parity"B then revWs.Measures.AllocTorsionBaseDim(2)
+                                    else revWs.Measures.AllocBaseDim()
                                 syms.Add(curFileIdx, tok.Start, tok.Length, curBase + tdId, dimId, 0, ownerModSym, SymKind.Measure, 0uy) |> ignore
                             this.RecordType(tdId, PrimType.Unit) |> ignore
+                        elif isAlg then
+                            let algName = System.Text.Encoding.UTF8.GetString(curSource, tok.Start, tok.Length)
+                            // Ensure Z_2 torsion `parity` measure generator exists in scope (`spec/grade-discipline.md` §2.1)
+                            let existingParity = syms.TryFind("parity"B, SymKind.Measure)
+                            let parityDimId =
+                                if existingParity >= 0 then syms.Entries.[existingParity].TypeId
+                                else
+                                    let pd = revWs.Measures.AllocTorsionBaseDim(2)
+                                    syms.AddBuiltin("parity"B, SymKind.Measure, pd, 0) |> ignore
+                                    pd
+                            let _algId = revWs.Grades.AddAlgebra(algP, algQ, algR, curBase + tdId, parityDimId, algName)
+                            let tySymId = syms.Add(curFileIdx, tok.Start, tok.Length, curBase + tdId, PrimType.Unknown, 0, ownerModSym, SymKind.Type, 0uy)
+                            let typeId = ts.MakeNamed(PhgTypeKind.NamedApp, tySymId, 0)
+                            syms.UpdateType(tySymId, typeId, 0)
+                            this.RecordType(tdId, typeId) |> ignore
                         else
                             let rk = if reprId >= 0 && reprId < curNodeCount then byte (curNodes.[reprId].Header &&& 0xFF) else NodeKind.ReprNone
                             let tyKind =
@@ -1757,9 +1854,21 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             revWs.AddSrtpWitness(PhgSrtpWitness(curBase + nodeId, ts.Find(lhsTy), -1, opTag, 0uy, 0uy))
             lhsTy
         elif ok = TokKind.Star || (ok = TokKind.OpStarDivMod && spanEq opSpan "/"B) then
-            let rL = ts.Find(lhsTy)
-            let rR = ts.Find(rhsTy)
-            if ts.Kinds.[rL] = PhgTypeKind.Measure || ts.Kinds.[rR] = PhgTypeKind.Measure then
+            let unwrapRef (t: int) =
+                let rt = ts.Find(t)
+                if ts.Kinds.[rt] = PhgTypeKind.ByRef then ts.Find(ts.Data0.[rt]) else rt
+            let rL = unwrapRef lhsTy
+            let rR = unwrapRef rhsTy
+            if ok = TokKind.Star && ts.Kinds.[rL] = PhgTypeKind.Multivector && ts.Kinds.[rR] = PhgTypeKind.Multivector then
+                // Geometric product parity composition: pi_out = pi_a * pi_b (Z_2 torsion, `grade-discipline.md` §2.2)
+                if ts.Data0.[rL] <> ts.Data0.[rR] then
+                    ws.AddDiag(CompilerDiagCode.TypeMismatch, CompilerSeverity.Error, curFileIdx, nodeId, 0)
+                let pL, pR = ts.Data1.[rL], ts.Data1.[rR]
+                let resPar =
+                    if pL < 0 || pR < 0 then -1
+                    else revWs.Measures.Mul(pL, pR)
+                ts.MakeUnary(PhgTypeKind.Multivector, ts.Data0.[rL], resPar)
+            elif ts.Kinds.[rL] = PhgTypeKind.Measure || ts.Kinds.[rR] = PhgTypeKind.Measure then
                 let baseL, dimL = if ts.Kinds.[rL] = PhgTypeKind.Measure then ts.Data0.[rL], ts.Data1.[rL] else rL, 0
                 let baseR, dimR = if ts.Kinds.[rR] = PhgTypeKind.Measure then ts.Data0.[rR], ts.Data1.[rR] else rR, 0
                 this.UnifyOrDiag(nodeId, baseL, baseR, CompilerDiagCode.TypeMismatch)
@@ -1803,9 +1912,21 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
         elif ok = TokKind.Plus || ok = TokKind.Minus || ok = TokKind.Percent ||
              ok = TokKind.OpPlusMinus || ok = TokKind.OpStarDivMod || ok = TokKind.OpStarStar ||
              ok = TokKind.OpAmp || ok = TokKind.OpBar || ok = TokKind.Caret then
-            this.UnifyOrDiag(nodeId, lhsTy, rhsTy, CompilerDiagCode.TypeMismatch)
-            revWs.AddSrtpWitness(PhgSrtpWitness(curBase + nodeId, ts.Find(lhsTy), -1, opTag, 0uy, 0uy))
-            lhsTy
+            let unwrapRef (t: int) =
+                let rt = ts.Find(t)
+                if ts.Kinds.[rt] = PhgTypeKind.ByRef then ts.Find(ts.Data0.[rt]) else rt
+            let eL = unwrapRef lhsTy
+            let eR = unwrapRef rhsTy
+            if ok = TokKind.Caret && ts.Kinds.[eL] = PhgTypeKind.Multivector && ts.Kinds.[eR] = PhgTypeKind.Multivector then
+                if ts.Data0.[eL] <> ts.Data0.[eR] then
+                    ws.AddDiag(CompilerDiagCode.TypeMismatch, CompilerSeverity.Error, curFileIdx, nodeId, 0)
+                let pL, pR = ts.Data1.[eL], ts.Data1.[eR]
+                let resPar = if pL < 0 || pR < 0 then -1 else revWs.Measures.Mul(pL, pR)
+                ts.MakeUnary(PhgTypeKind.Multivector, ts.Data0.[eL], resPar)
+            else
+                this.UnifyOrDiag(nodeId, eL, eR, CompilerDiagCode.TypeMismatch)
+                revWs.AddSrtpWitness(PhgSrtpWitness(curBase + nodeId, ts.Find(eL), -1, opTag, 0uy, 0uy))
+                eL
         else
             // Custom user-defined operator: try symbol table lookup
             let opSym = this.LookupUnqualified(opSpan, SymKind.Value)
@@ -2151,6 +2272,78 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 ts.MakeFun(rv, ts.MakeFun(PrimType.Int, e0))
                             elif spanEq memSpan "slice"B then
                                 ts.MakeFun(rv, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, rv)))
+                            else ts.FreshVar(curLevel)
+                        elif intrinsicModId = PhgIntrinsicModule.View && n.Right >= 2 then
+                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
+                            let e0 = ts.FreshVar(curLevel)
+                            let vw = ts.MakeUnary(PhgTypeKind.View, e0, 3)
+                            let ro = ts.MakeUnary(PhgTypeKind.ReadOnlyView, e0, 0)
+                            let wo = ts.MakeUnary(PhgTypeKind.View, e0, 2)
+                            if spanEq memSpan "ofArray"B then
+                                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), vw)
+                            elif spanEq memSpan "asReadOnly"B then
+                                ts.MakeFun(vw, ro)
+                            elif spanEq memSpan "asWriteOnly"B then
+                                ts.MakeFun(vw, wo)
+                            elif spanEq memSpan "asReadWrite"B then
+                                // Widening `ReadOnlyView`/`WriteOnlyView` -> `View` caught by AccessAndRegionChecker (CCS8022)
+                                let anyV = ts.FreshVar(curLevel)
+                                ts.MakeFun(anyV, vw)
+                            elif spanEq memSpan "length"B then
+                                let anyV = ts.FreshVar(curLevel)
+                                ts.MakeFun(anyV, PrimType.Int)
+                            elif spanEq memSpan "get"B || spanEq memSpan "item"B then
+                                let anyV = ts.FreshVar(curLevel)
+                                ts.MakeFun(anyV, ts.MakeFun(PrimType.Int, e0))
+                            elif spanEq memSpan "set"B then
+                                let anyV = ts.FreshVar(curLevel)
+                                ts.MakeFun(anyV, ts.MakeFun(PrimType.Int, ts.MakeFun(e0, PrimType.Unit)))
+                            elif spanEq memSpan "slice"B then
+                                ts.MakeFun(vw, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, vw)))
+                            else ts.FreshVar(curLevel)
+                        elif intrinsicModId = PhgIntrinsicModule.Arena && n.Right >= 2 then
+                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
+                            let e0 = ts.FreshVar(curLevel)
+                            let ar = ts.MakeUnary(PhgTypeKind.Arena, e0, 0)
+                            let arRef = ts.MakeUnary(PhgTypeKind.ByRef, ar, 0)
+                            let vw = ts.MakeUnary(PhgTypeKind.View, e0, 3)
+                            if spanEq memSpan "fromArray"B then
+                                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, e0, 1), ar)
+                            elif spanEq memSpan "alloc"B then
+                                ts.MakeFun(arRef, ts.MakeFun(PrimType.Int, vw))
+                            elif spanEq memSpan "allocAligned"B then
+                                ts.MakeFun(arRef, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, vw)))
+                            elif spanEq memSpan "remaining"B then
+                                ts.MakeFun(ar, PrimType.Int)
+                            elif spanEq memSpan "reset"B then
+                                ts.MakeFun(arRef, PrimType.Unit)
+                            else ts.FreshVar(curLevel)
+                        elif intrinsicModId = PhgIntrinsicModule.Clifford && n.Right >= 2 then
+                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
+                            let m0 = ts.FreshVar(curLevel)
+                            let m1 = ts.FreshVar(curLevel)
+                            let m2 = ts.FreshVar(curLevel)
+                            if spanEq memSpan "scalar"B then
+                                ts.MakeFun(PrimType.Float64, m0)
+                            elif spanEq memSpan "basis"B then
+                                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Float64, m0))
+                            elif spanEq memSpan "add"B || spanEq memSpan "sub"B then
+                                // Exact parity & algebra equality checked both by HM (`UnifyEx`) and `GradeDiscipline`!
+                                ts.MakeFun(m0, ts.MakeFun(m0, m0))
+                            elif spanEq memSpan "gp"B || spanEq memSpan "outer"B || spanEq memSpan "inner"B || spanEq memSpan "regressive"B then
+                                ts.MakeFun(m0, ts.MakeFun(m1, m2))
+                            elif spanEq memSpan "rev"B || spanEq memSpan "involute"B then
+                                ts.MakeFun(m0, m0)
+                            elif spanEq memSpan "dual"B then
+                                ts.MakeFun(m0, m1)
+                            elif spanEq memSpan "scale"B then
+                                ts.MakeFun(PrimType.Float64, ts.MakeFun(m0, m0))
+                            elif spanEq memSpan "grade"B then
+                                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, m1))
+                            elif spanEq memSpan "coeff"B then
+                                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, PrimType.Float64))
+                            elif spanEq memSpan "expectSupport"B then
+                                ts.MakeFun(PrimType.Int, ts.MakeFun(m0, m0))
                             else ts.FreshVar(curLevel)
                         elif intrinsicModId = PhgIntrinsicModule.Region && n.Right >= 2 then
                             let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
@@ -2597,7 +2790,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         this.CheckExpr(n.Right, depth + 1) |> ignore
                         let rTgt = ts.Find(tgtTy)
                         match ts.Kinds.[rTgt] with
-                        | PhgTypeKind.Array | PhgTypeKind.List -> ts.Data0.[rTgt]
+                        | PhgTypeKind.Array | PhgTypeKind.List | PhgTypeKind.View | PhgTypeKind.ReadOnlyView -> ts.Data0.[rTgt]
                         | PhgTypeKind.String -> PrimType.Char
                         | PhgTypeKind.ByteArray -> PrimType.Int
                         | _ -> ts.FreshVar(curLevel)
@@ -2660,7 +2853,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     | NodeKind.ExprLongIdentSet | NodeKind.ExprDotSet | NodeKind.ExprIndexSet | NodeKind.ExprSet ->
                         let lhsTy = this.CheckExpr(n.Left, depth + 1)
                         let rhsTy = this.CheckExpr(n.Right, depth + 1)
-                        this.UnifyOrDiag(cur, lhsTy, rhsTy, CompilerDiagCode.TypeMismatch)
+                        let rLhs = ts.Find(lhsTy)
+                        let effLhs = if ts.Kinds.[rLhs] = PhgTypeKind.ByRef then ts.Data0.[rLhs] else lhsTy
+                        this.UnifyOrDiag(cur, effLhs, rhsTy, CompilerDiagCode.TypeMismatch)
                         PrimType.Unit
                     | NodeKind.ExprDo | NodeKind.ExprDoBang ->
                         this.CheckExpr(n.Left, depth + 1) |> ignore
@@ -2715,13 +2910,34 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             let fnTy = this.CheckExpr(innerId, depth + 1)
                             let firstArgTy = if n.Right >= 2 then this.ResolveTypeNode(curExtra.[n.Left + 1], 0) else PrimType.Unknown
                             for i = 2 to n.Right - 1 do this.ResolveTypeNode(curExtra.[n.Left + i], 0) |> ignore
-                            // Bind explicit type argument for `FnPtr.fromSymbol<'F>` so `FnPtr.invoke` knows exact `'F`!
-                            if n.Right >= 2 && innerId >= 0 && innerId < curNodeCount &&
-                               PhgIntrinsicTag.moduleOf revWs.IntrinsicTag.[curBase + innerId] = PhgIntrinsicModule.FnPtr then
+                            // Bind explicit type argument for `FnPtr.fromSymbol<'F>` & `Clifford.scalar<'A>` / `Clifford.basis<'A>`!
+                            if n.Right >= 2 && innerId >= 0 && innerId < curNodeCount then
+                                let modId = PhgIntrinsicTag.moduleOf revWs.IntrinsicTag.[curBase + innerId]
                                 let inn = curNodes.[innerId]
-                                if byte (inn.Header &&& 0xFF) = NodeKind.ExprLongIdent && inn.Right >= 1 &&
+                                if modId = PhgIntrinsicModule.FnPtr && byte (inn.Header &&& 0xFF) = NodeKind.ExprLongIdent && inn.Right >= 1 &&
                                    spanEq (this.TokSpan(curExtra.[inn.Left + inn.Right - 1])) "fromSymbol"B then
                                     ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.FnPtr, firstArgTy, 0))
+                                elif modId = PhgIntrinsicModule.Clifford && byte (inn.Header &&& 0xFF) = NodeKind.ExprLongIdent && inn.Right >= 1 then
+                                    let opSp = this.TokSpan(curExtra.[inn.Left + inn.Right - 1])
+                                    let rAlg = ts.Find(firstArgTy)
+                                    let algId =
+                                        if rAlg >= 0 && ts.Kinds.[rAlg] = PhgTypeKind.NamedApp then
+                                            let symId = ts.Data0.[rAlg]
+                                            if symId >= 0 && symId < syms.Count then
+                                                let gDecl = syms.Entries.[symId].GlobalNodeId
+                                                let mutable fa = -1
+                                                for ai = 0 to revWs.Grades.AlgebraCount - 1 do
+                                                    if revWs.Grades.Algebras.[ai].DeclNodeG = gDecl then fa <- ai
+                                                fa
+                                            else -1
+                                        else -1
+                                    if algId >= 0 then
+                                        if spanEq opSp "scalar"B then
+                                            ts.MakeFun(PrimType.Float64, ts.MakeUnary(PhgTypeKind.Multivector, algId, 0))
+                                        elif spanEq opSp "basis"B then
+                                            ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Float64, ts.MakeUnary(PhgTypeKind.Multivector, algId, -1)))
+                                        else fnTy
+                                    else fnTy
                                 else fnTy
                             else fnTy
                         else PrimType.Unknown
@@ -2977,6 +3193,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             revWs.Regions,
             revWs.Obligations,
             revWs.Boundaries,
+            revWs.Grades,
+            revWs.AccessRegions,
             fp
         )
 

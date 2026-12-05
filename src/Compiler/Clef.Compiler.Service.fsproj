@@ -19,6 +19,8 @@
     <Compile Include="SaturationPasses.fs" />
     <Compile Include="BoundaryHydrator.fs" />
     <Compile Include="NumericInference.fs" />
+    <Compile Include="GradeDiscipline.fs" />
+    <Compile Include="AccessAndRegionChecker.fs" />
     <Compile Include="BoundaryChecker.fs" />
     <Compile Include="BehavioralLowering.fs" />
     <Compile Include="ProjectService.fs" />

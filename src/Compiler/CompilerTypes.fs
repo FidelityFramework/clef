@@ -31,7 +31,11 @@ module CompilerDiagCode =
     let [<Literal>] RangeOverflow         = 8011  // CCS8011: Integer range coeffect overflow / unobservable range
     let [<Literal>] CoverageFailure       = 8012  // CCS8012: Numeric representation coverage failure (R_cov = ∅)
     let [<Literal>] LiteralSuffixForbidden = 8018 // CCS8018: Width-bearing numeric literal suffix forbidden (pure NTU)
+    let [<Literal>] AccessWriteToReadOnly = 8020  // CCS8020: Cannot write to ReadOnly storage, view, projection, or register
+    let [<Literal>] AccessReadFromWriteOnly = 8021 // CCS8021: Cannot read from WriteOnly storage, location, or register
     let [<Literal>] AccessKindWidening    = 8022  // CCS8022: Access kind widening or incompatible permission at boundary
+    let [<Literal>] RegionUnavailableOnTarget = 8030 // CCS8030: Region/storage construct unavailable on selected target pathway
+    let [<Literal>] RegionLifetimeEscape  = 8031  // CCS8031: View or stack/arena storage escapes its backing region lifetime
     let [<Literal>] MeasureMismatch       = 8040  // CCS8040: Measure dimension mismatch
     let [<Literal>] MeasureNoIntSolution  = 8041  // CCS8041: No integer measure solution
     let [<Literal>] MeasureNotInScope     = 8042  // CCS8042: Undeclared measure name
@@ -50,6 +54,11 @@ module CompilerDiagCode =
     let [<Literal>] BorrowedViewInvalidated = 8425 // CCS8425: Borrowed foreign view read after invalidator or owner release
     let [<Literal>] WidthNamedTypeForbidden = 8706 // CCS8706: Width-named numeric type or conversion forbidden (pure NTU)
     let [<Literal>] UnresolvedSrtp        = 8711  // CCS8711: Unresolved SRTP / member constraint
+    let [<Literal>] GradeParityMismatch   = 9620  // CLEF9620: Geometric algebra parity constraint mismatch (exact)
+    let [<Literal>] GradeSupportExceeded  = 9621  // CLEF9621: Required blade support exceeded by inferred support
+    let [<Literal>] GradeNegativeResidual = 9622  // CLEF9622: Formal negative grade failed to cancel before elaboration
+    let [<Literal>] GradeSupportUnresolvable = 9624 // CLEF9624: Unresolvable blade support (never defaults to full support)
+    let [<Literal>] GradeSupportWiderAdvisory = 9625 // CLEF9625: Declared support wider than derived support (advisory)
 
 /// Source file ownership tier within a multi-file project compilation.
 module FileOwnership =
@@ -81,6 +90,7 @@ type TargetSubstrate =
     | Npu
     | Mcu
     | Library
+    | Jsir
 
 /// NTU platform width profile (Register and Pointer bit widths; never invented when invalid).
 [<Struct>]
@@ -96,6 +106,7 @@ type PlatformProfile =
           PointerBits = pointerBits }
     static member Default64 = PlatformProfile("x86_64", TargetSubstrate.Cpu, 64, 64)
     static member Mcu32 = PlatformProfile("cortex-m", TargetSubstrate.Mcu, 32, 32)
+    static member Jsir = PlatformProfile("jsir", TargetSubstrate.Jsir, 64, 64)
     member inline this.IsValid : bool =
         this.RegisterBits > 0 && this.RegisterBits % 8 = 0 &&
         this.PointerBits > 0 && this.PointerBits % 8 = 0
