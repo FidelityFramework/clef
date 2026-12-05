@@ -5,6 +5,6 @@
     <Optimize>true</Optimize>
     <NuGetAudit>false</NuGetAudit>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
-    <FidelityPsgProject Condition="'$(FidelityPsgProject)' == ''">$(MSBuildThisFileDirectory)../Fidelity.PSG/src/Fidelity.PSG/Fidelity.PSG.fsproj</FidelityPsgProject>
+    <FidelityPhgProject Condition="'$(FidelityPhgProject)' == ''">$(MSBuildThisFileDirectory)../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fsproj</FidelityPhgProject>
   </PropertyGroup>
 </Project>

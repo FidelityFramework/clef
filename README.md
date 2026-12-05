@@ -1,6 +1,6 @@
 # Clef Compiler Services (clef)
 
-Compact UTF-8 indexed arena parser (Clef.Arena) and native semantic elaboration, saturation, and checking core (Clef.Compiler.Service) producing published Fidelity.PSG revisions.
+Compact UTF-8 indexed arena parser (Clef.Arena) and native semantic elaboration, saturation, and checking core (Clef.Compiler.Service) producing published Fidelity.PHG revisions.
 
 ## Specification & Proofs
 

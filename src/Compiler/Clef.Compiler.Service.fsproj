@@ -11,7 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Clef.Arena/Clef.Arena.fsproj" />
-    <ProjectReference Include="$(FidelityPsgProject)" />
+    <ProjectReference Include="$(FidelityPhgProject)" />
     <Compile Include="CompilerTypes.fs" />
     <Compile Include="MultiFileSymbols.fs" />
     <Compile Include="FidprojLoader.fs" />
