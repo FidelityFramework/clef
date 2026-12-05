@@ -172,8 +172,8 @@ type SymbolTable(?bucketPower: int, ?entryCap: int) =
                     slot <- e.PrevInBucket
             found
 
-    /// Zero-allocation lookup of a member/binding owned by a specific module or record symbol ID.
-    member this.TryFindOwned(ownerSymId: int, name: ReadOnlySpan<byte>) : int =
+    /// Zero-allocation lookup of a member/binding owned by a specific module or record symbol ID with optional kind filter.
+    member this.TryFindOwned(ownerSymId: int, name: ReadOnlySpan<byte>, kindFilter: byte) : int =
         if name.Length = 0 then -1
         else
             let h = hashBytes64 name
@@ -182,11 +182,16 @@ type SymbolTable(?bucketPower: int, ?entryCap: int) =
             while slot >= 0 && found < 0 do
                 let e = entries.[slot]
                 if e.Hash = h && e.ScopeOrOwner = ownerSymId && e.ByteLen = name.Length &&
+                   (kindFilter = 255uy || e.Kind = kindFilter) &&
                    this.GetNameSpan(&entries.[slot]).SequenceEqual(name) then
                     found <- slot
                 else
                     slot <- e.PrevInBucket
             found
+
+    /// Zero-allocation lookup of a member/binding owned by a specific module or record symbol ID.
+    member this.TryFindOwned(ownerSymId: int, name: ReadOnlySpan<byte>) : int =
+        this.TryFindOwned(ownerSymId, name, 255uy)
 
     /// Lookup by token in a ParseArena (strips backticks ` ``id`` ` automatically, zero allocation!).
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]

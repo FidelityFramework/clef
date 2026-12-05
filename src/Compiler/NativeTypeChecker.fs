@@ -141,7 +141,7 @@ type CompilerWorkspace(?initialNodes: int) =
         addVal "floor"B (ts.MakeFun(a5, a5))
         addVal "ceiling"B (ts.MakeFun(a5, a5))
         addVal "round"B (ts.MakeFun(a5, a5))
-        addVal "truncate"B (ts.MakeFun(a5, a5))
+        addVal "truncate"B (ts.MakeFun(a5, PrimType.Int))
         let aSqrt = ts.FreshVar(1)
         addVal "sqrt"B (ts.MakeFun(aSqrt, ts.FreshVar(1)))
         let aAtan = ts.FreshVar(1)
@@ -714,6 +714,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
     let mutable curTokenCount = 0
     let mutable curModSym = -1
     let mutable curLevel = 1
+    let mutable pendingLambdaParamTy = -1
     let mutable scratchSp = 0
     let mutable compElemTy = -1
 
@@ -807,16 +808,30 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
         elif count = 1 then
             this.LookupUnqualified(this.TokSpan(curExtra.[start]), kindFilter)
         else
-            // Walk prefix modules/types -> owned members
-            let mutable owner = this.LookupUnqualified(this.TokSpan(curExtra.[start]), 255uy)
+            // Walk prefix modules/types -> owned members.
+            // Prefer SymKind.Module for prefix segments so `type X = string; module X = ...` resolves `X.Member` through the module!
+            let seg0 = this.TokSpan(curExtra.[start])
+            let mutable owner =
+                let modOwner = this.LookupUnqualified(seg0, SymKind.Module)
+                if modOwner >= 0 then modOwner
+                else this.LookupUnqualified(seg0, 255uy)
             let mutable i = 1
             while i < count && owner >= 0 do
                 let seg = this.TokSpan(curExtra.[start + i])
-                let next = syms.TryFindOwned(owner, seg)
+                let isLast = (i = count - 1)
+                let next =
+                    if isLast then
+                        let kMatch = syms.TryFindOwned(owner, seg, kindFilter)
+                        if kMatch >= 0 || kindFilter = 255uy then kMatch
+                        else syms.TryFindOwned(owner, seg, 255uy)
+                    else
+                        let mMatch = syms.TryFindOwned(owner, seg, SymKind.Module)
+                        if mMatch >= 0 then mMatch
+                        else syms.TryFindOwned(owner, seg, 255uy)
                 if next >= 0 then
                     owner <- next
                 else
-                    // Fallback: check if the last segment is a record field when owner is a value of Record type!
+                    // Fallback: check if the segment is a record field when owner is a value of Record type!
                     let e = syms.Entries.[owner]
                     let rTy = ts.Find(e.TypeId)
                     if ts.Kinds.[rTy] = PhgTypeKind.Record then
@@ -1473,9 +1488,13 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                 | NodeKind.PatLongIdent ->
                     let fl = byte ((p.Header >>> 8) &&& 0xFF)
                     if fl = 0uy then
-                        // Bare uppercase ident or dotted constructor `None`, `A.B`
+                        // A bare single-identifier `let` binding head (`defNodeOverride >= 0`) ALWAYS introduces
+                        // a new value binding (shadowing any outer union case or literal); only non-binding patterns
+                        // (e.g. `match` clauses) resolve bare uppercase identifiers against existing constructors/literals.
+                        let isBindingDefHead = defNodeOverride >= 0 && p.Right <= 1
                         let sym =
-                            if p.Right >= 1 then this.ResolveLongIdentTokens(p.Left, p.Right, 255uy)
+                            if isBindingDefHead then -1
+                            elif p.Right >= 1 then this.ResolveLongIdentTokens(p.Left, p.Right, 255uy)
                             elif p.Token >= 0 && p.Token < curTokenCount then this.LookupUnqualified(this.TokSpan(p.Token), 255uy)
                             else -1
                         if sym >= 0 && (syms.Entries.[sym].Kind = SymKind.UnionCase || syms.Entries.[sym].Kind = SymKind.Value) then
@@ -1684,7 +1703,35 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
         let ok = opTok.Kind
         let opSpan = ReadOnlySpan<byte>(curSource, opTok.Start, opTok.Length)
         let lhsTy = this.CheckExpr(lhsId, depth + 1)
-        let rhsTy = this.CheckExpr(rhsId, depth + 1)
+        let mutable rhsTy = PrimType.Unknown
+        let mutable handledPipeApp = false
+        // F#/Clef bidirectional `|>` propagation: in `xs |> hof (fun x -> ...)`, unify `hof`'s piped input
+        // with `lhsTy` BEFORE checking the lambda so `x.Field` resolves against the concrete record type!
+        if ok = TokKind.OpBar && spanEq opSpan "|>"B && rhsId >= 0 && rhsId < curNodeCount then
+            let rn = curNodes.[rhsId]
+            if byte (rn.Header &&& 0xFF) = NodeKind.ExprApp && rn.Left >= 0 && rn.Right >= 0 then
+                let mutable argId = rn.Right
+                while argId >= 0 && argId < curNodeCount && byte (curNodes.[argId].Header &&& 0xFF) = NodeKind.ExprParen do
+                    argId <- curNodes.[argId].Left
+                if argId >= 0 && argId < curNodeCount && byte (curNodes.[argId].Header &&& 0xFF) = NodeKind.ExprLambda && curNodes.[argId].Right = 2 then
+                    let hofTy = this.CheckExpr(rn.Left, depth + 1)
+                    let rHof = ts.Find(hofTy)
+                    if ts.Kinds.[rHof] = PhgTypeKind.Fun then
+                        let cbTy = ts.Find(ts.Data0.[rHof])
+                        let pipeFnTy = ts.Find(ts.Data1.[rHof])
+                        if ts.Kinds.[cbTy] = PhgTypeKind.Fun && ts.Kinds.[pipeFnTy] = PhgTypeKind.Fun then
+                            // Pre-unify the piped collection parameter with `lhsTy` so `cbTy`'s domain becomes concrete!
+                            if ts.UnifyEx(ts.Data0.[pipeFnTy], lhsTy) = UnifyStatus.Ok then
+                                let prevPending = pendingLambdaParamTy
+                                pendingLambdaParamTy <- ts.Find(ts.Data0.[cbTy])
+                                let lamTy = this.CheckExpr(rn.Right, depth + 1)
+                                pendingLambdaParamTy <- prevPending
+                                this.UnifyOrDiag(rhsId, cbTy, lamTy, CompilerDiagCode.TypeMismatch)
+                                rhsTy <- pipeFnTy
+                                this.RecordType(rhsId, rhsTy) |> ignore
+                                handledPipeApp <- true
+        if not handledPipeApp then
+            rhsTy <- this.CheckExpr(rhsId, depth + 1)
 
         let opTag = classifyInfixTag ok opSpan
         if opTag <> 0us then
@@ -2285,10 +2332,36 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             let a0 = ts.FreshVar(curLevel)
                             let arrA = ts.MakeUnary(PhgTypeKind.Array, a0, 1)
                             if spanEq memSpan "zeroCreate"B then ts.MakeFun(PrimType.Int, arrA)
+                            elif spanEq memSpan "empty"B then arrA
                             elif spanEq memSpan "length"B then ts.MakeFun(arrA, PrimType.Int)
-                            elif spanEq memSpan "copy"B then ts.MakeFun(arrA, arrA)
+                            elif spanEq memSpan "isEmpty"B then ts.MakeFun(arrA, PrimType.Bool)
+                            elif spanEq memSpan "get"B || spanEq memSpan "item"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, a0))
+                            elif spanEq memSpan "set"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(a0, PrimType.Unit)))
+                            elif spanEq memSpan "copy"B || spanEq memSpan "rev"B || spanEq memSpan "tail"B then ts.MakeFun(arrA, arrA)
+                            elif spanEq memSpan "head"B || spanEq memSpan "last"B then ts.MakeFun(arrA, a0)
                             elif spanEq memSpan "init"B then ts.MakeFun(PrimType.Int, ts.MakeFun(ts.MakeFun(PrimType.Int, a0), arrA))
                             elif spanEq memSpan "blit"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit)))))
+                            elif spanEq memSpan "append"B then ts.MakeFun(arrA, ts.MakeFun(arrA, arrA))
+                            elif spanEq memSpan "concat"B then ts.MakeFun(ts.MakeUnary(PhgTypeKind.Seq, arrA, 0), arrA)
+                            elif spanEq memSpan "contains"B then ts.MakeFun(a0, ts.MakeFun(arrA, PrimType.Bool))
+                            elif spanEq memSpan "filter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, arrA))
+                            elif spanEq memSpan "exists"B || spanEq memSpan "forall"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, PrimType.Bool))
+                            elif spanEq memSpan "tryFind"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Bool), ts.MakeFun(arrA, ts.MakeUnary(PhgTypeKind.Option, a0, 0)))
+                            elif spanEq memSpan "iter"B then ts.MakeFun(ts.MakeFun(a0, PrimType.Unit), ts.MakeFun(arrA, PrimType.Unit))
+                            elif spanEq memSpan "map"B then
+                                let b0 = ts.FreshVar(curLevel)
+                                ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(arrA, ts.MakeUnary(PhgTypeKind.Array, b0, 1)))
+                            elif spanEq memSpan "collect"B then
+                                let b0 = ts.FreshVar(curLevel)
+                                let arrB = ts.MakeUnary(PhgTypeKind.Array, b0, 1)
+                                ts.MakeFun(ts.MakeFun(a0, arrB), ts.MakeFun(arrA, arrB))
+                            elif spanEq memSpan "fold"B then
+                                let s0 = ts.FreshVar(curLevel)
+                                ts.MakeFun(ts.MakeFun(s0, ts.MakeFun(a0, s0)), ts.MakeFun(s0, ts.MakeFun(arrA, s0)))
+                            elif spanEq memSpan "tryPick"B then
+                                let b0 = ts.FreshVar(curLevel)
+                                let optB = ts.MakeUnary(PhgTypeKind.Option, b0, 0)
+                                ts.MakeFun(ts.MakeFun(a0, optB), ts.MakeFun(arrA, optB))
                             else ts.FreshVar(curLevel)
                         elif intrinsicModId <> 0uy && n.Right >= 2 then
                             // Walk explicit module members only; never fall back to unrelated unqualified prelude names (e.g. `Seq.int`, `Array.float`)
@@ -2367,6 +2440,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         let retTy = this.CheckMatchClauses(n.Left, argTy, depth + 1)
                         ts.MakeFun(argTy, retTy)
                     | NodeKind.ExprLambda ->
+                        let hintedFirstParam = pendingLambdaParamTy
+                        pendingLambdaParamTy <- -1
                         let pCount = n.Right - 1
                         if pCount <= 0 then
                             if n.Right = 1 then this.CheckExpr(curExtra.[n.Left], depth + 1) else PrimType.Unit
@@ -2376,7 +2451,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             ws.EnsureScratch(baseSp + pCount, baseSp)
                             scratchSp <- baseSp + pCount
                             for i = 0 to pCount - 1 do
-                                let pv = ts.FreshVar(curLevel)
+                                let pv = if i = 0 && hintedFirstParam >= 0 then hintedFirstParam else ts.FreshVar(curLevel)
                                 ws.ScratchInts.[baseSp + i] <- this.CheckPattern(curExtra.[n.Left + i], pv, -1, curLevel, -1, 0)
                             let mutable fnTy = this.CheckExpr(curExtra.[n.Left + pCount], depth + 1)
                             for i = pCount - 1 downto 0 do
@@ -2406,10 +2481,38 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         let mutable recTy = PrimType.Unknown
                         let startIdx = if hasCopy && n.Right >= 1 then 1 else 0
                         let fieldCount = n.Right - startIdx
+                        // Pre-evaluate field values so overloaded records with identical field names
+                        // (e.g. `BindingReference { Binding: string; Parameter: int }` vs
+                        // `ScopedCallbackDescriptor { Binding: string; Parameter: string }`) disambiguate by field type!
+                        let valBaseSp = scratchSp
+                        ws.EnsureScratch(valBaseSp + fieldCount, valBaseSp)
+                        scratchSp <- valBaseSp + fieldCount
+                        for i = startIdx to n.Right - 1 do
+                            let rfId = curExtra.[n.Left + i]
+                            let valTy =
+                                if rfId >= 0 && rfId < curNodeCount then
+                                    let vt = this.CheckExpr(curNodes.[rfId].Right, depth + 1)
+                                    this.RecordType(rfId, vt) |> ignore
+                                    vt
+                                else PrimType.Unknown
+                            ws.ScratchInts.[valBaseSp + (i - startIdx)] <- valTy
+                        let inline fieldKindsCompatible (fieldTy: int) (valTy: int) : bool =
+                            let rF = ts.Find(fieldTy)
+                            let rV = ts.Find(valTy)
+                            if rF = rV then true
+                            else
+                                let kF = ts.Kinds.[rF]
+                                let kV = ts.Kinds.[rV]
+                                if kF = PhgTypeKind.TypeVar || kV = PhgTypeKind.TypeVar ||
+                                   kF = PhgTypeKind.Unknown || kV = PhgTypeKind.Unknown ||
+                                   kF = PhgTypeKind.Error || kV = PhgTypeKind.Error then true
+                                elif kF = kV then true
+                                elif isIntegerKind kF && isIntegerKind kV then true
+                                else false
                         if hasCopy && n.Right >= 1 then
                             recTy <- this.CheckExpr(curExtra.[n.Left], depth + 1)
                         elif fieldCount >= 1 then
-                            // Disambiguate overlapping record field names (`Name`, `Count`) across all declared records
+                            // Disambiguate overlapping record field names (`Name`, `Count`, `Binding`/`Parameter`) across all declared records
                             let firstRfId = curExtra.[n.Left + startIdx]
                             if firstRfId >= 0 && firstRfId < curNodeCount then
                                 let f0Node = curNodes.[firstRfId]
@@ -2419,11 +2522,13 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                         let span0 = this.TokSpan(curExtra.[idn0.Left + idn0.Right - 1])
                                         let mutable cand = syms.TryFind(span0, SymKind.Field)
                                         let mutable bestOwner = -1
-                                        let mutable exactOwner = -1
-                                        while cand >= 0 && exactOwner < 0 do
+                                        let mutable exactNameOwner = -1
+                                        let mutable exactTypedOwner = -1
+                                        while cand >= 0 && exactTypedOwner < 0 do
                                             let owner = syms.Entries.[cand].ScopeOrOwner
                                             if owner >= 0 then
                                                 let mutable allMatch = true
+                                                let mutable typesCompat = fieldKindsCompatible syms.Entries.[cand].TypeId ws.ScratchInts.[valBaseSp]
                                                 let mutable j = startIdx + 1
                                                 while j < n.Right && allMatch do
                                                     let rfj = curExtra.[n.Left + j]
@@ -2433,30 +2538,36 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                                             let idnj = curNodes.[rfjn.Left]
                                                             if idnj.Right >= 1 then
                                                                 let spanj = this.TokSpan(curExtra.[idnj.Left + idnj.Right - 1])
-                                                                if syms.TryFindOwned(owner, spanj) < 0 then allMatch <- false
+                                                                let fSymJ = syms.TryFindOwned(owner, spanj, SymKind.Field)
+                                                                if fSymJ < 0 then allMatch <- false
+                                                                elif typesCompat && not (fieldKindsCompatible syms.Entries.[fSymJ].TypeId ws.ScratchInts.[valBaseSp + (j - startIdx)]) then
+                                                                    typesCompat <- false
                                                     j <- j + 1
                                                 if allMatch then
                                                     if bestOwner < 0 then bestOwner <- owner
                                                     let ownerTy = ts.Find(syms.Entries.[owner].TypeId)
                                                     if ts.Kinds.[ownerTy] = PhgTypeKind.Record && ts.Data1.[ownerTy] = fieldCount then
-                                                        exactOwner <- owner
+                                                        if exactNameOwner < 0 then exactNameOwner <- owner
+                                                        if typesCompat then exactTypedOwner <- owner
                                             cand <- syms.TryFindNext(cand, span0, SymKind.Field)
-                                        let chosen = if exactOwner >= 0 then exactOwner else bestOwner
+                                        let chosen =
+                                            if exactTypedOwner >= 0 then exactTypedOwner
+                                            elif exactNameOwner >= 0 then exactNameOwner
+                                            else bestOwner
                                         if chosen >= 0 then
                                             recTy <- syms.Entries.[chosen].TypeId
                         for i = startIdx to n.Right - 1 do
                             let rfId = curExtra.[n.Left + i]
+                            let valTy = ws.ScratchInts.[valBaseSp + (i - startIdx)]
                             if rfId >= 0 && rfId < curNodeCount then
                                 let rf = curNodes.[rfId]
-                                let valTy = this.CheckExpr(rf.Right, depth + 1)
-                                this.RecordType(rfId, valTy) |> ignore
                                 if rf.Left >= 0 && rf.Left < curNodeCount then
                                     let idn = curNodes.[rf.Left]
                                     if idn.Right >= 1 then
                                         let fSpan = this.TokSpan(curExtra.[idn.Left + idn.Right - 1])
                                         let fSym =
                                             let rCur = ts.Find(recTy)
-                                            if ts.Kinds.[rCur] = PhgTypeKind.Record then syms.TryFindOwned(ts.Data0.[rCur], fSpan)
+                                            if ts.Kinds.[rCur] = PhgTypeKind.Record then syms.TryFindOwned(ts.Data0.[rCur], fSpan, SymKind.Field)
                                             else syms.TryFind(fSpan, SymKind.Field)
                                         if fSym >= 0 then
                                             let fe = syms.Entries.[fSym]
@@ -2467,6 +2578,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                             this.UnifyOrDiag(rfId, fe.TypeId, valTy, CompilerDiagCode.TypeMismatch)
                                             if recTy = PrimType.Unknown && fe.ScopeOrOwner >= 0 then
                                                 recTy <- syms.Entries.[fe.ScopeOrOwner].TypeId
+                        scratchSp <- valBaseSp
                         if recTy = PrimType.Unknown then ts.FreshVar(curLevel) else recTy
                     | NodeKind.ExprAnonRecd ->
                         let hasCopy = (byte ((n.Header >>> 8) &&& 0xFF) &&& 2uy) <> 0uy
