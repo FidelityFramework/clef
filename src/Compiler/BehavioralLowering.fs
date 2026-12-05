@@ -858,6 +858,12 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
 
         // 5h. Ranvier reactive & Incremental<'T> graph hydration, Kahn height ranking & static cycle detection (CCS8430)
         let reactive = ReactiveLowering.lowerReactive ws arenas rev
+
+        // 5i. Phase 4: Platform Predicates & Static MMIO evidence (`spec/platform-predicates.md`, CCS8209/CCS8210)
+        PlatformPredicates.check ws arenas rev
+
+        // 5j. Phase 4: JavaScript foreign boundary grade (`CCS8440`/`CCS8441`) & MBS/NSS/CredAuth durability (`CCS8450`/`CCS8451`)
+        JsBoundaryAndStorageChecker.check ws arenas platform rev
         if reactive.DepEdgeCount > 0 then
             revWs.EnsureEdgeCapacity(edgeCount + reactive.DepEdgeCount, edgeCount)
             for re = 0 to reactive.DepEdgeCount - 1 do
@@ -928,5 +934,6 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
             revWs.Grades,
             revWs.AccessRegions,
             reactive,
+            revWs.Substrates,
             rev.SourceFingerprint
         )

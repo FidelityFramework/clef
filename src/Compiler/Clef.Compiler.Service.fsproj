@@ -23,6 +23,8 @@
     <Compile Include="AccessAndRegionChecker.fs" />
     <Compile Include="BoundaryChecker.fs" />
     <Compile Include="ReactiveLowering.fs" />
+    <Compile Include="PlatformPredicates.fs" />
+    <Compile Include="JsBoundaryAndStorageChecker.fs" />
     <Compile Include="BehavioralLowering.fs" />
     <Compile Include="ProjectService.fs" />
   </ItemGroup>

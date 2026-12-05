@@ -413,11 +413,18 @@ let private hasForbiddenNumericSuffix (src: byte[]) (start: int) (len: int) (tok
 /// Zero-allocation UTF-8 classification for canonical Clef intrinsic modules (`Ptr` retired!).
 let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
     match s.Length with
+    | 2 ->
+        if spanEq s "Js"B then PhgIntrinsicModule.Js
+        elif spanEq s "Hw"B then PhgIntrinsicModule.Hw
+        else 0uy
     | 3 ->
         if spanEq s "Sys"B then PhgIntrinsicModule.Sys
         elif spanEq s "Seq"B then PhgIntrinsicModule.Seq
         elif spanEq s "Map"B then PhgIntrinsicModule.Map
         elif spanEq s "Set"B then PhgIntrinsicModule.Set
+        elif spanEq s "Mbs"B then PhgIntrinsicModule.Mbs
+        elif spanEq s "Nss"B then PhgIntrinsicModule.Nss
+        elif spanEq s "Gpu"B then PhgIntrinsicModule.Gpu
         else 0uy
     | 4 ->
         if spanEq s "Math"B then PhgIntrinsicModule.Math
@@ -455,6 +462,7 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Platform"B then PhgIntrinsicModule.Platform
         elif spanEq s "Clifford"B then PhgIntrinsicModule.Clifford
         elif spanEq s "Boundary"B then PhgIntrinsicModule.Reactive
+        elif spanEq s "CredAuth"B then PhgIntrinsicModule.CredAuth
         else 0uy
     | 9 ->
         if spanEq s "Unchecked"B then PhgIntrinsicModule.Unchecked
@@ -1135,6 +1143,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 elif spanEq lastSpan "unit"B then PrimType.Unit
                                 elif spanEq lastSpan "Effect"B then ts.MakeNamed(PhgTypeKind.Effect, 0, 0)
                                 elif spanEq lastSpan "Owner"B then ts.MakeNamed(PhgTypeKind.Owner, 0, 0)
+                                elif spanEq lastSpan "JsValue"B then ts.MakeNamed(PhgTypeKind.JsValue, 0, 0)
+                                elif spanEq lastSpan "CredToken"B then ts.MakeNamed(PhgTypeKind.CredToken, 0, 0)
                                 else ts.FreshVar(curLevel)
                 | NodeKind.TypeVar ->
                     let span = this.TokSpan(n.Token)
@@ -1237,6 +1247,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         elif spanEq headSpan "Incremental"B || spanEq headSpan "Memo"B then ts.MakeUnary(PhgTypeKind.Incremental, arg0, 0)
                         elif spanEq headSpan "Signal"B then ts.MakeUnary(PhgTypeKind.Signal, arg0, 0)
                         elif spanEq headSpan "Store"B then ts.MakeUnary(PhgTypeKind.Store, arg0, 0)
+                        elif spanEq headSpan "JsRef"B then ts.MakeUnary(PhgTypeKind.JsRef, arg0, 0)
+                        elif spanEq headSpan "Handle"B then ts.MakeUnary(PhgTypeKind.MbsHandle, arg0, 0)
+                        elif spanEq headSpan "MBS"B then ts.MakeUnary(PhgTypeKind.MbsHandle, arg0, 1)
                         elif spanEq headSpan "Multivector"B then
                             // `Multivector<'A, 'P>`: resolve algebra ID & parity measure (`1`=0, `parity`=dimId, `_`=-1)
                             let rAlg = ts.Find(arg0)
@@ -2668,6 +2681,63 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                 this.RecordType(cur, ty)
 
     [<MethodImpl(MethodImplOptions.NoInlining)>]
+    member private this.TypePhase4Intrinsic(modId: byte, memTok: int) : int =
+        let memSpan = this.TokSpan(memTok)
+        let jsVal = ts.MakeNamed(PhgTypeKind.JsValue, 0, 0)
+        let credTy = ts.MakeNamed(PhgTypeKind.CredToken, 0, 0)
+        match modId with
+        | PhgIntrinsicModule.Js ->
+            let a0 = ts.FreshVar(curLevel)
+            let jsRefA = ts.MakeUnary(PhgTypeKind.JsRef, a0, 0)
+            if spanEq memSpan "ofInt"B then ts.MakeFun(PrimType.Int, jsVal)
+            elif spanEq memSpan "ofString"B then ts.MakeFun(PrimType.String, jsVal)
+            elif spanEq memSpan "ofBool"B then ts.MakeFun(PrimType.Bool, jsVal)
+            elif spanEq memSpan "narrowInt"B then ts.MakeFun(jsVal, ts.MakeResult(PrimType.Int, PrimType.String))
+            elif spanEq memSpan "narrowString"B then ts.MakeFun(jsVal, ts.MakeResult(PrimType.String, PrimType.String))
+            elif spanEq memSpan "narrowBool"B then ts.MakeFun(jsVal, ts.MakeResult(PrimType.Bool, PrimType.String))
+            elif spanEq memSpan "callHost"B then ts.MakeFun(PrimType.String, ts.MakeFun(jsVal, ts.MakeResult(jsVal, PrimType.String)))
+            elif spanEq memSpan "toRef"B then ts.MakeFun(jsVal, ts.MakeResult(jsRefA, PrimType.String))
+            elif spanEq memSpan "fromRef"B then ts.MakeFun(jsRefA, jsVal)
+            elif spanEq memSpan "isAbsent"B || spanEq memSpan "isUndefined"B || spanEq memSpan "isNull"B then
+                ts.MakeFun(jsVal, PrimType.Bool)
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Mbs ->
+            if spanEq memSpan "create"B then ts.MakeFun(PrimType.Int, PrimType.Int)
+            elif spanEq memSpan "put"B then ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int))
+            elif spanEq memSpan "get"B then ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int))
+            elif spanEq memSpan "evict"B then ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit))
+            elif spanEq memSpan "count"B || spanEq memSpan "capacity"B then ts.MakeFun(PrimType.Int, PrimType.Int)
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Nss ->
+            if spanEq memSpan "create"B then ts.MakeFun(PrimType.Int, PrimType.Int)
+            elif spanEq memSpan "append"B then ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int)))
+            elif spanEq memSpan "verify"B || spanEq memSpan "latest"B || spanEq memSpan "checkpoint"B || spanEq memSpan "count"B then
+                ts.MakeFun(PrimType.Int, PrimType.Int)
+            elif spanEq memSpan "tamper"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit)))
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.CredAuth ->
+            if spanEq memSpan "mintRoot"B then ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, credTy))
+            elif spanEq memSpan "attenuate"B then ts.MakeFun(credTy, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, credTy))))
+            elif spanEq memSpan "verifyScope"B then ts.MakeFun(credTy, ts.MakeFun(PrimType.Int, PrimType.Int))
+            elif spanEq memSpan "scopeOf"B || spanEq memSpan "epochOf"B || spanEq memSpan "isValid"B then ts.MakeFun(credTy, PrimType.Int)
+            elif spanEq memSpan "exportHuk"B || spanEq memSpan "readRawHuk"B then ts.MakeFun(PrimType.Unit, PrimType.Int)
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Gpu ->
+            if spanEq memSpan "threadIdx"B || spanEq memSpan "blockIdx"B || spanEq memSpan "blockDim"B then
+                ts.MakeFun(PrimType.Unit, PrimType.Int)
+            elif spanEq memSpan "launch"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, ts.MakeFun(ts.FreshVar(curLevel), PrimType.Unit)))
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Hw ->
+            if spanEq memSpan "reg"B then ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int))
+            elif spanEq memSpan "mux"B then ts.MakeFun(PrimType.Bool, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int)))
+            elif spanEq memSpan "add"B || spanEq memSpan "sub"B || spanEq memSpan "andBit"B || spanEq memSpan "orBit"B || spanEq memSpan "xorBit"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Int))
+            else ts.FreshVar(curLevel)
+        | _ -> ts.FreshVar(curLevel)
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
     member private this.CheckExprLongIdent(cur: int, nLeft: int, nRight: int) : int =
         let mutable intrinsicModId = 0uy
         let mutable retiredPtrHit = false
@@ -2756,6 +2826,17 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             elif spanEq memSpan "fenceAcquire"B || spanEq memSpan "fenceRelease"B || spanEq memSpan "fenceSeqCst"B then
                 ts.MakeFun(PrimType.Unit, PrimType.Unit)
             else ts.FreshVar(curLevel)
+        elif intrinsicModId = PhgIntrinsicModule.Mmio && nRight >= 2 then
+            let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
+            if spanEq memSpan "bind8"B || spanEq memSpan "bind16"B || spanEq memSpan "bind32"B then
+                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.String, PrimType.Int))
+            elif spanEq memSpan "read8"B || spanEq memSpan "read16"B || spanEq memSpan "read32"B then
+                ts.MakeFun(PrimType.Int, PrimType.Int)
+            elif spanEq memSpan "write8"B || spanEq memSpan "write16"B || spanEq memSpan "write32"B then
+                ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit))
+            else ts.FreshVar(curLevel)
+        elif intrinsicModId >= PhgIntrinsicModule.Js && intrinsicModId <= PhgIntrinsicModule.Hw && nRight >= 2 then
+            this.TypePhase4Intrinsic(intrinsicModId, curExtra.[nLeft + nRight - 1])
         elif intrinsicModId = PhgIntrinsicModule.Reactive && nRight >= 2 then
             let mSpan = this.TokSpan(curExtra.[nLeft + nRight - 2])
             let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
@@ -3315,6 +3396,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             revWs.Grades,
             revWs.AccessRegions,
             Fidelity.PHG.PhgReactiveStore.PhgReactiveStore.Empty,
+            revWs.Substrates,
             fp
         )
 
