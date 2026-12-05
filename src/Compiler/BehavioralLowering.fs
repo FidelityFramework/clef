@@ -713,6 +713,10 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
                         let lo = revWs.RangeMin.[srcG]
                         let hi = revWs.RangeMax.[srcG]
                         let tk = ts.KindOf(revWs.NodeType.[i])
+                        let signedFlag =
+                            match tk with
+                            | PhgTypeKind.Int8 | PhgTypeKind.Int16 | PhgTypeKind.Int32 | PhgTypeKind.Int64 | PhgTypeKind.Int -> 0x100
+                            | _ -> 0
                         let fits =
                             match tk with
                             | PhgTypeKind.Int8   -> lo >= -128L && hi <= 127L
@@ -723,9 +727,14 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
                             | PhgTypeKind.UInt32 -> lo >= 0L && hi <= int64 UInt32.MaxValue
                             | _ -> true
                         let st = if fits then PhgObligationStatus.DischargedStatically else PhgObligationStatus.Violated
-                        obligations.Add(i, PhgObligationKind.RangeBounds, st, lo, hi, int m.ToBits) |> ignore
+                        obligations.Add(i, PhgObligationKind.RangeBounds, st, lo, hi, int m.ToBits ||| signedFlag) |> ignore
                     else
-                        obligations.Add(i, PhgObligationKind.RangeBounds, PhgObligationStatus.PendingSolver, 1L, 0L, int m.ToBits) |> ignore
+                        let tk = ts.KindOf(revWs.NodeType.[i])
+                        let signedFlag =
+                            match tk with
+                            | PhgTypeKind.Int8 | PhgTypeKind.Int16 | PhgTypeKind.Int32 | PhgTypeKind.Int64 | PhgTypeKind.Int -> 0x100
+                            | _ -> 0
+                        obligations.Add(i, PhgObligationKind.RangeBounds, PhgObligationStatus.PendingSolver, 1L, 0L, int m.ToBits ||| signedFlag) |> ignore
 
         // 5c. ArrayIndexBounds obligations from Pass B4 CollectionOps (refined with Tier 1 branch guards!)
         for oi = 0 to regions.OpCount - 1 do

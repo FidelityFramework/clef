@@ -212,16 +212,17 @@ type private BoundaryCheckCtx
                     let initLo = if initHas then revWs.RangeMin.[argG] else 1L
                     let initHi = if initHas then revWs.RangeMax.[argG] else 0L
                     let struct (lo, hi, hasBounds, _) = refineFromEnclosingGuards siteG argG initLo initHi initHas
+                    let auxBits = targetBits ||| (if targetSigned then 0x100 else 0)
                     if hasBounds then
                         if lo >= minAllowed && hi <= maxAllowed then
-                            obligations.Add(siteG, PhgObligationKind.RangeBounds, PhgObligationStatus.DischargedStatically, lo, hi, targetBits) |> ignore
+                            obligations.Add(siteG, PhgObligationKind.RangeBounds, PhgObligationStatus.DischargedStatically, lo, hi, auxBits) |> ignore
                         elif hi < minAllowed || lo > maxAllowed || (lo = hi && (lo < minAllowed || hi > maxAllowed)) then
-                            obligations.Add(siteG, PhgObligationKind.RangeBounds, PhgObligationStatus.Violated, lo, hi, targetBits) |> ignore
+                            obligations.Add(siteG, PhgObligationKind.RangeBounds, PhgObligationStatus.Violated, lo, hi, auxBits) |> ignore
                             this.AddDiag(CompilerDiagCode.RangeOverflow, fIdx, argLocal)
                         else
-                            obligations.Add(siteG, PhgObligationKind.RangeBounds, PhgObligationStatus.PendingSolver, lo, hi, targetBits) |> ignore
+                            obligations.Add(siteG, PhgObligationKind.RangeBounds, PhgObligationStatus.PendingSolver, lo, hi, auxBits) |> ignore
                     else
-                        obligations.Add(siteG, PhgObligationKind.RangeBounds, PhgObligationStatus.PendingSolver, 1L, 0L, targetBits) |> ignore
+                        obligations.Add(siteG, PhgObligationKind.RangeBounds, PhgObligationStatus.PendingSolver, 1L, 0L, auxBits) |> ignore
 
     member private _.InvalidateBorrowsForOwner(env: TsEnv, ownerDefG: int, invExtId: int, invParamOrd: int, isOwnerRelease: bool) =
         if ownerDefG >= 0 && env.Borrowed.Count > 0 then

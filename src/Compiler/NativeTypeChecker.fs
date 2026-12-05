@@ -1364,6 +1364,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         this.RecordType(dId, vTy) |> ignore
                         syms.Add(curFileIdx, t.Start, t.Length, curBase + dId, vTy, 0, ownerModSym, SymKind.Value, 0uy) |> ignore
                 | NodeKind.ExceptionDecl ->
+                    ws.AddDiag(CompilerDiagCode.ExceptionSyntaxDisallowed, CompilerSeverity.Error, curFileIdx, dId, 0)
                     let nameTok = dn.Header >>> 16
                     if nameTok >= 0 && nameTok < curTokenCount then
                         let t = curTokens.[nameTok]
@@ -2104,7 +2105,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     match k with
                     | NodeKind.ExprUnit -> PrimType.Unit
                     | NodeKind.ExprBool -> PrimType.Bool
-                    | NodeKind.ExprNull -> ts.FreshVar(curLevel)
+                    | NodeKind.ExprNull ->
+                        ws.AddDiag(CompilerDiagCode.NullLiteralForbidden, CompilerSeverity.Error, curFileIdx, cur, 0)
+                        ts.FreshVar(curLevel)
                     | NodeKind.ExprConst ->
                         if n.Token >= 0 && n.Token < curTokenCount then
                             let t = curTokens.[n.Token]
@@ -2122,6 +2125,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         if sym >= 0 then
                             let e = syms.Entries.[sym]
                             if e.Kind = SymKind.Intrinsic then
+                                if spanEq span "failwith"B || spanEq span "raise"B || spanEq span "reraise"B || spanEq span "invalidOp"B || spanEq span "invalidArg"B then
+                                    ws.AddDiag(CompilerDiagCode.ExceptionSyntaxDisallowed, CompilerSeverity.Error, curFileIdx, cur, 0)
                                 let pTag = classifyPreludeIdentTag span
                                 if pTag <> 0us then revWs.IntrinsicTag.[curBase + cur] <- pTag
                             elif e.GlobalNodeId >= 0 then
@@ -2163,12 +2168,25 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         elif intrinsicModId = PhgIntrinsicModule.FnPtr && n.Right >= 2 then
                             let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
                             let f0 = ts.FreshVar(curLevel)
-                            if spanEq memSpan "ofFunction"B then
+                            if spanEq memSpan "ofFunction"B || spanEq memSpan "ofExtern"B then
                                 ts.MakeFun(f0, ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0))
                             elif spanEq memSpan "fromSymbol"B then
+                                // spec/ffi-boundary.md §3.2: FnPtr.fromSymbol is retired; use FnPtr.ofExtern.
+                                ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, cur, 0)
                                 ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0))
                             elif spanEq memSpan "invoke"B then
                                 ts.MakeFun(ts.MakeUnary(PhgTypeKind.FnPtr, f0, 0), f0)
+                            else ts.FreshVar(curLevel)
+                        elif intrinsicModId = PhgIntrinsicModule.Bits && n.Right >= 2 then
+                            let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
+                            if spanEq memSpan "float32ToInt32Bits"B then
+                                ts.MakeFun(PrimType.Float32, PrimType.Int32)
+                            elif spanEq memSpan "int32BitsToFloat32"B then
+                                ts.MakeFun(PrimType.Int32, PrimType.Float32)
+                            elif spanEq memSpan "float64ToInt64Bits"B then
+                                ts.MakeFun(PrimType.Float64, PrimType.Int64)
+                            elif spanEq memSpan "int64BitsToFloat64"B then
+                                ts.MakeFun(PrimType.Int64, PrimType.Float64)
                             else ts.FreshVar(curLevel)
                         elif intrinsicModId = PhgIntrinsicModule.BorrowedView && n.Right >= 2 then
                             let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
@@ -2225,7 +2243,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             else ts.FreshVar(curLevel)
                         elif n.Right >= 2 && spanEq (this.TokSpan(curExtra.[n.Left + n.Right - 2])) "Console"B then
                             let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
-                            if spanEq memSpan "write"B || spanEq memSpan "writeln"B || spanEq memSpan "writeLine"B then
+                            if spanEq memSpan "write"B || spanEq memSpan "writeln"B || spanEq memSpan "writeLine"B
+                               || spanEq memSpan "ewrite"B || spanEq memSpan "ewriteln"B || spanEq memSpan "ewriteLine"B then
                                 ts.MakeFun(PrimType.String, PrimType.Unit)
                             elif spanEq memSpan "readln"B || spanEq memSpan "readLine"B then
                                 ts.MakeFun(PrimType.Unit, PrimType.String)
@@ -2326,6 +2345,18 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Char, PrimType.Bool))
                             elif spanEq memSpan "charAt"B then
                                 ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Int, PrimType.Char))
+                            elif spanEq memSpan "toBytes"B then
+                                ts.MakeFun(PrimType.String, ts.MakeUnary(PhgTypeKind.Array, PrimType.UInt8, 1))
+                            elif spanEq memSpan "fromBytes"B then
+                                ts.MakeFun(ts.MakeUnary(PhgTypeKind.Array, ts.FreshVar(curLevel), 1), PrimType.String)
+                            elif spanEq memSpan "substring"B then
+                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.String)))
+                            elif spanEq memSpan "startsWith"B || spanEq memSpan "endsWith"B then
+                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.String, PrimType.Bool))
+                            elif spanEq memSpan "indexOf"B then
+                                ts.MakeFun(PrimType.String, ts.MakeFun(PrimType.Char, PrimType.Int))
+                            elif spanEq memSpan "trim"B then
+                                ts.MakeFun(PrimType.String, PrimType.String)
                             else ts.FreshVar(curLevel)
                         elif intrinsicModId = PhgIntrinsicModule.Array && n.Right >= 2 then
                             let memSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
@@ -2338,6 +2369,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             elif spanEq memSpan "get"B || spanEq memSpan "item"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, a0))
                             elif spanEq memSpan "set"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(a0, PrimType.Unit)))
                             elif spanEq memSpan "copy"B || spanEq memSpan "rev"B || spanEq memSpan "tail"B then ts.MakeFun(arrA, arrA)
+                            elif spanEq memSpan "sub"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, arrA)))
                             elif spanEq memSpan "head"B || spanEq memSpan "last"B then ts.MakeFun(arrA, a0)
                             elif spanEq memSpan "init"B then ts.MakeFun(PrimType.Int, ts.MakeFun(ts.MakeFun(PrimType.Int, a0), arrA))
                             elif spanEq memSpan "blit"B then ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(arrA, ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit)))))
