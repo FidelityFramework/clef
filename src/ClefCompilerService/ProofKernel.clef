@@ -674,57 +674,201 @@ let rec pkUnwrapTracePair (nid: int) (ast: int array) (ex: int array) (depth: in
         if k = NK_TUPLE && ast.[o + 2] = 2 then nid
         elif k = NK_CALL && (ast.[o + 4] = CK_TRACE_SAME_BRANCHES || ast.[o + 4] = CK_TRACE_SAME_MEM) && ast.[o + 3] >= 1 then
             pkUnwrapTracePair ex.[ast.[o + 2]] ast ex (depth + 1)
+        elif k = NK_CALL && ast.[o + 4] = CK_TRACE_ALIGN_LOOPS && ast.[o + 3] >= 3 then
+            pkUnwrapTracePair ex.[ast.[o + 2] + 2] ast ex (depth + 1)
         else -1
+
+/// Extract the positive loop induction step (`step > 0`) from a function body containing `for` or `while`.
+let rec pkFindAssignStep (nid: int) (ivH: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    if nid < 0 || depth > 24 then 0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable step = 0
+            let mutable i = 0
+            while i < bCnt && step = 0 do
+                step <- pkFindAssignStep ex.[bStart + i] ivH src tok ast ex sym st (depth + 1)
+                i <- i + 1
+            step
+        elif k = NK_ASSIGN_VAR then
+            let vt = ast.[o + 1]
+            let rhsN = ast.[o + 2]
+            if vt >= 0 && pkHashSlice src (tokStart tok vt) (tokLen tok vt) = ivH && rhsN >= 0 && ast.[rhsN * 8] = NK_BINOP && ast.[rhsN * 8 + 1] = TK_PLUS then
+                let lN = ast.[rhsN * 8 + 2]
+                let rN = ast.[rhsN * 8 + 3]
+                if lN >= 0 && ast.[lN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1]) = ivH then
+                    let cv = evalConstInt rN src tok ast sym st
+                    if st.[ST_CONST_EVAL_OK] <> 0 && cv > 0 then cv else 0
+                elif rN >= 0 && ast.[rN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[rN * 8 + 1]) (tokLen tok ast.[rN * 8 + 1]) = ivH then
+                    let cv = evalConstInt lN src tok ast sym st
+                    if st.[ST_CONST_EVAL_OK] <> 0 && cv > 0 then cv else 0
+                else 0
+            else 0
+        else 0
+
+let rec pkExtractLoopStep (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    if nid < 0 || depth > 24 then 0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable step = 0
+            let mutable i = 0
+            while i < bCnt && step = 0 do
+                step <- pkExtractLoopStep ex.[bStart + i] src tok ast ex sym st (depth + 1)
+                i <- i + 1
+            step
+        elif k = NK_FOR then
+            if ast.[o + 4] = 0 then 1 else 0
+        elif k = NK_WHILE then
+            let condN = ast.[o + 1]
+            let bodyN = ast.[o + 2]
+            if condN >= 0 && ast.[condN * 8] = NK_BINOP then
+                let lN = ast.[condN * 8 + 2]
+                if lN >= 0 && ast.[lN * 8] = NK_VAR then
+                    let ivH = pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1])
+                    pkFindAssignStep bodyN ivH src tok ast ex sym st 0
+                else 0
+            else 0
+        else 0
+
+/// Verify non-lockstep `Trace.alignLoops (sA, sB) (fun iA iB -> relInv)` (`stride_alignment_sound` + `aligned_stride_blocks_preserve_invariant`).
+let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    if strideTupN < 0 || ast.[strideTupN * 8] <> NK_TUPLE || ast.[strideTupN * 8 + 2] <> 2 then
+        PK_UNSETTLED
+    else
+        let sStart = ast.[strideTupN * 8 + 1]
+        let sA = evalConstInt ex.[sStart] src tok ast sym st
+        let okA = st.[ST_CONST_EVAL_OK] <> 0
+        let sB = evalConstInt ex.[sStart + 1] src tok ast sym st
+        let okB = st.[ST_CONST_EVAL_OK] <> 0
+        if not okA || not okB then PK_UNSETTLED
+        elif sA <= 0 || sB <= 0 then PK_REFUTED
+        else
+            let tupN = pkUnwrapTracePair pairArgN ast ex 0
+            if tupN < 0 then PK_UNSETTLED
+            else
+                let tStart = ast.[tupN * 8 + 1]
+                let trA = ex.[tStart]
+                let trB = ex.[tStart + 1]
+                if trA < 0 || trB < 0 || ast.[trA * 8] <> NK_CALL || ast.[trB * 8] <> NK_CALL ||
+                   ast.[trA * 8 + 4] <> CK_TRACE_OF || ast.[trB * 8 + 4] <> CK_TRACE_OF ||
+                   ast.[trA * 8 + 3] < 1 || ast.[trB * 8 + 3] < 1 then
+                    PK_UNSETTLED
+                else
+                    let callA = ex.[ast.[trA * 8 + 2]]
+                    let callB = ex.[ast.[trB * 8 + 2]]
+                    if callA < 0 || callB < 0 || ast.[callA * 8] <> NK_CALL || ast.[callB * 8] <> NK_CALL ||
+                       ast.[callA * 8 + 4] <> CK_USER || ast.[callB * 8 + 4] <> CK_USER then
+                        PK_UNSETTLED
+                    else
+                        let dnA = sym.[SYM_FN_BASE + ast.[callA * 8 + 5] * 8 + 2]
+                        let dnB = sym.[SYM_FN_BASE + ast.[callB * 8 + 5] * 8 + 2]
+                        let stepA = if dnA >= 0 then pkExtractLoopStep ast.[dnA * 8 + 5] src tok ast ex sym st 0 else 0
+                        let stepB = if dnB >= 0 then pkExtractLoopStep ast.[dnB * 8 + 5] src tok ast ex sym st 0 else 0
+                        if stepA <= 0 || stepB <= 0 then PK_UNSETTLED
+                        elif sA * stepA <> sB * stepB then PK_REFUTED
+                        elif invLamN < 0 || ast.[invLamN * 8] <> NK_LAMBDA || ast.[invLamN * 8 + 2] <> 2 then PK_UNSETTLED
+                        else
+                            // Verify relational loop invariant `fun pA pB -> lhs (=|<=) rhs` at entry (0, 0) & stride block (+sA, +sB)!
+                            let lpStart = ast.[invLamN * 8 + 1]
+                            let invBody = ast.[invLamN * 8 + 3]
+                            let tA = ast.[ex.[lpStart] * 8 + 1]
+                            let tB = ast.[ex.[lpStart + 1] * 8 + 1]
+                            if tA < 0 || tB < 0 || invBody < 0 || ast.[invBody * 8] <> NK_BINOP then PK_UNSETTLED
+                            else
+                                let op = ast.[invBody * 8 + 1]
+                                if op <> TK_EQ && op <> TK_LE then PK_UNSETTLED
+                                else
+                                    let hA = pkHashSlice src (tokStart tok tA) (tokLen tok tA)
+                                    let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
+                                    let vHash : int array = Array.zeroCreate PK_MAX_TERMS
+                                    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+                                    let meta : int array = Array.zeroCreate 4
+                                    let emptyD : int array = Array.zeroCreate 1
+                                    meta.[0] <- 1
+                                    meta.[1] <- 0
+                                    meta.[2] <- 0
+                                    pkAccumLinear ast.[invBody * 8 + 2] 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 0 0
+                                    pkAccumLinear ast.[invBody * 8 + 3] (-1) src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 0 0
+                                    if meta.[0] = 0 then PK_UNSETTLED
+                                    else
+                                        let mutable cA = 0
+                                        let mutable cB = 0
+                                        let mutable otherVar = false
+                                        let mutable i = 0
+                                        while i < meta.[2] do
+                                            if vCoeff.[i] <> 0 then
+                                                if vHash.[i] = hA then cA <- cA + vCoeff.[i]
+                                                elif vHash.[i] = hB then cB <- cB + vCoeff.[i]
+                                                else otherVar <- true
+                                            i <- i + 1
+                                        if otherVar then PK_UNSETTLED
+                                        else
+                                            let c0 = meta.[1]
+                                            let stepDelta = cA * sA + cB * sB
+                                            if op = TK_EQ then
+                                                if c0 = 0 && stepDelta = 0 then PK_PROVED else PK_REFUTED
+                                            else
+                                                if c0 <= 0 && stepDelta <= 0 then PK_PROVED else PK_REFUTED
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
 let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
-    let tupN = pkUnwrapTracePair pairArgN ast ex 0
-    if tupN < 0 then PK_UNSETTLED
+    if ck = CK_TRACE_SAME_RESULT && pairArgN >= 0 && ast.[pairArgN * 8] = NK_CALL && ast.[pairArgN * 8 + 4] = CK_TRACE_ALIGN_LOOPS && ast.[pairArgN * 8 + 7] <> 0 then
+        PK_PROVED
     else
-        let tStart = ast.[tupN * 8 + 1]
-        let trA = ex.[tStart]
-        let trB = ex.[tStart + 1]
-        if trA < 0 || trB < 0 || ast.[trA * 8] <> NK_CALL || ast.[trB * 8] <> NK_CALL ||
-           ast.[trA * 8 + 4] <> CK_TRACE_OF || ast.[trB * 8 + 4] <> CK_TRACE_OF ||
-           ast.[trA * 8 + 3] < 1 || ast.[trB * 8 + 3] < 1 then
-            PK_UNSETTLED
+        let tupN = pkUnwrapTracePair pairArgN ast ex 0
+        if tupN < 0 then PK_UNSETTLED
         else
-            let callA = ex.[ast.[trA * 8 + 2]]
-            let callB = ex.[ast.[trB * 8 + 2]]
-            if ck = CK_TRACE_SAME_RESULT then
-                let emptyP : int array = Array.zeroCreate 1
-                let emptyA : int array = Array.zeroCreate 1
-                pkCompareLinearExact callA callB TK_EQ src tok ast ex sym st emptyP emptyA 0 defHash defNode defCnt
+            let tStart = ast.[tupN * 8 + 1]
+            let trA = ex.[tStart]
+            let trB = ex.[tStart + 1]
+            if trA < 0 || trB < 0 || ast.[trA * 8] <> NK_CALL || ast.[trB * 8] <> NK_CALL ||
+               ast.[trA * 8 + 4] <> CK_TRACE_OF || ast.[trB * 8 + 4] <> CK_TRACE_OF ||
+               ast.[trA * 8 + 3] < 1 || ast.[trB * 8 + 3] < 1 then
+                PK_UNSETTLED
             else
-                // Constant-time check (`CK_TRACE_SAME_BRANCHES` = 1, `CK_TRACE_SAME_MEM` = 2)
-                if callA < 0 || callB < 0 || ast.[callA * 8] <> NK_CALL || ast.[callB * 8] <> NK_CALL ||
-                   ast.[callA * 8 + 4] <> CK_USER || ast.[callB * 8 + 4] <> CK_USER ||
-                   ast.[callA * 8 + 5] <> ast.[callB * 8 + 5] then
-                    PK_UNSETTLED
+                let callA = ex.[ast.[trA * 8 + 2]]
+                let callB = ex.[ast.[trB * 8 + 2]]
+                if ck = CK_TRACE_SAME_RESULT then
+                    let emptyP : int array = Array.zeroCreate 1
+                    let emptyA : int array = Array.zeroCreate 1
+                    pkCompareLinearExact callA callB TK_EQ src tok ast ex sym st emptyP emptyA 0 defHash defNode defCnt
                 else
-                    let fi = ast.[callA * 8 + 5]
-                    let fo = SYM_FN_BASE + fi * 8
-                    let dn = sym.[fo + 2]
-                    let pStart = sym.[fo + 3]
-                    let pCnt = sym.[fo + 4]
-                    let aStartA = ast.[callA * 8 + 2]
-                    let aCntA = ast.[callA * 8 + 3]
-                    let aStartB = ast.[callB * 8 + 2]
-                    let aCntB = ast.[callB * 8 + 3]
-                    if dn < 0 || aCntA <> pCnt || aCntB <> pCnt then
+                    // Constant-time check (`CK_TRACE_SAME_BRANCHES` = 1, `CK_TRACE_SAME_MEM` = 2)
+                    if callA < 0 || callB < 0 || ast.[callA * 8] <> NK_CALL || ast.[callB * 8] <> NK_CALL ||
+                       ast.[callA * 8 + 4] <> CK_USER || ast.[callB * 8 + 4] <> CK_USER ||
+                       ast.[callA * 8 + 5] <> ast.[callB * 8 + 5] then
                         PK_UNSETTLED
                     else
-                        let tArr : int array = Array.zeroCreate 64
-                        let tCnt : int array = Array.zeroCreate 1
-                        tCnt.[0] <- 0
-                        let mutable pi = 0
-                        while pi < pCnt do
-                            let argA = ex.[aStartA + pi]
-                            let argB = ex.[aStartB + pi]
-                            if not (pkArgsIdentical argA argB src tok ast 0) then
-                                let pnt = ast.[ex.[pStart + pi] * 8 + 1]
-                                if pnt >= 0 then
-                                    pkTaintAdd tArr tCnt (pkHashSlice src (tokStart tok pnt) (tokLen tok pnt))
-                            pi <- pi + 1
-                        let checkMode = if ck = CK_TRACE_SAME_BRANCHES then 1 else 2
-                        pkCheckConstTimeBody ast.[dn * 8 + 5] checkMode src tok ast ex tArr tCnt 0
+                        let fi = ast.[callA * 8 + 5]
+                        let fo = SYM_FN_BASE + fi * 8
+                        let dn = sym.[fo + 2]
+                        let pStart = sym.[fo + 3]
+                        let pCnt = sym.[fo + 4]
+                        let aStartA = ast.[callA * 8 + 2]
+                        let aCntA = ast.[callA * 8 + 3]
+                        let aStartB = ast.[callB * 8 + 2]
+                        let aCntB = ast.[callB * 8 + 3]
+                        if dn < 0 || aCntA <> pCnt || aCntB <> pCnt then
+                            PK_UNSETTLED
+                        else
+                            let tArr : int array = Array.zeroCreate 64
+                            let tCnt : int array = Array.zeroCreate 1
+                            tCnt.[0] <- 0
+                            let mutable pi = 0
+                            while pi < pCnt do
+                                let argA = ex.[aStartA + pi]
+                                let argB = ex.[aStartB + pi]
+                                if not (pkArgsIdentical argA argB src tok ast 0) then
+                                    let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                                    if pnt >= 0 then
+                                        pkTaintAdd tArr tCnt (pkHashSlice src (tokStart tok pnt) (tokLen tok pnt))
+                                pi <- pi + 1
+                            let checkMode = if ck = CK_TRACE_SAME_BRANCHES then 1 else 2
+                            pkCheckConstTimeBody ast.[dn * 8 + 5] checkMode src tok ast ex tArr tCnt 0

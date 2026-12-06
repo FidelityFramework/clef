@@ -642,6 +642,11 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
         elif tokEqLit src tok memT "ensureSameBranches" then CK_TRACE_SAME_BRANCHES
         elif tokEqLit src tok memT "ensureSameMemoryAddresses" then CK_TRACE_SAME_MEM
         elif tokEqLit src tok memT "ensureSameResult" then CK_TRACE_SAME_RESULT
+        elif tokEqLit src tok memT "alignLoops" then CK_TRACE_ALIGN_LOOPS
+        else -1
+    elif tokEqLit src tok modT "Distribution" then
+        if tokEqLit src tok memT "of" then CK_DIST_OF
+        elif tokEqLit src tok memT "ensureDivergenceAtMost" then CK_DIST_DIVERGENCE
         else -1
     else -1
 
@@ -1017,7 +1022,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             sym.[fo + 3] <- pStart
             sym.[fo + 4] <- pCnt
             sym.[fo + 5] <- bodyTy
-            sym.[fo + 6] <- 8
+            // Lambdas lifted inside erased contracts/proofs (e.g. Trace.alignLoops invariant) carry bit 32 -> 0 MLIR symbols!
+            sym.[fo + 6] <- if st.[ST_IN_CONTRACT] <> 0 then 8 ||| 32 else 8
             sym.[fo + 7] <- lamId
             ast.[o + 5] <- fi
             ty <- internFnSig sym st pCnt bodyTy p0 p1 p2 p3
@@ -1127,10 +1133,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             reportOblDiag "CCS8485 [ErasedContractUsedAtRuntime]: Proof combinator cannot be called in runtime code" st
                         if argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
                         else ty <- TY_INT
-                    elif bi = CK_TRACE_OF || bi = CK_TRACE_SAME_BRANCHES || bi = CK_TRACE_SAME_MEM || bi = CK_TRACE_SAME_RESULT then
+                    elif bi >= CK_TRACE_OF && bi <= CK_DIST_DIVERGENCE then
                         if st.[ST_IN_CONTRACT] <> 1 then
-                            reportOblDiag "CCS8485 [ErasedContractUsedAtRuntime]: Trace combinator is erased and cannot be called in runtime code" st
-                        if bi = CK_TRACE_SAME_RESULT then ty <- TY_UNIT
+                            reportOblDiag "CCS8485 [ErasedContractUsedAtRuntime]: Trace/Distribution combinator is erased and cannot be called in runtime code" st
+                        if bi = CK_TRACE_SAME_RESULT || bi = CK_DIST_DIVERGENCE then ty <- TY_UNIT
+                        elif bi = CK_TRACE_ALIGN_LOOPS && argCnt >= 3 then ty <- ast.[ex.[argStart + 2] * 8 + 6]
                         elif argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
                         else ty <- TY_INT
                     else

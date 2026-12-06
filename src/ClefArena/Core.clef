@@ -302,6 +302,9 @@ let [<Literal>] CK_TRACE_OF = 48
 let [<Literal>] CK_TRACE_SAME_BRANCHES = 49
 let [<Literal>] CK_TRACE_SAME_MEM = 50
 let [<Literal>] CK_TRACE_SAME_RESULT = 51
+let [<Literal>] CK_TRACE_ALIGN_LOOPS = 52
+let [<Literal>] CK_DIST_OF = 53
+let [<Literal>] CK_DIST_DIVERGENCE = 54
 
 // =========================================================================
 // 3. Pure Octet Comparisons, Text Buffers, Arena, Stack & Output Helpers (Zone A)

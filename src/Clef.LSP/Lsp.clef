@@ -282,8 +282,8 @@ let lspOffsetInFile (src: int array) (fileStart: int) (fileEnd: int) (targetLine
     let res = off + (if targetChar > 0 then targetChar else 0)
     if res > fileEnd then fileEnd else res
 
-let lspAstToken (ast: int array) (aid: int) : int =
-    if aid < 0 then -1
+let rec lspAstTokenRec (ast: int array) (aid: int) (depth: int) : int =
+    if aid < 0 || depth > 8 then -1
     else
         let o = aid * 8
         let k = ast.[o]
@@ -291,15 +291,18 @@ let lspAstToken (ast: int array) (aid: int) : int =
             ast.[o + 1]
         elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
             ast.[o + 1]
-        elif k = NK_VAR || k = NK_INT || k = NK_STR || k = NK_LET || k = NK_ASSIGN_VAR then
+        elif k = NK_VAR || k = NK_INT || k = NK_STR || k = NK_LET || k = NK_ASSIGN_VAR || k = NK_FORALL || k = NK_PROVE_LET then
             ast.[o + 1]
-        elif k = NK_BINOP && ast.[o + 2] >= 0 then
-            let lo = ast.[o + 2] * 8
-            if ast.[lo] = NK_VAR || ast.[lo] = NK_INT then ast.[lo + 1] else -1
+        elif k = NK_FIELD then
+            ast.[o + 2]
+        elif (k = NK_BINOP || k = NK_UNARY) && ast.[o + 2] >= 0 then
+            lspAstTokenRec ast ast.[o + 2] (depth + 1)
         elif (k = NK_INDEX || k = NK_ASSIGN_IDX || k = NK_CALL) && ast.[o + 1] >= 0 then
-            let lo = ast.[o + 1] * 8
-            if ast.[lo] = NK_VAR then ast.[lo + 1] else -1
+            lspAstTokenRec ast ast.[o + 1] (depth + 1)
         else -1
+
+let lspAstToken (ast: int array) (aid: int) : int =
+    lspAstTokenRec ast aid 0
 
 let lspAstOff (tok: int array) (ast: int array) (aid: int) : int =
     let tIdx = lspAstToken ast aid
@@ -738,7 +741,7 @@ let lspHandleCompletion (idRaw: string) (workBuf: int array) (sym: int array) (s
         bufEmitStr resp rpos "\",\"kind\":22}"
         cnt <- cnt + 1
         ri <- ri + 1
-    let builtins = [| "Console"; "Format"; "String"; "Array"; "Observable"; "Incremental"; "Actor"; "Js"; "writeln"; "write"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" |]
+    let builtins = [| "Console"; "Format"; "String"; "Array"; "Observable"; "Incremental"; "Actor"; "Js"; "Proof"; "Trace"; "Distribution"; "abs"; "ignore"; "writeln"; "write"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" |]
     let mutable bi = 0
     while bi < builtins.Length do
         if cnt > 0 then bufEmitStr resp rpos ","
@@ -1004,7 +1007,7 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (phgHdr: int array) (phgObs: int array) : unit =
+let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) : unit =
     let resp : int array = Array.zeroCreate 131072
     let rpos : int array = Array.zeroCreate 1
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
@@ -1017,7 +1020,7 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
     let cnt = phgHdr.[PHG_OB_CNT]
     let mutable emitted = 0
     let mutable i = 0
-    while i < cnt && rpos.[0] < 120000 do
+    while i < cnt && rpos.[0] < 110000 do
         let oo = i * 6
         let siteN = phgObs.[oo]
         let kind = phgObs.[oo + 1]
@@ -1043,6 +1046,41 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
             bufEmitStr resp rpos "}"
             emitted <- emitted + 1
         i <- i + 1
+    // Emit T3/T4 in-process kernel & product-PHG proof discharge gutter badges!
+    let ctCnt = phgHdr.[PHG_CT_CNT]
+    let mutable ci = 0
+    while ci < ctCnt && rpos.[0] < 124000 do
+        let ownerN = phgContractOwner phgCts ci
+        let siteN = phgContractSite phgCts ci
+        let cKind = phgContractKind phgCts ci
+        let cDs = phgContractDischarge phgCts ci
+        if cDs = CT_DS_KERNEL || cDs = CT_DS_PRODUCT then
+            let rawOff = lspAstOff tok ast (siteN - 1)
+            let off = if rawOff >= activeStart && rawOff < activeEnd then rawOff else lspAstOff tok ast (ownerN - 1)
+            if off >= activeStart && off < activeEnd then
+                let ln = lspLineInFile workBuf activeStart off
+                let label =
+                    if cKind = CT_DIST_BOUND then "T4 Privacy Coupling"
+                    elif cKind = CT_TRACE_PROP then "T4 Trace/ConstTime"
+                    elif cKind = CT_RELATIONAL_EQ then "T4 Product-PHG"
+                    elif cKind = CT_FORALL_QUANT then "T3 Universal"
+                    elif cKind = CT_THEOREM_APP then "T3 Kernel Proof"
+                    else "T3 Contract"
+                let badgeHint = if cDs = CT_DS_PRODUCT then "T4 product-proved" else "T3 kernel-proved"
+                if emitted > 0 then bufEmitStr resp rpos ","
+                bufEmitStr resp rpos "{\"line\":"
+                bufEmitInt resp rpos ln
+                bufEmitStr resp rpos ",\"kind\":\"lemma\",\"tooltip\":\""
+                bufEmitStr resp rpos label
+                bufEmitStr resp rpos ": "
+                bufEmitStr resp rpos badgeHint
+                bufEmitStr resp rpos "\",\"inlineHint\":\""
+                bufEmitStr resp rpos badgeHint
+                bufEmitStr resp rpos "\",\"nodeId\":"
+                bufEmitInt resp rpos siteN
+                bufEmitStr resp rpos "}"
+                emitted <- emitted + 1
+        ci <- ci + 1
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
@@ -1065,6 +1103,12 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitInt resp rpos n
     bufEmitStr resp rpos ",\"structuralEdges\":"
     bufEmitInt resp rpos ec
+    bufEmitStr resp rpos ",\"t3KernelProved\":"
+    bufEmitInt resp rpos phgHdr.[PHG_T3_KERNEL_CNT]
+    bufEmitStr resp rpos ",\"t4Proved\":"
+    bufEmitInt resp rpos phgHdr.[PHG_T4_PROVED_CNT]
+    bufEmitStr resp rpos ",\"t4Flags\":"
+    bufEmitInt resp rpos phgHdr.[PHG_T4_FLAGS]
     bufEmitStr resp rpos ",\"referenceEdges\":0,\"semanticEdges\":0,\"typedNodes\":"
     bufEmitInt resp rpos n
     bufEmitStr resp rpos ",\"reachableNodes\":"
@@ -1291,7 +1335,7 @@ let cmdLsp () : int =
                 elif meth = "clef/obligations" then
                     lspHandleClefObligations idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgObs
                 elif meth = "clef/gutter" then
-                    lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgObs
+                    lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgObs phgCts
                 elif meth = "clef/hypergraph" then
                     lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgEdges
                 elif meth = "clef/nodeDetail" then

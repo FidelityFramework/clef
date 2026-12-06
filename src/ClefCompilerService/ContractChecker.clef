@@ -657,6 +657,22 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                     let rB : int array = Array.zeroCreate 8
                     ccEvalArith lN src tok ast fEnv fMeta subParamH subArgNode subCnt lB 0
                     ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
+                    // T4b relational difference & abs assumption: `abs(a - b) <= c` => `a <= b + c` /\ `b <= a + c`!
+                    if (op = TK_LE || op = TK_LT) && rB.[2] <> 0 then
+                        let dBound = if op = TK_LT then rB.[3] - 1 else rB.[3]
+                        if lN >= 0 && ast.[lN * 8] = NK_CALL && ast.[lN * 8 + 4] = CK_ABS && ast.[lN * 8 + 3] >= 1 then
+                            let inn = ex.[ast.[lN * 8 + 2]]
+                            if inn >= 0 && ast.[inn * 8] = NK_BINOP && ast.[inn * 8 + 1] = TK_MINUS then
+                                let ah = ccKeyHash ast.[inn * 8 + 2] src tok ast subParamH subArgNode subCnt 0
+                                let bh = ccKeyHash ast.[inn * 8 + 3] src tok ast subParamH subArgNode subCnt 0
+                                if ah <> 0 && bh <> 0 then
+                                    feAddRelLe relEnv fMeta ah bh dBound
+                                    feAddRelLe relEnv fMeta bh ah dBound
+                        elif lN >= 0 && ast.[lN * 8] = NK_BINOP && ast.[lN * 8 + 1] = TK_MINUS then
+                            let ah = ccKeyHash ast.[lN * 8 + 2] src tok ast subParamH subArgNode subCnt 0
+                            let bh = ccKeyHash ast.[lN * 8 + 3] src tok ast subParamH subArgNode subCnt 0
+                            if ah <> 0 && bh <> 0 then
+                                feAddRelLe relEnv fMeta ah bh dBound
                     let lh = lB.[5]
                     let rh = rB.[5]
                     let lConst = lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3]
@@ -1212,6 +1228,86 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         ccReportDiag "CCS8482 [ContractRefuted]: Trace.ensureSameResult refuted" st
                 else
                     ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Trace relational property" st
+            elif ck = CK_TRACE_ALIGN_LOOPS && aCnt >= 3 then
+                // T4b Non-lockstep loop alignment: `pair |> Trace.alignLoops (sA, sB) (fun iA iB -> relInv)`
+                let strideTupN = ex.[aStart]
+                let invLamN = ex.[aStart + 1]
+                let pairArgN = ex.[aStart + 2]
+                let av = pkVerifyAlignLoops strideTupN invLamN pairArgN src tok ast ex sym st
+                let ds = if av = PK_PROVED then CT_DS_PRODUCT elif av = PK_REFUTED then CT_DS_REFUTED else CT_DS_UNSETTLED
+                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (invLamN + 1) (-1) CT_TRACE_PROP ds 0 (-1)
+                if av = PK_PROVED then
+                    ast.[o + 7] <- 1
+                    phgHdr.[PHG_T4_PROVED_CNT] <- phgHdr.[PHG_T4_PROVED_CNT] + 1
+                elif av = PK_REFUTED then
+                    ccReportDiag "CCS8482 [ContractRefuted]: non-lockstep loop stride or relational invariant refuted" st
+                else
+                    ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Trace.alignLoops" st
+            elif ck = CK_DIST_DIVERGENCE && aCnt >= 2 then
+                // T4b Probabilistic coupling / differential privacy: `(Distribution.of (m x s), Distribution.of (m y s)) |> Distribution.ensureDivergenceAtMost eps`
+                let epsN = ex.[aStart]
+                let pairN = ex.[aStart + 1]
+                let mutable dv = PK_UNSETTLED
+                let epsV = evalConstInt epsN src tok ast sym st
+                let epsOk = st.[ST_CONST_EVAL_OK] <> 0
+                if epsOk && epsV < 0 then
+                    dv <- PK_REFUTED
+                elif epsOk && pairN >= 0 && ast.[pairN * 8] = NK_TUPLE && ast.[pairN * 8 + 2] = 2 then
+                    let pStart = ast.[pairN * 8 + 1]
+                    let dA = ex.[pStart]
+                    let dB = ex.[pStart + 1]
+                    if dA >= 0 && dB >= 0 && ast.[dA * 8] = NK_CALL && ast.[dB * 8] = NK_CALL &&
+                       ast.[dA * 8 + 4] = CK_DIST_OF && ast.[dB * 8 + 4] = CK_DIST_OF &&
+                       ast.[dA * 8 + 3] >= 1 && ast.[dB * 8 + 3] >= 1 then
+                        let cA = ex.[ast.[dA * 8 + 2]]
+                        let cB = ex.[ast.[dB * 8 + 2]]
+                        if cA >= 0 && cB >= 0 && ast.[cA * 8] = NK_CALL && ast.[cB * 8] = NK_CALL &&
+                           ast.[cA * 8 + 4] = CK_USER && ast.[cB * 8 + 4] = CK_USER &&
+                           ast.[cA * 8 + 5] = ast.[cB * 8 + 5] && ast.[cA * 8 + 3] = ast.[cB * 8 + 3] && ast.[cA * 8 + 3] >= 1 then
+                            let ac = ast.[cA * 8 + 3]
+                            let xN = ex.[ast.[cA * 8 + 2]]
+                            let yN = ex.[ast.[cB * 8 + 2]]
+                            let mutable scale = 1
+                            let mutable scaleOk = true
+                            if ac >= 2 then
+                                let sA = evalConstInt ex.[ast.[cA * 8 + 2] + 1] src tok ast sym st
+                                let okA = st.[ST_CONST_EVAL_OK] <> 0
+                                let sB = evalConstInt ex.[ast.[cB * 8 + 2] + 1] src tok ast sym st
+                                let okB = st.[ST_CONST_EVAL_OK] <> 0
+                                if okA && okB && sA = sB then scale <- sA
+                                else scaleOk <- false
+                            if not scaleOk then dv <- PK_UNSETTLED
+                            elif scale <= 0 then dv <- PK_REFUTED
+                            else
+                                let maxDelta = epsV * scale
+                                let xh = ccKeyHash xN src tok ast emptyP emptyA 0 0
+                                let yh = ccKeyHash yN src tok ast emptyP emptyA 0 0
+                                if xh <> 0 && yh <> 0 && feCheckRelLe relEnv fMeta xh yh maxDelta && feCheckRelLe relEnv fMeta yh xh maxDelta then
+                                    dv <- PK_PROVED
+                                else
+                                    // Check exact linear difference `x - y` against `maxDelta`
+                                    let xB : int array = Array.zeroCreate 8
+                                    let yB : int array = Array.zeroCreate 8
+                                    ccEvalArith xN src tok ast fEnv fMeta emptyP emptyA 0 xB 0
+                                    ccEvalArith yN src tok ast fEnv fMeta emptyP emptyA 0 yB 0
+                                    if xB.[5] <> 0 && xB.[5] = yB.[5] then
+                                        let diff = xB.[6] - yB.[6]
+                                        let adiff = if diff < 0 then 0 - diff else diff
+                                        dv <- if adiff <= maxDelta then PK_PROVED else PK_REFUTED
+                                    elif xB.[0] <> 0 && xB.[2] <> 0 && yB.[0] <> 0 && yB.[2] <> 0 && xB.[1] = xB.[3] && yB.[1] = yB.[3] then
+                                        let diff = xB.[1] - yB.[1]
+                                        let adiff = if diff < 0 then 0 - diff else diff
+                                        dv <- if adiff <= maxDelta then PK_PROVED else PK_REFUTED
+                let ds = if dv = PK_PROVED then CT_DS_PRODUCT elif dv = PK_REFUTED then CT_DS_REFUTED else CT_DS_UNSETTLED
+                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (epsN + 1) (-1) CT_DIST_BOUND ds 0 (-1)
+                if dv = PK_PROVED then
+                    phgHdr.[PHG_T4_PROVED_CNT] <- phgHdr.[PHG_T4_PROVED_CNT] + 1
+                    phgSetT4Flag phgHdr PHG_T4_NO_FASTMATH
+                    st.[ST_T4_FLAGS] <- st.[ST_T4_FLAGS] ||| PHG_T4_NO_FASTMATH
+                elif dv = PK_REFUTED then
+                    ccReportDiag "CCS8482 [ContractRefuted]: probabilistic coupling divergence bound violated" st
+                else
+                    ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Distribution divergence bound" st
             elif ck = CK_USER then
                 let fi = ast.[o + 5]
                 let fo = SYM_FN_BASE + fi * 8
