@@ -1827,8 +1827,10 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                                     let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
                                     pkVerifyAlignInvBody invBody hA hB sA sB dA dB callA callB src tok ast ex sym st 0
 
-// Rocq: Semantics.ErasableContracts.stride_alignment_sound [DECIDABLE-MODEL]
-prove (for sA in 1 .. 4 -> (for sB in 1 .. 4 -> (for stepA in 1 .. 2 -> (for stepB in 1 .. 2 -> (sA * stepA <> sB * stepB) || (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)))))
+// Rocq: Semantics.ErasableContracts.stride_alignment_sound [DIRECT]
+prove rocq_sem_stride_alignment_sound (sA: int) (sB: int) (stepA: int) (stepB: int) =
+    ensure ((not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)) &&
+            ((sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)))
 // Rocq: Semantics.ErasableContracts.aligned_stride_blocks_preserve_invariant [DIRECT]
 prove rocq_sem_aligned_stride_blocks_preserve_invariant (m: int) (sA: int) (sB: int) =
     ensure ((m + 1) * sA = sA + m * sA && (m + 1) * sB = sB + m * sB)

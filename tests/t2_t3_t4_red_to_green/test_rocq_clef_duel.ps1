@@ -1,7 +1,7 @@
 ﻿# Rocq-vs-Clef Adversarial Soundness & Direct-Fidelity Duel Suite
 # Pits Rocq 9.1 mathematical truth against Clef's erasable proof kernel (`ContractChecker.clef`):
-#   Part 1: 22 FALSE conjectures rejected by Rocq — Clef MUST reject every single one (0 soundness holes!).
-#   Part 2: 10 TRUE universal Rocq theorems — Clef MUST prove every single one DIRECTLY (no finite loops!).
+#   Part 1: 32 FALSE conjectures rejected by Rocq — Clef MUST reject every single one (0 soundness holes!).
+#   Part 2: 23 TRUE universal Rocq theorems — Clef MUST prove every single one DIRECTLY (no finite loops!).
 
 $ErrorActionPreference = 'Stop'
 
@@ -49,7 +49,15 @@ try {
         @{ Name = 'F21_ShiftOutOfBounds'; Code = "module T`nprove bad =`n    ensure ((1 <<< 64) = 0)`n" },
         @{ Name = 'F22_NestedForShadow'; Code = "module T`nprove bad =`n    ensure (for i in 0 .. 3 -> (for i in 10 .. 12 -> i < 5))`n" },
         @{ Name = 'F23_BitwiseXorNotIdem'; Code = "module T`nprove bad (x: int) =`n    ensure ((x ^^^ x) = x)`n" },
-        @{ Name = 'F24_DivMulNonExact'; Code = "module T`nprove bad (x: int) =`n    ensure ((x / 2) * 2 = x)`n" }
+        @{ Name = 'F24_DivMulNonExact'; Code = "module T`nprove bad (x: int) =`n    ensure ((x / 2) * 2 = x)`n" },
+        @{ Name = 'F25_OrImplicationFalse'; Code = "module T`nprove bad (x: int) =`n    ensure (not (x > 0) || (x > 10))`n" },
+        @{ Name = 'F26_OrDivByZeroOnLhs'; Code = "module T`nprove bad (x: int) =`n    ensure ((x / 0 = 1) || true)`n" },
+        @{ Name = 'F27_OrDivByZeroNotGuarded'; Code = "module T`nprove bad (x: int) =`n    ensure ((x = 0) || (x / 0 = 0))`n" },
+        @{ Name = 'F28_SingleFactorStrictZeroBase'; Code = "module T`nprove bad (d: int) (n: int) (k: int) =`n    require (d >= 0 && n <= d && k >= 2)`n    ensure (n < d * k)`n" },
+        @{ Name = 'F29_BitExtractShiftTooBig'; Code = "module T`nprove bad (k: int) =`n    require (k >= 0)`n    ensure ((((1 <<< k) >>> k) &&& 1) = 1)`n" },
+        @{ Name = 'F30_OddParityNonEvenCoeff'; Code = "module T`nprove bad (z: int) =`n    ensure ((3 * z + 1) % 2 <> 0)`n" },
+        @{ Name = 'F31_BitAbsorptionWrongOp'; Code = "module T`nprove bad (a: int) (b: int) (c: int) =`n    ensure (((a ||| b) &&& c) = a)`n" },
+        @{ Name = 'F32_CompoundNeqShadowLeak'; Code = "module T`nprove bad (a: int) (b: int) =`n    require ((a &&& b) <> 0)`n    let a = 0`n    prove ((a &&& b) <> 0)`n" }
     )
 
     foreach ($fc in $falseCases) {
@@ -77,7 +85,16 @@ try {
         @{ Name = 'T11_Degree3PolyRing'; Code = "module T`nprove ok (num: int) (den: int) (k: int) =`n    ensure (((num * den + num * den) * den) = ((2 * num) * (den * den)) && (k * num) * den = num * (den * k))`n" },
         @{ Name = 'T12_BitwiseACIdemIdentity'; Code = "module T`nprove ok (a: int) (b: int) (c: int) =`n    ensure ((a ||| b) = (b ||| a) && ((a ||| b) ||| c) = (a ||| (b ||| c)) && (a ||| a) = a && (a &&& (-1)) = a && (a ^^^ a) = 0 && (a &&& 0) = 0)`n" },
         @{ Name = 'T13_ExactDivMulCancel'; Code = "module T`nprove ok (z: int) (d: int) =`n    require (d > 0)`n    ensure ((z * d) / d = z && (((2 * z - 1) + 1) / 2) = z)`n" },
-        @{ Name = 'T14_StorageAlignUniversal'; Code = "module T`nprove ok (n: int) (e: int) (s: int) =`n    require (n >= 0 && e >= 0 && s >= 0)`n    prove let sz = 64 + n * 16 + e * 8 + s * 4`n    ensure ((((sz + 8 - 1) / 8) * 8) % 8 = 0 && sz <= (((sz + 8 - 1) / 8) * 8))`n" }
+        @{ Name = 'T14_StorageAlignUniversal'; Code = "module T`nprove ok (n: int) (e: int) (s: int) =`n    require (n >= 0 && e >= 0 && s >= 0)`n    prove let sz = 64 + n * 16 + e * 8 + s * 4`n    ensure ((((sz + 8 - 1) / 8) * 8) % 8 = 0 && sz <= (((sz + 8 - 1) / 8) * 8))`n" },
+        @{ Name = 'T15_OrImplicationAndLem'; Code = "module T`nprove ok (x: int) (d: int) =`n    ensure ((not (x > 5) || x > 0) && (x >= 0 || x < 0) && (d = 0 || x / d = x / d))`n" },
+        @{ Name = 'T16_SplitArmWfUniversal'; Code = "module T`nprove ok (d: int) (n: int) (k: int) =`n    require (d > 0 && n > 0 && n <= d && k >= 2)`n    ensure (d * k > 0 && n > 0 && n < d * k)`n" },
+        @{ Name = 'T17_SplitArmBlocksStoreUniversal'; Code = "module T`nprove ok (d: int) (n: int) (k: int) (p: int) =`n    require (d > 0 && n > 0 && n <= d && k >= 2 && 0 <= p && p <= 3)`n    ensure (n < d * k && ((2 &&& (1 &&& p)) <> 2))`n" },
+        @{ Name = 'T18_ZigzagRoundtripUniversal'; Code = "module T`nprove ok (z: int) =`n    if z >= 0 then`n        prove (((2 * z) % 2 = 0) && ((2 * z) / 2 = z))`n    else`n        prove (((2 * (-z) - 1) % 2 <> 0) && (-(((2 * (-z) - 1) + 1) / 2) = z))`n" },
+        @{ Name = 'T19_BitAbsorptionUniversal'; Code = "module T`nprove ok (a: int) (b: int) =`n    ensure (((a ||| b) &&& a) = a && ((a &&& b) ||| a) = a)`n" },
+        @{ Name = 'T20_SupAddSoundUniversal'; Code = "module T`nprove ok (a: int) (b: int) (bl: int) =`n    require (0 <= bl && bl <= 62)`n    ensure ((((a ||| b) >>> bl) &&& 1) = (((a >>> bl) &&& 1) ||| ((b >>> bl) &&& 1)))`n" },
+        @{ Name = 'T21_BitSetExtractUniversal'; Code = "module T`nprove ok (acc: int) (k: int) =`n    require (0 <= k && k <= 62)`n    ensure ((((acc ||| (1 <<< k)) >>> k) &&& 1) = 1 && (((1 <<< k) >>> k) &&& 1) = 1)`n" },
+        @{ Name = 'T22_CompoundNeqBranchDead'; Code = "module T`nprove ok (a: int) (b: int) (m: int) =`n    require (((a &&& b) &&& m) <> 0)`n    if ((a &&& b) &&& m) <> 0 then prove (0 = 0) else prove (0 = 1)`n" },
+        @{ Name = 'T23_StrideAlignmentLem'; Code = "module T`nprove ok (sA: int) (sB: int) (stepA: int) (stepB: int) =`n    ensure ((not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)) && ((sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)))`n" }
     )
 
     foreach ($tc in $trueCases) {
