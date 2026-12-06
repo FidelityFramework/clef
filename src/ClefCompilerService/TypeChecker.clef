@@ -821,6 +821,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     else
                         let fi = findFn src sym st ns nl
                         if fi >= 0 then
+                            if (sym.[SYM_FN_BASE + fi * 8 + 6] &&& 32) <> 0 && st.[ST_IN_CONTRACT] <> 1 then
+                                reportOblDiag "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be referenced as a runtime value" st
                             ast.[o + 4] <- 3
                             ast.[o + 5] <- fi
                             ty <- getFnTypeTag fi ast ex sym st
@@ -1157,6 +1159,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                     if (flags &&& 16) <> 0 && st.[ST_CUR_MOD] <> modId then
                                         reportOblDiag "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" st
                     if modFi >= 0 then
+                        let mFo = SYM_FN_BASE + modFi * 8
+                        let mFlags = sym.[mFo + 6]
+                        if (mFlags &&& 32) <> 0 && st.[ST_IN_CONTRACT] = 0 then
+                            reportOblDiag "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" st
                         ast.[o + 4] <- CK_USER
                         ast.[o + 5] <- modFi
                         let fo = SYM_FN_BASE + modFi * 8
@@ -1276,9 +1282,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
                                 ty <- TY_INT
                             else
+                                let fo = SYM_FN_BASE + fi * 8
+                                if (sym.[fo + 6] &&& 32) <> 0 && st.[ST_IN_CONTRACT] = 0 then
+                                    reportOblDiag "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" st
                                 ast.[o + 4] <- CK_USER
                                 ast.[o + 5] <- fi
-                                let fo = SYM_FN_BASE + fi * 8
                                 let pStart = sym.[fo + 3]
                                 let pCnt = sym.[fo + 4]
                                 let mutable i = 0

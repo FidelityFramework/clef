@@ -199,7 +199,10 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
             else
                 meta.[0] <- 0
         elif k = NK_CALL && ast.[o + 4] = CK_USER && fuel > 0 then
-            // Fuel-bounded pure function unfolding (1..2 steps) for T3b equational proofs & T4a Product-PHG!
+            // Capture-avoiding fuel-bounded linear function unfolding:
+            // First reduce callee body in a CLOSED environment (subCnt=0, defCnt=0) to exact linear form
+            // `c0 + sum(c_j * p_j)` over its own formal params ONLY, then substitute each caller arg `ex.[aStart+j]`
+            // under the CALLER's `(subParamH, subArgNode, subCnt, defHash, defNode, defCnt)`!
             let fi = ast.[o + 5]
             let fo = SYM_FN_BASE + fi * 8
             let flags = sym.[fo + 6]
@@ -211,24 +214,57 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
             if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && pCnt = aCnt && pCnt <= 8 then
                 let retExpr = pkBodyExprNode ast.[dn * 8 + 5] ast ex
                 if retExpr >= 0 then
-                    let nSubP : int array = Array.zeroCreate 8
-                    let nSubA : int array = Array.zeroCreate 8
+                    let calP : int array = Array.zeroCreate 8
                     let mutable pi = 0
                     while pi < pCnt do
                         let pnt = ast.[ex.[pStart + pi] * 8 + 1]
-                        nSubP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
-                        let rawA = ex.[aStart + pi]
-                        let mutable effA = rawA
-                        if subCnt > 0 && rawA >= 0 && ast.[rawA * 8] = NK_VAR then
-                            let rt = ast.[rawA * 8 + 1]
-                            let rh = pkHashSlice src (tokStart tok rt) (tokLen tok rt)
-                            let mutable si = 0
-                            while si < subCnt do
-                                if subParamH.[si] = rh then effA <- subArgNode.[si]
-                                si <- si + 1
-                        nSubA.[pi] <- effA
+                        calP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
                         pi <- pi + 1
-                    pkAccumLinear retExpr scale src tok ast ex sym st nSubP nSubA pCnt defHash defNode defCnt vHash vCoeff meta (fuel - 1) (depth + 1)
+                    let calVH : int array = Array.zeroCreate PK_MAX_TERMS
+                    let calVC : int array = Array.zeroCreate PK_MAX_TERMS
+                    let calMeta : int array = Array.zeroCreate 4
+                    let emptyArr : int array = Array.zeroCreate 1
+                    calMeta.[0] <- 1
+                    calMeta.[1] <- 0
+                    calMeta.[2] <- 0
+                    pkAccumLinear retExpr 1 src tok ast ex sym st emptyArr emptyArr 0 emptyArr emptyArr 0 calVH calVC calMeta (fuel - 1) (depth + 1)
+                    if calMeta.[0] = 0 then
+                        meta.[0] <- 0
+                    else
+                        // Verify every non-zero variable in callee normal form is one of callee's own formal params!
+                        let mutable allBound = true
+                        let mutable ti = 0
+                        while ti < calMeta.[2] && allBound do
+                            if calVC.[ti] <> 0 then
+                                let mutable matched = false
+                                let mutable pj = 0
+                                while pj < pCnt && not matched do
+                                    if calP.[pj] = calVH.[ti] then matched <- true
+                                    pj <- pj + 1
+                                if not matched then allBound <- false
+                            ti <- ti + 1
+                        if not allBound || pkAbs calMeta.[1] > PK_SAFE_LIM then
+                            meta.[0] <- 0
+                        else
+                            let nConst = meta.[1] + scale * calMeta.[1]
+                            if pkAbs nConst > PK_SAFE_SUM then
+                                meta.[0] <- 0
+                            else
+                                meta.[1] <- nConst
+                                let mutable pj = 0
+                                while pj < pCnt && meta.[0] <> 0 do
+                                    let mutable cSum = 0
+                                    let mutable ki = 0
+                                    while ki < calMeta.[2] do
+                                        if calVH.[ki] = calP.[pj] then cSum <- cSum + calVC.[ki]
+                                        ki <- ki + 1
+                                    if cSum <> 0 then
+                                        if pkAbs cSum > PK_SAFE_LIM then meta.[0] <- 0
+                                        else
+                                            let ns = scale * cSum
+                                            if pkAbs ns > PK_SAFE_LIM then meta.[0] <- 0
+                                            else pkAccumLinear ex.[aStart + pj] ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta (fuel - 1) (depth + 1)
+                                    pj <- pj + 1
                 else
                     meta.[0] <- 0
             else
@@ -256,7 +292,12 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
                 else
                     let ci = findConst src sym st ns nl
                     if ci >= 0 && ast.[o + 4] <> 2 then
-                        meta.[1] <- meta.[1] + scale * sym.[SYM_CONST_BASE + ci * 4 + 2]
+                        let cv = sym.[SYM_CONST_BASE + ci * 4 + 2]
+                        if pkAbs cv > PK_SAFE_LIM then meta.[0] <- 0
+                        else
+                            let nSum = meta.[1] + scale * cv
+                            if pkAbs nSum > PK_SAFE_SUM then meta.[0] <- 0
+                            else meta.[1] <- nSum
                     else
                         pkAddTerm vHash vCoeff meta vh scale
         elif k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME then
@@ -1273,12 +1314,20 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array)
                                 let cnt = fMeta.[0]
                                 let mutable fi = 0
                                 let mutable foundDiv = false
-                                while fi < cnt && not foundDiv do
+                                let mutable knownConst = false
+                                let mutable knownVal = 0
+                                while fi < cnt do
                                     let fo = fi * 8
                                     if fEnv.[fo] = dk && fEnv.[fo + 1] <> 0 && fEnv.[fo + 2] = 0 && fEnv.[fo + 3] <> 0 && fEnv.[fo + 4] = 0 then
                                         foundDiv <- true
+                                    if fEnv.[fo] = bh && fEnv.[fo + 1] <> 0 && fEnv.[fo + 3] <> 0 && fEnv.[fo + 2] = fEnv.[fo + 4] then
+                                        knownConst <- true
+                                        knownVal <- fEnv.[fo + 2]
                                     fi <- fi + 1
-                                if foundDiv then divVerdict <- PK_PROVED
+                                if knownConst then
+                                    divVerdict <- if knownVal <= 0 || (knownVal % blockSpan) = 0 then PK_PROVED else PK_REFUTED
+                                elif foundDiv then
+                                    divVerdict <- PK_PROVED
                     divVerdict
             else
                 PK_UNSETTLED
