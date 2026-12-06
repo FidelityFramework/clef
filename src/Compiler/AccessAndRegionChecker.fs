@@ -182,6 +182,26 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
                             let isMutF = (byte ((n.Header >>> 8) &&& 0xFF) &&& 1uy) <> 0uy
                             let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fTok))
                             mutableFields.[$"{ts.Data0.[pTy]}:{fName}"] <- isMutF
+            | NodeKind.ValDecl when (byte ((n.Header >>> 8) &&& 0xFF) &&& 64uy) <> 0uy && n.Right >= 4 ->
+                let headPat = a.Extra.[n.Left]
+                if headPat >= 0 && headPat < a.NodeCount then
+                    let pn = a.Nodes.[headPat]
+                    let pk = byte (pn.Header &&& 0xFF)
+                    let pfl = byte ((pn.Header >>> 8) &&& 0xFF)
+                    if pk = NodeKind.PatLongIdent && (pfl = 1uy || pfl = 2uy) && pn.Right >= 2 then
+                        let pCnt = pn.Right - 1
+                        let pSt = fnParams.Count
+                        for j = 0 to pCnt - 1 do
+                            let outerP = a.Extra.[pn.Left + 1 + j]
+                            let pLoc = unwrapPatNamedLocal &arenas.[f] outerP
+                            let pG = if pLoc >= 0 then baseId + pLoc else -1
+                            fnParams.Add(pG)
+                            if pG >= 0 && pG < sn then
+                                if hasPatAttr &arenas.[f] outerP "ReadOnly"B then isExplicitReadOnly.[pG] <- true
+                                if hasPatAttr &arenas.[f] outerP "WriteOnly"B then isExplicitWriteOnly.[pG] <- true
+                        fnParamStart.[g] <- pSt
+                        fnParamCount.[g] <- pCnt
+                        fnBodyNode.[g] <- -1
             | NodeKind.Binding ->
                 let isMut = (byte ((n.Header >>> 8) &&& 0xFF) &&& 2uy) <> 0uy
                 if isMut then isMutableBinding.[g] <- true

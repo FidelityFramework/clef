@@ -314,7 +314,7 @@ let relocateSubArena
                     else
                         newL <- shiftNonNeg n.Left nodeDelta
                 elif k = NodeKind.ValDecl then
-                    if (fl &&& 128uy) <> 0uy then
+                    if (fl &&& 192uy) <> 0uy then
                         if n.Left >= 0 then
                             shiftExtraNodeIds n.Left n.Right
                             newL <- n.Left + extraDelta

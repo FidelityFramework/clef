@@ -997,7 +997,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         elif k = NodeKind.SignatureDecl then
                             for j = 0 to n.Right - 1 do linkChild extra.[n.Left + j] j
                         elif k = NodeKind.ValDecl then
-                            if (fl &&& 128uy) <> 0uy then
+                            if (fl &&& 192uy) <> 0uy then
                                 for j = 0 to n.Right - 1 do linkChild extra.[n.Left + j] j
                             else
                                 linkChild n.Left 0
@@ -1133,6 +1133,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         let lastSpan = this.TokSpan(curExtra.[n.Left + n.Right - 1])
                         if isForbiddenWidthType lastSpan then
                             ws.AddDiag(CompilerDiagCode.WidthNamedTypeForbidden, CompilerSeverity.Error, curFileIdx, nodeId, 0)
+                            PrimType.Error
+                        elif spanEq lastSpan "null"B then
+                            ws.AddDiag(CompilerDiagCode.NullLiteralForbidden, CompilerSeverity.Error, curFileIdx, nodeId, 0)
                             PrimType.Error
                         elif isRetiredPtrName lastSpan then
                             ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, nodeId, 0)
@@ -1310,7 +1313,10 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                 | NodeKind.TypeSigParam -> this.ResolveTypeNode(n.Left, depth + 1)
                 | NodeKind.TypeWithConstraints ->
                     if n.Right >= 1 then this.ResolveTypeNode(curExtra.[n.Left], depth + 1) else PrimType.Unknown
-                | NodeKind.TypeHashConstraint | NodeKind.TypeWithNull -> this.ResolveTypeNode(n.Left, depth + 1)
+                | NodeKind.TypeHashConstraint -> this.ResolveTypeNode(n.Left, depth + 1)
+                | NodeKind.TypeWithNull ->
+                    ws.AddDiag(CompilerDiagCode.NullLiteralForbidden, CompilerSeverity.Error, curFileIdx, nodeId, 0)
+                    this.ResolveTypeNode(n.Left, depth + 1)
                 | _ -> PrimType.Unknown
             this.RecordType(nodeId, ty)
 
@@ -1463,7 +1469,12 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     let mSym =
                         if nameTok >= 0 && nameTok < curTokenCount then
                             let t = curTokens.[nameTok]
-                            syms.Add(curFileIdx, t.Start, t.Length, curBase + dId, PrimType.Unit, 0, ownerModSym, SymKind.Module, 0uy)
+                            let span = ReadOnlySpan<byte>(curSource, t.Start, t.Length)
+                            let existing =
+                                if ownerModSym >= 0 then syms.TryFindOwned(ownerModSym, span, SymKind.Module)
+                                else syms.TryFind(span, SymKind.Module)
+                            if existing >= 0 then existing
+                            else syms.Add(curFileIdx, t.Start, t.Length, curBase + dId, PrimType.Unit, 0, ownerModSym, SymKind.Module, 0uy)
                         else ownerModSym
                     if dn.Right > 1 then this.HoistDecls(dn.Left + 1, dn.Right - 1, mSym, -1)
                 | NodeKind.ValDecl ->
@@ -1472,8 +1483,10 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     if nameTok >= 0 && nameTok < curTokenCount then
                         let t = curTokens.[nameTok]
                         let vTy =
-                            if (fl &&& 128uy) <> 0uy && dn.Right >= 1 then
-                                // `extern RetTy Name(p1, p2, ...)`
+                            if (fl &&& 64uy) <> 0uy && dn.Right >= 4 then
+                                // Pre-hoist callable foreign-extern `val`; full param/return types resolved in Pass 2 after all types are hoisted!
+                                ts.FreshVar(0)
+                            elif (fl &&& 128uy) <> 0uy && dn.Right >= 1 then
                                 let retTy = this.ResolveTypeNode(curExtra.[dn.Left], 0)
                                 let mutable fnTy = retTy
                                 for pi = dn.Right - 1 downto 2 do
@@ -1481,7 +1494,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                     fnTy <- ts.MakeFun(pTy, fnTy)
                                 fnTy
                             else
-                                this.ResolveTypeNode(dn.Left, 0)
+                                ts.FreshVar(0)
                         this.RecordType(dId, vTy) |> ignore
                         syms.Add(curFileIdx, t.Start, t.Length, curBase + dId, vTy, 0, ownerModSym, SymKind.Value, 0uy) |> ignore
                 | NodeKind.ExceptionDecl ->
@@ -1514,7 +1527,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 if byte (nn.Header &&& 0xFF) = NodeKind.ExprLongIdent && nn.Right >= 1 then
                                     for seg = 0 to nn.Right - 1 do
                                         let tok = curTokens.[curExtra.[nn.Left + seg]]
-                                        let existing = if modSym >= 0 then syms.TryFindOwned(modSym, ReadOnlySpan<byte>(curSource, tok.Start, tok.Length)) else syms.TryFind(ReadOnlySpan<byte>(curSource, tok.Start, tok.Length), SymKind.Module)
+                                        let segSpan = ReadOnlySpan<byte>(curSource, tok.Start, tok.Length)
+                                        let existing = if modSym >= 0 then syms.TryFindOwned(modSym, segSpan, SymKind.Module) else syms.TryFind(segSpan, SymKind.Module)
                                         if existing >= 0 then modSym <- existing
                                         else modSym <- syms.Add(f, tok.Start, tok.Length, curBase + topId, PrimType.Unit, 0, modSym, SymKind.Module, 0uy)
                             let fbAttrs = if nameId < 0 then curExtra.[tn.Left + 1] else -1
@@ -1554,7 +1568,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     if fl = 2uy then expectedTy // Active pattern
                     elif p.Token >= 0 && p.Token < curTokenCount then
                         let t = curTokens.[p.Token]
-                        if (t.Kind = TokKind.Ident || t.Kind = TokKind.KwBase) && t.Length > 0 then
+                        if t.Kind = TokKind.Ident && t.Length = 4 && spanEq (ReadOnlySpan<byte>(curSource, t.Start, t.Length)) "null"B then
+                            ws.AddDiag(CompilerDiagCode.NullLiteralForbidden, CompilerSeverity.Error, curFileIdx, patId, 0)
+                        elif t.Kind = TokKind.Ident && t.Length > 0 then
                             syms.Add(curFileIdx, t.Start, t.Length, defGid, expectedTy, genLevel, ownerMod, SymKind.Value, fl) |> ignore
                         expectedTy
                     else expectedTy
@@ -1723,6 +1739,33 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         else pn.Token
                     | _ -> -1
 
+    member private this.HasForeignExternAttr(attrsId: int) : bool =
+        if attrsId < 0 || attrsId >= curNodeCount then false
+        else
+            let al = curNodes.[attrsId]
+            if byte (al.Header &&& 0xFF) <> NodeKind.AttributeList then false
+            else
+                let mutable found = false
+                let mutable i = 0
+                while i < al.Right && not found do
+                    let attrId = curExtra.[al.Left + i]
+                    if attrId >= 0 && attrId < curNodeCount then
+                        let an = curNodes.[attrId]
+                        let idNode = an.Left
+                        let tokIdx =
+                            if idNode >= 0 && idNode < curNodeCount then
+                                let idn = curNodes.[idNode]
+                                if byte (idn.Header &&& 0xFF) = NodeKind.ExprLongIdent && idn.Right >= 1 then
+                                    curExtra.[idn.Left + idn.Right - 1]
+                                else idn.Token
+                            else an.Token
+                        if tokIdx >= 0 && tokIdx < curTokenCount then
+                            let sp = this.TokSpan(tokIdx)
+                            if spanEq sp "FidelityExtern"B || spanEq sp "FidelityJsExtern"B then
+                                found <- true
+                    i <- i + 1
+                found
+
     member private this.CheckSingleBinding(bindingId: int, preboundSym: int, ownerMod: int, depth: int) : int =
         if bindingId < 0 || bindingId >= curNodeCount then PrimType.Unit
         else
@@ -1732,6 +1775,10 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                 let headPat = curExtra.[bn.Left]
                 let rhsId = curExtra.[bn.Left + 1]
                 let retTypeId = if bn.Right >= 3 then curExtra.[bn.Left + 2] else -1
+                let rawAttrs = if bn.Right >= 4 then curExtra.[bn.Left + 3] else -1
+                if this.HasForeignExternAttr(rawAttrs) then
+                    // Spec (`ffi-boundary.md` §5.3): foreign-extern attributes on `let` are forbidden; use bodyless `val`!
+                    ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, bindingId, 0)
                 let bFlags = byte ((bn.Header >>> 8) &&& 0xFF)
                 let genLevel = curLevel
                 let mutable bindingTy = PrimType.Unknown
@@ -2238,6 +2285,10 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         if dimId = 0 then baseTy else ts.MakeMeasure(baseTy, dimId)
                     | NodeKind.ExprIdent ->
                         let span = this.TokSpan(n.Token)
+                        if spanEq span "null"B then
+                            ws.AddDiag(CompilerDiagCode.NullLiteralForbidden, CompilerSeverity.Error, curFileIdx, cur, 0)
+                            ts.FreshVar(curLevel)
+                        else
                         let sym = this.LookupUnqualified(span, 255uy)
                         if sym >= 0 then
                             let e = syms.Entries.[sym]
@@ -3276,18 +3327,83 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         else
                             ws.ScratchInts.[baseSp + j] <- -1
                 for j = 0 to d.Right - 1 do
+                    let bId = curExtra.[d.Left + j]
+                    // Also catch anonymous-module leading `[<FidelityExtern>]` placed on first `let` binding!
+                    if j = 0 then
+                        let pG = revWs.Parent.[curBase + declId]
+                        if pG >= 0 && pG < revWs.NodeKind.Length && revWs.NodeKind.[pG] = NodeKind.Module then
+                            let pLoc = revWs.SyntaxOrigin.[pG]
+                            if pLoc >= 0 && pLoc < curNodeCount && curNodes.[pLoc].Right >= 3 && curExtra.[curNodes.[pLoc].Left] < 0 && curExtra.[curNodes.[pLoc].Left + 2] = declId then
+                                if this.HasForeignExternAttr(curExtra.[curNodes.[pLoc].Left + 1]) then
+                                    ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, bId, 0)
                     let preSym = if isRec then ws.ScratchInts.[baseSp + j] else -1
-                    this.CheckSingleBinding(curExtra.[d.Left + j], preSym, ownerModSym, depth + 1) |> ignore
+                    this.CheckSingleBinding(bId, preSym, ownerModSym, depth + 1) |> ignore
                 if isRec && d.Right > 0 then scratchSp <- baseSp
                 this.RecordType(declId, PrimType.Unit) |> ignore
             | NodeKind.DoDecl ->
                 let et = this.CheckExpr(d.Left, depth + 1)
                 this.RecordType(declId, et) |> ignore
+            | NodeKind.ValDecl ->
+                let fl = byte ((d.Header >>> 8) &&& 0xFF)
+                let nameTok = d.Header >>> 16
+                let isCallable = (fl &&& 64uy) <> 0uy && d.Right >= 4
+                let rawAttrs = if isCallable then curExtra.[d.Left + 3] else d.Right
+                let effAttrs =
+                    if rawAttrs >= 0 then rawAttrs
+                    else
+                        let pG = revWs.Parent.[curBase + declId]
+                        if pG >= 0 && pG < revWs.NodeKind.Length && revWs.NodeKind.[pG] = NodeKind.Module then
+                            let pLoc = revWs.SyntaxOrigin.[pG]
+                            if pLoc >= 0 && pLoc < curNodeCount && curNodes.[pLoc].Right >= 3 && curExtra.[curNodes.[pLoc].Left] < 0 && curExtra.[curNodes.[pLoc].Left + 2] = declId then
+                                curExtra.[curNodes.[pLoc].Left + 1]
+                            else -1
+                        else -1
+                // Module-level `val` outside `signature ... end` MUST carry a foreign-extern attribute and MUST NOT be `inline`/`mutable`!
+                if not (this.HasForeignExternAttr(effAttrs)) || (fl &&& 3uy) <> 0uy then
+                    ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, declId, 0)
+                let vTy =
+                    if isCallable then
+                        let headPat = curExtra.[d.Left]
+                        let retTyNode = curExtra.[d.Left + 2]
+                        let retTy = if retTyNode >= 0 then this.ResolveTypeNode(retTyNode, 0) else PrimType.Unit
+                        if headPat >= 0 && headPat < curNodeCount && byte (curNodes.[headPat].Header &&& 0xFF) = NodeKind.PatLongIdent && curNodes.[headPat].Right >= 2 then
+                            let pn = curNodes.[headPat]
+                            let paramCount = pn.Right - 1
+                            let mark = syms.Mark()
+                            let baseSp = scratchSp
+                            ws.EnsureScratch(baseSp + paramCount, baseSp)
+                            scratchSp <- baseSp + paramCount
+                            for pj = 0 to paramCount - 1 do
+                                let pTy = ts.FreshVar(curLevel)
+                                ws.ScratchInts.[baseSp + pj] <- this.CheckPattern(curExtra.[pn.Left + 1 + pj], pTy, -1, curLevel, -1, 0)
+                            let mutable fnTy = retTy
+                            for pj = paramCount - 1 downto 0 do
+                                fnTy <- ts.MakeFun(ws.ScratchInts.[baseSp + pj], fnTy)
+                            scratchSp <- baseSp
+                            syms.PopTo(mark)
+                            this.RecordType(headPat, fnTy) |> ignore
+                            fnTy
+                        else retTy
+                    elif (fl &&& 192uy) = 0uy && d.Left >= 0 then
+                        this.ResolveTypeNode(d.Left, 0)
+                    else
+                        PrimType.Unit
+                this.RecordType(declId, vTy) |> ignore
+                if nameTok >= 0 && nameTok < curTokenCount then
+                    let span = this.TokSpan(nameTok)
+                    let sym =
+                        if ownerModSym >= 0 then syms.TryFindOwned(ownerModSym, span, SymKind.Value)
+                        else syms.TryFind(span, SymKind.Value)
+                    if sym >= 0 then
+                        this.UnifyOrDiag(declId, syms.Entries.[sym].TypeId, vTy, CompilerDiagCode.TypeMismatch)
+                        syms.UpdateType(sym, vTy, 0)
             | NodeKind.NestedModule ->
                 let nameTok = d.Header >>> 16
                 let mSym =
                     if nameTok >= 0 && nameTok < curTokenCount then
-                        this.LookupUnqualified(this.TokSpan(nameTok), SymKind.Module)
+                        let span = this.TokSpan(nameTok)
+                        let owned = if ownerModSym >= 0 then syms.TryFindOwned(ownerModSym, span, SymKind.Module) else -1
+                        if owned >= 0 then owned else this.LookupUnqualified(span, SymKind.Module)
                     else ownerModSym
                 let savedMod = curModSym
                 let savedOpened = ws.OpenedModCount

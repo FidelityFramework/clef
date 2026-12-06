@@ -222,13 +222,17 @@ let settle
                 externByBind.[bg] <- ei
                 fnIsExtern.[bg] <- true
 
-        // Collect function definitions & mutable bindings
+        // Collect function definitions (`Binding` and callable `ValDecl` externs) & mutable bindings
         for g = 0 to sn - 1 do
-            if nk.[g] = NodeKind.Binding then
+            let isCallableVal =
+                nk.[g] = NodeKind.ValDecl &&
+                (let bn0 = arenas.[int nf.[g]].Nodes.[so.[g]]
+                 (byte ((bn0.Header >>> 8) &&& 0xFF) &&& 64uy) <> 0uy && bn0.Right >= 4)
+            if nk.[g] = NodeKind.Binding || isCallableVal then
                 let f = int nf.[g]
                 let a = arenas.[f]
                 let bn = a.Nodes.[so.[g]]
-                let isMut = (byte ((bn.Header >>> 8) &&& 0xFF) &&& 2uy) <> 0uy
+                let isMut = (not isCallableVal) && (byte ((bn.Header >>> 8) &&& 0xFF) &&& 2uy) <> 0uy
                 if isMut then isMutableDef.[g] <- true
                 if bn.Right >= 2 then
                     let baseId = rev.FileNodeBases.[f]
@@ -698,7 +702,7 @@ let settle
                             let sp = a.TokenSpan(fnN.Token)
                             if spanEq sp "Some" || spanEq sp "Ok" || spanEq sp "Error" then
                                 ignore (ufMarkUnknown argG)
-            elif nk.[g] = NodeKind.PatLongIdent && (par.[g] < 0 || nk.[par.[g]] <> NodeKind.Binding) then
+            elif nk.[g] = NodeKind.PatLongIdent && (par.[g] < 0 || (nk.[par.[g]] <> NodeKind.Binding && nk.[par.[g]] <> NodeKind.ValDecl)) then
                 let f = int nf.[g]
                 let a = arenas.[f]
                 let n = a.Nodes.[so.[g]]
@@ -1324,7 +1328,7 @@ let settle
         // Propagate cleared unbounded status & settle PHG Coeffects on every node (including function Binding return types!)
         let unwrapRetTy (g: int) : int =
             let mutable ty = safeFindTy ts nodeTy.[g]
-            if nk.[g] = NodeKind.Binding && fnParamCount.[g] > 0 then
+            if (nk.[g] = NodeKind.Binding || nk.[g] = NodeKind.ValDecl) && fnParamCount.[g] > 0 then
                 for _ = 1 to fnParamCount.[g] do
                     if ty >= 0 && ts.Kinds.[ty] = PhgTypeKind.Fun then
                         ty <- safeFindTy ts ts.Data1.[ty]
@@ -1400,7 +1404,7 @@ let settle
 
         // Mirror each settled parameter PatNamed coeffect onto its outer PatParen/PatTyped/PatAttrib wrapper node!
         for g = 0 to sn - 1 do
-            if nk.[g] = NodeKind.Binding && fnParamCount.[g] > 0 then
+            if (nk.[g] = NodeKind.Binding || nk.[g] = NodeKind.ValDecl) && fnParamCount.[g] > 0 then
                 let f = int nf.[g]
                 let a = arenas.[f]
                 let baseId = rev.FileNodeBases.[f]

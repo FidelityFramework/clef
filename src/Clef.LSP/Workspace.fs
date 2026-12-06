@@ -1385,11 +1385,11 @@ let private intrinsicMembers (modName: string) : (string * string * string)[] =
 
 let private clefKeywords : string[] =
     [| "let"; "rec"; "in"; "fun"; "function"; "match"; "with"
-       "if"; "then"; "elif"; "else"; "type"; "module"; "namespace"
-       "open"; "signature"; "val"; "do"; "for"; "to"; "downto"
+       "if"; "then"; "elif"; "else"; "type"; "module"
+       "open"; "signature"; "val"; "do"; "for"; "to"
        "while"; "mutable"; "of"; "and"; "as"; "when"; "true"; "false"
-       "inline"; "struct"; "private"; "internal"; "public"; "extern"
-       "yield"; "return"; "use"; "lazy"; "eager"; "assert" |]
+       "inline"; "struct"; "private"; "internal"; "public"; "member"; "static"
+       "yield"; "return"; "use"; "lazy"; "eager"; "assert"; "begin"; "end" |]
 
 let private isIdentChar (b: byte) : bool =
     (b >= byte 'a' && b <= byte 'z') ||

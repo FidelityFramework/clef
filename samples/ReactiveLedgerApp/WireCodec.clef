@@ -2,8 +2,7 @@ module ReactiveLedger.WireCodec
 
 // Pure-Clef BAREWire varint + fixed u32 framing + Farscape zlib CRC32 verification
 [<FidelityExtern("z", "crc32", Ret = Uint64)>]
-let c_crc32 ([<Abi(Uint64)>] crc: int) (buf: int array) ([<Abi(Uint32)>] len: int) : int =
-    NativeDefault.zeroed ()
+val c_crc32 ([<Abi(Uint64)>] crc: int) (buf: int array) ([<Abi(Uint32)>] len: int) : int
 
 let writeVarUInt (buf: int array) (offset: int) (value: int) : int =
     let mutable v = value

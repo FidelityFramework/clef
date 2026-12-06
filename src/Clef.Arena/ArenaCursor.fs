@@ -181,7 +181,7 @@ type NodeCursor =
                 if fl = 1uy && n.Left >= 0 then ChildrenCursor(this.Arena, 4uy, n.Left, n.Left + n.Right)
                 else ChildrenCursor(this.Arena, 1uy, n.Left, -1)
             elif k = NodeKind.ValDecl then
-                if (fl &&& 128uy) <> 0uy && n.Left >= 0 then ChildrenCursor(this.Arena, 4uy, n.Left, n.Left + n.Right)
+                if (fl &&& 192uy) <> 0uy && n.Left >= 0 then ChildrenCursor(this.Arena, 4uy, n.Left, n.Left + n.Right)
                 else ChildrenCursor(this.Arena, 3uy, n.Left, n.Right)
             elif k = NodeKind.PatConst then
                 if fl = 0uy && n.Right >= 0 then ChildrenCursor(this.Arena, 2uy, -1, n.Right)

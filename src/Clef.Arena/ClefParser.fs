@@ -17,7 +17,7 @@ let inline private isAccessMod (k: byte) =
 
 [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
 let inline private isIdentOrKwAsMember (k: byte) =
-    k = TokKind.Ident || k = TokKind.KwGlobal || k = TokKind.KwDefault || k = TokKind.KwBase || k = TokKind.KwNew
+    k = TokKind.Ident
 
 /// Tokens that can never start an expression (delimiters/keywords that terminate an expression or block).
 [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
@@ -29,14 +29,12 @@ let inline private isExprTerminator (k: byte) =
     k = TokKind.Comma || k = TokKind.Colon || k = TokKind.Semicolon || k = TokKind.SemicolonSemi ||
     k = TokKind.KwThen || k = TokKind.KwElse || k = TokKind.KwElif ||
     k = TokKind.KwWith || k = TokKind.KwFinally || k = TokKind.KwIn ||
-    k = TokKind.KwDone || k = TokKind.KwEnd || k = TokKind.KwTo || k = TokKind.KwDownto ||
+    k = TokKind.KwEnd || k = TokKind.KwTo ||
     k = TokKind.KwWhen || k = TokKind.RArrow || k = TokKind.Bar ||
     k = TokKind.KwAnd || k = TokKind.KwAndBang ||
-    k = TokKind.KwMember || k = TokKind.KwStatic || k = TokKind.KwAbstract ||
-    k = TokKind.KwOverride || k = TokKind.KwDefault || k = TokKind.KwInterface ||
-    k = TokKind.KwInherit || k = TokKind.KwVal || k = TokKind.KwType ||
-    k = TokKind.KwOpen || k = TokKind.KwModule || k = TokKind.KwNamespace ||
-    k = TokKind.KwException
+    k = TokKind.KwMember || k = TokKind.KwStatic ||
+    k = TokKind.KwVal || k = TokKind.KwType ||
+    k = TokKind.KwOpen || k = TokKind.KwModule
 
 /// 256-entry lookup table for `EmitInfixChainSimd` lookahead `k2`:
 ///   0uy = safe delimiter / operator (may stay in flat SIMD infix chain)
@@ -49,7 +47,7 @@ let private infixLeafStopTable : byte[] =
         TokKind.Dot
         TokKind.Ident; TokKind.Int; TokKind.Float; TokKind.Char; TokKind.String
         TokKind.ByteArray; TokKind.InterpStart; TokKind.InterpFull; TokKind.KeywordString
-        TokKind.KwTrue; TokKind.KwFalse; TokKind.KwNull; TokKind.KwBase; TokKind.KwGlobal
+        TokKind.KwTrue; TokKind.KwFalse
         TokKind.LParen; TokKind.LBrack; TokKind.LBrackBar; TokKind.LBrace; TokKind.LBraceBar
         TokKind.LQuoteTyped; TokKind.LQuoteRaw; TokKind.KwBegin; TokKind.KwStruct
         TokKind.OpPrefix; TokKind.Underscore |] do
@@ -66,7 +64,7 @@ let inline private canStartAppArg (st: ParserState) : bool =
     match k with
     | TokKind.Ident | TokKind.Int | TokKind.Float | TokKind.Char | TokKind.String
     | TokKind.ByteArray | TokKind.InterpStart | TokKind.InterpFull | TokKind.KeywordString
-    | TokKind.KwTrue | TokKind.KwFalse | TokKind.KwNull | TokKind.KwBase | TokKind.KwGlobal
+    | TokKind.KwTrue | TokKind.KwFalse
     | TokKind.LParen | TokKind.LBrack | TokKind.LBrackBar | TokKind.LBrace | TokKind.LBraceBar
     | TokKind.LQuoteTyped | TokKind.LQuoteRaw | TokKind.KwBegin | TokKind.KwStruct
     | TokKind.OpPrefix | TokKind.Underscore -> true
@@ -88,7 +86,7 @@ let inline private isSameOrDedent (st: ParserState) (col: int) : bool =
 
 /// Parse a dotted LongIdent: `A.B.C` (emitting `ExprIdent` for 1 segment or `ExprLongIdent` / N-ary for >1).
 let private parseLongIdentTokens (st: ParserState) (mark: int) : int =
-    if st.CurKind() = TokKind.Ident || st.CurKind() = TokKind.KwGlobal then
+    if st.CurKind() = TokKind.Ident then
         let first = st.Advance()
         st.PushScratch(first)
         while st.CurKind() = TokKind.Dot && st.PeekKind(1) = TokKind.Ident do
@@ -100,7 +98,7 @@ let private parseLongIdentTokens (st: ParserState) (mark: int) : int =
 
 let private parseLongIdentParts (st: ParserState) : int =
     let mark = st.MarkScratch()
-    if st.CurKind() = TokKind.Ident || st.CurKind() = TokKind.KwGlobal then
+    if st.CurKind() = TokKind.Ident then
         st.PushScratch(st.Advance())
         while st.CurKind() = TokKind.Dot && st.PeekKind(1) = TokKind.Ident do
             st.Advance() |> ignore
@@ -137,7 +135,7 @@ let rec private parseAttributes (st: ParserState) : int =
                    st.PeekKind(1) = TokKind.Colon then
                     st.Advance() |> ignore
                     st.Advance() |> ignore
-                if st.CurKind() <> TokKind.Ident && st.CurKind() <> TokKind.KwGlobal then
+                if st.CurKind() <> TokKind.Ident then
                     st.MarkError()
                 let idMark = parseLongIdentParts st
                 let idNode = st.EmitNary(NodeKind.ExprLongIdent, 0uy, 0, attrTok, idMark)
@@ -183,7 +181,7 @@ and private parseMeasureAtom (st: ParserState) : int =
         let inner = parseMeasureExpr st
         if st.CurKind() = TokKind.RParen then st.Advance() |> ignore else st.MarkError()
         st.EmitUnary(NodeKind.TypeParen, t, inner)
-    elif k = TokKind.Ident || k = TokKind.KwGlobal then
+    elif k = TokKind.Ident then
         let tok = st.Pos
         let mark = parseLongIdentParts st
         let baseNode = st.EmitNary(NodeKind.TypeLongIdent, 0uy, 0, tok, mark)
@@ -252,16 +250,12 @@ and private parseTypeAtom (st: ParserState) : int =
             let t = st.Advance()
             let inner = parseTypeAtom st
             st.EmitUnary(NodeKind.TypeHashConstraint, t, inner)
-        | TokKind.Int | TokKind.String | TokKind.KwTrue | TokKind.KwFalse | TokKind.KwNull ->
+        | TokKind.Int | TokKind.String | TokKind.KwTrue | TokKind.KwFalse ->
             st.EmitLeaf(NodeKind.TypeStaticConst, st.Advance())
         | TokKind.Minus when st.PeekKind(1) = TokKind.Int ->
             let t = st.Advance()
             let n = st.Advance()
             st.Emit(NodeKind.TypeStaticConst, 1uy, 0, t, n, -1)
-        | TokKind.KwConst ->
-            let t = st.Advance()
-            let e = parseAtomicExpr st -1
-            st.EmitUnary(NodeKind.TypeStaticConst, t, e)
         | TokKind.KwStruct when st.PeekKind(1) = TokKind.LParen || st.PeekKind(1) = TokKind.LBraceBar ->
             let sTok = st.Advance()
             if st.CurKind() = TokKind.LParen then
@@ -287,7 +281,7 @@ and private parseTypeAtom (st: ParserState) : int =
                         st.PushScratch(parseType st)
                     if st.CurKind() = TokKind.RParen then st.Advance() |> ignore else st.MarkError()
                     let argsNode = st.EmitNary(NodeKind.TypeParen, 1uy, 0, openTok, mark)
-                    if st.CurKind() = TokKind.Ident || st.CurKind() = TokKind.KwGlobal then
+                    if st.CurKind() = TokKind.Ident then
                         let idTok = st.Pos
                         let idMark = parseLongIdentParts st
                         let head = st.EmitNary(NodeKind.TypeLongIdent, 0uy, 0, idTok, idMark)
@@ -300,7 +294,7 @@ and private parseTypeAtom (st: ParserState) : int =
                 else
                     if st.CurKind() = TokKind.RParen then st.Advance() |> ignore else st.MarkError()
                     st.EmitUnary(NodeKind.TypeParen, openTok, first)
-        | TokKind.Ident | TokKind.KwGlobal | TokKind.KwBase ->
+        | TokKind.Ident ->
             let tok = st.Pos
             // Check signature parameter `name: Type` or `?name: Type`
             let idMark = parseLongIdentParts st
@@ -333,7 +327,7 @@ and private parseTypeAtom (st: ParserState) : int =
                 rank <- rank + 1
             if st.CurKind() = TokKind.RBrack then st.Advance() |> ignore else st.MarkError()
             node <- st.Emit(NodeKind.TypeArray, byte rank, 0, bTok, node, -1)
-        elif (pk = TokKind.Ident || pk = TokKind.KwGlobal) && not (st.HasNewlineBefore()) then
+        elif pk = TokKind.Ident && not (st.HasNewlineBefore()) then
             // Postfix type application like `int list`, `string option`, `'a seq`
             // Do NOT consume if followed by `:` (named parameter/field)
             if st.PeekKind(1) = TokKind.Colon then
@@ -369,7 +363,7 @@ and private parseTypeAtom (st: ParserState) : int =
             let op = st.Advance()
             let rhs = parseTypeAtom st
             node <- st.EmitBinary(NodeKind.TypeMeasureDivide, op, node, rhs)
-        elif pk = TokKind.Bar && st.PeekKind(1) = TokKind.KwNull then
+        elif pk = TokKind.Bar && st.PeekKind(1) = TokKind.Ident && st.TokEquals(st.Pos + 1, "null"B) then
             let bTok = st.Advance()
             st.Advance() |> ignore
             node <- st.EmitUnary(NodeKind.TypeWithNull, bTok, node)
@@ -467,14 +461,9 @@ and private parseTypeConstraint (st: ParserState) : int =
                     elif st.CurKind() = TokKind.RParen then depth <- depth - 1
                     st.Advance() |> ignore
                 st.EmitLeaf(NodeKind.TypeConstraint, p)
-            elif st.CurKind() = TokKind.KwStruct || st.CurKind() = TokKind.KwNull || st.CurKind() = TokKind.KwDelegate then
+            elif st.CurKind() = TokKind.KwStruct then
                 let k = st.Advance()
-                if st.CurKind() = TokKind.KwOf then
-                    st.Advance() |> ignore
-                    let dt = parseType st
-                    st.EmitUnary(NodeKind.TypeConstraint, k, dt)
-                else
-                    st.EmitLeaf(NodeKind.TypeConstraint, k)
+                st.EmitLeaf(NodeKind.TypeConstraint, k)
             elif st.CurKind() = TokKind.Ident && (st.TokEquals(st.Pos, "not"B) && st.PeekKind(1) = TokKind.KwStruct) then
                 let n = st.Advance()
                 st.Advance() |> ignore
@@ -602,7 +591,7 @@ and private parseAtomicPat (st: ParserState) : int =
             let mark = st.MarkScratch()
             while st.CurKind() <> TokKind.RBrace && st.CurKind() <> TokKind.Eof do
                 let fTok = st.Pos
-                if st.CurKind() <> TokKind.Ident && st.CurKind() <> TokKind.KwGlobal then
+                if st.CurKind() <> TokKind.Ident then
                     st.MarkError()
                 let idMark = parseLongIdentParts st
                 let idNode = st.EmitNary(NodeKind.ExprLongIdent, 0uy, 0, fTok, idMark)
@@ -614,7 +603,7 @@ and private parseAtomicPat (st: ParserState) : int =
                 if st.Pos = fTok then st.MarkError(); st.Advance() |> ignore
             if st.CurKind() = TokKind.RBrace then st.Advance() |> ignore else st.MarkError()
             st.EmitNary(NodeKind.PatRecord, 0uy, 0, openTok, mark)
-        | TokKind.Ident | TokKind.KwGlobal | TokKind.KwBase ->
+        | TokKind.Ident ->
             let tok = st.Pos
             if st.PeekKind(1) = TokKind.Dot && st.PeekKind(2) = TokKind.Ident then
                 let idMark = parseLongIdentParts st
@@ -647,7 +636,7 @@ and private canStartPatArg (st: ParserState) : bool =
     match st.CurKind() with
     | TokKind.Ident | TokKind.Underscore | TokKind.LParen | TokKind.LBrack | TokKind.LBrackBar
     | TokKind.LBrace | TokKind.Int | TokKind.Float | TokKind.Char | TokKind.String | TokKind.ByteArray
-    | TokKind.KwTrue | TokKind.KwFalse | TokKind.KwNull | TokKind.KwStruct | TokKind.QMark
+    | TokKind.KwTrue | TokKind.KwFalse | TokKind.KwStruct | TokKind.QMark
     | TokKind.LBrackLess -> true
     | TokKind.Minus -> st.PeekKind(1) = TokKind.Int || st.PeekKind(1) = TokKind.Float
     | _ -> false
@@ -828,12 +817,6 @@ and private parseAtomicExpr (st: ParserState) (minCol: int) : int =
                 st.EmitNary(NodeKind.ExprLongIdent, 0uy, 0, id, mark)
             else
                 st.EmitLeaf(NodeKind.ExprIdent, id)
-        | TokKind.KwGlobal when st.PeekKind(1) = TokKind.Dot ->
-            let tok = st.Pos
-            let mark = parseLongIdentParts st
-            st.EmitNary(NodeKind.ExprLongIdent, 0uy, 0, tok, mark)
-        | TokKind.KwBase ->
-            st.EmitLeaf(NodeKind.ExprIdent, st.Advance())
         | TokKind.Underscore ->
             let uTok = st.Advance()
             if st.CurKind() = TokKind.Dot && st.PeekKind(1) = TokKind.Ident then
@@ -948,7 +931,7 @@ and private parsePostfix (st: ParserState) (initial: int) (minCol: int) : int =
                 // Indexed get: `x.[i]` or `x.[a..b]`
                 let idx = parseIndexExpr st
                 node <- st.EmitBinary(NodeKind.ExprIndexGet, dotTok, node, idx)
-            elif st.CurKind() = TokKind.Ident || st.CurKind() = TokKind.KwEnd || st.CurKind() = TokKind.KwDefault then
+            elif st.CurKind() = TokKind.Ident || st.CurKind() = TokKind.KwEnd then
                 let prop = st.Advance()
                 node <- st.EmitBinary(NodeKind.ExprDotGet, dotTok, node, prop)
             else
@@ -1169,20 +1152,6 @@ and private parseBraceExpr (st: ParserState) : int =
     if st.CurKind() = TokKind.RBrace then
         st.Advance() |> ignore
         st.EmitNary(NodeKind.ExprRecord, 0uy, 0, openTok, st.MarkScratch())
-    elif st.CurKind() = TokKind.KwNew then
-        // Object expression `{ new T(args) with member ... interface ... }`
-        st.Advance() |> ignore
-        let ty = parseType st
-        let args = if st.CurKind() = TokKind.LParen then parseAtomicExpr st -1 else -1
-        let mark = st.MarkScratch()
-        st.PushScratch(ty); st.PushScratch(args)
-        if st.CurKind() = TokKind.KwWith then st.Advance() |> ignore
-        while st.CurKind() <> TokKind.RBrace && st.CurKind() <> TokKind.Eof do
-            let before = st.Pos
-            st.PushScratch(parseMemberDefn st -1)
-            if st.Pos = before then st.MarkError(); st.Advance() |> ignore
-        if st.CurKind() = TokKind.RBrace then st.Advance() |> ignore else st.MarkError()
-        st.EmitNary(NodeKind.ExprObjExpr, 0uy, 0, openTok, mark)
     elif st.CurKind() = TokKind.KwFor || st.CurKind() = TokKind.KwWhile || st.CurKind() = TokKind.KwLet ||
          st.CurKind() = TokKind.KwLetBang || st.CurKind() = TokKind.KwUse || st.CurKind() = TokKind.KwUseBang ||
          st.CurKind() = TokKind.KwYield || st.CurKind() = TokKind.KwYieldBang || st.CurKind() = TokKind.KwReturn ||
@@ -1223,7 +1192,7 @@ and private parseBraceExpr (st: ParserState) : int =
             while st.CurKind() <> TokKind.RBrace && st.CurKind() <> TokKind.Eof do
                 let before = st.Pos
                 let fTok = st.Pos
-                if st.CurKind() <> TokKind.Ident && st.CurKind() <> TokKind.KwGlobal then
+                if st.CurKind() <> TokKind.Ident then
                     st.MarkError()
                 let idMark = parseLongIdentParts st
                 let idNode = st.EmitNary(NodeKind.ExprLongIdent, 0uy, 0, fTok, idMark)
@@ -1246,7 +1215,7 @@ and private parseBraceExpr (st: ParserState) : int =
 /// Function application with **proved 256-bit SIMD fast path** for flat identifier chains!
 and private parseAppExpr (st: ParserState) (minCol: int) : int =
     let k = st.CurKind()
-    // Prefix keyword expressions that bind at application level: `assert`, `lazy`, `eager`, `new`, `upcast`, `downcast`, `fixed`
+    // Prefix keyword expressions that bind at application level: `assert`, `lazy`, `eager`
     if k = TokKind.KwAssert then
         let t = st.Advance()
         st.EmitUnary(NodeKind.ExprAssert, t, parseAppExpr st minCol)
@@ -1256,20 +1225,6 @@ and private parseAppExpr (st: ParserState) (minCol: int) : int =
     elif k = TokKind.KwEager then
         let t = st.Advance()
         st.EmitUnary(NodeKind.ExprEager, t, parseAppExpr st minCol)
-    elif k = TokKind.KwUpcast then
-        let t = st.Advance()
-        st.EmitUnary(NodeKind.ExprInferredUpcast, t, parseAppExpr st minCol)
-    elif k = TokKind.KwDowncast then
-        let t = st.Advance()
-        st.EmitUnary(NodeKind.ExprInferredDowncast, t, parseAppExpr st minCol)
-    elif k = TokKind.KwFixed then
-        let t = st.Advance()
-        st.EmitUnary(NodeKind.ExprFixed, t, parseAppExpr st minCol)
-    elif k = TokKind.KwNew then
-        let t = st.Advance()
-        let ty = parseTypeAtom st
-        let arg = parseAtomicExpr st minCol
-        st.EmitBinary(NodeKind.ExprNew, t, ty, arg)
     elif k = TokKind.Minus || k = TokKind.Plus then
         // Unary `-f x` applies to the whole application `-(f x)`
         let op = st.Advance()
@@ -1578,23 +1533,19 @@ and private parseTryExpr (st: ParserState) (minCol: int) : int =
 and private parseForExpr (st: ParserState) (minCol: int) : int =
     let fTok = st.Advance()
     let fCol = st.TokCol(fTok)
-    // Distinguish `for i = a to/downto b do body` vs `for pat in src do/-> body`
+    // Distinguish `for i = a to b do body` vs `for pat in src do/-> body`
     if st.CurKind() = TokKind.Ident && st.PeekKind(1) = TokKind.Equals then
         let id = st.Advance()
         st.Advance() |> ignore // '='
         let startE = parseExpr st -1
-        let isDown =
-            if st.CurKind() = TokKind.KwDownto then st.Advance() |> ignore; 1uy
-            elif st.CurKind() = TokKind.KwTo then st.Advance() |> ignore; 0uy
-            else st.MarkError(); 0uy
+        if st.CurKind() = TokKind.KwTo then st.Advance() |> ignore else st.MarkError()
         let endE = parseExpr st -1
         if st.CurKind() = TokKind.KwDo || st.CurKind() = TokKind.RArrow then st.Advance() |> ignore else st.MarkError()
         let bodyCol = if st.HasNewlineBefore() then st.CurCol() else fCol + 1
         let body = parseSeqExpr st bodyCol true
-        if st.CurKind() = TokKind.KwDone then st.Advance() |> ignore
         let mark = st.MarkScratch()
         st.PushScratch(id); st.PushScratch(startE); st.PushScratch(endE); st.PushScratch(body)
-        st.EmitNary(NodeKind.ExprFor, isDown, 0, fTok, mark)
+        st.EmitNary(NodeKind.ExprFor, 0uy, 0, fTok, mark)
     else
         let pat = parsePat st
         if st.CurKind() = TokKind.KwIn then st.Advance() |> ignore else st.MarkError()
@@ -1605,7 +1556,6 @@ and private parseForExpr (st: ParserState) (minCol: int) : int =
             else st.MarkError(); 0uy
         let bodyCol = if st.HasNewlineBefore() then st.CurCol() else fCol + 1
         let body = parseSeqExpr st bodyCol true
-        if st.CurKind() = TokKind.KwDone then st.Advance() |> ignore
         let mark = st.MarkScratch()
         st.PushScratch(pat); st.PushScratch(srcE); st.PushScratch(body)
         st.EmitNary(NodeKind.ExprForEach, isArrow, 0, fTok, mark)
@@ -1617,7 +1567,6 @@ and private parseWhileExpr (st: ParserState) (minCol: int) (isBang: bool) : int 
     if st.CurKind() = TokKind.KwDo then st.Advance() |> ignore else st.MarkError()
     let bodyCol = if st.HasNewlineBefore() then st.CurCol() else wCol + 1
     let body = parseSeqExpr st bodyCol true
-    if st.CurKind() = TokKind.KwDone then st.Advance() |> ignore
     st.EmitBinary((if isBang then NodeKind.ExprWhileBang else NodeKind.ExprWhile), wTok, cond, body)
 
 /// Parse a single `let`/`use`/`let!`/`use!` binding (used both at module level and inside expressions).
@@ -1744,57 +1693,20 @@ and private parseMemberDefn (st: ParserState) (minCol: int) : int =
     let attrs = parseAttributes st
     let mTok = st.Pos
     let k = st.CurKind()
-    if k = TokKind.KwStatic || k = TokKind.KwMember || k = TokKind.KwOverride || k = TokKind.KwDefault then
+    if k = TokKind.KwStatic || k = TokKind.KwMember then
         let isStatic = if k = TokKind.KwStatic then st.Advance() |> ignore; 1uy else 0uy
-        if st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwOverride || st.CurKind() = TokKind.KwDefault then
+        if st.CurKind() = TokKind.KwMember then
             st.Advance() |> ignore
-        if st.CurKind() = TokKind.KwVal then
-            // Auto-property `member val X = expr [with get, set]`
+        let b = parseSingleBinding st (st.TokCol(mTok)) attrs
+        // Optional `with get () = ... and set v = ...`
+        if st.CurKind() = TokKind.KwWith then
             st.Advance() |> ignore
-            let b = parseSingleBinding st (st.TokCol(mTok)) attrs
-            if st.CurKind() = TokKind.KwWith then
-                st.Advance() |> ignore
-                while st.CurKind() = TokKind.Ident || st.CurKind() = TokKind.Comma do st.Advance() |> ignore
-            st.Emit(NodeKind.MemberAutoProp, isStatic, 0, mTok, b, -1)
+            let mCol = st.TokCol(mTok)
+            let g = parseSingleBinding st mCol -1
+            let s = if st.CurKind() = TokKind.KwAnd then st.Advance() |> ignore; parseSingleBinding st mCol -1 else -1
+            st.Emit(NodeKind.MemberGetSet, isStatic, b, mTok, g, s)
         else
-            let b = parseSingleBinding st (st.TokCol(mTok)) attrs
-            // Optional `with get () = ... and set v = ...`
-            if st.CurKind() = TokKind.KwWith then
-                st.Advance() |> ignore
-                let mCol = st.TokCol(mTok)
-                let g = parseSingleBinding st mCol -1
-                let s = if st.CurKind() = TokKind.KwAnd then st.Advance() |> ignore; parseSingleBinding st mCol -1 else -1
-                st.Emit(NodeKind.MemberGetSet, isStatic, b, mTok, g, s)
-            else
-                st.Emit(NodeKind.MemberDefn, isStatic, 0, mTok, b, -1)
-    elif k = TokKind.KwAbstract then
-        st.Advance() |> ignore
-        if st.CurKind() = TokKind.KwMember then st.Advance() |> ignore
-        let acc = parseAccess st
-        let name = if st.CurKind() = TokKind.Ident then st.Advance() else st.Pos
-        if st.CurKind() = TokKind.Colon then st.Advance() |> ignore
-        let ty = parseType st
-        if st.CurKind() = TokKind.KwWith then
-            st.Advance() |> ignore
-            while st.CurKind() = TokKind.Ident || st.CurKind() = TokKind.Comma do st.Advance() |> ignore
-        st.Emit(NodeKind.MemberAbstract, acc, name, mTok, ty, attrs)
-    elif k = TokKind.KwInherit then
-        st.Advance() |> ignore
-        let ty = parseType st
-        let arg = if st.CurKind() = TokKind.LParen then parseAtomicExpr st -1 else -1
-        st.EmitBinary(NodeKind.MemberInherit, mTok, ty, arg)
-    elif k = TokKind.KwInterface then
-        st.Advance() |> ignore
-        let ty = parseType st
-        let mark = st.MarkScratch()
-        st.PushScratch(ty)
-        if st.CurKind() = TokKind.KwWith then
-            st.Advance() |> ignore
-            let iCol = st.TokCol(mTok)
-            while st.CurKind() <> TokKind.Eof && st.CurKind() <> TokKind.RBrace && st.CurKind() <> TokKind.KwEnd &&
-                  (not (st.HasNewlineBefore()) || st.CurCol() > iCol) do
-                st.PushScratch(parseMemberDefn st (iCol + 1))
-        st.EmitNary(NodeKind.MemberInterface, 0uy, 0, mTok, mark)
+            st.Emit(NodeKind.MemberDefn, isStatic, 0, mTok, b, -1)
     elif k = TokKind.KwVal then
         st.Advance() |> ignore
         let mutF = if st.CurKind() = TokKind.KwMutable then st.Advance() |> ignore; 1uy else 0uy
@@ -1812,9 +1724,6 @@ and private parseMemberDefn (st: ParserState) (minCol: int) : int =
         st.Advance() |> ignore
         let e = parseSeqExpr st (st.TokCol(mTok) + 1) true
         st.EmitUnary(NodeKind.MemberLet, mTok, e)
-    elif k = TokKind.KwNew then
-        let b = parseSingleBinding st (st.TokCol(mTok)) attrs
-        st.EmitUnary(NodeKind.MemberCtor, mTok, b)
     elif k = TokKind.KwOpen then
         st.Advance() |> ignore
         let idMark = parseLongIdentParts st
@@ -1914,29 +1823,21 @@ and private parseTypeDefn (st: ParserState) (typeCol: int) (attrs: int) : int =
                             st.PushScratch(st.Emit(NodeKind.UnionCase, 0uy, cName, cTok, -1, cAttrs))
                 if hasEnum && hasUnion then st.MarkError()
                 st.EmitNary((if hasEnum then NodeKind.ReprEnum else NodeKind.ReprUnion), 0uy, 0, reprTok, cMark)
-            elif rk = TokKind.KwClass || rk = TokKind.KwStruct ||
-                 (rk = TokKind.KwInterface && ctorPat < 0 && st.PeekKind(1) <> TokKind.Ident && st.PeekKind(1) <> TokKind.KwGlobal) then
+            elif rk = TokKind.KwStruct then
                 let kindTok = st.Advance()
                 let mMark = st.MarkScratch()
                 while st.CurKind() <> TokKind.KwEnd && st.CurKind() <> TokKind.Eof do
                     st.PushScratch(parseMemberDefn st -1)
                 if st.CurKind() = TokKind.KwEnd then st.Advance() |> ignore else st.MarkError()
                 st.EmitNary(NodeKind.ReprObjectModel, 0uy, 0, kindTok, mMark)
-            elif rk = TokKind.KwDelegate then
-                let dTok = st.Advance()
-                if st.CurKind() = TokKind.KwOf then st.Advance() |> ignore
-                let ty = parseType st
-                st.EmitUnary(NodeKind.ReprDelegate, dTok, ty)
-            elif rk = TokKind.KwInherit || rk = TokKind.KwMember || rk = TokKind.KwStatic ||
-                 rk = TokKind.KwAbstract || rk = TokKind.KwVal || rk = TokKind.KwLet || rk = TokKind.KwDo ||
-                 rk = TokKind.KwInterface || rk = TokKind.KwOverride || rk = TokKind.KwDefault ||
+            elif rk = TokKind.KwMember || rk = TokKind.KwStatic ||
+                 rk = TokKind.KwVal || rk = TokKind.KwLet || rk = TokKind.KwDo ||
                  rk = TokKind.LBrackLess then
                 let mMark = st.MarkScratch()
                 while st.CurKind() <> TokKind.Eof && (not (st.HasNewlineBefore()) || st.CurCol() >= rCol) &&
-                      (st.CurKind() = TokKind.KwInherit || st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwStatic ||
-                       st.CurKind() = TokKind.KwAbstract || st.CurKind() = TokKind.KwVal || st.CurKind() = TokKind.KwLet ||
-                       st.CurKind() = TokKind.KwDo || st.CurKind() = TokKind.KwInterface || st.CurKind() = TokKind.KwOverride ||
-                       st.CurKind() = TokKind.KwDefault || st.CurKind() = TokKind.LBrackLess) do
+                      (st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwStatic ||
+                       st.CurKind() = TokKind.KwVal || st.CurKind() = TokKind.KwLet ||
+                       st.CurKind() = TokKind.KwDo || st.CurKind() = TokKind.LBrackLess) do
                     let before = st.Pos
                     st.PushScratch(parseMemberDefn st rCol)
                     if st.Pos = before then st.MarkError(); st.Advance() |> ignore
@@ -1954,22 +1855,19 @@ and private parseTypeDefn (st: ParserState) (typeCol: int) (attrs: int) : int =
             let wTok = st.Advance()
             let mMark = st.MarkScratch()
             while st.CurKind() <> TokKind.Eof && (not (st.HasNewlineBefore()) || st.CurCol() > typeCol) &&
-                  (st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwStatic || st.CurKind() = TokKind.KwOverride ||
-                   st.CurKind() = TokKind.KwDefault || st.CurKind() = TokKind.KwInterface || st.CurKind() = TokKind.KwAbstract ||
+                  (st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwStatic ||
                    st.CurKind() = TokKind.LBrackLess) do
                 let before = st.Pos
                 st.PushScratch(parseMemberDefn st (typeCol + 1))
                 if st.Pos = before then st.MarkError(); st.Advance() |> ignore
             st.EmitNary(NodeKind.ReprObjectModel, 2uy, 0, wTok, mMark)
         elif st.HasNewlineBefore() && st.CurCol() > typeCol &&
-             (st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwStatic || st.CurKind() = TokKind.KwOverride ||
-              st.CurKind() = TokKind.KwDefault || st.CurKind() = TokKind.KwInterface || st.CurKind() = TokKind.KwAbstract ||
+             (st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwStatic ||
               st.CurKind() = TokKind.LBrackLess) then
             let wTok = st.Pos
             let mMark = st.MarkScratch()
             while st.CurKind() <> TokKind.Eof && (not (st.HasNewlineBefore()) || st.CurCol() > typeCol) &&
-                  (st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwStatic || st.CurKind() = TokKind.KwOverride ||
-                   st.CurKind() = TokKind.KwDefault || st.CurKind() = TokKind.KwInterface || st.CurKind() = TokKind.KwAbstract ||
+                  (st.CurKind() = TokKind.KwMember || st.CurKind() = TokKind.KwStatic ||
                    st.CurKind() = TokKind.LBrackLess) do
                 let before = st.Pos
                 st.PushScratch(parseMemberDefn st (typeCol + 1))
@@ -2029,31 +1927,10 @@ and private parseModuleDecl (st: ParserState) (declCol: int) : int =
         let acc = parseAccess st
         let nameTok = if st.CurKind() = TokKind.Ident then st.Advance() else st.MarkError(); st.Pos
         if st.CurKind() = TokKind.Equals || st.CurKind() = TokKind.Colon then
-            let sep = st.Advance()
-            if st.Tokens.[sep].Kind = TokKind.Colon && st.CurKind() = TokKind.KwSig then
-                // Signature nested module: `module Nested = sig ... end` or `module Nested : sig ... end`
-                st.Advance() |> ignore
-                let mark = st.MarkScratch()
-                st.PushScratch(attrs)
-                while st.CurKind() <> TokKind.KwEnd && st.CurKind() <> TokKind.Eof do
-                    let before = st.Pos
-                    st.PushScratch(parseModuleDecl st (st.CurCol()))
-                    if st.Pos = before then st.MarkError(); st.Advance() |> ignore
-                if st.CurKind() = TokKind.KwEnd then st.Advance() |> ignore else st.MarkError()
-                st.EmitNary(NodeKind.SigNestedModule, isRec ||| (acc <<< 1), nameTok, mTok, mark)
-            elif st.CurKind() = TokKind.KwSig then
-                st.Advance() |> ignore
-                let mark = st.MarkScratch()
-                st.PushScratch(attrs)
-                while st.CurKind() <> TokKind.KwEnd && st.CurKind() <> TokKind.Eof do
-                    let before = st.Pos
-                    st.PushScratch(parseModuleDecl st (st.CurCol()))
-                    if st.Pos = before then st.MarkError(); st.Advance() |> ignore
-                if st.CurKind() = TokKind.KwEnd then st.Advance() |> ignore else st.MarkError()
-                st.EmitNary(NodeKind.SigNestedModule, isRec ||| (acc <<< 1), nameTok, mTok, mark)
+            st.Advance() |> ignore
             // Distinguish `module Alias = A.B` (same line, dotted ident, no nested decl) vs `module Nested =\n    ...`
-            elif not (st.HasNewlineBefore()) && (st.CurKind() = TokKind.Ident || st.CurKind() = TokKind.KwGlobal) &&
-                 (st.PeekKind(1) = TokKind.Dot || st.PeekKind(1) = TokKind.Eof || (st.Pos + 1 < st.TokenCount && (st.Tokens.[st.Pos + 1].Flags &&& TokFlags.NewlineBefore) <> 0uy)) then
+            if not (st.HasNewlineBefore()) && st.CurKind() = TokKind.Ident &&
+               (st.PeekKind(1) = TokKind.Dot || st.PeekKind(1) = TokKind.Eof || (st.Pos + 1 < st.TokenCount && (st.Tokens.[st.Pos + 1].Flags &&& TokFlags.NewlineBefore) <> 0uy)) then
                 let idMark = parseLongIdentParts st
                 let target = st.EmitNary(NodeKind.ExprLongIdent, 0uy, 0, st.Pos, idMark)
                 st.Emit(NodeKind.ModuleAbbrev, acc, nameTok, mTok, target, attrs)
@@ -2071,25 +1948,9 @@ and private parseModuleDecl (st: ParserState) (declCol: int) : int =
             let mark = st.MarkScratch()
             st.PushScratch(attrs)
             st.EmitNary(NodeKind.NestedModule, isRec ||| (acc <<< 1), nameTok, mTok, mark)
-    | TokKind.KwExtern ->
-        let eTok = st.Advance()
-        let retTy = parseType st
-        let acc = parseAccess st
-        let name = if st.CurKind() = TokKind.Ident then st.Advance() else st.Pos
-        let mark = st.MarkScratch()
-        st.PushScratch(retTy); st.PushScratch(attrs)
-        if st.CurKind() = TokKind.LParen then
-            st.Advance() |> ignore
-            while st.CurKind() <> TokKind.RParen && st.CurKind() <> TokKind.Eof do
-                let before = st.Pos
-                let _ = parseAttributes st
-                st.PushScratch(parseType st)
-                if st.CurKind() = TokKind.Ident then st.Advance() |> ignore
-                if st.CurKind() = TokKind.Comma then st.Advance() |> ignore
-                elif st.Pos = before then st.Advance() |> ignore
-            if st.CurKind() = TokKind.RParen then st.Advance() |> ignore else st.MarkError()
-        st.EmitNary(NodeKind.ValDecl, 128uy ||| acc, name, eTok, mark)
-    | TokKind.KwException ->
+    | TokKind.Ident when st.TokEquals(st.Pos, "exception"B) &&
+                         (let nk = st.PeekKind(1) in nk = TokKind.Ident || isAccessMod nk) ->
+        // Banned F# construct (unreserved): parse into `ExceptionDecl` so CCS diagnoses `CCS8300`!
         let eTok = st.Advance()
         let acc = parseAccess st
         let name = if st.CurKind() = TokKind.Ident then st.Advance() else st.MarkError(); st.Pos
@@ -2102,22 +1963,68 @@ and private parseModuleDecl (st: ParserState) (declCol: int) : int =
             else -1
         st.Emit(NodeKind.ExceptionDecl, acc, name, eTok, payload, attrs)
     | TokKind.KwVal ->
-        // Signature `val [inline] [mutable] [access] name : Type`
+        // Two bodyless forms (`spec/ffi-boundary.md` §5.3, `spec/namespace-and-module-signatures.md`):
+        //   1. Signature / value extern: `val [inline] [mutable] [access] name : Type`
+        //   2. Callable extern (`let`-style parens): `val [inline] [mutable] [access] name (p1: T1) ... : Ret`
+        // Neither form may have a body (`= expr`).
         let vTok = st.Advance()
         let mutable fl = 0uy
         if st.CurKind() = TokKind.KwInline then st.Advance() |> ignore; fl <- fl ||| 1uy
         if st.CurKind() = TokKind.KwMutable then st.Advance() |> ignore; fl <- fl ||| 2uy
         let acc = parseAccess st
-        let name =
-            if st.CurKind() = TokKind.LParen && isOpPattern (let _ = st.Advance() in st) then
-                let op = st.Advance()
-                if st.CurKind() = TokKind.RParen then st.Advance() |> ignore
-                op
-            elif st.CurKind() = TokKind.Ident then st.Advance()
-            else st.MarkError(); st.Pos
-        if st.CurKind() = TokKind.Colon then st.Advance() |> ignore else st.MarkError()
-        let ty = parseType st
-        st.Emit(NodeKind.ValDecl, fl ||| (acc <<< 2), name, vTok, ty, attrs)
+        let isOpName =
+            st.CurKind() = TokKind.LParen &&
+            (let save = st.Save() in st.Advance() |> ignore; let ok = isOpPattern st in st.Restore(save); ok)
+        let isSimpleColon =
+            (st.CurKind() = TokKind.Ident && st.PeekKind(1) = TokKind.Colon) ||
+            (isOpName && st.PeekKind(3) = TokKind.Colon)
+        if isSimpleColon then
+            let name =
+                if isOpName then
+                    st.Advance() |> ignore
+                    let op = st.Advance()
+                    if st.CurKind() = TokKind.RParen then st.Advance() |> ignore
+                    op
+                else
+                    st.Advance()
+            st.Advance() |> ignore // ':'
+            let ty = parseType st
+            if st.CurKind() = TokKind.Equals then
+                // Bodyless invariant: `val` declarations CANNOT have a body!
+                st.MarkError()
+                st.Advance() |> ignore
+                let bodyCol = if st.HasNewlineBefore() then st.CurCol() else curCol + 1
+                parseSeqExpr st bodyCol true |> ignore
+            st.Emit(NodeKind.ValDecl, fl ||| (acc <<< 2), name, vTok, ty, attrs)
+        else
+            let struct (headPat, retTy) = parseBindingHead st curCol
+            let mutable hasParams = false
+            let nameTok =
+                if headPat >= 0 && headPat < st.NodeCount then
+                    let hn = st.Nodes.[headPat]
+                    if byte (hn.Header &&& 0xFF) = NodeKind.PatLongIdent && byte ((hn.Header >>> 8) &&& 0xFF) >= 1uy && hn.Right >= 1 then
+                        hasParams <- true
+                        let fnPat = st.Extra.[hn.Left]
+                        if fnPat >= 0 && fnPat < st.NodeCount then st.Nodes.[fnPat].Token else hn.Token
+                    else hn.Token
+                else vTok
+            if retTy < 0 then
+                st.MarkError()
+            if st.CurKind() = TokKind.Equals then
+                // Bodyless invariant: `val` declarations CANNOT have a body!
+                st.MarkError()
+                st.Advance() |> ignore
+                let bodyCol = if st.HasNewlineBefore() then st.CurCol() else curCol + 1
+                parseSeqExpr st bodyCol true |> ignore
+            if hasParams then
+                let mark = st.MarkScratch()
+                st.PushScratch(headPat)
+                st.PushScratch(-1) // Bodyless invariant: no RHS expression
+                st.PushScratch(retTy)
+                st.PushScratch(attrs)
+                st.EmitNary(NodeKind.ValDecl, 64uy ||| fl ||| (acc <<< 2), nameTok, vTok, mark)
+            else
+                st.Emit(NodeKind.ValDecl, fl ||| (acc <<< 2), nameTok, vTok, retTy, attrs)
     | TokKind.KwDo ->
         let doTok = st.Advance()
         let bodyCol = if st.HasNewlineBefore() then st.CurCol() else curCol + 1
@@ -2171,29 +2078,7 @@ let private parseTopLevelModuleOrNamespace (st: ParserState) : int =
     let attrs = parseAttributes st
     let tok = st.Pos
     let k = st.CurKind()
-    if k = TokKind.KwNamespace then
-        st.Advance() |> ignore
-        let isRec = if st.CurKind() = TokKind.KwRec then st.Advance() |> ignore; 1uy else 0uy
-        let isGlobal =
-            if st.CurKind() = TokKind.KwGlobal then st.Advance() |> ignore; true else false
-        let nameNode =
-            if isGlobal then st.EmitLeaf(NodeKind.ExprIdent, tok)
-            else
-                let m = parseLongIdentParts st
-                st.EmitNary(NodeKind.ExprLongIdent, 0uy, 0, tok, m)
-        let declMark = st.MarkScratch()
-        st.PushScratch(nameNode); st.PushScratch(attrs)
-        while st.CurKind() <> TokKind.Eof && st.CurKind() <> TokKind.KwNamespace do
-            let declCol = st.CurCol()
-            let errBefore = st.DiagCount
-            let posBefore = st.Pos
-            st.PushScratch(parseModuleDecl st declCol)
-            if st.DiagCount > errBefore && st.CurKind() <> TokKind.Eof && not (st.HasNewlineBefore() && st.CurCol() <= declCol) then
-                st.SyncToNextDecl(declCol)
-            elif st.Pos = posBefore then
-                st.MarkError(); st.Advance() |> ignore
-        st.EmitNary(NodeKind.Namespace, isRec ||| (if isGlobal then 2uy else 0uy), 0, tok, declMark)
-    elif k = TokKind.KwModule && (
+    if k = TokKind.KwModule && (
             // Top-level `module A.B.C` (no `=` on the header line) vs nested `module X = ...`
             let mutable i = 1
             if st.PeekKind(i) = TokKind.KwRec then i <- i + 1
@@ -2207,7 +2092,7 @@ let private parseTopLevelModuleOrNamespace (st: ParserState) : int =
         let nameNode = st.EmitNary(NodeKind.ExprLongIdent, acc, 0, tok, idMark)
         let declMark = st.MarkScratch()
         st.PushScratch(nameNode); st.PushScratch(attrs)
-        while st.CurKind() <> TokKind.Eof && st.CurKind() <> TokKind.KwNamespace do
+        while st.CurKind() <> TokKind.Eof do
             let declCol = st.CurCol()
             let errBefore = st.DiagCount
             let posBefore = st.Pos
@@ -2221,7 +2106,7 @@ let private parseTopLevelModuleOrNamespace (st: ParserState) : int =
         // Anonymous module (starts directly with declarations/expressions)
         let declMark = st.MarkScratch()
         st.PushScratch(-1); st.PushScratch(attrs)
-        while st.CurKind() <> TokKind.Eof && st.CurKind() <> TokKind.KwNamespace do
+        while st.CurKind() <> TokKind.Eof do
             let declCol = st.CurCol()
             let errBefore = st.DiagCount
             let posBefore = st.Pos
@@ -2368,7 +2253,7 @@ let internal parseDeclSliceCore (src: byte[]) (startByte: int) (endByte: int) (w
     let mutable hitBoundaryHazard = lex.HasError
     while st.CurKind() <> TokKind.Eof && not hitBoundaryHazard do
         let k = st.CurKind()
-        if k = TokKind.KwNamespace || k = TokKind.HashDirective then
+        if k = TokKind.HashDirective then
             hitBoundaryHazard <- true
         elif k = TokKind.KwModule && (
             let mutable i = 1
@@ -2422,18 +2307,7 @@ let internal parseImplWithDeclSpans (src: byte[]) : ParseArena * ParsedDeclSpan[
             let mutable nameNode = -1
             let mutable isSingleMod = true
 
-            if k = TokKind.KwNamespace then
-                st.Advance() |> ignore
-                let isRec = if st.CurKind() = TokKind.KwRec then st.Advance() |> ignore; 1uy else 0uy
-                let isGlobal = if st.CurKind() = TokKind.KwGlobal then st.Advance() |> ignore; true else false
-                nameNode <-
-                    if isGlobal then st.EmitLeaf(NodeKind.ExprIdent, tok)
-                    else
-                        let m = parseLongIdentParts st
-                        st.EmitNary(NodeKind.ExprLongIdent, 0uy, 0, tok, m)
-                modKind <- NodeKind.Namespace
-                modFlags <- isRec ||| (if isGlobal then 2uy else 0uy)
-            elif k = TokKind.KwModule && (
+            if k = TokKind.KwModule && (
                     let mutable i = 1
                     if st.PeekKind(i) = TokKind.KwRec then i <- i + 1
                     if isAccessMod (st.PeekKind(i)) then i <- i + 1
@@ -2452,7 +2326,7 @@ let internal parseImplWithDeclSpans (src: byte[]) : ParseArena * ParsedDeclSpan[
             let declMark = st.MarkScratch()
             st.PushScratch(nameNode); st.PushScratch(attrs)
             let spans = ResizeArray<ParsedDeclSpan>(16)
-            while st.CurKind() <> TokKind.Eof && st.CurKind() <> TokKind.KwNamespace do
+            while st.CurKind() <> TokKind.Eof do
                 let declCol = st.CurCol()
                 let t0 = st.Pos
                 let n0 = st.NodeCount

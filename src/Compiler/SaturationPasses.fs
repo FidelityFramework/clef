@@ -272,7 +272,7 @@ let saturate (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformP
                 let p = par.[i]
                 if p >= 0 && Bitset.test rch p && not (Bitset.test rch i) then
                     let k = nk.[i]
-                    if not seeded || (k <> NodeKind.LetDecl && not (k = NodeKind.Binding && nk.[p] = NodeKind.LetDecl)) then
+                    if not seeded || (k <> NodeKind.LetDecl && k <> NodeKind.ValDecl && not (k = NodeKind.Binding && nk.[p] = NodeKind.LetDecl)) then
                         Bitset.set rch i
                 if Bitset.test rch i then
                     let rt = refT.[i]
@@ -364,7 +364,7 @@ let saturate (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformP
             if nk.[i] = NodeKind.ValDecl then
                 let f = int nf.[i]
                 let fl = byte ((arenas.[f].Nodes.[so.[i]].Header >>> 8) &&& 0xFF)
-                if (fl &&& 128uy) <> 0uy then dem.[i] <- PhgDemandClass.Boundary
+                if (fl &&& 192uy) <> 0uy then dem.[i] <- PhgDemandClass.Boundary
             elif dem.[i] < PhgDemandClass.Effectful then
                 dem.[i] <- PhgDemandClass.Effectful
 

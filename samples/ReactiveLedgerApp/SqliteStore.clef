@@ -4,21 +4,18 @@ module ReactiveLedger.SqliteStore
 type sqlite3 = struct end
 
 [<FidelityExtern("sqlite3", "sqlite3_open_v2", Ret = Sint32)>]
-let sqlite3_open_v2 (filename: string) ([<ByRef(WriteOnly)>] ppDb: option<CHandle<sqlite3>> array) ([<Abi(Sint32)>] flags: int) (zVfs: option<CHandle<unit>>) : int =
-    NativeDefault.zeroed ()
+val sqlite3_open_v2 (filename: string) ([<ByRef(WriteOnly)>] ppDb: option<CHandle<sqlite3>> array) ([<Abi(Sint32)>] flags: int) (zVfs: option<CHandle<unit>>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_exec", Ret = Sint32)>]
-let sqlite3_exec
+val sqlite3_exec
     (db: CHandle<sqlite3>)
     (sql: string)
     ([<Callback(OpaqueHandle, Sint32, OpaqueHandle, OpaqueHandle, Ret = Sint32)>] cb: option<FnPtr<CHandle<unit> -> int -> CHandle<unit> -> CHandle<unit> -> int>>)
     (ctx: option<CHandle<unit>>)
-    (errMsg: option<CHandle<unit>>) : int =
-    NativeDefault.zeroed ()
+    (errMsg: option<CHandle<unit>>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_close", Ret = Sint32)>]
-let sqlite3_close (db: CHandle<sqlite3>) : int =
-    NativeDefault.zeroed ()
+val sqlite3_close (db: CHandle<sqlite3>) : int
 
 let mutable persistedRows = 0
 

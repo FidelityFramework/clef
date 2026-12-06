@@ -209,8 +209,7 @@ type ParserState(initNodes: Node[], initExtra: int[], initScratch: int[], useTls
             let k = toks.[pos].Kind
             if this.HasNewlineBefore() && this.CurCol() <= declCol &&
                (k = TokKind.KwLet || k = TokKind.KwType || k = TokKind.KwOpen ||
-                k = TokKind.KwModule || k = TokKind.KwNamespace || k = TokKind.KwException ||
-                k = TokKind.KwVal || k = TokKind.LBrackLess) then
+                k = TokKind.KwModule || k = TokKind.KwVal || k = TokKind.LBrackLess) then
                 syncing <- false
             else
                 pos <- pos + 1

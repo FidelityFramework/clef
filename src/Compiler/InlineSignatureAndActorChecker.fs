@@ -212,6 +212,16 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                                                 let bG = fBase + bId
                                                                 let bTyStr = rev.Types.FormatType(rev.NodeType.[bG])
                                                                 abiDigest <- fnv1aMix abiDigest (bn + ":" + bTyStr)
+                                                elif dk = NodeKind.ValDecl then
+                                                    let vTok = decl.Header >>> 16
+                                                    if vTok >= 0 && vTok < a.TokenCount then
+                                                        let vn = a.TokenText(vTok)
+                                                        if vn.Length > 0 then
+                                                            implVals.Add(vn) |> ignore
+                                                            if sigVals.Contains(vn) then
+                                                                let vG = fBase + declId
+                                                                let vTyStr = rev.Types.FormatType(rev.NodeType.[vG])
+                                                                abiDigest <- fnv1aMix abiDigest (vn + ":" + vTyStr)
                                                 elif dk = NodeKind.TypesDecl then
                                                     for ti = 0 to decl.Right - 1 do
                                                         let tdId = a.Extra.[decl.Left + ti]

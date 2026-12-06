@@ -413,6 +413,8 @@ let hydrate
                         if (fk = NodeKind.LetDecl || fk = NodeKind.TypesDecl) && fd.Right >= 1 then
                             let innerId = a.Extra.[fd.Left]
                             firstDeclFallbackAttrs.[(int64 f <<< 32) ||| int64 innerId] <- modAttrs
+                        elif fk = NodeKind.ValDecl then
+                            firstDeclFallbackAttrs.[(int64 f <<< 32) ||| int64 firstDecl] <- modAttrs
 
     let getFallbackAttrs (f: int) (nid: int) : int =
         match firstDeclFallbackAttrs.TryGetValue((int64 f <<< 32) ||| int64 nid) with
@@ -545,15 +547,19 @@ let hydrate
                         if not (String.IsNullOrEmpty aliasName) then structByName.[aliasName] <- sid
 
     // ------------------------------------------------------------------------
-    // Pass 1b: Hydrate `[<FidelityExtern(...)>]` bindings + 5-primitive attrs
+    // Pass 1b: Hydrate `[<FidelityExtern(...)>]` bodyless `val` declarations + 5-primitive attrs
     // ------------------------------------------------------------------------
     for f = 0 to rev.FileCount - 1 do
         let a = &arenas.[f]
         let fileBase = rev.FileNodeBases.[f]
         for nid = 0 to a.NodeCount - 1 do
             let bn = a.Nodes.[nid]
-            if byte (bn.Header &&& 0xFF) = NodeKind.Binding && bn.Right >= 4 then
-                let rawAttrs = a.Extra.[bn.Left + 3]
+            let bnk = byte (bn.Header &&& 0xFF)
+            let bfl = byte ((bn.Header >>> 8) &&& 0xFF)
+            let isCallableVal = bnk = NodeKind.ValDecl && (bfl &&& 64uy) <> 0uy && bn.Right >= 4
+            let isSimpleVal = bnk = NodeKind.ValDecl && (bfl &&& 192uy) = 0uy
+            if isCallableVal || isSimpleVal then
+                let rawAttrs = if isCallableVal then a.Extra.[bn.Left + 3] else bn.Right
                 let attrsId = if rawAttrs >= 0 then rawAttrs else getFallbackAttrs f nid
                 if attrsId >= 0 && attrsId < a.NodeCount && byte (a.Nodes.[attrsId].Header &&& 0xFF) = NodeKind.AttributeList then
                     let al = a.Nodes.[attrsId]
@@ -708,7 +714,10 @@ let hydrate
                                 | _ -> ()
                         | _ -> ()
 
-                    if isExtern then
+                    if isExtern && isSimpleVal then
+                        // Fail closed on C FFI boundary: non-function `[<FidelityExtern>] val x : T` is rejected until C data-symbol ABI is specified.
+                        diagErr CompilerDiagCode.BoundaryContractViolation f nid
+                    elif isExtern then
                         let headPat = a.Extra.[bn.Left]
                         let struct (bindingName, paramNodes, isUnitParam) = extractBindingHead &a headPat
                         if String.IsNullOrEmpty cName then cName <- bindingName
