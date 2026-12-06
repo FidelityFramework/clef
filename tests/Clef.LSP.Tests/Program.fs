@@ -839,6 +839,51 @@ let private runSingleFileAndFeatureSuite (exePath: string) (args: string) =
         assertTrue "clef/hypergraph: nodes non-empty" (hgNodes.GetArrayLength() >= 4) $"nodes={hgNodes.GetArrayLength()}"
         assertTrue "clef/hypergraph: edges non-empty (calls/obligations)" (hgEdges.GetArrayLength() >= 2) $"edges={hgEdges.GetArrayLength()}"
 
+        // 10c. Pure NTU `int` + `require (0 <= v && v <= 255)` discharges FFI `RangeBounds` (`Uint8`) statically!
+        let rangeUri = "file:///C:/wk/test/RangeElide.clef"
+        let rangeSrc =
+            String.Join("\n", [|
+                "module RangeElide"
+                "[<FidelityExtern(\"c\", \"c_put_u8\", Ret = Sint32)>]"
+                "val c_put_u8 ([<Abi(Uint8)>] b: int) : int"
+                "let pushSafe (v: int) : int ="
+                "    require (0 <= v && v <= 255)"
+                "    c_put_u8 v"
+                "let pushUnsafe (v: int) : int ="
+                "    c_put_u8 v"
+            |])
+        sendNotification stdin "textDocument/didOpen" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", rangeUri)
+            w.WriteString("languageId", "clef")
+            w.WriteNumber("version", 1)
+            w.WriteString("text", rangeSrc)
+            w.WriteEndObject()
+            w.WriteEndObject())
+        use rangeDiagDoc = readDiagnosticsNotification stdout rangeUri
+        let rangeDiags = (tryGetProperty (tryGetProperty rangeDiagDoc.RootElement "params").Value "diagnostics").Value
+        assertEqual "RangeElide: zero diagnostics" 0 (rangeDiags.GetArrayLength())
+        sendRequest stdin 270L "clef/obligations" (fun w ->
+            w.WriteStartObject()
+            w.WriteString("uri", rangeUri)
+            w.WriteEndObject())
+        use rangeObResp = readResponseById stdout 270L
+        let rangeObs = (tryGetProperty (tryGetProperty rangeObResp.RootElement "result").Value "items").Value
+        let mutable safeRangeElided = false
+        let mutable unsafeRangePending = false
+        for ob in rangeObs.EnumerateArray() do
+            let kind = defaultArg (tryGetString ob "kind") ""
+            let status = defaultArg (tryGetString ob "status") ""
+            let line =
+                match tryGetProperty ob "range" |> Option.bind (fun r -> tryGetProperty r "start") |> Option.bind (fun s -> tryGetInt s "line") with
+                | Some ln -> ln
+                | None -> defaultArg (tryGetInt ob "line") -1
+            if kind = "RangeBounds" && line = 5 && status = "static" then safeRangeElided <- true
+            if kind = "RangeBounds" && line = 7 && status = "pending" then unsafeRangePending <- true
+        assertTrue "RangeElide: require (0 <= v && v <= 255) discharges Uint8 RangeBounds statically" safeRangeElided $"raw={rangeObs.GetRawText()}"
+        assertTrue "RangeElide: uncontracted Uint8 call stays pending RangeBounds" unsafeRangePending $"raw={rangeObs.GetRawText()}"
+
         // --------------------------------------------------------------------
         // 11. textDocument/didClose -> clears diagnostics
         // --------------------------------------------------------------------

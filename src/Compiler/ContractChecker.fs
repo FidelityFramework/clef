@@ -8,6 +8,8 @@ open ClefArena.SyntaxKinds
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgBehavioralStores
+open Fidelity.PHG.GeneratedBoundaryPlan
+open Fidelity.PHG.PhgBoundaryStore
 open Fidelity.PHG.PhgTypeStore
 open Fidelity.PHG.PhgRevision
 open ClefCompilerService.CompilerTypes
@@ -1242,9 +1244,10 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
             let lenNonNegVars = HashSet<int>()
             let mutable nextFieldLinId = -50_000_000
 
-            // Index pending ArrayIndexBounds and DivisorNonZero obligations by site node for symbolic discharge!
+            // Index pending ArrayIndexBounds, DivisorNonZero, and RangeBounds obligations by site node for symbolic discharge!
             let pendingBoundsBySite = Dictionary<int, ResizeArray<int>>()
             let pendingDivBySite = Dictionary<int, ResizeArray<int>>()
+            let pendingRangeBySite = Dictionary<int, ResizeArray<int>>()
             for oi = 0 to obligations.Count - 1 do
                 let ob = obligations.Items.[oi]
                 if ob.Status = PhgObligationStatus.PendingSolver && ob.SiteNodeId >= 0 && ob.SiteNodeId < sn then
@@ -1259,6 +1262,12 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         if not (pendingDivBySite.TryGetValue(ob.SiteNodeId, &lst)) then
                             lst <- ResizeArray<int>(2)
                             pendingDivBySite.[ob.SiteNodeId] <- lst
+                        lst.Add(oi)
+                    elif ob.Kind = PhgObligationKind.RangeBounds then
+                        let mutable lst : ResizeArray<int> = null
+                        if not (pendingRangeBySite.TryGetValue(ob.SiteNodeId, &lst)) then
+                            lst <- ResizeArray<int>(2)
+                            pendingRangeBySite.[ob.SiteNodeId] <- lst
                         lst.Add(oi)
 
             let internFieldLinVar (baseId: int) (fieldPath: string) : int =
@@ -2200,6 +2209,87 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                 obligations.SetStatus(oi, PhgObligationStatus.DischargedStatically)
                         | _ -> ()
 
+            let tryDecodeRangeAux (auxBits: int) : struct (bool * int64 * int64) =
+                let bits = auxBits &&& 0xFF
+                let isSigned = (auxBits &&& 0x100) <> 0
+                if bits <= 0 || bits > 64 then struct (false, 0L, 0L)
+                elif isSigned then
+                    if bits = 64 then struct (true, Int64.MinValue, Int64.MaxValue)
+                    else
+                        let half = 1L <<< (bits - 1)
+                        struct (true, -half, half - 1L)
+                else
+                    if bits >= 63 then struct (true, 0L, Int64.MaxValue)
+                    else struct (true, 0L, (1L <<< bits) - 1L)
+
+            let exprFitsRangeInEnv (exprG: int) (minAllowed: int64) (maxAllowed: int64) (env: FactEnv) : bool =
+                if exprG < 0 || exprG >= sn then false
+                else
+                    let prevEnv = activeEnv
+                    activeEnv <- Some env
+                    let leOpt = tryLinearize exprG None 0
+                    activeEnv <- prevEnv
+                    match leOpt with
+                    | Some le ->
+                        let loOk =
+                            if minAllowed = Int64.MinValue then true
+                            else env.CheckLeZero(Lin.add (Lin.scale -1L le) (Lin.constant minAllowed)) = Proved
+                        let hiOk =
+                            if not loOk then false
+                            elif maxAllowed = Int64.MaxValue then true
+                            else env.CheckLeZero(Lin.add le (Lin.constant (-maxAllowed))) = Proved
+                        loOk && hiOk
+                    | None -> false
+
+            let exprFitsRangeInRev (exprG: int) (minAllowed: int64) (maxAllowed: int64) : bool =
+                exprG >= 0 && exprG < sn &&
+                Bitset.test rev.RangeValid exprG &&
+                rev.RangeMin.[exprG] >= minAllowed &&
+                rev.RangeMax.[exprG] <= maxAllowed
+
+            let tryDischargeRangeExprSite (siteG: int) (srcG: int) (env: FactEnv) =
+                let mutable obList : ResizeArray<int> = null
+                if pendingRangeBySite.TryGetValue(siteG, &obList) && obList.Count > 0 then
+                    for oi in obList do
+                        let ob = obligations.Items.[oi]
+                        if ob.Status = PhgObligationStatus.PendingSolver then
+                            let struct (okAux, minA, maxA) = tryDecodeRangeAux ob.AuxBits
+                            if okAux && exprFitsRangeInEnv srcG minA maxA env then
+                                obligations.SetStatus(oi, PhgObligationStatus.DischargedStatically)
+
+            let tryDischargeExternRangeSite (callG: int) (calleeG: int) (args: int[]) (env: FactEnv) =
+                let mutable obList : ResizeArray<int> = null
+                if calleeG >= 0 && pendingRangeBySite.TryGetValue(callG, &obList) && obList.Count > 0 then
+                    let extId = rev.Boundaries.TryFindByBinding(calleeG)
+                    if extId >= 0 then
+                        let ext = rev.Boundaries.Externs.[extId]
+                        for oi in obList do
+                            let ob = obligations.Items.[oi]
+                            if ob.Status = PhgObligationStatus.PendingSolver then
+                                let struct (okAux, minA, maxA) = tryDecodeRangeAux ob.AuxBits
+                                if okAux then
+                                    let mutable matched = 0
+                                    let mutable allFit = true
+                                    for ci = 0 to ext.ParamCount - 1 do
+                                        if allFit then
+                                            let p = rev.Boundaries.Params.[ext.ParamStart + ci]
+                                            let pBits =
+                                                match p.CarrierTag, p.WidthOrAux with
+                                                | BoundaryCarrierTag.Sint, 0 | BoundaryCarrierTag.Uint, 0 -> 8
+                                                | BoundaryCarrierTag.Sint, 1 | BoundaryCarrierTag.Uint, 1 -> 16
+                                                | BoundaryCarrierTag.Sint, 2 | BoundaryCarrierTag.Uint, 2 -> 32
+                                                | BoundaryCarrierTag.Sint, 3 | BoundaryCarrierTag.Uint, 3 -> 64
+                                                | _ -> 0
+                                            if pBits > 0 && p.ClefParamOrd >= 0 && p.ClefParamOrd < args.Length then
+                                                let pAux = pBits ||| (if p.CarrierTag = BoundaryCarrierTag.Sint then 0x100 else 0)
+                                                if pAux = ob.AuxBits then
+                                                    matched <- matched + 1
+                                                    let argG = args.[p.ClefParamOrd]
+                                                    if not (exprFitsRangeInEnv argG minA maxA env || exprFitsRangeInRev argG minA maxA) then
+                                                        allFit <- false
+                                    if matched > 0 && allFit then
+                                        obligations.SetStatus(oi, PhgObligationStatus.DischargedStatically)
+
             let rec checkExpr (g: int) (env: FactEnv) (curOwner: FnContractSummary option) (isReturnPos: bool) (depth: int) : unit =
                 if g < 0 || g >= sn || depth > 48 then ()
                 else
@@ -2376,6 +2466,8 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                 for argG in args do
                                     checkExpr argG env curOwner false (depth + 1)
                                 checkCallSite cur fnG args env curOwner
+                                if rev.NumericMeet.[cur].Kind = PhgMeetKind.Truncate then
+                                    tryDischargeRangeExprSite cur (toGlobal f n.Right) env
                             if isReturnPos then checkReturnEnsures curOwner cur env
 
                         | NodeKind.ExprInfix ->
@@ -2488,7 +2580,9 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                             if isReturnPos then checkReturnEnsures curOwner cur env
 
                         | NodeKind.ExprTyped ->
-                            nextG <- toGlobal f n.Left
+                            let innerG = toGlobal f n.Left
+                            tryDischargeRangeExprSite cur innerG env
+                            nextG <- innerG
                             keepGoing <- true
 
                         | _ ->
@@ -2598,6 +2692,7 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                 verifyFunctionSummary localFnSum (Some env) (depth + 1)
                             else
                                 checkExpr rhsG env curOwner false (depth + 1)
+                                tryDischargeRangeExprSite bG rhsG env
                                 let struct (lhsVid, _) = getPatParamVar headPatG
                                 // NativeTypeChecker registers value `let x = rhs` symbols under `bG` (Binding node), while PhgBuilder may reference `lhsVid` (PatNamed); record both!
                                 let bindTargets =
@@ -3009,6 +3104,8 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         Array.Copy(args, 0, combined, prevArgs.Length, args.Length)
                         struct (origCallee, combined)
                     else struct (rawCalleeG, args)
+
+                tryDischargeExternRangeSite callG calleeG fullArgs env
 
                 let ownerG = match curOwner with Some s -> s.OwnerNodeG | None -> -1
                 let mutable calleeSum : FnContractSummary = Unchecked.defaultof<FnContractSummary>
