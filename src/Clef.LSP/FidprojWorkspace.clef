@@ -217,7 +217,7 @@ let lspNormKey (path: string) : string =
     let mutable i = 0
     while i < b.Length do
         let c = b.[i]
-        out.[i] <- if c = 92 then 47 else lspToLower c
+        out.[i] <- if c = 92 then 47 else (lspToLower c) &&& 255
         i <- i + 1
     bufToString out b.Length
 

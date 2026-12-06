@@ -209,6 +209,8 @@ let [<Literal>] TY_CHAR = 4
 let [<Literal>] TY_STR = 5
 let [<Literal>] TY_INT_ARR = 6
 let [<Literal>] TY_STR_ARR = 7
+let [<Literal>] TY_OCTET_ARR = 8
+prove (TY_OCTET_ARR = 8 && TY_OCTET_ARR <> TY_STR && TY_OCTET_ARR <> TY_INT_ARR && TY_OCTET_ARR <> TY_STR_ARR && TY_OCTET_ARR < TY_REC_BASE)
 let [<Literal>] TY_REC_BASE = 1000
 let [<Literal>] TY_DU_BASE = 2000
 let [<Literal>] TY_TUP_BASE = 3000
@@ -597,7 +599,7 @@ prove (for cls in 0 .. 6 -> cls >= 0 && cls <= 6 && ((cls = 0 || cls = 1 || cls 
 
 let emitOctet (out: int array) (st: int array) (b: int) : unit =
     let p = st.[ST_OUT_LEN]
-    out.[p] <- b
+    out.[p] <- b &&& 255
     st.[ST_OUT_LEN] <- p + 1
 
 let emitStr (out: int array) (st: int array) (s: string) : unit =
@@ -630,12 +632,12 @@ let emitInt (out: int array) (st: int array) (v: int) : unit =
         if isNeg then
             let q = cur / 10
             let r = -(cur % 10)
-            out.[p] <- 48 + r
+            out.[p] <- 48 + (r &&& 15)
             p <- p + 1
             cur <- -q
         while cur > 0 do
             let d = cur % 10
-            out.[p] <- 48 + d
+            out.[p] <- 48 + (d &&& 15)
             p <- p + 1
             cur <- cur / 10
         st.[ST_OUT_LEN] <- p

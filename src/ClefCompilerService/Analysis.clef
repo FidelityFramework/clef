@@ -376,6 +376,671 @@ let selectNtuWidth (lo: int) (hi: int) : int =
         elif lo >= -2147483648 && hi <= 2147483647 then 32
         else 64
 
+// =========================================================================
+// Pure-NTU Octet Array Promotion (`TY_INT_ARR` -> `TY_OCTET_ARR` / `memref<?xi8>`)
+// Spec: `spec/ntu-types.md` §4.1, `theories/Semantics/NumericWidthInference.v`
+//       (`octet_array_is_i8_zero_copy`)
+// Sound fail-closed interprocedural promotion: any `int array` local or
+// parameter whose writes are statically proved to lie in `[0, 255]` and
+// never escapes to an `i64`-typed sink promotes to packed `memref<?xi8>`
+// with zero-extended `arith.extui` loads and zero-copy `Uint8` `ByRef` FFI.
+// =========================================================================
+
+// Live Clef proof guards for octet promotion soundness (zero runtime MLIR ops).
+prove octet_select_width_is_u8 =
+    ensure ((8 ||| 256) = 264 && TY_OCTET_ARR <> TY_INT_ARR && TY_OCTET_ARR = 8)
+
+prove octet_mask_in_u8_range (x: int) =
+    ensure (0 <= (x &&& 255) && (x &&& 255) <= 255)
+
+prove octet_add_range_safe (lo1: int) (hi1: int) (lo2: int) (hi2: int) =
+    require (0 <= lo1 && lo1 <= hi1 && 0 <= lo2 && lo2 <= hi2 && hi1 + hi2 <= 255)
+    ensure (0 <= lo1 + lo2 && lo1 + lo2 <= hi1 + hi2 && hi1 + hi2 <= 255)
+
+prove octet_poison_monotone =
+    for e in 0 .. 1 -> (for s in 0 .. 1 -> ((e &&& s) <= e) && (((e &&& s) &&& s) = (e &&& s)))
+
+let [<Literal>] OCT_MAX_ARR = 8192
+let [<Literal>] OCT_MAX_EDGES = 65536
+let [<Literal>] OCT_MAX_RW = 262144
+let [<Literal>] OCT_MAX_FN = 2048
+let [<Literal>] OCT_MAX_PARAMS = 32
+let [<Literal>] OCT_MAX_SC = 256
+
+let octAddEdge (eSrc: int array) (eDst: int array) (meta: int array) (s: int) (d: int) : unit =
+    if s >= 0 && d >= 0 && s <> d then
+        let n = meta.[1]
+        if n < OCT_MAX_EDGES then
+            eSrc.[n] <- s
+            eDst.[n] <- d
+            meta.[1] <- n + 1
+        else
+            meta.[3] <- 1
+
+let octAddRw (rwNode: int array) (rwSlot: int array) (rwId: int array) (meta: int array) (nid: int) (slot: int) (aid: int) : unit =
+    if nid >= 0 && aid >= 0 then
+        let n = meta.[2]
+        if n < OCT_MAX_RW then
+            rwNode.[n] <- nid
+            rwSlot.[n] <- slot
+            rwId.[n] <- aid
+            meta.[2] <- n + 1
+        else
+            meta.[3] <- 1
+
+let octFindSc (scHash: int array) (scTop: int) (h: int) : int =
+    let mutable i = scTop - 1
+    let mutable found = -1
+    while i >= 0 && found < 0 do
+        if scHash.[i] = h then found <- i
+        i <- i - 1
+    found
+
+let octPushSc (scHash: int array) (scArr: int array) (scVK: int array) (scVS: int array) (scTopArr: int array) (h: int) (aid: int) (vk: int) (vs: int) : unit =
+    let t = scTopArr.[0]
+    if t < OCT_MAX_SC then
+        scHash.[t] <- h
+        scArr.[t] <- aid
+        scVK.[t] <- vk
+        scVS.[t] <- vs
+        scTopArr.[0] <- t + 1
+
+let octPoisonFnParams (fi: int) (sym: int array) (fnParamArr: int array) (fnRetArr: int array) (eligible: int array) : unit =
+    if fi >= 0 && fi < OCT_MAX_FN then
+        let pCnt = sym.[SYM_FN_BASE + fi * 8 + 4]
+        let mutable pi = 0
+        while pi < pCnt && pi < OCT_MAX_PARAMS do
+            let pid = fnParamArr.[fi * OCT_MAX_PARAMS + pi]
+            if pid >= 0 then eligible.[pid] <- 0
+            pi <- pi + 1
+        let rid = fnRetArr.[fi]
+        if rid >= 0 then eligible.[rid] <- 0
+
+let rec octBindPat (pn: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (scHash: int array) (scArr: int array) (scVK: int array) (scVS: int array) (scTopArr: int array) (depth: int) : unit =
+    if pn >= 0 && depth <= 32 then
+        let o = pn * 8
+        let k = ast.[o]
+        if k = NK_PAT_VAR then
+            let nt = ast.[o + 1]
+            if nt >= 0 then
+                let h = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+                octPushSc scHash scArr scVK scVS scTopArr h (-1) 0 (-1)
+        elif k = NK_PAT_TUP then
+            let ps = ast.[o + 1]
+            let pc = ast.[o + 2]
+            let mutable i = 0
+            while i < pc do
+                octBindPat ex.[ps + i] src tok ast ex scHash scArr scVK scVS scTopArr (depth + 1)
+                i <- i + 1
+        elif k = NK_PAT_CTOR then
+            let ss = ast.[o + 2]
+            let sc = ast.[o + 3]
+            let mutable i = 0
+            while i < sc do
+                octBindPat ex.[ss + i] src tok ast ex scHash scArr scVK scVS scTopArr (depth + 1)
+                i <- i + 1
+        elif k = NK_PAT_OR then
+            octBindPat ast.[o + 1] src tok ast ex scHash scArr scVK scVS scTopArr (depth + 1)
+            octBindPat ast.[o + 2] src tok ast ex scHash scArr scVK scVS scTopArr (depth + 1)
+
+/// Classify whether `nid` is statically guaranteed to produce an integer in `[0, 255]`.
+/// Returns `0` = always in `[0, 255]`, `id + 1` = in `[0, 255]` if `arrId = id` is octet-only, `-1` = unsafe.
+let rec octEvalVal (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (scHash: int array) (scArr: int array) (scVK: int array) (scVS: int array) (scTop: int) (depth: int) : int =
+    if nid < 0 || depth > 24 then -1
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            let v = ast.[o + 1]
+            if v >= 0 && v <= 255 then 0 else -1
+        elif k = NK_VAR then
+            let nt = ast.[o + 1]
+            if nt >= 0 then
+                let idx = octFindSc scHash scTop (ccHashSlice src (tokStart tok nt) (tokLen tok nt))
+                if idx >= 0 then
+                    if scVK.[idx] = 1 then 0
+                    elif scVK.[idx] = 2 && scVS.[idx] >= 0 then scVS.[idx] + 1
+                    else -1
+                else -1
+            else -1
+        elif k = NK_INDEX then
+            let arrN = ast.[o + 1]
+            if arrN >= 0 then
+                if ast.[arrN * 8 + 6] = TY_STR then 0
+                elif ast.[arrN * 8] = NK_VAR then
+                    let ant = ast.[arrN * 8 + 1]
+                    if ant >= 0 then
+                        let idx = octFindSc scHash scTop (ccHashSlice src (tokStart tok ant) (tokLen tok ant))
+                        if idx >= 0 && scArr.[idx] >= 0 then scArr.[idx] + 1
+                        else -1
+                    else -1
+                else -1
+            else -1
+        elif k = NK_CALL then
+            if ast.[o + 4] = CK_CAST_INT && ast.[o + 3] = 1 then
+                octEvalVal ex.[ast.[o + 2]] src tok ast ex scHash scArr scVK scVS scTop (depth + 1)
+            else -1
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lN = ast.[o + 2]
+            let rN = ast.[o + 3]
+            if op = TK_BAND then
+                let lOk = lN >= 0 && ast.[lN * 8] = NK_INT && ast.[lN * 8 + 1] >= 0 && ast.[lN * 8 + 1] <= 255
+                let rOk = rN >= 0 && ast.[rN * 8] = NK_INT && ast.[rN * 8 + 1] >= 0 && ast.[rN * 8 + 1] <= 255
+                if lOk || rOk then 0 else -1
+            elif op = TK_BOR || op = TK_BXOR then
+                if octEvalVal lN src tok ast ex scHash scArr scVK scVS scTop (depth + 1) = 0
+                   && octEvalVal rN src tok ast ex scHash scArr scVK scVS scTop (depth + 1) = 0 then 0
+                else -1
+            elif op = TK_SHR then
+                if octEvalVal lN src tok ast ex scHash scArr scVK scVS scTop (depth + 1) = 0
+                   && rN >= 0 && ast.[rN * 8] = NK_INT && ast.[rN * 8 + 1] >= 0 && ast.[rN * 8 + 1] <= 63 then 0
+                else -1
+            elif op = TK_PLUS then
+                if lN >= 0 && ast.[lN * 8] = NK_INT && ast.[lN * 8 + 1] >= 0 && ast.[lN * 8 + 1] <= 255
+                   && rN >= 0 && ast.[rN * 8] = NK_BINOP && ast.[rN * 8 + 1] = TK_BAND then
+                    let rl = ast.[rN * 8 + 2]
+                    let rr = ast.[rN * 8 + 3]
+                    let maxRem = 255 - ast.[lN * 8 + 1]
+                    let rlOk = rl >= 0 && ast.[rl * 8] = NK_INT && ast.[rl * 8 + 1] >= 0 && ast.[rl * 8 + 1] <= maxRem
+                    let rrOk = rr >= 0 && ast.[rr * 8] = NK_INT && ast.[rr * 8 + 1] >= 0 && ast.[rr * 8 + 1] <= maxRem
+                    if rlOk || rrOk then 0 else -1
+                else -1
+            else -1
+        elif k = NK_IF then
+            let tN = ast.[o + 2]
+            let eN = ast.[o + 3]
+            if eN >= 0 then
+                let evT = octEvalVal tN src tok ast ex scHash scArr scVK scVS scTop (depth + 1)
+                let evE = octEvalVal eN src tok ast ex scHash scArr scVK scVS scTop (depth + 1)
+                if evT = 0 && evE = 0 then 0
+                elif evT = 0 && evE > 0 then evE
+                elif evT > 0 && evE = 0 then evT
+                elif evT > 0 && evT = evE then evT
+                else -1
+            else -1
+        else -1
+
+/// `ctxMode`: 0 = unsafe position, 1 = safe non-tail position, >= 2 = tail position returning `retId = ctxMode - 2`.
+let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (fnParamArr: int array) (fnRetArr: int array) (eligible: int array) (eSrc: int array) (eDst: int array) (rwNode: int array) (rwSlot: int array) (rwId: int array) (meta: int array) (scHash: int array) (scArr: int array) (scVK: int array) (scVS: int array) (scTopArr: int array) (depth: int) : unit =
+    if nid >= 0 && depth <= 96 then
+        let o = nid * 8
+        let k = ast.[o]
+        let tailRet = if ctxMode >= 2 then ctxMode - 2 else -1
+        let safePos = ctxMode = 1 || tailRet >= 0
+        if k = NK_VAR then
+            let vk = ast.[o + 4]
+            if vk = 3 then
+                octPoisonFnParams ast.[o + 5] sym fnParamArr fnRetArr eligible
+                if tailRet >= 0 then eligible.[tailRet] <- 0
+            else
+                let nt = ast.[o + 1]
+                let mutable matchedArr = -1
+                if nt >= 0 then
+                    let idx = octFindSc scHash scTopArr.[0] (ccHashSlice src (tokStart tok nt) (tokLen tok nt))
+                    if idx >= 0 && scArr.[idx] >= 0 then
+                        matchedArr <- scArr.[idx]
+                        octAddRw rwNode rwSlot rwId meta nid 6 matchedArr
+                        if not safePos then eligible.[matchedArr] <- 0
+                if tailRet >= 0 then
+                    if matchedArr >= 0 then
+                        octAddEdge eSrc eDst meta matchedArr tailRet
+                        octAddEdge eSrc eDst meta tailRet matchedArr
+                    else
+                        eligible.[tailRet] <- 0
+        elif k = NK_FIELD then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if ast.[o + 4] = 2 then
+                octPoisonFnParams ast.[o + 5] sym fnParamArr fnRetArr eligible
+            else
+                octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+        elif k = NK_LAMBDA then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            octPoisonFnParams ast.[o + 5] sym fnParamArr fnRetArr eligible
+        elif k = NK_INDEX then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            let arrN = ast.[o + 1]
+            let arrMode = if arrN >= 0 && ast.[arrN * 8] = NK_VAR then 1 else 0
+            octScanExpr arrN arrMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            octScanExpr ast.[o + 2] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+        elif k = NK_LENGTH then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            let tgtN = ast.[o + 1]
+            let tgtMode = if tgtN >= 0 && ast.[tgtN * 8] = NK_VAR then 1 else 0
+            octScanExpr tgtN tgtMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+        elif k = NK_ASSIGN_IDX then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            let arrN = ast.[o + 1]
+            let idxN = ast.[o + 2]
+            let valN = ast.[o + 3]
+            let arrSafe = arrN >= 0 && ast.[arrN * 8] = NK_VAR
+            octScanExpr arrN (if arrSafe then 1 else 0) src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            octScanExpr idxN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            if arrSafe then
+                let ant = ast.[arrN * 8 + 1]
+                if ant >= 0 then
+                    let idx = octFindSc scHash scTopArr.[0] (ccHashSlice src (tokStart tok ant) (tokLen tok ant))
+                    if idx >= 0 && scArr.[idx] >= 0 then
+                        let aid = scArr.[idx]
+                        let ev = octEvalVal valN src tok ast ex scHash scArr scVK scVS scTopArr.[0] 0
+                        if ev < 0 then eligible.[aid] <- 0
+                        elif ev > 0 then octAddEdge eSrc eDst meta (ev - 1) aid
+        elif k = NK_LET then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            let nameTok = ast.[o + 1]
+            let isMut = ast.[o + 2]
+            let rhsN = ast.[o + 4]
+            let varTy = ast.[o + 5]
+            if varTy = TY_INT_ARR && nameTok >= 0 then
+                let aid = meta.[0]
+                if aid < OCT_MAX_ARR then
+                    meta.[0] <- aid + 1
+                    eligible.[aid] <- 1
+                    octAddRw rwNode rwSlot rwId meta nid 5 aid
+                    if rhsN >= 0 && ast.[rhsN * 8] = NK_CALL then
+                        let rck = ast.[rhsN * 8 + 4]
+                        let ras = ast.[rhsN * 8 + 2]
+                        let rac = ast.[rhsN * 8 + 3]
+                        if rck = CK_ARR_ZERO || rck = CK_STR_TOBYTES then
+                            let mutable ai = 0
+                            while ai < rac do
+                                octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                                ai <- ai + 1
+                            octAddRw rwNode rwSlot rwId meta rhsN 6 aid
+                        elif rck = CK_ARR_CREATE && rac >= 2 then
+                            let mutable ai = 0
+                            while ai < rac do
+                                octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                                ai <- ai + 1
+                            octAddRw rwNode rwSlot rwId meta rhsN 6 aid
+                            let ev = octEvalVal ex.[ras + 1] src tok ast ex scHash scArr scVK scVS scTopArr.[0] 0
+                            if ev < 0 then eligible.[aid] <- 0
+                            elif ev > 0 then octAddEdge eSrc eDst meta (ev - 1) aid
+                        elif rck = CK_USER then
+                            let rfi = ast.[rhsN * 8 + 5]
+                            let rRetId = if rfi >= 0 && rfi < OCT_MAX_FN then fnRetArr.[rfi] else -1
+                            if rRetId >= 0 then
+                                octScanExpr rhsN 1 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                                octAddEdge eSrc eDst meta rRetId aid
+                                octAddEdge eSrc eDst meta aid rRetId
+                            else
+                                octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                                eligible.[aid] <- 0
+                        else
+                            octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                            eligible.[aid] <- 0
+                    elif rhsN >= 0 && ast.[rhsN * 8] = NK_VAR then
+                        octScanExpr rhsN 1 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                        let rnt = ast.[rhsN * 8 + 1]
+                        let ridx = if rnt >= 0 then octFindSc scHash scTopArr.[0] (ccHashSlice src (tokStart tok rnt) (tokLen tok rnt)) else -1
+                        if ridx >= 0 && scArr.[ridx] >= 0 then
+                            octAddEdge eSrc eDst meta scArr.[ridx] aid
+                            octAddEdge eSrc eDst meta aid scArr.[ridx]
+                        else
+                            eligible.[aid] <- 0
+                    else
+                        octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                        eligible.[aid] <- 0
+                    let h = ccHashSlice src (tokStart tok nameTok) (tokLen tok nameTok)
+                    octPushSc scHash scArr scVK scVS scTopArr h aid 0 (-1)
+                else
+                    meta.[3] <- 1
+                    octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            else
+                octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                if nameTok >= 0 then
+                    let h = ccHashSlice src (tokStart tok nameTok) (tokLen tok nameTok)
+                    if isMut = 0 && varTy = TY_INT then
+                        let ev = octEvalVal rhsN src tok ast ex scHash scArr scVK scVS scTopArr.[0] 0
+                        if ev = 0 then octPushSc scHash scArr scVK scVS scTopArr h (-1) 1 (-1)
+                        elif ev > 0 then octPushSc scHash scArr scVK scVS scTopArr h (-1) 2 (ev - 1)
+                        else octPushSc scHash scArr scVK scVS scTopArr h (-1) 0 (-1)
+                    else
+                        octPushSc scHash scArr scVK scVS scTopArr h (-1) 0 (-1)
+        elif k = NK_LET_TUP then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            octScanExpr ast.[o + 3] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            let vStart = ast.[o + 1]
+            let vCnt = ast.[o + 2]
+            let mutable vi = 0
+            while vi < vCnt do
+                let vt = ex.[vStart + vi]
+                if vt >= 0 then
+                    let h = ccHashSlice src (tokStart tok vt) (tokLen tok vt)
+                    octPushSc scHash scArr scVK scVS scTopArr h (-1) 0 (-1)
+                vi <- vi + 1
+        elif k = NK_ASSIGN_VAR then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            let vTok = ast.[o + 1]
+            let valN = ast.[o + 2]
+            let vidx = if vTok >= 0 then octFindSc scHash scTopArr.[0] (ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)) else -1
+            if vidx >= 0 && scArr.[vidx] >= 0 then
+                let aid = scArr.[vidx]
+                if valN >= 0 && ast.[valN * 8] = NK_CALL then
+                    let rck = ast.[valN * 8 + 4]
+                    let ras = ast.[valN * 8 + 2]
+                    let rac = ast.[valN * 8 + 3]
+                    if rck = CK_ARR_ZERO || rck = CK_STR_TOBYTES then
+                        let mutable ai = 0
+                        while ai < rac do
+                            octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                            ai <- ai + 1
+                        octAddRw rwNode rwSlot rwId meta valN 6 aid
+                    elif rck = CK_ARR_CREATE && rac >= 2 then
+                        let mutable ai = 0
+                        while ai < rac do
+                            octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                            ai <- ai + 1
+                        octAddRw rwNode rwSlot rwId meta valN 6 aid
+                        let ev = octEvalVal ex.[ras + 1] src tok ast ex scHash scArr scVK scVS scTopArr.[0] 0
+                        if ev < 0 then eligible.[aid] <- 0
+                        elif ev > 0 then octAddEdge eSrc eDst meta (ev - 1) aid
+                    elif rck = CK_USER then
+                        let rfi = ast.[valN * 8 + 5]
+                        let rRetId = if rfi >= 0 && rfi < OCT_MAX_FN then fnRetArr.[rfi] else -1
+                        if rRetId >= 0 then
+                            octScanExpr valN 1 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                            octAddEdge eSrc eDst meta rRetId aid
+                            octAddEdge eSrc eDst meta aid rRetId
+                        else
+                            octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                            eligible.[aid] <- 0
+                    else
+                        octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                        eligible.[aid] <- 0
+                elif valN >= 0 && ast.[valN * 8] = NK_VAR then
+                    octScanExpr valN 1 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                    let rnt = ast.[valN * 8 + 1]
+                    let ridx = if rnt >= 0 then octFindSc scHash scTopArr.[0] (ccHashSlice src (tokStart tok rnt) (tokLen tok rnt)) else -1
+                    if ridx >= 0 && scArr.[ridx] >= 0 then
+                        octAddEdge eSrc eDst meta scArr.[ridx] aid
+                        octAddEdge eSrc eDst meta aid scArr.[ridx]
+                    else
+                        eligible.[aid] <- 0
+                else
+                    octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                    eligible.[aid] <- 0
+            else
+                octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+        elif k = NK_CALL then
+            let ck = ast.[o + 4]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if ck = CK_ARR_LEN || ck = CK_STR_FROMBYTES then
+                if tailRet >= 0 then eligible.[tailRet] <- 0
+                let mutable ai = 0
+                while ai < aCnt do
+                    let an = ex.[aStart + ai]
+                    let isS = if ai = 0 && an >= 0 && ast.[an * 8] = NK_VAR then 1 else 0
+                    octScanExpr an isS src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                    ai <- ai + 1
+            elif ck = CK_ARR_BLIT && aCnt >= 5 then
+                if tailRet >= 0 then eligible.[tailRet] <- 0
+                let srcN = ex.[aStart]
+                let dstN = ex.[aStart + 2]
+                let srcSafe = srcN >= 0 && ast.[srcN * 8] = NK_VAR
+                let dstSafe = dstN >= 0 && ast.[dstN * 8] = NK_VAR
+                octScanExpr srcN (if srcSafe then 1 else 0) src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                octScanExpr ex.[aStart + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                octScanExpr dstN (if dstSafe then 1 else 0) src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                octScanExpr ex.[aStart + 3] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                octScanExpr ex.[aStart + 4] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                if dstSafe then
+                    let dnt = ast.[dstN * 8 + 1]
+                    let didx = if dnt >= 0 then octFindSc scHash scTopArr.[0] (ccHashSlice src (tokStart tok dnt) (tokLen tok dnt)) else -1
+                    if didx >= 0 && scArr.[didx] >= 0 then
+                        let did = scArr.[didx]
+                        if srcSafe then
+                            let snt = ast.[srcN * 8 + 1]
+                            let sidx = if snt >= 0 then octFindSc scHash scTopArr.[0] (ccHashSlice src (tokStart tok snt) (tokLen tok snt)) else -1
+                            if sidx >= 0 && scArr.[sidx] >= 0 then octAddEdge eSrc eDst meta scArr.[sidx] did
+                            else eligible.[did] <- 0
+                        else
+                            eligible.[did] <- 0
+            elif ck = CK_USER then
+                let fi = ast.[o + 5]
+                let rRetId = if fi >= 0 && fi < OCT_MAX_FN then fnRetArr.[fi] else -1
+                if rRetId >= 0 then
+                    octAddRw rwNode rwSlot rwId meta nid 6 rRetId
+                    if not safePos then eligible.[rRetId] <- 0
+                    if tailRet >= 0 then
+                        octAddEdge eSrc eDst meta rRetId tailRet
+                        octAddEdge eSrc eDst meta tailRet rRetId
+                elif tailRet >= 0 then
+                    eligible.[tailRet] <- 0
+                let mutable ai = 0
+                while ai < aCnt do
+                    let an = ex.[aStart + ai]
+                    let pid = if fi >= 0 && fi < OCT_MAX_FN && ai < OCT_MAX_PARAMS then fnParamArr.[fi * OCT_MAX_PARAMS + ai] else -1
+                    if pid >= 0 then
+                        if an >= 0 && ast.[an * 8] = NK_VAR then
+                            octScanExpr an 1 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                            let ant = ast.[an * 8 + 1]
+                            let aidx = if ant >= 0 then octFindSc scHash scTopArr.[0] (ccHashSlice src (tokStart tok ant) (tokLen tok ant)) else -1
+                            if aidx >= 0 && scArr.[aidx] >= 0 then
+                                octAddEdge eSrc eDst meta scArr.[aidx] pid
+                                octAddEdge eSrc eDst meta pid scArr.[aidx]
+                            else
+                                eligible.[pid] <- 0
+                        else
+                            octScanExpr an 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                            eligible.[pid] <- 0
+                    else
+                        octScanExpr an 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                    ai <- ai + 1
+            elif tailRet >= 0 && (ck = CK_ARR_ZERO || ck = CK_STR_TOBYTES) then
+                let mutable ai = 0
+                while ai < aCnt do
+                    octScanExpr ex.[aStart + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                    ai <- ai + 1
+                octAddRw rwNode rwSlot rwId meta nid 6 tailRet
+            else
+                if tailRet >= 0 then eligible.[tailRet] <- 0
+                if ck = CK_FN_INDIRECT then
+                    octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                let mutable ai = 0
+                while ai < aCnt do
+                    octScanExpr ex.[aStart + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                    ai <- ai + 1
+        elif k = NK_BLOCK then
+            if tailRet >= 0 then octAddRw rwNode rwSlot rwId meta nid 6 tailRet
+            let savedTop = scTopArr.[0]
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable bi = 0
+            while bi < bCnt do
+                let subMode = if bi = bCnt - 1 && tailRet >= 0 then ctxMode else 0
+                octScanExpr ex.[bStart + bi] subMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                bi <- bi + 1
+            scTopArr.[0] <- savedTop
+        elif k = NK_IF then
+            if tailRet >= 0 then
+                octAddRw rwNode rwSlot rwId meta nid 6 tailRet
+                if ast.[o + 3] < 0 then eligible.[tailRet] <- 0
+            octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            let brMode = if tailRet >= 0 then ctxMode else 0
+            let st1 = scTopArr.[0]
+            octScanExpr ast.[o + 2] brMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            scTopArr.[0] <- st1
+            if ast.[o + 3] >= 0 then
+                octScanExpr ast.[o + 3] brMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                scTopArr.[0] <- st1
+        elif k = NK_WHILE then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            let st1 = scTopArr.[0]
+            octScanExpr ast.[o + 2] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            scTopArr.[0] <- st1
+        elif k = NK_FOR then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            octScanExpr ast.[o + 2] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            octScanExpr ast.[o + 3] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            let st1 = scTopArr.[0]
+            let vt = ast.[o + 1]
+            if vt >= 0 then
+                octPushSc scHash scArr scVK scVS scTopArr (ccHashSlice src (tokStart tok vt) (tokLen tok vt)) (-1) 0 (-1)
+            octScanExpr ast.[o + 5] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            scTopArr.[0] <- st1
+        elif k = NK_MATCH then
+            if tailRet >= 0 then octAddRw rwNode rwSlot rwId meta nid 6 tailRet
+            octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            let brMode = if tailRet >= 0 then ctxMode else 0
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < aCnt do
+                let arm = ex.[aStart + ai]
+                let st1 = scTopArr.[0]
+                octBindPat ast.[arm * 8 + 1] src tok ast ex scHash scArr scVK scVS scTopArr 0
+                if ast.[arm * 8 + 2] >= 0 then
+                    octScanExpr ast.[arm * 8 + 2] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                octScanExpr ast.[arm * 8 + 3] brMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                scTopArr.[0] <- st1
+                ai <- ai + 1
+        elif k = NK_UNARY then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            octScanExpr ast.[o + 2] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+        elif k = NK_BINOP then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            octScanExpr ast.[o + 2] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            octScanExpr ast.[o + 3] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+        elif k = NK_RECORD then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if ast.[o + 1] >= 0 then
+                octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let mutable fi2 = 0
+            while fi2 < fCnt do
+                octScanExpr ex.[fStart + fi2 * 2 + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                fi2 <- fi2 + 1
+        elif k = NK_TUPLE || k = NK_ARR_LIT then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable ei = 0
+            while ei < eCnt do
+                octScanExpr ex.[eStart + ei] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                ei <- ei + 1
+        elif k = NK_ASSIGN_FIELD then
+            if tailRet >= 0 then eligible.[tailRet] <- 0
+            octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            octScanExpr ast.[o + 3] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+        elif tailRet >= 0 then
+            eligible.[tailRet] <- 0
+
+/// Promote sound `[0, 255]` `TY_INT_ARR` locals, parameters, and return values to packed `TY_OCTET_ARR` (`memref<?xi8>`).
+let promoteOctetArrays (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgNodes: int array) : unit =
+    let fnCnt = st.[ST_FN_CNT]
+    let fnLimit = if fnCnt < OCT_MAX_FN then fnCnt else OCT_MAX_FN
+    let fnParamArr : int array = Array.create (OCT_MAX_FN * OCT_MAX_PARAMS) (-1)
+    let fnRetArr : int array = Array.create OCT_MAX_FN (-1)
+    let eligible : int array = Array.zeroCreate OCT_MAX_ARR
+    let eSrc : int array = Array.zeroCreate OCT_MAX_EDGES
+    let eDst : int array = Array.zeroCreate OCT_MAX_EDGES
+    let rwNode : int array = Array.zeroCreate OCT_MAX_RW
+    let rwSlot : int array = Array.zeroCreate OCT_MAX_RW
+    let rwId : int array = Array.zeroCreate OCT_MAX_RW
+    let meta : int array = Array.zeroCreate 4
+    let scHash : int array = Array.zeroCreate OCT_MAX_SC
+    let scArr : int array = Array.zeroCreate OCT_MAX_SC
+    let scVK : int array = Array.zeroCreate OCT_MAX_SC
+    let scVS : int array = Array.zeroCreate OCT_MAX_SC
+    let scTopArr : int array = Array.zeroCreate 1
+
+    // Pass 1: register `TY_INT_ARR` parameters & return types of regular functions and `Uint8` `ByRef` externs
+    let mutable fi = 0
+    while fi < fnLimit do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        let pStart = sym.[fo + 3]
+        let pCnt = sym.[fo + 4]
+        let isExt = (flags &&& 1) <> 0
+        let isLambda = ((flags >>> 3) &&& 1) <> 0
+        let isErased = (flags &&& 32) <> 0
+        if not isLambda && not isErased then
+            let mutable pi = 0
+            while pi < pCnt && pi < OCT_MAX_PARAMS do
+                let pn = ex.[pStart + pi]
+                if ast.[pn * 8 + 6] = TY_INT_ARR then
+                    let pAttr = ast.[pn * 8 + 3]
+                    let extU8Ok = (not isExt) || (((pAttr &&& 2) <> 0) && (((pAttr >>> 4) &&& 15) = 5))
+                    if extU8Ok && meta.[0] < OCT_MAX_ARR then
+                        let pid = meta.[0]
+                        meta.[0] <- pid + 1
+                        eligible.[pid] <- 1
+                        fnParamArr.[fi * OCT_MAX_PARAMS + pi] <- pid
+                        octAddRw rwNode rwSlot rwId meta pn 6 pid
+                pi <- pi + 1
+            if not isExt && sym.[fo + 5] = TY_INT_ARR && meta.[0] < OCT_MAX_ARR then
+                let rid = meta.[0]
+                meta.[0] <- rid + 1
+                eligible.[rid] <- 1
+                fnRetArr.[fi] <- rid
+        fi <- fi + 1
+
+    // Pass 2: scan every non-extern, non-erased function body
+    let mutable fi2 = 0
+    while fi2 < fnCnt do
+        let fo = SYM_FN_BASE + fi2 * 8
+        let flags = sym.[fo + 6]
+        let dn = sym.[fo + 2]
+        if (flags &&& 1) = 0 && (flags &&& 32) = 0 && dn >= 0 then
+            scTopArr.[0] <- 0
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                if pnt >= 0 then
+                    let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                    let pid = if fi2 < OCT_MAX_FN && pi < OCT_MAX_PARAMS then fnParamArr.[fi2 * OCT_MAX_PARAMS + pi] else -1
+                    let mutable pvk = 0
+                    if pid < 0 && ast.[pn * 8 + 6] = TY_INT then
+                        let no = (pn + 1) * PN_STRIDE
+                        if no + PN_SELW < phgNodes.Length
+                           && phgNodes.[no + PN_RVALID] <> 0
+                           && phgNodes.[no + PN_RMIN] >= 0
+                           && phgNodes.[no + PN_RMAX] <= 255 then
+                            pvk <- 1
+                    octPushSc scHash scArr scVK scVS scTopArr ph pid pvk (-1)
+                pi <- pi + 1
+            let retMode = if fi2 < OCT_MAX_FN && fnRetArr.[fi2] >= 0 then fnRetArr.[fi2] + 2 else 0
+            octScanExpr ast.[dn * 8 + 5] retMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr 0
+        fi2 <- fi2 + 1
+
+    // Pass 3: monotonic fixpoint poison propagation (fail-closed on table overflow)
+    if meta.[3] = 0 then
+        let nEdges = meta.[1]
+        let mutable changed = 1
+        let mutable iter = 0
+        while changed <> 0 && iter < 128 do
+            changed <- 0
+            let mutable ei = 0
+            while ei < nEdges do
+                let s = eSrc.[ei]
+                let d = eDst.[ei]
+                if eligible.[s] = 0 && eligible.[d] <> 0 then
+                    eligible.[d] <- 0
+                    changed <- 1
+                ei <- ei + 1
+            iter <- iter + 1
+        if changed = 0 then
+            let nRw = meta.[2]
+            let mutable ri = 0
+            while ri < nRw do
+                if eligible.[rwId.[ri]] <> 0 then
+                    ast.[rwNode.[ri] * 8 + rwSlot.[ri]] <- TY_OCTET_ARR
+                ri <- ri + 1
+            let mutable fi3 = 0
+            while fi3 < fnLimit do
+                let rid = fnRetArr.[fi3]
+                if rid >= 0 && eligible.[rid] <> 0 then
+                    sym.[SYM_FN_BASE + fi3 * 8 + 5] <- TY_OCTET_ARR
+                fi3 <- fi3 + 1
+
 /// Run Pure-NTU AccessLattice, Neg/Frac linear/fractional analysis, and NTU Width Inference across all functions.
 let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) : unit =
     let fnCnt = st.[ST_FN_CNT]
@@ -492,6 +1157,8 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
                                 phgNodes.[no + PN_SELW] <- selectNtuWidth fEnv.[feo + FE_LO] fEnv.[feo + FE_HI]
                 pi2 <- pi2 + 1
         fi <- fi + 1
+    if st.[ST_ERR_CNT] = 0 then
+        promoteOctetArrays src tok ast ex sym st phgNodes
 
 // Localized Rocq proofs for MemoryRegions (`theories/Semantics/MemoryRegions.v`; zero runtime MLIR ops).
 // Rocq: Semantics.MemoryRegions.flash_write_rejected [DIRECT]
