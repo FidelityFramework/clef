@@ -99,6 +99,16 @@ let [<Literal>] PK_SAFE_SUM = 1000000000000000
 
 let pkAbs (x: int) : int = if x < 0 then 0 - x else x
 
+// Compile-time sanity checks directly beside `PK_SAFE_LIM`/`pkAbs` (inlined from Rocq `ErasableContracts.v`; zero runtime MLIR ops).
+prove (PK_UNSETTLED = 0 && PK_PROVED = 1 && PK_REFUTED = 2 && PK_SAFE_LIM = 1000000000 && PK_SAFE_LIM > 0)
+
+prove pkAbsBoundsSanity (x: int) =
+    require (x >= -1000000000 && x <= 1000000000)
+    if x < 0 then
+        prove (0 - x >= 0)
+    else
+        prove (x >= 0)
+
 let pkHashDivKey (varH: int) (divisor: int) : int =
     let h1 = pkHashStep (pkHashStep varH 37) (divisor &&& 255)
     let h2 = pkHashStep (pkHashStep h1 ((divisor >>> 8) &&& 255)) ((divisor >>> 16) &&& 255)
@@ -432,7 +442,7 @@ let pkCheckLexStepExact (e1: int) (e2: int) (arity: int) (src: int array) (tok: 
 
 /// Closed integer evaluator for bounded universal comprehension `for i in lo .. hi -> P(i)`
 /// (`check_forall_nat_sound` in `ClefSpec.Semantics.ErasableContracts`).
-let rec pkEvalClosedInt (nid: int) (varH: int) (varVal: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (okOut: int array) (depth: int) : int =
+let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCnt: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (okOut: int array) (depth: int) : int =
     if nid < 0 || depth > 24 || okOut.[0] = 0 then
         okOut.[0] <- 0
         0
@@ -450,43 +460,95 @@ let rec pkEvalClosedInt (nid: int) (varH: int) (varVal: int) (src: int array) (t
             let ns = tokStart tok nt
             let nl = tokLen tok nt
             let vh = pkHashSlice src ns nl
-            if vh = varH then
-                if pkAbs varVal > PK_SAFE_SUM then okOut.[0] <- 0; 0 else varVal
+            let mutable foundIdx = -1
+            let mutable ei = envCnt - 1
+            while ei >= 0 && foundIdx < 0 do
+                if envH.[ei] = vh then foundIdx <- ei
+                ei <- ei - 1
+            if foundIdx >= 0 then
+                let vv = envV.[foundIdx]
+                if pkAbs vv > PK_SAFE_SUM then
+                    okOut.[0] <- 0
+                    0
+                else vv
             else
                 let ci = findConst src sym st ns nl
                 if ci >= 0 && ast.[o + 4] <> 2 then
                     let cv = sym.[SYM_CONST_BASE + ci * 4 + 2]
-                    if pkAbs cv > PK_SAFE_SUM then okOut.[0] <- 0; 0 else cv
+                    if pkAbs cv > PK_SAFE_SUM then
+                        okOut.[0] <- 0
+                        0
+                    else cv
                 else
                     okOut.[0] <- 0
                     0
         elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
-            let iv = pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
-            if okOut.[0] = 0 || pkAbs iv > PK_SAFE_SUM then okOut.[0] <- 0; 0 else 0 - iv
+            let iv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+            if okOut.[0] = 0 || pkAbs iv > PK_SAFE_SUM then
+                okOut.[0] <- 0
+                0
+            else 0 - iv
+        elif k = NK_UNARY && ast.[o + 1] = TK_BNOT then
+            let iv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+            if okOut.[0] = 0 then 0 else ~~~iv
         elif k = NK_BINOP then
             let op = ast.[o + 1]
-            let lv = pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
-            let rv = pkEvalClosedInt ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
+            let lv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+            let rv = pkEvalClosedIntEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
             if okOut.[0] = 0 then 0
             elif op = TK_PLUS then
-                if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then okOut.[0] <- 0; 0
+                if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then
+                    okOut.[0] <- 0
+                    0
                 else
                     let s = lv + rv
-                    if pkAbs s > PK_SAFE_SUM then okOut.[0] <- 0; 0 else s
+                    if pkAbs s > PK_SAFE_SUM then
+                        okOut.[0] <- 0
+                        0
+                    else s
             elif op = TK_MINUS then
-                if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then okOut.[0] <- 0; 0
+                if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then
+                    okOut.[0] <- 0
+                    0
                 else
                     let s = lv - rv
-                    if pkAbs s > PK_SAFE_SUM then okOut.[0] <- 0; 0 else s
+                    if pkAbs s > PK_SAFE_SUM then
+                        okOut.[0] <- 0
+                        0
+                    else s
             elif op = TK_STAR then
-                if pkAbs lv > PK_SAFE_LIM || pkAbs rv > PK_SAFE_LIM then okOut.[0] <- 0; 0
+                if pkAbs lv > PK_SAFE_LIM || pkAbs rv > PK_SAFE_LIM then
+                    okOut.[0] <- 0
+                    0
                 else
                     let p = lv * rv
-                    if pkAbs p > PK_SAFE_SUM then okOut.[0] <- 0; 0 else p
+                    if pkAbs p > PK_SAFE_SUM then
+                        okOut.[0] <- 0
+                        0
+                    else p
             elif op = TK_SLASH then
-                if rv = 0 then okOut.[0] <- 0; 0 else lv / rv
+                if rv = 0 then
+                    okOut.[0] <- 0
+                    0
+                else lv / rv
             elif op = TK_MOD then
-                if rv = 0 then okOut.[0] <- 0; 0 else lv % rv
+                if rv = 0 then
+                    okOut.[0] <- 0
+                    0
+                else lv % rv
+            elif op = TK_BAND then lv &&& rv
+            elif op = TK_BOR then lv ||| rv
+            elif op = TK_BXOR then lv ^^^ rv
+            elif op = TK_SHL then
+                if rv < 0 || rv >= 64 then
+                    okOut.[0] <- 0
+                    0
+                else lv <<< rv
+            elif op = TK_SHR then
+                if rv < 0 || rv >= 64 then
+                    okOut.[0] <- 0
+                    0
+                else lv >>> rv
             else
                 okOut.[0] <- 0
                 0
@@ -494,7 +556,7 @@ let rec pkEvalClosedInt (nid: int) (varH: int) (varVal: int) (src: int array) (t
             okOut.[0] <- 0
             0
 
-let rec pkEvalClosedBool (nid: int) (varH: int) (varVal: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (okOut: int array) (depth: int) : bool =
+let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envCnt: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (okOut: int array) (depth: int) : bool =
     if nid < 0 || depth > 24 || okOut.[0] = 0 then
         okOut.[0] <- 0
         false
@@ -504,22 +566,44 @@ let rec pkEvalClosedBool (nid: int) (varH: int) (varVal: int) (src: int array) (
         if k = NK_BOOL then
             ast.[o + 1] <> 0
         elif k = NK_UNARY && ast.[o + 1] = TK_NOT then
-            not (pkEvalClosedBool ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1))
+            not (pkEvalClosedBoolEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1))
+        elif k = NK_FORALL && ast.[o + 3] >= 0 && envCnt < 8 then
+            let vt = ast.[o + 1]
+            let loV = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+            let hiV = pkEvalClosedIntEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
+            if okOut.[0] = 0 || vt < 0 then
+                okOut.[0] <- 0
+                false
+            elif loV > hiV then
+                true
+            elif pkAbs loV > PK_SAFE_LIM || pkAbs hiV > PK_SAFE_LIM || hiV - loV > 64 then
+                okOut.[0] <- 0
+                false
+            else
+                let vh = pkHashSlice src (tokStart tok vt) (tokLen tok vt)
+                envH.[envCnt] <- vh
+                let mutable cur = loV
+                let mutable allOk = true
+                while cur <= hiV && allOk && okOut.[0] <> 0 do
+                    envV.[envCnt] <- cur
+                    allOk <- pkEvalClosedBoolEnv ast.[o + 4] envH envV (envCnt + 1) src tok ast sym st okOut (depth + 1)
+                    cur <- cur + 1
+                allOk
         elif k = NK_BINOP then
             let op = ast.[o + 1]
             if op = TK_AND then
-                let lb = pkEvalClosedBool ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+                let lb = pkEvalClosedBoolEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
                 if okOut.[0] = 0 then false
                 elif not lb then false
-                else pkEvalClosedBool ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
+                else pkEvalClosedBoolEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
             elif op = TK_OR then
-                let lb = pkEvalClosedBool ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+                let lb = pkEvalClosedBoolEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
                 if okOut.[0] = 0 then false
                 elif lb then true
-                else pkEvalClosedBool ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
+                else pkEvalClosedBoolEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
             else
-                let lv = pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
-                let rv = pkEvalClosedInt ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
+                let lv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+                let rv = pkEvalClosedIntEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
                 if okOut.[0] = 0 then false
                 elif op = TK_EQ then lv = rv
                 elif op = TK_NEQ then lv <> rv
@@ -541,11 +625,15 @@ let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (sr
         PK_UNSETTLED
     else
         let okOut : int array = Array.zeroCreate 1
+        let envH : int array = Array.zeroCreate 8
+        let envV : int array = Array.zeroCreate 8
+        envH.[0] <- varH
         let mutable cur = loVal
         let mutable verdict = PK_PROVED
         while cur <= hiVal && verdict = PK_PROVED do
             okOut.[0] <- 1
-            let b = pkEvalClosedBool predN varH cur src tok ast sym st okOut 0
+            envV.[0] <- cur
+            let b = pkEvalClosedBoolEnv predN envH envV 1 src tok ast sym st okOut 0
             if okOut.[0] = 0 then verdict <- PK_UNSETTLED
             elif not b then verdict <- PK_REFUTED
             cur <- cur + 1
@@ -891,7 +979,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let rN = ast.[o + 3]
             if checkMode = 1 && (op = TK_AND || op = TK_OR) && pkExprTainted lN src tok ast ex tArr tCnt 0 then
                 PK_REFUTED
-            elif checkMode = 1 && (op = TK_SLASH || op = TK_MOD) && pkExprTainted rN src tok ast ex tArr tCnt 0 then
+            elif checkMode = 1 && (op = TK_SLASH || op = TK_MOD) && (pkExprTainted lN src tok ast ex tArr tCnt 0 || pkExprTainted rN src tok ast ex tArr tCnt 0) then
                 PK_REFUTED
             else
                 let v1 = pkCheckConstTimeBody lN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
@@ -968,14 +1056,25 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                         if at >= 0 then pkTaintAddWithAliases tArr tCnt (pkHashSlice src (tokStart tok at) (tokLen tok at))
                                 bi <- bi + 1
             elif v = PK_PROVED && ast.[o + 4] <> CK_USER then
-                // Indirect closure / function-value call: fail-closed (`PK_UNSETTLED`) if callee or any arg is tainted!
-                let calleeN = ast.[o + 1]
-                let mutable anySec = calleeN >= 0 && pkExprTainted calleeN src tok ast ex tArr tCnt 0
-                let mutable ai = 0
-                while ai < aCnt && not anySec do
-                    if pkExprTainted ex.[aStart + ai] src tok ast ex tArr tCnt 0 then anySec <- true
-                    ai <- ai + 1
-                if anySec then v <- PK_UNSETTLED
+                let ckind = ast.[o + 4]
+                if checkMode = 1 && (ckind = CK_BITS_DIV_U || ckind = CK_BITS_REM_U) && aCnt >= 2 &&
+                   (pkExprTainted ex.[aStart] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 1] src tok ast ex tArr tCnt 0) then
+                    v <- PK_REFUTED
+                elif checkMode = 2 && (ckind = CK_SIMD_MATCH_EQ4 || ckind = CK_SIMD_ANY_NZ4) && aCnt >= 2 &&
+                     pkExprTainted ex.[aStart + 1] src tok ast ex tArr tCnt 0 then
+                    v <- PK_REFUTED
+                elif checkMode = 2 && (ckind = CK_SIMD_OR4 || ckind = CK_SIMD_AND4) && aCnt >= 3 &&
+                     pkExprTainted ex.[aStart + 2] src tok ast ex tArr tCnt 0 then
+                    v <- PK_REFUTED
+                else
+                    // Indirect closure / function-value call: fail-closed (`PK_UNSETTLED`) if callee or any arg is tainted!
+                    let calleeN = ast.[o + 1]
+                    let mutable anySec = calleeN >= 0 && pkExprTainted calleeN src tok ast ex tArr tCnt 0
+                    let mutable ai = 0
+                    while ai < aCnt && not anySec do
+                        if pkExprTainted ex.[aStart + ai] src tok ast ex tArr tCnt 0 then anySec <- true
+                        ai <- ai + 1
+                    if anySec then v <- PK_UNSETTLED
             v
         elif k = NK_LAMBDA then
             // Check lambda body directly against enclosing taint set (catches secret-capturing closures)!

@@ -1,0 +1,24 @@
+signature Monoid<'T> =
+    val empty : 'T
+    val combine : 'T -> 'T -> 'T
+
+    prove associative (a: 'T) (b: 'T) (c: 'T)
+        ensure (combine a (combine b c) = combine (combine a b) c)
+
+    prove leftIdentity (a: 'T)
+        ensure (combine empty a = a)
+end
+
+module IntAddMonoid : Monoid<int> =
+    let empty : int = 0
+    let combine (a: int) (b: int) : int = a + b
+
+    prove associative (a: int) (b: int) (c: int) =
+        ensure (combine a (combine b c) = combine (combine a b) c)
+        ()
+
+    prove leftIdentity (a: int) =
+        ensure (combine empty a = a)
+        ()
+
+let main () : int = IntAddMonoid.combine IntAddMonoid.empty 42

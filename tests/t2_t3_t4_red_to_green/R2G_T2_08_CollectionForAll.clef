@@ -1,0 +1,14 @@
+require isSorted (xs: int array) =
+    for i in 0 .. xs.Length - 2 -> xs.[i] <= xs.[i + 1]
+
+require allPositive (xs: int array) =
+    for x in xs -> x > 0
+
+prove collectionForAllUse (xs: int array) (k: int) =
+    require (isSorted xs)
+    require (allPositive xs)
+    require (0 <= k && k < xs.Length)
+    ensure (xs.[k] > 0)
+    ()
+
+let main () : int = 0

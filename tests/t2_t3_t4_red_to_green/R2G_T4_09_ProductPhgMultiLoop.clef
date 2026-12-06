@@ -1,0 +1,25 @@
+let sumUnrolledWithTail (xs: int array) : int =
+    let mutable i = 0
+    let mutable acc = 0
+    while i + 4 <= xs.Length do
+        acc <- acc + xs.[i] + xs.[i + 1] + xs.[i + 2] + xs.[i + 3]
+        i <- i + 4
+    while i < xs.Length do
+        acc <- acc + xs.[i]
+        i <- i + 1
+    acc
+
+let sumScalar (xs: int array) : int =
+    let mutable j = 0
+    let mutable acc = 0
+    while j < xs.Length do
+        acc <- acc + xs.[j]
+        j <- j + 1
+    acc
+
+prove sumUnrolledWithTailMatchesScalar (xs: int array) =
+    (Trace.of (sumUnrolledWithTail xs), Trace.of (sumScalar xs))
+    |> Trace.alignLoops (1, 4) (fun iA iB -> iA * 4 = iB)
+    |> Trace.ensureSameResult
+
+let main () : int = 0

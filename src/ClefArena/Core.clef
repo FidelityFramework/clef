@@ -305,6 +305,12 @@ let [<Literal>] CK_TRACE_SAME_RESULT = 51
 let [<Literal>] CK_TRACE_ALIGN_LOOPS = 52
 let [<Literal>] CK_DIST_OF = 53
 let [<Literal>] CK_DIST_DIVERGENCE = 54
+let [<Literal>] CK_BITS_CTZ = 55
+let [<Literal>] CK_BITS_POPCOUNT = 56
+let [<Literal>] CK_SIMD_MATCH_EQ4 = 57
+let [<Literal>] CK_SIMD_ANY_NZ4 = 58
+let [<Literal>] CK_SIMD_OR4 = 59
+let [<Literal>] CK_SIMD_AND4 = 60
 
 // =========================================================================
 // 3. Pure Octet Comparisons, Text Buffers, Arena, Stack & Output Helpers (Zone A)

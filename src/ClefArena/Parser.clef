@@ -1047,6 +1047,14 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                     let d = allocAst ast st NK_DECL_FN nameTok pStart pCnt retTyNode cSymTok
                     ast.[d * 8 + 7] <- flags
                     pushStk stk st d
+                elif curKind tok st = TK_PROVE && tokKind tok (curTok st + 1) = TK_LPAREN then
+                    // Module-level bare assertion `prove (P)` (LL(1)-disambiguated by `(`; zero runtime ops, retained onward)
+                    let kwTok = advance tok st
+                    let _ = advance tok st
+                    let predExpr = parseRec 1 0 0 src tok ast ex stk st
+                    let _ = expect tok st TK_RPAREN
+                    let d = allocAst ast st NK_PROVE kwTok predExpr (-1) 0 0
+                    pushStk stk st d
                 elif curKind tok st = TK_REQUIRE || curKind tok st = TK_PROVE then
                     let declKw = curKind tok st
                     let dCol = curCol tok st

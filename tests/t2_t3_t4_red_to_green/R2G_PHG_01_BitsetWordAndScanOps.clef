@@ -1,0 +1,33 @@
+let countActiveBits (words: int array) : int =
+    require (words.Length % 4 = 0)
+    let mutable total = 0
+    let mutable w = 0
+    while w < words.Length do
+        if Simd.anyNonZero4 words w <> 0 then
+            let mutable lane = 0
+            while lane < 4 do
+                let mutable v = words.[w + lane]
+                total <- total + Bits.popcount v
+                while v <> 0 do
+                    let bit = Bits.ctz v
+                    v <- v &&& (v - 1)
+                lane <- lane + 1
+        w <- w + 4
+    total
+
+let countKind4 (kinds: int array) (needle: int) : int =
+    require (kinds.Length % 4 = 0)
+    let mutable matches = 0
+    let mutable i = 0
+    while i < kinds.Length do
+        let mask = Simd.matchEq4 kinds i needle
+        matches <- matches + Bits.popcount mask
+        i <- i + 4
+    matches
+
+let main () : int =
+    let words : int array = [| 0; 0; 0; 0; 5; 0; 3; 0 |]
+    let kinds : int array = [| 7; 1; 7; 2; 7; 7; 3; 7 |]
+    let a = countActiveBits words
+    let b = countKind4 kinds 7
+    a + b

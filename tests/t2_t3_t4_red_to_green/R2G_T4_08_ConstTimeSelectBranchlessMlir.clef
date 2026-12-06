@@ -1,0 +1,11 @@
+let ctChoose (pubFlag: int) (secCond: int) (a: int) (b: int) : int =
+    let mag = abs secCond
+    let bit = if pubFlag > 0 then (mag &&& 1) else 0
+    Bits.select bit a b
+
+prove ctChooseIsBranchless (pubFlag: int) (s1: int) (s2: int) (a: int) (b: int) =
+    (Trace.of (ctChoose pubFlag s1 a b), Trace.of (ctChoose pubFlag s2 a b))
+    |> Trace.ensureSameBranches
+    |> Trace.ensureSameMemoryAddresses
+
+let main () : int = ctChoose 1 (-7) 10 20

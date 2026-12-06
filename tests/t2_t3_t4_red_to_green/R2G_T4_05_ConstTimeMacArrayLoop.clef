@@ -1,0 +1,17 @@
+let verifyMac (pubLen: int) (secretA: int array) (secretB: int array) : int =
+    require (0 <= pubLen && pubLen <= secretA.Length && pubLen <= secretB.Length)
+    let mutable i = 0
+    let mutable diff = 0
+    while i < pubLen do
+        diff <- diff ||| (secretA.[i] ^^^ secretB.[i])
+        i <- i + 1
+    diff
+
+prove macIsConstantTime (pubLen: int) (secretA: int array) (secretB: int array) =
+    require (0 <= pubLen && pubLen <= secretA.Length && pubLen <= secretB.Length)
+    require (secretA.Length = secretB.Length)
+    (Trace.of (verifyMac pubLen secretA secretB), Trace.of (verifyMac pubLen secretB secretA))
+    |> Trace.ensureSameBranches
+    |> Trace.ensureSameMemoryAddresses
+
+let main () : int = 0

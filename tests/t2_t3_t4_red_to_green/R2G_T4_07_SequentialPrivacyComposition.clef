@@ -1,0 +1,13 @@
+let mech1 (x: int) (scale1: int) : int = x
+let mech2 (x: int) (scale2: int) : int = x
+
+prove sequentialPrivacyComposition (x: int) (y: int) (eps1: int) (eps2: int) (s1: int) (s2: int) =
+    require (s1 > 0 && s2 > 0 && eps1 >= 0 && eps2 >= 0)
+    require (abs (x - y) <= eps1 * s1)
+    require (abs (x - y) <= eps2 * s2)
+    let d1 = (Distribution.of (mech1 x s1), Distribution.of (mech1 y s1))
+    let d2 = (Distribution.of (mech2 x s2), Distribution.of (mech2 y s2))
+    Distribution.compose d1 d2
+    |> Distribution.ensureDivergenceAtMost (eps1 + eps2)
+
+let main () : int = 0

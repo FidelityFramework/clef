@@ -21,9 +21,15 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
     phgHdr.[PHG_EDGE_CNT] <- 0
     phgHdr.[PHG_OB_CNT] <- 0
     phgHdr.[PHG_CT_CNT] <- 0
+    phgHdr.[PHG_HAS_CONTRACTS] <- 0
     phgHdr.[PHG_FP] <- phg4Fnv1a64 src 0 st.[ST_SRC_LEN]
     phgHdr.[PHG_REV_ID] <- 1
     phgHdr.[PHG_STR_BYTES] <- st.[ST_STR_BYTES]
+
+    // Dense 64-bit word-packed reachability bitset (padded to multiple of 4 words = 256 bits)
+    let reachWords = phgBitsetWords n
+    let reachBits : int array = Array.zeroCreate (if reachWords > 0 then reachWords else 4)
+    phgBitsetSet reachBits 0
 
     // Root module node 0
     phgNodes.[PN_KIND] <- 1
@@ -42,6 +48,7 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
     // Populate per-AST-node SoA attributes, structural edges, call edges & baseline obligations
     let mutable aid = 0
     while aid < astCnt do
+        invariant (aid >= 0)
         let nid = aid + 1
         let no = nid * PN_STRIDE
         let ao = aid * 8
@@ -55,7 +62,11 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
         phgNodes.[no + PN_ESC] <- ESC_LOCAL
         phgNodes.[no + PN_PLC] <- phgPlacementForType ty
         phgNodes.[no + PN_REACH] <- 1
+        phgBitsetSet reachBits nid
         phgNodes.[no + PN_RVALID] <- 0
+        if k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT ||
+           k = NK_DECREASES || k = NK_DECL_PROVE || k = NK_DECL_REQUIRE || k = NK_PROVE_LET || k = NK_FORALL then
+            phgHdr.[PHG_HAS_CONTRACTS] <- 1
         phgNodes.[no + PN_RMIN] <- 0
         phgNodes.[no + PN_RMAX] <- 0
         phgNodes.[no + PN_SELW] <- 64
@@ -126,46 +137,59 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
         aid <- aid + 1
 
     // Mark top-level function reachability via call graph if an [<EntryPoint>] exists (soft-delete Reachable bitset only!)
+    // Uses 64-bit word-packed bitset + `phgBitsetCollectSet` (`Simd.anyNonZero4` + `Bits.ctz`) — zero full-fnCnt scalar rescans!
     let entryFn = st.[ST_ENTRY_FN]
     let fnCnt = st.[ST_FN_CNT]
-    if entryFn >= 0 && entryFn < fnCnt then
-        let fnReach : int array = Array.zeroCreate (fnCnt + 1)
-        fnReach.[entryFn] <- 1
-        let mutable changed = true
+    if entryFn >= 0 && fnCnt > 0 && entryFn < fnCnt then
+        let fnWords = phgBitsetWords fnCnt
+        let fnReachBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
+        let fnWorkBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
+        let fnNextBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
+        let activeFns : int array = Array.zeroCreate (fnCnt + 1)
+        phgBitsetSet fnReachBits entryFn
+        phgBitsetSet fnWorkBits entryFn
         let mutable rounds = 0
-        while changed && rounds < 32 do
-            changed <- false
+        let mutable activeCnt = phgBitsetCollectSet fnWorkBits fnWords fnCnt activeFns
+        while activeCnt > 0 && rounds < 32 do
             rounds <- rounds + 1
-            let mutable fi = 0
-            while fi < fnCnt do
-                if fnReach.[fi] = 1 then
-                    let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
-                    if dn >= 0 && dn < astCnt then
-                        let bodyN = ast.[dn * 8 + 5]
-                        let nextDn = if fi + 1 < fnCnt then sym.[SYM_FN_BASE + (fi + 1) * 8 + 2] else astCnt
-                        let hiBound = if nextDn > dn && nextDn <= astCnt then nextDn else astCnt
-                        let mutable k2 = if bodyN >= 0 && bodyN < dn then bodyN else dn
-                        while k2 < hiBound do
-                            let ko = k2 * 8
-                            if ast.[ko] = NK_CALL && ast.[ko + 4] = CK_USER then
-                                let callee = ast.[ko + 5]
-                                if callee >= 0 && callee < fnCnt && fnReach.[callee] = 0 then
-                                    fnReach.[callee] <- 1
-                                    changed <- true
-                            k2 <- k2 + 1
-                fi <- fi + 1
+            let mutable wi = 0
+            while wi < fnWords do
+                fnNextBits.[wi] <- 0
+                wi <- wi + 1
+            let mutable ai = 0
+            while ai < activeCnt do
+                let fi = activeFns.[ai]
+                let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                if dn >= 0 && dn < astCnt then
+                    let bodyN = ast.[dn * 8 + 5]
+                    let nextDn = if fi + 1 < fnCnt then sym.[SYM_FN_BASE + (fi + 1) * 8 + 2] else astCnt
+                    let hiBound = if nextDn > dn && nextDn <= astCnt then nextDn else astCnt
+                    let mutable k2 = if bodyN >= 0 && bodyN < dn then bodyN else dn
+                    while k2 < hiBound do
+                        let ko = k2 * 8
+                        if ast.[ko] = NK_CALL && ast.[ko + 4] = CK_USER then
+                            let callee = ast.[ko + 5]
+                            if callee >= 0 && callee < fnCnt then
+                                if phgBitsetTest fnReachBits callee = 0 then
+                                    phgBitsetSet fnReachBits callee
+                                    phgBitsetSet fnNextBits callee
+                        k2 <- k2 + 1
+                ai <- ai + 1
+            wi <- 0
+            while wi < fnWords do
+                fnWorkBits.[wi] <- fnNextBits.[wi]
+                wi <- wi + 1
+            activeCnt <- phgBitsetCollectSet fnWorkBits fnWords fnCnt activeFns
         let mutable fi = 0
         while fi < fnCnt do
-            if fnReach.[fi] = 0 then
+            invariant (fi >= 0)
+            if phgBitsetTest fnReachBits fi = 0 then
                 let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
                 if dn >= 0 && dn < astCnt then
                     phgNodes.[(dn + 1) * PN_STRIDE + PN_REACH] <- 0
+                    phgBitsetClear reachBits (dn + 1)
             fi <- fi + 1
 
-    let mutable rCnt = 0
-    let mutable ni = 0
-    while ni < n do
-        if phgNodes.[ni * PN_STRIDE + PN_REACH] <> 0 then rCnt <- rCnt + 1
-        ni <- ni + 1
-    phgHdr.[PHG_REACH_CNT] <- rCnt
+    // Vectorized reachability count via `phgBitsetPopcount` (`Simd.anyNonZero4` + `Bits.popcount`)
+    phgHdr.[PHG_REACH_CNT] <- phgBitsetPopcount reachBits reachWords
     phgRecountObligations phgHdr phgObs

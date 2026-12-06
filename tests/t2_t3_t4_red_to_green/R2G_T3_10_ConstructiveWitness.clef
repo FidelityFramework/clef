@@ -1,0 +1,6 @@
+prove existsEvenAbove (n: int) =
+    let candidate = if n % 2 = 0 then n + 2 else n + 1
+    ensure (candidate > n && candidate % 2 = 0)
+    ()
+
+let main () : int = 0

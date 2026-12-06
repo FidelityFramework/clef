@@ -1,0 +1,7 @@
+prove bitvectorPackRoundtrip (k: int) (d: int) =
+    require (0 <= k && k <= 255 && 0 <= d && d <= 255)
+    let p = (k &&& 255) ||| ((d &&& 255) <<< 8)
+    prove ((p &&& 255) = k && ((p >>> 8) &&& 255) = d)
+    ()
+
+let main () : int = 0

@@ -1,0 +1,6 @@
+prove multiVarSimplex (x: int) (y: int) =
+    require (x >= 3 && 2 * x + y <= 10)
+    ensure (y <= 4)
+    ()
+
+let main () : int = 0

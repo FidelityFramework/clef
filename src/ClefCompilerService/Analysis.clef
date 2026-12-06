@@ -23,10 +23,19 @@ let [<Literal>] ACC_READWRITE = 3
 let accCanConvert (src: int) (dst: int) : bool =
     (src &&& dst) = dst
 
+// Compile-time sanity checks directly beside `accCanConvert` (inlined from Rocq `AccessLattice.v`; zero runtime MLIR ops).
+prove (for a in 0 .. 3 -> (a &&& a) = a)
+prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (not ((a &&& b) = b)) || a >= b))
+prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (not ((a &&& b) = b && (b &&& a) = a)) || a = b))
+prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (for c in 0 .. 3 -> (not ((a &&& b) = b && (b &&& c) = c)) || (a &&& c) = c)))
+
 /// Deep permission projection (`projectPerm outer inner = outer &&& inner`).
 /// Deep `ReadOnly` projection blocks nested writes (`projectPerm ReadOnly ReadWrite = ReadOnly`).
 let accProjectPerm (outer: int) (inner: int) : int =
     outer &&& inner
+
+// Compile-time sanity check directly beside `accProjectPerm` (inlined from Rocq `AccessLattice.v`; zero runtime MLIR ops).
+prove (for inner in 0 .. 3 -> ((ACC_READONLY &&& inner) &&& ACC_WRITEONLY) = 0)
 
 let accParamMask (attrFlags: int) : int =
     if (attrFlags &&& 4) <> 0 then ACC_READONLY

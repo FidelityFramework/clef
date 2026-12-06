@@ -620,6 +620,14 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
         elif tokEqLit src tok memT "leUnsigned" then CK_BITS_LE_U
         elif tokEqLit src tok memT "gtUnsigned" then CK_BITS_GT_U
         elif tokEqLit src tok memT "geUnsigned" then CK_BITS_GE_U
+        elif tokEqLit src tok memT "ctz" then CK_BITS_CTZ
+        elif tokEqLit src tok memT "popcount" then CK_BITS_POPCOUNT
+        else -1
+    elif tokEqLit src tok modT "Simd" then
+        if tokEqLit src tok memT "matchEq4" then CK_SIMD_MATCH_EQ4
+        elif tokEqLit src tok memT "anyNonZero4" then CK_SIMD_ANY_NZ4
+        elif tokEqLit src tok memT "or4" then CK_SIMD_OR4
+        elif tokEqLit src tok memT "and4" then CK_SIMD_AND4
         else -1
     elif tokEqLit src tok modT "Option" then
         if tokEqLit src tok memT "defaultValue" then CK_OPT_DEFAULT
@@ -1123,6 +1131,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         ty <- TY_INT
                     elif bi >= CK_BITS_LT_U && bi <= CK_BITS_GE_U then
                         ty <- TY_BOOL
+                    elif bi = CK_BITS_CTZ || bi = CK_BITS_POPCOUNT || bi = CK_SIMD_MATCH_EQ4 || bi = CK_SIMD_ANY_NZ4 then
+                        ty <- TY_INT
+                    elif bi = CK_SIMD_OR4 || bi = CK_SIMD_AND4 then
+                        ty <- TY_UNIT
                     elif bi = CK_OPT_DEFAULT then
                         if argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
                         else ty <- TY_INT
@@ -1883,6 +1895,20 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
             st.[ST_LOC_CNT] <- 0
             st.[ST_CUR_MOD] <- -1
         fi <- fi + 1
+    // Pass 2b: type-check module-level bare `prove (P)` assertions under ST_IN_CONTRACT = 1
+    let mutable di2 = 0
+    while di2 < dCnt do
+        let dn2 = ex.[dStart + di2]
+        if dn2 >= 0 && ast.[dn2 * 8] = NK_PROVE then
+            st.[ST_LOC_CNT] <- 0
+            st.[ST_LOC_FLOOR] <- 0
+            st.[ST_CUR_MOD] <- -1
+            let prevInC2 = st.[ST_IN_CONTRACT]
+            st.[ST_IN_CONTRACT] <- 1
+            let _ = checkExpr ast.[dn2 * 8 + 2] TY_BOOL src tok ast ex sym strBuf st
+            st.[ST_IN_CONTRACT] <- prevInC2
+            st.[ST_LOC_CNT] <- 0
+        di2 <- di2 + 1
 
 let rec formatTypeToBuf (ty: int) (src: int array) (sym: int array) (buf: int array) (pos: int array) : unit =
     if ty = TY_INT then bufEmitStr buf pos "int"

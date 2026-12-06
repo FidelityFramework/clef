@@ -1,0 +1,9 @@
+prove errorBoundTriangle (hw: int) (mid: int) (exact: int) (e1: int) (e2: int) =
+    require (abs (hw - mid) <= e1)
+    require (abs (mid - exact) <= e2)
+    abs (hw - exact)
+    |> Proof.atMost (abs (hw - mid) + abs (mid - exact))
+    |> Proof.atMost (e1 + e2)
+    |> ignore
+
+let main () : int = 0

@@ -1,0 +1,6 @@
+prove bitvectorMaskMonotone (x: int) =
+    require (x >= 0)
+    ensure ((x &&& 63) < 64 && ((x ||| 1) <> 0))
+    ()
+
+let main () : int = 0

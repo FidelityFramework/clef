@@ -1,0 +1,29 @@
+type IntList =
+    | Nil
+    | Cons of int * IntList
+
+let rec len (xs: IntList) : int =
+    match xs with
+    | Nil -> 0
+    | Cons (_, t) -> 1 + len t
+
+let rec append (xs: IntList) (ys: IntList) : IntList =
+    match xs with
+    | Nil -> ys
+    | Cons (h, t) -> Cons (h, append t ys)
+
+prove rec lenAppend (xs: IntList) (ys: IntList) =
+    decreases xs
+    ensure (len (append xs ys) = len xs + len ys)
+    match xs with
+    | Nil -> ()
+    | Cons (h, t) ->
+        prove (lenAppend t ys)
+        len (append (Cons (h, t)) ys)
+        |> Proof.equals (len (Cons (h, append t ys)))
+        |> Proof.equals (1 + len (append t ys))
+        |> Proof.equals (1 + (len t + len ys))
+        |> Proof.equals (len (Cons (h, t)) + len ys)
+        |> ignore
+
+let main () : int = 0

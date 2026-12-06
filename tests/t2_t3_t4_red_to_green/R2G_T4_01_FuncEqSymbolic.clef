@@ -1,0 +1,40 @@
+type IntTree =
+    | Leaf of int
+    | Node of IntTree * IntTree
+
+let rec sumTreeSpec (t: IntTree) : int =
+    match t with
+    | Leaf x -> x
+    | Node (l, r) -> sumTreeSpec l + sumTreeSpec r
+
+let rec sumTreeAcc (t: IntTree) (acc: int) : int =
+    match t with
+    | Leaf x -> acc + x
+    | Node (l, r) -> sumTreeAcc r (sumTreeAcc l acc)
+
+let sumTreeFast (t: IntTree) : int = sumTreeAcc t 0
+
+prove rec sumTreeAccSpec (t: IntTree) (acc: int) =
+    decreases t
+    ensure (sumTreeAcc t acc = acc + sumTreeSpec t)
+    match t with
+    | Leaf x -> ()
+    | Node (l, r) ->
+        prove (sumTreeAccSpec l acc)
+        prove (sumTreeAccSpec r (sumTreeAcc l acc))
+        sumTreeAcc (Node (l, r)) acc
+        |> Proof.equals (sumTreeAcc r (sumTreeAcc l acc))
+        |> Proof.equals ((sumTreeAcc l acc) + sumTreeSpec r)
+        |> Proof.equals ((acc + sumTreeSpec l) + sumTreeSpec r)
+        |> Proof.equals (acc + (sumTreeSpec l + sumTreeSpec r))
+        |> Proof.equals (acc + sumTreeSpec (Node (l, r)))
+        |> ignore
+
+prove sumTreeMatchesSpec (t: IntTree) =
+    prove (sumTreeAccSpec t 0)
+    let fast = sumTreeFast t
+    let spec = sumTreeSpec t
+    ensure (fast = spec)
+    ()
+
+let main () : int = 0

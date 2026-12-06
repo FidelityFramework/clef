@@ -1,0 +1,36 @@
+type IntOpt =
+    | NoneI
+    | SomeI of int
+
+let f (x: int) : int = x + 1
+let g (x: int) : int = x * 2
+let fg (x: int) : int = f (g x)
+
+let optMapF (o: IntOpt) : IntOpt =
+    match o with
+    | NoneI -> NoneI
+    | SomeI x -> SomeI (f x)
+
+let optMapG (o: IntOpt) : IntOpt =
+    match o with
+    | NoneI -> NoneI
+    | SomeI x -> SomeI (g x)
+
+let optMapFG (o: IntOpt) : IntOpt =
+    match o with
+    | NoneI -> NoneI
+    | SomeI x -> SomeI (fg x)
+
+prove optionMapFusion (o: IntOpt) =
+    ensure (optMapF (optMapG o) = optMapFG o)
+    match o with
+    | NoneI -> ()
+    | SomeI x ->
+        optMapF (optMapG (SomeI x))
+        |> Proof.equals (optMapF (SomeI (g x)))
+        |> Proof.equals (SomeI (f (g x)))
+        |> Proof.equals (SomeI (fg x))
+        |> Proof.equals (optMapFG (SomeI x))
+        |> ignore
+
+let main () : int = 0

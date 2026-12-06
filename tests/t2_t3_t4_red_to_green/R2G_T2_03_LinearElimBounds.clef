@@ -1,0 +1,6 @@
+prove linearElimBounds (x: int) (y: int) =
+    require (x + y = 10 && x - y >= 2)
+    ensure (x >= 6 && y <= 4)
+    ()
+
+let main () : int = 0

@@ -1,0 +1,44 @@
+type MyList<'T> =
+    | Nil
+    | Cons of 'T * MyList<'T>
+
+let rec append (xs: MyList<'T>) (ys: MyList<'T>) : MyList<'T> =
+    match xs with
+    | Nil -> ys
+    | Cons (head, tail) -> Cons (head, append tail ys)
+
+prove rec appendRightId (xs: MyList<'T>) =
+    decreases xs
+    ensure (append xs Nil = xs)
+    match xs with
+    | Nil -> ()
+    | Cons (head, tail) ->
+        prove (appendRightId tail)
+        append (Cons (head, tail)) Nil
+        |> Proof.equals (Cons (head, append tail Nil))
+        |> Proof.equals (Cons (head, tail))
+        |> ignore
+
+let sumAvx2 (xs: int array) : int =
+    let mutable i = 0
+    let mutable acc = 0
+    while i < xs.Length do
+        acc <- acc + xs.[i] + xs.[i + 1] + xs.[i + 2] + xs.[i + 3]
+        i <- i + 4
+    acc
+
+let sumScalar (xs: int array) : int =
+    let mutable j = 0
+    let mutable acc = 0
+    while j < xs.Length do
+        acc <- acc + xs.[j]
+        j <- j + 1
+    acc
+
+prove sumAvx2MatchesScalar (xs: int array) =
+    require (xs.Length % 4 = 0)
+    (Trace.of (sumAvx2 xs), Trace.of (sumScalar xs))
+    |> Trace.alignLoops (1, 4) (fun iA iB -> iA * 4 = iB)
+    |> Trace.ensureSameResult
+
+let main () : int = 0

@@ -1,0 +1,8 @@
+prove forAllAssumeInstantiate (a: int array) (n: int) (k: int) =
+    require (n <= a.Length)
+    require (for i in 0 .. n - 1 -> a.[i] >= 0)
+    require (0 <= k && k < n)
+    ensure (a.[k] >= 0)
+    ()
+
+let main () : int = 0

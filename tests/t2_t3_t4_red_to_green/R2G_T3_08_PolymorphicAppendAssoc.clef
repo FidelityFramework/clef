@@ -1,0 +1,24 @@
+type MyList<'T> =
+    | Nil
+    | Cons of 'T * MyList<'T>
+
+let rec append (xs: MyList<'T>) (ys: MyList<'T>) : MyList<'T> =
+    match xs with
+    | Nil -> ys
+    | Cons (head, tail) -> Cons (head, append tail ys)
+
+prove rec appendAssociative (xs: MyList<'T>) (ys: MyList<'T>) (zs: MyList<'T>) =
+    decreases xs
+    ensure (append xs (append ys zs) = append (append xs ys) zs)
+    match xs with
+    | Nil -> ()
+    | Cons (head, tail) ->
+        prove (appendAssociative tail ys zs)
+        append (Cons (head, tail)) (append ys zs)
+        |> Proof.equals (Cons (head, append tail (append ys zs)))
+        |> Proof.equals (Cons (head, append (append tail ys) zs))
+        |> Proof.equals (append (Cons (head, append tail ys)) zs)
+        |> Proof.equals (append (append (Cons (head, tail)) ys) zs)
+        |> ignore
+
+let main () : int = 0
