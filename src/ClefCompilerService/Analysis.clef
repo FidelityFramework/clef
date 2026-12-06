@@ -269,9 +269,9 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
     let accCnt : int array = Array.zeroCreate 1
     let linTbl : int array = Array.zeroCreate 384
     let linCnt : int array = Array.zeroCreate 1
-    let fEnv : int array = Array.zeroCreate (128 * FE_STRIDE)
-    let relEnv : int array = Array.zeroCreate (128 * REL_STRIDE)
-    let fMeta : int array = Array.zeroCreate 4
+    let fEnv : int array = Array.zeroCreate (256 * FE_STRIDE)
+    let relEnv : int array = Array.zeroCreate REL_ENV_LEN
+    let fMeta : int array = Array.zeroCreate FMETA_LEN
     let emptyP : int array = Array.zeroCreate 1
     let emptyA : int array = Array.zeroCreate 1
     let resB : int array = Array.zeroCreate 8
@@ -328,6 +328,12 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
             // 2. NTU Width Inference seeding from leading `require` clauses into `phgNodes`!
             fMeta.[0] <- 0
             fMeta.[1] <- 0
+            fMeta.[2] <- 0
+            fMeta.[3] <- 0
+            fMeta.[4] <- 0
+            fMeta.[5] <- 0
+            fMeta.[6] <- 0
+            fMeta.[7] <- 0
             if bodyN >= 0 && ast.[bodyN * 8] = NK_BLOCK then
                 let bStart = ast.[bodyN * 8 + 1]
                 let bCnt = ast.[bodyN * 8 + 2]

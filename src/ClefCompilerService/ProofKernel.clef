@@ -1482,3 +1482,420 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array)
                                 pi <- pi + 1
                             let checkMode = if ck = CK_TRACE_SAME_BRANCHES then 1 else 2
                             pkCheckConstTimeBody ast.[dn * 8 + 5] checkMode src tok ast ex sym tArr tCnt 0 0
+
+// =========================================================================
+// Stage 2 Pure Mathematical Engines:
+//   1. GCD-Tightened Bounded Integer Fourier-Motzkin (`pkLiaCheckUnsat`)
+//   2. Proven-Sound `tnum` (Tristate Numbers) + Modular Interval Reduced Product
+//      & Bit-Slice Symbolic Recovery (`pkTnumEval`, `pkBvSliceVarHash`)
+// =========================================================================
+
+let pkGcd (a0: int) (b0: int) : int =
+    let mutable a = if a0 < 0 then 0 - a0 else a0
+    let mutable b = if b0 < 0 then 0 - b0 else b0
+    let mutable guard = 0
+    while b > 0 && guard < 128 do
+        let t = a % b
+        a <- b
+        b <- t
+        guard <- guard + 1
+    a
+
+/// Exact mathematical floor division `floor(a / b)` for `b > 0` (sound for negative `a`!).
+let pkFloorDiv (a: int) (b: int) : int =
+    if b <= 0 then 0
+    else
+        let q = a / b
+        let r = a % b
+        if r < 0 then q - 1 else q
+
+/// Tighten row `r` (`sum_{v=0..varCnt-1} c_v * x_v <= rhs`) by dividing by `gcd(c_0..c_{k-1})`
+/// and taking `pkFloorDiv rhs g`. Returns: 1 = exact integer contradiction (`0 <= -1`),
+/// 2 = tautology (`0 <= >= 0`, drop row), 0 = active non-trivial row.
+let pkLiaTightenRow (rows: int array) (rowRhs: int array) (r: int) (varCnt: int) : int =
+    let ro = r * 8
+    let mutable g = 0
+    let mutable v = 0
+    while v < varCnt do
+        let c = rows.[ro + v]
+        if c <> 0 then
+            let ac = if c < 0 then 0 - c else c
+            g <- if g = 0 then ac else pkGcd g ac
+        v <- v + 1
+    if g = 0 then
+        if rowRhs.[r] < 0 then 1 else 2
+    else
+        if g > 1 then
+            v <- 0
+            while v < varCnt do
+                rows.[ro + v] <- rows.[ro + v] / g
+                v <- v + 1
+            rowRhs.[r] <- pkFloorDiv rowRhs.[r] g
+        0
+
+/// Exact integer UNSAT checker via GCD-tightened bounded Fourier-Motzkin elimination.
+/// Strict tri-state soundness: returns `true` ONLY when an exact integer contradiction `0 <= -1`
+/// is derived (never assumes rational feasibility implies integer satisfiability!).
+let pkLiaCheckUnsat (inRows: int array) (inRhs: int array) (inCnt: int) (varCnt: int) : bool =
+    if inCnt <= 0 || varCnt < 0 || varCnt > 8 then false
+    else
+        let maxR = 64
+        let curRows : int array = Array.zeroCreate (maxR * 8)
+        let curRhs : int array = Array.zeroCreate maxR
+        let nxtRows : int array = Array.zeroCreate (maxR * 8)
+        let nxtRhs : int array = Array.zeroCreate maxR
+        let elimDone : int array = Array.zeroCreate 8
+        let mutable curCnt = 0
+        let mutable unsat = false
+        let mutable i = 0
+        while i < inCnt && curCnt < maxR && not unsat do
+            let mutO = curCnt * 8
+            let srcO = i * 8
+            let mutable v = 0
+            while v < varCnt do
+                curRows.[mutO + v] <- inRows.[srcO + v]
+                v <- v + 1
+            curRhs.[curCnt] <- inRhs.[i]
+            let st0 = pkLiaTightenRow curRows curRhs curCnt varCnt
+            if st0 = 1 then unsat <- true
+            elif st0 = 0 then curCnt <- curCnt + 1
+            i <- i + 1
+        let mutable step = 0
+        while step < varCnt && not unsat && curCnt > 0 do
+            // Pick uneliminated variable with smallest `posCnt * negCnt` to avoid row blowup
+            let mutable bestV = -1
+            let mutable bestCost = 1000000
+            let mutable v = 0
+            while v < varCnt do
+                if elimDone.[v] = 0 then
+                    let mutable pc = 0
+                    let mutable nc = 0
+                    let mutable r = 0
+                    while r < curCnt do
+                        let c = curRows.[r * 8 + v]
+                        if c > 0 then pc <- pc + 1
+                        elif c < 0 then nc <- nc + 1
+                        r <- r + 1
+                    let cost = pc * nc
+                    if bestV < 0 || cost < bestCost then
+                        bestV <- v
+                        bestCost <- cost
+                v <- v + 1
+            if bestV < 0 then
+                step <- varCnt
+            else
+                elimDone.[bestV] <- 1
+                let mutable nxtCnt = 0
+                // Keep all rows that do not mention `bestV`
+                let mutable r = 0
+                while r < curCnt && nxtCnt < maxR do
+                    if curRows.[r * 8 + bestV] = 0 then
+                        let dstO = nxtCnt * 8
+                        let srcO = r * 8
+                        let mutable k = 0
+                        while k < varCnt do
+                            nxtRows.[dstO + k] <- curRows.[srcO + k]
+                            k <- k + 1
+                        nxtRhs.[nxtCnt] <- curRhs.[r]
+                        nxtCnt <- nxtCnt + 1
+                    r <- r + 1
+                // Combine every (pos, neg) pair on `bestV` with exact GCD scaling
+                let mutable rp = 0
+                while rp < curCnt && not unsat && nxtCnt < maxR do
+                    let cp = curRows.[rp * 8 + bestV]
+                    if cp > 0 then
+                        let mutable rn = 0
+                        while rn < curCnt && not unsat && nxtCnt < maxR do
+                            let cn = curRows.[rn * 8 + bestV]
+                            if cn < 0 then
+                                let a = cp
+                                let b = 0 - cn
+                                let g = pkGcd a b
+                                let mp = b / g
+                                let mn = a / g
+                                if mp <= PK_SAFE_LIM && mn <= PK_SAFE_LIM then
+                                    let dstO = nxtCnt * 8
+                                    let pO = rp * 8
+                                    let nO = rn * 8
+                                    let mutable ok = true
+                                    let mutable k = 0
+                                    while k < varCnt && ok do
+                                        if k = bestV then
+                                            nxtRows.[dstO + k] <- 0
+                                        else
+                                            let c1 = curRows.[pO + k]
+                                            let c2 = curRows.[nO + k]
+                                            if pkAbs c1 > PK_SAFE_LIM || pkAbs c2 > PK_SAFE_LIM then
+                                                ok <- false
+                                            else
+                                                let s = mp * c1 + mn * c2
+                                                if pkAbs s > PK_SAFE_LIM then ok <- false
+                                                else nxtRows.[dstO + k] <- s
+                                        k <- k + 1
+                                    if ok then
+                                        let r1 = curRhs.[rp]
+                                        let r2 = curRhs.[rn]
+                                        if pkAbs r1 > PK_SAFE_LIM || pkAbs r2 > PK_SAFE_LIM then
+                                            ok <- false
+                                        else
+                                            let nr = mp * r1 + mn * r2
+                                            if pkAbs nr > PK_SAFE_SUM then ok <- false
+                                            else
+                                                nxtRhs.[nxtCnt] <- nr
+                                                let st1 = pkLiaTightenRow nxtRows nxtRhs nxtCnt varCnt
+                                                if st1 = 1 then unsat <- true
+                                                elif st1 = 0 then nxtCnt <- nxtCnt + 1
+                            rn <- rn + 1
+                    rp <- rp + 1
+                // Copy next working set to current
+                let mutable ci = 0
+                while ci < nxtCnt do
+                    let co = ci * 8
+                    let mutable k = 0
+                    while k < varCnt do
+                        curRows.[co + k] <- nxtRows.[co + k]
+                        k <- k + 1
+                    curRhs.[ci] <- nxtRhs.[ci]
+                    ci <- ci + 1
+                curCnt <- nxtCnt
+                step <- step + 1
+        unsat
+
+// --- Proven-Sound `tnum` (Tristate Numbers) + Modular Interval Reduced Product (CGO 2022 / CAV 2023) ---
+// Invariant: `outT.[0]` = known-1 bits `v`, `outT.[1]` = unknown-bit mask `m`, ALWAYS `v &&& m = 0`.
+let [<Literal>] PK_FE_STRIDE = 8
+let [<Literal>] PK_FE_DEF_BASE = 1792
+
+let pkFillBitsBelow (x0: int) : int =
+    let mutable x = x0
+    x <- x ||| (Bits.shrUnsigned x 1)
+    x <- x ||| (Bits.shrUnsigned x 2)
+    x <- x ||| (Bits.shrUnsigned x 4)
+    x <- x ||| (Bits.shrUnsigned x 8)
+    x <- x ||| (Bits.shrUnsigned x 16)
+    x <- x ||| (Bits.shrUnsigned x 32)
+    x
+
+let pkTnumFromInterval (hasLo: int) (lo: int) (hasHi: int) (hi: int) (outT: int array) : unit =
+    if hasLo <> 0 && hasHi <> 0 && lo = hi then
+        outT.[0] <- lo
+        outT.[1] <- 0
+    elif hasLo <> 0 && hasHi <> 0 && lo >= 0 && lo <= hi then
+        let m = pkFillBitsBelow (lo ^^^ hi)
+        outT.[0] <- lo &&& (~~~m)
+        outT.[1] <- m
+    elif hasLo <> 0 && lo >= 0 then
+        // Non-negative signed i64: sign bit (bit 63) is provably 0
+        outT.[0] <- 0
+        outT.[1] <- 9223372036854775807
+    else
+        outT.[0] <- 0
+        outT.[1] <- -1
+
+/// CGO 2022 optimal 6-op `tnum` addition (`v1, m1` + `v2, m2` -> `outT`), preserving `v &&& m = 0`.
+let pkTnumAdd (v1: int) (m1: int) (v2: int) (m2: int) (outT: int array) : unit =
+    let sm = m1 + m2
+    let sv = v1 + v2
+    let sigma = sm + sv
+    let chi = sigma ^^^ sv
+    let mu = chi ||| m1 ||| m2
+    outT.[0] <- sv &&& (~~~mu)
+    outT.[1] <- mu
+
+let pkTnumLookupVar (vh: int) (fEnv: int array) (fCnt: int) (outT: int array) : unit =
+    let mutable i = 0
+    let mutable found = -1
+    while i < fCnt && found < 0 do
+        if fEnv.[i * PK_FE_STRIDE] = vh then found <- i
+        i <- i + 1
+    if found >= 0 then
+        let fo = found * PK_FE_STRIDE
+        pkTnumFromInterval fEnv.[fo + 1] fEnv.[fo + 2] fEnv.[fo + 3] fEnv.[fo + 4] outT
+    else
+        outT.[0] <- 0
+        outT.[1] <- -1
+
+let pkTnumFindDef (vh: int) (fEnv: int array) (defCnt: int) : int =
+    let mutable i = defCnt - 1
+    let mutable found = -1
+    while i >= 0 && found < 0 do
+        let o = PK_FE_DEF_BASE + i * 2
+        if fEnv.[o] = vh then found <- fEnv.[o + 1]
+        i <- i - 1
+    found
+
+/// Evaluate sound `(v, m)` tristate abstraction (`v &&& m = 0`) of AST expression `nid`.
+let rec pkTnumEval (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outT: int array) (depth: int) : unit =
+    outT.[0] <- 0
+    outT.[1] <- -1
+    if nid >= 0 && depth <= 16 then
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            let v = parseIntVal src tok ast.[o + 1]
+            outT.[0] <- v
+            outT.[1] <- 0
+        elif k = NK_VAR then
+            let nt = ast.[o + 1]
+            let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+            let mutable subIdx = -1
+            let mutable si = 0
+            while si < subCnt && subIdx < 0 do
+                if subParamH.[si] = vh then subIdx <- si
+                si <- si + 1
+            if subIdx >= 0 then
+                pkTnumEval subArgNode.[subIdx] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 outT (depth + 1)
+            else
+                pkTnumLookupVar vh fEnv fCnt outT
+                let defN = pkTnumFindDef vh fEnv defCnt
+                if defN >= 0 then
+                    let dT : int array = Array.zeroCreate 2
+                    pkTnumEval defN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 dT (depth + 1)
+                    // Sound meet of known bits from interval and defining RHS
+                    let combKnown = (~~~outT.[1]) ||| (~~~dT.[1])
+                    let combVal = (outT.[0] &&& (~~~outT.[1])) ||| (dT.[0] &&& (~~~dT.[1]))
+                    let newM = ~~~combKnown
+                    outT.[0] <- combVal &&& (~~~newM)
+                    outT.[1] <- newM
+                elif outT.[1] = -1 then
+                    let ci = findConst src sym st (tokStart tok nt) (tokLen tok nt)
+                    if ci >= 0 && ast.[o + 4] <> 2 then
+                        outT.[0] <- sym.[SYM_CONST_BASE + ci * 4 + 2]
+                        outT.[1] <- 0
+        elif k = NK_UNARY && ast.[o + 1] = TK_BNOT then
+            let sT : int array = Array.zeroCreate 2
+            pkTnumEval ast.[o + 2] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt sT (depth + 1)
+            outT.[0] <- (~~~sT.[0]) &&& (~~~sT.[1])
+            outT.[1] <- sT.[1]
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lT : int array = Array.zeroCreate 2
+            let rT : int array = Array.zeroCreate 2
+            pkTnumEval ast.[o + 2] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt lT (depth + 1)
+            pkTnumEval ast.[o + 3] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT (depth + 1)
+            let v1 = lT.[0]
+            let m1 = lT.[1]
+            let v2 = rT.[0]
+            let m2 = rT.[1]
+            if op = TK_BAND then
+                let alpha = v1 ||| m1
+                let beta = v2 ||| m2
+                let rv = v1 &&& v2
+                outT.[0] <- rv
+                outT.[1] <- (alpha &&& beta) &&& (~~~rv)
+            elif op = TK_BOR then
+                let rv = v1 ||| v2
+                outT.[0] <- rv
+                outT.[1] <- (m1 ||| m2) &&& (~~~rv)
+            elif op = TK_BXOR then
+                let mu = m1 ||| m2
+                outT.[0] <- (v1 ^^^ v2) &&& (~~~mu)
+                outT.[1] <- mu
+            elif op = TK_SHL then
+                if m2 = 0 && v2 >= 0 && v2 < 64 then
+                    outT.[0] <- v1 <<< v2
+                    outT.[1] <- m1 <<< v2
+            elif op = TK_SHR then
+                if m2 = 0 && v2 >= 0 && v2 < 64 then
+                    // Sound signed arithmetic right shift: sign-extends unknown bit 63 if unknown!
+                    let rm = m1 >>> v2
+                    outT.[0] <- (v1 >>> v2) &&& (~~~rm)
+                    outT.[1] <- rm
+            elif op = TK_PLUS then
+                pkTnumAdd v1 m1 v2 m2 outT
+        elif k = NK_CALL && ast.[o + 4] = CK_BITS_SHR_U && ast.[o + 3] >= 2 then
+            let aStart = ast.[o + 2]
+            let lT : int array = Array.zeroCreate 2
+            let rT : int array = Array.zeroCreate 2
+            pkTnumEval ex.[aStart] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt lT (depth + 1)
+            pkTnumEval ex.[aStart + 1] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT (depth + 1)
+            if rT.[1] = 0 && rT.[0] >= 0 && rT.[0] < 64 then
+                outT.[0] <- Bits.shrUnsigned lT.[0] rT.[0]
+                outT.[1] <- Bits.shrUnsigned lT.[1] rT.[0]
+
+/// Sound bit-slice symbolic reduction using `tnum` masks:
+/// Determines if `((nid &&& srcMask) >>> shiftR)` identically equals a single variable hash (returns hash),
+/// or `-1` if it reduces to constant 0, or `0` if unsettled.
+let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    if nid < 0 || depth > 14 || shiftR < 0 || shiftR >= 63 then 0
+    else
+        let tB : int array = Array.zeroCreate 2
+        pkTnumEval nid src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt tB 0
+        if ((tB.[0] ||| tB.[1]) &&& srcMask) = 0 then
+            -1 // Provably identically zero under `srcMask`!
+        else
+            let o = nid * 8
+            let k = ast.[o]
+            if k = NK_VAR then
+                let nt = ast.[o + 1]
+                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let mutable subIdx = -1
+                let mutable si = 0
+                while si < subCnt && subIdx < 0 do
+                    if subParamH.[si] = vh then subIdx <- si
+                    si <- si + 1
+                if subIdx >= 0 then
+                    pkBvSliceVarHash subArgNode.[subIdx] srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
+                else
+                    let defN = pkTnumFindDef vh fEnv defCnt
+                    let mutable defRes = 0
+                    if defN >= 0 then
+                        defRes <- pkBvSliceVarHash defN srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
+                    if defRes <> 0 then
+                        defRes
+                    elif shiftR = 0 && ((tB.[0] ||| tB.[1]) &&& (~~~srcMask)) = 0 then
+                        vh
+                    else 0
+            elif k = NK_BINOP then
+                let op = ast.[o + 1]
+                let lN = ast.[o + 2]
+                let rN = ast.[o + 3]
+                if op = TK_BAND then
+                    let rT : int array = Array.zeroCreate 2
+                    pkTnumEval rN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT 0
+                    if rT.[1] = 0 then
+                        pkBvSliceVarHash lN (srcMask &&& rT.[0]) shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                    else
+                        let lT : int array = Array.zeroCreate 2
+                        pkTnumEval lN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt lT 0
+                        if lT.[1] = 0 then
+                            pkBvSliceVarHash rN (srcMask &&& lT.[0]) shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                        else 0
+                elif op = TK_BOR then
+                    let lT : int array = Array.zeroCreate 2
+                    let rT : int array = Array.zeroCreate 2
+                    pkTnumEval lN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt lT 0
+                    pkTnumEval rN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT 0
+                    let lZero = ((lT.[0] ||| lT.[1]) &&& srcMask) = 0
+                    let rZero = ((rT.[0] ||| rT.[1]) &&& srcMask) = 0
+                    if rZero && not lZero then
+                        pkBvSliceVarHash lN srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                    elif lZero && not rZero then
+                        pkBvSliceVarHash rN srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                    else 0
+                elif op = TK_SHL then
+                    let rT : int array = Array.zeroCreate 2
+                    pkTnumEval rN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT 0
+                    if rT.[1] = 0 && rT.[0] >= 0 && rT.[0] < 63 && shiftR >= rT.[0] then
+                        let s = rT.[0]
+                        let lT : int array = Array.zeroCreate 2
+                        pkTnumEval lN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt lT 0
+                        // Ensure top `s + 1` bits of `lN` (including sign bit after shift) are provably 0
+                        let safeLowMask = Bits.shrUnsigned (-1) (s + 1)
+                        if ((lT.[0] ||| lT.[1]) &&& (~~~safeLowMask)) = 0 then
+                            pkBvSliceVarHash lN (Bits.shrUnsigned srcMask s) (shiftR - s) src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                        else 0
+                    else 0
+                elif op = TK_SHR then
+                    let rT : int array = Array.zeroCreate 2
+                    pkTnumEval rN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT 0
+                    if rT.[1] = 0 && rT.[0] >= 0 && shiftR + rT.[0] < 63 then
+                        let r = rT.[0]
+                        // Sound only if `srcMask` is non-negative and `srcMask <<< r` fits without wrapping sign bit
+                        let shiftedM = srcMask <<< r
+                        if srcMask >= 0 && shiftedM >= 0 && (Bits.shrUnsigned shiftedM r) = srcMask then
+                            pkBvSliceVarHash lN shiftedM (shiftR + r) src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                        else 0
+                    else 0
+                else 0
+            else 0
