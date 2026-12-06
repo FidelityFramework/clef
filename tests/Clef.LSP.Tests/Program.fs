@@ -2,10 +2,13 @@ module Clef.LSP.Tests.Program
 
 open System
 open System.Buffers
+open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Text
 open System.Text.Json
+open Fidelity.PHG.PhgRevision
+open ClefCompilerService.ProjectService
 open Clef.LSP.Protocol
 
 let mutable private passedCount = 0
@@ -53,7 +56,7 @@ let private readNextMessage (stdout: Stream) : JsonDocument =
 let private readResponseById (stdout: Stream) (expectedId: int64) : JsonDocument =
     let mutable found : JsonDocument option = None
     let mutable attempts = 0
-    while found.IsNone && attempts < 16 do
+    while found.IsNone && attempts < 32 do
         attempts <- attempts + 1
         let doc = readNextMessage stdout
         match parseId doc.RootElement with
@@ -66,7 +69,7 @@ let private readResponseById (stdout: Stream) (expectedId: int64) : JsonDocument
 let private readDiagnosticsNotification (stdout: Stream) (expectedUri: string) : JsonDocument =
     let mutable found : JsonDocument option = None
     let mutable attempts = 0
-    while found.IsNone && attempts < 16 do
+    while found.IsNone && attempts < 32 do
         attempts <- attempts + 1
         let doc = readNextMessage stdout
         match tryGetString doc.RootElement "method" with
@@ -82,6 +85,19 @@ let private readDiagnosticsNotification (stdout: Stream) (expectedUri: string) :
     | Some d -> d
     | None -> failwith $"Did not receive publishDiagnostics notification for '{expectedUri}'."
 
+let private readNotificationByMethod (stdout: Stream) (expectedMethod: string) : JsonDocument =
+    let mutable found : JsonDocument option = None
+    let mutable attempts = 0
+    while found.IsNone && attempts < 32 do
+        attempts <- attempts + 1
+        let doc = readNextMessage stdout
+        match tryGetString doc.RootElement "method" with
+        | Some m when m = expectedMethod -> found <- Some doc
+        | _ -> doc.Dispose()
+    match found with
+    | Some d -> d
+    | None -> failwith $"Did not receive notification '{expectedMethod}'."
+
 let private resolveServerExecutable () : string * string =
     let baseDir = AppContext.BaseDirectory
     let directExe = Path.Combine(baseDir, "clef-lsp.exe")
@@ -95,30 +111,31 @@ let private resolveServerExecutable () : string * string =
     elif File.Exists(directDll) then "dotnet", $"\"{directDll}\""
     else failwith $"Could not locate clef-lsp executable near '{baseDir}' or '{lspBinDir}'."
 
-let private runSuite () : int =
-    let exePath, args = resolveServerExecutable ()
-    Console.WriteLine($"Spawning clef-lsp: {exePath} {args}")
-
+let private startServerProcess (exePath: string) (args: string) : Process =
     let psi = ProcessStartInfo(exePath, args)
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
     psi.RedirectStandardInput <- true
     psi.RedirectStandardOutput <- true
     psi.RedirectStandardError <- true
-
-    use proc = new Process()
+    let proc = new Process()
     proc.StartInfo <- psi
     if not (proc.Start()) then
         failwith "Failed to start clef-lsp process."
+    proc
 
+let private runSingleFileAndFeatureSuite (exePath: string) (args: string) =
+    Console.WriteLine($"Spawning clef-lsp (Suite 1 — Core + Full LSP + clef/*): {exePath} {args}")
+    use proc = startServerProcess exePath args
     let stderrTask = proc.StandardError.ReadToEndAsync()
     let stdin = proc.StandardInput.BaseStream
     let stdout = proc.StandardOutput.BaseStream
     let docUri = "file:///workspace/sample.clef"
+    let contractUri = "file:///workspace/contracts.clef"
 
     try
         // --------------------------------------------------------------------
-        // 1. initialize + initialized
+        // 1. initialize + initialized (all standard LSP capabilities)
         // --------------------------------------------------------------------
         Console.WriteLine("[1] Testing initialize & initialized...")
         sendRequest stdin 1L "initialize" (fun w ->
@@ -138,6 +155,21 @@ let private runSuite () : int =
         assertEqual "initialize: definitionProvider = true" true ((tryGetProperty caps "definitionProvider").Value.GetBoolean())
         assertEqual "initialize: documentSymbolProvider = true" true ((tryGetProperty caps "documentSymbolProvider").Value.GetBoolean())
         assertTrue "initialize: completionProvider present" (tryGetProperty caps "completionProvider").IsSome "missing completionProvider"
+        assertEqual "initialize: codeActionProvider = true" true ((tryGetProperty caps "codeActionProvider").Value.GetBoolean())
+        assertEqual "initialize: inlayHintProvider = true" true ((tryGetProperty caps "inlayHintProvider").Value.GetBoolean())
+        assertTrue "initialize: codeLensProvider present" (tryGetProperty caps "codeLensProvider").IsSome "missing codeLensProvider"
+
+        let semProv = (tryGetProperty caps "semanticTokensProvider").Value
+        assertEqual "initialize: semanticTokensProvider.full = true" true ((tryGetProperty semProv "full").Value.GetBoolean())
+        let legend = (tryGetProperty semProv "legend").Value
+        let tokTypes = (tryGetProperty legend "tokenTypes").Value
+        let tokMods = (tryGetProperty legend "tokenModifiers").Value
+        assertEqual "initialize: semanticTokens tokenTypes count = 17" 17 (tokTypes.GetArrayLength())
+        assertEqual "initialize: semanticTokens tokenTypes[12] = clefContract" "clefContract" (tokTypes.[12].GetString())
+        assertEqual "initialize: semanticTokens tokenModifiers count = 6" 6 (tokMods.GetArrayLength())
+        assertEqual "initialize: semanticTokens tokenModifiers[4] = erased" "erased" (tokMods.[4].GetString())
+        assertEqual "initialize: semanticTokens tokenModifiers[5] = dead" "dead" (tokMods.[5].GetString())
+
         let serverInfo = (tryGetProperty initResult "serverInfo").Value
         assertEqual "initialize: serverInfo.name = clef-lsp" (Some "clef-lsp") (tryGetString serverInfo "name")
 
@@ -149,17 +181,6 @@ let private runSuite () : int =
         // 2. textDocument/didOpen (valid Clef source -> 0 diagnostics)
         // --------------------------------------------------------------------
         Console.WriteLine("[2] Testing textDocument/didOpen (valid Clef -> 0 diagnostics)...")
-        // Exact 0-based line indices:
-        // 0: type Point = { X: int; Y: int }
-        // 1: signature CounterSig =
-        // 2:     val step : int -> int
-        // 3: let add (x: int) (y: int) = x + y
-        // 4: let inc n = add n 1
-        // 5: let answer = inc 41
-        // 6: let origin : Point = { X = 0; Y = 0 }
-        // 7: module Helpers =
-        // 8:     let double v = v * 2
-        // 9: let _ = Console.
         let validSource =
             String.Join("\n", [|
                 "type Point = { X: int; Y: int }"
@@ -190,14 +211,14 @@ let private runSuite () : int =
         assertTrue "didOpen: 0 diagnostics on valid Clef code" (openDiags.GetArrayLength() = 0) $"got {openDiags.GetArrayLength()}: {openDiags.GetRawText()}"
 
         // --------------------------------------------------------------------
-        // 3. textDocument/hover (NTU inferred types)
+        // 3. textDocument/hover (NTU inferred types + PHG metadata block)
         // --------------------------------------------------------------------
         Console.WriteLine("[3] Testing textDocument/hover...")
-        let queryHover (reqId: int64) (line: int) (ch: int) : string =
+        let queryHover (reqId: int64) (uri: string) (line: int) (ch: int) : string =
             sendRequest stdin reqId "textDocument/hover" (fun w ->
                 w.WriteStartObject()
                 w.WriteStartObject("textDocument")
-                w.WriteString("uri", docUri)
+                w.WriteString("uri", uri)
                 w.WriteEndObject()
                 w.WriteStartObject("position")
                 w.WriteNumber("line", line)
@@ -212,37 +233,40 @@ let private runSuite () : int =
                 | None -> ""
             | _ -> ""
 
-        let hoverIncDecl = queryHover 2L 2 5 // `inc` on line 2: "let inc n = add n 1"
+        let hoverIncDecl = queryHover 2L docUri 2 5
         assertTrue "hover on `inc` decl shows `val inc : int -> int`"
             (hoverIncDecl.Contains("val inc : int -> int", StringComparison.Ordinal))
             $"got: {hoverIncDecl}"
+        assertTrue "hover on `inc` includes PHG metadata (Placement & Reachable)"
+            (hoverIncDecl.Contains("Placement:", StringComparison.Ordinal) && hoverIncDecl.Contains("Reachable:", StringComparison.Ordinal))
+            $"got: {hoverIncDecl}"
 
-        let hoverIncUse = queryHover 3L 3 14 // `inc` on line 3: "let answer = inc 41"
+        let hoverIncUse = queryHover 3L docUri 3 14
         assertTrue "hover on `inc` call site shows `val inc : int -> int`"
             (hoverIncUse.Contains("val inc : int -> int", StringComparison.Ordinal))
             $"got: {hoverIncUse}"
 
-        let hoverAdd = queryHover 4L 1 5 // `add` on line 1
+        let hoverAdd = queryHover 4L docUri 1 5
         assertTrue "hover on `add` shows `val add : int -> int -> int`"
             (hoverAdd.Contains("val add : int -> int -> int", StringComparison.Ordinal))
             $"got: {hoverAdd}"
 
-        let hoverAnswer = queryHover 5L 3 6 // `answer` on line 3
+        let hoverAnswer = queryHover 5L docUri 3 6
         assertTrue "hover on `answer` shows `val answer : int`"
             (hoverAnswer.Contains("val answer : int", StringComparison.Ordinal))
             $"got: {hoverAnswer}"
 
-        let hoverPoint = queryHover 6L 0 6 // `Point` on line 0
+        let hoverPoint = queryHover 6L docUri 0 6
         assertTrue "hover on `Point` shows `type Point`"
             (hoverPoint.Contains("type Point", StringComparison.Ordinal))
             $"got: {hoverPoint}"
 
-        let hoverOrigin = queryHover 7L 4 6 // `origin` on line 4
+        let hoverOrigin = queryHover 7L docUri 4 6
         assertTrue "hover on `origin` shows `val origin : Point`"
             (hoverOrigin.Contains("val origin : Point", StringComparison.Ordinal))
             $"got: {hoverOrigin}"
 
-        let hoverSig = queryHover 8L 5 12 // `CounterSig` on line 5
+        let hoverSig = queryHover 8L docUri 5 12
         assertTrue "hover on `CounterSig` shows `signature CounterSig`"
             (hoverSig.Contains("signature CounterSig", StringComparison.Ordinal))
             $"got: {hoverSig}"
@@ -251,11 +275,11 @@ let private runSuite () : int =
         // 4. textDocument/definition
         // --------------------------------------------------------------------
         Console.WriteLine("[4] Testing textDocument/definition...")
-        let queryDefLine (reqId: int64) (line: int) (ch: int) : (string * int) option =
+        let queryDefLine (reqId: int64) (uri: string) (line: int) (ch: int) : (string * int) option =
             sendRequest stdin reqId "textDocument/definition" (fun w ->
                 w.WriteStartObject()
                 w.WriteStartObject("textDocument")
-                w.WriteString("uri", docUri)
+                w.WriteString("uri", uri)
                 w.WriteEndObject()
                 w.WriteStartObject("position")
                 w.WriteNumber("line", line)
@@ -273,10 +297,10 @@ let private runSuite () : int =
                 | _ -> None
             | _ -> None
 
-        assertEqual "definition of `inc` at call site -> line 2" (Some (docUri, 2)) (queryDefLine 9L 3 14)
-        assertEqual "definition of `add` at call site -> line 1" (Some (docUri, 1)) (queryDefLine 10L 2 13)
-        assertEqual "definition of param `n` inside `inc` -> line 2" (Some (docUri, 2)) (queryDefLine 11L 2 16)
-        assertEqual "definition of `Point` type annotation -> line 0" (Some (docUri, 0)) (queryDefLine 12L 4 14)
+        assertEqual "definition of `inc` at call site -> line 2" (Some (docUri, 2)) (queryDefLine 9L docUri 3 14)
+        assertEqual "definition of `add` at call site -> line 1" (Some (docUri, 1)) (queryDefLine 10L docUri 2 13)
+        assertEqual "definition of param `n` inside `inc` -> line 2" (Some (docUri, 2)) (queryDefLine 11L docUri 2 16)
+        assertEqual "definition of `Point` type annotation -> line 0" (Some (docUri, 0)) (queryDefLine 12L docUri 4 14)
 
         // --------------------------------------------------------------------
         // 5. textDocument/documentSymbol
@@ -325,7 +349,7 @@ let private runSuite () : int =
         assertTrue "documentSymbol Helpers contains child double" helpersHasDouble "missing Helpers.double"
 
         // --------------------------------------------------------------------
-        // 6. textDocument/completion (bindings + intrinsics + keywords)
+        // 6. textDocument/completion (bindings + intrinsics + contract keywords)
         // --------------------------------------------------------------------
         Console.WriteLine("[6] Testing textDocument/completion...")
         sendRequest stdin 14L "textDocument/completion" (fun w ->
@@ -342,13 +366,13 @@ let private runSuite () : int =
         use compResp = readResponseById stdout 14L
         let compResult = (tryGetProperty compResp.RootElement "result").Value
         let compItems = (tryGetProperty compResult "items").Value
-        let compLabels = Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+        let compLabels = HashSet<string>(StringComparer.Ordinal)
         for item in compItems.EnumerateArray() do
             match tryGetString item "label" with
             | Some l -> compLabels.Add(l) |> ignore
             | None -> ()
 
-        for expected in [| "add"; "inc"; "answer"; "Point"; "CounterSig"; "Console"; "Format"; "String"; "Array"; "Observable"; "Incremental"; "Actor"; "Js"; "let"; "match" |] do
+        for expected in [| "add"; "inc"; "answer"; "Point"; "CounterSig"; "Console"; "Format"; "String"; "Array"; "Observable"; "Incremental"; "Actor"; "Js"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" |] do
             assertTrue $"completion contains `{expected}`" (compLabels.Contains(expected)) $"missing `{expected}`"
 
         // --------------------------------------------------------------------
@@ -400,7 +424,7 @@ let private runSuite () : int =
             w.WriteNumber("line", 4)
             w.WriteNumber("character", 5)
             w.WriteEndObject()
-            w.WriteNumber("checkGeneration", 1) // stale! current generation is 2
+            w.WriteNumber("checkGeneration", 1)
             w.WriteEndObject())
 
         use staleResp = readResponseById stdout 15L
@@ -415,7 +439,6 @@ let private runSuite () : int =
         Console.WriteLine("[9] Testing textDocument/didChange fixing type error -> 0 diagnostics...")
         let fixedSource = validSource + "\nlet fixedVal : int = 123\nlet _ = Console."
         let fixedCleanSource = validSource + "\nlet fixedVal : int = 123"
-        // First test dot-completion on `Console.`
         sendNotification stdin "textDocument/didChange" (fun w ->
             w.WriteStartObject()
             w.WriteStartObject("textDocument")
@@ -437,12 +460,12 @@ let private runSuite () : int =
             w.WriteEndObject()
             w.WriteStartObject("position")
             w.WriteNumber("line", 10)
-            w.WriteNumber("character", 16) // right after "let _ = Console."
+            w.WriteNumber("character", 16)
             w.WriteEndObject()
             w.WriteEndObject())
         use dotCompResp = readResponseById stdout 16L
         let dotItems = (tryGetProperty (tryGetProperty dotCompResp.RootElement "result").Value "items").Value
-        let dotLabels = Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+        let dotLabels = HashSet<string>(StringComparer.Ordinal)
         for item in dotItems.EnumerateArray() do
             match tryGetString item "label" with
             | Some l -> dotLabels.Add(l) |> ignore
@@ -450,7 +473,6 @@ let private runSuite () : int =
         assertTrue "dot-completion after `Console.` contains `writeln`" (dotLabels.Contains("writeln")) "missing writeln"
         assertTrue "dot-completion after `Console.` contains `write`" (dotLabels.Contains("write")) "missing write"
 
-        // Now send clean fixed source (version 4) and assert 0 diagnostics!
         sendNotification stdin "textDocument/didChange" (fun w ->
             w.WriteStartObject()
             w.WriteStartObject("textDocument")
@@ -470,15 +492,249 @@ let private runSuite () : int =
         assertEqual "didChange(fixed): version = 4" (Some 4) (tryGetInt fixedDiagParams "version")
         assertEqual "didChange(fixed): 0 diagnostics cleared" 0 (fixedDiags.GetArrayLength())
 
-        let hoverFixed = queryHover 17L 9 6 // `fixedVal` on line 9
+        let hoverFixed = queryHover 17L docUri 9 6
         assertTrue "hover on `fixedVal` shows `val fixedVal : int`"
             (hoverFixed.Contains("val fixedVal : int", StringComparison.Ordinal))
             $"got: {hoverFixed}"
 
         // --------------------------------------------------------------------
-        // 10. textDocument/didClose -> clears diagnostics
+        // 10. SemanticTokens, InlayHints, CodeLens, CodeAction & clef/* on contracts/obligations
         // --------------------------------------------------------------------
-        Console.WriteLine("[10] Testing textDocument/didClose...")
+        Console.WriteLine("[10] Testing semanticTokens/full, inlayHint, codeLens, codeAction & clef/* endpoints...")
+        // Exact 0-based line indices:
+        // 0: // RFC 0004 contract & obligation sample
+        // 1: let safeDiv (a: int) (b: int) =
+        // 2:     require (b <> 0)
+        // 3:     a / b
+        // 4: let unsafeDiv (a: int) (d: int) =
+        // 5:     a / d
+        // 6: let checkProof (x: int) =
+        // 7:     prove (x > 0)
+        // 8:     let mutable acc = x
+        // 9:     acc
+        // 10: let deadHelper z = z + 1
+        // 11: [<EntryPoint>]
+        // 12: let main _ =
+        // 13:     let r = safeDiv 10 2
+        // 14:     let u = unsafeDiv 10 5
+        // 15:     let p = checkProof 3
+        // 16:     r + u + p
+        let contractSource =
+            String.Join("\n", [|
+                "// RFC 0004 contract & obligation sample"
+                "let safeDiv (a: int) (b: int) ="
+                "    require (b <> 0)"
+                "    a / b"
+                "let unsafeDiv (a: int) (d: int) ="
+                "    a / d"
+                "let checkProof (x: int) ="
+                "    prove (x > 0)"
+                "    let mutable acc = x"
+                "    acc"
+                "let deadHelper z = z + 1"
+                "[<EntryPoint>]"
+                "let main _ ="
+                "    let r = safeDiv 10 2"
+                "    let u = unsafeDiv 10 5"
+                "    let p = checkProof 3"
+                "    r + u + p"
+            |])
+
+        sendNotification stdin "textDocument/didOpen" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", contractUri)
+            w.WriteString("languageId", "clef")
+            w.WriteNumber("version", 1)
+            w.WriteString("text", contractSource)
+            w.WriteEndObject()
+            w.WriteEndObject())
+        use _cDiag = readDiagnosticsNotification stdout contractUri
+        use wsUpd = readNotificationByMethod stdout "clef/workspaceUpdated"
+        assertTrue "clef/workspaceUpdated emitted after didOpen" (tryGetProperty wsUpd.RootElement "params").IsSome "missing params"
+
+        // 10a. textDocument/semanticTokens/full
+        sendRequest stdin 20L "textDocument/semanticTokens/full" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", contractUri)
+            w.WriteEndObject()
+            w.WriteEndObject())
+        use semResp = readResponseById stdout 20L
+        let semData = (tryGetProperty (tryGetProperty semResp.RootElement "result").Value "data").Value
+        let semLen = semData.GetArrayLength()
+        assertTrue "semanticTokens/full: non-empty multiple of 5" (semLen > 0 && semLen % 5 = 0) $"len={semLen}"
+        let mutable allValidDeltas = true
+        let mutable sawContractTok = false
+        let mutable sawMutableMod = false
+        let mutable sawDeadMod = false
+        let mutable sawCommentTok = false
+        let mutable i = 0
+        while i + 4 < semLen do
+            let dl = semData.[i].GetInt32()
+            let ds = semData.[i + 1].GetInt32()
+            let len = semData.[i + 2].GetInt32()
+            let tt = semData.[i + 3].GetInt32()
+            let tm = semData.[i + 4].GetInt32()
+            if dl < 0 || ds < 0 || len <= 0 then allValidDeltas <- false
+            if tt = SemanticTokenType.ClefContract then sawContractTok <- true
+            if tt = SemanticTokenType.Comment then sawCommentTok <- true
+            if (tm &&& SemanticTokenMod.Mutable) <> 0 then sawMutableMod <- true
+            if (tm &&& SemanticTokenMod.Dead) <> 0 then sawDeadMod <- true
+            i <- i + 5
+        assertTrue "semanticTokens/full: strictly non-negative deltas & positive lengths" allValidDeltas "invalid delta tuple"
+        assertTrue "semanticTokens/full: classifies RFC 0004 contract keywords as clefContract (12)" sawContractTok "no clefContract token"
+        assertTrue "semanticTokens/full: classifies comments" sawCommentTok "no comment token"
+        assertTrue "semanticTokens/full: marks mutable binding with mutable modifier" sawMutableMod "no mutable modifier"
+        assertTrue "semanticTokens/full: marks unreachable deadHelper with dead modifier" sawDeadMod "no dead modifier"
+
+        // 10b. textDocument/inlayHint
+        sendRequest stdin 21L "textDocument/inlayHint" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", contractUri)
+            w.WriteEndObject()
+            w.WriteStartObject("range")
+            w.WriteStartObject("start"); w.WriteNumber("line", 0); w.WriteNumber("character", 0); w.WriteEndObject()
+            w.WriteStartObject("end"); w.WriteNumber("line", 16); w.WriteNumber("character", 40); w.WriteEndObject()
+            w.WriteEndObject()
+            w.WriteEndObject())
+        use inlayResp = readResponseById stdout 21L
+        let inlayArr = (tryGetProperty inlayResp.RootElement "result").Value
+        assertTrue "inlayHint: emits hints for bindings & obligations" (inlayArr.GetArrayLength() >= 2) $"count={inlayArr.GetArrayLength()}"
+        let mutable sawBadge = false
+        for h in inlayArr.EnumerateArray() do
+            let lbl = defaultArg (tryGetString h "label") ""
+            if lbl.Contains("✓ elided", StringComparison.Ordinal) || lbl.Contains("⚡ check", StringComparison.Ordinal) || lbl.Contains("✗ violated", StringComparison.Ordinal) then
+                sawBadge <- true
+        assertTrue "inlayHint: includes obligation status badge" sawBadge $"hints={inlayArr.GetRawText()}"
+
+        // 10c. textDocument/codeLens
+        sendRequest stdin 22L "textDocument/codeLens" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", contractUri)
+            w.WriteEndObject()
+            w.WriteEndObject())
+        use lensResp = readResponseById stdout 22L
+        let lensArr = (tryGetProperty lensResp.RootElement "result").Value
+        assertTrue "codeLens: emits lenses above top-level functions" (lensArr.GetArrayLength() >= 3) $"count={lensArr.GetArrayLength()}"
+        let mutable sawWorkbenchCmd = false
+        for l in lensArr.EnumerateArray() do
+            match tryGetProperty l "command" with
+            | Some cmd when tryGetString cmd "command" = Some "clef.openWorkbenchForNode" ->
+                match tryGetProperty cmd "arguments" with
+                | Some argsArr when argsArr.GetArrayLength() = 3 -> sawWorkbenchCmd <- true
+                | _ -> ()
+            | _ -> ()
+        assertTrue "codeLens: command is clef.openWorkbenchForNode with [uri, nodeId, line]" sawWorkbenchCmd $"lenses={lensArr.GetRawText()}"
+
+        // 10d. textDocument/codeAction — DivisorNonZero quickfix on line 5 (`a / d`)
+        sendRequest stdin 23L "textDocument/codeAction" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", contractUri)
+            w.WriteEndObject()
+            w.WriteStartObject("range")
+            w.WriteStartObject("start"); w.WriteNumber("line", 5); w.WriteNumber("character", 4); w.WriteEndObject()
+            w.WriteStartObject("end"); w.WriteNumber("line", 5); w.WriteNumber("character", 9); w.WriteEndObject()
+            w.WriteEndObject()
+            w.WriteStartObject("context"); w.WriteStartArray("diagnostics"); w.WriteEndArray(); w.WriteEndObject()
+            w.WriteEndObject())
+        use divActResp = readResponseById stdout 23L
+        let divActs = (tryGetProperty divActResp.RootElement "result").Value
+        let mutable sawDivGuardFix = false
+        let mutable sawInspectAct = false
+        for act in divActs.EnumerateArray() do
+            let title = defaultArg (tryGetString act "title") ""
+            if title.Contains("require (d <> 0)", StringComparison.Ordinal) then
+                match tryGetProperty act "edit" with
+                | Some ed ->
+                    let raw = ed.GetRawText()
+                    if raw.Contains("require (d <> 0)", StringComparison.Ordinal) then
+                        sawDivGuardFix <- true
+                | None -> ()
+            if title.Contains("Inspect in Clef Hypergraph Workbench", StringComparison.Ordinal) then
+                sawInspectAct <- true
+        assertTrue "codeAction(DivisorNonZero): offers require (d <> 0) WorkspaceEdit quickfix" sawDivGuardFix $"got: {divActs.GetRawText()}"
+        assertTrue "codeAction(DivisorNonZero): offers Inspect in Clef Hypergraph Workbench action" sawInspectAct $"got: {divActs.GetRawText()}"
+
+        // 10e. textDocument/codeAction — prove -> check quickfix on line 7 (`prove (x > 0)`)
+        sendRequest stdin 24L "textDocument/codeAction" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", contractUri)
+            w.WriteEndObject()
+            w.WriteStartObject("range")
+            w.WriteStartObject("start"); w.WriteNumber("line", 7); w.WriteNumber("character", 4); w.WriteEndObject()
+            w.WriteStartObject("end"); w.WriteNumber("line", 7); w.WriteNumber("character", 17); w.WriteEndObject()
+            w.WriteEndObject()
+            w.WriteStartObject("context"); w.WriteStartArray("diagnostics"); w.WriteEndArray(); w.WriteEndObject()
+            w.WriteEndObject())
+        use proveActResp = readResponseById stdout 24L
+        let proveActs = (tryGetProperty proveActResp.RootElement "result").Value
+        let mutable sawProveToCheck = false
+        for act in proveActs.EnumerateArray() do
+            if tryGetString act "title" = Some "Convert prove to runtime check" then
+                match tryGetProperty act "edit" with
+                | Some ed when ed.GetRawText().Contains("\"newText\":\"check\"", StringComparison.Ordinal) ->
+                    sawProveToCheck <- true
+                | _ -> ()
+        assertTrue "codeAction(prove): offers Convert prove to runtime check quickfix" sawProveToCheck $"got: {proveActs.GetRawText()}"
+
+        // 10f. clef/obligations
+        sendRequest stdin 25L "clef/obligations" (fun w ->
+            w.WriteStartObject()
+            w.WriteString("uri", contractUri)
+            w.WriteEndObject())
+        use obResp = readResponseById stdout 25L
+        let obRes = (tryGetProperty obResp.RootElement "result").Value
+        let obSummary = (tryGetProperty obRes "summary").Value
+        let obItems = (tryGetProperty obRes "items").Value
+        let obTotal = defaultArg (tryGetInt obSummary "total") 0
+        assertEqual "clef/obligations: uri matches" (Some contractUri) (tryGetString obRes "uri")
+        assertTrue "clef/obligations: total >= 2 (safeDiv + unsafeDiv)" (obTotal >= 2) $"total={obTotal}"
+        assertEqual "clef/obligations: items.Length = summary.total" obTotal (obItems.GetArrayLength())
+        let mutable sawStaticDiv = false
+        let mutable sawPendingDiv = false
+        for it in obItems.EnumerateArray() do
+            let k = defaultArg (tryGetString it "kind") ""
+            let st = defaultArg (tryGetString it "status") ""
+            if k = "DivisorNonZero" && st = "static" then sawStaticDiv <- true
+            if k = "DivisorNonZero" && st = "pending" then sawPendingDiv <- true
+        assertTrue "clef/obligations: safeDiv DivisorNonZero discharged statically" sawStaticDiv $"items={obItems.GetRawText()}"
+        assertTrue "clef/obligations: unsafeDiv DivisorNonZero is pending" sawPendingDiv $"items={obItems.GetRawText()}"
+
+        // 10g. clef/gutter
+        sendRequest stdin 26L "clef/gutter" (fun w ->
+            w.WriteStartObject()
+            w.WriteString("uri", contractUri)
+            w.WriteEndObject())
+        use gutResp = readResponseById stdout 26L
+        let gutRes = (tryGetProperty gutResp.RootElement "result").Value
+        let gutMarkers = (tryGetProperty gutRes "markers").Value
+        assertEqual "clef/gutter: uri matches" (Some contractUri) (tryGetString gutRes "uri")
+        assertTrue "clef/gutter: markers emitted for obligation lines" (gutMarkers.GetArrayLength() >= 2) $"count={gutMarkers.GetArrayLength()}"
+
+        // 10h. clef/hypergraph
+        sendRequest stdin 27L "clef/hypergraph" (fun w ->
+            w.WriteStartObject()
+            w.WriteString("uri", contractUri)
+            w.WriteEndObject())
+        use hgResp = readResponseById stdout 27L
+        let hgRes = (tryGetProperty hgResp.RootElement "result").Value
+        let hgStats = (tryGetProperty hgRes "stats").Value
+        let hgNodes = (tryGetProperty hgRes "nodes").Value
+        let hgEdges = (tryGetProperty hgRes "edges").Value
+        assertTrue "clef/hypergraph: stats.totalNodes > 0" (defaultArg (tryGetInt hgStats "totalNodes") 0 > 0) "totalNodes=0"
+        assertTrue "clef/hypergraph: stats.obligations >= 2" (defaultArg (tryGetInt hgStats "obligations") 0 >= 2) "obligations<2"
+        assertTrue "clef/hypergraph: nodes non-empty" (hgNodes.GetArrayLength() >= 4) $"nodes={hgNodes.GetArrayLength()}"
+        assertTrue "clef/hypergraph: edges non-empty (calls/obligations)" (hgEdges.GetArrayLength() >= 2) $"edges={hgEdges.GetArrayLength()}"
+
+        // --------------------------------------------------------------------
+        // 11. textDocument/didClose -> clears diagnostics
+        // --------------------------------------------------------------------
+        Console.WriteLine("[11] Testing textDocument/didClose...")
         sendNotification stdin "textDocument/didClose" (fun w ->
             w.WriteStartObject()
             w.WriteStartObject("textDocument")
@@ -490,11 +746,11 @@ let private runSuite () : int =
         assertEqual "didClose: emits empty diagnostics array" 0 (closeDiags.GetArrayLength())
 
         // --------------------------------------------------------------------
-        // 11. shutdown + exit -> clean exit code 0
+        // 12. shutdown + exit -> clean exit code 0
         // --------------------------------------------------------------------
-        Console.WriteLine("[11] Testing shutdown + exit...")
-        sendRequest stdin 18L "shutdown" (fun w -> w.WriteNullValue())
-        use shutResp = readResponseById stdout 18L
+        Console.WriteLine("[12] Testing shutdown + exit...")
+        sendRequest stdin 28L "shutdown" (fun w -> w.WriteNullValue())
+        use shutResp = readResponseById stdout 28L
         let shutResult = (tryGetProperty shutResp.RootElement "result").Value
         assertEqual "shutdown: result is null" JsonValueKind.Null shutResult.ValueKind
 
@@ -514,9 +770,265 @@ let private runSuite () : int =
         if not proc.HasExited then
             try proc.Kill(true) with _ -> ()
 
-    Console.WriteLine($"=== Clef.LSP E2E Results: {passedCount} passed, {failedCount} failed ===")
-    if failedCount = 0 then 0 else 1
+let private runMultiProjectFidprojDagSuite (exePath: string) (args: string) =
+    Console.WriteLine($"[13] Testing multi-file .fidproj + Ranvier.Dag + BAREWire FPHGIDX4 cache...")
+    let tempRoot = Path.Combine(Path.GetTempPath(), $"clef-lsp-fidproj-test-{Guid.NewGuid():N}")
+    let coreDir = Path.Combine(tempRoot, "CoreLib")
+    let appDir = Path.Combine(tempRoot, "App")
+    Directory.CreateDirectory(coreDir) |> ignore
+    Directory.CreateDirectory(appDir) |> ignore
+
+    try
+        let coreFidproj = Path.Combine(coreDir, "CoreLib.fidproj")
+        let mathFile = Path.Combine(coreDir, "MathUtil.clef")
+        let appFidproj = Path.Combine(appDir, "App.fidproj")
+        let helpersFile = Path.Combine(appDir, "Helpers.clef")
+        let mainFile = Path.Combine(appDir, "Main.clef")
+
+        File.WriteAllText(
+            coreFidproj,
+            String.Join("\n", [|
+                "[package]"
+                "name = \"CoreLib\""
+                "version = \"0.1.0\""
+                "[build]"
+                "output = \"CoreLib\""
+                "sources = [\"MathUtil.clef\"]"
+            |]))
+        File.WriteAllText(
+            mathFile,
+            String.Join("\n", [|
+                "module MathUtil"
+                "let square (x: int) = x * x"
+            |]))
+        File.WriteAllText(
+            appFidproj,
+            String.Join("\n", [|
+                "[package]"
+                "name = \"App\""
+                "version = \"0.1.0\""
+                "[dependencies]"
+                "corelib = { path = \"../CoreLib\" }"
+                "[build]"
+                "output = \"App\""
+                "sources = [\"Helpers.clef\", \"Main.clef\"]"
+            |]))
+        let helpersSrc =
+            String.Join("\n", [|
+                "module Helpers"
+                "let scale (k: int) (v: int) = k * v"
+            |])
+        let mainSrc =
+            String.Join("\n", [|
+                "module Main"
+                "let compute (n: int) ="
+                "    require (n <> 0)"
+                "    let s = MathUtil.square n"
+                "    let t = Helpers.scale 2 s"
+                "    t / n"
+            |])
+        File.WriteAllText(helpersFile, helpersSrc)
+        File.WriteAllText(mainFile, mainSrc)
+
+        let rootUri = Uri(tempRoot).AbsoluteUri
+        let mainUri = Uri(mainFile).AbsoluteUri
+        let helpersUri = Uri(helpersFile).AbsoluteUri
+        let mathUri = Uri(mathFile).AbsoluteUri
+
+        use proc = startServerProcess exePath args
+        let stderrTask = proc.StandardError.ReadToEndAsync()
+        let stdin = proc.StandardInput.BaseStream
+        let stdout = proc.StandardOutput.BaseStream
+
+        try
+            sendRequest stdin 1L "initialize" (fun w ->
+                w.WriteStartObject()
+                w.WriteNull("processId")
+                w.WriteString("rootUri", rootUri)
+                w.WriteStartObject("capabilities")
+                w.WriteEndObject()
+                w.WriteEndObject())
+            use _initResp = readResponseById stdout 1L
+            sendNotification stdin "initialized" (fun w -> w.WriteStartObject(); w.WriteEndObject())
+
+            // Open Main.clef (belongs to App.fidproj which depends on CoreLib.fidproj)
+            sendNotification stdin "textDocument/didOpen" (fun w ->
+                w.WriteStartObject()
+                w.WriteStartObject("textDocument")
+                w.WriteString("uri", mainUri)
+                w.WriteString("languageId", "clef")
+                w.WriteNumber("version", 1)
+                w.WriteString("text", mainSrc)
+                w.WriteEndObject()
+                w.WriteEndObject())
+
+            use openDiag = readDiagnosticsNotification stdout mainUri
+            let diagArr = (tryGetProperty (tryGetProperty openDiag.RootElement "params").Value "diagnostics").Value
+            assertTrue "fidproj(Main.clef): 0 diagnostics with cross-file & cross-project calls"
+                (diagArr.GetArrayLength() = 0)
+                $"got {diagArr.GetRawText()}"
+
+            // Cross-file go-to-definition: Helpers.scale on line 4 (`    let t = Helpers.scale 2 s`, col 21 = `scale`)
+            sendRequest stdin 2L "textDocument/definition" (fun w ->
+                w.WriteStartObject()
+                w.WriteStartObject("textDocument"); w.WriteString("uri", mainUri); w.WriteEndObject()
+                w.WriteStartObject("position"); w.WriteNumber("line", 4); w.WriteNumber("character", 21); w.WriteEndObject()
+                w.WriteEndObject())
+            use defHelpersResp = readResponseById stdout 2L
+            let defHelpersUri =
+                tryGetProperty defHelpersResp.RootElement "result"
+                |> Option.bind (fun r -> tryGetString r "uri")
+            assertTrue "fidproj cross-file definition: `scale` jumps to Helpers.clef"
+                (defHelpersUri.IsSome && defHelpersUri.Value.EndsWith("Helpers.clef", StringComparison.OrdinalIgnoreCase))
+                $"got: {defHelpersResp.RootElement.GetRawText()}"
+
+            // Cross-project go-to-definition: MathUtil.square on line 3 (`    let s = MathUtil.square n`, col 22 = `square`)
+            sendRequest stdin 3L "textDocument/definition" (fun w ->
+                w.WriteStartObject()
+                w.WriteStartObject("textDocument"); w.WriteString("uri", mainUri); w.WriteEndObject()
+                w.WriteStartObject("position"); w.WriteNumber("line", 3); w.WriteNumber("character", 22); w.WriteEndObject()
+                w.WriteEndObject())
+            use defMathResp = readResponseById stdout 3L
+            let defMathUri =
+                tryGetProperty defMathResp.RootElement "result"
+                |> Option.bind (fun r -> tryGetString r "uri")
+            assertTrue "fidproj cross-project definition: `square` jumps to MathUtil.clef"
+                (defMathUri.IsSome && defMathUri.Value.EndsWith("MathUtil.clef", StringComparison.OrdinalIgnoreCase))
+                $"got: {defMathResp.RootElement.GetRawText()}"
+
+            // Cross-file completion in Main.clef should include `scale` and `square`
+            sendRequest stdin 4L "textDocument/completion" (fun w ->
+                w.WriteStartObject()
+                w.WriteStartObject("textDocument"); w.WriteString("uri", mainUri); w.WriteEndObject()
+                w.WriteStartObject("position"); w.WriteNumber("line", 5); w.WriteNumber("character", 4); w.WriteEndObject()
+                w.WriteEndObject())
+            use compResp = readResponseById stdout 4L
+            let compItems = (tryGetProperty (tryGetProperty compResp.RootElement "result").Value "items").Value
+            let labels = HashSet<string>(StringComparer.Ordinal)
+            for it in compItems.EnumerateArray() do
+                match tryGetString it "label" with Some l -> labels.Add(l) |> ignore | None -> ()
+            assertTrue "fidproj cross-file completion contains `scale`" (labels.Contains("scale")) "missing scale"
+            assertTrue "fidproj cross-project completion contains `square`" (labels.Contains("square")) "missing square"
+
+            // clef/workspaceStatus: both CoreLib & App discovered, initial miss persisted to .clef/cache/*.fphgidx
+            sendRequest stdin 5L "clef/workspaceStatus" (fun w -> w.WriteStartObject(); w.WriteEndObject())
+            use wsResp = readResponseById stdout 5L
+            let wsRes = (tryGetProperty wsResp.RootElement "result").Value
+            let projs = (tryGetProperty wsRes "projects").Value
+            assertEqual "clef/workspaceStatus: discovered 2 .fidproj projects" 2 (projs.GetArrayLength())
+            let initialMisses = defaultArg (tryGetInt wsRes "cacheMisses") 0
+            assertTrue "clef/workspaceStatus: initial compile records cache misses >= 2" (initialMisses >= 2) $"misses={initialMisses}"
+
+            let mutable appCachePath = ""
+            let mutable appHasDepCoreLib = false
+            for p in projs.EnumerateArray() do
+                if tryGetString p "name" = Some "App" then
+                    appCachePath <- defaultArg (tryGetString p "cachePath") ""
+                    match tryGetProperty p "dependencies" with
+                    | Some deps ->
+                        for d in deps.EnumerateArray() do
+                            if d.GetString() = "CoreLib" then appHasDepCoreLib <- true
+                    | None -> ()
+            assertTrue "clef/workspaceStatus: App lists CoreLib dependency" appHasDepCoreLib $"ws={wsRes.GetRawText()}"
+            assertTrue "BAREWire FPHGIDX4 cache file written under App/.clef/cache/*.fphgidx"
+                (appCachePath.EndsWith(".fphgidx", StringComparison.OrdinalIgnoreCase) && File.Exists(appCachePath))
+                $"cachePath='{appCachePath}'"
+
+            // Verify written FPHGIDX4 file directly with ProjectService.openRevisionBinaryZeroCopy!
+            if File.Exists(appCachePath) then
+                let rawBytes = File.ReadAllBytes(appCachePath)
+                let mutable view = PhgRevisionBinary.PhgRevisionView()
+                let verified = openRevisionBinaryZeroCopy (ReadOnlySpan<byte>(rawBytes)) true &view
+                assertTrue "BAREWire FPHGIDX4 cache verifies with openRevisionBinaryZeroCopy"
+                    (match verified with Ok () -> view.TotalNodeCount > 0 | Error _ -> false)
+                    $"result={verified}"
+
+            // clef/rebuildDag { clearCache: false } -> warm disk FPHGIDX4 cache hits!
+            sendRequest stdin 6L "clef/rebuildDag" (fun w ->
+                w.WriteStartObject()
+                w.WriteBoolean("clearCache", false)
+                w.WriteEndObject())
+            use warmResp = readResponseById stdout 6L
+            let warmRes = (tryGetProperty warmResp.RootElement "result").Value
+            let warmHits = defaultArg (tryGetInt warmRes "cacheHits") 0
+            assertTrue "clef/rebuildDag(clearCache=false): warm FPHGIDX4 cache hits >= 2" (warmHits >= 2) $"hits={warmHits}, raw={warmRes.GetRawText()}"
+            let mutable allHit = true
+            for p in (tryGetProperty warmRes "projects").Value.EnumerateArray() do
+                if tryGetString p "cacheStatus" <> Some "hit" then allHit <- false
+            assertTrue "clef/rebuildDag(clearCache=false): all projects report cacheStatus = hit" allHit $"raw={warmRes.GetRawText()}"
+
+            // clef/rebuildDag { clearCache: true } -> deletes .fphgidx, re-checks as miss, regenerates .fphgidx!
+            sendRequest stdin 7L "clef/rebuildDag" (fun w ->
+                w.WriteStartObject()
+                w.WriteBoolean("clearCache", true)
+                w.WriteEndObject())
+            use coldResp = readResponseById stdout 7L
+            let coldRes = (tryGetProperty coldResp.RootElement "result").Value
+            let coldMisses = defaultArg (tryGetInt coldRes "cacheMisses") 0
+            assertTrue "clef/rebuildDag(clearCache=true): cacheMisses increased" (coldMisses > initialMisses) $"before={initialMisses}, after={coldMisses}"
+            let mutable allMiss = true
+            for p in (tryGetProperty coldRes "projects").Value.EnumerateArray() do
+                if tryGetString p "cacheStatus" <> Some "miss" then allMiss <- false
+            assertTrue "clef/rebuildDag(clearCache=true): all projects report cacheStatus = miss" allMiss $"raw={coldRes.GetRawText()}"
+
+            // workspace/didChangeWatchedFiles notification handled cleanly
+            sendNotification stdin "workspace/didChangeWatchedFiles" (fun w ->
+                w.WriteStartObject()
+                w.WriteStartArray("changes")
+                w.WriteStartObject()
+                w.WriteString("uri", helpersUri)
+                w.WriteNumber("type", 2)
+                w.WriteEndObject()
+                w.WriteEndArray()
+                w.WriteEndObject())
+
+            // Workspace-wide clef/obligations (uri = null) & clef/hypergraph (uri = null)
+            sendRequest stdin 8L "clef/obligations" (fun w ->
+                w.WriteStartObject()
+                w.WriteNull("uri")
+                w.WriteEndObject())
+            use wsObResp = readResponseById stdout 8L
+            let wsObRes = (tryGetProperty wsObResp.RootElement "result").Value
+            assertTrue "clef/obligations(uri=null): aggregates workspace obligations"
+                (defaultArg (tryGetInt (tryGetProperty wsObRes "summary").Value "total") 0 >= 1)
+                $"raw={wsObRes.GetRawText()}"
+
+            sendRequest stdin 9L "clef/hypergraph" (fun w ->
+                w.WriteStartObject()
+                w.WriteNull("uri")
+                w.WriteEndObject())
+            use wsHgResp = readResponseById stdout 9L
+            let wsHgRes = (tryGetProperty wsHgResp.RootElement "result").Value
+            assertTrue "clef/hypergraph(uri=null): returns project hypergraph nodes"
+                ((tryGetProperty wsHgRes "nodes").Value.GetArrayLength() >= 2)
+                $"raw={wsHgRes.GetRawText()}"
+
+            // Clean shutdown
+            sendRequest stdin 10L "shutdown" (fun w -> w.WriteNullValue())
+            use _s = readResponseById stdout 10L
+            sendNotification stdin "exit" (fun w -> w.WriteNullValue())
+            stdin.Flush()
+            stdin.Close()
+            let exited = proc.WaitForExit(10000)
+            assertTrue "fidproj suite: clef-lsp exited cleanly" exited "timed out"
+            if exited then
+                assertEqual "fidproj suite: exit code = 0" 0 proc.ExitCode
+            stderrTask.Wait(2000) |> ignore
+            ignore mathUri
+        finally
+            if not proc.HasExited then
+                try proc.Kill(true) with _ -> ()
+    finally
+        try
+            if Directory.Exists(tempRoot) then Directory.Delete(tempRoot, true)
+        with _ -> ()
 
 [<EntryPoint>]
-let main _argv =
-    runSuite ()
+let main argv =
+    let exePath, args =
+        if argv.Length >= 1 && File.Exists(argv.[0]) then argv.[0], ""
+        else resolveServerExecutable ()
+    runSingleFileAndFeatureSuite exePath args
+    runMultiProjectFidprojDagSuite exePath args
+    Console.WriteLine($"=== Clef.LSP E2E Results: {passedCount} passed, {failedCount} failed ===")
+    if failedCount = 0 then 0 else 1

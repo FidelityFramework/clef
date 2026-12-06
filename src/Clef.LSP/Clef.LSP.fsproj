@@ -8,10 +8,12 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Ranvier.Dag" Version="0.2.0" />
     <ProjectReference Include="../Clef.Arena/Clef.Arena.fsproj" />
     <ProjectReference Include="../Compiler/Clef.Compiler.Service.fsproj" />
     <ProjectReference Include="$(FidelityPhgProject)" />
     <Compile Include="Protocol.fs" />
+    <Compile Include="ProjectGraph.fs" />
     <Compile Include="Workspace.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

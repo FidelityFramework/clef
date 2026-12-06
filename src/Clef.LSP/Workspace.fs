@@ -2,15 +2,20 @@ module Clef.LSP.Workspace
 
 open System
 open System.Collections.Generic
+open System.IO
 open System.Text
 open ClefArena.GeneratedPlan
 open ClefArena.SyntaxKinds
 open ClefArena.ArenaCursor
+open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgTypeStore
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgBehavioralStores
 open Fidelity.PHG.PhgRevision
 open ClefCompilerService.CompilerTypes
 open ClefCompilerService.ProjectService
 open Clef.LSP.Protocol
+open Clef.LSP.ProjectGraph
 
 // ============================================================================
 // 1. EditorRevision State Machine (ClefSpec.Phg.EditorRevision)
@@ -52,12 +57,6 @@ module EditorState =
 // ============================================================================
 // 2. UTF-8 <-> LSP 0-Based UTF-16 Position & Span Helpers
 // ============================================================================
-
-let private uriToFilePath (uri: string) : string =
-    try
-        let u = Uri(uri)
-        if u.IsFile then u.LocalPath else uri
-    with _ -> uri
 
 /// Convert a UTF-8 byte offset inside `arena` into an exact 0-based LSP UTF-16 position.
 let byteOffsetToLspPosition (arena: ParseArena) (rawByteOffset: int) : LspPosition =
@@ -142,13 +141,57 @@ let private tokenRange (arena: ParseArena) (tokIdx: int) : LspRange =
 let private posLess (a: LspPosition) (b: LspPosition) : bool =
     a.Line < b.Line || (a.Line = b.Line && a.Character < b.Character)
 
+let private posLessEq (a: LspPosition) (b: LspPosition) : bool =
+    a.Line < b.Line || (a.Line = b.Line && a.Character <= b.Character)
+
+let private rangesOverlap (a: LspRange) (b: LspRange) : bool =
+    posLessEq a.Start b.End && posLessEq b.Start a.End
+
+let private linesOverlap (a: LspRange) (b: LspRange) : bool =
+    a.Start.Line <= b.End.Line && b.Start.Line <= a.End.Line
+
 let private expandRangeToContain (outer: LspRange) (inner: LspRange) : LspRange =
     let s = if posLess inner.Start outer.Start then inner.Start else outer.Start
     let e = if posLess outer.End inner.End then inner.End else outer.End
     { Start = s; End = e }
 
+let private lineEndPosition (arena: ParseArena) (line: int) : LspPosition =
+    if arena.LineCount <= 0 then { Line = max 0 line; Character = 0 }
+    else
+        let ln = max 0 (min line (arena.LineCount - 1))
+        let lineStart = arena.LineStarts.[ln]
+        let mutable lineEnd =
+            if ln + 1 < arena.LineCount then arena.LineStarts.[ln + 1]
+            else arena.Source.Length
+        while lineEnd > lineStart && (arena.Source.[lineEnd - 1] = byte '\n' || arena.Source.[lineEnd - 1] = byte '\r') do
+            lineEnd <- lineEnd - 1
+        byteOffsetToLspPosition arena lineEnd
+
+let private lineIndentString (arena: ParseArena) (line: int) : string =
+    if arena.LineCount <= 0 then ""
+    else
+        let ln = max 0 (min line (arena.LineCount - 1))
+        let s = arena.LineStarts.[ln]
+        let e = if ln + 1 < arena.LineCount then arena.LineStarts.[ln + 1] else arena.Source.Length
+        let mutable i = s
+        while i < e && (arena.Source.[i] = byte ' ' || arena.Source.[i] = byte '\t') do
+            i <- i + 1
+        if i > s then Encoding.UTF8.GetString(arena.Source, s, i - s)
+        else ""
+
+let private nodeSourceText (arena: ParseArena) (localId: int) : string =
+    if localId < 0 || localId >= arena.NodeCount then ""
+    else
+        let struct (sb, eb) = NodeCursor(arena, localId).ByteExtent()
+        if eb > sb && sb >= 0 && eb <= arena.Source.Length then
+            Encoding.UTF8.GetString(arena.Source, sb, eb - sb).Trim()
+        else
+            let t = arena.Nodes.[localId].Token
+            if t >= 0 && t < arena.TokenCount then arena.TokenText(t)
+            else ""
+
 // ============================================================================
-// 3. NTU Type Formatting (with user Record/Union/Enum/NamedApp name lookup)
+// 3. NTU Type & PHG Metadata Formatting
 // ============================================================================
 
 let private formatNtuType (rev: PhgRevision) (typeNames: Dictionary<int, string>) (tyId: int) : string =
@@ -320,6 +363,137 @@ let private formatNtuType (rev: PhgRevision) (typeNames: Dictionary<int, string>
     fmt tyId 0
     sb.ToString()
 
+let private formatPlacement (rev: PhgRevision) (g: int) : string =
+    if g < 0 || g >= rev.TotalNodeCount then "Register"
+    else
+        match rev.Placement.[g] with
+        | PhgPlacement.Register -> "Register"
+        | PhgPlacement.Stack -> "Stack"
+        | PhgPlacement.StaticData -> "StaticData"
+        | PhgPlacement.Arena -> "Arena"
+        | PhgPlacement.Heap -> "Heap"
+        | _ -> "Register"
+
+let private formatEscape (rev: PhgRevision) (g: int) : string =
+    if g < 0 || g >= rev.TotalNodeCount then "LocalStack"
+    else
+        match rev.EscapeClass.[g] with
+        | PhgEscapeClass.LocalStack -> "LocalStack"
+        | PhgEscapeClass.EscapesScope -> "EscapesScope"
+        | PhgEscapeClass.CapturedByClosure -> "CapturedByClosure"
+        | PhgEscapeClass.Returned -> "Returned"
+        | PhgEscapeClass.GlobalRoot -> "GlobalRoot"
+        | _ -> "LocalStack"
+
+let private formatDemand (rev: PhgRevision) (g: int) : string =
+    if g < 0 || g >= rev.TotalNodeCount then "Pure"
+    else
+        match rev.DemandClass.[g] with
+        | PhgDemandClass.Pure -> "Pure"
+        | PhgDemandClass.Eager -> "Eager"
+        | PhgDemandClass.Deferred -> "Deferred"
+        | PhgDemandClass.Effectful -> "Effectful"
+        | PhgDemandClass.Boundary -> "Boundary"
+        | _ -> "Pure"
+
+let private formatCarrierKind (c: byte) : string =
+    match c with
+    | PhgCallableCarrier.DirectFnPtr -> "DirectFnPtr"
+    | PhgCallableCarrier.ClosurePair -> "ClosurePair"
+    | PhgCallableCarrier.PartialApp -> "PartialApp"
+    | PhgCallableCarrier.IndirectSlot -> "IndirectSlot"
+    | PhgCallableCarrier.IntrinsicDirect -> "IntrinsicDirect"
+    | _ -> ""
+
+let private findCarrierForNode (rev: PhgRevision) (g: int) : string =
+    let mutable found = ""
+    let mutable i = 0
+    while i < rev.Callables.Count && found.Length = 0 do
+        let c = rev.Callables.Entries.[i]
+        if c.NodeId = g || c.TargetFuncNodeId = g then
+            found <- formatCarrierKind c.Carrier
+        i <- i + 1
+    found
+
+let private formatWidthShort (rev: PhgRevision) (g: int) : string =
+    if g < 0 || g >= rev.TotalNodeCount then ""
+    else
+        let fl = rev.SelectedFlags.[g]
+        let sw = rev.SelectedWidth.[g]
+        if (fl &&& PhgNumericFlags.RealF32) <> 0uy then "f32"
+        elif (fl &&& PhgNumericFlags.RealF64) <> 0uy then "f64"
+        elif sw > 0uy then
+            if (fl &&& PhgNumericFlags.Unsigned) <> 0uy then $"u{sw}"
+            else $"i{sw}"
+        else
+            let tk = rev.Types.KindOf(rev.NodeType.[g])
+            match tk with
+            | PhgTypeKind.Int8 -> "i8"
+            | PhgTypeKind.UInt8 -> "u8"
+            | PhgTypeKind.Int16 -> "i16"
+            | PhgTypeKind.UInt16 -> "u16"
+            | PhgTypeKind.Int32 -> "i32"
+            | PhgTypeKind.UInt32 -> "u32"
+            | PhgTypeKind.Int64 -> "i64"
+            | PhgTypeKind.UInt64 -> "u64"
+            | PhgTypeKind.Float32 -> "f32"
+            | PhgTypeKind.Float64 -> "f64"
+            | PhgTypeKind.Int -> "i64"
+            | PhgTypeKind.UInt -> "u64"
+            | _ -> ""
+
+let private formatWidthDetailed (rev: PhgRevision) (g: int) : string =
+    if g < 0 || g >= rev.TotalNodeCount then ""
+    else
+        let baseW = formatWidthShort rev g
+        if baseW.Length = 0 then ""
+        else
+            let fl = rev.SelectedFlags.[g]
+            let notes = ResizeArray<string>(3)
+            if (fl &&& PhgNumericFlags.Settled) <> 0uy then notes.Add("settled")
+            if (fl &&& PhgNumericFlags.Unsigned) <> 0uy then notes.Add("unsigned")
+            if (fl &&& PhgNumericFlags.RoundToward0) <> 0uy then notes.Add("round-toward-0")
+            elif (fl &&& PhgNumericFlags.RoundDirected) <> 0uy then notes.Add("round-directed")
+            if notes.Count > 0 then
+                let joined = String.Join(", ", notes)
+                $"{baseW} ({joined})"
+            else baseW
+
+let private formatRangeStr (rev: PhgRevision) (g: int) : string =
+    if g < 0 || g >= rev.TotalNodeCount then ""
+    elif Bitset.test rev.RangeValid g && rev.RangeMin.[g] <= rev.RangeMax.[g] then
+        $"[{rev.RangeMin.[g]}..{rev.RangeMax.[g]}]"
+    elif Bitset.test rev.RealRangeValid g && rev.RealRangeMin.[g] <= rev.RealRangeMax.[g] then
+        $"[{rev.RealRangeMin.[g]:G4}..{rev.RealRangeMax.[g]:G4}]"
+    else ""
+
+let private obligationStatusKey (st: byte) : string =
+    match st with
+    | PhgObligationStatus.DischargedStatically -> "static"
+    | PhgObligationStatus.DischargedBySolver -> "solver"
+    | PhgObligationStatus.PendingSolver -> "pending"
+    | _ -> "violated"
+
+let private obligationBadge (ob: PhgObligation) : string =
+    match ob.Status with
+    | PhgObligationStatus.DischargedStatically -> "✓ elided"
+    | PhgObligationStatus.DischargedBySolver -> $"◆ {PhgSmtEmitter.selectLogic ob}"
+    | PhgObligationStatus.PendingSolver -> "⚡ check"
+    | _ -> "✗ violated"
+
+let private obligationDetail (ob: PhgObligation) : string =
+    let kindName = PhgObligationKind.name ob.Kind
+    let logic = PhgSmtEmitter.selectLogic ob
+    let hasBounds = ob.LoBound <= ob.HiBound
+    let boundsPart = if hasBounds then $" bounds=[{ob.LoBound}..{ob.HiBound}]" else ""
+    let statusPart =
+        match ob.Status with
+        | PhgObligationStatus.DischargedStatically -> "discharged statically (elided in MLIR)"
+        | PhgObligationStatus.DischargedBySolver -> $"discharged by {logic} solver (elided in MLIR)"
+        | PhgObligationStatus.PendingSolver -> $"pending {logic} proof / runtime check"
+        | _ -> "VIOLATED (counterexample / static refutation)"
+    $"{kindName}: {statusPart}{boundsPart}"
+
 // ============================================================================
 // 4. AST Extraction Helpers (ClefArena Node Layouts)
 // ============================================================================
@@ -423,7 +597,7 @@ let private diagMessage (code: int) : string =
     | CompilerDiagCode.ArityMismatch -> "Function or constructor arity mismatch."
     | CompilerDiagCode.InfiniteType -> "Occurs-check failure: infinite type."
     | CompilerDiagCode.TupleMismatch -> "Tuple length or kind mismatch."
-    | CompilerDiagCode.ByrefMismatch -> "Byref/inref/outref kind mismatch."
+    | CompilerDiagCode.ByrefMismatch -> "Byref/inref kind mismatch."
     | CompilerDiagCode.NullLiteralForbidden -> "Null literal is disallowed in Clef."
     | CompilerDiagCode.RangeOverflow -> "Integer range coeffect overflow or unobservable range."
     | CompilerDiagCode.CoverageFailure -> "Numeric representation coverage failure."
@@ -440,12 +614,20 @@ let private diagMessage (code: int) : string =
     | CompilerDiagCode.ObligationCounterexampleSat -> "Decidable obligation solver found a counterexample."
     | CompilerDiagCode.SignatureConformanceError -> "Module implementation does not conform to its inline signature."
     | CompilerDiagCode.AbstractTypeOpaqueViolation -> "Attempted to access concealed representation of an abstract signature type."
+    | CompilerDiagCode.ContractImpureExpr -> "Side-effecting or impure expression inside contract clause."
+    | CompilerDiagCode.ContractUndefinedExpr -> "Unguarded partial operation in contract clause."
+    | CompilerDiagCode.ContractRefuted -> "Contract predicate statically refuted."
+    | CompilerDiagCode.ContractUnsettled -> "Contract predicate could not be discharged statically."
+    | CompilerDiagCode.ContractInvalidPlacement -> "Contract clause in invalid placement."
+    | CompilerDiagCode.ErasedContractAtRuntime -> "Named require/prove declaration referenced from ordinary runtime code."
+    | CompilerDiagCode.LemmaMissingDecreases -> "Recursive prove rec lemma missing mandatory decreases measure."
+    | CompilerDiagCode.DecreasesNotWellFounded -> "Decreases measure not provably non-negative and strictly decreasing."
     | CompilerDiagCode.WidthNamedTypeForbidden -> "Width-named numeric type is forbidden in pure NTU."
     | CompilerDiagCode.UnresolvedSrtp -> "Unresolved static member constraint."
     | _ -> $"Compiler diagnostic CCS{code:D4}."
 
 // ============================================================================
-// 5. Frozen Checked Snapshot & Declaration Index
+// 5. Frozen Checked Snapshot & Multi-File Declaration Index
 // ============================================================================
 
 type DeclKind =
@@ -462,6 +644,8 @@ type DeclKind =
 type DeclInfo =
     { Name: string
       Kind: DeclKind
+      Uri: string
+      FileIndex: int
       LocalNodeId: int
       GlobalNodeId: int
       NameTokIdx: int
@@ -471,6 +655,9 @@ type DeclInfo =
       TypeId: int
       ParentName: string
       IsTopLevel: bool
+      IsMutable: bool
+      IsErased: bool
+      IsLemma: bool
       StartByte: int
       EndByte: int }
 
@@ -479,6 +666,8 @@ type CheckedSnapshot =
       DocVersion: int
       Generation: int
       FilePath: string
+      FileIndex: int
+      FileUris: string[]
       SourceText: string
       SourceBytes: byte[]
       Result: CheckResult
@@ -486,63 +675,69 @@ type CheckedSnapshot =
       Diagnostics: LspDiagnostic[]
       Symbols: LspDocumentSymbol[]
       Decls: DeclInfo[]
+      AllDecls: DeclInfo[]
       DeclsByGlobalNode: Dictionary<int, DeclInfo>
       DeclsByNameTok: Dictionary<int, DeclInfo> }
 
-let private buildTypeNameMap (rev: PhgRevision) (a: ParseArena) (fBase: int) : Dictionary<int, string> =
+let private buildTypeNameMapAll (rev: PhgRevision) (arenas: ParseArena[]) : Dictionary<int, string> =
     let map = Dictionary<int, string>()
     let ts = rev.Types
-    for nid = 0 to a.NodeCount - 1 do
-        let k = byte (a.Nodes.[nid].Header &&& 0xFF)
-        if k = NodeKind.TypeDefn then
-            let nameTok = extractTypeDefnNameTok a nid
-            if nameTok >= 0 && nameTok < a.TokenCount then
-                let name = a.TokenText(nameTok)
-                let tyId = rev.NodeType.[fBase + nid]
-                let r = ts.Find(tyId)
-                let tk = ts.Kinds.[r]
-                if tk = PhgTypeKind.Record || tk = PhgTypeKind.Union || tk = PhgTypeKind.Enum || tk = PhgTypeKind.NamedApp then
-                    let symId = ts.Data0.[r]
-                    map.[symId] <- name
+    let fileCount = min arenas.Length rev.FileCount
+    for fi = 0 to fileCount - 1 do
+        let a = arenas.[fi]
+        let fBase = rev.FileNodeBases.[fi]
+        for nid = 0 to a.NodeCount - 1 do
+            let k = byte (a.Nodes.[nid].Header &&& 0xFF)
+            if k = NodeKind.TypeDefn then
+                let nameTok = extractTypeDefnNameTok a nid
+                if nameTok >= 0 && nameTok < a.TokenCount then
+                    let name = a.TokenText(nameTok)
+                    let tyId = rev.NodeType.[fBase + nid]
+                    let r = ts.Find(tyId)
+                    let tk = ts.Kinds.[r]
+                    if tk = PhgTypeKind.Record || tk = PhgTypeKind.Union || tk = PhgTypeKind.Enum || tk = PhgTypeKind.NamedApp then
+                        let symId = ts.Data0.[r]
+                        map.[symId] <- name
     map
 
-let private freezeDiagnostics (res: CheckResult) : LspDiagnostic[] =
+let private freezeDiagnosticsForFile (res: CheckResult) (targetFileIdx: int) : LspDiagnostic[] =
     if res.DiagCount <= 0 then Array.empty
     else
-        let out = Array.zeroCreate<LspDiagnostic> res.DiagCount
+        let out = ResizeArray<LspDiagnostic>(res.DiagCount)
         for i = 0 to res.DiagCount - 1 do
             let d = res.Diagnostics.[i]
-            let range =
-                if d.FileIndex >= 0 && d.FileIndex < res.FileArenas.Length then
-                    let a = res.FileArenas.[d.FileIndex]
-                    if d.NodeId >= 0 && d.NodeId < a.NodeCount then
-                        let struct (sByte, eByte) = NodeCursor(a, d.NodeId).ByteExtent()
-                        if eByte > sByte then
-                            byteRangeToLspRange a sByte eByte
+            if res.FileArenas.Length <= 1 || d.FileIndex = targetFileIdx then
+                let range =
+                    if d.FileIndex >= 0 && d.FileIndex < res.FileArenas.Length then
+                        let a = res.FileArenas.[d.FileIndex]
+                        if d.NodeId >= 0 && d.NodeId < a.NodeCount then
+                            let struct (sByte, eByte) = NodeCursor(a, d.NodeId).ByteExtent()
+                            if eByte > sByte then
+                                byteRangeToLspRange a sByte eByte
+                            else
+                                let t = a.Nodes.[d.NodeId].Token
+                                if t >= 0 && t < a.TokenCount then tokenRange a t
+                                else { Start = { Line = 0; Character = 0 }; End = { Line = 0; Character = 1 } }
+                        elif d.Aux >= 0 && d.Aux < a.TokenCount then
+                            tokenRange a d.Aux
                         else
-                            let t = a.Nodes.[d.NodeId].Token
-                            if t >= 0 && t < a.TokenCount then tokenRange a t
-                            else { Start = { Line = 0; Character = 0 }; End = { Line = 0; Character = 1 } }
-                    elif d.Aux >= 0 && d.Aux < a.TokenCount then
-                        tokenRange a d.Aux
+                            { Start = { Line = 0; Character = 0 }; End = { Line = 0; Character = 1 } }
                     else
                         { Start = { Line = 0; Character = 0 }; End = { Line = 0; Character = 1 } }
-                else
-                    { Start = { Line = 0; Character = 0 }; End = { Line = 0; Character = 1 } }
-            let sev =
-                match d.Severity with
-                | CompilerSeverity.Error -> DiagnosticSeverity.Error
-                | CompilerSeverity.Warning -> DiagnosticSeverity.Warning
-                | _ -> DiagnosticSeverity.Information
-            let codePad = d.Code.ToString("D4")
-            let codeStr = $"CCS{codePad}"
-            out.[i] <-
-                { Range = range
-                  Severity = sev
-                  Code = codeStr
-                  Source = "clef"
-                  Message = diagMessage d.Code }
-        out
+                let sev =
+                    match d.Severity with
+                    | CompilerSeverity.Error -> DiagnosticSeverity.Error
+                    | CompilerSeverity.Warning -> DiagnosticSeverity.Warning
+                    | _ -> DiagnosticSeverity.Information
+                let codePad = d.Code.ToString("D4")
+                let codeStr = $"CCS{codePad}"
+                out.Add
+                    { Range = range
+                      Severity = sev
+                      Code = codeStr
+                      Source = "clef"
+                      Message = diagMessage d.Code }
+        out.ToArray()
 
 let private nodeFullRange (a: ParseArena) (localId: int) (selRange: LspRange) : LspRange * int * int =
     let struct (sByte, eByte) = NodeCursor(a, localId).ByteExtent()
@@ -552,14 +747,21 @@ let private nodeFullRange (a: ParseArena) (localId: int) (selRange: LspRange) : 
     else
         selRange, 0, 0
 
-let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int) (typeNames: Dictionary<int, string>) : DeclInfo[] * LspDocumentSymbol[] =
+let private buildDeclsAndSymbolsForFile
+    (rev: PhgRevision)
+    (a: ParseArena)
+    (fileIndex: int)
+    (fileUri: string)
+    (fBase: int)
+    (typeNames: Dictionary<int, string>)
+    : DeclInfo[] * LspDocumentSymbol[] =
     let decls = ResizeArray<DeclInfo>(32)
 
     let addDecl (d: DeclInfo) =
         if d.Name.Length > 0 && d.Name <> "_" then
             decls.Add(d)
 
-    let rec collectPatternParams (patId: int) (parentName: string) =
+    let rec collectPatternParams (patId: int) (parentName: string) (isErased: bool) =
         if patId >= 0 && patId < a.NodeCount then
             let p = a.Nodes.[patId]
             match byte (p.Header &&& 0xFF) with
@@ -572,6 +774,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                     addDecl
                         { Name = nm
                           Kind = DeclParam
+                          Uri = fileUri
+                          FileIndex = fileIndex
                           LocalNodeId = patId
                           GlobalNodeId = fBase + patId
                           NameTokIdx = p.Token
@@ -581,76 +785,88 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                           TypeId = tyId
                           ParentName = parentName
                           IsTopLevel = false
+                          IsMutable = false
+                          IsErased = isErased
+                          IsLemma = false
                           StartByte = t.Start
                           EndByte = t.End }
             | NodeKind.PatParen | NodeKind.PatTyped ->
-                collectPatternParams p.Left parentName
+                collectPatternParams p.Left parentName isErased
             | NodeKind.PatTuple | NodeKind.PatList | NodeKind.PatArray ->
                 for i = 0 to p.Right - 1 do
-                    collectPatternParams a.Extra.[p.Left + i] parentName
+                    collectPatternParams a.Extra.[p.Left + i] parentName isErased
             | NodeKind.PatAs ->
-                collectPatternParams p.Left parentName
-                collectPatternParams p.Right parentName
+                collectPatternParams p.Left parentName isErased
+                collectPatternParams p.Right parentName isErased
             | NodeKind.PatCons ->
-                collectPatternParams p.Left parentName
-                collectPatternParams p.Right parentName
+                collectPatternParams p.Left parentName isErased
+                collectPatternParams p.Right parentName isErased
             | _ -> ()
 
-    let rec collectLocalBindingsInExpr (exprId: int) (parentName: string) =
+    let rec collectLocalBindingsInExpr (exprId: int) (parentName: string) (isErased: bool) =
         if exprId >= 0 && exprId < a.NodeCount then
             let n = a.Nodes.[exprId]
             let k = byte (n.Header &&& 0xFF)
             if k = NodeKind.ExprLetOrUse && n.Right >= 2 then
-                // Extra: [bindings..., body]
                 for i = 0 to n.Right - 2 do
                     let bid = a.Extra.[n.Left + i]
-                    collectBindingDecl bid parentName false |> ignore
-                collectLocalBindingsInExpr a.Extra.[n.Left + n.Right - 1] parentName
+                    collectBindingDecl bid parentName false isErased false |> ignore
+                collectLocalBindingsInExpr a.Extra.[n.Left + n.Right - 1] parentName isErased
             elif k = NodeKind.ExprLambda && n.Right >= 2 then
                 for i = 0 to n.Right - 2 do
-                    collectPatternParams a.Extra.[n.Left + i] parentName
-                collectLocalBindingsInExpr a.Extra.[n.Left + n.Right - 1] parentName
+                    collectPatternParams a.Extra.[n.Left + i] parentName isErased
+                collectLocalBindingsInExpr a.Extra.[n.Left + n.Right - 1] parentName isErased
             else
                 let layout = childLayoutTable.[int k]
                 match layout with
                 | 0uy -> ()
-                | 1uy -> collectLocalBindingsInExpr n.Left parentName
-                | 2uy -> collectLocalBindingsInExpr n.Right parentName
+                | 1uy -> collectLocalBindingsInExpr n.Left parentName isErased
+                | 2uy -> collectLocalBindingsInExpr n.Right parentName isErased
                 | 3uy ->
                     let fl = byte ((n.Header >>> 8) &&& 0xFF)
                     if k = NodeKind.ExprIndexRange && fl = 1uy && n.Left >= 0 then
                         for i = 0 to n.Right - 1 do
-                            collectLocalBindingsInExpr a.Extra.[n.Left + i] parentName
+                            collectLocalBindingsInExpr a.Extra.[n.Left + i] parentName isErased
                     else
-                        collectLocalBindingsInExpr n.Left parentName
-                        collectLocalBindingsInExpr n.Right parentName
+                        collectLocalBindingsInExpr n.Left parentName isErased
+                        collectLocalBindingsInExpr n.Right parentName isErased
                 | 4uy ->
                     if n.Left >= 0 then
                         for i = 0 to n.Right - 1 do
-                            collectLocalBindingsInExpr a.Extra.[n.Left + i] parentName
+                            collectLocalBindingsInExpr a.Extra.[n.Left + i] parentName isErased
                 | 5uy ->
                     if n.Left >= 0 && n.Right > 1 then
                         for i = 1 to n.Right - 1 do
-                            collectLocalBindingsInExpr a.Extra.[n.Left + i] parentName
+                            collectLocalBindingsInExpr a.Extra.[n.Left + i] parentName isErased
                 | _ -> ()
 
-    and collectBindingDecl (bid: int) (parentName: string) (isTopLevel: bool) : LspDocumentSymbol option =
+    and collectBindingDecl (bid: int) (parentName: string) (isTopLevel: bool) (isErased: bool) (isLemma: bool) : LspDocumentSymbol option =
         if bid < 0 || bid >= a.NodeCount then None
         else
             let bn = a.Nodes.[bid]
+            let fl = byte ((bn.Header >>> 8) &&& 0xFF)
+            let isMut = (fl &&& 2uy) <> 0uy
             let nameTok = extractBindingNameTok a bid
             let nm = if nameTok >= 0 && nameTok < a.TokenCount then a.TokenText(nameTok) else ""
             let tyId = bindingTypeId rev a fBase bid
             let tyStr = formatNtuType rev typeNames tyId
-            let isFunc = rev.Types.KindOf(tyId) = PhgTypeKind.Fun
+            let isFunc = rev.Types.KindOf(tyId) = PhgTypeKind.Fun || isLemma
+            let gId = fBase + bid
+            let erasedFlag =
+                isErased ||
+                rev.Contracts.IsNamedRequire(gId) ||
+                rev.Contracts.IsNamedProve(gId)
+            let lemmaFlag = isLemma || rev.Contracts.IsNamedProve(gId)
             if nm.Length > 0 && nm <> "_" then
                 let sel = tokenRange a nameTok
                 let fullRange, sb, eb = nodeFullRange a bid sel
                 addDecl
                     { Name = nm
                       Kind = if isFunc then DeclFun else DeclVal
+                      Uri = fileUri
+                      FileIndex = fileIndex
                       LocalNodeId = bid
-                      GlobalNodeId = fBase + bid
+                      GlobalNodeId = gId
                       NameTokIdx = nameTok
                       DeclRange = fullRange
                       SelectionRange = sel
@@ -658,23 +874,25 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                       TypeId = tyId
                       ParentName = parentName
                       IsTopLevel = isTopLevel
+                      IsMutable = isMut
+                      IsErased = erasedFlag
+                      IsLemma = lemmaFlag
                       StartByte = sb
                       EndByte = eb }
-                // Collect function parameters & local bindings in RHS
                 if bn.Right >= 1 then
                     let hp = a.Extra.[bn.Left]
                     if hp >= 0 && hp < a.NodeCount then
                         let pn = a.Nodes.[hp]
                         let pk = byte (pn.Header &&& 0xFF)
-                        let fl = byte ((pn.Header >>> 8) &&& 0xFF)
-                        if pk = NodeKind.PatLongIdent && (fl = 1uy || fl = 2uy) && pn.Right >= 2 then
+                        let pfl = byte ((pn.Header >>> 8) &&& 0xFF)
+                        if pk = NodeKind.PatLongIdent && (pfl = 1uy || pfl = 2uy) && pn.Right >= 2 then
                             for pi = 1 to pn.Right - 1 do
-                                collectPatternParams a.Extra.[pn.Left + pi] nm
+                                collectPatternParams a.Extra.[pn.Left + pi] nm erasedFlag
                 if bn.Right >= 2 then
-                    collectLocalBindingsInExpr a.Extra.[bn.Left + 1] nm
+                    collectLocalBindingsInExpr a.Extra.[bn.Left + 1] nm erasedFlag
                 Some
                     { Name = nm
-                      Detail = tyStr
+                      Detail = if lemmaFlag then $"lemma : {tyStr}" else tyStr
                       Kind = if isFunc then SymbolKind.Function else SymbolKind.Variable
                       Range = fullRange
                       SelectionRange = sel
@@ -704,6 +922,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                 addDecl
                     { Name = nm
                       Kind = DeclType
+                      Uri = fileUri
+                      FileIndex = fileIndex
                       LocalNodeId = tdId
                       GlobalNodeId = fBase + tdId
                       NameTokIdx = nameTok
@@ -713,6 +933,9 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                       TypeId = tyId
                       ParentName = parentName
                       IsTopLevel = isTopLevel
+                      IsMutable = false
+                      IsErased = false
+                      IsLemma = false
                       StartByte = sb
                       EndByte = eb }
 
@@ -725,6 +948,7 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                             let rfId = a.Extra.[rn.Left + j]
                             if rfId >= 0 && rfId < a.NodeCount then
                                 let rf = a.Nodes.[rfId]
+                                let rfMut = (byte ((rf.Header >>> 8) &&& 0xFF) &&& 1uy) <> 0uy
                                 let fTok = int ((uint32 rf.Header) >>> 16)
                                 if fTok >= 0 && fTok < a.TokenCount then
                                     let fName = a.TokenText(fTok)
@@ -735,6 +959,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                                     addDecl
                                         { Name = fName
                                           Kind = DeclField
+                                          Uri = fileUri
+                                          FileIndex = fileIndex
                                           LocalNodeId = rfId
                                           GlobalNodeId = fBase + rfId
                                           NameTokIdx = fTok
@@ -744,6 +970,9 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                                           TypeId = fTyId
                                           ParentName = nm
                                           IsTopLevel = false
+                                          IsMutable = rfMut
+                                          IsErased = false
+                                          IsLemma = false
                                           StartByte = fsb
                                           EndByte = feb }
                                     childSyms.Add
@@ -768,6 +997,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                                     addDecl
                                         { Name = cName
                                           Kind = DeclUnionCase
+                                          Uri = fileUri
+                                          FileIndex = fileIndex
                                           LocalNodeId = ucId
                                           GlobalNodeId = fBase + ucId
                                           NameTokIdx = cTok
@@ -777,6 +1008,9 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                                           TypeId = cTyId
                                           ParentName = nm
                                           IsTopLevel = isTopLevel
+                                          IsMutable = false
+                                          IsErased = false
+                                          IsLemma = false
                                           StartByte = csb
                                           EndByte = ceb }
                                     childSyms.Add
@@ -800,6 +1034,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                                     addDecl
                                         { Name = cName
                                           Kind = DeclEnumCase
+                                          Uri = fileUri
+                                          FileIndex = fileIndex
                                           LocalNodeId = ecId
                                           GlobalNodeId = fBase + ecId
                                           NameTokIdx = cTok
@@ -809,6 +1045,9 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                                           TypeId = cTyId
                                           ParentName = nm
                                           IsTopLevel = false
+                                          IsMutable = false
+                                          IsErased = false
+                                          IsLemma = false
                                           StartByte = csb
                                           EndByte = ceb }
                                     childSyms.Add
@@ -835,7 +1074,19 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
             | NodeKind.LetDecl ->
                 for bi = 0 to dn.Right - 1 do
                     let bid = a.Extra.[dn.Left + bi]
-                    match collectBindingDecl bid parentName true with
+                    match collectBindingDecl bid parentName true false false with
+                    | Some sym -> outSyms.Add(sym)
+                    | None -> ()
+            | NodeKind.RequireDecl ->
+                for bi = 0 to dn.Right - 1 do
+                    let bid = a.Extra.[dn.Left + bi]
+                    match collectBindingDecl bid parentName true true false with
+                    | Some sym -> outSyms.Add(sym)
+                    | None -> ()
+            | NodeKind.ProveDecl ->
+                for bi = 0 to dn.Right - 1 do
+                    let bid = a.Extra.[dn.Left + bi]
+                    match collectBindingDecl bid parentName true true true with
                     | Some sym -> outSyms.Add(sym)
                     | None -> ()
             | NodeKind.TypesDecl ->
@@ -858,6 +1109,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                     addDecl
                         { Name = nm
                           Kind = DeclSignature
+                          Uri = fileUri
+                          FileIndex = fileIndex
                           LocalNodeId = declId
                           GlobalNodeId = fBase + declId
                           NameTokIdx = sigTok
@@ -867,6 +1120,9 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                           TypeId = PrimType.Unit
                           ParentName = parentName
                           IsTopLevel = true
+                          IsMutable = false
+                          IsErased = false
+                          IsLemma = false
                           StartByte = sb
                           EndByte = eb }
                     outSyms.Add
@@ -885,6 +1141,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                     addDecl
                         { Name = nm
                           Kind = DeclModule
+                          Uri = fileUri
+                          FileIndex = fileIndex
                           LocalNodeId = declId
                           GlobalNodeId = fBase + declId
                           NameTokIdx = nameTok
@@ -894,6 +1152,9 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                           TypeId = PrimType.Unit
                           ParentName = parentName
                           IsTopLevel = true
+                          IsMutable = false
+                          IsErased = false
+                          IsLemma = false
                           StartByte = sb
                           EndByte = eb }
                     let childSyms = ResizeArray<LspDocumentSymbol>()
@@ -918,6 +1179,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                     addDecl
                         { Name = nm
                           Kind = if isFunc then DeclFun else DeclVal
+                          Uri = fileUri
+                          FileIndex = fileIndex
                           LocalNodeId = declId
                           GlobalNodeId = fBase + declId
                           NameTokIdx = nameTok
@@ -927,6 +1190,9 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                           TypeId = tyId
                           ParentName = parentName
                           IsTopLevel = true
+                          IsMutable = false
+                          IsErased = false
+                          IsLemma = false
                           StartByte = sb
                           EndByte = eb }
                     outSyms.Add
@@ -937,7 +1203,7 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                           SelectionRange = sel
                           Children = Array.empty }
             | NodeKind.DoDecl ->
-                collectLocalBindingsInExpr dn.Left parentName
+                collectLocalBindingsInExpr dn.Left parentName false
             | _ -> ()
 
     let topSyms = ResizeArray<LspDocumentSymbol>()
@@ -966,6 +1232,8 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                             addDecl
                                 { Name = modName
                                   Kind = DeclModule
+                                  Uri = fileUri
+                                  FileIndex = fileIndex
                                   LocalNodeId = topId
                                   GlobalNodeId = fBase + topId
                                   NameTokIdx = nameTok
@@ -975,6 +1243,9 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
                                   TypeId = PrimType.Unit
                                   ParentName = ""
                                   IsTopLevel = true
+                                  IsMutable = false
+                                  IsErased = false
+                                  IsLemma = false
                                   StartByte = sb
                                   EndByte = eb }
                             let modChildren = ResizeArray<LspDocumentSymbol>()
@@ -995,43 +1266,73 @@ let private buildDeclsAndSymbols (rev: PhgRevision) (a: ParseArena) (fBase: int)
 
     decls.ToArray(), topSyms.ToArray()
 
-let private buildSnapshot (uri: string) (docVersion: int) (generation: int) (text: string) : CheckedSnapshot =
-    let filePath = uriToFilePath uri
-    let bytes = Encoding.UTF8.GetBytes(text)
-    let res = parseAndCheckWithPlatform bytes filePath PlatformProfile.Default64
-    let diags = freezeDiagnostics res
-    let typeNames, decls, symbols =
-        if res.FileArenas.Length > 0 && res.Revision.FileCount > 0 then
-            let a = res.FileArenas.[0]
-            let fBase = res.Revision.FileNodeBases.[0]
-            let tn = buildTypeNameMap res.Revision a fBase
-            let ds, syms = buildDeclsAndSymbols res.Revision a fBase tn
-            tn, ds, syms
-        else
-            Dictionary<int, string>(), Array.empty, Array.empty
-    let byGid = Dictionary<int, DeclInfo>(decls.Length)
-    let byTok = Dictionary<int, DeclInfo>(decls.Length)
-    for d in decls do
+let private buildSnapshotFromResult
+    (uri: string)
+    (docVersion: int)
+    (generation: int)
+    (filePath: string)
+    (text: string)
+    (bytes: byte[])
+    (res: CheckResult)
+    (fileIndex: int)
+    (fileUris: string[])
+    : CheckedSnapshot =
+    let diags = freezeDiagnosticsForFile res fileIndex
+    let typeNames = buildTypeNameMapAll res.Revision res.FileArenas
+    let allDeclsList = ResizeArray<DeclInfo>(64)
+    let mutable curDecls = Array.empty<DeclInfo>
+    let mutable curSymbols = Array.empty<LspDocumentSymbol>
+    let fc = min res.FileArenas.Length res.Revision.FileCount
+    for fi = 0 to fc - 1 do
+        let a = res.FileArenas.[fi]
+        let fBase = res.Revision.FileNodeBases.[fi]
+        let fUri =
+            if fi = fileIndex then uri
+            elif fi < fileUris.Length && fileUris.[fi].Length > 0 then fileUris.[fi]
+            elif fi < res.FileNames.Length then filePathToUri res.FileNames.[fi]
+            else uri
+        let ds, syms = buildDeclsAndSymbolsForFile res.Revision a fi fUri fBase typeNames
+        allDeclsList.AddRange(ds)
+        if fi = fileIndex then
+            curDecls <- ds
+            curSymbols <- syms
+
+    let allDecls = allDeclsList.ToArray()
+    let byGid = Dictionary<int, DeclInfo>(allDecls.Length)
+    for d in allDecls do
         if d.GlobalNodeId >= 0 && not (byGid.ContainsKey(d.GlobalNodeId)) then
             byGid.[d.GlobalNodeId] <- d
+
+    let byTok = Dictionary<int, DeclInfo>(curDecls.Length)
+    for d in curDecls do
         if d.NameTokIdx >= 0 && not (byTok.ContainsKey(d.NameTokIdx)) then
             byTok.[d.NameTokIdx] <- d
+
     { Uri = uri
       DocVersion = docVersion
       Generation = generation
       FilePath = filePath
+      FileIndex = fileIndex
+      FileUris = fileUris
       SourceText = text
       SourceBytes = bytes
       Result = res
       TypeNames = typeNames
       Diagnostics = diags
-      Symbols = symbols
-      Decls = decls
+      Symbols = curSymbols
+      Decls = curDecls
+      AllDecls = allDecls
       DeclsByGlobalNode = byGid
       DeclsByNameTok = byTok }
 
+let private buildStandaloneSnapshot (uri: string) (docVersion: int) (generation: int) (text: string) : CheckedSnapshot =
+    let filePath = uriToFilePath uri
+    let bytes = Encoding.UTF8.GetBytes(text)
+    let res = parseAndCheckWithPlatform bytes filePath PlatformProfile.Default64
+    buildSnapshotFromResult uri docVersion generation filePath text bytes res 0 [| uri |]
+
 // ============================================================================
-// 6. Token & Node Hit-Testing for Hover & Go-to-Definition
+// 6. Token & Node Hit-Testing, Hover (with PHG Metadata) & Go-to-Definition
 // ============================================================================
 
 let private findTokenAtByte (a: ParseArena) (byteOffset: int) : int =
@@ -1053,7 +1354,6 @@ let private findTokenAtByte (a: ParseArena) (byteOffset: int) : int =
                 hit <- mid
         if hit >= 0 then hit
         else
-            // Cursor positioned immediately at the end of an identifier token
             let prev = lo - 1
             if prev >= 0 && prev < a.TokenCount then
                 let t = a.Tokens.[prev]
@@ -1132,7 +1432,68 @@ let private findBestNodeForToken (a: ParseArena) (tokIdx: int) : int =
                 bestSpanLen <- spanLen
     bestId
 
-let private formatDeclHover (d: DeclInfo) : string =
+let private obligationSiteRange (rev: PhgRevision) (arenas: ParseArena[]) (siteG: int) : (int * LspRange) option =
+    if siteG < 0 || siteG >= rev.SyntaxNodeCount then None
+    else
+        let fi = int rev.NodeFile.[siteG]
+        if fi < 0 || fi >= arenas.Length then None
+        else
+            let a = arenas.[fi]
+            let localId = rev.SyntaxOrigin.[siteG]
+            if localId >= 0 && localId < a.NodeCount then
+                let struct (sb, eb) = NodeCursor(a, localId).ByteExtent()
+                if eb > sb then
+                    Some (fi, byteRangeToLspRange a sb eb)
+                else
+                    let t = a.Nodes.[localId].Token
+                    if t >= 0 && t < a.TokenCount then Some (fi, tokenRange a t)
+                    else Some (fi, { Start = { Line = 0; Character = 0 }; End = { Line = 0; Character = 1 } })
+            else None
+
+let private formatPhgMetadataMarkdown (rev: PhgRevision) (arenas: ParseArena[]) (g: int) (hoverLine: int) (fileIndex: int) : string =
+    if g < 0 || g >= rev.TotalNodeCount then ""
+    else
+        let sb = StringBuilder()
+        sb.Append("\n\n---\n**PHG Node #").Append(g).Append("**") |> ignore
+        let w = formatWidthDetailed rev g
+        let rng = formatRangeStr rev g
+        let plc = formatPlacement rev g
+        let esc = formatEscape rev g
+        let dem = formatDemand rev g
+        let car = findCarrierForNode rev g
+        let reach = Bitset.test rev.Reachable g
+        let parts = ResizeArray<string>(8)
+        if w.Length > 0 then parts.Add($"Width: `{w}`")
+        if rng.Length > 0 then parts.Add($"Range: `{rng}`")
+        parts.Add($"Placement: `{plc}`")
+        parts.Add($"Escape: `{esc}`")
+        parts.Add($"Demand: `{dem}`")
+        if car.Length > 0 then parts.Add($"Carrier: `{car}`")
+        parts.Add(if reach then "Reachable: `true`" else "Reachable: `false` (dead)")
+        sb.Append(" · ").Append(String.Join(" · ", parts)) |> ignore
+
+        let matchedObs = ResizeArray<PhgObligation>()
+        for i = 0 to rev.Obligations.Count - 1 do
+            let ob = rev.Obligations.Items.[i]
+            if ob.SiteNodeId = g then
+                matchedObs.Add(ob)
+            else
+                match obligationSiteRange rev arenas ob.SiteNodeId with
+                | Some (fi, r) when fi = fileIndex && r.Start.Line = hoverLine ->
+                    matchedObs.Add(ob)
+                | _ -> ()
+
+        if matchedObs.Count > 0 then
+            sb.Append("\n\n**Obligations:**") |> ignore
+            let limit = min 5 matchedObs.Count
+            for i = 0 to limit - 1 do
+                let ob = matchedObs.[i]
+                sb.Append("\n- `").Append(ob.AnchorName).Append("` ")
+                  .Append(obligationBadge ob).Append(" — ")
+                  .Append(obligationDetail ob) |> ignore
+        sb.ToString()
+
+let private formatDeclHover (rev: PhgRevision) (arenas: ParseArena[]) (d: DeclInfo) (hoverNodeG: int) (hoverLine: int) (fileIndex: int) : string =
     let header =
         match d.Kind with
         | DeclVal | DeclFun | DeclParam -> $"val {d.Name} : {d.FormattedType}"
@@ -1142,25 +1503,25 @@ let private formatDeclHover (d: DeclInfo) : string =
         | DeclField -> $"field {d.ParentName}.{d.Name} : {d.FormattedType}"
         | DeclUnionCase -> $"case {d.ParentName}.{d.Name} : {d.FormattedType}"
         | DeclEnumCase -> $"enum {d.ParentName}.{d.Name} : {d.FormattedType}"
-    $"```clef\n{header}\n```"
+    let g = if hoverNodeG >= 0 && hoverNodeG < rev.TotalNodeCount then hoverNodeG else d.GlobalNodeId
+    let meta = formatPhgMetadataMarkdown rev arenas g hoverLine fileIndex
+    $"```clef\n{header}\n```{meta}"
 
 let private resolveHover (snap: CheckedSnapshot) (pos: LspPosition) : LspHover option =
-    if snap.Result.FileArenas.Length = 0 || snap.Result.Revision.FileCount = 0 then None
+    if snap.FileIndex < 0 || snap.FileIndex >= snap.Result.FileArenas.Length || snap.FileIndex >= snap.Result.Revision.FileCount then None
     else
-        let a = snap.Result.FileArenas.[0]
+        let a = snap.Result.FileArenas.[snap.FileIndex]
         let rev = snap.Result.Revision
-        let fBase = rev.FileNodeBases.[0]
+        let fBase = rev.FileNodeBases.[snap.FileIndex]
         let byteOff = lspPositionToByteOffset a pos
         let tokIdx = findTokenAtByte a byteOff
         if tokIdx < 0 || tokIdx >= a.TokenCount then None
         else
             let tokRange = tokenRange a tokIdx
-            // 1. Direct hit on a declaration name token
             let mutable declHit = Unchecked.defaultof<DeclInfo>
             if snap.DeclsByNameTok.TryGetValue(tokIdx, &declHit) then
-                Some { ContentsMarkdown = formatDeclHover declHit; Range = Some tokRange }
+                Some { ContentsMarkdown = formatDeclHover rev snap.Result.FileArenas declHit declHit.GlobalNodeId pos.Line snap.FileIndex; Range = Some tokRange }
             else
-                // 2. Hit on AST node referencing a declaration or carrying an inferred NTU type
                 let nid = findBestNodeForToken a tokIdx
                 if nid < 0 then None
                 else
@@ -1173,7 +1534,7 @@ let private resolveHover (snap: CheckedSnapshot) (pos: LspPosition) : LspHover o
                         if snap.DeclsByGlobalNode.TryGetValue(refT, &targetDecl) then
                             match targetDecl.Kind with
                             | DeclType | DeclSignature | DeclModule ->
-                                Some { ContentsMarkdown = formatDeclHover targetDecl; Range = Some tokRange }
+                                Some { ContentsMarkdown = formatDeclHover rev snap.Result.FileArenas targetDecl targetDecl.GlobalNodeId pos.Line snap.FileIndex; Range = Some tokRange }
                             | DeclVal | DeclFun | DeclParam | DeclField | DeclUnionCase | DeclEnumCase ->
                                 let useTy = rev.NodeType.[g]
                                 let useKind = rev.Types.KindOf(useTy)
@@ -1182,17 +1543,18 @@ let private resolveHover (snap: CheckedSnapshot) (pos: LspPosition) : LspHover o
                                         formatNtuType rev snap.TypeNames useTy
                                     else
                                         targetDecl.FormattedType
-                                Some { ContentsMarkdown = $"```clef\nval {targetDecl.Name} : {tyStr}\n```"; Range = Some tokRange }
+                                let meta = formatPhgMetadataMarkdown rev snap.Result.FileArenas g pos.Line snap.FileIndex
+                                Some { ContentsMarkdown = $"```clef\nval {targetDecl.Name} : {tyStr}\n```{meta}"; Range = Some tokRange }
                         else
                             let tyId =
                                 let t0 = rev.NodeType.[g]
                                 if rev.Types.KindOf(t0) <> PhgTypeKind.Unknown then t0 else rev.NodeType.[refT]
                             let tyStr = formatNtuType rev snap.TypeNames tyId
-                            Some { ContentsMarkdown = $"```clef\nval {tokText} : {tyStr}\n```"; Range = Some tokRange }
+                            let meta = formatPhgMetadataMarkdown rev snap.Result.FileArenas g pos.Line snap.FileIndex
+                            Some { ContentsMarkdown = $"```clef\nval {tokText} : {tyStr}\n```{meta}"; Range = Some tokRange }
                     else
-                        // Check if token is a known type/signature/module name or field name
                         let nameMatch =
-                            snap.Decls
+                            snap.AllDecls
                             |> Array.tryFind (fun d ->
                                 d.Name = tokText &&
                                 (match k with
@@ -1201,7 +1563,7 @@ let private resolveHover (snap: CheckedSnapshot) (pos: LspPosition) : LspHover o
                                  | _ -> d.Kind = DeclType || d.Kind = DeclSignature || d.Kind = DeclModule))
                         match nameMatch with
                         | Some d ->
-                            Some { ContentsMarkdown = formatDeclHover d; Range = Some tokRange }
+                            Some { ContentsMarkdown = formatDeclHover rev snap.Result.FileArenas d g pos.Line snap.FileIndex; Range = Some tokRange }
                         | None ->
                             let tyId = if g >= 0 && g < rev.SyntaxNodeCount then rev.NodeType.[g] else PrimType.Unknown
                             let tk = rev.Types.KindOf(tyId)
@@ -1214,22 +1576,23 @@ let private resolveHover (snap: CheckedSnapshot) (pos: LspPosition) : LspHover o
                                     | NodeKind.TypeLongIdent ->
                                         $"type {tyStr}"
                                     | _ -> tyStr
-                                Some { ContentsMarkdown = $"```clef\n{label}\n```"; Range = Some tokRange }
+                                let meta = formatPhgMetadataMarkdown rev snap.Result.FileArenas g pos.Line snap.FileIndex
+                                Some { ContentsMarkdown = $"```clef\n{label}\n```{meta}"; Range = Some tokRange }
                             else None
 
 let private resolveDefinition (snap: CheckedSnapshot) (pos: LspPosition) : LspLocation option =
-    if snap.Result.FileArenas.Length = 0 || snap.Result.Revision.FileCount = 0 then None
+    if snap.FileIndex < 0 || snap.FileIndex >= snap.Result.FileArenas.Length || snap.FileIndex >= snap.Result.Revision.FileCount then None
     else
-        let a = snap.Result.FileArenas.[0]
+        let a = snap.Result.FileArenas.[snap.FileIndex]
         let rev = snap.Result.Revision
-        let fBase = rev.FileNodeBases.[0]
+        let fBase = rev.FileNodeBases.[snap.FileIndex]
         let byteOff = lspPositionToByteOffset a pos
         let tokIdx = findTokenAtByte a byteOff
         if tokIdx < 0 || tokIdx >= a.TokenCount then None
         else
             let mutable declHit = Unchecked.defaultof<DeclInfo>
             if snap.DeclsByNameTok.TryGetValue(tokIdx, &declHit) then
-                Some { Uri = snap.Uri; Range = declHit.SelectionRange }
+                Some { Uri = declHit.Uri; Range = declHit.SelectionRange }
             else
                 let nid = findBestNodeForToken a tokIdx
                 if nid < 0 then None
@@ -1239,7 +1602,7 @@ let private resolveDefinition (snap: CheckedSnapshot) (pos: LspPosition) : LspLo
                     if refT >= 0 && refT < rev.SyntaxNodeCount then
                         let mutable targetDecl = Unchecked.defaultof<DeclInfo>
                         if snap.DeclsByGlobalNode.TryGetValue(refT, &targetDecl) then
-                            Some { Uri = snap.Uri; Range = targetDecl.SelectionRange }
+                            Some { Uri = targetDecl.Uri; Range = targetDecl.SelectionRange }
                         else
                             let fileIdx = int rev.NodeFile.[refT]
                             let localTarget = refT - rev.FileNodeBases.[fileIdx]
@@ -1251,26 +1614,560 @@ let private resolveDefinition (snap: CheckedSnapshot) (pos: LspPosition) : LspLo
                                     else
                                         let struct (sb, eb) = NodeCursor(ta, localTarget).ByteExtent()
                                         byteRangeToLspRange ta sb eb
-                                Some { Uri = snap.Uri; Range = targetRange }
+                                let targetUri =
+                                    if fileIdx < snap.FileUris.Length && snap.FileUris.[fileIdx].Length > 0 then snap.FileUris.[fileIdx]
+                                    elif fileIdx < snap.Result.FileNames.Length then filePathToUri snap.Result.FileNames.[fileIdx]
+                                    else snap.Uri
+                                Some { Uri = targetUri; Range = targetRange }
                             else None
                     else
                         let tokText = a.TokenText(tokIdx)
                         let k = byte (a.Nodes.[nid].Header &&& 0xFF)
-                        // Fallback lookup for fields, signatures, modules, or hoisted types
                         let candidate =
-                            snap.Decls
+                            snap.AllDecls
                             |> Array.tryFind (fun d ->
                                 d.Name = tokText &&
                                 (match k with
                                  | NodeKind.TypeLongIdent -> d.Kind = DeclType
                                  | NodeKind.ExprDotGet | NodeKind.ExprRecordField -> d.Kind = DeclField || d.IsTopLevel
-                                 | _ -> d.IsTopLevel || d.StartByte <= byteOff))
+                                 | _ -> d.IsTopLevel || (d.FileIndex = snap.FileIndex && d.StartByte <= byteOff)))
                         match candidate with
-                        | Some d -> Some { Uri = snap.Uri; Range = d.SelectionRange }
+                        | Some d -> Some { Uri = d.Uri; Range = d.SelectionRange }
                         | None -> None
 
 // ============================================================================
-// 7. Completion Engine (Local/Top-Level Symbols + Clef Intrinsics + Keywords)
+// 7. Semantic Tokens (`textDocument/semanticTokens/full`)
+// ============================================================================
+
+let private intrinsicModuleSet =
+    HashSet<string>(
+        [| "Console"; "Format"; "Parse"; "String"; "Array"; "List"; "Seq"; "Map"; "Set"
+           "Option"; "Result"; "Math"; "Bits"; "Convert"; "Crypto"; "DateTime"; "TimeSpan"
+           "FnPtr"; "Mmio"; "View"; "ReadOnlyView"; "Arena"; "Region"; "Lazy"; "NativeDefault"
+           "Atomic"; "Signal"; "Memo"; "Incremental"; "Effect"; "Store"; "Owner"; "Batch"
+           "Untrack"; "Observable"; "Actor"; "Js"; "Hw"; "Gpu"; "Mbs"; "Nss"; "Sys"
+           "Environment"; "Platform"; "Contract"; "Frac"; "Neg"; "Clifford" |],
+        StringComparer.Ordinal
+    )
+
+let private primitiveTypeSet =
+    HashSet<string>(
+        [| "int"; "uint"; "int8"; "uint8"; "sbyte"; "byte"; "int16"; "uint16"
+           "int32"; "uint32"; "int64"; "uint64"; "float"; "float32"; "float64"
+           "decimal"; "bool"; "char"; "string"; "unit"; "void"; "option"; "list"
+           "seq"; "Result"; "Map"; "Set"; "Async"; "CHandle"; "FnPtr"; "View"
+           "ReadOnlyView"; "Arena"; "Signal"; "Incremental"; "Effect"; "Store"
+           "Owner"; "Observable"; "Subscription"; "ActorRef"; "ReplyChannel"
+           "JsValue"; "JsRef"; "byref"; "inref"; "outref" |],
+        StringComparer.Ordinal
+    )
+
+[<Struct>]
+type private RawSemToken =
+    { Line: int
+      StartChar: int
+      Length: int
+      TokenType: int
+      Modifiers: int }
+
+let private appendSpanAsSingleLineTokens
+    (a: ParseArena)
+    (startByte: int)
+    (endByte: int)
+    (tokType: int)
+    (mods: int)
+    (acc: ResizeArray<RawSemToken>) =
+    let s = max 0 (min startByte a.Source.Length)
+    let e = max s (min endByte a.Source.Length)
+    if e > s then
+        let sp = byteOffsetToLspPosition a s
+        let ep = byteOffsetToLspPosition a e
+        if sp.Line = ep.Line then
+            let len = ep.Character - sp.Character
+            if len > 0 then
+                acc.Add({ Line = sp.Line; StartChar = sp.Character; Length = len; TokenType = tokType; Modifiers = mods })
+        else
+            for ln = sp.Line to ep.Line do
+                let lStartPos =
+                    if ln = sp.Line then sp
+                    else { Line = ln; Character = 0 }
+                let lEndPos =
+                    if ln = ep.Line then ep
+                    else lineEndPosition a ln
+                let len = lEndPos.Character - lStartPos.Character
+                if len > 0 then
+                    acc.Add({ Line = ln; StartChar = lStartPos.Character; Length = len; TokenType = tokType; Modifiers = mods })
+
+let private collectCommentTokens (a: ParseArena) (acc: ResizeArray<RawSemToken>) =
+    let src = a.Source
+    let n = src.Length
+    let mutable i = 0
+    while i < n do
+        let b = src.[i]
+        if b = byte '"' then
+            // Skip string literal (triple or normal)
+            if i + 2 < n && src.[i + 1] = byte '"' && src.[i + 2] = byte '"' then
+                i <- i + 3
+                while i + 2 < n && not (src.[i] = byte '"' && src.[i + 1] = byte '"' && src.[i + 2] = byte '"') do
+                    i <- i + 1
+                i <- min n (i + 3)
+            else
+                i <- i + 1
+                while i < n && src.[i] <> byte '"' do
+                    if src.[i] = byte '\\' then i <- i + 2
+                    else i <- i + 1
+                i <- min n (i + 1)
+        elif b = byte '/' && i + 1 < n && src.[i + 1] = byte '/' then
+            let s = i
+            while i < n && src.[i] <> byte '\n' && src.[i] <> byte '\r' do
+                i <- i + 1
+            appendSpanAsSingleLineTokens a s i SemanticTokenType.Comment SemanticTokenMod.None acc
+        elif b = byte '(' && i + 1 < n && src.[i + 1] = byte '*' then
+            let s = i
+            i <- i + 2
+            let mutable depth = 1
+            while i < n && depth > 0 do
+                if src.[i] = byte '(' && i + 1 < n && src.[i + 1] = byte '*' then
+                    depth <- depth + 1
+                    i <- i + 2
+                elif src.[i] = byte '*' && i + 1 < n && src.[i + 1] = byte ')' then
+                    depth <- depth - 1
+                    i <- i + 2
+                else
+                    i <- i + 1
+            appendSpanAsSingleLineTokens a s i SemanticTokenType.Comment SemanticTokenMod.None acc
+        else
+            i <- i + 1
+
+let private declToSemType (d: DeclInfo) : int =
+    match d.Kind with
+    | DeclModule ->
+        if d.FormattedType = "namespace" then SemanticTokenType.Namespace
+        else SemanticTokenType.Module
+    | DeclSignature -> SemanticTokenType.Interface
+    | DeclType ->
+        match d.FormattedType with
+        | "record" -> SemanticTokenType.Struct
+        | "union" | "enum" -> SemanticTokenType.Enum
+        | _ -> SemanticTokenType.Type
+    | DeclFun -> SemanticTokenType.Function
+    | DeclParam -> SemanticTokenType.Parameter
+    | DeclVal -> SemanticTokenType.Variable
+    | DeclField -> SemanticTokenType.Property
+    | DeclUnionCase | DeclEnumCase -> SemanticTokenType.EnumMember
+
+let private resolveSemanticTokens (snap: CheckedSnapshot) : int[] =
+    if snap.FileIndex < 0 || snap.FileIndex >= snap.Result.FileArenas.Length || snap.FileIndex >= snap.Result.Revision.FileCount then
+        Array.empty
+    else
+        let a = snap.Result.FileArenas.[snap.FileIndex]
+        let rev = snap.Result.Revision
+        let fBase = rev.FileNodeBases.[snap.FileIndex]
+        let raw = ResizeArray<RawSemToken>(a.TokenCount + 16)
+
+        // 1. Collect comment spans
+        collectCommentTokens a raw
+
+        // 2. Build a fast map from tokIdx -> best local nodeId for O(N) classification
+        let tokToNode = Array.create a.TokenCount -1
+        let tokToPrio = Array.create a.TokenCount -1
+        for nid = 0 to a.NodeCount - 1 do
+            let n = a.Nodes.[nid]
+            let k = byte (n.Header &&& 0xFF)
+            let prio = nodePriority k
+            let registerTok tIdx =
+                if tIdx >= 0 && tIdx < a.TokenCount && prio >= tokToPrio.[tIdx] then
+                    tokToNode.[tIdx] <- nid
+                    tokToPrio.[tIdx] <- prio
+            registerTok n.Token
+            match k with
+            | NodeKind.ExprLongIdent | NodeKind.TypeLongIdent | NodeKind.Open | NodeKind.MemberOpen | NodeKind.SigOpen ->
+                if n.Left >= 0 then
+                    for j = 0 to n.Right - 1 do
+                        registerTok a.Extra.[n.Left + j]
+            | NodeKind.ExprDotGet -> registerTok n.Right
+            | NodeKind.NestedModule | NodeKind.SignatureDecl | NodeKind.RecordField | NodeKind.UnionCase | NodeKind.EnumCase | NodeKind.ValDecl ->
+                registerTok (int ((uint32 n.Header) >>> 16))
+            | _ -> ()
+
+        let hasAnyReachable = Bitset.popCount rev.Reachable rev.TotalNodeCount > 0
+
+        let declModifiers (d: DeclInfo) (isDeclSite: bool) : int =
+            let mutable m = if isDeclSite then SemanticTokenMod.Declaration else SemanticTokenMod.None
+            if d.IsMutable then m <- m ||| SemanticTokenMod.Mutable
+            elif d.Kind = DeclVal || d.Kind = DeclParam then m <- m ||| SemanticTokenMod.Readonly
+            if d.IsErased || rev.Contracts.IsNamedRequire(d.GlobalNodeId) || rev.Contracts.IsNamedProve(d.GlobalNodeId) then
+                m <- m ||| SemanticTokenMod.Erased
+            if hasAnyReachable && d.GlobalNodeId >= 0 && d.GlobalNodeId < rev.TotalNodeCount && not (Bitset.test rev.Reachable d.GlobalNodeId) then
+                if d.Kind = DeclFun || d.Kind = DeclVal then
+                    m <- m ||| SemanticTokenMod.Dead
+            m
+
+        // 3. Walk ParseArena.Tokens
+        for ti = 0 to a.TokenCount - 1 do
+            let t = a.Tokens.[ti]
+            if t.Kind <> TokKind.Eof && t.Length > 0 then
+                let mutable emitted = false
+                let emit ty mods =
+                    appendSpanAsSingleLineTokens a t.Start t.End ty mods raw
+                    emitted <- true
+                match t.Kind with
+                | TokKind.KwRequire
+                | TokKind.KwEnsure
+                | TokKind.KwProve
+                | TokKind.KwInvariant
+                | TokKind.KwDecreases ->
+                    emit SemanticTokenType.ClefContract SemanticTokenMod.Erased
+                | TokKind.KwCheck ->
+                    let nid = tokToNode.[ti]
+                    let isElided =
+                        nid >= 0 && rev.Contracts.IsCheckElided(fBase + nid)
+                    let mods = if isElided then SemanticTokenMod.Erased else SemanticTokenMod.None
+                    emit SemanticTokenType.ClefContract mods
+                | k when (k >= TokKind.KwAbstract && k <= TokKind.KwConstraint) || k = TokKind.KeywordString || k = TokKind.HashDirective ->
+                    emit SemanticTokenType.Keyword SemanticTokenMod.None
+                | TokKind.Int | TokKind.Float ->
+                    emit SemanticTokenType.Number SemanticTokenMod.None
+                | TokKind.String | TokKind.Char | TokKind.ByteArray
+                | TokKind.InterpStart | TokKind.InterpPart | TokKind.InterpEnd | TokKind.InterpFull ->
+                    emit SemanticTokenType.String SemanticTokenMod.None
+                | k when (k >= TokKind.OpOr && k <= TokKind.OpDynamic) ->
+                    emit SemanticTokenType.Operator SemanticTokenMod.None
+                | TokKind.Plus | TokKind.Minus | TokKind.Star | TokKind.Equals
+                | TokKind.Less | TokKind.Greater | TokKind.AmpAmp | TokKind.BarBar
+                | TokKind.RArrow | TokKind.LArrow | TokKind.ColonColon | TokKind.ColonEquals
+                | TokKind.ColonGreater | TokKind.ColonQMark | TokKind.ColonQMarkGreater
+                | TokKind.QMarkQMark | TokKind.Caret ->
+                    emit SemanticTokenType.Operator SemanticTokenMod.None
+                | TokKind.TypeVar ->
+                    emit SemanticTokenType.Type SemanticTokenMod.None
+                | TokKind.Ident ->
+                    let mutable d = Unchecked.defaultof<DeclInfo>
+                    if snap.DeclsByNameTok.TryGetValue(ti, &d) then
+                        emit (declToSemType d) (declModifiers d true)
+                    else
+                        let nid = tokToNode.[ti]
+                        let tokText = a.TokenText(ti)
+                        if nid >= 0 then
+                            let g = fBase + nid
+                            let refT = if g >= 0 && g < rev.SyntaxNodeCount then rev.RefTarget.[g] else -1
+                            let mutable targetDecl = Unchecked.defaultof<DeclInfo>
+                            if refT >= 0 && snap.DeclsByGlobalNode.TryGetValue(refT, &targetDecl) then
+                                emit (declToSemType targetDecl) (declModifiers targetDecl false)
+                            elif intrinsicModuleSet.Contains(tokText) then
+                                emit SemanticTokenType.Module SemanticTokenMod.DefaultLibrary
+                            elif primitiveTypeSet.Contains(tokText) then
+                                emit SemanticTokenType.Type SemanticTokenMod.DefaultLibrary
+                            else
+                                let nk = byte (a.Nodes.[nid].Header &&& 0xFF)
+                                if nk = NodeKind.TypeLongIdent then
+                                    emit SemanticTokenType.Type SemanticTokenMod.None
+                                elif nk = NodeKind.ExprDotGet && a.Nodes.[nid].Right = ti then
+                                    let isFun = g >= 0 && g < rev.SyntaxNodeCount && rev.Types.KindOf(rev.NodeType.[g]) = PhgTypeKind.Fun
+                                    emit (if isFun then SemanticTokenType.Function else SemanticTokenType.Property) SemanticTokenMod.None
+                                else
+                                    let isFun = g >= 0 && g < rev.SyntaxNodeCount && rev.Types.KindOf(rev.NodeType.[g]) = PhgTypeKind.Fun
+                                    emit (if isFun then SemanticTokenType.Function else SemanticTokenType.Variable) SemanticTokenMod.None
+                        elif intrinsicModuleSet.Contains(tokText) then
+                            emit SemanticTokenType.Module SemanticTokenMod.DefaultLibrary
+                        elif primitiveTypeSet.Contains(tokText) then
+                            emit SemanticTokenType.Type SemanticTokenMod.DefaultLibrary
+                | _ -> ()
+                ignore emitted
+
+        // 4. Sort strictly monotonically by (Line, StartChar) and delta-encode 5-int tuples
+        raw.Sort(fun x y ->
+            let c = compare x.Line y.Line
+            if c <> 0 then c else compare x.StartChar y.StartChar)
+
+        let out = ResizeArray<int>(raw.Count * 5)
+        let mutable prevLine = 0
+        let mutable prevChar = 0
+        let mutable lastEndLine = -1
+        let mutable lastEndChar = -1
+
+        for tok in raw do
+            let overlapsPrev =
+                tok.Line = lastEndLine && tok.StartChar < lastEndChar
+            if tok.Length > 0 && tok.Line >= prevLine && not overlapsPrev then
+                let deltaLine = tok.Line - prevLine
+                let deltaStart =
+                    if deltaLine = 0 then tok.StartChar - prevChar
+                    else tok.StartChar
+                if deltaLine >= 0 && deltaStart >= 0 then
+                    out.Add(deltaLine)
+                    out.Add(deltaStart)
+                    out.Add(tok.Length)
+                    out.Add(tok.TokenType)
+                    out.Add(tok.Modifiers)
+                    prevLine <- tok.Line
+                    prevChar <- tok.StartChar
+                    lastEndLine <- tok.Line
+                    lastEndChar <- tok.StartChar + tok.Length
+
+        out.ToArray()
+
+// ============================================================================
+// 8. Inlay Hints (`textDocument/inlayHint`)
+// ============================================================================
+
+let private resolveInlayHints (snap: CheckedSnapshot) (reqRange: LspRange) : LspInlayHint[] =
+    if snap.FileIndex < 0 || snap.FileIndex >= snap.Result.FileArenas.Length || snap.FileIndex >= snap.Result.Revision.FileCount then
+        Array.empty
+    else
+        let a = snap.Result.FileArenas.[snap.FileIndex]
+        let rev = snap.Result.Revision
+        let hints = ResizeArray<LspInlayHint>(32)
+
+        // 1. Bindings / functions / parameters: settled width, [lo..hi] range, callable carrier
+        for d in snap.Decls do
+            if (d.Kind = DeclVal || d.Kind = DeclFun || d.Kind = DeclParam) && rangesOverlap d.SelectionRange reqRange then
+                let g = d.GlobalNodeId
+                let w = formatWidthShort rev g
+                let rng = formatRangeStr rev g
+                let car = if d.Kind = DeclFun then findCarrierForNode rev g else ""
+                let parts = ResizeArray<string>(3)
+                if w.Length > 0 then parts.Add($": {w}")
+                elif d.Kind = DeclFun && d.FormattedType.Length > 0 && d.FormattedType.Length <= 32 && d.FormattedType <> "_" then
+                    parts.Add($": {d.FormattedType}")
+                if rng.Length > 0 then parts.Add(rng)
+                if car.Length > 0 then parts.Add(car)
+                if parts.Count > 0 then
+                    let label = " " + String.Join(" ", parts)
+                    let tip =
+                        $"PHG `{d.Name}` · type `{d.FormattedType}`"
+                        + (if w.Length > 0 then $" · width `{w}`" else "")
+                        + (if rng.Length > 0 then $" · range `{rng}`" else "")
+                        + (if car.Length > 0 then $" · carrier `{car}`" else "")
+                    hints.Add
+                        { Position = d.SelectionRange.End
+                          Label = label
+                          Kind = InlayHintKind.Type
+                          PaddingLeft = false
+                          PaddingRight = true
+                          Tooltip = Some tip }
+
+        // 2. Obligation badges at obligation sites inside the requested range
+        let seenObLines = HashSet<int>()
+        for i = 0 to rev.Obligations.Count - 1 do
+            let ob = rev.Obligations.Items.[i]
+            match obligationSiteRange rev snap.Result.FileArenas ob.SiteNodeId with
+            | Some (fi, r) when fi = snap.FileIndex && linesOverlap r reqRange ->
+                if seenObLines.Add(r.End.Line) then
+                    let badge = obligationBadge ob
+                    let pos = lineEndPosition a r.End.Line
+                    hints.Add
+                        { Position = pos
+                          Label = $"  {badge}"
+                          Kind = InlayHintKind.Type
+                          PaddingLeft = true
+                          PaddingRight = false
+                          Tooltip = Some ($"`{ob.AnchorName}` ({PhgObligationKind.name ob.Kind}): {obligationDetail ob}") }
+            | _ -> ()
+
+        hints.ToArray()
+
+// ============================================================================
+// 9. CodeLens (`textDocument/codeLens`)
+// ============================================================================
+
+let private resolveCodeLenses (snap: CheckedSnapshot) : LspCodeLens[] =
+    if snap.FileIndex < 0 || snap.FileIndex >= snap.Result.FileArenas.Length || snap.FileIndex >= snap.Result.Revision.FileCount then
+        Array.empty
+    else
+        let rev = snap.Result.Revision
+        let lenses = ResizeArray<LspCodeLens>(16)
+
+        // Precompute obligation lines for this file
+        let fileObs = ResizeArray<int * PhgObligation>()
+        for i = 0 to rev.Obligations.Count - 1 do
+            let ob = rev.Obligations.Items.[i]
+            match obligationSiteRange rev snap.Result.FileArenas ob.SiteNodeId with
+            | Some (fi, r) when fi = snap.FileIndex -> fileObs.Add((r.Start.Line, ob))
+            | _ -> ()
+
+        for d in snap.Decls do
+            if d.IsTopLevel && (d.Kind = DeclFun || d.Kind = DeclModule || d.IsLemma) then
+                let sLine = d.DeclRange.Start.Line
+                let eLine = d.DeclRange.End.Line
+                let mutable proved = 0
+                let mutable pending = 0
+                let mutable violated = 0
+                for (obLine, ob) in fileObs do
+                    if obLine >= sLine && obLine <= eLine then
+                        match ob.Status with
+                        | PhgObligationStatus.DischargedStatically
+                        | PhgObligationStatus.DischargedBySolver -> proved <- proved + 1
+                        | PhgObligationStatus.PendingSolver -> pending <- pending + 1
+                        | _ -> violated <- violated + 1
+
+                let parts = ResizeArray<string>(5)
+                if d.IsLemma then parts.Add("◆ lemma (erased)")
+                if proved > 0 then parts.Add($"✓ {proved} proved")
+                if pending > 0 then parts.Add($"⚡ {pending} check")
+                if violated > 0 then parts.Add($"✗ {violated} violated")
+
+                let w = formatWidthShort rev d.GlobalNodeId
+                if w.Length > 0 then parts.Add(w)
+                let car = if d.Kind = DeclFun then findCarrierForNode rev d.GlobalNodeId else ""
+                if car.Length > 0 then parts.Add(car)
+
+                if parts.Count = 0 then
+                    if d.Kind = DeclModule then parts.Add("PHG · module")
+                    else parts.Add($"PHG · {d.FormattedType}")
+
+                let title = String.Join(" · ", parts)
+                let lensRange =
+                    { Start = { Line = d.SelectionRange.Start.Line; Character = 0 }
+                      End = { Line = d.SelectionRange.Start.Line; Character = 0 } }
+                lenses.Add
+                    { Range = lensRange
+                      Command =
+                        Some
+                            { Title = title
+                              Command = "clef.openWorkbenchForNode"
+                              Arguments =
+                                [| ArgString snap.Uri
+                                   ArgInt d.GlobalNodeId
+                                   ArgInt d.SelectionRange.Start.Line |] } }
+
+        lenses.ToArray()
+
+// ============================================================================
+// 10. Code Actions (`textDocument/codeAction`)
+// ============================================================================
+
+let private findProveTokenOnRange (a: ParseArena) (reqRange: LspRange) : LspRange option =
+    let mutable found : LspRange option = None
+    let mutable i = 0
+    while i < a.TokenCount && found.IsNone do
+        let t = a.Tokens.[i]
+        if t.Kind = TokKind.KwProve then
+            let r = tokenRange a i
+            if linesOverlap r reqRange then
+                found <- Some r
+        i <- i + 1
+    found
+
+let private resolveCodeActions (snap: CheckedSnapshot) (reqRange: LspRange) : LspCodeAction[] =
+    if snap.FileIndex < 0 || snap.FileIndex >= snap.Result.FileArenas.Length || snap.FileIndex >= snap.Result.Revision.FileCount then
+        Array.empty
+    else
+        let a = snap.Result.FileArenas.[snap.FileIndex]
+        let rev = snap.Result.Revision
+        let actions = ResizeArray<LspCodeAction>(8)
+        let mutable workbenchTarget : (int * int) option = None
+        let mutable addedProveToCheck = false
+
+        // 1. Inspect obligations overlapping the requested range
+        for i = 0 to rev.Obligations.Count - 1 do
+            let ob = rev.Obligations.Items.[i]
+            match obligationSiteRange rev snap.Result.FileArenas ob.SiteNodeId with
+            | Some (fi, r) when fi = snap.FileIndex && linesOverlap r reqRange ->
+                if workbenchTarget.IsNone then
+                    workbenchTarget <- Some (ob.SiteNodeId, r.Start.Line)
+
+                let isActionable =
+                    ob.Status = PhgObligationStatus.Violated || ob.Status = PhgObligationStatus.PendingSolver
+
+                match ob.Kind with
+                | PhgObligationKind.DivisorNonZero when isActionable ->
+                    let localId = rev.SyntaxOrigin.[ob.SiteNodeId]
+                    let rhsText =
+                        if localId >= 0 && localId < a.NodeCount then
+                            let n = a.Nodes.[localId]
+                            let t = nodeSourceText a n.Right
+                            if t.Length > 0 then t else "divisor"
+                        else "divisor"
+                    let insertLine = r.Start.Line
+                    let indent = lineIndentString a insertLine
+                    let insertPos = { Line = insertLine; Character = 0 }
+                    actions.Add
+                        { Title = $"Insert guard: require ({rhsText} <> 0)"
+                          Kind = "quickfix"
+                          IsPreferred = true
+                          Edit = Some (snap.Uri, [| { Range = { Start = insertPos; End = insertPos }; NewText = $"{indent}require ({rhsText} <> 0)\n" } |])
+                          Command = None }
+
+                | PhgObligationKind.ArrayIndexBounds when isActionable ->
+                    let mutable idxText = ""
+                    let mutable oi = 0
+                    while oi < rev.Regions.OpCount && idxText.Length = 0 do
+                        let cop = rev.Regions.Ops.[oi]
+                        if cop.SiteNodeId = ob.SiteNodeId && cop.CallbackOrIndexNodeId >= 0 && cop.CallbackOrIndexNodeId < rev.SyntaxNodeCount then
+                            let idxLoc = rev.SyntaxOrigin.[cop.CallbackOrIndexNodeId]
+                            idxText <- nodeSourceText a idxLoc
+                        oi <- oi + 1
+                    if idxText.Length = 0 then
+                        let localId = rev.SyntaxOrigin.[ob.SiteNodeId]
+                        if localId >= 0 && localId < a.NodeCount then
+                            idxText <- nodeSourceText a a.Nodes.[localId].Right
+                    if idxText.Length = 0 then idxText <- "i"
+                    let insertLine = r.Start.Line
+                    let indent = lineIndentString a insertLine
+                    let insertPos = { Line = insertLine; Character = 0 }
+                    actions.Add
+                        { Title = $"Insert bounds guard: require ({idxText} >= 0)"
+                          Kind = "quickfix"
+                          IsPreferred = true
+                          Edit = Some (snap.Uri, [| { Range = { Start = insertPos; End = insertPos }; NewText = $"{indent}require ({idxText} >= 0)\n" } |])
+                          Command = None }
+
+                | PhgObligationKind.ContractCheck ->
+                    if not addedProveToCheck then
+                        match findProveTokenOnRange a r with
+                        | Some proveRange ->
+                            addedProveToCheck <- true
+                            actions.Add
+                                { Title = "Convert prove to runtime check"
+                                  Kind = "quickfix"
+                                  IsPreferred = true
+                                  Edit = Some (snap.Uri, [| { Range = proveRange; NewText = "check" } |])
+                                  Command = None }
+                        | None -> ()
+                | _ -> ()
+            | _ -> ()
+
+        // 2. Also offer prove -> check whenever cursor is directly on a `prove` clause
+        if not addedProveToCheck then
+            match findProveTokenOnRange a reqRange with
+            | Some proveRange ->
+                addedProveToCheck <- true
+                actions.Add
+                    { Title = "Convert prove to runtime check"
+                      Kind = "quickfix"
+                      IsPreferred = false
+                      Edit = Some (snap.Uri, [| { Range = proveRange; NewText = "check" } |])
+                      Command = None }
+            | None -> ()
+
+        // 3. Find enclosing function/lemma/module for Workbench inspection action
+        if workbenchTarget.IsNone then
+            let declOpt =
+                snap.Decls
+                |> Array.tryFind (fun d -> (d.Kind = DeclFun || d.Kind = DeclVal || d.IsLemma) && linesOverlap d.DeclRange reqRange)
+            match declOpt with
+            | Some d -> workbenchTarget <- Some (d.GlobalNodeId, d.SelectionRange.Start.Line)
+            | None -> ()
+
+        match workbenchTarget with
+        | Some (nodeId, line) ->
+            actions.Add
+                { Title = "Inspect in Clef Hypergraph Workbench"
+                  Kind = "source"
+                  IsPreferred = false
+                  Edit = None
+                  Command =
+                    Some
+                        { Title = "Inspect in Clef Hypergraph Workbench"
+                          Command = "clef.openWorkbenchForNode"
+                          Arguments = [| ArgString snap.Uri; ArgInt nodeId; ArgInt line |] } }
+        | None -> ()
+
+        actions.ToArray()
+
+// ============================================================================
+// 11. Completion Engine (Cross-File Symbols + Intrinsics + Contract Keywords)
 // ============================================================================
 
 let private intrinsicModules : (string * string)[] =
@@ -1317,7 +2214,8 @@ let private intrinsicModules : (string * string)[] =
        "Nss", "Non-volatile structured storage intrinsics"
        "Sys", "System-level platform intrinsics"
        "Environment", "Process environment queries"
-       "Platform", "Target platform predicates" |]
+       "Platform", "Target platform predicates"
+       "Contract", "RFC 0004 erasable contract helpers (`Contract.old`)" |]
 
 let private intrinsicMembers (modName: string) : (string * string * string)[] =
     match modName with
@@ -1381,7 +2279,17 @@ let private intrinsicMembers (modName: string) : (string * string * string)[] =
         [| "create", "'a -> Signal<'a>", "Create a reactive source signal."
            "get", "Signal<'a> -> 'a", "Read the current signal value."
            "set", "Signal<'a> -> 'a -> unit", "Update the signal value." |]
+    | "Contract" ->
+        [| "old", "'a -> 'a", "Refer to the pre-state value of a binding inside an `ensure` postcondition." |]
     | _ -> Array.empty
+
+let private contractKeywords : (string * string * string)[] =
+    [| "require", "RFC 0004 erasable precondition", "```clef\nrequire (x > 0)\n```\nStatic precondition discharged at call sites and erased in MLIR."
+       "ensure", "RFC 0004 erasable postcondition", "```clef\nensure (fun r -> r >= 0)\n```\nStatic postcondition verified on function exit and erased in MLIR."
+       "prove", "RFC 0004 static proof / lemma", "```clef\nprove (a + b = b + a)\n```\nErased proof obligation or reusable lemma verified statically."
+       "check", "RFC 0004 elidable runtime guard", "```clef\ncheck (i < arr.Length) else Error \"oob\"\n```\nRuntime check automatically elided in MLIR when statically proved."
+       "invariant", "RFC 0004 loop/type invariant", "```clef\ninvariant (acc >= 0)\n```\nInductive loop or data invariant discharged statically."
+       "decreases", "RFC 0004 termination measure", "```clef\ndecreases n\n```\nWell-founded non-negative termination measure for `prove rec` / loops." |]
 
 let private clefKeywords : string[] =
     [| "let"; "rec"; "in"; "fun"; "function"; "match"; "with"
@@ -1389,8 +2297,7 @@ let private clefKeywords : string[] =
        "open"; "signature"; "val"; "do"; "for"; "to"
        "while"; "mutable"; "of"; "and"; "as"; "when"; "true"; "false"
        "inline"; "struct"; "private"; "internal"; "public"; "member"; "static"
-       "yield"; "return"; "use"; "lazy"; "eager"; "assert"; "begin"; "end"
-       "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" |]
+       "yield"; "return"; "use"; "lazy"; "eager"; "assert"; "begin"; "end" |]
 
 let private isIdentChar (b: byte) : bool =
     (b >= byte 'a' && b <= byte 'z') ||
@@ -1419,8 +2326,8 @@ let private extractCompletionContext (src: byte[]) (byteOff: int) : string * str
 
 let private resolveCompletion (snap: CheckedSnapshot) (pos: LspPosition) : LspCompletionItem[] =
     let byteOff =
-        if snap.Result.FileArenas.Length > 0 then
-            lspPositionToByteOffset snap.Result.FileArenas.[0] pos
+        if snap.FileIndex >= 0 && snap.FileIndex < snap.Result.FileArenas.Length then
+            lspPositionToByteOffset snap.Result.FileArenas.[snap.FileIndex] pos
         else 0
     let prefix, qualOpt = extractCompletionContext snap.SourceBytes byteOff
     let matchesPrefix (label: string) =
@@ -1434,10 +2341,9 @@ let private resolveCompletion (snap: CheckedSnapshot) (pos: LspPosition) : LspCo
 
     match qualOpt with
     | Some qual ->
-        // Dot-qualified completion: intrinsic module members, user module members, or record fields
         for (nm, ty, doc) in intrinsicMembers qual do
             addItem nm CompletionItemKind.Function ty (Some doc)
-        for d in snap.Decls do
+        for d in snap.AllDecls do
             if d.ParentName = qual then
                 let ck =
                     match d.Kind with
@@ -1449,27 +2355,25 @@ let private resolveCompletion (snap: CheckedSnapshot) (pos: LspPosition) : LspCo
                     | DeclSignature -> CompletionItemKind.Interface
                     | DeclModule -> CompletionItemKind.Module
                 addItem d.Name ck d.FormattedType None
-        // If `qual` is a value binding of a record type, offer that record's fields
-        match snap.Decls |> Array.tryFind (fun d -> d.Name = qual && (d.Kind = DeclVal || d.Kind = DeclParam)) with
+        match snap.AllDecls |> Array.tryFind (fun d -> d.Name = qual && (d.Kind = DeclVal || d.Kind = DeclParam)) with
         | Some vDecl ->
             let rev = snap.Result.Revision
             let r = rev.Types.Find(vDecl.TypeId)
             if rev.Types.Kinds.[r] = PhgTypeKind.Record then
                 let mutable recName = ""
                 if snap.TypeNames.TryGetValue(rev.Types.Data0.[r], &recName) then
-                    for d in snap.Decls do
+                    for d in snap.AllDecls do
                         if d.Kind = DeclField && d.ParentName = recName then
                             addItem d.Name CompletionItemKind.Field d.FormattedType None
         | None -> ()
     | None ->
-        // 1. Visible local & top-level document declarations
-        for d in snap.Decls do
+        // 1. Current-file local & top-level declarations + cross-file top-level declarations from owning `.fidproj`
+        for d in snap.AllDecls do
             let isVisible =
-                d.IsTopLevel ||
-                d.Kind = DeclType ||
-                d.Kind = DeclSignature ||
-                d.Kind = DeclModule ||
-                d.StartByte <= byteOff
+                if d.FileIndex = snap.FileIndex then
+                    d.IsTopLevel || d.Kind = DeclType || d.Kind = DeclSignature || d.Kind = DeclModule || d.StartByte <= byteOff
+                else
+                    d.IsTopLevel || d.Kind = DeclType || d.Kind = DeclSignature || d.Kind = DeclModule
             if isVisible && d.Kind <> DeclField then
                 let ck =
                     match d.Kind with
@@ -1480,30 +2384,453 @@ let private resolveCompletion (snap: CheckedSnapshot) (pos: LspPosition) : LspCo
                     | DeclModule -> CompletionItemKind.Module
                     | DeclUnionCase | DeclEnumCase -> CompletionItemKind.EnumMember
                     | DeclField -> CompletionItemKind.Field
-                addItem d.Name ck d.FormattedType None
+                let docOpt =
+                    if d.FileIndex <> snap.FileIndex then
+                        Some $"Defined in `{Path.GetFileName(uriToFilePath d.Uri)}`"
+                    else None
+                addItem d.Name ck d.FormattedType docOpt
 
-        // 2. Clef intrinsic modules
+        // 2. RFC 0004 contract keywords with rich documentation
+        for (kw, detail, doc) in contractKeywords do
+            addItem kw CompletionItemKind.Keyword detail (Some doc)
+
+        // 3. Clef intrinsic modules
         for (modName, doc) in intrinsicModules do
             addItem modName CompletionItemKind.Module "Clef intrinsic module" (Some doc)
 
-        // 3. Clef keywords
+        // 4. Clef keywords
         for kw in clefKeywords do
             addItem kw CompletionItemKind.Keyword "keyword" None
 
     items.ToArray()
 
 // ============================================================================
-// 8. LspWorkspace — Versioned Per-Document Manager Honoring EditorRevision
+// 12. Custom `clef/*` Projection Engines (Obligations, Gutter, Hypergraph)
+// ============================================================================
+
+let private findEnclosingDeclName (decls: DeclInfo[]) (fileIndex: int) (line: int) : string =
+    let mutable bestName = ""
+    let mutable bestSpan = Int32.MaxValue
+    for d in decls do
+        if d.FileIndex = fileIndex && (d.Kind = DeclFun || d.Kind = DeclVal || d.Kind = DeclModule || d.IsLemma) then
+            if line >= d.DeclRange.Start.Line && line <= d.DeclRange.End.Line then
+                let span = d.DeclRange.End.Line - d.DeclRange.Start.Line
+                if span < bestSpan then
+                    bestSpan <- span
+                    bestName <- d.Name
+    if bestName.Length > 0 then bestName else "<top-level>"
+
+let private collectObligationsFromCheckResult
+    (res: CheckResult)
+    (fileUris: string[])
+    (decls: DeclInfo[])
+    (filterFileIdxOpt: int option)
+    (itemsOut: ResizeArray<ObligationItem>) =
+    let rev = res.Revision
+    for i = 0 to rev.Obligations.Count - 1 do
+        let ob = rev.Obligations.Items.[i]
+        match obligationSiteRange rev res.FileArenas ob.SiteNodeId with
+        | Some (fi, r) ->
+            let keep =
+                match filterFileIdxOpt with
+                | Some targetFi -> fi = targetFi
+                | None -> true
+            if keep then
+                let u =
+                    if fi >= 0 && fi < fileUris.Length && fileUris.[fi].Length > 0 then fileUris.[fi]
+                    elif fi >= 0 && fi < res.FileNames.Length then filePathToUri res.FileNames.[fi]
+                    else ""
+                let siteName = findEnclosingDeclName decls fi r.Start.Line
+                itemsOut.Add
+                    { Id = ob.Id
+                      Anchor = ob.AnchorName
+                      Uri = u
+                      Line = r.Start.Line
+                      Character = r.Start.Character
+                      EndLine = r.End.Line
+                      EndCharacter = r.End.Character
+                      SiteNodeId = ob.SiteNodeId
+                      SiteName = siteName
+                      Kind = PhgObligationKind.name ob.Kind
+                      Status = obligationStatusKey ob.Status
+                      Logic = PhgSmtEmitter.selectLogic ob
+                      LoBound = ob.LoBound
+                      HiBound = ob.HiBound
+                      HasBounds = ob.LoBound <= ob.HiBound
+                      AuxBits = ob.AuxBits
+                      CanonicalKey = PhgSmtEmitter.canonicalObligationKey ob
+                      Detail = obligationDetail ob
+                      Elided = ob.IsDischarged }
+        | None ->
+            if filterFileIdxOpt.IsNone then
+                itemsOut.Add
+                    { Id = ob.Id
+                      Anchor = ob.AnchorName
+                      Uri = if fileUris.Length > 0 then fileUris.[0] else ""
+                      Line = 0
+                      Character = 0
+                      EndLine = 0
+                      EndCharacter = 0
+                      SiteNodeId = ob.SiteNodeId
+                      SiteName = "<top-level>"
+                      Kind = PhgObligationKind.name ob.Kind
+                      Status = obligationStatusKey ob.Status
+                      Logic = PhgSmtEmitter.selectLogic ob
+                      LoBound = ob.LoBound
+                      HiBound = ob.HiBound
+                      HasBounds = ob.LoBound <= ob.HiBound
+                      AuxBits = ob.AuxBits
+                      CanonicalKey = PhgSmtEmitter.canonicalObligationKey ob
+                      Detail = obligationDetail ob
+                      Elided = ob.IsDischarged }
+
+let private summarizeObligations (items: ObligationItem[]) : ObligationsSummary =
+    let mutable staticP = 0
+    let mutable solverP = 0
+    let mutable pend = 0
+    let mutable viol = 0
+    for it in items do
+        match it.Status with
+        | "static" -> staticP <- staticP + 1
+        | "solver" -> solverP <- solverP + 1
+        | "pending" -> pend <- pend + 1
+        | _ -> viol <- viol + 1
+    { Total = items.Length
+      StaticProved = staticP
+      SolverProved = solverP
+      Pending = pend
+      Violated = viol
+      ElidedInMlir = staticP + solverP }
+
+let private gutterPriority (kind: string) : int =
+    match kind with
+    | "violated" -> 100
+    | "pending" -> 80
+    | "solver" -> 60
+    | "proved" -> 50
+    | "lemma" -> 40
+    | "region" -> 30
+    | _ -> 10
+
+let private buildGutterForSnapshot (snap: CheckedSnapshot) : GutterPayload =
+    if snap.FileIndex < 0 || snap.FileIndex >= snap.Result.FileArenas.Length || snap.FileIndex >= snap.Result.Revision.FileCount then
+        { Uri = snap.Uri; Generation = snap.Generation; Markers = Array.empty }
+    else
+        let rev = snap.Result.Revision
+        let byLine = Dictionary<int, GutterMarker>()
+        let setMarker (m: GutterMarker) =
+            let mutable cur = Unchecked.defaultof<GutterMarker>
+            if not (byLine.TryGetValue(m.Line, &cur)) || gutterPriority m.Kind > gutterPriority cur.Kind then
+                byLine.[m.Line] <- m
+
+        // 1. Obligations in this file
+        for i = 0 to rev.Obligations.Count - 1 do
+            let ob = rev.Obligations.Items.[i]
+            match obligationSiteRange rev snap.Result.FileArenas ob.SiteNodeId with
+            | Some (fi, r) when fi = snap.FileIndex ->
+                let kind =
+                    match ob.Status with
+                    | PhgObligationStatus.DischargedStatically -> "proved"
+                    | PhgObligationStatus.DischargedBySolver -> "solver"
+                    | PhgObligationStatus.PendingSolver -> "pending"
+                    | _ -> "violated"
+                setMarker
+                    { Line = r.Start.Line
+                      Kind = kind
+                      Tooltip = $"{ob.AnchorName}: {obligationDetail ob}"
+                      InlineHint = obligationBadge ob
+                      NodeId = ob.SiteNodeId }
+            | _ -> ()
+
+        // 2. Lemmas (`prove` / `prove rec`) in this file
+        for d in snap.Decls do
+            if d.IsLemma then
+                setMarker
+                    { Line = d.SelectionRange.Start.Line
+                      Kind = "lemma"
+                      Tooltip = $"Erased lemma `{d.Name}` : `{d.FormattedType}`"
+                      InlineHint = "◆ lemma"
+                      NodeId = d.GlobalNodeId }
+
+        // 3. Memory regions in this file
+        for ri = 0 to rev.Regions.RegionCount - 1 do
+            let rg = rev.Regions.Regions.[ri]
+            match obligationSiteRange rev snap.Result.FileArenas rg.ScopeNodeId with
+            | Some (fi, r) when fi = snap.FileIndex ->
+                let allocKind = if rg.StackAllocaEligible then "stack-alloca" else "arena"
+                setMarker
+                    { Line = r.Start.Line
+                      Kind = "region"
+                      Tooltip = $"Region #{ri} ({allocKind}, budget={rg.StaticByteBudget}B, allocs={rg.AllocCount})"
+                      InlineHint = $"region ({rg.StaticByteBudget}B)"
+                      NodeId = rg.ScopeNodeId }
+            | _ -> ()
+
+        let arr = byLine.Values |> Seq.toArray
+        Array.sortInPlaceBy (fun (m: GutterMarker) -> m.Line) arr
+        { Uri = snap.Uri; Generation = snap.Generation; Markers = arr }
+
+let private buildHypergraphFromResult
+    (uriOpt: string option)
+    (generation: int)
+    (res: CheckResult)
+    (fileUris: string[])
+    (allDecls: DeclInfo[])
+    (filterFileIdxOpt: int option)
+    : HypergraphPayload =
+    let rev = res.Revision
+    let st = res.Stats
+    let stats =
+        { SyntaxNodes = st.SyntaxNodes
+          EnrichmentNodes = st.EnrichmentNodes
+          TotalNodes = rev.TotalNodeCount
+          StructuralEdges = st.StructuralEdges
+          ReferenceEdges = st.ReferenceEdges
+          SemanticEdges = st.SemanticEdges
+          TypedNodes = st.TypedNodes
+          ReachableNodes = st.ReachableNodes
+          Obligations = rev.Obligations.Count
+          Discharged = rev.Obligations.DischargedCount
+          Callables = rev.Callables.Count
+          Regions = rev.Regions.RegionCount
+          Continuations = rev.Continuations.FrameCount }
+
+    let nodes = ResizeArray<HypergraphNode>(64)
+    let edges = ResizeArray<HypergraphEdge>(128)
+    let nodeIdSet = HashSet<int>()
+    let edgeKeySet = HashSet<string>(StringComparer.Ordinal)
+
+    let addEdge (fromId: int) (toId: int) (kind: string) (label: string) =
+        if fromId <> toId && nodeIdSet.Contains(fromId) && nodeIdSet.Contains(toId) then
+            let key = $"{fromId}->{toId}:{kind}"
+            if edgeKeySet.Add(key) then
+                edges.Add({ From = fromId; To = toId; Kind = kind; Label = label })
+
+    let keepFile (fi: int) =
+        match filterFileIdxOpt with
+        | Some target -> fi = target
+        | None -> true
+
+    // 1. Declaration nodes (modules, functions, values, types, lemmas)
+    let declByName = Dictionary<string, int>(StringComparer.Ordinal)
+    let declsByFile = Dictionary<int, ResizeArray<DeclInfo>>()
+
+    for d in allDecls do
+        if keepFile d.FileIndex && (d.IsTopLevel || d.Kind = DeclFun || d.Kind = DeclType || d.Kind = DeclModule || d.IsLemma) then
+            let kindStr =
+                if d.IsLemma then "lemma"
+                else
+                    match d.Kind with
+                    | DeclModule -> "module"
+                    | DeclFun -> "function"
+                    | DeclVal | DeclParam -> "value"
+                    | DeclType | DeclSignature -> "type"
+                    | DeclField | DeclUnionCase | DeclEnumCase -> "value"
+            let g = d.GlobalNodeId
+            if nodeIdSet.Add(g) then
+                let reach = g >= 0 && g < rev.TotalNodeCount && Bitset.test rev.Reachable g
+                let w = formatWidthShort rev g
+                let rng = formatRangeStr rev g
+                let plc = formatPlacement rev g
+                let esc = formatEscape rev g
+                let dem = formatDemand rev g
+                let car = if d.Kind = DeclFun then findCarrierForNode rev g else ""
+                nodes.Add
+                    { Id = g
+                      Name = d.Name
+                      Kind = kindStr
+                      Uri = d.Uri
+                      Line = d.SelectionRange.Start.Line
+                      Character = d.SelectionRange.Start.Character
+                      TypeStr = d.FormattedType
+                      Width = w
+                      Range = rng
+                      Placement = plc
+                      Escape = esc
+                      Demand = dem
+                      Carrier = car
+                      Reachable = reach
+                      Status = "none"
+                      Detail = if d.ParentName.Length > 0 then $"{d.ParentName}.{d.Name}" else d.Name }
+                if not (declByName.ContainsKey(d.Name)) then
+                    declByName.[d.Name] <- g
+                let mutable fl = Unchecked.defaultof<ResizeArray<DeclInfo>>
+                if not (declsByFile.TryGetValue(d.FileIndex, &fl)) then
+                    fl <- ResizeArray<DeclInfo>()
+                    declsByFile.[d.FileIndex] <- fl
+                fl.Add(d)
+
+    // Module -> child `contains` edges
+    for d in allDecls do
+        if d.ParentName.Length > 0 && nodeIdSet.Contains(d.GlobalNodeId) then
+            let mutable parentId = 0
+            if declByName.TryGetValue(d.ParentName, &parentId) then
+                addEdge parentId d.GlobalNodeId "contains" "contains"
+
+    let findEnclosingNodeId (fi: int) (line: int) : int =
+        let mutable bestId = -1
+        let mutable bestSpan = Int32.MaxValue
+        let mutable fl = Unchecked.defaultof<ResizeArray<DeclInfo>>
+        if declsByFile.TryGetValue(fi, &fl) then
+            for d in fl do
+                if line >= d.DeclRange.Start.Line && line <= d.DeclRange.End.Line then
+                    let sp = d.DeclRange.End.Line - d.DeclRange.Start.Line
+                    if sp < bestSpan then
+                        bestSpan <- sp
+                        bestId <- d.GlobalNodeId
+        bestId
+
+    let mutable nextSynthId = max (rev.TotalNodeCount + 1000) 100000
+
+    // 2. Region nodes
+    for ri = 0 to rev.Regions.RegionCount - 1 do
+        let rg = rev.Regions.Regions.[ri]
+        match obligationSiteRange rev res.FileArenas rg.ScopeNodeId with
+        | Some (fi, r) when keepFile fi ->
+            let rid = if rg.EnrichmentNodeId >= 0 && not (nodeIdSet.Contains(rg.EnrichmentNodeId)) then rg.EnrichmentNodeId else (nextSynthId <- nextSynthId + 1; nextSynthId)
+            if nodeIdSet.Add(rid) then
+                let u = if fi < fileUris.Length then fileUris.[fi] else ""
+                nodes.Add
+                    { Id = rid
+                      Name = $"region_{ri}"
+                      Kind = "region"
+                      Uri = u
+                      Line = r.Start.Line
+                      Character = r.Start.Character
+                      TypeStr = "Region"
+                      Width = ""
+                      Range = ""
+                      Placement = if rg.StackAllocaEligible then "Stack" else "Arena"
+                      Escape = if rg.EscapesParent then "EscapesScope" else "LocalStack"
+                      Demand = "Eager"
+                      Carrier = ""
+                      Reachable = true
+                      Status = if rg.StackAllocaEligible && not rg.EscapesParent then "proved" else "pending"
+                      Detail = $"budget={rg.StaticByteBudget}B, allocs={rg.AllocCount}" }
+                let ownerId = findEnclosingNodeId fi r.Start.Line
+                if ownerId >= 0 then addEdge ownerId rid "region" "region"
+        | _ -> ()
+
+    // 3. Continuation frame nodes
+    for ci = 0 to rev.Continuations.FrameCount - 1 do
+        let fr = rev.Continuations.Frames.[ci]
+        match obligationSiteRange rev res.FileArenas fr.OwnerNodeId with
+        | Some (fi, r) when keepFile fi ->
+            let cid = if fr.EnrichmentNodeId >= 0 && not (nodeIdSet.Contains(fr.EnrichmentNodeId)) then fr.EnrichmentNodeId else (nextSynthId <- nextSynthId + 1; nextSynthId)
+            if nodeIdSet.Add(cid) then
+                let u = if fi < fileUris.Length then fileUris.[fi] else ""
+                let cKind =
+                    match fr.Kind with
+                    | PhgContinuationKind.SeqStateMachine -> "seq"
+                    | PhgContinuationKind.LazyThunk -> "lazy"
+                    | _ -> "async"
+                nodes.Add
+                    { Id = cid
+                      Name = $"{cKind}_frame_{ci}"
+                      Kind = "continuation"
+                      Uri = u
+                      Line = r.Start.Line
+                      Character = r.Start.Character
+                      TypeStr = cKind
+                      Width = ""
+                      Range = ""
+                      Placement = "Stack"
+                      Escape = "LocalStack"
+                      Demand = "Deferred"
+                      Carrier = ""
+                      Reachable = true
+                      Status = "none"
+                      Detail = $"{fr.StateCount} states, {fr.TotalBytes}B, {fr.SlotCount} slots" }
+                let ownerId = findEnclosingNodeId fi r.Start.Line
+                if ownerId >= 0 then addEdge ownerId cid "continuation" cKind
+        | _ -> ()
+
+    // 4. Obligation nodes
+    for oi = 0 to rev.Obligations.Count - 1 do
+        let ob = rev.Obligations.Items.[oi]
+        match obligationSiteRange rev res.FileArenas ob.SiteNodeId with
+        | Some (fi, r) when keepFile fi ->
+            nextSynthId <- nextSynthId + 1
+            let oid = nextSynthId
+            if nodeIdSet.Add(oid) then
+                let u = if fi < fileUris.Length then fileUris.[fi] else ""
+                let stStr =
+                    match ob.Status with
+                    | PhgObligationStatus.DischargedStatically -> "proved"
+                    | PhgObligationStatus.DischargedBySolver -> "solver"
+                    | PhgObligationStatus.PendingSolver -> "pending"
+                    | _ -> "violated"
+                let rngStr = if ob.LoBound <= ob.HiBound then $"[{ob.LoBound}..{ob.HiBound}]" else ""
+                nodes.Add
+                    { Id = oid
+                      Name = $"{ob.AnchorName}:{PhgObligationKind.name ob.Kind}"
+                      Kind = "obligation"
+                      Uri = u
+                      Line = r.Start.Line
+                      Character = r.Start.Character
+                      TypeStr = PhgSmtEmitter.selectLogic ob
+                      Width = ""
+                      Range = rngStr
+                      Placement = ""
+                      Escape = ""
+                      Demand = "Pure"
+                      Carrier = ""
+                      Reachable = ob.SiteNodeId >= 0 && ob.SiteNodeId < rev.TotalNodeCount && Bitset.test rev.Reachable ob.SiteNodeId
+                      Status = stStr
+                      Detail = obligationDetail ob }
+                let ownerId = findEnclosingNodeId fi r.Start.Line
+                if ownerId >= 0 then addEdge ownerId oid "obligation" (PhgObligationKind.name ob.Kind)
+        | _ -> ()
+
+    // 5. Call & Reference edges across declarations via `rev.RefTarget`
+    let declByGid = Dictionary<int, DeclInfo>(allDecls.Length)
+    for d in allDecls do
+        if not (declByGid.ContainsKey(d.GlobalNodeId)) then
+            declByGid.[d.GlobalNodeId] <- d
+
+    let fc = min res.FileArenas.Length rev.FileCount
+    for fi = 0 to fc - 1 do
+        if keepFile fi then
+            let a = res.FileArenas.[fi]
+            let fBase = rev.FileNodeBases.[fi]
+            for nid = 0 to a.NodeCount - 1 do
+                let g = fBase + nid
+                if g < rev.SyntaxNodeCount then
+                    let refT = rev.RefTarget.[g]
+                    if refT >= 0 && nodeIdSet.Contains(refT) then
+                        let t = a.Nodes.[nid].Token
+                        if t >= 0 && t < a.TokenCount then
+                            let pos = byteOffsetToLspPosition a a.Tokens.[t].Start
+                            let ownerId = findEnclosingNodeId fi pos.Line
+                            if ownerId >= 0 && ownerId <> refT then
+                                let mutable targetDecl = Unchecked.defaultof<DeclInfo>
+                                let edgeKind, label =
+                                    if declByGid.TryGetValue(refT, &targetDecl) && targetDecl.Kind = DeclFun then
+                                        "call", targetDecl.Name
+                                    else
+                                        "reference", (if declByGid.TryGetValue(refT, &targetDecl) then targetDecl.Name else "ref")
+                                addEdge ownerId refT edgeKind label
+
+    { Uri = uriOpt
+      Generation = generation
+      Stats = stats
+      Nodes = nodes.ToArray()
+      Edges = edges.ToArray() }
+
+// ============================================================================
+// 13. LspWorkspace — Versioned Multi-Project & Per-Document Manager
 // ============================================================================
 
 type private DocumentEntry =
     { mutable State: EditorState<CheckedSnapshot>
       mutable CurrentVersion: int
+      mutable LastText: string
       SnapshotsByVersion: Dictionary<int, CheckedSnapshot> }
 
 [<Sealed>]
 type LspWorkspace() =
     let docs = Dictionary<string, DocumentEntry>(StringComparer.Ordinal)
+    let projectGraph = ProjectGraph()
 
     let getOrCreate (uri: string) : DocumentEntry =
         let mutable entry = Unchecked.defaultof<DocumentEntry>
@@ -1512,17 +2839,29 @@ type LspWorkspace() =
             let created =
                 { State = EditorState.init
                   CurrentVersion = -1
+                  LastText = ""
                   SnapshotsByVersion = Dictionary<int, CheckedSnapshot>() }
             docs.[uri] <- created
             created
+
+    let buildSnapshotForUri (uri: string) (version: int) (reqGen: int) (text: string) : CheckedSnapshot =
+        match projectGraph.TryCheckFileInProject(uri) with
+        | Some (projEntry, fileIdx) ->
+            let filePath = projEntry.FilePaths.[fileIdx]
+            let bytes = Encoding.UTF8.GetBytes(text)
+            buildSnapshotFromResult uri version reqGen filePath text bytes projEntry.CheckResult fileIdx projEntry.FileUris
+        | None ->
+            buildStandaloneSnapshot uri version reqGen text
 
     let checkAndCommit (uri: string) (version: int) (text: string) : CheckedSnapshot =
         let entry = getOrCreate uri
         // EditorRevision.on_edit: atomically bump generation & invalidate current snapshot
         entry.State <- EditorState.onEdit entry.State
         entry.CurrentVersion <- version
+        entry.LastText <- text
+        projectGraph.SetOpenBuffer(uri, text)
         let reqGen = entry.State.Generation
-        let snap = buildSnapshot uri version reqGen text
+        let snap = buildSnapshotForUri uri version reqGen text
         // EditorRevision.commit_check: commit iff reqGen = current generation
         let committed, nextState = EditorState.commitCheck reqGen snap entry.State
         entry.State <- nextState
@@ -1531,7 +2870,27 @@ type LspWorkspace() =
             entry.SnapshotsByVersion.[version] <- snap
         snap
 
-    /// Open a document, check synchronously, commit at its generation, and return frozen diagnostics.
+    let standaloneSummaries () : StandaloneFileSummary[] =
+        let list = ResizeArray<StandaloneFileSummary>(docs.Count)
+        for kv in docs do
+            match kv.Value.State.Current with
+            | Some (_, snap) ->
+                list.Add
+                    { Uri = snap.Uri
+                      Path = snap.FilePath
+                      NodeCount = snap.Result.Revision.TotalNodeCount
+                      ObligationCount = snap.Result.Revision.Obligations.Count
+                      ViolatedCount = snap.Result.Revision.Obligations.ViolatedCount }
+            | None -> ()
+        list.ToArray()
+
+    member _.ProjectGraph : ProjectGraph = projectGraph
+
+    /// Initialize workspace root directory (discover `.fidproj` projects & build `Ranvier.Dag` snapshot).
+    member _.InitializeRoot(rootUriOrPath: string) : unit =
+        projectGraph.InitializeRoot(rootUriOrPath)
+
+    /// Open a document, check synchronously (in owning `.fidproj` if discovered), commit at generation.
     member _.DidOpen(uri: string, version: int, text: string) : CheckedSnapshot =
         checkAndCommit uri version text
 
@@ -1539,9 +2898,34 @@ type LspWorkspace() =
     member _.DidChange(uri: string, version: int, text: string) : CheckedSnapshot =
         checkAndCommit uri version text
 
-    /// Close a document and clear all cached snapshots for it.
+    /// Save a document, refreshing snapshot if text is provided or already open.
+    member _.DidSave(uri: string, textOpt: string option) : CheckedSnapshot option =
+        let mutable entry = Unchecked.defaultof<DocumentEntry>
+        match textOpt with
+        | Some text ->
+            let ver = if docs.TryGetValue(uri, &entry) then max 1 entry.CurrentVersion else 1
+            Some (checkAndCommit uri ver text)
+        | None ->
+            if docs.TryGetValue(uri, &entry) then
+                Some (checkAndCommit uri (max 1 entry.CurrentVersion) entry.LastText)
+            else None
+
+    /// Close a document, restore disk backing in `ProjectGraph`, and clear cached snapshots for it.
     member _.DidClose(uri: string) : unit =
+        projectGraph.CloseOpenBuffer(uri)
         docs.Remove(uri) |> ignore
+
+    /// Handle `workspace/didChangeWatchedFiles` and re-check open documents affected by disk changes.
+    member _.DidChangeWatchedFiles(changedUris: string[]) : CheckedSnapshot[] =
+        projectGraph.HandleWatchedFilesChanged(changedUris)
+        let refreshed = ResizeArray<CheckedSnapshot>()
+        let openKeys = docs.Keys |> Seq.toArray
+        for u in openKeys do
+            let mutable entry = Unchecked.defaultof<DocumentEntry>
+            if docs.TryGetValue(u, &entry) then
+                let snap = checkAndCommit u (max 1 entry.CurrentVersion) entry.LastText
+                refreshed.Add(snap)
+        refreshed.ToArray()
 
     /// Query a document using EditorRevision.serve_query (rejects stale generations with QContentModified).
     member _.Query<'A>(uri: string, reqGenOpt: int option, proj: CheckedSnapshot -> 'A) : QueryReply<'A> =
@@ -1563,3 +2947,158 @@ type LspWorkspace() =
 
     member this.Completion(uri: string, pos: LspPosition, reqGenOpt: int option) : QueryReply<LspCompletionItem[]> =
         this.Query(uri, reqGenOpt, fun snap -> resolveCompletion snap pos)
+
+    member this.SemanticTokensFull(uri: string, reqGenOpt: int option) : QueryReply<int[]> =
+        this.Query(uri, reqGenOpt, resolveSemanticTokens)
+
+    member this.InlayHints(uri: string, range: LspRange, reqGenOpt: int option) : QueryReply<LspInlayHint[]> =
+        this.Query(uri, reqGenOpt, fun snap -> resolveInlayHints snap range)
+
+    member this.CodeLenses(uri: string, reqGenOpt: int option) : QueryReply<LspCodeLens[]> =
+        this.Query(uri, reqGenOpt, resolveCodeLenses)
+
+    member this.CodeActions(uri: string, range: LspRange, reqGenOpt: int option) : QueryReply<LspCodeAction[]> =
+        this.Query(uri, reqGenOpt, fun snap -> resolveCodeActions snap range)
+
+    // ------------------------------------------------------------------------
+    // Custom `clef/*` LSP Endpoints
+    // ------------------------------------------------------------------------
+
+    member _.WorkspaceStatus() : WorkspaceStatusPayload =
+        projectGraph.GetWorkspaceStatus(standaloneSummaries ())
+
+    member _.RebuildDag(clearCache: bool) : WorkspaceStatusPayload =
+        let status = projectGraph.RebuildDag(clearCache, standaloneSummaries ())
+        // Refresh any open document snapshots against the rebuilt DAG
+        let openKeys = docs.Keys |> Seq.toArray
+        for u in openKeys do
+            let mutable entry = Unchecked.defaultof<DocumentEntry>
+            if docs.TryGetValue(u, &entry) then
+                checkAndCommit u (max 1 entry.CurrentVersion) entry.LastText |> ignore
+        status
+
+    member this.Obligations(uriOpt: string option, reqGenOpt: int option) : QueryReply<ObligationsPayload> =
+        match uriOpt with
+        | Some uri when uri.Length > 0 ->
+            match this.Query(uri, reqGenOpt, fun snap ->
+                let items = ResizeArray<ObligationItem>()
+                collectObligationsFromCheckResult snap.Result snap.FileUris snap.AllDecls (Some snap.FileIndex) items
+                let arr = items.ToArray()
+                { Uri = Some snap.Uri
+                  Generation = snap.Generation
+                  Summary = summarizeObligations arr
+                  Items = arr }) with
+            | QNotReady ->
+                // Check if this URI is a closed file belonging to a discovered `.fidproj`
+                match projectGraph.TryCheckFileInProject(uri) with
+                | Some (projEntry, fi) ->
+                    let res = projEntry.CheckResult
+                    let tn = buildTypeNameMapAll res.Revision res.FileArenas
+                    let decls, _ = buildDeclsAndSymbolsForFile res.Revision res.FileArenas.[fi] fi uri res.Revision.FileNodeBases.[fi] tn
+                    let items = ResizeArray<ObligationItem>()
+                    collectObligationsFromCheckResult res projEntry.FileUris decls (Some fi) items
+                    let arr = items.ToArray()
+                    QOk
+                        { Uri = Some uri
+                          Generation = 0
+                          Summary = summarizeObligations arr
+                          Items = arr }
+                | None ->
+                    QOk
+                        { Uri = Some uri
+                          Generation = 0
+                          Summary = summarizeObligations Array.empty
+                          Items = Array.empty }
+            | other -> other
+        | _ ->
+            // Workspace-wide aggregation across all checked `.fidproj` projects + open standalone docs
+            let items = ResizeArray<ObligationItem>()
+            let coveredPaths = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            let mutable maxGen = 0
+            for projEntry in projectGraph.GetAllCheckedProjects() do
+                let res = projEntry.CheckResult
+                let tn = buildTypeNameMapAll res.Revision res.FileArenas
+                let allDecls = ResizeArray<DeclInfo>()
+                let fc = min res.FileArenas.Length res.Revision.FileCount
+                for fi = 0 to fc - 1 do
+                    coveredPaths.Add(projEntry.FilePaths.[fi]) |> ignore
+                    let ds, _ = buildDeclsAndSymbolsForFile res.Revision res.FileArenas.[fi] fi projEntry.FileUris.[fi] res.Revision.FileNodeBases.[fi] tn
+                    allDecls.AddRange(ds)
+                collectObligationsFromCheckResult res projEntry.FileUris (allDecls.ToArray()) None items
+            for kv in docs do
+                match kv.Value.State.Current with
+                | Some (gen, snap) ->
+                    if gen > maxGen then maxGen <- gen
+                    if not (coveredPaths.Contains(normalizePath snap.FilePath)) then
+                        collectObligationsFromCheckResult snap.Result snap.FileUris snap.AllDecls (Some snap.FileIndex) items
+                | None -> ()
+            let arr = items.ToArray()
+            QOk
+                { Uri = None
+                  Generation = maxGen
+                  Summary = summarizeObligations arr
+                  Items = arr }
+
+    member this.Gutter(uri: string, reqGenOpt: int option) : QueryReply<GutterPayload> =
+        match this.Query(uri, reqGenOpt, buildGutterForSnapshot) with
+        | QNotReady ->
+            match projectGraph.TryCheckFileInProject(uri) with
+            | Some (projEntry, fi) ->
+                let fp = projEntry.FilePaths.[fi]
+                let bytes = if File.Exists(fp) then File.ReadAllBytes(fp) else Array.empty
+                let text = Encoding.UTF8.GetString(bytes)
+                let snap = buildSnapshotFromResult uri 0 0 fp text bytes projEntry.CheckResult fi projEntry.FileUris
+                QOk (buildGutterForSnapshot snap)
+            | None ->
+                QOk { Uri = uri; Generation = 0; Markers = Array.empty }
+        | other -> other
+
+    member this.Hypergraph(uriOpt: string option, reqGenOpt: int option) : QueryReply<HypergraphPayload> =
+        let emptyStats =
+            { SyntaxNodes = 0; EnrichmentNodes = 0; TotalNodes = 0
+              StructuralEdges = 0; ReferenceEdges = 0; SemanticEdges = 0
+              TypedNodes = 0; ReachableNodes = 0; Obligations = 0
+              Discharged = 0; Callables = 0; Regions = 0; Continuations = 0 }
+        match uriOpt with
+        | Some uri when uri.Length > 0 ->
+            match this.Query(uri, reqGenOpt, fun snap ->
+                buildHypergraphFromResult (Some snap.Uri) snap.Generation snap.Result snap.FileUris snap.AllDecls (Some snap.FileIndex)) with
+            | QNotReady ->
+                match projectGraph.TryCheckFileInProject(uri) with
+                | Some (projEntry, fi) ->
+                    let res = projEntry.CheckResult
+                    let tn = buildTypeNameMapAll res.Revision res.FileArenas
+                    let allDecls = ResizeArray<DeclInfo>()
+                    let fc = min res.FileArenas.Length res.Revision.FileCount
+                    for i = 0 to fc - 1 do
+                        let ds, _ = buildDeclsAndSymbolsForFile res.Revision res.FileArenas.[i] i projEntry.FileUris.[i] res.Revision.FileNodeBases.[i] tn
+                        allDecls.AddRange(ds)
+                    QOk (buildHypergraphFromResult (Some uri) 0 res projEntry.FileUris (allDecls.ToArray()) (Some fi))
+                | None ->
+                    QOk { Uri = Some uri; Generation = 0; Stats = emptyStats; Nodes = Array.empty; Edges = Array.empty }
+            | other -> other
+        | _ ->
+            // Workspace-wide / first checked project or first open document
+            let checkedProjs = projectGraph.GetAllCheckedProjects()
+            if checkedProjs.Length > 0 then
+                let projEntry = checkedProjs.[0]
+                let res = projEntry.CheckResult
+                let tn = buildTypeNameMapAll res.Revision res.FileArenas
+                let allDecls = ResizeArray<DeclInfo>()
+                let fc = min res.FileArenas.Length res.Revision.FileCount
+                for i = 0 to fc - 1 do
+                    let ds, _ = buildDeclsAndSymbolsForFile res.Revision res.FileArenas.[i] i projEntry.FileUris.[i] res.Revision.FileNodeBases.[i] tn
+                    allDecls.AddRange(ds)
+                QOk (buildHypergraphFromResult None 0 res projEntry.FileUris (allDecls.ToArray()) None)
+            else
+                let mutable firstSnap : CheckedSnapshot option = None
+                for kv in docs do
+                    if firstSnap.IsNone then
+                        match kv.Value.State.Current with
+                        | Some (_, snap) -> firstSnap <- Some snap
+                        | None -> ()
+                match firstSnap with
+                | Some snap ->
+                    QOk (buildHypergraphFromResult None snap.Generation snap.Result snap.FileUris snap.AllDecls None)
+                | None ->
+                    QOk { Uri = None; Generation = 0; Stats = emptyStats; Nodes = Array.empty; Edges = Array.empty }
