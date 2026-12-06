@@ -308,6 +308,17 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
                             let nSum = meta.[1] + scale * cv
                             if pkAbs nSum > PK_SAFE_SUM then meta.[0] <- 0
                             else meta.[1] <- nSum
+                    elif ast.[o + 4] = 6 && fuel > 0 then
+                        let fi = ast.[o + 5]
+                        let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                        if dn >= 0 then
+                            let retExpr = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                            if retExpr >= 0 then
+                                pkAccumLinear retExpr scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode 0 vHash vCoeff meta (fuel - 1) (depth + 1)
+                            else
+                                meta.[0] <- 0
+                        else
+                            meta.[0] <- 0
                     else
                         pkAddTerm vHash vCoeff meta vh scale
         elif k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME then
@@ -1812,6 +1823,42 @@ let rec pkTnumEval (nid: int) (src: int array) (tok: int array) (ast: int array)
             if rT.[1] = 0 && rT.[0] >= 0 && rT.[0] < 64 then
                 outT.[0] <- Bits.shrUnsigned lT.[0] rT.[0]
                 outT.[1] <- Bits.shrUnsigned lT.[1] rT.[0]
+        elif k = NK_CALL && ast.[o + 4] = CK_USER && depth < 12 then
+            let fi = ast.[o + 5]
+            let fo = SYM_FN_BASE + fi * 8
+            let flags = sym.[fo + 6]
+            let dn = sym.[fo + 2]
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if (flags &&& 1) = 0 && (flags &&& 4) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && ast.[dn * 8] = NK_DECL_FN && pCnt = aCnt && pCnt <= 8 then
+                let retExpr = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                if retExpr >= 0 then
+                    let calSubP : int array = Array.zeroCreate 8
+                    let calSubA : int array = Array.zeroCreate 8
+                    let mutable okSub = true
+                    let mutable pi = 0
+                    while pi < pCnt && okSub do
+                        let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                        calSubP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                        let rawA = ex.[aStart + pi]
+                        if subCnt = 0 then
+                            calSubA.[pi] <- rawA
+                        elif rawA >= 0 && ast.[rawA * 8] = NK_VAR then
+                            let rt = ast.[rawA * 8 + 1]
+                            let rh = pkHashSlice src (tokStart tok rt) (tokLen tok rt)
+                            let mutable mapped = rawA
+                            let mutable oi = 0
+                            while oi < subCnt do
+                                if subParamH.[oi] = rh then mapped <- subArgNode.[oi]
+                                oi <- oi + 1
+                            calSubA.[pi] <- mapped
+                        else
+                            okSub <- false
+                        pi <- pi + 1
+                    if okSub then
+                        pkTnumEval retExpr src tok ast ex sym st fEnv fCnt defCnt calSubP calSubA pCnt outT (depth + 1)
 
 /// Sound bit-slice symbolic reduction using `tnum` masks:
 /// Determines if `((nid &&& srcMask) >>> shiftR)` identically equals a single variable hash (returns hash),
@@ -1898,4 +1945,1122 @@ let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array
                         else 0
                     else 0
                 else 0
+            elif k = NK_CALL && ast.[o + 4] = CK_USER && depth < 12 then
+                let fi = ast.[o + 5]
+                let fo = SYM_FN_BASE + fi * 8
+                let flags = sym.[fo + 6]
+                let dn = sym.[fo + 2]
+                let pStart = sym.[fo + 3]
+                let pCnt = sym.[fo + 4]
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                if (flags &&& 1) = 0 && (flags &&& 4) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && ast.[dn * 8] = NK_DECL_FN && pCnt = aCnt && pCnt <= 8 then
+                    let retExpr = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                    if retExpr >= 0 then
+                        let calSubP : int array = Array.zeroCreate 8
+                        let calSubA : int array = Array.zeroCreate 8
+                        let mutable okSub = true
+                        let mutable pi = 0
+                        while pi < pCnt && okSub do
+                            let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                            calSubP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                            let rawA = ex.[aStart + pi]
+                            if subCnt = 0 then
+                                calSubA.[pi] <- rawA
+                            elif rawA >= 0 && ast.[rawA * 8] = NK_VAR then
+                                let rt = ast.[rawA * 8 + 1]
+                                let rh = pkHashSlice src (tokStart tok rt) (tokLen tok rt)
+                                let mutable mapped = rawA
+                                let mutable oi = 0
+                                while oi < subCnt do
+                                    if subParamH.[oi] = rh then mapped <- subArgNode.[oi]
+                                    oi <- oi + 1
+                                calSubA.[pi] <- mapped
+                            else
+                                okSub <- false
+                            pi <- pi + 1
+                        if okSub then
+                            pkBvSliceVarHash retExpr srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt calSubP calSubA pCnt (depth + 1)
+                        else 0
+                    else 0
+                else 0
             else 0
+
+// =========================================================================
+// Stage 3b: Pooled Columnar SoA E-Graph + Acyclic ADT Beta-Reduction
+//           + Constructor Disjointness/Injectivity + Boolean Match Inversion
+//           + T2<->T3 Nelson-Oppen Combination (embedded in `relEnv.[3072..8191]`)
+// =========================================================================
+
+let [<Literal>] EG_BASE = 3072
+let [<Literal>] EG_CAP = 256
+let [<Literal>] EG_WORDS = 4
+let [<Literal>] EG_CNT = 3072
+let [<Literal>] EG_TRAIL_TOP = 3073
+let [<Literal>] EG_CONTRADICTION = 3074
+let [<Literal>] EG_HYP_CNT = 3075
+let [<Literal>] EG_SKOLEM_SEQ = 3076
+let [<Literal>] EG_WL_CNT = 3077
+let [<Literal>] EG_DIRTY_BITS = 3080
+
+let [<Literal>] EG_KIND_BASE = 3088
+let [<Literal>] EG_SYM_BASE = 3344
+let [<Literal>] EG_ARITY_BASE = 3600
+let [<Literal>] EG_ARG0_BASE = 3856
+let [<Literal>] EG_ARG1_BASE = 4112
+let [<Literal>] EG_ARG2_BASE = 4368
+let [<Literal>] EG_ARG3_BASE = 4624
+let [<Literal>] EG_HASH_BASE = 4880
+let [<Literal>] EG_PARENT_BASE = 5136
+let [<Literal>] EG_RANK_BASE = 5392
+let [<Literal>] EG_CTOR_TAG_BASE = 5648
+let [<Literal>] EG_CTOR_NODE_BASE = 5904
+let [<Literal>] EG_BOOL_VAL_BASE = 6160
+let [<Literal>] EG_INT_HAS_BASE = 6416
+let [<Literal>] EG_INT_VAL_BASE = 6672
+let [<Literal>] EG_AST_BASE = 6928
+let [<Literal>] EG_HYP_BASE = 7184
+let [<Literal>] EG_HYP_CAP = 32
+let [<Literal>] EG_WL_BASE = 7216
+let [<Literal>] EG_WL_CAP = 128
+let [<Literal>] EG_TRAIL_BASE = 7472
+let [<Literal>] EG_TRAIL_CAP = 350
+
+let [<Literal>] EGK_VAR = 1
+let [<Literal>] EGK_INT = 2
+let [<Literal>] EGK_BOOL = 3
+let [<Literal>] EGK_CTOR = 4
+let [<Literal>] EGK_APP = 5
+let [<Literal>] EGK_BINOP = 6
+let [<Literal>] EGK_UNARY = 7
+let [<Literal>] EGK_TUP = 8
+let [<Literal>] EGK_INDEX = 9
+let [<Literal>] EGK_FIELD = 10
+let [<Literal>] EGK_LENGTH = 11
+
+// Compile-time sanity check (inlined from layout invariant): e-graph SoA columns are 4-aligned & non-overlapping
+prove (EG_KIND_BASE + EG_CAP = EG_SYM_BASE && EG_SYM_BASE + EG_CAP = EG_ARITY_BASE && EG_HASH_BASE + EG_CAP = EG_PARENT_BASE && EG_TRAIL_BASE + EG_TRAIL_CAP * 2 <= 8192)
+
+let egReset (eg: int array) : unit =
+    eg.[EG_CNT] <- 0
+    eg.[EG_TRAIL_TOP] <- 0
+    eg.[EG_CONTRADICTION] <- 0
+    eg.[EG_HYP_CNT] <- 0
+    eg.[EG_SKOLEM_SEQ] <- 0
+    eg.[EG_WL_CNT] <- 0
+    eg.[EG_DIRTY_BITS] <- 0
+    eg.[EG_DIRTY_BITS + 1] <- 0
+    eg.[EG_DIRTY_BITS + 2] <- 0
+    eg.[EG_DIRTY_BITS + 3] <- 0
+
+let egTrailWrite (eg: int array) (slot: int) (newVal: int) : unit =
+    let oldVal = eg.[slot]
+    if oldVal <> newVal then
+        let top = eg.[EG_TRAIL_TOP]
+        if top < EG_TRAIL_CAP then
+            eg.[EG_TRAIL_BASE + top * 2] <- slot
+            eg.[EG_TRAIL_BASE + top * 2 + 1] <- oldVal
+            eg.[EG_TRAIL_TOP] <- top + 1
+        eg.[slot] <- newVal
+
+let egMark (eg: int array) (markOut: int array) : unit =
+    markOut.[0] <- eg.[EG_CNT]
+    markOut.[1] <- eg.[EG_TRAIL_TOP]
+    markOut.[2] <- eg.[EG_CONTRADICTION]
+    markOut.[3] <- eg.[EG_HYP_CNT]
+
+let egRollback (eg: int array) (mark: int array) : unit =
+    let targetTop = mark.[1]
+    let mutable cur = eg.[EG_TRAIL_TOP]
+    while cur > targetTop do
+        cur <- cur - 1
+        let slot = eg.[EG_TRAIL_BASE + cur * 2]
+        let oldVal = eg.[EG_TRAIL_BASE + cur * 2 + 1]
+        eg.[slot] <- oldVal
+    eg.[EG_TRAIL_TOP] <- targetTop
+    eg.[EG_CNT] <- mark.[0]
+    eg.[EG_CONTRADICTION] <- mark.[2]
+    eg.[EG_HYP_CNT] <- mark.[3]
+    eg.[EG_WL_CNT] <- 0
+    eg.[EG_DIRTY_BITS] <- 0
+    eg.[EG_DIRTY_BITS + 1] <- 0
+    eg.[EG_DIRTY_BITS + 2] <- 0
+    eg.[EG_DIRTY_BITS + 3] <- 0
+
+let egFind (eg: int array) (id: int) : int =
+    if id < 0 || id >= eg.[EG_CNT] then id
+    else
+        let mutable cur = id
+        let mutable p = eg.[EG_PARENT_BASE + cur]
+        let mutable guard = 0
+        while p <> cur && guard < 64 do
+            cur <- p
+            p <- eg.[EG_PARENT_BASE + cur]
+            guard <- guard + 1
+        cur
+
+let egGetCtorTag (eg: int array) (id: int) : int =
+    if id < 0 || id >= eg.[EG_CNT] then -1
+    else eg.[EG_CTOR_TAG_BASE + egFind eg id]
+
+let egGetCtorNode (eg: int array) (id: int) : int =
+    if id < 0 || id >= eg.[EG_CNT] then -1
+    else eg.[EG_CTOR_NODE_BASE + egFind eg id]
+
+let egGetBoolVal (eg: int array) (id: int) : int =
+    if id < 0 || id >= eg.[EG_CNT] then -1
+    else eg.[EG_BOOL_VAL_BASE + egFind eg id]
+
+let egMarkDirty (eg: int array) (rootId: int) : unit =
+    if rootId >= 0 && rootId < EG_CAP then
+        let w = rootId >>> 6
+        let b = rootId &&& 63
+        eg.[EG_DIRTY_BITS + w] <- eg.[EG_DIRTY_BITS + w] ||| (1 <<< b)
+
+let egPushWl (eg: int array) (a: int) (b: int) : unit =
+    let c = eg.[EG_WL_CNT]
+    if a >= 0 && b >= 0 && c < EG_WL_CAP then
+        eg.[EG_WL_BASE + c * 2] <- a
+        eg.[EG_WL_BASE + c * 2 + 1] <- b
+        eg.[EG_WL_CNT] <- c + 1
+
+let egNodeHash (kind: int) (symV: int) (arity: int) (c0: int) (c1: int) (c2: int) (c3: int) : int =
+    let mutable h = 2166136261
+    h <- (h ^^^ kind) * 16777619
+    h <- (h ^^^ symV) * 16777619
+    h <- (h ^^^ arity) * 16777619
+    if arity >= 1 then h <- (h ^^^ c0) * 16777619
+    if arity >= 2 then h <- (h ^^^ c1) * 16777619
+    if arity >= 3 then h <- (h ^^^ c2) * 16777619
+    if arity >= 4 then h <- (h ^^^ c3) * 16777619
+    if h = 0 then 1 else h
+
+/// Vectorized 4-wide SIMD hash-consing lookup across `EG_HASH_BASE.[0..cnt-1]`.
+let egLookupRaw (eg: int array) (kind: int) (symV: int) (arity: int) (c0: int) (c1: int) (c2: int) (c3: int) (h: int) : int =
+    let cnt = eg.[EG_CNT]
+    let mutable found = -1
+    let mutable idx = 0
+    while idx < cnt && found < 0 do
+        let mutable m = Simd.matchEq4 eg (EG_HASH_BASE + idx) h
+        while m <> 0 && found < 0 do
+            let lane = Bits.ctz m
+            m <- m &&& (m - 1)
+            let cand = idx + lane
+            if cand < cnt &&
+               eg.[EG_KIND_BASE + cand] = kind &&
+               eg.[EG_SYM_BASE + cand] = symV &&
+               eg.[EG_ARITY_BASE + cand] = arity &&
+               (arity < 1 || egFind eg eg.[EG_ARG0_BASE + cand] = c0) &&
+               (arity < 2 || egFind eg eg.[EG_ARG1_BASE + cand] = c1) &&
+               (arity < 3 || egFind eg eg.[EG_ARG2_BASE + cand] = c2) &&
+               (arity < 4 || egFind eg eg.[EG_ARG3_BASE + cand] = c3) then
+                found <- cand
+        idx <- idx + 4
+    found
+
+let egInternRaw (eg: int array) (kind: int) (symV: int) (arity: int) (a0: int) (a1: int) (a2: int) (a3: int) (astN: int) : int =
+    let c0 = if arity >= 1 then egFind eg a0 else -1
+    let c1 = if arity >= 2 then egFind eg a1 else -1
+    let c2 = if arity >= 3 then egFind eg a2 else -1
+    let c3 = if arity >= 4 then egFind eg a3 else -1
+    let h = egNodeHash kind symV arity c0 c1 c2 c3
+    let existing = egLookupRaw eg kind symV arity c0 c1 c2 c3 h
+    if existing >= 0 then
+        if astN >= 0 && eg.[EG_AST_BASE + existing] < 0 then
+            egTrailWrite eg (EG_AST_BASE + existing) astN
+        existing
+    else
+        let cnt = eg.[EG_CNT]
+        if cnt >= EG_CAP then -1
+        else
+            eg.[EG_KIND_BASE + cnt] <- kind
+            eg.[EG_SYM_BASE + cnt] <- symV
+            eg.[EG_ARITY_BASE + cnt] <- arity
+            eg.[EG_ARG0_BASE + cnt] <- c0
+            eg.[EG_ARG1_BASE + cnt] <- c1
+            eg.[EG_ARG2_BASE + cnt] <- c2
+            eg.[EG_ARG3_BASE + cnt] <- c3
+            eg.[EG_HASH_BASE + cnt] <- h
+            eg.[EG_PARENT_BASE + cnt] <- cnt
+            eg.[EG_RANK_BASE + cnt] <- 0
+            eg.[EG_CTOR_TAG_BASE + cnt] <- if kind = EGK_CTOR then symV else -1
+            eg.[EG_CTOR_NODE_BASE + cnt] <- if kind = EGK_CTOR then cnt else -1
+            eg.[EG_BOOL_VAL_BASE + cnt] <- if kind = EGK_BOOL then symV else -1
+            eg.[EG_INT_HAS_BASE + cnt] <- if kind = EGK_INT then 1 else 0
+            eg.[EG_INT_VAL_BASE + cnt] <- if kind = EGK_INT then symV else 0
+            eg.[EG_AST_BASE + cnt] <- astN
+            eg.[EG_CNT] <- cnt + 1
+            cnt
+
+let egLookupVar (eg: int array) (vh: int) : int =
+    let h = egNodeHash EGK_VAR vh 0 (-1) (-1) (-1) (-1)
+    egLookupRaw eg EGK_VAR vh 0 (-1) (-1) (-1) (-1) h
+
+let egFreshSkolem (eg: int array) : int =
+    let seq = eg.[EG_SKOLEM_SEQ]
+    eg.[EG_SKOLEM_SEQ] <- seq + 1
+    let sh = (1397444428 ^^^ (seq * 16777619))
+    egInternRaw eg EGK_VAR (if sh = 0 then 991 else sh) 0 (-1) (-1) (-1) (-1) (-1)
+
+/// Trail-logged union-by-rank with constructor disjointness/injectivity & bool/int contradiction detection.
+/// Injectivity & disjointness apply STRICTLY to `EGK_CTOR` (DU constructors), NEVER to `EGK_APP`!
+let egUnionCore (eg: int array) (a: int) (b: int) : unit =
+    if a >= 0 && b >= 0 && a < eg.[EG_CNT] && b < eg.[EG_CNT] then
+        let ra = egFind eg a
+        let rb = egFind eg b
+        if ra <> rb then
+            let rankA = eg.[EG_RANK_BASE + ra]
+            let rankB = eg.[EG_RANK_BASE + rb]
+            let win = if rankA >= rankB then ra else rb
+            let lose = if rankA >= rankB then rb else ra
+            // Check constructor disjointness / injectivity BEFORE overwriting loser
+            let tagW = eg.[EG_CTOR_TAG_BASE + win]
+            let tagL = eg.[EG_CTOR_TAG_BASE + lose]
+            let nodeW = eg.[EG_CTOR_NODE_BASE + win]
+            let nodeL = eg.[EG_CTOR_NODE_BASE + lose]
+            if tagW >= 0 && tagL >= 0 then
+                if tagW <> tagL then
+                    egTrailWrite eg EG_CONTRADICTION 1
+                elif nodeW >= 0 && nodeL >= 0 then
+                    let arW = eg.[EG_ARITY_BASE + nodeW]
+                    let arL = eg.[EG_ARITY_BASE + nodeL]
+                    if arW = arL then
+                        if arW >= 1 then egPushWl eg eg.[EG_ARG0_BASE + nodeW] eg.[EG_ARG0_BASE + nodeL]
+                        if arW >= 2 then egPushWl eg eg.[EG_ARG1_BASE + nodeW] eg.[EG_ARG1_BASE + nodeL]
+                        if arW >= 3 then egPushWl eg eg.[EG_ARG2_BASE + nodeW] eg.[EG_ARG2_BASE + nodeL]
+                        if arW >= 4 then egPushWl eg eg.[EG_ARG3_BASE + nodeW] eg.[EG_ARG3_BASE + nodeL]
+            elif tagW < 0 && tagL >= 0 then
+                egTrailWrite eg (EG_CTOR_TAG_BASE + win) tagL
+                egTrailWrite eg (EG_CTOR_NODE_BASE + win) nodeL
+            // Check bool contradiction & propagate
+            let bW = eg.[EG_BOOL_VAL_BASE + win]
+            let bL = eg.[EG_BOOL_VAL_BASE + lose]
+            if bW >= 0 && bL >= 0 && bW <> bL then
+                egTrailWrite eg EG_CONTRADICTION 1
+            elif bW < 0 && bL >= 0 then
+                egTrailWrite eg (EG_BOOL_VAL_BASE + win) bL
+            // Check int constant contradiction & propagate
+            let iHW = eg.[EG_INT_HAS_BASE + win]
+            let iHL = eg.[EG_INT_HAS_BASE + lose]
+            if iHW <> 0 && iHL <> 0 && eg.[EG_INT_VAL_BASE + win] <> eg.[EG_INT_VAL_BASE + lose] then
+                egTrailWrite eg EG_CONTRADICTION 1
+            elif iHW = 0 && iHL <> 0 then
+                egTrailWrite eg (EG_INT_HAS_BASE + win) 1
+                egTrailWrite eg (EG_INT_VAL_BASE + win) eg.[EG_INT_VAL_BASE + lose]
+            // Perform trail-logged union
+            egTrailWrite eg (EG_PARENT_BASE + lose) win
+            if rankA = rankB then
+                egTrailWrite eg (EG_RANK_BASE + win) (rankA + 1)
+            egMarkDirty eg win
+            egMarkDirty eg lose
+
+/// Amortized congruence closure rebuilding using `Bits.ctz` dirty-bitset + 4-wide `Simd.matchEq4` probing.
+let egRebuild (eg: int array) : unit =
+    let mutable rounds = 0
+    let mutable progress = true
+    while progress && rounds < 24 do
+        progress <- false
+        // 1. Drain merge worklist
+        let mutable wlIdx = 0
+        while wlIdx < eg.[EG_WL_CNT] do
+            let u = eg.[EG_WL_BASE + wlIdx * 2]
+            let v = eg.[EG_WL_BASE + wlIdx * 2 + 1]
+            wlIdx <- wlIdx + 1
+            if egFind eg u <> egFind eg v then
+                egUnionCore eg u v
+                progress <- true
+        eg.[EG_WL_CNT] <- 0
+        // 2. Check if any dirty bits are set via word OR
+        let anyDirty = (eg.[EG_DIRTY_BITS] ||| eg.[EG_DIRTY_BITS + 1] ||| eg.[EG_DIRTY_BITS + 2] ||| eg.[EG_DIRTY_BITS + 3]) <> 0
+        if anyDirty then
+            eg.[EG_DIRTY_BITS] <- 0
+            eg.[EG_DIRTY_BITS + 1] <- 0
+            eg.[EG_DIRTY_BITS + 2] <- 0
+            eg.[EG_DIRTY_BITS + 3] <- 0
+            let cnt = eg.[EG_CNT]
+            let mutable i = 0
+            while i < cnt do
+                let ar = eg.[EG_ARITY_BASE + i]
+                if ar > 0 then
+                    let c0 = egFind eg eg.[EG_ARG0_BASE + i]
+                    let c1 = if ar >= 2 then egFind eg eg.[EG_ARG1_BASE + i] else -1
+                    let c2 = if ar >= 3 then egFind eg eg.[EG_ARG2_BASE + i] else -1
+                    let c3 = if ar >= 4 then egFind eg eg.[EG_ARG3_BASE + i] else -1
+                    let nh = egNodeHash eg.[EG_KIND_BASE + i] eg.[EG_SYM_BASE + i] ar c0 c1 c2 c3
+                    if nh <> eg.[EG_HASH_BASE + i] then
+                        egTrailWrite eg (EG_HASH_BASE + i) nh
+                    // Probe for congruent twin using 4-wide SIMD matchEq4 + Bits.ctz
+                    let kindI = eg.[EG_KIND_BASE + i]
+                    let symI = eg.[EG_SYM_BASE + i]
+                    let rootI = egFind eg i
+                    let mutable j = 0
+                    while j < cnt do
+                        let mutable m = Simd.matchEq4 eg (EG_HASH_BASE + j) nh
+                        while m <> 0 do
+                            let lane = Bits.ctz m
+                            m <- m &&& (m - 1)
+                            let cand = j + lane
+                            if cand < cnt && cand <> i && egFind eg cand <> rootI &&
+                               eg.[EG_KIND_BASE + cand] = kindI &&
+                               eg.[EG_SYM_BASE + cand] = symI &&
+                               eg.[EG_ARITY_BASE + cand] = ar &&
+                               egFind eg eg.[EG_ARG0_BASE + cand] = c0 &&
+                               (ar < 2 || egFind eg eg.[EG_ARG1_BASE + cand] = c1) &&
+                               (ar < 3 || egFind eg eg.[EG_ARG2_BASE + cand] = c2) &&
+                               (ar < 4 || egFind eg eg.[EG_ARG3_BASE + cand] = c3) then
+                                egPushWl eg i cand
+                                progress <- true
+                        j <- j + 4
+                i <- i + 1
+        rounds <- rounds + 1
+
+let egUnion (eg: int array) (a: int) (b: int) : unit =
+    if a >= 0 && b >= 0 && egFind eg a <> egFind eg b then
+        egUnionCore eg a b
+        egRebuild eg
+
+let egAddBoolHyp (eg: int array) (appNode: int) : unit =
+    if appNode >= 0 then
+        let cnt = eg.[EG_HYP_CNT]
+        let mutable dup = false
+        let mutable i = 0
+        while i < cnt && not dup do
+            if eg.[EG_HYP_BASE + i] = appNode then dup <- true
+            i <- i + 1
+        if not dup && cnt < EG_HYP_CAP then
+            eg.[EG_HYP_BASE + cnt] <- appNode
+            eg.[EG_HYP_CNT] <- cnt + 1
+
+/// Purity gate for symbolic ADT beta-reduction: forbids mutation, loops, externs, and I/O.
+let rec pkIsPureExpr (nid: int) (ast: int array) (ex: int array) (sym: int array) (depth: int) : bool =
+    if nid < 0 || depth > 24 then true
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT || k = NK_BOOL || k = NK_UNIT || k = NK_STR || k = NK_VAR then true
+        elif k = NK_ASSIGN_VAR || k = NK_ASSIGN_IDX || k = NK_ASSIGN_FIELD || k = NK_WHILE || k = NK_FOR then false
+        elif k = NK_UNARY || k = NK_LENGTH || k = NK_FIELD then
+            pkIsPureExpr ast.[o + 1] ast ex sym (depth + 1) && (if k = NK_UNARY then pkIsPureExpr ast.[o + 2] ast ex sym (depth + 1) else true)
+        elif k = NK_BINOP || k = NK_INDEX then
+            pkIsPureExpr ast.[o + 2] ast ex sym (depth + 1) && pkIsPureExpr ast.[o + 3] ast ex sym (depth + 1)
+        elif k = NK_IF then
+            pkIsPureExpr ast.[o + 1] ast ex sym (depth + 1) && pkIsPureExpr ast.[o + 2] ast ex sym (depth + 1) && pkIsPureExpr ast.[o + 3] ast ex sym (depth + 1)
+        elif k = NK_TUPLE then
+            let tStart = ast.[o + 1]
+            let tCnt = ast.[o + 2]
+            let mutable ok = true
+            let mutable i = 0
+            while i < tCnt && ok do
+                if not (pkIsPureExpr ex.[tStart + i] ast ex sym (depth + 1)) then ok <- false
+                i <- i + 1
+            ok
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable ok = true
+            let mutable i = 0
+            while i < bCnt && ok do
+                if not (pkIsPureExpr ex.[bStart + i] ast ex sym (depth + 1)) then ok <- false
+                i <- i + 1
+            ok
+        elif k = NK_LET then
+            ast.[o + 2] = 0 && pkIsPureExpr ast.[o + 4] ast ex sym (depth + 1)
+        elif k = NK_MATCH then
+            if not (pkIsPureExpr ast.[o + 1] ast ex sym (depth + 1)) then false
+            else
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                let mutable ok = true
+                let mutable i = 0
+                while i < aCnt && ok do
+                    let armN = ex.[aStart + i]
+                    if not (pkIsPureExpr ast.[armN * 8 + 3] ast ex sym (depth + 1)) then ok <- false
+                    i <- i + 1
+                ok
+        elif k = NK_CALL then
+            let ck = ast.[o + 4]
+            let impure = (ck = CK_ARR_BLIT || ck = CK_CON_WRITELN || ck = CK_CON_WRITE || ck = CK_CON_EWRITELN || ck = CK_CON_EWRITE || ck = CK_FN_INDIRECT)
+            if impure then false
+            elif ck = CK_USER && (sym.[SYM_FN_BASE + ast.[o + 5] * 8 + 6] &&& 1) <> 0 then false
+            else
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                let mutable ok = true
+                let mutable i = 0
+                while i < aCnt && ok do
+                    if not (pkIsPureExpr ex.[aStart + i] ast ex sym (depth + 1)) then ok <- false
+                    i <- i + 1
+                ok
+        else true
+
+/// Resolve the globally unique constructor tag (`dci >= 0` for DU, `10000..10003` for Option/Result) of a pattern node.
+let egPatCtorTag (patN: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
+    if patN < 0 then -1
+    else
+        let po = patN * 8
+        let pk = ast.[po]
+        if pk = NK_PAT_VAR then
+            if ast.[po + 4] = 1 then 10000 // None
+            elif ast.[po + 4] = 2 then
+                let nt = ast.[po + 1]
+                findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+            else -1
+        elif pk = NK_PAT_CTOR then
+            if ast.[po + 4] = 1 then 10001 // Some
+            elif ast.[po + 4] = 2 then (if ast.[po + 5] = 0 then 10002 else 10003) // Ok / Error
+            elif ast.[po + 4] = 3 then
+                let nt = ast.[po + 1]
+                findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+            else -1
+        else -1
+
+/// Intern an AST expression into the SoA e-graph with capture-avoiding e-node substitutions and
+/// fuel-bounded acyclic symbolic ADT beta-reduction.
+let rec egInternExpr (nid: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subH: int array) (subEg: int array) (subCnt: int) (fuel: int) (depth: int) : int =
+    if nid < 0 || depth > 24 then -1
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        let astTag = if subCnt = 0 then nid else -1
+        if k = NK_INT then
+            let v = parseIntVal src tok ast.[o + 1]
+            egInternRaw eg EGK_INT v 0 (-1) (-1) (-1) (-1) astTag
+        elif k = NK_BOOL then
+            egInternRaw eg EGK_BOOL ast.[o + 1] 0 (-1) (-1) (-1) (-1) astTag
+        elif k = NK_VAR then
+            let vk = ast.[o + 4]
+            if vk = 4 then
+                // None (Option tag 10000)
+                egInternRaw eg EGK_CTOR 10000 0 (-1) (-1) (-1) (-1) astTag
+            elif vk = 5 then
+                // Nullary DU constructor (`Nil`, `NoneI`, ...)
+                egInternRaw eg EGK_CTOR ast.[o + 5] 0 (-1) (-1) (-1) (-1) astTag
+            elif vk = 1 then
+                // Literal constant
+                let ci = ast.[o + 5]
+                egInternRaw eg EGK_INT sym.[SYM_CONST_BASE + ci * 4 + 2] 0 (-1) (-1) (-1) (-1) astTag
+            elif vk = 6 && fuel > 0 then
+                // Zero-parameter value (`let empty : int = 0`)
+                let fi = ast.[o + 5]
+                let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                let appId = egInternRaw eg EGK_APP fi 0 (-1) (-1) (-1) (-1) astTag
+                if dn >= 0 then
+                    let retE = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                    if retE >= 0 && pkIsPureExpr retE ast ex sym 0 then
+                        let eArr : int array = Array.zeroCreate 1
+                        let uf = egInternExpr retE eg src tok ast ex sym st eArr eArr 0 (fuel - 1) (depth + 1)
+                        if uf >= 0 then egUnion eg appId uf
+                appId
+            else
+                let nt = ast.[o + 1]
+                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let mutable hit = -1
+                let mutable si = subCnt - 1
+                while si >= 0 && hit < 0 do
+                    if subH.[si] = vh then hit <- subEg.[si]
+                    si <- si - 1
+                if hit >= 0 then hit
+                else egInternRaw eg EGK_VAR vh 0 (-1) (-1) (-1) (-1) astTag
+        elif k = NK_UNARY then
+            let op = ast.[o + 1]
+            let subId = egInternExpr ast.[o + 2] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            if subId < 0 then -1
+            else egInternRaw eg EGK_UNARY op 1 subId (-1) (-1) (-1) astTag
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lId = egInternExpr ast.[o + 2] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            let rId = egInternExpr ast.[o + 3] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            if lId < 0 || rId < 0 then -1
+            else
+                let resId = egInternRaw eg EGK_BINOP op 2 lId rId (-1) (-1) astTag
+                // Algebraic constant folding & additive identity (`0 + x = x`, `x + 0 = x`) inside e-graph
+                let lr = egFind eg lId
+                let rr = egFind eg rId
+                if op = TK_PLUS then
+                    if eg.[EG_INT_HAS_BASE + lr] <> 0 && eg.[EG_INT_VAL_BASE + lr] = 0 then
+                        egUnion eg resId rId
+                    elif eg.[EG_INT_HAS_BASE + rr] <> 0 && eg.[EG_INT_VAL_BASE + rr] = 0 then
+                        egUnion eg resId lId
+                    elif eg.[EG_INT_HAS_BASE + lr] <> 0 && eg.[EG_INT_HAS_BASE + rr] <> 0 then
+                        let lv = eg.[EG_INT_VAL_BASE + lr]
+                        let rv = eg.[EG_INT_VAL_BASE + rr]
+                        if pkAbs lv <= PK_SAFE_SUM && pkAbs rv <= PK_SAFE_SUM then
+                            let sumId = egInternRaw eg EGK_INT (lv + rv) 0 (-1) (-1) (-1) (-1) (-1)
+                            if sumId >= 0 then egUnion eg resId sumId
+                resId
+        elif k = NK_TUPLE then
+            let tStart = ast.[o + 1]
+            let tCnt = ast.[o + 2]
+            if tCnt > 4 then -1
+            else
+                let a0 = if tCnt >= 1 then egInternExpr ex.[tStart] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                let a1 = if tCnt >= 2 then egInternExpr ex.[tStart + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                let a2 = if tCnt >= 3 then egInternExpr ex.[tStart + 2] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                let a3 = if tCnt >= 4 then egInternExpr ex.[tStart + 3] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                egInternRaw eg EGK_TUP 0 tCnt a0 a1 a2 a3 astTag
+        elif k = NK_INDEX then
+            let aId = egInternExpr ast.[o + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            let iId = egInternExpr ast.[o + 2] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            if aId < 0 || iId < 0 then -1
+            else egInternRaw eg EGK_INDEX 0 2 aId iId (-1) (-1) astTag
+        elif k = NK_LENGTH then
+            let aId = egInternExpr ast.[o + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            if aId < 0 then -1
+            else egInternRaw eg EGK_LENGTH 0 1 aId (-1) (-1) (-1) astTag
+        elif k = NK_FIELD then
+            let fk = ast.[o + 4]
+            if fk = 3 && fuel > 0 then
+                let fi = ast.[o + 5]
+                let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                let appId = egInternRaw eg EGK_APP fi 0 (-1) (-1) (-1) (-1) astTag
+                if dn >= 0 then
+                    let retE = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                    if retE >= 0 && pkIsPureExpr retE ast ex sym 0 then
+                        let eArr : int array = Array.zeroCreate 1
+                        let uf = egInternExpr retE eg src tok ast ex sym st eArr eArr 0 (fuel - 1) (depth + 1)
+                        if uf >= 0 then egUnion eg appId uf
+                appId
+            else
+                let bId = egInternExpr ast.[o + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+                let ft = ast.[o + 2]
+                let fh = pkHashSlice src (tokStart tok ft) (tokLen tok ft)
+                if bId < 0 then -1
+                else egInternRaw eg EGK_FIELD fh 1 bId (-1) (-1) (-1) astTag
+        elif k = NK_MATCH then
+            let sId = egInternExpr ast.[o + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            let sTag = egGetCtorTag eg sId
+            if sTag >= 0 then
+                let cNode = egGetCtorNode eg sId
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                let mutable matchedId = -1
+                let mutable ai = 0
+                while ai < aCnt && matchedId < 0 do
+                    let armN = ex.[aStart + ai]
+                    let patN = ast.[armN * 8 + 1]
+                    let bodyN = ast.[armN * 8 + 3]
+                    let pTag = egPatCtorTag patN src tok ast sym st
+                    if pTag = sTag then
+                        let nSubH : int array = Array.zeroCreate 16
+                        let nSubEg : int array = Array.zeroCreate 16
+                        let mutable nSc = 0
+                        let mutable si = 0
+                        while si < subCnt && nSc < 12 do
+                            nSubH.[nSc] <- subH.[si]
+                            nSubEg.[nSc] <- subEg.[si]
+                            nSc <- nSc + 1
+                            si <- si + 1
+                        if ast.[patN * 8] = NK_PAT_CTOR && cNode >= 0 then
+                            let psStart = ast.[patN * 8 + 2]
+                            let psCnt = ast.[patN * 8 + 3]
+                            let cAr = eg.[EG_ARITY_BASE + cNode]
+                            let mutable pi = 0
+                            while pi < psCnt && pi < cAr && nSc < 16 do
+                                let sp = ex.[psStart + pi]
+                                if ast.[sp * 8] = NK_PAT_VAR && ast.[sp * 8 + 4] = 0 then
+                                    let pnt = ast.[sp * 8 + 1]
+                                    let pvh = pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                                    let cArg =
+                                        if pi = 0 then eg.[EG_ARG0_BASE + cNode]
+                                        elif pi = 1 then eg.[EG_ARG1_BASE + cNode]
+                                        elif pi = 2 then eg.[EG_ARG2_BASE + cNode]
+                                        else eg.[EG_ARG3_BASE + cNode]
+                                    nSubH.[nSc] <- pvh
+                                    nSubEg.[nSc] <- cArg
+                                    nSc <- nSc + 1
+                                pi <- pi + 1
+                        matchedId <- egInternExpr bodyN eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1)
+                    elif ast.[patN * 8] = NK_PAT_WILD || (ast.[patN * 8] = NK_PAT_VAR && ast.[patN * 8 + 4] = 0) then
+                        let nSubH : int array = Array.zeroCreate 16
+                        let nSubEg : int array = Array.zeroCreate 16
+                        let mutable nSc = 0
+                        let mutable si = 0
+                        while si < subCnt && nSc < 15 do
+                            nSubH.[nSc] <- subH.[si]
+                            nSubEg.[nSc] <- subEg.[si]
+                            nSc <- nSc + 1
+                            si <- si + 1
+                        if ast.[patN * 8] = NK_PAT_VAR then
+                            let pnt = ast.[patN * 8 + 1]
+                            nSubH.[nSc] <- pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                            nSubEg.[nSc] <- sId
+                            nSc <- nSc + 1
+                        matchedId <- egInternExpr bodyN eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1)
+                    ai <- ai + 1
+                matchedId
+            else -1
+        elif k = NK_CALL then
+            let ck = ast.[o + 4]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if ck = CK_CTOR_DU || ck = CK_CTOR_SOME || ck = CK_CTOR_OK || ck = CK_CTOR_ERR then
+                let cTag =
+                    if ck = CK_CTOR_DU then ast.[o + 5]
+                    elif ck = CK_CTOR_SOME then 10001
+                    elif ck = CK_CTOR_OK then 10002
+                    else 10003
+                // Unpack multi-arg DU constructor tuple argument `Cons (h, t)` -> arity 2!
+                let mutable effStart = aStart
+                let mutable effCnt = aCnt
+                if ck = CK_CTOR_DU && aCnt = 1 && ast.[ex.[aStart] * 8] = NK_TUPLE then
+                    effStart <- ast.[ex.[aStart] * 8 + 1]
+                    effCnt <- ast.[ex.[aStart] * 8 + 2]
+                if effCnt > 4 then -1
+                else
+                    let n0 = if effCnt >= 1 then egInternExpr ex.[effStart] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                    let n1 = if effCnt >= 2 then egInternExpr ex.[effStart + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                    let n2 = if effCnt >= 3 then egInternExpr ex.[effStart + 2] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                    let n3 = if effCnt >= 4 then egInternExpr ex.[effStart + 3] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                    if (effCnt >= 1 && n0 < 0) || (effCnt >= 2 && n1 < 0) || (effCnt >= 3 && n2 < 0) || (effCnt >= 4 && n3 < 0) then -1
+                    else egInternRaw eg EGK_CTOR cTag effCnt n0 n1 n2 n3 astTag
+            elif ck = CK_USER && aCnt <= 4 then
+                let fi = ast.[o + 5]
+                let n0 = if aCnt >= 1 then egInternExpr ex.[aStart] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                let n1 = if aCnt >= 2 then egInternExpr ex.[aStart + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                let n2 = if aCnt >= 3 then egInternExpr ex.[aStart + 2] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                let n3 = if aCnt >= 4 then egInternExpr ex.[aStart + 3] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1
+                if (aCnt >= 1 && n0 < 0) || (aCnt >= 2 && n1 < 0) || (aCnt >= 3 && n2 < 0) || (aCnt >= 4 && n3 < 0) then -1
+                else
+                    let appId = egInternRaw eg EGK_APP fi aCnt n0 n1 n2 n3 astTag
+                    // Acyclic fuel-bounded symbolic ADT beta-reduction & pure non-recursive unfolding
+                    if appId >= 0 && fuel > 0 then
+                        let fo = SYM_FN_BASE + fi * 8
+                        let flags = sym.[fo + 6]
+                        let dn = sym.[fo + 2]
+                        let pStart = sym.[fo + 3]
+                        let pCnt = sym.[fo + 4]
+                        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && ast.[dn * 8] = NK_DECL_FN && pCnt = aCnt then
+                            let bodyN = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                            if bodyN >= 0 && pkIsPureExpr bodyN ast ex sym 0 then
+                                let isMatchBody = ast.[bodyN * 8] = NK_MATCH
+                                let isNonRec = (flags &&& 4) = 0
+                                if isMatchBody || isNonRec then
+                                    let calH : int array = Array.zeroCreate 8
+                                    let calEg : int array = Array.zeroCreate 8
+                                    let mutable pi = 0
+                                    while pi < pCnt do
+                                        let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                                        calH.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                                        calEg.[pi] <-
+                                            if pi = 0 then n0
+                                            elif pi = 1 then n1
+                                            elif pi = 2 then n2
+                                            else n3
+                                        pi <- pi + 1
+                                    let ufId = egInternExpr bodyN eg src tok ast ex sym st calH calEg pCnt (fuel - 1) (depth + 1)
+                                    if ufId >= 0 then egUnion eg appId ufId
+                    appId
+            else -1
+        else -1
+
+/// Linear combination over canonical e-class roots: resolves `1 + (len t + len ys) = (1 + len t) + len ys`, etc.
+let rec egAccumLinear (nodeId: int) (scale: int) (eg: int array) (vRoot: int array) (vCoeff: int array) (meta: int array) (depth: int) : unit =
+    if meta.[0] = 0 || nodeId < 0 || depth > 16 then
+        meta.[0] <- 0
+    else
+        let r = egFind eg nodeId
+        if eg.[EG_INT_HAS_BASE + r] <> 0 then
+            let v = eg.[EG_INT_VAL_BASE + r]
+            if pkAbs v > PK_SAFE_LIM then meta.[0] <- 0
+            else
+                let ns = meta.[1] + scale * v
+                if pkAbs ns > PK_SAFE_SUM then meta.[0] <- 0
+                else meta.[1] <- ns
+        else
+            // Look for an additive `TK_PLUS`/`TK_MINUS` representative in `r`'s e-class
+            let mutable binNode = -1
+            if eg.[EG_KIND_BASE + nodeId] = EGK_BINOP && (eg.[EG_SYM_BASE + nodeId] = TK_PLUS || eg.[EG_SYM_BASE + nodeId] = TK_MINUS) then
+                binNode <- nodeId
+            else
+                let cnt = eg.[EG_CNT]
+                let mutable ci = 0
+                while ci < cnt && binNode < 0 do
+                    if egFind eg ci = r && eg.[EG_KIND_BASE + ci] = EGK_BINOP && (eg.[EG_SYM_BASE + ci] = TK_PLUS || eg.[EG_SYM_BASE + ci] = TK_MINUS) then
+                        binNode <- ci
+                    ci <- ci + 1
+            if binNode >= 0 then
+                let op = eg.[EG_SYM_BASE + binNode]
+                let a0 = eg.[EG_ARG0_BASE + binNode]
+                let a1 = eg.[EG_ARG1_BASE + binNode]
+                egAccumLinear a0 scale eg vRoot vCoeff meta (depth + 1)
+                if op = TK_PLUS then
+                    egAccumLinear a1 scale eg vRoot vCoeff meta (depth + 1)
+                else
+                    egAccumLinear a1 (0 - scale) eg vRoot vCoeff meta (depth + 1)
+            else
+                let vc = meta.[2]
+                let mutable found = -1
+                let mutable vi = 0
+                while vi < vc && found < 0 do
+                    if vRoot.[vi] = r then found <- vi
+                    vi <- vi + 1
+                if found >= 0 then
+                    let nc = vCoeff.[found] + scale
+                    if pkAbs nc > PK_SAFE_LIM then meta.[0] <- 0
+                    else vCoeff.[found] <- nc
+                elif vc < PK_MAX_TERMS then
+                    vRoot.[vc] <- r
+                    vCoeff.[vc] <- scale
+                    meta.[2] <- vc + 1
+                else
+                    meta.[0] <- 0
+
+let egCheckLinearEq (eg: int array) (n1: int) (n2: int) : bool =
+    let vRoot : int array = Array.zeroCreate PK_MAX_TERMS
+    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+    let meta : int array = Array.zeroCreate 4
+    meta.[0] <- 1
+    meta.[1] <- 0
+    meta.[2] <- 0
+    egAccumLinear n1 1 eg vRoot vCoeff meta 0
+    egAccumLinear n2 (-1) eg vRoot vCoeff meta 0
+    if meta.[0] = 0 || meta.[1] <> 0 then false
+    else
+        let mutable allZero = true
+        let mutable i = 0
+        while i < meta.[2] && allZero do
+            if vCoeff.[i] <> 0 then allZero <- false
+            i <- i + 1
+        allZero
+
+/// Nelson-Oppen T2<->T3 equality check across e-graph congruence, linear sums over e-classes,
+/// constructor congruence, and `tnum`/bit-slice symbolic recovery!
+let rec egCheckEqual (n1: int) (n2: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fCnt: int) (defCnt: int) (depth: int) : int =
+    if eg.[EG_CONTRADICTION] <> 0 then PK_PROVED
+    elif n1 < 0 || n2 < 0 || depth > 8 then PK_UNSETTLED
+    else
+        let r1 = egFind eg n1
+        let r2 = egFind eg n2
+        if r1 = r2 then PK_PROVED
+        else
+            let t1 = eg.[EG_CTOR_TAG_BASE + r1]
+            let t2 = eg.[EG_CTOR_TAG_BASE + r2]
+            let b1 = eg.[EG_BOOL_VAL_BASE + r1]
+            let b2 = eg.[EG_BOOL_VAL_BASE + r2]
+            if t1 >= 0 && t2 >= 0 && t1 <> t2 then PK_REFUTED
+            elif b1 >= 0 && b2 >= 0 && b1 <> b2 then PK_REFUTED
+            elif eg.[EG_INT_HAS_BASE + r1] <> 0 && eg.[EG_INT_HAS_BASE + r2] <> 0 && eg.[EG_INT_VAL_BASE + r1] <> eg.[EG_INT_VAL_BASE + r2] then PK_REFUTED
+            elif egCheckLinearEq eg n1 n2 then
+                egUnion eg n1 n2
+                PK_PROVED
+            elif t1 >= 0 && t1 = t2 then
+                let cN1 = eg.[EG_CTOR_NODE_BASE + r1]
+                let cN2 = eg.[EG_CTOR_NODE_BASE + r2]
+                let ar1 = if cN1 >= 0 then eg.[EG_ARITY_BASE + cN1] else -1
+                let ar2 = if cN2 >= 0 then eg.[EG_ARITY_BASE + cN2] else -2
+                if ar1 >= 0 && ar1 = ar2 then
+                    let mutable allEq = true
+                    let mutable anyRef = false
+                    let mutable ci = 0
+                    while ci < ar1 && allEq && not anyRef do
+                        let ch1 =
+                            if ci = 0 then eg.[EG_ARG0_BASE + cN1]
+                            elif ci = 1 then eg.[EG_ARG1_BASE + cN1]
+                            elif ci = 2 then eg.[EG_ARG2_BASE + cN1]
+                            else eg.[EG_ARG3_BASE + cN1]
+                        let ch2 =
+                            if ci = 0 then eg.[EG_ARG0_BASE + cN2]
+                            elif ci = 1 then eg.[EG_ARG1_BASE + cN2]
+                            elif ci = 2 then eg.[EG_ARG2_BASE + cN2]
+                            else eg.[EG_ARG3_BASE + cN2]
+                        let cv = egCheckEqual ch1 ch2 eg src tok ast ex sym st fEnv fCnt defCnt (depth + 1)
+                        if cv = PK_REFUTED then anyRef <- true
+                        elif cv <> PK_PROVED then allEq <- false
+                        ci <- ci + 1
+                    if anyRef then PK_REFUTED
+                    elif allEq then
+                        egUnion eg n1 n2
+                        PK_PROVED
+                    else PK_UNSETTLED
+                else PK_UNSETTLED
+            else
+                // T2<->T3 Nelson-Oppen bit-slice recovery (`(encodeFrame tag payload) &&& 255 = tag`)
+                let ast1 = eg.[EG_AST_BASE + n1]
+                let ast2 = eg.[EG_AST_BASE + n2]
+                if ast1 >= 0 && ast2 >= 0 then
+                    let eArr : int array = Array.zeroCreate 1
+                    let lvh = pkBvSliceVarHash ast1 (-1) 0 src tok ast ex sym st fEnv fCnt defCnt eArr eArr 0 0
+                    let rvh = pkBvSliceVarHash ast2 (-1) 0 src tok ast ex sym st fEnv fCnt defCnt eArr eArr 0 0
+                    if (lvh <> 0 && lvh <> -1 && lvh = rvh) || (lvh = -1 && rvh = -1) then
+                        egUnion eg n1 n2
+                        PK_PROVED
+                    else PK_UNSETTLED
+                else PK_UNSETTLED
+
+/// Assume a boolean AST predicate in the e-graph (with Sole Non-False Arm Inversion on `NK_MATCH`!).
+let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subH: int array) (subEg: int array) (subCnt: int) (fuel: int) (depth: int) : unit =
+    if nid < 0 || depth > 20 || eg.[EG_CONTRADICTION] <> 0 then ()
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BOOL then
+            let bVal = ast.[o + 1] <> 0
+            if bVal <> truth then
+                egTrailWrite eg EG_CONTRADICTION 1
+        elif k = NK_UNARY && ast.[o + 1] = TK_NOT then
+            egAssumeBoolExpr ast.[o + 2] (not truth) eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lN = ast.[o + 2]
+            let rN = ast.[o + 3]
+            if op = TK_AND && truth then
+                egAssumeBoolExpr lN true eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+                egAssumeBoolExpr rN true eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            elif op = TK_OR && not truth then
+                egAssumeBoolExpr lN false eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+                egAssumeBoolExpr rN false eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+            elif (op = TK_EQ && truth) || (op = TK_NEQ && not truth) then
+                let ln = egInternExpr lN eg src tok ast ex sym st subH subEg subCnt 4 0
+                let rn = egInternExpr rN eg src tok ast ex sym st subH subEg subCnt 4 0
+                if ln >= 0 && rn >= 0 then egUnion eg ln rn
+            elif (op = TK_EQ && not truth) || (op = TK_NEQ && truth) then
+                let ln = egInternExpr lN eg src tok ast ex sym st subH subEg subCnt 4 0
+                let rn = egInternExpr rN eg src tok ast ex sym st subH subEg subCnt 4 0
+                if ln >= 0 && rn >= 0 && egFind eg ln = egFind eg rn then
+                    egTrailWrite eg EG_CONTRADICTION 1
+        elif k = NK_MATCH then
+            let sId = egInternExpr ast.[o + 1] eg src tok ast ex sym st subH subEg subCnt 4 0
+            let sTag = egGetCtorTag eg sId
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if sTag >= 0 then
+                let cNode = egGetCtorNode eg sId
+                let mutable matched = false
+                let mutable ai = 0
+                while ai < aCnt && not matched do
+                    let armN = ex.[aStart + ai]
+                    let patN = ast.[armN * 8 + 1]
+                    let bodyN = ast.[armN * 8 + 3]
+                    let pTag = egPatCtorTag patN src tok ast sym st
+                    if pTag = sTag then
+                        matched <- true
+                        let nSubH : int array = Array.zeroCreate 16
+                        let nSubEg : int array = Array.zeroCreate 16
+                        let mutable nSc = 0
+                        let mutable si = 0
+                        while si < subCnt && nSc < 12 do
+                            nSubH.[nSc] <- subH.[si]
+                            nSubEg.[nSc] <- subEg.[si]
+                            nSc <- nSc + 1
+                            si <- si + 1
+                        if ast.[patN * 8] = NK_PAT_CTOR && cNode >= 0 then
+                            let psStart = ast.[patN * 8 + 2]
+                            let psCnt = ast.[patN * 8 + 3]
+                            let cAr = eg.[EG_ARITY_BASE + cNode]
+                            let mutable pi = 0
+                            while pi < psCnt && pi < cAr && nSc < 16 do
+                                let sp = ex.[psStart + pi]
+                                if ast.[sp * 8] = NK_PAT_VAR && ast.[sp * 8 + 4] = 0 then
+                                    let pnt = ast.[sp * 8 + 1]
+                                    let pvh = pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                                    let cArg =
+                                        if pi = 0 then eg.[EG_ARG0_BASE + cNode]
+                                        elif pi = 1 then eg.[EG_ARG1_BASE + cNode]
+                                        elif pi = 2 then eg.[EG_ARG2_BASE + cNode]
+                                        else eg.[EG_ARG3_BASE + cNode]
+                                    nSubH.[nSc] <- pvh
+                                    nSubEg.[nSc] <- cArg
+                                    nSc <- nSc + 1
+                                pi <- pi + 1
+                        egAssumeBoolExpr bodyN truth eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1)
+                    elif ast.[patN * 8] = NK_PAT_WILD || (ast.[patN * 8] = NK_PAT_VAR && ast.[patN * 8 + 4] = 0) then
+                        matched <- true
+                        let nSubH : int array = Array.zeroCreate 16
+                        let nSubEg : int array = Array.zeroCreate 16
+                        let mutable nSc = 0
+                        let mutable si = 0
+                        while si < subCnt && nSc < 15 do
+                            nSubH.[nSc] <- subH.[si]
+                            nSubEg.[nSc] <- subEg.[si]
+                            nSc <- nSc + 1
+                            si <- si + 1
+                        if ast.[patN * 8] = NK_PAT_VAR then
+                            let pnt = ast.[patN * 8 + 1]
+                            nSubH.[nSc] <- pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                            nSubEg.[nSc] <- sId
+                            nSc <- nSc + 1
+                        egAssumeBoolExpr bodyN truth eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1)
+                    ai <- ai + 1
+            elif truth && sId >= 0 then
+                // Sole Non-False Arm Inversion Rule: if every arm except 1 has body `false`,
+                // then `scrut` MUST equal that sole surviving arm's constructor pattern!
+                let mutable liveCnt = 0
+                let mutable liveIdx = -1
+                let mutable ai = 0
+                while ai < aCnt do
+                    let armN = ex.[aStart + ai]
+                    let bodyN = ast.[armN * 8 + 3]
+                    let isLitFalse = bodyN >= 0 && ast.[bodyN * 8] = NK_BOOL && ast.[bodyN * 8 + 1] = 0
+                    if not isLitFalse then
+                        liveCnt <- liveCnt + 1
+                        liveIdx <- ai
+                    ai <- ai + 1
+                if liveCnt = 0 then
+                    egTrailWrite eg EG_CONTRADICTION 1
+                elif liveCnt = 1 && liveIdx >= 0 then
+                    let armN = ex.[aStart + liveIdx]
+                    let patN = ast.[armN * 8 + 1]
+                    let bodyN = ast.[armN * 8 + 3]
+                    let pTag = egPatCtorTag patN src tok ast sym st
+                    if pTag >= 0 then
+                        let nSubH : int array = Array.zeroCreate 16
+                        let nSubEg : int array = Array.zeroCreate 16
+                        let mutable nSc = 0
+                        let mutable si = 0
+                        while si < subCnt && nSc < 12 do
+                            nSubH.[nSc] <- subH.[si]
+                            nSubEg.[nSc] <- subEg.[si]
+                            nSc <- nSc + 1
+                            si <- si + 1
+                        let mutable c0 = -1
+                        let mutable c1 = -1
+                        let mutable c2 = -1
+                        let mutable c3 = -1
+                        let mutable ar = 0
+                        if ast.[patN * 8] = NK_PAT_CTOR then
+                            let psStart = ast.[patN * 8 + 2]
+                            let psCnt = ast.[patN * 8 + 3]
+                            if psCnt <= 4 then
+                                ar <- psCnt
+                                let mutable pi = 0
+                                while pi < psCnt do
+                                    let sk = egFreshSkolem eg
+                                    if pi = 0 then c0 <- sk
+                                    elif pi = 1 then c1 <- sk
+                                    elif pi = 2 then c2 <- sk
+                                    else c3 <- sk
+                                    let sp = ex.[psStart + pi]
+                                    if ast.[sp * 8] = NK_PAT_VAR && ast.[sp * 8 + 4] = 0 && nSc < 16 then
+                                        let pnt = ast.[sp * 8 + 1]
+                                        nSubH.[nSc] <- pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                                        nSubEg.[nSc] <- sk
+                                        nSc <- nSc + 1
+                                    pi <- pi + 1
+                        let patId = egInternRaw eg EGK_CTOR pTag ar c0 c1 c2 c3 (-1)
+                        if patId >= 0 then
+                            egUnion eg sId patId
+                            egAssumeBoolExpr bodyN true eg src tok ast ex sym st nSubH nSubEg nSc fuel (depth + 1)
+        elif k = NK_CALL && ast.[o + 4] = CK_USER && ast.[o + 3] <= 4 then
+            let fi = ast.[o + 5]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let n0 = if aCnt >= 1 then egInternExpr ex.[aStart] eg src tok ast ex sym st subH subEg subCnt 4 0 else -1
+            let n1 = if aCnt >= 2 then egInternExpr ex.[aStart + 1] eg src tok ast ex sym st subH subEg subCnt 4 0 else -1
+            let n2 = if aCnt >= 3 then egInternExpr ex.[aStart + 2] eg src tok ast ex sym st subH subEg subCnt 4 0 else -1
+            let n3 = if aCnt >= 4 then egInternExpr ex.[aStart + 3] eg src tok ast ex sym st subH subEg subCnt 4 0 else -1
+            let appId = egInternRaw eg EGK_APP fi aCnt n0 n1 n2 n3 (-1)
+            let bId = egInternRaw eg EGK_BOOL (if truth then 1 else 0) 0 (-1) (-1) (-1) (-1) (-1)
+            if appId >= 0 && bId >= 0 then
+                egUnion eg appId bId
+                egAddBoolHyp eg appId
+                if fuel > 0 then
+                    let fo = SYM_FN_BASE + fi * 8
+                    let flags = sym.[fo + 6]
+                    let dn = sym.[fo + 2]
+                    let pStart = sym.[fo + 3]
+                    let pCnt = sym.[fo + 4]
+                    if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && ast.[dn * 8] = NK_DECL_FN && pCnt = aCnt then
+                        let bodyN = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                        if bodyN >= 0 && pkIsPureExpr bodyN ast ex sym 0 then
+                            let calH : int array = Array.zeroCreate 8
+                            let calEg : int array = Array.zeroCreate 8
+                            let mutable pi = 0
+                            while pi < pCnt do
+                                let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                                calH.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                                calEg.[pi] <-
+                                    if pi = 0 then n0
+                                    elif pi = 1 then n1
+                                    elif pi = 2 then n2
+                                    else n3
+                                pi <- pi + 1
+                            if ast.[bodyN * 8] = NK_MATCH then
+                                let sN = ast.[bodyN * 8 + 1]
+                                let sId = egInternExpr sN eg src tok ast ex sym st calH calEg pCnt 0 0
+                                if egGetCtorTag eg sId >= 0 then
+                                    egAssumeBoolExpr bodyN truth eg src tok ast ex sym st calH calEg pCnt (fuel - 1) (depth + 1)
+                            elif (flags &&& 4) = 0 then
+                                egAssumeBoolExpr bodyN truth eg src tok ast ex sym st calH calEg pCnt (fuel - 1) (depth + 1)
+
+/// Re-evaluate active boolean `CK_USER` hypotheses (`validDeriv d1 e v1`, etc.) whenever a new constructor is learned!
+let egPropagateBoolHyps (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let mutable pass = 0
+    while pass < 3 && eg.[EG_CONTRADICTION] = 0 do
+        let snapCnt = eg.[EG_HYP_CNT]
+        let mutable hi = 0
+        while hi < snapCnt && eg.[EG_CONTRADICTION] = 0 do
+            let hNode = eg.[EG_HYP_BASE + hi]
+            let bv = egGetBoolVal eg hNode
+            if hNode >= 0 && bv >= 0 && eg.[EG_KIND_BASE + hNode] = EGK_APP then
+                let fi = eg.[EG_SYM_BASE + hNode]
+                let ar = eg.[EG_ARITY_BASE + hNode]
+                let fo = SYM_FN_BASE + fi * 8
+                let flags = sym.[fo + 6]
+                let dn = sym.[fo + 2]
+                let pStart = sym.[fo + 3]
+                let pCnt = sym.[fo + 4]
+                if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && ast.[dn * 8] = NK_DECL_FN && pCnt = ar then
+                    let bodyN = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                    if bodyN >= 0 && ast.[bodyN * 8] = NK_MATCH && pkIsPureExpr bodyN ast ex sym 0 then
+                        let calH : int array = Array.zeroCreate 8
+                        let calEg : int array = Array.zeroCreate 8
+                        let mutable pi = 0
+                        while pi < pCnt do
+                            let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                            calH.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                            calEg.[pi] <-
+                                if pi = 0 then eg.[EG_ARG0_BASE + hNode]
+                                elif pi = 1 then eg.[EG_ARG1_BASE + hNode]
+                                elif pi = 2 then eg.[EG_ARG2_BASE + hNode]
+                                else eg.[EG_ARG3_BASE + hNode]
+                            pi <- pi + 1
+                        let sId = egInternExpr ast.[bodyN * 8 + 1] eg src tok ast ex sym st calH calEg pCnt 0 0
+                        if egGetCtorTag eg sId >= 0 then
+                            egAssumeBoolExpr bodyN (bv <> 0) eg src tok ast ex sym st calH calEg pCnt 2 0
+            hi <- hi + 1
+        pass <- pass + 1
+
+/// Intern a `match` arm pattern `patN` and assert `scrut == pat` in the e-graph, then propagate active boolean hypotheses!
+let rec egInternPat (patN: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    if patN < 0 || depth > 8 then -1
+    else
+        let po = patN * 8
+        let pk = ast.[po]
+        if pk = NK_PAT_WILD then
+            egFreshSkolem eg
+        elif pk = NK_PAT_INT then
+            let v = parseIntVal src tok ast.[po + 1]
+            let vv = if ast.[po + 2] <> 0 then 0 - v else v
+            egInternRaw eg EGK_INT vv 0 (-1) (-1) (-1) (-1) (-1)
+        elif pk = NK_PAT_BOOL then
+            egInternRaw eg EGK_BOOL ast.[po + 1] 0 (-1) (-1) (-1) (-1) (-1)
+        elif pk = NK_PAT_VAR then
+            let pTag = egPatCtorTag patN src tok ast sym st
+            if pTag >= 0 then
+                egInternRaw eg EGK_CTOR pTag 0 (-1) (-1) (-1) (-1) (-1)
+            else
+                let nt = ast.[po + 1]
+                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                egInternRaw eg EGK_VAR vh 0 (-1) (-1) (-1) (-1) (-1)
+        elif pk = NK_PAT_CTOR then
+            let pTag = egPatCtorTag patN src tok ast sym st
+            if pTag < 0 then -1
+            else
+                let sStart = ast.[po + 2]
+                let sCnt = ast.[po + 3]
+                if sCnt > 4 then -1
+                else
+                    let a0 = if sCnt >= 1 then egInternPat ex.[sStart] eg src tok ast ex sym st (depth + 1) else -1
+                    let a1 = if sCnt >= 2 then egInternPat ex.[sStart + 1] eg src tok ast ex sym st (depth + 1) else -1
+                    let a2 = if sCnt >= 3 then egInternPat ex.[sStart + 2] eg src tok ast ex sym st (depth + 1) else -1
+                    let a3 = if sCnt >= 4 then egInternPat ex.[sStart + 3] eg src tok ast ex sym st (depth + 1) else -1
+                    egInternRaw eg EGK_CTOR pTag sCnt a0 a1 a2 a3 (-1)
+        else -1
+
+let egAssertMatchPat (scrutN: int) (patN: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let eArr : int array = Array.zeroCreate 1
+    let sId = egInternExpr scrutN eg src tok ast ex sym st eArr eArr 0 4 0
+    let pId = egInternPat patN eg src tok ast ex sym st 0
+    if sId >= 0 && pId >= 0 then
+        egUnion eg sId pId
+        egPropagateBoolHyps eg src tok ast ex sym st
