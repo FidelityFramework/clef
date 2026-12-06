@@ -1,0 +1,1847 @@
+module ClefCompiler.TypeChecker
+open ClefCompiler.Core
+open ClefCompiler.Lexer
+open ClefCompiler.Parser
+
+// =========================================================================
+// 6. Phase 3: Literal Decoding, Symbol Tables & Type Checking
+// =========================================================================
+
+let decodeEscape (c: int) : int =
+    if c = 110 then 10
+    elif c = 114 then 13
+    elif c = 116 then 9
+    elif c = 48 then 0
+    elif c = 92 then 92
+    elif c = 34 then 34
+    elif c = 39 then 39
+    else c
+
+let parseIntVal (src: int array) (tok: int array) (ti: int) : int =
+    let s = tokStart tok ti
+    let l = tokLen tok ti
+    if l <= 0 then 0
+    elif src.[s] = 39 then
+        if l >= 3 && src.[s + 1] = 92 then decodeEscape src.[s + 2]
+        elif l >= 2 then src.[s + 1]
+        else 0
+    else
+        let endIdx = s + l
+        let mutable i = s
+        let mutable rad = 10
+        if endIdx - i >= 2 && src.[i] = 48 && (src.[i + 1] = 120 || src.[i + 1] = 88) then
+            rad <- 16
+            i <- i + 2
+        let mutable acc = 0
+        while i < endIdx do
+            let c = src.[i]
+            if c <> 95 then
+                let d =
+                    if c >= 48 && c <= 57 then c - 48
+                    elif c >= 97 && c <= 102 then c - 97 + 10
+                    elif c >= 65 && c <= 70 then c - 65 + 10
+                    else 0
+                acc <- acc * rad + d
+            i <- i + 1
+        acc
+
+let hashSlice (buf: int array) (off: int) (len: int) (seed: int) : int =
+    let mutable h = (2166136261 ^^^ seed) * 16777619
+    let mutable i = 0
+    while i < len do
+        h <- (h ^^^ (buf.[off + i] &&& 255)) * 16777619
+        i <- i + 1
+    if h < 0 then 0 - h else h
+
+let clearSymHashTables (sym: int array) : unit =
+    if sym.[SYM_HASH_DIRTY] <> 0 then
+        let mutable i = SYM_HASH_CONST_BASE
+        while i <= SYM_HASH_DIRTY do
+            sym.[i] <- 0
+            i <- i + 1
+
+let internStringTok (src: int array) (tok: int array) (sym: int array) (strBuf: int array) (st: int array) (ti: int) : int =
+    let s = tokStart tok ti
+    let l = tokLen tok ti
+    let rawOff = st.[ST_STR_BYTES]
+    let mutable outLen = 0
+    let mutable i = s + 1
+    let stop = s + l - 1
+    while i < stop do
+        if src.[i] = 92 && i + 1 < stop then
+            strBuf.[rawOff + outLen] <- decodeEscape src.[i + 1]
+            outLen <- outLen + 1
+            i <- i + 2
+        else
+            strBuf.[rawOff + outLen] <- src.[i]
+            outLen <- outLen + 1
+            i <- i + 1
+    let mutable slot = (hashSlice strBuf rawOff outLen 17) &&& SYM_HASH_STR_MASK
+    let mutable found = -1
+    let mutable emptySlot = -1
+    let mutable probes = 0
+    while probes <= SYM_HASH_STR_MASK && found < 0 && emptySlot < 0 do
+        let ent = sym.[SYM_HASH_STR_BASE + slot]
+        if ent = 0 then
+            emptySlot <- slot
+        else
+            let j = ent - 1
+            let o = SYM_STR_BASE + j * 2
+            if bytesEq strBuf sym.[o] sym.[o + 1] strBuf rawOff outLen then
+                found <- j
+            else
+                slot <- (slot + 1) &&& SYM_HASH_STR_MASK
+                probes <- probes + 1
+    if found >= 0 then
+        found
+    else
+        let cnt = st.[ST_STR_CNT]
+        let o = SYM_STR_BASE + cnt * 2
+        sym.[o] <- rawOff
+        sym.[o + 1] <- outLen
+        st.[ST_STR_CNT] <- cnt + 1
+        st.[ST_STR_BYTES] <- rawOff + outLen
+        if emptySlot >= 0 then
+            sym.[SYM_HASH_STR_BASE + emptySlot] <- cnt + 1
+            sym.[SYM_HASH_DIRTY] <- 1
+        cnt
+
+let reportOblDiag (msg: string) (st: int array) : unit =
+    if st.[ST_SILENT_DIAGS] = 0 then
+        Console.ewriteln msg
+    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+    st.[ST_OBL_ERR_CNT] <- st.[ST_OBL_ERR_CNT] + 1
+    if msg.Length >= 7 then
+        let c5 = int msg.[5]
+        let c6 = int msg.[6]
+        if c5 = 53 && c6 = 48 then st.[ST_LAST_DIAG_KIND] <- 1 // CCS8350
+        elif c5 = 54 && c6 = 48 then st.[ST_LAST_DIAG_KIND] <- 2 // CCS8460
+        elif c5 = 54 && c6 = 49 then st.[ST_LAST_DIAG_KIND] <- 3 // CCS8461
+
+let noteBoxNeed (ty: int) (st: int array) : unit =
+    if ty = TY_STR then
+        st.[ST_USE_BOX_REF] <- 1
+    elif ty = TY_INT_ARR || ty = TY_STR_ARR || (ty >= TY_REC_BASE && ty < TY_FN_BASE) then
+        st.[ST_USE_BOX_I64REF] <- 1
+
+let insertConstHash (src: int array) (sym: int array) (ci: int) (ns: int) (nl: int) : unit =
+    let mutable slot = (hashSlice src ns nl 1) &&& SYM_HASH_CONST_MASK
+    let mutable probes = 0
+    let mutable placed = false
+    while probes <= SYM_HASH_CONST_MASK && not placed do
+        if sym.[SYM_HASH_CONST_BASE + slot] = 0 then
+            sym.[SYM_HASH_CONST_BASE + slot] <- ci + 1
+            sym.[SYM_HASH_DIRTY] <- 1
+            placed <- true
+        else
+            slot <- (slot + 1) &&& SYM_HASH_CONST_MASK
+            probes <- probes + 1
+
+let findConst (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let mutable slot = (hashSlice src ns nl 1) &&& SYM_HASH_CONST_MASK
+    let mutable found = -1
+    let mutable probes = 0
+    let mutable doneScan = false
+    while probes <= SYM_HASH_CONST_MASK && not doneScan do
+        let ent = sym.[SYM_HASH_CONST_BASE + slot]
+        if ent = 0 then
+            doneScan <- true
+        else
+            let i = ent - 1
+            let o = SYM_CONST_BASE + i * 4
+            if bytesEq src sym.[o] sym.[o + 1] src ns nl then
+                found <- i
+                doneScan <- true
+            else
+                slot <- (slot + 1) &&& SYM_HASH_CONST_MASK
+                probes <- probes + 1
+    found
+
+let findMod (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let cnt = st.[ST_MOD_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        let o = SYM_MOD_BASE + i * 6
+        if bytesEq src sym.[o] sym.[o + 1] src ns nl then found <- i
+        i <- i + 1
+    found
+
+let insertFnHash (src: int array) (sym: int array) (fi: int) (ownerTag: int) (ns: int) (nl: int) : unit =
+    let mutable slot = (hashSlice src ns nl (ownerTag + 3)) &&& SYM_HASH_FN_MASK
+    let mutable probes = 0
+    let mutable placed = false
+    while probes <= SYM_HASH_FN_MASK && not placed do
+        if sym.[SYM_HASH_FN_BASE + slot] = 0 then
+            sym.[SYM_HASH_FN_BASE + slot] <- fi + 1
+            sym.[SYM_HASH_DIRTY] <- 1
+            placed <- true
+        else
+            slot <- (slot + 1) &&& SYM_HASH_FN_MASK
+            probes <- probes + 1
+
+let findFnInMod (src: int array) (sym: int array) (st: int array) (modId: int) (ns: int) (nl: int) : int =
+    let wantTag = if modId < 0 then 0 else modId + 1
+    let mutable slot = (hashSlice src ns nl (wantTag + 3)) &&& SYM_HASH_FN_MASK
+    let mutable found = -1
+    let mutable probes = 0
+    let mutable doneScan = false
+    while probes <= SYM_HASH_FN_MASK && not doneScan do
+        let ent = sym.[SYM_HASH_FN_BASE + slot]
+        if ent = 0 then
+            doneScan <- true
+        else
+            let i = ent - 1
+            let o = SYM_FN_BASE + i * 8
+            let flags = sym.[o + 6]
+            let isLam = (flags >>> 3) &&& 1
+            let ownerTag = (flags >>> 16) &&& 4095
+            if isLam = 0 && ownerTag = wantTag && bytesEq src sym.[o] sym.[o + 1] src ns nl then
+                found <- i
+                doneScan <- true
+            else
+                slot <- (slot + 1) &&& SYM_HASH_FN_MASK
+                probes <- probes + 1
+    found
+
+let findFn (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let curMod = st.[ST_CUR_MOD]
+    if curMod >= 0 then
+        let mFi = findFnInMod src sym st curMod ns nl
+        if mFi >= 0 then mFi
+        else findFnInMod src sym st (-1) ns nl
+    else
+        findFnInMod src sym st (-1) ns nl
+
+let insertRecHash (src: int array) (sym: int array) (ri: int) (ns: int) (nl: int) : unit =
+    let mutable slot = (hashSlice src ns nl 5) &&& SYM_HASH_REC_MASK
+    let mutable probes = 0
+    let mutable placed = false
+    while probes <= SYM_HASH_REC_MASK && not placed do
+        if sym.[SYM_HASH_REC_BASE + slot] = 0 then
+            sym.[SYM_HASH_REC_BASE + slot] <- ri + 1
+            sym.[SYM_HASH_DIRTY] <- 1
+            placed <- true
+        else
+            slot <- (slot + 1) &&& SYM_HASH_REC_MASK
+            probes <- probes + 1
+
+let findRecByName (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let mutable slot = (hashSlice src ns nl 5) &&& SYM_HASH_REC_MASK
+    let mutable found = -1
+    let mutable probes = 0
+    let mutable doneScan = false
+    while probes <= SYM_HASH_REC_MASK && not doneScan do
+        let ent = sym.[SYM_HASH_REC_BASE + slot]
+        if ent = 0 then
+            doneScan <- true
+        else
+            let i = ent - 1
+            let o = SYM_REC_BASE + i * 6
+            if bytesEq src sym.[o] sym.[o + 1] src ns nl then
+                found <- i
+                doneScan <- true
+            else
+                slot <- (slot + 1) &&& SYM_HASH_REC_MASK
+                probes <- probes + 1
+    found
+
+let findRecField (src: int array) (sym: int array) (recId: int) (ns: int) (nl: int) : int =
+    let ro = SYM_REC_BASE + recId * 6
+    let fStart = sym.[ro + 2]
+    let fCnt = sym.[ro + 3]
+    let mutable i = 0
+    let mutable found = -1
+    while i < fCnt && found < 0 do
+        let fo = SYM_REC_FLD_BASE + (fStart + i) * 4
+        if bytesEq src sym.[fo] sym.[fo + 1] src ns nl then found <- i
+        i <- i + 1
+    found
+
+let findRecByField (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let cnt = st.[ST_REC_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if findRecField src sym i ns nl >= 0 then found <- i
+        i <- i + 1
+    found
+
+let insertDuHash (src: int array) (sym: int array) (di: int) (ns: int) (nl: int) : unit =
+    let mutable slot = (hashSlice src ns nl 7) &&& SYM_HASH_DU_MASK
+    let mutable probes = 0
+    let mutable placed = false
+    while probes <= SYM_HASH_DU_MASK && not placed do
+        if sym.[SYM_HASH_DU_BASE + slot] = 0 then
+            sym.[SYM_HASH_DU_BASE + slot] <- di + 1
+            sym.[SYM_HASH_DIRTY] <- 1
+            placed <- true
+        else
+            slot <- (slot + 1) &&& SYM_HASH_DU_MASK
+            probes <- probes + 1
+
+let findDuByName (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let mutable slot = (hashSlice src ns nl 7) &&& SYM_HASH_DU_MASK
+    let mutable found = -1
+    let mutable probes = 0
+    let mutable doneScan = false
+    while probes <= SYM_HASH_DU_MASK && not doneScan do
+        let ent = sym.[SYM_HASH_DU_BASE + slot]
+        if ent = 0 then
+            doneScan <- true
+        else
+            let i = ent - 1
+            let o = SYM_DU_BASE + i * 6
+            if bytesEq src sym.[o] sym.[o + 1] src ns nl then
+                found <- i
+                doneScan <- true
+            else
+                slot <- (slot + 1) &&& SYM_HASH_DU_MASK
+                probes <- probes + 1
+    found
+
+let insertDuCaseHash (src: int array) (sym: int array) (ci: int) (ns: int) (nl: int) : unit =
+    let mutable slot = (hashSlice src ns nl 11) &&& SYM_HASH_CASE_MASK
+    let mutable probes = 0
+    let mutable placed = false
+    while probes <= SYM_HASH_CASE_MASK && not placed do
+        if sym.[SYM_HASH_CASE_BASE + slot] = 0 then
+            sym.[SYM_HASH_CASE_BASE + slot] <- ci + 1
+            sym.[SYM_HASH_DIRTY] <- 1
+            placed <- true
+        else
+            slot <- (slot + 1) &&& SYM_HASH_CASE_MASK
+            probes <- probes + 1
+
+let findDuCase (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let mutable slot = (hashSlice src ns nl 11) &&& SYM_HASH_CASE_MASK
+    let mutable found = -1
+    let mutable probes = 0
+    let mutable doneScan = false
+    while probes <= SYM_HASH_CASE_MASK && not doneScan do
+        let ent = sym.[SYM_HASH_CASE_BASE + slot]
+        if ent = 0 then
+            doneScan <- true
+        else
+            let i = ent - 1
+            let o = SYM_DU_CASE_BASE + i * 8
+            if bytesEq src sym.[o] sym.[o + 1] src ns nl then
+                found <- i
+                doneScan <- true
+            else
+                slot <- (slot + 1) &&& SYM_HASH_CASE_MASK
+                probes <- probes + 1
+    found
+
+let internOptType (sym: int array) (st: int array) (elemTy: int) : int =
+    let et = if elemTy = TY_UNKNOWN then TY_INT else elemTy
+    noteBoxNeed et st
+    let cnt = st.[ST_OPT_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if sym.[SYM_OPT_BASE + i] = et then found <- i
+        i <- i + 1
+    if found >= 0 then
+        TY_OPT_BASE + found
+    else
+        sym.[SYM_OPT_BASE + cnt] <- et
+        st.[ST_OPT_CNT] <- cnt + 1
+        TY_OPT_BASE + cnt
+
+let internResType (sym: int array) (st: int array) (okTy: int) (errTy: int) : int =
+    let ot = if okTy = TY_UNKNOWN then TY_INT else okTy
+    let et = if errTy = TY_UNKNOWN then TY_INT else errTy
+    noteBoxNeed ot st
+    noteBoxNeed et st
+    let cnt = st.[ST_RES_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        let o = SYM_RES_BASE + i * 2
+        if sym.[o] = ot && sym.[o + 1] = et then found <- i
+        i <- i + 1
+    if found >= 0 then
+        TY_RES_BASE + found
+    else
+        let o = SYM_RES_BASE + cnt * 2
+        sym.[o] <- ot
+        sym.[o + 1] <- et
+        st.[ST_RES_CNT] <- cnt + 1
+        TY_RES_BASE + cnt
+
+let internTupType (sym: int array) (st: int array) (arity: int) (t0: int) (t1: int) (t2: int) (t3: int) : int =
+    noteBoxNeed t0 st
+    if arity >= 2 then noteBoxNeed t1 st
+    if arity >= 3 then noteBoxNeed t2 st
+    if arity >= 4 then noteBoxNeed t3 st
+    let cnt = st.[ST_TUP_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        let o = SYM_TUP_BASE + i * 8
+        if sym.[o] = arity && sym.[o + 1] = t0 && (arity < 2 || sym.[o + 2] = t1) && (arity < 3 || sym.[o + 3] = t2) && (arity < 4 || sym.[o + 4] = t3) then
+            found <- i
+        i <- i + 1
+    if found >= 0 then
+        TY_TUP_BASE + found
+    else
+        let o = SYM_TUP_BASE + cnt * 8
+        sym.[o] <- arity
+        sym.[o + 1] <- t0
+        sym.[o + 2] <- t1
+        sym.[o + 3] <- t2
+        sym.[o + 4] <- t3
+        sym.[o + 5] <- TY_UNKNOWN
+        sym.[o + 6] <- TY_UNKNOWN
+        sym.[o + 7] <- TY_UNKNOWN
+        st.[ST_TUP_CNT] <- cnt + 1
+        TY_TUP_BASE + cnt
+
+let internFnSig (sym: int array) (st: int array) (pCnt: int) (retTy: int) (p0: int) (p1: int) (p2: int) (p3: int) : int =
+    let rt = if retTy = TY_UNKNOWN then TY_INT else retTy
+    let cnt = st.[ST_FNSIG_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        let o = SYM_FNSIG_BASE + i * 8
+        if sym.[o] = pCnt && sym.[o + 1] = rt && (pCnt < 1 || sym.[o + 3] = p0) && (pCnt < 2 || sym.[o + 4] = p1) && (pCnt < 3 || sym.[o + 5] = p2) && (pCnt < 4 || sym.[o + 6] = p3) then
+            found <- i
+        i <- i + 1
+    if found >= 0 then
+        TY_FN_BASE + found
+    else
+        let o = SYM_FNSIG_BASE + cnt * 8
+        sym.[o] <- pCnt
+        sym.[o + 1] <- rt
+        sym.[o + 2] <- 0
+        sym.[o + 3] <- p0
+        sym.[o + 4] <- p1
+        sym.[o + 5] <- p2
+        sym.[o + 6] <- p3
+        sym.[o + 7] <- TY_UNKNOWN
+        st.[ST_FNSIG_CNT] <- cnt + 1
+        TY_FN_BASE + cnt
+
+let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    if tnid < 0 then
+        if tnid = -2 then TY_UNIT
+        else TY_UNKNOWN
+    else
+        let o = tnid * 8
+        let k = ast.[o]
+        if k = NK_TY_NAMED then
+            let nt = ast.[o + 1]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if tokEqLit src tok nt "int" then TY_INT
+            elif tokEqLit src tok nt "bool" then TY_BOOL
+            elif tokEqLit src tok nt "unit" then TY_UNIT
+            elif tokEqLit src tok nt "char" then TY_CHAR
+            elif tokEqLit src tok nt "string" then TY_STR
+            elif tokEqLit src tok nt "Option" && aCnt >= 1 then
+                let et = resolveTypeNode ex.[aStart] src tok ast ex sym st
+                internOptType sym st et
+            elif tokEqLit src tok nt "Result" && aCnt >= 2 then
+                let ot = resolveTypeNode ex.[aStart] src tok ast ex sym st
+                let et = resolveTypeNode ex.[aStart + 1] src tok ast ex sym st
+                internResType sym st ot et
+            elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac") && aCnt >= 1 then
+                resolveTypeNode ex.[aStart] src tok ast ex sym st
+            else
+                let ri = findRecByName src sym st (tokStart tok nt) (tokLen tok nt)
+                if ri >= 0 then
+                    TY_REC_BASE + ri
+                else
+                    let di = findDuByName src sym st (tokStart tok nt) (tokLen tok nt)
+                    if di >= 0 then
+                        TY_DU_BASE + di
+                    else
+                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        TY_INT
+        elif k = NK_TY_ARR then
+            let inner = resolveTypeNode ast.[o + 1] src tok ast ex sym st
+            if inner = TY_STR then TY_STR_ARR
+            else TY_INT_ARR
+        elif k = NK_TY_OPT then
+            let inner = resolveTypeNode ast.[o + 1] src tok ast ex sym st
+            internOptType sym st inner
+        elif k = NK_TY_TUP then
+            let eStart = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            let t0 = if cnt >= 1 then resolveTypeNode ex.[eStart] src tok ast ex sym st else TY_INT
+            let t1 = if cnt >= 2 then resolveTypeNode ex.[eStart + 1] src tok ast ex sym st else TY_INT
+            let t2 = if cnt >= 3 then resolveTypeNode ex.[eStart + 2] src tok ast ex sym st else TY_INT
+            let t3 = if cnt >= 4 then resolveTypeNode ex.[eStart + 3] src tok ast ex sym st else TY_INT
+            internTupType sym st cnt t0 t1 t2 t3
+        elif k = NK_TY_FN then
+            let pStart = ast.[o + 1]
+            let pCnt = ast.[o + 2]
+            let rTy = resolveTypeNode ast.[o + 3] src tok ast ex sym st
+            let p0 = if pCnt >= 1 then resolveTypeNode ex.[pStart] src tok ast ex sym st else TY_INT
+            let p1 = if pCnt >= 2 then resolveTypeNode ex.[pStart + 1] src tok ast ex sym st else TY_INT
+            let p2 = if pCnt >= 3 then resolveTypeNode ex.[pStart + 2] src tok ast ex sym st else TY_INT
+            let p3 = if pCnt >= 4 then resolveTypeNode ex.[pStart + 3] src tok ast ex sym st else TY_INT
+            internFnSig sym st pCnt rTy p0 p1 p2 p3
+        else
+            TY_INT
+
+let findLocal (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let floor = st.[ST_LOC_FLOOR]
+    let mutable i = st.[ST_LOC_CNT] - 1
+    let mutable found = -1
+    while i >= floor && found < 0 do
+        let o = SYM_LOC_BASE + i * 6
+        if bytesEq src sym.[o] sym.[o + 1] src ns nl then found <- i
+        i <- i - 1
+    found
+
+let pushLocalEx (sym: int array) (st: int array) (ns: int) (nl: int) (ty: int) (slotInfo: int) (cFlags: int) (cVal: int) : unit =
+    let idx = st.[ST_LOC_CNT]
+    st.[ST_LOC_CNT] <- idx + 1
+    let o = SYM_LOC_BASE + idx * 6
+    sym.[o] <- ns
+    sym.[o + 1] <- nl
+    sym.[o + 2] <- ty
+    sym.[o + 3] <- slotInfo
+    sym.[o + 4] <- cFlags
+    sym.[o + 5] <- cVal
+
+let pushLocal (sym: int array) (st: int array) (ns: int) (nl: int) (ty: int) (slotInfo: int) : unit =
+    pushLocalEx sym st ns nl ty slotInfo 0 0
+
+let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
+    if nid < 0 then
+        st.[ST_CONST_EVAL_OK] <- 0
+        0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            st.[ST_CONST_EVAL_OK] <- 1
+            parseIntVal src tok ast.[o + 1]
+        elif k = NK_VAR then
+            let ti = ast.[o + 1]
+            let ns = tokStart tok ti
+            let nl = tokLen tok ti
+            let li = findLocal src sym st ns nl
+            if li >= 0 then
+                let lo = SYM_LOC_BASE + li * 6
+                if sym.[lo + 4] = 1 then
+                    st.[ST_CONST_EVAL_OK] <- 1
+                    sym.[lo + 5]
+                else
+                    st.[ST_CONST_EVAL_OK] <- 0
+                    0
+            else
+                let ci = findConst src sym st ns nl
+                if ci >= 0 then
+                    st.[ST_CONST_EVAL_OK] <- 1
+                    sym.[SYM_CONST_BASE + ci * 4 + 2]
+                else
+                    st.[ST_CONST_EVAL_OK] <- 0
+                    0
+        elif k = NK_UNARY then
+            let op = ast.[o + 1]
+            let v = evalConstInt ast.[o + 2] src tok ast sym st
+            if st.[ST_CONST_EVAL_OK] = 0 then 0
+            elif op = TK_MINUS then -v
+            elif op = TK_BNOT then ~~~v
+            else
+                st.[ST_CONST_EVAL_OK] <- 0
+                0
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lv = evalConstInt ast.[o + 2] src tok ast sym st
+            if st.[ST_CONST_EVAL_OK] = 0 then 0
+            else
+                let rv = evalConstInt ast.[o + 3] src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] = 0 then 0
+                elif op = TK_PLUS then lv + rv
+                elif op = TK_MINUS then lv - rv
+                elif op = TK_STAR then lv * rv
+                elif op = TK_SLASH then
+                    if rv = 0 then
+                        st.[ST_CONST_EVAL_OK] <- 0
+                        0
+                    else lv / rv
+                elif op = TK_MOD then
+                    if rv = 0 then
+                        st.[ST_CONST_EVAL_OK] <- 0
+                        0
+                    else lv % rv
+                elif op = TK_BAND then lv &&& rv
+                elif op = TK_BOR then lv ||| rv
+                elif op = TK_BXOR then lv ^^^ rv
+                elif op = TK_SHL then
+                    if rv < 0 || rv >= 64 then
+                        st.[ST_CONST_EVAL_OK] <- 0
+                        0
+                    else lv <<< rv
+                elif op = TK_SHR then
+                    if rv < 0 || rv >= 64 then
+                        st.[ST_CONST_EVAL_OK] <- 0
+                        0
+                    else lv >>> rv
+                else
+                    st.[ST_CONST_EVAL_OK] <- 0
+                    0
+        else
+            st.[ST_CONST_EVAL_OK] <- 0
+            0
+
+let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: int) : int =
+    if tokEqLit src tok modT "Array" then
+        if tokEqLit src tok memT "zeroCreate" then CK_ARR_ZERO
+        elif tokEqLit src tok memT "blit" then CK_ARR_BLIT
+        elif tokEqLit src tok memT "length" then CK_ARR_LEN
+        elif tokEqLit src tok memT "create" then CK_ARR_CREATE
+        else -1
+    elif tokEqLit src tok modT "Console" then
+        if tokEqLit src tok memT "writeln" then CK_CON_WRITELN
+        elif tokEqLit src tok memT "write" then CK_CON_WRITE
+        elif tokEqLit src tok memT "ewriteln" then CK_CON_EWRITELN
+        elif tokEqLit src tok memT "ewrite" then CK_CON_EWRITE
+        else -1
+    elif tokEqLit src tok modT "Format" then
+        if tokEqLit src tok memT "int" then CK_FMT_INT
+        else -1
+    elif tokEqLit src tok modT "String" then
+        if tokEqLit src tok memT "toBytes" then CK_STR_TOBYTES
+        elif tokEqLit src tok memT "fromBytes" then CK_STR_FROMBYTES
+        elif tokEqLit src tok memT "length" then CK_STR_LEN
+        elif tokEqLit src tok memT "concat2" then CK_STR_CAT2
+        else -1
+    elif tokEqLit src tok modT "Bits" then
+        if tokEqLit src tok memT "shrUnsigned" then CK_BITS_SHR_U
+        elif tokEqLit src tok memT "divUnsigned" then CK_BITS_DIV_U
+        elif tokEqLit src tok memT "remUnsigned" then CK_BITS_REM_U
+        elif tokEqLit src tok memT "ltUnsigned" then CK_BITS_LT_U
+        elif tokEqLit src tok memT "leUnsigned" then CK_BITS_LE_U
+        elif tokEqLit src tok memT "gtUnsigned" then CK_BITS_GT_U
+        elif tokEqLit src tok memT "geUnsigned" then CK_BITS_GE_U
+        else -1
+    elif tokEqLit src tok modT "Option" then
+        if tokEqLit src tok memT "defaultValue" then CK_OPT_DEFAULT
+        elif tokEqLit src tok memT "isSome" then CK_OPT_ISSOME
+        elif tokEqLit src tok memT "isNone" then CK_OPT_ISNONE
+        else -1
+    elif tokEqLit src tok modT "Result" then
+        if tokEqLit src tok memT "isOk" then CK_RES_ISOK
+        elif tokEqLit src tok memT "isError" then CK_RES_ISERR
+        else -1
+    elif tokEqLit src tok modT "NativeDefault" then
+        if tokEqLit src tok memT "zeroed" then CK_NATIVE_ZEROED
+        else -1
+    else -1
+
+let classifyCastName (src: int array) (tok: int array) (t: int) : int =
+    if tokEqLit src tok t "int" then CK_CAST_INT
+    elif tokEqLit src tok t "char" then CK_CAST_CHAR
+    elif tokEqLit src tok t "fst" then CK_FST
+    elif tokEqLit src tok t "snd" then CK_SND
+    else -1
+
+let getFnTypeTag (fi: int) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let fo = SYM_FN_BASE + fi * 8
+    let pStart = sym.[fo + 3]
+    let pCnt = sym.[fo + 4]
+    let retTy = sym.[fo + 5]
+    let p0 = if pCnt >= 1 then ast.[ex.[pStart] * 8 + 6] else TY_INT
+    let p1 = if pCnt >= 2 then ast.[ex.[pStart + 1] * 8 + 6] else TY_INT
+    let p2 = if pCnt >= 3 then ast.[ex.[pStart + 2] * 8 + 6] else TY_INT
+    let p3 = if pCnt >= 4 then ast.[ex.[pStart + 3] * 8 + 6] else TY_INT
+    internFnSig sym st pCnt retTy p0 p1 p2 p3
+
+let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : unit =
+    if pid >= 0 then
+        let o = pid * 8
+        let k = ast.[o]
+        ast.[o + 6] <- scrutTy
+        if k = NK_PAT_WILD then
+            let _ = 0
+            ()
+        elif k = NK_PAT_INT || k = NK_PAT_BOOL then
+            let _ = 0
+            ()
+        elif k = NK_PAT_STR then
+            let sid = internStringTok src tok sym strBuf st ast.[o + 1]
+            ast.[o + 7] <- sid
+            st.[ST_USE_STR_EQ] <- 1
+        elif k = NK_PAT_VAR then
+            let nt = ast.[o + 1]
+            if tokEqLit src tok nt "None" && scrutTy >= TY_OPT_BASE && scrutTy < TY_RES_BASE then
+                ast.[o + 4] <- 1
+                ast.[o + 5] <- 0
+            else
+                let ci = findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                if ci >= 0 && sym.[SYM_DU_CASE_BASE + ci * 8 + 4] = 0 && scrutTy = TY_DU_BASE + sym.[SYM_DU_CASE_BASE + ci * 8 + 2] then
+                    ast.[o + 4] <- 2
+                    ast.[o + 5] <- sym.[SYM_DU_CASE_BASE + ci * 8 + 3]
+                else
+                    ast.[o + 4] <- 0
+                    pushLocal sym st (tokStart tok nt) (tokLen tok nt) scrutTy 0
+        elif k = NK_PAT_TUP then
+            let pStart = ast.[o + 1]
+            let pCnt = ast.[o + 2]
+            if scrutTy >= TY_TUP_BASE && scrutTy < TY_OPT_BASE then
+                let toff = SYM_TUP_BASE + (scrutTy - TY_TUP_BASE) * 8
+                let mutable i = 0
+                while i < pCnt do
+                    let eTy = if i < sym.[toff] then sym.[toff + 1 + i] else TY_INT
+                    checkPattern ex.[pStart + i] eTy src tok ast ex sym strBuf st
+                    i <- i + 1
+            else
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        elif k = NK_PAT_CTOR then
+            let nt = ast.[o + 1]
+            let sStart = ast.[o + 2]
+            let sCnt = ast.[o + 3]
+            if tokEqLit src tok nt "Some" && scrutTy >= TY_OPT_BASE && scrutTy < TY_RES_BASE then
+                ast.[o + 4] <- 1
+                ast.[o + 5] <- 1
+                let elemTy = sym.[SYM_OPT_BASE + (scrutTy - TY_OPT_BASE)]
+                if sCnt >= 1 then
+                    checkPattern ex.[sStart] elemTy src tok ast ex sym strBuf st
+            elif tokEqLit src tok nt "Ok" && scrutTy >= TY_RES_BASE && scrutTy < TY_FN_BASE then
+                ast.[o + 4] <- 2
+                ast.[o + 5] <- 0
+                let okTy = sym.[SYM_RES_BASE + (scrutTy - TY_RES_BASE) * 2]
+                if sCnt >= 1 then
+                    checkPattern ex.[sStart] okTy src tok ast ex sym strBuf st
+            elif tokEqLit src tok nt "Error" && scrutTy >= TY_RES_BASE && scrutTy < TY_FN_BASE then
+                ast.[o + 4] <- 2
+                ast.[o + 5] <- 1
+                let errTy = sym.[SYM_RES_BASE + (scrutTy - TY_RES_BASE) * 2 + 1]
+                if sCnt >= 1 then
+                    checkPattern ex.[sStart] errTy src tok ast ex sym strBuf st
+            else
+                let ci = findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                if ci >= 0 then
+                    let co = SYM_DU_CASE_BASE + ci * 8
+                    ast.[o + 4] <- 3
+                    ast.[o + 5] <- sym.[co + 3]
+                    let payCnt = sym.[co + 4]
+                    let mutable i = 0
+                    while i < sCnt do
+                        let pTy = if i < payCnt && i < 3 then sym.[co + 5 + i] else TY_INT
+                        checkPattern ex.[sStart + i] pTy src tok ast ex sym strBuf st
+                        i <- i + 1
+                else
+                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        elif k = NK_PAT_OR then
+            checkPattern ast.[o + 1] scrutTy src tok ast ex sym strBuf st
+            checkPattern ast.[o + 2] scrutTy src tok ast ex sym strBuf st
+
+let checkStaticArrBounds (arrN: int) (idxN: int) (arrTy: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : unit =
+    let idxVal = evalConstInt idxN src tok ast sym st
+    if st.[ST_CONST_EVAL_OK] <> 0 then
+        if idxVal < 0 then
+            reportOblDiag "CCS8350 [ArrayIndexBounds]: compile-time negative array index" st
+        else
+            let ak = ast.[arrN * 8]
+            if ak = NK_VAR then
+                let ti = ast.[arrN * 8 + 1]
+                let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
+                if li >= 0 then
+                    let lo = SYM_LOC_BASE + li * 6
+                    if sym.[lo + 4] = 2 && idxVal >= sym.[lo + 5] then
+                        reportOblDiag "CCS8350 [ArrayIndexBounds]: compile-time out-of-bounds static array index" st
+            elif ak = NK_STR && arrTy = TY_STR then
+                let sid = ast.[arrN * 8 + 7]
+                let slen = sym.[SYM_STR_BASE + sid * 2 + 1]
+                if idxVal >= slen then
+                    reportOblDiag "CCS8350 [ArrayIndexBounds]: compile-time out-of-bounds string index" st
+
+let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : int =
+    if nid < 0 then TY_UNIT
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        let mutable ty = TY_INT
+        if k = NK_INT then
+            let ti = ast.[o + 1]
+            let tk = tokKind tok ti
+            if tk = TK_CHAR then ty <- TY_CHAR
+            else ty <- TY_INT
+        elif k = NK_BOOL then
+            ty <- TY_BOOL
+        elif k = NK_UNIT then
+            ty <- TY_UNIT
+        elif k = NK_STR then
+            let sid = internStringTok src tok sym strBuf st ast.[o + 1]
+            ast.[o + 7] <- sid
+            ty <- TY_STR
+        elif k = NK_VAR then
+            let ti = ast.[o + 1]
+            let ns = tokStart tok ti
+            let nl = tokLen tok ti
+            let li = findLocal src sym st ns nl
+            if li >= 0 then
+                ast.[o + 4] <- 2
+                ast.[o + 5] <- li
+                ty <- sym.[SYM_LOC_BASE + li * 6 + 2]
+            else
+                let ci = findConst src sym st ns nl
+                if ci >= 0 then
+                    ast.[o + 4] <- 1
+                    ast.[o + 5] <- ci
+                    ty <- sym.[SYM_CONST_BASE + ci * 4 + 3]
+                elif tokEqLit src tok ti "None" then
+                    ast.[o + 4] <- 4
+                    ast.[o + 5] <- 0
+                    if expectedTy >= TY_OPT_BASE && expectedTy < TY_RES_BASE then ty <- expectedTy
+                    else ty <- internOptType sym st TY_INT
+                else
+                    let dci = findDuCase src sym st ns nl
+                    if dci >= 0 && sym.[SYM_DU_CASE_BASE + dci * 8 + 4] = 0 then
+                        ast.[o + 4] <- 5
+                        ast.[o + 5] <- dci
+                        ty <- TY_DU_BASE + sym.[SYM_DU_CASE_BASE + dci * 8 + 2]
+                    else
+                        let fi = findFn src sym st ns nl
+                        if fi >= 0 then
+                            ast.[o + 4] <- 3
+                            ast.[o + 5] <- fi
+                            ty <- getFnTypeTag fi ast ex sym st
+                        else
+                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            ty <- TY_INT
+        elif k = NK_FIELD then
+            let lhsN = ast.[o + 1]
+            let fTok = ast.[o + 2]
+            let mutable handled = false
+            if ast.[lhsN * 8] = NK_VAR then
+                let mTok = ast.[lhsN * 8 + 1]
+                let mns = tokStart tok mTok
+                let mnl = tokLen tok mTok
+                if findLocal src sym st mns mnl < 0 then
+                    let modId = findMod src sym st mns mnl
+                    if modId >= 0 then
+                        let fi = findFnInMod src sym st modId (tokStart tok fTok) (tokLen tok fTok)
+                        if fi >= 0 then
+                            let flags = sym.[SYM_FN_BASE + fi * 8 + 6]
+                            if (flags &&& 16) <> 0 && st.[ST_CUR_MOD] <> modId then
+                                reportOblDiag "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" st
+                            ast.[o + 4] <- 2
+                            ast.[o + 5] <- fi
+                            ty <- getFnTypeTag fi ast ex sym st
+                            handled <- true
+            if not handled then
+                let lhsTy = checkExpr lhsN TY_UNKNOWN src tok ast ex sym strBuf st
+                if lhsTy >= TY_REC_BASE && lhsTy < TY_DU_BASE then
+                    let recId = lhsTy - TY_REC_BASE
+                    let ro = SYM_REC_BASE + recId * 6
+                    if sym.[ro + 5] <> 0 && sym.[ro + 4] <> st.[ST_CUR_MOD] then
+                        reportOblDiag "CCS8461 [AbstractTypeOpacity]: cannot access fields of abstract type outside defining module" st
+                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    if fIdx >= 0 then
+                        let fStart = sym.[ro + 2]
+                        let fTy = sym.[SYM_REC_FLD_BASE + (fStart + fIdx) * 4 + 2]
+                        ast.[o + 4] <- 1
+                        ast.[o + 5] <- fIdx
+                        ty <- fTy
+                    else
+                        reportOblDiag "CCS0039 [UndefinedIdent]: record does not define requested field" st
+                        ty <- TY_INT
+                else
+                    reportOblDiag "CCS0039 [UndefinedIdent]: dot-access target is not a record" st
+                    ty <- TY_INT
+        elif k = NK_RECORD then
+            let baseN = ast.[o + 1]
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let mutable recId = -1
+            if baseN >= 0 then
+                let bTy = checkExpr baseN expectedTy src tok ast ex sym strBuf st
+                if bTy >= TY_REC_BASE && bTy < TY_DU_BASE then
+                    recId <- bTy - TY_REC_BASE
+                    let ro = SYM_REC_BASE + recId * 6
+                    if sym.[ro + 5] <> 0 && sym.[ro + 4] <> st.[ST_CUR_MOD] then
+                        reportOblDiag "CCS8461 [AbstractTypeOpacity]: cannot copy-update abstract record outside defining module" st
+                else
+                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            else
+                if expectedTy >= TY_REC_BASE && expectedTy < TY_DU_BASE then
+                    recId <- expectedTy - TY_REC_BASE
+                elif fCnt > 0 then
+                    let firstFTok = ex.[fStart]
+                    recId <- findRecByField src sym st (tokStart tok firstFTok) (tokLen tok firstFTok)
+            if recId >= 0 then
+                ast.[o + 4] <- recId
+                let ro = SYM_REC_BASE + recId * 6
+                let rfStart = sym.[ro + 2]
+                let mutable i = 0
+                while i < fCnt do
+                    let fTok = ex.[fStart + i * 2]
+                    let vExpr = ex.[fStart + i * 2 + 1]
+                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    let fTy =
+                        if fIdx >= 0 then sym.[SYM_REC_FLD_BASE + (rfStart + fIdx) * 4 + 2]
+                        else
+                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            TY_INT
+                    let _ = checkExpr vExpr fTy src tok ast ex sym strBuf st
+                    noteBoxNeed fTy st
+                    i <- i + 1
+                ty <- TY_REC_BASE + recId
+            else
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                ty <- TY_INT
+        elif k = NK_TUPLE then
+            let eStart = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            let mutable t0 = TY_INT
+            let mutable t1 = TY_INT
+            let mutable t2 = TY_INT
+            let mutable t3 = TY_INT
+            let mutable i = 0
+            while i < cnt do
+                let expI =
+                    if expectedTy >= TY_TUP_BASE && expectedTy < TY_OPT_BASE then
+                        let toff = SYM_TUP_BASE + (expectedTy - TY_TUP_BASE) * 8
+                        if i < sym.[toff] then sym.[toff + 1 + i] else TY_UNKNOWN
+                    else TY_UNKNOWN
+                let et = checkExpr ex.[eStart + i] expI src tok ast ex sym strBuf st
+                if i = 0 then t0 <- et
+                elif i = 1 then t1 <- et
+                elif i = 2 then t2 <- et
+                elif i = 3 then t3 <- et
+                i <- i + 1
+            ty <- internTupType sym st cnt t0 t1 t2 t3
+        elif k = NK_UNARY then
+            let op = ast.[o + 1]
+            let subTy = checkExpr ast.[o + 2] expectedTy src tok ast ex sym strBuf st
+            if op = TK_NOT then ty <- TY_BOOL
+            else ty <- subTy
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lhsN = ast.[o + 2]
+            let rhsN = ast.[o + 3]
+            let lt = checkExpr lhsN TY_UNKNOWN src tok ast ex sym strBuf st
+            let rt = checkExpr rhsN lt src tok ast ex sym strBuf st
+            // Static obligation checks (CCS8350): DivisorNonZero & BitwiseBounds
+            if op = TK_SLASH || op = TK_MOD then
+                let rv = evalConstInt rhsN src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 && rv = 0 then
+                    reportOblDiag "CCS8350 [DivisorNonZero]: compile-time division or remainder by zero" st
+            elif op = TK_SHL || op = TK_SHR then
+                let rv = evalConstInt rhsN src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 && (rv < 0 || rv >= 64) then
+                    reportOblDiag "CCS8350 [BitwiseBounds]: compile-time invalid shift amount (must be 0..63)" st
+            if op = TK_EQ || op = TK_NEQ then
+                if lt = TY_STR || rt = TY_STR then st.[ST_USE_STR_EQ] <- 1
+                ty <- TY_BOOL
+            elif op = TK_LT || op = TK_LE || op = TK_GT || op = TK_GE || op = TK_AND || op = TK_OR then
+                ty <- TY_BOOL
+            else
+                ty <- lt
+        elif k = NK_INDEX then
+            let arrN = ast.[o + 1]
+            let idxN = ast.[o + 2]
+            let at = checkExpr arrN TY_UNKNOWN src tok ast ex sym strBuf st
+            let _ = checkExpr idxN TY_INT src tok ast ex sym strBuf st
+            checkStaticArrBounds arrN idxN at src tok ast sym st
+            if at = TY_INT_ARR then ty <- TY_INT
+            elif at = TY_STR then ty <- TY_CHAR
+            elif at = TY_STR_ARR then
+                st.[ST_USE_BOX_REF] <- 1
+                ty <- TY_STR
+            else
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                ty <- TY_INT
+        elif k = NK_LENGTH then
+            let tgtTy = checkExpr ast.[o + 1] TY_UNKNOWN src tok ast ex sym strBuf st
+            if tgtTy <> TY_INT_ARR && tgtTy <> TY_STR_ARR && tgtTy <> TY_STR then
+                reportOblDiag "CCS0039 [UndefinedIdent]: .Length is only defined on array or string types" st
+            ty <- TY_INT
+        elif k = NK_LAMBDA then
+            let pStart = ast.[o + 1]
+            let pCnt = ast.[o + 2]
+            let bodyN = ast.[o + 3]
+            let hasExpFn = expectedTy >= TY_FN_BASE
+            let expSigOff = if hasExpFn then SYM_FNSIG_BASE + (expectedTy - TY_FN_BASE) * 8 else 0
+            let expPCnt = if hasExpFn then sym.[expSigOff] else 0
+            let expRet = if hasExpFn then sym.[expSigOff + 1] else TY_UNKNOWN
+            let savedLoc = st.[ST_LOC_CNT]
+            let savedFloor = st.[ST_LOC_FLOOR]
+            st.[ST_LOC_FLOOR] <- savedLoc
+            let mutable p0 = TY_INT
+            let mutable p1 = TY_INT
+            let mutable p2 = TY_INT
+            let mutable p3 = TY_INT
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                let pTyNode = ast.[pn * 8 + 2]
+                let pty =
+                    if pTyNode = -2 then TY_UNIT
+                    elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
+                    elif hasExpFn && pi < expPCnt && pi < 4 then sym.[expSigOff + 3 + pi]
+                    else TY_INT
+                ast.[pn * 8 + 6] <- pty
+                if pi = 0 then p0 <- pty
+                elif pi = 1 then p1 <- pty
+                elif pi = 2 then p2 <- pty
+                elif pi = 3 then p3 <- pty
+                if pnt >= 0 then
+                    pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                pi <- pi + 1
+            let bodyTy = checkExpr bodyN expRet src tok ast ex sym strBuf st
+            st.[ST_LOC_CNT] <- savedLoc
+            st.[ST_LOC_FLOOR] <- savedFloor
+            let fi = st.[ST_FN_CNT]
+            st.[ST_FN_CNT] <- fi + 1
+            let lamId = st.[ST_LAM_CNT]
+            st.[ST_LAM_CNT] <- lamId + 1
+            let fo = SYM_FN_BASE + fi * 8
+            sym.[fo] <- 0
+            sym.[fo + 1] <- 0
+            sym.[fo + 2] <- nid
+            sym.[fo + 3] <- pStart
+            sym.[fo + 4] <- pCnt
+            sym.[fo + 5] <- bodyTy
+            sym.[fo + 6] <- 8
+            sym.[fo + 7] <- lamId
+            ast.[o + 5] <- fi
+            ty <- internFnSig sym st pCnt bodyTy p0 p1 p2 p3
+        elif k = NK_CALL then
+            let callee = ast.[o + 1]
+            let argStart = ast.[o + 2]
+            let argCnt = ast.[o + 3]
+            let ck = ast.[callee * 8]
+            if ck = NK_LAMBDA then
+                // Direct call to lambda literal (e.g. `(fun x -> x + 1) 5` or `5 |> (fun x -> x + 1)`)
+                let mutable a0 = TY_INT
+                let mutable a1 = TY_INT
+                let mutable a2 = TY_INT
+                let mutable a3 = TY_INT
+                let mutable ai = 0
+                while ai < argCnt do
+                    let at = checkExpr ex.[argStart + ai] TY_UNKNOWN src tok ast ex sym strBuf st
+                    if ai = 0 then a0 <- at
+                    elif ai = 1 then a1 <- at
+                    elif ai = 2 then a2 <- at
+                    elif ai = 3 then a3 <- at
+                    ai <- ai + 1
+                let hintFn = internFnSig sym st argCnt expectedTy a0 a1 a2 a3
+                let _ = checkExpr callee hintFn src tok ast ex sym strBuf st
+                let fi = ast.[callee * 8 + 5]
+                ast.[o + 4] <- CK_FN_LAMBDA
+                ast.[o + 5] <- fi
+                ty <- sym.[SYM_FN_BASE + fi * 8 + 5]
+            elif ck = NK_FIELD then
+                let lhsN = ast.[callee * 8 + 1]
+                let memT = ast.[callee * 8 + 2]
+                let mutable bi = -1
+                if ast.[lhsN * 8] = NK_VAR then
+                    let modT = ast.[lhsN * 8 + 1]
+                    if findLocal src sym st (tokStart tok modT) (tokLen tok modT) < 0 then
+                        bi <- classifyBuiltinQName src tok modT memT
+                if bi >= 0 then
+                    ast.[o + 4] <- bi
+                    let mutable i = 0
+                    while i < argCnt do
+                        let _ = checkExpr ex.[argStart + i] TY_UNKNOWN src tok ast ex sym strBuf st
+                        i <- i + 1
+                    if bi = CK_ARR_ZERO then
+                        if argCnt >= 1 then
+                            let lv = evalConstInt ex.[argStart] src tok ast sym st
+                            if st.[ST_CONST_EVAL_OK] <> 0 && lv < 0 then
+                                reportOblDiag "CCS8350 [ArrayIndexBounds]: negative static array allocation length" st
+                        if expectedTy >= TY_INT_ARR && expectedTy <= TY_STR_ARR then ty <- expectedTy
+                        else ty <- TY_INT_ARR
+                    elif bi = CK_ARR_BLIT then
+                        ty <- TY_UNIT
+                    elif bi = CK_ARR_LEN then
+                        ty <- TY_INT
+                    elif bi = CK_ARR_CREATE then
+                        if argCnt >= 1 then
+                            let lv = evalConstInt ex.[argStart] src tok ast sym st
+                            if st.[ST_CONST_EVAL_OK] <> 0 && lv < 0 then
+                                reportOblDiag "CCS8350 [ArrayIndexBounds]: negative static array allocation length" st
+                        if argCnt >= 2 && ast.[ex.[argStart + 1] * 8 + 6] = TY_STR then
+                            st.[ST_USE_BOX_REF] <- 1
+                            ty <- TY_STR_ARR
+                        elif expectedTy = TY_STR_ARR then
+                            st.[ST_USE_BOX_REF] <- 1
+                            ty <- TY_STR_ARR
+                        else ty <- TY_INT_ARR
+                    elif bi = CK_CON_WRITELN || bi = CK_CON_WRITE then
+                        st.[ST_USE_STDOUT] <- 1
+                        ty <- TY_UNIT
+                    elif bi = CK_CON_EWRITELN || bi = CK_CON_EWRITE then
+                        st.[ST_USE_STDERR] <- 1
+                        ty <- TY_UNIT
+                    elif bi = CK_FMT_INT then
+                        st.[ST_USE_FMT_INT] <- 1
+                        ty <- TY_STR
+                    elif bi = CK_STR_TOBYTES then
+                        ty <- TY_INT_ARR
+                    elif bi = CK_STR_FROMBYTES then
+                        ty <- TY_STR
+                    elif bi = CK_STR_LEN then
+                        ty <- TY_INT
+                    elif bi = CK_STR_CAT2 then
+                        st.[ST_USE_STR_CAT] <- 1
+                        ty <- TY_STR
+                    elif bi = CK_BITS_DIV_U || bi = CK_BITS_REM_U then
+                        if argCnt >= 2 then
+                            let rv = evalConstInt ex.[argStart + 1] src tok ast sym st
+                            if st.[ST_CONST_EVAL_OK] <> 0 && rv = 0 then
+                                reportOblDiag "CCS8350 [DivisorNonZero]: compile-time unsigned division or remainder by zero" st
+                        ty <- TY_INT
+                    elif bi = CK_BITS_SHR_U then
+                        if argCnt >= 2 then
+                            let rv = evalConstInt ex.[argStart + 1] src tok ast sym st
+                            if st.[ST_CONST_EVAL_OK] <> 0 && (rv < 0 || rv >= 64) then
+                                reportOblDiag "CCS8350 [BitwiseBounds]: compile-time invalid unsigned shift amount (must be 0..63)" st
+                        ty <- TY_INT
+                    elif bi >= CK_BITS_LT_U && bi <= CK_BITS_GE_U then
+                        ty <- TY_BOOL
+                    elif bi = CK_OPT_DEFAULT then
+                        if argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
+                        else ty <- TY_INT
+                    elif bi = CK_OPT_ISSOME || bi = CK_OPT_ISNONE || bi = CK_RES_ISOK || bi = CK_RES_ISERR then
+                        ty <- TY_BOOL
+                    elif bi = CK_NATIVE_ZEROED then
+                        ty <- expectedTy
+                    else
+                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        ty <- TY_INT
+                else
+                    // Check nested module call `Mod.fn args` or record field holding fn
+                    let mutable modFi = -1
+                    if ast.[lhsN * 8] = NK_VAR then
+                        let modT = ast.[lhsN * 8 + 1]
+                        if findLocal src sym st (tokStart tok modT) (tokLen tok modT) < 0 then
+                            let modId = findMod src sym st (tokStart tok modT) (tokLen tok modT)
+                            if modId >= 0 then
+                                modFi <- findFnInMod src sym st modId (tokStart tok memT) (tokLen tok memT)
+                                if modFi >= 0 then
+                                    let flags = sym.[SYM_FN_BASE + modFi * 8 + 6]
+                                    if (flags &&& 16) <> 0 && st.[ST_CUR_MOD] <> modId then
+                                        reportOblDiag "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" st
+                    if modFi >= 0 then
+                        ast.[o + 4] <- CK_USER
+                        ast.[o + 5] <- modFi
+                        let fo = SYM_FN_BASE + modFi * 8
+                        let pStart = sym.[fo + 3]
+                        let pCnt = sym.[fo + 4]
+                        let mutable i = 0
+                        while i < argCnt do
+                            let expArgTy = if i < pCnt then ast.[ex.[pStart + i] * 8 + 6] else TY_UNKNOWN
+                            let _ = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                            i <- i + 1
+                        ty <- sym.[fo + 5]
+                    else
+                        let cTy = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
+                        if cTy >= TY_FN_BASE then
+                            let sigId = cTy - TY_FN_BASE
+                            let so = SYM_FNSIG_BASE + sigId * 8
+                            sym.[so + 2] <- 1
+                            ast.[o + 4] <- CK_FN_INDIRECT
+                            ast.[o + 5] <- sigId
+                            let pCnt = sym.[so]
+                            let mutable i = 0
+                            while i < argCnt do
+                                let expArgTy = if i < pCnt && i < 4 then sym.[so + 3 + i] else TY_UNKNOWN
+                                let _ = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                i <- i + 1
+                            ty <- sym.[so + 1]
+                        else
+                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            ty <- TY_INT
+            else
+                let nameTok = ast.[callee * 8 + 1]
+                let nns = tokStart tok nameTok
+                let nnl = tokLen tok nameTok
+                let li = findLocal src sym st nns nnl
+                if li >= 0 && sym.[SYM_LOC_BASE + li * 6 + 2] >= TY_FN_BASE then
+                    // Higher-order indirect call through local function value `f arg0 ...`
+                    let _ = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
+                    let fTy = sym.[SYM_LOC_BASE + li * 6 + 2]
+                    let sigId = fTy - TY_FN_BASE
+                    let so = SYM_FNSIG_BASE + sigId * 8
+                    sym.[so + 2] <- 1
+                    ast.[o + 4] <- CK_FN_INDIRECT
+                    ast.[o + 5] <- sigId
+                    let pCnt = sym.[so]
+                    let mutable i = 0
+                    while i < argCnt do
+                        let expArgTy = if i < pCnt && i < 4 then sym.[so + 3 + i] else TY_UNKNOWN
+                        let _ = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                        i <- i + 1
+                    ty <- sym.[so + 1]
+                elif tokEqLit src tok nameTok "Some" then
+                    ast.[o + 4] <- CK_CTOR_SOME
+                    let expElem =
+                        if expectedTy >= TY_OPT_BASE && expectedTy < TY_RES_BASE then
+                            sym.[SYM_OPT_BASE + (expectedTy - TY_OPT_BASE)]
+                        else TY_UNKNOWN
+                    let et = if argCnt >= 1 then checkExpr ex.[argStart] expElem src tok ast ex sym strBuf st else TY_INT
+                    ty <- internOptType sym st et
+                elif tokEqLit src tok nameTok "Ok" then
+                    ast.[o + 4] <- CK_CTOR_OK
+                    let expOk =
+                        if expectedTy >= TY_RES_BASE && expectedTy < TY_FN_BASE then
+                            sym.[SYM_RES_BASE + (expectedTy - TY_RES_BASE) * 2]
+                        else TY_UNKNOWN
+                    let ot = if argCnt >= 1 then checkExpr ex.[argStart] expOk src tok ast ex sym strBuf st else TY_INT
+                    if expectedTy >= TY_RES_BASE && expectedTy < TY_FN_BASE then ty <- expectedTy
+                    else ty <- internResType sym st ot TY_INT
+                elif tokEqLit src tok nameTok "Error" then
+                    ast.[o + 4] <- CK_CTOR_ERR
+                    let expErr =
+                        if expectedTy >= TY_RES_BASE && expectedTy < TY_FN_BASE then
+                            sym.[SYM_RES_BASE + (expectedTy - TY_RES_BASE) * 2 + 1]
+                        else TY_UNKNOWN
+                    let et = if argCnt >= 1 then checkExpr ex.[argStart] expErr src tok ast ex sym strBuf st else TY_INT
+                    if expectedTy >= TY_RES_BASE && expectedTy < TY_FN_BASE then ty <- expectedTy
+                    else ty <- internResType sym st TY_INT et
+                else
+                    let castKind = classifyCastName src tok nameTok
+                    if castKind > 0 then
+                        ast.[o + 4] <- castKind
+                        let mutable i = 0
+                        while i < argCnt do
+                            let _ = checkExpr ex.[argStart + i] TY_UNKNOWN src tok ast ex sym strBuf st
+                            i <- i + 1
+                        if castKind = CK_CAST_INT then ty <- TY_INT
+                        elif castKind = CK_CAST_CHAR then ty <- TY_CHAR
+                        elif castKind = CK_FST || castKind = CK_SND then
+                            let tTy = if argCnt >= 1 then ast.[ex.[argStart] * 8 + 6] else TY_UNKNOWN
+                            if tTy >= TY_TUP_BASE && tTy < TY_OPT_BASE then
+                                let toff = SYM_TUP_BASE + (tTy - TY_TUP_BASE) * 8
+                                if castKind = CK_FST then ty <- sym.[toff + 1]
+                                else ty <- sym.[toff + 2]
+                            else
+                                ty <- TY_INT
+                    else
+                        let dci = findDuCase src sym st nns nnl
+                        if dci >= 0 then
+                            let co = SYM_DU_CASE_BASE + dci * 8
+                            ast.[o + 4] <- CK_CTOR_DU
+                            ast.[o + 5] <- dci
+                            let payCnt = sym.[co + 4]
+                            if payCnt > 1 && argCnt = 1 && ast.[ex.[argStart] * 8] = NK_TUPLE then
+                                let expTup = internTupType sym st payCnt sym.[co + 5] sym.[co + 6] sym.[co + 7] TY_INT
+                                let _ = checkExpr ex.[argStart] expTup src tok ast ex sym strBuf st
+                                ()
+                            else
+                                let mutable i = 0
+                                while i < argCnt do
+                                    let expP = if i < payCnt && i < 3 then sym.[co + 5 + i] else TY_UNKNOWN
+                                    let _ = checkExpr ex.[argStart + i] expP src tok ast ex sym strBuf st
+                                    i <- i + 1
+                            ty <- TY_DU_BASE + sym.[co + 2]
+                        else
+                            let fi = findFn src sym st nns nnl
+                            if fi < 0 then
+                                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                ty <- TY_INT
+                            else
+                                ast.[o + 4] <- CK_USER
+                                ast.[o + 5] <- fi
+                                let fo = SYM_FN_BASE + fi * 8
+                                let pStart = sym.[fo + 3]
+                                let pCnt = sym.[fo + 4]
+                                let mutable i = 0
+                                while i < argCnt do
+                                    let expArgTy = if i < pCnt then ast.[ex.[pStart + i] * 8 + 6] else TY_UNKNOWN
+                                    let _ = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                    i <- i + 1
+                                ty <- sym.[fo + 5]
+        elif k = NK_LET then
+            let nameTok = ast.[o + 1]
+            let isMut = ast.[o + 2]
+            let tyNode = ast.[o + 3]
+            let rhsN = ast.[o + 4]
+            let tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else TY_UNKNOWN
+            let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
+            let finalTy = if tyAnnot <> TY_UNKNOWN then tyAnnot else rhsTy
+            ast.[o + 5] <- finalTy
+            if nameTok >= 0 then
+                let mutable cFlags = 0
+                let mutable cVal = 0
+                if isMut = 0 then
+                    if finalTy = TY_INT then
+                        let cv = evalConstInt rhsN src tok ast sym st
+                        if st.[ST_CONST_EVAL_OK] <> 0 then
+                            cFlags <- 1
+                            cVal <- cv
+                    elif (finalTy = TY_INT_ARR || finalTy = TY_STR_ARR) && ast.[rhsN * 8] = NK_CALL && (ast.[rhsN * 8 + 4] = CK_ARR_ZERO || ast.[rhsN * 8 + 4] = CK_ARR_CREATE) && ast.[rhsN * 8 + 3] >= 1 then
+                        let lv = evalConstInt ex.[ast.[rhsN * 8 + 2]] src tok ast sym st
+                        if st.[ST_CONST_EVAL_OK] <> 0 && lv >= 0 then
+                            cFlags <- 2
+                            cVal <- lv
+                    elif (finalTy = TY_INT_ARR || finalTy = TY_STR_ARR) && ast.[rhsN * 8] = NK_ARR_LIT then
+                        cFlags <- 2
+                        cVal <- ast.[rhsN * 8 + 2]
+                pushLocalEx sym st (tokStart tok nameTok) (tokLen tok nameTok) finalTy isMut cFlags cVal
+            ty <- TY_UNIT
+        elif k = NK_LET_TUP then
+            let nStart = ast.[o + 1]
+            let arity = ast.[o + 2]
+            let rhsN = ast.[o + 3]
+            let tyNode = ast.[o + 4]
+            let tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else TY_UNKNOWN
+            let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
+            let finalTy = if tyAnnot <> TY_UNKNOWN then tyAnnot else rhsTy
+            ast.[o + 5] <- finalTy
+            if finalTy >= TY_TUP_BASE && finalTy < TY_OPT_BASE then
+                let toff = SYM_TUP_BASE + (finalTy - TY_TUP_BASE) * 8
+                let mutable i = 0
+                while i < arity do
+                    let nt = ex.[nStart + i]
+                    let eTy = if i < sym.[toff] then sym.[toff + 1 + i] else TY_INT
+                    if nt >= 0 then
+                        pushLocal sym st (tokStart tok nt) (tokLen tok nt) eTy 0
+                    i <- i + 1
+            else
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            ty <- TY_UNIT
+        elif k = NK_ASSIGN_VAR then
+            let ti = ast.[o + 1]
+            let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
+            let varTy = if li >= 0 then sym.[SYM_LOC_BASE + li * 6 + 2] else TY_INT
+            if li < 0 then st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            let _ = checkExpr ast.[o + 2] varTy src tok ast ex sym strBuf st
+            ty <- TY_UNIT
+        elif k = NK_ASSIGN_IDX then
+            let arrN = ast.[o + 1]
+            let idxN = ast.[o + 2]
+            let at = checkExpr arrN TY_UNKNOWN src tok ast ex sym strBuf st
+            let _ = checkExpr idxN TY_INT src tok ast ex sym strBuf st
+            checkStaticArrBounds arrN idxN at src tok ast sym st
+            let elemTy =
+                if at = TY_STR_ARR then
+                    st.[ST_USE_BOX_REF] <- 1
+                    TY_STR
+                else TY_INT
+            let _ = checkExpr ast.[o + 3] elemTy src tok ast ex sym strBuf st
+            ty <- TY_UNIT
+        elif k = NK_IF then
+            let _ = checkExpr ast.[o + 1] TY_BOOL src tok ast ex sym strBuf st
+            let tt = checkExpr ast.[o + 2] expectedTy src tok ast ex sym strBuf st
+            let elseN = ast.[o + 3]
+            if elseN < 0 then
+                ty <- TY_UNIT
+            else
+                let et = checkExpr elseN (if expectedTy <> TY_UNKNOWN then expectedTy else tt) src tok ast ex sym strBuf st
+                if expectedTy = TY_UNIT || tt = TY_UNIT || et = TY_UNIT then ty <- TY_UNIT
+                else ty <- tt
+        elif k = NK_MATCH then
+            let scrutN = ast.[o + 1]
+            let armStart = ast.[o + 2]
+            let armCnt = ast.[o + 3]
+            let scrutTy = checkExpr scrutN TY_UNKNOWN src tok ast ex sym strBuf st
+            let mutable resTy = expectedTy
+            let mutable ai = 0
+            while ai < armCnt do
+                let armN = ex.[armStart + ai]
+                let patN = ast.[armN * 8 + 1]
+                let guardN = ast.[armN * 8 + 2]
+                let bodyN = ast.[armN * 8 + 3]
+                let savedLoc = st.[ST_LOC_CNT]
+                checkPattern patN scrutTy src tok ast ex sym strBuf st
+                if guardN >= 0 then
+                    let _ = checkExpr guardN TY_BOOL src tok ast ex sym strBuf st
+                    ()
+                let armTy = checkExpr bodyN resTy src tok ast ex sym strBuf st
+                if resTy = TY_UNKNOWN then resTy <- armTy
+                st.[ST_LOC_CNT] <- savedLoc
+                ai <- ai + 1
+            ty <- if resTy = TY_UNKNOWN then TY_UNIT else resTy
+        elif k = NK_WHILE then
+            let _ = checkExpr ast.[o + 1] TY_BOOL src tok ast ex sym strBuf st
+            let _ = checkExpr ast.[o + 2] TY_UNIT src tok ast ex sym strBuf st
+            ty <- TY_UNIT
+        elif k = NK_FOR then
+            let varTok = ast.[o + 1]
+            let _ = checkExpr ast.[o + 2] TY_INT src tok ast ex sym strBuf st
+            let _ = checkExpr ast.[o + 3] TY_INT src tok ast ex sym strBuf st
+            let savedLoc = st.[ST_LOC_CNT]
+            if varTok >= 0 then
+                pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) TY_INT 0
+            let _ = checkExpr ast.[o + 5] TY_UNIT src tok ast ex sym strBuf st
+            st.[ST_LOC_CNT] <- savedLoc
+            ty <- TY_UNIT
+        elif k = NK_ARR_LIT then
+            let eStart = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            let mutable elemTy = if expectedTy = TY_STR_ARR then TY_STR else TY_UNKNOWN
+            let mutable i = 0
+            while i < cnt do
+                let et = checkExpr ex.[eStart + i] elemTy src tok ast ex sym strBuf st
+                if i = 0 && elemTy = TY_UNKNOWN then elemTy <- et
+                i <- i + 1
+            if elemTy = TY_STR then
+                st.[ST_USE_BOX_REF] <- 1
+                ty <- TY_STR_ARR
+            else
+                ty <- TY_INT_ARR
+        elif k = NK_ASSIGN_FIELD then
+            let recN = ast.[o + 1]
+            let fTok = ast.[o + 2]
+            let rhsN = ast.[o + 3]
+            let rTy = checkExpr recN TY_UNKNOWN src tok ast ex sym strBuf st
+            if rTy >= TY_REC_BASE && rTy < TY_DU_BASE then
+                let recId = rTy - TY_REC_BASE
+                let ro = SYM_REC_BASE + recId * 6
+                if sym.[ro + 5] <> 0 && sym.[ro + 4] <> st.[ST_CUR_MOD] then
+                    reportOblDiag "CCS8461 [AbstractTypeOpacity]: cannot mutate fields of abstract type outside defining module" st
+                let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                if fIdx >= 0 then
+                    let fStart = sym.[ro + 2]
+                    let fTy = sym.[SYM_REC_FLD_BASE + (fStart + fIdx) * 4 + 2]
+                    ast.[o + 4] <- fIdx
+                    ast.[o + 5] <- fTy
+                    let _ = checkExpr rhsN fTy src tok ast ex sym strBuf st
+                    noteBoxNeed fTy st
+                else
+                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            else
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            ty <- TY_UNIT
+        elif k = NK_REQUIRE || k = NK_PROVE || k = NK_INVARIANT then
+            let prevInC = st.[ST_IN_CONTRACT]
+            st.[ST_IN_CONTRACT] <- 1
+            let _ = checkExpr ast.[o + 2] TY_BOOL src tok ast ex sym strBuf st
+            st.[ST_IN_CONTRACT] <- prevInC
+            ty <- TY_UNIT
+        elif k = NK_DECREASES then
+            let prevInC = st.[ST_IN_CONTRACT]
+            st.[ST_IN_CONTRACT] <- 1
+            let _ = checkExpr ast.[o + 2] TY_INT src tok ast ex sym strBuf st
+            st.[ST_IN_CONTRACT] <- prevInC
+            ty <- TY_UNIT
+        elif k = NK_ENSURE then
+            let prevInC = st.[ST_IN_CONTRACT]
+            st.[ST_IN_CONTRACT] <- 1
+            let savedLoc = st.[ST_LOC_CNT]
+            let rTok = ast.[o + 3]
+            if rTok >= 0 then
+                let curFi = st.[ST_CUR_FN]
+                let fnRetTy = if curFi >= 0 && curFi < st.[ST_FN_CNT] then sym.[SYM_FN_BASE + curFi * 8 + 5] else TY_INT
+                pushLocal sym st (tokStart tok rTok) (tokLen tok rTok) fnRetTy 0
+            let _ = checkExpr ast.[o + 2] TY_BOOL src tok ast ex sym strBuf st
+            st.[ST_LOC_CNT] <- savedLoc
+            st.[ST_IN_CONTRACT] <- prevInC
+            ty <- TY_UNIT
+        elif k = NK_CHECK then
+            let prevInC = st.[ST_IN_CONTRACT]
+            st.[ST_IN_CONTRACT] <- 1
+            let _ = checkExpr ast.[o + 2] TY_BOOL src tok ast ex sym strBuf st
+            st.[ST_IN_CONTRACT] <- prevInC
+            let elseN = ast.[o + 3]
+            if elseN >= 0 then
+                let et = checkExpr elseN expectedTy src tok ast ex sym strBuf st
+                ty <- et
+            else
+                ty <- TY_UNIT
+        elif k = NK_BLOCK then
+            let savedLoc = st.[ST_LOC_CNT]
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable lastTy = TY_UNIT
+            let mutable i = 0
+            while i < bCnt do
+                let stmtN = ex.[bStart + i]
+                let sk = ast.[stmtN * 8]
+                let exp = if i = bCnt - 1 || (sk = NK_CHECK && ast.[stmtN * 8 + 3] >= 0) then expectedTy else TY_UNIT
+                lastTy <- checkExpr stmtN exp src tok ast ex sym strBuf st
+                i <- i + 1
+            st.[ST_LOC_CNT] <- savedLoc
+            ty <- lastTy
+        ast.[o + 6] <- ty
+        ty
+
+let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        let o = dn * 8
+        let dk = ast.[o]
+        if dk = NK_DECL_REC then
+            let nt = ast.[o + 1]
+            let fCnt = ast.[o + 3]
+            let ri = st.[ST_REC_CNT]
+            st.[ST_REC_CNT] <- ri + 1
+            let fldStart = st.[ST_REC_FLD_CNT]
+            st.[ST_REC_FLD_CNT] <- fldStart + fCnt
+            let ro = SYM_REC_BASE + ri * 6
+            let rNs = tokStart tok nt
+            let rNl = tokLen tok nt
+            sym.[ro] <- rNs
+            sym.[ro + 1] <- rNl
+            sym.[ro + 2] <- fldStart
+            sym.[ro + 3] <- fCnt
+            sym.[ro + 4] <- ownerModId
+            sym.[ro + 5] <- 0
+            insertRecHash src sym ri rNs rNl
+            ast.[o + 4] <- ri
+        elif dk = NK_DECL_DU then
+            let nt = ast.[o + 1]
+            let cCnt = ast.[o + 3]
+            let di = st.[ST_DU_CNT]
+            st.[ST_DU_CNT] <- di + 1
+            let caseStart = st.[ST_DU_CASE_CNT]
+            st.[ST_DU_CASE_CNT] <- caseStart + cCnt
+            let doo = SYM_DU_BASE + di * 6
+            let dNs = tokStart tok nt
+            let dNl = tokLen tok nt
+            sym.[doo] <- dNs
+            sym.[doo + 1] <- dNl
+            sym.[doo + 2] <- caseStart
+            sym.[doo + 3] <- cCnt
+            sym.[doo + 4] <- 1
+            sym.[doo + 5] <- ownerModId
+            insertDuHash src sym di dNs dNl
+            ast.[o + 4] <- di
+        i <- i + 1
+
+let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        let o = dn * 8
+        let dk = ast.[o]
+        if dk = NK_DECL_REC then
+            let fExStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let ri = ast.[o + 4]
+            let fldStart = sym.[SYM_REC_BASE + ri * 6 + 2]
+            let mutable fi = 0
+            while fi < fCnt do
+                let fn = ex.[fExStart + fi]
+                let fTok = ast.[fn * 8 + 1]
+                let fTyNode = ast.[fn * 8 + 2]
+                let fTy = resolveTypeNode fTyNode src tok ast ex sym st
+                noteBoxNeed fTy st
+                let fo = SYM_REC_FLD_BASE + (fldStart + fi) * 4
+                sym.[fo] <- tokStart tok fTok
+                sym.[fo + 1] <- tokLen tok fTok
+                sym.[fo + 2] <- fTy
+                sym.[fo + 3] <- ri
+                ast.[fn * 8 + 6] <- fTy
+                fi <- fi + 1
+        elif dk = NK_DECL_DU then
+            let cExStart = ast.[o + 2]
+            let cCnt = ast.[o + 3]
+            let di = ast.[o + 4]
+            let caseStart = sym.[SYM_DU_BASE + di * 6 + 2]
+            let mutable maxPay = 1
+            let mutable ci = 0
+            while ci < cCnt do
+                let cn = ex.[cExStart + ci]
+                let cTok = ast.[cn * 8 + 1]
+                let pExStart = ast.[cn * 8 + 2]
+                let pCnt = ast.[cn * 8 + 3]
+                if pCnt > maxPay then maxPay <- pCnt
+                let p0 = if pCnt >= 1 then resolveTypeNode ex.[pExStart] src tok ast ex sym st else TY_UNKNOWN
+                let p1 = if pCnt >= 2 then resolveTypeNode ex.[pExStart + 1] src tok ast ex sym st else TY_UNKNOWN
+                let p2 = if pCnt >= 3 then resolveTypeNode ex.[pExStart + 2] src tok ast ex sym st else TY_UNKNOWN
+                if pCnt >= 1 then noteBoxNeed p0 st
+                if pCnt >= 2 then noteBoxNeed p1 st
+                if pCnt >= 3 then noteBoxNeed p2 st
+                let co = SYM_DU_CASE_BASE + (caseStart + ci) * 8
+                let cNs = tokStart tok cTok
+                let cNl = tokLen tok cTok
+                sym.[co] <- cNs
+                sym.[co + 1] <- cNl
+                sym.[co + 2] <- di
+                sym.[co + 3] <- ci
+                sym.[co + 4] <- pCnt
+                sym.[co + 5] <- p0
+                sym.[co + 6] <- p1
+                sym.[co + 7] <- p2
+                insertDuCaseHash src sym (caseStart + ci) cNs cNl
+                ci <- ci + 1
+            sym.[SYM_DU_BASE + di * 6 + 4] <- maxPay
+        i <- i + 1
+
+let sigHasElem (sigIdx: int) (wantKind: int) (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : bool =
+    let cnt = st.[ST_SIG_ELEM_CNT]
+    let mutable i = 0
+    let mutable found = false
+    while i < cnt && not found do
+        let eo = SYM_SIG_ELEM_BASE + i * 4
+        if sym.[eo] = sigIdx && sym.[eo + 1] = wantKind && bytesEq src sym.[eo + 2] sym.[eo + 3] src ns nl then
+            found <- true
+        i <- i + 1
+    found
+
+let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        let o = dn * 8
+        let dk = ast.[o]
+        if dk = NK_DECL_LIT then
+            let nt = ast.[o + 1]
+            let valNode = ast.[o + 2]
+            let mutable iv = 0
+            let mutable cty = TY_INT
+            if ast.[valNode * 8] = NK_INT then
+                let ti = ast.[valNode * 8 + 1]
+                iv <- parseIntVal src tok ti
+                let tk = tokKind tok ti
+                if tk = TK_CHAR then cty <- TY_CHAR
+                else cty <- TY_INT
+            elif ast.[valNode * 8] = NK_UNARY && ast.[valNode * 8 + 1] = TK_MINUS then
+                let inner = ast.[valNode * 8 + 2]
+                if ast.[inner * 8] = NK_INT then
+                    iv <- -(parseIntVal src tok ast.[inner * 8 + 1])
+            let ci = st.[ST_CONST_CNT]
+            st.[ST_CONST_CNT] <- ci + 1
+            let co = SYM_CONST_BASE + ci * 4
+            let kNs = tokStart tok nt
+            let kNl = tokLen tok nt
+            sym.[co] <- kNs
+            sym.[co + 1] <- kNl
+            sym.[co + 2] <- iv
+            sym.[co + 3] <- cty
+            insertConstHash src sym ci kNs kNl
+        elif dk = NK_DECL_FN || dk = NK_DECL_REQUIRE || dk = NK_DECL_PROVE then
+            let nt = ast.[o + 1]
+            let pStart = ast.[o + 2]
+            let pCnt = ast.[o + 3]
+            let retTyNode = ast.[o + 4]
+            let retTy =
+                if retTyNode >= 0 then resolveTypeNode retTyNode src tok ast ex sym st
+                elif dk = NK_DECL_REQUIRE then TY_BOOL
+                elif dk = NK_DECL_PROVE then TY_UNIT
+                else TY_INT
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pTyNode = ast.[pn * 8 + 2]
+                let pty =
+                    if pTyNode = -2 then TY_UNIT
+                    elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
+                    else TY_INT
+                ast.[pn * 8 + 6] <- pty
+                pi <- pi + 1
+            let baseFlags = ast.[o + 7]
+            let isExt = baseFlags &&& 1
+            let isEntry = (baseFlags >>> 1) &&& 1
+            let ownerTag = if ownerModId < 0 then 0 else ownerModId + 1
+            let isHidden =
+                if sigIdx >= 0 && not (sigHasElem sigIdx 1 src sym st (tokStart tok nt) (tokLen tok nt)) then 16
+                else 0
+            let flags = baseFlags ||| isHidden ||| (ownerTag <<< 16)
+            let fi = st.[ST_FN_CNT]
+            st.[ST_FN_CNT] <- fi + 1
+            let fo = SYM_FN_BASE + fi * 8
+            let fNs = tokStart tok nt
+            let fNl = tokLen tok nt
+            sym.[fo] <- fNs
+            sym.[fo + 1] <- fNl
+            sym.[fo + 2] <- dn
+            sym.[fo + 3] <- pStart
+            sym.[fo + 4] <- pCnt
+            sym.[fo + 5] <- retTy
+            sym.[fo + 6] <- flags
+            sym.[fo + 7] <- if isExt = 1 then ast.[o + 5] else -1
+            insertFnHash src sym fi ownerTag fNs fNl
+            if isExt = 1 then
+                let mutable pi2 = 0
+                while pi2 < pCnt do
+                    let pn = ex.[pStart + pi2]
+                    if (ast.[pn * 8 + 3] &&& 1) <> 0 then
+                        st.[ST_USE_CSTR] <- 1
+                    pi2 <- pi2 + 1
+            if ownerModId < 0 && (isEntry = 1 || tokEqLit src tok nt "main") then
+                st.[ST_ENTRY_FN] <- fi
+                if pCnt = 1 && ast.[ex.[pStart] * 8 + 6] = TY_STR_ARR then
+                    st.[ST_USE_ARGV] <- 1
+                    st.[ST_USE_BOX_REF] <- 1
+        i <- i + 1
+
+let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : unit =
+    clearSymHashTables sym
+    let dStart = st.[ST_DECL_START]
+    let dCnt = st.[ST_DECL_CNT]
+    st.[ST_ENTRY_FN] <- -1
+    st.[ST_CUR_MOD] <- -1
+    st.[ST_LOC_FLOOR] <- 0
+    // Pass 0a: register all nested modules, inline signatures, and type names (records & DUs)
+    registerTypeNames dStart dCnt (-1) src tok ast ex sym st
+    let mutable mi = 0
+    while mi < dCnt do
+        let dn = ex.[dStart + mi]
+        let dk = ast.[dn * 8]
+        if dk = NK_DECL_SIG then
+            reportOblDiag "CCS8460 [SignatureConformance]: inline signature must immediately precede a module declaration" st
+        elif dk = NK_DECL_MOD then
+            let mNameTok = ast.[dn * 8 + 1]
+            let subStart = ast.[dn * 8 + 2]
+            let subCnt = ast.[dn * 8 + 3]
+            let sigNode = ast.[dn * 8 + 4]
+            let modId = st.[ST_MOD_CNT]
+            st.[ST_MOD_CNT] <- modId + 1
+            let mutable sigIdx = -1
+            if sigNode >= 0 then
+                sigIdx <- st.[ST_SIG_CNT]
+                st.[ST_SIG_CNT] <- sigIdx + 1
+                let seStart = ast.[sigNode * 8 + 2]
+                let seCnt = ast.[sigNode * 8 + 3]
+                let mutable si = 0
+                while si < seCnt do
+                    let el = ex.[seStart + si]
+                    let ek = ast.[el * 8 + 1]
+                    let eTok = ast.[el * 8 + 2]
+                    let ei = st.[ST_SIG_ELEM_CNT]
+                    st.[ST_SIG_ELEM_CNT] <- ei + 1
+                    let eo = SYM_SIG_ELEM_BASE + ei * 4
+                    sym.[eo] <- sigIdx
+                    sym.[eo + 1] <- ek
+                    sym.[eo + 2] <- tokStart tok eTok
+                    sym.[eo + 3] <- tokLen tok eTok
+                    si <- si + 1
+            let mo = SYM_MOD_BASE + modId * 6
+            sym.[mo] <- tokStart tok mNameTok
+            sym.[mo + 1] <- tokLen tok mNameTok
+            sym.[mo + 2] <- if sigNode >= 0 then 1 else 0
+            sym.[mo + 3] <- sigIdx
+            sym.[mo + 4] <- subStart
+            sym.[mo + 5] <- subCnt
+            ast.[dn * 8 + 5] <- modId
+            registerTypeNames subStart subCnt modId src tok ast ex sym st
+        mi <- mi + 1
+    // Pass 0b: resolve record field types and DU case payload types
+    resolveTypeBodies dStart dCnt src tok ast ex sym st
+    let modCnt = st.[ST_MOD_CNT]
+    let mutable m0 = 0
+    while m0 < modCnt do
+        let mo = SYM_MOD_BASE + m0 * 6
+        resolveTypeBodies sym.[mo + 4] sym.[mo + 5] src tok ast ex sym st
+        // Apply abstract type flags from signature to records owned by this module
+        if sym.[mo + 2] <> 0 then
+            let sigIdx = sym.[mo + 3]
+            let recCnt = st.[ST_REC_CNT]
+            let mutable ri = 0
+            while ri < recCnt do
+                let ro = SYM_REC_BASE + ri * 6
+                if sym.[ro + 4] = m0 && sigHasElem sigIdx 3 src sym st sym.[ro] sym.[ro + 1] then
+                    sym.[ro + 5] <- 1
+                ri <- ri + 1
+        m0 <- m0 + 1
+    // Pass 1: register all top-level and nested-module literals and functions
+    registerFnAndLitDecls dStart dCnt (-1) (-1) src tok ast ex sym st
+    let mutable m1 = 0
+    while m1 < modCnt do
+        let mo = SYM_MOD_BASE + m1 * 6
+        let sigIdx = if sym.[mo + 2] <> 0 then sym.[mo + 3] else -1
+        registerFnAndLitDecls sym.[mo + 4] sym.[mo + 5] m1 sigIdx src tok ast ex sym st
+        // Verify signature conformance: every `val` and `type` in signature must exist in module
+        if sigIdx >= 0 then
+            let seTot = st.[ST_SIG_ELEM_CNT]
+            let mutable ei = 0
+            while ei < seTot do
+                let eo = SYM_SIG_ELEM_BASE + ei * 4
+                if sym.[eo] = sigIdx then
+                    let ek = sym.[eo + 1]
+                    let ens = sym.[eo + 2]
+                    let enl = sym.[eo + 3]
+                    if ek = 1 then
+                        let fi = findFnInMod src sym st m1 ens enl
+                        let ci = findConst src sym st ens enl
+                        if fi < 0 && ci < 0 then
+                            reportOblDiag "CCS8460 [SignatureConformance]: module missing required val from signature" st
+                    elif ek = 2 || ek = 3 then
+                        let ri = findRecByName src sym st ens enl
+                        let di = findDuByName src sym st ens enl
+                        let hasRec = ri >= 0 && sym.[SYM_REC_BASE + ri * 6 + 4] = m1
+                        let hasDu = di >= 0 && sym.[SYM_DU_BASE + di * 6 + 5] = m1
+                        if not hasRec && not hasDu then
+                            reportOblDiag "CCS8460 [SignatureConformance]: module missing required type from signature" st
+                ei <- ei + 1
+        m1 <- m1 + 1
+    // Pass 2: type-check every non-extern, non-lambda function body (lambdas are checked inline when lifted)
+    let origFnCnt = st.[ST_FN_CNT]
+    let mutable fi = 0
+    while fi < origFnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 then
+            let dn = sym.[fo + 2]
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            let retTy = sym.[fo + 5]
+            let ownerTag = (flags >>> 16) &&& 4095
+            st.[ST_CUR_MOD] <- if ownerTag > 0 then ownerTag - 1 else -1
+            st.[ST_LOC_CNT] <- 0
+            st.[ST_LOC_FLOOR] <- 0
+            st.[ST_CUR_FN] <- fi
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                let pty = ast.[pn * 8 + 6]
+                if pnt >= 0 then
+                    pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                pi <- pi + 1
+            let bodyNode = ast.[dn * 8 + 5]
+            let prevInC = st.[ST_IN_CONTRACT]
+            if (flags &&& 32) <> 0 then st.[ST_IN_CONTRACT] <- 1
+            let _ = checkExpr bodyNode retTy src tok ast ex sym strBuf st
+            st.[ST_IN_CONTRACT] <- prevInC
+            st.[ST_LOC_CNT] <- 0
+            st.[ST_CUR_MOD] <- -1
+        fi <- fi + 1
+
+let rec formatTypeToBuf (ty: int) (src: int array) (sym: int array) (buf: int array) (pos: int array) : unit =
+    if ty = TY_INT then bufEmitStr buf pos "int"
+    elif ty = TY_BOOL then bufEmitStr buf pos "bool"
+    elif ty = TY_UNIT then bufEmitStr buf pos "unit"
+    elif ty = TY_CHAR then bufEmitStr buf pos "char"
+    elif ty = TY_STR then bufEmitStr buf pos "string"
+    elif ty = TY_INT_ARR then bufEmitStr buf pos "int array"
+    elif ty = TY_STR_ARR then bufEmitStr buf pos "string array"
+    elif ty >= TY_REC_BASE && ty < TY_DU_BASE then
+        let ro = SYM_REC_BASE + (ty - TY_REC_BASE) * 6
+        bufEmitSlice buf pos src sym.[ro] sym.[ro + 1]
+    elif ty >= TY_DU_BASE && ty < TY_TUP_BASE then
+        let doo = SYM_DU_BASE + (ty - TY_DU_BASE) * 6
+        bufEmitSlice buf pos src sym.[doo] sym.[doo + 1]
+    elif ty >= TY_TUP_BASE && ty < TY_OPT_BASE then
+        let toff = SYM_TUP_BASE + (ty - TY_TUP_BASE) * 8
+        let arity = sym.[toff]
+        let mutable i = 0
+        while i < arity do
+            if i > 0 then bufEmitStr buf pos " * "
+            formatTypeToBuf sym.[toff + 1 + i] src sym buf pos
+            i <- i + 1
+    elif ty >= TY_OPT_BASE && ty < TY_RES_BASE then
+        let et = sym.[SYM_OPT_BASE + (ty - TY_OPT_BASE)]
+        formatTypeToBuf et src sym buf pos
+        bufEmitStr buf pos " option"
+    elif ty >= TY_RES_BASE && ty < TY_FN_BASE then
+        let ro = SYM_RES_BASE + (ty - TY_RES_BASE) * 2
+        bufEmitStr buf pos "Result<"
+        formatTypeToBuf sym.[ro] src sym buf pos
+        bufEmitStr buf pos ", "
+        formatTypeToBuf sym.[ro + 1] src sym buf pos
+        bufEmitStr buf pos ">"
+    elif ty >= TY_FN_BASE then
+        let so = SYM_FNSIG_BASE + (ty - TY_FN_BASE) * 8
+        let pCnt = sym.[so]
+        let retTy = sym.[so + 1]
+        if pCnt = 0 then
+            bufEmitStr buf pos "unit -> "
+            formatTypeToBuf retTy src sym buf pos
+        else
+            let mutable i = 0
+            while i < pCnt do
+                if i > 0 then bufEmitStr buf pos " -> "
+                let pt = if i < 4 then sym.[so + 3 + i] else TY_INT
+                formatTypeToBuf pt src sym buf pos
+                i <- i + 1
+            bufEmitStr buf pos " -> "
+            formatTypeToBuf retTy src sym buf pos
+    else
+        bufEmitStr buf pos "int"
+

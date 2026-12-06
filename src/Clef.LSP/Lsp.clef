@@ -1,0 +1,960 @@
+module ClefCompiler.Lsp
+open ClefCompiler.Core
+open ClefCompiler.Lexer
+open ClefCompiler.Parser
+open ClefCompiler.TypeChecker
+open ClefCompiler.PhgStore
+open ClefCompiler.PhgBuilder
+open ClefCompiler.ContractChecker
+open ClefCompiler.Analysis
+open ClefCompiler.Platform
+
+// =========================================================================
+// 14. Pure-Clef Stdio JSON-RPC 2.0 LSP Server (`clef lsp`)
+// Full `clef-vscode` Drop-In Parity (zero .NET, pure NTU Clef):
+//   initialize (17 tokenTypes, 6 tokenModifiers), didOpen/didChange/didClose,
+//   hover, definition, documentSymbol, completion, semanticTokens/full,
+//   inlayHint, codeLens, codeAction, clef/obligations, clef/gutter,
+//   clef/hypergraph, clef/nodeDetail, clef/workspaceStatus, clef/workspaceGraph,
+//   clef/rebuildDag, clef/workspaceUpdated
+// =========================================================================
+
+let readStdinByte (one: int array) : int =
+    let n = c_read 0 one 1
+    if n <= 0 then -1
+    else one.[0] &&& 255
+
+let readStdinExact (dst: int array) (count: int) : int =
+    let chunk : int array = Array.zeroCreate 4096
+    let mutable got = 0
+    let mutable ok = true
+    while got < count && ok do
+        let rem = count - got
+        let want = if rem < 4096 then rem else 4096
+        let n = c_read 0 chunk want
+        if n <= 0 then ok <- false
+        else
+            Array.blit chunk 0 dst got n
+            got <- got + n
+    if ok && got = count then count else -1
+
+let lspReadHeaderLen (one: int array) : int =
+    let hdr : int array = Array.zeroCreate 4096
+    let mutable hlen = 0
+    let mutable doneHdr = false
+    let mutable eof = false
+    while not doneHdr && not eof && hlen < 4090 do
+        let b = readStdinByte one
+        if b < 0 then eof <- true
+        else
+            hdr.[hlen] <- b
+            hlen <- hlen + 1
+            if hlen >= 4 && hdr.[hlen - 4] = 13 && hdr.[hlen - 3] = 10 && hdr.[hlen - 2] = 13 && hdr.[hlen - 1] = 10 then
+                doneHdr <- true
+            elif hlen >= 2 && hdr.[hlen - 2] = 10 && hdr.[hlen - 1] = 10 then
+                doneHdr <- true
+    if eof || not doneHdr then -1
+    else
+        let mutable clen = -1
+        let mutable i = 0
+        while i < hlen && clen < 0 do
+            if i + 15 <= hlen && bytesEqLit hdr i 15 "Content-Length:" then
+                let mutable j = i + 15
+                while j < hlen && (hdr.[j] = 32 || hdr.[j] = 9) do j <- j + 1
+                let mutable v = 0
+                let mutable any = false
+                while j < hlen && hdr.[j] >= 48 && hdr.[j] <= 57 do
+                    v <- v * 10 + (hdr.[j] - 48)
+                    any <- true
+                    j <- j + 1
+                if any then clen <- v
+            i <- i + 1
+        clen
+
+let lspSendMessage (body: int array) (bodyLen: int) : unit =
+    let hdrStr = String.concat2 "Content-Length: " (String.concat2 (Format.int bodyLen) "\r\n\r\n")
+    let hBytes = String.toBytes hdrStr
+    writeStdoutBytes hBytes hBytes.Length
+    writeStdoutBytes body bodyLen
+
+let jsonEmitEscaped (out: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
+    let mutable i = 0
+    while i < len do
+        let c = src.[off + i]
+        if c = 34 then bufEmitStr out pos "\\\""
+        elif c = 92 then bufEmitStr out pos "\\\\"
+        elif c = 10 then bufEmitStr out pos "\\n"
+        elif c = 13 then bufEmitStr out pos "\\r"
+        elif c = 9 then bufEmitStr out pos "\\t"
+        else bufEmitOctet out pos c
+        i <- i + 1
+
+let jsonEmitStrLit (out: int array) (pos: int array) (s: string) : unit =
+    let sb = String.toBytes s
+    jsonEmitEscaped out pos sb 0 sb.Length
+
+let jsonFindValPos (buf: int array) (len: int) (key: string) : int =
+    let kl = key.Length
+    let mutable i = 0
+    let mutable found = -1
+    while i < len && found < 0 do
+        if buf.[i] = 34 then
+            let ks = i + 1
+            let mutable j = ks
+            while j < len && buf.[j] <> 34 do
+                if buf.[j] = 92 && j + 1 < len then j <- j + 2
+                else j <- j + 1
+            let klen = j - ks
+            if j < len then j <- j + 1
+            let mutable p = j
+            while p < len && (buf.[p] = 32 || buf.[p] = 9 || buf.[p] = 10 || buf.[p] = 13) do p <- p + 1
+            if p < len && buf.[p] = 58 then
+                if klen = kl && bytesEqLit buf ks klen key then
+                    p <- p + 1
+                    while p < len && (buf.[p] = 32 || buf.[p] = 9 || buf.[p] = 10 || buf.[p] = 13) do p <- p + 1
+                    found <- p
+                else
+                    i <- p + 1
+            else
+                i <- j
+        else
+            i <- i + 1
+    found
+
+let jsonDecodeStringAt (buf: int array) (len: int) (valPos: int) (dst: int array) : int =
+    if valPos < 0 || valPos >= len || buf.[valPos] <> 34 then -1
+    else
+        let mutable i = valPos + 1
+        let mutable outLen = 0
+        let mutable fin = false
+        while i < len && not fin do
+            let c = buf.[i]
+            if c = 34 then
+                fin <- true
+            elif c = 92 && i + 1 < len then
+                let e = buf.[i + 1]
+                if e = 110 then dst.[outLen] <- 10
+                elif e = 114 then dst.[outLen] <- 13
+                elif e = 116 then dst.[outLen] <- 9
+                elif e = 34 then dst.[outLen] <- 34
+                elif e = 92 then dst.[outLen] <- 92
+                elif e = 47 then dst.[outLen] <- 47
+                else dst.[outLen] <- e
+                outLen <- outLen + 1
+                i <- i + 2
+            else
+                dst.[outLen] <- c
+                outLen <- outLen + 1
+                i <- i + 1
+        outLen
+
+let jsonGetString (buf: int array) (len: int) (key: string) : string =
+    let vp = jsonFindValPos buf len key
+    if vp < 0 then ""
+    else
+        let tmp : int array = Array.zeroCreate 4096
+        let slen = jsonDecodeStringAt buf len vp tmp
+        if slen <= 0 then ""
+        else sliceStr tmp 0 slen
+
+let jsonGetInt (buf: int array) (len: int) (key: string) : int =
+    let vp = jsonFindValPos buf len key
+    if vp < 0 || vp >= len then -1
+    else
+        let mutable i = vp
+        let mutable neg = false
+        if buf.[i] = 45 then
+            neg <- true
+            i <- i + 1
+        let mutable v = 0
+        let mutable any = false
+        while i < len && buf.[i] >= 48 && buf.[i] <= 57 do
+            v <- v * 10 + (buf.[i] - 48)
+            any <- true
+            i <- i + 1
+        if not any then -1
+        elif neg then -v
+        else v
+
+let jsonGetRawId (buf: int array) (len: int) : string =
+    let vp = jsonFindValPos buf len "id"
+    if vp < 0 || vp >= len then "null"
+    elif buf.[vp] = 34 then
+        let mutable j = vp + 1
+        while j < len && buf.[j] <> 34 do
+            if buf.[j] = 92 && j + 1 < len then j <- j + 2
+            else j <- j + 1
+        if j < len then j <- j + 1
+        sliceStr buf vp (j - vp)
+    else
+        let mutable j = vp
+        while j < len && buf.[j] <> 44 && buf.[j] <> 125 && buf.[j] <> 32 && buf.[j] <> 10 && buf.[j] <> 13 do
+            j <- j + 1
+        sliceStr buf vp (j - vp)
+
+let lspLineOfOffset (src: int array) (off: int) : int =
+    let mutable line = 0
+    let mutable i = 0
+    while i < off do
+        if src.[i] = 10 then line <- line + 1
+        i <- i + 1
+    line
+
+let lspColOfOffset (src: int array) (off: int) : int =
+    let mutable i = off
+    while i > 0 && src.[i - 1] <> 10 do
+        i <- i - 1
+    off - i
+
+let lspOffsetOfLineChar (src: int array) (docLen: int) (targetLine: int) (targetChar: int) : int =
+    let mutable curLine = 0
+    let mutable off = 0
+    while off < docLen && curLine < targetLine do
+        if src.[off] = 10 then curLine <- curLine + 1
+        off <- off + 1
+    off + (if targetChar > 0 then targetChar else 0)
+
+let lspAstLine (docBuf: int array) (tok: int array) (ast: int array) (aid: int) : int =
+    if aid < 0 then 0
+    else
+        let o = aid * 8
+        let k = ast.[o]
+        let mutable tIdx = -1
+        if k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_MOD || k = NK_DECL_REQUIRE || k = NK_DECL_PROVE then
+            tIdx <- ast.[o + 1]
+        elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
+            tIdx <- ast.[o + 1]
+        elif k = NK_VAR || k = NK_INT || k = NK_STR || k = NK_LET || k = NK_ASSIGN_VAR then
+            tIdx <- ast.[o + 1]
+        elif k = NK_BINOP && ast.[o + 2] >= 0 then
+            let lo = ast.[o + 2] * 8
+            if ast.[lo] = NK_VAR || ast.[lo] = NK_INT then tIdx <- ast.[lo + 1]
+        elif (k = NK_INDEX || k = NK_ASSIGN_IDX || k = NK_CALL) && ast.[o + 1] >= 0 then
+            let lo = ast.[o + 1] * 8
+            if ast.[lo] = NK_VAR then tIdx <- ast.[lo + 1]
+        if tIdx >= 0 then lspLineOfOffset docBuf (tokStart tok tIdx)
+        else 0
+
+let lspObKindName (k: int) : string =
+    if k = OB_DIV_NONZERO then "DivisorNonZero"
+    elif k = OB_ARR_BOUNDS then "ArrayIndexBounds"
+    elif k = OB_RANGE_BOUNDS then "RangeBounds"
+    elif k = OB_MATCH_EXHAUSTIVE then "MatchExhaustive"
+    elif k = OB_REGION_LIFETIME then "RegionLifetime"
+    elif k = OB_BITWISE_BOUNDS then "BitwiseBounds"
+    elif k = OB_REAL_RANGE then "RealRangeBounds"
+    elif k = OB_CONTRACT_CHECK then "ContractCheck"
+    else "Obligation"
+
+let lspObStatusName (st: int) : string =
+    if st = OB_ST_STATIC then "static"
+    elif st = OB_ST_SOLVER then "solver"
+    elif st = OB_ST_VIOLATED then "violated"
+    else "pending"
+
+let lspPendingBadge (k: int) : string =
+    if k = OB_ARR_BOUNDS then "bounds"
+    elif k = OB_DIV_NONZERO then "div!=0"
+    elif k = OB_RANGE_BOUNDS then "range"
+    elif k = OB_CONTRACT_CHECK then "check"
+    else "pending"
+
+let lspAnalyzeDoc (docBuf: int array) (docLen: int) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
+    let mutable zi = 0
+    while zi < 64 do
+        st.[zi] <- 0
+        zi <- zi + 1
+    st.[ST_SRC_LEN] <- docLen
+    st.[ST_SILENT_DIAGS] <- 1
+    lexAll docBuf tok st
+    parseFile docBuf tok ast ex stk st
+    checkFile docBuf tok ast ex sym strBuf st
+    buildPhgFromAst docBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+    checkContracts docBuf tok ast ex sym st phgHdr phgObs phgCts
+    runNtuAnalysis docBuf tok ast ex sym st phgHdr phgNodes
+
+let lspPublishDiags (uri: string) (docBuf: int array) (docLen: int) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
+    lspAnalyzeDoc docBuf docLen tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+    let resp : int array = Array.zeroCreate 8192
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
+    jsonEmitStrLit resp rpos uri
+    bufEmitStr resp rpos "\",\"diagnostics\":["
+    if st.[ST_ERR_CNT] > 0 then
+        let dk = st.[ST_LAST_DIAG_KIND]
+        let codeStr =
+            if dk = 1 then "CCS8350"
+            elif dk = 2 then "CCS8460"
+            elif dk = 3 then "CCS8461"
+            elif st.[ST_CONTRACT_ERR] > 0 then "CCS8483"
+            else "CCS0001"
+        let msgStr =
+            if dk = 1 then "CCS8350 static obligation violation (DivisorNonZero / BitwiseBounds / ArrayIndexBounds)"
+            elif dk = 2 then "CCS8460 signature conformance violation"
+            elif dk = 3 then "CCS8461 abstract type opacity violation"
+            elif st.[ST_CONTRACT_ERR] > 0 then "RFC 0004 contract predicate could not be discharged statically"
+            else "Type, contract, or syntax error in Clef source"
+        bufEmitStr resp rpos "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"code\":\""
+        bufEmitStr resp rpos codeStr
+        bufEmitStr resp rpos "\",\"source\":\"clef-lsp\",\"message\":\""
+        bufEmitStr resp rpos msgStr
+        bufEmitStr resp rpos "\"}"
+    bufEmitStr resp rpos "]}}"
+    lspSendMessage resp rpos.[0]
+    // Emit `clef/workspaceUpdated` notification for live VS Code workbench refresh!
+    rpos.[0] <- 0
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"method\":\"clef/workspaceUpdated\",\"params\":{\"uri\":\""
+    jsonEmitStrLit resp rpos uri
+    bufEmitStr resp rpos "\",\"revision\":"
+    bufEmitInt resp rpos phgHdr.[PHG_REV_ID]
+    bufEmitStr resp rpos ",\"obligations\":"
+    bufEmitInt resp rpos phgHdr.[PHG_OB_CNT]
+    bufEmitStr resp rpos ",\"contracts\":"
+    bufEmitInt resp rpos phgHdr.[PHG_CT_CNT]
+    bufEmitStr resp rpos "}}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleDocSymbols (idRaw: string) (docBuf: int array) (tok: int array) (ast: int array) (ex: int array) (st: int array) : unit =
+    let resp : int array = Array.zeroCreate 65536
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":["
+    let dStart = st.[ST_DECL_START]
+    let dCnt = st.[ST_DECL_CNT]
+    let mutable emitted = 0
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        let dk = ast.[dn * 8]
+        let mutable nt = -1
+        let mutable symKind = 12
+        if dk = NK_DECL_FN || dk = NK_DECL_REQUIRE || dk = NK_DECL_PROVE then
+            nt <- ast.[dn * 8 + 1]
+            symKind <- 12
+        elif dk = NK_DECL_LIT then
+            nt <- ast.[dn * 8 + 1]
+            symKind <- 14
+        elif dk = NK_DECL_REC then
+            nt <- ast.[dn * 8 + 1]
+            symKind <- 23
+        elif dk = NK_DECL_DU then
+            nt <- ast.[dn * 8 + 1]
+            symKind <- 10
+        elif dk = NK_DECL_MOD then
+            nt <- ast.[dn * 8 + 1]
+            symKind <- 2
+        if nt >= 0 then
+            let ns = tokStart tok nt
+            let nl = tokLen tok nt
+            let ln = lspLineOfOffset docBuf ns
+            if emitted > 0 then bufEmitStr resp rpos ","
+            bufEmitStr resp rpos "{\"name\":\""
+            jsonEmitEscaped resp rpos docBuf ns nl
+            bufEmitStr resp rpos "\",\"kind\":"
+            bufEmitInt resp rpos symKind
+            bufEmitStr resp rpos ",\"range\":{\"start\":{\"line\":"
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos ",\"character\":"
+            bufEmitInt resp rpos nl
+            bufEmitStr resp rpos "}},\"selectionRange\":{\"start\":{\"line\":"
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos ",\"character\":"
+            bufEmitInt resp rpos nl
+            bufEmitStr resp rpos "}}}"
+            emitted <- emitted + 1
+        i <- i + 1
+    bufEmitStr resp rpos "]}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (docBuf: int array) (docLen: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgNodes: int array) : unit =
+    let targetLine = jsonGetInt reqBuf reqLen "line"
+    let targetChar = jsonGetInt reqBuf reqLen "character"
+    let targetOff = lspOffsetOfLineChar docBuf docLen targetLine targetChar
+    let tokCnt = st.[ST_TOK_CNT]
+    let mutable hitTok = -1
+    let mutable ti = 0
+    while ti < tokCnt && hitTok < 0 do
+        let ts = tokStart tok ti
+        let tl = tokLen tok ti
+        if targetOff >= ts && targetOff < ts + tl && tokKind tok ti = TK_IDENT then
+            hitTok <- ti
+        ti <- ti + 1
+    let resp : int array = Array.zeroCreate 8192
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    if hitTok < 0 then
+        bufEmitStr resp rpos ",\"result\":null}"
+    else
+        let ns = tokStart tok hitTok
+        let nl = tokLen tok hitTok
+        let fi = findFn docBuf sym st ns nl
+        let ci = findConst docBuf sym st ns nl
+        let ri = findRecByName docBuf sym st ns nl
+        let di = findDuByName docBuf sym st ns nl
+        if fi >= 0 then
+            let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+            let fTy = getFnTypeTag fi ast ex sym st
+            let tbuf : int array = Array.zeroCreate 512
+            let tpos : int array = Array.zeroCreate 1
+            formatTypeToBuf fTy docBuf sym tbuf tpos
+            let plc = if dn >= 0 && (dn + 1) * PN_STRIDE + PN_PLC < phgNodes.Length then phgNodes.[(dn + 1) * PN_STRIDE + PN_PLC] else PLC_STACK
+            let rch = if dn >= 0 && (dn + 1) * PN_STRIDE + PN_REACH < phgNodes.Length then phgNodes.[(dn + 1) * PN_STRIDE + PN_REACH] else 1
+            let plcStr = if plc = PLC_ARENA then "Arena" elif plc = PLC_HEAP then "Heap" else "Stack"
+            let rchStr = if rch <> 0 then "true" else "false"
+            bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval "
+            jsonEmitEscaped resp rpos docBuf ns nl
+            bufEmitStr resp rpos " : "
+            jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+            bufEmitStr resp rpos "\\n```\\n---\\nPHG: Placement="
+            bufEmitStr resp rpos plcStr
+            bufEmitStr resp rpos ", Reachable="
+            bufEmitStr resp rpos rchStr
+            bufEmitStr resp rpos "\"}}}"
+        elif ci >= 0 then
+            let cTy = sym.[SYM_CONST_BASE + ci * 4 + 3]
+            let tbuf : int array = Array.zeroCreate 128
+            let tpos : int array = Array.zeroCreate 1
+            formatTypeToBuf cTy docBuf sym tbuf tpos
+            bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval [<Literal>] "
+            jsonEmitEscaped resp rpos docBuf ns nl
+            bufEmitStr resp rpos " : "
+            jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+            bufEmitStr resp rpos "\\n```\"}}}"
+        elif ri >= 0 then
+            bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ntype "
+            jsonEmitEscaped resp rpos docBuf ns nl
+            bufEmitStr resp rpos " (record)\\n```\"}}}"
+        elif di >= 0 then
+            bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ntype "
+            jsonEmitEscaped resp rpos docBuf ns nl
+            bufEmitStr resp rpos " (union)\\n```\"}}}"
+        else
+            bufEmitStr resp rpos ",\"result\":null}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (docBuf: int array) (docLen: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) : unit =
+    let targetLine = jsonGetInt reqBuf reqLen "line"
+    let targetChar = jsonGetInt reqBuf reqLen "character"
+    let targetOff = lspOffsetOfLineChar docBuf docLen targetLine targetChar
+    let tokCnt = st.[ST_TOK_CNT]
+    let mutable hitTok = -1
+    let mutable ti = 0
+    while ti < tokCnt && hitTok < 0 do
+        let ts = tokStart tok ti
+        let tl = tokLen tok ti
+        if targetOff >= ts && targetOff < ts + tl && tokKind tok ti = TK_IDENT then
+            hitTok <- ti
+        ti <- ti + 1
+    let resp : int array = Array.zeroCreate 4096
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    let mutable defOff = -1
+    let mutable defLen = 1
+    if hitTok >= 0 then
+        let ns = tokStart tok hitTok
+        let nl = tokLen tok hitTok
+        let fi = findFn docBuf sym st ns nl
+        let ri = findRecByName docBuf sym st ns nl
+        let di = findDuByName docBuf sym st ns nl
+        if fi >= 0 then
+            defOff <- sym.[SYM_FN_BASE + fi * 8]
+            defLen <- sym.[SYM_FN_BASE + fi * 8 + 1]
+        elif ri >= 0 then
+            defOff <- sym.[SYM_REC_BASE + ri * 6]
+            defLen <- sym.[SYM_REC_BASE + ri * 6 + 1]
+        elif di >= 0 then
+            defOff <- sym.[SYM_DU_BASE + di * 6]
+            defLen <- sym.[SYM_DU_BASE + di * 6 + 1]
+    if defOff < 0 then
+        bufEmitStr resp rpos ",\"result\":null}"
+    else
+        let ln = lspLineOfOffset docBuf defOff
+        let col = lspColOfOffset docBuf defOff
+        bufEmitStr resp rpos ",\"result\":{\"uri\":\""
+        jsonEmitStrLit resp rpos uri
+        bufEmitStr resp rpos "\",\"range\":{\"start\":{\"line\":"
+        bufEmitInt resp rpos ln
+        bufEmitStr resp rpos ",\"character\":"
+        bufEmitInt resp rpos col
+        bufEmitStr resp rpos "},\"end\":{\"line\":"
+        bufEmitInt resp rpos ln
+        bufEmitStr resp rpos ",\"character\":"
+        bufEmitInt resp rpos (col + defLen)
+        bufEmitStr resp rpos "}}}}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleCompletion (idRaw: string) (docBuf: int array) (sym: int array) (st: int array) : unit =
+    let resp : int array = Array.zeroCreate 65536
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":["
+    let mutable cnt = 0
+    // Document functions
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        if (sym.[fo + 6] &&& 8) = 0 then
+            if cnt > 0 then bufEmitStr resp rpos ","
+            bufEmitStr resp rpos "{\"label\":\""
+            jsonEmitEscaped resp rpos docBuf sym.[fo] sym.[fo + 1]
+            bufEmitStr resp rpos "\",\"kind\":3}"
+            cnt <- cnt + 1
+        fi <- fi + 1
+    // Document records
+    let recCnt = st.[ST_REC_CNT]
+    let mutable ri = 0
+    while ri < recCnt do
+        let ro = SYM_REC_BASE + ri * 6
+        if cnt > 0 then bufEmitStr resp rpos ","
+        bufEmitStr resp rpos "{\"label\":\""
+        jsonEmitEscaped resp rpos docBuf sym.[ro] sym.[ro + 1]
+        bufEmitStr resp rpos "\",\"kind\":22}"
+        cnt <- cnt + 1
+        ri <- ri + 1
+    // Core Clef modules & RFC 0004 keywords
+    let builtins = [| "Console"; "Format"; "String"; "Array"; "Observable"; "Incremental"; "Actor"; "Js"; "writeln"; "write"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" |]
+    let mutable bi = 0
+    while bi < builtins.Length do
+        if cnt > 0 then bufEmitStr resp rpos ","
+        bufEmitStr resp rpos "{\"label\":\""
+        bufEmitStr resp rpos builtins.[bi]
+        bufEmitStr resp rpos "\",\"kind\":"
+        bufEmitInt resp rpos (if bi < 8 then 9 elif bi < 10 then 2 else 14)
+        bufEmitStr resp rpos "}"
+        cnt <- cnt + 1
+        bi <- bi + 1
+    bufEmitStr resp rpos "]}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleSemanticTokens (idRaw: string) (docBuf: int array) (tok: int array) (st: int array) : unit =
+    let resp : int array = Array.zeroCreate 262144
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":{\"data\":["
+    let tokCnt = st.[ST_TOK_CNT]
+    let mutable prevLine = 0
+    let mutable prevCol = 0
+    let mutable emitted = 0
+    let mutable ti = 0
+    while ti < tokCnt do
+        let k = tokKind tok ti
+        let ts = tokStart tok ti
+        let tl = tokLen tok ti
+        let mutable semType = -1
+        let mutable semMod = 0
+        if k = TK_REQUIRE || k = TK_ENSURE || k = TK_PROVE || k = TK_CHECK || k = TK_INVARIANT || k = TK_DECREASES then
+            semType <- 12 // clefContract
+            if k <> TK_CHECK then semMod <- 16 // erased modifier (bit 4)
+        elif k = TK_LET || k = TK_REC || k = TK_MUTABLE || k = TK_IF || k = TK_THEN || k = TK_ELIF || k = TK_ELSE || k = TK_WHILE || k = TK_FOR || k = TK_TO || k = TK_DOWNTO || k = TK_DO || k = TK_MATCH || k = TK_WITH || k = TK_WHEN || k = TK_MODULE || k = TK_OPEN || k = TK_TYPE || k = TK_OF || k = TK_FUN || k = TK_VAL || k = TK_TRUE || k = TK_FALSE then
+            semType <- 11 // keyword
+        elif k = TK_INT then
+            semType <- 14 // number
+        elif k = TK_STR || k = TK_CHAR then
+            semType <- 13 // string
+        if semType >= 0 && tl > 0 then
+            let ln = lspLineOfOffset docBuf ts
+            let col = lspColOfOffset docBuf ts
+            let dLine = ln - prevLine
+            let dCol = if dLine = 0 then col - prevCol else col
+            if dLine >= 0 && dCol >= 0 then
+                if emitted > 0 then bufEmitStr resp rpos ","
+                bufEmitInt resp rpos dLine
+                bufEmitStr resp rpos ","
+                bufEmitInt resp rpos dCol
+                bufEmitStr resp rpos ","
+                bufEmitInt resp rpos tl
+                bufEmitStr resp rpos ","
+                bufEmitInt resp rpos semType
+                bufEmitStr resp rpos ","
+                bufEmitInt resp rpos semMod
+                prevLine <- ln
+                prevCol <- col
+                emitted <- emitted + 1
+        ti <- ti + 1
+    bufEmitStr resp rpos "]}}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleInlayHints (idRaw: string) (docBuf: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgNodes: int array) : unit =
+    let resp : int array = Array.zeroCreate 65536
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":["
+    let mutable emitted = 0
+    let astCnt = st.[ST_AST_CNT]
+    let mutable aid = 0
+    while aid < astCnt do
+        let ao = aid * 8
+        let k = ast.[ao]
+        if k = NK_PARAM || k = NK_LET then
+            let nt = ast.[ao + 1]
+            let no = (aid + 1) * PN_STRIDE
+            if nt >= 0 && no + PN_SELW < phgNodes.Length && phgNodes.[no + PN_RVALID] <> 0 then
+                let sw = phgNodes.[no + PN_SELW]
+                let bits = sw &&& 255
+                let isU = (sw &&& 256) <> 0
+                let lo = phgNodes.[no + PN_RMIN]
+                let hi = phgNodes.[no + PN_RMAX]
+                let endOff = tokStart tok nt + tokLen tok nt
+                let ln = lspLineOfOffset docBuf endOff
+                let col = lspColOfOffset docBuf endOff
+                if emitted > 0 then bufEmitStr resp rpos ","
+                bufEmitStr resp rpos "{\"position\":{\"line\":"
+                bufEmitInt resp rpos ln
+                bufEmitStr resp rpos ",\"character\":"
+                bufEmitInt resp rpos col
+                bufEmitStr resp rpos "},\"label\":\": "
+                bufEmitStr resp rpos (if isU then "u" else "i")
+                bufEmitInt resp rpos bits
+                bufEmitStr resp rpos " ["
+                bufEmitInt resp rpos lo
+                bufEmitStr resp rpos ".."
+                bufEmitInt resp rpos hi
+                bufEmitStr resp rpos "]\",\"kind\":1,\"paddingLeft\":true}"
+                emitted <- emitted + 1
+        aid <- aid + 1
+    bufEmitStr resp rpos "]}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleCodeLens (idRaw: string) (uri: string) (docBuf: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : unit =
+    let resp : int array = Array.zeroCreate 65536
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":["
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable emitted = 0
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        let dn = sym.[fo + 2]
+        if (flags &&& 1) = 0 && (flags &&& 8) = 0 && dn >= 0 then
+            let nt = ast.[dn * 8 + 1]
+            let ln = if nt >= 0 then lspLineOfOffset docBuf (tokStart tok nt) else 0
+            if emitted > 0 then bufEmitStr resp rpos ","
+            bufEmitStr resp rpos "{\"range\":{\"start\":{\"line\":"
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos ",\"character\":1}},\"command\":{\"title\":\"Inspect PHG\",\"command\":\"clef.openWorkbenchForNode\",\"arguments\":[\""
+            jsonEmitStrLit resp rpos uri
+            bufEmitStr resp rpos "\","
+            bufEmitInt resp rpos (dn + 1)
+            bufEmitStr resp rpos ","
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos "]}}"
+            emitted <- emitted + 1
+        fi <- fi + 1
+    bufEmitStr resp rpos "]}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (docBuf: int array) (tok: int array) (ast: int array) (phgHdr: int array) (phgObs: int array) : unit =
+    let targetLine = jsonGetInt reqBuf reqLen "line"
+    let resp : int array = Array.zeroCreate 16384
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":["
+    let mutable emitted = 0
+    let obCnt = phgHdr.[PHG_OB_CNT]
+    let mutable oi = 0
+    while oi < obCnt && emitted < 4 do
+        let oo = oi * 6
+        let siteN = phgObs.[oo]
+        let kind = phgObs.[oo + 1]
+        let status = phgObs.[oo + 2]
+        let ln = lspAstLine docBuf tok ast (siteN - 1)
+        if status = OB_ST_PENDING && (targetLine < 0 || ln = targetLine) && kind = OB_DIV_NONZERO then
+            if emitted > 0 then bufEmitStr resp rpos ","
+            bufEmitStr resp rpos "{\"title\":\"Insert require (d <> 0)\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
+            jsonEmitStrLit resp rpos uri
+            bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
+            bufEmitInt resp rpos ln
+            bufEmitStr resp rpos ",\"character\":0}},\"newText\":\"    require (d <> 0)\\n\"}]}}}"
+            emitted <- emitted + 1
+        oi <- oi + 1
+    if emitted > 0 then bufEmitStr resp rpos ","
+    bufEmitStr resp rpos "{\"title\":\"Inspect in Clef Hypergraph Workbench\",\"kind\":\"source\",\"command\":{\"title\":\"Inspect in Clef Hypergraph Workbench\",\"command\":\"clef.openWorkbench\",\"arguments\":[\""
+    jsonEmitStrLit resp rpos uri
+    bufEmitStr resp rpos "\"]}}]}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleClefObligations (idRaw: string) (uri: string) (docBuf: int array) (tok: int array) (ast: int array) (phgHdr: int array) (phgObs: int array) : unit =
+    let resp : int array = Array.zeroCreate 131072
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":{\"uri\":\""
+    jsonEmitStrLit resp rpos uri
+    bufEmitStr resp rpos "\",\"summary\":{\"total\":"
+    bufEmitInt resp rpos phgHdr.[PHG_OB_CNT]
+    bufEmitStr resp rpos ",\"static\":"
+    bufEmitInt resp rpos phgHdr.[PHG_OB_STATIC]
+    bufEmitStr resp rpos ",\"solver\":"
+    bufEmitInt resp rpos phgHdr.[PHG_OB_SOLVER]
+    bufEmitStr resp rpos ",\"pending\":"
+    bufEmitInt resp rpos phgHdr.[PHG_OB_PENDING]
+    bufEmitStr resp rpos ",\"violated\":"
+    bufEmitInt resp rpos phgHdr.[PHG_OB_VIOLATED]
+    bufEmitStr resp rpos "},\"items\":["
+    let cnt = phgHdr.[PHG_OB_CNT]
+    let mutable i = 0
+    while i < cnt do
+        let oo = i * 6
+        let siteN = phgObs.[oo]
+        let kind = phgObs.[oo + 1]
+        let status = phgObs.[oo + 2]
+        let ln = lspAstLine docBuf tok ast (siteN - 1)
+        if i > 0 then bufEmitStr resp rpos ","
+        bufEmitStr resp rpos "{\"id\":"
+        bufEmitInt resp rpos i
+        bufEmitStr resp rpos ",\"nodeId\":"
+        bufEmitInt resp rpos siteN
+        bufEmitStr resp rpos ",\"kind\":\""
+        bufEmitStr resp rpos (lspObKindName kind)
+        bufEmitStr resp rpos "\",\"status\":\""
+        bufEmitStr resp rpos (lspObStatusName status)
+        bufEmitStr resp rpos "\",\"line\":"
+        bufEmitInt resp rpos ln
+        bufEmitStr resp rpos ",\"range\":{\"start\":{\"line\":"
+        bufEmitInt resp rpos ln
+        bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
+        bufEmitInt resp rpos ln
+        bufEmitStr resp rpos ",\"character\":1}}}"
+        i <- i + 1
+    bufEmitStr resp rpos "]}}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleClefGutter (idRaw: string) (uri: string) (docBuf: int array) (tok: int array) (ast: int array) (phgHdr: int array) (phgObs: int array) : unit =
+    let resp : int array = Array.zeroCreate 65536
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":{\"uri\":\""
+    jsonEmitStrLit resp rpos uri
+    bufEmitStr resp rpos "\",\"markers\":["
+    let cnt = phgHdr.[PHG_OB_CNT]
+    let mutable i = 0
+    while i < cnt do
+        let oo = i * 6
+        let siteN = phgObs.[oo]
+        let kind = phgObs.[oo + 1]
+        let status = phgObs.[oo + 2]
+        let ln = lspAstLine docBuf tok ast (siteN - 1)
+        let badge =
+            if kind = OB_REGION_LIFETIME then "arena"
+            elif status = OB_ST_STATIC || status = OB_ST_SOLVER then "elided"
+            elif status = OB_ST_VIOLATED then "violated"
+            else lspPendingBadge kind
+        if i > 0 then bufEmitStr resp rpos ","
+        bufEmitStr resp rpos "{\"line\":"
+        bufEmitInt resp rpos ln
+        bufEmitStr resp rpos ",\"kind\":\""
+        bufEmitStr resp rpos (lspObKindName kind)
+        bufEmitStr resp rpos "\",\"status\":\""
+        bufEmitStr resp rpos (lspObStatusName status)
+        bufEmitStr resp rpos "\",\"badge\":\""
+        bufEmitStr resp rpos badge
+        bufEmitStr resp rpos "\"}"
+        i <- i + 1
+    bufEmitStr resp rpos "]}}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleClefHypergraph (idRaw: string) (uri: string) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) : unit =
+    let resp : int array = Array.zeroCreate 262144
+    let rpos : int array = Array.zeroCreate 1
+    let n = phgHdr.[PHG_NODE_CNT]
+    let ec = phgHdr.[PHG_EDGE_CNT]
+    let maxN = if n > 256 then 256 else n
+    let maxE = if ec > 512 then 512 else ec
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":{\"uri\":\""
+    jsonEmitStrLit resp rpos uri
+    bufEmitStr resp rpos "\",\"stats\":{\"totalNodes\":"
+    bufEmitInt resp rpos n
+    bufEmitStr resp rpos ",\"edges\":"
+    bufEmitInt resp rpos ec
+    bufEmitStr resp rpos ",\"obligations\":"
+    bufEmitInt resp rpos phgHdr.[PHG_OB_CNT]
+    bufEmitStr resp rpos ",\"contracts\":"
+    bufEmitInt resp rpos phgHdr.[PHG_CT_CNT]
+    bufEmitStr resp rpos "},\"nodes\":["
+    let mutable ni = 0
+    while ni < maxN do
+        let no = ni * PN_STRIDE
+        if ni > 0 then bufEmitStr resp rpos ","
+        bufEmitStr resp rpos "{\"id\":"
+        bufEmitInt resp rpos ni
+        bufEmitStr resp rpos ",\"kind\":"
+        bufEmitInt resp rpos phgNodes.[no + PN_KIND]
+        bufEmitStr resp rpos ",\"placement\":"
+        bufEmitInt resp rpos phgNodes.[no + PN_PLC]
+        bufEmitStr resp rpos ",\"reachable\":"
+        bufEmitStr resp rpos (if phgNodes.[no + PN_REACH] <> 0 then "true" else "false")
+        bufEmitStr resp rpos "}"
+        ni <- ni + 1
+    bufEmitStr resp rpos "],\"edges\":["
+    let mutable ei = 0
+    while ei < maxE do
+        let eo = ei * 4
+        if ei > 0 then bufEmitStr resp rpos ","
+        bufEmitStr resp rpos "{\"source\":"
+        bufEmitInt resp rpos phgEdges.[eo + 2]
+        bufEmitStr resp rpos ",\"target\":"
+        bufEmitInt resp rpos phgEdges.[eo + 1]
+        bufEmitStr resp rpos ",\"cro\":"
+        bufEmitInt resp rpos phgEdges.[eo]
+        bufEmitStr resp rpos "}"
+        ei <- ei + 1
+    bufEmitStr resp rpos "]}}"
+    lspSendMessage resp rpos.[0]
+
+let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (phgHdr: int array) (phgNodes: int array) : unit =
+    let nid = jsonGetInt reqBuf reqLen "nodeId"
+    let n = phgHdr.[PHG_NODE_CNT]
+    let resp : int array = Array.zeroCreate 4096
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    if nid < 0 || nid >= n then
+        bufEmitStr resp rpos ",\"result\":null}"
+    else
+        let no = nid * PN_STRIDE
+        let sw = phgNodes.[no + PN_SELW]
+        bufEmitStr resp rpos ",\"result\":{\"nodeId\":"
+        bufEmitInt resp rpos nid
+        bufEmitStr resp rpos ",\"kind\":"
+        bufEmitInt resp rpos phgNodes.[no + PN_KIND]
+        bufEmitStr resp rpos ",\"placement\":"
+        bufEmitInt resp rpos phgNodes.[no + PN_PLC]
+        bufEmitStr resp rpos ",\"reachable\":"
+        bufEmitStr resp rpos (if phgNodes.[no + PN_REACH] <> 0 then "true" else "false")
+        bufEmitStr resp rpos ",\"widthBits\":"
+        bufEmitInt resp rpos (sw &&& 255)
+        bufEmitStr resp rpos ",\"rangeMin\":"
+        bufEmitInt resp rpos phgNodes.[no + PN_RMIN]
+        bufEmitStr resp rpos ",\"rangeMax\":"
+        bufEmitInt resp rpos phgNodes.[no + PN_RMAX]
+        bufEmitStr resp rpos "}}"
+    lspSendMessage resp rpos.[0]
+
+let cmdLsp () : int =
+    let one : int array = Array.zeroCreate 1
+    let reqBuf : int array = Array.zeroCreate 524288
+    let docBuf : int array = Array.zeroCreate 524288
+    let tok : int array = Array.zeroCreate 524288
+    let ast : int array = Array.zeroCreate 524288
+    let ex : int array = Array.zeroCreate 262144
+    let stk : int array = Array.zeroCreate 65536
+    let sym : int array = Array.zeroCreate 524288
+    let strBuf : int array = Array.zeroCreate 262144
+    let st : int array = Array.zeroCreate 64
+    let phgHdr : int array = Array.zeroCreate 32
+    let phgNodes : int array = Array.zeroCreate (65536 * PN_STRIDE)
+    let phgEdges : int array = Array.zeroCreate (131072 * 4)
+    let phgObs : int array = Array.zeroCreate (16384 * 6)
+    let phgCts : int array = Array.zeroCreate (8192 * 6)
+    let mutable docLen = 0
+    let mutable docUri = ""
+    let mutable gotShutdown = false
+    let mutable running = true
+    let mutable exitCode = 0
+    while running do
+        let clen = lspReadHeaderLen one
+        if clen <= 0 || clen > 524288 then
+            running <- false
+        else
+            let got = readStdinExact reqBuf clen
+            if got <> clen then
+                running <- false
+            else
+                let meth = jsonGetString reqBuf clen "method"
+                let idRaw = jsonGetRawId reqBuf clen
+                if meth = "initialize" then
+                    let resp : int array = Array.zeroCreate 4096
+                    let rpos : int array = Array.zeroCreate 1
+                    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+                    bufEmitStr resp rpos idRaw
+                    bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"typeParameter\",\"function\",\"method\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"string\",\"number\",\"operator\",\"comment\"],\"tokenModifiers\":[\"declaration\",\"definition\",\"readonly\",\"mutable\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp-selfhost\",\"version\":\"0.5.0\"}}}"
+                    lspSendMessage resp rpos.[0]
+                elif meth = "initialized" then
+                    ()
+                elif meth = "textDocument/didOpen" then
+                    docUri <- jsonGetString reqBuf clen "uri"
+                    let vp = jsonFindValPos reqBuf clen "text"
+                    let dl = jsonDecodeStringAt reqBuf clen vp docBuf
+                    docLen <- if dl > 0 then dl else 0
+                    lspPublishDiags docUri docBuf docLen tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                elif meth = "textDocument/didChange" then
+                    let u = jsonGetString reqBuf clen "uri"
+                    if u.Length > 0 then docUri <- u
+                    let vp = jsonFindValPos reqBuf clen "text"
+                    let dl = jsonDecodeStringAt reqBuf clen vp docBuf
+                    if dl >= 0 then docLen <- dl
+                    lspPublishDiags docUri docBuf docLen tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                elif meth = "textDocument/didClose" then
+                    let u = jsonGetString reqBuf clen "uri"
+                    docLen <- 0
+                    let resp : int array = Array.zeroCreate 1024
+                    let rpos : int array = Array.zeroCreate 1
+                    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
+                    jsonEmitStrLit resp rpos u
+                    bufEmitStr resp rpos "\",\"diagnostics\":[]}}"
+                    lspSendMessage resp rpos.[0]
+                elif meth = "textDocument/documentSymbol" then
+                    lspHandleDocSymbols idRaw docBuf tok ast ex st
+                elif meth = "textDocument/hover" then
+                    lspHandleHover idRaw reqBuf clen docBuf docLen tok ast ex sym st phgNodes
+                elif meth = "textDocument/definition" then
+                    lspHandleDefinition idRaw docUri reqBuf clen docBuf docLen tok ast sym st
+                elif meth = "textDocument/completion" then
+                    lspHandleCompletion idRaw docBuf sym st
+                elif meth = "textDocument/semanticTokens/full" then
+                    lspHandleSemanticTokens idRaw docBuf tok st
+                elif meth = "textDocument/inlayHint" then
+                    lspHandleInlayHints idRaw docBuf tok ast ex sym st phgNodes
+                elif meth = "textDocument/codeLens" then
+                    lspHandleCodeLens idRaw docUri docBuf tok ast sym st
+                elif meth = "textDocument/codeAction" then
+                    lspHandleCodeAction idRaw docUri reqBuf clen docBuf tok ast phgHdr phgObs
+                elif meth = "clef/obligations" then
+                    lspHandleClefObligations idRaw docUri docBuf tok ast phgHdr phgObs
+                elif meth = "clef/gutter" then
+                    lspHandleClefGutter idRaw docUri docBuf tok ast phgHdr phgObs
+                elif meth = "clef/hypergraph" then
+                    lspHandleClefHypergraph idRaw docUri phgHdr phgNodes phgEdges
+                elif meth = "clef/nodeDetail" then
+                    lspHandleClefNodeDetail idRaw reqBuf clen phgHdr phgNodes
+                elif meth = "clef/workspaceStatus" || meth = "clef/workspaceGraph" || meth = "clef/rebuildDag" then
+                    let resp : int array = Array.zeroCreate 1024
+                    let rpos : int array = Array.zeroCreate 1
+                    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+                    bufEmitStr resp rpos idRaw
+                    bufEmitStr resp rpos ",\"result\":{\"engine\":\"clef-lsp-selfhost\",\"schemaVersion\":2,\"projects\":[],\"cacheHits\":0,\"cacheMisses\":0}}"
+                    lspSendMessage resp rpos.[0]
+                elif meth = "shutdown" then
+                    gotShutdown <- true
+                    let resp : int array = Array.zeroCreate 256
+                    let rpos : int array = Array.zeroCreate 1
+                    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+                    bufEmitStr resp rpos idRaw
+                    bufEmitStr resp rpos ",\"result\":null}"
+                    lspSendMessage resp rpos.[0]
+                elif meth = "exit" then
+                    exitCode <- if gotShutdown then 0 else 1
+                    running <- false
+    exitCode

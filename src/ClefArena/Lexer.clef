@@ -1,0 +1,352 @@
+module ClefCompiler.Lexer
+open ClefCompiler.Core
+
+// =========================================================================
+// 4. Phase 1: UTF-8 Lexer
+// =========================================================================
+
+let isIdentStart (c: int) : bool =
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95
+
+let isIdentCont (c: int) : bool =
+    isIdentStart c || (c >= 48 && c <= 57)
+
+let isDigit (c: int) : bool =
+    c >= 48 && c <= 57
+
+let isHexDigit (c: int) : bool =
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+
+let classifyKeyword (src: int array) (s: int) (l: int) : int =
+    if l < 2 || l > 9 || l = 8 then TK_IDENT
+    else
+        let c0 = src.[s]
+        if l = 2 then
+            if c0 = 105 then
+                let c1 = src.[s + 1]
+                if c1 = 102 then TK_IF
+                elif c1 = 110 then TK_IN
+                else TK_IDENT
+            elif c0 = 100 && src.[s + 1] = 111 then TK_DO
+            elif c0 = 111 && src.[s + 1] = 102 then TK_OF
+            elif c0 = 116 && src.[s + 1] = 111 then TK_TO
+            else TK_IDENT
+        elif l = 3 then
+            if c0 = 108 && src.[s + 1] = 101 && src.[s + 2] = 116 then TK_LET
+            elif c0 = 114 && src.[s + 1] = 101 && src.[s + 2] = 99 then TK_REC
+            elif c0 = 110 && src.[s + 1] = 111 && src.[s + 2] = 116 then TK_NOT
+            elif c0 = 102 then
+                if src.[s + 1] = 117 && src.[s + 2] = 110 then TK_FUN
+                elif src.[s + 1] = 111 && src.[s + 2] = 114 then TK_FOR
+                else TK_IDENT
+            elif c0 = 118 && src.[s + 1] = 97 && src.[s + 2] = 108 then TK_VAL
+            elif c0 = 101 && src.[s + 1] = 110 && src.[s + 2] = 100 then TK_END
+            else TK_IDENT
+        elif l = 4 then
+            if c0 = 116 then
+                if bytesEqLit src s l "then" then TK_THEN
+                elif bytesEqLit src s l "true" then TK_TRUE
+                elif bytesEqLit src s l "type" then TK_TYPE
+                else TK_IDENT
+            elif c0 = 101 then
+                if bytesEqLit src s l "elif" then TK_ELIF
+                elif bytesEqLit src s l "else" then TK_ELSE
+                else TK_IDENT
+            elif c0 = 111 && bytesEqLit src s l "open" then TK_OPEN
+            elif c0 = 119 then
+                if bytesEqLit src s l "with" then TK_WITH
+                elif bytesEqLit src s l "when" then TK_WHEN
+                else TK_IDENT
+            else TK_IDENT
+        elif l = 5 then
+            if c0 = 119 && bytesEqLit src s l "while" then TK_WHILE
+            elif c0 = 102 && bytesEqLit src s l "false" then TK_FALSE
+            elif c0 = 109 && bytesEqLit src s l "match" then TK_MATCH
+            elif c0 = 98 && bytesEqLit src s l "begin" then TK_BEGIN
+            elif c0 = 112 && bytesEqLit src s l "prove" then TK_PROVE
+            elif c0 = 99 && bytesEqLit src s l "check" then TK_CHECK
+            else TK_IDENT
+        elif l = 6 then
+            if c0 = 109 && bytesEqLit src s l "module" then TK_MODULE
+            elif c0 = 101 && bytesEqLit src s l "ensure" then TK_ENSURE
+            else TK_IDENT
+        elif l = 7 then
+            if c0 = 109 && bytesEqLit src s l "mutable" then TK_MUTABLE
+            elif c0 = 114 && bytesEqLit src s l "require" then TK_REQUIRE
+            else TK_IDENT
+        else
+            // l = 9
+            if c0 = 105 && bytesEqLit src s l "invariant" then TK_INVARIANT
+            elif c0 = 100 && bytesEqLit src s l "decreases" then TK_DECREASES
+            else TK_IDENT
+
+let pushTok (tok: int array) (st: int array) (kind: int) (s: int) (l: int) (col: int) (lineStart: int) : unit =
+    let idx = st.[ST_TOK_CNT]
+    st.[ST_TOK_CNT] <- idx + 1
+    let o = idx * 4
+    tok.[o] <- kind
+    tok.[o + 1] <- s
+    tok.[o + 2] <- l
+    tok.[o + 3] <- (col &&& 65535) ||| (lineStart <<< 16)
+
+let lexAll (src: int array) (tok: int array) (st: int array) : unit =
+    let n = st.[ST_SRC_LEN]
+    let mutable i = 0
+    let mutable col = 0
+    let mutable atLineStart = 1
+    while i < n do
+        let c = src.[i]
+        if c = 32 then
+            i <- i + 1
+            col <- col + 1
+        elif c = 9 then
+            i <- i + 1
+            col <- col + 4
+        elif c = 13 then
+            i <- i + 1
+        elif c = 10 then
+            i <- i + 1
+            col <- 0
+            atLineStart <- 1
+        elif c = 47 && i + 1 < n && src.[i + 1] = 47 then
+            i <- i + 2
+            while i < n && src.[i] <> 10 do
+                i <- i + 1
+        elif c = 40 && i + 1 < n && src.[i + 1] = 42 then
+            i <- i + 2
+            col <- col + 2
+            let mutable depth = 1
+            while i < n && depth > 0 do
+                if src.[i] = 40 && i + 1 < n && src.[i + 1] = 42 then
+                    depth <- depth + 1
+                    i <- i + 2
+                    col <- col + 2
+                elif src.[i] = 42 && i + 1 < n && src.[i + 1] = 41 then
+                    depth <- depth - 1
+                    i <- i + 2
+                    col <- col + 2
+                elif src.[i] = 10 then
+                    i <- i + 1
+                    col <- 0
+                    atLineStart <- 1
+                else
+                    i <- i + 1
+                    col <- col + 1
+        elif isIdentStart c then
+            let s = i
+            let scol = col
+            while i < n && isIdentCont src.[i] do
+                i <- i + 1
+                col <- col + 1
+            let l = i - s
+            let k = classifyKeyword src s l
+            pushTok tok st k s l scol atLineStart
+            atLineStart <- 0
+        elif isDigit c then
+            let s = i
+            let scol = col
+            if c = 48 && i + 1 < n && (src.[i + 1] = 120 || src.[i + 1] = 88) then
+                i <- i + 2
+                col <- col + 2
+                while i < n && (isHexDigit src.[i] || src.[i] = 95) do
+                    i <- i + 1
+                    col <- col + 1
+            else
+                while i < n && (isDigit src.[i] || src.[i] = 95) do
+                    i <- i + 1
+                    col <- col + 1
+            pushTok tok st TK_INT s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif c = 34 then
+            let s = i
+            let scol = col
+            i <- i + 1
+            col <- col + 1
+            while i < n && src.[i] <> 34 do
+                if src.[i] = 92 && i + 1 < n then
+                    i <- i + 2
+                    col <- col + 2
+                else
+                    i <- i + 1
+                    col <- col + 1
+            if i < n && src.[i] = 34 then
+                i <- i + 1
+                col <- col + 1
+            pushTok tok st TK_STR s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif c = 39 then
+            let s = i
+            let scol = col
+            i <- i + 1
+            col <- col + 1
+            if i < n && src.[i] = 92 && i + 1 < n then
+                i <- i + 2
+                col <- col + 2
+            elif i < n then
+                i <- i + 1
+                col <- col + 1
+            if i < n && src.[i] = 39 then
+                i <- i + 1
+                col <- col + 1
+            pushTok tok st TK_CHAR s (i - s) scol atLineStart
+            atLineStart <- 0
+        else
+            let s = i
+            let scol = col
+            let c1 = if i + 1 < n then src.[i + 1] else 0
+            let c2 = if i + 2 < n then src.[i + 2] else 0
+            if c = 38 && c1 = 38 && c2 = 38 then
+                pushTok tok st TK_BAND s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 124 && c1 = 124 && c2 = 124 then
+                pushTok tok st TK_BOR s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 94 && c1 = 94 && c2 = 94 then
+                pushTok tok st TK_BXOR s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 60 && c1 = 60 && c2 = 60 then
+                pushTok tok st TK_SHL s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 62 && c1 = 62 && c2 = 62 then
+                pushTok tok st TK_SHR s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 126 && c1 = 126 && c2 = 126 then
+                pushTok tok st TK_BNOT s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 60 && c1 = 45 then
+                pushTok tok st TK_LARROW s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 45 && c1 = 62 then
+                pushTok tok st TK_RARROW s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 124 && c1 = 62 then
+                pushTok tok st TK_PIPE s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 124 && c1 = 124 then
+                pushTok tok st TK_OR s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 38 && c1 = 38 then
+                pushTok tok st TK_AND s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 60 && c1 = 62 then
+                pushTok tok st TK_NEQ s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 60 && c1 = 61 then
+                pushTok tok st TK_LE s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 62 && c1 = 61 then
+                pushTok tok st TK_GE s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 91 && c1 = 60 then
+                pushTok tok st TK_LATTR s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 62 && c1 = 93 then
+                pushTok tok st TK_RATTR s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 91 && c1 = 124 then
+                pushTok tok st TK_LBARR s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 124 && c1 = 93 then
+                pushTok tok st TK_RBARR s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 40 then
+                pushTok tok st TK_LPAREN s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 41 then
+                pushTok tok st TK_RPAREN s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 91 then
+                pushTok tok st TK_LBRACK s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 93 then
+                pushTok tok st TK_RBRACK s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 58 then
+                pushTok tok st TK_COLON s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 59 then
+                pushTok tok st TK_SEMI s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 44 then
+                pushTok tok st TK_COMMA s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 46 then
+                pushTok tok st TK_DOT s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 61 then
+                pushTok tok st TK_EQ s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 60 then
+                pushTok tok st TK_LT s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 62 then
+                pushTok tok st TK_GT s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 43 then
+                pushTok tok st TK_PLUS s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 45 then
+                pushTok tok st TK_MINUS s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 42 then
+                pushTok tok st TK_STAR s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 47 then
+                pushTok tok st TK_SLASH s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 37 then
+                pushTok tok st TK_MOD s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 123 then
+                pushTok tok st TK_LBRACE s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 125 then
+                pushTok tok st TK_RBRACE s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 124 then
+                pushTok tok st TK_BAR s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            else
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                i <- i + 1
+                col <- col + 1
+            atLineStart <- 0
+    pushTok tok st TK_EOF n 0 0 1
+

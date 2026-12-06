@@ -1,0 +1,365 @@
+module ClefCompiler.Analysis
+open ClefCompiler.Core
+open ClefCompiler.TypeChecker
+open ClefCompiler.PhgStore
+open ClefCompiler.ContractChecker
+
+// =========================================================================
+// Pure-NTU AccessLattice (Option 3 2-bit QF_BV), Neg/Frac Obligations &
+// Range-Driven NTU Width Inference
+// Spec: `spec/access-kinds.md`, `spec/negative-and-fractional-types.md`,
+//       `spec/fractional-permissions.md`, `spec/width-inference.md`
+// Diagnostics: CCS8020, CCS8021, CCS8022, CCS8470, CCS8471
+// =========================================================================
+
+// Option 3 2-bit QF_BV AccessLattice (`theories/Semantics/AccessLattice.v`)
+let [<Literal>] ACC_NEITHER = 0
+let [<Literal>] ACC_READONLY = 1
+let [<Literal>] ACC_WRITEONLY = 2
+let [<Literal>] ACC_READWRITE = 3
+
+/// Narrowing-only access conversion (`canConvert src dst = (src &&& dst) = dst`).
+/// Widening (`ReadOnly -> ReadWrite`, `WriteOnly -> ReadWrite`) is forbidden (`false`).
+let accCanConvert (src: int) (dst: int) : bool =
+    (src &&& dst) = dst
+
+/// Deep permission projection (`projectPerm outer inner = outer &&& inner`).
+/// Deep `ReadOnly` projection blocks nested writes (`projectPerm ReadOnly ReadWrite = ReadOnly`).
+let accProjectPerm (outer: int) (inner: int) : int =
+    outer &&& inner
+
+let accParamMask (attrFlags: int) : int =
+    if (attrFlags &&& 4) <> 0 then ACC_READONLY
+    elif (attrFlags &&& 8) <> 0 then ACC_WRITEONLY
+    else ACC_READWRITE
+
+// Access variable map: stride 2 (nameHash, accessMask)
+let accFind (env: int array) (cnt: int) (h: int) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if env.[i * 2] = h then found <- i
+        i <- i + 1
+    found
+
+let accSet (env: int array) (cntBox: int array) (h: int) (mask: int) : unit =
+    if h <> 0 then
+        let idx = accFind env cntBox.[0] h
+        if idx >= 0 then
+            env.[idx * 2 + 1] <- mask
+        elif (cntBox.[0] + 1) * 2 <= env.Length then
+            let o = cntBox.[0] * 2
+            env.[o] <- h
+            env.[o + 1] <- mask
+            cntBox.[0] <- cntBox.[0] + 1
+
+let rec accExprMask (nid: int) (src: int array) (tok: int array) (ast: int array) (accEnv: int array) (accCnt: int) (depth: int) : int =
+    if nid < 0 || depth > 12 then ACC_READWRITE
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_VAR then
+            let nt = ast.[o + 1]
+            let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+            let idx = accFind accEnv accCnt vh
+            if idx >= 0 then accEnv.[idx * 2 + 1] else ACC_READWRITE
+        elif k = NK_FIELD then
+            let outer = accExprMask ast.[o + 1] src tok ast accEnv accCnt (depth + 1)
+            accProjectPerm outer ACC_READWRITE
+        elif k = NK_INDEX then
+            let outer = accExprMask ast.[o + 1] src tok ast accEnv accCnt (depth + 1)
+            accProjectPerm outer ACC_READWRITE
+        else ACC_READWRITE
+
+let isQNamePair (nid: int) (src: int array) (tok: int array) (ast: int array) (mLit: string) (fLit: string) : bool =
+    if nid < 0 then false
+    else
+        let o = nid * 8
+        if ast.[o] = NK_QNAME then
+            tokEqLit src tok ast.[o + 1] mLit && tokEqLit src tok ast.[o + 2] fLit
+        elif ast.[o] = NK_FIELD && ast.[o + 1] >= 0 && ast.[ast.[o + 1] * 8] = NK_VAR then
+            tokEqLit src tok ast.[ast.[o + 1] * 8 + 1] mLit && tokEqLit src tok ast.[o + 2] fLit
+        else false
+
+// Neg/Frac tracking table: stride 3 (nameHash, kind: 1=Neg 2=Frac, remainingShares: Neg=1, Frac=1024)
+let linFind (tbl: int array) (cnt: int) (h: int) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if tbl.[i * 3] = h then found <- i
+        i <- i + 1
+    found
+
+let linAdd (tbl: int array) (cntBox: int array) (h: int) (kind: int) (valInit: int) : unit =
+    if h <> 0 && (cntBox.[0] + 1) * 3 <= tbl.Length then
+        let o = cntBox.[0] * 3
+        tbl.[o] <- h
+        tbl.[o + 1] <- kind
+        tbl.[o + 2] <- valInit
+        cntBox.[0] <- cntBox.[0] + 1
+
+let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (accEnv: int array) (accCnt: int array) (linTbl: int array) (linCnt: int array) (depth: int) : unit =
+    if nid < 0 || depth > 48 then ()
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable i = 0
+            while i < bCnt do
+                checkAccessAndLinearExpr ex.[bStart + i] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+                i <- i + 1
+        elif k = NK_LET then
+            let vTok = ast.[o + 1]
+            let isMut = ast.[o + 2]
+            let rhsN = ast.[o + 4]
+            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            if vTok >= 0 then
+                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                let rhsMask = accExprMask rhsN src tok ast accEnv accCnt.[0] 0
+                let bindMask = if (ast.[o + 7] &&& 128) <> 0 then ACC_READONLY elif isMut = 0 && ast.[o + 6] = TY_INT then ACC_READONLY else rhsMask
+                accSet accEnv accCnt vh bindMask
+                // Track `let n = Neg.alloc p` or `let f = Frac.split r`
+                if rhsN >= 0 && ast.[rhsN * 8] = NK_CALL then
+                    let cN = ast.[rhsN * 8 + 1]
+                    if isQNamePair cN src tok ast "Neg" "alloc" then
+                        linAdd linTbl linCnt vh 1 1
+                    elif isQNamePair cN src tok ast "Frac" "split" then
+                        linAdd linTbl linCnt vh 2 512
+        elif k = NK_LET_TUP then
+            let rhsN = ast.[o + 3]
+            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            if rhsN >= 0 && ast.[rhsN * 8] = NK_CALL then
+                let cN = ast.[rhsN * 8 + 1]
+                let vStart = ast.[o + 1]
+                let vCnt = ast.[o + 2]
+                if isQNamePair cN src tok ast "Neg" "alloc" && vCnt >= 2 then
+                    let nTok = ex.[vStart + 1]
+                    if nTok >= 0 then
+                        let nh = ccHashSlice src (tokStart tok nTok) (tokLen tok nTok)
+                        linAdd linTbl linCnt nh 1 1
+                elif isQNamePair cN src tok ast "Frac" "split" && vCnt >= 2 then
+                    let t0 = ex.[vStart]
+                    let t1 = ex.[vStart + 1]
+                    if t0 >= 0 then linAdd linTbl linCnt (ccHashSlice src (tokStart tok t0) (tokLen tok t0)) 2 512
+                    if t1 >= 0 then linAdd linTbl linCnt (ccHashSlice src (tokStart tok t1) (tokLen tok t1)) 2 512
+        elif k = NK_VAR then
+            let nt = ast.[o + 1]
+            let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+            let idx = accFind accEnv accCnt.[0] vh
+            if idx >= 0 && accEnv.[idx * 2 + 1] = ACC_WRITEONLY then
+                reportOblDiag "CCS8022 [WriteOnlyRead]: cannot read from a WriteOnly parameter" st
+        elif k = NK_ASSIGN_FIELD then
+            let recN = ast.[o + 1]
+            let rhsN = ast.[o + 3]
+            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            let effPerm = accProjectPerm (accExprMask recN src tok ast accEnv accCnt.[0] 0) ACC_READWRITE
+            if not (accCanConvert effPerm ACC_WRITEONLY) then
+                reportOblDiag "CCS8020 [ImmutableMutation]: cannot mutate field through ReadOnly projection" st
+        elif k = NK_ASSIGN_IDX then
+            let arrN = ast.[o + 1]
+            let idxN = ast.[o + 2]
+            let valN = ast.[o + 3]
+            checkAccessAndLinearExpr idxN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr valN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            let effPerm = accProjectPerm (accExprMask arrN src tok ast accEnv accCnt.[0] 0) ACC_READWRITE
+            if not (accCanConvert effPerm ACC_WRITEONLY) then
+                reportOblDiag "CCS8020 [ImmutableMutation]: cannot mutate array element through ReadOnly projection" st
+        elif k = NK_ASSIGN_VAR then
+            let vTok = ast.[o + 1]
+            let rhsN = ast.[o + 2]
+            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+            let idx = accFind accEnv accCnt.[0] vh
+            if idx >= 0 && not (accCanConvert accEnv.[idx * 2 + 1] ACC_WRITEONLY) then
+                reportOblDiag "CCS8020 [ImmutableMutation]: cannot mutate ReadOnly binding" st
+        elif k = NK_IF then
+            checkAccessAndLinearExpr ast.[o + 1] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            if ast.[o + 3] >= 0 then
+                checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+        elif k = NK_WHILE then
+            checkAccessAndLinearExpr ast.[o + 1] true src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.[o + 2] true src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+        elif k = NK_FOR then
+            checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.[o + 5] true src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+        elif k = NK_BINOP then
+            checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+        elif k = NK_CALL then
+            let cN = ast.[o + 1]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < aCnt do
+                checkAccessAndLinearExpr ex.[aStart + ai] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+                ai <- ai + 1
+            // Check Neg.eps linear cancellation (multiplicity = 1, forbidden in loops!)
+            if isQNamePair cN src tok ast "Neg" "eps" && aCnt >= 2 then
+                let nArg = ex.[aStart + 1]
+                if nArg >= 0 && ast.[nArg * 8] = NK_VAR then
+                    let nh = ccHashSlice src (tokStart tok ast.[nArg * 8 + 1]) (tokLen tok ast.[nArg * 8 + 1])
+                    let li = linFind linTbl linCnt.[0] nh
+                    if inLoop then
+                        reportOblDiag "CCS8470 [LinearInverseMultiplicityError]: Neg.eps cannot cancel linear inverse inside loop" st
+                    elif li >= 0 then
+                        if linTbl.[li * 3 + 2] <= 0 then
+                            reportOblDiag "CCS8470 [LinearInverseMultiplicityError]: duplicate Neg.eps cancellation of linear inverse" st
+                        else
+                            linTbl.[li * 3 + 2] <- linTbl.[li * 3 + 2] - 1
+            // Check Frac.join share accounting
+            elif isQNamePair cN src tok ast "Frac" "join" && aCnt >= 2 then
+                let a0 = ex.[aStart]
+                let a1 = ex.[aStart + 1]
+                if a0 >= 0 && ast.[a0 * 8] = NK_VAR then
+                    let h0 = ccHashSlice src (tokStart tok ast.[a0 * 8 + 1]) (tokLen tok ast.[a0 * 8 + 1])
+                    let li0 = linFind linTbl linCnt.[0] h0
+                    if li0 >= 0 then linTbl.[li0 * 3 + 2] <- 0
+                if a1 >= 0 && ast.[a1 * 8] = NK_VAR then
+                    let h1 = ccHashSlice src (tokStart tok ast.[a1 * 8 + 1]) (tokLen tok ast.[a1 * 8 + 1])
+                    let li1 = linFind linTbl linCnt.[0] h1
+                    if li1 >= 0 then linTbl.[li1 * 3 + 2] <- 0
+            // Check AccessLattice narrowing at user / extern ByRef call sites (`CCS8021`)!
+            elif ast.[o + 4] = CK_USER then
+                let fi = ast.[o + 5]
+                let fo = SYM_FN_BASE + fi * 8
+                let pStart = sym.[fo + 3]
+                let pCnt = sym.[fo + 4]
+                let mutable pi = 0
+                while pi < pCnt && pi < aCnt do
+                    let pn = ex.[pStart + pi]
+                    let pAttr = ast.[pn * 8 + 3]
+                    if (pAttr &&& (2 ||| 4 ||| 8)) <> 0 then
+                        let dstMask = accParamMask pAttr
+                        let srcMask = accExprMask ex.[aStart + pi] src tok ast accEnv accCnt.[0] 0
+                        if not (accCanConvert srcMask dstMask) then
+                            reportOblDiag "CCS8021 [AccessKindWidening]: cannot widen ReadOnly/WriteOnly access at call boundary" st
+                    pi <- pi + 1
+
+/// Compute minimal NTU native carrier width & unsignedness from an interval [lo, hi] (`spec/width-inference.md` §3).
+/// Returns `bits ||| (if unsigned then 256 else 0)`.
+let selectNtuWidth (lo: int) (hi: int) : int =
+    if lo >= 0 then
+        if hi <= 255 then 8 ||| 256
+        elif hi <= 65535 then 16 ||| 256
+        elif hi <= 4294967295 then 32 ||| 256
+        else 64 ||| 256
+    else
+        if lo >= -128 && hi <= 127 then 8
+        elif lo >= -32768 && hi <= 32767 then 16
+        elif lo >= -2147483648 && hi <= 2147483647 then 32
+        else 64
+
+/// Run Pure-NTU AccessLattice, Neg/Frac linear/fractional analysis, and NTU Width Inference across all functions.
+let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) : unit =
+    let fnCnt = st.[ST_FN_CNT]
+    let accEnv : int array = Array.zeroCreate 512
+    let accCnt : int array = Array.zeroCreate 1
+    let linTbl : int array = Array.zeroCreate 384
+    let linCnt : int array = Array.zeroCreate 1
+    let fEnv : int array = Array.zeroCreate (128 * FE_STRIDE)
+    let relEnv : int array = Array.zeroCreate (128 * REL_STRIDE)
+    let fMeta : int array = Array.zeroCreate 4
+    let emptyP : int array = Array.zeroCreate 1
+    let emptyA : int array = Array.zeroCreate 1
+    let resB : int array = Array.zeroCreate 8
+
+    // Seed top-level [<ReadOnly>] constants/bindings
+    let dStart = st.[ST_DECL_START]
+    let dCnt = st.[ST_DECL_CNT]
+    let baseAccCnt = Array.zeroCreate 1
+    let baseAccEnv : int array = Array.zeroCreate 256
+    let mutable di = 0
+    while di < dCnt do
+        let dn = ex.[dStart + di]
+        let dk = ast.[dn * 8]
+        if dk = NK_DECL_FN && (ast.[dn * 8 + 7] &&& 128) <> 0 then
+            let nt = ast.[dn * 8 + 1]
+            accSet baseAccEnv baseAccCnt (ccHashSlice src (tokStart tok nt) (tokLen tok nt)) ACC_READONLY
+        di <- di + 1
+
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        let dn = sym.[fo + 2]
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && (flags &&& 32) = 0 && dn >= 0 then
+            // 1. AccessLattice + Neg/Frac per function
+            accCnt.[0] <- baseAccCnt.[0]
+            if baseAccCnt.[0] > 0 then Array.blit baseAccEnv 0 accEnv 0 (baseAccCnt.[0] * 2)
+            linCnt.[0] <- 0
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                let pAttr = ast.[pn * 8 + 3]
+                if pnt >= 0 then
+                    let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                    let pm = accParamMask pAttr
+                    if pm <> ACC_READWRITE then accSet accEnv accCnt ph pm
+                pi <- pi + 1
+            let bodyN = ast.[dn * 8 + 5]
+            checkAccessAndLinearExpr bodyN false src tok ast ex sym st accEnv accCnt linTbl linCnt 0
+            // Check uncancelled Neg<T> or unbalanced Frac<T> leaks on scope exit
+            let mutable li = 0
+            while li < linCnt.[0] do
+                let lKind = linTbl.[li * 3 + 1]
+                let rem = linTbl.[li * 3 + 2]
+                if lKind = 1 && rem <> 0 then
+                    reportOblDiag "CCS8470 [LinearInverseMultiplicityError]: linear Neg<T> inverse leaked without Neg.eps cancellation" st
+                elif lKind = 2 && rem <> 0 then
+                    reportOblDiag "CCS8471 [FractionalShareLeakOrImbalance]: Frac<T> shares leaked without Frac.join" st
+                li <- li + 1
+
+            // 2. NTU Width Inference seeding from leading `require` clauses into `phgNodes`!
+            fMeta.[0] <- 0
+            fMeta.[1] <- 0
+            if bodyN >= 0 && ast.[bodyN * 8] = NK_BLOCK then
+                let bStart = ast.[bodyN * 8 + 1]
+                let bCnt = ast.[bodyN * 8 + 2]
+                let mutable bi = 0
+                while bi < bCnt do
+                    let sn = ex.[bStart + bi]
+                    let sk = ast.[sn * 8]
+                    if sk = NK_REQUIRE then
+                        ccAssumePred ast.[sn * 8 + 2] true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                    elif sk = NK_LET then
+                        let rhsN = ast.[sn * 8 + 4]
+                        ccEvalArith rhsN src tok ast fEnv fMeta emptyP emptyA 0 resB 0
+                        if resB.[0] <> 0 && resB.[2] <> 0 && resB.[1] <= resB.[3] then
+                            let no = (sn + 1) * PN_STRIDE
+                            if no + PN_SELW < phgNodes.Length then
+                                phgNodes.[no + PN_RVALID] <- 1
+                                phgNodes.[no + PN_RMIN] <- resB.[1]
+                                phgNodes.[no + PN_RMAX] <- resB.[3]
+                                phgNodes.[no + PN_SELW] <- selectNtuWidth resB.[1] resB.[3]
+                            let vTok = ast.[sn * 8 + 1]
+                            if vTok >= 0 then
+                                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                                feAddLo fEnv fMeta vh resB.[1]
+                                feAddHi fEnv fMeta vh resB.[3]
+                    bi <- bi + 1
+            // Apply settled parameter widths from `require` bounds directly onto parameter PHG nodes!
+            let mutable pi2 = 0
+            while pi2 < pCnt do
+                let pn = ex.[pStart + pi2]
+                let pnt = ast.[pn * 8 + 1]
+                if pnt >= 0 then
+                    let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                    let idx = feFind fEnv fMeta ph
+                    if idx >= 0 then
+                        let feo = idx * FE_STRIDE
+                        if fEnv.[feo + FE_HAS_LO] <> 0 && fEnv.[feo + FE_HAS_HI] <> 0 && fEnv.[feo + FE_LO] <= fEnv.[feo + FE_HI] then
+                            let no = (pn + 1) * PN_STRIDE
+                            if no + PN_SELW < phgNodes.Length then
+                                phgNodes.[no + PN_RVALID] <- 1
+                                phgNodes.[no + PN_RMIN] <- fEnv.[feo + FE_LO]
+                                phgNodes.[no + PN_RMAX] <- fEnv.[feo + FE_HI]
+                                phgNodes.[no + PN_SELW] <- selectNtuWidth fEnv.[feo + FE_LO] fEnv.[feo + FE_HI]
+                pi2 <- pi2 + 1
+        fi <- fi + 1

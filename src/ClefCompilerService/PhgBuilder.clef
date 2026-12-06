@@ -1,0 +1,171 @@
+module ClefCompiler.PhgBuilder
+open ClefCompiler.Core
+open ClefCompiler.TypeChecker
+open ClefCompiler.PhgStore
+
+// =========================================================================
+// Zone A AST -> Immutable SoA PHG Revision Builder (ClefCompilerService)
+// Cleanly separated from `Fidelity.PHG` (`PHG001`-`PHG003` boundary).
+// =========================================================================
+
+let phgPlacementForType (ty: int) : int =
+    if ty = TY_INT || ty = TY_BOOL || ty = TY_UNIT || ty = TY_CHAR then PLC_STACK
+    elif ty = TY_INT_ARR || ty = TY_STR_ARR || ty = TY_STR || ty >= TY_REC_BASE then PLC_ARENA
+    else PLC_STACK
+
+/// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
+let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
+    let astCnt = st.[ST_AST_CNT]
+    let n = astCnt + 1
+    phgHdr.[PHG_NODE_CNT] <- n
+    phgHdr.[PHG_EDGE_CNT] <- 0
+    phgHdr.[PHG_OB_CNT] <- 0
+    phgHdr.[PHG_CT_CNT] <- 0
+    phgHdr.[PHG_FP] <- phg4Fnv1a64 src 0 st.[ST_SRC_LEN]
+    phgHdr.[PHG_REV_ID] <- 1
+    phgHdr.[PHG_STR_BYTES] <- st.[ST_STR_BYTES]
+
+    // Root module node 0
+    phgNodes.[PN_KIND] <- 1
+    phgNodes.[PN_PARENT] <- -1
+    phgNodes.[PN_SCOPE] <- 0
+    phgNodes.[PN_REFTGT] <- -1
+    phgNodes.[PN_TYPE] <- TY_UNIT
+    phgNodes.[PN_ESC] <- ESC_LOCAL
+    phgNodes.[PN_PLC] <- PLC_STACK
+    phgNodes.[PN_REACH] <- 1
+    phgNodes.[PN_RVALID] <- 0
+    phgNodes.[PN_RMIN] <- 0
+    phgNodes.[PN_RMAX] <- 0
+    phgNodes.[PN_SELW] <- 64
+
+    // Populate per-AST-node SoA attributes, structural edges, call edges & baseline obligations
+    let mutable aid = 0
+    while aid < astCnt do
+        let nid = aid + 1
+        let no = nid * PN_STRIDE
+        let ao = aid * 8
+        let k = ast.[ao]
+        let ty = ast.[ao + 6]
+        phgNodes.[no + PN_KIND] <- k &&& 255
+        phgNodes.[no + PN_PARENT] <- 0
+        phgNodes.[no + PN_SCOPE] <- 0
+        phgNodes.[no + PN_REFTGT] <- -1
+        phgNodes.[no + PN_TYPE] <- ty
+        phgNodes.[no + PN_ESC] <- ESC_LOCAL
+        phgNodes.[no + PN_PLC] <- phgPlacementForType ty
+        phgNodes.[no + PN_REACH] <- 1
+        phgNodes.[no + PN_RVALID] <- 0
+        phgNodes.[no + PN_RMIN] <- 0
+        phgNodes.[no + PN_RMAX] <- 0
+        phgNodes.[no + PN_SELW] <- 64
+
+        // Constant integer point range
+        if k = NK_INT then
+            let v = parseIntVal src tok ast.[ao + 1]
+            phgNodes.[no + PN_RVALID] <- 1
+            phgNodes.[no + PN_RMIN] <- v
+            phgNodes.[no + PN_RMAX] <- v
+            if v >= 0 && v <= 255 then phgNodes.[no + PN_SELW] <- 8
+            elif v >= 0 && v <= 65535 then phgNodes.[no + PN_SELW] <- 16
+            elif v >= -2147483648 && v <= 2147483647 then phgNodes.[no + PN_SELW] <- 32
+        elif k = NK_BOOL then
+            phgNodes.[no + PN_RVALID] <- 1
+            phgNodes.[no + PN_RMIN] <- 0
+            phgNodes.[no + PN_RMAX] <- 1
+            phgNodes.[no + PN_SELW] <- 1
+
+        // Structural edge from root (placeholder parent refined below for declarations)
+        let _ = phgAddEdge phgHdr phgEdges ((aid &&& 65535) <<< 16) 0 nid 1
+
+        // Call reference edges
+        if k = NK_CALL && ast.[ao + 4] = CK_USER then
+            let fi = ast.[ao + 5]
+            if fi >= 0 && fi < st.[ST_FN_CNT] then
+                let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                if dn >= 0 && dn < astCnt then
+                    phgNodes.[no + PN_REFTGT] <- dn + 1
+                    let _ = phgAddEdge phgHdr phgEdges (1 ||| (1 <<< 8)) (dn + 1) nid 1
+                    ()
+
+        // Division / modulo obligation (`DivisorNonZero`)
+        if k = NK_BINOP && (ast.[ao + 1] = TK_SLASH || ast.[ao + 1] = TK_MOD) then
+            let rhsN = ast.[ao + 3]
+            let mutable obSt = OB_ST_PENDING
+            let mutable lo = 1
+            let mutable hi = 0
+            if rhsN >= 0 && rhsN < astCnt && ast.[rhsN * 8] = NK_INT then
+                let rv = parseIntVal src tok ast.[rhsN * 8 + 1]
+                lo <- rv
+                hi <- rv
+                if rv = 0 then obSt <- OB_ST_VIOLATED
+                else obSt <- OB_ST_STATIC
+            let _ = phgAddObligation phgHdr phgObs nid OB_DIV_NONZERO obSt lo hi 0
+            ()
+
+        // Array indexing obligation (`ArrayIndexBounds`)
+        if k = NK_INDEX || k = NK_ASSIGN_IDX then
+            let idxN = ast.[ao + 2]
+            let mutable obSt = OB_ST_PENDING
+            let mutable lo = 1
+            let mutable hi = 0
+            if idxN >= 0 && idxN < astCnt && ast.[idxN * 8] = NK_INT then
+                let iv = parseIntVal src tok ast.[idxN * 8 + 1]
+                lo <- iv
+                hi <- iv
+                if iv < 0 then obSt <- OB_ST_VIOLATED
+            let _ = phgAddObligation phgHdr phgObs nid OB_ARR_BOUNDS obSt lo hi idxN
+            ()
+
+        // Region lifetime marker for arena/heap allocations (records, arrays, array-creating calls)
+        if k = NK_RECORD || k = NK_ARR_LIT then
+            phgNodes.[no + PN_PLC] <- PLC_ARENA
+            let _ = phgAddObligation phgHdr phgObs nid OB_REGION_LIFETIME OB_ST_STATIC 0 0 PLC_ARENA
+            ()
+
+        aid <- aid + 1
+
+    // Mark top-level function reachability via call graph if an [<EntryPoint>] exists (soft-delete Reachable bitset only!)
+    let entryFn = st.[ST_ENTRY_FN]
+    let fnCnt = st.[ST_FN_CNT]
+    if entryFn >= 0 && entryFn < fnCnt then
+        let fnReach : int array = Array.zeroCreate (fnCnt + 1)
+        fnReach.[entryFn] <- 1
+        let mutable changed = true
+        let mutable rounds = 0
+        while changed && rounds < 32 do
+            changed <- false
+            rounds <- rounds + 1
+            let mutable fi = 0
+            while fi < fnCnt do
+                if fnReach.[fi] = 1 then
+                    let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                    if dn >= 0 && dn < astCnt then
+                        let bodyN = ast.[dn * 8 + 5]
+                        let nextDn = if fi + 1 < fnCnt then sym.[SYM_FN_BASE + (fi + 1) * 8 + 2] else astCnt
+                        let hiBound = if nextDn > dn && nextDn <= astCnt then nextDn else astCnt
+                        let mutable k2 = if bodyN >= 0 && bodyN < dn then bodyN else dn
+                        while k2 < hiBound do
+                            let ko = k2 * 8
+                            if ast.[ko] = NK_CALL && ast.[ko + 4] = CK_USER then
+                                let callee = ast.[ko + 5]
+                                if callee >= 0 && callee < fnCnt && fnReach.[callee] = 0 then
+                                    fnReach.[callee] <- 1
+                                    changed <- true
+                            k2 <- k2 + 1
+                fi <- fi + 1
+        let mutable fi = 0
+        while fi < fnCnt do
+            if fnReach.[fi] = 0 then
+                let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                if dn >= 0 && dn < astCnt then
+                    phgNodes.[(dn + 1) * PN_STRIDE + PN_REACH] <- 0
+            fi <- fi + 1
+
+    let mutable rCnt = 0
+    let mutable ni = 0
+    while ni < n do
+        if phgNodes.[ni * PN_STRIDE + PN_REACH] <> 0 then rCnt <- rCnt + 1
+        ni <- ni + 1
+    phgHdr.[PHG_REACH_CNT] <- rCnt
+    phgRecountObligations phgHdr phgObs

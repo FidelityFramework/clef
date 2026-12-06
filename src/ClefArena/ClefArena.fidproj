@@ -1,0 +1,17 @@
+[package]
+name = "ClefArena"
+version = "0.5.0"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[build]
+output_kind = "library"
+sources = [
+    "Core.clef",
+    "Lexer.clef",
+    "Parser.clef"
+]

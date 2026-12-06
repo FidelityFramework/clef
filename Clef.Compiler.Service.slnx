@@ -1,4 +1,0 @@
-<Solution>
-  <Project Path="src/Clef.Arena/Clef.Arena.fsproj" />
-  <Project Path="src/Compiler/Clef.Compiler.Service.fsproj" />
-</Solution>
