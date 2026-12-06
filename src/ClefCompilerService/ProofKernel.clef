@@ -1829,12 +1829,16 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
 
 // Rocq: Semantics.ErasableContracts.stride_alignment_sound [DECIDABLE-MODEL]
 prove (for sA in 1 .. 4 -> (for sB in 1 .. 4 -> (for stepA in 1 .. 2 -> (for stepB in 1 .. 2 -> (sA * stepA <> sB * stepB) || (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)))))
-// Rocq: Semantics.ErasableContracts.aligned_stride_blocks_preserve_invariant [DECIDABLE-MODEL]
-prove (for m in 0 .. 3 -> (for sA in 1 .. 4 -> (for sB in 1 .. 4 -> ((m + 1) * sA = sA + m * sA) && ((m + 1) * sB = sB + m * sB))))
-// Rocq: Semantics.ErasableContracts.nat_iter_mul [DECIDABLE-MODEL]
-prove (for q in 0 .. 7 -> (for step in 1 .. 8 -> ((q + 1) * step = step + q * step) && (0 * step = 0)))
-// Rocq: Semantics.ErasableContracts.bikat_unroll_and_remainder_sound [DECIDABLE-MODEL]
-prove (for n in 0 .. 15 -> (for step in 1 .. 4 -> ((n / step) * step + (n % step)) = n))
+// Rocq: Semantics.ErasableContracts.aligned_stride_blocks_preserve_invariant [DIRECT]
+prove rocq_sem_aligned_stride_blocks_preserve_invariant (m: int) (sA: int) (sB: int) =
+    ensure ((m + 1) * sA = sA + m * sA && (m + 1) * sB = sB + m * sB)
+// Rocq: Semantics.ErasableContracts.nat_iter_mul [DIRECT]
+prove rocq_sem_nat_iter_mul (q: int) (step: int) =
+    ensure ((q + 1) * step = step + q * step && 0 * step = 0)
+// Rocq: Semantics.ErasableContracts.bikat_unroll_and_remainder_sound [DIRECT]
+prove rocq_sem_bikat_unroll_and_remainder_sound (n: int) (step: int) =
+    require (0 <= n && 0 < step)
+    ensure ((n / step) * step + (n % step) = n)
 // Rocq: Semantics.ErasableContracts.simd_popcount_match4_eq_scalar4 [DIRECT]
 prove rocq_sem_simd_popcount_match4_eq_scalar4 (acc: int) (i0: int) (i1: int) (i2: int) (i3: int) =
     require (0 <= i0 && i0 <= 1 && 0 <= i1 && i1 <= 1 && 0 <= i2 && i2 <= 1 && 0 <= i3 && i3 <= 1)

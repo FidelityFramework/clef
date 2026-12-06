@@ -153,12 +153,16 @@ let linAdd (tbl: int array) (cntBox: int array) (h: int) (kind: int) (valInit: i
         cntBox.[0] <- cntBox.[0] + 1
 
 // Localized Rocq proofs for FractionalPermissions (`theories/Semantics/FractionalPermissions.v`; zero runtime MLIR ops).
-// Rocq: Semantics.FractionalPermissions.share_sum_arms_closed [DECIDABLE-MODEL]
-prove (for num in 1 .. 4 -> (for den in 1 .. 4 -> ((num * den + num * den) * den) = ((2 * num) * (den * den))))
+// Rocq: Semantics.FractionalPermissions.share_sum_arms_closed [DIRECT]
+prove rocq_fp_share_sum_arms_closed (num: int) (den: int) =
+    require (num > 0 && den > 0)
+    ensure (((num * den + num * den) * den) = ((2 * num) * (den * den)))
 // Rocq: Semantics.FractionalPermissions.split_arm_wf [DECIDABLE-MODEL]
 prove (for d in 1 .. 4 -> (for n in 1 .. 4 -> (for k in 2 .. 4 -> (n > d) || (d * k > 0 && n > 0 && n < d * k))))
-// Rocq: Semantics.FractionalPermissions.split_conserves_total [DECIDABLE-MODEL]
-prove (for d in 1 .. 4 -> (for n in 1 .. 4 -> (for k in 2 .. 4 -> (n > d) || ((k * n) * d = n * (d * k)))))
+// Rocq: Semantics.FractionalPermissions.split_conserves_total [DIRECT]
+prove rocq_fp_split_conserves_total (d: int) (n: int) (k: int) =
+    require (d > 0 && n > 0 && k >= 2)
+    ensure ((k * n) * d = n * (d * k))
 // Rocq: Semantics.FractionalPermissions.fractional_share_forbids_write_and_dispose [DIRECT]
 prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: int) =
     require (0 < n && n < d && 0 <= p && p <= 3)
@@ -167,10 +171,14 @@ prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: 
 prove (for d in 1 .. 3 -> (for n in 1 .. 2 -> (for k in 2 .. 3 -> (for p in 0 .. 3 -> (n > d) || (n < d * k && ((ACC_WRITEONLY &&& (ACC_READONLY &&& p)) <> ACC_WRITEONLY))))))
 // Rocq: Semantics.FractionalPermissions.writeonly_split_rejected [DIRECT]
 prove ((ACC_WRITEONLY &&& ACC_READONLY) = 0 && (ACC_READONLY &&& ACC_WRITEONLY) = ACC_NEITHER)
-// Rocq: Semantics.FractionalPermissions.fractional_join_restores_exclusive [DECIDABLE-MODEL]
-prove (for root in 0 .. 3 -> (for k in 2 .. 8 -> ((k * 1) * 1 = 1 * (1 * k)) && ((ACC_READWRITE &&& ACC_READWRITE) = ACC_READWRITE) && ((ACC_READONLY &&& ACC_READWRITE) <> ACC_READWRITE) && (root - root = 0)))
-// Rocq: Semantics.FractionalPermissions.use_scope_exit_deterministic_free [DECIDABLE-MODEL]
-prove (for k in 2 .. 16 -> ((k * 1) * 1 = 1 * (1 * k)) && (1024 / 2 + 1024 / 2 = 1024))
+// Rocq: Semantics.FractionalPermissions.fractional_join_restores_exclusive [DIRECT]
+prove rocq_fp_fractional_join_restores_exclusive (root: int) (k: int) =
+    require (k >= 2)
+    ensure (((k * 1) * 1 = 1 * (1 * k)) && ((ACC_READWRITE &&& ACC_READWRITE) = ACC_READWRITE) && ((ACC_READONLY &&& ACC_READWRITE) <> ACC_READWRITE) && (root - root = 0))
+// Rocq: Semantics.FractionalPermissions.use_scope_exit_deterministic_free [DIRECT]
+prove rocq_fp_use_scope_exit_deterministic_free (k: int) =
+    require (k >= 2)
+    ensure (((k * 1) * 1 = 1 * (1 * k)) && (1024 / 2 + 1024 / 2 = 1024))
 // Rocq: Semantics.FractionalPermissions.use_scope_escaped_or_partial_rejected [DIRECT]
 prove ((not (1 = 0 && (1 * 1 = 1 * 1))) && (not (0 = 0 && (1 * 1 = 1 * 2))))
 // Rocq: Semantics.FractionalPermissions.parallel_lanes_guarantee_no_imperative_and_balanced_shares [DIRECT]
@@ -388,7 +396,7 @@ let selectNtuWidth (lo: int) (hi: int) : int =
 
 // Live Clef proof guards for octet promotion soundness (zero runtime MLIR ops).
 prove octet_select_width_is_u8 =
-    ensure ((8 ||| 256) = 264 && TY_OCTET_ARR <> TY_INT_ARR && TY_OCTET_ARR = 8)
+    ensure (selectNtuWidth 0 255 = (8 ||| 256) && selectNtuWidth (-128) 127 = 8 && selectNtuWidth 0 65535 = (16 ||| 256) && TY_OCTET_ARR <> TY_INT_ARR && TY_OCTET_ARR = 8)
 
 prove octet_mask_in_u8_range (x: int) =
     ensure (0 <= (x &&& 255) && (x &&& 255) <= 255)
@@ -1490,10 +1498,14 @@ prove rocq_sem_flash_write_rejected (child: int) =
     ensure ((accProjectPerm ACC_READONLY child &&& ACC_WRITEONLY) = 0)
 // Rocq: Semantics.MemoryRegions.jsir_rejects_arena_and_peripheral [DIRECT]
 prove (for t in 0 .. 4 -> (for r in 1 .. 2 -> (t <> 4) || (not (t < 4) && r > 0)))
-// Rocq: Semantics.MemoryRegions.align_up_ge [DECIDABLE-MODEL]
-prove (for pos in 0 .. 15 -> (for align in 1 .. 4 -> pos <= ((pos + align - 1) / align) * align))
-// Rocq: Semantics.MemoryRegions.align_up_divides [DECIDABLE-MODEL]
-prove (for pos in 0 .. 15 -> (for align in 1 .. 4 -> ((((pos + align - 1) / align) * align) % align) = 0))
+// Rocq: Semantics.MemoryRegions.align_up_ge [DIRECT]
+prove rocq_sem_align_up_ge (pos: int) (align: int) =
+    require (0 <= pos && 0 < align)
+    ensure (pos <= ((pos + align - 1) / align) * align)
+// Rocq: Semantics.MemoryRegions.align_up_divides [DIRECT]
+prove rocq_sem_align_up_divides (pos: int) (align: int) =
+    require (0 <= pos && 0 < align)
+    ensure ((((pos + align - 1) / align) * align) % align = 0)
 // Rocq: Semantics.MemoryRegions.arena_init_wf [DIRECT]
 prove rocq_sem_arena_init_wf (cap: int) (floor: int) =
     require (0 <= floor && floor <= cap)
@@ -1552,12 +1564,15 @@ prove rocq_sem_distinct_algebras_never_unify (idA: int) (idB: int) =
 prove (for a in 8 .. 15 -> (for b in 8 .. 15 -> ((a &&& b) &&& 8) <> 0))
 // Rocq: Semantics.GradeDiscipline.cayley_sign_bounded [DIRECT]
 prove (for degen in 0 .. 1 -> (for oddSwaps in 0 .. 1 -> (((1 - degen) * (1 - 2 * oddSwaps)) >= -1) && (((1 - degen) * (1 - 2 * oddSwaps)) <= 1)))
-// Rocq: Semantics.GradeDiscipline.sup_add_comm [DECIDABLE-MODEL]
-prove (for a in 0 .. 7 -> (for b in 0 .. 7 -> (a ||| b) = (b ||| a)))
-// Rocq: Semantics.GradeDiscipline.sup_add_assoc [DECIDABLE-MODEL]
-prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (for c in 0 .. 3 -> ((a ||| b) ||| c) = (a ||| (b ||| c)))))
-// Rocq: Semantics.GradeDiscipline.sup_add_idem [DECIDABLE-MODEL]
-prove (for a in 0 .. 31 -> (a ||| a) = a)
+// Rocq: Semantics.GradeDiscipline.sup_add_comm [DIRECT]
+prove rocq_gd_sup_add_comm (a: int) (b: int) =
+    ensure ((a ||| b) = (b ||| a))
+// Rocq: Semantics.GradeDiscipline.sup_add_assoc [DIRECT]
+prove rocq_gd_sup_add_assoc (a: int) (b: int) (c: int) =
+    ensure (((a ||| b) ||| c) = (a ||| (b ||| c)))
+// Rocq: Semantics.GradeDiscipline.sup_add_idem [DIRECT]
+prove rocq_gd_sup_add_idem (a: int) =
+    ensure ((a ||| a) = a)
 // Rocq: Semantics.GradeDiscipline.sup_add_sound [DECIDABLE-MODEL]
 prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (for bl in 0 .. 2 -> (not ((((a ||| b) >>> bl) &&& 1) <> 0) || ((((a >>> bl) &&& 1) <> 0) || (((b >>> bl) &&& 1) <> 0))) && (not ((((a >>> bl) &&& 1) <> 0) || (((b >>> bl) &&& 1) <> 0)) || ((((a ||| b) >>> bl) &&& 1) <> 0)))))
 // Rocq: Semantics.GradeDiscipline.fold_blades_monotone_bit [DECIDABLE-MODEL]
