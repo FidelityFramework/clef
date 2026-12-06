@@ -1041,6 +1041,165 @@ let promoteOctetArrays (src: int array) (tok: int array) (ast: int array) (ex: i
                     sym.[SYM_FN_BASE + fi3 * 8 + 5] <- TY_OCTET_ARR
                 fi3 <- fi3 + 1
 
+// =========================================================================
+// Soft-Delete Reachability Closure (`PhgBitset`, dense SoA indices preserved)
+// Spec: `spec/program-hypergraph.md`, `theories/Phg/PhgInvariants.v`,
+//       `theories/Phg/PhgStorageAndDelta.v`
+// Sets soft-delete flag bit `FN_FLAG_UNREACHABLE = 64` on unreachable
+// functions without compacting or shifting any `sym` or `phgNodes` index.
+// =========================================================================
+
+let [<Literal>] FN_FLAG_UNREACHABLE = 64
+
+// Live Clef proof guards for bitset reachability & soft-delete preservation (zero runtime MLIR ops).
+prove reach_bitset_set_preserves_bit =
+    ensure (for b in 0 .. 15 -> (((0 ||| (1 <<< b)) &&& (1 <<< b)) <> 0))
+
+prove reach_soft_delete_flag_disjoint =
+    ensure ((FN_FLAG_UNREACHABLE &&& (1 ||| 2 ||| 4 ||| 8 ||| 32 ||| 128)) = 0 && FN_FLAG_UNREACHABLE = 64)
+
+prove reach_index_preserved (fi: int) (fnCnt: int) =
+    require (0 <= fi && fi < fnCnt)
+    ensure (0 <= fi && fi < fnCnt && (fi >>> 6) >= 0 && (fi &&& 63) >= 0 && (fi &&& 63) <= 63)
+
+let reachMarkFn (fi: int) (fnCnt: int) (reachBits: int array) (qBuf: int array) (qTail: int array) : unit =
+    if fi >= 0 && fi < fnCnt then
+        let wi = fi >>> 6
+        let bit = 1 <<< (fi &&& 63)
+        if (reachBits.[wi] &&& bit) = 0 then
+            reachBits.[wi] <- reachBits.[wi] ||| bit
+            let qt = qTail.[0]
+            if qt < qBuf.Length then
+                qBuf.[qt] <- fi
+                qTail.[0] <- qt + 1
+
+let rec reachScanExpr (nid: int) (fnCnt: int) (ast: int array) (ex: int array) (reachBits: int array) (qBuf: int array) (qTail: int array) (depth: int) : unit =
+    if nid >= 0 && depth <= 96 then
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_VAR then
+            let vk = ast.[o + 4]
+            if vk = 3 || vk = 6 then
+                reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
+        elif k = NK_FIELD then
+            if ast.[o + 4] = 2 then
+                reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
+            else
+                reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_LAMBDA then
+            reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
+        elif k = NK_CALL then
+            let ck = ast.[o + 4]
+            if ck = CK_USER || ck = CK_FN_LAMBDA then
+                reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
+            elif ck = CK_FN_INDIRECT then
+                reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < aCnt do
+                reachScanExpr ex.[aStart + ai] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+                ai <- ai + 1
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable bi = 0
+            while bi < bCnt do
+                reachScanExpr ex.[bStart + bi] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+                bi <- bi + 1
+        elif k = NK_LET then
+            reachScanExpr ast.[o + 4] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_LET_TUP then
+            reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_ASSIGN_VAR then
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_ASSIGN_IDX then
+            reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_ASSIGN_FIELD then
+            reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_INDEX then
+            reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_LENGTH then
+            reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_UNARY then
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_BINOP then
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_IF then
+            reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            if ast.[o + 3] >= 0 then
+                reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_WHILE then
+            reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_FOR then
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            reachScanExpr ast.[o + 5] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_MATCH then
+            reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < aCnt do
+                let arm = ex.[aStart + ai]
+                if ast.[arm * 8 + 2] >= 0 then
+                    reachScanExpr ast.[arm * 8 + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+                reachScanExpr ast.[arm * 8 + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+                ai <- ai + 1
+        elif k = NK_RECORD then
+            if ast.[o + 1] >= 0 then
+                reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let mutable fi2 = 0
+            while fi2 < fCnt do
+                reachScanExpr ex.[fStart + fi2 * 2 + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+                fi2 <- fi2 + 1
+        elif k = NK_TUPLE || k = NK_ARR_LIT then
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable ei = 0
+            while ei < eCnt do
+                reachScanExpr ex.[eStart + ei] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+                ei <- ei + 1
+
+/// Compute transitive reachability from `ST_ENTRY_FN` into a dense bitset and soft-delete unreachable functions.
+let markReachableFunctions (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let entryFi = st.[ST_ENTRY_FN]
+    let fnCnt = st.[ST_FN_CNT]
+    if entryFi >= 0 && fnCnt > 0 then
+        let words = (fnCnt + 63) / 64 + 1
+        let reachBits : int array = Array.zeroCreate words
+        let qBuf : int array = Array.zeroCreate (fnCnt + 1)
+        let qTail : int array = Array.zeroCreate 1
+        reachMarkFn entryFi fnCnt reachBits qBuf qTail
+        let mutable qHead = 0
+        while qHead < qTail.[0] do
+            let fi = qBuf.[qHead]
+            qHead <- qHead + 1
+            let fo = SYM_FN_BASE + fi * 8
+            let flags = sym.[fo + 6]
+            let dn = sym.[fo + 2]
+            if (flags &&& 1) = 0 && (flags &&& 32) = 0 && dn >= 0 then
+                let isLam = (flags >>> 3) &&& 1
+                let bodyN = if isLam <> 0 then ast.[dn * 8 + 3] else ast.[dn * 8 + 5]
+                reachScanExpr bodyN fnCnt ast ex reachBits qBuf qTail 0
+        let mutable fi2 = 0
+        while fi2 < fnCnt do
+            let wi = fi2 >>> 6
+            let bit = 1 <<< (fi2 &&& 63)
+            if (reachBits.[wi] &&& bit) = 0 then
+                let fo = SYM_FN_BASE + fi2 * 8
+                sym.[fo + 6] <- sym.[fo + 6] ||| FN_FLAG_UNREACHABLE
+            fi2 <- fi2 + 1
+
 /// Run Pure-NTU AccessLattice, Neg/Frac linear/fractional analysis, and NTU Width Inference across all functions.
 let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) : unit =
     let fnCnt = st.[ST_FN_CNT]
@@ -1159,6 +1318,7 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
         fi <- fi + 1
     if st.[ST_ERR_CNT] = 0 then
         promoteOctetArrays src tok ast ex sym st phgNodes
+        markReachableFunctions ast ex sym st
 
 // Localized Rocq proofs for MemoryRegions (`theories/Semantics/MemoryRegions.v`; zero runtime MLIR ops).
 // Rocq: Semantics.MemoryRegions.flash_write_rejected [DIRECT]

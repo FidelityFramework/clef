@@ -69,6 +69,7 @@ let classifyKeyword (src: int array) (s: int) (l: int) : int =
         elif l = 6 then
             if c0 = 109 && bytesEqLit src s l "module" then TK_MODULE
             elif c0 = 101 && bytesEqLit src s l "ensure" then TK_ENSURE
+            elif c0 = 100 && bytesEqLit src s l "downto" then TK_DOWNTO
             else TK_IDENT
         elif l = 7 then
             if c0 = 109 && bytesEqLit src s l "mutable" then TK_MUTABLE
