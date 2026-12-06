@@ -369,12 +369,13 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                 let bL = a.Extra.[n.Left + n.Right - 1]
                                 if bL >= 0 then baseId + bL else g
 
-                            // Track every owned resource (or WriteOnly binding) referenced across arms
+                            // Track every owned resource (or WriteOnly binding) referenced across arms (file-scoped O(fileNodes)!)
                             let armTouched = Dictionary<int, int[]>()
                             let armLeaked = Dictionary<int, bool[]>()
                             let armFirstRef = Dictionary<int, int>()
 
-                            for r = 0 to sn - 1 do
+                            let fileEnd = baseId + a.NodeCount
+                            for r = baseId to fileEnd - 1 do
                                 let rawTgt = refT.[r]
                                 if rawTgt >= 0 && rawTgt < sn then
                                     let tgt = if canonUseBind.[rawTgt] >= 0 then canonUseBind.[rawTgt] else rawTgt
@@ -471,42 +472,62 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
 
             // ----------------------------------------------------------------
             // 4. Three-Lane Execution Classification (`DCont` / `Tensor` / `Inet`)
+            // Strict O(N) zero-alloc SoA bottom-up 4-bit flag propagation + AVX2 root scan!
+            //   bit 0 (1): ImpOrFfi    bit 1 (2): AndBang
+            //   bit 2 (4): DenseTensor bit 3 (8): Unbalanced
             // ----------------------------------------------------------------
-            for g = 0 to sn - 1 do
+            let laneAcc = ws.PassInt2
+            Array.Clear(laneAcc, 0, sn)
+            let inline propagateLaneBits (startNode: int) (bits: int) =
+                let mutable cur = startNode
+                let mutable hops = 0
+                while cur >= 0 && cur < sn && hops < 128 && (laneAcc.[cur] &&& bits) <> bits do
+                    laneAcc.[cur] <- laneAcc.[cur] ||| bits
+                    cur <- par.[cur]
+                    hops <- hops + 1
+
+            for x = 0 to sn - 1 do
+                let mutable selfBits = 0
+                if hasFracErrorOnNode.[x] then selfBits <- selfBits ||| 8
+                let xk = nk.[x]
+                if xk = NodeKind.ExprWhile || xk = NodeKind.ExprFor || xk = NodeKind.ExprForEach ||
+                   xk = NodeKind.ExprSet || xk = NodeKind.ExprLongIdentSet || xk = NodeKind.ExprDotSet || xk = NodeKind.ExprIndexSet then
+                    selfBits <- selfBits ||| 1
+                elif xk = NodeKind.ExprAndBang then
+                    selfBits <- selfBits ||| 2
+                elif xk = NodeKind.ExprLongIdent then
+                    let tag = revWs.IntrinsicTag.[x]
+                    if tag <> 0us then
+                        let modId = PhgIntrinsicTag.moduleOf tag
+                        if modId = PhgIntrinsicModule.Mmio || modId = PhgIntrinsicModule.Actor || modId = PhgIntrinsicModule.Atomic then
+                            selfBits <- selfBits ||| 1
+                        elif modId = PhgIntrinsicModule.Array && PhgIntrinsicTag.opOf tag = PhgIntrinsicOp.MapOp then
+                            selfBits <- selfBits ||| 4
+                elif xk = NodeKind.Binding then
+                    let xf = int nf.[x]
+                    let xFlags = byte ((arenas.[xf].Nodes.[so.[x]].Header >>> 8) &&& 0xFF)
+                    if (xFlags &&& 2uy) <> 0uy then
+                        // Mutable binding marks strict enclosing regions (`x <> g`) as ImpOrFfi
+                        propagateLaneBits par.[x] 1
+                let rt = refT.[x]
+                if rt >= 0 && rt < sn && nk.[rt] = NodeKind.ValDecl then
+                    selfBits <- selfBits ||| 1
+                if selfBits <> 0 then
+                    propagateLaneBits x selfBits
+
+            let rootCandCnt = SimdScan.collectKind2 nk sn NodeKind.ExprCompExpr NodeKind.Binding simdIdx
+            for ri = 0 to rootCandCnt - 1 do
+                let g = simdIdx.[ri]
                 let k = nk.[g]
                 let isRegionRoot =
                     k = NodeKind.ExprCompExpr ||
-                    (k = NodeKind.Binding && (par.[g] < 0 || nk.[par.[g]] = NodeKind.LetDecl || nk.[par.[g]] = NodeKind.Module || nk.[par.[g]] = NodeKind.File))
+                    (par.[g] < 0 || nk.[par.[g]] = NodeKind.LetDecl || nk.[par.[g]] = NodeKind.Module || nk.[par.[g]] = NodeKind.File)
                 if isRegionRoot then
-                    let mutable hasImpOrFfi = false
-                    let mutable hasAndBang = false
-                    let mutable hasDenseTensor = false
-                    let mutable balanced = true
-
-                    for x = 0 to sn - 1 do
-                        if x = g || isInsideSubtree par sn x g then
-                            let xk = nk.[x]
-                            if hasFracErrorOnNode.[x] then balanced <- false
-                            if xk = NodeKind.ExprWhile || xk = NodeKind.ExprFor || xk = NodeKind.ExprForEach ||
-                               xk = NodeKind.ExprSet || xk = NodeKind.ExprLongIdentSet || xk = NodeKind.ExprDotSet || xk = NodeKind.ExprIndexSet then
-                                hasImpOrFfi <- true
-                            elif xk = NodeKind.Binding && x <> g then
-                                let xf = int nf.[x]
-                                let xFlags = byte ((arenas.[xf].Nodes.[so.[x]].Header >>> 8) &&& 0xFF)
-                                if (xFlags &&& 2uy) <> 0uy then hasImpOrFfi <- true // mutable binding (bit 1 = 2uy)
-                            elif xk = NodeKind.ExprAndBang then
-                                hasAndBang <- true
-                            elif xk = NodeKind.ExprLongIdent then
-                                let tag = revWs.IntrinsicTag.[x]
-                                let modId = PhgIntrinsicTag.moduleOf tag
-                                let opId = PhgIntrinsicTag.opOf tag
-                                if modId = PhgIntrinsicModule.Mmio || modId = PhgIntrinsicModule.Actor || modId = PhgIntrinsicModule.Atomic then
-                                    hasImpOrFfi <- true
-                                elif modId = PhgIntrinsicModule.Array && opId = PhgIntrinsicOp.MapOp then
-                                    hasDenseTensor <- true
-                            let rt = refT.[x]
-                            if rt >= 0 && rt < sn && nk.[rt] = NodeKind.ValDecl then
-                                hasImpOrFfi <- true // FFI extern call
+                    let bits = laneAcc.[g]
+                    let hasImpOrFfi = (bits &&& 1) <> 0
+                    let hasAndBang = (bits &&& 2) <> 0
+                    let hasDenseTensor = (bits &&& 4) <> 0
+                    let balanced = (bits &&& 8) = 0
 
                     let lane =
                         if hasImpOrFfi || not balanced then PhgExecutionLane.DContSequential
