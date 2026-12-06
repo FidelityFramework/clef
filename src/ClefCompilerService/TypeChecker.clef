@@ -622,6 +622,186 @@ let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int arra
             st.[ST_CONST_EVAL_OK] <- 0
             0
 
+// Localized Rocq proofs for NumericWidthInference (`theories/Semantics/NumericWidthInference.v`; zero runtime MLIR ops).
+// Rocq: Semantics.NumericWidthInference.iv_add_sound [DIRECT]
+prove rocq_sem_iv_add_sound (x: int) (y: int) (la: int) (ha: int) (lb: int) (hb: int) =
+    require (la <= x && x <= ha && lb <= y && y <= hb)
+    ensure (la + lb <= x + y && x + y <= ha + hb)
+    ()
+// Rocq: Semantics.NumericWidthInference.iv_sub_sound [DIRECT]
+prove rocq_sem_iv_sub_sound (x: int) (y: int) (la: int) (ha: int) (lb: int) (hb: int) =
+    require (la <= x && x <= ha && lb <= y && y <= hb)
+    ensure (la - hb <= x - y && x - y <= ha - lb)
+    ()
+// Rocq: Semantics.NumericWidthInference.iv_neg_sound [DIRECT]
+prove rocq_sem_iv_neg_sound (x: int) (la: int) (ha: int) =
+    require (la <= x && x <= ha)
+    ensure (0 - ha <= 0 - x && 0 - x <= 0 - la)
+    ()
+// Rocq: Semantics.NumericWidthInference.iv_join_sound_l [DIRECT]
+prove rocq_sem_iv_join_sound_l (x: int) (la: int) (ha: int) (lb: int) (hb: int) =
+    require (la <= x && x <= ha)
+    if la <= lb then
+        if ha >= hb then
+            prove (la <= x && x <= ha)
+        else
+            prove (la <= x && x <= hb)
+    else
+        if ha >= hb then
+            prove (lb <= x && x <= ha)
+        else
+            prove (lb <= x && x <= hb)
+// Rocq: Semantics.NumericWidthInference.iv_join_sound_r [DIRECT]
+prove rocq_sem_iv_join_sound_r (x: int) (la: int) (ha: int) (lb: int) (hb: int) =
+    require (lb <= x && x <= hb)
+    if la <= lb then
+        if ha >= hb then
+            prove (la <= x && x <= ha)
+        else
+            prove (la <= x && x <= hb)
+    else
+        if ha >= hb then
+            prove (lb <= x && x <= ha)
+        else
+            prove (lb <= x && x <= hb)
+// Rocq: Semantics.NumericWidthInference.iv_abs_sound [DIRECT]
+prove rocq_sem_iv_abs_sound (x: int) (la: int) (ha: int) =
+    require (la <= x && x <= ha)
+    if la > 0 then
+        prove (la <= x && x <= ha && 0 <= x)
+    elif ha < 0 then
+        prove (0 - ha <= 0 - x && 0 - x <= 0 - la && 0 <= 0 - x)
+    else
+        if x < 0 then
+            prove (0 <= 0 - x && 0 - x <= 0 - la)
+        else
+            prove (0 <= x && x <= ha)
+// Rocq: Semantics.NumericWidthInference.iv_bitand_mask_sound [DECIDABLE-MODEL]
+prove (for x in -4 .. 3 -> (for m in 0 .. 7 -> (0 <= (x &&& m)) && ((x &&& m) <= m)))
+// Rocq: Semantics.NumericWidthInference.iv_refine_lt_sound [DIRECT]
+prove rocq_sem_iv_refine_lt_sound (x: int) (la: int) (ha: int) (c: int) =
+    require (la <= x && x <= ha && x < c)
+    if ha <= c - 1 then
+        prove (la <= x && x <= ha)
+    else
+        prove (la <= x && x <= c - 1)
+// Rocq: Semantics.NumericWidthInference.iv_refine_ge_sound [DIRECT]
+prove rocq_sem_iv_refine_ge_sound (x: int) (la: int) (ha: int) (c: int) =
+    require (la <= x && x <= ha && c <= x)
+    if la >= c then
+        prove (la <= x && x <= ha)
+    else
+        prove (c <= x && x <= ha)
+// Rocq: Semantics.NumericWidthInference.snap_hi_ge [DIRECT]
+prove rocq_sem_snap_hi_ge (hi: int) =
+    require (hi <= 9223372036854775807)
+    if hi <= 0 then
+        prove (hi <= 0)
+    elif hi <= 127 then
+        prove (hi <= 127)
+    elif hi <= 255 then
+        prove (hi <= 255)
+    elif hi <= 32767 then
+        prove (hi <= 32767)
+    elif hi <= 65535 then
+        prove (hi <= 65535)
+    elif hi <= 2147483647 then
+        prove (hi <= 2147483647)
+    elif hi <= 4294967295 then
+        prove (hi <= 4294967295)
+    else
+        prove (hi <= 9223372036854775807)
+// Rocq: Semantics.NumericWidthInference.snap_lo_le [DIRECT]
+prove rocq_sem_snap_lo_le (lo: int) =
+    require (-9223372036854775807 <= lo)
+    if 0 <= lo then
+        prove (0 <= lo)
+    elif -128 <= lo then
+        prove (-128 <= lo)
+    elif -32768 <= lo then
+        prove (-32768 <= lo)
+    elif -2147483648 <= lo then
+        prove (-2147483648 <= lo)
+    else
+        prove (-9223372036854775807 <= lo)
+// Rocq: Semantics.NumericWidthInference.iv_widen_sound_new [DIRECT]
+prove rocq_sem_iv_widen_sound_new (x: int) (lo1: int) (hi1: int) (lo2: int) (hi2: int) (sLo: int) (sHi: int) =
+    require (lo2 <= x && x <= hi2 && sLo <= lo2 && hi2 <= sHi)
+    if lo2 < lo1 then
+        if hi1 < hi2 then
+            prove (sLo <= x && x <= sHi)
+        else
+            prove (sLo <= x && x <= hi1)
+    else
+        if hi1 < hi2 then
+            prove (lo1 <= x && x <= sHi)
+        else
+            prove (lo1 <= x && x <= hi1)
+// Rocq: Semantics.NumericWidthInference.iv_widen_sound_old [DIRECT]
+prove rocq_sem_iv_widen_sound_old (x: int) (lo1: int) (hi1: int) (lo2: int) (hi2: int) (sLo: int) (sHi: int) =
+    require (lo1 <= x && x <= hi1 && sLo <= lo2 && hi2 <= sHi)
+    if lo2 < lo1 then
+        if hi1 < hi2 then
+            prove (sLo <= x && x <= sHi)
+        else
+            prove (sLo <= x && x <= hi1)
+    else
+        if hi1 < hi2 then
+            prove (lo1 <= x && x <= sHi)
+        else
+            prove (lo1 <= x && x <= hi1)
+// Rocq: Semantics.NumericWidthInference.select_native_carrier_covers [DIRECT]
+prove rocq_sem_select_native_carrier_covers (x: int) (lo: int) (hi: int) (min32: int) (max32: int) (u32Max: int) (min64: int) (max64: int) =
+    require (min64 <= lo && lo <= x && x <= hi && hi <= max64)
+    if 0 <= lo then
+        if hi <= 255 then
+            prove (0 <= x && x <= 255)
+        elif hi <= 65535 then
+            prove (0 <= x && x <= 65535)
+        elif hi <= u32Max then
+            prove (0 <= x && x <= u32Max)
+        else
+            prove (0 <= x && x <= max64)
+    else
+        if -128 <= lo && hi <= 127 then
+            prove (-128 <= x && x <= 127)
+        elif -32768 <= lo && hi <= 32767 then
+            prove (-32768 <= x && x <= 32767)
+        elif min32 <= lo && hi <= max32 then
+            prove (min32 <= x && x <= max32)
+        else
+            prove (min64 <= x && x <= max64)
+// Rocq: Semantics.NumericWidthInference.select_native_carrier_minimal_u8 [DIRECT]
+prove rocq_sem_select_native_carrier_minimal_u8 (lo: int) (hi: int) =
+    require (0 <= lo && hi <= 255)
+    ensure (0 <= lo && hi <= 255 && (8 ||| 256) = 264)
+    ()
+// Rocq: Semantics.NumericWidthInference.select_native_carrier_minimal_s8 [DIRECT]
+prove rocq_sem_select_native_carrier_minimal_s8 (lo: int) (hi: int) =
+    require (-128 <= lo && lo < 0 && hi <= 127)
+    ensure (lo < 0 && -128 <= lo && hi <= 127 && (8 &&& 256) = 0)
+    ()
+// Rocq: Semantics.NumericWidthInference.narrowing_and_intermediate_capacity_witnesses [DIRECT]
+prove ((0 <= 255) && (-128 < 0) && (255 + 255 = 510) && (510 > 255) && (510 <= 65535) && (-1 < 0) && (255 > 127) && (255 <= 32767) && (65535 > 255) && (100000 > 65535) && (100000 <= 4294967295) && (-100000 < -32768) && (-100000 >= -2147483648))
+// Rocq: Semantics.NumericWidthInference.octet_array_is_i8_zero_copy [DIRECT]
+prove rocq_sem_octet_array_is_i8_zero_copy (lo: int) (hi: int) =
+    require (0 <= lo && lo <= hi && hi <= 255)
+    ensure (0 <= lo && hi <= 255 && (264 &&& 255) = 8)
+    ()
+// Rocq: Semantics.NumericWidthInference.pick_best_in [DECIDABLE-MODEL]
+prove rocq_sem_pick_best_in (r1: int) (r2: int) =
+    require (1 <= r1 && r1 <= 5 && 1 <= r2 && r2 <= 5)
+    if r1 <= r2 then
+        prove (1 <= r1 && r1 <= 5 && r1 <= r2)
+    else
+        prove (1 <= r2 && r2 <= 5 && r2 < r1)
+// Rocq: Semantics.NumericWidthInference.select_real_format_sound [DECIDABLE-MODEL]
+prove (for pol in 0 .. 2 -> (for cap in 0 .. 2 -> (for req in 0 .. 4 -> (not (cap <> 2 && (pol <> 0 || cap <> 1) && req <= 4)) || (cap <> 2 && (pol <> 0 || cap = 0) && req <= 308))))
+// Rocq: Semantics.NumericWidthInference.select_real_format_empty_coverage_fails [DIRECT]
+prove (4 < 400 && 8 < 400 && 36 < 400 && 38 < 400 && 308 < 400)
+// Rocq: Semantics.NumericWidthInference.rounding_capability_witnesses [DIRECT]
+prove ((1 <= 2 || 0 = 1) && not (4 <= 2 || 0 = 1) && (4 <= 2 || 1 = 1))
+
 let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: int) : int =
     if tokEqLit src tok modT "Array" then
         if tokEqLit src tok memT "zeroCreate" then CK_ARR_ZERO

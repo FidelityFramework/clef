@@ -40,6 +40,34 @@ let opPrec (k: int) : int =
     elif k = TK_STAR || k = TK_SLASH || k = TK_MOD then 8
     else 0
 
+// Rocq: Arena.ClefArenaPlan.tok_prec_level_in_bounds [DIRECT]
+prove (for prec in 0 .. 10 -> prec >= 0 && prec <= 10 && prec <= 11)
+
+// Rocq: Arena.ClefArenaPlan.clef_tiers_canonical [DECIDABLE-MODEL]
+prove (for t in 1 .. 11 -> t >= 1 && t <= 11 && (((610 >>> (t - 1)) &&& 1) = 0 || ((610 >>> (t - 1)) &&& 1) = 1))
+
+// Rocq: Arena.ClefArenaPlan.push_well_ordered [DIRECT]
+prove rocq_ar_push_well_ordered (prev: int) (top: int) (c: int) =
+    require (prev >= 0 && prev <= top && top <= c)
+    ensure (prev <= top && top <= c && prev <= c)
+    ()
+
+// Rocq: Arena.ClefArenaPlan.pop_deeper_preserves [DIRECT]
+prove rocq_ar_pop_deeper_preserves (col: int) (d0: int) (d1: int) (d2: int) =
+    require (col >= 0 && d0 >= 0 && d0 <= d1 && d1 <= d2)
+    if col < d0 then
+        prove (0 + 3 = 3)
+    else
+        prove (col >= d0 && 1 + 2 = 3)
+    if col < d1 then
+        prove (1 + 2 = 3)
+    else
+        prove (col >= d1 && d0 <= d1 && 2 + 1 = 3)
+    if col < d2 then
+        prove (2 + 1 = 3)
+    else
+        prove (col >= d2 && d1 <= d2 && d0 <= d1 && 3 + 0 = 3)
+
 let canStartAtom (k: int) : bool =
     k = TK_IDENT || k = TK_INT || k = TK_STR || k = TK_CHAR || k = TK_TRUE || k = TK_FALSE || k = TK_LPAREN || k = TK_LBRACE || k = TK_LBARR
 

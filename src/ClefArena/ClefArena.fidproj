@@ -13,5 +13,7 @@ output_kind = "library"
 sources = [
     "Core.clef",
     "Lexer.clef",
-    "Parser.clef"
+    "Parser.clef",
+    "ParsingArenaProofs.clef",
+    "ParsingMetaProofs.clef"
 ]
