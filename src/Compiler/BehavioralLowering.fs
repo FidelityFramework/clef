@@ -617,8 +617,16 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
             let baseId = rev.FileNodeBases.[f]
             let n = a.Nodes.[revWs.SyntaxOrigin.[g]]
             let isSet = revWs.NodeKind.[g] = NodeKind.ExprIndexSet
-            let recvG = if n.Left >= 0 && n.Left < a.NodeCount then baseId + n.Left else -1
-            let idxG = if not isSet && n.Right >= 0 && n.Right < a.NodeCount then baseId + n.Right else -1
+            let struct (recvG, idxG) =
+                if isSet && n.Left >= 0 && n.Left < a.NodeCount && byte (a.Nodes.[n.Left].Header &&& 0xFF) = NodeKind.ExprIndexGet then
+                    let gn = a.Nodes.[n.Left]
+                    let r = if gn.Left >= 0 && gn.Left < a.NodeCount then baseId + gn.Left else -1
+                    let ix = if gn.Right >= 0 && gn.Right < a.NodeCount then baseId + gn.Right else -1
+                    struct (r, ix)
+                else
+                    let r = if n.Left >= 0 && n.Left < a.NodeCount then baseId + n.Left else -1
+                    let ix = if not isSet && n.Right >= 0 && n.Right < a.NodeCount then baseId + n.Right else -1
+                    struct (r, ix)
             let provenNonNeg = idxG >= 0 && idxG < sn && Bitset.test revWs.RangeValid idxG && revWs.RangeMin.[idxG] >= 0L
             let guardId =
                 if provenNonNeg then -1

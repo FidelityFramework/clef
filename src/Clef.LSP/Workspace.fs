@@ -479,8 +479,17 @@ let private obligationBadge (ob: PhgObligation) : string =
     | PhgObligationStatus.DischargedStatically -> "✓ elided"
     | PhgObligationStatus.DischargedBySolver -> $"◆ {PhgSmtEmitter.selectLogic ob}"
     | PhgObligationStatus.PendingSolver ->
-        if ob.Kind = PhgObligationKind.ContractCheck then "⚡ check"
-        else "⚡ pending"
+        match ob.Kind with
+        | PhgObligationKind.ContractCheck -> "⚡ check"
+        | PhgObligationKind.ArrayIndexBounds -> "⚡ bounds"
+        | PhgObligationKind.DivisorNonZero -> "⚡ div≠0"
+        | PhgObligationKind.RangeBounds -> "⚡ range"
+        | PhgObligationKind.BitwiseBounds -> "⚡ shift"
+        | PhgObligationKind.NonNullHandle -> "⚡ non-null"
+        | PhgObligationKind.MatchExhaustive -> "⚡ exhaustive"
+        | PhgObligationKind.FractionalConservation | PhgObligationKind.FracValueDischarge -> "⚡ share"
+        | PhgObligationKind.RegionLifetime -> "◫ arena"
+        | _ -> "⚡ pending"
     | _ -> "✗ violated"
 
 let private obligationDetail (ob: PhgObligation) : string =
@@ -492,7 +501,12 @@ let private obligationDetail (ob: PhgObligation) : string =
         match ob.Status with
         | PhgObligationStatus.DischargedStatically -> "discharged statically (elided in MLIR)"
         | PhgObligationStatus.DischargedBySolver -> $"discharged by {logic} solver (elided in MLIR)"
-        | PhgObligationStatus.PendingSolver -> $"pending {logic} proof / runtime check"
+        | PhgObligationStatus.PendingSolver ->
+            match ob.Kind with
+            | PhgObligationKind.RegionLifetime -> "arena / heap-backed region (non-stack allocation)"
+            | PhgObligationKind.ArrayIndexBounds -> "prove 0 <= index < length (add require/ensure or bounds guard to elide)"
+            | PhgObligationKind.DivisorNonZero -> "prove divisor <> 0 (add require/check guard to elide)"
+            | _ -> $"pending {logic} proof / runtime check"
         | _ -> "VIOLATED (counterexample / static refutation)"
     $"{kindName}: {statusPart}{boundsPart}"
 
@@ -2702,7 +2716,9 @@ let private buildGutterForSnapshot (snap: CheckedSnapshot) : GutterPayload =
                         match ob.Status with
                         | PhgObligationStatus.DischargedStatically -> "proved"
                         | PhgObligationStatus.DischargedBySolver -> "solver"
-                        | PhgObligationStatus.PendingSolver -> "pending"
+                        | PhgObligationStatus.PendingSolver ->
+                            if ob.Kind = PhgObligationKind.RegionLifetime then "region"
+                            else "pending"
                         | _ -> "violated"
                     setMarker
                         { Line = r.Start.Line

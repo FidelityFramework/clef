@@ -682,6 +682,41 @@ let private runSingleFileAndFeatureSuite (exePath: string) (args: string) =
         let recOkDiags = (tryGetProperty (tryGetProperty recOkDoc.RootElement "params").Value "diagnostics").Value
         assertEqual "record-field require propagation: adding require b.Len >= 0 discharges pushByte call (0 diags)" 0 (recOkDiags.GetArrayLength())
 
+        // 10b4. Symbolic ArrayIndexBounds discharge via record-field contracts (`b.Len >= 0 && b.Len < b.Data.Length`) + arena gutter
+        let boundsUri = "file:///C:/clef_lsp_test/bounds_discharge.clef"
+        let boundsSrc =
+            "type ByteBuf = { mutable Data: int array; mutable Len: int }\n" +
+            "let pushSafe (b: ByteBuf) (v: int) : unit =\n" +
+            "    require b.Len >= 0\n" +
+            "    require b.Len < b.Data.Length\n" +
+            "    b.Data.[b.Len] <- v &&& 255\n" +
+            "    b.Len <- b.Len + 1\n"
+        sendNotification stdin "textDocument/didOpen" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", boundsUri)
+            w.WriteString("languageId", "clef")
+            w.WriteNumber("version", 1)
+            w.WriteString("text", boundsSrc)
+            w.WriteEndObject()
+            w.WriteEndObject())
+        use boundsDiagDoc = readNotificationByMethod stdout "textDocument/publishDiagnostics"
+        let boundsDiags = (tryGetProperty (tryGetProperty boundsDiagDoc.RootElement "params").Value "diagnostics").Value
+        assertEqual "bounds discharge: 0 diagnostics on guarded ByteBuf write" 0 (boundsDiags.GetArrayLength())
+        sendRequest stdin 29L "clef/gutter" (fun w ->
+            w.WriteStartObject(); w.WriteString("uri", boundsUri); w.WriteEndObject())
+        use boundsGutResp = readResponseById stdout 29L
+        let boundsMarkers = (tryGetProperty (tryGetProperty boundsGutResp.RootElement "result").Value "markers").Value
+        let mutable line4Proved = false
+        let mutable line1NotPending = true
+        for m in boundsMarkers.EnumerateArray() do
+            let ln = defaultArg (tryGetInt m "line") -1
+            let mk = defaultArg (tryGetString m "kind") ""
+            if ln = 4 && mk = "proved" then line4Proved <- true
+            if ln = 1 && mk = "pending" then line1NotPending <- false
+        assertTrue "bounds discharge: b.Data.[b.Len] <- ... discharged statically (proved)" line4Proved $"markers={boundsMarkers.GetRawText()}"
+        assertTrue "arena region: non-stack function header is NOT flagged amber pending" line1NotPending $"markers={boundsMarkers.GetRawText()}"
+
         // 10c. textDocument/codeLens
         sendRequest stdin 22L "textDocument/codeLens" (fun w ->
             w.WriteStartObject()

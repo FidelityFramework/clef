@@ -1239,7 +1239,27 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
             // IDs live at <= -50_000_000 (disjoint from lengths -1M, Contract.old -2M, uninterpreted -3M, ret -4M, calls -8M).
             let fieldLinIds = Dictionary<string, int>(StringComparer.Ordinal)
             let fieldVarsByBase = Dictionary<int, ResizeArray<int>>()
+            let lenNonNegVars = HashSet<int>()
             let mutable nextFieldLinId = -50_000_000
+
+            // Index pending ArrayIndexBounds and DivisorNonZero obligations by site node for symbolic discharge!
+            let pendingBoundsBySite = Dictionary<int, ResizeArray<int>>()
+            let pendingDivBySite = Dictionary<int, ResizeArray<int>>()
+            for oi = 0 to obligations.Count - 1 do
+                let ob = obligations.Items.[oi]
+                if ob.Status = PhgObligationStatus.PendingSolver && ob.SiteNodeId >= 0 && ob.SiteNodeId < sn then
+                    if ob.Kind = PhgObligationKind.ArrayIndexBounds then
+                        let mutable lst : ResizeArray<int> = null
+                        if not (pendingBoundsBySite.TryGetValue(ob.SiteNodeId, &lst)) then
+                            lst <- ResizeArray<int>(2)
+                            pendingBoundsBySite.[ob.SiteNodeId] <- lst
+                        lst.Add(oi)
+                    elif ob.Kind = PhgObligationKind.DivisorNonZero then
+                        let mutable lst : ResizeArray<int> = null
+                        if not (pendingDivBySite.TryGetValue(ob.SiteNodeId, &lst)) then
+                            lst <- ResizeArray<int>(2)
+                            pendingDivBySite.[ob.SiteNodeId] <- lst
+                        lst.Add(oi)
 
             let internFieldLinVar (baseId: int) (fieldPath: string) : int =
                 let key = string baseId + "." + fieldPath
@@ -1280,6 +1300,35 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         if i > 1 then sb.Append('.') |> ignore
                         sb.Append(tokText f (arenaExtra.[f].[nLeft + i])) |> ignore
                     sb.ToString()
+
+            /// Resolve the canonical non-negative length variable ID for a collection expression (`xs`, `b.Data`, etc.).
+            let tryCollectionLengthVar (arrG: int) (subst: Dictionary<int, int> option) : int option =
+                let u = unwrapParen arrG
+                if u < 0 || u >= sn || not (isCollectionWithNonNegLength rev.NodeType.[u]) then None
+                else
+                    let f = int nf.[u]
+                    let n = arenaNodes.[f].[so.[u]]
+                    match nk.[u] with
+                    | NodeKind.ExprIdent ->
+                        let baseId = getCanonicalVarId u subst
+                        Some (-(baseId + 1000000))
+                    | NodeKind.ExprLongIdent when n.Right >= 2 && refT.[u] >= 0 ->
+                        let baseId = getCanonicalVarId u subst
+                        let v = internFieldLinVar baseId (buildLongIdentFieldPath f n.Left n.Right + ".Length")
+                        lenNonNegVars.Add(v) |> ignore
+                        Some v
+                    | NodeKind.ExprDotGet ->
+                        let recvG = unwrapParen (toGlobal f n.Left)
+                        if recvG >= 0 && recvG < sn && rev.Types.KindOf(rev.NodeType.[recvG]) = PhgTypeKind.Record then
+                            let baseId = getCanonicalVarId recvG subst
+                            let mem = tokText f n.Right
+                            if mem.Length > 0 then
+                                let v = internFieldLinVar baseId (mem + ".Length")
+                                lenNonNegVars.Add(v) |> ignore
+                                Some v
+                            else None
+                        else None
+                    | _ -> None
 
             let rec tryLinearize (g: int) (subst: Dictionary<int, int> option) (depth: int) : LinExpr option =
                 if g < 0 || g >= sn || depth > 16 then None
@@ -1362,8 +1411,11 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         let recvG = toGlobal f n.Left
                         let memSpan = tokSpanAt arenas f n.Right
                         if spanEq memSpan "Length"B && recvG >= 0 && recvG < sn && isCollectionWithNonNegLength rev.NodeType.[recvG] then
-                            let baseId = getCanonicalVarId (unwrapParen recvG) subst
-                            Some (Lin.var (-(baseId + 1000000)))
+                            match tryCollectionLengthVar recvG subst with
+                            | Some v -> Some (Lin.var v)
+                            | None ->
+                                let baseId = getCanonicalVarId (unwrapParen recvG) subst
+                                Some (Lin.var (-(baseId + 1000000)))
                         elif recvG >= 0 && recvG < sn && rev.Types.KindOf(rev.NodeType.[recvG]) = PhgTypeKind.Record then
                             let baseId = getCanonicalVarId (unwrapParen recvG) subst
                             let fName = tokText f n.Right
@@ -1386,7 +1438,10 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                             elif recvTarget >= 0 && recvTarget < sn && rev.Types.KindOf(rev.NodeType.[recvTarget]) = PhgTypeKind.Record then
                                 let baseId = getCanonicalVarId cur subst
                                 let fPath = buildLongIdentFieldPath f n.Left n.Right
-                                Some (Lin.var (internFieldLinVar baseId fPath))
+                                let v = internFieldLinVar baseId fPath
+                                let lastSpan = tokSpanAt arenas f (a.Extra.[n.Left + n.Right - 1])
+                                if spanEq lastSpan "Length"B then lenNonNegVars.Add(v) |> ignore
+                                Some (Lin.var v)
                             else None
                         else None
                     | NodeKind.ExprApp ->
@@ -1539,8 +1594,8 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                             match tryLinearize lG subst 0, tryLinearize rG subst 0 with
                             | Some le, Some re ->
                                 // Ensure length vars are always >= 0!
-                                for (v, _) in le.Terms do if v <= -1000000 && v > -2000000 then env.AddVarLo(v, 0L)
-                                for (v, _) in re.Terms do if v <= -1000000 && v > -2000000 then env.AddVarLo(v, 0L)
+                                for (v, _) in le.Terms do if (v <= -1000000 && v > -2000000) || lenNonNegVars.Contains(v) then env.AddVarLo(v, 0L)
+                                for (v, _) in re.Terms do if (v <= -1000000 && v > -2000000) || lenNonNegVars.Contains(v) then env.AddVarLo(v, 0L)
                                 let diff = Lin.sub le re
                                 if spanEq op "<="B then
                                     if polarity then env.AddLinLe(diff) else env.AddLinLe(Lin.add (Lin.scale -1L diff) (Lin.constant 1L))
@@ -1643,8 +1698,8 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                             activeEnv <- prevEnv
                             match linPair with
                             | Some le, Some re ->
-                                for (v, _) in le.Terms do if v <= -1000000 && v > -2000000 then env.AddVarLo(v, 0L)
-                                for (v, _) in re.Terms do if v <= -1000000 && v > -2000000 then env.AddVarLo(v, 0L)
+                                for (v, _) in le.Terms do if (v <= -1000000 && v > -2000000) || lenNonNegVars.Contains(v) then env.AddVarLo(v, 0L)
+                                for (v, _) in re.Terms do if (v <= -1000000 && v > -2000000) || lenNonNegVars.Contains(v) then env.AddVarLo(v, 0L)
                                 let diff = Lin.sub le re
                                 if spanEq op "<="B then env.CheckLeZero(diff)
                                 elif spanEq op "<"B then env.CheckLeZero(Lin.add diff (Lin.constant 1L))
@@ -2114,6 +2169,37 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
 
             /// Check an expression subtree under `env`, verifying `check`, `prove`, calls, loops, and `ensure` on return leaves!
             /// Walks `ExprSeq`, `ExprLetOrUse`, and `ExprTyped` tails iteratively so long functions never blow the thread stack!
+            let tryDischargeBoundsSite (siteG: int) (arrG: int) (idxG: int) (env: FactEnv) =
+                let mutable obList : ResizeArray<int> = null
+                if pendingBoundsBySite.TryGetValue(siteG, &obList) && obList.Count > 0 then
+                    let prevEnv = activeEnv
+                    activeEnv <- Some env
+                    let ieOpt = tryLinearize idxG None 0
+                    activeEnv <- prevEnv
+                    match ieOpt, tryCollectionLengthVar arrG None with
+                    | Some ie, Some lenV ->
+                        env.AddVarLo(lenV, 0L)
+                        let ge0 = env.CheckLeZero(Lin.scale -1L ie) = Proved
+                        let ltLen = env.CheckLeZero(Lin.add (Lin.sub ie (Lin.var lenV)) (Lin.constant 1L)) = Proved
+                        if ge0 && ltLen then
+                            for oi in obList do
+                                obligations.SetStatus(oi, PhgObligationStatus.DischargedStatically)
+                    | _ -> ()
+
+            let tryDischargeDivSite (siteG: int) (divG: int) (env: FactEnv) (hasContractOrGuard: bool) =
+                if hasContractOrGuard then
+                    let mutable obList : ResizeArray<int> = null
+                    if pendingDivBySite.TryGetValue(siteG, &obList) && obList.Count > 0 then
+                        let prevEnv = activeEnv
+                        activeEnv <- Some env
+                        let deOpt = tryLinearize divG None 0
+                        activeEnv <- prevEnv
+                        match deOpt with
+                        | Some de when env.CheckNeqZero(de) = Proved ->
+                            for oi in obList do
+                                obligations.SetStatus(oi, PhgObligationStatus.DischargedStatically)
+                        | _ -> ()
+
             let rec checkExpr (g: int) (env: FactEnv) (curOwner: FnContractSummary option) (isReturnPos: bool) (depth: int) : unit =
                 if g < 0 || g >= sn || depth > 48 then ()
                 else
@@ -2322,8 +2408,12 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                     fullArgs.[lArgs.Length] <- rhsG
                                     checkCallSite cur fnG fullArgs env curOwner
                             else
-                                checkExpr (toGlobal f n.Left) env curOwner false (depth + 1)
-                                checkExpr (toGlobal f n.Right) env curOwner false (depth + 1)
+                                let lhsG = toGlobal f n.Left
+                                let rhsG = toGlobal f n.Right
+                                checkExpr lhsG env curOwner false (depth + 1)
+                                checkExpr rhsG env curOwner false (depth + 1)
+                                if spanEq opSpan "/"B || spanEq opSpan "%"B then
+                                    tryDischargeDivSite cur rhsG env (curOwner.IsSome || env.KnownPreds.Count > 0)
                             if isReturnPos then checkReturnEnsures curOwner cur env
 
                         | NodeKind.ExprLambda ->
@@ -2334,11 +2424,24 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                 checkExpr bodyG lamEnv None false (depth + 1)
                             if isReturnPos then checkReturnEnsures curOwner cur env
 
+                        | NodeKind.ExprIndexGet ->
+                            let arrG = toGlobal f n.Left
+                            let idxG = toGlobal f n.Right
+                            checkExpr arrG env curOwner false (depth + 1)
+                            checkExpr idxG env curOwner false (depth + 1)
+                            tryDischargeBoundsSite cur arrG idxG env
+                            if isReturnPos then checkReturnEnsures curOwner cur env
+
                         | NodeKind.ExprIndexSet ->
                             let targetG = toGlobal f n.Left
                             let valG = toGlobal f n.Right
                             checkExpr targetG env curOwner false (depth + 1)
                             checkExpr valG env curOwner false (depth + 1)
+                            // Discharge ArrayIndexBounds on ExprIndexSet using inner ExprIndexGet (arr, idx)
+                            if targetG >= 0 && targetG < sn && nk.[targetG] = NodeKind.ExprIndexGet then
+                                let tf = int nf.[targetG]
+                                let tn = arenaNodes.[tf].[so.[targetG]]
+                                tryDischargeBoundsSite cur (toGlobal tf tn.Left) (toGlobal tf tn.Right) env
                             // Invalidate `CollectionForall` on mutated array/view!
                             if targetG >= 0 && targetG < sn then
                                 let arrG =
