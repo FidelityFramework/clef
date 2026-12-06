@@ -764,7 +764,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                     let _ = advance tok st
                     let _ = advance tok st
                     node <- allocAst ast st NK_LENGTH node 0 0 0 0
-                elif nk = TK_IDENT then
+                elif nk = TK_IDENT || nk = TK_OF then
                     let _ = advance tok st
                     let fTok = advance tok st
                     node <- allocAst ast st NK_FIELD node fTok 0 0 0

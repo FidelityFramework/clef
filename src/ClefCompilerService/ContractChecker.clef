@@ -30,6 +30,9 @@ let [<Literal>] FE_DEF_MAX = 64
 
 // Relational pair layout (stride 4: lhsHash <= rhsHash + delta)
 let [<Literal>] REL_STRIDE = 4
+// Structural ADT subterm pairs packed at tail of `relEnv` (64 slots: childH, parentH)
+let [<Literal>] REL_SUB_BASE = 896
+let [<Literal>] REL_SUB_MAX = 64
 
 let ccHashStep (h0: int) (b: int) : int =
     (h0 ^^^ (b &&& 255)) * 1099511628211
@@ -178,7 +181,7 @@ let feAddRelLe (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) (d
                 if delta < relEnv.[o + 2] then relEnv.[o + 2] <- delta
                 updated <- true
             i <- i + 1
-        if not updated && (cnt + 1) * REL_STRIDE <= relEnv.Length then
+        if not updated && (cnt + 1) * REL_STRIDE <= REL_SUB_BASE then
             let o = cnt * REL_STRIDE
             relEnv.[o] <- lhsH
             relEnv.[o + 1] <- rhsH
@@ -195,7 +198,58 @@ let feAddDef (fEnv: int array) (fMeta: int array) (h: int) (exprN: int) : unit =
             fEnv.[o + 1] <- exprN
             fMeta.[2] <- dc + 1
 
-let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+let feAddSubterm (relEnv: int array) (fMeta: int array) (childH: int) (parentH: int) : unit =
+    if childH <> 0 && parentH <> 0 && childH <> parentH then
+        let sc = fMeta.[3]
+        if sc < REL_SUB_MAX && REL_SUB_BASE + (sc + 1) * 2 <= relEnv.Length then
+            let o = REL_SUB_BASE + sc * 2
+            relEnv.[o] <- childH
+            relEnv.[o + 1] <- parentH
+            fMeta.[3] <- sc + 1
+
+let rec feIsStrictSubterm (relEnv: int array) (fMeta: int array) (childH: int) (parentH: int) (depth: int) : bool =
+    if childH = 0 || parentH = 0 || childH = parentH || depth > 8 then false
+    else
+        let sc = fMeta.[3]
+        let mutable i = 0
+        let mutable ok = false
+        while i < sc && not ok do
+            let o = REL_SUB_BASE + i * 2
+            if relEnv.[o] = childH then
+                let p = relEnv.[o + 1]
+                if p = parentH || feIsStrictSubterm relEnv fMeta p parentH (depth + 1) then
+                    ok <- true
+            i <- i + 1
+        ok
+
+let rec ccCollectPatSubterms (patN: int) (scrutH: int) (isInsideCtor: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (relEnv: int array) (fMeta: int array) (depth: int) : unit =
+    if patN >= 0 && scrutH <> 0 && depth <= 16 then
+        let po = patN * 8
+        let pk = ast.[po]
+        if pk = NK_PAT_VAR then
+            if isInsideCtor then
+                let vt = ast.[po + 1]
+                if vt >= 0 then
+                    feAddSubterm relEnv fMeta (ccHashSlice src (tokStart tok vt) (tokLen tok vt)) scrutH
+        elif pk = NK_PAT_CTOR then
+            let aStart = ast.[po + 2]
+            let aCnt = ast.[po + 3]
+            let mutable i = 0
+            while i < aCnt do
+                ccCollectPatSubterms ex.[aStart + i] scrutH true src tok ast ex relEnv fMeta (depth + 1)
+                i <- i + 1
+        elif pk = NK_PAT_TUP then
+            let eStart = ast.[po + 1]
+            let eCnt = ast.[po + 2]
+            let mutable i = 0
+            while i < eCnt do
+                ccCollectPatSubterms ex.[eStart + i] scrutH isInsideCtor src tok ast ex relEnv fMeta (depth + 1)
+                i <- i + 1
+        elif pk = NK_PAT_OR then
+            ccCollectPatSubterms ast.[po + 1] scrutH isInsideCtor src tok ast ex relEnv fMeta (depth + 1)
+            ccCollectPatSubterms ast.[po + 2] scrutH isInsideCtor src tok ast ex relEnv fMeta (depth + 1)
+
+let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     let dc = fMeta.[2]
     let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
     let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
@@ -205,7 +259,31 @@ let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: int
         dH.[i] <- fEnv.[o]
         dN.[i] <- fEnv.[o + 1]
         i <- i + 1
-    pkCompareLinearExact lhsN rhsN op src tok ast sym st subParamH subArgNode subCnt dH dN dc
+    pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
+
+let ccAbsBoundCheck (innerN: int) (boundN: int) (isStrict: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    let dc = fMeta.[2]
+    let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+    let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+    let mutable i = 0
+    while i < dc do
+        let o = FE_DEF_BASE + i * 2
+        dH.[i] <- fEnv.[o]
+        dN.[i] <- fEnv.[o + 1]
+        i <- i + 1
+    pkVerifyAbsBound innerN boundN isStrict src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
+
+let ccTraceCheck (pairArgN: int) (ck: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) : int =
+    let dc = fMeta.[2]
+    let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+    let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+    let mutable i = 0
+    while i < dc do
+        let o = FE_DEF_BASE + i * 2
+        dH.[i] <- fEnv.[o]
+        dN.[i] <- fEnv.[o + 1]
+        i <- i + 1
+    pkVerifyTraceObs pairArgN ck src tok ast ex sym st dH dN dc
 
 let feDropVar (fEnv: int array) (relEnv: int array) (fMeta: int array) (h: int) : unit =
     if h <> 0 then
@@ -475,7 +553,13 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                         else CC_UNSETTLED
                     else CC_UNSETTLED
                 if res = CC_UNSETTLED then
-                    res <- ccLinearCompare lN rN op src tok ast sym st fEnv fMeta subParamH subArgNode subCnt
+                    if (op = TK_LE || op = TK_LT) && lN >= 0 && ast.[lN * 8] = NK_CALL && ast.[lN * 8 + 4] = CK_ABS && ast.[lN * 8 + 3] >= 1 then
+                        // T4a Numerical refinement: `abs (hw - exact) <= eps`!
+                        res <- ccAbsBoundCheck ex.[ast.[lN * 8 + 2]] rN (op = TK_LT) src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt
+                        if res = CC_PROVED then
+                            st.[ST_T4_FLAGS] <- st.[ST_T4_FLAGS] ||| PHG_T4_NO_FASTMATH
+                    else
+                        res <- ccLinearCompare lN rN op src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt
                 res
         elif k = NK_FORALL then
             // T3 Universal comprehension `for v in lo .. hi -> pred`
@@ -699,16 +783,79 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             ()
         elif k = NK_PROVE then
             let predN = ast.[o + 2]
-            let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-            if outc = CC_PROVED then
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_PROVE CT_DS_PROVED 0 (-1)
-                ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-            elif outc = CC_REFUTED then
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_PROVE CT_DS_REFUTED 0 (-1)
-                ccReportDiag "CCS8482 [ContractRefuted]: prove predicate is statically false" st
+            if predN >= 0 && ast.[predN * 8] = NK_CALL && ast.[predN * 8 + 4] = CK_USER &&
+               ast.[predN * 8 + 5] >= 0 && (sym.[SYM_FN_BASE + ast.[predN * 8 + 5] * 8 + 6] &&& 32) <> 0 &&
+               sym.[SYM_FN_BASE + ast.[predN * 8 + 5] * 8 + 2] >= 0 &&
+               ast.[sym.[SYM_FN_BASE + ast.[predN * 8 + 5] * 8 + 2] * 8] = NK_DECL_PROVE then
+                // T3b Named lemma instantiation (`prove myLemma a b`): allowed inside `prove` (100% erased)!
+                let lfi = ast.[predN * 8 + 5]
+                let lfo = SYM_FN_BASE + lfi * 8
+                let lflags = sym.[lfo + 6]
+                let ldn = sym.[lfo + 2]
+                let lpStart = sym.[lfo + 3]
+                let lpCnt = sym.[lfo + 4]
+                let laStart = ast.[predN * 8 + 2]
+                let laCnt = ast.[predN * 8 + 3]
+                if lpCnt = laCnt && lpCnt <= 16 then
+                    let lReqs : int array = Array.zeroCreate 16
+                    let lEnss : int array = Array.zeroCreate 16
+                    let lCnts : int array = Array.zeroCreate 2
+                    ccCollectFnClauses ast.[ldn * 8 + 5] ast ex lReqs lEnss lCnts
+                    let subP : int array = Array.zeroCreate 16
+                    let subA : int array = Array.zeroCreate 16
+                    let mutable pi = 0
+                    while pi < lpCnt do
+                        let pnt = ast.[ex.[lpStart + pi] * 8 + 1]
+                        subP.[pi] <- if pnt >= 0 then ccHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                        subA.[pi] <- ex.[laStart + pi]
+                        pi <- pi + 1
+                    // If this is a self-recursive `prove rec` call, verify strict `decreases` measure!
+                    let ownerDn = ownerNid - 1
+                    if ldn = ownerDn && (lflags &&& 64) <> 0 then
+                        let decInfo : int array = Array.zeroCreate 4
+                        pkExtractDecreases ast.[ldn * 8 + 5] ast ex decInfo
+                        if decInfo.[0] > 0 then
+                            let decTy = if decInfo.[1] >= 0 then ast.[decInfo.[1] * 8 + 6] else TY_INT
+                            let dv =
+                                if decInfo.[0] = 1 && decTy >= TY_DU_BASE && decTy < TY_TUP_BASE then
+                                    let paramH = pkKeyHash decInfo.[1] src tok ast subP subA 0 0
+                                    let argH = pkKeyHash decInfo.[1] src tok ast subP subA lpCnt 0
+                                    if feIsStrictSubterm relEnv fMeta argH paramH 0 then PK_PROVED else PK_REFUTED
+                                else
+                                    pkCheckLexStepExact decInfo.[1] decInfo.[2] decInfo.[0] src tok ast ex sym st subP subA lpCnt
+                            pkRecordKernelCert ownerNid (predN + 1) (decInfo.[1] + 1) CT_DECREASES dv phgHdr phgCts
+                            if dv <> PK_PROVED then
+                                ccReportDiag "CCS8487 [DecreasesNotWellFounded]: recursive prove lemma call does not strictly decrease measure" st
+                    let mutable allReqOk = true
+                    let mutable ri = 0
+                    while ri < lCnts.[0] do
+                        let rPred = ast.[lReqs.[ri] * 8 + 2]
+                        let rv = ccEvalPred rPred src tok ast ex sym st fEnv relEnv fMeta subP subA lpCnt 0
+                        if rv = CC_REFUTED then
+                            allReqOk <- false
+                            ccReportDiag "CCS8482 [ContractRefuted]: lemma require premise refuted at prove site" st
+                        elif rv <> CC_PROVED then
+                            allReqOk <- false
+                            ccReportDiag "CCS8483 [ContractUnsettled]: lemma require premise not discharged at prove site" st
+                        ri <- ri + 1
+                    if allReqOk then
+                        pkRecordKernelCert ownerNid (nid + 1) (predN + 1) CT_THEOREM_APP PK_PROVED phgHdr phgCts
+                        let mutable ei = 0
+                        while ei < lCnts.[1] do
+                            let ePred = ast.[lEnss.[ei] * 8 + 2]
+                            ccAssumePred ePred true src tok ast ex sym st fEnv relEnv fMeta subP subA lpCnt 0
+                            ei <- ei + 1
             else
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_PROVE CT_DS_UNSETTLED 0 (-1)
-                ccReportDiag "CCS8483 [ContractUnsettled]: prove predicate could not be discharged statically" st
+                let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                if outc = CC_PROVED then
+                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_PROVE CT_DS_PROVED 0 (-1)
+                    ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                elif outc = CC_REFUTED then
+                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_PROVE CT_DS_REFUTED 0 (-1)
+                    ccReportDiag "CCS8482 [ContractRefuted]: prove predicate is statically false" st
+                else
+                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_PROVE CT_DS_UNSETTLED 0 (-1)
+                    ccReportDiag "CCS8483 [ContractUnsettled]: prove predicate could not be discharged statically" st
         elif k = NK_CHECK then
             let predN = ast.[o + 2]
             let elseN = ast.[o + 3]
@@ -765,14 +912,19 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     pkRecordKernelCert ownerNid (nid + 1) (mN + 1) CT_DECREASES PK_UNSETTLED phgHdr phgCts
                     ccReportDiag "CCS8487 [DecreasesNotWellFounded]: lexicographic decreases tuple must have both components >= 0" st
             else
-                let mB : int array = Array.zeroCreate 8
-                ccEvalArith mN src tok ast fEnv fMeta emptyP emptyA 0 mB 0
-                if mB.[0] <> 0 && mB.[1] >= 0 then
-                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_PROVED 0 (-1)
-                    ()
+                let mTy = if mN >= 0 then ast.[mN * 8 + 6] else TY_INT
+                if mTy >= TY_DU_BASE && mTy < TY_TUP_BASE then
+                    // T3b Structural ADT `decreases xs`: rank(xs) >= 0 holds for all inductive ADTs (`adt_structural_decreases_sound`)!
+                    pkRecordKernelCert ownerNid (nid + 1) (mN + 1) CT_DECREASES PK_PROVED phgHdr phgCts
                 else
-                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_UNSETTLED 0 (-1)
-                    ccReportDiag "CCS8487 [DecreasesNotWellFounded]: decreases measure must be provably >= 0" st
+                    let mB : int array = Array.zeroCreate 8
+                    ccEvalArith mN src tok ast fEnv fMeta emptyP emptyA 0 mB 0
+                    if mB.[0] <> 0 && mB.[1] >= 0 then
+                        let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_PROVED 0 (-1)
+                        ()
+                    else
+                        let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_UNSETTLED 0 (-1)
+                        ccReportDiag "CCS8487 [DecreasesNotWellFounded]: decreases measure must be provably >= 0" st
         elif k = NK_PROVE_LET then
             // T3 Grammar Addition #2b: erased ghost `prove let v = rhs` (facts + linear def recorded, 0 runtime ops!)
             let vTok = ast.[o + 1]
@@ -880,22 +1032,54 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let tEnv : int array = Array.zeroCreate fEnv.Length
             let tRel : int array = Array.zeroCreate relEnv.Length
             let tMeta : int array = Array.zeroCreate 4
-            Array.blit fEnv 0 tEnv 0 (fMeta.[0] * FE_STRIDE)
-            Array.blit relEnv 0 tRel 0 (fMeta.[1] * REL_STRIDE)
+            Array.blit fEnv 0 tEnv 0 fEnv.Length
+            Array.blit relEnv 0 tRel 0 relEnv.Length
             tMeta.[0] <- fMeta.[0]
             tMeta.[1] <- fMeta.[1]
+            tMeta.[2] <- fMeta.[2]
+            tMeta.[3] <- fMeta.[3]
             ccAssumePred condN true src tok ast ex sym st tEnv tRel tMeta emptyP emptyA 0 0
             ccCheckExpr thenN ownerNid isRetPos ensList ensCnt src tok ast ex sym st tEnv tRel tMeta phgHdr phgObs phgCts (depth + 1)
             if elseN >= 0 then
                 let eEnv : int array = Array.zeroCreate fEnv.Length
                 let eRel : int array = Array.zeroCreate relEnv.Length
                 let eMeta : int array = Array.zeroCreate 4
-                Array.blit fEnv 0 eEnv 0 (fMeta.[0] * FE_STRIDE)
-                Array.blit relEnv 0 eRel 0 (fMeta.[1] * REL_STRIDE)
+                Array.blit fEnv 0 eEnv 0 fEnv.Length
+                Array.blit relEnv 0 eRel 0 relEnv.Length
                 eMeta.[0] <- fMeta.[0]
                 eMeta.[1] <- fMeta.[1]
+                eMeta.[2] <- fMeta.[2]
+                eMeta.[3] <- fMeta.[3]
                 ccAssumePred condN false src tok ast ex sym st eEnv eRel eMeta emptyP emptyA 0 0
                 ccCheckExpr elseN ownerNid isRetPos ensList ensCnt src tok ast ex sym st eEnv eRel eMeta phgHdr phgObs phgCts (depth + 1)
+        elif k = NK_MATCH then
+            // T3b Structural ADT induction: record constructor payload subterms per arm & check arm bodies!
+            let scrutN = ast.[o + 1]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            ccCheckExpr scrutN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta phgHdr phgObs phgCts (depth + 1)
+            let scrutH = ccKeyHash scrutN src tok ast emptyP emptyA 0 0
+            let mutable ai = 0
+            while ai < aCnt do
+                let armN = ex.[aStart + ai]
+                let patN = ast.[armN * 8 + 1]
+                let guardN = ast.[armN * 8 + 2]
+                let armBodyN = ast.[armN * 8 + 3]
+                let mEnv : int array = Array.zeroCreate fEnv.Length
+                let mRel : int array = Array.zeroCreate relEnv.Length
+                let mMeta : int array = Array.zeroCreate 4
+                Array.blit fEnv 0 mEnv 0 fEnv.Length
+                Array.blit relEnv 0 mRel 0 relEnv.Length
+                mMeta.[0] <- fMeta.[0]
+                mMeta.[1] <- fMeta.[1]
+                mMeta.[2] <- fMeta.[2]
+                mMeta.[3] <- fMeta.[3]
+                if scrutH <> 0 then
+                    ccCollectPatSubterms patN scrutH false src tok ast ex mRel mMeta 0
+                if guardN >= 0 then
+                    ccAssumePred guardN true src tok ast ex sym st mEnv mRel mMeta emptyP emptyA 0 0
+                ccCheckExpr armBodyN ownerNid isRetPos ensList ensCnt src tok ast ex sym st mEnv mRel mMeta phgHdr phgObs phgCts (depth + 1)
+                ai <- ai + 1
         elif k = NK_WHILE then
             let condN = ast.[o + 1]
             let bodyN = ast.[o + 2]
@@ -981,7 +1165,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         ex.[ast.[curN * 8 + 2]]
                     else curN
                 let cmpOp = if ck = CK_PROOF_EQUALS then TK_EQ else TK_LE
-                let mutable stepV = ccLinearCompare effCur targetN cmpOp src tok ast sym st fEnv fMeta emptyP emptyA 0
+                let mutable stepV = ccLinearCompare effCur targetN cmpOp src tok ast ex sym st fEnv fMeta emptyP emptyA 0
                 if stepV = PK_UNSETTLED then
                     // Fall back to fact environment interval/relational comparison
                     let cB : int array = Array.zeroCreate 8
@@ -1007,6 +1191,27 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccReportDiag "CCS8482 [ContractRefuted]: Proof combinator step is statically false" st
                 elif stepV = PK_UNSETTLED then
                     ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Proof combinator step" st
+            elif (ck = CK_TRACE_SAME_BRANCHES || ck = CK_TRACE_SAME_MEM || ck = CK_TRACE_SAME_RESULT) && aCnt >= 1 then
+                // T4a Relational Trace Verification (Constant-Time Non-Interference & Product-PHG Equivalence)!
+                let pairArgN = ex.[aStart]
+                let tv = ccTraceCheck pairArgN ck src tok ast ex sym st fEnv fMeta
+                let cKind = if ck = CK_TRACE_SAME_RESULT then CT_RELATIONAL_EQ else CT_TRACE_PROP
+                let ds = if tv = PK_PROVED then CT_DS_PRODUCT elif tv = PK_REFUTED then CT_DS_REFUTED else CT_DS_UNSETTLED
+                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (pairArgN + 1) (-1) cKind ds 0 (-1)
+                if tv = PK_PROVED then
+                    phgHdr.[PHG_T4_PROVED_CNT] <- phgHdr.[PHG_T4_PROVED_CNT] + 1
+                    if ck = CK_TRACE_SAME_BRANCHES || ck = CK_TRACE_SAME_MEM then
+                        phgSetT4Flag phgHdr PHG_T4_BRANCHLESS
+                        st.[ST_T4_FLAGS] <- st.[ST_T4_FLAGS] ||| PHG_T4_BRANCHLESS
+                elif tv = PK_REFUTED then
+                    if ck = CK_TRACE_SAME_BRANCHES then
+                        ccReportDiag "CCS8482 [ContractRefuted]: constant-time violation — secret-dependent branch detected" st
+                    elif ck = CK_TRACE_SAME_MEM then
+                        ccReportDiag "CCS8482 [ContractRefuted]: constant-time violation — secret-dependent memory address detected" st
+                    else
+                        ccReportDiag "CCS8482 [ContractRefuted]: Trace.ensureSameResult refuted" st
+                else
+                    ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Trace relational property" st
             elif ck = CK_USER then
                 let fi = ast.[o + 5]
                 let fo = SYM_FN_BASE + fi * 8
@@ -1055,7 +1260,15 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     subP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
                                     subA.[pi] <- ex.[aStart + pi]
                                     pi <- pi + 1
-                                let dv = pkCheckLexStepExact decInfo.[1] decInfo.[2] decInfo.[0] src tok ast sym st subP subA pCnt
+                                let decTy = if decInfo.[1] >= 0 then ast.[decInfo.[1] * 8 + 6] else TY_INT
+                                let dv =
+                                    if decInfo.[0] = 1 && decTy >= TY_DU_BASE && decTy < TY_TUP_BASE then
+                                        // T3b Structural ADT subterm check (`adt_structural_decreases_sound`)!
+                                        let paramH = pkKeyHash decInfo.[1] src tok ast subP subA 0 0
+                                        let argH = pkKeyHash decInfo.[1] src tok ast subP subA pCnt 0
+                                        if feIsStrictSubterm relEnv fMeta argH paramH 0 then PK_PROVED else PK_REFUTED
+                                    else
+                                        pkCheckLexStepExact decInfo.[1] decInfo.[2] decInfo.[0] src tok ast ex sym st subP subA pCnt
                                 pkRecordKernelCert ownerNid (nid + 1) (decInfo.[1] + 1) CT_DECREASES dv phgHdr phgCts
                                 if dv <> PK_PROVED then
                                     ccReportDiag "CCS8487 [DecreasesNotWellFounded]: recursive prove lemma call does not strictly decrease measure" st
@@ -1093,7 +1306,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ri <- ri + 1
 
         // Verify enclosing `ensure` postconditions on return leaves!
-        if isRetPos && ensCnt > 0 && k <> NK_BLOCK && k <> NK_IF && k <> NK_REQUIRE && k <> NK_ENSURE then
+        if isRetPos && ensCnt > 0 && k <> NK_BLOCK && k <> NK_IF && k <> NK_MATCH && k <> NK_REQUIRE && k <> NK_ENSURE then
             let mutable ei = 0
             while ei < ensCnt do
                 let en = ensList.[ei]
@@ -1139,6 +1352,7 @@ let checkContracts (src: int array) (tok: int array) (ast: int array) (ex: int a
             fMeta.[0] <- 0
             fMeta.[1] <- 0
             fMeta.[2] <- 0
+            fMeta.[3] <- 0
             // T3 Lemma Totality Gate (`CCS8486`): every `prove rec` lemma MUST declare a `decreases` measure!
             if ast.[dn * 8] = NK_DECL_PROVE && (flags &&& 64) <> 0 then
                 let decInfo : int array = Array.zeroCreate 4
@@ -1148,4 +1362,6 @@ let checkContracts (src: int array) (tok: int array) (ast: int array) (ex: int a
             ccCollectFnClauses bodyN ast ex reqList ensList cCnts
             ccCheckExpr bodyN (dn + 1) (cCnts.[1] > 0) ensList cCnts.[1] src tok ast ex sym st fEnv relEnv fMeta phgHdr phgObs phgCts 0
         fi <- fi + 1
+    if st.[ST_T4_FLAGS] <> 0 then
+        phgSetT4Flag phgHdr st.[ST_T4_FLAGS]
     phgRecountObligations phgHdr phgObs

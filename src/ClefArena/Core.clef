@@ -54,6 +54,7 @@ let [<Literal>] ST_SMT_ENABLED = 46
 let [<Literal>] ST_IN_CONTRACT = 47
 let [<Literal>] ST_WORD_SIZE = 48
 let [<Literal>] ST_FILE_CNT = 49
+let [<Literal>] ST_T4_FLAGS = 50
 
 // Symbol table base offsets inside `sym: int array` (size 524288)
 let [<Literal>] SYM_CONST_BASE = 0
@@ -296,6 +297,11 @@ let [<Literal>] CK_ARR_CREATE = 43
 let [<Literal>] CK_PROOF_EQUALS = 44
 let [<Literal>] CK_PROOF_ATMOST = 45
 let [<Literal>] CK_IGNORE = 46
+let [<Literal>] CK_ABS = 47
+let [<Literal>] CK_TRACE_OF = 48
+let [<Literal>] CK_TRACE_SAME_BRANCHES = 49
+let [<Literal>] CK_TRACE_SAME_MEM = 50
+let [<Literal>] CK_TRACE_SAME_RESULT = 51
 
 // =========================================================================
 // 3. Pure Octet Comparisons, Text Buffers, Arena, Stack & Output Helpers (Zone A)
