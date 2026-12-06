@@ -55,6 +55,10 @@ let [<Literal>] ST_IN_CONTRACT = 47
 let [<Literal>] ST_WORD_SIZE = 48
 let [<Literal>] ST_FILE_CNT = 49
 let [<Literal>] ST_T4_FLAGS = 50
+let [<Literal>] ST_PARSE_ERR_OFF = 51
+let [<Literal>] ST_PARSE_ERR_LEN = 52
+let [<Literal>] ST_PARSE_ERR_CODE = 53
+let [<Literal>] ST_DIAG_CNT = 54
 
 // Symbol table base offsets inside `sym: int array` (size 524288)
 let [<Literal>] SYM_CONST_BASE = 0
@@ -85,6 +89,35 @@ let [<Literal>] SYM_HASH_DU_MASK = 4095
 let [<Literal>] SYM_HASH_CASE_BASE = 327680
 let [<Literal>] SYM_HASH_CASE_MASK = 8191
 let [<Literal>] SYM_HASH_DIRTY = 335872
+// Structured diagnostics table inside `sym` (stride 4: off, len, codeId, aux; cap 256 -> 340000..341023)
+let [<Literal>] SYM_DIAG_BASE = 340000
+let [<Literal>] SYM_DIAG_CAP = 256
+
+// Diagnostic code/message IDs
+let [<Literal>] DIAG_SYNTAX_CHAR = 1
+let [<Literal>] DIAG_SYNTAX_EXPECT = 2
+let [<Literal>] DIAG_SYNTAX_ASSIGN = 3
+let [<Literal>] DIAG_SYNTAX_EXPR = 4
+let [<Literal>] DIAG_SYNTAX_PAT = 5
+let [<Literal>] DIAG_SYNTAX_EXTERN = 6
+let [<Literal>] DIAG_UNDEF_TYPE = 10
+let [<Literal>] DIAG_UNDEF_IDENT = 11
+let [<Literal>] DIAG_UNDEF_FN = 12
+let [<Literal>] DIAG_UNDEF_FIELD = 13
+let [<Literal>] DIAG_NOT_RECORD = 14
+let [<Literal>] DIAG_NOT_INDEXABLE = 15
+let [<Literal>] DIAG_BAD_PATTERN = 16
+let [<Literal>] DIAG_BAD_TUPLE = 17
+let [<Literal>] DIAG_NOT_CALLABLE = 18
+let [<Literal>] DIAG_UNDEF_BUILTIN = 19
+let [<Literal>] DIAG_OBL_DIV0 = 20
+let [<Literal>] DIAG_OBL_BOUNDS = 21
+let [<Literal>] DIAG_OBL_SHIFT = 22
+let [<Literal>] DIAG_SIG_CONFORM = 23
+let [<Literal>] DIAG_OPAQUE_TYPE = 24
+let [<Literal>] DIAG_CONTRACT_PURE = 25
+let [<Literal>] DIAG_CONTRACT_RUNTIME = 26
+let [<Literal>] DIAG_BAD_LENGTH = 27
 
 // Token kinds
 let [<Literal>] TK_EOF = 0
@@ -182,6 +215,7 @@ let [<Literal>] TY_TUP_BASE = 3000
 let [<Literal>] TY_OPT_BASE = 4000
 let [<Literal>] TY_RES_BASE = 5000
 let [<Literal>] TY_FN_BASE = 6000
+let [<Literal>] TY_TVAR_BASE = 7000
 
 // Extern return ABI tags
 let [<Literal>] ABI_I32 = 1
@@ -311,6 +345,8 @@ let [<Literal>] CK_SIMD_MATCH_EQ4 = 57
 let [<Literal>] CK_SIMD_ANY_NZ4 = 58
 let [<Literal>] CK_SIMD_OR4 = 59
 let [<Literal>] CK_SIMD_AND4 = 60
+let [<Literal>] CK_BITS_SELECT = 61
+let [<Literal>] CK_DIST_COMPOSE = 62
 
 // =========================================================================
 // 3. Pure Octet Comparisons, Text Buffers, Arena, Stack & Output Helpers (Zone A)
@@ -570,4 +606,22 @@ let emitSsa (out: int array) (st: int array) (ssa: int) : unit =
     out.[p + 1] <- 118
     st.[ST_OUT_LEN] <- p + 2
     emitInt out st ssa
+
+let recordParseErr (off: int) (len: int) (codeId: int) (st: int array) : unit =
+    if st.[ST_PARSE_ERR_CODE] = 0 then
+        st.[ST_PARSE_ERR_OFF] <- if off >= 0 then off else 0
+        st.[ST_PARSE_ERR_LEN] <- if len > 0 then len else 1
+        st.[ST_PARSE_ERR_CODE] <- codeId
+    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+
+let recordTypeDiag (off: int) (len: int) (codeId: int) (sym: int array) (st: int array) : unit =
+    let cnt = st.[ST_DIAG_CNT]
+    if cnt >= 0 && cnt < SYM_DIAG_CAP then
+        let o = SYM_DIAG_BASE + cnt * 4
+        sym.[o] <- if off >= 0 then off else 0
+        sym.[o + 1] <- if len > 0 then len else 1
+        sym.[o + 2] <- codeId
+        sym.[o + 3] <- 0
+        st.[ST_DIAG_CNT] <- cnt + 1
+    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
 

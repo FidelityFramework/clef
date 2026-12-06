@@ -28,7 +28,7 @@ let expect (tok: int array) (st: int array) (k: int) : int =
     if tokKind tok p = k then
         advance tok st
     else
-        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        recordParseErr (tokStart tok p) (tokLen tok p) DIAG_SYNTAX_EXPECT st
         p
 
 let opPrec (k: int) : int =
@@ -210,7 +210,8 @@ let rec parsePatRec (mode: int) (src: int array) (tok: int array) (ast: int arra
             else
                 allocAst ast st NK_PAT_VAR t 0 0 0 0
         else
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            let cp = st.[ST_POS]
+            recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_PAT st
             let _ = advance tok st
             allocAst ast st NK_PAT_WILD 0 0 0 0 0
 
@@ -575,17 +576,32 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
         else
             let lhs = parseRec 2 minCol 1 src tok ast ex stk st
             if curKind tok st = TK_LARROW then
-                let _ = advance tok st
+                let eqTok = advance tok st
                 let rhs = parseRec 0 (minCol + 1) 0 src tok ast ex stk st
-                let lk = ast.[lhs * 8]
+                let lo = lhs * 8
+                let lk = ast.[lo]
                 if lk = NK_VAR then
-                    allocAst ast st NK_ASSIGN_VAR ast.[lhs * 8 + 1] rhs 0 0 0
+                    // Mutate `lhs` in-place so no orphaned NK_VAR/NK_INDEX/NK_FIELD node remains in the arena
+                    ast.[lo] <- NK_ASSIGN_VAR
+                    ast.[lo + 2] <- rhs
+                    ast.[lo + 3] <- 0
+                    ast.[lo + 4] <- 0
+                    ast.[lo + 5] <- 0
+                    lhs
                 elif lk = NK_INDEX then
-                    allocAst ast st NK_ASSIGN_IDX ast.[lhs * 8 + 1] ast.[lhs * 8 + 2] rhs 0 0
+                    ast.[lo] <- NK_ASSIGN_IDX
+                    ast.[lo + 3] <- rhs
+                    ast.[lo + 4] <- 0
+                    ast.[lo + 5] <- 0
+                    lhs
                 elif lk = NK_FIELD then
-                    allocAst ast st NK_ASSIGN_FIELD ast.[lhs * 8 + 1] ast.[lhs * 8 + 2] rhs 0 0
+                    ast.[lo] <- NK_ASSIGN_FIELD
+                    ast.[lo + 3] <- rhs
+                    ast.[lo + 4] <- 0
+                    ast.[lo + 5] <- 0
+                    lhs
                 else
-                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                    recordParseErr (tokStart tok eqTok) (tokLen tok eqTok) DIAG_SYNTAX_ASSIGN st
                     lhs
             else
                 lhs
@@ -746,7 +762,8 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let eStart = flushStkToEx stk ex st eBase
             node <- allocAst ast st NK_ARR_LIT eStart eCnt 0 0 0
         else
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            let cp = st.[ST_POS]
+            recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_EXPR st
             let _ = advance tok st
             node <- allocAst ast st NK_UNIT 0 0 0 0 0
         // Postfix chain: `.Length`, `.[idx]`, or `.Field`
@@ -778,7 +795,7 @@ let isContextualSignature (src: int array) (tok: int array) (st: int array) : bo
     let p = st.[ST_POS]
     if tokKind tok p = TK_IDENT && tokEqLit src tok p "signature" then
         let nk = tokKind tok (p + 1)
-        nk = TK_VAL || nk = TK_TYPE || nk = TK_PROVE || nk = TK_BEGIN || nk = TK_END || nk = TK_EQ || nk = TK_OPEN || nk = TK_MODULE || (nk = TK_IDENT && tokKind tok (p + 2) = TK_EQ)
+        nk = TK_VAL || nk = TK_TYPE || nk = TK_PROVE || nk = TK_BEGIN || nk = TK_END || nk = TK_EQ || nk = TK_OPEN || nk = TK_MODULE || (nk = TK_IDENT && (tokKind tok (p + 2) = TK_EQ || tokKind tok (p + 2) = TK_LT))
     else
         false
 
@@ -786,9 +803,16 @@ let parseSigBlock (src: int array) (tok: int array) (ast: int array) (ex: int ar
     let sigCol = curCol tok st
     let _ = advance tok st
     let mutable sigNameTok = -1
-    if curKind tok st = TK_IDENT && tokKind tok (curTok st + 1) = TK_EQ then
+    if curKind tok st = TK_IDENT && (tokKind tok (curTok st + 1) = TK_EQ || tokKind tok (curTok st + 1) = TK_LT) then
         sigNameTok <- advance tok st
-        let _ = advance tok st
+        if curKind tok st = TK_LT then
+            let _ = advance tok st
+            while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                let _ = advance tok st
+            let _ = expect tok st TK_GT
+            ()
+        let _ = expect tok st TK_EQ
+        ()
     elif curKind tok st = TK_EQ then
         let _ = advance tok st
     let mutable hasBegin = false
@@ -874,6 +898,12 @@ let parseTypeDecl (src: int array) (tok: int array) (ast: int array) (ex: int ar
     let tCol = curCol tok st
     let _ = advance tok st
     let nameTok = advance tok st
+    if curKind tok st = TK_LT then
+        let _ = advance tok st
+        while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+            let _ = advance tok st
+        let _ = expect tok st TK_GT
+        ()
     let _ = expect tok st TK_EQ
     if curKind tok st = TK_LBRACE then
         // Record type: `type Point = { X: int; Y: int }`
@@ -953,16 +983,27 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
         else
             let k = curKind tok st
             if k = TK_MODULE then
-                // Check nested `module Name = ...` vs top-level `module A.B`
-                if tokKind tok (curTok st + 1) = TK_IDENT && tokKind tok (curTok st + 2) = TK_EQ then
+                // Check nested `module Name [: SigName[<...>]] = ...` vs top-level `module A.B`
+                if tokKind tok (curTok st + 1) = TK_IDENT && (tokKind tok (curTok st + 2) = TK_EQ || tokKind tok (curTok st + 2) = TK_COLON) then
                     let modCol = curCol tok st
                     let _ = advance tok st
                     let mNameTok = advance tok st
-                    let _ = advance tok st
+                    let mutable sigRefTok = -1
+                    if curKind tok st = TK_COLON then
+                        let _ = advance tok st
+                        sigRefTok <- advance tok st
+                        if curKind tok st = TK_LT then
+                            let _ = advance tok st
+                            while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                                let _ = advance tok st
+                            let _ = expect tok st TK_GT
+                            ()
+                    let _ = expect tok st TK_EQ
                     let subCol = if curIsLineStart tok st then curCol tok st else modCol + 1
                     let subStart = parseDeclList subCol true src tok ast ex stk st
                     let subCnt = st.[ST_DECL_CNT]
                     let md = allocAst ast st NK_DECL_MOD mNameTok subStart subCnt pendingSig 0
+                    ast.[md * 8 + 7] <- sigRefTok
                     pendingSig <- -1
                     pushStk stk st md
                 else
@@ -983,7 +1024,12 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
             elif isContextualSignature src tok st then
                 if pendingSig >= 0 then
                     pushStk stk st pendingSig
-                pendingSig <- parseSigBlock src tok ast ex stk st
+                    pendingSig <- -1
+                let sn = parseSigBlock src tok ast ex stk st
+                if ast.[sn * 8 + 1] >= 0 then
+                    pushStk stk st sn
+                else
+                    pendingSig <- sn
             elif k = TK_TYPE then
                 if pendingSig >= 0 then
                     pushStk stk st pendingSig
@@ -1042,7 +1088,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         let _ = advance tok st
                         retTyNode <- parseType src tok ast ex stk st
                     if curKind tok st = TK_EQ then
-                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        let cp = st.[ST_POS]
+                        recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_EXTERN st
                     let flags = 1 ||| (isEntry <<< 1) ||| (externRetAbi <<< 8)
                     let d = allocAst ast st NK_DECL_FN nameTok pStart pCnt retTyNode cSymTok
                     ast.[d * 8 + 7] <- flags
@@ -1085,7 +1132,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                     let letCol = curCol tok st
                     let _ = advance tok st
                     if isExtern = 1 then
-                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        let cp = st.[ST_POS]
+                        recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_EXTERN st
                     if curKind tok st = TK_LATTR then
                         // let [<Literal>] NAME = expr
                         let _ = advance tok st
@@ -1124,7 +1172,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         ast.[d * 8 + 7] <- flags
                         pushStk stk st d
                 else
-                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                    let cp = st.[ST_POS]
+                    recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_EXPR st
                     let _ = advance tok st
     if pendingSig >= 0 then
         pushStk stk st pendingSig

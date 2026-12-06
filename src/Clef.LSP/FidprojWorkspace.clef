@@ -215,6 +215,9 @@ let lspShouldSkipDir (name: string) : bool =
     || name = ".vs" || name = ".idea" || name = ".ionide" || name = "dist" || name = "out"
     || name = "fickl-out" || name = "fable_modules" || name = "packages"
 
+let lspShouldSkipSampleDir (name: string) : bool =
+    name = "samples" || name = "examples" || name = "benchmarks" || name = "fixtures" || name = "test-data"
+
 let lspHasPathInList (arr: string array) (cnt: int) (key: string) : int =
     let mutable i = 0
     let mutable found = -1
@@ -223,7 +226,7 @@ let lspHasPathInList (arr: string array) (cnt: int) (key: string) : int =
         i <- i + 1
     found
 
-let lspScanDirForFidprojs (rootDir: string) (outProjs: string array) (cntRef: int array) : unit =
+let lspScanDirForFidprojsEx (rootDir: string) (skipSamples: bool) (outProjs: string array) (cntRef: int array) : unit =
     if rootDir.Length > 0 && lspIsWindows () then
         let dirStack : string array = Array.zeroCreate 2048
         let depthStack : int array = Array.zeroCreate 2048
@@ -246,7 +249,8 @@ let lspScanDirForFidprojs (rootDir: string) (outProjs: string array) (cntRef: in
                     if name.Length > 0 && name <> "." && name <> ".." then
                         let full = lspJoinPath curDir name
                         if (attrs &&& 16) <> 0 then
-                            if curDepth < 6 && sp < 2048 && not (lspShouldSkipDir name) then
+                            let skipS = skipSamples && lspShouldSkipSampleDir name
+                            if curDepth < 6 && sp < 2048 && not (lspShouldSkipDir name) && not skipS then
                                 dirStack.[sp] <- full
                                 depthStack.[sp] <- curDepth + 1
                                 sp <- sp + 1
@@ -258,6 +262,66 @@ let lspScanDirForFidprojs (rootDir: string) (outProjs: string array) (cntRef: in
                     more <- w_find_next_file h fd <> 0
                 let _ = w_find_close h
                 ()
+
+let lspScanDirForFidprojs (rootDir: string) (outProjs: string array) (cntRef: int array) : unit =
+    lspScanDirForFidprojsEx rootDir false outProjs cntRef
+
+let lspLoadWorkspaceSelection (rootDir: string) (outProjs: string array) (cntRef: int array) : bool =
+    if rootDir.Length = 0 then false
+    else
+        let cfgPath = lspJoinPath rootDir ".clef/workspace.toml"
+        let pSt : int array = Array.zeroCreate 64
+        let buf = readFileBytes cfgPath pSt
+        if pSt.[ST_ERR_CNT] <> 0 then false
+        else
+            let len = pSt.[ST_SRC_LEN]
+            stripBomAndShebang buf len
+            let mutable inProjects = false
+            let mutable i = 0
+            while i < len do
+                let ls = i
+                while i < len && buf.[i] <> 10 do i <- i + 1
+                let mutable le = i
+                if le > ls && buf.[le - 1] = 13 then le <- le - 1
+                if i < len then i <- i + 1
+                let mutable j = ls
+                let mutable stop = false
+                while j < le && not stop do
+                    if buf.[j] = 35 then stop <- true
+                    elif not inProjects then
+                        if j + 8 <= le && bytesEqLit buf j 8 "projects" then
+                            let mutable k = j + 8
+                            while k < le && buf.[k] <> 91 do k <- k + 1
+                            if k < le && buf.[k] = 91 then
+                                inProjects <- true
+                                j <- k + 1
+                            else j <- k
+                        else j <- j + 1
+                    else
+                        if buf.[j] = 93 then
+                            inProjects <- false
+                            j <- j + 1
+                        elif buf.[j] = 34 then
+                            let qs = j + 1
+                            let mutable qe = qs
+                            while qe < le && buf.[qe] <> 34 do qe <- qe + 1
+                            let rel = sliceStr buf qs (qe - qs)
+                            if strEndsWith rel ".fidproj" && cntRef.[0] < outProjs.Length then
+                                let full = lspJoinPath rootDir rel
+                                let k = lspNormKey full
+                                if lspHasPathInList outProjs cntRef.[0] k < 0 then
+                                    outProjs.[cntRef.[0]] <- full
+                                    cntRef.[0] <- cntRef.[0] + 1
+                            j <- if qe < le then qe + 1 else le
+                        else j <- j + 1
+            true
+
+let lspDiscoverRootProjects (rootDir: string) (outProjs: string array) (cntRef: int array) : unit =
+    if not (lspLoadWorkspaceSelection rootDir outProjs cntRef) then
+        let before = cntRef.[0]
+        lspScanDirForFidprojsEx rootDir true outProjs cntRef
+        if cntRef.[0] = before then
+            lspScanDirForFidprojsEx rootDir false outProjs cntRef
 
 let lspFindDirFidprojsShallow (dir: string) (outProjs: string array) (cntRef: int array) : int =
     let before = cntRef.[0]

@@ -118,6 +118,35 @@ let reportOblDiag (msg: string) (st: int array) : unit =
         elif c5 = 54 && c6 = 48 then st.[ST_LAST_DIAG_KIND] <- 2 // CCS8460
         elif c5 = 54 && c6 = 49 then st.[ST_LAST_DIAG_KIND] <- 3 // CCS8461
 
+let reportOblDiagAt (msg: string) (off: int) (len: int) (diagId: int) (sym: int array) (st: int array) : unit =
+    let cnt = st.[ST_DIAG_CNT]
+    if cnt >= 0 && cnt < SYM_DIAG_CAP then
+        let o = SYM_DIAG_BASE + cnt * 4
+        sym.[o] <- if off >= 0 then off else 0
+        sym.[o + 1] <- if len > 0 then len else 1
+        sym.[o + 2] <- diagId
+        sym.[o + 3] <- 0
+        st.[ST_DIAG_CNT] <- cnt + 1
+    reportOblDiag msg st
+
+let rec tcAstTok (ast: int array) (aid: int) (depth: int) : int =
+    if aid < 0 || depth > 8 then -1
+    else
+        let o = aid * 8
+        let k = ast.[o]
+        if k = NK_VAR || k = NK_INT || k = NK_BOOL || k = NK_STR || k = NK_LET || k = NK_PARAM || k = NK_ASSIGN_VAR
+           || k = NK_FOR || k = NK_FORALL || k = NK_PROVE_LET || k = NK_PAT_VAR || k = NK_PAT_CTOR || k = NK_TY_NAMED
+           || k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_MOD
+           || k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
+            ast.[o + 1]
+        elif k = NK_FIELD || k = NK_ASSIGN_FIELD then
+            ast.[o + 2]
+        elif k = NK_INDEX || k = NK_ASSIGN_IDX || k = NK_CALL || k = NK_LENGTH then
+            tcAstTok ast ast.[o + 1] (depth + 1)
+        elif k = NK_BINOP then
+            tcAstTok ast ast.[o + 2] (depth + 1)
+        else -1
+
 let noteBoxNeed (ty: int) (st: int array) : unit =
     if ty = TY_STR then
         st.[ST_USE_BOX_REF] <- 1
@@ -448,6 +477,9 @@ let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int 
                 internResType sym st ot et
             elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac") && aCnt >= 1 then
                 resolveTypeNode ex.[aStart] src tok ast ex sym st
+            elif tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
+                // Type variable `'T`: distinct deterministic tag in `TY_TVAR_BASE..`
+                TY_TVAR_BASE + ((hashSlice src (tokStart tok nt) (tokLen tok nt) 13) &&& 255)
             else
                 let ri = findRecByName src sym st (tokStart tok nt) (tokLen tok nt)
                 if ri >= 0 then
@@ -457,7 +489,7 @@ let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int 
                     if di >= 0 then
                         TY_DU_BASE + di
                     else
-                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        recordTypeDiag (tokStart tok nt) (tokLen tok nt) DIAG_UNDEF_TYPE sym st
                         TY_INT
         elif k = NK_TY_ARR then
             let inner = resolveTypeNode ast.[o + 1] src tok ast ex sym st
@@ -622,6 +654,7 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
         elif tokEqLit src tok memT "geUnsigned" then CK_BITS_GE_U
         elif tokEqLit src tok memT "ctz" then CK_BITS_CTZ
         elif tokEqLit src tok memT "popcount" then CK_BITS_POPCOUNT
+        elif tokEqLit src tok memT "select" then CK_BITS_SELECT
         else -1
     elif tokEqLit src tok modT "Simd" then
         if tokEqLit src tok memT "matchEq4" then CK_SIMD_MATCH_EQ4
@@ -655,6 +688,7 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
     elif tokEqLit src tok modT "Distribution" then
         if tokEqLit src tok memT "of" then CK_DIST_OF
         elif tokEqLit src tok memT "ensureDivergenceAtMost" then CK_DIST_DIVERGENCE
+        elif tokEqLit src tok memT "compose" then CK_DIST_COMPOSE
         else -1
     else -1
 
@@ -717,7 +751,9 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: int array)
                     checkPattern ex.[pStart + i] eTy src tok ast ex sym strBuf st
                     i <- i + 1
             else
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                let pt = if pCnt > 0 then tcAstTok ast ex.[pStart] 0 else -1
+                if pt >= 0 then recordTypeDiag (tokStart tok pt) (tokLen tok pt) DIAG_BAD_PATTERN sym st
+                else recordTypeDiag 0 1 DIAG_BAD_PATTERN sym st
         elif k = NK_PAT_CTOR then
             let nt = ast.[o + 1]
             let sStart = ast.[o + 2]
@@ -753,7 +789,7 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: int array)
                         checkPattern ex.[sStart + i] pTy src tok ast ex sym strBuf st
                         i <- i + 1
                 else
-                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                    recordTypeDiag (tokStart tok nt) (tokLen tok nt) DIAG_BAD_PATTERN sym st
         elif k = NK_PAT_OR then
             checkPattern ast.[o + 1] scrutTy src tok ast ex sym strBuf st
             checkPattern ast.[o + 2] scrutTy src tok ast ex sym strBuf st
@@ -762,7 +798,8 @@ let checkStaticArrBounds (arrN: int) (idxN: int) (arrTy: int) (src: int array) (
     let idxVal = evalConstInt idxN src tok ast sym st
     if st.[ST_CONST_EVAL_OK] <> 0 then
         if idxVal < 0 then
-            reportOblDiag "CCS8350 [ArrayIndexBounds]: compile-time negative array index" st
+            let itok = tcAstTok ast idxN 0
+            reportOblDiagAt "CCS8350 [ArrayIndexBounds]: compile-time negative array index" (if itok >= 0 then tokStart tok itok else 0) (if itok >= 0 then tokLen tok itok else 1) DIAG_OBL_BOUNDS sym st
         else
             let ak = ast.[arrN * 8]
             if ak = NK_VAR then
@@ -771,12 +808,14 @@ let checkStaticArrBounds (arrN: int) (idxN: int) (arrTy: int) (src: int array) (
                 if li >= 0 then
                     let lo = SYM_LOC_BASE + li * 6
                     if sym.[lo + 4] = 2 && idxVal >= sym.[lo + 5] then
-                        reportOblDiag "CCS8350 [ArrayIndexBounds]: compile-time out-of-bounds static array index" st
+                        let itok = tcAstTok ast idxN 0
+                        reportOblDiagAt "CCS8350 [ArrayIndexBounds]: compile-time out-of-bounds static array index" (if itok >= 0 then tokStart tok itok else 0) (if itok >= 0 then tokLen tok itok else 1) DIAG_OBL_BOUNDS sym st
             elif ak = NK_STR && arrTy = TY_STR then
                 let sid = ast.[arrN * 8 + 7]
                 let slen = sym.[SYM_STR_BASE + sid * 2 + 1]
                 if idxVal >= slen then
-                    reportOblDiag "CCS8350 [ArrayIndexBounds]: compile-time out-of-bounds string index" st
+                    let itok = tcAstTok ast idxN 0
+                    reportOblDiagAt "CCS8350 [ArrayIndexBounds]: compile-time out-of-bounds string index" (if itok >= 0 then tokStart tok itok else 0) (if itok >= 0 then tokLen tok itok else 1) DIAG_OBL_BOUNDS sym st
 
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : int =
     if nid < 0 then TY_UNIT
@@ -830,12 +869,17 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         let fi = findFn src sym st ns nl
                         if fi >= 0 then
                             if (sym.[SYM_FN_BASE + fi * 8 + 6] &&& 32) <> 0 && st.[ST_IN_CONTRACT] <> 1 then
-                                reportOblDiag "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be referenced as a runtime value" st
-                            ast.[o + 4] <- 3
-                            ast.[o + 5] <- fi
-                            ty <- getFnTypeTag fi ast ex sym st
+                                reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be referenced as a runtime value" ns nl DIAG_CONTRACT_RUNTIME sym st
+                            if sym.[SYM_FN_BASE + fi * 8 + 4] = 0 then
+                                ast.[o + 4] <- 6
+                                ast.[o + 5] <- fi
+                                ty <- sym.[SYM_FN_BASE + fi * 8 + 5]
+                            else
+                                ast.[o + 4] <- 3
+                                ast.[o + 5] <- fi
+                                ty <- getFnTypeTag fi ast ex sym st
                         else
-                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            recordTypeDiag ns nl DIAG_UNDEF_IDENT sym st
                             ty <- TY_INT
         elif k = NK_FIELD then
             let lhsN = ast.[o + 1]
@@ -853,9 +897,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             let flags = sym.[SYM_FN_BASE + fi * 8 + 6]
                             if (flags &&& 16) <> 0 && st.[ST_CUR_MOD] <> modId then
                                 reportOblDiag "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" st
-                            ast.[o + 4] <- 2
-                            ast.[o + 5] <- fi
-                            ty <- getFnTypeTag fi ast ex sym st
+                            if sym.[SYM_FN_BASE + fi * 8 + 4] = 0 then
+                                ast.[o + 4] <- 3
+                                ast.[o + 5] <- fi
+                                ty <- sym.[SYM_FN_BASE + fi * 8 + 5]
+                            else
+                                ast.[o + 4] <- 2
+                                ast.[o + 5] <- fi
+                                ty <- getFnTypeTag fi ast ex sym st
                             handled <- true
             if not handled then
                 let lhsTy = checkExpr lhsN TY_UNKNOWN src tok ast ex sym strBuf st
@@ -872,11 +921,20 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         ast.[o + 5] <- fIdx
                         ty <- fTy
                     else
-                        reportOblDiag "CCS0039 [UndefinedIdent]: record does not define requested field" st
+                        reportOblDiagAt "CCS0039 [UndefinedIdent]: record does not define requested field" (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
                         ty <- TY_INT
                 else
-                    reportOblDiag "CCS0039 [UndefinedIdent]: dot-access target is not a record" st
-                    ty <- TY_INT
+                    // Erased T4 `Trace.alignLoops` named loop-state field projection (`simd.index`, `simd.laneSum`, `scalar.total`, ...)
+                    let isLoopStateField =
+                        st.[ST_IN_CONTRACT] = 1 && lhsTy = TY_INT && ast.[lhsN * 8] = NK_VAR &&
+                        (tokEqLit src tok fTok "index" || tokEqLit src tok fTok "laneSum" || tokEqLit src tok fTok "total" || tokEqLit src tok fTok "acc" || tokEqLit src tok fTok "count")
+                    if isLoopStateField then
+                        ast.[o + 4] <- 4
+                        ast.[o + 5] <- 0
+                        ty <- TY_INT
+                    else
+                        reportOblDiagAt "CCS0039 [UndefinedIdent]: dot-access target is not a record" (tokStart tok fTok) (tokLen tok fTok) DIAG_NOT_RECORD sym st
+                        ty <- TY_INT
         elif k = NK_RECORD then
             let baseN = ast.[o + 1]
             let fStart = ast.[o + 2]
@@ -888,9 +946,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     recId <- bTy - TY_REC_BASE
                     let ro = SYM_REC_BASE + recId * 6
                     if sym.[ro + 5] <> 0 && sym.[ro + 4] <> st.[ST_CUR_MOD] then
-                        reportOblDiag "CCS8461 [AbstractTypeOpacity]: cannot copy-update abstract record outside defining module" st
+                        let bt = tcAstTok ast baseN 0
+                        reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot copy-update abstract record outside defining module" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) DIAG_OPAQUE_TYPE sym st
                 else
-                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                    let bt = tcAstTok ast baseN 0
+                    recordTypeDiag (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) DIAG_NOT_RECORD sym st
             else
                 if expectedTy >= TY_REC_BASE && expectedTy < TY_DU_BASE then
                     recId <- expectedTy - TY_REC_BASE
@@ -909,14 +969,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     let fTy =
                         if fIdx >= 0 then sym.[SYM_REC_FLD_BASE + (rfStart + fIdx) * 4 + 2]
                         else
-                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
                             TY_INT
                     let _ = checkExpr vExpr fTy src tok ast ex sym strBuf st
                     noteBoxNeed fTy st
                     i <- i + 1
                 ty <- TY_REC_BASE + recId
             else
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                let ft = if fCnt > 0 then ex.[fStart] else -1
+                recordTypeDiag (if ft >= 0 then tokStart tok ft else 0) (if ft >= 0 then tokLen tok ft else 1) DIAG_NOT_RECORD sym st
                 ty <- TY_INT
         elif k = NK_TUPLE then
             let eStart = ast.[o + 1]
@@ -954,11 +1015,13 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             if op = TK_SLASH || op = TK_MOD then
                 let rv = evalConstInt rhsN src tok ast sym st
                 if st.[ST_CONST_EVAL_OK] <> 0 && rv = 0 then
-                    reportOblDiag "CCS8350 [DivisorNonZero]: compile-time division or remainder by zero" st
+                    let rtTok = tcAstTok ast rhsN 0
+                    reportOblDiagAt "CCS8350 [DivisorNonZero]: compile-time division or remainder by zero" (if rtTok >= 0 then tokStart tok rtTok else 0) (if rtTok >= 0 then tokLen tok rtTok else 1) DIAG_OBL_DIV0 sym st
             elif op = TK_SHL || op = TK_SHR then
                 let rv = evalConstInt rhsN src tok ast sym st
                 if st.[ST_CONST_EVAL_OK] <> 0 && (rv < 0 || rv >= 64) then
-                    reportOblDiag "CCS8350 [BitwiseBounds]: compile-time invalid shift amount (must be 0..63)" st
+                    let rtTok = tcAstTok ast rhsN 0
+                    reportOblDiagAt "CCS8350 [BitwiseBounds]: compile-time invalid shift amount (must be 0..63)" (if rtTok >= 0 then tokStart tok rtTok else 0) (if rtTok >= 0 then tokLen tok rtTok else 1) DIAG_OBL_SHIFT sym st
             if op = TK_EQ || op = TK_NEQ then
                 if lt = TY_STR || rt = TY_STR then st.[ST_USE_STR_EQ] <- 1
                 ty <- TY_BOOL
@@ -978,18 +1041,20 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 st.[ST_USE_BOX_REF] <- 1
                 ty <- TY_STR
             else
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                let atok = tcAstTok ast arrN 0
+                recordTypeDiag (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_NOT_INDEXABLE sym st
                 ty <- TY_INT
         elif k = NK_LENGTH then
             let tgtTy = checkExpr ast.[o + 1] TY_UNKNOWN src tok ast ex sym strBuf st
             if tgtTy <> TY_INT_ARR && tgtTy <> TY_STR_ARR && tgtTy <> TY_STR then
-                reportOblDiag "CCS0039 [UndefinedIdent]: .Length is only defined on array or string types" st
+                let atok = tcAstTok ast ast.[o + 1] 0
+                reportOblDiagAt "CCS0039 [UndefinedIdent]: .Length is only defined on array or string types" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_BAD_LENGTH sym st
             ty <- TY_INT
         elif k = NK_LAMBDA then
             let pStart = ast.[o + 1]
             let pCnt = ast.[o + 2]
             let bodyN = ast.[o + 3]
-            let hasExpFn = expectedTy >= TY_FN_BASE
+            let hasExpFn = expectedTy >= TY_FN_BASE && expectedTy < TY_TVAR_BASE
             let expSigOff = if hasExpFn then SYM_FNSIG_BASE + (expectedTy - TY_FN_BASE) * 8 else 0
             let expPCnt = if hasExpFn then sym.[expSigOff] else 0
             let expRet = if hasExpFn then sym.[expSigOff + 1] else TY_UNKNOWN
@@ -1131,7 +1196,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         ty <- TY_INT
                     elif bi >= CK_BITS_LT_U && bi <= CK_BITS_GE_U then
                         ty <- TY_BOOL
-                    elif bi = CK_BITS_CTZ || bi = CK_BITS_POPCOUNT || bi = CK_SIMD_MATCH_EQ4 || bi = CK_SIMD_ANY_NZ4 then
+                    elif bi = CK_BITS_CTZ || bi = CK_BITS_POPCOUNT || bi = CK_BITS_SELECT || bi = CK_SIMD_MATCH_EQ4 || bi = CK_SIMD_ANY_NZ4 then
                         ty <- TY_INT
                     elif bi = CK_SIMD_OR4 || bi = CK_SIMD_AND4 then
                         ty <- TY_UNIT
@@ -1147,7 +1212,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             reportOblDiag "CCS8485 [ErasedContractUsedAtRuntime]: Proof combinator cannot be called in runtime code" st
                         if argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
                         else ty <- TY_INT
-                    elif bi >= CK_TRACE_OF && bi <= CK_DIST_DIVERGENCE then
+                    elif (bi >= CK_TRACE_OF && bi <= CK_DIST_DIVERGENCE) || bi = CK_DIST_COMPOSE then
                         if st.[ST_IN_CONTRACT] <> 1 then
                             reportOblDiag "CCS8485 [ErasedContractUsedAtRuntime]: Trace/Distribution combinator is erased and cannot be called in runtime code" st
                         if bi = CK_TRACE_SAME_RESULT || bi = CK_DIST_DIVERGENCE then ty <- TY_UNIT
@@ -1155,7 +1220,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         elif argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
                         else ty <- TY_INT
                     else
-                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        recordTypeDiag (tokStart tok memT) (tokLen tok memT) DIAG_UNDEF_BUILTIN sym st
                         ty <- TY_INT
                 else
                     // Check nested module call `Mod.fn args` or record field holding fn
@@ -1188,7 +1253,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         ty <- sym.[fo + 5]
                     else
                         let cTy = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
-                        if cTy >= TY_FN_BASE then
+                        if cTy >= TY_FN_BASE && cTy < TY_TVAR_BASE then
                             let sigId = cTy - TY_FN_BASE
                             let so = SYM_FNSIG_BASE + sigId * 8
                             sym.[so + 2] <- 1
@@ -1202,14 +1267,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 i <- i + 1
                             ty <- sym.[so + 1]
                         else
-                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            recordTypeDiag (tokStart tok memT) (tokLen tok memT) DIAG_NOT_CALLABLE sym st
                             ty <- TY_INT
             else
                 let nameTok = ast.[callee * 8 + 1]
                 let nns = tokStart tok nameTok
                 let nnl = tokLen tok nameTok
                 let li = findLocal src sym st nns nnl
-                if li >= 0 && sym.[SYM_LOC_BASE + li * 6 + 2] >= TY_FN_BASE then
+                if li >= 0 && sym.[SYM_LOC_BASE + li * 6 + 2] >= TY_FN_BASE && sym.[SYM_LOC_BASE + li * 6 + 2] < TY_TVAR_BASE then
                     // Higher-order indirect call through local function value `f arg0 ...`
                     let _ = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
                     let fTy = sym.[SYM_LOC_BASE + li * 6 + 2]
@@ -1291,7 +1356,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         else
                             let fi = findFn src sym st nns nnl
                             if fi < 0 then
-                                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                recordTypeDiag nns nnl DIAG_UNDEF_FN sym st
                                 ty <- TY_INT
                             else
                                 let fo = SYM_FN_BASE + fi * 8
@@ -1354,15 +1419,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         pushLocal sym st (tokStart tok nt) (tokLen tok nt) eTy 0
                     i <- i + 1
             else
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                let nt0 = if arity > 0 then ex.[nStart] else -1
+                recordTypeDiag (if nt0 >= 0 then tokStart tok nt0 else 0) (if nt0 >= 0 then tokLen tok nt0 else 1) DIAG_BAD_TUPLE sym st
             ty <- TY_UNIT
         elif k = NK_ASSIGN_VAR then
-            if st.[ST_IN_CONTRACT] = 1 then
-                reportOblDiag "CCS8484 [ContractNotPure]: mutable assignment is forbidden inside erased contracts" st
             let ti = ast.[o + 1]
+            if st.[ST_IN_CONTRACT] = 1 then
+                reportOblDiagAt "CCS8484 [ContractNotPure]: mutable assignment is forbidden inside erased contracts" (tokStart tok ti) (tokLen tok ti) DIAG_CONTRACT_PURE sym st
             let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
             let varTy = if li >= 0 then sym.[SYM_LOC_BASE + li * 6 + 2] else TY_INT
-            if li < 0 then st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            if li < 0 then recordTypeDiag (tokStart tok ti) (tokLen tok ti) DIAG_UNDEF_IDENT sym st
             let _ = checkExpr ast.[o + 2] varTy src tok ast ex sym strBuf st
             ty <- TY_UNIT
         elif k = NK_ASSIGN_IDX then
@@ -1461,9 +1527,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     let _ = checkExpr rhsN fTy src tok ast ex sym strBuf st
                     noteBoxNeed fTy st
                 else
-                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                    recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
             else
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) DIAG_NOT_RECORD sym st
             ty <- TY_UNIT
         elif k = NK_REQUIRE || k = NK_PROVE || k = NK_INVARIANT then
             let prevInC = st.[ST_IN_CONTRACT]
@@ -1772,12 +1838,34 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
         let dn = ex.[dStart + mi]
         let dk = ast.[dn * 8]
         if dk = NK_DECL_SIG then
-            reportOblDiag "CCS8460 [SignatureConformance]: inline signature must immediately precede a module declaration" st
+            if ast.[dn * 8 + 1] < 0 then
+                reportOblDiag "CCS8460 [SignatureConformance]: inline signature must immediately precede a module declaration" st
         elif dk = NK_DECL_MOD then
             let mNameTok = ast.[dn * 8 + 1]
             let subStart = ast.[dn * 8 + 2]
             let subCnt = ast.[dn * 8 + 3]
-            let sigNode = ast.[dn * 8 + 4]
+            let mutable sigNode = ast.[dn * 8 + 4]
+            let sigRefTok = ast.[dn * 8 + 7]
+            if sigNode < 0 && sigRefTok >= 0 then
+                // Look up named `signature SigName = ... end` in top-level declarations
+                let rns = tokStart tok sigRefTok
+                let rnl = tokLen tok sigRefTok
+                let mutable sdi = 0
+                while sdi < dCnt && sigNode < 0 do
+                    let sdn = ex.[dStart + sdi]
+                    if ast.[sdn * 8] = NK_DECL_SIG && ast.[sdn * 8 + 1] >= 0 then
+                        let snt = ast.[sdn * 8 + 1]
+                        if bytesEq src (tokStart tok snt) (tokLen tok snt) src rns rnl then
+                            sigNode <- sdn
+                    sdi <- sdi + 1
+                if sigNode < 0 then
+                    reportOblDiag "CCS8460 [SignatureConformance]: module references unknown signature" st
+            elif sigNode < 0 && mi > 0 then
+                let prevDn = ex.[dStart + mi - 1]
+                if ast.[prevDn * 8] = NK_DECL_SIG && ast.[prevDn * 8 + 1] >= 0 then
+                    let pnt = ast.[prevDn * 8 + 1]
+                    if bytesEq src (tokStart tok pnt) (tokLen tok pnt) src (tokStart tok mNameTok) (tokLen tok mNameTok) then
+                        sigNode <- prevDn
             let modId = st.[ST_MOD_CNT]
             st.[ST_MOD_CNT] <- modId + 1
             let mutable sigIdx = -1
@@ -1943,7 +2031,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: int array) (buf: int ar
         bufEmitStr buf pos ", "
         formatTypeToBuf sym.[ro + 1] src sym buf pos
         bufEmitStr buf pos ">"
-    elif ty >= TY_FN_BASE then
+    elif ty >= TY_FN_BASE && ty < TY_TVAR_BASE then
         let so = SYM_FNSIG_BASE + (ty - TY_FN_BASE) * 8
         let pCnt = sym.[so]
         let retTy = sym.[so + 1]
@@ -1959,6 +2047,8 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: int array) (buf: int ar
                 i <- i + 1
             bufEmitStr buf pos " -> "
             formatTypeToBuf retTy src sym buf pos
+    elif ty >= TY_TVAR_BASE then
+        bufEmitStr buf pos "'T"
     else
         bufEmitStr buf pos "int"
 

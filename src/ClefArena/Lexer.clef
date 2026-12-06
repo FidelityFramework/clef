@@ -177,19 +177,31 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
         elif c = 39 then
             let s = i
             let scol = col
-            i <- i + 1
-            col <- col + 1
-            if i < n && src.[i] = 92 && i + 1 < n then
-                i <- i + 2
-                col <- col + 2
-            elif i < n then
+            let isCharLit =
+                (i + 1 < n && src.[i + 1] = 92 && i + 3 < n && src.[i + 3] = 39) ||
+                (i + 2 < n && src.[i + 2] = 39)
+            if not isCharLit && i + 1 < n && isIdentStart src.[i + 1] then
                 i <- i + 1
                 col <- col + 1
-            if i < n && src.[i] = 39 then
+                while i < n && isIdentCont src.[i] do
+                    i <- i + 1
+                    col <- col + 1
+                pushTok tok st TK_IDENT s (i - s) scol atLineStart
+                atLineStart <- 0
+            else
                 i <- i + 1
                 col <- col + 1
-            pushTok tok st TK_CHAR s (i - s) scol atLineStart
-            atLineStart <- 0
+                if i < n && src.[i] = 92 && i + 1 < n then
+                    i <- i + 2
+                    col <- col + 2
+                elif i < n then
+                    i <- i + 1
+                    col <- col + 1
+                if i < n && src.[i] = 39 then
+                    i <- i + 1
+                    col <- col + 1
+                pushTok tok st TK_CHAR s (i - s) scol atLineStart
+                atLineStart <- 0
         else
             let s = i
             let scol = col
@@ -348,7 +360,7 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                 i <- i + 1
                 col <- col + 1
             else
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                recordParseErr i 1 DIAG_SYNTAX_CHAR st
                 i <- i + 1
                 col <- col + 1
             atLineStart <- 0
