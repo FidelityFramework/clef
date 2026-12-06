@@ -98,7 +98,7 @@ foreach ($c in $cases) {
                 }
             } elseif ($c.Mode -eq 'mlir_ct_bitwise') {
                 $hasAttr = $mlir -match 'clef\.t4_branchless'
-                $ctFnBlock = if ($mlir -match '(?s)func\.func\s+@ctChoose\b.*?\n  \}') { $Matches[0] } else { "" }
+                $ctFnBlock = if ($mlir -match '(?s)func\.func\s+@(?:clef_)?ctChoose\b.*?\n  \}') { $Matches[0] } else { "" }
                 $hasRawSelect = $ctFnBlock -match 'arith\.select'
                 $hasBitMask = ($ctFnBlock -match 'arith\.andi') -and ($ctFnBlock -match 'arith\.ori')
                 if ($hasAttr -and (-not $hasRawSelect) -and $hasBitMask) {

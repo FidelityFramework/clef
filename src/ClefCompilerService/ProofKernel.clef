@@ -1077,6 +1077,12 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                 elif checkMode = 2 && (ckind = CK_SIMD_OR4 || ckind = CK_SIMD_AND4) && aCnt >= 3 &&
                      pkExprTainted ex.[aStart + 2] src tok ast ex tArr tCnt 0 then
                     v <- PK_REFUTED
+                elif ckind = CK_ABS || ckind = CK_BITS_SELECT || ckind = CK_BITS_CTZ || ckind = CK_BITS_POPCOUNT ||
+                     ckind = CK_BITS_SHR_U || (ckind >= CK_BITS_LT_U && ckind <= CK_BITS_GE_U) ||
+                     ckind = CK_CAST_INT || ckind = CK_CAST_CHAR || ckind = CK_FST || ckind = CK_SND ||
+                     ckind = CK_SIMD_MATCH_EQ4 || ckind = CK_SIMD_ANY_NZ4 || ckind = CK_SIMD_OR4 || ckind = CK_SIMD_AND4 then
+                    // Pure branchless / constant-time built-in (args & SIMD memory indices verified above)
+                    ()
                 else
                     // Indirect closure / function-value call: fail-closed (`PK_UNSETTLED`) if callee or any arg is tainted!
                     let calleeN = ast.[o + 1]
@@ -1160,10 +1166,152 @@ let pkAssignConstDelta (stmtN: int) (varH: int) (src: int array) (tok: int array
             else 0
         else 0
 
-let pkInspectLoopBodyStmt (stmtN: int) (ivH: int) (retH: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (accSt: int array) : unit =
-    // accSt: [0]=ivStep, [1]=ivUpdates, [2]=accStep, [3]=accUpdates, [4]=clean (1/0)
+let pkFindFormalParamIdx (varN: int) (pStart: int) (pCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) : int =
+    if varN < 0 || ast.[varN * 8] <> NK_VAR then -1
+    else
+        let vt = ast.[varN * 8 + 1]
+        let vh = pkHashSlice src (tokStart tok vt) (tokLen tok vt)
+        let mutable found = -1
+        let mutable pi = 0
+        while pi < pCnt && found < 0 do
+            let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+            if pnt >= 0 && pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) = vh then
+                found <- pi
+            pi <- pi + 1
+        found
+
+/// Match `iv + c` or `iv` and return constant offset `c` (>= 0), or `-1` if not matching `ivH`.
+let pkMatchIvPlusConst (exprN: int) (ivH: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
+    if exprN < 0 then -1
+    else
+        let o = exprN * 8
+        let k = ast.[o]
+        if k = NK_VAR then
+            let vt = ast.[o + 1]
+            if vt >= 0 && pkHashSlice src (tokStart tok vt) (tokLen tok vt) = ivH then 0 else -1
+        elif k = NK_BINOP && ast.[o + 1] = TK_PLUS then
+            let lN = ast.[o + 2]
+            let rN = ast.[o + 3]
+            if lN >= 0 && ast.[lN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1]) = ivH then
+                let cv = evalConstInt rN src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 && cv >= 0 && cv < 32 then cv else -1
+            elif rN >= 0 && ast.[rN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[rN * 8 + 1]) (tokLen tok ast.[rN * 8 + 1]) = ivH then
+                let cv = evalConstInt lN src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 && cv >= 0 && cv < 32 then cv else -1
+            else -1
+        else -1
+
+/// Flatten an additive expression `acc + xs.[iv+0] + ... + xs.[iv+k-1]` into `arrSumSt`:
+///   arrSumSt.[0]=ok(1/0), arrSumSt.[1]=accSeenCnt, arrSumSt.[2]=arrParamIdx(-1 unset),
+///   arrSumSt.[3]=offsetBitmask, arrSumSt.[4]=arrTermCnt
+let rec pkCollectArrSumTerms (nid: int) (ivH: int) (retH: int) (pStart: int) (pCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (arrSumSt: int array) (depth: int) : unit =
+    if arrSumSt.[0] = 0 || nid < 0 || depth > 16 then
+        arrSumSt.[0] <- 0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BINOP && ast.[o + 1] = TK_PLUS then
+            pkCollectArrSumTerms ast.[o + 2] ivH retH pStart pCnt src tok ast ex sym st arrSumSt (depth + 1)
+            pkCollectArrSumTerms ast.[o + 3] ivH retH pStart pCnt src tok ast ex sym st arrSumSt (depth + 1)
+        elif k = NK_VAR then
+            let vt = ast.[o + 1]
+            if vt >= 0 && pkHashSlice src (tokStart tok vt) (tokLen tok vt) = retH then
+                arrSumSt.[1] <- arrSumSt.[1] + 1
+            else
+                arrSumSt.[0] <- 0
+        elif k = NK_INDEX then
+            let arrIdx = pkFindFormalParamIdx ast.[o + 1] pStart pCnt src tok ast ex
+            let off = pkMatchIvPlusConst ast.[o + 2] ivH src tok ast sym st
+            if arrIdx >= 0 && off >= 0 && off < 16 then
+                if arrSumSt.[2] < 0 then arrSumSt.[2] <- arrIdx
+                elif arrSumSt.[2] <> arrIdx then arrSumSt.[0] <- 0
+                let bit = 1 <<< off
+                if (arrSumSt.[3] &&& bit) <> 0 then
+                    arrSumSt.[0] <- 0 // Duplicate offset!
+                else
+                    arrSumSt.[3] <- arrSumSt.[3] ||| bit
+                    arrSumSt.[4] <- arrSumSt.[4] + 1
+            else
+                arrSumSt.[0] <- 0
+        else
+            arrSumSt.[0] <- 0
+
+/// Match `if arr.[iv] = needle then 1 else 0` (or `needle = arr.[iv]`) into `outMatch.[0]=ok, [1]=arrPIdx, [2]=needlePIdx`.
+let pkMatchEqCountIf (exprN: int) (ivH: int) (pStart: int) (pCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (outM: int array) : unit =
+    outM.[0] <- 0
+    outM.[1] <- -1
+    outM.[2] <- -1
+    if exprN >= 0 && ast.[exprN * 8] = NK_IF then
+        let condN = ast.[exprN * 8 + 1]
+        let thenN = ast.[exprN * 8 + 2]
+        let elseN = ast.[exprN * 8 + 3]
+        let tv = evalConstInt thenN src tok ast sym st
+        let tokOk = st.[ST_CONST_EVAL_OK] <> 0
+        let ev = evalConstInt elseN src tok ast sym st
+        let eokOk = st.[ST_CONST_EVAL_OK] <> 0
+        if tokOk && eokOk && tv = 1 && ev = 0 && condN >= 0 && ast.[condN * 8] = NK_BINOP && ast.[condN * 8 + 1] = TK_EQ then
+            let lN = ast.[condN * 8 + 2]
+            let rN = ast.[condN * 8 + 3]
+            if lN >= 0 && ast.[lN * 8] = NK_INDEX then
+                let aIdx = pkFindFormalParamIdx ast.[lN * 8 + 1] pStart pCnt src tok ast ex
+                let off = pkMatchIvPlusConst ast.[lN * 8 + 2] ivH src tok ast sym st
+                let nIdx = pkFindFormalParamIdx rN pStart pCnt src tok ast ex
+                if aIdx >= 0 && off = 0 && nIdx >= 0 then
+                    outM.[0] <- 1
+                    outM.[1] <- aIdx
+                    outM.[2] <- nIdx
+            elif rN >= 0 && ast.[rN * 8] = NK_INDEX then
+                let aIdx = pkFindFormalParamIdx ast.[rN * 8 + 1] pStart pCnt src tok ast ex
+                let off = pkMatchIvPlusConst ast.[rN * 8 + 2] ivH src tok ast sym st
+                let nIdx = pkFindFormalParamIdx lN pStart pCnt src tok ast ex
+                if aIdx >= 0 && off = 0 && nIdx >= 0 then
+                    outM.[0] <- 1
+                    outM.[1] <- aIdx
+                    outM.[2] <- nIdx
+
+/// Match `Simd.matchEq4 arr iv needle` into `outM.[0]=ok, [1]=arrPIdx, [2]=needlePIdx`.
+let pkMatchSimdEq4 (exprN: int) (ivH: int) (pStart: int) (pCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (outM: int array) : unit =
+    outM.[0] <- 0
+    outM.[1] <- -1
+    outM.[2] <- -1
+    if exprN >= 0 && ast.[exprN * 8] = NK_CALL && ast.[exprN * 8 + 4] = CK_SIMD_MATCH_EQ4 && ast.[exprN * 8 + 3] >= 3 then
+        let aStart = ast.[exprN * 8 + 2]
+        let aIdx = pkFindFormalParamIdx ex.[aStart] pStart pCnt src tok ast ex
+        let off = pkMatchIvPlusConst ex.[aStart + 1] ivH src tok ast sym st
+        let nIdx = pkFindFormalParamIdx ex.[aStart + 2] pStart pCnt src tok ast ex
+        if aIdx >= 0 && off = 0 && nIdx >= 0 then
+            outM.[0] <- 1
+            outM.[1] <- aIdx
+            outM.[2] <- nIdx
+
+/// Inspect loop body statements (supporting const step, array sum, scalar eq-count, and SIMD popcount(matchEq4)!).
+/// accSt (size 12):
+///   [0]=ivStep, [1]=ivUpdates, [2]=accStep, [3]=accUpdates, [4]=clean(1/0),
+///   [5]=redKind(0=const,1=arrSum,2=eqCount), [6]=arrPIdx, [7]=needlePIdx,
+///   [8]=offsetMask, [9]=termCnt, [10]=tmpLetVarH, [11]=tmpLetKind(1=eqIf,2=simdEq4)
+let pkInspectLoopBodyStmtEx (stmtN: int) (ivH: int) (retH: int) (pStart: int) (pCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (accSt: int array) : unit =
     let sk = ast.[stmtN * 8]
-    if sk = NK_ASSIGN_VAR then
+    if sk = NK_LET && ast.[stmtN * 8 + 2] = 0 then
+        let vt = ast.[stmtN * 8 + 1]
+        let rhsN = ast.[stmtN * 8 + 4]
+        let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
+        let mOut : int array = Array.zeroCreate 3
+        pkMatchEqCountIf rhsN ivH pStart pCnt src tok ast ex sym st mOut
+        if mOut.[0] <> 0 && vh <> 0 then
+            accSt.[10] <- vh
+            accSt.[11] <- 1
+            accSt.[6] <- mOut.[1]
+            accSt.[7] <- mOut.[2]
+        else
+            pkMatchSimdEq4 rhsN ivH pStart pCnt src tok ast ex sym st mOut
+            if mOut.[0] <> 0 && vh <> 0 then
+                accSt.[10] <- vh
+                accSt.[11] <- 2
+                accSt.[6] <- mOut.[1]
+                accSt.[7] <- mOut.[2]
+            else
+                accSt.[4] <- 0
+    elif sk = NK_ASSIGN_VAR then
         let vt = ast.[stmtN * 8 + 1]
         let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
         if vh = ivH then
@@ -1177,104 +1325,375 @@ let pkInspectLoopBodyStmt (stmtN: int) (ivH: int) (retH: int) (src: int array) (
             if d > 0 then
                 accSt.[2] <- d
                 accSt.[3] <- accSt.[3] + 1
-            else accSt.[4] <- 0
+                accSt.[5] <- 0
+            else
+                let rhsN = ast.[stmtN * 8 + 2]
+                // Try array-sum reduction: `acc <- acc + xs.[i] + ... + xs.[i + k - 1]`
+                let aSum : int array = Array.zeroCreate 5
+                aSum.[0] <- 1
+                aSum.[1] <- 0
+                aSum.[2] <- -1
+                aSum.[3] <- 0
+                aSum.[4] <- 0
+                pkCollectArrSumTerms rhsN ivH retH pStart pCnt src tok ast ex sym st aSum 0
+                if aSum.[0] <> 0 && aSum.[1] = 1 && aSum.[2] >= 0 && aSum.[4] > 0 then
+                    accSt.[3] <- accSt.[3] + 1
+                    accSt.[5] <- 1
+                    accSt.[6] <- aSum.[2]
+                    accSt.[8] <- aSum.[3]
+                    accSt.[9] <- aSum.[4]
+                elif rhsN >= 0 && ast.[rhsN * 8] = NK_BINOP && ast.[rhsN * 8 + 1] = TK_PLUS then
+                    // Try eq-count reduction: `acc + hit`, `acc + (if arr.[i]=needle then 1 else 0)`, `acc + Bits.popcount m`
+                    let lN = ast.[rhsN * 8 + 2]
+                    let rN = ast.[rhsN * 8 + 3]
+                    let lIsAcc = lN >= 0 && ast.[lN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1]) = retH
+                    let rIsAcc = rN >= 0 && ast.[rN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[rN * 8 + 1]) (tokLen tok ast.[rN * 8 + 1]) = retH
+                    let deltaN = if lIsAcc then rN elif rIsAcc then lN else -1
+                    if deltaN >= 0 then
+                        if ast.[deltaN * 8] = NK_VAR && accSt.[11] = 1 &&
+                           pkHashSlice src (tokStart tok ast.[deltaN * 8 + 1]) (tokLen tok ast.[deltaN * 8 + 1]) = accSt.[10] then
+                            accSt.[3] <- accSt.[3] + 1
+                            accSt.[5] <- 2
+                            accSt.[8] <- 1
+                            accSt.[9] <- 1
+                        elif ast.[deltaN * 8] = NK_CALL && ast.[deltaN * 8 + 4] = CK_BITS_POPCOUNT && ast.[deltaN * 8 + 3] >= 1 then
+                            let pArg = ex.[ast.[deltaN * 8 + 2]]
+                            if pArg >= 0 && ast.[pArg * 8] = NK_VAR && accSt.[11] = 2 &&
+                               pkHashSlice src (tokStart tok ast.[pArg * 8 + 1]) (tokLen tok ast.[pArg * 8 + 1]) = accSt.[10] then
+                                accSt.[3] <- accSt.[3] + 1
+                                accSt.[5] <- 2
+                                accSt.[8] <- 15
+                                accSt.[9] <- 4
+                            else
+                                let mOut : int array = Array.zeroCreate 3
+                                pkMatchSimdEq4 pArg ivH pStart pCnt src tok ast ex sym st mOut
+                                if mOut.[0] <> 0 then
+                                    accSt.[3] <- accSt.[3] + 1
+                                    accSt.[5] <- 2
+                                    accSt.[6] <- mOut.[1]
+                                    accSt.[7] <- mOut.[2]
+                                    accSt.[8] <- 15
+                                    accSt.[9] <- 4
+                                else accSt.[4] <- 0
+                        else
+                            let mOut : int array = Array.zeroCreate 3
+                            pkMatchEqCountIf deltaN ivH pStart pCnt src tok ast ex sym st mOut
+                            if mOut.[0] <> 0 then
+                                accSt.[3] <- accSt.[3] + 1
+                                accSt.[5] <- 2
+                                accSt.[6] <- mOut.[1]
+                                accSt.[7] <- mOut.[2]
+                                accSt.[8] <- 1
+                                accSt.[9] <- 1
+                            else accSt.[4] <- 0
+                    else accSt.[4] <- 0
+                else accSt.[4] <- 0
         else
             accSt.[4] <- 0
     elif sk <> NK_INVARIANT && sk <> NK_PROVE then
         accSt.[4] <- 0
 
-/// Extract full verified loop descriptor from function declaration `dn` (`pStart`, `pCnt`) into `outD` (size 8):
+/// Extract `while` guard `(ivH, boundKind, boundVal, guardPad)` into `gOut` (size 5):
+///   gOut.[0]=ok(1/0), gOut.[1]=ivH, gOut.[2]=boundKind(1=param,2=const,3=param.Length), gOut.[3]=boundVal, gOut.[4]=guardPad(0 for `<`, k for `+k <=`)
+let pkExtractWhileGuard (condN: int) (pStart: int) (pCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (gOut: int array) : unit =
+    gOut.[0] <- 0
+    gOut.[1] <- 0
+    gOut.[2] <- 0
+    gOut.[3] <- 0
+    gOut.[4] <- 0
+    if condN >= 0 && ast.[condN * 8] = NK_BINOP then
+        let op = ast.[condN * 8 + 1]
+        let lN = ast.[condN * 8 + 2]
+        let rN = ast.[condN * 8 + 3]
+        let mutable ivH = 0
+        let mutable pad = -1
+        if op = TK_LT && lN >= 0 && ast.[lN * 8] = NK_VAR then
+            ivH <- pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1])
+            pad <- 0
+        elif op = TK_LE && lN >= 0 && ast.[lN * 8] = NK_BINOP && ast.[lN * 8 + 1] = TK_PLUS then
+            let ll = ast.[lN * 8 + 2]
+            let lr = ast.[lN * 8 + 3]
+            if ll >= 0 && ast.[ll * 8] = NK_VAR then
+                let cv = evalConstInt lr src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 && cv > 0 then
+                    ivH <- pkHashSlice src (tokStart tok ast.[ll * 8 + 1]) (tokLen tok ast.[ll * 8 + 1])
+                    pad <- cv
+            elif lr >= 0 && ast.[lr * 8] = NK_VAR then
+                let cv = evalConstInt ll src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 && cv > 0 then
+                    ivH <- pkHashSlice src (tokStart tok ast.[lr * 8 + 1]) (tokLen tok ast.[lr * 8 + 1])
+                    pad <- cv
+        if ivH <> 0 && pad >= 0 && rN >= 0 then
+            let rk = ast.[rN * 8]
+            if rk = NK_VAR then
+                let foundP = pkFindFormalParamIdx rN pStart pCnt src tok ast ex
+                if foundP >= 0 then
+                    gOut.[0] <- 1
+                    gOut.[1] <- ivH
+                    gOut.[2] <- 1
+                    gOut.[3] <- foundP
+                    gOut.[4] <- pad
+            elif rk = NK_LENGTH then
+                let arrP = pkFindFormalParamIdx ast.[rN * 8 + 1] pStart pCnt src tok ast ex
+                if arrP >= 0 then
+                    gOut.[0] <- 1
+                    gOut.[1] <- ivH
+                    gOut.[2] <- 3
+                    gOut.[3] <- arrP
+                    gOut.[4] <- pad
+            else
+                let bv = evalConstInt rN src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 then
+                    gOut.[0] <- 1
+                    gOut.[1] <- ivH
+                    gOut.[2] <- 2
+                    gOut.[3] <- bv
+                    gOut.[4] <- pad
+
+/// Extract full verified loop descriptor from function declaration `dn` (`pStart`, `pCnt`) into `outD` (size 16):
 ///   outD.[0] = ivStep (> 0 if valid constant positive step, else 0)
 ///   outD.[1] = ivInitState (1 = init to 0, -1 = known non-zero init, 0 = unknown)
-///   outD.[2] = boundKind (1 = formal param idx in [3], 2 = constant int in [3], 0 = unknown)
+///   outD.[2] = boundKind (1 = formal param, 2 = constant int, 3 = formal param .Length, 0 = unknown)
 ///   outD.[3] = boundParamIdx or boundConst
 ///   outD.[4] = accInitState (1 = returned var initialized to 0 before loop, 0 = otherwise)
-///   outD.[5] = accStep (> 0 constant additive step on returned var, 0 if none, -1 if non-linear/multiple)
-///   outD.[6] = bodyClean (1 = loop body only performs iv/acc updates with no branches/calls/extra writes)
+///   outD.[5] = accStep (> 0 constant additive step for redKind=0)
+///   outD.[6] = bodyClean (1 = verified clean reduction/counter body)
+///   outD.[7] = redKind (0=const step, 1=array sum, 2=array eq-count)
+///   outD.[8] = redArrParamIdx (-1 if unused)
+///   outD.[9] = redNeedleParamIdx (-1 if unused)
+///   outD.[10] = hasTailLoop (1 iff verified 1-step epilogue loop follows `i + k <= bound`)
+///   outD.[11] = mainGuardPad (0 for `i < bound`, k for `i + k <= bound`)
 let pkExtractLoopDesc (dn: int) (pStart: int) (pCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (outD: int array) : unit =
     let mutable zi = 0
-    while zi < 8 do outD.[zi] <- 0; zi <- zi + 1
+    while zi < 16 do
+        outD.[zi] <- 0
+        zi <- zi + 1
+    outD.[8] <- -1
+    outD.[9] <- -1
     if dn >= 0 then
         let bodyN = ast.[dn * 8 + 5]
         if bodyN >= 0 && ast.[bodyN * 8] = NK_BLOCK then
             let bStart = ast.[bodyN * 8 + 1]
             let bCnt = ast.[bodyN * 8 + 2]
-            let mutable loopIdx = -1
+            let mutable loopIdx0 = -1
+            let mutable loopIdx1 = -1
             let mutable loopCnt = 0
             let mutable i = 0
             while i < bCnt do
                 let sn = ex.[bStart + i]
                 if ast.[sn * 8] = NK_WHILE then
-                    loopIdx <- i
+                    if loopCnt = 0 then loopIdx0 <- i
+                    elif loopCnt = 1 then loopIdx1 <- i
                     loopCnt <- loopCnt + 1
                 i <- i + 1
-            if loopCnt = 1 && loopIdx >= 0 then
-                let wN = ex.[bStart + loopIdx]
-                let condN = ast.[wN * 8 + 1]
-                let wBody = ast.[wN * 8 + 2]
-                if condN >= 0 && ast.[condN * 8] = NK_BINOP && ast.[condN * 8 + 1] = TK_LT then
-                    let lN = ast.[condN * 8 + 2]
-                    let rN = ast.[condN * 8 + 3]
-                    if lN >= 0 && ast.[lN * 8] = NK_VAR then
-                        let ivH = pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1])
-                        if rN >= 0 && ast.[rN * 8] = NK_VAR then
-                            let rh = pkHashSlice src (tokStart tok ast.[rN * 8 + 1]) (tokLen tok ast.[rN * 8 + 1])
-                            let mutable pi = 0
-                            let mutable foundP = -1
-                            while pi < pCnt && foundP < 0 do
-                                let pnt = ast.[ex.[pStart + pi] * 8 + 1]
-                                if pnt >= 0 && pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) = rh then foundP <- pi
-                                pi <- pi + 1
-                            if foundP >= 0 then
-                                outD.[2] <- 1
-                                outD.[3] <- foundP
+            let validLayout =
+                (loopCnt = 1 && loopIdx0 = bCnt - 2) ||
+                (loopCnt = 2 && loopIdx0 >= 0 && loopIdx1 = loopIdx0 + 1 && loopIdx1 = bCnt - 2)
+            if validLayout then
+                let wN = ex.[bStart + loopIdx0]
+                let g0 : int array = Array.zeroCreate 5
+                pkExtractWhileGuard ast.[wN * 8 + 1] pStart pCnt src tok ast ex sym st g0
+                if g0.[0] <> 0 then
+                    let ivH = g0.[1]
+                    outD.[2] <- g0.[2]
+                    outD.[3] <- g0.[3]
+                    outD.[11] <- g0.[4]
+                    let lastN = ex.[bStart + bCnt - 1]
+                    let retH =
+                        if lastN >= 0 && ast.[lastN * 8] = NK_VAR then
+                            pkHashSlice src (tokStart tok ast.[lastN * 8 + 1]) (tokLen tok ast.[lastN * 8 + 1])
+                        else 0
+                    let mutable initOk = true
+                    let mutable j = 0
+                    while j < loopIdx0 do
+                        let sn = ex.[bStart + j]
+                        let sk = ast.[sn * 8]
+                        if sk = NK_LET then
+                            let vt = ast.[sn * 8 + 1]
+                            let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
+                            let cv = evalConstInt ast.[sn * 8 + 4] src tok ast sym st
+                            let cok = st.[ST_CONST_EVAL_OK] <> 0
+                            if vh = ivH then
+                                outD.[1] <- if cok && cv = 0 then 1 elif cok then -1 else 0
+                            if retH <> 0 && vh = retH then
+                                outD.[4] <- if cok && cv = 0 then 1 else -1
+                        elif sk <> NK_REQUIRE && sk <> NK_ENSURE && sk <> NK_PROVE && sk <> NK_DECREASES && sk <> NK_PROVE_LET then
+                            initOk <- false
+                        j <- j + 1
+                    let accSt : int array = Array.zeroCreate 12
+                    accSt.[4] <- if initOk then 1 else 0
+                    accSt.[6] <- -1
+                    accSt.[7] <- -1
+                    let wBody = ast.[wN * 8 + 2]
+                    if wBody >= 0 && ast.[wBody * 8] = NK_BLOCK then
+                        let wbStart = ast.[wBody * 8 + 1]
+                        let wbCnt = ast.[wBody * 8 + 2]
+                        let mutable k = 0
+                        while k < wbCnt do
+                            pkInspectLoopBodyStmtEx ex.[wbStart + k] ivH retH pStart pCnt src tok ast ex sym st accSt
+                            k <- k + 1
+                    elif wBody >= 0 then
+                        pkInspectLoopBodyStmtEx wBody ivH retH pStart pCnt src tok ast ex sym st accSt
+                    if accSt.[1] = 1 then outD.[0] <- accSt.[0]
+                    let step = outD.[0]
+                    let expectedMask = if step > 0 && step < 16 then (1 <<< step) - 1 else -1
+                    let redOk =
+                        if accSt.[5] = 0 then (accSt.[3] = 1 || (retH = ivH && accSt.[3] = 0))
+                        elif accSt.[5] = 1 then (accSt.[3] = 1 && step > 0 && accSt.[8] = expectedMask && accSt.[9] = step && accSt.[6] >= 0)
+                        elif accSt.[5] = 2 then (accSt.[3] = 1 && step > 0 && accSt.[8] = expectedMask && accSt.[9] = step && accSt.[6] >= 0 && accSt.[7] >= 0)
+                        else false
+                    if accSt.[4] <> 0 && accSt.[1] = 1 && redOk then
+                        outD.[5] <- if accSt.[5] = 0 then (if retH = ivH then accSt.[0] else accSt.[2]) else 1
+                        outD.[6] <- 1
+                        outD.[7] <- accSt.[5]
+                        outD.[8] <- accSt.[6]
+                        outD.[9] <- accSt.[7]
+                    else
+                        outD.[5] <- -1
+                        outD.[6] <- 0
+                    // Check verified 1-step BiKAT epilogue tail loop (`loopCnt = 2`)
+                    if loopCnt = 2 && outD.[6] = 1 && outD.[11] = step && step > 1 then
+                        let wN2 = ex.[bStart + loopIdx1]
+                        let g1 : int array = Array.zeroCreate 5
+                        pkExtractWhileGuard ast.[wN2 * 8 + 1] pStart pCnt src tok ast ex sym st g1
+                        if g1.[0] <> 0 && g1.[1] = ivH && g1.[2] = g0.[2] && g1.[3] = g0.[3] && g1.[4] = 0 then
+                            let tailSt : int array = Array.zeroCreate 12
+                            tailSt.[4] <- 1
+                            tailSt.[6] <- -1
+                            tailSt.[7] <- -1
+                            let wBody2 = ast.[wN2 * 8 + 2]
+                            if wBody2 >= 0 && ast.[wBody2 * 8] = NK_BLOCK then
+                                let wbStart2 = ast.[wBody2 * 8 + 1]
+                                let wbCnt2 = ast.[wBody2 * 8 + 2]
+                                let mutable k2 = 0
+                                while k2 < wbCnt2 do
+                                    pkInspectLoopBodyStmtEx ex.[wbStart2 + k2] ivH retH pStart pCnt src tok ast ex sym st tailSt
+                                    k2 <- k2 + 1
+                            elif wBody2 >= 0 then
+                                pkInspectLoopBodyStmtEx wBody2 ivH retH pStart pCnt src tok ast ex sym st tailSt
+                            let tailOk =
+                                tailSt.[4] <> 0 && tailSt.[1] = 1 && tailSt.[0] = 1 && tailSt.[3] = 1 &&
+                                tailSt.[5] = outD.[7] && tailSt.[6] = outD.[8] && tailSt.[7] = outD.[9] &&
+                                (tailSt.[5] = 0 || (tailSt.[8] = 1 && tailSt.[9] = 1))
+                            if tailOk then
+                                outD.[10] <- 1
+                            else
+                                outD.[6] <- 0
                         else
-                            let bv = evalConstInt rN src tok ast sym st
-                            if st.[ST_CONST_EVAL_OK] <> 0 then
-                                outD.[2] <- 2
-                                outD.[3] <- bv
-                        let mutable retH = 0
-                        if loopIdx = bCnt - 2 then
-                            let lastN = ex.[bStart + bCnt - 1]
-                            if lastN >= 0 && ast.[lastN * 8] = NK_VAR then
-                                retH <- pkHashSlice src (tokStart tok ast.[lastN * 8 + 1]) (tokLen tok ast.[lastN * 8 + 1])
-                        let mutable initOk = true
-                        let mutable j = 0
-                        while j < loopIdx do
-                            let sn = ex.[bStart + j]
-                            let sk = ast.[sn * 8]
-                            if sk = NK_LET then
-                                let vt = ast.[sn * 8 + 1]
-                                let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
-                                let cv = evalConstInt ast.[sn * 8 + 4] src tok ast sym st
-                                let cok = st.[ST_CONST_EVAL_OK] <> 0
-                                if vh = ivH then
-                                    outD.[1] <- if cok && cv = 0 then 1 elif cok then -1 else 0
-                                if retH <> 0 && vh = retH then
-                                    outD.[4] <- if cok && cv = 0 then 1 else -1
-                            elif sk <> NK_REQUIRE && sk <> NK_ENSURE && sk <> NK_PROVE && sk <> NK_DECREASES && sk <> NK_PROVE_LET then
-                                initOk <- false
-                            j <- j + 1
-                        let accSt : int array = Array.zeroCreate 6
-                        accSt.[4] <- if initOk then 1 else 0
-                        if wBody >= 0 && ast.[wBody * 8] = NK_BLOCK then
-                            let wbStart = ast.[wBody * 8 + 1]
-                            let wbCnt = ast.[wBody * 8 + 2]
-                            let mutable k = 0
-                            while k < wbCnt do
-                                pkInspectLoopBodyStmt ex.[wbStart + k] ivH retH src tok ast sym st accSt
-                                k <- k + 1
-                        elif wBody >= 0 then
-                            pkInspectLoopBodyStmt wBody ivH retH src tok ast sym st accSt
-                        if accSt.[1] = 1 then outD.[0] <- accSt.[0]
-                        if accSt.[4] <> 0 && accSt.[1] = 1 && (accSt.[3] = 1 || (retH = ivH && accSt.[3] = 0)) then
-                            outD.[5] <- if retH = ivH then accSt.[0] else accSt.[2]
-                            outD.[6] <- 1
-                        else
-                            outD.[5] <- -1
                             outD.[6] <- 0
 
-/// Verify non-lockstep `Trace.alignLoops (sA, sB) (fun iA iB -> relInv)` (`stride_alignment_sound` + `aligned_stride_blocks_preserve_invariant`).
+/// Classify an alignLoops invariant operand (`pA`, `pA.index`, `pA.laneSum`/`total`/`acc`, etc.):
+/// returns 1=idxA, 2=idxB, 3=accA, 4=accB, 0=other.
+let pkClassifyAlignTerm (nid: int) (hA: int) (hB: int) (src: int array) (tok: int array) (ast: int array) : int =
+    if nid < 0 then 0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_VAR then
+            let vh = pkHashSlice src (tokStart tok ast.[o + 1]) (tokLen tok ast.[o + 1])
+            if vh = hA then 1
+            elif vh = hB then 2
+            else 0
+        elif k = NK_FIELD then
+            let lhsN = ast.[o + 1]
+            let fTok = ast.[o + 2]
+            if lhsN >= 0 && ast.[lhsN * 8] = NK_VAR then
+                let bh = pkHashSlice src (tokStart tok ast.[lhsN * 8 + 1]) (tokLen tok ast.[lhsN * 8 + 1])
+                let isIdx = tokEqLit src tok fTok "index"
+                let isAcc = tokEqLit src tok fTok "laneSum" || tokEqLit src tok fTok "total" || tokEqLit src tok fTok "acc" || tokEqLit src tok fTok "count"
+                if bh = hA then
+                    if isIdx then 1 elif isAcc then 3 else 0
+                elif bh = hB then
+                    if isIdx then 2 elif isAcc then 4 else 0
+                else 0
+            else 0
+        else 0
+
+/// Accumulate linear form over the 4 relational loop-state slots `[0]=ok, [1]=c0, [2]=cIdxA, [3]=cIdxB, [4]=cAccA, [5]=cAccB`.
+let rec pkAccumAlignInv (nid: int) (scale: int) (hA: int) (hB: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (outM: int array) (depth: int) : unit =
+    if outM.[0] = 0 || nid < 0 || depth > 12 then
+        outM.[0] <- 0
+    else
+        let cls = pkClassifyAlignTerm nid hA hB src tok ast
+        if cls > 0 then
+            outM.[1 + cls] <- outM.[1 + cls] + scale
+        else
+            let o = nid * 8
+            let k = ast.[o]
+            if k = NK_INT then
+                let v = parseIntVal src tok ast.[o + 1]
+                outM.[1] <- outM.[1] + scale * v
+            elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
+                pkAccumAlignInv ast.[o + 2] (0 - scale) hA hB src tok ast sym st outM (depth + 1)
+            elif k = NK_BINOP then
+                let op = ast.[o + 1]
+                let lN = ast.[o + 2]
+                let rN = ast.[o + 3]
+                if op = TK_PLUS then
+                    pkAccumAlignInv lN scale hA hB src tok ast sym st outM (depth + 1)
+                    pkAccumAlignInv rN scale hA hB src tok ast sym st outM (depth + 1)
+                elif op = TK_MINUS then
+                    pkAccumAlignInv lN scale hA hB src tok ast sym st outM (depth + 1)
+                    pkAccumAlignInv rN (0 - scale) hA hB src tok ast sym st outM (depth + 1)
+                elif op = TK_STAR then
+                    let lv = evalConstInt lN src tok ast sym st
+                    if st.[ST_CONST_EVAL_OK] <> 0 then
+                        pkAccumAlignInv rN (scale * lv) hA hB src tok ast sym st outM (depth + 1)
+                    else
+                        let rv = evalConstInt rN src tok ast sym st
+                        if st.[ST_CONST_EVAL_OK] <> 0 then
+                            pkAccumAlignInv lN (scale * rv) hA hB src tok ast sym st outM (depth + 1)
+                        else outM.[0] <- 0
+                else outM.[0] <- 0
+            else outM.[0] <- 0
+
+let rec pkVerifyAlignInvBody (invN: int) (hA: int) (hB: int) (sA: int) (sB: int) (dA: int array) (dB: int array) (callA: int) (callB: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    if invN < 0 || depth > 8 || ast.[invN * 8] <> NK_BINOP then PK_UNSETTLED
+    else
+        let op = ast.[invN * 8 + 1]
+        let lN = ast.[invN * 8 + 2]
+        let rN = ast.[invN * 8 + 3]
+        if op = TK_AND then
+            let lv = pkVerifyAlignInvBody lN hA hB sA sB dA dB callA callB src tok ast ex sym st (depth + 1)
+            if lv <> PK_PROVED then lv
+            else pkVerifyAlignInvBody rN hA hB sA sB dA dB callA callB src tok ast ex sym st (depth + 1)
+        elif op <> TK_EQ && op <> TK_LE then PK_UNSETTLED
+        else
+            let outM : int array = Array.zeroCreate 6
+            outM.[0] <- 1
+            pkAccumAlignInv lN 1 hA hB src tok ast sym st outM 0
+            pkAccumAlignInv rN (-1) hA hB src tok ast sym st outM 0
+            if outM.[0] = 0 then PK_UNSETTLED
+            else
+                let c0 = outM.[1]
+                let cIdxA = outM.[2]
+                let cIdxB = outM.[3]
+                let cAccA = outM.[4]
+                let cAccB = outM.[5]
+                if cAccA = 0 && cAccB = 0 then
+                    let stepDelta = cIdxA * sA + cIdxB * sB
+                    if op = TK_EQ then
+                        if c0 = 0 && stepDelta = 0 then PK_PROVED else PK_REFUTED
+                    else
+                        if c0 <= 0 && stepDelta <= 0 then PK_PROVED else PK_REFUTED
+                elif cIdxA = 0 && cIdxB = 0 && c0 = 0 && (cAccA + cAccB) = 0 && cAccA <> 0 then
+                    // Accumulator equality (`simd.laneSum = scalar.total`): verify identical reduction semantics!
+                    if dA.[6] = 1 && dB.[6] = 1 && dA.[4] = 1 && dB.[4] = 1 && dA.[7] = dB.[7] then
+                        if dA.[7] = 0 then
+                            if sA * dA.[5] = sB * dB.[5] then PK_PROVED else PK_REFUTED
+                        else
+                            let arrMatch =
+                                dA.[8] >= 0 && dB.[8] >= 0 && dA.[8] < ast.[callA * 8 + 3] && dB.[8] < ast.[callB * 8 + 3] &&
+                                pkArgsIdentical ex.[ast.[callA * 8 + 2] + dA.[8]] ex.[ast.[callB * 8 + 2] + dB.[8]] src tok ast 0
+                            let ndlMatch =
+                                dA.[7] <> 2 ||
+                                (dA.[9] >= 0 && dB.[9] >= 0 && dA.[9] < ast.[callA * 8 + 3] && dB.[9] < ast.[callB * 8 + 3] &&
+                                 pkArgsIdentical ex.[ast.[callA * 8 + 2] + dA.[9]] ex.[ast.[callB * 8 + 2] + dB.[9]] src tok ast 0)
+                            if arrMatch && ndlMatch then PK_PROVED else PK_REFUTED
+                    else PK_UNSETTLED
+                else PK_REFUTED
+
+/// Verify non-lockstep `Trace.alignLoops (sA, sB) (fun iA iB -> relInv)` (`stride_alignment_sound` + `bikat_unroll_and_remainder_sound`).
 let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
     if strideTupN < 0 || ast.[strideTupN * 8] <> NK_TUPLE || ast.[strideTupN * 8 + 2] <> 2 then
         PK_UNSETTLED
@@ -1306,8 +1725,8 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                     else
                         let foA = SYM_FN_BASE + ast.[callA * 8 + 5] * 8
                         let foB = SYM_FN_BASE + ast.[callB * 8 + 5] * 8
-                        let dA : int array = Array.zeroCreate 8
-                        let dB : int array = Array.zeroCreate 8
+                        let dA : int array = Array.zeroCreate 16
+                        let dB : int array = Array.zeroCreate 16
                         pkExtractLoopDesc sym.[foA + 2] sym.[foA + 3] sym.[foA + 4] src tok ast ex sym st dA
                         pkExtractLoopDesc sym.[foB + 2] sym.[foB + 3] sym.[foB + 4] src tok ast ex sym st dB
                         let stepA = dA.[0]
@@ -1320,7 +1739,7 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                             // Verify both loops share the exact same upper bound!
                             let mutable boundsMatch = false
                             let mutable boundsRefuted = false
-                            if dA.[2] = 1 && dB.[2] = 1 then
+                            if (dA.[2] = 1 && dB.[2] = 1) || (dA.[2] = 3 && dB.[2] = 3) then
                                 let pIdxA = dA.[3]
                                 let pIdxB = dB.[3]
                                 if pIdxA < ast.[callA * 8 + 3] && pIdxB < ast.[callB * 8 + 3] &&
@@ -1331,58 +1750,26 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                             elif dA.[2] = 2 && dB.[2] = 2 then
                                 if dA.[3] = dB.[3] then boundsMatch <- true
                                 else boundsRefuted <- true
-                            elif (dA.[2] = 1 && dB.[2] = 2) || (dA.[2] = 2 && dB.[2] = 1) then
+                            elif dA.[2] <> 0 && dB.[2] <> 0 && dA.[2] <> dB.[2] then
                                 boundsRefuted <- true
                             if boundsRefuted then PK_REFUTED
                             elif not boundsMatch then PK_UNSETTLED
                             elif invLamN < 0 || ast.[invLamN * 8] <> NK_LAMBDA || ast.[invLamN * 8 + 2] <> 2 then PK_UNSETTLED
                             else
-                                // Verify relational loop invariant `fun pA pB -> lhs (=|<=) rhs` at entry (0, 0) & stride block (+sA, +sB)!
                                 let lpStart = ast.[invLamN * 8 + 1]
                                 let invBody = ast.[invLamN * 8 + 3]
                                 let tA = ast.[ex.[lpStart] * 8 + 1]
                                 let tB = ast.[ex.[lpStart + 1] * 8 + 1]
-                                if tA < 0 || tB < 0 || invBody < 0 || ast.[invBody * 8] <> NK_BINOP then PK_UNSETTLED
+                                if tA < 0 || tB < 0 then PK_UNSETTLED
                                 else
-                                    let op = ast.[invBody * 8 + 1]
-                                    if op <> TK_EQ && op <> TK_LE then PK_UNSETTLED
-                                    else
-                                        let hA = pkHashSlice src (tokStart tok tA) (tokLen tok tA)
-                                        let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
-                                        let vHash : int array = Array.zeroCreate PK_MAX_TERMS
-                                        let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
-                                        let meta : int array = Array.zeroCreate 4
-                                        let emptyD : int array = Array.zeroCreate 1
-                                        meta.[0] <- 1
-                                        meta.[1] <- 0
-                                        meta.[2] <- 0
-                                        pkAccumLinear ast.[invBody * 8 + 2] 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 0 0
-                                        pkAccumLinear ast.[invBody * 8 + 3] (-1) src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 0 0
-                                        if meta.[0] = 0 then PK_UNSETTLED
-                                        else
-                                            let mutable cA = 0
-                                            let mutable cB = 0
-                                            let mutable otherVar = false
-                                            let mutable i = 0
-                                            while i < meta.[2] do
-                                                if vCoeff.[i] <> 0 then
-                                                    if vHash.[i] = hA then cA <- cA + vCoeff.[i]
-                                                    elif vHash.[i] = hB then cB <- cB + vCoeff.[i]
-                                                    else otherVar <- true
-                                                i <- i + 1
-                                            if otherVar then PK_UNSETTLED
-                                            else
-                                                let c0 = meta.[1]
-                                                let stepDelta = cA * sA + cB * sB
-                                                if op = TK_EQ then
-                                                    if c0 = 0 && stepDelta = 0 then PK_PROVED else PK_REFUTED
-                                                else
-                                                    if c0 <= 0 && stepDelta <= 0 then PK_PROVED else PK_REFUTED
+                                    let hA = pkHashSlice src (tokStart tok tA) (tokLen tok tA)
+                                    let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
+                                    pkVerifyAlignInvBody invBody hA hB sA sB dA dB callA callB src tok ast ex sym st 0
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
 let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     if ck = CK_TRACE_SAME_RESULT && pairArgN >= 0 && ast.[pairArgN * 8] = NK_CALL && ast.[pairArgN * 8 + 4] = CK_TRACE_ALIGN_LOOPS && ast.[pairArgN * 8 + 7] <> 0 then
-        // Aligned loops proved stride & bound alignment — NOW verify accumulator equivalence AND divisibility!
+        // Aligned loops proved stride & bound alignment — NOW verify accumulator equivalence AND divisibility/epilogue!
         let sTupN = ex.[ast.[pairArgN * 8 + 2]]
         let tupN = pkUnwrapTracePair pairArgN ast ex 0
         if sTupN < 0 || tupN < 0 then PK_UNSETTLED
@@ -1394,31 +1781,49 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array)
             let callB = ex.[ast.[ex.[tStart + 1] * 8 + 2]]
             let foA = SYM_FN_BASE + ast.[callA * 8 + 5] * 8
             let foB = SYM_FN_BASE + ast.[callB * 8 + 5] * 8
-            let dA : int array = Array.zeroCreate 8
-            let dB : int array = Array.zeroCreate 8
+            let dA : int array = Array.zeroCreate 16
+            let dB : int array = Array.zeroCreate 16
             pkExtractLoopDesc sym.[foA + 2] sym.[foA + 3] sym.[foA + 4] src tok ast ex sym st dA
             pkExtractLoopDesc sym.[foB + 2] sym.[foB + 3] sym.[foB + 4] src tok ast ex sym st dB
-            if dA.[6] = 1 && dB.[6] = 1 && dA.[4] = 1 && dB.[4] = 1 && dA.[5] > 0 && dB.[5] > 0 then
-                if sA * dA.[5] <> sB * dB.[5] then
+            if dA.[6] = 1 && dB.[6] = 1 && dA.[4] = 1 && dB.[4] = 1 && dA.[7] = dB.[7] then
+                let mutable stepMatchOk = false
+                if dA.[7] = 0 then
+                    stepMatchOk <- (dA.[5] > 0 && dB.[5] > 0 && sA * dA.[5] = sB * dB.[5])
+                else
+                    let arrMatch =
+                        dA.[8] >= 0 && dB.[8] >= 0 && dA.[8] < ast.[callA * 8 + 3] && dB.[8] < ast.[callB * 8 + 3] &&
+                        pkArgsIdentical ex.[ast.[callA * 8 + 2] + dA.[8]] ex.[ast.[callB * 8 + 2] + dB.[8]] src tok ast 0
+                    let ndlMatch =
+                        dA.[7] <> 2 ||
+                        (dA.[9] >= 0 && dB.[9] >= 0 && dA.[9] < ast.[callA * 8 + 3] && dB.[9] < ast.[callB * 8 + 3] &&
+                         pkArgsIdentical ex.[ast.[callA * 8 + 2] + dA.[9]] ex.[ast.[callB * 8 + 2] + dB.[9]] src tok ast 0)
+                    stepMatchOk <- arrMatch && ndlMatch
+                if not stepMatchOk then
                     PK_REFUTED
-                elif dA.[0] = dB.[0] then
+                elif (dA.[10] = 1 && dB.[0] = 1 && dB.[11] = 0) || (dB.[10] = 1 && dA.[0] = 1 && dA.[11] = 0) then
+                    // Verified BiKAT unroll-and-remainder epilogue loop covers ANY bound N >= 0!
+                    PK_PROVED
+                elif dA.[0] = dB.[0] && dA.[11] = dB.[11] then
                     PK_PROVED
                 else
-                    // Non-lockstep steps (`stepA <> stepB`): bound MUST be divisible by `blockSpan = sA * stepA`
-                    // (otherwise the coarser loop overshoots `n`, e.g. sumSimd(5)=8 != 5=sumScalar(5)!)
+                    // Non-lockstep without tail epilogue: bound MUST be divisible by `blockSpan = sA * stepA`!
                     let blockSpan = sA * dA.[0]
                     let mutable divVerdict = PK_UNSETTLED
                     if dA.[2] = 2 then
                         let bv = dA.[3]
                         divVerdict <- if bv <= 0 || (bv % blockSpan) = 0 then PK_PROVED else PK_REFUTED
-                    elif dA.[2] = 1 && dA.[3] < ast.[callA * 8 + 3] then
+                    elif (dA.[2] = 1 || dA.[2] = 3) && dA.[3] < ast.[callA * 8 + 3] then
                         let bArg = ex.[ast.[callA * 8 + 2] + dA.[3]]
-                        let bv = evalConstInt bArg src tok ast sym st
-                        if st.[ST_CONST_EVAL_OK] <> 0 then
+                        let bv = if dA.[2] = 1 then evalConstInt bArg src tok ast sym st else 0
+                        if dA.[2] = 1 && st.[ST_CONST_EVAL_OK] <> 0 then
                             divVerdict <- if bv <= 0 || (bv % blockSpan) = 0 then PK_PROVED else PK_REFUTED
                         else
                             let emptyP : int array = Array.zeroCreate 1
-                            let bh = pkKeyHash bArg src tok ast emptyP emptyP 0 0
+                            let baseH = pkKeyHash bArg src tok ast emptyP emptyP 0 0
+                            let bh =
+                                if baseH = 0 then 0
+                                elif dA.[2] = 3 then pkHashAppendLit baseH ".Length"
+                                else baseH
                             if bh <> 0 then
                                 let dk = pkHashDivKey bh blockSpan
                                 let cnt = fMeta.[0]
@@ -3064,3 +3469,44 @@ let egAssertMatchPat (scrutN: int) (patN: int) (eg: int array) (src: int array) 
     if sId >= 0 && pId >= 0 then
         egUnion eg sId pId
         egPropagateBoolHyps eg src tok ast ex sym st
+
+/// Verify triangle inequality `abs(A) <= abs(B) + abs(C)` over Z:
+/// holds iff `A == s1 * B + s2 * C` for some `(s1, s2) in {+1, -1}^2`!
+let pkVerifyTriangleInequality (lhsN: int) (rhsN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
+    if lhsN >= 0 && rhsN >= 0 &&
+       ast.[lhsN * 8] = NK_CALL && ast.[lhsN * 8 + 4] = CK_ABS && ast.[lhsN * 8 + 3] >= 1 &&
+       ast.[rhsN * 8] = NK_BINOP && ast.[rhsN * 8 + 1] = TK_PLUS then
+        let r1 = ast.[rhsN * 8 + 2]
+        let r2 = ast.[rhsN * 8 + 3]
+        if r1 >= 0 && r2 >= 0 &&
+           ast.[r1 * 8] = NK_CALL && ast.[r1 * 8 + 4] = CK_ABS && ast.[r1 * 8 + 3] >= 1 &&
+           ast.[r2 * 8] = NK_CALL && ast.[r2 * 8 + 4] = CK_ABS && ast.[r2 * 8 + 3] >= 1 then
+            let aN = ex.[ast.[lhsN * 8 + 2]]
+            let bN = ex.[ast.[r1 * 8 + 2]]
+            let cN = ex.[ast.[r2 * 8 + 2]]
+            let emptyP : int array = Array.zeroCreate 1
+            let vH : int array = Array.zeroCreate PK_MAX_TERMS
+            let vC : int array = Array.zeroCreate PK_MAX_TERMS
+            let meta : int array = Array.zeroCreate 4
+            let mutable proved = false
+            let mutable mask = 0
+            while mask < 4 && not proved do
+                let s1 = if (mask &&& 1) = 0 then -1 else 1
+                let s2 = if (mask &&& 2) = 0 then -1 else 1
+                meta.[0] <- 1
+                meta.[1] <- 0
+                meta.[2] <- 0
+                pkAccumLinear aN 1 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt vH vC meta 2 0
+                pkAccumLinear bN s1 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt vH vC meta 2 0
+                pkAccumLinear cN s2 src tok ast ex sym st emptyP emptyP 0 defHash defNode defCnt vH vC meta 2 0
+                if meta.[0] <> 0 && meta.[1] = 0 then
+                    let mutable allZ = true
+                    let mutable vi = 0
+                    while vi < meta.[2] && allZ do
+                        if vC.[vi] <> 0 then allZ <- false
+                        vi <- vi + 1
+                    if allZ then proved <- true
+                mask <- mask + 1
+            if proved then PK_PROVED else PK_UNSETTLED
+        else PK_UNSETTLED
+    else PK_UNSETTLED

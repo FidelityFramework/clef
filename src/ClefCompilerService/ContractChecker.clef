@@ -466,6 +466,66 @@ let ccEgBuildSub (eg: int array) (src: int array) (tok: int array) (ast: int arr
         i <- i + 1
     ok
 
+/// Canonical hash for symbolic error/privacy terms: `abs(a - b)` (symmetric), `abs(x)`, `a * b` (commutative), or `ccKeyHash`.
+let ccSymAbsDiffHash (aH: int) (bH: int) : int =
+    if aH = 0 || bH = 0 then 0
+    else
+        let lo = if aH <= bH then aH else bH
+        let hi = if aH <= bH then bH else aH
+        let mutable h = 1469598103934665603
+        h <- ccHashStep h 65 // 'A'
+        h <- (h ^^^ lo) * 1099511628211
+        h <- (h ^^^ hi) * 1099511628211
+        if h = 0 then 1 else h
+
+let ccSymMulHash (aH: int) (bH: int) : int =
+    if aH = 0 || bH = 0 then 0
+    else
+        let lo = if aH <= bH then aH else bH
+        let hi = if aH <= bH then bH else aH
+        let mutable h = 1469598103934665603
+        h <- ccHashStep h 42 // '*'
+        h <- (h ^^^ lo) * 1099511628211
+        h <- (h ^^^ hi) * 1099511628211
+        if h = 0 then 1 else h
+
+let rec ccSymKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    if nid < 0 || depth > 10 then 0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_CALL && ast.[o + 4] = CK_ABS && ast.[o + 3] >= 1 then
+            let inn = ex.[ast.[o + 2]]
+            if inn >= 0 && ast.[inn * 8] = NK_BINOP && ast.[inn * 8 + 1] = TK_MINUS then
+                let ah = ccSymKeyHash ast.[inn * 8 + 2] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                let bh = ccSymKeyHash ast.[inn * 8 + 3] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                ccSymAbsDiffHash ah bh
+            else
+                let ih = ccSymKeyHash inn src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                if ih = 0 then 0 else ccHashAppendLit ih "#abs"
+        elif k = NK_BINOP && ast.[o + 1] = TK_STAR then
+            let ah = ccSymKeyHash ast.[o + 2] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            let bh = ccSymKeyHash ast.[o + 3] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            ccSymMulHash ah bh
+        elif k = NK_INT then
+            let v = parseIntVal src tok ast.[o + 1]
+            let h = (2166136261 ^^^ (v * 16777619))
+            if h = 0 then 1 else h
+        else
+            ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
+
+let rec ccExprHasAbs (nid: int) (ast: int array) (ex: int array) (depth: int) : bool =
+    if nid < 0 || depth > 12 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_CALL && ast.[o + 4] = CK_ABS then true
+        elif k = NK_BINOP then
+            ccExprHasAbs ast.[o + 2] ast ex (depth + 1) || ccExprHasAbs ast.[o + 3] ast ex (depth + 1)
+        elif k = NK_UNARY then
+            ccExprHasAbs ast.[o + 2] ast ex (depth + 1)
+        else false
+
 let ccHavocFieldName (fTok: int) (src: int array) (tok: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) : unit =
     if fTok >= 0 then
         let fNs = tokStart tok fTok
@@ -1249,6 +1309,12 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                     ccEvalArith lN src tok ast fEnv fMeta subParamH subArgNode subCnt lB 0
                     ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
                     // T4b relational difference & abs assumption: `abs(a - b) <= c` => `a <= b + c` /\ `b <= a + c`!
+                    // Also record symbolic `key(abs(...)) <= key(rhs)` in `relEnv` for symbolic triangle & DP bounds!
+                    if (op = TK_LE || op = TK_LT) && lN >= 0 && ast.[lN * 8] = NK_CALL && ast.[lN * 8 + 4] = CK_ABS && ast.[lN * 8 + 3] >= 1 then
+                        let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
+                        let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
+                        if sL <> 0 && sR <> 0 then
+                            feAddRelLe relEnv fMeta sL sR (if op = TK_LT then -1 else 0)
                     if (op = TK_LE || op = TK_LT) && rB.[2] <> 0 then
                         let dBound = if op = TK_LT then rB.[3] - 1 else rB.[3]
                         if lN >= 0 && ast.[lN * 8] = NK_CALL && ast.[lN * 8 + 4] = CK_ABS && ast.[lN * 8 + 3] >= 1 then
@@ -1714,6 +1780,14 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                                         res <- ccEvalPred nid src tok ast ex sym st tmpEnv tmpRel tmpMeta subParamH subArgNode subCnt (depth + 1)
                                 qi <- qi + 1
                 // Stage 3b: Pooled SoA e-graph + ADT beta-reduction + T2<->T3 Nelson-Oppen equality check!
+                if res = CC_UNSETTLED && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
+                    let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
+                    let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
+                    if sL <> 0 && sR <> 0 then
+                        if op = TK_LE && feCheckRelLe relEnv fMeta sL sR 0 then res <- CC_PROVED
+                        elif op = TK_LT && feCheckRelLe relEnv fMeta sL sR (-1) then res <- CC_PROVED
+                        elif op = TK_GE && feCheckRelLe relEnv fMeta sR sL 0 then res <- CC_PROVED
+                        elif op = TK_GT && feCheckRelLe relEnv fMeta sR sL (-1) then res <- CC_PROVED
                 if res = CC_UNSETTLED && (op = TK_EQ || op = TK_NEQ) then
                     let mk : int array = Array.zeroCreate 4
                     egMark relEnv mk
@@ -1868,6 +1942,156 @@ let ccVerifyEnsuresAt (retNid: int) (ownerNid: int) (ensList: int array) (ensCnt
             ccReportDiag "CCS8483 [ContractUnsettled]: ensure postcondition not discharged at return" st
         ei <- ei + 1
 
+/// Resolve an immutable `let` binding (`FE_DEF`) for a distribution/trace pair variable.
+let ccResolveDefVar (nid: int) (src: int array) (tok: int array) (ast: int array) (fEnv: int array) (fMeta: int array) : int =
+    if nid >= 0 && ast.[nid * 8] = NK_VAR then
+        let nt = ast.[nid * 8 + 1]
+        let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+        let dc = fMeta.[2]
+        let mutable found = -1
+        let mutable di = dc - 1
+        while di >= 0 && found < 0 do
+            let oo = FE_DEF_BASE + di * 2
+            if fEnv.[oo] = vh then found <- fEnv.[oo + 1]
+            di <- di - 1
+        if found >= 0 then found else nid
+    else nid
+
+/// Verify a single probabilistic coupling `(Distribution.of (m x s), Distribution.of (m y s))` at budget `epsN`
+/// (supports BOTH concrete constants AND symbolic `eps`/`scale` with `scale > 0 && eps >= 0 && abs(x-y) <= eps*scale`).
+let ccVerifySingleDistPair (rawPairN: int) (epsN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) : int =
+    let emptyP : int array = Array.zeroCreate 1
+    let emptyA : int array = Array.zeroCreate 1
+    let pairN = ccResolveDefVar rawPairN src tok ast fEnv fMeta
+    let epsV = evalConstInt epsN src tok ast sym st
+    let epsConst = st.[ST_CONST_EVAL_OK] <> 0
+    if epsConst && epsV < 0 then PK_REFUTED
+    else
+        let epsB : int array = Array.zeroCreate 8
+        ccEvalArith epsN src tok ast fEnv fMeta emptyP emptyA 0 epsB 0
+        let epsNeg = epsB.[2] <> 0 && epsB.[3] < 0
+        let epsNonNeg = epsConst || ccCheckGe0Helper epsN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
+        if epsNeg then PK_REFUTED
+        elif not epsNonNeg then PK_UNSETTLED
+        elif pairN < 0 || ast.[pairN * 8] <> NK_TUPLE || ast.[pairN * 8 + 2] <> 2 then PK_UNSETTLED
+        else
+            let pStart = ast.[pairN * 8 + 1]
+            let dA = ex.[pStart]
+            let dB = ex.[pStart + 1]
+            if dA < 0 || dB < 0 || ast.[dA * 8] <> NK_CALL || ast.[dB * 8] <> NK_CALL ||
+               ast.[dA * 8 + 4] <> CK_DIST_OF || ast.[dB * 8 + 4] <> CK_DIST_OF ||
+               ast.[dA * 8 + 3] < 1 || ast.[dB * 8 + 3] < 1 then
+                PK_UNSETTLED
+            else
+                let cA = ex.[ast.[dA * 8 + 2]]
+                let cB = ex.[ast.[dB * 8 + 2]]
+                if cA < 0 || cB < 0 || ast.[cA * 8] <> NK_CALL || ast.[cB * 8] <> NK_CALL ||
+                   ast.[cA * 8 + 4] <> CK_USER || ast.[cB * 8 + 4] <> CK_USER ||
+                   ast.[cA * 8 + 5] <> ast.[cB * 8 + 5] || ast.[cA * 8 + 3] <> ast.[cB * 8 + 3] || ast.[cA * 8 + 3] < 1 then
+                    PK_UNSETTLED
+                else
+                    let ac = ast.[cA * 8 + 3]
+                    let xN = ex.[ast.[cA * 8 + 2]]
+                    let yN = ex.[ast.[cB * 8 + 2]]
+                    let mutable extraArgsOk = true
+                    let mutable extraRefuted = false
+                    let mutable pi = 2
+                    while pi < ac do
+                        let eaA = ex.[ast.[cA * 8 + 2] + pi]
+                        let eaB = ex.[ast.[cB * 8 + 2] + pi]
+                        if not (pkArgsIdentical eaA eaB src tok ast 0) then
+                            extraArgsOk <- false
+                            let va = evalConstInt eaA src tok ast sym st
+                            let oka = st.[ST_CONST_EVAL_OK] <> 0
+                            let vb = evalConstInt eaB src tok ast sym st
+                            let okb = st.[ST_CONST_EVAL_OK] <> 0
+                            if oka && okb && va <> vb then extraRefuted <- true
+                        pi <- pi + 1
+                    if extraRefuted then PK_REFUTED
+                    elif not extraArgsOk then PK_UNSETTLED
+                    else
+                        let scaleN = if ac >= 2 then ex.[ast.[cA * 8 + 2] + 1] else -1
+                        let scaleNB = if ac >= 2 then ex.[ast.[cB * 8 + 2] + 1] else -1
+                        let mutable scale = 1
+                        let mutable scaleConst = true
+                        let mutable scaleMatch = true
+                        let mutable scalePos = true
+                        let mutable scaleNonPos = false
+                        if ac >= 2 then
+                            let sA = evalConstInt scaleN src tok ast sym st
+                            let okA = st.[ST_CONST_EVAL_OK] <> 0
+                            let sB = evalConstInt scaleNB src tok ast sym st
+                            let okB = st.[ST_CONST_EVAL_OK] <> 0
+                            if okA && okB then
+                                if sA = sB then
+                                    scale <- sA
+                                    scalePos <- sA > 0
+                                    scaleNonPos <- sA <= 0
+                                else
+                                    scaleMatch <- false
+                            else
+                                scaleConst <- false
+                                if not (pkArgsIdentical scaleN scaleNB src tok ast 0) then
+                                    scaleMatch <- false
+                                else
+                                    let sBnd : int array = Array.zeroCreate 8
+                                    ccEvalArith scaleN src tok ast fEnv fMeta emptyP emptyA 0 sBnd 0
+                                    if sBnd.[2] <> 0 && sBnd.[3] <= 0 then
+                                        scaleNonPos <- true
+                                        scalePos <- false
+                                    else
+                                        scalePos <- ccCheckGe0Helper scaleN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
+                        if not scaleMatch then PK_UNSETTLED
+                        elif scaleNonPos then PK_REFUTED
+                        elif not scalePos then PK_UNSETTLED
+                        else
+                            let sensOut : int array = Array.zeroCreate 2
+                            pkExtractLinearSensitivity ast.[cA * 8 + 5] src tok ast ex sym st sensOut
+                            if sensOut.[0] = 0 then PK_UNSETTLED
+                            elif sensOut.[1] = 0 then PK_PROVED
+                            elif sensOut.[1] > PK_SAFE_LIM then PK_UNSETTLED
+                            else
+                                let sens = sensOut.[1]
+                                if epsConst && scaleConst then
+                                    if epsV > PK_SAFE_LIM || scale > PK_SAFE_LIM then PK_UNSETTLED
+                                    else
+                                        let budget = epsV * scale
+                                        let maxInDelta = budget / sens
+                                        let xh = ccKeyHash xN src tok ast emptyP emptyA 0 0
+                                        let yh = ccKeyHash yN src tok ast emptyP emptyA 0 0
+                                        if xh <> 0 && yh <> 0 && feCheckRelLe relEnv fMeta xh yh maxInDelta && feCheckRelLe relEnv fMeta yh xh maxInDelta then
+                                            PK_PROVED
+                                        else
+                                            let xB : int array = Array.zeroCreate 8
+                                            let yB : int array = Array.zeroCreate 8
+                                            ccEvalArith xN src tok ast fEnv fMeta emptyP emptyA 0 xB 0
+                                            ccEvalArith yN src tok ast fEnv fMeta emptyP emptyA 0 yB 0
+                                            if xB.[5] <> 0 && xB.[5] = yB.[5] then
+                                                let diff = xB.[6] - yB.[6]
+                                                let adiff = if diff < 0 then 0 - diff else diff
+                                                if adiff > PK_SAFE_LIM then PK_UNSETTLED
+                                                else if adiff * sens <= budget then PK_PROVED else PK_REFUTED
+                                            elif xB.[0] <> 0 && xB.[2] <> 0 && yB.[0] <> 0 && yB.[2] <> 0 && xB.[1] = xB.[3] && yB.[1] = yB.[3] then
+                                                let diff = xB.[1] - yB.[1]
+                                                let adiff = if diff < 0 then 0 - diff else diff
+                                                if adiff > PK_SAFE_LIM then PK_UNSETTLED
+                                                else if adiff * sens <= budget then PK_PROVED else PK_REFUTED
+                                            else PK_UNSETTLED
+                                elif sens = 1 then
+                                    // Symbolic Laplace privacy: verify `abs(x - y) <= eps * scale` via `relEnv`!
+                                    let xh = ccSymKeyHash xN src tok ast ex emptyP emptyA 0 0
+                                    let yh = ccSymKeyHash yN src tok ast ex emptyP emptyA 0 0
+                                    if xh <> 0 && xh = yh then PK_PROVED
+                                    else
+                                        let absH = ccSymAbsDiffHash xh yh
+                                        let eh = ccSymKeyHash epsN src tok ast ex emptyP emptyA 0 0
+                                        let sh = if scaleN >= 0 then ccSymKeyHash scaleN src tok ast ex emptyP emptyA 0 0 else 0
+                                        let rhsH = if scaleN >= 0 then ccSymMulHash eh sh else eh
+                                        if absH <> 0 && rhsH <> 0 && feCheckRelLe relEnv fMeta absH rhsH 0 then
+                                            PK_PROVED
+                                        else PK_UNSETTLED
+                                else PK_UNSETTLED
+
 /// Verify contracts, propagate facts, and discharge obligations across an expression subtree.
 let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int array) (ensCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) (depth: int) : unit =
     if nid < 0 || depth > 48 then ()
@@ -1887,7 +2111,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             while i < bCnt && not splitDone do
                 let sn = ex.[bStart + i]
                 let sk = ast.[sn * 8]
-                let isHdrClause = (sk = NK_REQUIRE || sk = NK_ENSURE || sk = NK_DECREASES) || (ownerIsProve && (sk = NK_LET || sk = NK_PROVE_LET))
+                let isHdrClause = (sk = NK_REQUIRE || sk = NK_ENSURE || sk = NK_DECREASES) || (ownerIsProve && (sk = NK_LET || sk = NK_PROVE_LET || sk = NK_PROVE))
                 if not isHdrClause then inHeader <- false
                 let childDepth = if inHeader && depth = 0 then 0 else depth + 1
                 let lastStmt = (i = bCnt - 1)
@@ -1919,7 +2143,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         while ti < bCnt do
                             let tsn = ex.[bStart + ti]
                             let tsk = ast.[tsn * 8]
-                            let tIsHdr = (tsk = NK_REQUIRE || tsk = NK_ENSURE || tsk = NK_DECREASES) || (ownerIsProve && (tsk = NK_LET || tsk = NK_PROVE_LET))
+                            let tIsHdr = (tsk = NK_REQUIRE || tsk = NK_ENSURE || tsk = NK_DECREASES) || (ownerIsProve && (tsk = NK_LET || tsk = NK_PROVE_LET || tsk = NK_PROVE))
                             if not tIsHdr then tHdr <- false
                             let tDepth = if tHdr && depth = 0 then 0 else depth + 1
                             ccCheckExpr tsn ownerNid (isRetPos && (ti = bCnt - 1)) ensList ensCnt src tok ast ex sym st tEnv tRel tMeta phgHdr phgObs phgCts tDepth
@@ -1940,7 +2164,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         while ei < bCnt do
                             let esn = ex.[bStart + ei]
                             let esk = ast.[esn * 8]
-                            let eIsHdr = (esk = NK_REQUIRE || esk = NK_ENSURE || esk = NK_DECREASES) || (ownerIsProve && (esk = NK_LET || esk = NK_PROVE_LET))
+                            let eIsHdr = (esk = NK_REQUIRE || esk = NK_ENSURE || esk = NK_DECREASES) || (ownerIsProve && (esk = NK_LET || esk = NK_PROVE_LET || esk = NK_PROVE))
                             if not eIsHdr then eHdr <- false
                             let eDepth = if eHdr && depth = 0 then 0 else depth + 1
                             ccCheckExpr esn ownerNid (isRetPos && (ei = bCnt - 1)) ensList ensCnt src tok ast ex sym st eEnv eRel eMeta phgHdr phgObs phgCts eDepth
@@ -2540,6 +2764,47 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         stepV <- egCheckEqual cEg tEg relEnv src tok ast ex sym st fEnv fMeta.[0] fMeta.[2] 0
                     if stepV = PK_PROVED && cEg >= 0 && tEg >= 0 then
                         egUnion relEnv cEg tEg
+                else
+                    // Stage 4: Triangle inequality `abs(A) <= abs(B) + abs(C)` & additive bound monotonicity `X1+X2 <= Y1+Y2`!
+                    if stepV = PK_UNSETTLED then
+                        let dc = fMeta.[2]
+                        let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+                        let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+                        let mutable di = 0
+                        while di < dc do
+                            dH.[di] <- fEnv.[FE_DEF_BASE + di * 2]
+                            dN.[di] <- fEnv.[FE_DEF_BASE + di * 2 + 1]
+                            di <- di + 1
+                        stepV <- pkVerifyTriangleInequality effCur targetN src tok ast ex sym st dH dN dc
+                    if stepV = PK_UNSETTLED then
+                        let sL = ccSymKeyHash effCur src tok ast ex emptyP emptyA 0 0
+                        let sR = ccSymKeyHash targetN src tok ast ex emptyP emptyA 0 0
+                        if sL <> 0 && sR <> 0 && feCheckRelLe relEnv fMeta sL sR 0 then
+                            stepV <- PK_PROVED
+                    if stepV = PK_UNSETTLED && effCur >= 0 && targetN >= 0 &&
+                       ast.[effCur * 8] = NK_BINOP && ast.[effCur * 8 + 1] = TK_PLUS &&
+                       ast.[targetN * 8] = NK_BINOP && ast.[targetN * 8 + 1] = TK_PLUS then
+                        let x1 = ast.[effCur * 8 + 2]
+                        let x2 = ast.[effCur * 8 + 3]
+                        let y1 = ast.[targetN * 8 + 2]
+                        let y2 = ast.[targetN * 8 + 3]
+                        let hx1 = ccSymKeyHash x1 src tok ast ex emptyP emptyA 0 0
+                        let hx2 = ccSymKeyHash x2 src tok ast ex emptyP emptyA 0 0
+                        let hy1 = ccSymKeyHash y1 src tok ast ex emptyP emptyA 0 0
+                        let hy2 = ccSymKeyHash y2 src tok ast ex emptyP emptyA 0 0
+                        let le11 = (hx1 <> 0 && hy1 <> 0 && (hx1 = hy1 || feCheckRelLe relEnv fMeta hx1 hy1 0)) || ccCheckLeHelper x1 y1 false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
+                        let le22 = (hx2 <> 0 && hy2 <> 0 && (hx2 = hy2 || feCheckRelLe relEnv fMeta hx2 hy2 0)) || ccCheckLeHelper x2 y2 false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
+                        if le11 && le22 then
+                            stepV <- PK_PROVED
+                        else
+                            let le12 = (hx1 <> 0 && hy2 <> 0 && (hx1 = hy2 || feCheckRelLe relEnv fMeta hx1 hy2 0)) || ccCheckLeHelper x1 y2 false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
+                            let le21 = (hx2 <> 0 && hy1 <> 0 && (hx2 = hy1 || feCheckRelLe relEnv fMeta hx2 hy1 0)) || ccCheckLeHelper x2 y1 false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
+                            if le12 && le21 then
+                                stepV <- PK_PROVED
+                    if stepV = PK_PROVED && (ccExprHasAbs effCur ast ex 0 || ccExprHasAbs targetN ast ex 0) then
+                        phgHdr.[PHG_T4_PROVED_CNT] <- phgHdr.[PHG_T4_PROVED_CNT] + 1
+                        phgSetT4Flag phgHdr PHG_T4_NO_FASTMATH
+                        st.[ST_T4_FLAGS] <- st.[ST_T4_FLAGS] ||| PHG_T4_NO_FASTMATH
                 pkRecordKernelCert ownerNid (nid + 1) (targetN + 1) CT_THEOREM_APP stepV phgHdr phgCts
                 if stepV = PK_REFUTED then
                     ccReportDiag "CCS8482 [ContractRefuted]: Proof combinator step is statically false" st
@@ -2582,90 +2847,32 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 else
                     ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Trace.alignLoops" st
             elif ck = CK_DIST_DIVERGENCE && aCnt >= 2 then
-                // T4b Probabilistic coupling / differential privacy: `(Distribution.of (m x s), Distribution.of (m y s)) |> Distribution.ensureDivergenceAtMost eps`
+                // T4b Probabilistic coupling / differential privacy (concrete, symbolic & sequential `Distribution.compose`!)
                 let epsN = ex.[aStart]
                 let pairN = ex.[aStart + 1]
                 let mutable dv = PK_UNSETTLED
-                let epsV = evalConstInt epsN src tok ast sym st
-                let epsOk = st.[ST_CONST_EVAL_OK] <> 0
-                if epsOk && epsV < 0 then
-                    dv <- PK_REFUTED
-                elif epsOk && pairN >= 0 && ast.[pairN * 8] = NK_TUPLE && ast.[pairN * 8 + 2] = 2 then
-                    let pStart = ast.[pairN * 8 + 1]
-                    let dA = ex.[pStart]
-                    let dB = ex.[pStart + 1]
-                    if dA >= 0 && dB >= 0 && ast.[dA * 8] = NK_CALL && ast.[dB * 8] = NK_CALL &&
-                       ast.[dA * 8 + 4] = CK_DIST_OF && ast.[dB * 8 + 4] = CK_DIST_OF &&
-                       ast.[dA * 8 + 3] >= 1 && ast.[dB * 8 + 3] >= 1 then
-                        let cA = ex.[ast.[dA * 8 + 2]]
-                        let cB = ex.[ast.[dB * 8 + 2]]
-                        if cA >= 0 && cB >= 0 && ast.[cA * 8] = NK_CALL && ast.[cB * 8] = NK_CALL &&
-                           ast.[cA * 8 + 4] = CK_USER && ast.[cB * 8 + 4] = CK_USER &&
-                           ast.[cA * 8 + 5] = ast.[cB * 8 + 5] && ast.[cA * 8 + 3] = ast.[cB * 8 + 3] && ast.[cA * 8 + 3] >= 1 then
-                            let ac = ast.[cA * 8 + 3]
-                            let xN = ex.[ast.[cA * 8 + 2]]
-                            let yN = ex.[ast.[cB * 8 + 2]]
-                            let mutable scale = 1
-                            let mutable scaleOk = true
-                            if ac >= 2 then
-                                let sA = evalConstInt ex.[ast.[cA * 8 + 2] + 1] src tok ast sym st
-                                let okA = st.[ST_CONST_EVAL_OK] <> 0
-                                let sB = evalConstInt ex.[ast.[cB * 8 + 2] + 1] src tok ast sym st
-                                let okB = st.[ST_CONST_EVAL_OK] <> 0
-                                if okA && okB && sA = sB then scale <- sA
-                                else scaleOk <- false
-                            let mutable extraArgsOk = true
-                            let mutable extraRefuted = false
-                            let mutable pi = 2
-                            while pi < ac do
-                                let eaA = ex.[ast.[cA * 8 + 2] + pi]
-                                let eaB = ex.[ast.[cB * 8 + 2] + pi]
-                                if not (pkArgsIdentical eaA eaB src tok ast 0) then
-                                    extraArgsOk <- false
-                                    let va = evalConstInt eaA src tok ast sym st
-                                    let oka = st.[ST_CONST_EVAL_OK] <> 0
-                                    let vb = evalConstInt eaB src tok ast sym st
-                                    let okb = st.[ST_CONST_EVAL_OK] <> 0
-                                    if oka && okb && va <> vb then extraRefuted <- true
-                                pi <- pi + 1
-                            if extraRefuted then dv <- PK_REFUTED
-                            elif not extraArgsOk || not scaleOk then dv <- PK_UNSETTLED
-                            elif scale <= 0 then dv <- PK_REFUTED
-                            elif epsV > PK_SAFE_LIM || scale > PK_SAFE_LIM then dv <- PK_UNSETTLED
-                            else
-                                // Verify mechanism's exact linear input sensitivity `sens = |d(body)/d(x)|`!
-                                let sensOut : int array = Array.zeroCreate 2
-                                pkExtractLinearSensitivity ast.[cA * 8 + 5] src tok ast ex sym st sensOut
-                                if sensOut.[0] = 0 then
-                                    dv <- PK_UNSETTLED
-                                elif sensOut.[1] = 0 then
-                                    dv <- PK_PROVED
-                                elif sensOut.[1] > PK_SAFE_LIM then
-                                    dv <- PK_UNSETTLED
-                                else
-                                    let sens = sensOut.[1]
-                                    let budget = epsV * scale
-                                    let maxInDelta = budget / sens
-                                    let xh = ccKeyHash xN src tok ast emptyP emptyA 0 0
-                                    let yh = ccKeyHash yN src tok ast emptyP emptyA 0 0
-                                    if xh <> 0 && yh <> 0 && feCheckRelLe relEnv fMeta xh yh maxInDelta && feCheckRelLe relEnv fMeta yh xh maxInDelta then
-                                        dv <- PK_PROVED
-                                    else
-                                        // Check exact linear difference `sens * |x - y| <= epsV * scale`
-                                        let xB : int array = Array.zeroCreate 8
-                                        let yB : int array = Array.zeroCreate 8
-                                        ccEvalArith xN src tok ast fEnv fMeta emptyP emptyA 0 xB 0
-                                        ccEvalArith yN src tok ast fEnv fMeta emptyP emptyA 0 yB 0
-                                        if xB.[5] <> 0 && xB.[5] = yB.[5] then
-                                            let diff = xB.[6] - yB.[6]
-                                            let adiff = if diff < 0 then 0 - diff else diff
-                                            if adiff > PK_SAFE_LIM then dv <- PK_UNSETTLED
-                                            else dv <- if adiff * sens <= budget then PK_PROVED else PK_REFUTED
-                                        elif xB.[0] <> 0 && xB.[2] <> 0 && yB.[0] <> 0 && yB.[2] <> 0 && xB.[1] = xB.[3] && yB.[1] = yB.[3] then
-                                            let diff = xB.[1] - yB.[1]
-                                            let adiff = if diff < 0 then 0 - diff else diff
-                                            if adiff > PK_SAFE_LIM then dv <- PK_UNSETTLED
-                                            else dv <- if adiff * sens <= budget then PK_PROVED else PK_REFUTED
+                if pairN >= 0 && ast.[pairN * 8] = NK_CALL && ast.[pairN * 8 + 4] = CK_DIST_COMPOSE && ast.[pairN * 8 + 3] >= 2 then
+                    let d1N = ex.[ast.[pairN * 8 + 2]]
+                    let d2N = ex.[ast.[pairN * 8 + 2] + 1]
+                    // Reject correlated noise reuse (identical distribution binding passed to both slots!)
+                    if pkArgsIdentical d1N d2N src tok ast 0 then
+                        dv <- PK_REFUTED
+                    elif epsN >= 0 && ast.[epsN * 8] = NK_BINOP && ast.[epsN * 8 + 1] = TK_PLUS then
+                        let e1N = ast.[epsN * 8 + 2]
+                        let e2N = ast.[epsN * 8 + 3]
+                        let v1a = ccVerifySingleDistPair d1N e1N src tok ast ex sym st fEnv relEnv fMeta
+                        let v2a = ccVerifySingleDistPair d2N e2N src tok ast ex sym st fEnv relEnv fMeta
+                        if v1a = PK_PROVED && v2a = PK_PROVED then
+                            dv <- PK_PROVED
+                        elif v1a = PK_REFUTED || v2a = PK_REFUTED then
+                            dv <- PK_REFUTED
+                        else
+                            let v1b = ccVerifySingleDistPair d1N e2N src tok ast ex sym st fEnv relEnv fMeta
+                            let v2b = ccVerifySingleDistPair d2N e1N src tok ast ex sym st fEnv relEnv fMeta
+                            if v1b = PK_PROVED && v2b = PK_PROVED then dv <- PK_PROVED
+                            elif v1b = PK_REFUTED || v2b = PK_REFUTED then dv <- PK_REFUTED
+                else
+                    dv <- ccVerifySingleDistPair pairN epsN src tok ast ex sym st fEnv relEnv fMeta
                 let ds = if dv = PK_PROVED then CT_DS_PRODUCT elif dv = PK_REFUTED then CT_DS_REFUTED else CT_DS_UNSETTLED
                 let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (epsN + 1) (-1) CT_DIST_BOUND ds 0 (-1)
                 if dv = PK_PROVED then
