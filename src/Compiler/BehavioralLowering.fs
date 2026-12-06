@@ -853,6 +853,12 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
         // 5f'''. 2-bit access-kind lattice (deep ReadOnly projection, WriteOnly, conversions) & memory-region lifetime discharge
         AccessAndRegionChecker.check ws arenas platform rev
 
+        // 5f''''. Stage 1: Boyland fractional permissions (`use`/`use!` + `and!`, QF_LRA) & three-lane (`DCont`/`Tensor`/`Inet`) classification
+        FractionalAndLaneChecker.check ws arenas rev
+
+        // 5f'''''. Stage 2: Compact-closed `Neg<'A>` & value-indexed `Frac<'A>` linearity, snake cancellation & rounding guard
+        NegativeFractionalChecker.check ws arenas rev
+
         // 5g. Proved 4-state lifetime/invalidation typestate checker & Tier-1/2 C ABI width coverage
         BoundaryChecker.check ws arenas platform rev refineFromEnclosingGuards
 

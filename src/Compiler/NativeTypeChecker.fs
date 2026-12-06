@@ -425,6 +425,7 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Mbs"B then PhgIntrinsicModule.Mbs
         elif spanEq s "Nss"B then PhgIntrinsicModule.Nss
         elif spanEq s "Gpu"B then PhgIntrinsicModule.Gpu
+        elif spanEq s "Neg"B then PhgIntrinsicModule.Neg
         else 0uy
     | 4 ->
         if spanEq s "Math"B then PhgIntrinsicModule.Math
@@ -434,6 +435,7 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "List"B then PhgIntrinsicModule.List
         elif spanEq s "View"B then PhgIntrinsicModule.View
         elif spanEq s "Memo"B then PhgIntrinsicModule.Reactive
+        elif spanEq s "Frac"B then PhgIntrinsicModule.Frac
         else 0uy
     | 5 ->
         if spanEq s "Array"B then PhgIntrinsicModule.Array
@@ -1265,6 +1267,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         elif spanEq headSpan "Observable"B then ts.MakeUnary(PhgTypeKind.Observable, arg0, 0)
                         elif spanEq headSpan "ActorRef"B then ts.MakeUnary(PhgTypeKind.ActorRef, arg0, 0)
                         elif spanEq headSpan "ReplyChannel"B then ts.MakeUnary(PhgTypeKind.ReplyChannel, arg0, 0)
+                        elif spanEq headSpan "Neg"B then ts.MakeUnary(PhgTypeKind.Neg, arg0, 0)
+                        elif spanEq headSpan "Frac"B then ts.MakeUnary(PhgTypeKind.Frac, arg0, 0)
                         elif spanEq headSpan "Multivector"B then
                             // `Multivector<'A, 'P>`: resolve algebra ID & parity measure (`1`=0, `parity`=dimId, `_`=-1)
                             let rAlg = ts.Find(arg0)
@@ -2828,6 +2832,28 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             else ts.FreshVar(curLevel)
         | PhgIntrinsicModule.Ariel ->
             ts.MakeFun(PrimType.Unit, PrimType.Unit)
+        | PhgIntrinsicModule.Neg ->
+            let a0 = ts.FreshVar(curLevel)
+            let b0 = ts.FreshVar(curLevel)
+            let negA = ts.MakeUnary(PhgTypeKind.Neg, a0, 0)
+            let negB = ts.MakeUnary(PhgTypeKind.Neg, b0, 0)
+            if spanEq memSpan "eta"B then
+                let pairBuf = [| a0; negA |]
+                ts.MakeFun(PrimType.Unit, ts.MakeTuple(ReadOnlySpan<int>(pairBuf)))
+            elif spanEq memSpan "eps"B then
+                ts.MakeFun(a0, ts.MakeFun(negA, PrimType.Unit))
+            elif spanEq memSpan "adjoint"B then
+                ts.MakeFun(ts.MakeFun(a0, b0), ts.MakeFun(negB, negA))
+            else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Frac ->
+            let a0 = ts.FreshVar(curLevel)
+            let fracA = ts.MakeUnary(PhgTypeKind.Frac, a0, 0)
+            if spanEq memSpan "alloc"B then
+                let pairBuf = [| a0; fracA |]
+                ts.MakeFun(a0, ts.MakeTuple(ReadOnlySpan<int>(pairBuf)))
+            elif spanEq memSpan "discharge"B then
+                ts.MakeFun(a0, ts.MakeFun(fracA, ts.MakeResult(PrimType.Unit, PrimType.Int)))
+            else ts.FreshVar(curLevel)
         | _ -> ts.FreshVar(curLevel)
 
     [<MethodImpl(MethodImplOptions.NoInlining)>]
@@ -2928,7 +2954,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             elif spanEq memSpan "write8"B || spanEq memSpan "write16"B || spanEq memSpan "write32"B then
                 ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit))
             else ts.FreshVar(curLevel)
-        elif intrinsicModId >= PhgIntrinsicModule.Js && intrinsicModId <= PhgIntrinsicModule.Ariel && nRight >= 2 then
+        elif intrinsicModId >= PhgIntrinsicModule.Js && intrinsicModId <= PhgIntrinsicModule.Frac && nRight >= 2 then
             this.TypePhase4Intrinsic(intrinsicModId, curExtra.[nLeft + nRight - 1])
         elif intrinsicModId = PhgIntrinsicModule.Reactive && nRight >= 2 then
             let mSpan = this.TokSpan(curExtra.[nLeft + nRight - 2])
