@@ -1049,8 +1049,6 @@ let promoteOctetArrays (src: int array) (tok: int array) (ast: int array) (ex: i
 // functions without compacting or shifting any `sym` or `phgNodes` index.
 // =========================================================================
 
-let [<Literal>] FN_FLAG_UNREACHABLE = 64
-
 // Live Clef proof guards for bitset reachability & soft-delete preservation (zero runtime MLIR ops).
 prove reach_bitset_set_preserves_bit =
     ensure (for b in 0 .. 15 -> (((0 ||| (1 <<< b)) &&& (1 <<< b)) <> 0))
@@ -1200,6 +1198,170 @@ let markReachableFunctions (ast: int array) (ex: int array) (sym: int array) (st
                 sym.[fo + 6] <- sym.[fo + 6] ||| FN_FLAG_UNREACHABLE
             fi2 <- fi2 + 1
 
+// =========================================================================
+// JSIR Boundary-Grade Coeffect Enforcement (`CCS8090`, `spec/javascript-boundary.md §3.3, §8`)
+// Grade 0 = pure Clef interior; Grade >= 1 = transitively touches `[<JsExtern>]` host boundary.
+// Any `[<GradeZero>]` function reaching Grade >= 1 fails closed with `CCS8090`.
+// =========================================================================
+
+// Live Clef proof guards for boundary-grade monotonicity and grade-0 closure (zero runtime MLIR ops).
+prove boundary_grade_zero_closed_under_pure_calls =
+    ensure (for gCaller in 0 .. 1 -> (for gCallee in 0 .. 1 -> (not (gCaller = 0 && gCallee = 0)) || (gCaller ||| gCallee) = 0))
+
+prove boundary_grade_monotone_propagation =
+    ensure (for gCaller in 0 .. 1 -> (for gCallee in 0 .. 1 -> (not (gCallee = 1)) || (gCaller ||| gCallee) = 1))
+
+prove boundary_grade_flag_bits_preserved =
+    ensure ((FN_FLAG_GRADE_ZERO &&& FN_FLAG_JS_EXTERN) = 0 && (FN_FLAG_GRADE_ZERO &&& FN_FLAG_UNREACHABLE) = 0)
+
+let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: int array) (fnGrade: int array) (depth: int) : bool =
+    if nid < 0 || depth > 96 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_VAR then
+            let vk = ast.[o + 4]
+            if vk = 3 || vk = 6 then
+                let cfi = ast.[o + 5]
+                cfi >= 0 && cfi < fnCnt && fnGrade.[cfi] <> 0
+            else false
+        elif k = NK_FIELD then
+            if ast.[o + 4] = 2 then
+                let cfi = ast.[o + 5]
+                cfi >= 0 && cfi < fnCnt && fnGrade.[cfi] <> 0
+            else
+                gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_LAMBDA then
+            let lfi = ast.[o + 5]
+            lfi >= 0 && lfi < fnCnt && fnGrade.[lfi] <> 0
+        elif k = NK_CALL then
+            let ck = ast.[o + 4]
+            let mutable hit = false
+            if ck = CK_USER || ck = CK_FN_LAMBDA then
+                let cfi = ast.[o + 5]
+                if cfi >= 0 && cfi < fnCnt && fnGrade.[cfi] <> 0 then hit <- true
+            elif ck = CK_FN_INDIRECT then
+                if gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1) then hit <- true
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < aCnt && not hit do
+                if gradeExprTouchesBoundary ex.[aStart + ai] fnCnt ast ex fnGrade (depth + 1) then hit <- true
+                ai <- ai + 1
+            hit
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable hit = false
+            let mutable bi = 0
+            while bi < bCnt && not hit do
+                if gradeExprTouchesBoundary ex.[bStart + bi] fnCnt ast ex fnGrade (depth + 1) then hit <- true
+                bi <- bi + 1
+            hit
+        elif k = NK_LET then
+            gradeExprTouchesBoundary ast.[o + 4] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_LET_TUP then
+            gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_ASSIGN_VAR then
+            gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_ASSIGN_IDX then
+            gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_ASSIGN_FIELD then
+            gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_INDEX then
+            gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_LENGTH then
+            gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_UNARY then
+            gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_BINOP then
+            gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_IF then
+            gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+            || (ast.[o + 3] >= 0 && gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1))
+        elif k = NK_WHILE then
+            gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_FOR then
+            gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
+            || gradeExprTouchesBoundary ast.[o + 5] fnCnt ast ex fnGrade (depth + 1)
+        elif k = NK_MATCH then
+            let mutable hit = gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < aCnt && not hit do
+                let arm = ex.[aStart + ai]
+                if ast.[arm * 8 + 2] >= 0 && gradeExprTouchesBoundary ast.[arm * 8 + 2] fnCnt ast ex fnGrade (depth + 1) then hit <- true
+                if not hit && gradeExprTouchesBoundary ast.[arm * 8 + 3] fnCnt ast ex fnGrade (depth + 1) then hit <- true
+                ai <- ai + 1
+            hit
+        elif k = NK_RECORD then
+            let mutable hit = ast.[o + 1] >= 0 && gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let mutable fi2 = 0
+            while fi2 < fCnt && not hit do
+                if gradeExprTouchesBoundary ex.[fStart + fi2 * 2 + 1] fnCnt ast ex fnGrade (depth + 1) then hit <- true
+                fi2 <- fi2 + 1
+            hit
+        elif k = NK_TUPLE || k = NK_ARR_LIT then
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable hit = false
+            let mutable ei = 0
+            while ei < eCnt && not hit do
+                if gradeExprTouchesBoundary ex.[eStart + ei] fnCnt ast ex fnGrade (depth + 1) then hit <- true
+                ei <- ei + 1
+            hit
+        else false
+
+/// Enforce transitive boundary-grade coeffects (`CCS8090`) across all functions.
+let checkBoundaryGrades (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let fnCnt = st.[ST_FN_CNT]
+    if fnCnt > 0 then
+        let fnGrade : int array = Array.zeroCreate fnCnt
+        let mutable anyJs = false
+        let mutable fi = 0
+        while fi < fnCnt do
+            let flags = sym.[SYM_FN_BASE + fi * 8 + 6]
+            if (flags &&& FN_FLAG_JS_EXTERN) <> 0 then
+                fnGrade.[fi] <- 1
+                anyJs <- true
+            fi <- fi + 1
+        if anyJs then
+            let mutable changed = true
+            let mutable iter = 0
+            while changed && iter <= fnCnt do
+                changed <- false
+                iter <- iter + 1
+                let mutable i = 0
+                while i < fnCnt do
+                    if fnGrade.[i] = 0 then
+                        let fo = SYM_FN_BASE + i * 8
+                        let flags = sym.[fo + 6]
+                        let dn = sym.[fo + 2]
+                        if (flags &&& FN_FLAG_EXTERN) = 0 && (flags &&& FN_FLAG_ERASED) = 0 && dn >= 0 then
+                            let isLam = (flags >>> 3) &&& 1
+                            let bodyN = if isLam <> 0 then ast.[dn * 8 + 3] else ast.[dn * 8 + 5]
+                            if gradeExprTouchesBoundary bodyN fnCnt ast ex fnGrade 0 then
+                                fnGrade.[i] <- 1
+                                changed <- true
+                    i <- i + 1
+            let mutable j = 0
+            while j < fnCnt do
+                let flags = sym.[SYM_FN_BASE + j * 8 + 6]
+                if (flags &&& FN_FLAG_GRADE_ZERO) <> 0 && fnGrade.[j] <> 0 then
+                    reportOblDiag "CCS8090 [BoundaryGradeViolation]: [<GradeZero>] function transitively reaches JS host boundary" st
+                j <- j + 1
+
 /// Run Pure-NTU AccessLattice, Neg/Frac linear/fractional analysis, and NTU Width Inference across all functions.
 let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) : unit =
     let fnCnt = st.[ST_FN_CNT]
@@ -1319,6 +1481,7 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
     if st.[ST_ERR_CNT] = 0 then
         promoteOctetArrays src tok ast ex sym st phgNodes
         markReachableFunctions ast ex sym st
+        checkBoundaryGrades ast ex sym st
 
 // Localized Rocq proofs for MemoryRegions (`theories/Semantics/MemoryRegions.v`; zero runtime MLIR ops).
 // Rocq: Semantics.MemoryRegions.flash_write_rejected [DIRECT]

@@ -1093,6 +1093,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                 let mutable isEntry = 0
                 let mutable isReadOnly = 0
                 let mutable isMeasure = 0
+                let mutable isGradeZero = 0
+                let mutable isJsExtern = 0
                 let mutable externRetAbi = ABI_I64
                 let mutable cSymTok = -1
                 while curKind tok st = TK_LATTR do
@@ -1104,6 +1106,18 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         isReadOnly <- 1
                     elif tokEqLit src tok atok "Measure" then
                         isMeasure <- 1
+                    elif tokEqLit src tok atok "GradeZero" then
+                        isGradeZero <- 1
+                    elif tokEqLit src tok atok "JsExtern" then
+                        isExtern <- 1
+                        isJsExtern <- 1
+                        if curKind tok st = TK_LPAREN then
+                            let _ = advance tok st
+                            if curKind tok st = TK_STR then
+                                cSymTok <- advance tok st
+                            while curKind tok st <> TK_RPAREN && curKind tok st <> TK_EOF do
+                                let _ = advance tok st
+                            let _ = expect tok st TK_RPAREN
                     elif tokEqLit src tok atok "FidelityExtern" then
                         isExtern <- 1
                         if curKind tok st = TK_LPAREN then
@@ -1155,7 +1169,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                     if curKind tok st = TK_EQ then
                         let cp = st.[ST_POS]
                         recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_EXTERN st
-                    let flags = 1 ||| (isEntry <<< 1) ||| (externRetAbi <<< 8)
+                    let flags = 1 ||| (isEntry <<< 1) ||| (externRetAbi <<< 8) ||| (if isGradeZero <> 0 then FN_FLAG_GRADE_ZERO else 0) ||| (if isJsExtern <> 0 then FN_FLAG_JS_EXTERN else 0)
                     let d = allocAst ast st NK_DECL_FN nameTok pStart pCnt retTyNode cSymTok
                     ast.[d * 8 + 7] <- flags
                     pushStk stk st d
@@ -1232,7 +1246,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                             retTyNode <- parseType src tok ast ex stk st
                         let _ = expect tok st TK_EQ
                         let bodyNode = parseRec 0 (letCol + 1) 0 src tok ast ex stk st
-                        let flags = (isEntry <<< 1) ||| (isRec <<< 2) ||| (if isReadOnly <> 0 then 128 else 0) ||| (externRetAbi <<< 8)
+                        let flags = (isEntry <<< 1) ||| (isRec <<< 2) ||| (if isReadOnly <> 0 then 128 else 0) ||| (externRetAbi <<< 8) ||| (if isGradeZero <> 0 then FN_FLAG_GRADE_ZERO else 0) ||| (if isJsExtern <> 0 then FN_FLAG_JS_EXTERN else 0)
                         let d = allocAst ast st NK_DECL_FN nameTok pStart pCnt retTyNode bodyNode
                         ast.[d * 8 + 7] <- flags
                         pushStk stk st d
