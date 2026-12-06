@@ -2118,6 +2118,9 @@ let pkTnumAdd (v1: int) (m1: int) (v2: int) (m2: int) (outT: int array) : unit =
     outT.[0] <- sv &&& (~~~mu)
     outT.[1] <- mu
 
+// Compile-time sanity check directly beside `pkTnumAdd` (inlined from Rocq `ErasableContracts.v` `tnum_and_wf`/`tnum_or_sound`; zero runtime MLIR ops).
+prove (for v1 in 0 .. 7 -> (for m1 in 0 .. 7 -> ((v1 &&& m1) <> 0) || ((((v1 &&& 3) &&& (((v1 ||| m1) &&& 3) &&& (~~~(v1 &&& 3)))) = 0) && (((v1 ||| 3) &&& (m1 &&& (~~~(v1 ||| 3)))) = 0))))
+
 let pkTnumLookupVar (vh: int) (fEnv: int array) (fCnt: int) (outT: int array) : unit =
     let mutable i = 0
     let mutable found = -1

@@ -34,8 +34,12 @@ prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (for c in 0 .. 3 -> (not ((a &&& b
 let accProjectPerm (outer: int) (inner: int) : int =
     outer &&& inner
 
-// Compile-time sanity check directly beside `accProjectPerm` (inlined from Rocq `AccessLattice.v`; zero runtime MLIR ops).
+// Compile-time sanity check & symbolic theorem directly beside `accProjectPerm` (inlined from Rocq `AccessLattice.v`; calls actual `accProjectPerm`, zero runtime MLIR ops).
 prove (for inner in 0 .. 3 -> ((ACC_READONLY &&& inner) &&& ACC_WRITEONLY) = 0)
+prove accProjectPermReadOnlyBlocksWrite (inner: int) =
+    require (0 <= inner && inner <= 3)
+    ensure ((accProjectPerm ACC_READONLY inner &&& ACC_WRITEONLY) = 0)
+    ()
 
 let accParamMask (attrFlags: int) : int =
     if (attrFlags &&& 4) <> 0 then ACC_READONLY
