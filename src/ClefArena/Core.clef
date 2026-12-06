@@ -59,6 +59,9 @@ let [<Literal>] ST_PARSE_ERR_OFF = 51
 let [<Literal>] ST_PARSE_ERR_LEN = 52
 let [<Literal>] ST_PARSE_ERR_CODE = 53
 let [<Literal>] ST_DIAG_CNT = 54
+let [<Literal>] ST_MEAS_CNT = 55
+let [<Literal>] ST_DIM_CNT = 56
+let [<Literal>] ST_USE_FMT_FLOAT = 57
 
 // Symbol table base offsets inside `sym: int array` (size 524288)
 let [<Literal>] SYM_CONST_BASE = 0
@@ -92,6 +95,14 @@ let [<Literal>] SYM_HASH_DIRTY = 335872
 // Structured diagnostics table inside `sym` (stride 4: off, len, codeId, aux; cap 256 -> 340000..341023)
 let [<Literal>] SYM_DIAG_BASE = 340000
 let [<Literal>] SYM_DIAG_CAP = 256
+// Units-of-Measure & Dimension Vector tables inside `sym`
+// Measure decls (stride 4: nameOff, nameLen, dimId, isBase; cap 64 -> 342000..342255)
+let [<Literal>] SYM_MEAS_BASE = 342000
+let [<Literal>] SYM_MEAS_CAP = 64
+// Canonical interned dimension vectors (stride 16: exp[0..15]; cap 256 -> 343000..347095; dimId 0 = dimensionless)
+let [<Literal>] SYM_DIM_BASE = 343000
+let [<Literal>] SYM_DIM_CAP = 256
+let [<Literal>] SYM_DIM_STRIDE = 16
 
 // Diagnostic code/message IDs
 let [<Literal>] DIAG_SYNTAX_CHAR = 1
@@ -118,6 +129,8 @@ let [<Literal>] DIAG_OPAQUE_TYPE = 24
 let [<Literal>] DIAG_CONTRACT_PURE = 25
 let [<Literal>] DIAG_CONTRACT_RUNTIME = 26
 let [<Literal>] DIAG_BAD_LENGTH = 27
+let [<Literal>] DIAG_WIDTH_NAMED_TYPE = 28
+let [<Literal>] DIAG_UNIT_MISMATCH = 29
 
 // Token kinds
 let [<Literal>] TK_EOF = 0
@@ -199,6 +212,8 @@ let [<Literal>] TK_CHECK = 78
 let [<Literal>] TK_INVARIANT = 79
 let [<Literal>] TK_DECREASES = 80
 let [<Literal>] TK_DOTDOT = 81
+let [<Literal>] TK_FLOAT = 82
+let [<Literal>] TK_CARET = 83
 
 // Type tags (pure NTU)
 let [<Literal>] TY_UNKNOWN = 0
@@ -218,6 +233,10 @@ let [<Literal>] TY_OPT_BASE = 4000
 let [<Literal>] TY_RES_BASE = 5000
 let [<Literal>] TY_FN_BASE = 6000
 let [<Literal>] TY_TVAR_BASE = 7000
+let [<Literal>] TY_FLOAT_DIM_BASE = 8000
+let [<Literal>] TY_FLOAT = 8000
+let [<Literal>] TY_FLOAT_DIM_MAX = 8999
+prove (TY_FLOAT = TY_FLOAT_DIM_BASE && TY_FLOAT_DIM_BASE > TY_TVAR_BASE && SYM_DIM_BASE + SYM_DIM_CAP * SYM_DIM_STRIDE < 524288)
 
 // Extern return ABI tags
 let [<Literal>] ABI_I32 = 1
@@ -262,6 +281,8 @@ let [<Literal>] NK_LAMBDA = 33
 let [<Literal>] NK_FOR = 34
 let [<Literal>] NK_ARR_LIT = 35
 let [<Literal>] NK_ASSIGN_FIELD = 36
+let [<Literal>] NK_FLOAT = 37
+let [<Literal>] NK_DECL_MEASURE = 38
 
 // RFC 0004 Erasable Contract AST nodes
 let [<Literal>] NK_REQUIRE = 70
@@ -349,6 +370,16 @@ let [<Literal>] CK_SIMD_OR4 = 59
 let [<Literal>] CK_SIMD_AND4 = 60
 let [<Literal>] CK_BITS_SELECT = 61
 let [<Literal>] CK_DIST_COMPOSE = 62
+let [<Literal>] CK_FMT_FLOAT = 63
+let [<Literal>] CK_FLOAT_CONV = 64
+let [<Literal>] CK_FLOAT_FLOOR = 65
+let [<Literal>] CK_FLOAT_CEIL = 66
+let [<Literal>] CK_FLOAT_ROUND = 67
+let [<Literal>] CK_FLOAT_TRUNC = 68
+let [<Literal>] CK_MIN = 69
+let [<Literal>] CK_MAX = 70
+let [<Literal>] CK_SIGN = 71
+let [<Literal>] CK_CLAMP = 72
 
 // =========================================================================
 // 3. Pure Octet Comparisons, Text Buffers, Arena, Stack & Output Helpers (Zone A)

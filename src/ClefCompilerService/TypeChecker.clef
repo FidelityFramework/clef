@@ -452,6 +452,167 @@ let internFnSig (sym: int array) (st: int array) (pCnt: int) (retTy: int) (p0: i
         st.[ST_FNSIG_CNT] <- cnt + 1
         TY_FN_BASE + cnt
 
+// =========================================================================
+// Pure-NTU IEEE-754 Float, Units-of-Measure Dimension Algebra & CCS8706 Gate
+// =========================================================================
+
+// Live Clef proof guards for Units-of-Measure Abelian group laws & disjoint tags (zero runtime MLIR ops).
+prove uom_dim_add_comm =
+    ensure (for a in -4 .. 4 -> (for b in -4 .. 4 -> (a + b) = (b + a)))
+
+prove uom_dim_cancel_inverse =
+    ensure (for a in -4 .. 4 -> (for b in -4 .. 4 -> ((a + b) - b) = a))
+
+prove uom_float_tag_range_valid =
+    ensure (TY_FLOAT = TY_FLOAT_DIM_BASE && TY_FLOAT_DIM_BASE + SYM_DIM_CAP <= TY_FLOAT_DIM_MAX)
+
+let isFloatTy (t: int) : bool =
+    t >= TY_FLOAT_DIM_BASE && t <= TY_FLOAT_DIM_MAX
+
+let isWidthNamedType (src: int array) (tok: int array) (nt: int) : bool =
+    tokEqLit src tok nt "int8" || tokEqLit src tok nt "uint8"
+    || tokEqLit src tok nt "int16" || tokEqLit src tok nt "uint16"
+    || tokEqLit src tok nt "int32" || tokEqLit src tok nt "uint32"
+    || tokEqLit src tok nt "int64" || tokEqLit src tok nt "uint64"
+    || tokEqLit src tok nt "byte" || tokEqLit src tok nt "sbyte"
+    || tokEqLit src tok nt "float32" || tokEqLit src tok nt "float64"
+    || tokEqLit src tok nt "single" || tokEqLit src tok nt "double"
+
+let internDimVec (vec: int array) (sym: int array) (st: int array) : int =
+    let mutable allZero = true
+    let mutable z = 0
+    while z < SYM_DIM_STRIDE do
+        if vec.[z] <> 0 then allZero <- false
+        z <- z + 1
+    if allZero then 0
+    else
+        let cnt = st.[ST_DIM_CNT]
+        let mutable found = -1
+        let mutable di = 1
+        while di <= cnt && found < 0 do
+            let baseOff = SYM_DIM_BASE + di * SYM_DIM_STRIDE
+            let mutable eq = true
+            let mutable j = 0
+            while j < SYM_DIM_STRIDE && eq do
+                if sym.[baseOff + j] <> vec.[j] then eq <- false
+                j <- j + 1
+            if eq then found <- di
+            di <- di + 1
+        if found >= 0 then found
+        elif cnt + 1 < SYM_DIM_CAP then
+            let nid = cnt + 1
+            st.[ST_DIM_CNT] <- nid
+            let baseOff = SYM_DIM_BASE + nid * SYM_DIM_STRIDE
+            let mutable j = 0
+            while j < SYM_DIM_STRIDE do
+                sym.[baseOff + j] <- vec.[j]
+                j <- j + 1
+            nid
+        else 0
+
+let findMeasure (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let cnt = st.[ST_MEAS_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        let mo = SYM_MEAS_BASE + i * 4
+        if bytesEq src sym.[mo] sym.[mo + 1] src ns nl then found <- i
+        i <- i + 1
+    found
+
+/// Evaluate a raw measure token slice `[mStart .. mStart + mCnt)` into a canonical `dimId` (`0` = dimensionless, `-2` = measure variable `'u`).
+let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: int array) (sym: int array) (st: int array) : int =
+    let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+    let mutable hasVar = false
+    let mutable sign = 1
+    let mutable i = 0
+    while i < mCnt do
+        let ti = mStart + i
+        let tk = tokKind tok ti
+        if tk = TK_SLASH then
+            sign <- -1
+            i <- i + 1
+        elif tk = TK_STAR || tk = TK_LPAREN || tk = TK_RPAREN then
+            i <- i + 1
+        elif tk = TK_INT && tokEqLit src tok ti "1" then
+            i <- i + 1
+        elif tk = TK_IDENT then
+            let ns = tokStart tok ti
+            let nl = tokLen tok ti
+            if nl >= 2 && src.[ns] = 39 then
+                hasVar <- true
+                i <- i + 1
+            else
+                let mutable expV = 1
+                if i + 1 < mCnt && tokKind tok (mStart + i + 1) = TK_CARET then
+                    i <- i + 2
+                    let mutable expSign = 1
+                    if i < mCnt && tokKind tok (mStart + i) = TK_MINUS then
+                        expSign <- -1
+                        i <- i + 1
+                    if i < mCnt && tokKind tok (mStart + i) = TK_INT then
+                        let et = mStart + i
+                        expV <- expSign * parseIntVal src tok et
+                        i <- i + 1
+                else
+                    i <- i + 1
+                let mi = findMeasure src sym st ns nl
+                if mi >= 0 then
+                    let mDim = sym.[SYM_MEAS_BASE + mi * 4 + 2]
+                    if mDim > 0 then
+                        let dOff = SYM_DIM_BASE + mDim * SYM_DIM_STRIDE
+                        let mult = sign * expV
+                        let mutable j = 0
+                        while j < SYM_DIM_STRIDE do
+                            vec.[j] <- vec.[j] + sym.[dOff + j] * mult
+                            j <- j + 1
+        else
+            i <- i + 1
+    if hasVar then -2
+    else internDimVec vec sym st
+
+let combineFloatDim (t1: int) (t2: int) (sign: int) (sym: int array) (st: int array) : int =
+    let d1 = t1 - TY_FLOAT_DIM_BASE
+    let d2 = t2 - TY_FLOAT_DIM_BASE
+    let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+    let o1 = SYM_DIM_BASE + d1 * SYM_DIM_STRIDE
+    let o2 = SYM_DIM_BASE + d2 * SYM_DIM_STRIDE
+    let mutable j = 0
+    while j < SYM_DIM_STRIDE do
+        let v1 = if d1 > 0 then sym.[o1 + j] else 0
+        let v2 = if d2 > 0 then sym.[o2 + j] else 0
+        vec.[j] <- v1 + sign * v2
+        j <- j + 1
+    TY_FLOAT_DIM_BASE + internDimVec vec sym st
+
+let registerMeasureDecls (dStart: int) (dCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let mutable baseIdx = 0
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        if dn >= 0 && ast.[dn * 8] = NK_DECL_MEASURE then
+            let nt = ast.[dn * 8 + 1]
+            let mStart = ast.[dn * 8 + 2]
+            let mCnt = ast.[dn * 8 + 3]
+            let cnt = st.[ST_MEAS_CNT]
+            if cnt < SYM_MEAS_CAP then
+                let dimId =
+                    if mCnt > 0 then
+                        evalMeasureSpan mStart mCnt src tok sym st
+                    else
+                        let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+                        if baseIdx < SYM_DIM_STRIDE then
+                            vec.[baseIdx] <- 1
+                            baseIdx <- baseIdx + 1
+                        internDimVec vec sym st
+                let mo = SYM_MEAS_BASE + cnt * 4
+                sym.[mo] <- tokStart tok nt
+                sym.[mo + 1] <- tokLen tok nt
+                sym.[mo + 2] <- if dimId >= 0 then dimId else 0
+                sym.[mo + 3] <- if mCnt = 0 then 1 else 0
+                st.[ST_MEAS_CNT] <- cnt + 1
+        i <- i + 1
+
 let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
     if tnid < 0 then
         if tnid = -2 then TY_UNIT
@@ -468,10 +629,19 @@ let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int 
             elif tokEqLit src tok nt "unit" then TY_UNIT
             elif tokEqLit src tok nt "char" then TY_CHAR
             elif tokEqLit src tok nt "string" then TY_STR
-            elif tokEqLit src tok nt "Option" && aCnt >= 1 then
+            elif tokEqLit src tok nt "float" then
+                if ast.[o + 4] = 1 && aCnt > 0 then
+                    let did = evalMeasureSpan aStart aCnt src tok sym st
+                    if did = -2 then TY_TVAR_BASE + 250
+                    else TY_FLOAT_DIM_BASE + did
+                else TY_FLOAT
+            elif isWidthNamedType src tok nt then
+                reportOblDiagAt "CCS8706 [WidthNamedTypeForbidden]: width-named primitive types are forbidden in pure NTU Clef; use int or float" (tokStart tok nt) (tokLen tok nt) DIAG_WIDTH_NAMED_TYPE sym st
+                TY_INT
+            elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then
                 let et = resolveTypeNode ex.[aStart] src tok ast ex sym st
                 internOptType sym st et
-            elif tokEqLit src tok nt "Result" && aCnt >= 2 then
+            elif (tokEqLit src tok nt "Result" || tokEqLit src tok nt "result") && aCnt >= 2 then
                 let ot = resolveTypeNode ex.[aStart] src tok ast ex sym st
                 let et = resolveTypeNode ex.[aStart + 1] src tok ast ex sym st
                 internResType sym st ot et
@@ -811,6 +981,7 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
         else -1
     elif tokEqLit src tok modT "Format" then
         if tokEqLit src tok memT "int" then CK_FMT_INT
+        elif tokEqLit src tok memT "float" then CK_FMT_FLOAT
         else -1
     elif tokEqLit src tok modT "String" then
         if tokEqLit src tok memT "toBytes" then CK_STR_TOBYTES
@@ -869,10 +1040,19 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
 let classifyCastName (src: int array) (tok: int array) (t: int) : int =
     if tokEqLit src tok t "int" then CK_CAST_INT
     elif tokEqLit src tok t "char" then CK_CAST_CHAR
+    elif tokEqLit src tok t "float" then CK_FLOAT_CONV
     elif tokEqLit src tok t "fst" then CK_FST
     elif tokEqLit src tok t "snd" then CK_SND
     elif tokEqLit src tok t "ignore" then CK_IGNORE
     elif tokEqLit src tok t "abs" then CK_ABS
+    elif tokEqLit src tok t "min" then CK_MIN
+    elif tokEqLit src tok t "max" then CK_MAX
+    elif tokEqLit src tok t "sign" then CK_SIGN
+    elif tokEqLit src tok t "clamp" then CK_CLAMP
+    elif tokEqLit src tok t "floor" then CK_FLOAT_FLOOR
+    elif tokEqLit src tok t "ceiling" then CK_FLOAT_CEIL
+    elif tokEqLit src tok t "round" then CK_FLOAT_ROUND
+    elif tokEqLit src tok t "truncate" then CK_FLOAT_TRUNC
     else -1
 
 let getFnTypeTag (fi: int) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
@@ -1002,6 +1182,13 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let tk = tokKind tok ti
             if tk = TK_CHAR then ty <- TY_CHAR
             else ty <- TY_INT
+        elif k = NK_FLOAT then
+            let mStart = ast.[o + 2]
+            let mCnt = ast.[o + 3]
+            if mCnt > 0 then
+                let did = evalMeasureSpan mStart mCnt src tok sym st
+                ty <- if did >= 0 then TY_FLOAT_DIM_BASE + did else TY_FLOAT
+            else ty <- TY_FLOAT
         elif k = NK_BOOL then
             ty <- TY_BOOL
         elif k = NK_UNIT then
@@ -1186,7 +1373,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let lt = checkExpr lhsN TY_UNKNOWN src tok ast ex sym strBuf st
             let rt = checkExpr rhsN lt src tok ast ex sym strBuf st
             // Static obligation checks (CCS8350): DivisorNonZero & BitwiseBounds
-            if op = TK_SLASH || op = TK_MOD then
+            if (op = TK_SLASH || op = TK_MOD) && not (isFloatTy lt) then
                 let rv = evalConstInt rhsN src tok ast sym st
                 if st.[ST_CONST_EVAL_OK] <> 0 && rv = 0 then
                     let rtTok = tcAstTok ast rhsN 0
@@ -1198,9 +1385,29 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     reportOblDiagAt "CCS8350 [BitwiseBounds]: compile-time invalid shift amount (must be 0..63)" (if rtTok >= 0 then tokStart tok rtTok else 0) (if rtTok >= 0 then tokLen tok rtTok else 1) DIAG_OBL_SHIFT sym st
             if op = TK_EQ || op = TK_NEQ then
                 if lt = TY_STR || rt = TY_STR then st.[ST_USE_STR_EQ] <- 1
+                if isFloatTy lt && isFloatTy rt && lt <> rt then
+                    reportOblDiag "CCS8710 [UnitMismatch]: incompatible units of measure in equality comparison" st
                 ty <- TY_BOOL
-            elif op = TK_LT || op = TK_LE || op = TK_GT || op = TK_GE || op = TK_AND || op = TK_OR then
+            elif op = TK_LT || op = TK_LE || op = TK_GT || op = TK_GE then
+                if isFloatTy lt && isFloatTy rt && lt <> rt then
+                    reportOblDiag "CCS8710 [UnitMismatch]: incompatible units of measure in comparison" st
                 ty <- TY_BOOL
+            elif op = TK_AND || op = TK_OR then
+                ty <- TY_BOOL
+            elif op = TK_PLUS && lt = TY_STR && rt = TY_STR then
+                st.[ST_USE_STR_CAT] <- 1
+                ty <- TY_STR
+            elif (op = TK_PLUS || op = TK_MINUS) && ((lt = TY_BOOL && rt = TY_BOOL) || (lt = TY_INT && rt = TY_STR) || (lt = TY_STR && rt = TY_INT)) then
+                reportOblDiag "CCS0001 [TypeMismatch]: invalid operands to arithmetic operator" st
+                ty <- lt
+            elif (op = TK_PLUS || op = TK_MINUS) && isFloatTy lt && isFloatTy rt then
+                if lt <> rt then
+                    reportOblDiag "CCS8710 [UnitMismatch]: incompatible units of measure in addition/subtraction" st
+                ty <- lt
+            elif op = TK_STAR && isFloatTy lt && isFloatTy rt then
+                ty <- combineFloatDim lt rt 1 sym st
+            elif op = TK_SLASH && isFloatTy lt && isFloatTy rt then
+                ty <- combineFloatDim lt rt (-1) sym st
             else
                 ty <- lt
         elif k = NK_INDEX then
@@ -1345,6 +1552,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         st.[ST_USE_STDERR] <- 1
                         ty <- TY_UNIT
                     elif bi = CK_FMT_INT then
+                        st.[ST_USE_FMT_INT] <- 1
+                        ty <- TY_STR
+                    elif bi = CK_FMT_FLOAT then
                         st.[ST_USE_FMT_INT] <- 1
                         ty <- TY_STR
                     elif bi = CK_STR_TOBYTES then
@@ -1498,7 +1708,18 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         while i < argCnt do
                             let _ = checkExpr ex.[argStart + i] TY_UNKNOWN src tok ast ex sym strBuf st
                             i <- i + 1
-                        if castKind = CK_CAST_INT || castKind = CK_ABS then ty <- TY_INT
+                        if castKind = CK_CAST_INT || castKind = CK_SIGN then ty <- TY_INT
+                        elif castKind = CK_ABS then
+                            let a0Ty = if argCnt >= 1 then ast.[ex.[argStart] * 8 + 6] else TY_INT
+                            if a0Ty = TY_BOOL then
+                                reportOblDiag "CCS0001 [TypeMismatch]: abs requires a numeric operand" st
+                                ty <- TY_INT
+                            else ty <- a0Ty
+                        elif castKind = CK_MIN || castKind = CK_MAX || castKind = CK_CLAMP then
+                            let a0Ty = if argCnt >= 1 then ast.[ex.[argStart] * 8 + 6] else TY_INT
+                            ty <- a0Ty
+                        elif castKind = CK_FLOAT_CONV || castKind = CK_FLOAT_FLOOR || castKind = CK_FLOAT_CEIL || castKind = CK_FLOAT_ROUND || castKind = CK_FLOAT_TRUNC then
+                            ty <- TY_FLOAT
                         elif castKind = CK_CAST_CHAR then ty <- TY_CHAR
                         elif castKind = CK_IGNORE then ty <- TY_UNIT
                         elif castKind = CK_FST || castKind = CK_SND then
@@ -1541,11 +1762,20 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 let pStart = sym.[fo + 3]
                                 let pCnt = sym.[fo + 4]
                                 let mutable i = 0
+                                let mutable polyFloatTy = TY_UNKNOWN
                                 while i < argCnt do
                                     let expArgTy = if i < pCnt then ast.[ex.[pStart + i] * 8 + 6] else TY_UNKNOWN
-                                    let _ = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                    let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                    if isFloatTy expArgTy && isFloatTy actArgTy && expArgTy <> actArgTy then
+                                        reportOblDiag "CCS8710 [UnitMismatch]: argument unit of measure does not match parameter" st
+                                    elif expArgTy = TY_TVAR_BASE + 250 && isFloatTy actArgTy then
+                                        polyFloatTy <- actArgTy
                                     i <- i + 1
-                                ty <- sym.[fo + 5]
+                                let rawRet = sym.[fo + 5]
+                                ty <-
+                                    if rawRet = TY_TVAR_BASE + 250 && polyFloatTy <> TY_UNKNOWN then polyFloatTy
+                                    elif rawRet = TY_UNKNOWN then TY_INT
+                                    else rawRet
         elif k = NK_LET then
             let nameTok = ast.[o + 1]
             let isMut = ast.[o + 2]
@@ -1553,6 +1783,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let rhsN = ast.[o + 4]
             let tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else TY_UNKNOWN
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
+            if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
+                reportOblDiag "CCS8710 [UnitMismatch]: let binding unit of measure does not match annotation" st
             let finalTy = if tyAnnot <> TY_UNKNOWN then tyAnnot else rhsTy
             ast.[o + 5] <- finalTy
             if nameTok >= 0 then
@@ -1581,6 +1813,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let tyNode = ast.[o + 4]
             let tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else TY_UNKNOWN
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
+            if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
+                reportOblDiag "CCS8710 [UnitMismatch]: let binding unit of measure does not match annotation" st
             let finalTy = if tyAnnot <> TY_UNKNOWN then tyAnnot else rhsTy
             ast.[o + 5] <- finalTy
             if finalTy >= TY_TUP_BASE && finalTy < TY_OPT_BASE then
@@ -1951,6 +2185,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 if retTyNode >= 0 then resolveTypeNode retTyNode src tok ast ex sym st
                 elif dk = NK_DECL_REQUIRE then TY_BOOL
                 elif dk = NK_DECL_PROVE then TY_UNIT
+                elif (ast.[o + 7] &&& (1 ||| 4)) = 0 && dk = NK_DECL_FN then TY_UNKNOWN
                 else TY_INT
             let mutable pi = 0
             while pi < pCnt do
@@ -2005,7 +2240,8 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
     st.[ST_ENTRY_FN] <- -1
     st.[ST_CUR_MOD] <- -1
     st.[ST_LOC_FLOOR] <- 0
-    // Pass 0a: register all nested modules, inline signatures, and type names (records & DUs)
+    // Pass 0a: register all measures, nested modules, inline signatures, and type names (records & DUs)
+    registerMeasureDecls dStart dCnt src tok ast ex sym st
     registerTypeNames dStart dCnt (-1) src tok ast ex sym st
     let mutable mi = 0
     while mi < dCnt do
@@ -2152,7 +2388,11 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
             let bodyNode = ast.[dn * 8 + 5]
             let prevInC = st.[ST_IN_CONTRACT]
             if (flags &&& 32) <> 0 then st.[ST_IN_CONTRACT] <- 1
-            let _ = checkExpr bodyNode retTy src tok ast ex sym strBuf st
+            let bodyTy = checkExpr bodyNode retTy src tok ast ex sym strBuf st
+            if retTy = TY_UNKNOWN then
+                sym.[fo + 5] <- if bodyTy <> TY_UNKNOWN then bodyTy else TY_INT
+            elif isFloatTy retTy && isFloatTy bodyTy && retTy <> bodyTy then
+                reportOblDiag "CCS8710 [UnitMismatch]: function return unit of measure does not match annotation" st
             st.[ST_IN_CONTRACT] <- prevInC
             st.[ST_LOC_CNT] <- 0
             st.[ST_CUR_MOD] <- -1

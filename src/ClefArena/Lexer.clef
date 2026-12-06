@@ -264,6 +264,7 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
         elif isDigit c then
             let s = i
             let scol = col
+            let mutable isFloatLit = false
             if c = 48 && i + 1 < n && (src.[i + 1] = 120 || src.[i + 1] = 88) then
                 i <- i + 2
                 col <- col + 2
@@ -274,7 +275,24 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                 while i < n && (isDigit src.[i] || src.[i] = 95) do
                     i <- i + 1
                     col <- col + 1
-            pushTok tok st TK_INT s (i - s) scol atLineStart
+                if i + 1 < n && src.[i] = 46 && isDigit src.[i + 1] then
+                    isFloatLit <- true
+                    i <- i + 1
+                    col <- col + 1
+                    while i < n && (isDigit src.[i] || src.[i] = 95) do
+                        i <- i + 1
+                        col <- col + 1
+                if i < n && (src.[i] = 101 || src.[i] = 69) then
+                    let expHasSign = i + 1 < n && (src.[i + 1] = 43 || src.[i + 1] = 45)
+                    let digPos = if expHasSign then i + 2 else i + 1
+                    if digPos < n && isDigit src.[digPos] then
+                        isFloatLit <- true
+                        col <- col + (digPos - i)
+                        i <- digPos
+                        while i < n && (isDigit src.[i] || src.[i] = 95) do
+                            i <- i + 1
+                            col <- col + 1
+            pushTok tok st (if isFloatLit then TK_FLOAT else TK_INT) s (i - s) scol atLineStart
             atLineStart <- 0
         elif c = 34 then
             let s = i
@@ -452,6 +470,10 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                 col <- col + 1
             elif c = 45 then
                 pushTok tok st TK_MINUS s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
+            elif c = 94 then
+                pushTok tok st TK_CARET s 1 scol atLineStart
                 i <- i + 1
                 col <- col + 1
             elif c = 42 then

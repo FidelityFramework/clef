@@ -68,7 +68,7 @@ prove rocq_ar_pop_deeper_preserves (col: int) (d0: int) (d1: int) (d2: int) =
         prove (col >= d2 && d1 <= d2 && d0 <= d1 && 3 + 0 = 3)
 
 let canStartAtom (k: int) : bool =
-    k = TK_IDENT || k = TK_INT || k = TK_STR || k = TK_CHAR || k = TK_TRUE || k = TK_FALSE || k = TK_LPAREN || k = TK_LBRACE || k = TK_LBARR
+    k = TK_IDENT || k = TK_INT || k = TK_FLOAT || k = TK_STR || k = TK_CHAR || k = TK_TRUE || k = TK_FALSE || k = TK_LPAREN || k = TK_LBRACE || k = TK_LBARR
 
 // Type expression parser returning a Type AST node:
 // mode = 0 : function arrow type `T1 -> T2 -> R`
@@ -121,21 +121,31 @@ let rec parseTypeRec (mode: int) (src: int array) (tok: int array) (ast: int arr
                 nameT <- advance tok st
             let mutable argStart = 0
             let mutable argCnt = 0
+            let mutable isMeasSpan = 0
             if curKind tok st = TK_LT then
-                let _ = advance tok st
-                let baseTop = st.[ST_STK_TOP]
-                let mutable moreArgs = true
-                while moreArgs && curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
-                    let aTy = parseTypeRec 0 src tok ast ex stk st
-                    pushStk stk st aTy
-                    if curKind tok st = TK_COMMA then
+                if tokEqLit src tok nameT "float" || tokEqLit src tok nameT "int" then
+                    let _ = advance tok st
+                    argStart <- curTok st
+                    while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
                         let _ = advance tok st
-                    else
-                        moreArgs <- false
-                let _ = expect tok st TK_GT
-                argCnt <- st.[ST_STK_TOP] - baseTop
-                argStart <- flushStkToEx stk ex st baseTop
-            node <- allocAst ast st NK_TY_NAMED nameT argStart argCnt 0 0
+                    argCnt <- curTok st - argStart
+                    isMeasSpan <- 1
+                    let _ = expect tok st TK_GT
+                else
+                    let _ = advance tok st
+                    let baseTop = st.[ST_STK_TOP]
+                    let mutable moreArgs = true
+                    while moreArgs && curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                        let aTy = parseTypeRec 0 src tok ast ex stk st
+                        pushStk stk st aTy
+                        if curKind tok st = TK_COMMA then
+                            let _ = advance tok st
+                        else
+                            moreArgs <- false
+                    let _ = expect tok st TK_GT
+                    argCnt <- st.[ST_STK_TOP] - baseTop
+                    argStart <- flushStkToEx stk ex st baseTop
+            node <- allocAst ast st NK_TY_NAMED nameT argStart argCnt isMeasSpan 0
         let mutable keepPost = true
         while keepPost do
             if curKind tok st = TK_IDENT && tokEqLit src tok (curTok st) "array" then
@@ -708,6 +718,18 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
         if k = TK_INT || k = TK_CHAR then
             let t = advance tok st
             node <- allocAst ast st NK_INT t 0 0 0 0
+        elif k = TK_FLOAT then
+            let t = advance tok st
+            let mutable mStart = 0
+            let mutable mCnt = 0
+            if curKind tok st = TK_LT && tokStart tok (curTok st) = tokStart tok t + tokLen tok t then
+                let _ = advance tok st
+                mStart <- curTok st
+                while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                    let _ = advance tok st
+                mCnt <- curTok st - mStart
+                let _ = expect tok st TK_GT
+            node <- allocAst ast st NK_FLOAT t mStart mCnt 0 0
         elif k = TK_TRUE then
             let _ = advance tok st
             node <- allocAst ast st NK_BOOL 1 0 0 0 0
@@ -1070,6 +1092,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                 let mutable isExtern = 0
                 let mutable isEntry = 0
                 let mutable isReadOnly = 0
+                let mutable isMeasure = 0
                 let mutable externRetAbi = ABI_I64
                 let mutable cSymTok = -1
                 while curKind tok st = TK_LATTR do
@@ -1079,6 +1102,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         isEntry <- 1
                     elif tokEqLit src tok atok "ReadOnly" then
                         isReadOnly <- 1
+                    elif tokEqLit src tok atok "Measure" then
+                        isMeasure <- 1
                     elif tokEqLit src tok atok "FidelityExtern" then
                         isExtern <- 1
                         if curKind tok st = TK_LPAREN then
@@ -1101,7 +1126,20 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                     while curKind tok st <> TK_RATTR && curKind tok st <> TK_EOF do
                         let _ = advance tok st
                     let _ = expect tok st TK_RATTR
-                if curKind tok st = TK_VAL && isExtern = 1 then
+                if curKind tok st = TK_TYPE && isMeasure = 1 then
+                    let _ = advance tok st
+                    let nameTok = advance tok st
+                    let mutable mStart = 0
+                    let mutable mCnt = 0
+                    if curKind tok st = TK_EQ then
+                        let _ = advance tok st
+                        mStart <- curTok st
+                        while not (curIsLineStart tok st) && curKind tok st <> TK_EOF do
+                            let _ = advance tok st
+                        mCnt <- curTok st - mStart
+                    let d = allocAst ast st NK_DECL_MEASURE nameTok mStart mCnt 0 0
+                    pushStk stk st d
+                elif curKind tok st = TK_VAL && isExtern = 1 then
                     let _ = advance tok st
                     let nameTok = advance tok st
                     let pBase = st.[ST_STK_TOP]
