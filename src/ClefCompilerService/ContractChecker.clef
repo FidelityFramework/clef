@@ -43,6 +43,13 @@ let [<Literal>] LIN_MAX = 32
 let [<Literal>] QF_BASE = 2560
 let [<Literal>] QF_STRIDE = 16
 let [<Literal>] QF_MAX = 16
+// Pooled disequality table `neqEnv` packed at 2816..3071 (63 entries * stride 4: [0]=active, [1]=lhsH, [2]=rhsH, [3]=constOff)
+// Represents `lhsH <> rhsH + constOff` (with `rhsH = 0` for `lhsH <> constOff`). Slot 3071 holds entry count.
+let [<Literal>] NEQ_BASE = 2816
+let [<Literal>] NEQ_STRIDE = 4
+let [<Literal>] NEQ_MAX = 63
+let [<Literal>] NEQ_CNT_SLOT = 3071
+prove (QF_BASE + QF_MAX * QF_STRIDE <= NEQ_BASE && NEQ_BASE + NEQ_MAX * NEQ_STRIDE <= NEQ_CNT_SLOT && NEQ_CNT_SLOT < EG_BASE)
 let [<Literal>] REL_ENV_LEN = 8192
 let [<Literal>] FMETA_LEN = 8
 
@@ -459,8 +466,50 @@ let feDropVar (fEnv: int array) (relEnv: int array) (fMeta: int array) (h: int) 
                 if relEnv.[qo] <> 0 && relEnv.[qo + 3] = h then
                     relEnv.[qo] <- 0
                 qi <- qi + 1
-        // Sound mutation invalidation: clear e-graph when a variable is mutated or shadowed!
+        // Sound mutation invalidation: drop disequalities mentioning `h` and reset e-graph!
+        let nCnt = relEnv.[NEQ_CNT_SLOT]
+        let mutable ni = 0
+        while ni < nCnt do
+            let no = NEQ_BASE + ni * NEQ_STRIDE
+            if relEnv.[no] <> 0 && (relEnv.[no + 1] = h || relEnv.[no + 2] = h) then
+                relEnv.[no] <- 0
+            ni <- ni + 1
         egReset relEnv
+
+let feAddNeq (relEnv: int array) (lhsH: int) (rhsH: int) (constOff: int) : unit =
+    if lhsH <> 0 then
+        let cnt = relEnv.[NEQ_CNT_SLOT]
+        let mutable i = 0
+        let mutable exists = false
+        while i < cnt && not exists do
+            let o = NEQ_BASE + i * NEQ_STRIDE
+            if relEnv.[o] <> 0 &&
+               ((relEnv.[o + 1] = lhsH && relEnv.[o + 2] = rhsH && relEnv.[o + 3] = constOff) ||
+                (rhsH <> 0 && relEnv.[o + 1] = rhsH && relEnv.[o + 2] = lhsH && relEnv.[o + 3] = -constOff)) then
+                exists <- true
+            i <- i + 1
+        if not exists && cnt < NEQ_MAX then
+            let o = NEQ_BASE + cnt * NEQ_STRIDE
+            relEnv.[o] <- 1
+            relEnv.[o + 1] <- lhsH
+            relEnv.[o + 2] <- rhsH
+            relEnv.[o + 3] <- constOff
+            relEnv.[NEQ_CNT_SLOT] <- cnt + 1
+
+let feHasNeq (relEnv: int array) (lhsH: int) (rhsH: int) (constOff: int) : bool =
+    if lhsH = 0 then false
+    else
+        let cnt = relEnv.[NEQ_CNT_SLOT]
+        let mutable i = 0
+        let mutable found = false
+        while i < cnt && not found do
+            let o = NEQ_BASE + i * NEQ_STRIDE
+            if relEnv.[o] <> 0 &&
+               ((relEnv.[o + 1] = lhsH && relEnv.[o + 2] = rhsH && relEnv.[o + 3] = constOff) ||
+                (rhsH <> 0 && relEnv.[o + 1] = rhsH && relEnv.[o + 2] = lhsH && relEnv.[o + 3] = -constOff)) then
+                found <- true
+            i <- i + 1
+        found
 
 let ccEgBuildSub (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outEg: int array) : bool =
     let eArr : int array = Array.zeroCreate 1
@@ -862,11 +911,11 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: int a
                     let idx = feFind fEnv fMeta vars.[vi]
                     if idx >= 0 then
                         let fo = idx * FE_STRIDE
-                        if fEnv.[fo + FE_HAS_LO] <> 0 && pkAbs fEnv.[fo + FE_LO] <= PK_SAFE_LIM then
+                        if fEnv.[fo + FE_HAS_LO] <> 0 && fEnv.[fo + FE_LO] >= -PK_SAFE_SUM && fEnv.[fo + FE_LO] <= PK_SAFE_SUM then
                             baseRows.[bCnt * 8 + vi] <- -1
                             baseRhs.[bCnt] <- 0 - fEnv.[fo + FE_LO]
                             bCnt <- bCnt + 1
-                        if fEnv.[fo + FE_HAS_HI] <> 0 && pkAbs fEnv.[fo + FE_HI] <= PK_SAFE_LIM && bCnt < 44 then
+                        if fEnv.[fo + FE_HAS_HI] <> 0 && fEnv.[fo + FE_HI] >= -PK_SAFE_SUM && fEnv.[fo + FE_HI] <= PK_SAFE_SUM && bCnt < 44 then
                             baseRows.[bCnt * 8 + vi] <- 1
                             baseRhs.[bCnt] <- fEnv.[fo + FE_HI]
                             bCnt <- bCnt + 1
@@ -876,7 +925,7 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: int a
                 let mutable ri = 0
                 while ri < rCnt && bCnt < 44 do
                     let ro = ri * REL_STRIDE
-                    if relEnv.[ro + 3] <> 0 && pkAbs relEnv.[ro + 2] <= PK_SAFE_LIM then
+                    if relEnv.[ro + 3] <> 0 && relEnv.[ro + 2] >= -PK_SAFE_SUM && relEnv.[ro + 2] <= PK_SAFE_SUM then
                         let mutable uIdx = -1
                         let mutable wIdx = -1
                         let mutable m = 0
@@ -895,7 +944,7 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: int a
                 let mutable li = 0
                 while li < lCnt && bCnt < 44 do
                     let lo = LIN_BASE + li * LIN_STRIDE
-                    if relEnv.[lo + 2] <> 0 && (relEnv.[lo + 3] &&& vMask) <> 0 && pkAbs relEnv.[lo + 1] <= PK_SAFE_LIM then
+                    if relEnv.[lo + 2] <> 0 && (relEnv.[lo + 3] &&& vMask) <> 0 && relEnv.[lo + 1] >= -PK_SAFE_SUM && relEnv.[lo + 1] <= PK_SAFE_SUM then
                         let lvc = relEnv.[lo]
                         let mutable allMapped = true
                         let mutable k = 0
@@ -1037,6 +1086,16 @@ let rec ccEvalArith (nid: int) (src: int array) (tok: int array) (ast: int array
                 outB.[2] <- 1
                 outB.[3] <- -(sub.[1])
             outB.[4] <- sub.[4]
+        elif k = NK_UNARY && ast.[o + 1] = TK_BNOT then
+            let sub : int array = Array.zeroCreate 8
+            ccEvalArith ast.[o + 2] src tok ast fEnv fMeta subParamH subArgNode subCnt sub (depth + 1)
+            if sub.[0] <> 0 && sub.[2] <> 0 && sub.[1] = sub.[3] then
+                let bv = ~~~(sub.[1])
+                outB.[0] <- 1
+                outB.[1] <- bv
+                outB.[2] <- 1
+                outB.[3] <- bv
+                outB.[4] <- if bv <> 0 then 1 else 0
         elif k = NK_VAR || k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME || k = NK_INDEX then
             // Handle substituted expression directly when `nid` is a formal param mapped to a complex arg expr
             let mutable didSubstExpr = false
@@ -1122,11 +1181,50 @@ let rec ccEvalArith (nid: int) (src: int array) (tok: int array) (ast: int array
                     outB.[5] <- lB.[5]
                     outB.[6] <- lB.[6] - rB.[1]
             elif op = TK_BAND then
-                if rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] >= 0 then
+                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
+                    let bv = lB.[1] &&& rB.[1]
+                    outB.[0] <- 1
+                    outB.[1] <- bv
+                    outB.[2] <- 1
+                    outB.[3] <- bv
+                    outB.[4] <- if bv <> 0 then 1 else 0
+                elif rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] >= 0 then
                     outB.[0] <- 1
                     outB.[1] <- 0
                     outB.[2] <- 1
                     outB.[3] <- rB.[1]
+            elif op = TK_BOR then
+                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
+                    let bv = lB.[1] ||| rB.[1]
+                    outB.[0] <- 1
+                    outB.[1] <- bv
+                    outB.[2] <- 1
+                    outB.[3] <- bv
+                    outB.[4] <- if bv <> 0 then 1 else 0
+            elif op = TK_BXOR then
+                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
+                    let bv = lB.[1] ^^^ rB.[1]
+                    outB.[0] <- 1
+                    outB.[1] <- bv
+                    outB.[2] <- 1
+                    outB.[3] <- bv
+                    outB.[4] <- if bv <> 0 then 1 else 0
+            elif op = TK_SHL then
+                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] >= 0 && rB.[1] < 64 then
+                    let bv = lB.[1] <<< rB.[1]
+                    outB.[0] <- 1
+                    outB.[1] <- bv
+                    outB.[2] <- 1
+                    outB.[3] <- bv
+                    outB.[4] <- if bv <> 0 then 1 else 0
+            elif op = TK_SHR then
+                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] >= 0 && rB.[1] < 64 then
+                    let bv = lB.[1] >>> rB.[1]
+                    outB.[0] <- 1
+                    outB.[1] <- bv
+                    outB.[2] <- 1
+                    outB.[3] <- bv
+                    outB.[4] <- if bv <> 0 then 1 else 0
             elif op = TK_STAR then
                 if lB.[0] <> 0 && lB.[2] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && lB.[1] >= 0 && rB.[1] >= 0 &&
                    lB.[3] <= PK_SAFE_LIM && rB.[3] <= PK_SAFE_LIM then
@@ -1227,6 +1325,94 @@ let rec ccExprMentionsAny (nid: int) (src: int array) (tok: int array) (ast: int
             hit
         else true
 
+/// Lightweight atomic evaluator for unit propagation inside `ccAssumePred` (`not (A && B)` / `A || B`).
+let rec ccQuickEvalAtom (nid: int) (src: int array) (tok: int array) (ast: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    if nid < 0 || depth > 8 then CC_UNSETTLED
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BOOL then
+            if ast.[o + 1] <> 0 then CC_PROVED else CC_REFUTED
+        elif k = NK_UNARY && ast.[o + 1] = TK_NOT then
+            let inner = ccQuickEvalAtom ast.[o + 2] src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+            if inner = CC_PROVED then CC_REFUTED
+            elif inner = CC_REFUTED then CC_PROVED
+            else CC_UNSETTLED
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lN = ast.[o + 2]
+            let rN = ast.[o + 3]
+            if op = TK_AND then
+                let lv = ccQuickEvalAtom lN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                let rv = ccQuickEvalAtom rN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                if lv = CC_REFUTED || rv = CC_REFUTED then CC_REFUTED
+                elif lv = CC_PROVED && rv = CC_PROVED then CC_PROVED
+                else CC_UNSETTLED
+            elif op = TK_OR then
+                let lv = ccQuickEvalAtom lN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                let rv = ccQuickEvalAtom rN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                if lv = CC_PROVED || rv = CC_PROVED then CC_PROVED
+                elif lv = CC_REFUTED && rv = CC_REFUTED then CC_REFUTED
+                else CC_UNSETTLED
+            else
+                let lB : int array = Array.zeroCreate 8
+                let rB : int array = Array.zeroCreate 8
+                ccEvalArith lN src tok ast fEnv fMeta subParamH subArgNode subCnt lB 0
+                ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rB 0
+                let lHasLo = lB.[0] <> 0
+                let lLo = lB.[1]
+                let lHasHi = lB.[2] <> 0
+                let lHi = lB.[3]
+                let rHasLo = rB.[0] <> 0
+                let rLo = rB.[1]
+                let rHasHi = rB.[2] <> 0
+                let rHi = rB.[3]
+                let sameBase = lB.[5] <> 0 && lB.[5] = rB.[5]
+                let lConst = lHasLo && lHasHi && lLo = lHi
+                let rConst = rHasLo && rHasHi && rLo = rHi
+                if op = TK_LE then
+                    if sameBase then (if lB.[6] <= rB.[6] then CC_PROVED else CC_REFUTED)
+                    elif lHasHi && rHasLo && lHi <= rLo then CC_PROVED
+                    elif lHasLo && rHasHi && lLo > rHi then CC_REFUTED
+                    elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta lB.[5] rB.[5] (rB.[6] - lB.[6]) then CC_PROVED
+                    else CC_UNSETTLED
+                elif op = TK_LT then
+                    if sameBase then (if lB.[6] < rB.[6] then CC_PROVED else CC_REFUTED)
+                    elif lHasHi && rHasLo && lHi < rLo then CC_PROVED
+                    elif lHasLo && rHasHi && lLo >= rHi then CC_REFUTED
+                    elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta lB.[5] rB.[5] (rB.[6] - lB.[6] - 1) then CC_PROVED
+                    else CC_UNSETTLED
+                elif op = TK_GE then
+                    if sameBase then (if lB.[6] >= rB.[6] then CC_PROVED else CC_REFUTED)
+                    elif lHasLo && rHasHi && lLo >= rHi then CC_PROVED
+                    elif lHasHi && rHasLo && lHi < rLo then CC_REFUTED
+                    elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta rB.[5] lB.[5] (lB.[6] - rB.[6]) then CC_PROVED
+                    else CC_UNSETTLED
+                elif op = TK_GT then
+                    if sameBase then (if lB.[6] > rB.[6] then CC_PROVED else CC_REFUTED)
+                    elif lHasLo && rHasHi && lLo > rHi then CC_PROVED
+                    elif lHasHi && rHasLo && lHi <= rLo then CC_REFUTED
+                    elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta rB.[5] lB.[5] (lB.[6] - rB.[6] - 1) then CC_PROVED
+                    else CC_UNSETTLED
+                elif op = TK_EQ then
+                    if sameBase then (if lB.[6] = rB.[6] then CC_PROVED else CC_REFUTED)
+                    elif lConst && rConst then (if lLo = rLo then CC_PROVED else CC_REFUTED)
+                    elif (lHasHi && rHasLo && lHi < rLo) || (lHasLo && rHasHi && lLo > rHi) then CC_REFUTED
+                    elif (lB.[5] <> 0 && rConst && feHasNeq relEnv lB.[5] 0 (rLo - lB.[6])) ||
+                         (rB.[5] <> 0 && lConst && feHasNeq relEnv rB.[5] 0 (lLo - rB.[6])) ||
+                         (lB.[5] <> 0 && rB.[5] <> 0 && feHasNeq relEnv lB.[5] rB.[5] (rB.[6] - lB.[6])) then CC_REFUTED
+                    else CC_UNSETTLED
+                elif op = TK_NEQ then
+                    if sameBase then (if lB.[6] <> rB.[6] then CC_PROVED else CC_REFUTED)
+                    elif lConst && rConst then (if lLo <> rLo then CC_PROVED else CC_REFUTED)
+                    elif (lHasHi && rHasLo && lHi < rLo) || (lHasLo && rHasHi && lLo > rHi) then CC_PROVED
+                    elif (lB.[5] <> 0 && rConst && feHasNeq relEnv lB.[5] 0 (rLo - lB.[6])) ||
+                         (rB.[5] <> 0 && lConst && feHasNeq relEnv rB.[5] 0 (lLo - rB.[6])) ||
+                         (lB.[5] <> 0 && rB.[5] <> 0 && feHasNeq relEnv lB.[5] rB.[5] (rB.[6] - lB.[6])) then CC_PROVED
+                    else CC_UNSETTLED
+                else CC_UNSETTLED
+        else CC_UNSETTLED
+
 /// Assume predicate `nid` holds (or its negation when `truth = false`) into `(fEnv, relEnv)`.
 let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : unit =
     if nid < 0 || depth > 16 then ()
@@ -1297,9 +1483,27 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
             if rawOp = TK_AND && truth then
                 ccAssumePred lN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                 ccAssumePred rN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+            elif rawOp = TK_AND && not truth then
+                // Sound unit propagation: `not (A && B)` with `A` proved => `not B` (and symmetrically for `B` proved)!
+                let lv = ccQuickEvalAtom lN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                if lv = CC_PROVED then
+                    ccAssumePred rN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                else
+                    let rv = ccQuickEvalAtom rN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                    if rv = CC_PROVED then
+                        ccAssumePred lN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
             elif rawOp = TK_OR && not truth then
                 ccAssumePred lN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
                 ccAssumePred rN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+            elif rawOp = TK_OR && truth then
+                // Sound unit propagation: `A || B` with `A` refuted => `B` (and symmetrically for `B` refuted)!
+                let lv = ccQuickEvalAtom lN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                if lv = CC_REFUTED then
+                    ccAssumePred rN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+                else
+                    let rv = ccQuickEvalAtom rN src tok ast fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                    if rv = CC_REFUTED then
+                        ccAssumePred lN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
             else
                 let op =
                     if truth then rawOp
@@ -1404,6 +1608,12 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                     elif op = TK_NEQ then
                         if lh <> 0 && rConst && rB.[1] = 0 && lB.[6] = 0 then feAddNeq0 fEnv fMeta lh
                         if rh <> 0 && lConst && lB.[1] = 0 && rB.[6] = 0 then feAddNeq0 fEnv fMeta rh
+                        if lh <> 0 && rConst && pkAbs (rB.[1] - lB.[6]) <= PK_SAFE_SUM then
+                            feAddNeq relEnv lh 0 (rB.[1] - lB.[6])
+                        if rh <> 0 && lConst && pkAbs (lB.[1] - rB.[6]) <= PK_SAFE_SUM then
+                            feAddNeq relEnv rh 0 (lB.[1] - rB.[6])
+                        if lh <> 0 && rh <> 0 && pkAbs (rB.[6] - lB.[6]) <= PK_SAFE_SUM then
+                            feAddNeq relEnv lh rh (rB.[6] - lB.[6])
                         // Record exact odd parity (`x % 2 <> 0` -> `FE_NEQ0 = 3` on `pkHashDivKey vh 2`)
                         if rConst && rB.[1] = 0 && lN >= 0 && ast.[lN * 8] = NK_BINOP && ast.[lN * 8 + 1] = TK_MOD then
                             let vh = ccKeyHash ast.[lN * 8 + 2] src tok ast subParamH subArgNode subCnt 0
@@ -1616,6 +1826,9 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                         elif (lHasHi && rHasLo && lHi < rLo) || (lHasLo && rHasHi && lLo > rHi) then CC_REFUTED
                         elif lB.[4] <> 0 && rHasLo && rHasHi && rLo = 0 && rHi = 0 then CC_REFUTED
                         elif rB.[4] <> 0 && lHasLo && lHasHi && lLo = 0 && lHi = 0 then CC_REFUTED
+                        elif (lB.[5] <> 0 && rHasLo && rHasHi && rLo = rHi && feHasNeq relEnv lB.[5] 0 (rLo - lB.[6])) ||
+                             (rB.[5] <> 0 && lHasLo && lHasHi && lLo = lHi && feHasNeq relEnv rB.[5] 0 (lLo - rB.[6])) ||
+                             (lB.[5] <> 0 && rB.[5] <> 0 && feHasNeq relEnv lB.[5] rB.[5] (rB.[6] - lB.[6])) then CC_REFUTED
                         else CC_UNSETTLED
                     elif op = TK_NEQ then
                         if sameBase then (if lB.[6] <> rB.[6] then CC_PROVED else CC_REFUTED)
@@ -1624,6 +1837,9 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                         elif (lHasHi && rHasLo && lHi < rLo) || (lHasLo && rHasHi && lLo > rHi) then CC_PROVED
                         elif lB.[4] <> 0 && rHasLo && rHasHi && rLo = 0 && rHi = 0 then CC_PROVED
                         elif rB.[4] <> 0 && lHasLo && lHasHi && lLo = 0 && lHi = 0 then CC_PROVED
+                        elif (lB.[5] <> 0 && rHasLo && rHasHi && rLo = rHi && feHasNeq relEnv lB.[5] 0 (rLo - lB.[6])) ||
+                             (rB.[5] <> 0 && lHasLo && lHasHi && lLo = lHi && feHasNeq relEnv rB.[5] 0 (lLo - rB.[6])) ||
+                             (lB.[5] <> 0 && rB.[5] <> 0 && feHasNeq relEnv lB.[5] rB.[5] (rB.[6] - lB.[6])) then CC_PROVED
                         else CC_UNSETTLED
                     else CC_UNSETTLED
                 // Stage 2a: Exact linear identity / T4 abs bound
@@ -3100,6 +3316,7 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
     let emptyP : int array = Array.zeroCreate 1
     let emptyA : int array = Array.zeroCreate 1
     egReset modRelEnv
+    modRelEnv.[NEQ_CNT_SLOT] <- 0
     // Verify module-level bare `prove (P)` assertions in source order and retain proved facts onward!
     let mdStart = st.[ST_DECL_START]
     let mdCnt = st.[ST_DECL_CNT]
@@ -3128,7 +3345,7 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
         // Check all non-extern, non-lambda functions AND `prove` lemmas (skip named `require` predicate decls)
         if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && ast.[dn * 8] <> NK_DECL_REQUIRE then
             let bodyN = ast.[dn * 8 + 5]
-            if modFMeta.[0] > 0 || modFMeta.[1] > 0 || modFMeta.[4] > 0 || modFMeta.[5] > 0 || modRelEnv.[EG_CNT] > 0 then
+            if modFMeta.[0] > 0 || modFMeta.[1] > 0 || modFMeta.[4] > 0 || modFMeta.[5] > 0 || modRelEnv.[EG_CNT] > 0 || modRelEnv.[NEQ_CNT_SLOT] > 0 then
                 Array.blit modFEnv 0 fEnv 0 fEnv.Length
                 Array.blit modRelEnv 0 relEnv 0 relEnv.Length
                 feCopyMeta modFMeta fMeta
@@ -3141,6 +3358,7 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
                 fMeta.[5] <- 0
                 fMeta.[6] <- 0
                 fMeta.[7] <- 0
+                relEnv.[NEQ_CNT_SLOT] <- 0
                 egReset relEnv
             // Pre-register formal parameter names in `fEnv` so record-field alias invalidation covers all params!
             let pStart = sym.[fo + 3]

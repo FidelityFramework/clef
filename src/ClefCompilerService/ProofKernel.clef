@@ -175,12 +175,14 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
         let k = ast.[o]
         if k = NK_INT then
             let v = parseIntVal src tok ast.[o + 1]
-            if pkAbs v > PK_SAFE_LIM then
+            let aScale = pkAbs scale
+            let maxV = PK_SAFE_SUM / aScale
+            if v < -maxV || v > maxV then
                 meta.[0] <- 0
             else
                 let prod = scale * v
                 let nSum = meta.[1] + prod
-                if pkAbs nSum > PK_SAFE_SUM then meta.[0] <- 0
+                if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
                 else meta.[1] <- nSum
         elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
             pkAccumLinear ast.[o + 2] (0 - scale) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
@@ -310,10 +312,11 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
                     let ci = findConst src sym st ns nl
                     if ci >= 0 && ast.[o + 4] <> 2 then
                         let cv = sym.[SYM_CONST_BASE + ci * 4 + 2]
-                        if pkAbs cv > PK_SAFE_LIM then meta.[0] <- 0
+                        let maxCv = PK_SAFE_SUM / (pkAbs scale)
+                        if cv < -maxCv || cv > maxCv then meta.[0] <- 0
                         else
                             let nSum = meta.[1] + scale * cv
-                            if pkAbs nSum > PK_SAFE_SUM then meta.[0] <- 0
+                            if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
                             else meta.[1] <- nSum
                     elif ast.[o + 4] = 6 && fuel > 0 then
                         let fi = ast.[o + 5]
@@ -643,7 +646,16 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
             else
                 let lv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
                 let rv = pkEvalClosedIntEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
-                if okOut.[0] = 0 then false
+                if okOut.[0] = 0 then
+                    if op = TK_EQ || op = TK_NEQ then
+                        okOut.[0] <- 1
+                        let lb = pkEvalClosedBoolEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+                        let rb = pkEvalClosedBoolEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
+                        if okOut.[0] = 0 then false
+                        elif op = TK_EQ then lb = rb
+                        else lb <> rb
+                    else
+                        false
                 elif op = TK_EQ then lv = rv
                 elif op = TK_NEQ then lv <> rv
                 elif op = TK_LT then lv < rv
@@ -2116,11 +2128,13 @@ let pkLiaCheckUnsat (inRows: int array) (inRhs: int array) (inCnt: int) (varCnt:
                                     if ok then
                                         let r1 = curRhs.[rp]
                                         let r2 = curRhs.[rn]
-                                        if pkAbs r1 > PK_SAFE_LIM || pkAbs r2 > PK_SAFE_LIM then
+                                        let lim1 = PK_SAFE_SUM / mp
+                                        let lim2 = PK_SAFE_SUM / mn
+                                        if r1 < -lim1 || r1 > lim1 || r2 < -lim2 || r2 > lim2 then
                                             ok <- false
                                         else
                                             let nr = mp * r1 + mn * r2
-                                            if pkAbs nr > PK_SAFE_SUM then ok <- false
+                                            if nr < -PK_SAFE_SUM || nr > PK_SAFE_SUM then ok <- false
                                             else
                                                 nxtRhs.[nxtCnt] <- nr
                                                 let st1 = pkLiaTightenRow nxtRows nxtRhs nxtCnt varCnt
