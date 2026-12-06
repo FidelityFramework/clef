@@ -267,6 +267,10 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                 pushTok tok st TK_RBARR s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
+            elif c = 46 && c1 = 46 then
+                pushTok tok st TK_DOTDOT s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
             elif c = 40 then
                 pushTok tok st TK_LPAREN s 1 scol atLineStart
                 i <- i + 1

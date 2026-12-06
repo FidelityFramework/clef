@@ -2,6 +2,7 @@ module ClefCompiler.ContractChecker
 open ClefCompiler.Core
 open ClefCompiler.TypeChecker
 open ClefCompiler.PhgStore
+open ClefCompiler.ProofKernel
 
 // =========================================================================
 // RFC 0004 Pure-NTU Erasable Contracts Checker & Obligation Discharge Engine
@@ -23,6 +24,9 @@ let [<Literal>] FE_HI = 4
 let [<Literal>] FE_NEQ0 = 5
 let [<Literal>] FE_EQ_BASE = 6
 let [<Literal>] FE_EQ_OFF = 7
+// Immutable `let` / `prove let` expression definitions packed at tail of `fEnv` (64 slots: hash, exprNode)
+let [<Literal>] FE_DEF_BASE = 1792
+let [<Literal>] FE_DEF_MAX = 64
 
 // Relational pair layout (stride 4: lhsHash <= rhsHash + delta)
 let [<Literal>] REL_STRIDE = 4
@@ -106,7 +110,7 @@ let feFindOrAdd (fEnv: int array) (fMeta: int array) (h: int) : int =
         if fEnv.[i * FE_STRIDE + FE_HASH] = h then found <- i
         i <- i + 1
     if found >= 0 then found
-    elif (cnt + 1) * FE_STRIDE <= fEnv.Length then
+    elif (cnt + 1) * FE_STRIDE <= FE_DEF_BASE then
         let o = cnt * FE_STRIDE
         fEnv.[o + FE_HASH] <- h
         fEnv.[o + FE_HAS_LO] <- 0
@@ -182,8 +186,30 @@ let feAddRelLe (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) (d
             relEnv.[o + 3] <- 1
             fMeta.[1] <- cnt + 1
 
+let feAddDef (fEnv: int array) (fMeta: int array) (h: int) (exprN: int) : unit =
+    if h <> 0 && exprN >= 0 then
+        let dc = fMeta.[2]
+        if dc < FE_DEF_MAX && FE_DEF_BASE + (dc + 1) * 2 <= fEnv.Length then
+            let o = FE_DEF_BASE + dc * 2
+            fEnv.[o] <- h
+            fEnv.[o + 1] <- exprN
+            fMeta.[2] <- dc + 1
+
+let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    let dc = fMeta.[2]
+    let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+    let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+    let mutable i = 0
+    while i < dc do
+        let o = FE_DEF_BASE + i * 2
+        dH.[i] <- fEnv.[o]
+        dN.[i] <- fEnv.[o + 1]
+        i <- i + 1
+    pkCompareLinearExact lhsN rhsN op src tok ast sym st subParamH subArgNode subCnt dH dN dc
+
 let feDropVar (fEnv: int array) (relEnv: int array) (fMeta: int array) (h: int) : unit =
     if h <> 0 then
+        fMeta.[2] <- 0
         let idx = feFind fEnv fMeta h
         if idx >= 0 then
             let o = idx * FE_STRIDE
@@ -406,47 +432,84 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                 let rHasHi = rB.[2] <> 0
                 let rHi = rB.[3]
                 let sameBase = lB.[5] <> 0 && lB.[5] = rB.[5]
-                if op = TK_LE then
-                    if sameBase then (if lB.[6] <= rB.[6] then CC_PROVED else CC_REFUTED)
-                    elif lHasHi && rHasLo && lHi <= rLo then CC_PROVED
-                    elif lHasLo && rHasHi && lLo > rHi then CC_REFUTED
-                    elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta lB.[5] rB.[5] (rB.[6] - lB.[6]) then CC_PROVED
+                let mutable res =
+                    if op = TK_LE then
+                        if sameBase then (if lB.[6] <= rB.[6] then CC_PROVED else CC_REFUTED)
+                        elif lHasHi && rHasLo && lHi <= rLo then CC_PROVED
+                        elif lHasLo && rHasHi && lLo > rHi then CC_REFUTED
+                        elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta lB.[5] rB.[5] (rB.[6] - lB.[6]) then CC_PROVED
+                        else CC_UNSETTLED
+                    elif op = TK_LT then
+                        if sameBase then (if lB.[6] < rB.[6] then CC_PROVED else CC_REFUTED)
+                        elif lHasHi && rHasLo && lHi < rLo then CC_PROVED
+                        elif lHasLo && rHasHi && lLo >= rHi then CC_REFUTED
+                        elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta lB.[5] rB.[5] (rB.[6] - lB.[6] - 1) then CC_PROVED
+                        else CC_UNSETTLED
+                    elif op = TK_GE then
+                        if sameBase then (if lB.[6] >= rB.[6] then CC_PROVED else CC_REFUTED)
+                        elif lHasLo && rHasHi && lLo >= rHi then CC_PROVED
+                        elif lHasHi && rHasLo && lHi < rLo then CC_REFUTED
+                        elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta rB.[5] lB.[5] (lB.[6] - rB.[6]) then CC_PROVED
+                        else CC_UNSETTLED
+                    elif op = TK_GT then
+                        if sameBase then (if lB.[6] > rB.[6] then CC_PROVED else CC_REFUTED)
+                        elif lHasLo && rHasHi && lLo > rHi then CC_PROVED
+                        elif lHasHi && rHasLo && lHi <= rLo then CC_REFUTED
+                        elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta rB.[5] lB.[5] (lB.[6] - rB.[6] - 1) then CC_PROVED
+                        else CC_UNSETTLED
+                    elif op = TK_EQ then
+                        if sameBase then (if lB.[6] = rB.[6] then CC_PROVED else CC_REFUTED)
+                        elif lHasLo && lHasHi && rHasLo && rHasHi && lLo = lHi && rLo = rHi then
+                            if lLo = rLo then CC_PROVED else CC_REFUTED
+                        elif (lHasHi && rHasLo && lHi < rLo) || (lHasLo && rHasHi && lLo > rHi) then CC_REFUTED
+                        elif lB.[4] <> 0 && rHasLo && rHasHi && rLo = 0 && rHi = 0 then CC_REFUTED
+                        elif rB.[4] <> 0 && lHasLo && lHasHi && lLo = 0 && lHi = 0 then CC_REFUTED
+                        else CC_UNSETTLED
+                    elif op = TK_NEQ then
+                        if sameBase then (if lB.[6] <> rB.[6] then CC_PROVED else CC_REFUTED)
+                        elif lHasLo && lHasHi && rHasLo && rHasHi && lLo = lHi && rLo = rHi then
+                            if lLo <> rLo then CC_PROVED else CC_REFUTED
+                        elif (lHasHi && rHasLo && lHi < rLo) || (lHasLo && rHasHi && lLo > rHi) then CC_PROVED
+                        elif lB.[4] <> 0 && rHasLo && rHasHi && rLo = 0 && rHi = 0 then CC_PROVED
+                        elif rB.[4] <> 0 && lHasLo && lHasHi && lLo = 0 && lHi = 0 then CC_PROVED
+                        else CC_UNSETTLED
                     else CC_UNSETTLED
-                elif op = TK_LT then
-                    if sameBase then (if lB.[6] < rB.[6] then CC_PROVED else CC_REFUTED)
-                    elif lHasHi && rHasLo && lHi < rLo then CC_PROVED
-                    elif lHasLo && rHasHi && lLo >= rHi then CC_REFUTED
-                    elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta lB.[5] rB.[5] (rB.[6] - lB.[6] - 1) then CC_PROVED
-                    else CC_UNSETTLED
-                elif op = TK_GE then
-                    if sameBase then (if lB.[6] >= rB.[6] then CC_PROVED else CC_REFUTED)
-                    elif lHasLo && rHasHi && lLo >= rHi then CC_PROVED
-                    elif lHasHi && rHasLo && lHi < rLo then CC_REFUTED
-                    elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta rB.[5] lB.[5] (lB.[6] - rB.[6]) then CC_PROVED
-                    else CC_UNSETTLED
-                elif op = TK_GT then
-                    if sameBase then (if lB.[6] > rB.[6] then CC_PROVED else CC_REFUTED)
-                    elif lHasLo && rHasHi && lLo > rHi then CC_PROVED
-                    elif lHasHi && rHasLo && lHi <= rLo then CC_REFUTED
-                    elif lB.[5] <> 0 && rB.[5] <> 0 && feCheckRelLe relEnv fMeta rB.[5] lB.[5] (lB.[6] - rB.[6] - 1) then CC_PROVED
-                    else CC_UNSETTLED
-                elif op = TK_EQ then
-                    if sameBase then (if lB.[6] = rB.[6] then CC_PROVED else CC_REFUTED)
-                    elif lHasLo && lHasHi && rHasLo && rHasHi && lLo = lHi && rLo = rHi then
-                        if lLo = rLo then CC_PROVED else CC_REFUTED
-                    elif (lHasHi && rHasLo && lHi < rLo) || (lHasLo && rHasHi && lLo > rHi) then CC_REFUTED
-                    elif lB.[4] <> 0 && rHasLo && rHasHi && rLo = 0 && rHi = 0 then CC_REFUTED
-                    elif rB.[4] <> 0 && lHasLo && lHasHi && lLo = 0 && lHi = 0 then CC_REFUTED
-                    else CC_UNSETTLED
-                elif op = TK_NEQ then
-                    if sameBase then (if lB.[6] <> rB.[6] then CC_PROVED else CC_REFUTED)
-                    elif lHasLo && lHasHi && rHasLo && rHasHi && lLo = lHi && rLo = rHi then
-                        if lLo <> rLo then CC_PROVED else CC_REFUTED
-                    elif (lHasHi && rHasLo && lHi < rLo) || (lHasLo && rHasHi && lLo > rHi) then CC_PROVED
-                    elif lB.[4] <> 0 && rHasLo && rHasHi && rLo = 0 && rHi = 0 then CC_PROVED
-                    elif rB.[4] <> 0 && lHasLo && lHasHi && lLo = 0 && lHi = 0 then CC_PROVED
-                    else CC_UNSETTLED
-                else CC_UNSETTLED
+                if res = CC_UNSETTLED then
+                    res <- ccLinearCompare lN rN op src tok ast sym st fEnv fMeta subParamH subArgNode subCnt
+                res
+        elif k = NK_FORALL then
+            // T3 Universal comprehension `for v in lo .. hi -> pred`
+            let vTok = ast.[o + 1]
+            let loN = ast.[o + 2]
+            let hiN = ast.[o + 3]
+            let predN = ast.[o + 4]
+            if hiN >= 0 then
+                let qEnv : int array = Array.zeroCreate fEnv.Length
+                let qRel : int array = Array.zeroCreate relEnv.Length
+                let qMeta : int array = Array.zeroCreate 4
+                Array.blit fEnv 0 qEnv 0 (fMeta.[0] * FE_STRIDE)
+                Array.blit relEnv 0 qRel 0 (fMeta.[1] * REL_STRIDE)
+                qMeta.[0] <- fMeta.[0]
+                qMeta.[1] <- fMeta.[1]
+                let vh = if vTok >= 0 then ccHashSlice src (tokStart tok vTok) (tokLen tok vTok) else 0
+                let loB : int array = Array.zeroCreate 8
+                let hiB : int array = Array.zeroCreate 8
+                ccEvalArith loN src tok ast fEnv fMeta subParamH subArgNode subCnt loB 0
+                ccEvalArith hiN src tok ast fEnv fMeta subParamH subArgNode subCnt hiB 0
+                if vh <> 0 then
+                    if loB.[0] <> 0 then feAddLo qEnv qMeta vh loB.[1]
+                    if loB.[5] <> 0 then feAddRelLe qRel qMeta loB.[5] vh (-loB.[6])
+                    if hiB.[2] <> 0 then feAddHi qEnv qMeta vh hiB.[3]
+                    if hiB.[5] <> 0 then feAddRelLe qRel qMeta vh hiB.[5] hiB.[6]
+                let symRes = ccEvalPred predN src tok ast ex sym st qEnv qRel qMeta subParamH subArgNode subCnt (depth + 1)
+                if symRes <> CC_UNSETTLED then
+                    symRes
+                elif vh <> 0 && loB.[0] <> 0 && loB.[2] <> 0 && loB.[1] = loB.[3] && hiB.[0] <> 0 && hiB.[2] <> 0 && hiB.[1] = hiB.[3] then
+                    pkVerifyForAllBounded vh loB.[1] hiB.[1] predN src tok ast sym st
+                else
+                    CC_UNSETTLED
+            else
+                CC_UNSETTLED
         else CC_UNSETTLED
 
 /// Assume predicate `nid` holds (or its negation when `truth = false`) into `(fEnv, relEnv)`.
@@ -689,20 +752,51 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccReportDiag "CCS8483 [ContractUnsettled]: loop invariant unsettled" st
         elif k = NK_DECREASES then
             let mN = ast.[o + 2]
-            let mB : int array = Array.zeroCreate 8
-            ccEvalArith mN src tok ast fEnv fMeta emptyP emptyA 0 mB 0
-            if mB.[0] <> 0 && mB.[1] >= 0 then
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_PROVED 0 (-1)
-                ()
+            if mN >= 0 && ast.[mN * 8] = NK_TUPLE && ast.[mN * 8 + 2] = 2 then
+                // T3 Lexicographic pair `decreases (e1, e2)`: both components must be >= 0!
+                let tStart = ast.[mN * 8 + 1]
+                let m1B : int array = Array.zeroCreate 8
+                let m2B : int array = Array.zeroCreate 8
+                ccEvalArith ex.[tStart] src tok ast fEnv fMeta emptyP emptyA 0 m1B 0
+                ccEvalArith ex.[tStart + 1] src tok ast fEnv fMeta emptyP emptyA 0 m2B 0
+                if m1B.[0] <> 0 && m1B.[1] >= 0 && m2B.[0] <> 0 && m2B.[1] >= 0 then
+                    pkRecordKernelCert ownerNid (nid + 1) (mN + 1) CT_DECREASES PK_PROVED phgHdr phgCts
+                else
+                    pkRecordKernelCert ownerNid (nid + 1) (mN + 1) CT_DECREASES PK_UNSETTLED phgHdr phgCts
+                    ccReportDiag "CCS8487 [DecreasesNotWellFounded]: lexicographic decreases tuple must have both components >= 0" st
             else
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_UNSETTLED 0 (-1)
-                ccReportDiag "CCS8487 [DecreasesNotWellFounded]: decreases measure must be provably >= 0" st
+                let mB : int array = Array.zeroCreate 8
+                ccEvalArith mN src tok ast fEnv fMeta emptyP emptyA 0 mB 0
+                if mB.[0] <> 0 && mB.[1] >= 0 then
+                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_PROVED 0 (-1)
+                    ()
+                else
+                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_UNSETTLED 0 (-1)
+                    ccReportDiag "CCS8487 [DecreasesNotWellFounded]: decreases measure must be provably >= 0" st
+        elif k = NK_PROVE_LET then
+            // T3 Grammar Addition #2b: erased ghost `prove let v = rhs` (facts + linear def recorded, 0 runtime ops!)
+            let vTok = ast.[o + 1]
+            let rhsN = ast.[o + 3]
+            if vTok >= 0 then
+                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                feAddDef fEnv fMeta vh rhsN
+                let rB : int array = Array.zeroCreate 8
+                ccEvalArith rhsN src tok ast fEnv fMeta emptyP emptyA 0 rB 0
+                if rB.[0] <> 0 then feAddLo fEnv fMeta vh rB.[1]
+                if rB.[2] <> 0 then feAddHi fEnv fMeta vh rB.[3]
+                if rB.[4] <> 0 then feAddNeq0 fEnv fMeta vh
+                if rB.[5] <> 0 then
+                    feAddEq fEnv fMeta vh rB.[5] rB.[6]
+                    feAddRelLe relEnv fMeta vh rB.[5] rB.[6]
+                    feAddRelLe relEnv fMeta rB.[5] vh (-rB.[6])
         elif k = NK_LET then
             let vTok = ast.[o + 1]
+            let isMut = ast.[o + 2]
             let rhsN = ast.[o + 4]
             ccCheckExpr rhsN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta phgHdr phgObs phgCts (depth + 1)
             if vTok >= 0 then
                 let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                if isMut = 0 then feAddDef fEnv fMeta vh rhsN
                 let rB : int array = Array.zeroCreate 8
                 ccEvalArith rhsN src tok ast fEnv fMeta emptyP emptyA 0 rB 0
                 if rB.[0] <> 0 then feAddLo fEnv fMeta vh rB.[1]
@@ -875,7 +969,45 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             while ai < aCnt do
                 ccCheckExpr ex.[aStart + ai] ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta phgHdr phgObs phgCts (depth + 1)
                 ai <- ai + 1
-            if ast.[o + 4] = CK_USER then
+            let ck = ast.[o + 4]
+            if (ck = CK_PROOF_EQUALS || ck = CK_PROOF_ATMOST) && aCnt >= 2 then
+                // T3 In-Process Kernel Calculational Step (`cur |> Proof.equals target` / `cur |> Proof.atMost bound`)
+                // Pipe desugars `cur |> Proof.equals target` into `arg0 = target`, `arg1 = cur`!
+                let targetN = ex.[aStart]
+                let curN = ex.[aStart + 1]
+                // If `curN` is itself a `Proof.equals`/`Proof.atMost` step, its semantic value is its `arg0`!
+                let effCur =
+                    if curN >= 0 && ast.[curN * 8] = NK_CALL && (ast.[curN * 8 + 4] = CK_PROOF_EQUALS || ast.[curN * 8 + 4] = CK_PROOF_ATMOST) && ast.[curN * 8 + 3] >= 1 then
+                        ex.[ast.[curN * 8 + 2]]
+                    else curN
+                let cmpOp = if ck = CK_PROOF_EQUALS then TK_EQ else TK_LE
+                let mutable stepV = ccLinearCompare effCur targetN cmpOp src tok ast sym st fEnv fMeta emptyP emptyA 0
+                if stepV = PK_UNSETTLED then
+                    // Fall back to fact environment interval/relational comparison
+                    let cB : int array = Array.zeroCreate 8
+                    let tB : int array = Array.zeroCreate 8
+                    ccEvalArith effCur src tok ast fEnv fMeta emptyP emptyA 0 cB 0
+                    ccEvalArith targetN src tok ast fEnv fMeta emptyP emptyA 0 tB 0
+                    if cmpOp = TK_EQ then
+                        if cB.[5] <> 0 && cB.[5] = tB.[5] then
+                            stepV <- if cB.[6] = tB.[6] then PK_PROVED else PK_REFUTED
+                        elif cB.[0] <> 0 && cB.[2] <> 0 && tB.[0] <> 0 && tB.[2] <> 0 && cB.[1] = cB.[3] && tB.[1] = tB.[3] then
+                            stepV <- if cB.[1] = tB.[1] then PK_PROVED else PK_REFUTED
+                    else
+                        if cB.[5] <> 0 && cB.[5] = tB.[5] then
+                            stepV <- if cB.[6] <= tB.[6] then PK_PROVED else PK_REFUTED
+                        elif cB.[2] <> 0 && tB.[0] <> 0 && cB.[3] <= tB.[1] then
+                            stepV <- PK_PROVED
+                        elif cB.[0] <> 0 && tB.[2] <> 0 && cB.[1] > tB.[3] then
+                            stepV <- PK_REFUTED
+                        elif cB.[5] <> 0 && tB.[5] <> 0 && feCheckRelLe relEnv fMeta cB.[5] tB.[5] (tB.[6] - cB.[6]) then
+                            stepV <- PK_PROVED
+                pkRecordKernelCert ownerNid (nid + 1) (targetN + 1) CT_THEOREM_APP stepV phgHdr phgCts
+                if stepV = PK_REFUTED then
+                    ccReportDiag "CCS8482 [ContractRefuted]: Proof combinator step is statically false" st
+                elif stepV = PK_UNSETTLED then
+                    ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Proof combinator step" st
+            elif ck = CK_USER then
                 let fi = ast.[o + 5]
                 let fo = SYM_FN_BASE + fi * 8
                 let flags = sym.[fo + 6]
@@ -904,8 +1036,31 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 ccReportDiag "CCS8012 [RangeOverflow]: extern ABI argument provably outside carrier bounds" st
                         pi <- pi + 1
                 elif (flags &&& 32) <> 0 then
-                    // Calling erased `require`/`prove` declaration from runtime code is CCS8485!
-                    ccReportDiag "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" st
+                    // Erased `prove` lemma call inside a `prove` declaration is allowed (verify decreases on self-rec!);
+                    // calling any erased `require`/`prove` declaration from runtime code is CCS8485!
+                    let ownerDn = ownerNid - 1
+                    let ownerIsProve = ownerDn >= 0 && ast.[ownerDn * 8] = NK_DECL_PROVE
+                    let calleeIsProve = dn >= 0 && ast.[dn * 8] = NK_DECL_PROVE
+                    if ownerIsProve && calleeIsProve then
+                        if dn = ownerDn && (flags &&& 64) <> 0 && pCnt = aCnt && pCnt <= 16 then
+                            // Self-recursive `prove rec` lemma call: verify strict decrease via in-process kernel!
+                            let decInfo : int array = Array.zeroCreate 4
+                            pkExtractDecreases ast.[dn * 8 + 5] ast ex decInfo
+                            if decInfo.[0] > 0 then
+                                let subP : int array = Array.zeroCreate 16
+                                let subA : int array = Array.zeroCreate 16
+                                let mutable pi = 0
+                                while pi < pCnt do
+                                    let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                                    subP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                                    subA.[pi] <- ex.[aStart + pi]
+                                    pi <- pi + 1
+                                let dv = pkCheckLexStepExact decInfo.[1] decInfo.[2] decInfo.[0] src tok ast sym st subP subA pCnt
+                                pkRecordKernelCert ownerNid (nid + 1) (decInfo.[1] + 1) CT_DECREASES dv phgHdr phgCts
+                                if dv <> PK_PROVED then
+                                    ccReportDiag "CCS8487 [DecreasesNotWellFounded]: recursive prove lemma call does not strictly decrease measure" st
+                    else
+                        ccReportDiag "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" st
                 elif dn >= 0 && pCnt = aCnt && pCnt <= 16 then
                     // Verify callee `require` preconditions at call site!
                     let cReqs : int array = Array.zeroCreate 16
@@ -983,6 +1138,13 @@ let checkContracts (src: int array) (tok: int array) (ast: int array) (ex: int a
             let bodyN = ast.[dn * 8 + 5]
             fMeta.[0] <- 0
             fMeta.[1] <- 0
+            fMeta.[2] <- 0
+            // T3 Lemma Totality Gate (`CCS8486`): every `prove rec` lemma MUST declare a `decreases` measure!
+            if ast.[dn * 8] = NK_DECL_PROVE && (flags &&& 64) <> 0 then
+                let decInfo : int array = Array.zeroCreate 4
+                pkExtractDecreases bodyN ast ex decInfo
+                if decInfo.[0] = 0 then
+                    ccReportDiag "CCS8486 [LemmaNotTotal]: recursive prove rec lemma requires a decreases measure" st
             ccCollectFnClauses bodyN ast ex reqList ensList cCnts
             ccCheckExpr bodyN (dn + 1) (cCnts.[1] > 0) ensList cCnts.[1] src tok ast ex sym st fEnv relEnv fMeta phgHdr phgObs phgCts 0
         fi <- fi + 1

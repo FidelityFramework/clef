@@ -633,6 +633,10 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
     elif tokEqLit src tok modT "NativeDefault" then
         if tokEqLit src tok memT "zeroed" then CK_NATIVE_ZEROED
         else -1
+    elif tokEqLit src tok modT "Proof" then
+        if tokEqLit src tok memT "equals" then CK_PROOF_EQUALS
+        elif tokEqLit src tok memT "atMost" then CK_PROOF_ATMOST
+        else -1
     else -1
 
 let classifyCastName (src: int array) (tok: int array) (t: int) : int =
@@ -640,6 +644,7 @@ let classifyCastName (src: int array) (tok: int array) (t: int) : int =
     elif tokEqLit src tok t "char" then CK_CAST_CHAR
     elif tokEqLit src tok t "fst" then CK_FST
     elif tokEqLit src tok t "snd" then CK_SND
+    elif tokEqLit src tok t "ignore" then CK_IGNORE
     else -1
 
 let getFnTypeTag (fi: int) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
@@ -778,6 +783,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let nl = tokLen tok ti
             let li = findLocal src sym st ns nl
             if li >= 0 then
+                let slotInfo = sym.[SYM_LOC_BASE + li * 6 + 3]
+                if ((slotInfo >>> 29) &&& 1) <> 0 && st.[ST_IN_CONTRACT] <> 1 then
+                    reportOblDiag "CCS8485 [ErasedContractUsedAtRuntime]: prove let binding cannot be read in runtime code" st
                 ast.[o + 4] <- 2
                 ast.[o + 5] <- li
                 ty <- sym.[SYM_LOC_BASE + li * 6 + 2]
@@ -1107,6 +1115,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         ty <- TY_BOOL
                     elif bi = CK_NATIVE_ZEROED then
                         ty <- expectedTy
+                    elif bi = CK_PROOF_EQUALS || bi = CK_PROOF_ATMOST then
+                        if st.[ST_IN_CONTRACT] <> 1 then
+                            reportOblDiag "CCS8485 [ErasedContractUsedAtRuntime]: Proof combinator cannot be called in runtime code" st
+                        if argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
+                        else ty <- TY_INT
                     else
                         st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
                         ty <- TY_INT
@@ -1210,6 +1223,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             i <- i + 1
                         if castKind = CK_CAST_INT then ty <- TY_INT
                         elif castKind = CK_CAST_CHAR then ty <- TY_CHAR
+                        elif castKind = CK_IGNORE then ty <- TY_UNIT
                         elif castKind = CK_FST || castKind = CK_SND then
                             let tTy = if argCnt >= 1 then ast.[ex.[argStart] * 8 + 6] else TY_UNKNOWN
                             if tTy >= TY_TUP_BASE && tTy < TY_OPT_BASE then
@@ -1432,7 +1446,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             ty <- TY_UNIT
         elif k = NK_CHECK then
             let prevInC = st.[ST_IN_CONTRACT]
-            st.[ST_IN_CONTRACT] <- 1
+            st.[ST_IN_CONTRACT] <- 2
             let _ = checkExpr ast.[o + 2] TY_BOOL src tok ast ex sym strBuf st
             st.[ST_IN_CONTRACT] <- prevInC
             let elseN = ast.[o + 3]
@@ -1441,6 +1455,42 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 ty <- et
             else
                 ty <- TY_UNIT
+        elif k = NK_FORALL then
+            let prevInC = st.[ST_IN_CONTRACT]
+            st.[ST_IN_CONTRACT] <- 1
+            let savedLoc = st.[ST_LOC_CNT]
+            let vTok = ast.[o + 1]
+            let domN = ast.[o + 2]
+            let hiN = ast.[o + 3]
+            let predN = ast.[o + 4]
+            let domTy = checkExpr domN TY_INT src tok ast ex sym strBuf st
+            if hiN >= 0 then
+                let _ = checkExpr hiN TY_INT src tok ast ex sym strBuf st
+                ()
+            let elemTy =
+                if hiN >= 0 then TY_INT
+                elif domTy = TY_STR_ARR then TY_STR
+                else TY_INT
+            if vTok >= 0 then
+                pushLocal sym st (tokStart tok vTok) (tokLen tok vTok) elemTy 0
+            let _ = checkExpr predN TY_BOOL src tok ast ex sym strBuf st
+            st.[ST_LOC_CNT] <- savedLoc
+            st.[ST_IN_CONTRACT] <- prevInC
+            ty <- TY_BOOL
+        elif k = NK_PROVE_LET then
+            let prevInC = st.[ST_IN_CONTRACT]
+            st.[ST_IN_CONTRACT] <- 1
+            let nameTok = ast.[o + 1]
+            let tyNode = ast.[o + 2]
+            let rhsN = ast.[o + 3]
+            let expTy = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else TY_UNKNOWN
+            let rhsTy = checkExpr rhsN expTy src tok ast ex sym strBuf st
+            let varTy = if expTy <> TY_UNKNOWN then expTy else rhsTy
+            st.[ST_IN_CONTRACT] <- prevInC
+            if nameTok >= 0 then
+                // Bit 29 = erased ghost `prove let` binding (zero runtime ops; CCS8485 on runtime/check read!)
+                pushLocal sym st (tokStart tok nameTok) (tokLen tok nameTok) varTy (1 <<< 29)
+            ty <- TY_UNIT
         elif k = NK_BLOCK then
             let savedLoc = st.[ST_LOC_CNT]
             let bStart = ast.[o + 1]
@@ -1629,7 +1679,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             let isEntry = (baseFlags >>> 1) &&& 1
             let ownerTag = if ownerModId < 0 then 0 else ownerModId + 1
             let isHidden =
-                if sigIdx >= 0 && not (sigHasElem sigIdx 1 src sym st (tokStart tok nt) (tokLen tok nt)) then 16
+                if sigIdx >= 0 && not (sigHasElem sigIdx 1 src sym st (tokStart tok nt) (tokLen tok nt)) && not (sigHasElem sigIdx 4 src sym st (tokStart tok nt) (tokLen tok nt)) then 16
                 else 0
             let flags = baseFlags ||| isHidden ||| (ownerTag <<< 16)
             let fi = st.[ST_FN_CNT]
@@ -1758,6 +1808,10 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
                         let hasDu = di >= 0 && sym.[SYM_DU_BASE + di * 6 + 5] = m1
                         if not hasRec && not hasDu then
                             reportOblDiag "CCS8460 [SignatureConformance]: module missing required type from signature" st
+                    elif ek = 4 then
+                        let fi = findFnInMod src sym st m1 ens enl
+                        if fi < 0 || (sym.[SYM_FN_BASE + fi * 8 + 6] &&& 32) = 0 then
+                            reportOblDiag "CCS8460 [SignatureConformance]: module missing required prove law from signature" st
                 ei <- ei + 1
         m1 <- m1 + 1
     // Pass 2: type-check every non-extern, non-lambda function body (lambdas are checked inline when lifted)

@@ -17,6 +17,7 @@ output_kind = "library"
 sources = [
     "TypeChecker.clef",
     "PhgBuilder.clef",
+    "ProofKernel.clef",
     "ContractChecker.clef",
     "Analysis.clef"
 ]

@@ -164,6 +164,7 @@ let [<Literal>] TK_PROVE = 77
 let [<Literal>] TK_CHECK = 78
 let [<Literal>] TK_INVARIANT = 79
 let [<Literal>] TK_DECREASES = 80
+let [<Literal>] TK_DOTDOT = 81
 
 // Type tags (pure NTU)
 let [<Literal>] TY_UNKNOWN = 0
@@ -234,6 +235,9 @@ let [<Literal>] NK_INVARIANT = 74
 let [<Literal>] NK_DECREASES = 75
 let [<Literal>] NK_DECL_REQUIRE = 76
 let [<Literal>] NK_DECL_PROVE = 77
+// Post-bootstrap T3/T4 surface AST nodes (0 new keywords; 2 grammar additions)
+let [<Literal>] NK_FORALL = 78
+let [<Literal>] NK_PROVE_LET = 79
 
 let [<Literal>] NK_SIG_ELEM = 40
 let [<Literal>] NK_TY_NAMED = 41
@@ -289,6 +293,9 @@ let [<Literal>] CK_FST = 40
 let [<Literal>] CK_SND = 41
 let [<Literal>] CK_ARR_LEN = 42
 let [<Literal>] CK_ARR_CREATE = 43
+let [<Literal>] CK_PROOF_EQUALS = 44
+let [<Literal>] CK_PROOF_ATMOST = 45
+let [<Literal>] CK_IGNORE = 46
 
 // =========================================================================
 // 3. Pure Octet Comparisons, Text Buffers, Arena, Stack & Output Helpers (Zone A)

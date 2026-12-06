@@ -17,5 +17,6 @@ Composer.Platform = { path = "../../../Composer/src/Composer.Platform.fidproj" }
 [build]
 output_kind = "library"
 sources = [
+    "FidprojWorkspace.clef",
     "Lsp.clef"
 ]

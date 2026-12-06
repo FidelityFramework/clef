@@ -1,0 +1,671 @@
+module ClefCompiler.FidprojWorkspace
+open ClefCompiler.Core
+open ClefCompiler.Lexer
+open ClefCompiler.Parser
+open ClefCompiler.TypeChecker
+open ClefCompiler.PhgStore
+open ClefCompiler.PhgBuilder
+open ClefCompiler.ContractChecker
+open ClefCompiler.Platform
+
+// =========================================================================
+// Pure-Clef LSP Workspace & Multi-Library `.fidproj` Project Graph
+//   - URI <-> local path conversion (canonical VS Code `file:///c%3A/...`)
+//   - Recursive `*.fidproj` discovery across single & multi-root workspaces
+//   - Transitive `[dependencies]` DAG loading with cycle guard & diamond dedup
+//   - Multi-file buffer composition with live unsaved editor buffer overlay
+// =========================================================================
+
+// Per-project int record stride (8 ints):
+//   0: fileStart, 1: fileCnt, 2: depStart, 3: depCnt,
+//   4: nodeCnt, 5: obCnt, 6: violCnt, 7: errCnt
+let [<Literal>] WS_PROJ_STRIDE = 8
+// Per-file int record stride (4 ints):
+//   0: errCnt, 1: warnCnt, 2: obCnt, 3: violCnt
+let [<Literal>] WS_FILE_STRIDE = 4
+
+let lspIsWindows () : bool =
+    let buf : int array = Array.zeroCreate 512
+    let n = w_get_module_filename 0 buf 512
+    n > 0
+
+let lspToLower (c: int) : int =
+    if c >= 65 && c <= 90 then c + 32 else c
+
+let lspHexVal (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 65 && c <= 70 then c - 55
+    elif c >= 97 && c <= 102 then c - 87
+    else -1
+
+let lspWinReadU32LE (buf: int array) (off: int) : int =
+    (buf.[off] &&& 255) ||| ((buf.[off + 1] &&& 255) <<< 8) ||| ((buf.[off + 2] &&& 255) <<< 16) ||| ((buf.[off + 3] &&& 255) <<< 24)
+
+let lspWinReadCStr (buf: int array) (off: int) (maxLen: int) : string =
+    let mutable n = 0
+    while n < maxLen && buf.[off + n] <> 0 do
+        n <- n + 1
+    sliceStr buf off n
+
+let lspNormalizePath (path: string) : string =
+    let raw = String.toBytes path
+    let n = raw.Length
+    let mutable i = 0
+    let mutable isAbs = false
+    let mutable driveChar = 0
+    if n >= 2 && raw.[1] = 58 then
+        driveChar <- raw.[0]
+        isAbs <- true
+        i <- 2
+        if i < n && (raw.[i] = 47 || raw.[i] = 92) then i <- i + 1
+    elif n >= 1 && (raw.[0] = 47 || raw.[0] = 92) then
+        isAbs <- true
+        i <- 1
+    let segS : int array = Array.zeroCreate 128
+    let segL : int array = Array.zeroCreate 128
+    let mutable segCnt = 0
+    while i < n do
+        while i < n && (raw.[i] = 47 || raw.[i] = 92) do
+            i <- i + 1
+        let s = i
+        while i < n && raw.[i] <> 47 && raw.[i] <> 92 do
+            i <- i + 1
+        let l = i - s
+        if l = 0 || (l = 1 && raw.[s] = 46) then
+            ()
+        elif l = 2 && raw.[s] = 46 && raw.[s + 1] = 46 then
+            if segCnt > 0 && not (segL.[segCnt - 1] = 2 && raw.[segS.[segCnt - 1]] = 46 && raw.[segS.[segCnt - 1] + 1] = 46) then
+                segCnt <- segCnt - 1
+            elif not isAbs && segCnt < 128 then
+                segS.[segCnt] <- s
+                segL.[segCnt] <- l
+                segCnt <- segCnt + 1
+        elif segCnt < 128 then
+            segS.[segCnt] <- s
+            segL.[segCnt] <- l
+            segCnt <- segCnt + 1
+    let out : int array = Array.zeroCreate (n + 16)
+    let pos : int array = Array.zeroCreate 1
+    if driveChar <> 0 then
+        bufEmitOctet out pos driveChar
+        bufEmitOctet out pos 58
+        bufEmitOctet out pos 47
+    elif isAbs then
+        bufEmitOctet out pos 47
+    let mutable k = 0
+    while k < segCnt do
+        if k > 0 then bufEmitOctet out pos 47
+        bufEmitSlice out pos raw segS.[k] segL.[k]
+        k <- k + 1
+    if pos.[0] = 0 then "."
+    else bufToString out pos.[0]
+
+let lspJoinPath (dir: string) (rel: string) : string =
+    let rb = String.toBytes rel
+    if rb.Length >= 2 && rb.[1] = 58 then lspNormalizePath rel
+    elif rb.Length >= 1 && (rb.[0] = 47 || rb.[0] = 92) then lspNormalizePath rel
+    elif dir.Length = 0 || dir = "." then lspNormalizePath rel
+    else
+        let sep = if strEndsWith dir "/" || strEndsWith dir "\\" then "" else "/"
+        lspNormalizePath (String.concat2 (String.concat2 dir sep) rel)
+
+let lspNormKey (path: string) : string =
+    let norm = lspNormalizePath path
+    let b = String.toBytes norm
+    let out : int array = Array.zeroCreate (b.Length + 1)
+    let mutable i = 0
+    while i < b.Length do
+        let c = b.[i]
+        out.[i] <- if c = 92 then 47 else lspToLower c
+        i <- i + 1
+    bufToString out b.Length
+
+let lspToWinPath (path: string) : string =
+    let norm = lspNormalizePath path
+    let b = String.toBytes norm
+    let out : int array = Array.zeroCreate (b.Length + 1)
+    let mutable i = 0
+    while i < b.Length do
+        out.[i] <- if b.[i] = 47 then 92 else b.[i]
+        i <- i + 1
+    bufToString out b.Length
+
+let lspUriToPath (uri: string) : string =
+    let b = String.toBytes uri
+    let n = b.Length
+    if n = 0 then ""
+    else
+        let mutable i = 0
+        if strStartsWith uri "file:///" then i <- 8
+        elif strStartsWith uri "file://" then i <- 7
+        let dec : int array = Array.zeroCreate (n + 8)
+        let mutable dlen = 0
+        while i < n do
+            if b.[i] = 37 && i + 2 < n then
+                let hi = lspHexVal b.[i + 1]
+                let lo = lspHexVal b.[i + 2]
+                if hi >= 0 && lo >= 0 then
+                    dec.[dlen] <- (hi <<< 4) ||| lo
+                    dlen <- dlen + 1
+                    i <- i + 3
+                else
+                    dec.[dlen] <- b.[i]
+                    dlen <- dlen + 1
+                    i <- i + 1
+            else
+                dec.[dlen] <- b.[i]
+                dlen <- dlen + 1
+                i <- i + 1
+        // On POSIX `file:///tmp/x` stripped 8 chars, restore leading `/` if not a Windows drive `X:`
+        let mutable startOff = 0
+        if dlen >= 3 && dec.[0] = 47 && dec.[2] = 58 then
+            startOff <- 1
+        if strStartsWith uri "file:///" && not (dlen >= 2 && dec.[1] = 58) && startOff = 0 then
+            let pbuf : int array = Array.zeroCreate (dlen + 2)
+            pbuf.[0] <- 47
+            Array.blit dec 0 pbuf 1 dlen
+            lspNormalizePath (bufToString pbuf (dlen + 1))
+        else
+            let raw = sliceStr dec startOff (dlen - startOff)
+            if raw.Length >= 2 && (int raw.[1]) = 58 then
+                // Canonical uppercase drive letter `C:/...`
+                let rb = String.toBytes raw
+                if rb.[0] >= 97 && rb.[0] <= 122 then rb.[0] <- rb.[0] - 32
+                lspNormalizePath (bufToString rb rb.Length)
+            else
+                lspNormalizePath raw
+
+let lspPathToUri (path: string) : string =
+    let norm = lspNormalizePath path
+    let b = String.toBytes norm
+    let n = b.Length
+    let out : int array = Array.zeroCreate (n * 3 + 16)
+    let pos : int array = Array.zeroCreate 1
+    bufEmitStr out pos "file://"
+    if n >= 2 && b.[1] = 58 then
+        // Match VS Code canonical Windows URI: `file:///c%3A/wk/...`
+        bufEmitOctet out pos 47
+        bufEmitOctet out pos (lspToLower b.[0])
+        bufEmitStr out pos "%3A"
+        let mutable i = 2
+        while i < n do
+            let c = b.[i]
+            if c = 92 then bufEmitOctet out pos 47
+            elif c = 32 then bufEmitStr out pos "%20"
+            elif c = 35 then bufEmitStr out pos "%23"
+            elif c = 37 then bufEmitStr out pos "%25"
+            else bufEmitOctet out pos c
+            i <- i + 1
+    else
+        let mutable i = 0
+        if n > 0 && b.[0] <> 47 then bufEmitOctet out pos 47
+        while i < n do
+            let c = b.[i]
+            if c = 92 then bufEmitOctet out pos 47
+            elif c = 32 then bufEmitStr out pos "%20"
+            elif c = 35 then bufEmitStr out pos "%23"
+            elif c = 37 then bufEmitStr out pos "%25"
+            else bufEmitOctet out pos c
+            i <- i + 1
+    bufToString out pos.[0]
+
+let lspShouldSkipDir (name: string) : bool =
+    name = "." || name = ".." || name = ".git" || name = "bin" || name = "obj"
+    || name = "node_modules" || name = ".clef" || name = ".artifacts" || name = "artifacts"
+    || name = ".vs" || name = ".idea" || name = ".ionide" || name = "dist" || name = "out"
+    || name = "fickl-out" || name = "fable_modules" || name = "packages"
+
+let lspHasPathInList (arr: string array) (cnt: int) (key: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if lspNormKey arr.[i] = key then found <- i
+        i <- i + 1
+    found
+
+let lspScanDirForFidprojs (rootDir: string) (outProjs: string array) (cntRef: int array) : unit =
+    if rootDir.Length > 0 && lspIsWindows () then
+        let dirStack : string array = Array.zeroCreate 2048
+        let depthStack : int array = Array.zeroCreate 2048
+        let fd : int array = Array.zeroCreate 320
+        dirStack.[0] <- lspNormalizePath rootDir
+        depthStack.[0] <- 0
+        let mutable sp = 1
+        while sp > 0 && cntRef.[0] < outProjs.Length do
+            sp <- sp - 1
+            let curDir = dirStack.[sp]
+            let curDepth = depthStack.[sp]
+            let winDir = lspToWinPath curDir
+            let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*" else String.concat2 winDir "\\*"
+            let h = w_find_first_file pat fd
+            if h <> -1 then
+                let mutable more = true
+                while more do
+                    let attrs = lspWinReadU32LE fd 0
+                    let name = lspWinReadCStr fd 44 260
+                    if name.Length > 0 && name <> "." && name <> ".." then
+                        let full = lspJoinPath curDir name
+                        if (attrs &&& 16) <> 0 then
+                            if curDepth < 6 && sp < 2048 && not (lspShouldSkipDir name) then
+                                dirStack.[sp] <- full
+                                depthStack.[sp] <- curDepth + 1
+                                sp <- sp + 1
+                        elif strEndsWith name ".fidproj" && cntRef.[0] < outProjs.Length then
+                            let k = lspNormKey full
+                            if lspHasPathInList outProjs cntRef.[0] k < 0 then
+                                outProjs.[cntRef.[0]] <- full
+                                cntRef.[0] <- cntRef.[0] + 1
+                    more <- w_find_next_file h fd <> 0
+                let _ = w_find_close h
+                ()
+
+let lspFindDirFidprojsShallow (dir: string) (outProjs: string array) (cntRef: int array) : int =
+    let before = cntRef.[0]
+    if dir.Length > 0 && lspIsWindows () then
+        let fd : int array = Array.zeroCreate 320
+        let winDir = lspToWinPath dir
+        let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*.fidproj" else String.concat2 winDir "\\*.fidproj"
+        let h = w_find_first_file pat fd
+        if h <> -1 then
+            let mutable more = true
+            while more do
+                let attrs = lspWinReadU32LE fd 0
+                let name = lspWinReadCStr fd 44 260
+                if (attrs &&& 16) = 0 && strEndsWith name ".fidproj" && cntRef.[0] < outProjs.Length then
+                    let full = lspJoinPath dir name
+                    let k = lspNormKey full
+                    if lspHasPathInList outProjs cntRef.[0] k < 0 then
+                        outProjs.[cntRef.[0]] <- full
+                        cntRef.[0] <- cntRef.[0] + 1
+                more <- w_find_next_file h fd <> 0
+            let _ = w_find_close h
+            ()
+    cntRef.[0] - before
+
+let lspFindEnclosingFidproj (filePath: string) (outProjs: string array) (cntRef: int array) : unit =
+    let mutable cur = dirOfPath (lspNormalizePath filePath)
+    let mutable up = 0
+    let mutable foundAny = false
+    while up < 4 && cur.Length > 0 && not foundAny do
+        if lspFindDirFidprojsShallow cur outProjs cntRef > 0 then
+            foundAny <- true
+        else
+            let parent = dirOfPath cur
+            if parent = cur || parent = "." || parent.Length = 0 then up <- 4
+            else
+                cur <- parent
+                up <- up + 1
+
+let lspParseLineSection (src: int array) (ls: int) (le: int) : int =
+    // Returns: -1 (not section), 0 ([package]), 1 ([build]), 2 ([dependencies]*), 3 (other)
+    let mutable i = ls
+    while i < le && isSpaceOctet src.[i] do i <- i + 1
+    if i >= le || src.[i] <> 91 then -1
+    else
+        i <- i + 1
+        while i < le && isSpaceOctet src.[i] do i <- i + 1
+        let s = i
+        while i < le && src.[i] <> 93 && src.[i] <> 46 && not (isSpaceOctet src.[i]) do i <- i + 1
+        let l = i - s
+        if bytesEqLit src s l "package" then 0
+        elif bytesEqLit src s l "build" then 1
+        elif bytesEqLit src s l "dependencies" then 2
+        else 3
+
+let lspExtractQuotedAfterKey (src: int array) (ls: int) (le: int) (key: string) : string =
+    let kl = key.Length
+    let mutable i = ls
+    let mutable found = ""
+    let mutable stop = false
+    while i < le && not stop do
+        let c = src.[i]
+        if c = 35 then stop <- true
+        elif i + kl <= le && bytesEqLit src i kl key then
+            let prevOk = i = ls || not ((src.[i - 1] >= 65 && src.[i - 1] <= 90) || (src.[i - 1] >= 97 && src.[i - 1] <= 122) || src.[i - 1] = 95)
+            let mutable j = i + kl
+            while j < le && isSpaceOctet src.[j] do j <- j + 1
+            if prevOk && j < le && src.[j] = 61 then
+                j <- j + 1
+                while j < le && isSpaceOctet src.[j] do j <- j + 1
+                if j < le && src.[j] = 34 then
+                    let qs = j + 1
+                    let mutable qe = qs
+                    while qe < le && src.[qe] <> 34 do qe <- qe + 1
+                    if qe > qs then found <- sliceStr src qs (qe - qs)
+                    stop <- true
+                else i <- j
+            else i <- i + 1
+        else i <- i + 1
+    found
+
+let lspStemWithoutExt (name: string) : string =
+    let b = String.toBytes name
+    let mutable dot = -1
+    let mutable i = b.Length - 1
+    while i >= 0 && dot < 0 do
+        if b.[i] = 46 then dot <- i
+        i <- i - 1
+    if dot > 0 then sliceStr b 0 dot else name
+
+let lspResolveDepTarget (projDir: string) (relPath: string) : string =
+    let full = lspJoinPath projDir relPath
+    if strEndsWith full ".fidproj" then full
+    elif lspIsWindows () then
+        let tmp : string array = Array.zeroCreate 8
+        let c : int array = Array.zeroCreate 1
+        let _ = lspFindDirFidprojsShallow full tmp c
+        if c.[0] > 0 then tmp.[0] else full
+    else full
+
+let lspParseFidprojManifest (fidprojPath: string) (depPathsOut: string array) (depCntRef: int array) (srcPathsOut: string array) (srcCntRef: int array) : string =
+    let pSt : int array = Array.zeroCreate 64
+    let proj = readFileBytes fidprojPath pSt
+    let projDir = dirOfPath (lspNormalizePath fidprojPath)
+    let fallbackName = lspStemWithoutExt (basenameOfPath fidprojPath)
+    if pSt.[ST_ERR_CNT] <> 0 then
+        fallbackName
+    else
+        let projLen = pSt.[ST_SRC_LEN]
+        stripBomAndShebang proj projLen
+        let mutable pkgName = ""
+        let mutable curSec = -1
+        let mutable inSources = false
+        let mutable i = 0
+        while i < projLen do
+            let ls = i
+            while i < projLen && proj.[i] <> 10 do i <- i + 1
+            let mutable le = i
+            if le > ls && proj.[le - 1] = 13 then le <- le - 1
+            if i < projLen then i <- i + 1
+            let sec = lspParseLineSection proj ls le
+            if sec >= 0 then
+                curSec <- sec
+                inSources <- false
+            elif curSec = 0 && pkgName.Length = 0 then
+                let nm = lspExtractQuotedAfterKey proj ls le "name"
+                if nm.Length > 0 then pkgName <- nm
+            elif curSec = 2 then
+                let depRel = lspExtractQuotedAfterKey proj ls le "path"
+                if depRel.Length > 0 && depCntRef.[0] < depPathsOut.Length then
+                    let resolved = lspResolveDepTarget projDir depRel
+                    if strEndsWith resolved ".fidproj" then
+                        depPathsOut.[depCntRef.[0]] <- resolved
+                        depCntRef.[0] <- depCntRef.[0] + 1
+            elif curSec = 1 then
+                let mutable j = ls
+                let mutable stop = false
+                while j < le && not stop do
+                    if proj.[j] = 35 then stop <- true
+                    elif not inSources then
+                        if j + 7 <= le && bytesEqLit proj j 7 "sources" then
+                            let mutable k = j + 7
+                            while k < le && proj.[k] <> 91 do k <- k + 1
+                            if k < le && proj.[k] = 91 then
+                                inSources <- true
+                                j <- k + 1
+                            else j <- k
+                        else j <- j + 1
+                    else
+                        if proj.[j] = 93 then
+                            inSources <- false
+                            j <- j + 1
+                        elif proj.[j] = 34 then
+                            let qs = j + 1
+                            let mutable qe = qs
+                            while qe < le && proj.[qe] <> 34 do qe <- qe + 1
+                            let rel = sliceStr proj qs (qe - qs)
+                            if (strEndsWith rel ".clef" || strEndsWith rel ".clefi" || strEndsWith rel ".fs") && srcCntRef.[0] < srcPathsOut.Length then
+                                srcPathsOut.[srcCntRef.[0]] <- lspJoinPath projDir rel
+                                srcCntRef.[0] <- srcCntRef.[0] + 1
+                            j <- if qe < le then qe + 1 else le
+                        else j <- j + 1
+        if pkgName.Length > 0 then pkgName else fallbackName
+
+let rec lspCollectDagSources (projPathRaw: string) (visPaths: string array) (visState: int array) (allFiles: string array) (meta: int array) : unit =
+    // meta.[0] = visCnt, meta.[1] = fileCnt
+    let normProj = lspNormalizePath projPathRaw
+    let key = lspNormKey normProj
+    let exist = lspHasPathInList visPaths meta.[0] key
+    if exist >= 0 then
+        ()
+    elif meta.[0] < visPaths.Length then
+        let idx = meta.[0]
+        visPaths.[idx] <- normProj
+        visState.[idx] <- 1
+        meta.[0] <- idx + 1
+        let deps : string array = Array.zeroCreate 64
+        let depCnt : int array = Array.zeroCreate 1
+        let srcs : string array = Array.zeroCreate 256
+        let srcCnt : int array = Array.zeroCreate 1
+        let _ = lspParseFidprojManifest normProj deps depCnt srcs srcCnt
+        let mutable d = 0
+        while d < depCnt.[0] do
+            lspCollectDagSources deps.[d] visPaths visState allFiles meta
+            d <- d + 1
+        let mutable s = 0
+        while s < srcCnt.[0] do
+            let fk = lspNormKey srcs.[s]
+            if lspHasPathInList allFiles meta.[1] fk < 0 && meta.[1] < allFiles.Length then
+                allFiles.[meta.[1]] <- srcs.[s]
+                meta.[1] <- meta.[1] + 1
+            s <- s + 1
+        visState.[idx] <- 2
+
+let lspLoadConcatWithOverride (files: string array) (fileCnt: int) (overrideKey: string) (overrideBuf: int array) (overrideLen: int) (fileStarts: int array) (fileEnds: int array) (activeSpan: int array) (st: int array) : int array =
+    // activeSpan.[0] = activeStart, activeSpan.[1] = activeEnd, activeSpan.[2] = activeIdx
+    activeSpan.[0] <- 0
+    activeSpan.[1] <- 0
+    activeSpan.[2] <- -1
+    let mutable totalBytes = 0
+    let mutable i = 0
+    while i < fileCnt do
+        if overrideKey.Length > 0 && lspNormKey files.[i] = overrideKey then
+            totalBytes <- totalBytes + overrideLen + 1
+        else
+            let fd = c_open files.[i] O_RDONLY 0
+            if fd >= 0 then
+                let sz = c_lseek fd 0 SEEK_END
+                let _ = c_close fd
+                if sz > 0 then totalBytes <- totalBytes + sz + 1
+        i <- i + 1
+    let combined : int array = Array.zeroCreate (totalBytes + 8)
+    let mutable combLen = 0
+    let mutable k = 0
+    while k < fileCnt do
+        fileStarts.[k] <- combLen
+        if overrideKey.Length > 0 && lspNormKey files.[k] = overrideKey then
+            activeSpan.[0] <- combLen
+            if overrideLen > 0 then
+                stripBomAndShebang overrideBuf overrideLen
+                Array.blit overrideBuf 0 combined combLen overrideLen
+                combLen <- combLen + overrideLen
+            activeSpan.[1] <- combLen
+            activeSpan.[2] <- k
+            fileEnds.[k] <- combLen
+            combined.[combLen] <- 10
+            combLen <- combLen + 1
+        else
+            let fSt : int array = Array.zeroCreate 64
+            let fBuf = readFileBytes files.[k] fSt
+            if fSt.[ST_ERR_CNT] = 0 && fSt.[ST_SRC_LEN] > 0 then
+                let fl = fSt.[ST_SRC_LEN]
+                stripBomAndShebang fBuf fl
+                Array.blit fBuf 0 combined combLen fl
+                combLen <- combLen + fl
+            fileEnds.[k] <- combLen
+            combined.[combLen] <- 10
+            combLen <- combLen + 1
+        k <- k + 1
+    st.[ST_SRC_LEN] <- combLen
+    st.[ST_FILE_CNT] <- fileCnt
+    combined
+
+let lspCountFileStats (ast: int array) (tok: int array) (phgHdr: int array) (phgObs: int array) (fStart: int) (fEnd: int) (outCounts: int array) : unit =
+    // outCounts.[0] = obCnt, outCounts.[1] = violCnt
+    outCounts.[0] <- 0
+    outCounts.[1] <- 0
+    let obCnt = phgHdr.[PHG_OB_CNT]
+    let mutable oi = 0
+    while oi < obCnt do
+        let oo = oi * 6
+        let siteN = phgObs.[oo]
+        let status = phgObs.[oo + 2]
+        let aid = siteN - 1
+        let mutable off = -1
+        if aid >= 0 then
+            let o = aid * 8
+            let k = ast.[o]
+            let mutable tIdx = -1
+            if k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_MOD || k = NK_DECL_REQUIRE || k = NK_DECL_PROVE || k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES || k = NK_VAR || k = NK_INT || k = NK_STR || k = NK_LET || k = NK_ASSIGN_VAR then
+                tIdx <- ast.[o + 1]
+            elif k = NK_BINOP && ast.[o + 2] >= 0 then
+                let lo = ast.[o + 2] * 8
+                if ast.[lo] = NK_VAR || ast.[lo] = NK_INT then tIdx <- ast.[lo + 1]
+            elif (k = NK_INDEX || k = NK_ASSIGN_IDX || k = NK_CALL) && ast.[o + 1] >= 0 then
+                let lo = ast.[o + 1] * 8
+                if ast.[lo] = NK_VAR then tIdx <- ast.[lo + 1]
+            if tIdx >= 0 then off <- tokStart tok tIdx
+        if off >= fStart && off < fEnd then
+            outCounts.[0] <- outCounts.[0] + 1
+            if status = OB_ST_VIOLATED then
+                outCounts.[1] <- outCounts.[1] + 1
+        oi <- oi + 1
+
+let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFileInts: int array) (wsDepNames: string array) (wsCounters: int array) : unit =
+    // wsCounters: [0]=projCnt, [1]=filePoolTop, [2]=depPoolTop, [3]=totalNodes, [4]=totalObs, [5]=totalViol
+    let normProj = lspNormalizePath fidprojPath
+    let deps : string array = Array.zeroCreate 64
+    let depCnt : int array = Array.zeroCreate 1
+    let ownSrcs : string array = Array.zeroCreate 256
+    let ownCnt : int array = Array.zeroCreate 1
+    let pkgName = lspParseFidprojManifest normProj deps depCnt ownSrcs ownCnt
+    wsProjNames.[projIdx] <- pkgName
+    wsProjPaths.[projIdx] <- normProj
+    wsProjDirs.[projIdx] <- dirOfPath normProj
+    let po = projIdx * WS_PROJ_STRIDE
+    let fStartPool = wsCounters.[1]
+    let dStartPool = wsCounters.[2]
+    wsProjInts.[po] <- fStartPool
+    wsProjInts.[po + 2] <- dStartPool
+    // Record dependency names
+    let mutable d = 0
+    while d < depCnt.[0] && wsCounters.[2] < wsDepNames.Length do
+        wsDepNames.[wsCounters.[2]] <- lspStemWithoutExt (basenameOfPath deps.[d])
+        wsCounters.[2] <- wsCounters.[2] + 1
+        d <- d + 1
+    wsProjInts.[po + 3] <- wsCounters.[2] - dStartPool
+    // Collect transitive DAG sources and check full project
+    let visPaths : string array = Array.zeroCreate 256
+    let visState : int array = Array.zeroCreate 256
+    let dagFiles : string array = Array.zeroCreate 512
+    let dagMeta : int array = Array.zeroCreate 2
+    lspCollectDagSources normProj visPaths visState dagFiles dagMeta
+    let dagCnt = dagMeta.[1]
+    let fileStarts : int array = Array.zeroCreate 512
+    let fileEnds : int array = Array.zeroCreate 512
+    let activeSpan : int array = Array.zeroCreate 4
+    let pSt : int array = Array.zeroCreate 64
+    let emptyOv : int array = Array.zeroCreate 1
+    let combined = lspLoadConcatWithOverride dagFiles dagCnt "" emptyOv 0 fileStarts fileEnds activeSpan pSt
+    let srcLen = pSt.[ST_SRC_LEN]
+    let mutable nodeCnt = 0
+    let mutable obCnt = 0
+    let mutable violCnt = 0
+    let mutable errCnt = 0
+    let mutable checkedOk = false
+    let fCounts : int array = Array.zeroCreate 2
+    if srcLen > 0 then
+        let tokCap = if srcLen * 4 > 65536 then srcLen * 4 else 65536
+        let astCap = if srcLen * 4 > 65536 then srcLen * 4 else 65536
+        let exCap = if srcLen * 2 > 32768 then srcLen * 2 else 32768
+        let stkCap = if srcLen / 4 > 16384 then srcLen / 4 else 16384
+        let symCap = if srcLen > 524288 then srcLen else 524288
+        let strCap = if srcLen > 65536 then srcLen else 65536
+        let tok : int array = Array.zeroCreate tokCap
+        let ast : int array = Array.zeroCreate astCap
+        let ex : int array = Array.zeroCreate exCap
+        let stk : int array = Array.zeroCreate stkCap
+        let sym : int array = Array.zeroCreate symCap
+        let strBuf : int array = Array.zeroCreate strCap
+        pSt.[ST_SILENT_DIAGS] <- 1
+        lexAll combined tok pSt
+        parseFile combined tok ast ex stk pSt
+        checkFile combined tok ast ex sym strBuf pSt
+        let phgN = pSt.[ST_AST_CNT] + 1
+        let obsCap = if phgN > 2048 then phgN else 2048
+        let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024
+        let phgHdr : int array = Array.zeroCreate 32
+        let phgNodes : int array = Array.zeroCreate (phgN * PN_STRIDE + 16)
+        let phgEdges : int array = Array.zeroCreate ((phgN * 2 + 32) * 4)
+        let phgObs : int array = Array.zeroCreate (obsCap * 6)
+        let phgCts : int array = Array.zeroCreate (ctsCap * 6)
+        buildPhgFromAst combined tok ast ex sym strBuf pSt phgHdr phgNodes phgEdges phgObs phgCts
+        checkContracts combined tok ast ex sym pSt phgHdr phgObs phgCts
+        nodeCnt <- phgHdr.[PHG_NODE_CNT]
+        obCnt <- phgHdr.[PHG_OB_CNT]
+        violCnt <- phgHdr.[PHG_OB_VIOLATED]
+        errCnt <- pSt.[ST_ERR_CNT]
+        checkedOk <- true
+        // Record owned files with per-file obligation counts
+        let mutable s = 0
+        while s < ownCnt.[0] && wsCounters.[1] < wsFilePaths.Length do
+            let fp = ownSrcs.[s]
+            let fi = wsCounters.[1]
+            wsFilePaths.[fi] <- fp
+            wsFileUris.[fi] <- lspPathToUri fp
+            wsFileNames.[fi] <- basenameOfPath fp
+            let fo = fi * WS_FILE_STRIDE
+            let dagIdx = lspHasPathInList dagFiles dagCnt (lspNormKey fp)
+            if dagIdx >= 0 then
+                lspCountFileStats ast tok phgHdr phgObs fileStarts.[dagIdx] fileEnds.[dagIdx] fCounts
+                wsFileInts.[fo] <- if errCnt > 0 && s = ownCnt.[0] - 1 then errCnt else 0
+                wsFileInts.[fo + 1] <- 0
+                wsFileInts.[fo + 2] <- fCounts.[0]
+                wsFileInts.[fo + 3] <- fCounts.[1]
+            else
+                wsFileInts.[fo] <- 0
+                wsFileInts.[fo + 1] <- 0
+                wsFileInts.[fo + 2] <- 0
+                wsFileInts.[fo + 3] <- 0
+            wsCounters.[1] <- fi + 1
+            s <- s + 1
+    if not checkedOk then
+        let mutable s = 0
+        while s < ownCnt.[0] && wsCounters.[1] < wsFilePaths.Length do
+            let fp = ownSrcs.[s]
+            let fi = wsCounters.[1]
+            wsFilePaths.[fi] <- fp
+            wsFileUris.[fi] <- lspPathToUri fp
+            wsFileNames.[fi] <- basenameOfPath fp
+            let fo = fi * WS_FILE_STRIDE
+            wsFileInts.[fo] <- 0
+            wsFileInts.[fo + 1] <- 0
+            wsFileInts.[fo + 2] <- 0
+            wsFileInts.[fo + 3] <- 0
+            wsCounters.[1] <- fi + 1
+            s <- s + 1
+    wsProjInts.[po + 1] <- wsCounters.[1] - fStartPool
+    wsProjInts.[po + 4] <- nodeCnt
+    wsProjInts.[po + 5] <- obCnt
+    wsProjInts.[po + 6] <- violCnt
+    wsProjInts.[po + 7] <- errCnt
+    wsCounters.[3] <- wsCounters.[3] + nodeCnt
+    wsCounters.[4] <- wsCounters.[4] + obCnt
+    wsCounters.[5] <- wsCounters.[5] + violCnt
+
+let lspFindOwningProject (fileUriOrPath: string) (wsProjCnt: int) (wsProjInts: int array) (wsFilePaths: string array) : int =
+    let fPath = if strStartsWith fileUriOrPath "file://" then lspUriToPath fileUriOrPath else fileUriOrPath
+    let key = lspNormKey fPath
+    let mutable found = -1
+    let mutable pi = 0
+    while pi < wsProjCnt && found < 0 do
+        let po = pi * WS_PROJ_STRIDE
+        let fStart = wsProjInts.[po]
+        let fCnt = wsProjInts.[po + 1]
+        let mutable fi = 0
+        while fi < fCnt && found < 0 do
+            if lspNormKey wsFilePaths.[fStart + fi] = key then
+                found <- pi
+            fi <- fi + 1
+        pi <- pi + 1
+    found

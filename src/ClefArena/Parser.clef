@@ -429,13 +429,26 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
         elif k = TK_REQUIRE || k = TK_PROVE || k = TK_INVARIANT || k = TK_DECREASES then
             let cCol = curCol tok st
             let kwTok = advance tok st
-            let pred = parseRec 2 (cCol + 1) 1 src tok ast ex stk st
-            let nk =
-                if k = TK_REQUIRE then NK_REQUIRE
-                elif k = TK_PROVE then NK_PROVE
-                elif k = TK_INVARIANT then NK_INVARIANT
-                else NK_DECREASES
-            allocAst ast st nk kwTok pred (-1) 0 0
+            if k = TK_PROVE && curKind tok st = TK_LET then
+                // T3 Grammar Addition #2b: local erased `prove let <name> [: ty] = <expr>`
+                let _ = advance tok st
+                let nameTok = advance tok st
+                let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
+                let mutable tyNode = -1
+                if curKind tok st = TK_COLON then
+                    let _ = advance tok st
+                    tyNode <- parseType src tok ast ex stk st
+                let _ = expect tok st TK_EQ
+                let rhs = parseRec 0 (cCol + 1) 0 src tok ast ex stk st
+                allocAst ast st NK_PROVE_LET finalName tyNode rhs kwTok 0
+            else
+                let pred = parseRec 2 (cCol + 1) 1 src tok ast ex stk st
+                let nk =
+                    if k = TK_REQUIRE then NK_REQUIRE
+                    elif k = TK_PROVE then NK_PROVE
+                    elif k = TK_INVARIANT then NK_INVARIANT
+                    else NK_DECREASES
+                allocAst ast st nk kwTok pred (-1) 0 0
         elif k = TK_ENSURE then
             let cCol = curCol tok st
             let kwTok = advance tok st
@@ -472,18 +485,30 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let _ = advance tok st
             let vTok = advance tok st
             let finalVar = if tokEqLit src tok vTok "_" then -1 else vTok
-            let _ = expect tok st TK_EQ
-            let loExpr = parseRec 2 (fCol + 1) 1 src tok ast ex stk st
-            let mutable isDown = 0
-            if curKind tok st = TK_DOWNTO then
-                isDown <- 1
+            if curKind tok st = TK_IN then
+                // T3 Grammar Addition #1: comprehension-style universal `for <v> in <lo> .. <hi> -> <pred>` or `for <v> in <xs> -> <pred>`
                 let _ = advance tok st
+                let domExpr = parseRec 2 (fCol + 1) 1 src tok ast ex stk st
+                let mutable hiExpr = -1
+                if curKind tok st = TK_DOTDOT then
+                    let _ = advance tok st
+                    hiExpr <- parseRec 2 (fCol + 1) 1 src tok ast ex stk st
+                let _ = expect tok st TK_RARROW
+                let predExpr = parseRec 2 (fCol + 1) 1 src tok ast ex stk st
+                allocAst ast st NK_FORALL finalVar domExpr hiExpr predExpr 0
             else
-                let _ = expect tok st TK_TO
-            let hiExpr = parseRec 2 (fCol + 1) 1 src tok ast ex stk st
-            let _ = expect tok st TK_DO
-            let body = parseRec 0 (fCol + 1) 0 src tok ast ex stk st
-            allocAst ast st NK_FOR finalVar loExpr hiExpr isDown body
+                let _ = expect tok st TK_EQ
+                let loExpr = parseRec 2 (fCol + 1) 1 src tok ast ex stk st
+                let mutable isDown = 0
+                if curKind tok st = TK_DOWNTO then
+                    isDown <- 1
+                    let _ = advance tok st
+                else
+                    let _ = expect tok st TK_TO
+                let hiExpr = parseRec 2 (fCol + 1) 1 src tok ast ex stk st
+                let _ = expect tok st TK_DO
+                let body = parseRec 0 (fCol + 1) 0 src tok ast ex stk st
+                allocAst ast st NK_FOR finalVar loExpr hiExpr isDown body
         elif k = TK_MATCH then
             let mCol = curCol tok st
             let _ = advance tok st
@@ -753,7 +778,7 @@ let isContextualSignature (src: int array) (tok: int array) (st: int array) : bo
     let p = st.[ST_POS]
     if tokKind tok p = TK_IDENT && tokEqLit src tok p "signature" then
         let nk = tokKind tok (p + 1)
-        nk = TK_VAL || nk = TK_TYPE || nk = TK_BEGIN || nk = TK_END || nk = TK_EQ || nk = TK_OPEN || nk = TK_MODULE || (nk = TK_IDENT && tokKind tok (p + 2) = TK_EQ)
+        nk = TK_VAL || nk = TK_TYPE || nk = TK_PROVE || nk = TK_BEGIN || nk = TK_END || nk = TK_EQ || nk = TK_OPEN || nk = TK_MODULE || (nk = TK_IDENT && tokKind tok (p + 2) = TK_EQ)
     else
         false
 
@@ -815,6 +840,22 @@ let parseSigBlock (src: int array) (tok: int array) (ast: int array) (ex: int ar
                 // Abstract type signature: `type T`
                 let el = allocAst ast st NK_SIG_ELEM 3 tTok 0 0 0
                 pushStk stk st el
+        elif k = TK_PROVE then
+            // T3 Grammar Addition #2a: bodyless `prove` law inside `signature ... end`
+            let pCol = curCol tok st
+            let _ = advance tok st
+            if curKind tok st = TK_REC then
+                let _ = advance tok st
+            let pTok = advance tok st
+            let mutable skipLaw = true
+            while skipLaw && curKind tok st <> TK_EOF && curKind tok st <> TK_END do
+                let sk = curKind tok st
+                if curIsLineStart tok st && curCol tok st <= pCol && (sk = TK_VAL || sk = TK_TYPE || sk = TK_PROVE || sk = TK_OPEN || sk = TK_MODULE || sk = TK_END) then
+                    skipLaw <- false
+                else
+                    let _ = advance tok st
+            let el = allocAst ast st NK_SIG_ELEM 4 pTok 0 0 0
+            pushStk stk st el
         elif k = TK_OPEN then
             let _ = advance tok st
             let _ = advance tok st

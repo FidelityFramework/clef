@@ -1,0 +1,407 @@
+module ClefCompiler.ProofKernel
+open ClefCompiler.Core
+open ClefCompiler.TypeChecker
+open ClefCompiler.PhgStore
+
+// =========================================================================
+// Post-Bootstrap T3/T4 In-Process Zero-Axiom Proof Kernel
+// Spec: `spec/erasable-contracts.md` §7
+// Mechanized soundness: `ClefSpec.Semantics.ErasableContracts` §7
+//   - Strict tri-state (`PK_PROVED`, `PK_REFUTED`, `PK_UNSETTLED`)
+//   - Zero unchecked axioms; `PK_UNSETTLED` is NEVER promoted to `PK_PROVED`
+//   - Zero external proof-checker subprocesses
+// =========================================================================
+
+let [<Literal>] PK_UNSETTLED = 0
+let [<Literal>] PK_PROVED = 1
+let [<Literal>] PK_REFUTED = 2
+
+let [<Literal>] PK_MAX_TERMS = 16
+
+let pkHashStep (h0: int) (b: int) : int =
+    (h0 ^^^ (b &&& 255)) * 1099511628211
+
+let pkHashSlice (src: int array) (off: int) (len: int) : int =
+    let mutable h = -3750763034362895579
+    let mutable i = 0
+    while i < len do
+        h <- pkHashStep h src.[off + i]
+        i <- i + 1
+    if h = 0 then 1 else h
+
+let pkHashAppendLit (baseH: int) (lit: string) : int =
+    let mutable h = baseH
+    let mutable i = 0
+    while i < lit.Length do
+        h <- pkHashStep h (int lit.[i])
+        i <- i + 1
+    if h = 0 then 1 else h
+
+let pkHashAppendSlice (baseH: int) (src: int array) (off: int) (len: int) : int =
+    let mutable h = pkHashStep baseH 46 // '.'
+    let mutable i = 0
+    while i < len do
+        h <- pkHashStep h src.[off + i]
+        i <- i + 1
+    if h = 0 then 1 else h
+
+/// Canonical FNV-1a key hash for a variable, field, or `.Length` with formal-to-actual substitution.
+let rec pkKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    if nid < 0 || depth > 12 then 0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_VAR then
+            let nt = ast.[o + 1]
+            let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+            let mutable found = -1
+            let mutable i = 0
+            while i < subCnt && found < 0 do
+                if subParamH.[i] = vh then found <- i
+                i <- i + 1
+            if found >= 0 then
+                pkKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
+            else vh
+        elif k = NK_FIELD then
+            let bh = pkKeyHash ast.[o + 1] src tok ast subParamH subArgNode subCnt (depth + 1)
+            if bh = 0 then 0
+            else
+                let ft = ast.[o + 2]
+                pkHashAppendSlice bh src (tokStart tok ft) (tokLen tok ft)
+        elif k = NK_LENGTH then
+            let bh = pkKeyHash ast.[o + 1] src tok ast subParamH subArgNode subCnt (depth + 1)
+            if bh = 0 then 0
+            else pkHashAppendLit bh ".Length"
+        elif k = NK_QNAME then
+            let q1 = ast.[o + 1]
+            let q2 = ast.[o + 2]
+            let h1 = pkHashSlice src (tokStart tok q1) (tokLen tok q1)
+            let mutable found = -1
+            let mutable i = 0
+            while i < subCnt && found < 0 do
+                if subParamH.[i] = h1 then found <- i
+                i <- i + 1
+            let baseH =
+                if found >= 0 then pkKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
+                else h1
+            if baseH = 0 then 0
+            else pkHashAppendSlice baseH src (tokStart tok q2) (tokLen tok q2)
+        else 0
+
+// Linear normal form accumulator:
+//   meta.[0] = ok (1 = exact linear form, 0 = non-linear / unsupported)
+//   meta.[1] = constant term
+//   meta.[2] = term count (0..PK_MAX_TERMS)
+//   vHash.[i], vCoeff.[i] = variable hash and exact integer coefficient
+
+let pkAddTerm (vHash: int array) (vCoeff: int array) (meta: int array) (h: int) (c: int) : unit =
+    if c <> 0 && meta.[0] <> 0 then
+        let cnt = meta.[2]
+        let mutable i = 0
+        let mutable found = -1
+        while i < cnt && found < 0 do
+            if vHash.[i] = h then found <- i
+            i <- i + 1
+        if found >= 0 then
+            vCoeff.[found] <- vCoeff.[found] + c
+        elif cnt < PK_MAX_TERMS then
+            vHash.[cnt] <- h
+            vCoeff.[cnt] <- c
+            meta.[2] <- cnt + 1
+        else
+            meta.[0] <- 0
+
+/// Accumulate `scale * expr(nid)` into canonical linear normal form `(vHash, vCoeff, meta)`,
+/// expanding immutable `let` / `prove let` definitions `(defHash, defNode, defCnt)` cleanly.
+let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (vHash: int array) (vCoeff: int array) (meta: int array) (depth: int) : unit =
+    if nid < 0 || depth > 24 || meta.[0] = 0 then
+        meta.[0] <- 0
+    elif scale = 0 then
+        ()
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            let v = parseIntVal src tok ast.[o + 1]
+            meta.[1] <- meta.[1] + scale * v
+        elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
+            pkAccumLinear ast.[o + 2] (0 - scale) src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta (depth + 1)
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lN = ast.[o + 2]
+            let rN = ast.[o + 3]
+            if op = TK_PLUS then
+                pkAccumLinear lN scale src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta (depth + 1)
+                pkAccumLinear rN scale src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta (depth + 1)
+            elif op = TK_MINUS then
+                pkAccumLinear lN scale src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta (depth + 1)
+                pkAccumLinear rN (0 - scale) src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta (depth + 1)
+            elif op = TK_STAR then
+                // Support constant * expr and expr * constant (exact distributive linearity over Z)
+                let lv = evalConstInt lN src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 then
+                    pkAccumLinear rN (scale * lv) src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta (depth + 1)
+                else
+                    let rv = evalConstInt rN src tok ast sym st
+                    if st.[ST_CONST_EVAL_OK] <> 0 then
+                        pkAccumLinear lN (scale * rv) src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta (depth + 1)
+                    else
+                        meta.[0] <- 0
+            else
+                meta.[0] <- 0
+        elif k = NK_VAR then
+            let nt = ast.[o + 1]
+            let ns = tokStart tok nt
+            let nl = tokLen tok nt
+            let vh = pkHashSlice src ns nl
+            let mutable foundSub = -1
+            let mutable si = 0
+            while si < subCnt && foundSub < 0 do
+                if subParamH.[si] = vh then foundSub <- si
+                si <- si + 1
+            if foundSub >= 0 then
+                pkAccumLinear subArgNode.[foundSub] scale src tok ast sym st subParamH subArgNode 0 defHash defNode defCnt vHash vCoeff meta (depth + 1)
+            else
+                let mutable foundDef = -1
+                let mutable di = defCnt - 1
+                while di >= 0 && foundDef < 0 do
+                    if defHash.[di] = vh then foundDef <- di
+                    di <- di - 1
+                if foundDef >= 0 then
+                    pkAccumLinear defNode.[foundDef] scale src tok ast sym st subParamH subArgNode 0 defHash defNode foundDef vHash vCoeff meta (depth + 1)
+                else
+                    let ci = findConst src sym st ns nl
+                    if ci >= 0 && ast.[o + 4] <> 2 then
+                        meta.[1] <- meta.[1] + scale * sym.[SYM_CONST_BASE + ci * 4 + 2]
+                    else
+                        pkAddTerm vHash vCoeff meta vh scale
+        elif k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME then
+            let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+            if kh <> 0 then pkAddTerm vHash vCoeff meta kh scale
+            else meta.[0] <- 0
+        else
+            meta.[0] <- 0
+
+/// Exact algebraic comparison of `lhsN <op> rhsN` over Z via linear normal form cancellation.
+/// Returns `PK_PROVED` iff valid for all Z, `PK_REFUTED` iff unsatisfiable for all Z, else `PK_UNSETTLED`.
+let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) : int =
+    let vHash : int array = Array.zeroCreate PK_MAX_TERMS
+    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+    let meta : int array = Array.zeroCreate 4
+    meta.[0] <- 1
+    meta.[1] <- 0
+    meta.[2] <- 0
+    pkAccumLinear lhsN 1 src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta 0
+    pkAccumLinear rhsN (-1) src tok ast sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta 0
+    if meta.[0] = 0 then
+        PK_UNSETTLED
+    else
+        let mutable anyVar = false
+        let mutable i = 0
+        while i < meta.[2] do
+            if vCoeff.[i] <> 0 then anyVar <- true
+            i <- i + 1
+        if anyVar then
+            PK_UNSETTLED
+        else
+            // Exact difference `lhs - rhs = d` holds identically for all integers Z!
+            let d = meta.[1]
+            if op = TK_EQ then (if d = 0 then PK_PROVED else PK_REFUTED)
+            elif op = TK_NEQ then (if d <> 0 then PK_PROVED else PK_REFUTED)
+            elif op = TK_LE then (if d <= 0 then PK_PROVED else PK_REFUTED)
+            elif op = TK_LT then (if d < 0 then PK_PROVED else PK_REFUTED)
+            elif op = TK_GE then (if d >= 0 then PK_PROVED else PK_REFUTED)
+            elif op = TK_GT then (if d > 0 then PK_PROVED else PK_REFUTED)
+            else PK_UNSETTLED
+
+/// Record an in-process kernel certificate discharge in the settled PHG contract table.
+let pkRecordKernelCert (ownerNid: int) (siteNid: int) (exprNid: int) (clauseKind: int) (verdict: int) (phgHdr: int array) (phgCts: int array) : unit =
+    let ds =
+        if verdict = PK_PROVED then CT_DS_KERNEL
+        elif verdict = PK_REFUTED then CT_DS_REFUTED
+        else CT_DS_UNSETTLED
+    let _ = phgAddContract phgHdr phgCts ownerNid siteNid exprNid (-1) clauseKind ds 0 (-1)
+    if verdict = PK_PROVED then
+        phgHdr.[PHG_T3_KERNEL_CNT] <- phgHdr.[PHG_T3_KERNEL_CNT] + 1
+
+/// Extract scalar or 2-tuple lexicographic `decreases` expression nodes into `outM` (size 4):
+///   outM.[0] = arity (0 = none, 1 = scalar, 2 = lex pair)
+///   outM.[1] = first measure AST node
+///   outM.[2] = second measure AST node (if arity = 2)
+///   outM.[3] = NK_DECREASES node id
+let pkExtractDecreases (bodyN: int) (ast: int array) (ex: int array) (outM: int array) : unit =
+    outM.[0] <- 0
+    outM.[1] <- -1
+    outM.[2] <- -1
+    outM.[3] <- -1
+    if bodyN >= 0 then
+        let mutable decN = -1
+        let bk = ast.[bodyN * 8]
+        if bk = NK_DECREASES then
+            decN <- bodyN
+        elif bk = NK_BLOCK then
+            let bStart = ast.[bodyN * 8 + 1]
+            let bCnt = ast.[bodyN * 8 + 2]
+            let mutable i = 0
+            while i < bCnt && decN < 0 do
+                let sn = ex.[bStart + i]
+                if ast.[sn * 8] = NK_DECREASES then decN <- sn
+                i <- i + 1
+        if decN >= 0 then
+            let exprN = ast.[decN * 8 + 2]
+            outM.[3] <- decN
+            if exprN >= 0 && ast.[exprN * 8] = NK_TUPLE && ast.[exprN * 8 + 2] = 2 then
+                let tStart = ast.[exprN * 8 + 1]
+                outM.[0] <- 2
+                outM.[1] <- ex.[tStart]
+                outM.[2] <- ex.[tStart + 1]
+            elif exprN >= 0 then
+                outM.[0] <- 1
+                outM.[1] <- exprN
+
+/// Check exact algebraic decrease `recExpr < entryExpr` (strict) or `recExpr = entryExpr` (eq)
+/// given formal parameter hashes `paramH` and actual recursive call argument nodes `argN`.
+let pkCheckLexStepExact (e1: int) (e2: int) (arity: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (paramH: int array) (argN: int array) (pCnt: int) : int =
+    // Compute `rec(e1) - entry(e1)` via exact linear normal form!
+    let vHash : int array = Array.zeroCreate PK_MAX_TERMS
+    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+    let meta : int array = Array.zeroCreate 4
+    meta.[0] <- 1
+    meta.[1] <- 0
+    meta.[2] <- 0
+    let emptyD : int array = Array.zeroCreate 1
+    pkAccumLinear e1 1 src tok ast sym st paramH argN pCnt emptyD emptyD 0 vHash vCoeff meta 0
+    pkAccumLinear e1 (-1) src tok ast sym st paramH argN 0 emptyD emptyD 0 vHash vCoeff meta 0
+    let mutable anyVar1 = false
+    let mutable i = 0
+    while i < meta.[2] do
+        if vCoeff.[i] <> 0 then anyVar1 <- true
+        i <- i + 1
+    if meta.[0] <> 0 && not anyVar1 then
+        if meta.[1] < 0 then
+            PK_PROVED
+        elif meta.[1] > 0 then
+            PK_REFUTED
+        elif arity = 2 then
+            // First component equal (`r1 = e1`): check second component strictly decreases (`r2 < e2`)!
+            let vHash2 : int array = Array.zeroCreate PK_MAX_TERMS
+            let vCoeff2 : int array = Array.zeroCreate PK_MAX_TERMS
+            let meta2 : int array = Array.zeroCreate 4
+            meta2.[0] <- 1
+            meta2.[1] <- 0
+            meta2.[2] <- 0
+            pkAccumLinear e2 1 src tok ast sym st paramH argN pCnt emptyD emptyD 0 vHash2 vCoeff2 meta2 0
+            pkAccumLinear e2 (-1) src tok ast sym st paramH argN 0 emptyD emptyD 0 vHash2 vCoeff2 meta2 0
+            let mutable anyVar2 = false
+            let mutable j = 0
+            while j < meta2.[2] do
+                if vCoeff2.[j] <> 0 then anyVar2 <- true
+                j <- j + 1
+            if meta2.[0] <> 0 && not anyVar2 then
+                if meta2.[1] < 0 then PK_PROVED else PK_REFUTED
+            else PK_UNSETTLED
+        else
+            PK_REFUTED
+    else
+        PK_UNSETTLED
+
+/// Closed integer evaluator for bounded universal comprehension `for i in lo .. hi -> P(i)`
+/// (`check_forall_nat_sound` in `ClefSpec.Semantics.ErasableContracts`).
+let rec pkEvalClosedInt (nid: int) (varH: int) (varVal: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (okOut: int array) (depth: int) : int =
+    if nid < 0 || depth > 24 || okOut.[0] = 0 then
+        okOut.[0] <- 0
+        0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            parseIntVal src tok ast.[o + 1]
+        elif k = NK_VAR then
+            let nt = ast.[o + 1]
+            let ns = tokStart tok nt
+            let nl = tokLen tok nt
+            let vh = pkHashSlice src ns nl
+            if vh = varH then varVal
+            else
+                let ci = findConst src sym st ns nl
+                if ci >= 0 && ast.[o + 4] <> 2 then sym.[SYM_CONST_BASE + ci * 4 + 2]
+                else
+                    okOut.[0] <- 0
+                    0
+        elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
+            0 - pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lv = pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+            let rv = pkEvalClosedInt ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
+            if okOut.[0] = 0 then 0
+            elif op = TK_PLUS then lv + rv
+            elif op = TK_MINUS then lv - rv
+            elif op = TK_STAR then lv * rv
+            elif op = TK_SLASH then
+                if rv = 0 then okOut.[0] <- 0; 0 else lv / rv
+            elif op = TK_MOD then
+                if rv = 0 then okOut.[0] <- 0; 0 else lv % rv
+            else
+                okOut.[0] <- 0
+                0
+        else
+            okOut.[0] <- 0
+            0
+
+let rec pkEvalClosedBool (nid: int) (varH: int) (varVal: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (okOut: int array) (depth: int) : bool =
+    if nid < 0 || depth > 24 || okOut.[0] = 0 then
+        okOut.[0] <- 0
+        false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BOOL then
+            ast.[o + 1] <> 0
+        elif k = NK_UNARY && ast.[o + 1] = TK_NOT then
+            not (pkEvalClosedBool ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1))
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            if op = TK_AND then
+                let lb = pkEvalClosedBool ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+                if okOut.[0] = 0 then false
+                elif not lb then false
+                else pkEvalClosedBool ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
+            elif op = TK_OR then
+                let lb = pkEvalClosedBool ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+                if okOut.[0] = 0 then false
+                elif lb then true
+                else pkEvalClosedBool ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
+            else
+                let lv = pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+                let rv = pkEvalClosedInt ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
+                if okOut.[0] = 0 then false
+                elif op = TK_EQ then lv = rv
+                elif op = TK_NEQ then lv <> rv
+                elif op = TK_LT then lv < rv
+                elif op = TK_LE then lv <= rv
+                elif op = TK_GT then lv > rv
+                elif op = TK_GE then lv >= rv
+                else
+                    okOut.[0] <- 0
+                    false
+        else
+            okOut.[0] <- 0
+            false
+
+let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
+    if loVal > hiVal then
+        PK_PROVED
+    elif hiVal - loVal > 256 then
+        PK_UNSETTLED
+    else
+        let okOut : int array = Array.zeroCreate 1
+        let mutable cur = loVal
+        let mutable verdict = PK_PROVED
+        while cur <= hiVal && verdict = PK_PROVED do
+            okOut.[0] <- 1
+            let b = pkEvalClosedBool predN varH cur src tok ast sym st okOut 0
+            if okOut.[0] = 0 then verdict <- PK_UNSETTLED
+            elif not b then verdict <- PK_REFUTED
+            cur <- cur + 1
+        verdict
