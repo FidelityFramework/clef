@@ -50,7 +50,6 @@ prove (for t in 1 .. 11 -> t >= 1 && t <= 11 && (((610 >>> (t - 1)) &&& 1) = 0 |
 prove rocq_ar_push_well_ordered (prev: int) (top: int) (c: int) =
     require (prev >= 0 && prev <= top && top <= c)
     ensure (prev <= top && top <= c && prev <= c)
-    ()
 
 // Rocq: Arena.ClefArenaPlan.pop_deeper_preserves [DIRECT]
 prove rocq_ar_pop_deeper_preserves (col: int) (d0: int) (d1: int) (d2: int) =

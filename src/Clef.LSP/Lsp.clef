@@ -502,13 +502,11 @@ prove rocq_lsp_abi_change_prevents_stale_cutoff (sh: int) (d1: int) (d2: int) =
 prove rocq_lsp_wait_path_strictly_increases_rank (ru: int) (rv: int) (rw: int) =
     require (ru < rv && rv < rw)
     ensure (ru < rw)
-    ()
 
 // Rocq: Semantics.Phase5InteractiveAndConcurrency.strict_rank_excludes_wait_cycle [DECIDABLE-MODEL]
 prove rocq_lsp_strict_rank_excludes_wait_cycle (r0: int) (r1: int) (r2: int) =
     require (r0 < r1 && r1 < r2)
     ensure (r0 < r2 && r0 <> r2 && not (r2 < r0))
-    ()
 
 // Rocq: Semantics.Phase5InteractiveAndConcurrency.nonpositive_supervised_timeout_rejected [DIRECT]
 prove rocq_lsp_nonpositive_supervised_timeout_rejected (timeoutMs: int) =
@@ -746,7 +744,6 @@ prove rocq_lsp_on_edit_bumps_gen_and_invalidates (gen: int) =
     let nextGen = gen + 1
     let hasSnap = 0
     ensure (nextGen = gen + 1 && nextGen > gen && hasSnap = 0)
-    ()
 
 // Rocq: Phg.EditorRevision.commit_check_preserves_wf [DIRECT]
 prove rocq_lsp_commit_check_preserves_wf (reqGen: int) (curGen: int) (snapGen: int) (hasSnap: int) =
@@ -766,7 +763,6 @@ prove rocq_lsp_commit_check_preserves_wf (reqGen: int) (curGen: int) (snapGen: i
 prove rocq_lsp_superseded_commit_rejected (gOld: int) (curGen: int) =
     require (0 <= gOld && gOld < curGen)
     ensure (gOld <> curGen)
-    ()
 
 // Rocq: Phg.EditorRevision.stale_query_returns_content_modified [DIRECT]
 prove rocq_lsp_stale_query_returns_content_modified (reqGen: int) (curGen: int) =
@@ -787,7 +783,6 @@ prove rocq_lsp_edit_invalidates_old_and_new_queries (gen: int) =
     let oldQueryReply = -32801
     let newQueryReply = 1
     ensure (gen <> nextGen && hasSnap = 0 && oldQueryReply = -32801 && newQueryReply = 1)
-    ()
 
 let lspHandleDocSymbols (idRaw: string) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (ex: int array) (st: int array) : unit =
     let resp : int array = Array.zeroCreate 65536
@@ -2158,14 +2153,12 @@ prove rocq_lsp_fused_emit_marks_dirty_and_advances_version (ver: int) =
     let dirty = 1
     let nextVer = ver + 1
     ensure (dirty = 1 && nextVer > ver)
-    ()
 
 // Rocq: Semantics.Phase5InteractiveAndConcurrency.ariel_control_plane_immune_to_data_exhaustion [DIRECT]
 prove rocq_lsp_ariel_control_plane_immune_to_data_exhaustion (ctrlSlotsFree: int) =
     require (ctrlSlotsFree > 0)
     let dataSlotsFree = 0
     ensure (dataSlotsFree = 0 && ctrlSlotsFree > 0)
-    ()
 
 // Rocq: Semantics.Phase5InteractiveAndConcurrency.ariel_no_interleaved_turns [DIRECT]
 prove rocq_lsp_ariel_no_interleaved_turns (a1: int) (a2: int) =
@@ -2174,7 +2167,6 @@ prove rocq_lsp_ariel_no_interleaved_turns (a1: int) (a2: int) =
     let activeAfter1 = a1
     let secondAccepted = 0
     ensure (activeBefore < 0 && activeAfter1 >= 0 && secondAccepted = 0)
-    ()
 
 // Rocq: Semantics.Phase5InteractiveAndConcurrency.ariel_deterministic_replay [DECIDABLE-MODEL]
 prove rocq_lsp_ariel_deterministic_replay (ev1a: int) (ev1b: int) (ev2a: int) (ev2b: int) (initAcc: int) =
@@ -2182,7 +2174,6 @@ prove rocq_lsp_ariel_deterministic_replay (ev1a: int) (ev1b: int) (ev2a: int) (e
     let out1 = (initAcc + ev1a) + ev1b
     let out2 = (initAcc + ev2a) + ev2b
     ensure (out1 = out2)
-    ()
 
 // Rocq: Semantics.Phase5InteractiveAndConcurrency.clefx_check_does_not_establish_execution [DIRECT]
 prove rocq_lsp_clefx_check_does_not_establish_execution (rev: int) (ok: int) =
@@ -2190,7 +2181,6 @@ prove rocq_lsp_clefx_check_does_not_establish_execution (rev: int) (ok: int) =
     let nextRev = rev + 1
     let executedRevNone = -1
     ensure (nextRev = rev + 1 && executedRevNone = -1)
-    ()
 
 // Rocq: Semantics.Phase5InteractiveAndConcurrency.clefx_target_change_invalidates_session [DIRECT]
 prove rocq_lsp_clefx_target_change_invalidates_session (rev: int) (newTarget: int) =
@@ -2199,7 +2189,6 @@ prove rocq_lsp_clefx_target_change_invalidates_session (rev: int) (newTarget: in
     let checkedOk = 0
     let executedRevNone = -1
     ensure (nextRev = rev + 1 && checkedOk = 0 && executedRevNone = -1)
-    ()
 
 let cmdLsp () : int =
     let one : int array = Array.zeroCreate 1

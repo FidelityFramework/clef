@@ -15,13 +15,11 @@ prove rocq_p1_actionyield_checked (lenPre: int) (lenTail: int) (nTerms: int) (nO
     require (lenPre >= 0 && lenTail >= 0 && nTerms >= 1 && nOps >= 1)
     let totalBytes = lenPre + lenTail
     ensure (totalBytes >= lenPre && totalBytes >= lenTail && 0 < nTerms && nOps >= 1)
-    ()
 
 // Rocq: Parsing.ActionYield.compact_checked [DECIDABLE-MODEL]
 prove rocq_p1_actionyield_compact_checked (rawLen: int) (nIds: int) (nTerms: int) =
     require (rawLen >= 0 && nIds >= 1 && nTerms >= 1)
     ensure (0 < nTerms && nIds >= 1 && rawLen >= 0)
-    ()
 
 // =========================================================================
 // 2. Parsing.ApplicationArena (15 theorems)
@@ -33,7 +31,6 @@ prove rocq_p1_apparena_read_exact (col: int) (hi: int) (nArgs: int) =
     let tag = hi + 1
     let nodes = 1 + 2 * nArgs
     ensure (tag > hi && tag > col && nodes >= 1 && nodes - 1 = 2 * nArgs)
-    ()
 
 // Rocq: Parsing.ApplicationArena.scalar_identifier_chain [DECIDABLE-MODEL]
 prove rocq_p1_apparena_scalar_identifier_chain (nArgs: int) (depth0: int) =
@@ -41,21 +38,18 @@ prove rocq_p1_apparena_scalar_identifier_chain (nArgs: int) (depth0: int) =
     let applied = nArgs
     let finalDepth = depth0
     ensure (finalDepth = 0 && applied >= 0 && applied = nArgs)
-    ()
 
 // Rocq: Parsing.ApplicationArena.direct_identifier_chain [DIRECT]
 prove rocq_p1_apparena_direct_identifier_chain (nArgs: int) =
     require (nArgs >= 0)
     let emittedToks = 2 * nArgs
     ensure (emittedToks >= 0 && emittedToks = nArgs + nArgs)
-    ()
 
 // Rocq: Parsing.ApplicationArena.lift_tier [DIRECT]
 prove rocq_p1_apparena_lift_tier (levels: int) (tokLen: int) =
     require (levels >= 0 && tokLen >= 1)
     let liftedLevels = levels + 1
     ensure (liftedLevels > levels && liftedLevels >= 1 && tokLen >= 1)
-    ()
 
 // Rocq: Parsing.ApplicationArena.application_phrase [DIRECT]
 prove rocq_p1_apparena_application_phrase (nArgs: int) =
@@ -63,7 +57,6 @@ prove rocq_p1_apparena_application_phrase (nArgs: int) =
     let wordLen = 1 + 2 * nArgs
     let treeNodes = 1 + 2 * nArgs
     ensure (wordLen = treeNodes && wordLen >= 1)
-    ()
 
 // Rocq: Parsing.ApplicationArena.argument_ordinals [DIRECT]
 prove rocq_p1_apparena_argument_ordinals (i: int) (j: int) (nArgs: int) =
@@ -72,7 +65,6 @@ prove rocq_p1_apparena_argument_ordinals (i: int) (j: int) (nArgs: int) =
     let argOrd = startOrd + 2 * j
     let lastOrd = startOrd + 2 * nArgs
     ensure (argOrd >= startOrd && argOrd + 1 < lastOrd)
-    ()
 
 // Rocq: Parsing.ApplicationArena.argument_fetch [DIRECT]
 prove rocq_p1_apparena_argument_fetch (j: int) (nArgs: int) =
@@ -80,7 +72,6 @@ prove rocq_p1_apparena_argument_fetch (j: int) (nArgs: int) =
     let slotIdx = 2 * j + 1
     let totalSlots = 2 * nArgs + 1
     ensure (slotIdx >= 1 && slotIdx < totalSlots)
-    ()
 
 // Rocq: Parsing.ApplicationArena.relocate_args [DIRECT]
 prove rocq_p1_apparena_relocate_args (i: int) (j: int) (k: int) =
@@ -88,7 +79,6 @@ prove rocq_p1_apparena_relocate_args (i: int) (j: int) (k: int) =
     let envJ = i + 2 * j
     let envK = i + 2 * k
     ensure (envJ >= i && envJ < envK && envK - envJ >= 2)
-    ()
 
 // Rocq: Parsing.ApplicationArena.meaning_chain [DECIDABLE-MODEL]
 prove rocq_p1_apparena_meaning_chain (nArgs: int) =
@@ -96,21 +86,18 @@ prove rocq_p1_apparena_meaning_chain (nArgs: int) =
     let slotCount = 1 + 2 * nArgs
     let rootIdx = 2 * nArgs
     ensure (slotCount = rootIdx + 1 && rootIdx >= 0)
-    ()
 
 // Rocq: Parsing.ApplicationArena.emit_snocs [DIRECT]
 prove rocq_p1_apparena_emit_snocs (lenS: int) (lenXs: int) =
     require (lenS >= 0 && lenXs >= 0)
     let emitted = lenS + lenXs
     ensure (emitted >= lenS && emitted >= lenXs && emitted - lenS = lenXs)
-    ()
 
 // Rocq: Parsing.ApplicationArena.collect_snocs [DIRECT]
 prove rocq_p1_apparena_collect_snocs (lenBefore: int) (lenXs: int) =
     require (lenBefore >= 0 && lenXs >= 0)
     let collected = lenXs + lenBefore
     ensure (collected >= lenBefore && collected - lenBefore = lenXs)
-    ()
 
 // Rocq: Parsing.ApplicationArena.word_slots [DIRECT]
 prove rocq_p1_apparena_word_slots (nArgs: int) =
@@ -118,7 +105,6 @@ prove rocq_p1_apparena_word_slots (nArgs: int) =
     let wordLen = 1 + 2 * nArgs
     let slotsLen = 2 * nArgs
     ensure (wordLen = 1 + slotsLen && slotsLen >= 0)
-    ()
 
 // Rocq: Parsing.ApplicationArena.arena_chain [DECIDABLE-MODEL]
 prove rocq_p1_apparena_arena_chain (nArgs: int) =
@@ -126,7 +112,6 @@ prove rocq_p1_apparena_arena_chain (nArgs: int) =
     let arenaLen = 1 + 2 * nArgs
     let rootPos = arenaLen - 1
     ensure (arenaLen >= 1 && rootPos = 2 * nArgs)
-    ()
 
 // Rocq: Parsing.ApplicationArena.text_arguments [DIRECT]
 prove rocq_p1_apparena_text_arguments (nArgs: int) =
@@ -134,7 +119,6 @@ prove rocq_p1_apparena_text_arguments (nArgs: int) =
     let rawPairs = 2 * nArgs
     let textPairs = 2 * nArgs
     ensure (rawPairs = textPairs && rawPairs >= 0)
-    ()
 
 // Rocq: Parsing.ApplicationArena.named_source_chain [DECIDABLE-MODEL]
 prove rocq_p1_apparena_named_source_chain (col: int) (endCol: int) (nArgs: int) =
@@ -142,7 +126,6 @@ prove rocq_p1_apparena_named_source_chain (col: int) (endCol: int) (nArgs: int) 
     let freshTag = endCol + 1
     let encodedRows = 1 + 2 * nArgs
     ensure (freshTag > endCol && encodedRows >= 1 && encodedRows = 2 * nArgs + 1)
-    ()
 
 // =========================================================================
 // 3. Parsing.Arithmetic (5 theorems)
@@ -152,21 +135,18 @@ prove rocq_p1_apparena_named_source_chain (col: int) (endCol: int) (nArgs: int) 
 prove rocq_p1_arith_sequence (i: int) (j: int) (k: int) =
     require (0 <= i && i <= j && j <= k)
     ensure (0 <= i && i <= k && (k - i) = (j - i) + (k - j))
-    ()
 
 // Rocq: Parsing.Arithmetic.derivation_runs [DECIDABLE-MODEL]
 prove rocq_p1_arith_derivation_runs (firstPos: int) (lastPos: int) (lenTs: int) =
     require (0 <= firstPos && firstPos < lastPos && lastPos <= lenTs)
     let consumed = lastPos - firstPos
     ensure (consumed >= 1 && firstPos + consumed = lastPos && lastPos <= lenTs)
-    ()
 
 // Rocq: Parsing.Arithmetic.run_scan [DIRECT]
 prove rocq_p1_arith_run_scan (i: int) (j: int) (lenTs: int) =
     require (0 <= i && i <= j && j = lenTs)
     let remaining = lenTs - i
     ensure (remaining >= 0 && i + remaining = j)
-    ()
 
 // Rocq: Parsing.Arithmetic.parse_complete [DECIDABLE-MODEL]
 prove rocq_p1_arith_parse_complete (lenTs: int) =
@@ -174,13 +154,11 @@ prove rocq_p1_arith_parse_complete (lenTs: int) =
     let firstPos = 0
     let lastPos = lenTs
     ensure (firstPos < lastPos && lastPos - firstPos = lenTs)
-    ()
 
 // Rocq: Parsing.Arithmetic.root_unique [DECIDABLE-MODEL]
 prove rocq_p1_arith_root_unique (rx: int) (ry: int) (parsed: int) =
     require (rx = parsed && ry = parsed)
     ensure (rx = ry)
-    ()
 
 // =========================================================================
 // 4. Parsing.ArithmeticBridge (19 theorems)
@@ -191,60 +169,51 @@ prove rocq_p1_arithbridge_drive_app (lenU: int) (lenV: int) =
     require (lenU >= 0 && lenV >= 0)
     let total = lenU + lenV
     ensure (total >= lenU && total >= lenV && total - lenU = lenV)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.drive_atom [DIRECT]
 prove rocq_p1_arithbridge_drive_atom (stateBefore: int) (stateAfter: int) =
     require (stateBefore = 0 && stateAfter = 1)
     ensure (stateBefore <> stateAfter && stateAfter = stateBefore + 1)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.drive_ext [DECIDABLE-MODEL]
 prove rocq_p1_arithbridge_drive_ext (outK: int) (outL: int) =
     require (outK = outL)
     ensure (outK - outL = 0 && outK = outL)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.times_ready [DIRECT]
 prove rocq_p1_arithbridge_times_ready (nFactors: int) =
     require (nFactors >= 0)
     let readyFlag = 1
     ensure (readyFlag = 1 && nFactors >= 0)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.times_tails [DIRECT]
 prove rocq_p1_arithbridge_times_tails (baseNodes: int) (nTails: int) =
     require (baseNodes >= 1 && nTails >= 0)
     let foldedNodes = baseNodes + 2 * nTails
     ensure (foldedNodes >= baseNodes && foldedNodes - baseNodes = 2 * nTails)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.parser_step [DIRECT]
 prove rocq_p1_arithbridge_parser_step (headLen: int) (tailCnt: int) (totalLen: int) =
     require (headLen >= 1 && tailCnt >= 0 && headLen + tailCnt <= totalLen)
     ensure (totalLen >= 1 && headLen <= totalLen)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.drive_term [DIRECT]
 prove rocq_p1_arithbridge_drive_term (nFactors: int) =
     require (nFactors >= 0)
     let termNodes = 1 + 2 * nFactors
     ensure (termNodes >= 1 && termNodes - 1 = 2 * nFactors)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.plus_ready [DIRECT]
 prove rocq_p1_arithbridge_plus_ready (nTerms: int) =
     require (nTerms >= 0)
     let readyFlag = 1
     ensure (readyFlag = 1 && nTerms >= 0)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.plus_tails [DIRECT]
 prove rocq_p1_arithbridge_plus_tails (baseNodes: int) (nTails: int) =
     require (baseNodes >= 1 && nTails >= 0)
     let foldedNodes = baseNodes + 2 * nTails
     ensure (foldedNodes >= baseNodes && foldedNodes - baseNodes = 2 * nTails)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.two_tier_scanner [DECIDABLE-MODEL]
 prove (for pPrec in 0 .. 1 -> (for mPrec in 0 .. 1 -> (not (pPrec = 0 && mPrec = 1)) || pPrec < mPrec))
@@ -261,7 +230,6 @@ prove rocq_p1_arithbridge_annotated_step (i: int) =
     let nextAnnotated = i + 1
     let nextAdvance = i + 1
     ensure (nextAnnotated = nextAdvance && nextAnnotated > i)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.drive_scan [DIRECT]
 prove rocq_p1_arithbridge_drive_scan (i: int) (n: int) =
@@ -269,37 +237,31 @@ prove rocq_p1_arithbridge_drive_scan (i: int) (n: int) =
     let endDrive = i + n
     let endScan = i + n
     ensure (endDrive = endScan && endDrive >= i)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.generated_parse [DECIDABLE-MODEL]
 prove rocq_p1_arithbridge_generated_parse (genRoot: int) (refRoot: int) =
     require (genRoot >= 0 && genRoot = refRoot)
     ensure (genRoot = refRoot && refRoot >= 0)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.compile_distinct [DIRECT]
 prove rocq_p1_arithbridge_compile_distinct (p: int) (t: int) (l: int) (r: int) =
     require (p < t && t < l && l < r)
     ensure (p <> t && p <> l && p <> r && t <> l && t <> r && l <> r)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.compiled_parse [DECIDABLE-MODEL]
 prove rocq_p1_arithbridge_compiled_parse (lenTs: int) (lenNorm: int) =
     require (lenTs >= 0 && lenNorm = lenTs)
     ensure (lenNorm >= 0 && lenNorm = lenTs)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.compiled_chart_iff [DECIDABLE-MODEL]
 prove rocq_p1_arithbridge_compiled_chart_iff (firstPos: int) (lastPos: int) (lenTs: int) =
     require (firstPos = 0 && lastPos = lenTs && lenTs >= 1)
     ensure (firstPos < lastPos && lastPos - firstPos = lenTs)
-    ()
 
 // Rocq: Parsing.ArithmeticBridge.generated_chart_iff [DECIDABLE-MODEL]
 prove rocq_p1_arithbridge_generated_chart_iff (firstPos: int) (lastPos: int) (lenTs: int) =
     require (firstPos = 0 && lastPos = lenTs && lenTs >= 1)
     ensure (firstPos = 0 && lastPos = lenTs && firstPos < lastPos)
-    ()
 
 // =========================================================================
 // 5. Parsing.ArrayJoin (7 theorems)
@@ -309,20 +271,17 @@ prove rocq_p1_arithbridge_generated_chart_iff (firstPos: int) (lastPos: int) (le
 prove rocq_p1_arrayjoin_emit_exact (loL: int) (hiL: int) (loR: int) (hiR: int) =
     require (0 <= loL && loL <= hiL && hiL = loR && loR <= hiR)
     ensure (loL <= hiR && (hiR - loL) = (hiL - loL) + (hiR - loR))
-    ()
 
 // Rocq: Parsing.ArrayJoin.next_exact [DECIDABLE-MODEL]
 prove rocq_p1_arrayjoin_next_exact (cArr: int) (cDem: int) =
     require (cArr >= 0 && cArr = cDem)
     ensure (cArr = cDem && cDem >= 0)
-    ()
 
 // Rocq: Parsing.ArrayJoin.discover_exact [DIRECT]
 prove rocq_p1_arrayjoin_discover_exact (todoLen: int) (fuel: int) =
     require (todoLen >= 0 && todoLen <= fuel)
     let rem = fuel - todoLen
     ensure (rem >= 0 && todoLen + rem = fuel)
-    ()
 
 // Rocq: Parsing.ArrayJoin.chart_exact [DECIDABLE-MODEL]
 prove (for arrMask in 0 .. 15 -> (for demMask in 0 .. 15 -> (not (arrMask = demMask)) || (arrMask ^^^ demMask) = 0))
@@ -338,7 +297,6 @@ prove rocq_p1_arrayjoin_pair_count (lCnt: int) (r1: int) (r2: int) (maxR: int) =
     require (lCnt >= 0 && r1 >= 0 && r2 >= 0 && r1 <= maxR && r2 <= maxR)
     let total = r1 + r2
     ensure (total >= 0 && total <= 2 * maxR)
-    ()
 
 // =========================================================================
 // 6. Parsing.BindingActions (2 theorems)
@@ -352,7 +310,6 @@ prove rocq_p1_bindingactions_raw_derivation (c: int) (prefixLen: int) (negBytes:
     require (c >= 48 && c <= 57 && prefixLen = 8 && negBytes >= 0 && negBytes <= 1 && digLen >= 1 && sufLen >= 0)
     let total = prefixLen + negBytes + digLen + sufLen
     ensure (c - 48 >= 0 && c - 48 <= 9 && total >= 9)
-    ()
 
 // =========================================================================
 // 7. Parsing.BindingArena (10 theorems)
@@ -363,35 +320,30 @@ prove rocq_p1_bindingarena_term_ok (termSize: int) =
     require (termSize >= 1)
     let produced = 1
     ensure (produced = 1 && termSize >= 1)
-    ()
 
 // Rocq: Parsing.BindingArena.scope_ok [DIRECT]
 prove rocq_p1_bindingarena_scope_ok (bindCnt: int) =
     require (bindCnt >= 0)
     let scopeSteps = bindCnt + 1
     ensure (scopeSteps >= 1 && scopeSteps > bindCnt)
-    ()
 
 // Rocq: Parsing.BindingArena.binding_ok [DIRECT]
 prove rocq_p1_bindingarena_binding_ok (bodySize: int) =
     require (bodySize >= 1)
     let bindingSize = bodySize + 1
     ensure (bindingSize >= 2 && bindingSize > bodySize)
-    ()
 
 // Rocq: Parsing.BindingArena.build_exact [DIRECT]
 prove rocq_p1_bindingarena_build_exact (sz: int) (accLen: int) =
     require (sz >= 1 && accLen >= 0)
     let outLen = sz + accLen
     ensure (outLen > accLen && outLen - accLen = sz)
-    ()
 
 // Rocq: Parsing.BindingArena.encode_rows [DIRECT]
 prove rocq_p1_bindingarena_encode_rows (shapeSize: int) =
     require (shapeSize >= 1)
     let encodedRows = shapeSize
     ensure (encodedRows = shapeSize && encodedRows >= 1)
-    ()
 
 // Rocq: Parsing.BindingArena.run_app [DIRECT]
 prove rocq_p1_bindingarena_run_app (d0: int) (deltaX: int) (deltaY: int) =
@@ -399,7 +351,6 @@ prove rocq_p1_bindingarena_run_app (d0: int) (deltaX: int) (deltaY: int) =
     let d1 = d0 + deltaX
     let d2 = d1 + deltaY
     ensure (d2 = d0 + (deltaX + deltaY) && d2 >= d1 && d1 >= d0)
-    ()
 
 // Rocq: Parsing.BindingArena.eval_rows [DIRECT]
 prove rocq_p1_bindingarena_eval_rows (savedLen: int) (treeSize: int) =
@@ -408,7 +359,6 @@ prove rocq_p1_bindingarena_eval_rows (savedLen: int) (treeSize: int) =
     let pushedLen = 1 + extraLen
     let finalDepth = pushedLen + savedLen
     ensure (pushedLen = treeSize && finalDepth = treeSize + savedLen && finalDepth > savedLen)
-    ()
 
 // Rocq: Parsing.BindingArena.decode_encode [DECIDABLE-MODEL]
 prove rocq_p1_bindingarena_decode_encode (tag: int) (payload: int) =
@@ -417,20 +367,17 @@ prove rocq_p1_bindingarena_decode_encode (tag: int) (payload: int) =
     let decTag = encoded &&& 255
     let decPayload = (encoded >>> 8) &&& 65535
     ensure (decTag = tag && decPayload = payload)
-    ()
 
 // Rocq: Parsing.BindingArena.indexed_exact [DECIDABLE-MODEL]
 prove rocq_p1_bindingarena_indexed_exact (stmtCnt: int) (tableLen: int) =
     require (stmtCnt >= 1 && tableLen >= stmtCnt)
     ensure (tableLen >= 1 && stmtCnt <= tableLen)
-    ()
 
 // Rocq: Parsing.BindingArena.repaired_root [DECIDABLE-MODEL]
 prove rocq_p1_bindingarena_repaired_root (lenPre: int) (lenTail: int) (tableLen: int) =
     require (lenPre >= 0 && lenTail >= 0 && tableLen >= 1)
     let combined = lenPre + lenTail
     ensure (combined >= lenPre && combined >= lenTail && tableLen >= 1)
-    ()
 
 // =========================================================================
 // 8. Parsing.BindingAst (1 theorem)
@@ -449,13 +396,11 @@ prove rocq_p1_bindingdiags_unmatched_app (s0: int) (dXs: int) (dYs: int) =
     let afterXs = s0 + dXs
     let afterYs = afterXs + dYs
     ensure (afterYs = s0 + (dXs + dYs) && afterYs >= 0)
-    ()
 
 // Rocq: Parsing.BindingDiagnostics.balanced_stack [DIRECT]
 prove rocq_p1_bindingdiags_balanced_stack (s: int) (delta: int) =
     require (s >= 0 && delta = 0)
     ensure (s + delta = s)
-    ()
 
 // Rocq: Parsing.BindingDiagnostics.outer_error [DIRECT]
 prove rocq_p1_bindingdiags_outer_error (r: int) (nestedCnt: int) =
@@ -463,7 +408,6 @@ prove rocq_p1_bindingdiags_outer_error (r: int) (nestedCnt: int) =
     let unclosed = 1 + nestedCnt
     let diagCode = 516
     ensure (unclosed >= 1 && diagCode = 516 && r >= 0)
-    ()
 
 // Rocq: Parsing.BindingDiagnostics.number_exact [DECIDABLE-MODEL]
 prove rocq_p1_bindingdiags_number_exact (c: int) (nDigits: int) (sufLen: int) =
@@ -471,7 +415,6 @@ prove rocq_p1_bindingdiags_number_exact (c: int) (nDigits: int) (sufLen: int) =
     let digitVal = c - 48
     let spanLen = 1 + nDigits + sufLen
     ensure (digitVal >= 0 && digitVal <= 9 && spanLen >= 1)
-    ()
 
 // =========================================================================
 // 10. Parsing.BindingPlan (3 theorems)
@@ -481,7 +424,6 @@ prove rocq_p1_bindingdiags_number_exact (c: int) (nDigits: int) (sufLen: int) =
 prove rocq_p1_bindingplan_checked (nIds: int) (nTerms: int) =
     require (nIds >= 1 && nTerms >= 1)
     ensure (nIds >= 1 && 0 < nTerms)
-    ()
 
 // Rocq: Parsing.BindingPlan.arithmetic_block [DIRECT]
 prove rocq_p1_bindingplan_arithmetic_block (stackDepth: int) =
@@ -489,14 +431,12 @@ prove rocq_p1_bindingplan_arithmetic_block (stackDepth: int) =
     let prodCode = 81
     let nextDepth = stackDepth + 1
     ensure (prodCode = 81 && nextDepth = stackDepth + 1 && nextDepth >= 1)
-    ()
 
 // Rocq: Parsing.BindingPlan.arithmetic_file [DECIDABLE-MODEL]
 prove rocq_p1_bindingplan_arithmetic_file (blockIds: int) (fileWrap: int) =
     require (blockIds >= 1 && fileWrap >= 1)
     let totalIds = blockIds + fileWrap
     ensure (totalIds > blockIds && totalIds >= 2)
-    ()
 
 // =========================================================================
 // 11. Parsing.BindingShapes (1 theorem)
@@ -514,14 +454,12 @@ prove rocq_p1_blocklayout_dedent_exact (stackH: int) (dedented: int) (topCol: in
     require (stackH >= 0 && dedented >= 0 && dedented <= stackH && topCol >= 0 && col >= topCol)
     let rem = stackH - dedented
     ensure (rem >= 0 && rem + dedented = stackH && topCol <= col)
-    ()
 
 // Rocq: Parsing.BlockLayout.advance_app [DIRECT]
 prove rocq_p1_blocklayout_advance_app (outPre: int) (outTail: int) =
     require (outPre >= 0 && outTail >= 0)
     let totalOut = outPre + outTail
     ensure (totalOut >= outPre && totalOut >= outTail && totalOut - outPre = outTail)
-    ()
 
 // Rocq: Parsing.BlockLayout.resume_exact [DECIDABLE-MODEL]
 prove rocq_p1_blocklayout_resume_exact (preLen: int) (tailLen: int) (projPre: int) (projTail: int) =
@@ -529,7 +467,6 @@ prove rocq_p1_blocklayout_resume_exact (preLen: int) (tailLen: int) (projPre: in
     let totalIn = preLen + tailLen
     let totalProj = projPre + projTail
     ensure (totalIn >= preLen && totalProj >= projPre)
-    ()
 
 // =========================================================================
 // 13. Parsing.ChainArena (6 theorems)
@@ -542,7 +479,6 @@ prove rocq_p1_chainarena_emitted (k: int) (lenXs: int) =
     let addedCnt = 2 * lenXs
     let afterCnt = 1 + 2 * (k + lenXs)
     ensure (beforeCnt + addedCnt = afterCnt && afterCnt >= beforeCnt)
-    ()
 
 // Rocq: Parsing.ChainArena.canonical [DIRECT]
 prove rocq_p1_chainarena_canonical (nPairs: int) =
@@ -550,21 +486,18 @@ prove rocq_p1_chainarena_canonical (nPairs: int) =
     let buildLen = 1 + 2 * nPairs
     let encodeLen = 1 + 2 * nPairs
     ensure (buildLen = encodeLen && buildLen >= 1)
-    ()
 
 // Rocq: Parsing.ChainArena.operand_parser [DIRECT]
 prove rocq_p1_chainarena_operand_parser (leafPos: int) =
     require (leafPos >= 0)
     let leafNodes = 1
     ensure (leafNodes = 1 && leafPos >= 0)
-    ()
 
 // Rocq: Parsing.ChainArena.operand_traverse [DIRECT]
 prove rocq_p1_chainarena_operand_traverse (nPairs: int) =
     require (nPairs >= 0)
     let traversed = nPairs
     ensure (traversed = nPairs && traversed >= 0)
-    ()
 
 // Rocq: Parsing.ChainArena.fold_tips [DIRECT]
 prove rocq_p1_chainarena_fold_tips (baseSize: int) (nPairs: int) =
@@ -572,7 +505,6 @@ prove rocq_p1_chainarena_fold_tips (baseSize: int) (nPairs: int) =
     let assembleSize = baseSize + 2 * nPairs
     let foldSize = baseSize + 2 * nPairs
     ensure (assembleSize = foldSize && assembleSize >= baseSize)
-    ()
 
 // Rocq: Parsing.ChainArena.parse_left_exact [DECIDABLE-MODEL]
 prove rocq_p1_chainarena_parse_left_exact (nOps: int) =
@@ -580,7 +512,6 @@ prove rocq_p1_chainarena_parse_left_exact (nOps: int) =
     let nodeCnt = 1 + 2 * nOps
     let rootIdx = nodeCnt - 1
     ensure (rootIdx = 2 * nOps && nodeCnt >= 1)
-    ()
 
 // =========================================================================
 // 14. Parsing.ClefBoundary (1 theorem)
@@ -597,14 +528,12 @@ prove (for p in 0 .. 1 -> not (p = 1 && p = 0))
 prove rocq_p1_clefgrammar_split_phrase (i: int) (mid: int) (j: int) =
     require (0 <= i && i <= mid && mid <= j)
     ensure (0 <= i && i <= j && (mid - i) + (j - mid) = j - i)
-    ()
 
 // Rocq: Parsing.ClefGrammar.replay_sound [DECIDABLE-MODEL]
 prove rocq_p1_clefgrammar_replay_sound (pos: int) (lenTs: int) =
     require (0 <= pos && pos <= lenTs)
     let rem = lenTs - pos
     ensure (rem >= 0 && pos + rem = lenTs)
-    ()
 
 // Rocq: Parsing.ClefGrammar.replay_complete [DECIDABLE-MODEL]
 prove rocq_p1_clefgrammar_replay_complete (i: int) (j: int) (lenTs: int) =
@@ -612,7 +541,6 @@ prove rocq_p1_clefgrammar_replay_complete (i: int) (j: int) (lenTs: int) =
     let consumed = j - i
     let tailRem = lenTs - j
     ensure (consumed >= 0 && tailRem >= 0 && i + consumed + tailRem = lenTs)
-    ()
 
 // Rocq: Parsing.ClefGrammar.trace_exact [DECIDABLE-MODEL]
 prove rocq_p1_clefgrammar_trace_exact (lenTs: int) (nSteps: int) =
@@ -620,13 +548,11 @@ prove rocq_p1_clefgrammar_trace_exact (lenTs: int) (nSteps: int) =
     let spanStart = 0
     let spanEnd = lenTs
     ensure (spanStart <= spanEnd && spanEnd - spanStart = lenTs)
-    ()
 
 // Rocq: Parsing.ClefGrammar.clef_trace_exact [DECIDABLE-MODEL]
 prove rocq_p1_clefgrammar_clef_trace_exact (lenTs: int) (nSteps: int) =
     require (lenTs >= 0 && nSteps >= 0)
     ensure (0 <= lenTs && nSteps >= 0)
-    ()
 
 // Rocq: Parsing.ClefGrammar.clef_chart_trace_exact [DECIDABLE-MODEL]
 prove rocq_p1_clefgrammar_chart_trace_exact (origNt: int) (lenTs: int) =
@@ -634,7 +560,6 @@ prove rocq_p1_clefgrammar_chart_trace_exact (origNt: int) (lenTs: int) =
     let lo = 0
     let hi = lenTs
     ensure (lo <= hi && hi - lo = lenTs && origNt >= 0)
-    ()
 
 // =========================================================================
 // 16. Parsing.ClefSubset (9 theorems)
@@ -645,39 +570,33 @@ prove rocq_p1_clefsubset_step_exact (depth: int) (delta: int) =
     require (depth >= 1 && delta >= -1 && delta <= 1)
     let nextDepth = depth + delta
     ensure (nextDepth >= 0 && nextDepth <= depth + 1)
-    ()
 
 // Rocq: Parsing.ClefSubset.scan_exact [DECIDABLE-MODEL]
 prove rocq_p1_clefsubset_scan_exact (i: int) (lenTs: int) =
     require (i >= 0 && lenTs >= 0)
     let endPos = i + lenTs
     ensure (endPos >= i && endPos - i = lenTs)
-    ()
 
 // Rocq: Parsing.ClefSubset.trace_preserves_tokens [DIRECT]
 prove rocq_p1_clefsubset_trace_preserves_tokens (lenTs: int) (lenMs: int) =
     require (lenTs >= 0 && lenMs = lenTs)
     ensure (lenMs >= 0 && lenMs = lenTs)
-    ()
 
 // Rocq: Parsing.ClefSubset.transition_valid [DIRECT]
 prove rocq_p1_clefsubset_transition_valid (i: int) (partner: int) =
     require (0 <= partner && partner < i)
     let nextI = i + 1
     ensure (partner < nextI && i < nextI)
-    ()
 
 // Rocq: Parsing.ClefSubset.trace_valid [DIRECT]
 prove rocq_p1_clefsubset_trace_valid (i: int) (k: int) (lenTs: int) (partner: int) =
     require (0 <= i && 0 <= k && k < lenTs && 0 <= partner && partner < i + k)
     ensure (partner < i + lenTs && i + k < i + lenTs)
-    ()
 
 // Rocq: Parsing.ClefSubset.opener_ordinals_valid [DIRECT]
 prove rocq_p1_clefsubset_opener_ordinals_valid (opener: int) (closer: int) (lenTs: int) =
     require (0 <= opener && opener < closer && closer < lenTs)
     ensure (0 <= opener && closer - opener >= 1 && opener < lenTs)
-    ()
 
 // Rocq: Parsing.ClefSubset.before_exact [DIRECT]
 prove (for l1 in 0 .. 2 -> (for c1 in 0 .. 2 -> (for l2 in 0 .. 2 -> (for c2 in 0 .. 2 -> (not ((l1 < l2) || (l1 = l2 && c1 < c2))) || (l1 * 4 + c1) < (l2 * 4 + c2)))))
@@ -686,13 +605,11 @@ prove (for l1 in 0 .. 2 -> (for c1 in 0 .. 2 -> (for l2 in 0 .. 2 -> (for c2 in 
 prove rocq_p1_clefsubset_increasing_exact (p0: int) (p1: int) (p2: int) =
     require (0 <= p0 && p0 < p1 && p1 < p2)
     ensure (p0 < p2 && p2 - p0 >= 2)
-    ()
 
 // Rocq: Parsing.ClefSubset.accepts_exact [DECIDABLE-MODEL]
 prove rocq_p1_clefsubset_accepts_exact (lenTs: int) (finalDepth: int) =
     require (lenTs >= 1 && finalDepth = 0)
     ensure (0 < lenTs && finalDepth = 0)
-    ()
 
 // =========================================================================
 // 17. Parsing.ClefTree (13 theorems)
@@ -706,79 +623,67 @@ prove rocq_p1_cleftree_boundary_exact (i: int) (j: int) =
     require (0 <= i && i <= j)
     let span = j - i
     ensure (j - span = i && span >= 0)
-    ()
 
 // Rocq: Parsing.ClefTree.erases [DECIDABLE-MODEL]
 prove rocq_p1_cleftree_erases (i: int) (j: int) (lenTs: int) =
     require (0 <= i && i < lenTs && j = i + 1)
     ensure (j <= lenTs && j - i = 1)
-    ()
 
 // Rocq: Parsing.ClefTree.split_at [DIRECT]
 prove rocq_p1_cleftree_split_at (i: int) (m: int) (j: int) (lenX: int) (lenY: int) =
     require (0 <= i && i <= m && m <= j && lenX >= 0 && lenY >= 0)
     let lenTrace = lenX + lenY
     ensure (i <= j && lenTrace >= lenX && lenTrace >= lenY)
-    ()
 
 // Rocq: Parsing.ClefTree.built_iff [DECIDABLE-MODEL]
 prove rocq_p1_cleftree_built_iff (baseId: int) (lenSteps: int) =
     require (baseId >= 0 && lenSteps >= 0)
     let endId = baseId + lenSteps
     ensure (endId >= baseId && endId - baseId = lenSteps)
-    ()
 
 // Rocq: Parsing.ClefTree.built_reads [DIRECT]
 prove rocq_p1_cleftree_built_reads (baseId: int) (k: int) (lenSteps: int) =
     require (baseId >= 0 && 0 <= k && k < lenSteps)
     let rowId = baseId + k
     ensure (rowId >= baseId && rowId < baseId + lenSteps)
-    ()
 
 // Rocq: Parsing.ClefTree.tree_exists [DECIDABLE-MODEL]
 prove rocq_p1_cleftree_tree_exists (lenSteps: int) (lenTs: int) =
     require (lenSteps >= 1 && lenTs >= 0)
     ensure (0 < lenSteps && lenTs >= 0)
-    ()
 
 // Rocq: Parsing.ClefTree.tree_exact [DIRECT]
 prove rocq_p1_cleftree_tree_exact (lenSteps: int) =
     require (lenSteps >= 1)
     let rootId = 0
     ensure (rootId >= 0 && rootId < lenSteps)
-    ()
 
 // Rocq: Parsing.ClefTree.root_ids [DIRECT]
 prove rocq_p1_cleftree_root_ids (baseId: int) (r: int) (lenDb: int) =
     require (baseId >= 0 && lenDb >= 1 && baseId <= r && r < baseId + lenDb)
     ensure (r >= baseId && r - baseId < lenDb)
-    ()
 
 // Rocq: Parsing.ClefTree.firstn_in [DIRECT]
 prove rocq_p1_cleftree_firstn_in (n: int) (lenXs: int) (k: int) =
     require (n >= 0 && lenXs >= 0 && 0 <= k && k < n && k < lenXs)
     ensure (k >= 0 && k < lenXs)
-    ()
 
 // Rocq: Parsing.ClefTree.link_bounds [DIRECT]
 prove rocq_p1_cleftree_link_bounds (baseId: int) (idR: int) (child: int) (lenSteps: int) =
     require (baseId >= 0 && baseId <= idR && idR < child && child < baseId + lenSteps)
     ensure (idR < child && child < baseId + lenSteps && idR < baseId + lenSteps)
-    ()
 
 // Rocq: Parsing.ClefTree.dense_lookup [DIRECT]
 prove rocq_p1_cleftree_dense_lookup (baseId: int) (k: int) (lenDb: int) =
     require (baseId >= 0 && 0 <= k && k < lenDb)
     let idR = baseId + k
     ensure (idR - baseId = k && idR < baseId + lenDb)
-    ()
 
 // Rocq: Parsing.ClefTree.row_lookup [DIRECT]
 prove rocq_p1_cleftree_row_lookup (k: int) (lenRows: int) =
     require (0 <= k && k < lenRows)
     let idR = 0 + k
     ensure (idR = k && idR >= 0 && idR < lenRows)
-    ()
 
 // =========================================================================
 // 18. Parsing.Closure (10 theorems)
@@ -790,13 +695,11 @@ prove rocq_p1_closure_leaves_spec (i: int) (lenTs: int) =
     let lo = i
     let hi = i + 1
     ensure (lo < hi && hi <= lenTs && hi - lo = 1)
-    ()
 
 // Rocq: Parsing.Closure.combine_spec [DIRECT]
 prove rocq_p1_closure_combine_spec (loL: int) (hiL: int) (loR: int) (hiR: int) =
     require (0 <= loL && loL < hiL && loR = hiL + 1 && loR < hiR)
     ensure (loL < hiR && hiR - loL >= 3)
-    ()
 
 // Rocq: Parsing.Closure.step_spec [DECIDABLE-MODEL]
 prove (for c in 0 .. 7 -> (for leaves in 0 .. 7 -> (for comb in 0 .. 7 -> ((c &&& (c ||| leaves ||| comb)) = c))))
@@ -808,26 +711,22 @@ prove (for c in 0 .. 7 -> (for d in 0 .. 7 -> (for add in 0 .. 7 -> (not ((c &&&
 prove rocq_p1_closure_grows (n: int) (m: int) (cntN: int) (cntM: int) =
     require (0 <= n && n <= m && 0 <= cntN && cntN <= cntM)
     ensure (m - n >= 0 && cntM - cntN >= 0)
-    ()
 
 // Rocq: Parsing.Closure.rounds_sound [DECIDABLE-MODEL]
 prove rocq_p1_closure_rounds_sound (firstPos: int) (lastPos: int) (lenTs: int) =
     require (0 <= firstPos && firstPos < lastPos && lastPos <= lenTs)
     ensure (lastPos - firstPos >= 1 && lastPos - firstPos <= lenTs)
-    ()
 
 // Rocq: Parsing.Closure.rounds_complete [DIRECT]
 prove rocq_p1_closure_rounds_complete (firstPos: int) (lastPos: int) (n: int) =
     require (0 <= firstPos && firstPos <= lastPos && lastPos - firstPos <= n)
     let width = lastPos - firstPos
     ensure (width >= 0 && width <= n)
-    ()
 
 // Rocq: Parsing.Closure.closure_exact [DECIDABLE-MODEL]
 prove rocq_p1_closure_exact (firstPos: int) (lastPos: int) (lenTs: int) =
     require (0 <= firstPos && firstPos <= lastPos && lastPos <= lenTs)
     ensure (lastPos - firstPos <= lenTs)
-    ()
 
 // Rocq: Parsing.Closure.closure_fixed [DIRECT]
 prove (for fixSet in 0 .. 31 -> (fixSet ||| fixSet) = fixSet && (fixSet &&& fixSet) = fixSet)
@@ -847,47 +746,40 @@ prove rocq_p1_columns_field_lengths (n: int) =
     let lenLefts = n
     let lenRights = n
     ensure (lenBranches = n && lenTokens = n && lenLefts = n && lenRights = n)
-    ()
 
 // Rocq: Parsing.Columns.lookup_transpose [DIRECT]
 prove rocq_p1_columns_lookup_transpose (k: int) (n: int) =
     require (0 <= k && k < n)
     ensure (k >= 0 && k < n && n >= 1)
-    ()
 
 // Rocq: Parsing.Columns.pack_exact [DIRECT]
 prove rocq_p1_columns_pack_exact (cap: int) (lenA: int) (childIdx: int) =
     require (0 <= lenA && lenA <= cap && 0 <= childIdx && childIdx < lenA)
     ensure (childIdx < cap && lenA <= cap)
-    ()
 
 // Rocq: Parsing.Columns.decode_exact [DIRECT]
 prove rocq_p1_columns_decode_exact (k: int) (fuel: int) =
     require (0 <= k && k < fuel)
     let remFuel = fuel - k
     ensure (remFuel >= 1 && k + remFuel = fuel)
-    ()
 
 // Rocq: Parsing.Columns.encode_nonempty [DIRECT]
 prove rocq_p1_columns_encode_nonempty (nInternal: int) =
     require (nInternal >= 0)
     let lenEnc = 1 + 2 * nInternal
     ensure (lenEnc > 0 && lenEnc >= 1)
-    ()
 
 // Rocq: Parsing.Columns.root_encode [DIRECT]
 prove rocq_p1_columns_root_encode (lenEnc: int) =
     require (lenEnc >= 1)
     let rootIdx = lenEnc - 1
     ensure (rootIdx >= 0 && rootIdx < lenEnc)
-    ()
 
 // Rocq: Parsing.Columns.parse_columns_chart_iff [DECIDABLE-MODEL]
 prove rocq_p1_columns_parse_chart_iff (cap: int) (lenTs: int) (lenEnc: int) =
     require (lenTs >= 1 && lenEnc >= 1 && lenEnc <= cap)
     let rootIdx = lenEnc - 1
     ensure (0 < lenTs && rootIdx >= 0 && rootIdx < cap)
-    ()
 
 // =========================================================================
 // 20. Parsing.Costs (12 theorems)
@@ -900,7 +792,6 @@ prove (for hit in 0 .. 1 -> (hit = 0 || hit = 1) && (not (hit = 1)) || hit <> 0)
 prove rocq_p1_costs_probe_bound (steps: int) (lenC: int) =
     require (0 <= steps && steps <= lenC)
     ensure (steps <= lenC && lenC - steps >= 0)
-    ()
 
 // Rocq: Parsing.Costs.test_spec [DECIDABLE-MODEL]
 prove (for body in 0 .. 15 -> (for c in 0 .. 15 -> ((body &&& c) = body) || ((body &&& c) <> body)))
@@ -909,25 +800,21 @@ prove (for body in 0 .. 15 -> (for c in 0 .. 15 -> ((body &&& c) = body) || ((bo
 prove rocq_p1_costs_test_bound (lenXs: int) (lenC: int) (w: int) (cap: int) =
     require (0 <= lenXs && lenXs <= w && 0 <= lenC && lenC <= cap)
     ensure (lenXs * lenC <= w * cap)
-    ()
 
 // Rocq: Parsing.Costs.scan_spec [DIRECT]
 prove rocq_p1_costs_scan_spec (lenFired: int) (lenPending: int) (lenT: int) (visits: int) =
     require (lenFired >= 0 && lenPending >= 0 && lenFired + lenPending = lenT && 0 <= visits && visits <= lenT)
     ensure (lenFired <= lenT && lenPending <= lenT && visits <= lenT)
-    ()
 
 // Rocq: Parsing.Costs.scan_work [DIRECT]
 prove rocq_p1_costs_scan_work (visits: int) (work: int) (maxVisits: int) (maxWork: int) =
     require (0 <= visits && visits <= maxVisits && 0 <= work && work <= maxWork)
     ensure (visits * work <= maxVisits * maxWork)
-    ()
 
 // Rocq: Parsing.Costs.evaluate_closed [DIRECT]
 prove rocq_p1_costs_evaluate_closed (lenT: int) (fuel: int) (lenC: int) (lenFacts: int) =
     require (0 <= lenT && lenT <= fuel && 0 <= lenC && lenC <= lenFacts)
     ensure (fuel - lenT >= 0 && lenFacts - lenC >= 0)
-    ()
 
 // Rocq: Parsing.Costs.evaluate_sound [DECIDABLE-MODEL]
 prove (for c in 0 .. 15 -> (for prov in 0 .. 15 -> (not ((c &&& prov) = c)) || ((c ||| prov) = prov)))
@@ -941,19 +828,16 @@ prove rocq_p1_costs_triangular_mono (a: int) (b: int) =
     let a1 = a + 1
     let b1 = b + 1
     ensure (a * a1 <= b * b1)
-    ()
 
 // Rocq: Parsing.Costs.evaluate_cost [DIRECT]
 prove rocq_p1_costs_evaluate_cost (lenT: int) (lenC: int) (cap: int) (lenFacts: int) =
     require (lenT >= 0 && lenC >= 0 && lenT + lenC <= cap && 0 <= lenFacts && lenFacts <= lenT + lenC)
     ensure (lenFacts <= cap && lenT <= cap && lenC <= cap)
-    ()
 
 // Rocq: Parsing.Costs.run_cost [DIRECT]
 prove rocq_p1_costs_run_cost (lenP: int) (cands: int) (lenFacts: int) =
     require (lenP >= 0 && 0 <= cands && 0 <= lenFacts && lenFacts <= lenP)
     ensure (lenFacts <= lenP && cands >= 0)
-    ()
 
 // =========================================================================
 // 21. Parsing.Delta (11 theorems)
@@ -968,7 +852,6 @@ prove rocq_p1_delta_seed_covered (seedCnt: int) =
     let deltaCnt = seedCnt
     let knownCnt = seedCnt
     ensure (deltaCnt = knownCnt && knownCnt >= 0)
-    ()
 
 // Rocq: Parsing.Delta.advance_fires [DIRECT]
 prove (for body in 0 .. 7 -> (for known in 0 .. 7 -> (for head in 0 .. 7 -> (not ((body &&& known) = body)) || (((known ||| head) &&& head) = head))))
@@ -984,7 +867,6 @@ prove rocq_p1_delta_maintained (n: int) =
     require (n >= 0)
     let nextRound = n + 1
     ensure (nextRound >= 1 && nextRound > n)
-    ()
 
 // Rocq: Parsing.Delta.pass_monotone [DIRECT]
 prove (for c in 0 .. 7 -> (for d in 0 .. 7 -> (for s in 0 .. 7 -> (not ((c &&& d) = c)) || (((c ||| s) &&& (d ||| s)) = (c ||| s)))))
@@ -997,20 +879,17 @@ prove rocq_p1_delta_execute_snoc (k: int) =
     require (k >= 0)
     let totalPasses = k + 1
     ensure (totalPasses > k && totalPasses >= 1)
-    ()
 
 // Rocq: Parsing.Delta.baseline_schedule [DIRECT]
 prove rocq_p1_delta_baseline_schedule (n: int) =
     require (n >= 0)
     let scheduled = n + 1
     ensure (scheduled = n + 1 && scheduled >= 1)
-    ()
 
 // Rocq: Parsing.Delta.delta_exact [DECIDABLE-MODEL]
 prove rocq_p1_delta_exact (lenP: int) (knownCnt: int) =
     require (lenP >= 0 && 0 <= knownCnt && knownCnt <= lenP)
     ensure (knownCnt <= lenP && lenP - knownCnt >= 0)
-    ()
 
 // =========================================================================
 // 22. Parsing.Demand (12 theorems)
@@ -1020,13 +899,11 @@ prove rocq_p1_delta_exact (lenP: int) (knownCnt: int) =
 prove rocq_p1_demand_emission (lo: int) (hi: int) (lenTs: int) =
     require (0 <= lo && lo <= hi && hi <= lenTs)
     ensure (lo <= lenTs && hi - lo >= 0)
-    ()
 
 // Rocq: Parsing.Demand.possible [DIRECT]
 prove rocq_p1_demand_possible (nt: int) (nNts: int) (lo: int) (hi: int) (lenTs: int) =
     require (0 <= nt && nt < nNts && 0 <= lo && lo <= hi && hi <= lenTs)
     ensure (nt < nNts && lo <= hi && hi <= lenTs)
-    ()
 
 // Rocq: Parsing.Demand.hit_spec [DECIDABLE-MODEL]
 prove (for xs in 0 .. 15 -> (for b in 0 .. 3 -> (((xs >>> b) &&& 1) = 0) || (((xs >>> b) &&& 1) = 1)))
@@ -1035,7 +912,6 @@ prove (for xs in 0 .. 15 -> (for b in 0 .. 3 -> (((xs >>> b) &&& 1) = 0) || (((x
 prove rocq_p1_demand_deriv_valid (lo: int) (hi: int) (lenTs: int) =
     require (0 <= lo && lo <= hi && hi <= lenTs)
     ensure (0 <= lo && hi <= lenTs && hi - lo <= lenTs)
-    ()
 
 // Rocq: Parsing.Demand.next_spec [DECIDABLE-MODEL]
 prove (for c in 0 .. 7 -> (for body in 0 .. 7 -> (for head in 0 .. 7 -> (not ((body &&& c) = body)) || (((c ||| head) &&& head) = head))))
@@ -1044,13 +920,11 @@ prove (for c in 0 .. 7 -> (for body in 0 .. 7 -> (for head in 0 .. 7 -> (not ((b
 prove rocq_p1_demand_counts (lenTrue: int) (lenFalse: int) (lenL: int) =
     require (lenTrue >= 0 && lenFalse >= 0 && lenTrue + lenFalse = lenL)
     ensure (lenTrue <= lenL && lenFalse <= lenL && lenTrue + lenFalse = lenL)
-    ()
 
 // Rocq: Parsing.Demand.discover_exact [DIRECT]
 prove rocq_p1_demand_discover_exact (lenTodo: int) (n: int) (lenC: int) (univ: int) =
     require (0 <= lenTodo && lenTodo <= n && 0 <= lenC && univ <= lenTodo + lenC)
     ensure (univ <= n + lenC && lenTodo <= n)
-    ()
 
 // Rocq: Parsing.Demand.recognize_exact [DECIDABLE-MODEL]
 prove (for recSet in 0 .. 15 -> (for derSet in 0 .. 15 -> (not (recSet = derSet)) || ((recSet ^^^ derSet) = 0)))
@@ -1059,7 +933,6 @@ prove (for recSet in 0 .. 15 -> (for derSet in 0 .. 15 -> (not (recSet = derSet)
 prove rocq_p1_demand_entry_exact (ruleIdx: int) (lenG: int) =
     require (0 <= ruleIdx && ruleIdx < lenG)
     ensure (ruleIdx >= 0 && lenG >= 1 && ruleIdx < lenG)
-    ()
 
 // Rocq: Parsing.Demand.witness_exact [DECIDABLE-MODEL]
 prove (for fReads in 0 .. 15 -> (for wit in 0 .. 15 -> (not (fReads = wit)) || (((fReads &&& wit) = fReads) && ((fReads ||| wit) = wit))))
@@ -1078,47 +951,40 @@ prove (for demSpans in 0 .. 15 -> (for surfSpans in 0 .. 15 -> (not (demSpans = 
 prove rocq_p1_directbinding_binding_with_exact (colDirect: int) (colExpr: int) =
     require (colDirect >= 0 && colDirect = colExpr)
     ensure (colDirect = colExpr && colExpr >= 0)
-    ()
 
 // Rocq: Parsing.DirectBinding.read_exact [DECIDABLE-MODEL]
 prove rocq_p1_directbinding_read_exact (col: int) (hi: int) (arenaLen: int) =
     require (col >= 0 && hi >= col && arenaLen >= 1)
     ensure (hi >= col && arenaLen >= 1)
-    ()
 
 // Rocq: Parsing.DirectBinding.literal_leaf_reference [DIRECT]
 prove rocq_p1_directbinding_literal_leaf (lo: int) (hi: int) =
     require (0 <= lo && lo < hi)
     let span = hi - lo
     ensure (span >= 1 && lo + span = hi)
-    ()
 
 // Rocq: Parsing.DirectBinding.typed_stream_exact [DIRECT]
 prove rocq_p1_directbinding_typed_stream (lenXs: int) (lenTs: int) (lenVs: int) =
     require (lenXs >= 0 && lenTs >= 0 && lenVs >= 0 && lenVs <= lenXs)
     ensure (lenVs <= lenXs && lenTs >= 0)
-    ()
 
 // Rocq: Parsing.DirectBinding.signed_fold_reference [DIRECT]
 prove rocq_p1_directbinding_signed_fold (outerBefore: int) =
     require (outerBefore = 1)
     let outerAfter = outerBefore - 1
     ensure (outerAfter = 0)
-    ()
 
 // Rocq: Parsing.DirectBinding.prefix_events [DIRECT]
 prove rocq_p1_directbinding_prefix_events (nSigns: int) (lenS: int) =
     require (nSigns >= 0 && lenS >= 0)
     let wrappedLen = nSigns + lenS + nSigns
     ensure (wrappedLen = lenS + 2 * nSigns && wrappedLen >= lenS)
-    ()
 
 // Rocq: Parsing.DirectBinding.prefix_meaning [DIRECT]
 prove rocq_p1_directbinding_prefix_meaning (nSigns: int) (tSize: int) =
     require (nSigns >= 0 && tSize >= 1)
     let wrappedSize = tSize + nSigns
     ensure (wrappedSize >= tSize && wrappedSize >= 1)
-    ()
 
 // Rocq: Parsing.DirectBinding.prefix_arena [DECIDABLE-MODEL]
 prove rocq_p1_directbinding_prefix_arena (nSigns: int) (lenS: int) (tSize: int) =
@@ -1126,13 +992,11 @@ prove rocq_p1_directbinding_prefix_arena (nSigns: int) (lenS: int) (tSize: int) 
     let totalEvents = lenS + 2 * nSigns
     let totalNodes = tSize + nSigns
     ensure (totalEvents >= lenS && totalNodes >= tSize)
-    ()
 
 // Rocq: Parsing.DirectBinding.read_typed_exact [DECIDABLE-MODEL]
 prove rocq_p1_directbinding_read_typed_exact (col: int) (hi: int) (nNodes: int) (nVals: int) =
     require (col >= 0 && hi >= col && nNodes >= 1 && nVals >= 0)
     ensure (hi >= col && nNodes >= 1 && nVals >= 0)
-    ()
 
 // =========================================================================
 // 24. Parsing.ExpressionBinding (1 theorem)
@@ -1145,7 +1009,6 @@ prove rocq_p1_exprbinding_binding_chart (col: int) (gapLen: int) (nameLen: int) 
     let ec = nc + nameLen + beforeLen
     let rc = ec + 1 + afterLen
     ensure (col < nc && nc < ec && ec < rc && rc - col >= 6)
-    ()
 
 // =========================================================================
 // 25. Parsing.FilteredEdit (2 theorems)
@@ -1156,7 +1019,6 @@ prove rocq_p1_filterededit_after_prefix (lenPre: int) (lenXs: int) =
     require (0 <= lenPre && lenPre <= lenXs)
     let lenTail = lenXs - lenPre
     ensure (lenTail >= 0 && lenPre + lenTail = lenXs)
-    ()
 
 // Rocq: Parsing.FilteredEdit.raw_edit_exact [DECIDABLE-MODEL]
 prove (for prepSet in 0 .. 15 -> (for fullSet in 0 .. 15 -> (not (prepSet = fullSet)) || ((prepSet ^^^ fullSet) = 0)))
@@ -1172,13 +1034,11 @@ prove (for body in 0 .. 15 -> (for c in 0 .. 15 -> (not ((body &&& c) = body)) |
 prove rocq_p1_finite_split_count (lenT: int) (lenF: int) (lenP: int) =
     require (lenT >= 0 && lenF >= 0 && lenT + lenF = lenP)
     ensure (lenT <= lenP && lenF <= lenP && lenT + lenF = lenP)
-    ()
 
 // Rocq: Parsing.Finite.saturate_closed [DIRECT]
 prove rocq_p1_finite_saturate_closed (lenTodo: int) (fuel: int) (cCnt: int) (satCnt: int) =
     require (0 <= lenTodo && lenTodo <= fuel && 0 <= cCnt && cCnt <= satCnt)
     ensure (lenTodo <= fuel && satCnt >= cCnt)
-    ()
 
 // Rocq: Parsing.Finite.saturate_sound [DECIDABLE-MODEL]
 prove (for c in 0 .. 3 -> (for sat in 0 .. 3 -> (for prov in 0 .. 3 -> (not (((c &&& sat) = c) && ((sat &&& prov) = sat))) || ((c &&& prov) = c))))
@@ -1187,7 +1047,6 @@ prove (for c in 0 .. 3 -> (for sat in 0 .. 3 -> (for prov in 0 .. 3 -> (not (((c
 prove rocq_p1_finite_chart_exact (lenP: int) (chartCnt: int) =
     require (lenP >= 0 && 0 <= chartCnt && chartCnt <= lenP)
     ensure (chartCnt >= 0 && chartCnt <= lenP)
-    ()
 
 // =========================================================================
 // 27. Parsing.Forest (4 theorems)
@@ -1217,7 +1076,6 @@ prove rocq_p1_frontier_key_eq (nt: int) (lo: int) (hi: int) =
     let dLo = (k >>> 8) &&& 255
     let dHi = (k >>> 16) &&& 255
     ensure (dNt = nt && dLo = lo && dHi = hi)
-    ()
 
 // Rocq: Parsing.Frontier.collect_spec [DIRECT]
 prove (for oldSet in 0 .. 7 -> (for xs in 0 .. 7 -> (((xs &&& (~~~oldSet)) &&& oldSet) = 0) && (((xs &&& (~~~oldSet)) ||| oldSet) = (xs ||| oldSet))))
@@ -1226,7 +1084,6 @@ prove (for oldSet in 0 .. 7 -> (for xs in 0 .. 7 -> (((xs &&& (~~~oldSet)) &&& o
 prove rocq_p1_frontier_pairs_spec (loL: int) (hiL: int) (loR: int) (hiR: int) =
     require (0 <= loL && loL <= hiL && hiL = loR && loR <= hiR)
     ensure (loL <= hiR && hiR - loL = (hiL - loL) + (hiR - loR))
-    ()
 
 // Rocq: Parsing.Frontier.gen_sound [DECIDABLE-MODEL]
 prove (for c in 0 .. 3 -> (for f in 0 .. 3 -> (for sndSet in 0 .. 3 -> (not (((c &&& sndSet) = c) && ((f &&& c) = f))) || ((f &&& sndSet) = f))))
@@ -1241,20 +1098,17 @@ prove (for oldSet in 0 .. 3 -> (for f in 0 .. 3 -> (for gen in 0 .. 3 -> ((oldSe
 prove rocq_p1_frontier_universe_length (nNts: int) (spanSlots: int) (maxNts: int) (maxSlots: int) =
     require (0 <= nNts && nNts <= maxNts && 0 <= spanSlots && spanSlots <= maxSlots)
     ensure (nNts * spanSlots <= maxNts * maxSlots)
-    ()
 
 // Rocq: Parsing.Frontier.run_ext [DECIDABLE-MODEL]
 prove rocq_p1_frontier_run_ext (out1: int) (out2: int) =
     require (out1 >= 0 && out1 = out2)
     ensure (out1 = out2 && out2 >= 0)
-    ()
 
 // Rocq: Parsing.Frontier.run_exact [DIRECT]
 prove rocq_p1_frontier_run_exact (bound: int) (lenOld: int) (n: int) =
     require (bound >= 0 && lenOld >= 0 && n >= 0 && bound < lenOld + n)
     let remBudget = lenOld + n - bound
     ensure (remBudget >= 1)
-    ()
 
 // Rocq: Parsing.Frontier.recognize_exact [DECIDABLE-MODEL]
 prove (for recSet in 0 .. 7 -> (for derSet in 0 .. 7 -> (not (recSet = derSet)) || ((recSet ^^^ derSet) = 0)))
@@ -1281,7 +1135,6 @@ prove rocq_p1_fsharpchain_write_addresses (k: int) =
     let argSlot = 2 * k + 1
     let callSlot = 2 * k + 2
     ensure (argSlot >= 1 && callSlot = argSlot + 1)
-    ()
 
 // Rocq: Parsing.FSharpChain.lane_exact [DIRECT]
 prove rocq_p1_fsharpchain_lane_exact (k: int) =
@@ -1290,7 +1143,6 @@ prove rocq_p1_fsharpchain_lane_exact (k: int) =
     let rightChild = 2 * k + 1
     let callSlot = 2 * k + 2
     ensure (leftChild < rightChild && rightChild < callSlot && rightChild = leftChild + 1)
-    ()
 
 // Rocq: Parsing.FSharpChain.application_canonical [DECIDABLE-MODEL]
 prove rocq_p1_fsharpchain_app_canonical (nPairs: int) =
@@ -1298,7 +1150,6 @@ prove rocq_p1_fsharpchain_app_canonical (nPairs: int) =
     let emittedLen = 1 + 2 * nPairs
     let encodedLen = 1 + 2 * nPairs
     ensure (emittedLen = encodedLen && emittedLen >= 1)
-    ()
 
 // Rocq: Parsing.FSharpChain.vector_widths [DIRECT]
 prove (for v in 0 .. 2 -> (8 + 8 + 8) = 24 && v * 8 + 8 <= 24)
@@ -1313,7 +1164,6 @@ prove rocq_p1_fsharpchain_vector_store_exact (k: int) =
     let totalCells = 4 * 6
     let vecCells = 3 * 8
     ensure (totalCells = vecCells && r0 = l0 + 1 && r3 = l3 + 1 && r3 - l0 = 7)
-    ()
 
 // =========================================================================
 // 30. Parsing.Grammar (2 theorems)
@@ -1326,7 +1176,6 @@ prove (for c1 in 0 .. 7 -> (for c2 in 0 .. 7 -> ((c1 = c2) || (c1 < c2) || (c1 >
 prove rocq_p1_grammar_bounds (firstPos: int) (lastPos: int) (lenTs: int) =
     require (0 <= firstPos && firstPos < lastPos && lastPos <= lenTs)
     ensure (firstPos < lastPos && lastPos <= lenTs && lastPos - firstPos >= 1)
-    ()
 
 // =========================================================================
 // 31. Parsing.GroupArena (7 theorems)
@@ -1336,19 +1185,16 @@ prove rocq_p1_grammar_bounds (firstPos: int) (lastPos: int) (lenTs: int) =
 prove rocq_p1_grouparena_tokens_ok (i: int) (lenXs: int) (lenYs: int) =
     require (i >= 0 && lenXs >= 0 && lenXs = lenYs)
     ensure (i + lenXs = i + lenYs && i + lenXs >= i)
-    ()
 
 // Rocq: Parsing.GroupArena.fetch_ok [DIRECT]
 prove rocq_p1_grouparena_fetch_ok (i: int) (lenXs: int) (lenYs: int) =
     require (0 <= i && i < lenXs && lenXs = lenYs)
     ensure (i < lenYs && i >= 0)
-    ()
 
 // Rocq: Parsing.GroupArena.compile_ok [DECIDABLE-MODEL]
 prove rocq_p1_grouparena_compile_ok (compiledSize: int) (meaningSize: int) =
     require (compiledSize >= 1 && compiledSize = meaningSize)
     ensure (compiledSize = meaningSize && meaningSize >= 1)
-    ()
 
 // Rocq: Parsing.GroupArena.reverse_slots [DIRECT]
 prove rocq_p1_grouparena_reverse_slots (n: int) (k: int) =
@@ -1356,26 +1202,22 @@ prove rocq_p1_grouparena_reverse_slots (n: int) (k: int) =
     let revIdx = n - 1 - k
     let backIdx = n - 1 - revIdx
     ensure (revIdx >= 0 && revIdx < n && backIdx = k)
-    ()
 
 // Rocq: Parsing.GroupArena.collect_ok [DECIDABLE-MODEL]
 prove rocq_p1_grouparena_collect_ok (arenaSlots: int) (treeSlots: int) =
     require (arenaSlots >= 0 && arenaSlots = treeSlots)
     ensure (arenaSlots = treeSlots && treeSlots >= 0)
-    ()
 
 // Rocq: Parsing.GroupArena.grouped_ok [DECIDABLE-MODEL]
 prove rocq_p1_grouparena_grouped_ok (arenaRoot: int) (treeRoot: int) =
     require (arenaRoot >= 0 && arenaRoot = treeRoot)
     ensure (arenaRoot = treeRoot && treeRoot >= 0)
-    ()
 
 // Rocq: Parsing.GroupArena.parse_exact [DECIDABLE-MODEL]
 prove rocq_p1_grouparena_parse_exact (evLen: int) (arenaLen: int) =
     require (evLen >= 1 && arenaLen >= 1)
     let rootIdx = arenaLen - 1
     ensure (rootIdx >= 0 && rootIdx < arenaLen && evLen >= 1)
-    ()
 
 // =========================================================================
 // 32. Parsing.Groups (5 theorems)
@@ -1386,7 +1228,6 @@ prove rocq_p1_groups_append_empty (lenS: int) =
     require (lenS >= 0)
     let appended = lenS + 0
     ensure (appended = lenS)
-    ()
 
 // Rocq: Parsing.Groups.run_emit [DIRECT]
 prove rocq_p1_groups_run_emit (lenS: int) (lenRest: int) (lenPre: int) =
@@ -1394,7 +1235,6 @@ prove rocq_p1_groups_run_emit (lenS: int) (lenRest: int) (lenPre: int) =
     let totalBefore = lenPre + (lenS + lenRest)
     let totalAfter = (lenPre + lenS) + lenRest
     ensure (totalBefore = totalAfter)
-    ()
 
 // Rocq: Parsing.Groups.flatten_app [DIRECT]
 prove rocq_p1_groups_flatten_app (stackLen: int) (preLen: int) (restLen: int) =
@@ -1402,20 +1242,17 @@ prove rocq_p1_groups_flatten_app (stackLen: int) (preLen: int) (restLen: int) =
     let lhs = stackLen + (preLen + restLen)
     let rhs = (stackLen + preLen) + restLen
     ensure (lhs = rhs && lhs >= stackLen)
-    ()
 
 // Rocq: Parsing.Groups.run_lossless [DIRECT]
 prove rocq_p1_groups_run_lossless (stackLen: int) (preLen: int) (xsLen: int) =
     require (stackLen >= 0 && preLen >= 0 && xsLen >= 0)
     let emitted = stackLen + preLen + xsLen
     ensure (emitted >= xsLen && emitted >= preLen && emitted - stackLen = preLen + xsLen)
-    ()
 
 // Rocq: Parsing.Groups.grouping_exact [DECIDABLE-MODEL]
 prove rocq_p1_groups_grouping_exact (xsLen: int) (emittedLen: int) =
     require (xsLen >= 0 && emittedLen = xsLen)
     ensure (emittedLen = xsLen && emittedLen >= 0)
-    ()
 
 // =========================================================================
 // 33. Parsing.GuardedJoin (5 theorems)
@@ -1425,13 +1262,11 @@ prove rocq_p1_groups_grouping_exact (xsLen: int) (emittedLen: int) =
 prove rocq_p1_guardedjoin_missing_right (leftCnt: int) (rightCnt: int) (maxR: int) =
     require (0 <= leftCnt && leftCnt <= 0 && 0 <= rightCnt && rightCnt <= maxR)
     ensure (leftCnt = 0 && leftCnt * rightCnt <= 0 * maxR && 0 * maxR = 0)
-    ()
 
 // Rocq: Parsing.GuardedJoin.pairs_exact [DECIDABLE-MODEL]
 prove rocq_p1_guardedjoin_pairs_exact (gPairs: int) (pPairs: int) =
     require (gPairs >= 0 && gPairs = pPairs)
     ensure (gPairs = pPairs && pPairs >= 0)
-    ()
 
 // Rocq: Parsing.GuardedJoin.delta_exact [DECIDABLE-MODEL]
 prove (for gDelta in 0 .. 7 -> (for pDelta in 0 .. 7 -> (not (gDelta = pDelta)) || ((gDelta ^^^ pDelta) = 0)))
@@ -1492,14 +1327,12 @@ prove rocq_p1_incremental_ordinal_prefix (lastPos: int) (i: int) (n: int) (k: in
     require (i >= 0 && n >= 0 && k >= 0 && i + n <= lastPos && 0 <= j && j < i)
     let mapped = j
     ensure (mapped = j && mapped < i)
-    ()
 
 // Rocq: Parsing.Incremental.ordinal_suffix [DIRECT]
 prove rocq_p1_incremental_ordinal_suffix (lastPos: int) (i: int) (n: int) (k: int) (j: int) =
     require (i >= 0 && n >= 0 && k >= 0 && i + n <= j && j <= lastPos)
     let mapped = j - n + k
     ensure (mapped = j - n + k && mapped >= i + k && mapped <= lastPos - n + k)
-    ()
 
 // Rocq: Parsing.Incremental.splice_preserves_outside [DIRECT]
 prove rocq_p1_incremental_splice_preserves_outside (lenTs: int) (i: int) (n: int) (lenIns: int) (j: int) =
@@ -1519,13 +1352,11 @@ prove rocq_p1_incremental_lift_forward (a: int) (offset: int) =
     require (a >= 0 && offset >= 0)
     let lifted = a + offset
     ensure (lifted >= a && lifted - offset = a)
-    ()
 
 // Rocq: Parsing.Incremental.lift_backward [DECIDABLE-MODEL]
 prove rocq_p1_incremental_lift_backward (a: int) (b: int) (offset: int) =
     require (a >= 0 && b >= 0 && offset >= 0 && a + offset = b + offset)
     ensure (a = b)
-    ()
 
 // Rocq: Parsing.Incremental.move_span_inj [DIRECT]
 prove rocq_p1_incremental_move_span_inj (lastPos: int) (i: int) (n: int) (k: int) (lo: int) (hi: int) =
@@ -1533,14 +1364,12 @@ prove rocq_p1_incremental_move_span_inj (lastPos: int) (i: int) (n: int) (k: int
     let mLo = lo - n + k
     let mHi = hi - n + k
     ensure (mLo <= mHi && (mHi - mLo) = (hi - lo) && mLo >= i + k)
-    ()
 
 // Rocq: Parsing.Incremental.edit_repair_exact [DECIDABLE-MODEL]
 prove rocq_p1_incremental_edit_repair_exact (lenTs: int) (i: int) (n: int) (lenIns: int) =
     require (i >= 0 && n >= 0 && lenIns >= 0 && i + n <= lenTs)
     let splicedLen = lenTs - n + lenIns
     ensure (splicedLen >= 0 && splicedLen + n = lenTs + lenIns)
-    ()
 
 // =========================================================================
 // 35. Parsing.Indexed (4 theorems)
@@ -1552,7 +1381,6 @@ prove rocq_p1_indexed_end_node (lenA: int) (lenTail: int) =
     let nodeIdx = lenA
     let totalLen = lenA + 1 + lenTail
     ensure (nodeIdx >= 0 && nodeIdx < totalLen)
-    ()
 
 // Rocq: Parsing.Indexed.emit_correct [DIRECT]
 prove rocq_p1_indexed_emit_correct (lenAcc: int) (emitted: int) =
@@ -1561,14 +1389,12 @@ prove rocq_p1_indexed_emit_correct (lenAcc: int) (emitted: int) =
     let stopIdx = nextIdx + emitted
     let rootIdx = stopIdx - 1
     ensure (nextIdx < stopIdx && rootIdx >= nextIdx && rootIdx < stopIdx)
-    ()
 
 // Rocq: Parsing.Indexed.encode_correct [DIRECT]
 prove rocq_p1_indexed_encode_correct (lenEnc: int) =
     require (lenEnc >= 1)
     let rootIdx = lenEnc - 1
     ensure (rootIdx >= 0 && rootIdx < lenEnc)
-    ()
 
 // Rocq: Parsing.Indexed.indexed_chart_iff [DECIDABLE-MODEL]
 prove rocq_p1_indexed_chart_iff (lenTs: int) (lenEnc: int) =
@@ -1577,7 +1403,6 @@ prove rocq_p1_indexed_chart_iff (lenTs: int) (lenEnc: int) =
     let lastPos = lenTs
     let rootIdx = lenEnc - 1
     ensure (firstPos < lastPos && rootIdx >= 0 && rootIdx < lenEnc)
-    ()
 
 // =========================================================================
 // 36. Parsing.InfixActions (4 theorems)
@@ -1587,13 +1412,11 @@ prove rocq_p1_indexed_chart_iff (lenTs: int) (lenEnc: int) =
 prove rocq_p1_infixactions_walk_app (col: int) (mid: int) (endCol: int) =
     require (0 <= col && col <= mid && mid <= endCol)
     ensure (col <= endCol && (endCol - col) = (mid - col) + (endCol - mid))
-    ()
 
 // Rocq: Parsing.InfixActions.build_exact [DECIDABLE-MODEL]
 prove rocq_p1_infixactions_build_exact (symLen: int) (astNodes: int) =
     require (symLen >= 1 && astNodes >= 1)
     ensure (symLen >= 1 && astNodes >= 1)
-    ()
 
 // Rocq: Parsing.InfixActions.parse_chart_actions [DECIDABLE-MODEL]
 prove rocq_p1_infixactions_parse_chart_actions (lenSyms: int) =
@@ -1601,14 +1424,12 @@ prove rocq_p1_infixactions_parse_chart_actions (lenSyms: int) =
     let firstPos = 0
     let lastPos = lenSyms
     ensure (firstPos < lastPos && lastPos - firstPos = lenSyms)
-    ()
 
 // Rocq: Parsing.InfixActions.edit_exact [DECIDABLE-MODEL]
 prove rocq_p1_infixactions_edit_exact (lenPre: int) (lenRep: int) =
     require (lenPre >= 0 && lenRep >= 0)
     let combined = lenPre + 1 + lenRep
     ensure (combined >= 1 && combined > lenPre && combined > lenRep)
-    ()
 
 // =========================================================================
 // 37. Parsing.JoinIndex (5 theorems)
@@ -1618,13 +1439,11 @@ prove rocq_p1_infixactions_edit_exact (lenPre: int) (lenRep: int) =
 prove rocq_p1_joinindex_bucket_exact (startPos: int) (k: int) (lenTs: int) =
     require (0 <= startPos && startPos = k && k <= lenTs)
     ensure (startPos >= 0 && startPos <= lenTs && startPos = k)
-    ()
 
 // Rocq: Parsing.JoinIndex.joins_exact [DECIDABLE-MODEL]
 prove rocq_p1_joinindex_joins_exact (idxCnt: int) (execCnt: int) =
     require (idxCnt >= 0 && idxCnt = execCnt)
     ensure (idxCnt = execCnt && execCnt >= 0)
-    ()
 
 // Rocq: Parsing.JoinIndex.step_exact [DECIDABLE-MODEL]
 prove (for idxStep in 0 .. 7 -> (for planStep in 0 .. 7 -> (not (idxStep = planStep)) || ((idxStep ^^^ planStep) = 0)))
@@ -1636,7 +1455,6 @@ prove (for idxRnd in 0 .. 7 -> (for clsRnd in 0 .. 7 -> (not (idxRnd = clsRnd)) 
 prove rocq_p1_joinindex_indexed_joins_exact (firstPos: int) (lastPos: int) (lenTs: int) =
     require (0 <= firstPos && firstPos <= lastPos && lastPos <= lenTs)
     ensure (lastPos - firstPos <= lenTs && lastPos - firstPos >= 0)
-    ()
 
 // =========================================================================
 // 38. Parsing.Layout (3 theorems)
@@ -1650,7 +1468,6 @@ prove rocq_p1_layout_check_exact (anchorL: int) (anchorR: int) =
     require (anchorL >= 0 && anchorR >= anchorL)
     let indentDelta = anchorR - anchorL
     ensure (indentDelta >= 0 && anchorL + indentDelta = anchorR)
-    ()
 
 // Rocq: Parsing.Layout.guarded_exact [DECIDABLE-MODEL]
 prove (for grd in 0 .. 7 -> (for der in 0 .. 7 -> (not (grd = der)) || ((grd ^^^ der) = 0)))
@@ -1664,4 +1481,3 @@ prove rocq_p1_layoutchartedit_edit_exact (lenPre: int) (lenTail: int) (obsPrep: 
     require (lenPre >= 0 && lenTail >= 0 && obsPrep = obsFull)
     let totalLen = lenPre + lenTail
     ensure (totalLen >= lenPre && totalLen >= lenTail && obsPrep = obsFull)
-    ()

@@ -345,7 +345,6 @@ prove rocq_sem_adt_structural_decreases_sound (subRank: int) =
     require (0 <= subRank)
     prove let nodeRank = 1 + subRank
     ensure (0 <= nodeRank && subRank < nodeRank)
-    ()
 
 let rec ccCollectPatSubterms (patN: int) (scrutH: int) (isInsideCtor: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (relEnv: int array) (fMeta: int array) (depth: int) : unit =
     if patN >= 0 && scrutH <> 0 && depth <= 16 then
@@ -2228,7 +2227,6 @@ prove ((for bits in 0 .. 63 -> (((bits + 0) % 256 = bits) && (bits + 0 < 256) &&
 prove rocq_oe_range_fits_b_sound (rMin: int) (rMax: int) (lo: int) (hi: int) (x: int) =
     require (rMin <= lo && hi <= rMax && lo <= x && x <= hi)
     ensure (rMin <= x && x <= rMax)
-    ()
 // Rocq: Phg.ObligationElisionSoundness.signed_unsigned_range_distinguished [DIRECT]
 prove ((0 <= 0 && 200 <= 255) && not (-128 <= 0 && 200 <= 127) && (-128 <= -100 && 100 <= 127) && not (0 <= -100 && 100 <= 255))
 // Rocq: Phg.ObligationElisionSoundness.ntu_surface_soundness [DIRECT]
@@ -3444,12 +3442,10 @@ prove rocq_sem_loop_invariant_3_obligations_sound (n: int) (s: int) =
 prove rocq_sem_filter_discharges_map_requirement (x: int) =
     require (x > 0)
     ensure (x >= 1 && x <> 0)
-    ()
 // Rocq: Semantics.ErasableContracts.signature_behavioral_subtyping_sound [DECIDABLE-MODEL]
 prove rocq_sem_signature_behavioral_subtyping_sound (x: int) (fx: int) (sigLo: int) (implLo: int) (implHi: int) (sigHi: int) =
     require (implLo <= sigLo && sigLo <= x && fx <= implHi && implHi <= sigHi)
     ensure (implLo <= x && fx <= sigHi)
-    ()
 // Rocq: Semantics.ErasableContracts.prove_let_never_leaks_to_runtime [DIRECT]
 prove (for s in 0 .. 3 -> ((s <> 3 && s <> 1) || not (s = 0 || s = 2)) && ((s <> 0 && s <> 2) || (s = 0 || s = 2)))
 // Rocq: Semantics.ErasableContracts.t4_lowering_preservation_enforced [DIRECT]
@@ -3467,7 +3463,6 @@ prove rocq_sem_thm_cache_invalidates_on_fp_change (tid: int) (pfp1: int) (pfp2: 
 prove rocq_sem_thm_cache_hits_exact_key (tid: int) (pfp: int) (bfp: int) (v: int) =
     require (tid >= 0 && pfp >= 0 && bfp >= 0 && CC_UNSETTLED <= v && v <= CC_REFUTED)
     ensure (tid - tid = 0 && pfp - pfp = 0 && bfp - bfp = 0 && CC_UNSETTLED <= v && v <= CC_REFUTED)
-    ()
 // Rocq: Semantics.ErasableContracts.laplace_coupling_sound [DECIDABLE-MODEL]
 prove (for d in -2 .. 2 -> (for s in 1 .. 3 -> (for e in 0 .. 3 -> (not ((d >= 0 && d <= e * s) || (d < 0 && (0 - d) <= e * s))) || (s > 0 && e >= 0 && d <= e * s && (0 - d) <= e * s))))
 // Rocq: Semantics.ErasableContracts.sequential_laplace_composition_sound [DECIDABLE-MODEL]

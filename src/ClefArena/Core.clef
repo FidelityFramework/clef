@@ -548,7 +548,6 @@ prove rocq_ar_vector_pair_exact (k: int) (j: int) =
     let argRow = 2 * (k + j) + 1
     let opRow = 2 * (k + j) + 2
     ensure (leftChild < argRow && rightChild = argRow && argRow < opRow && rightChild = leftChild + 1)
-    ()
 
 // Rocq: Arena.ClefArenaPlan.vector_quad_exact [DIRECT]
 prove rocq_ar_vector_quad_exact (k: int) =
@@ -562,7 +561,6 @@ prove rocq_ar_vector_quad_exact (k: int) =
     let l3 = 2 * (k + 3)
     let r3 = 2 * (k + 3) + 1
     ensure (r0 = l0 + 1 && l1 = r0 + 1 && r1 = l1 + 1 && l2 = r1 + 1 && r2 = l2 + 1 && l3 = r2 + 1 && r3 = l3 + 1 && r3 - l0 = 7)
-    ()
 
 // Rocq: Arena.ClefArenaPlan.emitted_nodes_canonical [DECIDABLE-MODEL]
 prove rocq_ar_emitted_nodes_canonical (nPairs: int) =
@@ -578,14 +576,12 @@ prove rocq_ar_emitted_nodes_canonical (nPairs: int) =
 prove rocq_ar_slice_app_prefix (start: int) (count: int) (lenXs: int) (lenYs: int) (i: int) =
     require (start >= 0 && count >= 0 && lenXs >= 0 && lenYs >= 0 && start + count <= lenXs && i >= 0 && i < count)
     ensure (start + i < lenXs && start + i < lenXs + lenYs && start + count <= lenXs + lenYs)
-    ()
 
 // Rocq: Arena.ClefArenaPlan.slice_app_suffix [DIRECT]
 prove rocq_ar_slice_app_suffix (lenXs: int) (lenYs: int) (i: int) =
     require (lenXs >= 0 && lenYs >= 0 && i >= 0 && i < lenYs)
     let idx = lenXs + i
     ensure (idx >= lenXs && idx - lenXs = i && idx < lenXs + lenYs)
-    ()
 
 // Rocq: Arena.ClefArenaPlan.emit_nary_preserves_wf [DIRECT]
 prove rocq_ar_emit_nary_preserves_wf (nNodes: int) (exLen: int) (oldStart: int) (oldCnt: int) (cnt: int) (child: int) =
@@ -595,7 +591,6 @@ prove rocq_ar_emit_nary_preserves_wf (nNodes: int) (exLen: int) (oldStart: int) 
     let newStart = exLen
     let newExLen = exLen + cnt
     ensure (oldStart + oldCnt <= newExLen && newStart + cnt = newExLen && child < newNodeIdx && newNodeIdx < newNodes)
-    ()
 
 // Rocq: Arena.ClefArenaPlan.node_child_layout_in_bounds [DIRECT]
 prove (for cls in 0 .. 6 -> cls >= 0 && cls <= 6 && ((cls = 0 || cls = 1 || cls = 2 || cls = 3 || cls = 4 || cls = 5 || cls = 6)))

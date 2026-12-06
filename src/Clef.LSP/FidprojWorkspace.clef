@@ -74,7 +74,6 @@ prove rocq_rn_dirty_not_lost (k: int) (disp: int) (incl: int) =
     let nextCheckF = 2
     let nextDirtyF = 2
     ensure (nextCheckF = f && nextDirtyF = f)
-    ()
 
 // Rocq: Semantics.RanvierReactivePlan.ranvier_disposed_effect_ignores_marks [DIRECT]
 prove rocq_rn_disposed_effect_ignores_marks (f: int) (disp: int) (incl: int) =
@@ -111,7 +110,6 @@ prove rocq_rn_saturated_memo_fixed_point (f: int) (unann: int) =
     let nextUnann = 0
     let forwardCheck = 0
     ensure (nextF = f && nextUnann = unann && forwardCheck = 0)
-    ()
 
 // Rocq: Semantics.RanvierReactivePlan.ranvier_saturated_effect_fixed_point [DIRECT]
 prove rocq_rn_saturated_effect_fixed_point (f: int) (disp: int) (incl: int) (queued: int) =
@@ -661,19 +659,16 @@ prove rocq_rn_teardown_merge_in (l: int) (c: int) (z: int) =
 prove rocq_rn_sd_head_all_lt (x: int) (y: int) (z: int) =
     require (z < y && y < x)
     ensure (z < x)
-    ()
 
 // Rocq: Semantics.RanvierReactivePlan.sd_tail [DECIDABLE-MODEL]
 prove rocq_rn_sd_tail (x: int) (y: int) (z: int) =
     require (z < y && y < x)
     ensure (z < y)
-    ()
 
 // Rocq: Semantics.RanvierReactivePlan.sd_cons_of_all_lt [DECIDABLE-MODEL]
 prove rocq_rn_sd_cons_of_all_lt (x: int) (y: int) (z: int) =
     require (y < x && z < y)
     ensure (y < x && z < y && z < x)
-    ()
 
 // Rocq: Semantics.RanvierReactivePlan.ranvier_teardown_lifo_strict [DECIDABLE-MODEL]
 prove rocq_rn_teardown_lifo_strict (l0: int) (l1: int) (c0: int) (c1: int) =
@@ -959,7 +954,6 @@ prove rocq_rn_split_on_unready_preserves_phase2 (hasKey: int) (lastKey: int) (p2
     let nextRuns = runs
     let nextVisSt = r1St
     ensure (nextHasKey = hasKey && nextLastKey = lastKey && nextP2Val = p2Val && nextP2St = p2St && nextScopeGen = scopeGen && nextRuns = runs && nextVisSt = r1St)
-    ()
 
 // Rocq: Semantics.RanvierReactivePlan.ranvier_split_on_equal_key_cutoff [DIRECT]
 prove rocq_rn_split_on_equal_key_cutoff (lastKey: int) (k2: int) (p2Val: int) (p2St: int) (scopeGen: int) (runs: int) =
@@ -1025,7 +1019,6 @@ prove rocq_rn_memotable_clean_refill_no_dirty_wake (computeV: int) (unann: int) 
     let nextPayKind = 1
     let nextPayVal = computeV
     ensure (nextFresh = fresh && nextPayKind = 1 && nextPayVal = computeV && unann = unann && ver = ver && obs = obs)
-    ()
 
 // Rocq: Semantics.RanvierReactivePlan.ranvier_memotable_evicted_cutoff_sound [DIRECT]
 prove rocq_rn_memotable_evicted_cutoff_sound (newV: int) (oldV: int) (ver: int) =

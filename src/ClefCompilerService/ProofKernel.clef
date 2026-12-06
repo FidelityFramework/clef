@@ -374,7 +374,6 @@ let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok
 prove rocq_sem_in_process_kernel_le_chain_sound (cur: int) (m1: int) (m2: int) (target: int) =
     require (cur <= m1 && m1 <= m2 && m2 <= target)
     ensure (cur <= target)
-    ()
 // Rocq: Semantics.ErasableContracts.in_process_kernel_rejects_unchecked_axiom [DIRECT]
 prove (PK_UNSETTLED <> PK_PROVED && PK_UNSETTLED <> PK_REFUTED && CT_DS_UNSETTLED <> CT_DS_KERNEL && CT_DS_UNSETTLED <> CT_DS_PROVED)
 
@@ -694,7 +693,6 @@ let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (sr
 prove rocq_sem_check_forall_nat_sound (lo: int) (len: int) (i: int) =
     require (0 <= len && lo <= i && i < lo + len)
     ensure (lo <= i && i <= lo + len - 1 && len >= 1)
-    ()
 
 // =========================================================================
 // T4a In-Process Relational & Constant-Time Verifier (Product-PHG)
@@ -1841,7 +1839,6 @@ prove (for n in 0 .. 15 -> (for step in 1 .. 4 -> ((n / step) * step + (n % step
 prove rocq_sem_simd_popcount_match4_eq_scalar4 (acc: int) (i0: int) (i1: int) (i2: int) (i3: int) =
     require (0 <= i0 && i0 <= 1 && 0 <= i1 && i1 <= 1 && 0 <= i2 && i2 <= 1 && 0 <= i3 && i3 <= 1)
     ensure (acc + (i0 + i1 + i2 + i3) = ((((acc + i0) + i1) + i2) + i3))
-    ()
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
 let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
@@ -2539,7 +2536,6 @@ prove (EG_KIND_BASE + EG_CAP = EG_SYM_BASE && EG_SYM_BASE + EG_CAP = EG_ARITY_BA
 prove rocq_sem_congruence_closure_and_ctor_laws (x: int) (y: int) =
     require (x = y)
     ensure (x = y && EGK_VAR <> EGK_CTOR && (1 * 1 = (-1) * (-1)) && (1 <> -1))
-    ()
 
 let egReset (eg: int array) : unit =
     eg.[EG_CNT] <- 0

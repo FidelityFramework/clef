@@ -77,7 +77,6 @@ prove (for parent in 0 .. 3 -> (for child in 0 .. 3 -> ((parent &&& child) &&& p
 prove accProjectPermReadOnlyBlocksWrite (inner: int) =
     require (0 <= inner && inner <= 3)
     ensure ((accProjectPerm ACC_READONLY inner &&& ACC_WRITEONLY) = 0)
-    ()
 // Rocq: Semantics.AccessLattice.projectPerm_blocks_nested_mutable_write [DIRECT]
 prove (for child in 0 .. 3 -> not ((ACC_WRITEONLY &&& (ACC_READONLY &&& child)) = ACC_WRITEONLY))
 // Rocq: Semantics.AccessLattice.readonly_projection_store_rejected [DIRECT]
@@ -164,7 +163,6 @@ prove (for d in 1 .. 4 -> (for n in 1 .. 4 -> (for k in 2 .. 4 -> (n > d) || ((k
 prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: int) =
     require (0 < n && n < d && 0 <= p && p <= 3)
     ensure (((accProjectPerm ACC_READONLY p &&& ACC_WRITEONLY) = 0) && n <> d)
-    ()
 // Rocq: Semantics.FractionalPermissions.split_arm_blocks_store [DECIDABLE-MODEL]
 prove (for d in 1 .. 3 -> (for n in 1 .. 2 -> (for k in 2 .. 3 -> (for p in 0 .. 3 -> (n > d) || (n < d * k && ((ACC_WRITEONLY &&& (ACC_READONLY &&& p)) <> ACC_WRITEONLY))))))
 // Rocq: Semantics.FractionalPermissions.writeonly_split_rejected [DIRECT]
@@ -207,12 +205,10 @@ prove (for d in 0 .. 1 -> (1 - (1 - d)) = d)
 prove rocq_sem_snake_cancel_multiplicative (v: int) =
     require (v >= -1000000000 && v <= 1000000000)
     ensure (v - v = 0)
-    ()
 // Rocq: Semantics.NegativeAndFractionalTypes.frac_discharge_static_elision_sound [DECIDABLE-MODEL]
 prove rocq_sem_frac_discharge_static_elision_sound (v: int) (w: int) =
     require (v >= -1000000000 && v <= 1000000000 && w >= -1000000000 && w <= 1000000000 && not (v <> w))
     ensure (v = w)
-    ()
 // Rocq: Semantics.NegativeAndFractionalTypes.closed_region_zero_residual [DIRECT]
 prove rocq_sem_closed_region_zero_residual (nr: int) (fr: int) =
     require (nr >= 0 && fr >= 0)
@@ -502,7 +498,6 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
 prove rocq_sem_flash_write_rejected (child: int) =
     require (0 <= child && child <= 3)
     ensure ((accProjectPerm ACC_READONLY child &&& ACC_WRITEONLY) = 0)
-    ()
 // Rocq: Semantics.MemoryRegions.jsir_rejects_arena_and_peripheral [DIRECT]
 prove (for t in 0 .. 4 -> (for r in 1 .. 2 -> (t <> 4) || (not (t < 4) && r > 0)))
 // Rocq: Semantics.MemoryRegions.align_up_ge [DECIDABLE-MODEL]
@@ -514,34 +509,28 @@ prove rocq_sem_arena_init_wf (cap: int) (floor: int) =
     require (0 <= floor && floor <= cap)
     prove let pos = floor
     ensure (floor <= pos && pos <= cap)
-    ()
 // Rocq: Semantics.MemoryRegions.arena_alloc_aligned_sound [DECIDABLE-MODEL]
 prove rocq_sem_arena_alloc_aligned_sound (cap: int) (floor: int) (pos: int) (start: int) (size: int) =
     require (0 <= floor && floor <= pos && pos <= start && 0 <= size && start + size <= cap)
     prove let nextPos = start + size
     ensure (floor <= nextPos && nextPos <= cap && floor <= start && cap - nextPos <= cap - pos)
-    ()
 // Rocq: Semantics.MemoryRegions.arena_reset_preserves_floor_and_wf [DIRECT]
 prove rocq_sem_arena_reset_preserves_floor_and_wf (cap: int) (floor: int) (pos: int) =
     require (0 <= floor && floor <= pos && pos <= cap)
     prove let resetPos = floor
     ensure (floor <= resetPos && resetPos <= cap && resetPos = floor && cap - resetPos = cap - floor)
-    ()
 // Rocq: Semantics.MemoryRegions.stack_view_escape_rejected [DIRECT]
 prove rocq_sem_stack_view_escape_rejected (regDepth: int) (targetDepth: int) =
     require (0 <= targetDepth && targetDepth < regDepth)
     ensure (not (regDepth <= targetDepth))
-    ()
 // Rocq: Semantics.MemoryRegions.local_stack_view_discharged [DIRECT]
 prove rocq_sem_local_stack_view_discharged (regDepth: int) (targetDepth: int) =
     require (0 <= regDepth && regDepth <= targetDepth)
     ensure (regDepth <= targetDepth && targetDepth - regDepth >= 0)
-    ()
 // Rocq: Semantics.MemoryRegions.region_outlives_trans [DIRECT]
 prove rocq_sem_region_outlives_trans (d1: int) (d2: int) (d3: int) =
     require (0 <= d1 && d1 <= d2 && d2 <= d3)
     ensure (d1 <= d3)
-    ()
 // Rocq: Semantics.MemoryRegions.memory_regions_concrete_witnesses [DIRECT]
 prove (((ACC_READONLY &&& ACC_READWRITE) &&& ACC_WRITEONLY) = 0 && (((18 + 16 - 1) / 16) * 16) = 32 && (32 + 32 = 64) && (64 <= 256) && ((((240 + 16 - 1) / 16) * 16) + 32 > 256) && (not (2 <= 1)) && (2 <= 3))
 
@@ -604,7 +593,6 @@ prove rocq_sem_unresolvable_support_never_defaults (minGrade: int) =
 prove rocq_sem_negative_grade_residual_rejected (minGrade: int) =
     require (minGrade < 0)
     ensure (minGrade < 0 && not (minGrade >= 0))
-    ()
 // Rocq: Semantics.GradeDiscipline.parity_and_support_disjoint_families [DIRECT]
 prove (for grp in 0 .. 1 -> (for lat in 2 .. 4 -> (grp < 2) && not (lat < 2)))
 // Rocq: Semantics.GradeDiscipline.grade_discipline_concrete_witnesses [DIRECT]

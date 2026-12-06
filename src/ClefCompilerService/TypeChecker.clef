@@ -627,17 +627,14 @@ let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int arra
 prove rocq_sem_iv_add_sound (x: int) (y: int) (la: int) (ha: int) (lb: int) (hb: int) =
     require (la <= x && x <= ha && lb <= y && y <= hb)
     ensure (la + lb <= x + y && x + y <= ha + hb)
-    ()
 // Rocq: Semantics.NumericWidthInference.iv_sub_sound [DIRECT]
 prove rocq_sem_iv_sub_sound (x: int) (y: int) (la: int) (ha: int) (lb: int) (hb: int) =
     require (la <= x && x <= ha && lb <= y && y <= hb)
     ensure (la - hb <= x - y && x - y <= ha - lb)
-    ()
 // Rocq: Semantics.NumericWidthInference.iv_neg_sound [DIRECT]
 prove rocq_sem_iv_neg_sound (x: int) (la: int) (ha: int) =
     require (la <= x && x <= ha)
     ensure (0 - ha <= 0 - x && 0 - x <= 0 - la)
-    ()
 // Rocq: Semantics.NumericWidthInference.iv_join_sound_l [DIRECT]
 prove rocq_sem_iv_join_sound_l (x: int) (la: int) (ha: int) (lb: int) (hb: int) =
     require (la <= x && x <= ha)
@@ -775,19 +772,16 @@ prove rocq_sem_select_native_carrier_covers (x: int) (lo: int) (hi: int) (min32:
 prove rocq_sem_select_native_carrier_minimal_u8 (lo: int) (hi: int) =
     require (0 <= lo && hi <= 255)
     ensure (0 <= lo && hi <= 255 && (8 ||| 256) = 264)
-    ()
 // Rocq: Semantics.NumericWidthInference.select_native_carrier_minimal_s8 [DIRECT]
 prove rocq_sem_select_native_carrier_minimal_s8 (lo: int) (hi: int) =
     require (-128 <= lo && lo < 0 && hi <= 127)
     ensure (lo < 0 && -128 <= lo && hi <= 127 && (8 &&& 256) = 0)
-    ()
 // Rocq: Semantics.NumericWidthInference.narrowing_and_intermediate_capacity_witnesses [DIRECT]
 prove ((0 <= 255) && (-128 < 0) && (255 + 255 = 510) && (510 > 255) && (510 <= 65535) && (-1 < 0) && (255 > 127) && (255 <= 32767) && (65535 > 255) && (100000 > 65535) && (100000 <= 4294967295) && (-100000 < -32768) && (-100000 >= -2147483648))
 // Rocq: Semantics.NumericWidthInference.octet_array_is_i8_zero_copy [DIRECT]
 prove rocq_sem_octet_array_is_i8_zero_copy (lo: int) (hi: int) =
     require (0 <= lo && lo <= hi && hi <= 255)
     ensure (0 <= lo && hi <= 255 && (264 &&& 255) = 8)
-    ()
 // Rocq: Semantics.NumericWidthInference.pick_best_in [DECIDABLE-MODEL]
 prove rocq_sem_pick_best_in (r1: int) (r2: int) =
     require (1 <= r1 && r1 <= 5 && 1 <= r2 && r2 <= 5)
