@@ -94,22 +94,37 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
 //   meta.[2] = term count (0..PK_MAX_TERMS)
 //   vHash.[i], vCoeff.[i] = variable hash and exact integer coefficient
 
+let [<Literal>] PK_SAFE_LIM = 1000000000
+let [<Literal>] PK_SAFE_SUM = 1000000000000000
+
+let pkAbs (x: int) : int = if x < 0 then 0 - x else x
+
+let pkHashDivKey (varH: int) (divisor: int) : int =
+    let h1 = pkHashStep (pkHashStep varH 37) (divisor &&& 255)
+    let h2 = pkHashStep (pkHashStep h1 ((divisor >>> 8) &&& 255)) ((divisor >>> 16) &&& 255)
+    if h2 = 0 then 1 else h2
+
 let pkAddTerm (vHash: int array) (vCoeff: int array) (meta: int array) (h: int) (c: int) : unit =
     if c <> 0 && meta.[0] <> 0 then
-        let cnt = meta.[2]
-        let mutable i = 0
-        let mutable found = -1
-        while i < cnt && found < 0 do
-            if vHash.[i] = h then found <- i
-            i <- i + 1
-        if found >= 0 then
-            vCoeff.[found] <- vCoeff.[found] + c
-        elif cnt < PK_MAX_TERMS then
-            vHash.[cnt] <- h
-            vCoeff.[cnt] <- c
-            meta.[2] <- cnt + 1
-        else
+        if pkAbs c > PK_SAFE_SUM then
             meta.[0] <- 0
+        else
+            let cnt = meta.[2]
+            let mutable i = 0
+            let mutable found = -1
+            while i < cnt && found < 0 do
+                if vHash.[i] = h then found <- i
+                i <- i + 1
+            if found >= 0 then
+                let nc = vCoeff.[found] + c
+                if pkAbs nc > PK_SAFE_SUM then meta.[0] <- 0
+                else vCoeff.[found] <- nc
+            elif cnt < PK_MAX_TERMS then
+                vHash.[cnt] <- h
+                vCoeff.[cnt] <- c
+                meta.[2] <- cnt + 1
+            else
+                meta.[0] <- 0
 
 /// Extract the final return expression node of a pure function body (skipping leading contract clauses).
 let pkBodyExprNode (bodyN: int) (ast: int array) (ex: int array) : int =
@@ -134,7 +149,7 @@ let pkBodyExprNode (bodyN: int) (ast: int array) (ex: int array) : int =
 /// expanding immutable `let` / `prove let` definitions `(defHash, defNode, defCnt)` and
 /// unfolding pure user functions up to `fuel` steps (T3b/T4a Product-PHG reduction).
 let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (vHash: int array) (vCoeff: int array) (meta: int array) (fuel: int) (depth: int) : unit =
-    if nid < 0 || depth > 24 || meta.[0] = 0 then
+    if nid < 0 || depth > 24 || meta.[0] = 0 || pkAbs scale > PK_SAFE_LIM then
         meta.[0] <- 0
     elif scale = 0 then
         ()
@@ -143,7 +158,13 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
         let k = ast.[o]
         if k = NK_INT then
             let v = parseIntVal src tok ast.[o + 1]
-            meta.[1] <- meta.[1] + scale * v
+            if pkAbs v > PK_SAFE_LIM then
+                meta.[0] <- 0
+            else
+                let prod = scale * v
+                let nSum = meta.[1] + prod
+                if pkAbs nSum > PK_SAFE_SUM then meta.[0] <- 0
+                else meta.[1] <- nSum
         elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
             pkAccumLinear ast.[o + 2] (0 - scale) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
         elif k = NK_BINOP then
@@ -157,14 +178,22 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
                 pkAccumLinear lN scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
                 pkAccumLinear rN (0 - scale) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
             elif op = TK_STAR then
-                // Support constant * expr and expr * constant (exact distributive linearity over Z)
+                // Support constant * expr and expr * constant (exact overflow-free linearity over Z)
                 let lv = evalConstInt lN src tok ast sym st
                 if st.[ST_CONST_EVAL_OK] <> 0 then
-                    pkAccumLinear rN (scale * lv) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
+                    if pkAbs lv > PK_SAFE_LIM then meta.[0] <- 0
+                    else
+                        let ns = scale * lv
+                        if pkAbs ns > PK_SAFE_LIM then meta.[0] <- 0
+                        else pkAccumLinear rN ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
                 else
                     let rv = evalConstInt rN src tok ast sym st
                     if st.[ST_CONST_EVAL_OK] <> 0 then
-                        pkAccumLinear lN (scale * rv) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
+                        if pkAbs rv > PK_SAFE_LIM then meta.[0] <- 0
+                        else
+                            let ns = scale * rv
+                            if pkAbs ns > PK_SAFE_LIM then meta.[0] <- 0
+                            else pkAccumLinear lN ns src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
                     else
                         meta.[0] <- 0
             else
@@ -370,29 +399,49 @@ let rec pkEvalClosedInt (nid: int) (varH: int) (varVal: int) (src: int array) (t
         let o = nid * 8
         let k = ast.[o]
         if k = NK_INT then
-            parseIntVal src tok ast.[o + 1]
+            let v = parseIntVal src tok ast.[o + 1]
+            if pkAbs v > PK_SAFE_SUM then
+                okOut.[0] <- 0
+                0
+            else v
         elif k = NK_VAR then
             let nt = ast.[o + 1]
             let ns = tokStart tok nt
             let nl = tokLen tok nt
             let vh = pkHashSlice src ns nl
-            if vh = varH then varVal
+            if vh = varH then
+                if pkAbs varVal > PK_SAFE_SUM then okOut.[0] <- 0; 0 else varVal
             else
                 let ci = findConst src sym st ns nl
-                if ci >= 0 && ast.[o + 4] <> 2 then sym.[SYM_CONST_BASE + ci * 4 + 2]
+                if ci >= 0 && ast.[o + 4] <> 2 then
+                    let cv = sym.[SYM_CONST_BASE + ci * 4 + 2]
+                    if pkAbs cv > PK_SAFE_SUM then okOut.[0] <- 0; 0 else cv
                 else
                     okOut.[0] <- 0
                     0
         elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
-            0 - pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+            let iv = pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
+            if okOut.[0] = 0 || pkAbs iv > PK_SAFE_SUM then okOut.[0] <- 0; 0 else 0 - iv
         elif k = NK_BINOP then
             let op = ast.[o + 1]
             let lv = pkEvalClosedInt ast.[o + 2] varH varVal src tok ast sym st okOut (depth + 1)
             let rv = pkEvalClosedInt ast.[o + 3] varH varVal src tok ast sym st okOut (depth + 1)
             if okOut.[0] = 0 then 0
-            elif op = TK_PLUS then lv + rv
-            elif op = TK_MINUS then lv - rv
-            elif op = TK_STAR then lv * rv
+            elif op = TK_PLUS then
+                if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then okOut.[0] <- 0; 0
+                else
+                    let s = lv + rv
+                    if pkAbs s > PK_SAFE_SUM then okOut.[0] <- 0; 0 else s
+            elif op = TK_MINUS then
+                if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then okOut.[0] <- 0; 0
+                else
+                    let s = lv - rv
+                    if pkAbs s > PK_SAFE_SUM then okOut.[0] <- 0; 0 else s
+            elif op = TK_STAR then
+                if pkAbs lv > PK_SAFE_LIM || pkAbs rv > PK_SAFE_LIM then okOut.[0] <- 0; 0
+                else
+                    let p = lv * rv
+                    if pkAbs p > PK_SAFE_SUM then okOut.[0] <- 0; 0 else p
             elif op = TK_SLASH then
                 if rv = 0 then okOut.[0] <- 0; 0 else lv / rv
             elif op = TK_MOD then
@@ -447,7 +496,7 @@ let rec pkEvalClosedBool (nid: int) (varH: int) (varVal: int) (src: int array) (
 let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
     if loVal > hiVal then
         PK_PROVED
-    elif hiVal - loVal > 256 then
+    elif pkAbs loVal > PK_SAFE_LIM || pkAbs hiVal > PK_SAFE_LIM || hiVal - loVal > 256 then
         PK_UNSETTLED
     else
         let okOut : int array = Array.zeroCreate 1
@@ -526,14 +575,38 @@ let pkTaintHas (tArr: int array) (tCnt: int array) (h: int) : bool =
     found
 
 let pkTaintAdd (tArr: int array) (tCnt: int array) (h: int) : unit =
-    if h <> 0 && not (pkTaintHas tArr tCnt h) && tCnt.[0] < tArr.Length then
+    if h <> 0 && not (pkTaintHas tArr tCnt h) && tCnt.[0] < 64 then
         tArr.[tCnt.[0]] <- h
         tCnt.[0] <- tCnt.[0] + 1
 
-/// Sound secret-taint abstract interpreter over an expression subtree (`ct_public_obs_noninterfering`).
-/// Returns `true` if `nid` depends on any secret-tainted variable in `tArr`.
+let pkAliasAdd (tArr: int array) (tCnt: int array) (h1: int) (h2: int) : unit =
+    if h1 <> 0 && h2 <> 0 && h1 <> h2 && tCnt.[1] < 32 then
+        let o = 64 + tCnt.[1] * 2
+        tArr.[o] <- h1
+        tArr.[o + 1] <- h2
+        tCnt.[1] <- tCnt.[1] + 1
+
+let pkTaintAddWithAliases (tArr: int array) (tCnt: int array) (h: int) : unit =
+    pkTaintAdd tArr tCnt h
+    let mutable changed = true
+    let mutable iter = 0
+    while changed && iter < 32 do
+        let prev = tCnt.[0]
+        let mutable i = 0
+        while i < tCnt.[1] do
+            let a = tArr.[64 + i * 2]
+            let b = tArr.[64 + i * 2 + 1]
+            if pkTaintHas tArr tCnt a && not (pkTaintHas tArr tCnt b) then pkTaintAdd tArr tCnt b
+            elif pkTaintHas tArr tCnt b && not (pkTaintHas tArr tCnt a) then pkTaintAdd tArr tCnt a
+            i <- i + 1
+        changed <- tCnt.[0] > prev
+        iter <- iter + 1
+
+/// Sound fail-closed secret-taint abstract interpreter over an expression subtree (`ct_public_obs_noninterfering`).
+/// Returns `true` if `nid` depends on any secret-tainted variable in `tArr` (or if depth/construct is unknown).
 let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (tArr: int array) (tCnt: int array) (depth: int) : bool =
-    if nid < 0 || depth > 32 then false
+    if nid < 0 then false
+    elif depth > 32 then true
     else
         let o = nid * 8
         let k = ast.[o]
@@ -541,9 +614,10 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int arr
         elif k = NK_VAR then
             let nt = ast.[o + 1]
             pkTaintHas tArr tCnt (pkHashSlice src (tokStart tok nt) (tokLen tok nt))
-        elif k = NK_UNARY || k = NK_FIELD || k = NK_LENGTH then
-            pkExprTainted ast.[o + 1] src tok ast ex tArr tCnt (depth + 1) ||
-            (k = NK_UNARY && pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1))
+        elif k = NK_UNARY then
+            pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1)
+        elif k = NK_FIELD || k = NK_LENGTH then
+            pkExprTainted ast.[o + 1] src tok ast ex tArr tCnt (depth + 1)
         elif k = NK_BINOP then
             pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1) ||
             pkExprTainted ast.[o + 3] src tok ast ex tArr tCnt (depth + 1)
@@ -563,14 +637,60 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int arr
             pkExprTainted ast.[o + 1] src tok ast ex tArr tCnt (depth + 1) ||
             pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1) ||
             pkExprTainted ast.[o + 3] src tok ast ex tArr tCnt (depth + 1)
-        else false
+        elif k = NK_TUPLE || k = NK_ARR_LIT then
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable anyT = false
+            let mutable i = 0
+            while i < eCnt && not anyT do
+                if pkExprTainted ex.[eStart + i] src tok ast ex tArr tCnt (depth + 1) then anyT <- true
+                i <- i + 1
+            anyT
+        elif k = NK_RECORD then
+            let baseE = ast.[o + 1]
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let mutable anyT = baseE >= 0 && pkExprTainted baseE src tok ast ex tArr tCnt (depth + 1)
+            let mutable i = 0
+            while i < fCnt && not anyT do
+                if pkExprTainted ex.[fStart + i * 2 + 1] src tok ast ex tArr tCnt (depth + 1) then anyT <- true
+                i <- i + 1
+            anyT
+        elif k = NK_MATCH then
+            let scrutN = ast.[o + 1]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable anyT = pkExprTainted scrutN src tok ast ex tArr tCnt (depth + 1)
+            let mutable i = 0
+            while i < aCnt && not anyT do
+                let armN = ex.[aStart + i]
+                let gN = ast.[armN * 8 + 2]
+                let bN = ast.[armN * 8 + 3]
+                if (gN >= 0 && pkExprTainted gN src tok ast ex tArr tCnt (depth + 1)) ||
+                   pkExprTainted bN src tok ast ex tArr tCnt (depth + 1) then
+                    anyT <- true
+                i <- i + 1
+            anyT
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable anyT = false
+            let mutable i = 0
+            while i < bCnt && not anyT do
+                if pkExprTainted ex.[bStart + i] src tok ast ex tArr tCnt (depth + 1) then anyT <- true
+                i <- i + 1
+            anyT
+        elif k = NK_LET then
+            pkExprTainted ast.[o + 4] src tok ast ex tArr tCnt (depth + 1)
+        else true
 
-/// Check a function body for constant-time non-interference:
-///   checkMode = 1 -> `Trace.ensureSameBranches` (forbids secret-tainted `if`/`while`/`match` condition)
-///   checkMode = 2 -> `Trace.ensureSameMemoryAddresses` (forbids secret-tainted `arr.[idx]` index)
-/// Returns `PK_PROVED` iff zero leaks found, `PK_REFUTED` iff a secret-dependent observation is detected.
-let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (tArr: int array) (tCnt: int array) (depth: int) : int =
-    if nid < 0 || depth > 48 then PK_PROVED
+/// Interprocedural fail-closed constant-time non-interference checker:
+///   checkMode = 1 -> `Trace.ensureSameBranches` (forbids secret-tainted `if`/`while`/`for`/`match`/`&&`/`||`/`/`/`%` & callee leaks)
+///   checkMode = 2 -> `Trace.ensureSameMemoryAddresses` (forbids secret-tainted `arr.[idx]` index & callee leaks)
+/// Returns `PK_PROVED` iff zero leaks found, `PK_REFUTED` iff a secret-dependent observation is detected, `PK_UNSETTLED` if opaque/deep.
+let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (tArr: int array) (tCnt: int array) (callDepth: int) (depth: int) : int =
+    if nid < 0 then PK_PROVED
+    elif depth > 48 || callDepth > 8 then PK_UNSETTLED
     else
         let o = nid * 8
         let k = ast.[o]
@@ -580,90 +700,250 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let mutable v = PK_PROVED
             let mutable i = 0
             while i < bCnt && v = PK_PROVED do
-                v <- pkCheckConstTimeBody ex.[bStart + i] checkMode src tok ast ex tArr tCnt (depth + 1)
+                v <- pkCheckConstTimeBody ex.[bStart + i] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
                 i <- i + 1
             v
         elif k = NK_LET then
             let vTok = ast.[o + 1]
             let rhsN = ast.[o + 4]
-            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex tArr tCnt (depth + 1)
-            if v = PK_PROVED && vTok >= 0 && pkExprTainted rhsN src tok ast ex tArr tCnt 0 then
-                pkTaintAdd tArr tCnt (pkHashSlice src (tokStart tok vTok) (tokLen tok vTok))
+            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            if v = PK_PROVED && vTok >= 0 then
+                let vh = pkHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                if rhsN >= 0 && ast.[rhsN * 8] = NK_VAR then
+                    let rt = ast.[rhsN * 8 + 1]
+                    if rt >= 0 then pkAliasAdd tArr tCnt vh (pkHashSlice src (tokStart tok rt) (tokLen tok rt))
+                if pkExprTainted rhsN src tok ast ex tArr tCnt 0 then
+                    pkTaintAdd tArr tCnt vh
+            v
+        elif k = NK_LET_TUP then
+            let nStart = ast.[o + 1]
+            let arity = ast.[o + 2]
+            let rhsN = ast.[o + 3]
+            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            if v = PK_PROVED && pkExprTainted rhsN src tok ast ex tArr tCnt 0 then
+                let mutable ti = 0
+                while ti < arity do
+                    let vTok = ex.[nStart + ti]
+                    if vTok >= 0 then
+                        pkTaintAdd tArr tCnt (pkHashSlice src (tokStart tok vTok) (tokLen tok vTok))
+                    ti <- ti + 1
             v
         elif k = NK_ASSIGN_VAR then
             let vTok = ast.[o + 1]
             let rhsN = ast.[o + 2]
-            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex tArr tCnt (depth + 1)
-            if v = PK_PROVED && vTok >= 0 && pkExprTainted rhsN src tok ast ex tArr tCnt 0 then
-                pkTaintAdd tArr tCnt (pkHashSlice src (tokStart tok vTok) (tokLen tok vTok))
+            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            if v = PK_PROVED && vTok >= 0 then
+                let vh = pkHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                if rhsN >= 0 && ast.[rhsN * 8] = NK_VAR then
+                    let rt = ast.[rhsN * 8 + 1]
+                    if rt >= 0 then pkAliasAdd tArr tCnt vh (pkHashSlice src (tokStart tok rt) (tokLen tok rt))
+                if pkExprTainted rhsN src tok ast ex tArr tCnt 0 then
+                    pkTaintAdd tArr tCnt vh
             v
+        elif k = NK_ASSIGN_FIELD then
+            let recN = ast.[o + 1]
+            let rhsN = ast.[o + 3]
+            let v1 = pkCheckConstTimeBody recN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            if v1 <> PK_PROVED then v1
+            else
+                let v2 = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                if v2 = PK_PROVED && pkExprTainted rhsN src tok ast ex tArr tCnt 0 && recN >= 0 && ast.[recN * 8] = NK_VAR then
+                    let rt = ast.[recN * 8 + 1]
+                    if rt >= 0 then pkTaintAddWithAliases tArr tCnt (pkHashSlice src (tokStart tok rt) (tokLen tok rt))
+                v2
         elif k = NK_IF then
             let condN = ast.[o + 1]
             if checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
                 PK_REFUTED
             else
-                let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex tArr tCnt (depth + 1)
+                let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
                 if v1 <> PK_PROVED then v1
                 else
-                    let v2 = pkCheckConstTimeBody ast.[o + 2] checkMode src tok ast ex tArr tCnt (depth + 1)
+                    let v2 = pkCheckConstTimeBody ast.[o + 2] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
                     if v2 <> PK_PROVED then v2
-                    else pkCheckConstTimeBody ast.[o + 3] checkMode src tok ast ex tArr tCnt (depth + 1)
+                    else pkCheckConstTimeBody ast.[o + 3] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
         elif k = NK_WHILE then
             let condN = ast.[o + 1]
             if checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
                 PK_REFUTED
             else
-                let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex tArr tCnt (depth + 1)
+                let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
                 if v1 <> PK_PROVED then v1
-                else pkCheckConstTimeBody ast.[o + 2] checkMode src tok ast ex tArr tCnt (depth + 1)
+                else
+                    // Least-fixpoint loop taint propagation (runs until taint set stabilizes, <= 64 rounds)!
+                    let mutable v = PK_PROVED
+                    let mutable changed = true
+                    let mutable iter = 0
+                    while changed && v = PK_PROVED && iter < 64 do
+                        let prevCnt = tCnt.[0]
+                        v <- pkCheckConstTimeBody ast.[o + 2] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                        if v = PK_PROVED && checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
+                            v <- PK_REFUTED
+                        changed <- tCnt.[0] > prevCnt
+                        iter <- iter + 1
+                    v
         elif k = NK_FOR then
             let loN = ast.[o + 2]
             let hiN = ast.[o + 3]
             if checkMode = 1 && (pkExprTainted loN src tok ast ex tArr tCnt 0 || pkExprTainted hiN src tok ast ex tArr tCnt 0) then
                 PK_REFUTED
             else
-                pkCheckConstTimeBody ast.[o + 5] checkMode src tok ast ex tArr tCnt (depth + 1)
+                let v1 = pkCheckConstTimeBody loN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                if v1 <> PK_PROVED then v1
+                else
+                    let v2 = pkCheckConstTimeBody hiN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                    if v2 <> PK_PROVED then v2
+                    else
+                        let mutable v = PK_PROVED
+                        let mutable changed = true
+                        let mutable iter = 0
+                        while changed && v = PK_PROVED && iter < 64 do
+                            let prevCnt = tCnt.[0]
+                            v <- pkCheckConstTimeBody ast.[o + 5] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                            changed <- tCnt.[0] > prevCnt
+                            iter <- iter + 1
+                        v
         elif k = NK_MATCH then
             let scrutN = ast.[o + 1]
             if checkMode = 1 && pkExprTainted scrutN src tok ast ex tArr tCnt 0 then
                 PK_REFUTED
             else
-                let aStart = ast.[o + 2]
-                let aCnt = ast.[o + 3]
-                let mutable v = PK_PROVED
-                let mutable i = 0
-                while i < aCnt && v = PK_PROVED do
-                    let armN = ex.[aStart + i]
-                    v <- pkCheckConstTimeBody ast.[armN * 8 + 3] checkMode src tok ast ex tArr tCnt (depth + 1)
-                    i <- i + 1
-                v
+                let v0 = pkCheckConstTimeBody scrutN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                if v0 <> PK_PROVED then v0
+                else
+                    let aStart = ast.[o + 2]
+                    let aCnt = ast.[o + 3]
+                    let mutable v = PK_PROVED
+                    let mutable i = 0
+                    while i < aCnt && v = PK_PROVED do
+                        let armN = ex.[aStart + i]
+                        let gN = ast.[armN * 8 + 2]
+                        if gN >= 0 && checkMode = 1 && pkExprTainted gN src tok ast ex tArr tCnt 0 then
+                            v <- PK_REFUTED
+                        else
+                            if gN >= 0 then v <- pkCheckConstTimeBody gN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                            if v = PK_PROVED then
+                                v <- pkCheckConstTimeBody ast.[armN * 8 + 3] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                        i <- i + 1
+                    v
         elif k = NK_INDEX || k = NK_ASSIGN_IDX then
+            let arrN = ast.[o + 1]
             let idxN = ast.[o + 2]
             if checkMode = 2 && pkExprTainted idxN src tok ast ex tArr tCnt 0 then
                 PK_REFUTED
             else
-                let v1 = pkCheckConstTimeBody ast.[o + 1] checkMode src tok ast ex tArr tCnt (depth + 1)
+                let v1 = pkCheckConstTimeBody arrN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
                 if v1 <> PK_PROVED then v1
                 else
-                    let v2 = pkCheckConstTimeBody idxN checkMode src tok ast ex tArr tCnt (depth + 1)
+                    let v2 = pkCheckConstTimeBody idxN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
                     if v2 <> PK_PROVED || k = NK_INDEX then v2
-                    else pkCheckConstTimeBody ast.[o + 3] checkMode src tok ast ex tArr tCnt (depth + 1)
+                    else
+                        let rhsN = ast.[o + 3]
+                        let v3 = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                        if v3 = PK_PROVED && pkExprTainted rhsN src tok ast ex tArr tCnt 0 && arrN >= 0 && ast.[arrN * 8] = NK_VAR then
+                            let at = ast.[arrN * 8 + 1]
+                            if at >= 0 then pkTaintAddWithAliases tArr tCnt (pkHashSlice src (tokStart tok at) (tokLen tok at))
+                        v3
         elif k = NK_BINOP then
-            let v1 = pkCheckConstTimeBody ast.[o + 2] checkMode src tok ast ex tArr tCnt (depth + 1)
-            if v1 <> PK_PROVED then v1
-            else pkCheckConstTimeBody ast.[o + 3] checkMode src tok ast ex tArr tCnt (depth + 1)
+            let op = ast.[o + 1]
+            let lN = ast.[o + 2]
+            let rN = ast.[o + 3]
+            if checkMode = 1 && (op = TK_AND || op = TK_OR) && pkExprTainted lN src tok ast ex tArr tCnt 0 then
+                PK_REFUTED
+            elif checkMode = 1 && (op = TK_SLASH || op = TK_MOD) && pkExprTainted rN src tok ast ex tArr tCnt 0 then
+                PK_REFUTED
+            else
+                let v1 = pkCheckConstTimeBody lN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                if v1 <> PK_PROVED then v1
+                else pkCheckConstTimeBody rN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
         elif k = NK_UNARY then
-            pkCheckConstTimeBody ast.[o + 2] checkMode src tok ast ex tArr tCnt (depth + 1)
+            pkCheckConstTimeBody ast.[o + 2] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+        elif k = NK_TUPLE || k = NK_ARR_LIT then
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable v = PK_PROVED
+            let mutable i = 0
+            while i < eCnt && v = PK_PROVED do
+                v <- pkCheckConstTimeBody ex.[eStart + i] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                i <- i + 1
+            v
+        elif k = NK_RECORD then
+            let baseE = ast.[o + 1]
+            let mutable v = if baseE >= 0 then pkCheckConstTimeBody baseE checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1) else PK_PROVED
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let mutable i = 0
+            while i < fCnt && v = PK_PROVED do
+                v <- pkCheckConstTimeBody ex.[fStart + i * 2 + 1] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                i <- i + 1
+            v
         elif k = NK_CALL then
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
             let mutable v = PK_PROVED
             let mutable i = 0
             while i < aCnt && v = PK_PROVED do
-                v <- pkCheckConstTimeBody ex.[aStart + i] checkMode src tok ast ex tArr tCnt (depth + 1)
+                v <- pkCheckConstTimeBody ex.[aStart + i] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
                 i <- i + 1
+            if v = PK_PROVED && ast.[o + 4] = CK_USER then
+                let cfi = ast.[o + 5]
+                let cfo = SYM_FN_BASE + cfi * 8
+                let cflags = sym.[cfo + 6]
+                let cdn = sym.[cfo + 2]
+                let cpStart = sym.[cfo + 3]
+                let cpCnt = sym.[cfo + 4]
+                if (cflags &&& 1) <> 0 then
+                    // Opaque extern FFI callee receiving any secret-tainted argument is UNSETTLED!
+                    let mutable anySec = false
+                    let mutable ai = 0
+                    while ai < aCnt && not anySec do
+                        if pkExprTainted ex.[aStart + ai] src tok ast ex tArr tCnt 0 then anySec <- true
+                        ai <- ai + 1
+                    if anySec then v <- PK_UNSETTLED
+                elif cdn >= 0 && cpCnt = aCnt then
+                    let cTArr : int array = Array.zeroCreate 128
+                    let cTCnt : int array = Array.zeroCreate 2
+                    cTCnt.[0] <- 0
+                    cTCnt.[1] <- 0
+                    let mutable pi = 0
+                    while pi < cpCnt do
+                        if pkExprTainted ex.[aStart + pi] src tok ast ex tArr tCnt 0 then
+                            let pnt = ast.[ex.[cpStart + pi] * 8 + 1]
+                            if pnt >= 0 then
+                                pkTaintAdd cTArr cTCnt (pkHashSlice src (tokStart tok pnt) (tokLen tok pnt))
+                        pi <- pi + 1
+                    if cTCnt.[0] > 0 then
+                        v <- pkCheckConstTimeBody ast.[cdn * 8 + 5] checkMode src tok ast ex sym cTArr cTCnt (callDepth + 1) 0
+                        // Propagate out-parameter taint (e.g. helper wrote secret into array/record param) back to caller + aliases!
+                        if v = PK_PROVED then
+                            let mutable bi = 0
+                            while bi < cpCnt do
+                                let pnt = ast.[ex.[cpStart + bi] * 8 + 1]
+                                let argN = ex.[aStart + bi]
+                                if pnt >= 0 && argN >= 0 && ast.[argN * 8] = NK_VAR then
+                                    let ph = pkHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                                    if pkTaintHas cTArr cTCnt ph then
+                                        let at = ast.[argN * 8 + 1]
+                                        if at >= 0 then pkTaintAddWithAliases tArr tCnt (pkHashSlice src (tokStart tok at) (tokLen tok at))
+                                bi <- bi + 1
+            elif v = PK_PROVED && ast.[o + 4] <> CK_USER then
+                // Indirect closure / function-value call: fail-closed (`PK_UNSETTLED`) if callee or any arg is tainted!
+                let calleeN = ast.[o + 1]
+                let mutable anySec = calleeN >= 0 && pkExprTainted calleeN src tok ast ex tArr tCnt 0
+                let mutable ai = 0
+                while ai < aCnt && not anySec do
+                    if pkExprTainted ex.[aStart + ai] src tok ast ex tArr tCnt 0 then anySec <- true
+                    ai <- ai + 1
+                if anySec then v <- PK_UNSETTLED
             v
-        else PK_PROVED
+        elif k = NK_LAMBDA then
+            // Check lambda body directly against enclosing taint set (catches secret-capturing closures)!
+            pkCheckConstTimeBody ast.[o + 3] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+        elif k = NK_INT || k = NK_BOOL || k = NK_UNIT || k = NK_STR || k = NK_VAR || k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME ||
+             k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_PROVE_LET then
+            PK_PROVED
+        else
+            PK_UNSETTLED
 
 /// Unwrap a `Trace.*` pipeline argument back to its root `(Trace.of callA, Trace.of callB)` tuple node.
 let rec pkUnwrapTracePair (nid: int) (ast: int array) (ex: int array) (depth: int) : int =
@@ -678,64 +958,170 @@ let rec pkUnwrapTracePair (nid: int) (ast: int array) (ex: int array) (depth: in
             pkUnwrapTracePair ex.[ast.[o + 2] + 2] ast ex (depth + 1)
         else -1
 
-/// Extract the positive loop induction step (`step > 0`) from a function body containing `for` or `while`.
-let rec pkFindAssignStep (nid: int) (ivH: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
-    if nid < 0 || depth > 24 then 0
+/// Extract linear input sensitivity `|d(body)/d(param0)|` of a pure linear mechanism function `fi`.
+/// Writes `outSens.[0] = 1` iff body is pure exact linear in its parameters, and `outSens.[1] = |coeff(param0)|`.
+let pkExtractLinearSensitivity (fi: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (outSens: int array) : unit =
+    outSens.[0] <- 0
+    outSens.[1] <- 0
+    let fo = SYM_FN_BASE + fi * 8
+    let flags = sym.[fo + 6]
+    let dn = sym.[fo + 2]
+    let pStart = sym.[fo + 3]
+    let pCnt = sym.[fo + 4]
+    if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && pCnt >= 1 then
+        let retExpr = pkBodyExprNode ast.[dn * 8 + 5] ast ex
+        let p0Tok = ast.[ex.[pStart] * 8 + 1]
+        if retExpr >= 0 && p0Tok >= 0 then
+            let p0H = pkHashSlice src (tokStart tok p0Tok) (tokLen tok p0Tok)
+            let vHash : int array = Array.zeroCreate PK_MAX_TERMS
+            let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+            let meta : int array = Array.zeroCreate 4
+            let emptyD : int array = Array.zeroCreate 1
+            meta.[0] <- 1
+            meta.[1] <- 0
+            meta.[2] <- 0
+            pkAccumLinear retExpr 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 1 0
+            if meta.[0] <> 0 then
+                let mutable c0 = 0
+                let mutable i = 0
+                while i < meta.[2] do
+                    if vHash.[i] = p0H then c0 <- c0 + vCoeff.[i]
+                    i <- i + 1
+                let absC = if c0 < 0 then 0 - c0 else c0
+                outSens.[0] <- 1
+                outSens.[1] <- absC
+
+/// Extract constant positive addition delta `v <- v + k` from an assignment statement, or `0` if not.
+let pkAssignConstDelta (stmtN: int) (varH: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
+    if stmtN < 0 || ast.[stmtN * 8] <> NK_ASSIGN_VAR then 0
     else
-        let o = nid * 8
-        let k = ast.[o]
-        if k = NK_BLOCK then
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
-            let mutable step = 0
-            let mutable i = 0
-            while i < bCnt && step = 0 do
-                step <- pkFindAssignStep ex.[bStart + i] ivH src tok ast ex sym st (depth + 1)
-                i <- i + 1
-            step
-        elif k = NK_ASSIGN_VAR then
-            let vt = ast.[o + 1]
-            let rhsN = ast.[o + 2]
-            if vt >= 0 && pkHashSlice src (tokStart tok vt) (tokLen tok vt) = ivH && rhsN >= 0 && ast.[rhsN * 8] = NK_BINOP && ast.[rhsN * 8 + 1] = TK_PLUS then
-                let lN = ast.[rhsN * 8 + 2]
-                let rN = ast.[rhsN * 8 + 3]
-                if lN >= 0 && ast.[lN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1]) = ivH then
-                    let cv = evalConstInt rN src tok ast sym st
-                    if st.[ST_CONST_EVAL_OK] <> 0 && cv > 0 then cv else 0
-                elif rN >= 0 && ast.[rN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[rN * 8 + 1]) (tokLen tok ast.[rN * 8 + 1]) = ivH then
-                    let cv = evalConstInt lN src tok ast sym st
-                    if st.[ST_CONST_EVAL_OK] <> 0 && cv > 0 then cv else 0
-                else 0
+        let vt = ast.[stmtN * 8 + 1]
+        let rhsN = ast.[stmtN * 8 + 2]
+        if vt >= 0 && pkHashSlice src (tokStart tok vt) (tokLen tok vt) = varH && rhsN >= 0 && ast.[rhsN * 8] = NK_BINOP && ast.[rhsN * 8 + 1] = TK_PLUS then
+            let lN = ast.[rhsN * 8 + 2]
+            let rN = ast.[rhsN * 8 + 3]
+            if lN >= 0 && ast.[lN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1]) = varH then
+                let cv = evalConstInt rN src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 && cv > 0 then cv else 0
+            elif rN >= 0 && ast.[rN * 8] = NK_VAR && pkHashSlice src (tokStart tok ast.[rN * 8 + 1]) (tokLen tok ast.[rN * 8 + 1]) = varH then
+                let cv = evalConstInt lN src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 && cv > 0 then cv else 0
             else 0
         else 0
 
-let rec pkExtractLoopStep (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
-    if nid < 0 || depth > 24 then 0
-    else
-        let o = nid * 8
-        let k = ast.[o]
-        if k = NK_BLOCK then
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
-            let mutable step = 0
+let pkInspectLoopBodyStmt (stmtN: int) (ivH: int) (retH: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (accSt: int array) : unit =
+    // accSt: [0]=ivStep, [1]=ivUpdates, [2]=accStep, [3]=accUpdates, [4]=clean (1/0)
+    let sk = ast.[stmtN * 8]
+    if sk = NK_ASSIGN_VAR then
+        let vt = ast.[stmtN * 8 + 1]
+        let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
+        if vh = ivH then
+            let d = pkAssignConstDelta stmtN ivH src tok ast sym st
+            if d > 0 then
+                accSt.[0] <- d
+                accSt.[1] <- accSt.[1] + 1
+            else accSt.[4] <- 0
+        elif retH <> 0 && vh = retH then
+            let d = pkAssignConstDelta stmtN retH src tok ast sym st
+            if d > 0 then
+                accSt.[2] <- d
+                accSt.[3] <- accSt.[3] + 1
+            else accSt.[4] <- 0
+        else
+            accSt.[4] <- 0
+    elif sk <> NK_INVARIANT && sk <> NK_PROVE then
+        accSt.[4] <- 0
+
+/// Extract full verified loop descriptor from function declaration `dn` (`pStart`, `pCnt`) into `outD` (size 8):
+///   outD.[0] = ivStep (> 0 if valid constant positive step, else 0)
+///   outD.[1] = ivInitState (1 = init to 0, -1 = known non-zero init, 0 = unknown)
+///   outD.[2] = boundKind (1 = formal param idx in [3], 2 = constant int in [3], 0 = unknown)
+///   outD.[3] = boundParamIdx or boundConst
+///   outD.[4] = accInitState (1 = returned var initialized to 0 before loop, 0 = otherwise)
+///   outD.[5] = accStep (> 0 constant additive step on returned var, 0 if none, -1 if non-linear/multiple)
+///   outD.[6] = bodyClean (1 = loop body only performs iv/acc updates with no branches/calls/extra writes)
+let pkExtractLoopDesc (dn: int) (pStart: int) (pCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (outD: int array) : unit =
+    let mutable zi = 0
+    while zi < 8 do outD.[zi] <- 0; zi <- zi + 1
+    if dn >= 0 then
+        let bodyN = ast.[dn * 8 + 5]
+        if bodyN >= 0 && ast.[bodyN * 8] = NK_BLOCK then
+            let bStart = ast.[bodyN * 8 + 1]
+            let bCnt = ast.[bodyN * 8 + 2]
+            let mutable loopIdx = -1
+            let mutable loopCnt = 0
             let mutable i = 0
-            while i < bCnt && step = 0 do
-                step <- pkExtractLoopStep ex.[bStart + i] src tok ast ex sym st (depth + 1)
+            while i < bCnt do
+                let sn = ex.[bStart + i]
+                if ast.[sn * 8] = NK_WHILE then
+                    loopIdx <- i
+                    loopCnt <- loopCnt + 1
                 i <- i + 1
-            step
-        elif k = NK_FOR then
-            if ast.[o + 4] = 0 then 1 else 0
-        elif k = NK_WHILE then
-            let condN = ast.[o + 1]
-            let bodyN = ast.[o + 2]
-            if condN >= 0 && ast.[condN * 8] = NK_BINOP then
-                let lN = ast.[condN * 8 + 2]
-                if lN >= 0 && ast.[lN * 8] = NK_VAR then
-                    let ivH = pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1])
-                    pkFindAssignStep bodyN ivH src tok ast ex sym st 0
-                else 0
-            else 0
-        else 0
+            if loopCnt = 1 && loopIdx >= 0 then
+                let wN = ex.[bStart + loopIdx]
+                let condN = ast.[wN * 8 + 1]
+                let wBody = ast.[wN * 8 + 2]
+                if condN >= 0 && ast.[condN * 8] = NK_BINOP && ast.[condN * 8 + 1] = TK_LT then
+                    let lN = ast.[condN * 8 + 2]
+                    let rN = ast.[condN * 8 + 3]
+                    if lN >= 0 && ast.[lN * 8] = NK_VAR then
+                        let ivH = pkHashSlice src (tokStart tok ast.[lN * 8 + 1]) (tokLen tok ast.[lN * 8 + 1])
+                        if rN >= 0 && ast.[rN * 8] = NK_VAR then
+                            let rh = pkHashSlice src (tokStart tok ast.[rN * 8 + 1]) (tokLen tok ast.[rN * 8 + 1])
+                            let mutable pi = 0
+                            let mutable foundP = -1
+                            while pi < pCnt && foundP < 0 do
+                                let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                                if pnt >= 0 && pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) = rh then foundP <- pi
+                                pi <- pi + 1
+                            if foundP >= 0 then
+                                outD.[2] <- 1
+                                outD.[3] <- foundP
+                        else
+                            let bv = evalConstInt rN src tok ast sym st
+                            if st.[ST_CONST_EVAL_OK] <> 0 then
+                                outD.[2] <- 2
+                                outD.[3] <- bv
+                        let mutable retH = 0
+                        if loopIdx = bCnt - 2 then
+                            let lastN = ex.[bStart + bCnt - 1]
+                            if lastN >= 0 && ast.[lastN * 8] = NK_VAR then
+                                retH <- pkHashSlice src (tokStart tok ast.[lastN * 8 + 1]) (tokLen tok ast.[lastN * 8 + 1])
+                        let mutable initOk = true
+                        let mutable j = 0
+                        while j < loopIdx do
+                            let sn = ex.[bStart + j]
+                            let sk = ast.[sn * 8]
+                            if sk = NK_LET then
+                                let vt = ast.[sn * 8 + 1]
+                                let vh = if vt >= 0 then pkHashSlice src (tokStart tok vt) (tokLen tok vt) else 0
+                                let cv = evalConstInt ast.[sn * 8 + 4] src tok ast sym st
+                                let cok = st.[ST_CONST_EVAL_OK] <> 0
+                                if vh = ivH then
+                                    outD.[1] <- if cok && cv = 0 then 1 elif cok then -1 else 0
+                                if retH <> 0 && vh = retH then
+                                    outD.[4] <- if cok && cv = 0 then 1 else -1
+                            elif sk <> NK_REQUIRE && sk <> NK_ENSURE && sk <> NK_PROVE && sk <> NK_DECREASES && sk <> NK_PROVE_LET then
+                                initOk <- false
+                            j <- j + 1
+                        let accSt : int array = Array.zeroCreate 6
+                        accSt.[4] <- if initOk then 1 else 0
+                        if wBody >= 0 && ast.[wBody * 8] = NK_BLOCK then
+                            let wbStart = ast.[wBody * 8 + 1]
+                            let wbCnt = ast.[wBody * 8 + 2]
+                            let mutable k = 0
+                            while k < wbCnt do
+                                pkInspectLoopBodyStmt ex.[wbStart + k] ivH retH src tok ast sym st accSt
+                                k <- k + 1
+                        elif wBody >= 0 then
+                            pkInspectLoopBodyStmt wBody ivH retH src tok ast sym st accSt
+                        if accSt.[1] = 1 then outD.[0] <- accSt.[0]
+                        if accSt.[4] <> 0 && accSt.[1] = 1 && (accSt.[3] = 1 || (retH = ivH && accSt.[3] = 0)) then
+                            outD.[5] <- if retH = ivH then accSt.[0] else accSt.[2]
+                            outD.[6] <- 1
+                        else
+                            outD.[5] <- -1
+                            outD.[6] <- 0
 
 /// Verify non-lockstep `Trace.alignLoops (sA, sB) (fun iA iB -> relInv)` (`stride_alignment_sound` + `aligned_stride_blocks_preserve_invariant`).
 let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
@@ -767,60 +1153,135 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                        ast.[callA * 8 + 4] <> CK_USER || ast.[callB * 8 + 4] <> CK_USER then
                         PK_UNSETTLED
                     else
-                        let dnA = sym.[SYM_FN_BASE + ast.[callA * 8 + 5] * 8 + 2]
-                        let dnB = sym.[SYM_FN_BASE + ast.[callB * 8 + 5] * 8 + 2]
-                        let stepA = if dnA >= 0 then pkExtractLoopStep ast.[dnA * 8 + 5] src tok ast ex sym st 0 else 0
-                        let stepB = if dnB >= 0 then pkExtractLoopStep ast.[dnB * 8 + 5] src tok ast ex sym st 0 else 0
+                        let foA = SYM_FN_BASE + ast.[callA * 8 + 5] * 8
+                        let foB = SYM_FN_BASE + ast.[callB * 8 + 5] * 8
+                        let dA : int array = Array.zeroCreate 8
+                        let dB : int array = Array.zeroCreate 8
+                        pkExtractLoopDesc sym.[foA + 2] sym.[foA + 3] sym.[foA + 4] src tok ast ex sym st dA
+                        pkExtractLoopDesc sym.[foB + 2] sym.[foB + 3] sym.[foB + 4] src tok ast ex sym st dB
+                        let stepA = dA.[0]
+                        let stepB = dB.[0]
                         if stepA <= 0 || stepB <= 0 then PK_UNSETTLED
                         elif sA * stepA <> sB * stepB then PK_REFUTED
-                        elif invLamN < 0 || ast.[invLamN * 8] <> NK_LAMBDA || ast.[invLamN * 8 + 2] <> 2 then PK_UNSETTLED
+                        elif dA.[1] = -1 || dB.[1] = -1 then PK_REFUTED
+                        elif dA.[1] <> 1 || dB.[1] <> 1 then PK_UNSETTLED
                         else
-                            // Verify relational loop invariant `fun pA pB -> lhs (=|<=) rhs` at entry (0, 0) & stride block (+sA, +sB)!
-                            let lpStart = ast.[invLamN * 8 + 1]
-                            let invBody = ast.[invLamN * 8 + 3]
-                            let tA = ast.[ex.[lpStart] * 8 + 1]
-                            let tB = ast.[ex.[lpStart + 1] * 8 + 1]
-                            if tA < 0 || tB < 0 || invBody < 0 || ast.[invBody * 8] <> NK_BINOP then PK_UNSETTLED
-                            else
-                                let op = ast.[invBody * 8 + 1]
-                                if op <> TK_EQ && op <> TK_LE then PK_UNSETTLED
+                            // Verify both loops share the exact same upper bound!
+                            let mutable boundsMatch = false
+                            let mutable boundsRefuted = false
+                            if dA.[2] = 1 && dB.[2] = 1 then
+                                let pIdxA = dA.[3]
+                                let pIdxB = dB.[3]
+                                if pIdxA < ast.[callA * 8 + 3] && pIdxB < ast.[callB * 8 + 3] &&
+                                   pkArgsIdentical ex.[ast.[callA * 8 + 2] + pIdxA] ex.[ast.[callB * 8 + 2] + pIdxB] src tok ast 0 then
+                                    boundsMatch <- true
                                 else
-                                    let hA = pkHashSlice src (tokStart tok tA) (tokLen tok tA)
-                                    let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
-                                    let vHash : int array = Array.zeroCreate PK_MAX_TERMS
-                                    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
-                                    let meta : int array = Array.zeroCreate 4
-                                    let emptyD : int array = Array.zeroCreate 1
-                                    meta.[0] <- 1
-                                    meta.[1] <- 0
-                                    meta.[2] <- 0
-                                    pkAccumLinear ast.[invBody * 8 + 2] 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 0 0
-                                    pkAccumLinear ast.[invBody * 8 + 3] (-1) src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 0 0
-                                    if meta.[0] = 0 then PK_UNSETTLED
+                                    boundsRefuted <- true
+                            elif dA.[2] = 2 && dB.[2] = 2 then
+                                if dA.[3] = dB.[3] then boundsMatch <- true
+                                else boundsRefuted <- true
+                            elif (dA.[2] = 1 && dB.[2] = 2) || (dA.[2] = 2 && dB.[2] = 1) then
+                                boundsRefuted <- true
+                            if boundsRefuted then PK_REFUTED
+                            elif not boundsMatch then PK_UNSETTLED
+                            elif invLamN < 0 || ast.[invLamN * 8] <> NK_LAMBDA || ast.[invLamN * 8 + 2] <> 2 then PK_UNSETTLED
+                            else
+                                // Verify relational loop invariant `fun pA pB -> lhs (=|<=) rhs` at entry (0, 0) & stride block (+sA, +sB)!
+                                let lpStart = ast.[invLamN * 8 + 1]
+                                let invBody = ast.[invLamN * 8 + 3]
+                                let tA = ast.[ex.[lpStart] * 8 + 1]
+                                let tB = ast.[ex.[lpStart + 1] * 8 + 1]
+                                if tA < 0 || tB < 0 || invBody < 0 || ast.[invBody * 8] <> NK_BINOP then PK_UNSETTLED
+                                else
+                                    let op = ast.[invBody * 8 + 1]
+                                    if op <> TK_EQ && op <> TK_LE then PK_UNSETTLED
                                     else
-                                        let mutable cA = 0
-                                        let mutable cB = 0
-                                        let mutable otherVar = false
-                                        let mutable i = 0
-                                        while i < meta.[2] do
-                                            if vCoeff.[i] <> 0 then
-                                                if vHash.[i] = hA then cA <- cA + vCoeff.[i]
-                                                elif vHash.[i] = hB then cB <- cB + vCoeff.[i]
-                                                else otherVar <- true
-                                            i <- i + 1
-                                        if otherVar then PK_UNSETTLED
+                                        let hA = pkHashSlice src (tokStart tok tA) (tokLen tok tA)
+                                        let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
+                                        let vHash : int array = Array.zeroCreate PK_MAX_TERMS
+                                        let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+                                        let meta : int array = Array.zeroCreate 4
+                                        let emptyD : int array = Array.zeroCreate 1
+                                        meta.[0] <- 1
+                                        meta.[1] <- 0
+                                        meta.[2] <- 0
+                                        pkAccumLinear ast.[invBody * 8 + 2] 1 src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 0 0
+                                        pkAccumLinear ast.[invBody * 8 + 3] (-1) src tok ast ex sym st emptyD emptyD 0 emptyD emptyD 0 vHash vCoeff meta 0 0
+                                        if meta.[0] = 0 then PK_UNSETTLED
                                         else
-                                            let c0 = meta.[1]
-                                            let stepDelta = cA * sA + cB * sB
-                                            if op = TK_EQ then
-                                                if c0 = 0 && stepDelta = 0 then PK_PROVED else PK_REFUTED
+                                            let mutable cA = 0
+                                            let mutable cB = 0
+                                            let mutable otherVar = false
+                                            let mutable i = 0
+                                            while i < meta.[2] do
+                                                if vCoeff.[i] <> 0 then
+                                                    if vHash.[i] = hA then cA <- cA + vCoeff.[i]
+                                                    elif vHash.[i] = hB then cB <- cB + vCoeff.[i]
+                                                    else otherVar <- true
+                                                i <- i + 1
+                                            if otherVar then PK_UNSETTLED
                                             else
-                                                if c0 <= 0 && stepDelta <= 0 then PK_PROVED else PK_REFUTED
+                                                let c0 = meta.[1]
+                                                let stepDelta = cA * sA + cB * sB
+                                                if op = TK_EQ then
+                                                    if c0 = 0 && stepDelta = 0 then PK_PROVED else PK_REFUTED
+                                                else
+                                                    if c0 <= 0 && stepDelta <= 0 then PK_PROVED else PK_REFUTED
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
-let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
+let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     if ck = CK_TRACE_SAME_RESULT && pairArgN >= 0 && ast.[pairArgN * 8] = NK_CALL && ast.[pairArgN * 8 + 4] = CK_TRACE_ALIGN_LOOPS && ast.[pairArgN * 8 + 7] <> 0 then
-        PK_PROVED
+        // Aligned loops proved stride & bound alignment — NOW verify accumulator equivalence AND divisibility!
+        let sTupN = ex.[ast.[pairArgN * 8 + 2]]
+        let tupN = pkUnwrapTracePair pairArgN ast ex 0
+        if sTupN < 0 || tupN < 0 then PK_UNSETTLED
+        else
+            let sA = evalConstInt ex.[ast.[sTupN * 8 + 1]] src tok ast sym st
+            let sB = evalConstInt ex.[ast.[sTupN * 8 + 1] + 1] src tok ast sym st
+            let tStart = ast.[tupN * 8 + 1]
+            let callA = ex.[ast.[ex.[tStart] * 8 + 2]]
+            let callB = ex.[ast.[ex.[tStart + 1] * 8 + 2]]
+            let foA = SYM_FN_BASE + ast.[callA * 8 + 5] * 8
+            let foB = SYM_FN_BASE + ast.[callB * 8 + 5] * 8
+            let dA : int array = Array.zeroCreate 8
+            let dB : int array = Array.zeroCreate 8
+            pkExtractLoopDesc sym.[foA + 2] sym.[foA + 3] sym.[foA + 4] src tok ast ex sym st dA
+            pkExtractLoopDesc sym.[foB + 2] sym.[foB + 3] sym.[foB + 4] src tok ast ex sym st dB
+            if dA.[6] = 1 && dB.[6] = 1 && dA.[4] = 1 && dB.[4] = 1 && dA.[5] > 0 && dB.[5] > 0 then
+                if sA * dA.[5] <> sB * dB.[5] then
+                    PK_REFUTED
+                elif dA.[0] = dB.[0] then
+                    PK_PROVED
+                else
+                    // Non-lockstep steps (`stepA <> stepB`): bound MUST be divisible by `blockSpan = sA * stepA`
+                    // (otherwise the coarser loop overshoots `n`, e.g. sumSimd(5)=8 != 5=sumScalar(5)!)
+                    let blockSpan = sA * dA.[0]
+                    let mutable divVerdict = PK_UNSETTLED
+                    if dA.[2] = 2 then
+                        let bv = dA.[3]
+                        divVerdict <- if bv <= 0 || (bv % blockSpan) = 0 then PK_PROVED else PK_REFUTED
+                    elif dA.[2] = 1 && dA.[3] < ast.[callA * 8 + 3] then
+                        let bArg = ex.[ast.[callA * 8 + 2] + dA.[3]]
+                        let bv = evalConstInt bArg src tok ast sym st
+                        if st.[ST_CONST_EVAL_OK] <> 0 then
+                            divVerdict <- if bv <= 0 || (bv % blockSpan) = 0 then PK_PROVED else PK_REFUTED
+                        else
+                            let emptyP : int array = Array.zeroCreate 1
+                            let bh = pkKeyHash bArg src tok ast emptyP emptyP 0 0
+                            if bh <> 0 then
+                                let dk = pkHashDivKey bh blockSpan
+                                let cnt = fMeta.[0]
+                                let mutable fi = 0
+                                let mutable foundDiv = false
+                                while fi < cnt && not foundDiv do
+                                    let fo = fi * 8
+                                    if fEnv.[fo] = dk && fEnv.[fo + 1] <> 0 && fEnv.[fo + 2] = 0 && fEnv.[fo + 3] <> 0 && fEnv.[fo + 4] = 0 then
+                                        foundDiv <- true
+                                    fi <- fi + 1
+                                if foundDiv then divVerdict <- PK_PROVED
+                    divVerdict
+            else
+                PK_UNSETTLED
     else
         let tupN = pkUnwrapTracePair pairArgN ast ex 0
         if tupN < 0 then PK_UNSETTLED
@@ -858,9 +1319,10 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array)
                         if dn < 0 || aCntA <> pCnt || aCntB <> pCnt then
                             PK_UNSETTLED
                         else
-                            let tArr : int array = Array.zeroCreate 64
-                            let tCnt : int array = Array.zeroCreate 1
+                            let tArr : int array = Array.zeroCreate 128
+                            let tCnt : int array = Array.zeroCreate 2
                             tCnt.[0] <- 0
+                            tCnt.[1] <- 0
                             let mutable pi = 0
                             while pi < pCnt do
                                 let argA = ex.[aStartA + pi]
@@ -871,4 +1333,4 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: int array)
                                         pkTaintAdd tArr tCnt (pkHashSlice src (tokStart tok pnt) (tokLen tok pnt))
                                 pi <- pi + 1
                             let checkMode = if ck = CK_TRACE_SAME_BRANCHES then 1 else 2
-                            pkCheckConstTimeBody ast.[dn * 8 + 5] checkMode src tok ast ex tArr tCnt 0
+                            pkCheckConstTimeBody ast.[dn * 8 + 5] checkMode src tok ast ex sym tArr tCnt 0 0

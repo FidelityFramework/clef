@@ -1337,6 +1337,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
             ty <- TY_UNIT
         elif k = NK_ASSIGN_VAR then
+            if st.[ST_IN_CONTRACT] = 1 then
+                reportOblDiag "CCS8484 [ContractNotPure]: mutable assignment is forbidden inside erased contracts" st
             let ti = ast.[o + 1]
             let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
             let varTy = if li >= 0 then sym.[SYM_LOC_BASE + li * 6 + 2] else TY_INT
@@ -1344,6 +1346,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let _ = checkExpr ast.[o + 2] varTy src tok ast ex sym strBuf st
             ty <- TY_UNIT
         elif k = NK_ASSIGN_IDX then
+            if st.[ST_IN_CONTRACT] = 1 then
+                reportOblDiag "CCS8484 [ContractNotPure]: array mutation is forbidden inside erased contracts" st
             let arrN = ast.[o + 1]
             let idxN = ast.[o + 2]
             let at = checkExpr arrN TY_UNKNOWN src tok ast ex sym strBuf st
@@ -1417,6 +1421,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             else
                 ty <- TY_INT_ARR
         elif k = NK_ASSIGN_FIELD then
+            if st.[ST_IN_CONTRACT] = 1 then
+                reportOblDiag "CCS8484 [ContractNotPure]: field mutation is forbidden inside erased contracts" st
             let recN = ast.[o + 1]
             let fTok = ast.[o + 2]
             let rhsN = ast.[o + 3]
@@ -1477,6 +1483,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 ty <- TY_UNIT
         elif k = NK_FORALL then
             let prevInC = st.[ST_IN_CONTRACT]
+            if prevInC <> 1 then
+                reportOblDiag "CCS8485 [ErasedContractAtRuntime]: universal quantifier is erased and cannot appear in runtime code" st
             st.[ST_IN_CONTRACT] <- 1
             let savedLoc = st.[ST_LOC_CNT]
             let vTok = ast.[o + 1]
@@ -1830,7 +1838,8 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
                             reportOblDiag "CCS8460 [SignatureConformance]: module missing required type from signature" st
                     elif ek = 4 then
                         let fi = findFnInMod src sym st m1 ens enl
-                        if fi < 0 || (sym.[SYM_FN_BASE + fi * 8 + 6] &&& 32) = 0 then
+                        let ldn = if fi >= 0 then sym.[SYM_FN_BASE + fi * 8 + 2] else -1
+                        if fi < 0 || ldn < 0 || ast.[ldn * 8] <> NK_DECL_PROVE then
                             reportOblDiag "CCS8460 [SignatureConformance]: module missing required prove law from signature" st
                 ei <- ei + 1
         m1 <- m1 + 1
