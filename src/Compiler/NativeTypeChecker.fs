@@ -39,6 +39,28 @@ type CompilerWorkspace(?initialNodes: int) =
     let mutable chainStack = GC.AllocateUninitializedArray<int> 1024
     let mutable workQueue = GC.AllocateUninitializedArray<int> 1024
     let mutable simdScratch = GC.AllocateUninitializedArray<int>(min initN 4096)
+    let mutable simdScratch2 = GC.AllocateUninitializedArray<int>(min initN 4096)
+    let mutable passInt0 = GC.AllocateUninitializedArray<int>(min initN 2048)
+    let mutable passInt1 = GC.AllocateUninitializedArray<int>(min initN 2048)
+    let mutable passInt2 = GC.AllocateUninitializedArray<int>(min initN 2048)
+    let mutable passInt3 = GC.AllocateUninitializedArray<int>(min initN 2048)
+    let mutable passInt4 = GC.AllocateUninitializedArray<int>(min initN 2048)
+    let mutable passInt5 = GC.AllocateUninitializedArray<int>(min initN 2048)
+    let mutable passBool0 = GC.AllocateUninitializedArray<bool>(min initN 2048)
+    let mutable passBool1 = GC.AllocateUninitializedArray<bool>(min initN 2048)
+    let mutable passBool2 = GC.AllocateUninitializedArray<bool>(min initN 2048)
+    let mutable passBool3 = GC.AllocateUninitializedArray<bool>(min initN 2048)
+    let mutable passBool4 = GC.AllocateUninitializedArray<bool>(min initN 2048)
+    let mutable passBool5 = GC.AllocateUninitializedArray<bool>(min initN 2048)
+    let mutable passBool6 = GC.AllocateUninitializedArray<bool>(min initN 2048)
+    let mutable passBool7 = GC.AllocateUninitializedArray<bool>(min initN 2048)
+    let mutable passLong0 = GC.AllocateUninitializedArray<int64>(min initN 2048)
+    let mutable passLong1 = GC.AllocateUninitializedArray<int64>(min initN 2048)
+    let passCallArgBuf = Array.zeroCreate<int> 32
+    let passList0 = ResizeArray<int>(128)
+    let passDictIntInt0 = System.Collections.Generic.Dictionary<int, int>(32)
+    let passDictStrInt0 = System.Collections.Generic.Dictionary<string, int>(32, StringComparer.Ordinal)
+    let passDictStrBool0 = System.Collections.Generic.Dictionary<string, bool>(32, StringComparer.Ordinal)
     let mutable convertApps = GC.AllocateUninitializedArray<int> 64
     let mutable convertAppCount = 0
     let mutable capNodesScratch = GC.AllocateUninitializedArray<int> 64
@@ -248,6 +270,54 @@ type CompilerWorkspace(?initialNodes: int) =
     member _.ChainStack = chainStack
     member _.WorkQueue = workQueue
     member _.SimdScratch = simdScratch
+    member _.SimdScratch2 = simdScratch2
+    member _.PassInt0 = passInt0
+    member _.PassInt1 = passInt1
+    member _.PassInt2 = passInt2
+    member _.PassInt3 = passInt3
+    member _.PassInt4 = passInt4
+    member _.PassInt5 = passInt5
+    member _.PassBool0 = passBool0
+    member _.PassBool1 = passBool1
+    member _.PassBool2 = passBool2
+    member _.PassBool3 = passBool3
+    member _.PassBool4 = passBool4
+    member _.PassBool5 = passBool5
+    member _.PassBool6 = passBool6
+    member _.PassBool7 = passBool7
+    member _.PassLong0 = passLong0
+    member _.PassLong1 = passLong1
+    member _.PassCallArgBuf = passCallArgBuf
+    member _.PassList0 = passList0
+    member _.PassDictIntInt0 = passDictIntInt0
+    member _.PassDictStrInt0 = passDictStrInt0
+    member _.PassDictStrBool0 = passDictStrBool0
+
+    member _.EnsurePassScratch(needed: int) =
+        if needed > simdScratch.Length then
+            let mutable cap = max needed (simdScratch.Length * 2)
+            simdScratch <- GC.AllocateUninitializedArray<int> cap
+            simdScratch2 <- GC.AllocateUninitializedArray<int> cap
+        elif needed > simdScratch2.Length then
+            simdScratch2 <- GC.AllocateUninitializedArray<int>(max needed (simdScratch2.Length * 2))
+        if needed > passInt0.Length then
+            let cap = max needed (passInt0.Length * 2)
+            passInt0 <- GC.AllocateUninitializedArray<int> cap
+            passInt1 <- GC.AllocateUninitializedArray<int> cap
+            passInt2 <- GC.AllocateUninitializedArray<int> cap
+            passInt3 <- GC.AllocateUninitializedArray<int> cap
+            passInt4 <- GC.AllocateUninitializedArray<int> cap
+            passInt5 <- GC.AllocateUninitializedArray<int> cap
+            passBool0 <- GC.AllocateUninitializedArray<bool> cap
+            passBool1 <- GC.AllocateUninitializedArray<bool> cap
+            passBool2 <- GC.AllocateUninitializedArray<bool> cap
+            passBool3 <- GC.AllocateUninitializedArray<bool> cap
+            passBool4 <- GC.AllocateUninitializedArray<bool> cap
+            passBool5 <- GC.AllocateUninitializedArray<bool> cap
+            passBool6 <- GC.AllocateUninitializedArray<bool> cap
+            passBool7 <- GC.AllocateUninitializedArray<bool> cap
+            passLong0 <- GC.AllocateUninitializedArray<int64> cap
+            passLong1 <- GC.AllocateUninitializedArray<int64> cap
     member _.ConvertApps = convertApps
     member _.ConvertAppCount = convertAppCount
     member _.AddConvertApp(globalNodeId: int) =
@@ -467,6 +537,7 @@ let private classifyIntrinsicModule (s: ReadOnlySpan<byte>) : byte =
         elif spanEq s "Clifford"B then PhgIntrinsicModule.Clifford
         elif spanEq s "Boundary"B then PhgIntrinsicModule.Reactive
         elif spanEq s "CredAuth"B then PhgIntrinsicModule.CredAuth
+        elif spanEq s "Contract"B then PhgIntrinsicModule.Contract
         else 0uy
     | 9 ->
         if spanEq s "Unchecked"B then PhgIntrinsicModule.Unchecked
@@ -763,6 +834,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
     let mutable pendingLambdaParamTy = -1
     let mutable scratchSp = 0
     let mutable compElemTy = -1
+    let mutable curBindingRetTy = -1
 
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
     member private _.AddEdge(edgeClass: byte, role: byte, ordinal: int, targetNode: int, srcNode: int) =
@@ -1816,10 +1888,13 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     for j = 0 to paramCount - 1 do
                         let pTy = ts.FreshVar(curLevel)
                         ws.ScratchInts.[baseSp + j] <- this.CheckPattern(curExtra.[pn.Left + 1 + j], pTy, -1, curLevel, -1, 0)
+                    let prevRetTy = curBindingRetTy
+                    let expectedRetTy = if retAnnTy >= 0 then retAnnTy else ts.FreshVar(curLevel)
+                    curBindingRetTy <- expectedRetTy
                     let rhsTy = this.CheckExpr(rhsId, depth + 1)
-                    if retAnnTy >= 0 then
-                        this.UnifyOrDiag(bindingId, retAnnTy, rhsTy, CompilerDiagCode.TypeMismatch)
-                    let mutable fnTy = if retAnnTy >= 0 then retAnnTy else rhsTy
+                    curBindingRetTy <- prevRetTy
+                    this.UnifyOrDiag(bindingId, expectedRetTy, rhsTy, CompilerDiagCode.TypeMismatch)
+                    let mutable fnTy = expectedRetTy
                     for j = paramCount - 1 downto 0 do
                         fnTy <- ts.MakeFun(ws.ScratchInts.[baseSp + j], fnTy)
                     scratchSp <- baseSp
@@ -2059,9 +2134,16 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             if k = NodeKind.ExprSeq then
                 let mutable lastTy = PrimType.Unit
                 let mutable cont = true
+                let checkMark = scratchSp
                 while cont do
                     let n = curNodes.[cur]
-                    this.CheckExpr(n.Left, depth + 1) |> ignore
+                    let lTy = this.CheckExpr(n.Left, depth + 1)
+                    if n.Left >= 0 && n.Left < curNodeCount &&
+                       byte (curNodes.[n.Left].Header &&& 0xFF) = NodeKind.ExprCheck &&
+                       curNodes.[n.Left].Right >= 0 then
+                        ws.EnsureScratch(scratchSp + 1, scratchSp)
+                        ws.ScratchInts.[scratchSp] <- lTy
+                        scratchSp <- scratchSp + 1
                     let next = n.Right
                     if next >= 0 && next < curNodeCount && byte (curNodes.[next].Header &&& 0xFF) = NodeKind.ExprSeq then
                         cur <- next
@@ -2069,6 +2151,9 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         lastTy <- this.CheckExpr(next, depth + 1)
                         this.RecordType(cur, lastTy) |> ignore
                         cont <- false
+                for ci = checkMark to scratchSp - 1 do
+                    this.UnifyOrDiag(nodeId, lastTy, ws.ScratchInts.[ci], CompilerDiagCode.TypeMismatch)
+                scratchSp <- checkMark
                 this.RecordType(nodeId, lastTy)
 
             // Iterative flattening for nested `ExprLetOrUse` / `ExprLetBang` blocks!
@@ -2623,6 +2708,36 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         let condTy = this.CheckExpr(n.Left, depth + 1)
                         this.UnifyOrDiag(n.Left, PrimType.Bool, condTy, CompilerDiagCode.TypeMismatch)
                         PrimType.Unit
+                    | NodeKind.ExprRequire | NodeKind.ExprInvariant ->
+                        let condTy = this.CheckExpr(n.Left, depth + 1)
+                        this.UnifyOrDiag(n.Left, PrimType.Bool, condTy, CompilerDiagCode.TypeMismatch)
+                        PrimType.Unit
+                    | NodeKind.ExprProve ->
+                        let pTy = this.CheckExpr(n.Left, depth + 1)
+                        let rp = ts.Find(pTy)
+                        if ts.Kinds.[rp] <> PhgTypeKind.Unit && ts.Kinds.[rp] <> PhgTypeKind.Bool && ts.Kinds.[rp] <> PhgTypeKind.TypeVar then
+                            this.UnifyOrDiag(n.Left, PrimType.Bool, pTy, CompilerDiagCode.TypeMismatch)
+                        PrimType.Unit
+                    | NodeKind.ExprEnsure ->
+                        let isLam =
+                            n.Left >= 0 && n.Left < curNodeCount &&
+                            byte (curNodes.[n.Left].Header &&& 0xFF) = NodeKind.ExprLambda
+                        if isLam then
+                            let lamTy = this.CheckExpr(n.Left, depth + 1)
+                            let rTy = if curBindingRetTy >= 0 then curBindingRetTy else ts.FreshVar(curLevel)
+                            this.UnifyOrDiag(n.Left, ts.MakeFun(rTy, PrimType.Bool), lamTy, CompilerDiagCode.TypeMismatch)
+                        else
+                            let condTy = this.CheckExpr(n.Left, depth + 1)
+                            this.UnifyOrDiag(n.Left, PrimType.Bool, condTy, CompilerDiagCode.TypeMismatch)
+                        PrimType.Unit
+                    | NodeKind.ExprDecreases ->
+                        this.CheckExpr(n.Left, depth + 1) |> ignore
+                        PrimType.Unit
+                    | NodeKind.ExprCheck ->
+                        let condTy = this.CheckExpr(n.Left, depth + 1)
+                        this.UnifyOrDiag(n.Left, PrimType.Bool, condTy, CompilerDiagCode.TypeMismatch)
+                        if n.Right >= 0 then this.CheckExpr(n.Right, depth + 1)
+                        else PrimType.Unit
                     | NodeKind.ExprLazy | NodeKind.ExprEager | NodeKind.ExprFixed
                     | NodeKind.ExprInferredUpcast | NodeKind.ExprInferredDowncast ->
                         this.CheckExpr(n.Left, depth + 1)
@@ -2854,6 +2969,10 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             elif spanEq memSpan "discharge"B then
                 ts.MakeFun(a0, ts.MakeFun(fracA, ts.MakeResult(PrimType.Unit, PrimType.Int)))
             else ts.FreshVar(curLevel)
+        | PhgIntrinsicModule.Contract ->
+            let a0 = ts.FreshVar(curLevel)
+            if spanEq memSpan "old"B then ts.MakeFun(a0, a0)
+            else ts.FreshVar(curLevel)
         | _ -> ts.FreshVar(curLevel)
 
     [<MethodImpl(MethodImplOptions.NoInlining)>]
@@ -2954,7 +3073,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             elif spanEq memSpan "write8"B || spanEq memSpan "write16"B || spanEq memSpan "write32"B then
                 ts.MakeFun(PrimType.Int, ts.MakeFun(PrimType.Int, PrimType.Unit))
             else ts.FreshVar(curLevel)
-        elif intrinsicModId >= PhgIntrinsicModule.Js && intrinsicModId <= PhgIntrinsicModule.Frac && nRight >= 2 then
+        elif intrinsicModId >= PhgIntrinsicModule.Js && intrinsicModId <= PhgIntrinsicModule.Contract && nRight >= 2 then
             this.TypePhase4Intrinsic(intrinsicModId, curExtra.[nLeft + nRight - 1])
         elif intrinsicModId = PhgIntrinsicModule.Reactive && nRight >= 2 then
             let mSpan = this.TokSpan(curExtra.[nLeft + nRight - 2])
@@ -3337,7 +3456,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                     let mSym = this.ResolveLongIdentTokens(d.Left, d.Right, SymKind.Module)
                     if mSym >= 0 then ws.PushOpenedMod(mSym)
                 this.RecordType(declId, PrimType.Unit) |> ignore
-            | NodeKind.LetDecl ->
+            | NodeKind.LetDecl | NodeKind.RequireDecl | NodeKind.ProveDecl ->
+                let isRequireDecl = byte (d.Header &&& 0xFF) = NodeKind.RequireDecl
                 let isRec = (byte ((d.Header >>> 8) &&& 0xFF) &&& 1uy) <> 0uy
                 let baseSp = scratchSp
                 if isRec && d.Right > 0 then
@@ -3363,7 +3483,14 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                 if this.HasForeignExternAttr(curExtra.[curNodes.[pLoc].Left + 1]) then
                                     ws.AddDiag(CompilerDiagCode.BoundaryContractViolation, CompilerSeverity.Error, curFileIdx, bId, 0)
                     let preSym = if isRec then ws.ScratchInts.[baseSp + j] else -1
-                    this.CheckSingleBinding(bId, preSym, ownerModSym, depth + 1) |> ignore
+                    let bTy = this.CheckSingleBinding(bId, preSym, ownerModSym, depth + 1)
+                    if isRequireDecl then
+                        let mutable r = ts.Find(bTy)
+                        let mutable guard = 0
+                        while guard < 16 && ts.Kinds.[r] = PhgTypeKind.Fun do
+                            r <- ts.Find(ts.Data1.[r])
+                            guard <- guard + 1
+                        this.UnifyOrDiag(bId, PrimType.Bool, r, CompilerDiagCode.TypeMismatch)
                 if isRec && d.Right > 0 then scratchSp <- baseSp
                 this.RecordType(declId, PrimType.Unit) |> ignore
             | NodeKind.DoDecl ->
@@ -3402,6 +3529,12 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             for pj = 0 to paramCount - 1 do
                                 let pTy = ts.FreshVar(curLevel)
                                 ws.ScratchInts.[baseSp + pj] <- this.CheckPattern(curExtra.[pn.Left + 1 + pj], pTy, -1, curLevel, -1, 0)
+                            if d.Right >= 5 then
+                                let prevRetTy = curBindingRetTy
+                                curBindingRetTy <- retTy
+                                for cj = 4 to d.Right - 1 do
+                                    this.CheckExpr(curExtra.[d.Left + cj], depth + 1) |> ignore
+                                curBindingRetTy <- prevRetTy
                             let mutable fnTy = retTy
                             for pj = paramCount - 1 downto 0 do
                                 fnTy <- ts.MakeFun(ws.ScratchInts.[baseSp + pj], fnTy)
@@ -3409,7 +3542,14 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                             syms.PopTo(mark)
                             this.RecordType(headPat, fnTy) |> ignore
                             fnTy
-                        else retTy
+                        else
+                            if d.Right >= 5 then
+                                let prevRetTy = curBindingRetTy
+                                curBindingRetTy <- retTy
+                                for cj = 4 to d.Right - 1 do
+                                    this.CheckExpr(curExtra.[d.Left + cj], depth + 1) |> ignore
+                                curBindingRetTy <- prevRetTy
+                            retTy
                     elif (fl &&& 192uy) = 0uy && d.Left >= 0 then
                         this.ResolveTypeNode(d.Left, 0)
                     else

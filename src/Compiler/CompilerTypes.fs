@@ -72,6 +72,14 @@ module CompilerDiagCode =
     let [<Literal>] UncancelledNegativeResidual = 8476 // CCS8476: Uncancelled Neg<'A> or Frac<'A> escaped closed boundary
     let [<Literal>] FractionalValueDischargeUnsat = 8477 // CCS8477: Frac.discharge value equality proved unsatisfiable (front-end sat trap)
     let [<Literal>] NumericalReversalUnwitnessed = 8478 // CCS8478: Neg.adjoint applied to lossy floating-point/posit rounding without exactness witness
+    let [<Literal>] ContractImpureExpr          = 8480 // CCS8480: Side-effecting or impure expression inside contract clause
+    let [<Literal>] ContractUndefinedExpr       = 8481 // CCS8481: Unguarded partial operation (div/rem/index) in contract clause
+    let [<Literal>] ContractRefuted             = 8482 // CCS8482: Contract predicate statically refuted (SMT sat / const false)
+    let [<Literal>] ContractUnsettled           = 8483 // CCS8483: Contract predicate could not be discharged statically (add check/prove/require)
+    let [<Literal>] ContractInvalidPlacement    = 8484 // CCS8484: Contract clause, Contract.old, or terminal check ... else in invalid position
+    let [<Literal>] ErasedContractAtRuntime     = 8485 // CCS8485: Named require/prove declaration referenced from ordinary runtime code
+    let [<Literal>] LemmaMissingDecreases       = 8486 // CCS8486: Recursive prove rec lemma missing mandatory decreases measure
+    let [<Literal>] DecreasesNotWellFounded     = 8487 // CCS8487: Decreases measure not provably >= 0 and strictly decreasing
     let [<Literal>] WidthNamedTypeForbidden = 8706 // CCS8706: Width-named numeric type or conversion forbidden (pure NTU)
     let [<Literal>] UnresolvedSrtp        = 8711  // CCS8711: Unresolved SRTP / member constraint
     let [<Literal>] GradeParityMismatch   = 9620  // CLEF9620: Geometric algebra parity constraint mismatch (exact)

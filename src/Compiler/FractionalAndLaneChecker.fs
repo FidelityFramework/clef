@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.Runtime.CompilerServices
 open ClefArena.SyntaxKinds
 open Fidelity.PHG.GeneratedAccessLattice
+open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgBehavioralStores
 open Fidelity.PHG.PhgRevision
@@ -65,7 +66,7 @@ let private isDisposeCall (arenas: ParseArena[]) (rev: PhgRevision) (appG: int) 
         | NodeKind.ExprDotGet -> checkTok hn.Right
         | _ -> false
 
-/// Check if an expression returns `targetBindG` directly as the final value of a `use`/`use!` body.
+/// Check if an expression returns `targetBindG` directly (or via local alias/match/check/tuple/record/list/array) as the final value of a `use`/`use!` body.
 let rec private exprReturnsBinding (arenas: ParseArena[]) (rev: PhgRevision) (exprG: int) (targetBindG: int) (depth: int) : bool =
     if depth > 24 || exprG < 0 || exprG >= rev.SyntaxNodeCount then false
     else
@@ -75,20 +76,66 @@ let rec private exprReturnsBinding (arenas: ParseArena[]) (rev: PhgRevision) (ex
         let n = a.Nodes.[rev.SyntaxOrigin.[exprG]]
         let baseId = rev.FileNodeBases.[f]
         match rev.NodeKind.[exprG] with
-        | NodeKind.ExprIdent -> rev.RefTarget.[exprG] = targetBindG
+        | NodeKind.ExprIdent | NodeKind.ExprLongIdent -> rev.RefTarget.[exprG] = targetBindG
         | NodeKind.ExprParen | NodeKind.ExprTyped ->
             exprReturnsBinding arenas rev (baseId + n.Left) targetBindG (depth + 1)
         | NodeKind.ExprSeq ->
-            exprReturnsBinding arenas rev (baseId + n.Right) targetBindG (depth + 1)
+            let leftElseEscapes =
+                if n.Left >= 0 && n.Left < a.NodeCount && byte (a.Nodes.[n.Left].Header &&& 0xFF) = NodeKind.ExprCheck then
+                    let chkElse = a.Nodes.[n.Left].Right
+                    chkElse >= 0 && exprReturnsBinding arenas rev (baseId + chkElse) targetBindG (depth + 1)
+                else false
+            leftElseEscapes || exprReturnsBinding arenas rev (baseId + n.Right) targetBindG (depth + 1)
+        | NodeKind.ExprCheck ->
+            n.Right >= 0 && exprReturnsBinding arenas rev (baseId + n.Right) targetBindG (depth + 1)
         | NodeKind.ExprLetOrUse | NodeKind.ExprLetBang when n.Right >= 1 ->
             let bodyL = a.Extra.[n.Left + n.Right - 1]
-            if bodyL >= 0 then exprReturnsBinding arenas rev (baseId + bodyL) targetBindG (depth + 1) else false
+            if bodyL < 0 then false
+            else
+                let bodyG = baseId + bodyL
+                if exprReturnsBinding arenas rev bodyG targetBindG (depth + 1) then true
+                else
+                    // Track local alias `let alias = r in alias`
+                    let mutable aliasEscaped = false
+                    for bi = 0 to n.Right - 2 do
+                        if not aliasEscaped then
+                            let bL = a.Extra.[n.Left + bi]
+                            if bL >= 0 && bL < a.NodeCount && byte (a.Nodes.[bL].Header &&& 0xFF) = NodeKind.Binding then
+                                let bn = a.Nodes.[bL]
+                                if bn.Right >= 2 && a.Extra.[bn.Left + 1] >= 0 then
+                                    let rhsG = baseId + a.Extra.[bn.Left + 1]
+                                    if exprReturnsBinding arenas rev rhsG targetBindG (depth + 1) then
+                                        let aliasBindG = baseId + bL
+                                        if exprReturnsBinding arenas rev bodyG aliasBindG (depth + 1) then
+                                            aliasEscaped <- true
+                                        else
+                                            let hpL = a.Extra.[bn.Left]
+                                            if hpL >= 0 && exprReturnsBinding arenas rev bodyG (baseId + hpL) (depth + 1) then
+                                                aliasEscaped <- true
+                    aliasEscaped
         | NodeKind.ExprIf when n.Right >= 2 ->
             let thenL = a.Extra.[n.Left + 1]
             let elseL = if n.Right >= 3 then a.Extra.[n.Left + 2] else -1
             (thenL >= 0 && exprReturnsBinding arenas rev (baseId + thenL) targetBindG (depth + 1)) ||
             (elseL >= 0 && exprReturnsBinding arenas rev (baseId + elseL) targetBindG (depth + 1))
-        | NodeKind.ExprTuple ->
+        | NodeKind.ExprMatch ->
+            let clausesL = n.Right
+            if clausesL >= 0 && clausesL < a.NodeCount then
+                let cn = a.Nodes.[clausesL]
+                let mutable hit = false
+                for ci = 0 to cn.Right - 1 do
+                    if not hit then
+                        let clL = a.Extra.[cn.Left + ci]
+                        if clL >= 0 && clL < a.NodeCount then
+                            let cln = a.Nodes.[clL]
+                            if cln.Right >= 3 && a.Extra.[cln.Left + 2] >= 0 then
+                                if exprReturnsBinding arenas rev (baseId + a.Extra.[cln.Left + 2]) targetBindG (depth + 1) then
+                                    hit <- true
+                hit
+            else false
+        | NodeKind.ExprRecordField ->
+            n.Right >= 0 && exprReturnsBinding arenas rev (baseId + n.Right) targetBindG (depth + 1)
+        | NodeKind.ExprTuple | NodeKind.ExprList | NodeKind.ExprArray | NodeKind.ExprRecord | NodeKind.ExprAnonRecd ->
             let mutable hit = false
             for i = 0 to n.Right - 1 do
                 let el = a.Extra.[n.Left + i]
@@ -201,28 +248,36 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
         let frac = revWs.Fractional
         let obligations = revWs.Obligations
 
-        // Fast optionality pre-scan: zero allocation if no `use`, `and!`, CE, or lane-attributed binding exists.
-        let mutable needsFracPass = false
-        let mutable i = 0
-        while i < sn && not needsFracPass do
-            let k = nk.[i]
-            if k = NodeKind.ExprAndBang || k = NodeKind.ExprCompExpr || k = NodeKind.ExprLetBang then
-                needsFracPass <- true
-            elif k = NodeKind.ExprLetOrUse then
-                let f = int nf.[i]
-                let flags = byte ((arenas.[f].Nodes.[so.[i]].Header >>> 8) &&& 0xFF)
+        // AVX2 vectorized fast optionality pre-scan: zero allocation if no `use`, `and!`, CE, or lane-attributed binding exists.
+        ws.EnsurePassScratch(sn)
+        let simdIdx = ws.SimdScratch
+        let mutable needsFracPass =
+            SimdScan.anyKind4 nk sn NodeKind.ExprAndBang NodeKind.ExprCompExpr NodeKind.ExprLetBang NodeKind.ExprAndBang
+        if not needsFracPass then
+            let letCnt = SimdScan.collectKind nk sn NodeKind.ExprLetOrUse simdIdx
+            let mutable li = 0
+            while li < letCnt && not needsFracPass do
+                let g = simdIdx.[li]
+                let f = int nf.[g]
+                let flags = byte ((arenas.[f].Nodes.[so.[g]].Header >>> 8) &&& 0xFF)
                 if (flags &&& 2uy) <> 0uy then needsFracPass <- true
-            elif k = NodeKind.Binding then
-                if hasDeclAttr arenas rev i "InetLane"B || hasDeclAttr arenas rev i "TensorLane"B then
+                li <- li + 1
+        if not needsFracPass then
+            let bindCnt = SimdScan.collectKind nk sn NodeKind.Binding simdIdx
+            let mutable bi = 0
+            while bi < bindCnt && not needsFracPass do
+                let g = simdIdx.[bi]
+                if hasDeclAttr arenas rev g "InetLane"B || hasDeclAttr arenas rev g "TensorLane"B then
                     needsFracPass <- true
-            i <- i + 1
+                bi <- bi + 1
 
         if not needsFracPass then
             frac.Reset()
         else
             frac.Reset()
             frac.Prepare(sn)
-            let diagReported = Array.zeroCreate<bool> sn
+            let diagReported = ws.PassBool0
+            Array.Clear(diagReported, 0, sn)
             let reportDiag (g: int) (code: int) =
                 if g >= 0 && g < sn && not diagReported.[g] then
                     diagReported.[g] <- true
@@ -231,53 +286,60 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
             // ----------------------------------------------------------------
             // 1. Identify all owned `use` / `use!` resource bindings (share = 1/1)
             // ----------------------------------------------------------------
-            let isUseResource = Array.zeroCreate<bool> sn
-            let canonUseBind = Array.create sn -1
-            let useOwnerLetNode = Array.create sn -1
-            let useResources = ResizeArray<int>(8)
+            let isUseResource = ws.PassBool1
+            Array.Clear(isUseResource, 0, sn)
+            let canonUseBind = ws.PassInt0
+            Array.Fill(canonUseBind, -1, 0, sn)
+            let useOwnerLetNode = ws.PassInt1
+            Array.Fill(useOwnerLetNode, -1, 0, sn)
+            let useResources = ws.PassList0
+            useResources.Clear()
 
-            for g = 0 to sn - 1 do
-                let k = nk.[g]
-                if k = NodeKind.ExprLetOrUse || k = NodeKind.ExprLetBang then
-                    let f = int nf.[g]
-                    let a = arenas.[f]
-                    let n = a.Nodes.[so.[g]]
-                    let flags = byte ((n.Header >>> 8) &&& 0xFF)
-                    let isUse = (flags &&& 2uy) <> 0uy
-                    if isUse && n.Right >= 2 then
-                        let baseId = rev.FileNodeBases.[f]
-                        let bindCount = n.Right - 1
-                        for bi = 0 to bindCount - 1 do
-                            let rawB = a.Extra.[n.Left + bi]
-                            let actualB =
-                                if rawB >= 0 && rawB < a.NodeCount && byte (a.Nodes.[rawB].Header &&& 0xFF) = NodeKind.ExprAndBang then
-                                    a.Nodes.[rawB].Left
-                                else rawB
-                            if actualB >= 0 && actualB < a.NodeCount then
-                                let bindG = baseId + actualB
-                                if bindG >= 0 && bindG < sn && not isUseResource.[bindG] then
-                                    isUseResource.[bindG] <- true
-                                    canonUseBind.[bindG] <- bindG
-                                    useOwnerLetNode.[bindG] <- g
-                                    useResources.Add(bindG)
-                                    frac.SetShare(bindG, 1u, 1u, bindG)
-                                    // Also map head pattern node (PatNamed/PatLongIdent) -> canonical bindG
-                                    let bn = a.Nodes.[actualB]
-                                    if byte (bn.Header &&& 0xFF) = NodeKind.Binding && bn.Right >= 1 then
-                                        let hpL = a.Extra.[bn.Left]
-                                        if hpL >= 0 && hpL < a.NodeCount then
-                                            let hpG = baseId + hpL
-                                            if hpG >= 0 && hpG < sn then
-                                                isUseResource.[hpG] <- true
-                                                canonUseBind.[hpG] <- bindG
+            let letOrBangCnt = SimdScan.collectKind2 nk sn NodeKind.ExprLetOrUse NodeKind.ExprLetBang simdIdx
+            for lbi = 0 to letOrBangCnt - 1 do
+                let g = simdIdx.[lbi]
+                let f = int nf.[g]
+                let a = arenas.[f]
+                let n = a.Nodes.[so.[g]]
+                let flags = byte ((n.Header >>> 8) &&& 0xFF)
+                let isUse = (flags &&& 2uy) <> 0uy
+                if isUse && n.Right >= 2 then
+                    let baseId = rev.FileNodeBases.[f]
+                    let bindCount = n.Right - 1
+                    for bi = 0 to bindCount - 1 do
+                        let rawB = a.Extra.[n.Left + bi]
+                        let actualB =
+                            if rawB >= 0 && rawB < a.NodeCount && byte (a.Nodes.[rawB].Header &&& 0xFF) = NodeKind.ExprAndBang then
+                                a.Nodes.[rawB].Left
+                            else rawB
+                        if actualB >= 0 && actualB < a.NodeCount then
+                            let bindG = baseId + actualB
+                            if bindG >= 0 && bindG < sn && not isUseResource.[bindG] then
+                                isUseResource.[bindG] <- true
+                                canonUseBind.[bindG] <- bindG
+                                useOwnerLetNode.[bindG] <- g
+                                useResources.Add(bindG)
+                                frac.SetShare(bindG, 1u, 1u, bindG)
+                                // Also map head pattern node (PatNamed/PatLongIdent) -> canonical bindG
+                                let bn = a.Nodes.[actualB]
+                                if byte (bn.Header &&& 0xFF) = NodeKind.Binding && bn.Right >= 1 then
+                                    let hpL = a.Extra.[bn.Left]
+                                    if hpL >= 0 && hpL < a.NodeCount then
+                                        let hpG = baseId + hpL
+                                        if hpG >= 0 && hpG < sn then
+                                            isUseResource.[hpG] <- true
+                                            canonUseBind.[hpG] <- bindG
 
             // ----------------------------------------------------------------
             // 2. Check `let! ... and! ...` fractional splits & joins (`QF_LRA`)
             // ----------------------------------------------------------------
-            let hasFracErrorOnNode = Array.zeroCreate<bool> sn
+            let hasFracErrorOnNode = ws.PassBool2
+            Array.Clear(hasFracErrorOnNode, 0, sn)
 
-            for g = 0 to sn - 1 do
-                if nk.[g] = NodeKind.ExprLetBang then
+            let letBangCnt = SimdScan.collectKind nk sn NodeKind.ExprLetBang simdIdx
+            for lbi = 0 to letBangCnt - 1 do
+                let g = simdIdx.[lbi]
+                if true then
                     let f = int nf.[g]
                     let a = arenas.[f]
                     let n = a.Nodes.[so.[g]]
@@ -438,7 +500,8 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                 let tag = revWs.IntrinsicTag.[x]
                                 let modId = PhgIntrinsicTag.moduleOf tag
                                 let opId = PhgIntrinsicTag.opOf tag
-                                if modId = PhgIntrinsicModule.Mmio then hasImpOrFfi <- true
+                                if modId = PhgIntrinsicModule.Mmio || modId = PhgIntrinsicModule.Actor || modId = PhgIntrinsicModule.Atomic then
+                                    hasImpOrFfi <- true
                                 elif modId = PhgIntrinsicModule.Array && opId = PhgIntrinsicOp.MapOp then
                                     hasDenseTensor <- true
                             let rt = refT.[x]

@@ -138,15 +138,18 @@ let private classifyWord (src: byte[]) (s: int) (len: int) : byte =
     | 5 ->
         match b0 with
         | 'b'B -> if eqBytes src s "begin"B then TokKind.KwBegin else TokKind.Ident
+        | 'c'B -> if eqBytes src s "check"B then TokKind.KwCheck else TokKind.Ident
         | 'e'B -> if eqBytes src s "eager"B then TokKind.KwEager else TokKind.Ident
         | 'f'B -> if eqBytes src s "false"B then TokKind.KwFalse else TokKind.Ident
         | 'm'B -> if eqBytes src s "match"B then TokKind.KwMatch else TokKind.Ident
+        | 'p'B -> if eqBytes src s "prove"B then TokKind.KwProve else TokKind.Ident
         | 'w'B -> if eqBytes src s "while"B then TokKind.KwWhile else TokKind.Ident
         | 'y'B -> if eqBytes src s "yield"B then TokKind.KwYield else TokKind.Ident
         | _ -> TokKind.Ident
     | 6 ->
         match b0 with
         | 'a'B -> if eqBytes src s "assert"B then TokKind.KwAssert else TokKind.Ident
+        | 'e'B -> if eqBytes src s "ensure"B then TokKind.KwEnsure else TokKind.Ident
         | 'i'B -> if eqBytes src s "inline"B then TokKind.KwInline else TokKind.Ident
         | 'm'B ->
             if eqBytes src s "module"B then TokKind.KwModule
@@ -167,13 +170,21 @@ let private classifyWord (src: byte[]) (s: int) (len: int) : byte =
         | 'f'B -> if eqBytes src s "finally"B then TokKind.KwFinally else TokKind.Ident
         | 'm'B -> if eqBytes src s "mutable"B then TokKind.KwMutable else TokKind.Ident
         | 'p'B -> if eqBytes src s "private"B then TokKind.KwPrivate else TokKind.Ident
-        | 'r'B -> if eqBytes src s "return!"B then TokKind.KwReturnBang else TokKind.Ident
+        | 'r'B ->
+            if eqBytes src s "require"B then TokKind.KwRequire
+            elif eqBytes src s "return!"B then TokKind.KwReturnBang
+            else TokKind.Ident
         | _ -> TokKind.Ident
     | 8 ->
         match b0 with
         | 'f'B -> if eqBytes src s "function"B then TokKind.KwFunction else TokKind.Ident
         | 'i'B -> if eqBytes src s "internal"B then TokKind.KwInternal else TokKind.Ident
         | '_'B -> if eqBytes src s "__LINE__"B then TokKind.KeywordString else TokKind.Ident
+        | _ -> TokKind.Ident
+    | 9 ->
+        match b0 with
+        | 'd'B -> if eqBytes src s "decreases"B then TokKind.KwDecreases else TokKind.Ident
+        | 'i'B -> if eqBytes src s "invariant"B then TokKind.KwInvariant else TokKind.Ident
         | _ -> TokKind.Ident
     | 15 ->
         if b0 = '_'B && eqBytes src s "__SOURCE_FILE__"B then TokKind.KeywordString else TokKind.Ident

@@ -170,6 +170,12 @@ module TokKind =
     let [<Literal>] KwYield = 152uy
     let [<Literal>] KwYieldBang = 153uy
     let [<Literal>] KwConstraint = 154uy
+    let [<Literal>] KwRequire = 155uy
+    let [<Literal>] KwEnsure = 156uy
+    let [<Literal>] KwProve = 157uy
+    let [<Literal>] KwCheck = 158uy
+    let [<Literal>] KwInvariant = 159uy
+    let [<Literal>] KwDecreases = 160uy
 
 /// Complete Clef AST Node kinds (fits cleanly in 1 byte: 0..255).
 module NodeKind =
@@ -192,6 +198,8 @@ module NodeKind =
     let [<Literal>] Attribute = 15uy
     let [<Literal>] AttributeList = 16uy
     let [<Literal>] SignatureDecl = 17uy
+    let [<Literal>] RequireDecl = 18uy
+    let [<Literal>] ProveDecl = 19uy
 
     // Type Defn Reprs & Members (20..39)
     let [<Literal>] ReprNone = 20uy
@@ -338,6 +346,14 @@ module NodeKind =
     let [<Literal>] SigNestedModule = 175uy
     let [<Literal>] SigException = 176uy
     let [<Literal>] SigModuleAbbrev = 177uy
+
+    // Erasable Contracts (RFC 0004, 180..189)
+    let [<Literal>] ExprRequire = 180uy
+    let [<Literal>] ExprEnsure = 181uy
+    let [<Literal>] ExprProve = 182uy
+    let [<Literal>] ExprCheck = 183uy
+    let [<Literal>] ExprInvariant = 184uy
+    let [<Literal>] ExprDecreases = 185uy
 
 /// Binary operator precedence table (1..10; 0 = not an infix binary operator).
 /// Directly extracted from proved ClefArenaPlan.tok_prec_level and ClefArenaPlan.clef_tier_assocs.

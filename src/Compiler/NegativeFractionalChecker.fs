@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.Runtime.CompilerServices
 open ClefArena.SyntaxKinds
 open Fidelity.PHG.PhgTypeStore
+open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgBehavioralStores
 open Fidelity.PHG.PhgRevision
@@ -179,16 +180,61 @@ let rec private countLinearUsesInExpr (arenas: ParseArena[]) (rev: PhgRevision) 
         | NodeKind.ExprParen | NodeKind.ExprTyped | NodeKind.ExprPrefix | NodeKind.ExprDo | NodeKind.ExprDoBang | NodeKind.ExprAssert | NodeKind.ExprLazy | NodeKind.ExprEager | NodeKind.ExprYieldOrReturn | NodeKind.ExprYieldOrReturnFrom ->
             let cG = if n.Left >= 0 && n.Left < a.NodeCount then baseId + n.Left else -1
             countLinearUsesInExpr arenas rev cG targetBindG (depth + 1)
-        | NodeKind.ExprApp | NodeKind.ExprInfix | NodeKind.ExprSeq | NodeKind.ExprSet | NodeKind.ExprIndexGet | NodeKind.ExprWhile | NodeKind.ExprCompExpr ->
+        | NodeKind.ExprSeq ->
+            let lG = if n.Left >= 0 && n.Left < a.NodeCount then baseId + n.Left else -1
+            let rG = if n.Right >= 0 && n.Right < a.NodeCount then baseId + n.Right else -1
+            // `check P else errExpr; rest` branches between `errExpr` and `rest`!
+            if lG >= 0 && lG < rev.SyntaxNodeCount && rev.NodeKind.[lG] = NodeKind.ExprCheck then
+                let chkN = a.Nodes.[n.Left]
+                let pG = if chkN.Left >= 0 && chkN.Left < a.NodeCount then baseId + chkN.Left else -1
+                let eG = if chkN.Right >= 0 && chkN.Right < a.NodeCount then baseId + chkN.Right else -1
+                let struct (pMin, pMax) = countLinearUsesInExpr arenas rev pG targetBindG (depth + 1)
+                let struct (rMin, rMax) = countLinearUsesInExpr arenas rev rG targetBindG (depth + 1)
+                if eG >= 0 then
+                    let struct (eMin, eMax) = countLinearUsesInExpr arenas rev eG targetBindG (depth + 1)
+                    struct (pMin + min eMin rMin, pMax + max eMax rMax)
+                else
+                    struct (pMin + rMin, pMax + rMax)
+            else
+                let struct (lMin, lMax) = countLinearUsesInExpr arenas rev lG targetBindG (depth + 1)
+                let struct (rMin, rMax) = countLinearUsesInExpr arenas rev rG targetBindG (depth + 1)
+                struct (lMin + rMin, lMax + rMax)
+        | NodeKind.ExprWhile | NodeKind.ExprWhileBang ->
+            // Loop body executes 0..N times: any linear use inside body violates linearity (min=0, max>=2)!
+            let cG = if n.Left >= 0 && n.Left < a.NodeCount then baseId + n.Left else -1
+            let bG = if n.Right >= 0 && n.Right < a.NodeCount then baseId + n.Right else -1
+            let struct (cMin, cMax) = countLinearUsesInExpr arenas rev cG targetBindG (depth + 1)
+            let struct (_, bMax) = countLinearUsesInExpr arenas rev bG targetBindG (depth + 1)
+            let effBMax = if bMax > 0 then max 2 bMax else 0
+            struct (cMin, cMax + effBMax)
+        | NodeKind.ExprFor ->
+            let sG = if n.Right >= 2 && a.Extra.[n.Left + 1] >= 0 then baseId + a.Extra.[n.Left + 1] else -1
+            let eG = if n.Right >= 3 && a.Extra.[n.Left + 2] >= 0 then baseId + a.Extra.[n.Left + 2] else -1
+            let bG = if n.Right >= 4 && a.Extra.[n.Left + 3] >= 0 then baseId + a.Extra.[n.Left + 3] else -1
+            let struct (sMin, sMax) = countLinearUsesInExpr arenas rev sG targetBindG (depth + 1)
+            let struct (eMin, eMax) = countLinearUsesInExpr arenas rev eG targetBindG (depth + 1)
+            let struct (_, bMax) = countLinearUsesInExpr arenas rev bG targetBindG (depth + 1)
+            let effBMax = if bMax > 0 then max 2 bMax else 0
+            struct (sMin + eMin, sMax + eMax + effBMax)
+        | NodeKind.ExprForEach ->
+            let sG = if n.Right >= 2 && a.Extra.[n.Left + 1] >= 0 then baseId + a.Extra.[n.Left + 1] else -1
+            let bG = if n.Right >= 3 && a.Extra.[n.Left + 2] >= 0 then baseId + a.Extra.[n.Left + 2] else -1
+            let struct (sMin, sMax) = countLinearUsesInExpr arenas rev sG targetBindG (depth + 1)
+            let struct (_, bMax) = countLinearUsesInExpr arenas rev bG targetBindG (depth + 1)
+            let effBMax = if bMax > 0 then max 2 bMax else 0
+            struct (sMin, sMax + effBMax)
+        | NodeKind.ExprApp | NodeKind.ExprInfix | NodeKind.ExprSet | NodeKind.ExprLongIdentSet | NodeKind.ExprDotSet | NodeKind.ExprIndexSet | NodeKind.ExprIndexGet | NodeKind.ExprCompExpr | NodeKind.ExprRecordField | NodeKind.ExprCheck ->
             let lG = if n.Left >= 0 && n.Left < a.NodeCount then baseId + n.Left else -1
             let rG = if n.Right >= 0 && n.Right < a.NodeCount then baseId + n.Right else -1
             let struct (lMin, lMax) = countLinearUsesInExpr arenas rev lG targetBindG (depth + 1)
             let struct (rMin, rMax) = countLinearUsesInExpr arenas rev rG targetBindG (depth + 1)
             struct (lMin + rMin, lMax + rMax)
         | NodeKind.ExprLambda ->
-            let rG = if n.Right >= 0 && n.Right < a.NodeCount then baseId + n.Right else -1
-            countLinearUsesInExpr arenas rev rG targetBindG (depth + 1)
-        | NodeKind.ExprTuple | NodeKind.ExprArray | NodeKind.ExprList | NodeKind.ExprLetOrUse | NodeKind.ExprLetBang ->
+            // ExprLambda is LayoutSlice: body is Extra[Left + Right - 1]; a closure can execute 0..N times!
+            let bG = if n.Right >= 1 && a.Extra.[n.Left + n.Right - 1] >= 0 then baseId + a.Extra.[n.Left + n.Right - 1] else -1
+            let struct (_, bMax) = countLinearUsesInExpr arenas rev bG targetBindG (depth + 1)
+            if bMax > 0 then struct (0, max 2 bMax) else struct (0, 0)
+        | NodeKind.ExprTuple | NodeKind.ExprArray | NodeKind.ExprList | NodeKind.ExprRecord | NodeKind.ExprAnonRecd | NodeKind.ExprLetOrUse | NodeKind.ExprLetBang ->
             let mutable sMin = 0
             let mutable sMax = 0
             for i = 0 to n.Right - 1 do
@@ -260,21 +306,17 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
         let frac = revWs.Fractional
         let obligations = revWs.Obligations
 
-        // Zero-cost optionality pre-scan (`spec/negative-and-fractional-types.md` §1.1)
-        let mutable hasAnyDual = false
-        let mutable i = 0
-        while i < sn && not hasAnyDual do
-            let modId = PhgIntrinsicTag.moduleOf revWs.IntrinsicTag.[i]
-            if modId = PhgIntrinsicModule.Neg || modId = PhgIntrinsicModule.Frac then
-                hasAnyDual <- true
-            elif nodeTy.[i] >= 0 && nodeTy.[i] < ts.Count && isDirectDualType ts nodeTy.[i] then
-                hasAnyDual <- true
-            i <- i + 1
+        // AVX2 vectorized zero-cost optionality pre-scan (`spec/negative-and-fractional-types.md` §1.1)
+        let hasAnyDual =
+            SimdScan.anyIntrinsicMod2 revWs.IntrinsicTag sn PhgIntrinsicModule.Neg PhgIntrinsicModule.Frac ||
+            SimdScan.anyKind4 ts.Kinds ts.Count PhgTypeKind.Neg PhgTypeKind.Frac PhgTypeKind.Neg PhgTypeKind.Frac
 
         if not hasAnyDual then ()
         else
             if not frac.IsPrepared then frac.Prepare(sn)
-            let diagReported = Array.zeroCreate<bool> sn
+            ws.EnsurePassScratch(sn)
+            let diagReported = ws.PassBool0
+            Array.Clear(diagReported, 0, sn)
             let reportDiag (g: int) (code: int) =
                 if g >= 0 && g < sn && not diagReported.[g] then
                     diagReported.[g] <- true

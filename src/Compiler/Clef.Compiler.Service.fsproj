@@ -23,6 +23,7 @@
     <Compile Include="AccessAndRegionChecker.fs" />
     <Compile Include="FractionalAndLaneChecker.fs" />
     <Compile Include="NegativeFractionalChecker.fs" />
+    <Compile Include="ContractChecker.fs" />
     <Compile Include="BoundaryChecker.fs" />
     <Compile Include="ReactiveLowering.fs" />
     <Compile Include="PlatformPredicates.fs" />

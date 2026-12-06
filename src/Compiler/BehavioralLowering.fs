@@ -641,7 +641,19 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
             let mutable provedNonZero = false
             if operandG >= 0 && operandG < sn then
                 let targetDefG = revWs.RefTarget.[operandG]
-                if targetDefG >= 0 then
+                // Soundness guard: NEVER blindly refine a `mutable` binding from an enclosing guard across potential reassignments!
+                let isMutableDef =
+                    let checkBind (bg: int) =
+                        if bg >= 0 && bg < sn && revWs.NodeKind.[bg] = NodeKind.Binding then
+                            let df = int revWs.NodeFile.[bg]
+                            let dn = arenas.[df].Nodes.[revWs.SyntaxOrigin.[bg]]
+                            (byte ((dn.Header >>> 8) &&& 0xFF) &&& 2uy) <> 0uy
+                        else false
+                    if checkBind targetDefG then true
+                    elif targetDefG >= 0 && targetDefG < sn && revWs.NodeKind.[targetDefG] = NodeKind.PatNamed then
+                        checkBind revWs.Parent.[targetDefG]
+                    else false
+                if targetDefG >= 0 && not isMutableDef then
                     let rec applyCondFact (condG: int) (negated: bool) (depth: int) =
                         if depth < 6 && condG >= 0 && condG < sn then
                             let cf = int revWs.NodeFile.[condG]
@@ -651,6 +663,13 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
                             match revWs.NodeKind.[condG] with
                             | NodeKind.ExprParen ->
                                 if cn.Left >= 0 && cn.Left < ca.NodeCount then applyCondFact (cBase + cn.Left) negated (depth + 1)
+                            | NodeKind.ExprApp when cn.Left >= 0 && cn.Right >= 0 && cn.Left < ca.NodeCount && cn.Right < ca.NodeCount ->
+                                let fnN = ca.Nodes.[cn.Left]
+                                if byte (fnN.Header &&& 0xFF) = NodeKind.ExprIdent then
+                                    let tok = ca.Tokens.[fnN.Token]
+                                    let sp = ReadOnlySpan<byte>(ca.Source, tok.Start, tok.Length)
+                                    if sp.Length = 3 && sp.[0] = 'n'B && sp.[1] = 'o'B && sp.[2] = 't'B then
+                                        applyCondFact (cBase + cn.Right) (not negated) (depth + 1)
                             | NodeKind.ExprInfix when cn.Left >= 0 && cn.Right >= 0 ->
                                 let tok = ca.Tokens.[cn.Token]
                                 let opSp = ReadOnlySpan<byte>(ca.Source, tok.Start, tok.Length)
@@ -740,6 +759,17 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
                                     applyCondFact (pBase + pn.Left) false 0
                                 elif opSp.Length = 2 && opSp.[0] = '|'B && opSp.[1] = '|'B then
                                     applyCondFact (pBase + pn.Left) true 0
+                        elif pk = NodeKind.ExprSeq then
+                            let pf = int revWs.NodeFile.[cur]
+                            let pa = arenas.[pf]
+                            let pBase = rev.FileNodeBases.[pf]
+                            let pn = pa.Nodes.[revWs.SyntaxOrigin.[cur]]
+                            if pn.Left >= 0 && pn.Right >= 0 && child = pBase + pn.Right then
+                                let lhsG = pBase + pn.Left
+                                let lk = revWs.NodeKind.[lhsG]
+                                if lk = NodeKind.ExprRequire || lk = NodeKind.ExprCheck || lk = NodeKind.ExprProve || lk = NodeKind.ExprInvariant then
+                                    let predLoc = pa.Nodes.[pn.Left].Left
+                                    if predLoc >= 0 then applyCondFact (pBase + predLoc) false 0
                         child <- cur
                         cur <- revWs.Parent.[cur]
                         hops <- hops + 1
@@ -858,6 +888,9 @@ let lowerBehavioral (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: Pl
 
         // 5f'''''. Stage 2: Compact-closed `Neg<'A>` & value-indexed `Frac<'A>` linearity, snake cancellation & rounding guard
         NegativeFractionalChecker.check ws arenas rev
+
+        // 5f''''''. RFC 0004: Erasable contracts, check elision, loop invariants, decreases, lemmas, collection propagation & signature subtyping (`CCS8480`-`CCS8487`, `CCS8460`)
+        ContractChecker.check ws arenas rev
 
         // 5g. Proved 4-state lifetime/invalidation typestate checker & Tier-1/2 C ABI width coverage
         BoundaryChecker.check ws arenas platform rev refineFromEnclosingGuards

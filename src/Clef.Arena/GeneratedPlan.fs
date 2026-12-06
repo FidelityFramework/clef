@@ -96,7 +96,7 @@ let precTable : byte[] = [|
 /// Proved 256-entry NodeKind child layout table (ClefArenaPlan.node_child_layout: 0=None, 1=Left, 2=Right, 3=Both, 4=Slice, 5=SliceFrom1, 6=Custom).
 let childLayoutTable : byte[] = [|
     4uy; 4uy; 4uy; 0uy; 4uy; 4uy; 1uy; 4uy; 4uy; 4uy; 3uy; 3uy; 1uy; 0uy; 6uy; 3uy; 
-    4uy; 0uy; 0uy; 0uy; 0uy; 1uy; 4uy; 4uy; 4uy; 4uy; 3uy; 3uy; 3uy; 1uy; 1uy; 4uy; 
+    4uy; 0uy; 4uy; 4uy; 0uy; 1uy; 4uy; 4uy; 4uy; 4uy; 3uy; 3uy; 3uy; 1uy; 1uy; 4uy; 
     3uy; 3uy; 3uy; 1uy; 1uy; 3uy; 0uy; 1uy; 0uy; 0uy; 0uy; 1uy; 3uy; 3uy; 1uy; 4uy; 
     4uy; 3uy; 4uy; 3uy; 4uy; 4uy; 1uy; 3uy; 4uy; 3uy; 4uy; 4uy; 4uy; 3uy; 3uy; 3uy; 
     5uy; 4uy; 3uy; 3uy; 3uy; 1uy; 3uy; 3uy; 3uy; 3uy; 3uy; 3uy; 1uy; 4uy; 3uy; 4uy; 
@@ -106,7 +106,7 @@ let childLayoutTable : byte[] = [|
     1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 4uy; 0uy; 3uy; 
     4uy; 1uy; 6uy; 0uy; 0uy; 4uy; 3uy; 3uy; 1uy; 4uy; 1uy; 1uy; 0uy; 0uy; 1uy; 3uy; 
     3uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 4uy; 4uy; 1uy; 4uy; 0uy; 4uy; 
-    1uy; 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
+    1uy; 1uy; 0uy; 0uy; 1uy; 1uy; 1uy; 3uy; 1uy; 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
     0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
     0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
     0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
@@ -116,7 +116,7 @@ let childLayoutTable : byte[] = [|
 /// Proved 256-entry Fidelity.PHG scope boundary table (ClefArenaPlan.node_is_scope).
 let isScopeKindTable : byte[] = [|
     1uy; 1uy; 1uy; 0uy; 0uy; 1uy; 0uy; 0uy; 0uy; 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
-    0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
+    0uy; 0uy; 1uy; 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
     0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
     1uy; 0uy; 1uy; 1uy; 1uy; 1uy; 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 1uy; 
     1uy; 1uy; 1uy; 1uy; 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 
@@ -136,67 +136,51 @@ let isScopeKindTable : byte[] = [|
 /// Reserved identifiers exported from theories/LocatedBinding.v.
 let reservedWords : string[] = [|
     "_"
-    "abstract"
     "and"
     "as"
     "assert"
-    "base"
     "begin"
-    "class"
-    "const"
-    "default"
-    "delegate"
+    "check"
+    "decreases"
     "do"
-    "done"
-    "downcast"
-    "downto"
+    "eager"
     "elif"
     "else"
     "end"
-    "exception"
-    "extern"
+    "ensure"
     "false"
-    "finally"
     "for"
     "fun"
     "function"
-    "global"
     "if"
     "in"
-    "inherit"
     "inline"
-    "interface"
     "internal"
+    "invariant"
     "lazy"
     "let"
     "match"
     "member"
     "module"
     "mutable"
-    "namespace"
-    "new"
     "not"
-    "null"
     "of"
     "open"
     "or"
-    "override"
     "private"
+    "prove"
     "public"
     "rec"
+    "require"
     "return"
-    "sig"
     "static"
     "struct"
     "then"
     "to"
     "true"
-    "try"
     "type"
-    "upcast"
     "use"
     "val"
-    "void"
     "when"
     "while"
     "with"
@@ -208,29 +192,11 @@ let reservedWords : string[] = [|
     "lxor"
     "asr"
     "mod"
-    "atomic"
     "break"
-    "checked"
-    "component"
-    "constraint"
-    "constructor"
     "continue"
-    "eager"
-    "event"
-    "external"
-    "fixed"
-    "functor"
-    "include"
-    "method"
-    "mixin"
-    "object"
-    "parallel"
-    "process"
-    "protected"
-    "pure"
-    "sealed"
+    "finally"
     "tailcall"
-    "trait"
-    "virtual"
-    "volatile"
+    "try"
+    "exception"
+    "null"
 |]

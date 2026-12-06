@@ -311,7 +311,7 @@ Qed.
 Definition node_child_layout (nk : nat) : nat :=
   match nk with
   (* LayoutSlice (4): Extra[Left .. Left + Right) are child NodeIds *)
-  | 0 | 1 | 2 | 4 | 5 | 7 | 8 | 9 | 16
+  | 0 | 1 | 2 | 4 | 5 | 7 | 8 | 9 | 16 | 18 | 19
   | 22 | 23 | 24 | 25 | 31
   | 47 | 48 | 50 | 52 | 53 | 56 | 58 | 59 | 60 | 65 | 77 | 79 | 95 | 99
   | 116 | 121 | 122 | 123
@@ -324,13 +324,15 @@ Definition node_child_layout (nk : nat) : nat :=
   | 44 | 45 | 49 | 51 | 55 | 57 | 61 | 62 | 63 | 66 | 67 | 68
   | 70 | 71 | 72 | 73 | 74 | 75 | 78 | 88 | 89 | 92 | 100 | 101
   | 115 | 117 | 118 | 119 | 120 | 124 | 125
-  | 143 | 150 | 151 | 159 | 160 => 3
+  | 143 | 150 | 151 | 159 | 160
+  | 183 => 3
   (* LayoutLeft (1): Left is direct child NodeId *)
   | 6 | 12 | 21 | 29 | 30 | 35 | 36 | 39
   | 43 | 46 | 54 | 69 | 76 | 80 | 81 | 82 | 83 | 84 | 85 | 86 | 87
   | 90 | 91 | 93 | 97 | 102
   | 114 | 128 | 145 | 152 | 154 | 155 | 158
-  | 172 | 176 | 177 => 1
+  | 172 | 176 | 177
+  | 180 | 181 | 182 | 184 | 185 => 1
   (* LayoutRight (2): ExprConstMeasure *)
   | 105 => 2
   (* LayoutCustom (6): flag-dispatched ValDecl, PatLongIdent, PatConst, TypeParen *)
@@ -343,13 +345,13 @@ Theorem node_child_layout_in_bounds nk :
   node_child_layout nk <= 6.
 Proof.
   unfold node_child_layout.
-  do 180 (destruct nk as [|nk]; [lia|]).
+  do 190 (destruct nk as [|nk]; [lia|]).
   lia.
 Qed.
 
 Definition node_is_scope (nk : nat) : bool :=
   match nk with
-  | 0 | 1 | 2 | 5 | 9
+  | 0 | 1 | 2 | 5 | 9 | 18 | 19
   | 48 | 50 | 51 | 52 | 53 | 54 | 63 | 64 | 65 | 66 | 67 | 68
   | 99 | 100 | 101
   | 170 | 171 | 175 => true

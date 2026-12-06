@@ -1389,7 +1389,8 @@ let private clefKeywords : string[] =
        "open"; "signature"; "val"; "do"; "for"; "to"
        "while"; "mutable"; "of"; "and"; "as"; "when"; "true"; "false"
        "inline"; "struct"; "private"; "internal"; "public"; "member"; "static"
-       "yield"; "return"; "use"; "lazy"; "eager"; "assert"; "begin"; "end" |]
+       "yield"; "return"; "use"; "lazy"; "eager"; "assert"; "begin"; "end"
+       "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" |]
 
 let private isIdentChar (b: byte) : bool =
     (b >= byte 'a' && b <= byte 'z') ||

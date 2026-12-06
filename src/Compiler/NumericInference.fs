@@ -8,6 +8,7 @@ open ClefArena.ArenaBuilder
 open Fidelity.PHG.GeneratedBoundaryPlan
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgTypeStore
+open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgBehavioralStores
 open Fidelity.PHG.PhgBoundaryStore
@@ -201,37 +202,52 @@ let settle
         let regBits = if platform.IsValid then byte platform.RegisterBits else 64uy
 
         // --------------------------------------------------------------------
-        // 1. Pre-scan function bindings, mutable defs, escaping functions, extern returns & call sites
+        // 1. Pre-scan function bindings, mutable defs, escaping functions, extern returns & call sites (AVX2 SimdScan + Pooled!)
         // --------------------------------------------------------------------
-        let fnParamStart = Array.zeroCreate<int> sn
-        let fnParamCount = Array.zeroCreate<int> sn
-        let fnBodyNode = Array.create sn -1
-        let fnParams = ResizeArray<int>(128)
-        let isMutableDef = Array.zeroCreate<bool> sn
-        let isUnboundedDef = Array.zeroCreate<bool> sn
-        let isEscapingFn = Array.zeroCreate<bool> sn
-        let fnCallCount = Array.zeroCreate<int> sn
-        let fnIsExtern = Array.zeroCreate<bool> sn
-        let mutAssignCount = Array.zeroCreate<int> sn
+        let ufInitCap = sn + 256
+        ws.EnsurePassScratch(ufInitCap)
+        let simdIdx = ws.SimdScratch
+        let fnParamStart = ws.PassInt0
+        Array.Clear(fnParamStart, 0, sn)
+        let fnParamCount = ws.PassInt1
+        Array.Clear(fnParamCount, 0, sn)
+        let fnBodyNode = ws.PassInt2
+        Array.Fill(fnBodyNode, -1, 0, sn)
+        let fnParams = ws.PassList0
+        fnParams.Clear()
+        let isMutableDef = ws.PassBool0
+        Array.Clear(isMutableDef, 0, sn)
+        let isUnboundedDef = ws.PassBool1
+        Array.Clear(isUnboundedDef, 0, sn)
+        let isEscapingFn = ws.PassBool2
+        Array.Clear(isEscapingFn, 0, sn)
+        let fnCallCount = ws.PassInt3
+        Array.Clear(fnCallCount, 0, sn)
+        let fnIsExtern = ws.PassBool3
+        Array.Clear(fnIsExtern, 0, sn)
+        let mutAssignCount = ws.PassInt4
+        Array.Clear(mutAssignCount, 0, sn)
 
         // Extern binding lookup: BindingNodeG -> ExternId
-        let externByBind = Dictionary<int, int>()
+        let externByBind = ws.PassDictIntInt0
+        externByBind.Clear()
         for ei = 0 to bnd.ExternCount - 1 do
             let bg = bnd.Externs.[ei].BindingNodeG
             if bg >= 0 && bg < sn then
                 externByBind.[bg] <- ei
                 fnIsExtern.[bg] <- true
 
-        // Collect function definitions (`Binding` and callable `ValDecl` externs) & mutable bindings
-        for g = 0 to sn - 1 do
+        // Pass 1a (AVX2 SimdScan): Collect function definitions (`Binding` and callable `ValDecl` externs) & mutable bindings
+        let bindValCnt = SimdScan.collectKind2 nk sn NodeKind.Binding NodeKind.ValDecl simdIdx
+        for bvi = 0 to bindValCnt - 1 do
+            let g = simdIdx.[bvi]
+            let f = int nf.[g]
+            let a = &arenas.[f]
+            let bn = a.Nodes.[so.[g]]
             let isCallableVal =
                 nk.[g] = NodeKind.ValDecl &&
-                (let bn0 = arenas.[int nf.[g]].Nodes.[so.[g]]
-                 (byte ((bn0.Header >>> 8) &&& 0xFF) &&& 64uy) <> 0uy && bn0.Right >= 4)
+                (byte ((bn.Header >>> 8) &&& 0xFF) &&& 64uy) <> 0uy && bn.Right >= 4
             if nk.[g] = NodeKind.Binding || isCallableVal then
-                let f = int nf.[g]
-                let a = arenas.[f]
-                let bn = a.Nodes.[so.[g]]
                 let isMut = (not isCallableVal) && (byte ((bn.Header >>> 8) &&& 0xFF) &&& 2uy) <> 0uy
                 if isMut then isMutableDef.[g] <- true
                 if bn.Right >= 2 then
@@ -260,20 +276,22 @@ let settle
                                 let hTok = a.Nodes.[hLoc].Token
                                 if hTok >= 0 && hTok < a.TokenCount && spanEq (a.TokenSpan(hTok)) "main" then
                                     isEscapingFn.[g] <- true
-            elif nk.[g] = NodeKind.ExprSet || nk.[g] = NodeKind.ExprLongIdentSet then
-                let f = int nf.[g]
-                let a = arenas.[f]
-                let n = a.Nodes.[so.[g]]
+
+        // Pass 1b (AVX2 SimdScan): Mutable assignments & address-of
+        let mutOpCnt = SimdScan.collectKind3 nk sn NodeKind.ExprSet NodeKind.ExprLongIdentSet NodeKind.ExprAddressOf simdIdx
+        for moi = 0 to mutOpCnt - 1 do
+            let g = simdIdx.[moi]
+            let f = int nf.[g]
+            let a = &arenas.[f]
+            let n = a.Nodes.[so.[g]]
+            if nk.[g] = NodeKind.ExprSet || nk.[g] = NodeKind.ExprLongIdentSet then
                 if n.Left >= 0 && n.Left < a.NodeCount then
                     let lhsG = rev.FileNodeBases.[f] + n.Left
                     let defG = if lhsG >= 0 && lhsG < sn then refT.[lhsG] else -1
                     if defG >= 0 && defG < sn then
                         isMutableDef.[defG] <- true
                         mutAssignCount.[defG] <- mutAssignCount.[defG] + 1
-            elif nk.[g] = NodeKind.ExprAddressOf then
-                let f = int nf.[g]
-                let a = arenas.[f]
-                let n = a.Nodes.[so.[g]]
+            else
                 if n.Left >= 0 && n.Left < a.NodeCount then
                     let innerG = rev.FileNodeBases.[f] + n.Left
                     let defG = if innerG >= 0 && innerG < sn then refT.[innerG] else -1
@@ -284,31 +302,34 @@ let settle
                         if pDef >= 0 && pDef < sn && nk.[pDef] = NodeKind.Binding then
                             isMutableDef.[pDef] <- true
                             isUnboundedDef.[pDef] <- true
-            elif nk.[g] = NodeKind.ExprLongIdent || nk.[g] = NodeKind.ExprIdent then
-                let defG = refT.[g]
-                if defG >= 0 && defG < sn && fnParamCount.[defG] > 0 then
-                    // Count applied args along parent ExprApp spine
-                    let mutable cur = g
-                    let mutable applied = 0
-                    let mutable p = par.[cur]
-                    while p >= 0 && p < sn && nk.[p] = NodeKind.ExprApp do
-                        let pf = int nf.[p]
-                        let pa = arenas.[pf]
-                        let pn = pa.Nodes.[so.[p]]
-                        if rev.FileNodeBases.[pf] + pn.Left = cur then
-                            applied <- applied + 1
-                            cur <- p
-                            p <- par.[cur]
-                        else p <- -1
-                    if applied = fnParamCount.[defG] then
-                        fnCallCount.[defG] <- fnCallCount.[defG] + 1
-                    else
-                        isEscapingFn.[defG] <- true
+
+        // Pass 1c (AVX2 SimdScan): Direct calls vs escaping function references
+        let idCnt = SimdScan.collectKind2 nk sn NodeKind.ExprLongIdent NodeKind.ExprIdent simdIdx
+        for idi = 0 to idCnt - 1 do
+            let g = simdIdx.[idi]
+            let defG = refT.[g]
+            if defG >= 0 && defG < sn && fnParamCount.[defG] > 0 then
+                let mutable cur = g
+                let mutable applied = 0
+                let mutable p = par.[cur]
+                while p >= 0 && p < sn && nk.[p] = NodeKind.ExprApp do
+                    let pf = int nf.[p]
+                    let pa = &arenas.[pf]
+                    let pn = pa.Nodes.[so.[p]]
+                    if rev.FileNodeBases.[pf] + pn.Left = cur then
+                        applied <- applied + 1
+                        cur <- p
+                        p <- par.[cur]
+                    else p <- -1
+                if applied = fnParamCount.[defG] then
+                    fnCallCount.[defG] <- fnCallCount.[defG] + 1
+                else
+                    isEscapingFn.[defG] <- true
 
         // --------------------------------------------------------------------
         // 2. Helper: decompose direct curried call `f a0 a1 ... a_{k-1}`
         // --------------------------------------------------------------------
-        let callArgBuf = Array.zeroCreate<int> 32
+        let callArgBuf = ws.PassCallArgBuf
         let tryDecomposeApp (appG: int) : struct (bool * int * int) =
             // Only process outermost ExprApp of a curried chain
             let pG = par.[appG]
@@ -370,13 +391,19 @@ let settle
         // 3. Array Element Cell-Range Union-Find (guarantees 100% MLIR MemRef width parity!)
         // --------------------------------------------------------------------
         // Node IDs 0..sn-1 plus synthetic slots for Record fields of type `int array`!
-        let recFieldSlot = Dictionary<string, int>(StringComparer.Ordinal)
-        let mutable ufCap = sn + 128
-        let mutable ufPar = Array.init ufCap id
-        let mutable ufMin = Array.create ufCap 0L
-        let mutable ufMax = Array.create ufCap 0L
-        let mutable ufValid = Array.zeroCreate<bool> ufCap
-        let mutable ufUnknown = Array.zeroCreate<bool> ufCap
+        let recFieldSlot = ws.PassDictStrInt0
+        recFieldSlot.Clear()
+        let mutable ufCap = ufInitCap
+        let mutable ufPar = ws.PassInt5
+        for k = 0 to ufCap - 1 do ufPar.[k] <- k
+        let mutable ufMin = ws.PassLong0
+        Array.Clear(ufMin, 0, ufCap)
+        let mutable ufMax = ws.PassLong1
+        Array.Clear(ufMax, 0, ufCap)
+        let mutable ufValid = ws.PassBool4
+        Array.Clear(ufValid, 0, ufCap)
+        let mutable ufUnknown = ws.PassBool5
+        Array.Clear(ufUnknown, 0, ufCap)
         let mutable nextFieldSlot = sn
 
         let ensureUf (needed: int) =
@@ -385,11 +412,11 @@ let settle
                 while cap <= needed do cap <- cap * 2
                 let growArr (old: 'T[]) (defVal: 'T) =
                     let nxt = Array.create cap defVal
-                    Array.Copy(old, 0, nxt, 0, old.Length)
+                    Array.Copy(old, 0, nxt, 0, ufCap)
                     nxt
-                let oldLen = ufPar.Length
+                let oldCap = ufCap
                 ufPar <- growArr ufPar 0
-                for k = oldLen to cap - 1 do ufPar.[k] <- k
+                for k = oldCap to cap - 1 do ufPar.[k] <- k
                 ufMin <- growArr ufMin 0L
                 ufMax <- growArr ufMax 0L
                 ufValid <- growArr ufValid false
@@ -452,268 +479,271 @@ let settle
                 true
             else false
 
-        // Build structural array equivalence classes ONCE before fixed-point loop!
-        for g = 0 to sn - 1 do
-            let k = nk.[g]
-            let f = int nf.[g]
-            let a = arenas.[f]
-            let baseId = rev.FileNodeBases.[f]
-            let n = a.Nodes.[so.[g]]
-            if isIntArrayPhgType ts nodeTy.[g] then
+        // Build structural array equivalence classes ONCE before fixed-point loop (AVX2 fast-skip if unit has no Array/View types)!
+        let hasAnyArrayType =
+            SimdScan.anyKind4 ts.Kinds ts.Count PhgTypeKind.Array PhgTypeKind.ByteArray PhgTypeKind.View PhgTypeKind.Array
+        if hasAnyArrayType then
+            for g = 0 to sn - 1 do
+                let k = nk.[g]
+                let f = int nf.[g]
+                let a = &arenas.[f]
+                let baseId = rev.FileNodeBases.[f]
+                let n = a.Nodes.[so.[g]]
+                if isIntArrayPhgType ts nodeTy.[g] then
+                    match k with
+                    | NodeKind.RecordField ->
+                        let pG = par.[g]
+                        if pG >= 0 && pG < sn then
+                            let pTy = safeFindTy ts nodeTy.[pG]
+                            if pTy >= 0 && ts.Kinds.[pTy] = PhgTypeKind.Record then
+                                let fNameTok = n.Header >>> 16
+                                let tok = if fNameTok > 0 && fNameTok < a.TokenCount then fNameTok else n.Token
+                                if tok >= 0 && tok < a.TokenCount then
+                                    let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(tok))
+                                    ufUnion g (getFieldSlot pTy fName)
+                    | NodeKind.Binding when n.Right >= 2 ->
+                        let rhsG = baseId + a.Extra.[n.Left + 1]
+                        if rhsG >= 0 && rhsG < sn && isIntArrayPhgType ts nodeTy.[rhsG] then
+                            ufUnion g rhsG
+                    | NodeKind.ExprIdent ->
+                        let d = refT.[g]
+                        if d >= 0 && d < sn && isIntArrayPhgType ts nodeTy.[d] then ufUnion g d
+                    | NodeKind.ExprLongIdent when n.Right >= 2 ->
+                        // Record field access `r.Field` or module value
+                        let d = refT.[g]
+                        if d >= 0 && d < sn then
+                            let dTy = safeFindTy ts nodeTy.[d]
+                            if dTy >= 0 && ts.Kinds.[dTy] = PhgTypeKind.Record then
+                                let fldTok = a.Extra.[n.Left + n.Right - 1]
+                                if fldTok >= 0 && fldTok < a.TokenCount then
+                                    let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fldTok))
+                                    ufUnion g (getFieldSlot dTy fName)
+                            elif isIntArrayPhgType ts nodeTy.[d] then
+                                ufUnion g d
+                    | NodeKind.ExprDotGet when n.Left >= 0 && n.Left < a.NodeCount && n.Right >= 0 && n.Right < a.TokenCount ->
+                        let recG = baseId + n.Left
+                        let recTy = safeFindTy ts nodeTy.[recG]
+                        if recTy >= 0 && ts.Kinds.[recTy] = PhgTypeKind.Record then
+                            let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(n.Right))
+                            ufUnion g (getFieldSlot recTy fName)
+                    | NodeKind.ExprParen | NodeKind.ExprTyped | NodeKind.ExprEager ->
+                        if n.Left >= 0 && n.Left < a.NodeCount then ufUnion g (baseId + n.Left)
+                    | NodeKind.ExprSeq ->
+                        if n.Right >= 0 && n.Right < a.NodeCount then ufUnion g (baseId + n.Right)
+                    | NodeKind.ExprLetOrUse when n.Right >= 1 ->
+                        let bodyG = baseId + a.Extra.[n.Left + n.Right - 1]
+                        if bodyG >= 0 && bodyG < sn then ufUnion g bodyG
+                    | NodeKind.ExprIf when n.Right >= 2 ->
+                        let tg = baseId + a.Extra.[n.Left + 1]
+                        if tg >= 0 && tg < sn then ufUnion g tg
+                        if n.Right >= 3 then
+                            let eg = baseId + a.Extra.[n.Left + 2]
+                            if eg >= 0 && eg < sn then ufUnion g eg
+                    | NodeKind.ExprMatch when n.Right >= 0 && n.Right < a.NodeCount ->
+                        let cn = a.Nodes.[n.Right]
+                        if byte (cn.Header &&& 0xFF) = NodeKind.ExprMatchClause && byte ((cn.Header >>> 8) &&& 0xFF) = 1uy && cn.Right > 0 then
+                            for ci = 0 to cn.Right - 1 do
+                                let clLoc = a.Extra.[cn.Left + ci]
+                                if clLoc >= 0 && clLoc < a.NodeCount then
+                                    let cl = a.Nodes.[clLoc]
+                                    if cl.Right >= 3 then
+                                        let bodyLoc = a.Extra.[cl.Left + 2]
+                                        if bodyLoc >= 0 && bodyLoc < a.NodeCount then ufUnion g (baseId + bodyLoc)
+                    | NodeKind.ExprApp ->
+                        let struct (okApp, hG, cnt) = tryDecomposeApp g
+                        if okApp then
+                            let mutable handledBuiltin = false
+                            let struct (isQ, qf, mTok, oTok) = tryGetQualOp hG
+                            if isQ then
+                                let qa = arenas.[qf]
+                                let ms = qa.TokenSpan(mTok)
+                                let os = qa.TokenSpan(oTok)
+                                if spanEq ms "String" && spanEq os "toBytes" && cnt = 1 then
+                                    ignore (ufSeedCell g 0L 255L); handledBuiltin <- true
+                                elif spanEq ms "Array" && spanEq os "zeroCreate" && cnt = 1 then
+                                    ignore (ufSeedCell g 0L 0L); handledBuiltin <- true
+                                elif spanEq ms "Array" && (spanEq os "sub" || spanEq os "copy" || spanEq os "rev" || spanEq os "tail" || spanEq os "filter") && cnt >= 1 then
+                                    let srcG = if spanEq os "filter" && cnt = 2 then callArgBuf.[1] else callArgBuf.[0]
+                                    if srcG >= 0 && srcG < sn && isIntArrayPhgType ts nodeTy.[srcG] then ufUnion g srcG
+                                    handledBuiltin <- true
+                                elif spanEq ms "Array" && spanEq os "append" && cnt = 2 then
+                                    if callArgBuf.[0] >= 0 && isIntArrayPhgType ts nodeTy.[callArgBuf.[0]] then ufUnion g callArgBuf.[0]
+                                    if callArgBuf.[1] >= 0 && isIntArrayPhgType ts nodeTy.[callArgBuf.[1]] then ufUnion g callArgBuf.[1]
+                                    handledBuiltin <- true
+                                elif spanEq ms "Array" then
+                                    ignore (ufMarkUnknown g); handledBuiltin <- true
+                                elif (spanEq ms "Arena" && (spanEq os "fromArray" || spanEq os "alloc" || spanEq os "allocAligned"))
+                                     || (spanEq ms "View" && (spanEq os "ofArray" || spanEq os "asReadOnly" || spanEq os "asWriteOnly" || spanEq os "asReadWrite" || spanEq os "slice"))
+                                     || (spanEq ms "ReadOnlyView" && spanEq os "slice") then
+                                    if cnt >= 1 && callArgBuf.[0] >= 0 && callArgBuf.[0] < sn then
+                                        let mutable srcG = callArgBuf.[0]
+                                        if nk.[srcG] = NodeKind.ExprAddressOf then
+                                            let sf = int nf.[srcG]
+                                            let sa = arenas.[sf]
+                                            let snNode = sa.Nodes.[so.[srcG]]
+                                            if snNode.Left >= 0 && snNode.Left < sa.NodeCount then
+                                                srcG <- rev.FileNodeBases.[sf] + snNode.Left
+                                        if srcG >= 0 && srcG < sn && isIntArrayPhgType ts nodeTy.[srcG] then
+                                            ufUnion g srcG
+                                            let d = refT.[srcG]
+                                            if d >= 0 && d < sn && isIntArrayPhgType ts nodeTy.[d] then ufUnion g d
+                                    handledBuiltin <- true
+                            if not handledBuiltin then
+                                let defG = refT.[hG]
+                                if defG >= 0 && defG < sn && fnParamCount.[defG] = cnt && fnBodyNode.[defG] >= 0 then
+                                    ufUnion g defG
+                                    ufUnion g fnBodyNode.[defG]
+                                else
+                                    ignore (ufMarkUnknown g)
+                    | _ -> ()
+
+                // Also connect mutations, record initializers, Array.blit, function calls, and boxing sites!
                 match k with
-                | NodeKind.RecordField ->
-                    let pG = par.[g]
-                    if pG >= 0 && pG < sn then
-                        let pTy = safeFindTy ts nodeTy.[pG]
-                        if pTy >= 0 && ts.Kinds.[pTy] = PhgTypeKind.Record then
-                            let fNameTok = n.Header >>> 16
-                            let tok = if fNameTok > 0 && fNameTok < a.TokenCount then fNameTok else n.Token
-                            if tok >= 0 && tok < a.TokenCount then
-                                let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(tok))
-                                ufUnion g (getFieldSlot pTy fName)
-                | NodeKind.Binding when n.Right >= 2 ->
+                | NodeKind.ExprSet when n.Left >= 0 && n.Right >= 0 ->
+                    let lhsG = baseId + n.Left
+                    let rhsG = baseId + n.Right
+                    if lhsG >= 0 && lhsG < sn && rhsG >= 0 && rhsG < sn && isIntArrayPhgType ts nodeTy.[lhsG] then
+                        let defG = refT.[lhsG]
+                        if defG >= 0 && defG < sn then ufUnion defG rhsG
+                        ufUnion lhsG rhsG
+                | NodeKind.ExprLongIdentSet when n.Left >= 0 && n.Right >= 0 ->
+                    let lhsLoc = n.Left
+                    let rhsG = baseId + n.Right
+                    if rhsG >= 0 && rhsG < sn && isIntArrayPhgType ts nodeTy.[rhsG] && lhsLoc < a.NodeCount then
+                        let ln = a.Nodes.[lhsLoc]
+                        if byte (ln.Header &&& 0xFF) = NodeKind.ExprLongIdent && ln.Right >= 2 then
+                            let d = refT.[baseId + lhsLoc]
+                            if d >= 0 && d < sn then
+                                if isIntArrayPhgType ts nodeTy.[d] then
+                                    ufUnion rhsG d
+                                else
+                                    let dTy = safeFindTy ts nodeTy.[d]
+                                    if dTy >= 0 && ts.Kinds.[dTy] = PhgTypeKind.Record then
+                                        let fldTok = a.Extra.[ln.Left + ln.Right - 1]
+                                        if fldTok >= 0 && fldTok < a.TokenCount then
+                                            let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fldTok))
+                                            ufUnion rhsG (getFieldSlot dTy fName)
+                        elif byte (ln.Header &&& 0xFF) = NodeKind.ExprIdent then
+                            let d = refT.[baseId + lhsLoc]
+                            if d >= 0 && d < sn && isIntArrayPhgType ts nodeTy.[d] then
+                                ufUnion rhsG d
+                | NodeKind.ExprDotSet when n.Left >= 0 && n.Right >= 2 ->
+                    let recG = baseId + a.Extra.[n.Left]
                     let rhsG = baseId + a.Extra.[n.Left + 1]
-                    if rhsG >= 0 && rhsG < sn && isIntArrayPhgType ts nodeTy.[rhsG] then
-                        ufUnion g rhsG
-                | NodeKind.ExprIdent ->
-                    let d = refT.[g]
-                    if d >= 0 && d < sn && isIntArrayPhgType ts nodeTy.[d] then ufUnion g d
-                | NodeKind.ExprLongIdent when n.Right >= 2 ->
-                    // Record field access `r.Field` or module value
-                    let d = refT.[g]
-                    if d >= 0 && d < sn then
-                        let dTy = safeFindTy ts nodeTy.[d]
-                        if dTy >= 0 && ts.Kinds.[dTy] = PhgTypeKind.Record then
-                            let fldTok = a.Extra.[n.Left + n.Right - 1]
-                            if fldTok >= 0 && fldTok < a.TokenCount then
-                                let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fldTok))
-                                ufUnion g (getFieldSlot dTy fName)
-                        elif isIntArrayPhgType ts nodeTy.[d] then
-                            ufUnion g d
-                | NodeKind.ExprDotGet when n.Left >= 0 && n.Left < a.NodeCount && n.Right >= 0 && n.Right < a.TokenCount ->
-                    let recG = baseId + n.Left
-                    let recTy = safeFindTy ts nodeTy.[recG]
+                    let fldTok = n.Token
+                    if recG >= 0 && recG < sn && rhsG >= 0 && rhsG < sn && isIntArrayPhgType ts nodeTy.[rhsG] && fldTok >= 0 && fldTok < a.TokenCount then
+                        let recTy = safeFindTy ts nodeTy.[recG]
+                        if recTy >= 0 && ts.Kinds.[recTy] = PhgTypeKind.Record then
+                            let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fldTok))
+                            ufUnion rhsG (getFieldSlot recTy fName)
+                | NodeKind.ExprRecord when n.Right >= 1 ->
+                    let recTy = safeFindTy ts nodeTy.[g]
                     if recTy >= 0 && ts.Kinds.[recTy] = PhgTypeKind.Record then
-                        let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(n.Right))
-                        ufUnion g (getFieldSlot recTy fName)
-                | NodeKind.ExprParen | NodeKind.ExprTyped | NodeKind.ExprEager ->
-                    if n.Left >= 0 && n.Left < a.NodeCount then ufUnion g (baseId + n.Left)
-                | NodeKind.ExprSeq ->
-                    if n.Right >= 0 && n.Right < a.NodeCount then ufUnion g (baseId + n.Right)
-                | NodeKind.ExprLetOrUse when n.Right >= 1 ->
-                    let bodyG = baseId + a.Extra.[n.Left + n.Right - 1]
-                    if bodyG >= 0 && bodyG < sn then ufUnion g bodyG
-                | NodeKind.ExprIf when n.Right >= 2 ->
-                    let tg = baseId + a.Extra.[n.Left + 1]
-                    if tg >= 0 && tg < sn then ufUnion g tg
-                    if n.Right >= 3 then
-                        let eg = baseId + a.Extra.[n.Left + 2]
-                        if eg >= 0 && eg < sn then ufUnion g eg
-                | NodeKind.ExprMatch when n.Right >= 0 && n.Right < a.NodeCount ->
-                    let cn = a.Nodes.[n.Right]
-                    if byte (cn.Header &&& 0xFF) = NodeKind.ExprMatchClause && byte ((cn.Header >>> 8) &&& 0xFF) = 1uy && cn.Right > 0 then
-                        for ci = 0 to cn.Right - 1 do
-                            let clLoc = a.Extra.[cn.Left + ci]
-                            if clLoc >= 0 && clLoc < a.NodeCount then
-                                let cl = a.Nodes.[clLoc]
-                                if cl.Right >= 3 then
-                                    let bodyLoc = a.Extra.[cl.Left + 2]
-                                    if bodyLoc >= 0 && bodyLoc < a.NodeCount then ufUnion g (baseId + bodyLoc)
+                        let startI = if byte ((n.Header >>> 8) &&& 0xFF) <> 0uy then 1 else 0
+                        for fi = startI to n.Right - 1 do
+                            let fldLoc = a.Extra.[n.Left + fi]
+                            if fldLoc >= 0 && fldLoc < a.NodeCount then
+                                let fn2 = a.Nodes.[fldLoc]
+                                if byte (fn2.Header &&& 0xFF) = NodeKind.ExprRecordField && fn2.Right >= 0 && fn2.Right < a.NodeCount then
+                                    let valG = baseId + fn2.Right
+                                    if isIntArrayPhgType ts nodeTy.[valG] && fn2.Token >= 0 && fn2.Token < a.TokenCount then
+                                        let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fn2.Token))
+                                        ufUnion valG (getFieldSlot recTy fName)
+                | NodeKind.Binding when n.Right >= 2 && fnParamCount.[g] > 0 ->
+                    let bodyG = fnBodyNode.[g]
+                    if bodyG >= 0 && bodyG < sn && isIntArrayPhgType ts nodeTy.[bodyG] then
+                        ufUnion g bodyG
                 | NodeKind.ExprApp ->
                     let struct (okApp, hG, cnt) = tryDecomposeApp g
                     if okApp then
-                        let mutable handledBuiltin = false
+                        let mutable isBlit = false
                         let struct (isQ, qf, mTok, oTok) = tryGetQualOp hG
                         if isQ then
                             let qa = arenas.[qf]
                             let ms = qa.TokenSpan(mTok)
                             let os = qa.TokenSpan(oTok)
-                            if spanEq ms "String" && spanEq os "toBytes" && cnt = 1 then
-                                ignore (ufSeedCell g 0L 255L); handledBuiltin <- true
-                            elif spanEq ms "Array" && spanEq os "zeroCreate" && cnt = 1 then
-                                ignore (ufSeedCell g 0L 0L); handledBuiltin <- true
-                            elif spanEq ms "Array" && (spanEq os "sub" || spanEq os "copy" || spanEq os "rev" || spanEq os "tail" || spanEq os "filter") && cnt >= 1 then
-                                let srcG = if spanEq os "filter" && cnt = 2 then callArgBuf.[1] else callArgBuf.[0]
-                                if srcG >= 0 && srcG < sn && isIntArrayPhgType ts nodeTy.[srcG] then ufUnion g srcG
-                                handledBuiltin <- true
-                            elif spanEq ms "Array" && spanEq os "append" && cnt = 2 then
-                                if callArgBuf.[0] >= 0 && isIntArrayPhgType ts nodeTy.[callArgBuf.[0]] then ufUnion g callArgBuf.[0]
-                                if callArgBuf.[1] >= 0 && isIntArrayPhgType ts nodeTy.[callArgBuf.[1]] then ufUnion g callArgBuf.[1]
-                                handledBuiltin <- true
-                            elif spanEq ms "Array" then
-                                ignore (ufMarkUnknown g); handledBuiltin <- true
-                            elif (spanEq ms "Arena" && (spanEq os "fromArray" || spanEq os "alloc" || spanEq os "allocAligned"))
-                                 || (spanEq ms "View" && (spanEq os "ofArray" || spanEq os "asReadOnly" || spanEq os "asWriteOnly" || spanEq os "asReadWrite" || spanEq os "slice"))
-                                 || (spanEq ms "ReadOnlyView" && spanEq os "slice") then
-                                if cnt >= 1 && callArgBuf.[0] >= 0 && callArgBuf.[0] < sn then
-                                    let mutable srcG = callArgBuf.[0]
-                                    if nk.[srcG] = NodeKind.ExprAddressOf then
-                                        let sf = int nf.[srcG]
-                                        let sa = arenas.[sf]
-                                        let snNode = sa.Nodes.[so.[srcG]]
-                                        if snNode.Left >= 0 && snNode.Left < sa.NodeCount then
-                                            srcG <- rev.FileNodeBases.[sf] + snNode.Left
-                                    if srcG >= 0 && srcG < sn && isIntArrayPhgType ts nodeTy.[srcG] then
-                                        ufUnion g srcG
-                                        let d = refT.[srcG]
-                                        if d >= 0 && d < sn && isIntArrayPhgType ts nodeTy.[d] then ufUnion g d
-                                handledBuiltin <- true
-                        if not handledBuiltin then
+                            if spanEq ms "Array" && spanEq os "blit" && cnt = 5 then
+                                isBlit <- true
+                                let srcG = callArgBuf.[0]
+                                let dstG = callArgBuf.[2]
+                                if srcG >= 0 && dstG >= 0 && isIntArrayPhgType ts nodeTy.[srcG] && isIntArrayPhgType ts nodeTy.[dstG] then
+                                    ufUnion srcG dstG
+                        if not isBlit then
                             let defG = refT.[hG]
-                            if defG >= 0 && defG < sn && fnParamCount.[defG] = cnt && fnBodyNode.[defG] >= 0 then
-                                ufUnion g defG
-                                ufUnion g fnBodyNode.[defG]
-                            else
-                                ignore (ufMarkUnknown g)
+                            if defG >= 0 && defG < sn then
+                                // Direct call (unqualified OR module-qualified!) to Clef or extern function: unify actual & formal `int array` params!
+                                if fnParamCount.[defG] = cnt then
+                                    let pSt = fnParamStart.[defG]
+                                    for pi = 0 to cnt - 1 do
+                                        let pG = fnParams.[pSt + pi]
+                                        let argG = callArgBuf.[pi]
+                                        if pG >= 0 && argG >= 0 && isIntArrayPhgType ts nodeTy.[pG] && isIntArrayPhgType ts nodeTy.[argG] then
+                                            ufUnion argG pG
+                                // Direct call to `[<FidelityExtern>]` with `[<ByRef(...); Abi(...)>]`: seed C ABI element bounds!
+                                match externByBind.TryGetValue(defG) with
+                                | true, extId ->
+                                    let ex = bnd.Externs.[extId]
+                                    for pi = 0 to ex.ParamCount - 1 do
+                                        let bp = bnd.Params.[ex.ParamStart + pi]
+                                        if bp.RoleTag = BoundaryRoleTag.ByRef && bp.ClefParamOrd >= 0 && bp.ClefParamOrd < cnt then
+                                            let argG = callArgBuf.[bp.ClefParamOrd]
+                                            if argG >= 0 && isIntArrayPhgType ts nodeTy.[argG] then
+                                                let struct (isIntC, cLo, cHi) = tryCarrierBounds bp.CarrierTag bp.WidthOrAux
+                                                if isIntC then
+                                                    if bp.AccessTag <> BoundaryAccessTag.ReadOnly then
+                                                        // C writes into this array at declared carrier width
+                                                        ignore (ufSeedCell argG cLo cHi)
+                                                else
+                                                    ignore (ufMarkUnknown argG)
+                                | false, _ -> ()
+                | NodeKind.ExprTuple ->
+                    // Arrays boxed into tuples/options/results stay conservative if they escape through generic containers
+                    for ti = 0 to n.Right - 1 do
+                        let cg = baseId + a.Extra.[n.Left + ti]
+                        if cg >= 0 && cg < sn && isIntArrayPhgType ts nodeTy.[cg] then
+                            ignore (ufMarkUnknown cg)
                 | _ -> ()
 
-            // Also connect mutations, record initializers, Array.blit, function calls, and boxing sites!
-            match k with
-            | NodeKind.ExprSet when n.Left >= 0 && n.Right >= 0 ->
-                let lhsG = baseId + n.Left
-                let rhsG = baseId + n.Right
-                if lhsG >= 0 && lhsG < sn && rhsG >= 0 && rhsG < sn && isIntArrayPhgType ts nodeTy.[lhsG] then
-                    let defG = refT.[lhsG]
-                    if defG >= 0 && defG < sn then ufUnion defG rhsG
-                    ufUnion lhsG rhsG
-            | NodeKind.ExprLongIdentSet when n.Left >= 0 && n.Right >= 0 ->
-                let lhsLoc = n.Left
-                let rhsG = baseId + n.Right
-                if rhsG >= 0 && rhsG < sn && isIntArrayPhgType ts nodeTy.[rhsG] && lhsLoc < a.NodeCount then
-                    let ln = a.Nodes.[lhsLoc]
-                    if byte (ln.Header &&& 0xFF) = NodeKind.ExprLongIdent && ln.Right >= 2 then
-                        let d = refT.[baseId + lhsLoc]
-                        if d >= 0 && d < sn then
-                            if isIntArrayPhgType ts nodeTy.[d] then
-                                ufUnion rhsG d
-                            else
-                                let dTy = safeFindTy ts nodeTy.[d]
-                                if dTy >= 0 && ts.Kinds.[dTy] = PhgTypeKind.Record then
-                                    let fldTok = a.Extra.[ln.Left + ln.Right - 1]
-                                    if fldTok >= 0 && fldTok < a.TokenCount then
-                                        let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fldTok))
-                                        ufUnion rhsG (getFieldSlot dTy fName)
-                    elif byte (ln.Header &&& 0xFF) = NodeKind.ExprIdent then
-                        let d = refT.[baseId + lhsLoc]
-                        if d >= 0 && d < sn && isIntArrayPhgType ts nodeTy.[d] then
-                            ufUnion rhsG d
-            | NodeKind.ExprDotSet when n.Left >= 0 && n.Right >= 2 ->
-                let recG = baseId + a.Extra.[n.Left]
-                let rhsG = baseId + a.Extra.[n.Left + 1]
-                let fldTok = n.Token
-                if recG >= 0 && recG < sn && rhsG >= 0 && rhsG < sn && isIntArrayPhgType ts nodeTy.[rhsG] && fldTok >= 0 && fldTok < a.TokenCount then
-                    let recTy = safeFindTy ts nodeTy.[recG]
-                    if recTy >= 0 && ts.Kinds.[recTy] = PhgTypeKind.Record then
-                        let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fldTok))
-                        ufUnion rhsG (getFieldSlot recTy fName)
-            | NodeKind.ExprRecord when n.Right >= 1 ->
-                let recTy = safeFindTy ts nodeTy.[g]
-                if recTy >= 0 && ts.Kinds.[recTy] = PhgTypeKind.Record then
-                    let startI = if byte ((n.Header >>> 8) &&& 0xFF) <> 0uy then 1 else 0
-                    for fi = startI to n.Right - 1 do
-                        let fldLoc = a.Extra.[n.Left + fi]
-                        if fldLoc >= 0 && fldLoc < a.NodeCount then
-                            let fn2 = a.Nodes.[fldLoc]
-                            if byte (fn2.Header &&& 0xFF) = NodeKind.ExprRecordField && fn2.Right >= 0 && fn2.Right < a.NodeCount then
-                                let valG = baseId + fn2.Right
-                                if isIntArrayPhgType ts nodeTy.[valG] && fn2.Token >= 0 && fn2.Token < a.TokenCount then
-                                    let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fn2.Token))
-                                    ufUnion valG (getFieldSlot recTy fName)
-            | NodeKind.Binding when n.Right >= 2 && fnParamCount.[g] > 0 ->
-                let bodyG = fnBodyNode.[g]
-                if bodyG >= 0 && bodyG < sn && isIntArrayPhgType ts nodeTy.[bodyG] then
-                    ufUnion g bodyG
-            | NodeKind.ExprApp ->
-                let struct (okApp, hG, cnt) = tryDecomposeApp g
-                if okApp then
-                    let mutable isBlit = false
-                    let struct (isQ, qf, mTok, oTok) = tryGetQualOp hG
-                    if isQ then
-                        let qa = arenas.[qf]
-                        let ms = qa.TokenSpan(mTok)
-                        let os = qa.TokenSpan(oTok)
-                        if spanEq ms "Array" && spanEq os "blit" && cnt = 5 then
-                            isBlit <- true
-                            let srcG = callArgBuf.[0]
-                            let dstG = callArgBuf.[2]
-                            if srcG >= 0 && dstG >= 0 && isIntArrayPhgType ts nodeTy.[srcG] && isIntArrayPhgType ts nodeTy.[dstG] then
-                                ufUnion srcG dstG
-                    if not isBlit then
-                        let defG = refT.[hG]
-                        if defG >= 0 && defG < sn then
-                            // Direct call (unqualified OR module-qualified!) to Clef or extern function: unify actual & formal `int array` params!
-                            if fnParamCount.[defG] = cnt then
-                                let pSt = fnParamStart.[defG]
-                                for pi = 0 to cnt - 1 do
-                                    let pG = fnParams.[pSt + pi]
-                                    let argG = callArgBuf.[pi]
-                                    if pG >= 0 && argG >= 0 && isIntArrayPhgType ts nodeTy.[pG] && isIntArrayPhgType ts nodeTy.[argG] then
-                                        ufUnion argG pG
-                            // Direct call to `[<FidelityExtern>]` with `[<ByRef(...); Abi(...)>]`: seed C ABI element bounds!
-                            match externByBind.TryGetValue(defG) with
-                            | true, extId ->
-                                let ex = bnd.Externs.[extId]
-                                for pi = 0 to ex.ParamCount - 1 do
-                                    let bp = bnd.Params.[ex.ParamStart + pi]
-                                    if bp.RoleTag = BoundaryRoleTag.ByRef && bp.ClefParamOrd >= 0 && bp.ClefParamOrd < cnt then
-                                        let argG = callArgBuf.[bp.ClefParamOrd]
-                                        if argG >= 0 && isIntArrayPhgType ts nodeTy.[argG] then
-                                            let struct (isIntC, cLo, cHi) = tryCarrierBounds bp.CarrierTag bp.WidthOrAux
-                                            if isIntC then
-                                                if bp.AccessTag <> BoundaryAccessTag.ReadOnly then
-                                                    // C writes into this array at declared carrier width
-                                                    ignore (ufSeedCell argG cLo cHi)
-                                            else
-                                                ignore (ufMarkUnknown argG)
-                            | false, _ -> ()
-            | NodeKind.ExprTuple ->
-                // Arrays boxed into tuples/options/results stay conservative if they escape through generic containers
-                for ti = 0 to n.Right - 1 do
-                    let cg = baseId + a.Extra.[n.Left + ti]
-                    if cg >= 0 && cg < sn && isIntArrayPhgType ts nodeTy.[cg] then
-                        ignore (ufMarkUnknown cg)
-            | _ -> ()
-
-        // Mark uncalled / escaping function `int array` parameters conservative (64-bit) unless extern
-        for g = 0 to sn - 1 do
-            if nk.[g] = NodeKind.Binding && fnParamCount.[g] > 0 && not fnIsExtern.[g] &&
-               (isEscapingFn.[g] || fnCallCount.[g] = 0) then
-                let pSt = fnParamStart.[g]
-                for pi = 0 to fnParamCount.[g] - 1 do
-                    let pG = fnParams.[pSt + pi]
-                    if pG >= 0 && pG < sn && isIntArrayPhgType ts nodeTy.[pG] then
-                        ignore (ufMarkUnknown pG)
-
-        // Also mark `int array` passed into `Some x` / `Ok x` / `Error x` / DU constructors or returned from escaping functions
-        // Wait: `option<int array>` (e.g. `readAllBytes : string -> option<int array>`) uses `@__phg_box_ref` ONLY for `MemRefI8`!
-        // Look! In `PhgMlirEmitter.fs`, `Option` payload for `MemRefI8` uses `MemRefI8`, whereas `MemRefI64` uses `MemRefI64` -> `Option` payload matches `classifyNodeMlirKind`!
-        // To ensure `Some arr` and `| Some buf -> ...` ALWAYS agree on element width, unify `arr` with any `match` pattern binding of `option<int array>`!
-        for g = 0 to sn - 1 do
-            if nk.[g] = NodeKind.ExprApp then
-                let f = int nf.[g]
-                let a = arenas.[f]
-                let n = a.Nodes.[so.[g]]
-                let baseId = rev.FileNodeBases.[f]
-                if n.Left >= 0 && n.Left < a.NodeCount && n.Right >= 0 && n.Right < a.NodeCount then
-                    let argG = baseId + n.Right
-                    if isIntArrayPhgType ts nodeTy.[argG] then
-                        let fnN = a.Nodes.[n.Left]
-                        if byte (fnN.Header &&& 0xFF) = NodeKind.ExprIdent && fnN.Token >= 0 && fnN.Token < a.TokenCount then
-                            let sp = a.TokenSpan(fnN.Token)
-                            if spanEq sp "Some" || spanEq sp "Ok" || spanEq sp "Error" then
-                                ignore (ufMarkUnknown argG)
-            elif nk.[g] = NodeKind.PatLongIdent && (par.[g] < 0 || (nk.[par.[g]] <> NodeKind.Binding && nk.[par.[g]] <> NodeKind.ValDecl)) then
-                let f = int nf.[g]
-                let a = arenas.[f]
-                let n = a.Nodes.[so.[g]]
-                let fl = byte ((n.Header >>> 8) &&& 0xFF)
-                let baseId = rev.FileNodeBases.[f]
-                if (fl = 1uy || fl = 2uy) && n.Right >= 2 then
-                    let pLoc = unwrapPatNamedLocal &arenas.[f] a.Extra.[n.Left + 1]
-                    if pLoc >= 0 then
-                        let pG = baseId + pLoc
-                        if isIntArrayPhgType ts nodeTy.[pG] then
+            // Mark uncalled / escaping function `int array` parameters conservative (64-bit) unless extern
+            for g = 0 to sn - 1 do
+                if nk.[g] = NodeKind.Binding && fnParamCount.[g] > 0 && not fnIsExtern.[g] &&
+                   (isEscapingFn.[g] || fnCallCount.[g] = 0) then
+                    let pSt = fnParamStart.[g]
+                    for pi = 0 to fnParamCount.[g] - 1 do
+                        let pG = fnParams.[pSt + pi]
+                        if pG >= 0 && pG < sn && isIntArrayPhgType ts nodeTy.[pG] then
                             ignore (ufMarkUnknown pG)
+
+            // Also mark `int array` passed into `Some x` / `Ok x` / `Error x` / DU constructors or returned from escaping functions
+            // Wait: `option<int array>` (e.g. `readAllBytes : string -> option<int array>`) uses `@__phg_box_ref` ONLY for `MemRefI8`!
+            // Look! In `PhgMlirEmitter.fs`, `Option` payload for `MemRefI8` uses `MemRefI8`, whereas `MemRefI64` uses `MemRefI64` -> `Option` payload matches `classifyNodeMlirKind`!
+            // To ensure `Some arr` and `| Some buf -> ...` ALWAYS agree on element width, unify `arr` with any `match` pattern binding of `option<int array>`!
+            for g = 0 to sn - 1 do
+                if nk.[g] = NodeKind.ExprApp then
+                    let f = int nf.[g]
+                    let a = arenas.[f]
+                    let n = a.Nodes.[so.[g]]
+                    let baseId = rev.FileNodeBases.[f]
+                    if n.Left >= 0 && n.Left < a.NodeCount && n.Right >= 0 && n.Right < a.NodeCount then
+                        let argG = baseId + n.Right
+                        if isIntArrayPhgType ts nodeTy.[argG] then
+                            let fnN = a.Nodes.[n.Left]
+                            if byte (fnN.Header &&& 0xFF) = NodeKind.ExprIdent && fnN.Token >= 0 && fnN.Token < a.TokenCount then
+                                let sp = a.TokenSpan(fnN.Token)
+                                if spanEq sp "Some" || spanEq sp "Ok" || spanEq sp "Error" then
+                                    ignore (ufMarkUnknown argG)
+                elif nk.[g] = NodeKind.PatLongIdent && (par.[g] < 0 || (nk.[par.[g]] <> NodeKind.Binding && nk.[par.[g]] <> NodeKind.ValDecl)) then
+                    let f = int nf.[g]
+                    let a = arenas.[f]
+                    let n = a.Nodes.[so.[g]]
+                    let fl = byte ((n.Header >>> 8) &&& 0xFF)
+                    let baseId = rev.FileNodeBases.[f]
+                    if (fl = 1uy || fl = 2uy) && n.Right >= 2 then
+                        let pLoc = unwrapPatNamedLocal &arenas.[f] a.Extra.[n.Left + 1]
+                        if pLoc >= 0 then
+                            let pG = baseId + pLoc
+                            if isIntArrayPhgType ts nodeTy.[pG] then
+                                ignore (ufMarkUnknown pG)
 
         // --------------------------------------------------------------------
         // 4. Fixed-Point Integer & Real Interval Analysis (max 6 iterations)
@@ -857,9 +887,20 @@ let settle
                     hops <- hops + 1
             struct (lo, hi, hasB)
 
-        // Track call-site parameter bounds cleanly per iteration
-        let paramHasCallArg = Array.zeroCreate<bool> sn
-        let paramArgUnbounded = Array.zeroCreate<bool> sn
+        // Track call-site parameter bounds cleanly per iteration (pooled!)
+        let paramHasCallArg = ws.PassBool6
+        Array.Clear(paramHasCallArg, 0, sn)
+        let paramArgUnbounded = ws.PassBool7
+        Array.Clear(paramArgUnbounded, 0, sn)
+
+        // Pre-collect only active numeric fixpoint nodes (`Binding` + `Expr*` in [40..105]) once into `ws.SimdScratch2`!
+        let activeNodes = ws.SimdScratch2
+        let mutable activeCnt = 0
+        for idx = 0 to sn - 1 do
+            let k = nk.[idx]
+            if k = NodeKind.Binding || (k >= NodeKind.ExprIdent && k <= 105uy) then
+                activeNodes.[activeCnt] <- idx
+                activeCnt <- activeCnt + 1
 
         let mutable iter = 0
         let mutable changed = true
@@ -867,11 +908,12 @@ let settle
             changed <- false
             let widenThisIter = iter >= 2
 
-            // Forward sweep over all syntax nodes in postorder
-            for i = 0 to sn - 1 do
+            // Forward sweep over active expression & binding nodes in postorder (zero struct copy via `&arenas.[f]`!)
+            for ai = 0 to activeCnt - 1 do
+                let i = activeNodes.[ai]
                 let k = nk.[i]
                 let f = int nf.[i]
-                let a = arenas.[f]
+                let a = &arenas.[f]
                 let baseId = rev.FileNodeBases.[f]
                 let n = a.Nodes.[so.[i]]
 

@@ -1340,7 +1340,9 @@ and private isKeywordExprStart (k: byte) : bool =
     k = TokKind.KwLet || k = TokKind.KwLetBang || k = TokKind.KwUse || k = TokKind.KwUseBang ||
     k = TokKind.KwFor || k = TokKind.KwWhile || k = TokKind.KwWhileBang ||
     k = TokKind.KwDo || k = TokKind.KwDoBang || k = TokKind.KwYield || k = TokKind.KwYieldBang ||
-    k = TokKind.KwReturn || k = TokKind.KwReturnBang
+    k = TokKind.KwReturn || k = TokKind.KwReturnBang ||
+    k = TokKind.KwRequire || k = TokKind.KwEnsure || k = TokKind.KwProve ||
+    k = TokKind.KwCheck || k = TokKind.KwInvariant || k = TokKind.KwDecreases
 
 /// Parse non-sequential expression (tuples, control flow, lambdas, infix, application).
 and private parseTupleExpr (st: ParserState) (minCol: int) : int =
@@ -1353,6 +1355,29 @@ and private parseTupleExpr (st: ParserState) (minCol: int) : int =
     | TokKind.KwTry -> parseTryExpr st minCol
     | TokKind.KwFor -> parseForExpr st minCol
     | TokKind.KwWhile | TokKind.KwWhileBang -> parseWhileExpr st minCol (k = TokKind.KwWhileBang)
+    | TokKind.KwRequire | TokKind.KwEnsure | TokKind.KwProve | TokKind.KwInvariant | TokKind.KwDecreases ->
+        let t = st.Advance()
+        let kwCol = st.TokCol(t)
+        let pred = parseTupleExpr st (kwCol + 1)
+        let nk =
+            match k with
+            | TokKind.KwRequire -> NodeKind.ExprRequire
+            | TokKind.KwEnsure -> NodeKind.ExprEnsure
+            | TokKind.KwProve -> NodeKind.ExprProve
+            | TokKind.KwInvariant -> NodeKind.ExprInvariant
+            | _ -> NodeKind.ExprDecreases
+        st.EmitUnary(nk, t, pred)
+    | TokKind.KwCheck ->
+        let t = st.Advance()
+        let kwCol = st.TokCol(t)
+        let pred = parseTupleExpr st (kwCol + 1)
+        let elseExpr =
+            if st.CurKind() = TokKind.KwElse && (not (st.HasNewlineBefore()) || st.CurCol() >= kwCol) then
+                st.Advance() |> ignore
+                if st.HasNewlineBefore() then parseSeqExpr st (st.CurCol()) true
+                else parseTupleExpr st (kwCol + 1)
+            else -1
+        st.EmitBinary(NodeKind.ExprCheck, t, pred, elseExpr)
     | TokKind.KwDo | TokKind.KwDoBang ->
         let t = st.Advance()
         let doCol = st.TokCol(t)
@@ -1912,6 +1937,21 @@ and private parseModuleDecl (st: ParserState) (declCol: int) : int =
             let bAttrs = parseAttributes st
             st.PushScratch(parseSingleBinding st curCol bAttrs)
         st.EmitNary(NodeKind.LetDecl, isRec, 0, lTok, mark)
+    | TokKind.KwRequire ->
+        let rTok = st.Advance()
+        let mark = st.MarkScratch()
+        st.PushScratch(parseSingleBinding st curCol attrs)
+        st.EmitNary(NodeKind.RequireDecl, 0uy, 0, rTok, mark)
+    | TokKind.KwProve ->
+        let pTok = st.Advance()
+        let isRec = if st.CurKind() = TokKind.KwRec then st.Advance() |> ignore; 1uy else 0uy
+        let mark = st.MarkScratch()
+        st.PushScratch(parseSingleBinding st curCol attrs)
+        while st.CurKind() = TokKind.KwAnd && (not (st.HasNewlineBefore()) || st.CurCol() = curCol) do
+            st.Advance() |> ignore
+            let bAttrs = parseAttributes st
+            st.PushScratch(parseSingleBinding st curCol bAttrs)
+        st.EmitNary(NodeKind.ProveDecl, isRec, 0, pTok, mark)
     | TokKind.KwType ->
         let tTok = st.Advance()
         let mark = st.MarkScratch()
@@ -1995,7 +2035,22 @@ and private parseModuleDecl (st: ParserState) (declCol: int) : int =
                 st.Advance() |> ignore
                 let bodyCol = if st.HasNewlineBefore() then st.CurCol() else curCol + 1
                 parseSeqExpr st bodyCol true |> ignore
-            st.Emit(NodeKind.ValDecl, fl ||| (acc <<< 2), name, vTok, ty, attrs)
+            if st.HasNewlineBefore() && st.CurCol() > curCol &&
+               (st.CurKind() = TokKind.KwRequire || st.CurKind() = TokKind.KwEnsure) then
+                let mark = st.MarkScratch()
+                st.PushScratch(-1)
+                st.PushScratch(-1)
+                st.PushScratch(ty)
+                st.PushScratch(attrs)
+                while st.HasNewlineBefore() && st.CurCol() > curCol &&
+                      (st.CurKind() = TokKind.KwRequire || st.CurKind() = TokKind.KwEnsure) do
+                    let cTok = st.Advance()
+                    let cCol = st.TokCol(cTok)
+                    let cKind = if st.Tokens.[cTok].Kind = TokKind.KwRequire then NodeKind.ExprRequire else NodeKind.ExprEnsure
+                    st.PushScratch(st.EmitUnary(cKind, cTok, parseTupleExpr st (cCol + 1)))
+                st.EmitNary(NodeKind.ValDecl, 64uy ||| fl ||| (acc <<< 2), name, vTok, mark)
+            else
+                st.Emit(NodeKind.ValDecl, fl ||| (acc <<< 2), name, vTok, ty, attrs)
         else
             let struct (headPat, retTy) = parseBindingHead st curCol
             let mutable hasParams = false
@@ -2016,12 +2071,21 @@ and private parseModuleDecl (st: ParserState) (declCol: int) : int =
                 st.Advance() |> ignore
                 let bodyCol = if st.HasNewlineBefore() then st.CurCol() else curCol + 1
                 parseSeqExpr st bodyCol true |> ignore
-            if hasParams then
+            let hasContracts =
+                st.HasNewlineBefore() && st.CurCol() > curCol &&
+                (st.CurKind() = TokKind.KwRequire || st.CurKind() = TokKind.KwEnsure)
+            if hasParams || hasContracts then
                 let mark = st.MarkScratch()
-                st.PushScratch(headPat)
+                st.PushScratch(if hasParams then headPat else -1)
                 st.PushScratch(-1) // Bodyless invariant: no RHS expression
                 st.PushScratch(retTy)
                 st.PushScratch(attrs)
+                while st.HasNewlineBefore() && st.CurCol() > curCol &&
+                      (st.CurKind() = TokKind.KwRequire || st.CurKind() = TokKind.KwEnsure) do
+                    let cTok = st.Advance()
+                    let cCol = st.TokCol(cTok)
+                    let cKind = if st.Tokens.[cTok].Kind = TokKind.KwRequire then NodeKind.ExprRequire else NodeKind.ExprEnsure
+                    st.PushScratch(st.EmitUnary(cKind, cTok, parseTupleExpr st (cCol + 1)))
                 st.EmitNary(NodeKind.ValDecl, 64uy ||| fl ||| (acc <<< 2), nameTok, vTok, mark)
             else
                 st.Emit(NodeKind.ValDecl, fl ||| (acc <<< 2), nameTok, vTok, retTy, attrs)

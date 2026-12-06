@@ -6,6 +6,7 @@ open System.Runtime.CompilerServices
 open ClefArena.SyntaxKinds
 open Fidelity.PHG.GeneratedAccessLattice
 open Fidelity.PHG.PhgTypeStore
+open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgBehavioralStores
 open Fidelity.PHG.PhgRevision
@@ -83,13 +84,17 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
         let safeFindTy (tyId: int) : int =
             if tyId >= 0 && tyId < ts.Count then ts.Find(tyId) else -1
 
-        let diagReported = Array.zeroCreate<bool> sn
+        ws.EnsurePassScratch(sn)
+        let simdIdx = ws.SimdScratch
+
+        let diagReported = ws.PassBool0
+        Array.Clear(diagReported, 0, sn)
         let reportDiag (g: int) (code: int) =
             if g >= 0 && g < sn && not diagReported.[g] then
                 diagReported.[g] <- true
                 ws.AddDiag(code, CompilerSeverity.Error, int nf.[g], so.[g], 0)
 
-        let callArgBuf = Array.zeroCreate<int> 16
+        let callArgBuf = ws.PassCallArgBuf
         let tryDecomposeApp (appG: int) : struct (bool * int * int) =
             let pG = par.[appG]
             let isOuter =
@@ -141,34 +146,56 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
                 | _ -> struct (false, -1, -1, -1)
 
         // --------------------------------------------------------------------
-        // 1. Pre-scan lexical scope depths, record mutable fields, and function metadata
+        // 1. Pre-scan lexical scope depths (O(1)/node top-down), record mutable fields, and function metadata (AVX2 SimdScan!)
         // --------------------------------------------------------------------
-        let mutableFields = Dictionary<string, bool>(StringComparer.Ordinal)
-        let isMutableBinding = Array.zeroCreate<bool> sn
-        let isExplicitReadOnly = Array.zeroCreate<bool> sn
-        let isExplicitWriteOnly = Array.zeroCreate<bool> sn
-        let fnParamStart = Array.zeroCreate<int> sn
-        let fnParamCount = Array.zeroCreate<int> sn
-        let fnBodyNode = Array.create sn -1
-        let fnParams = ResizeArray<int>(64)
+        let mutableFields = ws.PassDictStrBool0
+        mutableFields.Clear()
+        let isMutableBinding = ws.PassBool1
+        Array.Clear(isMutableBinding, 0, sn)
+        let isExplicitReadOnly = ws.PassBool2
+        Array.Clear(isExplicitReadOnly, 0, sn)
+        let isExplicitWriteOnly = ws.PassBool3
+        Array.Clear(isExplicitWriteOnly, 0, sn)
+        let fnParamStart = ws.PassInt0
+        Array.Clear(fnParamStart, 0, sn)
+        let fnParamCount = ws.PassInt1
+        Array.Clear(fnParamCount, 0, sn)
+        let fnBodyNode = ws.PassInt2
+        Array.Fill(fnBodyNode, -1, 0, sn)
+        let fnParams = ws.PassList0
+        fnParams.Clear()
 
-        for g = 0 to sn - 1 do
-            // Compute lexical scope depth by walking Parent[] (top-level = 0; each function/lambda/let/loop adds 1)
-            let mutable d = 0
-            let mutable p = par.[g]
-            let mutable hops = 0
-            while p >= 0 && p < sn && hops < 64 do
-                match nk.[p] with
-                | NodeKind.Binding | NodeKind.ExprLambda | NodeKind.ExprMatchLambda
-                | NodeKind.ExprLetOrUse | NodeKind.ExprFor | NodeKind.ExprWhile ->
-                    d <- d + 1
-                | _ -> ()
-                p <- par.[p]
-                hops <- hops + 1
-            scDepth.[g] <- uint16 (min 65535 d)
+        // Reverse top-down scope-depth pass: in postorder arenas parent > child, so O(1)/node!
+        // Fallback loop handles any non-postorder edge safely.
+        Array.Clear(scDepth, 0, sn)
+        for g = sn - 1 downto 0 do
+            let p = par.[g]
+            if p > g && p < sn then
+                let pk = nk.[p]
+                let inc =
+                    if pk = NodeKind.Binding || pk = NodeKind.ExprLambda || pk = NodeKind.ExprMatchLambda ||
+                       pk = NodeKind.ExprLetOrUse || pk = NodeKind.ExprFor || pk = NodeKind.ExprWhile then 1us
+                    else 0us
+                let d = uint32 scDepth.[p] + uint32 inc
+                scDepth.[g] <- uint16 (if d > 65535u then 65535u else d)
+            elif p >= 0 && p < g then
+                let mutable d = 0
+                let mutable cp = p
+                let mutable hops = 0
+                while cp >= 0 && cp < sn && hops < 64 do
+                    match nk.[cp] with
+                    | NodeKind.Binding | NodeKind.ExprLambda | NodeKind.ExprMatchLambda
+                    | NodeKind.ExprLetOrUse | NodeKind.ExprFor | NodeKind.ExprWhile -> d <- d + 1
+                    | _ -> ()
+                    cp <- par.[cp]
+                    hops <- hops + 1
+                scDepth.[g] <- uint16 (min 65535 d)
 
+        let metaCnt = SimdScan.collectKind3 nk sn NodeKind.RecordField NodeKind.ValDecl NodeKind.Binding simdIdx
+        for mi = 0 to metaCnt - 1 do
+            let g = simdIdx.[mi]
             let f = int nf.[g]
-            let a = arenas.[f]
+            let a = &arenas.[f]
             let baseId = rev.FileNodeBases.[f]
             let n = a.Nodes.[so.[g]]
             match nk.[g] with
@@ -507,10 +534,13 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
                     reportDiag siteG CompilerDiagCode.AccessReadFromWriteOnly
 
         // Track nodes that appear strictly as LHS write targets or pure forwarding args (NOT reads!)
-        let isWriteOnlyPosition = Array.zeroCreate<bool> sn
-        for g = 0 to sn - 1 do
+        let isWriteOnlyPosition = ws.PassBool4
+        Array.Clear(isWriteOnlyPosition, 0, sn)
+        let writeSetCnt = SimdScan.collectKind4 nk sn NodeKind.ExprSet NodeKind.ExprLongIdentSet NodeKind.ExprIndexSet NodeKind.ExprDotSet simdIdx
+        for wi = 0 to writeSetCnt - 1 do
+            let g = simdIdx.[wi]
             let f = int nf.[g]
-            let a = arenas.[f]
+            let a = &arenas.[f]
             let baseId = rev.FileNodeBases.[f]
             let n = a.Nodes.[so.[g]]
             match nk.[g] with
@@ -527,7 +557,16 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
                 let lhsLoc = a.Extra.[n.Left]
                 if lhsLoc >= 0 && lhsLoc < a.NodeCount then
                     isWriteOnlyPosition.[baseId + lhsLoc] <- true
-            | NodeKind.ExprApp ->
+            | _ -> ()
+
+        let appCnt = SimdScan.collectKind nk sn NodeKind.ExprApp simdIdx
+        for ai = 0 to appCnt - 1 do
+            let g = simdIdx.[ai]
+            let f = int nf.[g]
+            let a = &arenas.[f]
+            let baseId = rev.FileNodeBases.[f]
+            let n = a.Nodes.[so.[g]]
+            if true then
                 let struct (okApp, hG, cnt) = tryDecomposeApp g
                 if okApp then
                     // Pure forwarding of a WriteOnly binding into a WriteOnly parameter or `View.set`/`View.length`
@@ -554,88 +593,90 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
                            (spanEq os "set" || spanEq os "length" || spanEq os "asReadOnly" || spanEq os "asWriteOnly" || spanEq os "asReadWrite" || spanEq os "slice") &&
                            cnt >= 1 && callArgBuf.[0] >= 0 then
                             isWriteOnlyPosition.[callArgBuf.[0]] <- true
-            | _ -> ()
 
         for g = 0 to sn - 1 do
-            let f = int nf.[g]
-            let a = arenas.[f]
-            let baseId = rev.FileNodeBases.[f]
-            let n = a.Nodes.[so.[g]]
-            match nk.[g] with
-            | NodeKind.ExprSet | NodeKind.ExprLongIdentSet ->
-                if n.Left >= 0 && n.Left < a.NodeCount then
+            let k = nk.[g]
+            if k = NodeKind.ExprSet || k = NodeKind.ExprLongIdentSet || k = NodeKind.ExprDotSet ||
+               k = NodeKind.ExprIndexSet || k = NodeKind.ExprIndexGet || k = NodeKind.ExprIdent || k = NodeKind.ExprApp then
+                let f = int nf.[g]
+                let a = &arenas.[f]
+                let baseId = rev.FileNodeBases.[f]
+                let n = a.Nodes.[so.[g]]
+                match k with
+                | NodeKind.ExprSet | NodeKind.ExprLongIdentSet ->
+                    if n.Left >= 0 && n.Left < a.NodeCount then
+                        let lhsG = baseId + n.Left
+                        checkDemand g lhsG AccessMaskBits.WriteOnly
+                | NodeKind.ExprDotSet when n.Right >= 2 ->
+                    let recG = baseId + a.Extra.[n.Left]
+                    let fldTok = n.Token
+                    let recTy = safeFindTy nodeTy.[recG]
+                    let fldIntr =
+                        if recTy >= 0 && ts.Kinds.[recTy] = PhgTypeKind.Record && fldTok >= 0 && fldTok < a.TokenCount then
+                            let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fldTok))
+                            match mutableFields.TryGetValue($"{ts.Data0.[recTy]}:{fName}") with
+                            | true, true -> AccessMaskBits.ReadWrite
+                            | _ -> AccessMaskBits.ReadOnly
+                        else AccessMaskBits.ReadWrite
+                    let effPerm = projectPermMask perm.[recG] fldIntr
+                    used.[recG] <- used.[recG] ||| AccessMaskBits.WriteOnly
+                    if (effPerm &&& AccessMaskBits.WriteOnly) = 0uy then
+                        reportDiag g CompilerDiagCode.AccessWriteToReadOnly
+                | NodeKind.ExprIndexSet when n.Left >= 0 && n.Left < a.NodeCount ->
                     let lhsG = baseId + n.Left
                     checkDemand g lhsG AccessMaskBits.WriteOnly
-            | NodeKind.ExprDotSet when n.Right >= 2 ->
-                let recG = baseId + a.Extra.[n.Left]
-                let fldTok = n.Token
-                let recTy = safeFindTy nodeTy.[recG]
-                let fldIntr =
-                    if recTy >= 0 && ts.Kinds.[recTy] = PhgTypeKind.Record && fldTok >= 0 && fldTok < a.TokenCount then
-                        let fName = System.Text.Encoding.UTF8.GetString(a.TokenSpan(fldTok))
-                        match mutableFields.TryGetValue($"{ts.Data0.[recTy]}:{fName}") with
-                        | true, true -> AccessMaskBits.ReadWrite
-                        | _ -> AccessMaskBits.ReadOnly
-                    else AccessMaskBits.ReadWrite
-                let effPerm = projectPermMask perm.[recG] fldIntr
-                used.[recG] <- used.[recG] ||| AccessMaskBits.WriteOnly
-                if (effPerm &&& AccessMaskBits.WriteOnly) = 0uy then
-                    reportDiag g CompilerDiagCode.AccessWriteToReadOnly
-            | NodeKind.ExprIndexSet when n.Left >= 0 && n.Left < a.NodeCount ->
-                let lhsG = baseId + n.Left
-                checkDemand g lhsG AccessMaskBits.WriteOnly
-                let lhsN = a.Nodes.[n.Left]
-                if byte (lhsN.Header &&& 0xFF) = NodeKind.ExprIndexGet && lhsN.Left >= 0 && lhsN.Left < a.NodeCount then
-                    let recvG = baseId + lhsN.Left
-                    checkDemand g recvG AccessMaskBits.WriteOnly
-            | NodeKind.ExprIndexGet when not isWriteOnlyPosition.[g] ->
-                if n.Left >= 0 && n.Left < a.NodeCount then
-                    let recvG = baseId + n.Left
-                    checkDemand g recvG AccessMaskBits.ReadOnly
-            | NodeKind.ExprIdent when not isWriteOnlyPosition.[g] ->
-                if perm.[g] = AccessMaskBits.WriteOnly then
-                    // Reading a WriteOnly binding/outref/WriteOnlyView outside a write/forward position -> CCS8021!
-                    checkDemand g g AccessMaskBits.ReadOnly
-            | NodeKind.ExprApp ->
-                let struct (okApp, hG, cnt) = tryDecomposeApp g
-                if okApp then
-                    let struct (isQ, qf, mTok, oTok) = tryGetQualOp hG
-                    if isQ then
-                        let qa = arenas.[qf]
-                        let ms = qa.TokenSpan(mTok)
-                        let os = qa.TokenSpan(oTok)
-                        if spanEq ms "View" && cnt >= 2 then
-                            let vG = callArgBuf.[0]
-                            if spanEq os "set" && cnt = 3 then
-                                checkDemand g vG AccessMaskBits.WriteOnly
-                            elif spanEq os "get" || spanEq os "item" then
-                                checkDemand g vG AccessMaskBits.ReadOnly
-                        elif (spanEq ms "ReadOnlyView" || spanEq ms "BorrowedView") && spanEq os "set" && cnt >= 1 then
-                            checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
-                        elif spanEq ms "Array" && spanEq os "set" && cnt = 3 then
-                            checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
-                        elif cnt >= 1 && nk.[hG] = NodeKind.ExprLongIdent then
-                            let qhn = qa.Nodes.[so.[hG]]
-                            if qhn.Right >= 3 && spanEq (qa.TokenSpan(qa.Extra.[qhn.Left])) "Atomic" then
-                                let mutable tgtG = callArgBuf.[0]
-                                if tgtG >= 0 && tgtG < sn && nk.[tgtG] = NodeKind.ExprAddressOf then
-                                    let tf = int nf.[tgtG]
-                                    let ta = arenas.[tf]
-                                    let tn = ta.Nodes.[so.[tgtG]]
-                                    if tn.Left >= 0 && tn.Left < ta.NodeCount then
-                                        tgtG <- rev.FileNodeBases.[tf] + tn.Left
-                                if spanEq os "load" then
-                                    checkDemand g callArgBuf.[0] AccessMaskBits.ReadOnly
-                                    checkDemand g tgtG AccessMaskBits.ReadOnly
-                                elif spanEq os "store" then
-                                    checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
-                                    checkDemand g tgtG AccessMaskBits.WriteOnly
-                                elif spanEq os "exchange" || spanEq os "compareExchange" ||
-                                     spanEq os "fetchAdd" || spanEq os "fetchSub" ||
-                                     spanEq os "fetchAnd" || spanEq os "fetchOr" || spanEq os "fetchXor" then
-                                    checkDemand g callArgBuf.[0] AccessMaskBits.ReadWrite
-                                    checkDemand g tgtG AccessMaskBits.ReadWrite
-            | _ -> ()
+                    let lhsN = a.Nodes.[n.Left]
+                    if byte (lhsN.Header &&& 0xFF) = NodeKind.ExprIndexGet && lhsN.Left >= 0 && lhsN.Left < a.NodeCount then
+                        let recvG = baseId + lhsN.Left
+                        checkDemand g recvG AccessMaskBits.WriteOnly
+                | NodeKind.ExprIndexGet when not isWriteOnlyPosition.[g] ->
+                    if n.Left >= 0 && n.Left < a.NodeCount then
+                        let recvG = baseId + n.Left
+                        checkDemand g recvG AccessMaskBits.ReadOnly
+                | NodeKind.ExprIdent when not isWriteOnlyPosition.[g] ->
+                    if perm.[g] = AccessMaskBits.WriteOnly then
+                        // Reading a WriteOnly binding/outref/WriteOnlyView outside a write/forward position -> CCS8021!
+                        checkDemand g g AccessMaskBits.ReadOnly
+                | NodeKind.ExprApp ->
+                    let struct (okApp, hG, cnt) = tryDecomposeApp g
+                    if okApp then
+                        let struct (isQ, qf, mTok, oTok) = tryGetQualOp hG
+                        if isQ then
+                            let qa = arenas.[qf]
+                            let ms = qa.TokenSpan(mTok)
+                            let os = qa.TokenSpan(oTok)
+                            if spanEq ms "View" && cnt >= 2 then
+                                let vG = callArgBuf.[0]
+                                if spanEq os "set" && cnt = 3 then
+                                    checkDemand g vG AccessMaskBits.WriteOnly
+                                elif spanEq os "get" || spanEq os "item" then
+                                    checkDemand g vG AccessMaskBits.ReadOnly
+                            elif (spanEq ms "ReadOnlyView" || spanEq ms "BorrowedView") && spanEq os "set" && cnt >= 1 then
+                                checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
+                            elif spanEq ms "Array" && spanEq os "set" && cnt = 3 then
+                                checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
+                            elif cnt >= 1 && nk.[hG] = NodeKind.ExprLongIdent then
+                                let qhn = qa.Nodes.[so.[hG]]
+                                if qhn.Right >= 3 && spanEq (qa.TokenSpan(qa.Extra.[qhn.Left])) "Atomic" then
+                                    let mutable tgtG = callArgBuf.[0]
+                                    if tgtG >= 0 && tgtG < sn && nk.[tgtG] = NodeKind.ExprAddressOf then
+                                        let tf = int nf.[tgtG]
+                                        let ta = arenas.[tf]
+                                        let tn = ta.Nodes.[so.[tgtG]]
+                                        if tn.Left >= 0 && tn.Left < ta.NodeCount then
+                                            tgtG <- rev.FileNodeBases.[tf] + tn.Left
+                                    if spanEq os "load" then
+                                        checkDemand g callArgBuf.[0] AccessMaskBits.ReadOnly
+                                        checkDemand g tgtG AccessMaskBits.ReadOnly
+                                    elif spanEq os "store" then
+                                        checkDemand g callArgBuf.[0] AccessMaskBits.WriteOnly
+                                        checkDemand g tgtG AccessMaskBits.WriteOnly
+                                    elif spanEq os "exchange" || spanEq os "compareExchange" ||
+                                         spanEq os "fetchAdd" || spanEq os "fetchSub" ||
+                                         spanEq os "fetchAnd" || spanEq os "fetchOr" || spanEq os "fetchXor" then
+                                        checkDemand g callArgBuf.[0] AccessMaskBits.ReadWrite
+                                        checkDemand g tgtG AccessMaskBits.ReadWrite
+                | _ -> ()
 
         // --------------------------------------------------------------------
         // 5. Region-Lifetime Discharge & Stack/Arena View Escape Rejection (`CCS8031`)
@@ -666,12 +707,14 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
                         else
                             obligations.Add(exprG, PhgObligationKind.RegionLifetime, PhgObligationStatus.DischargedStatically, int64 bd, int64 fnDepth, 1) |> ignore
 
-        for g = 0 to sn - 1 do
+        let escCnt = SimdScan.collectKind3 nk sn NodeKind.Binding NodeKind.ExprSet NodeKind.ExprLongIdentSet simdIdx
+        for ei = 0 to escCnt - 1 do
+            let g = simdIdx.[ei]
             if nk.[g] = NodeKind.Binding && fnParamCount.[g] > 0 && fnBodyNode.[g] >= 0 then
                 checkReturnEscape g scDepth.[g] fnBodyNode.[g] 0
             elif nk.[g] = NodeKind.ExprSet || nk.[g] = NodeKind.ExprLongIdentSet then
                 let f = int nf.[g]
-                let a = arenas.[f]
+                let a = &arenas.[f]
                 let baseId = rev.FileNodeBases.[f]
                 let n = a.Nodes.[so.[g]]
                 if n.Left >= 0 && n.Right >= 0 && n.Left < a.NodeCount && n.Right < a.NodeCount then
@@ -689,10 +732,12 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (platform: PlatformProf
                             obligations.Add(g, PhgObligationKind.RegionLifetime, PhgObligationStatus.DischargedStatically, int64 srcD, int64 tgtD, 1) |> ignore
 
         // Record statically discharged RegionLifetime obligations for non-escaping local Arena/View uses
-        for g = 0 to sn - 1 do
+        let appCnt2 = SimdScan.collectKind nk sn NodeKind.ExprApp simdIdx
+        for ai = 0 to appCnt2 - 1 do
+            let g = simdIdx.[ai]
             if isViewOrArenaOrRefType nodeTy.[g] &&
                (regK.[g] = PhgMemoryRegion.Stack || regK.[g] = PhgMemoryRegion.Arena) &&
-               nk.[g] = NodeKind.ExprApp && not diagReported.[g] then
+               not diagReported.[g] then
                 let bd = backDepth.[g]
                 let ud = scDepth.[g]
                 if bd <= ud then
