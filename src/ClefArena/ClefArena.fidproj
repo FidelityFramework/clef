@@ -8,6 +8,9 @@ target = "library"
 [platform]
 word_size = 64
 
+[dependencies]
+Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
+
 [build]
 output_kind = "library"
 sources = [

@@ -1,4 +1,5 @@
 module ClefCompiler.TypeChecker
+open ClefCompiler.PhgIrContract
 open ClefCompiler.Core
 open ClefCompiler.Lexer
 open ClefCompiler.Parser
@@ -6,52 +7,6 @@ open ClefCompiler.Parser
 // =========================================================================
 // 6. Phase 3: Literal Decoding, Symbol Tables & Type Checking
 // =========================================================================
-
-let decodeEscape (c: int) : int =
-    if c = 110 then 10
-    elif c = 114 then 13
-    elif c = 116 then 9
-    elif c = 48 then 0
-    elif c = 92 then 92
-    elif c = 34 then 34
-    elif c = 39 then 39
-    else c
-
-let parseIntVal (src: int array) (tok: int array) (ti: int) : int =
-    let s = tokStart tok ti
-    let l = tokLen tok ti
-    if l <= 0 then 0
-    elif src.[s] = 39 then
-        if l >= 3 && src.[s + 1] = 92 then decodeEscape src.[s + 2]
-        elif l >= 2 then src.[s + 1]
-        else 0
-    else
-        let endIdx = s + l
-        let mutable i = s
-        let mutable rad = 10
-        if endIdx - i >= 2 && src.[i] = 48 && (src.[i + 1] = 120 || src.[i + 1] = 88) then
-            rad <- 16
-            i <- i + 2
-        let mutable acc = 0
-        while i < endIdx do
-            let c = src.[i]
-            if c <> 95 then
-                let d =
-                    if c >= 48 && c <= 57 then c - 48
-                    elif c >= 97 && c <= 102 then c - 97 + 10
-                    elif c >= 65 && c <= 70 then c - 65 + 10
-                    else 0
-                acc <- acc * rad + d
-            i <- i + 1
-        acc
-
-let hashSlice (buf: int array) (off: int) (len: int) (seed: int) : int =
-    let mutable h = (2166136261 ^^^ seed) * 16777619
-    let mutable i = 0
-    while i < len do
-        h <- (h ^^^ (buf.[off + i] &&& 255)) * 16777619
-        i <- i + 1
-    if h < 0 then 0 - h else h
 
 let clearSymHashTables (sym: int array) : unit =
     if sym.[SYM_HASH_DIRTY] <> 0 then
@@ -166,26 +121,6 @@ let insertConstHash (src: int array) (sym: int array) (ci: int) (ns: int) (nl: i
             slot <- (slot + 1) &&& SYM_HASH_CONST_MASK
             probes <- probes + 1
 
-let findConst (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
-    let mutable slot = (hashSlice src ns nl 1) &&& SYM_HASH_CONST_MASK
-    let mutable found = -1
-    let mutable probes = 0
-    let mutable doneScan = false
-    while probes <= SYM_HASH_CONST_MASK && not doneScan do
-        let ent = sym.[SYM_HASH_CONST_BASE + slot]
-        if ent = 0 then
-            doneScan <- true
-        else
-            let i = ent - 1
-            let o = SYM_CONST_BASE + i * 4
-            if bytesEq src sym.[o] sym.[o + 1] src ns nl then
-                found <- i
-                doneScan <- true
-            else
-                slot <- (slot + 1) &&& SYM_HASH_CONST_MASK
-                probes <- probes + 1
-    found
-
 let findMod (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
     let cnt = st.[ST_MOD_CNT]
     let mutable i = 0
@@ -273,18 +208,6 @@ let findRecByName (src: int array) (sym: int array) (st: int array) (ns: int) (n
             else
                 slot <- (slot + 1) &&& SYM_HASH_REC_MASK
                 probes <- probes + 1
-    found
-
-let findRecField (src: int array) (sym: int array) (recId: int) (ns: int) (nl: int) : int =
-    let ro = SYM_REC_BASE + recId * 6
-    let fStart = sym.[ro + 2]
-    let fCnt = sym.[ro + 3]
-    let mutable i = 0
-    let mutable found = -1
-    while i < fCnt && found < 0 do
-        let fo = SYM_REC_FLD_BASE + (fStart + i) * 4
-        if bytesEq src sym.[fo] sym.[fo + 1] src ns nl then found <- i
-        i <- i + 1
     found
 
 let findRecByField (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
@@ -465,9 +388,6 @@ prove uom_dim_cancel_inverse =
 
 prove uom_float_tag_range_valid =
     ensure (TY_FLOAT = TY_FLOAT_DIM_BASE && TY_FLOAT_DIM_BASE + SYM_DIM_CAP <= TY_FLOAT_DIM_MAX)
-
-let isFloatTy (t: int) : bool =
-    t >= TY_FLOAT_DIM_BASE && t <= TY_FLOAT_DIM_MAX
 
 let isWidthNamedType (src: int array) (tok: int array) (nt: int) : bool =
     tokEqLit src tok nt "int8" || tokEqLit src tok nt "uint8"
@@ -687,30 +607,6 @@ let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int 
             internFnSig sym st pCnt rTy p0 p1 p2 p3
         else
             TY_INT
-
-let findLocal (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
-    let floor = st.[ST_LOC_FLOOR]
-    let mutable i = st.[ST_LOC_CNT] - 1
-    let mutable found = -1
-    while i >= floor && found < 0 do
-        let o = SYM_LOC_BASE + i * 6
-        if bytesEq src sym.[o] sym.[o + 1] src ns nl then found <- i
-        i <- i - 1
-    found
-
-let pushLocalEx (sym: int array) (st: int array) (ns: int) (nl: int) (ty: int) (slotInfo: int) (cFlags: int) (cVal: int) : unit =
-    let idx = st.[ST_LOC_CNT]
-    st.[ST_LOC_CNT] <- idx + 1
-    let o = SYM_LOC_BASE + idx * 6
-    sym.[o] <- ns
-    sym.[o + 1] <- nl
-    sym.[o + 2] <- ty
-    sym.[o + 3] <- slotInfo
-    sym.[o + 4] <- cFlags
-    sym.[o + 5] <- cVal
-
-let pushLocal (sym: int array) (st: int array) (ns: int) (nl: int) (ty: int) (slotInfo: int) : unit =
-    pushLocalEx sym st ns nl ty slotInfo 0 0
 
 let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
     if nid < 0 then
