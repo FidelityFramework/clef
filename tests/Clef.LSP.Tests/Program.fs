@@ -601,13 +601,86 @@ let private runSingleFileAndFeatureSuite (exePath: string) (args: string) =
             w.WriteEndObject())
         use inlayResp = readResponseById stdout 21L
         let inlayArr = (tryGetProperty inlayResp.RootElement "result").Value
-        assertTrue "inlayHint: emits hints for bindings & obligations" (inlayArr.GetArrayLength() >= 2) $"count={inlayArr.GetArrayLength()}"
-        let mutable sawBadge = false
+        assertTrue "inlayHint: emits settled width/range/carrier hints for bindings" (inlayArr.GetArrayLength() >= 2) $"count={inlayArr.GetArrayLength()}"
+        let mutable sawWidthOrCarrier = false
+        let mutable sawDupObBadge = false
         for h in inlayArr.EnumerateArray() do
             let lbl = defaultArg (tryGetString h "label") ""
+            if lbl.Contains("u8", StringComparison.Ordinal) || lbl.Contains("DirectFnPtr", StringComparison.Ordinal) || lbl.Contains("i64", StringComparison.Ordinal) then
+                sawWidthOrCarrier <- true
             if lbl.Contains("✓ elided", StringComparison.Ordinal) || lbl.Contains("⚡ check", StringComparison.Ordinal) || lbl.Contains("✗ violated", StringComparison.Ordinal) then
-                sawBadge <- true
-        assertTrue "inlayHint: includes obligation status badge" sawBadge $"hints={inlayArr.GetRawText()}"
+                sawDupObBadge <- true
+        assertTrue "inlayHint: includes settled width/carrier metadata" sawWidthOrCarrier $"hints={inlayArr.GetRawText()}"
+        assertTrue "inlayHint: does not duplicate gutter obligation badges" (not sawDupObBadge) $"hints={inlayArr.GetRawText()}"
+
+        // 10b2. Soundness regression: missing record field `.Length` + signed record `.Length` + primitive `.Length`
+        let dotErrUri = "file:///C:/clef_lsp_test/dot_soundness.clef"
+        let dotErrSrc =
+            "type ByteBuf = { mutable Data: int array; mutable Len: int }\n" +
+            "type SignedBox = { Length: int }\n" +
+            "let badField (b: ByteBuf) = prove (b.Length >= 0)\n" +
+            "let badSigned (r: SignedBox) = prove (r.Length >= 0)\n" +
+            "let badPrim (x: int) = x.Length\n"
+        sendNotification stdin "textDocument/didOpen" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", dotErrUri)
+            w.WriteString("languageId", "clef")
+            w.WriteNumber("version", 1)
+            w.WriteString("text", dotErrSrc)
+            w.WriteEndObject()
+            w.WriteEndObject())
+        use dotDiagsDoc = readNotificationByMethod stdout "textDocument/publishDiagnostics"
+        let dotDiags = (tryGetProperty (tryGetProperty dotDiagsDoc.RootElement "params").Value "diagnostics").Value
+        let mutable sawCcs0039 = 0
+        let mutable sawCcs8483 = 0
+        for d in dotDiags.EnumerateArray() do
+            let c = defaultArg (tryGetString d "code") ""
+            if c = "CCS0039" then sawCcs0039 <- sawCcs0039 + 1
+            elif c = "CCS8483" then sawCcs8483 <- sawCcs8483 + 1
+        assertTrue "dot soundness: b.Length & int.Length both emit CCS0039" (sawCcs0039 >= 2) $"CCS0039={sawCcs0039}, diags={dotDiags.GetRawText()}"
+        assertTrue "dot soundness: badField & signed record Length both emit CCS8483" (sawCcs8483 >= 2) $"CCS8483={sawCcs8483}, diags={dotDiags.GetRawText()}"
+        assertTrue "dot soundness: CCS0039 explains missing field on ByteBuf" (dotDiags.GetRawText().Contains("Length") && dotDiags.GetRawText().Contains("ByteBuf")) $"diags={dotDiags.GetRawText()}"
+
+        // 10b3. Record-field precondition propagation & rich CCS8483 message + Quick Fix
+        let recPropUri = "file:///C:/clef_lsp_test/record_prop.clef"
+        let recPropFail =
+            "type ByteBuf = { mutable Data: int array; mutable Len: int }\n" +
+            "let pushByte (b: ByteBuf) (v: int) : unit =\n" +
+            "    require b.Len >= 0\n" +
+            "    b.Len <- b.Len + 1\n" +
+            "let pushChar (b: ByteBuf) (c: int) : unit =\n" +
+            "    pushByte b c\n"
+        sendNotification stdin "textDocument/didOpen" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument")
+            w.WriteString("uri", recPropUri)
+            w.WriteString("languageId", "clef")
+            w.WriteNumber("version", 1)
+            w.WriteString("text", recPropFail)
+            w.WriteEndObject()
+            w.WriteEndObject())
+        use recFailDoc = readNotificationByMethod stdout "textDocument/publishDiagnostics"
+        let recFailText = recFailDoc.RootElement.GetRawText()
+        assertTrue "record-field require failure: mentions callee pushByte and predicate b.Len >= 0"
+            (recFailText.Contains("pushByte") && recFailText.Contains("b.Len >= 0")) $"diags={recFailText}"
+
+        let recPropOk =
+            "type ByteBuf = { mutable Data: int array; mutable Len: int }\n" +
+            "let pushByte (b: ByteBuf) (v: int) : unit =\n" +
+            "    require b.Len >= 0\n" +
+            "    b.Len <- b.Len + 1\n" +
+            "let pushChar (b: ByteBuf) (c: int) : unit =\n" +
+            "    require b.Len >= 0\n" +
+            "    pushByte b c\n"
+        sendNotification stdin "textDocument/didChange" (fun w ->
+            w.WriteStartObject()
+            w.WriteStartObject("textDocument"); w.WriteString("uri", recPropUri); w.WriteNumber("version", 2); w.WriteEndObject()
+            w.WriteStartArray("contentChanges"); w.WriteStartObject(); w.WriteString("text", recPropOk); w.WriteEndObject(); w.WriteEndArray()
+            w.WriteEndObject())
+        use recOkDoc = readNotificationByMethod stdout "textDocument/publishDiagnostics"
+        let recOkDiags = (tryGetProperty (tryGetProperty recOkDoc.RootElement "params").Value "diagnostics").Value
+        assertEqual "record-field require propagation: adding require b.Len >= 0 discharges pushByte call (0 diags)" 0 (recOkDiags.GetArrayLength())
 
         // 10c. textDocument/codeLens
         sendRequest stdin 22L "textDocument/codeLens" (fun w ->

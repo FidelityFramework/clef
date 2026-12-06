@@ -923,6 +923,49 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             found
 
     /// Resolve a dotted token sequence `A.B.C` stored in `curExtra.[start .. start + count - 1]`.
+    member private this.TryResolveBuiltinProperty(rTgt: int, propSpan: ReadOnlySpan<byte>) : int =
+        let tk = ts.Kinds.[rTgt]
+        if spanEq propSpan "Length"B then
+            match tk with
+            | PhgTypeKind.Array | PhgTypeKind.String | PhgTypeKind.ByteArray
+            | PhgTypeKind.List | PhgTypeKind.View | PhgTypeKind.ReadOnlyView -> PrimType.Int
+            | _ -> -1
+        elif spanEq propSpan "Count"B then
+            match tk with
+            | PhgTypeKind.Map | PhgTypeKind.Set | PhgTypeKind.Array
+            | PhgTypeKind.List | PhgTypeKind.ByteArray -> PrimType.Int
+            | _ -> -1
+        elif spanEq propSpan "IsSome"B || spanEq propSpan "IsNone"B then
+            if tk = PhgTypeKind.Option then PrimType.Bool else -1
+        elif spanEq propSpan "Value"B then
+            if tk = PhgTypeKind.Option then ts.Data0.[rTgt] else -1
+        elif spanEq propSpan "IsEmpty"B then
+            match tk with
+            | PhgTypeKind.Array | PhgTypeKind.List | PhgTypeKind.String | PhgTypeKind.ByteArray
+            | PhgTypeKind.Map | PhgTypeKind.Set | PhgTypeKind.Seq
+            | PhgTypeKind.View | PhgTypeKind.ReadOnlyView -> PrimType.Bool
+            | _ -> -1
+        elif spanEq propSpan "Head"B then
+            if tk = PhgTypeKind.List then ts.Data0.[rTgt] else -1
+        elif spanEq propSpan "Tail"B then
+            if tk = PhgTypeKind.List then rTgt else -1
+        else
+            -1
+
+    member private _.IsStrictDotType(tk: byte) : bool =
+        match tk with
+        | PhgTypeKind.Record
+        | PhgTypeKind.Unit | PhgTypeKind.Bool | PhgTypeKind.Char | PhgTypeKind.String
+        | PhgTypeKind.Int8 | PhgTypeKind.UInt8 | PhgTypeKind.Int16 | PhgTypeKind.UInt16
+        | PhgTypeKind.Int32 | PhgTypeKind.UInt32 | PhgTypeKind.Int64 | PhgTypeKind.UInt64
+        | PhgTypeKind.NativeInt | PhgTypeKind.UNativeInt | PhgTypeKind.Int | PhgTypeKind.UInt
+        | PhgTypeKind.Float32 | PhgTypeKind.Float64 | PhgTypeKind.Decimal | PhgTypeKind.Void
+        | PhgTypeKind.ByteArray | PhgTypeKind.Array | PhgTypeKind.List | PhgTypeKind.Seq
+        | PhgTypeKind.Option | PhgTypeKind.Result | PhgTypeKind.Tuple | PhgTypeKind.Fun
+        | PhgTypeKind.Map | PhgTypeKind.Set | PhgTypeKind.View | PhgTypeKind.ReadOnlyView
+        | PhgTypeKind.Union | PhgTypeKind.Enum -> true
+        | _ -> false
+
     member private this.ResolveLongIdentTokens(start: int, count: int, kindFilter: byte) : int =
         if count <= 0 then -1
         elif count = 1 then
@@ -2604,7 +2647,8 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                         let tgtTy = this.CheckExpr(n.Left, depth + 1)
                         let propSpan = this.TokSpan(n.Right)
                         let rTgt = ts.Find(tgtTy)
-                        if ts.Kinds.[rTgt] = PhgTypeKind.Record then
+                        let tk = ts.Kinds.[rTgt]
+                        if tk = PhgTypeKind.Record then
                             let fSym = syms.TryFindOwned(ts.Data0.[rTgt], propSpan)
                             if fSym >= 0 then
                                 let fe = syms.Entries.[fSym]
@@ -2613,22 +2657,54 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
                                     this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, fe.GlobalNodeId, curBase + cur)
                                     referenceEdgeCount <- referenceEdgeCount + 1
                                 fe.TypeId
-                            else ts.FreshVar(curLevel)
+                            else
+                                ws.AddDiag(CompilerDiagCode.UndefinedIdent, CompilerSeverity.Error, curFileIdx, cur, 0)
+                                PrimType.Error
                         else
+                            let mutable mId = 0uy
                             if n.Left >= 0 && n.Left < curNodeCount then
                                 let ln = curNodes.[n.Left]
                                 let lk = byte (ln.Header &&& 0xFF)
-                                let mId =
+                                mId <-
                                     if lk = NodeKind.ExprIdent then classifyIntrinsicModule (this.TokSpan(ln.Token))
                                     elif lk = NodeKind.ExprLongIdent && ln.Right >= 1 then
                                         classifyIntrinsicModule (this.TokSpan(curExtra.[ln.Left + ln.Right - 1]))
                                     else 0uy
                                 if mId <> 0uy then
                                     revWs.IntrinsicTag.[curBase + cur] <- PhgIntrinsicTag.pack mId (classifyIntrinsicOp propSpan)
-                            if spanEq propSpan "Length"B || spanEq propSpan "Count"B then PrimType.Int
-                            elif spanEq propSpan "IsSome"B || spanEq propSpan "IsNone"B || spanEq propSpan "IsEmpty"B then PrimType.Bool
-                            elif spanEq propSpan "Value"B && ts.Kinds.[rTgt] = PhgTypeKind.Option then ts.Data0.[rTgt]
-                            else ts.FreshVar(curLevel)
+                            if mId <> 0uy then
+                                ts.FreshVar(curLevel)
+                            else
+                                let propTy = this.TryResolveBuiltinProperty(rTgt, propSpan)
+                                if propTy >= 0 then propTy
+                                elif (tk = PhgTypeKind.Union || tk = PhgTypeKind.Enum || tk = PhgTypeKind.NamedApp) && ts.Data0.[rTgt] >= 0 then
+                                    let mSym = syms.TryFindOwned(ts.Data0.[rTgt], propSpan)
+                                    if mSym >= 0 then
+                                        let me = syms.Entries.[mSym]
+                                        if me.GlobalNodeId >= 0 then
+                                            revWs.RefTarget.[curBase + cur] <- me.GlobalNodeId
+                                            this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, me.GlobalNodeId, curBase + cur)
+                                            referenceEdgeCount <- referenceEdgeCount + 1
+                                        ts.Instantiate(me.TypeId, me.GenLevel, curLevel)
+                                    elif this.IsStrictDotType tk then
+                                        ws.AddDiag(CompilerDiagCode.UndefinedIdent, CompilerSeverity.Error, curFileIdx, cur, 0)
+                                        PrimType.Error
+                                    else
+                                        ts.FreshVar(curLevel)
+                                elif tk = PhgTypeKind.TypeVar then
+                                    let fSym = syms.TryFind(propSpan, SymKind.Field)
+                                    if fSym >= 0 && syms.Entries.[fSym].ScopeOrOwner >= 0 then
+                                        let recSym = syms.Entries.[fSym].ScopeOrOwner
+                                        ts.UnifyEx(rTgt, syms.Entries.[recSym].TypeId) |> ignore
+                                        syms.Entries.[fSym].TypeId
+                                    elif spanEq propSpan "Length"B || spanEq propSpan "Count"B then PrimType.Int
+                                    elif spanEq propSpan "IsSome"B || spanEq propSpan "IsNone"B || spanEq propSpan "IsEmpty"B then PrimType.Bool
+                                    else ts.FreshVar(curLevel)
+                                elif this.IsStrictDotType tk then
+                                    ws.AddDiag(CompilerDiagCode.UndefinedIdent, CompilerSeverity.Error, curFileIdx, cur, 0)
+                                    PrimType.Error
+                                else
+                                    ts.FreshVar(curLevel)
                     | NodeKind.ExprIndexGet ->
                         let tgtTy = this.CheckExpr(n.Left, depth + 1)
                         this.CheckExpr(n.Right, depth + 1) |> ignore
@@ -3407,17 +3483,92 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
             else
                 ts.FreshVar(curLevel)
         else
-            let sym = this.ResolveLongIdentTokens(nLeft, nRight, 255uy)
-            if sym >= 0 then
-                let e = syms.Entries.[sym]
-                if e.GlobalNodeId >= 0 && (e.Kind <> SymKind.Field || revWs.RefTarget.[curBase + cur] < 0) then
-                    let g = curBase + cur
-                    revWs.RefTarget.[g] <- e.GlobalNodeId
-                    this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, e.GlobalNodeId, g)
-                    referenceEdgeCount <- referenceEdgeCount + 1
-                ts.Instantiate(e.TypeId, e.GenLevel, curLevel)
+            // If the first segment is an in-scope value (not a module/type), walk field/property access strictly by receiver type!
+            let mutable handledValueChain = false
+            let mutable valueChainTy = PrimType.Error
+            if nRight >= 2 then
+                let seg0 = this.TokSpan(curExtra.[nLeft])
+                let modSym = this.LookupUnqualified(seg0, SymKind.Module)
+                let typSym = this.LookupUnqualified(seg0, SymKind.Type)
+                let valSym = this.LookupUnqualified(seg0, SymKind.Value)
+                if valSym >= 0 && modSym < 0 && typSym < 0 then
+                    handledValueChain <- true
+                    let mutable curTy = ts.Find(syms.Entries.[valSym].TypeId)
+                    let mutable ok = true
+                    let mutable i = 1
+                    while i < nRight && ok do
+                        let seg = this.TokSpan(curExtra.[nLeft + i])
+                        let isLast = (i = nRight - 1)
+                        let rCur = ts.Find(curTy)
+                        let tk = ts.Kinds.[rCur]
+                        if tk = PhgTypeKind.Record then
+                            let fSym = syms.TryFindOwned(ts.Data0.[rCur], seg)
+                            if fSym >= 0 then
+                                let fe = syms.Entries.[fSym]
+                                if isLast && fe.GlobalNodeId >= 0 && revWs.RefTarget.[curBase + cur] < 0 then
+                                    let g = curBase + cur
+                                    revWs.RefTarget.[g] <- fe.GlobalNodeId
+                                    this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, fe.GlobalNodeId, g)
+                                    referenceEdgeCount <- referenceEdgeCount + 1
+                                curTy <- ts.Find(fe.TypeId)
+                            else
+                                ws.AddDiag(CompilerDiagCode.UndefinedIdent, CompilerSeverity.Error, curFileIdx, cur, 0)
+                                curTy <- PrimType.Error
+                                ok <- false
+                        else
+                            let propTy = this.TryResolveBuiltinProperty(rCur, seg)
+                            if propTy >= 0 then
+                                curTy <- ts.Find(propTy)
+                            elif (tk = PhgTypeKind.Union || tk = PhgTypeKind.Enum || tk = PhgTypeKind.NamedApp) && ts.Data0.[rCur] >= 0 then
+                                let mSym = syms.TryFindOwned(ts.Data0.[rCur], seg)
+                                if mSym >= 0 then
+                                    let me = syms.Entries.[mSym]
+                                    if isLast && me.GlobalNodeId >= 0 then
+                                        let g = curBase + cur
+                                        revWs.RefTarget.[g] <- me.GlobalNodeId
+                                        this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, me.GlobalNodeId, g)
+                                        referenceEdgeCount <- referenceEdgeCount + 1
+                                    curTy <- ts.Instantiate(me.TypeId, me.GenLevel, curLevel)
+                                elif this.IsStrictDotType tk then
+                                    ws.AddDiag(CompilerDiagCode.UndefinedIdent, CompilerSeverity.Error, curFileIdx, cur, 0)
+                                    curTy <- PrimType.Error
+                                    ok <- false
+                                else
+                                    curTy <- ts.FreshVar(curLevel)
+                            elif tk = PhgTypeKind.TypeVar then
+                                let fSym = syms.TryFind(seg, SymKind.Field)
+                                if fSym >= 0 && syms.Entries.[fSym].ScopeOrOwner >= 0 then
+                                    let recSym = syms.Entries.[fSym].ScopeOrOwner
+                                    ts.UnifyEx(rCur, syms.Entries.[recSym].TypeId) |> ignore
+                                    curTy <- ts.Find(syms.Entries.[fSym].TypeId)
+                                elif spanEq seg "Length"B || spanEq seg "Count"B then
+                                    curTy <- PrimType.Int
+                                elif spanEq seg "IsSome"B || spanEq seg "IsNone"B || spanEq seg "IsEmpty"B then
+                                    curTy <- PrimType.Bool
+                                else
+                                    curTy <- ts.FreshVar(curLevel)
+                            elif this.IsStrictDotType tk then
+                                ws.AddDiag(CompilerDiagCode.UndefinedIdent, CompilerSeverity.Error, curFileIdx, cur, 0)
+                                curTy <- PrimType.Error
+                                ok <- false
+                            else
+                                curTy <- ts.FreshVar(curLevel)
+                        i <- i + 1
+                    valueChainTy <- curTy
+            if handledValueChain then
+                valueChainTy
             else
-                ts.FreshVar(curLevel)
+                let sym = this.ResolveLongIdentTokens(nLeft, nRight, 255uy)
+                if sym >= 0 then
+                    let e = syms.Entries.[sym]
+                    if e.GlobalNodeId >= 0 && (e.Kind <> SymKind.Field || revWs.RefTarget.[curBase + cur] < 0) then
+                        let g = curBase + cur
+                        revWs.RefTarget.[g] <- e.GlobalNodeId
+                        this.AddEdge(PhgEdgeClass.Reference, PhgEdgeRole.LexicalRef, 0, e.GlobalNodeId, g)
+                        referenceEdgeCount <- referenceEdgeCount + 1
+                    ts.Instantiate(e.TypeId, e.GenLevel, curLevel)
+                else
+                    ts.FreshVar(curLevel)
 
     member private this.CheckMatchClauses(clausesNodeId: int, scrutTy: int, depth: int) : int =
         if clausesNodeId < 0 || clausesNodeId >= curNodeCount then PrimType.Unit

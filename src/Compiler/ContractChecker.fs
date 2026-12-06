@@ -8,6 +8,7 @@ open ClefArena.SyntaxKinds
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgBehavioralStores
+open Fidelity.PHG.PhgTypeStore
 open Fidelity.PHG.PhgRevision
 open ClefCompilerService.CompilerTypes
 open ClefCompilerService.NativeTypeChecker
@@ -1196,11 +1197,14 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                     else struct (false, 0L)
 
             let getCanonicalVarId (g: int) (subst: Dictionary<int, int> option) : int =
-                let raw = if refT.[g] >= 0 then refT.[g] else g
+                let raw = if g >= 0 && g < sn && refT.[g] >= 0 then refT.[g] else g
                 match subst with
                 | Some m ->
                     let mutable mapped = 0
-                    if m.TryGetValue(raw, &mapped) then mapped else raw
+                    if m.TryGetValue(raw, &mapped) then
+                        let mu = unwrapParen mapped
+                        if mu >= 0 && mu < sn && refT.[mu] >= 0 then refT.[mu] else mu
+                    else raw
                 | None -> raw
 
             /// Unwrap curried application `f a1 a2 ... ak` into `(fnG, args[])`.
@@ -1223,8 +1227,63 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
             let mutable activeOldOffset : int = 2000000
             let mutable nextCallOldOffset : int = 20000000
 
+            let isCollectionWithNonNegLength (tyId: int) : bool =
+                if tyId < 0 || tyId >= rev.Types.Count then false
+                else
+                    match rev.Types.KindOf(tyId) with
+                    | PhgTypeKind.Array | PhgTypeKind.String | PhgTypeKind.ByteArray
+                    | PhgTypeKind.List | PhgTypeKind.View | PhgTypeKind.ReadOnlyView -> true
+                    | _ -> false
+
+            // Deterministic synthetic linear variable IDs for record field projections (e.g. `b.Len`):
+            // IDs live at <= -50_000_000 (disjoint from lengths -1M, Contract.old -2M, uninterpreted -3M, ret -4M, calls -8M).
+            let fieldLinIds = Dictionary<string, int>(StringComparer.Ordinal)
+            let fieldVarsByBase = Dictionary<int, ResizeArray<int>>()
+            let mutable nextFieldLinId = -50_000_000
+
+            let internFieldLinVar (baseId: int) (fieldPath: string) : int =
+                let key = string baseId + "." + fieldPath
+                let mutable vid = 0
+                if fieldLinIds.TryGetValue(key, &vid) then vid
+                else
+                    vid <- nextFieldLinId
+                    nextFieldLinId <- nextFieldLinId - 1
+                    fieldLinIds.[key] <- vid
+                    let mutable list : ResizeArray<int> = null
+                    if not (fieldVarsByBase.TryGetValue(baseId, &list)) then
+                        list <- ResizeArray<int>(4)
+                        fieldVarsByBase.[baseId] <- list
+                    list.Add(vid)
+                    vid
+
+            let invalidateFieldVarsOf (baseId: int) (env: FactEnv) =
+                let mutable list : ResizeArray<int> = null
+                if fieldVarsByBase.TryGetValue(baseId, &list) && list.Count > 0 then
+                    let mutS = HashSet<int>()
+                    for v in list do mutS.Add(v) |> ignore
+                    env.DropMutated(mutS)
+                let prefix = "#" + string baseId + "."
+                let dropPreds (hs: HashSet<string>) =
+                    let rem = ResizeArray<string>()
+                    for k in hs do
+                        if k.Contains(prefix) then rem.Add(k)
+                    for k in rem do hs.Remove(k) |> ignore
+                dropPreds env.KnownPreds
+                dropPreds env.RefutedPreds
+
+            let buildLongIdentFieldPath (f: int) (nLeft: int) (nRight: int) : string =
+                if nRight = 2 then
+                    tokText f (arenaExtra.[f].[nLeft + 1])
+                else
+                    let sb = System.Text.StringBuilder()
+                    for i = 1 to nRight - 1 do
+                        if i > 1 then sb.Append('.') |> ignore
+                        sb.Append(tokText f (arenaExtra.[f].[nLeft + i])) |> ignore
+                    sb.ToString()
+
             let rec tryLinearize (g: int) (subst: Dictionary<int, int> option) (depth: int) : LinExpr option =
                 if g < 0 || g >= sn || depth > 16 then None
+                elif rev.Types.KindOf(rev.NodeType.[g]) = PhgTypeKind.Error then None
                 else
                     let cur = unwrapParen g
                     let f = int nf.[cur]
@@ -1299,19 +1358,35 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                             | _ -> None
                         else None
                     | NodeKind.ExprDotGet ->
-                        // `arr.Length` -> synthetic non-negative length var
+                        // `arr.Length` -> synthetic non-negative length var ONLY when receiver is an actual collection/string/view!
                         let recvG = toGlobal f n.Left
-                        let memSpan = tokSpanAt arenas f n.Token
-                        if spanEq memSpan "Length"B then
+                        let memSpan = tokSpanAt arenas f n.Right
+                        if spanEq memSpan "Length"B && recvG >= 0 && recvG < sn && isCollectionWithNonNegLength rev.NodeType.[recvG] then
                             let baseId = getCanonicalVarId (unwrapParen recvG) subst
                             Some (Lin.var (-(baseId + 1000000)))
+                        elif recvG >= 0 && recvG < sn && rev.Types.KindOf(rev.NodeType.[recvG]) = PhgTypeKind.Record then
+                            let baseId = getCanonicalVarId (unwrapParen recvG) subst
+                            let fName = tokText f n.Right
+                            if fName.Length > 0 then Some (Lin.var (internFieldLinVar baseId fName))
+                            else None
                         else None
                     | NodeKind.ExprLongIdent ->
-                        if n.Right = 2 then
-                            let memSpan = tokSpanAt arenas f (a.Extra.[n.Left + 1])
-                            if spanEq memSpan "Length"B then
+                        if n.Right >= 2 then
+                            let recvTarget = refT.[cur]
+                            if n.Right = 2 then
+                                let memSpan = tokSpanAt arenas f (a.Extra.[n.Left + 1])
+                                if spanEq memSpan "Length"B && recvTarget >= 0 && recvTarget < sn && isCollectionWithNonNegLength rev.NodeType.[recvTarget] then
+                                    let baseId = getCanonicalVarId cur subst
+                                    Some (Lin.var (-(baseId + 1000000)))
+                                elif recvTarget >= 0 && recvTarget < sn && rev.Types.KindOf(rev.NodeType.[recvTarget]) = PhgTypeKind.Record then
+                                    let baseId = getCanonicalVarId cur subst
+                                    let fPath = buildLongIdentFieldPath f n.Left n.Right
+                                    Some (Lin.var (internFieldLinVar baseId fPath))
+                                else None
+                            elif recvTarget >= 0 && recvTarget < sn && rev.Types.KindOf(rev.NodeType.[recvTarget]) = PhgTypeKind.Record then
                                 let baseId = getCanonicalVarId cur subst
-                                Some (Lin.var (-(baseId + 1000000)))
+                                let fPath = buildLongIdentFieldPath f n.Left n.Right
+                                Some (Lin.var (internFieldLinVar baseId fPath))
                             else None
                         else None
                     | NodeKind.ExprApp ->
@@ -1355,6 +1430,11 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                     | NodeKind.ExprIdent ->
                         let id = getCanonicalVarId cur subst
                         "#" + string id + ";"
+                    | NodeKind.ExprLongIdent when n.Right >= 2 && refT.[cur] >= 0 ->
+                        let id = getCanonicalVarId cur subst
+                        "#" + string id + "." + buildLongIdentFieldPath f n.Left n.Right + ";"
+                    | NodeKind.ExprDotGet ->
+                        predKey (toGlobal f n.Left) subst (depth + 1) + "." + tokText f n.Right + ";"
                     | NodeKind.ExprInfix ->
                         let op = tokText f n.Token
                         "(" + predKey (toGlobal f n.Left) subst (depth + 1) + op + predKey (toGlobal f n.Right) subst (depth + 1) + ")"
@@ -1744,16 +1824,16 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         | _ -> ()
 
             // Record obligation & diagnostic for a checked clause
-            let recordOutcome (ownerG: int) (siteG: int) (predG: int) (elseG: int) (clauseKind: byte) (outcome: CheckOutcome) (allowDynamicCheck: bool) =
+            let recordOutcomeEx (ownerG: int) (siteG: int) (predG: int) (elseG: int) (clauseKind: byte) (outcome: CheckOutcome) (allowDynamicCheck: bool) (auxNodeId: int) =
                 match outcome with
                 | Proved ->
                     obligations.Add(siteG, PhgObligationKind.ContractCheck, PhgObligationStatus.DischargedStatically, 0L, 0L, 1) |> ignore
-                    contracts.AddClause(ownerG, siteG, predG, elseG, clauseKind, PhgContractDischarge.Proved, 0uy, -1) |> ignore
+                    contracts.AddClause(ownerG, siteG, predG, elseG, clauseKind, PhgContractDischarge.Proved, 0uy, auxNodeId) |> ignore
                     if clauseKind = PhgContractClauseKind.Check then
                         contracts.MarkCheckElided(siteG)
                 | Refuted ->
                     obligations.Add(siteG, PhgObligationKind.ContractCheck, PhgObligationStatus.Violated, 1L, 0L, 2) |> ignore
-                    contracts.AddClause(ownerG, siteG, predG, elseG, clauseKind, PhgContractDischarge.Refuted, 0uy, -1) |> ignore
+                    contracts.AddClause(ownerG, siteG, predG, elseG, clauseKind, PhgContractDischarge.Refuted, 0uy, auxNodeId) |> ignore
                     addDiag CompilerDiagCode.ContractRefuted siteG
                 | Unsettled ->
                     if allowDynamicCheck then
@@ -1784,11 +1864,14 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                             checkHigherOrderNamedRequire (toGlobal uf (ua.Extra.[un.Left + j])) false (d + 1)
                                     | _ -> ()
                         checkHigherOrderNamedRequire predG false 0
-                        contracts.AddClause(ownerG, siteG, predG, elseG, clauseKind, PhgContractDischarge.DynamicCheck, 0uy, -1) |> ignore
+                        contracts.AddClause(ownerG, siteG, predG, elseG, clauseKind, PhgContractDischarge.DynamicCheck, 0uy, auxNodeId) |> ignore
                     else
                         obligations.Add(siteG, PhgObligationKind.ContractCheck, PhgObligationStatus.PendingSolver, 0L, 0L, 0) |> ignore
-                        contracts.AddClause(ownerG, siteG, predG, elseG, clauseKind, PhgContractDischarge.Unsettled, 0uy, -1) |> ignore
+                        contracts.AddClause(ownerG, siteG, predG, elseG, clauseKind, PhgContractDischarge.Unsettled, 0uy, auxNodeId) |> ignore
                         addDiag CompilerDiagCode.ContractUnsettled siteG
+
+            let recordOutcome (ownerG: int) (siteG: int) (predG: int) (elseG: int) (clauseKind: byte) (outcome: CheckOutcome) (allowDynamicCheck: bool) =
+                recordOutcomeEx ownerG siteG predG elseG clauseKind outcome allowDynamicCheck -1
 
             // Collect all variables mutated inside a subtree (including transitive mutation via impure calls!)
             let rec collectMutatedVars (g: int) (outSet: HashSet<int>) (depth: int) : unit =
@@ -1798,15 +1881,20 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                     let a = &arenas.[f]
                     let n = a.Nodes.[so.[g]]
                     let k = nk.[g]
-                    if k = NodeKind.ExprLongIdentSet || k = NodeKind.ExprSet then
+                    if k = NodeKind.ExprLongIdentSet || k = NodeKind.ExprSet || k = NodeKind.ExprDotSet then
                         let lhs = toGlobal f n.Left
                         if lhs >= 0 && lhs < sn then
                             outSet.Add(getCanonicalVarId lhs None) |> ignore
+                            match tryLinearize lhs None 0 with
+                            | Some le when le.Terms.Length = 1 && le.Const = 0L && snd le.Terms.[0] = 1L ->
+                                outSet.Add(fst le.Terms.[0]) |> ignore
+                            | _ -> ()
                         collectMutatedVars (toGlobal f n.Right) outSet (depth + 1)
                     elif k = NodeKind.ExprIdent || k = NodeKind.ExprLongIdent then
                         let rt = refT.[g]
                         if rt >= 0 && (impureBindings.Contains(rt) || externValNodes.Contains(rt)) then
                             for mv in mutableBindings do outSet.Add(mv) |> ignore
+                            for fv in fieldLinIds.Values do outSet.Add(fv) |> ignore
                     else
                         match childLayoutTable.[int k] with
                         | 1uy -> collectMutatedVars (toGlobal f n.Left) outSet (depth + 1)
@@ -2103,13 +2191,16 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         | NodeKind.ExprProve ->
                             checkProveNode cur f n env curOwner isReturnPos depth
 
-                        | NodeKind.ExprLongIdentSet | NodeKind.ExprSet ->
-                            // Mutable assignment outside loops: check RHS, drop stale facts on LHS, record updated bounds/value!
+                        | NodeKind.ExprLongIdentSet | NodeKind.ExprSet | NodeKind.ExprDotSet ->
+                            // Mutable assignment outside loops: check RHS, drop stale facts on LHS (including record field vars!), record updated bounds/value!
                             let lhsG = toGlobal f n.Left
                             let rhsG = toGlobal f n.Right
                             checkExpr rhsG env curOwner false (depth + 1)
                             if lhsG >= 0 && lhsG < sn then
-                                let v = getCanonicalVarId lhsG None
+                                let v =
+                                    match tryLinearize lhsG None 0 with
+                                    | Some le when le.Terms.Length = 1 && le.Const = 0L && snd le.Terms.[0] = 1L -> fst le.Terms.[0]
+                                    | _ -> getCanonicalVarId lhsG None
                                 let prevEnv = activeEnv
                                 activeEnv <- Some env
                                 let rawRhsOpt = tryLinearize rhsG None 0
@@ -2125,6 +2216,16 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                                 let mutS = HashSet<int>()
                                 mutS.Add(v) |> ignore
                                 env.DropMutated(mutS)
+                                if v <= -50_000_000 then
+                                    // Also drop exact-match KnownPreds/RefutedPreds mentioning this record receiver's field!
+                                    let baseId = getCanonicalVarId lhsG None
+                                    let prefix = "#" + string baseId + "."
+                                    let dropPreds (hs: HashSet<string>) =
+                                        let rem = ResizeArray<string>()
+                                        for k in hs do if k.Contains(prefix) then rem.Add(k)
+                                        for k in rem do hs.Remove(k) |> ignore
+                                    dropPreds env.KnownPreds
+                                    dropPreds env.RefutedPreds
                                 match boundsOpt with
                                 | Some (struct (hasLo, lo, hasHi, hi)) ->
                                     if hasLo then env.AddVarLo(v, lo)
@@ -2817,7 +2918,7 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         let rf = int nf.[reqClauseG]
                         let reqPredG = toGlobal rf (arenaNodes.[rf].[so.[reqClauseG]].Left)
                         let outc = evalPred reqPredG (Some sub) env 0
-                        recordOutcome ownerG callG reqPredG -1 PhgContractClauseKind.Require outc false
+                        recordOutcomeEx ownerG callG reqPredG -1 PhgContractClauseKind.Require outc false calleeG
                     // Direct OR mutual/indirect recursive `decreases` check (`CCS8486`/`CCS8487`)!
                     match curOwner with
                     | Some own when own.Decreases.Length > 0 && (own.OwnerNodeG = calleeG || lemmaCanReach calleeG own.OwnerNodeG) ->
@@ -2851,9 +2952,11 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         if calleeSum.Ensures.Length > 0 then snapshotCallOld calleeSum.Ensures sub env
                         else 0
                     if callOldOff > 0 then lastCallOldOffset.[callG] <- callOldOff
-                    // Write-invalidation frame: an impure/extern call MAY mutate module-level/captured mutable variables!
-                    if (impureBindings.Contains(calleeG) || externValNodes.Contains(calleeG)) && mutableBindings.Count > 0 then
-                        env.DropMutated(mutableBindings)
+                    // Write-invalidation frame: an impure/extern call MAY mutate module-level/captured mutable variables or mutable record fields!
+                    if impureBindings.Contains(calleeG) || externValNodes.Contains(calleeG) then
+                        if mutableBindings.Count > 0 then env.DropMutated(mutableBindings)
+                        for aG in fullArgs do
+                            invalidateFieldVarsOf (getCanonicalVarId (unwrapParen aG) None) env
                     // Inject callee `ensure` postconditions for synthetic call-result var `-(callG + 8000000)`!
                     if calleeSum.Ensures.Length > 0 then
                         let prevOldOff = activeOldOffset
@@ -2883,11 +2986,12 @@ let check (ws: CompilerWorkspace) (arenas: ParseArena[]) (rev: PhgRevision) : un
                         if outc = Refuted || (outc = Unsettled && not isTrackedLocalLet) then
                             recordOutcome ownerG callG reqPredG -1 PhgContractClauseKind.Require outc false
                 else
-                    // Plain impure/extern/indirect call without contracts -> havoc mutable variables!
-                    if mutableBindings.Count > 0 &&
-                       ((calleeG >= 0 && (impureBindings.Contains(calleeG) || externValNodes.Contains(calleeG))) ||
-                        (calleeG < 0 && fnG >= 0 && fnG < sn && PhgIntrinsicTag.moduleOf intr.[fnG] = 0uy)) then
-                        env.DropMutated(mutableBindings)
+                    // Plain impure/extern/indirect call without contracts -> havoc mutable variables & mutable record fields!
+                    if (calleeG >= 0 && (impureBindings.Contains(calleeG) || externValNodes.Contains(calleeG))) ||
+                       (calleeG < 0 && fnG >= 0 && fnG < sn && PhgIntrinsicTag.moduleOf intr.[fnG] = 0uy) then
+                        if mutableBindings.Count > 0 then env.DropMutated(mutableBindings)
+                        for aG in fullArgs do
+                            invalidateFieldVarsOf (getCanonicalVarId (unwrapParen aG) None) env
 
             and checkCollectionMapCall (callG: int) (mapFnG: int) (srcCollG: int) (env: FactEnv) (curOwner: FnContractSummary option) =
                 let ownerG = match curOwner with Some s -> s.OwnerNodeG | None -> -1

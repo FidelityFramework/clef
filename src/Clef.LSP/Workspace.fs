@@ -478,7 +478,9 @@ let private obligationBadge (ob: PhgObligation) : string =
     match ob.Status with
     | PhgObligationStatus.DischargedStatically -> "✓ elided"
     | PhgObligationStatus.DischargedBySolver -> $"◆ {PhgSmtEmitter.selectLogic ob}"
-    | PhgObligationStatus.PendingSolver -> "⚡ check"
+    | PhgObligationStatus.PendingSolver ->
+        if ob.Kind = PhgObligationKind.ContractCheck then "⚡ check"
+        else "⚡ pending"
     | _ -> "✗ violated"
 
 let private obligationDetail (ob: PhgObligation) : string =
@@ -700,7 +702,149 @@ let private buildTypeNameMapAll (rev: PhgRevision) (arenas: ParseArena[]) : Dict
                         map.[symId] <- name
     map
 
-let private freezeDiagnosticsForFile (res: CheckResult) (targetFileIdx: int) : LspDiagnostic[] =
+let private globalNodeSourceSnippet (rev: PhgRevision) (arenas: ParseArena[]) (gId: int) : string =
+    if gId < 0 || gId >= rev.SyntaxNodeCount then ""
+    else
+        let fi = int rev.NodeFile.[gId]
+        if fi < 0 || fi >= arenas.Length then ""
+        else
+            let a = arenas.[fi]
+            let loc = rev.SyntaxOrigin.[gId]
+            if loc < 0 || loc >= a.NodeCount then ""
+            else
+                let struct (s, e) = NodeCursor(a, loc).ByteExtent()
+                if e > s && s >= 0 && e <= a.Source.Length then
+                    let raw = Encoding.UTF8.GetString(a.Source, s, e - s).Trim().Replace("\r\n", " ").Replace("\n", " ")
+                    if raw.Length > 100 then raw.Substring(0, 97) + "..." else raw
+                else ""
+
+let private globalNodeFileLine (rev: PhgRevision) (arenas: ParseArena[]) (fileNames: string[]) (gId: int) : string =
+    if gId < 0 || gId >= rev.SyntaxNodeCount then ""
+    else
+        let fi = int rev.NodeFile.[gId]
+        if fi < 0 || fi >= arenas.Length then ""
+        else
+            let a = arenas.[fi]
+            let loc = rev.SyntaxOrigin.[gId]
+            if loc < 0 || loc >= a.NodeCount then ""
+            else
+                let struct (s, _) = NodeCursor(a, loc).ByteExtent()
+                let pos = byteOffsetToLspPosition a (max 0 s)
+                let fn = if fi < fileNames.Length then System.IO.Path.GetFileName(fileNames.[fi]) else $"file#{fi}"
+                $"{fn}:{pos.Line + 1}"
+
+let private globalBindingName (rev: PhgRevision) (arenas: ParseArena[]) (gId: int) : string =
+    if gId < 0 || gId >= rev.SyntaxNodeCount then ""
+    else
+        let fi = int rev.NodeFile.[gId]
+        if fi < 0 || fi >= arenas.Length then ""
+        else
+            let a = arenas.[fi]
+            let loc = rev.SyntaxOrigin.[gId]
+            if loc < 0 || loc >= a.NodeCount then ""
+            else
+                let tok = extractBindingNameTok a loc
+                if tok >= 0 && tok < a.TokenCount then a.TokenText(tok) else ""
+
+let private formatRichDiagMessage (res: CheckResult) (typeNames: Dictionary<int, string>) (d: CompilerDiag) : string =
+    let rev = res.Revision
+    let arenas = res.FileArenas
+    let gId =
+        if d.FileIndex >= 0 && d.FileIndex < rev.FileCount && d.NodeId >= 0 then
+            let candidate = rev.FileNodeBases.[d.FileIndex] + d.NodeId
+            if candidate >= 0 && candidate < rev.SyntaxNodeCount then candidate else -1
+        else -1
+    let snippet = globalNodeSourceSnippet rev arenas gId
+
+    match d.Code with
+    | CompilerDiagCode.ContractUnsettled
+    | CompilerDiagCode.ContractRefuted ->
+        let isRefuted = (d.Code = CompilerDiagCode.ContractRefuted)
+        let targetDischarge = if isRefuted then PhgContractDischarge.Refuted else PhgContractDischarge.Unsettled
+        let mutable matchedEntry : PhgContractEntry option = None
+        let mutable ci = 0
+        while ci < rev.Contracts.EntryCount && matchedEntry.IsNone do
+            let ce = rev.Contracts.Entries.[ci]
+            if ce.ClauseNodeId = gId && ce.Discharge = targetDischarge then
+                matchedEntry <- Some ce
+            ci <- ci + 1
+        match matchedEntry with
+        | Some ce ->
+            let predText = globalNodeSourceSnippet rev arenas ce.PredNodeId
+            let predLoc = globalNodeFileLine rev arenas res.FileNames ce.PredNodeId
+            let verdict = if isRefuted then "statically refuted (counterexample exists)" else "could not be discharged statically"
+            let locSuffix = if predLoc.Length > 0 then $" ({predLoc})" else ""
+            match ce.ClauseKind with
+            | PhgContractClauseKind.Require ->
+                let calleeName =
+                    let nm = globalBindingName rev arenas ce.AuxNodeId
+                    if nm.Length > 0 then nm
+                    elif snippet.Length > 0 then snippet.Split([| ' '; '(' |], StringSplitOptions.RemoveEmptyEntries) |> Array.tryHead |> Option.defaultValue "callee"
+                    else "callee"
+                if predText.Length > 0 then
+                    $"Precondition of '{calleeName}' {verdict}: requires '{predText}'{locSuffix}. Add a matching 'require' or 'check' before calling."
+                else
+                    $"Precondition of '{calleeName}' {verdict}{locSuffix}."
+            | PhgContractClauseKind.Ensure ->
+                if predText.Length > 0 then
+                    $"Postcondition {verdict}: ensures '{predText}'{locSuffix}."
+                else
+                    $"Postcondition {verdict}{locSuffix}."
+            | PhgContractClauseKind.Prove ->
+                if predText.Length > 0 then
+                    $"Proof obligation {verdict}: 'prove {predText}'. Strengthen preconditions or convert to runtime 'check'."
+                else
+                    $"Proof obligation {verdict}."
+            | PhgContractClauseKind.Invariant ->
+                if predText.Length > 0 then
+                    $"Loop invariant {verdict}: 'invariant {predText}'."
+                else
+                    $"Loop invariant {verdict}."
+            | _ ->
+                if predText.Length > 0 then $"{diagMessage d.Code} Predicate: '{predText}'{locSuffix}."
+                else diagMessage d.Code
+        | None ->
+            if snippet.Length > 0 then $"{diagMessage d.Code} At '{snippet}'."
+            else diagMessage d.Code
+    | CompilerDiagCode.UndefinedIdent ->
+        if gId >= 0 && d.FileIndex >= 0 && d.FileIndex < arenas.Length then
+            let a = arenas.[d.FileIndex]
+            let n = a.Nodes.[d.NodeId]
+            let nk = byte (n.Header &&& 0xFF)
+            if nk = NodeKind.ExprLongIdent && n.Right >= 2 && rev.RefTarget.[gId] >= 0 && rev.RefTarget.[gId] < rev.SyntaxNodeCount then
+                let recvG = rev.RefTarget.[gId]
+                let recvTy = formatNtuType rev typeNames rev.NodeType.[recvG]
+                let recvText = a.TokenText(a.Extra.[n.Left])
+                let memText = a.TokenText(a.Extra.[n.Left + n.Right - 1])
+                $"Undefined field or member '{memText}' on '{recvText}' (type '{recvTy}')."
+            elif nk = NodeKind.ExprDotGet && n.Left >= 0 && n.Left < a.NodeCount then
+                let recvG = rev.FileNodeBases.[d.FileIndex] + n.Left
+                let recvTy = if recvG >= 0 && recvG < rev.SyntaxNodeCount then formatNtuType rev typeNames rev.NodeType.[recvG] else "_"
+                let memText = if n.Right >= 0 && n.Right < a.TokenCount then a.TokenText(n.Right) else ""
+                $"Undefined field or member '{memText}' on expression of type '{recvTy}'."
+            elif snippet.Length > 0 then
+                $"Undefined value, type, module, or field '{snippet}'."
+            else diagMessage d.Code
+        elif snippet.Length > 0 then
+            $"Undefined value, type, module, or field '{snippet}'."
+        else diagMessage d.Code
+    | CompilerDiagCode.TypeMismatch
+    | CompilerDiagCode.NtuTypeMismatch ->
+        if gId >= 0 && snippet.Length > 0 then
+            let ty = formatNtuType rev typeNames rev.NodeType.[gId]
+            if ty.Length > 0 && ty <> "_" && ty <> "error" then
+                $"{diagMessage d.Code} At '{snippet}' (inferred '{ty}')."
+            else
+                $"{diagMessage d.Code} At '{snippet}'."
+        else diagMessage d.Code
+    | CompilerDiagCode.ContractUndefinedExpr
+    | CompilerDiagCode.ContractImpureExpr
+    | CompilerDiagCode.DecreasesNotWellFounded ->
+        if snippet.Length > 0 then $"{diagMessage d.Code} At '{snippet}'."
+        else diagMessage d.Code
+    | _ -> diagMessage d.Code
+
+let private freezeDiagnosticsForFile (res: CheckResult) (typeNames: Dictionary<int, string>) (targetFileIdx: int) : LspDiagnostic[] =
     if res.DiagCount <= 0 then Array.empty
     else
         let out = ResizeArray<LspDiagnostic>(res.DiagCount)
@@ -736,7 +880,7 @@ let private freezeDiagnosticsForFile (res: CheckResult) (targetFileIdx: int) : L
                       Severity = sev
                       Code = codeStr
                       Source = "clef"
-                      Message = diagMessage d.Code }
+                      Message = formatRichDiagMessage res typeNames d }
         out.ToArray()
 
 let private nodeFullRange (a: ParseArena) (localId: int) (selRange: LspRange) : LspRange * int * int =
@@ -1277,8 +1421,8 @@ let private buildSnapshotFromResult
     (fileIndex: int)
     (fileUris: string[])
     : CheckedSnapshot =
-    let diags = freezeDiagnosticsForFile res fileIndex
     let typeNames = buildTypeNameMapAll res.Revision res.FileArenas
+    let diags = freezeDiagnosticsForFile res typeNames fileIndex
     let allDeclsList = ResizeArray<DeclInfo>(64)
     let mutable curDecls = Array.empty<DeclInfo>
     let mutable curSymbols = Array.empty<LspDocumentSymbol>
@@ -1920,51 +2064,43 @@ let private resolveInlayHints (snap: CheckedSnapshot) (reqRange: LspRange) : Lsp
         let hints = ResizeArray<LspInlayHint>(32)
 
         // 1. Bindings / functions / parameters: settled width, [lo..hi] range, callable carrier
+        //    Skip parameters that already have an explicit `: Type` annotation (`PatTyped` parent)
+        //    so we never inject `: u64` right in front of `: int`.
         for d in snap.Decls do
             if (d.Kind = DeclVal || d.Kind = DeclFun || d.Kind = DeclParam) && rangesOverlap d.SelectionRange reqRange then
                 let g = d.GlobalNodeId
-                let w = formatWidthShort rev g
-                let rng = formatRangeStr rev g
-                let car = if d.Kind = DeclFun then findCarrierForNode rev g else ""
-                let parts = ResizeArray<string>(3)
-                if w.Length > 0 then parts.Add($": {w}")
-                elif d.Kind = DeclFun && d.FormattedType.Length > 0 && d.FormattedType.Length <= 32 && d.FormattedType <> "_" then
-                    parts.Add($": {d.FormattedType}")
-                if rng.Length > 0 then parts.Add(rng)
-                if car.Length > 0 then parts.Add(car)
-                if parts.Count > 0 then
-                    let label = " " + String.Join(" ", parts)
-                    let tip =
-                        $"PHG `{d.Name}` · type `{d.FormattedType}`"
-                        + (if w.Length > 0 then $" · width `{w}`" else "")
-                        + (if rng.Length > 0 then $" · range `{rng}`" else "")
-                        + (if car.Length > 0 then $" · carrier `{car}`" else "")
-                    hints.Add
-                        { Position = d.SelectionRange.End
-                          Label = label
-                          Kind = InlayHintKind.Type
-                          PaddingLeft = false
-                          PaddingRight = true
-                          Tooltip = Some tip }
+                let isExplicitlyTypedParam =
+                    d.Kind = DeclParam
+                    && g >= 0 && g < rev.SyntaxNodeCount
+                    && rev.Parent.[g] >= 0 && rev.Parent.[g] < rev.SyntaxNodeCount
+                    && rev.NodeKind.[rev.Parent.[g]] = NodeKind.PatTyped
+                if not isExplicitlyTypedParam then
+                    let w = formatWidthShort rev g
+                    let rng = formatRangeStr rev g
+                    let car = if d.Kind = DeclFun then findCarrierForNode rev g else ""
+                    let parts = ResizeArray<string>(3)
+                    if w.Length > 0 then parts.Add($": {w}")
+                    elif d.Kind = DeclFun && d.FormattedType.Length > 0 && d.FormattedType.Length <= 32 && d.FormattedType <> "_" then
+                        parts.Add($": {d.FormattedType}")
+                    if rng.Length > 0 then parts.Add(rng)
+                    if car.Length > 0 then parts.Add(car)
+                    if parts.Count > 0 then
+                        let label = " " + String.Join(" ", parts)
+                        let tip =
+                            $"PHG `{d.Name}` · type `{d.FormattedType}`"
+                            + (if w.Length > 0 then $" · width `{w}`" else "")
+                            + (if rng.Length > 0 then $" · range `{rng}`" else "")
+                            + (if car.Length > 0 then $" · carrier `{car}`" else "")
+                        hints.Add
+                            { Position = d.SelectionRange.End
+                              Label = label
+                              Kind = InlayHintKind.Type
+                              PaddingLeft = false
+                              PaddingRight = true
+                              Tooltip = Some tip }
 
-        // 2. Obligation badges at obligation sites inside the requested range
-        let seenObLines = HashSet<int>()
-        for i = 0 to rev.Obligations.Count - 1 do
-            let ob = rev.Obligations.Items.[i]
-            match obligationSiteRange rev snap.Result.FileArenas ob.SiteNodeId with
-            | Some (fi, r) when fi = snap.FileIndex && linesOverlap r reqRange ->
-                if seenObLines.Add(r.End.Line) then
-                    let badge = obligationBadge ob
-                    let pos = lineEndPosition a r.End.Line
-                    hints.Add
-                        { Position = pos
-                          Label = $"  {badge}"
-                          Kind = InlayHintKind.Type
-                          PaddingLeft = true
-                          PaddingRight = false
-                          Tooltip = Some ($"`{ob.AnchorName}` ({PhgObligationKind.name ob.Kind}): {obligationDetail ob}") }
-            | _ -> ()
-
+        // Note: Obligation badges (`✓ elided`, `⚡ check`, `⚡ pending`, `✗ violated`) are emitted
+        // once per line via `clef/gutter` (`inlineHint`) so they never duplicate at end-of-line.
         hints.ToArray()
 
 // ============================================================================
@@ -2140,6 +2276,32 @@ let private resolveCodeActions (snap: CheckedSnapshot) (reqRange: LspRange) : Ls
                       Edit = Some (snap.Uri, [| { Range = proveRange; NewText = "check" } |])
                       Command = None }
             | None -> ()
+
+        // 2b. Unsettled call-site `require` precondition quick fixes (`Insert require` / `Insert check`)
+        let seenReqPreds = HashSet<string>(StringComparer.Ordinal)
+        for ci = 0 to rev.Contracts.EntryCount - 1 do
+            let ce = rev.Contracts.Entries.[ci]
+            if ce.ClauseKind = PhgContractClauseKind.Require && ce.Discharge = PhgContractDischarge.Unsettled then
+                match obligationSiteRange rev snap.Result.FileArenas ce.ClauseNodeId with
+                | Some (fi, r) when fi = snap.FileIndex && linesOverlap r reqRange ->
+                    let predText = globalNodeSourceSnippet rev snap.Result.FileArenas ce.PredNodeId
+                    if predText.Length > 0 && seenReqPreds.Add(predText) then
+                        let insertLine = r.Start.Line
+                        let indent = lineIndentString a insertLine
+                        let insertPos = { Line = insertLine; Character = 0 }
+                        actions.Add
+                            { Title = $"Insert precondition: require ({predText})"
+                              Kind = "quickfix"
+                              IsPreferred = true
+                              Edit = Some (snap.Uri, [| { Range = { Start = insertPos; End = insertPos }; NewText = $"{indent}require ({predText})\n" } |])
+                              Command = None }
+                        actions.Add
+                            { Title = $"Insert runtime guard: check ({predText})"
+                              Kind = "quickfix"
+                              IsPreferred = false
+                              Edit = Some (snap.Uri, [| { Range = { Start = insertPos; End = insertPos }; NewText = $"{indent}check ({predText})\n" } |])
+                              Command = None }
+                | _ -> ()
 
         // 3. Find enclosing function/lemma/module for Workbench inspection action
         if workbenchTarget.IsNone then
@@ -2523,24 +2685,32 @@ let private buildGutterForSnapshot (snap: CheckedSnapshot) : GutterPayload =
             if not (byLine.TryGetValue(m.Line, &cur)) || gutterPriority m.Kind > gutterPriority cur.Kind then
                 byLine.[m.Line] <- m
 
-        // 1. Obligations in this file
+        // 1. Obligations in this file (skip synthetic file-root / type-decl RegionLifetime spans)
+        let rootG = if snap.FileIndex < rev.RootNodes.Length then rev.RootNodes.[snap.FileIndex] else -1
         for i = 0 to rev.Obligations.Count - 1 do
             let ob = rev.Obligations.Items.[i]
-            match obligationSiteRange rev snap.Result.FileArenas ob.SiteNodeId with
-            | Some (fi, r) when fi = snap.FileIndex ->
-                let kind =
-                    match ob.Status with
-                    | PhgObligationStatus.DischargedStatically -> "proved"
-                    | PhgObligationStatus.DischargedBySolver -> "solver"
-                    | PhgObligationStatus.PendingSolver -> "pending"
-                    | _ -> "violated"
-                setMarker
-                    { Line = r.Start.Line
-                      Kind = kind
-                      Tooltip = $"{ob.AnchorName}: {obligationDetail ob}"
-                      InlineHint = obligationBadge ob
-                      NodeId = ob.SiteNodeId }
-            | _ -> ()
+            let isRootOrTypeRegion =
+                ob.Kind = PhgObligationKind.RegionLifetime
+                && (ob.SiteNodeId = rootG
+                    || (ob.SiteNodeId >= 0 && ob.SiteNodeId < rev.SyntaxNodeCount &&
+                        let sk = rev.NodeKind.[ob.SiteNodeId]
+                        sk = NodeKind.File || sk = NodeKind.TypesDecl || sk = NodeKind.TypeDefn || sk = NodeKind.Module))
+            if not isRootOrTypeRegion then
+                match obligationSiteRange rev snap.Result.FileArenas ob.SiteNodeId with
+                | Some (fi, r) when fi = snap.FileIndex ->
+                    let kind =
+                        match ob.Status with
+                        | PhgObligationStatus.DischargedStatically -> "proved"
+                        | PhgObligationStatus.DischargedBySolver -> "solver"
+                        | PhgObligationStatus.PendingSolver -> "pending"
+                        | _ -> "violated"
+                    setMarker
+                        { Line = r.Start.Line
+                          Kind = kind
+                          Tooltip = $"{ob.AnchorName}: {obligationDetail ob}"
+                          InlineHint = obligationBadge ob
+                          NodeId = ob.SiteNodeId }
+                | _ -> ()
 
         // 2. Lemmas (`prove` / `prove rec`) in this file
         for d in snap.Decls do
@@ -2552,19 +2722,20 @@ let private buildGutterForSnapshot (snap: CheckedSnapshot) : GutterPayload =
                       InlineHint = "◆ lemma"
                       NodeId = d.GlobalNodeId }
 
-        // 3. Memory regions in this file
+        // 3. Memory regions in this file (skip synthetic file-root region on line 0)
         for ri = 0 to rev.Regions.RegionCount - 1 do
             let rg = rev.Regions.Regions.[ri]
-            match obligationSiteRange rev snap.Result.FileArenas rg.ScopeNodeId with
-            | Some (fi, r) when fi = snap.FileIndex ->
-                let allocKind = if rg.StackAllocaEligible then "stack-alloca" else "arena"
-                setMarker
-                    { Line = r.Start.Line
-                      Kind = "region"
-                      Tooltip = $"Region #{ri} ({allocKind}, budget={rg.StaticByteBudget}B, allocs={rg.AllocCount})"
-                      InlineHint = $"region ({rg.StaticByteBudget}B)"
-                      NodeId = rg.ScopeNodeId }
-            | _ -> ()
+            if rg.ScopeNodeId <> rootG then
+                match obligationSiteRange rev snap.Result.FileArenas rg.ScopeNodeId with
+                | Some (fi, r) when fi = snap.FileIndex ->
+                    let allocKind = if rg.StackAllocaEligible then "stack-alloca" else "arena"
+                    setMarker
+                        { Line = r.Start.Line
+                          Kind = "region"
+                          Tooltip = $"Region #{ri} ({allocKind}, budget={rg.StaticByteBudget}B, allocs={rg.AllocCount})"
+                          InlineHint = $"region ({rg.StaticByteBudget}B)"
+                          NodeId = rg.ScopeNodeId }
+                | _ -> ()
 
         let arr = byLine.Values |> Seq.toArray
         Array.sortInPlaceBy (fun (m: GutterMarker) -> m.Line) arr
