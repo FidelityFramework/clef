@@ -769,6 +769,29 @@ let settle
                         rMin.[pG] <- min rMin.[sg] rMin.[eg]
                         rMax.[pG] <- max rMax.[sg] rMax.[eg]
                         Bitset.set rVal pG
+            elif nk.[g] = NodeKind.ExprForEach then
+                let f = int nf.[g]
+                let a = arenas.[f]
+                let baseId = rev.FileNodeBases.[f]
+                let n = a.Nodes.[so.[g]]
+                if n.Right >= 3 then
+                    let patLoc = unwrapPatNamedLocal &arenas.[f] a.Extra.[n.Left]
+                    let mutable srcL = a.Extra.[n.Left + 1]
+                    while srcL >= 0 && srcL < a.NodeCount && byte (a.Nodes.[srcL].Header &&& 0xFF) = NodeKind.ExprParen do
+                        srcL <- a.Nodes.[srcL].Left
+                    if patLoc >= 0 && srcL >= 0 && srcL < a.NodeCount && byte (a.Nodes.[srcL].Header &&& 0xFF) = NodeKind.ExprIndexRange then
+                        let rn = a.Nodes.[srcL]
+                        let isThree = byte ((rn.Header >>> 8) &&& 0xFF) = 1uy
+                        let loLoc, hiLoc =
+                            if isThree && rn.Right >= 3 then a.Extra.[rn.Left], a.Extra.[rn.Left + 2]
+                            else rn.Left, rn.Right
+                        let sg = baseId + loLoc
+                        let eg = baseId + hiLoc
+                        if loLoc >= 0 && hiLoc >= 0 && sg >= 0 && sg < sn && eg >= 0 && eg < sn && Bitset.test rVal sg && Bitset.test rVal eg then
+                            let pG = baseId + patLoc
+                            rMin.[pG] <- min rMin.[sg] rMin.[eg]
+                            rMax.[pG] <- max rMax.[sg] rMax.[eg]
+                            Bitset.set rVal pG
 
         // Refine a mutable/immutable ident read using enclosing `if`/`while`/`when` guards!
         let refineIdentWithWhileAndIf (siteG: int) (defG: int) (initLo: int64) (initHi: int64) (initHas: bool) : struct (int64 * int64 * bool) =

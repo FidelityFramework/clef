@@ -1,0 +1,42 @@
+module ReactiveLedger.Main
+
+open ReactiveLedger.WireCodec
+open ReactiveLedger.SqliteStore
+
+let stepWireEncode (txId: int) (amt: int) = async {
+    let wire = Array.zeroCreate 32
+    let len = encodeTx wire txId amt
+    let rt = decodeTxSum wire
+    let crc = computeChecksum wire len
+    return (if crc <> 0 then rt else -1)
+}
+
+let stepPersistDb () = async {
+    return persistAndCount ()
+}
+
+let runPipeline (obs: Observable<int>) = async {
+    let! w1 = stepWireEncode 7 350
+    Observable.emit obs 100
+    Observable.emit obs 250
+    Observable.emit obs 400
+    let! dbCols = stepPersistDb ()
+    return w1 + dbCols
+}
+
+[<EntryPoint>]
+let main _ =
+    let mutable balance = 0
+    let mutable updates = 0
+    let root = Owner.createRoot (fun () ->
+        let obs = Observable.create ()
+        let big = Observable.filter (fun x -> x >= 200) obs
+        let incr = Observable.toIncremental 0 big
+        let taxed = Memo.create (fun () -> Incremental.get incr * 2)
+        let _ = Effect.create (fun () ->
+            updates <- updates + 1
+            balance <- balance + Memo.get taxed)
+        let pipeAns = Async.RunSynchronously (runPipeline obs)
+        Console.writeln $"{pipeAns}:{updates}:{balance}")
+    Owner.dispose root
+    0

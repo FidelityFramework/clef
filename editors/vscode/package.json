@@ -1,0 +1,37 @@
+{
+  "name": "clef-language",
+  "displayName": "Clef Language Support (clef-lsp)",
+  "description": "Language Server Protocol (LSP) client for the Clef language powered by NativeAOT clef-lsp.",
+  "version": "0.1.0",
+  "publisher": "fidelity-framework",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:clef"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "clef",
+        "aliases": ["Clef", "clef"],
+        "extensions": [".clef", ".clefi"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "configuration": {
+      "title": "Clef",
+      "properties": {
+        "clef.lsp.path": {
+          "type": "string",
+          "default": "clef-lsp",
+          "description": "Path to the clef-lsp executable (defaults to PATH lookup)."
+        }
+      }
+    }
+  }
+}
