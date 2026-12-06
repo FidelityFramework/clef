@@ -2855,7 +2855,7 @@ type private CheckerCtx(ws: CompilerWorkspace, arenas: ParseArena[], fileCount: 
         elif intrinsicModId = PhgIntrinsicModule.Atomic && nRight >= 2 then
             let memSpan = this.TokSpan(curExtra.[nLeft + nRight - 1])
             let v0 = ts.FreshVar(curLevel)
-            let r0 = ts.FreshVar(curLevel)
+            let r0 = ts.MakeUnary(PhgTypeKind.ByRef, v0, 0)
             if spanEq memSpan "load"B then
                 ts.MakeFun(r0, v0)
             elif spanEq memSpan "store"B then
