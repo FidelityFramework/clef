@@ -1,0 +1,102 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Clef",
+  "scopeName": "source.clef",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#modules" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.clef", "match": "//.*$" },
+        { "name": "comment.block.clef", "begin": "\\(\\*", "end": "\\*\\)" }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        { "name": "meta.attribute.clef", "begin": "\\[<", "end": ">\\]" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.clef",
+          "begin": "\\$?\"\"\"",
+          "end": "\"\"\""
+        },
+        {
+          "name": "string.interpolated.clef",
+          "begin": "\\$\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.clef", "match": "\\\\." },
+            { "name": "meta.embedded.expression.clef", "begin": "\\{", "end": "\\}", "patterns": [{ "include": "$self" }] }
+          ]
+        },
+        {
+          "name": "string.quoted.double.clef",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.clef", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.clef",
+          "match": "\\b(if|then|elif|else|match|with|when|for|to|downto|in|do|while|return|return!|yield|yield!|let!|do!|use|use!|async|seq|try|end|begin)\\b"
+        },
+        {
+          "name": "keyword.other.clef",
+          "match": "\\b(module|namespace|open|let|rec|mutable|type|signature|val|and|fun|function|struct|of|as|inline|private|internal|public|static|member|override|interface|inherit|default|new|lazy|extern|abstract)\\b"
+        },
+        {
+          "name": "constant.language.clef",
+          "match": "\\b(true|false|None|Some|Ok|Error|null)\\b"
+        }
+      ]
+    },
+    "modules": {
+      "patterns": [
+        {
+          "name": "support.class.clef",
+          "match": "\\b(Signal|Memo|Effect|Owner|Store|Incremental|Observable|Async|AsyncSource|Boundary|MemoTable|Arena|Region|View|ReadOnlyView|WriteOnlyView|Atomic|Mbs|Nss|CredAuth|Console|Format|String|Array|List|Option|Result|FnPtr|CHandle|NativeDefault|BAREWire|Mmio|Untrack|Batch|Actor|Js)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.clef",
+          "match": "\\b(int|int8|int16|int32|int64|uint|uint8|uint16|uint32|uint64|byte|sbyte|float|float32|float64|double|bool|char|string|unit|nativeint|unativeint|byref|inref|outref|option|array|list|seq)\\b"
+        },
+        {
+          "name": "entity.name.type.clef",
+          "match": "\\b[A-Z][A-Za-z0-9_']*\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.clef", "match": "\\b0[xX][0-9a-fA-F_]+(u?[yslL]|uy)?\\b" },
+        { "name": "constant.numeric.float.clef", "match": "\\b[0-9][0-9_]*\\.[0-9_]+([eE][+-]?[0-9_]+)?[fF]?\\b" },
+        { "name": "constant.numeric.integer.clef", "match": "\\b[0-9][0-9_]*(u?[yslL]|uy)?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.clef", "match": "(->|<-|\\|>|<\\||::|\\.\\.|<>|<=|>=|&&|\\|\\||&&&|\\|\\|\\||\\^\\^\\^|<<<|>>>|[=+\\-*/%<>!&|^~])" }
+      ]
+    }
+  }
+}

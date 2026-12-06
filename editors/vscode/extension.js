@@ -1,9 +1,11 @@
-// Minimal zero-dependency VS Code LanguageClient shim for NativeAOT clef-lsp (stdio JSON-RPC).
+// Zero-dependency VS Code LanguageClient + CLI tooling for NativeAOT clef / clefx / clef-lsp.
 const vscode = require("vscode");
 const cp = require("child_process");
+const path = require("path");
 
 let serverProc = null;
 let diagCollection = null;
+let outputChannel = null;
 let nextId = 1;
 const pending = new Map();
 let readBuf = Buffer.alloc(0);
@@ -23,6 +25,40 @@ function requestRpc(method, params) {
   });
 }
 
+function toVscodeRange(r) {
+  return new vscode.Range(
+    r.start.line, r.start.character,
+    r.end.line, r.end.character
+  );
+}
+
+function mapSymbolKind(k) {
+  switch (k) {
+    case 2: return vscode.SymbolKind.Module;
+    case 5: return vscode.SymbolKind.Class;
+    case 8: return vscode.SymbolKind.Field;
+    case 11: return vscode.SymbolKind.Interface;
+    case 12: return vscode.SymbolKind.Function;
+    case 13: return vscode.SymbolKind.Variable;
+    case 23: return vscode.SymbolKind.Struct;
+    default: return vscode.SymbolKind.Variable;
+  }
+}
+
+function toDocumentSymbol(sym) {
+  const ds = new vscode.DocumentSymbol(
+    sym.name || "",
+    sym.detail || "",
+    mapSymbolKind(sym.kind),
+    toVscodeRange(sym.range),
+    toVscodeRange(sym.selectionRange || sym.range)
+  );
+  if (Array.isArray(sym.children)) {
+    ds.children = sym.children.map(toDocumentSymbol);
+  }
+  return ds;
+}
+
 function handleMessage(msg) {
   if (msg.id !== undefined && pending.has(msg.id)) {
     const p = pending.get(msg.id);
@@ -34,14 +70,10 @@ function handleMessage(msg) {
   if (msg.method === "textDocument/publishDiagnostics" && msg.params && diagCollection) {
     const uri = vscode.Uri.parse(msg.params.uri);
     const diags = (msg.params.diagnostics || []).map((d) => {
-      const r = new vscode.Range(
-        d.range.start.line, d.range.start.character,
-        d.range.end.line, d.range.end.character
-      );
       const sev = d.severity === 1 ? vscode.DiagnosticSeverity.Error
         : d.severity === 2 ? vscode.DiagnosticSeverity.Warning
         : vscode.DiagnosticSeverity.Information;
-      const diag = new vscode.Diagnostic(r, d.message, sev);
+      const diag = new vscode.Diagnostic(toVscodeRange(d.range), d.message, sev);
       if (d.code) diag.code = d.code;
       diag.source = d.source || "clef-lsp";
       return diag;
@@ -67,28 +99,69 @@ function pumpStdout(chunk) {
   }
 }
 
-async function activate(context) {
+function syncOpen(doc) {
+  if (doc.languageId !== "clef") return;
+  sendRpc({
+    jsonrpc: "2.0",
+    method: "textDocument/didOpen",
+    params: {
+      textDocument: {
+        uri: doc.uri.toString(),
+        languageId: "clef",
+        version: doc.version,
+        text: doc.getText()
+      }
+    }
+  });
+}
+
+async function startLspServer() {
+  await stopLspServer();
   const cfg = vscode.workspace.getConfiguration("clef");
   const lspPath = cfg.get("lsp.path", "clef-lsp");
-  diagCollection = vscode.languages.createDiagnosticCollection("clef");
-  context.subscriptions.push(diagCollection);
-
+  readBuf = Buffer.alloc(0);
+  outputChannel.appendLine(`[clef-lsp] Starting: ${lspPath}`);
   serverProc = cp.spawn(lspPath, [], { stdio: ["pipe", "pipe", "pipe"] });
   serverProc.stdout.on("data", pumpStdout);
-
+  serverProc.stderr.on("data", (d) => outputChannel.append(d.toString("utf8")));
+  serverProc.on("error", (err) => {
+    outputChannel.appendLine(`[clef-lsp] Spawn error: ${err.message}`);
+    vscode.window.showErrorMessage(`Clef LSP failed to start (${lspPath}): ${err.message}`);
+  });
   const rootUri = vscode.workspace.workspaceFolders?.[0]?.uri.toString() || null;
   await requestRpc("initialize", { processId: process.pid, rootUri, capabilities: {} });
   sendRpc({ jsonrpc: "2.0", method: "initialized", params: {} });
-
-  const syncOpen = (doc) => {
-    if (doc.languageId !== "clef") return;
-    sendRpc({
-      jsonrpc: "2.0",
-      method: "textDocument/didOpen",
-      params: { textDocument: { uri: doc.uri.toString(), languageId: "clef", version: doc.version, text: doc.getText() } }
-    });
-  };
   vscode.workspace.textDocuments.forEach(syncOpen);
+  outputChannel.appendLine("[clef-lsp] Ready.");
+}
+
+async function stopLspServer() {
+  if (serverProc && !serverProc.killed) {
+    try { await requestRpc("shutdown", null); } catch {}
+    sendRpc({ jsonrpc: "2.0", method: "exit", params: null });
+    serverProc.kill();
+  }
+  serverProc = null;
+  pending.clear();
+}
+
+function getOrCreateClefTerminal() {
+  const existing = vscode.window.terminals.find((t) => t.name === "Clef");
+  if (existing) return existing;
+  return vscode.window.createTerminal("Clef");
+}
+
+async function activate(context) {
+  outputChannel = vscode.window.createOutputChannel("Clef Language Server");
+  diagCollection = vscode.languages.createDiagnosticCollection("clef");
+  context.subscriptions.push(outputChannel, diagCollection);
+
+  try {
+    await startLspServer();
+  } catch (err) {
+    outputChannel.appendLine(`[clef-lsp] Init error: ${err.message}`);
+  }
+
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument(syncOpen),
     vscode.workspace.onDidChangeTextDocument((e) => {
@@ -96,12 +169,19 @@ async function activate(context) {
       sendRpc({
         jsonrpc: "2.0",
         method: "textDocument/didChange",
-        params: { textDocument: { uri: e.document.uri.toString(), version: e.document.version }, contentChanges: [{ text: e.document.getText() }] }
+        params: {
+          textDocument: { uri: e.document.uri.toString(), version: e.document.version },
+          contentChanges: [{ text: e.document.getText() }]
+        }
       });
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       if (doc.languageId !== "clef") return;
-      sendRpc({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri: doc.uri.toString() } } });
+      sendRpc({
+        jsonrpc: "2.0",
+        method: "textDocument/didClose",
+        params: { textDocument: { uri: doc.uri.toString() } }
+      });
     }),
     vscode.languages.registerHoverProvider("clef", {
       async provideHover(doc, pos) {
@@ -122,10 +202,16 @@ async function activate(context) {
         }).catch(() => null);
         if (!res) return null;
         const locs = Array.isArray(res) ? res : [res];
-        return locs.map((l) => new vscode.Location(
-          vscode.Uri.parse(l.uri),
-          new vscode.Range(l.range.start.line, l.range.start.character, l.range.end.line, l.range.end.character)
-        ));
+        return locs.map((l) => new vscode.Location(vscode.Uri.parse(l.uri), toVscodeRange(l.range)));
+      }
+    }),
+    vscode.languages.registerDocumentSymbolProvider("clef", {
+      async provideDocumentSymbols(doc) {
+        const res = await requestRpc("textDocument/documentSymbol", {
+          textDocument: { uri: doc.uri.toString() }
+        }).catch(() => null);
+        if (!Array.isArray(res)) return [];
+        return res.map(toDocumentSymbol);
       }
     }),
     vscode.languages.registerCompletionItemProvider("clef", {
@@ -141,16 +227,42 @@ async function activate(context) {
           return ci;
         });
       }
-    }, ".")
+    }, "."),
+    vscode.commands.registerCommand("clef.compileProject", () => {
+      const cli = vscode.workspace.getConfiguration("clef").get("cli.path", "clef");
+      const term = getOrCreateClefTerminal();
+      term.show();
+      term.sendText(`& "${cli}" compile`);
+    }),
+    vscode.commands.registerCommand("clef.runScript", () => {
+      const clefx = vscode.workspace.getConfiguration("clef").get("clefx.path", "clefx");
+      const active = vscode.window.activeTextEditor?.document.uri.fsPath;
+      const term = getOrCreateClefTerminal();
+      term.show();
+      if (active) term.sendText(`& "${clefx}" "${active}"`);
+      else term.sendText(`& "${clefx}"`);
+    }),
+    vscode.commands.registerCommand("clef.openRepl", () => {
+      const clefx = vscode.workspace.getConfiguration("clef").get("clefx.path", "clefx");
+      const term = getOrCreateClefTerminal();
+      term.show();
+      term.sendText(`& "${clefx}"`);
+    }),
+    vscode.commands.registerCommand("clef.doctor", () => {
+      const cli = vscode.workspace.getConfiguration("clef").get("cli.path", "clef");
+      const term = getOrCreateClefTerminal();
+      term.show();
+      term.sendText(`& "${cli}" doctor`);
+    }),
+    vscode.commands.registerCommand("clef.restartLsp", async () => {
+      await startLspServer();
+      vscode.window.showInformationMessage("Clef Language Server (clef-lsp) restarted.");
+    })
   );
 }
 
 async function deactivate() {
-  if (serverProc && !serverProc.killed) {
-    try { await requestRpc("shutdown", null); } catch {}
-    sendRpc({ jsonrpc: "2.0", method: "exit", params: null });
-    serverProc.kill();
-  }
+  await stopLspServer();
 }
 
 module.exports = { activate, deactivate };
