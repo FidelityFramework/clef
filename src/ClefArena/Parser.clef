@@ -72,6 +72,27 @@ let canStartAtom (k: int) : bool =
 
 // Type expression parser returning a Type AST node:
 // mode = 0 : function arrow type `T1 -> T2 -> R`
+/// Consume one closing `>` in nested generic type syntax, splitting `>>>` (`TK_SHR`) in-place when closing `List<Pair<int, Option<string>>>`.
+let expectTypeGt (tok: int array) (st: int array) : unit =
+    let k = curKind tok st
+    if k = TK_GT then
+        let _ = advance tok st
+        ()
+    elif k = TK_SHR then
+        let pos = curTok st
+        let o = pos * 4
+        let remLen = tok.[o + 2]
+        if remLen > 1 then
+            tok.[o + 1] <- tok.[o + 1] + 1
+            tok.[o + 2] <- remLen - 1
+            if remLen - 1 = 1 then tok.[o] <- TK_GT
+        else
+            let _ = advance tok st
+            ()
+    else
+        let _ = expect tok st TK_GT
+        ()
+
 // mode = 1 : tuple type `T1 * T2 * ...`
 // mode = 2 : atom + postfix (`array`, `[]`, `option`)
 let rec parseTypeRec (mode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
@@ -135,14 +156,14 @@ let rec parseTypeRec (mode: int) (src: int array) (tok: int array) (ast: int arr
                     let _ = advance tok st
                     let baseTop = st.[ST_STK_TOP]
                     let mutable moreArgs = true
-                    while moreArgs && curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                    while moreArgs && curKind tok st <> TK_GT && curKind tok st <> TK_SHR && curKind tok st <> TK_EOF do
                         let aTy = parseTypeRec 0 src tok ast ex stk st
                         pushStk stk st aTy
                         if curKind tok st = TK_COMMA then
                             let _ = advance tok st
                         else
                             moreArgs <- false
-                    let _ = expect tok st TK_GT
+                    expectTypeGt tok st
                     argCnt <- st.[ST_STK_TOP] - baseTop
                     argStart <- flushStkToEx stk ex st baseTop
             node <- allocAst ast st NK_TY_NAMED nameT argStart argCnt isMeasSpan 0
@@ -158,6 +179,13 @@ let rec parseTypeRec (mode: int) (src: int array) (tok: int array) (ast: int arr
             elif curKind tok st = TK_IDENT && tokEqLit src tok (curTok st) "option" then
                 let _ = advance tok st
                 node <- allocAst ast st NK_TY_OPT node 0 0 0 0
+            elif curKind tok st = TK_IDENT && not (curIsLineStart tok st) then
+                // ML-style postfix type application: `int mylist`, `'T mylist`
+                let postT = advance tok st
+                let pb = st.[ST_STK_TOP]
+                pushStk stk st node
+                let pArgStart = flushStkToEx stk ex st pb
+                node <- allocAst ast st NK_TY_NAMED postT pArgStart 1 0 0
             else
                 keepPost <- false
         node
@@ -744,7 +772,44 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             node <- allocAst ast st NK_STR t 0 0 0 0
         elif k = TK_IDENT then
             let t = advance tok st
-            node <- allocAst ast st NK_VAR t 0 0 0 0
+            let mutable tArgStart = 0
+            let mutable tArgCnt = 0
+            // Unambiguous explicit call-site type arguments: `id<int> 42`, `id<'T> (f x)`, `empty<List<int>> ()`
+            if curKind tok st = TK_LT then
+                let mutable scanPos = curTok st + 1
+                let mutable depthLt = 1
+                let mutable looksOk = true
+                let mutable steps = 0
+                while depthLt > 0 && looksOk && steps < 32 do
+                    let sk = tokKind tok scanPos
+                    if sk = TK_LT then depthLt <- depthLt + 1
+                    elif sk = TK_GT then depthLt <- depthLt - 1
+                    elif sk = TK_SHR then depthLt <- depthLt - 3
+                    elif sk = TK_IDENT || sk = TK_COMMA || sk = TK_STAR || sk = TK_RARROW || sk = TK_LPAREN || sk = TK_RPAREN || sk = TK_LBRACK || sk = TK_RBRACK then
+                        ()
+                    else
+                        looksOk <- false
+                    scanPos <- scanPos + 1
+                    steps <- steps + 1
+                if looksOk && depthLt = 0 && steps >= 2 then
+                    let afterK = tokKind tok scanPos
+                    if afterK = TK_LPAREN || afterK = TK_INT || afterK = TK_FLOAT || afterK = TK_STR || afterK = TK_CHAR ||
+                       afterK = TK_TRUE || afterK = TK_FALSE || afterK = TK_IDENT || afterK = TK_LBRACK || afterK = TK_LBRACE then
+                        let _ = advance tok st
+                        let taBase = st.[ST_STK_TOP]
+                        let mutable moreTa = true
+                        while moreTa && curKind tok st <> TK_GT && curKind tok st <> TK_SHR && curKind tok st <> TK_EOF do
+                            let aTy = parseType src tok ast ex stk st
+                            pushStk stk st aTy
+                            if curKind tok st = TK_COMMA then
+                                let _ = advance tok st
+                                ()
+                            else
+                                moreTa <- false
+                        expectTypeGt tok st
+                        tArgCnt <- st.[ST_STK_TOP] - taBase
+                        tArgStart <- flushStkToEx stk ex st taBase
+            node <- allocAst ast st NK_VAR t tArgStart tArgCnt 0 0
         elif k = TK_LPAREN then
             let _ = advance tok st
             if curKind tok st = TK_RPAREN then
@@ -949,16 +1014,49 @@ let parseSigBlock (src: int array) (tok: int array) (ast: int array) (ex: int ar
 let parseTypeDecl (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
     let tCol = curCol tok st
     let _ = advance tok st
+    let mutable tpStart = 0
+    let mutable tpCnt = 0
+    // ML-prefix generic type params: `type 'T mylist = ...` or `type ('A, 'B) mypair = ...`
+    if curKind tok st = TK_IDENT && tokLen tok (curTok st) >= 2 && src.[tokStart tok (curTok st)] = 39 then
+        let tpBase = st.[ST_STK_TOP]
+        let tpt = advance tok st
+        pushStk stk st tpt
+        tpCnt <- st.[ST_STK_TOP] - tpBase
+        tpStart <- flushStkToEx stk ex st tpBase
+    elif curKind tok st = TK_LPAREN then
+        let _ = advance tok st
+        let tpBase = st.[ST_STK_TOP]
+        while curKind tok st <> TK_RPAREN && curKind tok st <> TK_EOF do
+            if curKind tok st = TK_IDENT && tokLen tok (curTok st) >= 2 && src.[tokStart tok (curTok st)] = 39 then
+                let tpt = advance tok st
+                pushStk stk st tpt
+            else
+                let _ = advance tok st
+                ()
+            if curKind tok st = TK_COMMA then
+                let _ = advance tok st
+                ()
+        let _ = expect tok st TK_RPAREN
+        tpCnt <- st.[ST_STK_TOP] - tpBase
+        tpStart <- flushStkToEx stk ex st tpBase
     let nameTok = advance tok st
+    // Postfix generic type params: `type Box<'T> = ...` or `type Pair<'A, 'B> = ...`
     if curKind tok st = TK_LT then
         let _ = advance tok st
+        let tpBase = st.[ST_STK_TOP]
         while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
-            let _ = advance tok st
+            if curKind tok st = TK_IDENT && tokLen tok (curTok st) >= 2 && src.[tokStart tok (curTok st)] = 39 then
+                let tpt = advance tok st
+                pushStk stk st tpt
+            else
+                let _ = advance tok st
+                ()
         let _ = expect tok st TK_GT
-        ()
+        tpCnt <- st.[ST_STK_TOP] - tpBase
+        tpStart <- flushStkToEx stk ex st tpBase
     let _ = expect tok st TK_EQ
     if curKind tok st = TK_LBRACE then
-        // Record type: `type Point = { X: int; Y: int }`
+        // Record type: `type Point = { X: int; Y: int }` or `type Box<'T> = { Value: 'T }`
         let _ = advance tok st
         let fBase = st.[ST_STK_TOP]
         while curKind tok st <> TK_RBRACE && curKind tok st <> TK_EOF do
@@ -974,7 +1072,9 @@ let parseTypeDecl (src: int array) (tok: int array) (ast: int array) (ex: int ar
         let _ = expect tok st TK_RBRACE
         let fCnt = st.[ST_STK_TOP] - fBase
         let fStart = flushStkToEx stk ex st fBase
-        allocAst ast st NK_DECL_REC nameTok fStart fCnt 0 0
+        let dn = allocAst ast st NK_DECL_REC nameTok fStart fCnt 0 tpStart
+        ast.[dn * 8 + 7] <- tpCnt
+        dn
     else
         // Discriminated union: `type Shape = | Empty | Circle of int | Rect of int * int`
         let cBase = st.[ST_STK_TOP]
@@ -1023,7 +1123,9 @@ let parseTypeDecl (src: int array) (tok: int array) (ast: int array) (ex: int ar
                 moreCases <- false
         let cCnt = st.[ST_STK_TOP] - cBase
         let cStart = flushStkToEx stk ex st cBase
-        allocAst ast st NK_DECL_DU nameTok cStart cCnt 0 0
+        let dn = allocAst ast st NK_DECL_DU nameTok cStart cCnt 0 tpStart
+        ast.[dn * 8 + 7] <- tpCnt
+        dn
 
 let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
     let declBase = st.[ST_STK_TOP]
@@ -1172,6 +1274,13 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                 elif curKind tok st = TK_VAL && isExtern = 1 then
                     let _ = advance tok st
                     let nameTok = advance tok st
+                    if curKind tok st = TK_LT then
+                        let _ = advance tok st
+                        while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                            let _ = advance tok st
+                            ()
+                        let _ = expect tok st TK_GT
+                        ()
                     let pBase = st.[ST_STK_TOP]
                     while curKind tok st = TK_LPAREN || curKind tok st = TK_IDENT do
                         let pNode = parseParam src tok ast ex stk st
@@ -1213,6 +1322,13 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         isRec <- 1
                         let _ = advance tok st
                     let nameTok = advance tok st
+                    if curKind tok st = TK_LT then
+                        let _ = advance tok st
+                        while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                            let _ = advance tok st
+                            ()
+                        let _ = expect tok st TK_GT
+                        ()
                     let pBase = st.[ST_STK_TOP]
                     while curKind tok st = TK_LPAREN || curKind tok st = TK_IDENT do
                         let pNode = parseParam src tok ast ex stk st
@@ -1257,6 +1373,13 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                             isRec <- 1
                             let _ = advance tok st
                         let nameTok = advance tok st
+                        if curKind tok st = TK_LT then
+                            let _ = advance tok st
+                            while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                                let _ = advance tok st
+                                ()
+                            let _ = expect tok st TK_GT
+                            ()
                         let pBase = st.[ST_STK_TOP]
                         while curKind tok st = TK_LPAREN || curKind tok st = TK_IDENT do
                             let pNode = parseParam src tok ast ex stk st

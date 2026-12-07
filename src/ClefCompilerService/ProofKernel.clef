@@ -803,6 +803,14 @@ let pkTaintAddWithAliases (tArr: int array) (tCnt: int array) (h: int) : unit =
 // Rocq: Semantics.ErasableContracts.ct_public_obs_noninterfering [DECIDABLE-MODEL]
 prove (for a in 0 .. 1 -> (for b in 0 .. 1 -> ((0 ||| 0) = 0) && ((0 ||| 1) = 1) && (((a ||| b) = 0) || (a = 1 || b = 1))))
 
+/// Return the body AST node of function `fi` (handles both top-level `NK_DECL_FN`/`NK_DECL_PROVE` at slot +5 and `NK_LAMBDA` at slot +3).
+let pkFnBodyNode (fi: int) (ast: int array) (sym: int array) : int =
+    let fo = SYM_FN_BASE + fi * 8
+    let dn = sym.[fo + 2]
+    if dn < 0 then -1
+    elif ast.[dn * 8] = NK_LAMBDA then ast.[dn * 8 + 3]
+    else ast.[dn * 8 + 5]
+
 /// Sound fail-closed secret-taint abstract interpreter over an expression subtree (`ct_public_obs_noninterfering`).
 /// Returns `true` if `nid` depends on any secret-tainted variable in `tArr` (or if depth/construct is unknown).
 let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (tArr: int array) (tCnt: int array) (depth: int) : bool =
@@ -828,12 +836,16 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int arr
         elif k = NK_CALL then
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
-            let mutable anyT = false
+            let mutable anyT =
+                (ast.[o + 4] = CK_FN_LAMBDA || ast.[o + 4] = CK_FN_INDIRECT) &&
+                ast.[o + 1] >= 0 && pkExprTainted ast.[o + 1] src tok ast ex tArr tCnt (depth + 1)
             let mutable i = 0
             while i < aCnt && not anyT do
                 if pkExprTainted ex.[aStart + i] src tok ast ex tArr tCnt (depth + 1) then anyT <- true
                 i <- i + 1
             anyT
+        elif k = NK_LAMBDA then
+            pkExprTainted ast.[o + 3] src tok ast ex tArr tCnt (depth + 1)
         elif k = NK_IF then
             pkExprTainted ast.[o + 1] src tok ast ex tArr tCnt (depth + 1) ||
             pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1) ||
@@ -1086,7 +1098,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             while i < aCnt && v = PK_PROVED do
                 v <- pkCheckConstTimeBody ex.[aStart + i] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
                 i <- i + 1
-            if v = PK_PROVED && ast.[o + 4] = CK_USER then
+            if v = PK_PROVED && (ast.[o + 4] = CK_USER || ast.[o + 4] = CK_FN_LAMBDA) then
                 let cfi = ast.[o + 5]
                 let cfo = SYM_FN_BASE + cfi * 8
                 let cflags = sym.[cfo + 6]
@@ -1102,6 +1114,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                         ai <- ai + 1
                     if anySec then v <- PK_UNSETTLED
                 elif cdn >= 0 && cpCnt = aCnt then
+                    let cBodyN = pkFnBodyNode cfi ast sym
                     let cTArr : int array = Array.zeroCreate 128
                     let cTCnt : int array = Array.zeroCreate 2
                     cTCnt.[0] <- 0
@@ -1113,9 +1126,22 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                             if pnt >= 0 then
                                 pkTaintAdd cTArr cTCnt (pkHashSlice src (tokStart tok pnt) (tokLen tok pnt))
                         pi <- pi + 1
-                    if cTCnt.[0] > 0 then
-                        v <- pkCheckConstTimeBody ast.[cdn * 8 + 5] checkMode src tok ast ex sym cTArr cTCnt (callDepth + 1) 0
-                        // Propagate out-parameter taint (e.g. helper wrote secret into array/record param) back to caller + aliases!
+                    // For nested functions / closures (`CK_FN_LAMBDA`), also forward tainted captured outer variables!
+                    let lamId = if ast.[o + 4] = CK_FN_LAMBDA then sym.[cfo + 7] else -1
+                    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                        let mo = SYM_LAM_META_BASE + lamId * 4
+                        let capStart = sym.[mo]
+                        let capCnt = sym.[mo + 1]
+                        let mutable ci = 0
+                        while ci < capCnt do
+                            let co = SYM_CAP_BASE + (capStart + ci) * 4
+                            let ch = pkHashSlice src sym.[co] sym.[co + 1]
+                            if pkTaintHas tArr tCnt ch then
+                                pkTaintAdd cTArr cTCnt ch
+                            ci <- ci + 1
+                    if cTCnt.[0] > 0 && cBodyN >= 0 then
+                        v <- pkCheckConstTimeBody cBodyN checkMode src tok ast ex sym cTArr cTCnt (callDepth + 1) 0
+                        // Propagate out-parameter & mutable-capture taint back to caller + aliases!
                         if v = PK_PROVED then
                             let mutable bi = 0
                             while bi < cpCnt do
@@ -1127,7 +1153,19 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                         let at = ast.[argN * 8 + 1]
                                         if at >= 0 then pkTaintAddWithAliases tArr tCnt (pkHashSlice src (tokStart tok at) (tokLen tok at))
                                 bi <- bi + 1
-            elif v = PK_PROVED && ast.[o + 4] <> CK_USER then
+                            if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                                let mo = SYM_LAM_META_BASE + lamId * 4
+                                let capStart = sym.[mo]
+                                let capCnt = sym.[mo + 1]
+                                let mutable ci = 0
+                                while ci < capCnt do
+                                    let co = SYM_CAP_BASE + (capStart + ci) * 4
+                                    if (sym.[co + 3] &&& 1) <> 0 then
+                                        let ch = pkHashSlice src sym.[co] sym.[co + 1]
+                                        if pkTaintHas cTArr cTCnt ch then
+                                            pkTaintAddWithAliases tArr tCnt ch
+                                    ci <- ci + 1
+            elif v = PK_PROVED && ast.[o + 4] <> CK_USER && ast.[o + 4] <> CK_FN_LAMBDA then
                 let ckind = ast.[o + 4]
                 if checkMode = 1 && (ckind = CK_BITS_DIV_U || ckind = CK_BITS_REM_U) && aCnt >= 2 &&
                    (pkExprTainted ex.[aStart] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 1] src tok ast ex tArr tCnt 0) then
@@ -1155,8 +1193,28 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                     if anySec then v <- PK_UNSETTLED
             v
         elif k = NK_LAMBDA then
-            // Check lambda body directly against enclosing taint set (catches secret-capturing closures)!
-            pkCheckConstTimeBody ast.[o + 3] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            // Check lambda body against ONLY tainted captured outer variables (avoiding false taint on formal params shadowing outer names)!
+            let lfi = ast.[o + 5]
+            let lamId = if lfi >= 0 then sym.[SYM_FN_BASE + lfi * 8 + 7] else -1
+            let lTArr : int array = Array.zeroCreate 128
+            let lTCnt : int array = Array.zeroCreate 2
+            lTCnt.[0] <- 0
+            lTCnt.[1] <- 0
+            if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                let mo = SYM_LAM_META_BASE + lamId * 4
+                let capStart = sym.[mo]
+                let capCnt = sym.[mo + 1]
+                let mutable ci = 0
+                while ci < capCnt do
+                    let co = SYM_CAP_BASE + (capStart + ci) * 4
+                    let ch = pkHashSlice src sym.[co] sym.[co + 1]
+                    if pkTaintHas tArr tCnt ch then
+                        pkTaintAdd lTArr lTCnt ch
+                    ci <- ci + 1
+            if lTCnt.[0] > 0 then
+                pkCheckConstTimeBody ast.[o + 3] checkMode src tok ast ex sym lTArr lTCnt callDepth (depth + 1)
+            else
+                PK_PROVED
         elif k = NK_INT || k = NK_BOOL || k = NK_UNIT || k = NK_STR || k = NK_VAR || k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME ||
              k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_PROVE_LET then
             PK_PROVED
@@ -2904,15 +2962,23 @@ let egPatCtorTag (patN: int) (src: int array) (tok: int array) (ast: int array) 
         if pk = NK_PAT_VAR then
             if ast.[po + 4] = 1 then 10000 // None
             elif ast.[po + 4] = 2 then
-                let nt = ast.[po + 1]
-                findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                let patTy = ast.[po + 6]
+                if patTy >= TY_DU_BASE && patTy < TY_TUP_BASE then
+                    sym.[SYM_DU_BASE + (patTy - TY_DU_BASE) * 6 + 2] + ast.[po + 5]
+                else
+                    let nt = ast.[po + 1]
+                    findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
             else -1
         elif pk = NK_PAT_CTOR then
             if ast.[po + 4] = 1 then 10001 // Some
             elif ast.[po + 4] = 2 then (if ast.[po + 5] = 0 then 10002 else 10003) // Ok / Error
             elif ast.[po + 4] = 3 then
-                let nt = ast.[po + 1]
-                findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                let patTy = ast.[po + 6]
+                if patTy >= TY_DU_BASE && patTy < TY_TUP_BASE then
+                    sym.[SYM_DU_BASE + (patTy - TY_DU_BASE) * 6 + 2] + ast.[po + 5]
+                else
+                    let nt = ast.[po + 1]
+                    findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
             else -1
         else -1
 

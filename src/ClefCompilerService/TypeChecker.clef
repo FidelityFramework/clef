@@ -293,6 +293,104 @@ let findDuCase (src: int array) (sym: int array) (st: int array) (ns: int) (nl: 
                 probes <- probes + 1
     found
 
+/// Direct case lookup scoped to a specific monomorphized DU `di` (disambiguates `List<int>.Cons` vs `List<string>.Cons`).
+let findDuCaseForDu (src: int array) (sym: int array) (di: int) (ns: int) (nl: int) : int =
+    let doo = SYM_DU_BASE + di * 6
+    let caseStart = sym.[doo + 2]
+    let cCnt = sym.[doo + 3]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cCnt && found < 0 do
+        let ci = caseStart + i
+        let co = SYM_DU_CASE_BASE + ci * 8
+        if bytesEq src sym.[co] sym.[co + 1] src ns nl then found <- ci
+        i <- i + 1
+    found
+
+/// Pack 64-bit monomorphized type key `[tid:7 | ac:3 | a0:15 | a1:15 | a2:15]` (injective by `phg_mono_key_bitfields_disjoint`).
+let packMonoTypeKey (tid: int) (ac: int) (a0: int) (a1: int) (a2: int) : int =
+    ((tid &&& 127) <<< 48) ||| ((ac &&& 7) <<< 45) ||| ((a0 &&& 32767) <<< 30) ||| ((a1 &&& 32767) <<< 15) ||| (a2 &&& 32767)
+
+/// 4-wide SIMD lookup of generic record/DU template by name in `SYM_GTYPE_KEY_BASE`.
+let findGenericType (src: int array) (sym: int array) (ns: int) (nl: int) : int =
+    let h = hashSlice src ns nl 17
+    let cnt = sym.[SYM_GTYPE_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i + 4 <= cnt && found < 0 do
+        let mutable m = Simd.matchEq4 sym (SYM_GTYPE_KEY_BASE + i) h
+        while m <> 0 && found < 0 do
+            let lane = Bits.ctz m
+            let idx = i + lane
+            let go = SYM_GTYPE_BASE + idx * 8
+            if bytesEq src sym.[go] sym.[go + 1] src ns nl then found <- idx
+            m <- m &&& (m - 1)
+        i <- i + 4
+    while i < cnt && found < 0 do
+        if sym.[SYM_GTYPE_KEY_BASE + i] = h then
+            let go = SYM_GTYPE_BASE + i * 8
+            if bytesEq src sym.[go] sym.[go + 1] src ns nl then found <- i
+        i <- i + 1
+    found
+
+/// Look up an active type-parameter binding `'T -> concreteTy` on the `SYM_TSUB_*` stack (top-down).
+let lookupTypeSub (src: int array) (sym: int array) (ns: int) (nl: int) : int =
+    let mutable i = sym.[SYM_TSUB_CNT] - 1
+    let mutable found = TY_UNKNOWN
+    while i >= 0 && found = TY_UNKNOWN do
+        let so = SYM_TSUB_BASE + i * 3
+        if bytesEq src sym.[so] sym.[so + 1] src ns nl then found <- sym.[so + 2]
+        i <- i - 1
+    found
+
+/// Check whether a concrete type (or any field/case/element inside a monomorphized container) contains a Foreign `JsValue`/`JsRef<'T>`.
+let rec tyContainsForeign (ty: int) (sym: int array) (depth: int) : bool =
+    if depth > 6 then false
+    elif isForeignTy ty then true
+    elif ty >= TY_ARR_BASE && ty <= TY_ARR_MAX then
+        tyContainsForeign sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)] sym (depth + 1)
+    elif ty >= TY_OPT_BASE && ty < TY_RES_BASE then
+        tyContainsForeign sym.[SYM_OPT_BASE + (ty - TY_OPT_BASE)] sym (depth + 1)
+    elif ty >= TY_RES_BASE && ty < TY_FN_BASE then
+        let ro = SYM_RES_BASE + (ty - TY_RES_BASE) * 2
+        tyContainsForeign sym.[ro] sym (depth + 1) || tyContainsForeign sym.[ro + 1] sym (depth + 1)
+    elif ty >= TY_TUP_BASE && ty < TY_OPT_BASE then
+        let toff = SYM_TUP_BASE + (ty - TY_TUP_BASE) * 8
+        let ar = sym.[toff]
+        let mutable i = 0
+        let mutable hit = false
+        while i < ar && not hit do
+            if tyContainsForeign sym.[toff + 1 + i] sym (depth + 1) then hit <- true
+            i <- i + 1
+        hit
+    elif ty >= TY_REC_BASE && ty < TY_DU_BASE then
+        let ro = SYM_REC_BASE + (ty - TY_REC_BASE) * 6
+        let fStart = sym.[ro + 2]
+        let fCnt = sym.[ro + 3]
+        let mutable i = 0
+        let mutable hit = false
+        while i < fCnt && not hit do
+            if tyContainsForeign sym.[SYM_REC_FLD_BASE + (fStart + i) * 4 + 2] sym (depth + 1) then hit <- true
+            i <- i + 1
+        hit
+    elif ty >= TY_DU_BASE && ty < TY_TUP_BASE then
+        let doo = SYM_DU_BASE + (ty - TY_DU_BASE) * 6
+        let cStart = sym.[doo + 2]
+        let cCnt = sym.[doo + 3]
+        let mutable i = 0
+        let mutable hit = false
+        while i < cCnt && not hit do
+            let co = SYM_DU_CASE_BASE + (cStart + i) * 8
+            let pc = sym.[co + 4]
+            let mutable j = 0
+            while j < pc && j < 3 && not hit do
+                let pt = sym.[co + 5 + j]
+                if pt <> ty && tyContainsForeign pt sym (depth + 1) then hit <- true
+                j <- j + 1
+            i <- i + 1
+        hit
+    else false
+
 let internOptType (sym: int array) (st: int array) (elemTy: int) : int =
     let et = if elemTy = TY_UNKNOWN then TY_INT else elemTy
     noteBoxNeed et st
@@ -345,11 +443,19 @@ let arrElemTy (ty: int) (sym: int array) : int =
     elif ty >= TY_ARR_BASE && ty <= TY_ARR_MAX then sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)]
     else TY_UNKNOWN
 
+// Proof-first Phase A invariant: 4-wide SIMD probing of SYM_JSREF_BASE & SYM_ARR_BASE never overruns adjacent regions.
+prove tc_simd4_intern_padding_safe =
+    ensure (SYM_JSREF_BASE + SYM_JSREF_CAP + 4 <= SYM_ARR_CNT && SYM_ARR_BASE + SYM_ARR_CAP + 4 <= SYM_CAP_CNT)
+
 let internJsRefType (sym: int array) (innerTy: int) : int =
     let it = if innerTy = TY_UNKNOWN then TY_UNIT else innerTy
     let cnt = sym.[SYM_JSREF_CNT]
     let mutable i = 0
     let mutable found = -1
+    while i + 4 <= cnt && found < 0 do
+        let m = Simd.matchEq4 sym (SYM_JSREF_BASE + i) it
+        if m <> 0 then found <- i + Bits.ctz m
+        i <- i + 4
     while i < cnt && found < 0 do
         if sym.[SYM_JSREF_BASE + i] = it then found <- i
         i <- i + 1
@@ -369,6 +475,10 @@ let internArrType (sym: int array) (elemTy: int) : int =
         let cnt = sym.[SYM_ARR_CNT]
         let mutable i = 0
         let mutable found = -1
+        while i + 4 <= cnt && found < 0 do
+            let m = Simd.matchEq4 sym (SYM_ARR_BASE + i) elemTy
+            if m <> 0 then found <- i + Bits.ctz m
+            i <- i + 4
         while i < cnt && found < 0 do
             if sym.[SYM_ARR_BASE + i] = elemTy then found <- i
             i <- i + 1
@@ -382,11 +492,16 @@ let internArrType (sym: int array) (elemTy: int) : int =
             TY_INT_ARR
 
 let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: int array) (st: int array) : unit =
-    if (isForeignTy expTy || isForeignTy actTy) && expTy <> TY_UNKNOWN && actTy <> TY_UNKNOWN && expTy <> actTy then
+    if expTy <> TY_UNKNOWN && actTy <> TY_UNKNOWN && expTy <> actTy then
         let expIsTvar = expTy >= TY_TVAR_BASE && expTy < TY_FLOAT_DIM_BASE
         let actIsTvar = actTy >= TY_TVAR_BASE && actTy < TY_FLOAT_DIM_BASE
         if not expIsTvar && not actIsTvar then
-            reportOblDiagAt "CCS8092 [ForeignSubsumptionForbidden]: JsValue and JsRef<'T> admit no implicit subsumption or cross-handle coercion" off len DIAG_FOREIGN_SUBSUMPTION sym st
+            let expF = tyContainsForeign expTy sym 0
+            let actF = tyContainsForeign actTy sym 0
+            if isForeignTy expTy || isForeignTy actTy || expF <> actF then
+                reportOblDiagAt "CCS8092 [ForeignSubsumptionForbidden]: JsValue and JsRef<'T> admit no implicit subsumption or cross-handle coercion" off len DIAG_FOREIGN_SUBSUMPTION sym st
+            elif expTy >= TY_REC_BASE && expTy < TY_TUP_BASE && actTy >= TY_REC_BASE && actTy < TY_TUP_BASE then
+                reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible record or discriminated union type (generic types are invariant)" off len DIAG_TYPE_MISMATCH sym st
 
 // Live Clef proof guard: Foreign pair tags are strictly disjoint from native scalar/array/aggregate ranges (`Phase4Substrates.v §2`).
 prove tc_foreign_types_disjoint_from_native =
@@ -607,11 +722,141 @@ let registerMeasureDecls (dStart: int) (dCnt: int) (src: int array) (tok: int ar
                 st.[ST_MEAS_CNT] <- cnt + 1
         i <- i + 1
 
-let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
-    if tnid < 0 then
-        if tnid = -2 then TY_UNIT
+let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (a1In: int) (a2In: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    if mode = 1 then
+        // Mode 1: Monomorphize generic record/DU template `gtId = tnidOrGt` with concrete `(acIn, a0In, a1In, a2In)`.
+        let gtId = tnidOrGt
+        let go = SYM_GTYPE_BASE + gtId * 8
+        let kind = sym.[go + 2]
+        let dn = sym.[go + 3]
+        let tpStart = sym.[go + 4]
+        let tpCnt = sym.[go + 5]
+        let ownerModId = sym.[go + 6]
+        let a0 = if a0In = TY_UNKNOWN then TY_INT else a0In
+        let a1 = if acIn >= 2 && a1In <> TY_UNKNOWN then a1In else 0
+        let a2 = if acIn >= 3 && a2In <> TY_UNKNOWN then a2In else 0
+        let key = packMonoTypeKey gtId acIn a0 a1 a2
+        // 4-wide SIMD probe on `SYM_MONO_TYPE_KEY_BASE`!
+        let mCnt = sym.[SYM_MONO_TYPE_CNT]
+        let mutable mi = 0
+        let mutable hit = -1
+        while mi + 4 <= mCnt && hit < 0 do
+            let m = Simd.matchEq4 sym (SYM_MONO_TYPE_KEY_BASE + mi) key
+            if m <> 0 then hit <- mi + Bits.ctz m
+            mi <- mi + 4
+        while mi < mCnt && hit < 0 do
+            if sym.[SYM_MONO_TYPE_KEY_BASE + mi] = key then hit <- mi
+            mi <- mi + 1
+        if hit >= 0 then
+            let cid = sym.[SYM_MONO_TYPE_META_BASE + hit * 6 + 5]
+            if kind = 0 then TY_REC_BASE + cid else TY_DU_BASE + cid
+        elif mCnt >= SYM_MONO_TYPE_CAP then
+            TY_INT
+        else
+            // Pre-register concrete record/DU ID BEFORE resolving fields/cases (breaks recursion for `List<'T>`, `Tree<'T>`!)
+            let savedSub = sym.[SYM_TSUB_CNT]
+            let mutable ti = 0
+            while ti < tpCnt && ti < acIn && sym.[SYM_TSUB_CNT] < SYM_TSUB_CAP do
+                let so = SYM_TSUB_BASE + sym.[SYM_TSUB_CNT] * 3
+                let tpo = SYM_TPARAM_BASE + (tpStart + ti) * 2
+                sym.[so] <- sym.[tpo]
+                sym.[so + 1] <- sym.[tpo + 1]
+                sym.[so + 2] <- if ti = 0 then a0 elif ti = 1 then a1 else a2
+                sym.[SYM_TSUB_CNT] <- sym.[SYM_TSUB_CNT] + 1
+                ti <- ti + 1
+            if kind = 0 then
+                let fExStart = ast.[dn * 8 + 2]
+                let fCnt = ast.[dn * 8 + 3]
+                let ri = st.[ST_REC_CNT]
+                st.[ST_REC_CNT] <- ri + 1
+                let fldStart = st.[ST_REC_FLD_CNT]
+                st.[ST_REC_FLD_CNT] <- fldStart + fCnt
+                let ro = SYM_REC_BASE + ri * 6
+                sym.[ro] <- sym.[go]
+                sym.[ro + 1] <- sym.[go + 1]
+                sym.[ro + 2] <- fldStart
+                sym.[ro + 3] <- fCnt
+                sym.[ro + 4] <- ownerModId
+                sym.[ro + 5] <- 0
+                sym.[SYM_MONO_TYPE_KEY_BASE + mCnt] <- key
+                let mo = SYM_MONO_TYPE_META_BASE + mCnt * 6
+                sym.[mo] <- gtId
+                sym.[mo + 1] <- acIn
+                sym.[mo + 2] <- a0
+                sym.[mo + 3] <- a1
+                sym.[mo + 4] <- a2
+                sym.[mo + 5] <- ri
+                sym.[SYM_MONO_TYPE_CNT] <- mCnt + 1
+                let mutable fi = 0
+                while fi < fCnt do
+                    let fn = ex.[fExStart + fi]
+                    let fTok = ast.[fn * 8 + 1]
+                    let fTyNode = ast.[fn * 8 + 2]
+                    let fTy = resolveTypeNodeRec 0 fTyNode 0 0 0 0 src tok ast ex sym st
+                    noteBoxNeed fTy st
+                    let fo = SYM_REC_FLD_BASE + (fldStart + fi) * 4
+                    sym.[fo] <- tokStart tok fTok
+                    sym.[fo + 1] <- tokLen tok fTok
+                    sym.[fo + 2] <- fTy
+                    sym.[fo + 3] <- ri
+                    fi <- fi + 1
+                sym.[SYM_TSUB_CNT] <- savedSub
+                TY_REC_BASE + ri
+            else
+                let cExStart = ast.[dn * 8 + 2]
+                let cCnt = ast.[dn * 8 + 3]
+                let di = st.[ST_DU_CNT]
+                st.[ST_DU_CNT] <- di + 1
+                let caseStart = st.[ST_DU_CASE_CNT]
+                st.[ST_DU_CASE_CNT] <- caseStart + cCnt
+                let doo = SYM_DU_BASE + di * 6
+                sym.[doo] <- sym.[go]
+                sym.[doo + 1] <- sym.[go + 1]
+                sym.[doo + 2] <- caseStart
+                sym.[doo + 3] <- cCnt
+                sym.[doo + 4] <- 1
+                sym.[doo + 5] <- ownerModId
+                sym.[SYM_MONO_TYPE_KEY_BASE + mCnt] <- key
+                let mo = SYM_MONO_TYPE_META_BASE + mCnt * 6
+                sym.[mo] <- (1 <<< 16) ||| gtId
+                sym.[mo + 1] <- acIn
+                sym.[mo + 2] <- a0
+                sym.[mo + 3] <- a1
+                sym.[mo + 4] <- a2
+                sym.[mo + 5] <- di
+                sym.[SYM_MONO_TYPE_CNT] <- mCnt + 1
+                let mutable maxPay = 1
+                let mutable ci = 0
+                while ci < cCnt do
+                    let cn = ex.[cExStart + ci]
+                    let cTok = ast.[cn * 8 + 1]
+                    let pExStart = ast.[cn * 8 + 2]
+                    let pCnt = ast.[cn * 8 + 3]
+                    if pCnt > maxPay then maxPay <- pCnt
+                    let p0 = if pCnt >= 1 then resolveTypeNodeRec 0 ex.[pExStart] 0 0 0 0 src tok ast ex sym st else TY_UNKNOWN
+                    let p1 = if pCnt >= 2 then resolveTypeNodeRec 0 ex.[pExStart + 1] 0 0 0 0 src tok ast ex sym st else TY_UNKNOWN
+                    let p2 = if pCnt >= 3 then resolveTypeNodeRec 0 ex.[pExStart + 2] 0 0 0 0 src tok ast ex sym st else TY_UNKNOWN
+                    if pCnt >= 1 then noteBoxNeed p0 st
+                    if pCnt >= 2 then noteBoxNeed p1 st
+                    if pCnt >= 3 then noteBoxNeed p2 st
+                    let co = SYM_DU_CASE_BASE + (caseStart + ci) * 8
+                    sym.[co] <- tokStart tok cTok
+                    sym.[co + 1] <- tokLen tok cTok
+                    sym.[co + 2] <- di
+                    sym.[co + 3] <- ci
+                    sym.[co + 4] <- pCnt
+                    sym.[co + 5] <- p0
+                    sym.[co + 6] <- p1
+                    sym.[co + 7] <- p2
+                    ci <- ci + 1
+                sym.[doo + 4] <- maxPay
+                sym.[SYM_TSUB_CNT] <- savedSub
+                TY_DU_BASE + di
+    elif tnidOrGt < 0 then
+        if tnidOrGt = -2 then TY_UNIT
         else TY_UNKNOWN
     else
+        let tnid = tnidOrGt
         let o = tnid * 8
         let k = ast.[o]
         if k = NK_TY_NAMED then
@@ -635,56 +880,186 @@ let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int 
             elif tokEqLit src tok nt "JsValue" then
                 TY_JSVALUE
             elif tokEqLit src tok nt "JsRef" && aCnt >= 1 then
-                let inner = resolveTypeNode ex.[aStart] src tok ast ex sym st
+                let inner = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internJsRefType sym inner
             elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then
-                let et = resolveTypeNode ex.[aStart] src tok ast ex sym st
+                let et = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internOptType sym st et
             elif (tokEqLit src tok nt "Result" || tokEqLit src tok nt "result") && aCnt >= 2 then
-                let ot = resolveTypeNode ex.[aStart] src tok ast ex sym st
-                let et = resolveTypeNode ex.[aStart + 1] src tok ast ex sym st
+                let ot = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
+                let et = resolveTypeNodeRec 0 ex.[aStart + 1] 0 0 0 0 src tok ast ex sym st
                 internResType sym st ot et
             elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac") && aCnt >= 1 then
-                resolveTypeNode ex.[aStart] src tok ast ex sym st
+                resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
             elif tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
-                // Type variable `'T`: distinct deterministic tag in `TY_TVAR_BASE..`
-                TY_TVAR_BASE + ((hashSlice src (tokStart tok nt) (tokLen tok nt) 13) &&& 255)
+                // Active type substitution `'T -> concreteTy` takes priority during monomorphization!
+                let subT = lookupTypeSub src sym (tokStart tok nt) (tokLen tok nt)
+                if subT <> TY_UNKNOWN then subT
+                else TY_TVAR_BASE + ((hashSlice src (tokStart tok nt) (tokLen tok nt) 13) &&& 255)
             else
-                let ri = findRecByName src sym st (tokStart tok nt) (tokLen tok nt)
-                if ri >= 0 then
-                    TY_REC_BASE + ri
+                let gtId = findGenericType src sym (tokStart tok nt) (tokLen tok nt)
+                if gtId >= 0 then
+                    let ta0 = if aCnt >= 1 then resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st else TY_INT
+                    let ta1 = if aCnt >= 2 then resolveTypeNodeRec 0 ex.[aStart + 1] 0 0 0 0 src tok ast ex sym st else 0
+                    let ta2 = if aCnt >= 3 then resolveTypeNodeRec 0 ex.[aStart + 2] 0 0 0 0 src tok ast ex sym st else 0
+                    let effAc = if aCnt > 0 then aCnt else sym.[SYM_GTYPE_BASE + gtId * 8 + 5]
+                    resolveTypeNodeRec 1 gtId effAc ta0 ta1 ta2 src tok ast ex sym st
                 else
-                    let di = findDuByName src sym st (tokStart tok nt) (tokLen tok nt)
-                    if di >= 0 then
-                        TY_DU_BASE + di
+                    let ri = findRecByName src sym st (tokStart tok nt) (tokLen tok nt)
+                    if ri >= 0 then
+                        TY_REC_BASE + ri
                     else
-                        recordTypeDiag (tokStart tok nt) (tokLen tok nt) DIAG_UNDEF_TYPE sym st
-                        TY_INT
+                        let di = findDuByName src sym st (tokStart tok nt) (tokLen tok nt)
+                        if di >= 0 then
+                            TY_DU_BASE + di
+                        else
+                            recordTypeDiag (tokStart tok nt) (tokLen tok nt) DIAG_UNDEF_TYPE sym st
+                            TY_INT
         elif k = NK_TY_ARR then
-            let inner = resolveTypeNode ast.[o + 1] src tok ast ex sym st
+            let inner = resolveTypeNodeRec 0 ast.[o + 1] 0 0 0 0 src tok ast ex sym st
             internArrType sym inner
         elif k = NK_TY_OPT then
-            let inner = resolveTypeNode ast.[o + 1] src tok ast ex sym st
+            let inner = resolveTypeNodeRec 0 ast.[o + 1] 0 0 0 0 src tok ast ex sym st
             internOptType sym st inner
         elif k = NK_TY_TUP then
             let eStart = ast.[o + 1]
             let cnt = ast.[o + 2]
-            let t0 = if cnt >= 1 then resolveTypeNode ex.[eStart] src tok ast ex sym st else TY_INT
-            let t1 = if cnt >= 2 then resolveTypeNode ex.[eStart + 1] src tok ast ex sym st else TY_INT
-            let t2 = if cnt >= 3 then resolveTypeNode ex.[eStart + 2] src tok ast ex sym st else TY_INT
-            let t3 = if cnt >= 4 then resolveTypeNode ex.[eStart + 3] src tok ast ex sym st else TY_INT
+            let t0 = if cnt >= 1 then resolveTypeNodeRec 0 ex.[eStart] 0 0 0 0 src tok ast ex sym st else TY_INT
+            let t1 = if cnt >= 2 then resolveTypeNodeRec 0 ex.[eStart + 1] 0 0 0 0 src tok ast ex sym st else TY_INT
+            let t2 = if cnt >= 3 then resolveTypeNodeRec 0 ex.[eStart + 2] 0 0 0 0 src tok ast ex sym st else TY_INT
+            let t3 = if cnt >= 4 then resolveTypeNodeRec 0 ex.[eStart + 3] 0 0 0 0 src tok ast ex sym st else TY_INT
             internTupType sym st cnt t0 t1 t2 t3
         elif k = NK_TY_FN then
             let pStart = ast.[o + 1]
             let pCnt = ast.[o + 2]
-            let rTy = resolveTypeNode ast.[o + 3] src tok ast ex sym st
-            let p0 = if pCnt >= 1 then resolveTypeNode ex.[pStart] src tok ast ex sym st else TY_INT
-            let p1 = if pCnt >= 2 then resolveTypeNode ex.[pStart + 1] src tok ast ex sym st else TY_INT
-            let p2 = if pCnt >= 3 then resolveTypeNode ex.[pStart + 2] src tok ast ex sym st else TY_INT
-            let p3 = if pCnt >= 4 then resolveTypeNode ex.[pStart + 3] src tok ast ex sym st else TY_INT
+            let rTy = resolveTypeNodeRec 0 ast.[o + 3] 0 0 0 0 src tok ast ex sym st
+            let p0 = if pCnt >= 1 then resolveTypeNodeRec 0 ex.[pStart] 0 0 0 0 src tok ast ex sym st else TY_INT
+            let p1 = if pCnt >= 2 then resolveTypeNodeRec 0 ex.[pStart + 1] 0 0 0 0 src tok ast ex sym st else TY_INT
+            let p2 = if pCnt >= 3 then resolveTypeNodeRec 0 ex.[pStart + 2] 0 0 0 0 src tok ast ex sym st else TY_INT
+            let p3 = if pCnt >= 4 then resolveTypeNodeRec 0 ex.[pStart + 3] 0 0 0 0 src tok ast ex sym st else TY_INT
             internFnSig sym st pCnt rTy p0 p1 p2 p3
         else
             TY_INT
+
+let resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    resolveTypeNodeRec 0 tnid 0 0 0 0 src tok ast ex sym st
+
+let instantiateGenericType (gtId: int) (ac: int) (a0: int) (a1: int) (a2: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    resolveTypeNodeRec 1 gtId ac a0 a1 a2 src tok ast ex sym st
+
+/// Recursive type-pattern unifier (shared by Phase B generic ctor/record inference AND Phase C generic function monomorphization).
+/// Binds `'T, 'U, ...` in `SYM_TPARAM_BASE + (tpStart + j) * 2` into `inferred.[j]` from concrete `actTy`.
+let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (depth: int) : unit =
+    if tyNode >= 0 && actTy <> TY_UNKNOWN && depth <= 8 then
+        let o = tyNode * 8
+        let k = ast.[o]
+        if k = NK_TY_NAMED then
+            let nt = ast.[o + 1]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
+                let ns = tokStart tok nt
+                let nl = tokLen tok nt
+                let mutable j = 0
+                while j < tpCnt && j < inferred.Length do
+                    let tpo = SYM_TPARAM_BASE + (tpStart + j) * 2
+                    if bytesEq src sym.[tpo] sym.[tpo + 1] src ns nl then
+                        if inferred.[j] = TY_UNKNOWN then inferred.[j] <- actTy
+                    j <- j + 1
+            elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 && actTy >= TY_OPT_BASE && actTy < TY_RES_BASE then
+                tcUnifyTypePattern ex.[aStart] sym.[SYM_OPT_BASE + (actTy - TY_OPT_BASE)] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif (tokEqLit src tok nt "Result" || tokEqLit src tok nt "result") && aCnt >= 2 && actTy >= TY_RES_BASE && actTy < TY_FN_BASE then
+                let ro = SYM_RES_BASE + (actTy - TY_RES_BASE) * 2
+                tcUnifyTypePattern ex.[aStart] sym.[ro] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                tcUnifyTypePattern ex.[aStart + 1] sym.[ro + 1] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "JsRef" && aCnt >= 1 && actTy >= TY_JSREF_BASE && actTy <= TY_JSREF_MAX then
+                tcUnifyTypePattern ex.[aStart] sym.[SYM_JSREF_BASE + (actTy - TY_JSREF_BASE)] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif aCnt >= 1 && actTy >= TY_REC_BASE && actTy < TY_TUP_BASE then
+                let gtId = findGenericType src sym (tokStart tok nt) (tokLen tok nt)
+                if gtId >= 0 then
+                    let wantKind = sym.[SYM_GTYPE_BASE + gtId * 8 + 2]
+                    let cid = if wantKind = 0 then actTy - TY_REC_BASE else actTy - TY_DU_BASE
+                    let mCnt = sym.[SYM_MONO_TYPE_CNT]
+                    let mutable mi = 0
+                    let mutable hit = -1
+                    while mi < mCnt && hit < 0 do
+                        let mo = SYM_MONO_TYPE_META_BASE + mi * 6
+                        if (sym.[mo] >>> 16) = wantKind && (sym.[mo] &&& 65535) = gtId && sym.[mo + 5] = cid then hit <- mi
+                        mi <- mi + 1
+                    if hit >= 0 then
+                        let mo = SYM_MONO_TYPE_META_BASE + hit * 6
+                        let mac = sym.[mo + 1]
+                        let mutable ai = 0
+                        while ai < aCnt && ai < mac && ai < 3 do
+                            tcUnifyTypePattern ex.[aStart + ai] sym.[mo + 2 + ai] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                            ai <- ai + 1
+        elif k = NK_TY_ARR && isAnyArrTy actTy then
+            tcUnifyTypePattern ast.[o + 1] (arrElemTy actTy sym) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+        elif k = NK_TY_OPT && actTy >= TY_OPT_BASE && actTy < TY_RES_BASE then
+            tcUnifyTypePattern ast.[o + 1] sym.[SYM_OPT_BASE + (actTy - TY_OPT_BASE)] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+        elif k = NK_TY_TUP && actTy >= TY_TUP_BASE && actTy < TY_OPT_BASE then
+            let eStart = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            let toff = SYM_TUP_BASE + (actTy - TY_TUP_BASE) * 8
+            let ar = sym.[toff]
+            let mutable i = 0
+            while i < cnt && i < ar do
+                tcUnifyTypePattern ex.[eStart + i] sym.[toff + 1 + i] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                i <- i + 1
+        elif k = NK_TY_FN && actTy >= TY_FN_BASE && actTy < TY_TVAR_BASE then
+            let pStart = ast.[o + 1]
+            let pCnt = ast.[o + 2]
+            let rNode = ast.[o + 3]
+            let so = SYM_FNSIG_BASE + (actTy - TY_FN_BASE) * 8
+            let spCnt = sym.[so]
+            let mutable i = 0
+            while i < pCnt && i < spCnt && i < 4 do
+                tcUnifyTypePattern ex.[pStart + i] sym.[so + 3 + i] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                i <- i + 1
+            tcUnifyTypePattern rNode sym.[so + 1] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+
+/// Find a generic DU template containing constructor name `(ns, nl)`. Writes `(gtId, caseNode)` into `outPair`.
+let findGenericDuCaseTemplate (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (ns: int) (nl: int) (outPair: int array) : bool =
+    let gCnt = sym.[SYM_GTYPE_CNT]
+    let mutable gi = 0
+    let mutable found = false
+    while gi < gCnt && not found do
+        let go = SYM_GTYPE_BASE + gi * 8
+        if sym.[go + 2] = 1 then
+            let dn = sym.[go + 3]
+            let cExStart = ast.[dn * 8 + 2]
+            let cCnt = ast.[dn * 8 + 3]
+            let mutable ci = 0
+            while ci < cCnt && not found do
+                let cn = ex.[cExStart + ci]
+                let cTok = ast.[cn * 8 + 1]
+                if bytesEq src (tokStart tok cTok) (tokLen tok cTok) src ns nl then
+                    outPair.[0] <- gi
+                    outPair.[1] <- cn
+                    found <- true
+                ci <- ci + 1
+        gi <- gi + 1
+    found
+
+/// Find a generic record template containing field name `(ns, nl)`. Returns `gtId` or `-1`.
+let findGenericRecTemplateByField (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (ns: int) (nl: int) : int =
+    let gCnt = sym.[SYM_GTYPE_CNT]
+    let mutable gi = 0
+    let mutable found = -1
+    while gi < gCnt && found < 0 do
+        let go = SYM_GTYPE_BASE + gi * 8
+        if sym.[go + 2] = 0 then
+            let dn = sym.[go + 3]
+            let fExStart = ast.[dn * 8 + 2]
+            let fCnt = ast.[dn * 8 + 3]
+            let mutable fi = 0
+            while fi < fCnt && found < 0 do
+                let fn = ex.[fExStart + fi]
+                let fTok = ast.[fn * 8 + 1]
+                if bytesEq src (tokStart tok fTok) (tokLen tok fTok) src ns nl then found <- gi
+                fi <- fi + 1
+        gi <- gi + 1
+    found
 
 let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
     if nid < 0 then
@@ -1063,7 +1438,11 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: int array)
                 ast.[o + 4] <- 1
                 ast.[o + 5] <- 0
             else
-                let ci = findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                let ci =
+                    if scrutTy >= TY_DU_BASE && scrutTy < TY_TUP_BASE then
+                        let c0 = findDuCaseForDu src sym (scrutTy - TY_DU_BASE) (tokStart tok nt) (tokLen tok nt)
+                        if c0 >= 0 then c0 else findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                    else findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
                 if ci >= 0 && sym.[SYM_DU_CASE_BASE + ci * 8 + 4] = 0 && scrutTy = TY_DU_BASE + sym.[SYM_DU_CASE_BASE + ci * 8 + 2] then
                     ast.[o + 4] <- 2
                     ast.[o + 5] <- sym.[SYM_DU_CASE_BASE + ci * 8 + 3]
@@ -1107,7 +1486,11 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: int array)
                 if sCnt >= 1 then
                     checkPattern ex.[sStart] errTy src tok ast ex sym strBuf st
             else
-                let ci = findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                let ci =
+                    if scrutTy >= TY_DU_BASE && scrutTy < TY_TUP_BASE then
+                        let c0 = findDuCaseForDu src sym (scrutTy - TY_DU_BASE) (tokStart tok nt) (tokLen tok nt)
+                        if c0 >= 0 then c0 else findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                    else findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
                 if ci >= 0 then
                     let co = SYM_DU_CASE_BASE + ci * 8
                     ast.[o + 4] <- 3
@@ -1390,8 +1773,325 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
             tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
 
+/// Pack 64-bit monomorphized function key `[tmplFi:11 | ac:3 | a0:15 | a1:15 | a2:15]` (injective by `phg_mono_key_bitfields_disjoint`).
+let packMonoFnKey (tmplFi: int) (ac: int) (a0: int) (a1: int) (a2: int) : int =
+    ((tmplFi &&& 2047) <<< 48) ||| ((ac &&& 7) <<< 45) ||| ((a0 &&& 32767) <<< 30) ||| ((a1 &&& 32767) <<< 15) ||| (a2 &&& 32767)
+
+/// Collect distinct `'T` type-parameter names from a type AST node into `SYM_TPARAM_BASE` (skips float measure spans `o+4 = 1`).
+let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (depth: int) : unit =
+    if tyNode >= 0 && depth <= 10 then
+        let o = tyNode * 8
+        let k = ast.[o]
+        if k = NK_TY_NAMED then
+            if ast.[o + 4] <> 1 then
+                let nt = ast.[o + 1]
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                if tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
+                    let ns = tokStart tok nt
+                    let nl = tokLen tok nt
+                    let cur = tpCntRef.[0]
+                    let mutable dup = false
+                    let mutable i = 0
+                    while i < cur && not dup do
+                        let tpo = SYM_TPARAM_BASE + (tpStart + i) * 2
+                        if bytesEq src sym.[tpo] sym.[tpo + 1] src ns nl then dup <- true
+                        i <- i + 1
+                    if not dup && (tpStart + cur) < SYM_TPARAM_CAP && cur < 8 then
+                        let tpo = SYM_TPARAM_BASE + (tpStart + cur) * 2
+                        sym.[tpo] <- ns
+                        sym.[tpo + 1] <- nl
+                        tpCntRef.[0] <- cur + 1
+                else
+                    let mutable ai = 0
+                    while ai < aCnt do
+                        tcCollectTypeVarsInNode ex.[aStart + ai] tpStart tpCntRef src tok ast ex sym (depth + 1)
+                        ai <- ai + 1
+        elif k = NK_TY_ARR || k = NK_TY_OPT then
+            tcCollectTypeVarsInNode ast.[o + 1] tpStart tpCntRef src tok ast ex sym (depth + 1)
+        elif k = NK_TY_TUP then
+            let eStart = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            let mutable i = 0
+            while i < cnt do
+                tcCollectTypeVarsInNode ex.[eStart + i] tpStart tpCntRef src tok ast ex sym (depth + 1)
+                i <- i + 1
+        elif k = NK_TY_FN then
+            let pStart = ast.[o + 1]
+            let pCnt = ast.[o + 2]
+            let mutable i = 0
+            while i < pCnt do
+                tcCollectTypeVarsInNode ex.[pStart + i] tpStart tpCntRef src tok ast ex sym (depth + 1)
+                i <- i + 1
+            tcCollectTypeVarsInNode ast.[o + 3] tpStart tpCntRef src tok ast ex sym (depth + 1)
+
+/// Deep-clone an AST subtree into fresh `ast` & `ex` arena slots for monomorphized generic function specialization.
+let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int array) (depth: int) : int =
+    if nid < 0 || depth > 64 then nid
+    elif (st.[ST_AST_CNT] + 2) * 8 > ast.Length then nid
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        let nn = st.[ST_AST_CNT]
+        st.[ST_AST_CNT] <- nn + 1
+        let no = nn * 8
+        ast.[no] <- k
+        ast.[no + 1] <- ast.[o + 1]
+        ast.[no + 2] <- ast.[o + 2]
+        ast.[no + 3] <- ast.[o + 3]
+        ast.[no + 4] <- 0
+        ast.[no + 5] <- 0
+        ast.[no + 6] <- 0
+        ast.[no + 7] <- 0
+        if k = NK_UNARY then
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+        elif k = NK_BINOP then
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+        elif k = NK_INDEX then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+        elif k = NK_LENGTH || k = NK_FIELD then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+        elif k = NK_ASSIGN_VAR then
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+        elif k = NK_ASSIGN_IDX then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+        elif k = NK_ASSIGN_FIELD then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+        elif k = NK_LET then
+            ast.[no + 4] <- tcCloneAstSubtree ast.[o + 4] ast ex st (depth + 1)
+        elif k = NK_LET_TUP || k = NK_PROVE_LET then
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+        elif k = NK_IF then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+        elif k = NK_WHILE then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+        elif k = NK_FOR then
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+            ast.[no + 4] <- ast.[o + 4]
+            ast.[no + 5] <- tcCloneAstSubtree ast.[o + 5] ast ex st (depth + 1)
+        elif k = NK_FORALL then
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+            ast.[no + 4] <- tcCloneAstSubtree ast.[o + 4] ast ex st (depth + 1)
+        elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES then
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+        elif k = NK_CHECK then
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+        elif k = NK_BLOCK || k = NK_TUPLE || k = NK_ARR_LIT || k = NK_PAT_TUP then
+            let oldS = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            if cnt > 0 && st.[ST_EX_CNT] + cnt <= ex.Length then
+                let newS = st.[ST_EX_CNT]
+                st.[ST_EX_CNT] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.[no + 1] <- newS
+        elif k = NK_CALL then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            let oldS = ast.[o + 2]
+            let cnt = ast.[o + 3]
+            if cnt > 0 && st.[ST_EX_CNT] + cnt <= ex.Length then
+                let newS = st.[ST_EX_CNT]
+                st.[ST_EX_CNT] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.[no + 2] <- newS
+        elif k = NK_RECORD then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            let oldS = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            if fCnt > 0 && st.[ST_EX_CNT] + fCnt * 2 <= ex.Length then
+                let newS = st.[ST_EX_CNT]
+                st.[ST_EX_CNT] <- newS + fCnt * 2
+                let mutable i = 0
+                while i < fCnt do
+                    ex.[newS + i * 2] <- ex.[oldS + i * 2]
+                    ex.[newS + i * 2 + 1] <- tcCloneAstSubtree ex.[oldS + i * 2 + 1] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.[no + 2] <- newS
+        elif k = NK_MATCH then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            let oldS = ast.[o + 2]
+            let cnt = ast.[o + 3]
+            if cnt > 0 && st.[ST_EX_CNT] + cnt <= ex.Length then
+                let newS = st.[ST_EX_CNT]
+                st.[ST_EX_CNT] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.[no + 2] <- newS
+        elif k = NK_MATCH_ARM then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+        elif k = NK_PAT_CTOR then
+            let oldS = ast.[o + 2]
+            let cnt = ast.[o + 3]
+            if cnt > 0 && st.[ST_EX_CNT] + cnt <= ex.Length then
+                let newS = st.[ST_EX_CNT]
+                st.[ST_EX_CNT] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.[no + 2] <- newS
+        elif k = NK_PAT_OR then
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+        elif k = NK_LAMBDA then
+            let oldS = ast.[o + 1]
+            let pCnt = ast.[o + 2]
+            if pCnt > 0 && st.[ST_EX_CNT] + pCnt <= ex.Length then
+                let newS = st.[ST_EX_CNT]
+                st.[ST_EX_CNT] <- newS + pCnt
+                let mutable i = 0
+                while i < pCnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.[no + 1] <- newS
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+            ast.[no + 4] <- ast.[o + 4]
+            ast.[no + 7] <- ast.[o + 7]
+        nn
+
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : int =
-    if nid < 0 then TY_UNIT
+    if nid <= -1000 then
+        // Phase C: 4-wide SIMD-cached generic function/lemma monomorphization!
+        // Caller pushes `ac = expectedTy` concrete `(tp_j -> concreteTy)` entries onto `SYM_TSUB_*` and passes `nid = -1000 - tmplFi`.
+        let tmplFi = -1000 - nid
+        let ac = expectedTy
+        let tfo = SYM_FN_BASE + tmplFi * 8
+        let subTop = sym.[SYM_TSUB_CNT]
+        let a0 = if ac >= 1 && subTop >= ac then sym.[SYM_TSUB_BASE + (subTop - ac) * 3 + 2] else TY_INT
+        let a1 = if ac >= 2 && subTop >= ac then sym.[SYM_TSUB_BASE + (subTop - ac + 1) * 3 + 2] else 0
+        let a2 = if ac >= 3 && subTop >= ac then sym.[SYM_TSUB_BASE + (subTop - ac + 2) * 3 + 2] else 0
+        let key = packMonoFnKey tmplFi ac a0 a1 a2
+        let mCnt = sym.[SYM_MONO_FN_CNT]
+        let mutable mi = 0
+        let mutable hit = -1
+        while mi + 4 <= mCnt && hit < 0 do
+            let m = Simd.matchEq4 sym (SYM_MONO_FN_KEY_BASE + mi) key
+            if m <> 0 then hit <- mi + Bits.ctz m
+            mi <- mi + 4
+        while mi < mCnt && hit < 0 do
+            if sym.[SYM_MONO_FN_KEY_BASE + mi] = key then hit <- mi
+            mi <- mi + 1
+        if hit >= 0 then
+            sym.[SYM_MONO_FN_META_BASE + hit * 8 + 6]
+        elif mCnt >= SYM_MONO_FN_CAP || subTop > 28 then
+            tmplFi
+        else
+            let tdn = sym.[tfo + 2]
+            let tpStart = sym.[tfo + 3]
+            let tpCntP = sym.[tfo + 4]
+            let tRetTyNode = ast.[tdn * 8 + 4]
+            let tBodyNode = ast.[tdn * 8 + 5]
+            let tFlags = sym.[tfo + 6]
+            let cFlags = tFlags &&& (~~~FN_FLAG_GENERIC_TMPL)
+            // Clone formal parameters & body AST subtree for this concrete specialization
+            let cPStart = st.[ST_EX_CNT]
+            if tpCntP > 0 && cPStart + tpCntP <= ex.Length then
+                st.[ST_EX_CNT] <- cPStart + tpCntP
+                let mutable pi = 0
+                while pi < tpCntP do
+                    let cpn = tcCloneAstSubtree ex.[tpStart + pi] ast ex st 0
+                    let pTyNode = ast.[cpn * 8 + 2]
+                    let pty =
+                        if pTyNode = -2 then TY_UNIT
+                        elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
+                        else TY_INT
+                    ast.[cpn * 8 + 6] <- pty
+                    ex.[cPStart + pi] <- cpn
+                    pi <- pi + 1
+            let initRet =
+                if tRetTyNode >= 0 then resolveTypeNode tRetTyNode src tok ast ex sym st
+                elif ast.[tdn * 8] = NK_DECL_PROVE then TY_UNIT
+                elif ast.[tdn * 8] = NK_DECL_REQUIRE then TY_BOOL
+                else TY_UNKNOWN
+            let cBody = tcCloneAstSubtree tBodyNode ast ex st 0
+            let cdn = st.[ST_AST_CNT]
+            st.[ST_AST_CNT] <- cdn + 1
+            let cdno = cdn * 8
+            ast.[cdno] <- ast.[tdn * 8]
+            ast.[cdno + 1] <- ast.[tdn * 8 + 1]
+            ast.[cdno + 2] <- cPStart
+            ast.[cdno + 3] <- tpCntP
+            ast.[cdno + 4] <- tRetTyNode
+            ast.[cdno + 5] <- cBody
+            ast.[cdno + 6] <- 0
+            ast.[cdno + 7] <- cFlags
+            let cfi = st.[ST_FN_CNT]
+            st.[ST_FN_CNT] <- cfi + 1
+            let cfo = SYM_FN_BASE + cfi * 8
+            sym.[cfo] <- sym.[tfo]
+            sym.[cfo + 1] <- sym.[tfo + 1]
+            sym.[cfo + 2] <- cdn
+            sym.[cfo + 3] <- cPStart
+            sym.[cfo + 4] <- tpCntP
+            sym.[cfo + 5] <- if initRet <> TY_UNKNOWN then initRet else TY_INT
+            sym.[cfo + 6] <- cFlags
+            sym.[cfo + 7] <- FN_AUX_MONO_TAG ||| mCnt
+            // Pre-register BEFORE type-checking cloned body so recursive calls (`append`, `listLen`, `appendAssociative`) hit cache!
+            sym.[SYM_MONO_FN_KEY_BASE + mCnt] <- key
+            let mo = SYM_MONO_FN_META_BASE + mCnt * 8
+            sym.[mo] <- tmplFi
+            sym.[mo + 1] <- ac
+            sym.[mo + 2] <- a0
+            sym.[mo + 3] <- a1
+            sym.[mo + 4] <- a2
+            sym.[mo + 5] <- 0
+            sym.[mo + 6] <- cfi
+            sym.[mo + 7] <- cFlags
+            sym.[SYM_MONO_FN_CNT] <- mCnt + 1
+            // Save caller lexical & contract state, push cloned params above caller locals, type-check body!
+            let savedLoc = st.[ST_LOC_CNT]
+            let savedFloor = st.[ST_LOC_FLOOR]
+            let savedInC = st.[ST_IN_CONTRACT]
+            let savedCurMod = st.[ST_CUR_MOD]
+            let savedCurFn = st.[ST_CUR_FN]
+            let ownerTag = (cFlags >>> 16) &&& 4095
+            st.[ST_CUR_MOD] <- if ownerTag > 0 then ownerTag - 1 else -1
+            st.[ST_LOC_FLOOR] <- savedLoc
+            st.[ST_CUR_FN] <- cfi
+            if (cFlags &&& 32) <> 0 then st.[ST_IN_CONTRACT] <- 1
+            else st.[ST_IN_CONTRACT] <- 0
+            let mutable pi2 = 0
+            while pi2 < tpCntP do
+                let pn = ex.[cPStart + pi2]
+                let pnt = ast.[pn * 8 + 1]
+                let pty = ast.[pn * 8 + 6]
+                if pnt >= 0 then
+                    pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                pi2 <- pi2 + 1
+            let bodyTy = checkExpr cBody initRet src tok ast ex sym strBuf st
+            if bodyTy >= TY_FN_BASE && bodyTy < TY_TVAR_BASE then
+                tcMarkEscapeExpr cBody ast ex sym st 0
+            if initRet = TY_UNKNOWN then
+                sym.[cfo + 5] <- if bodyTy <> TY_UNKNOWN then bodyTy else TY_INT
+            else
+                checkForeignCompat initRet bodyTy sym.[cfo] sym.[cfo + 1] sym st
+            st.[ST_LOC_CNT] <- savedLoc
+            st.[ST_LOC_FLOOR] <- savedFloor
+            st.[ST_IN_CONTRACT] <- savedInC
+            st.[ST_CUR_MOD] <- savedCurMod
+            st.[ST_CUR_FN] <- savedCurFn
+            cfi
+    elif nid < 0 then TY_UNIT
     else
         let o = nid * 8
         let k = ast.[o]
@@ -1445,7 +2145,18 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     if expectedTy >= TY_OPT_BASE && expectedTy < TY_RES_BASE then ty <- expectedTy
                     else ty <- internOptType sym st TY_INT
                 else
-                    let dci = findDuCase src sym st ns nl
+                    let mutable dci =
+                        if expectedTy >= TY_DU_BASE && expectedTy < TY_TUP_BASE then
+                            let c0 = findDuCaseForDu src sym (expectedTy - TY_DU_BASE) ns nl
+                            if c0 >= 0 then c0 else findDuCase src sym st ns nl
+                        else findDuCase src sym st ns nl
+                    if dci < 0 then
+                        let gPair : int array = Array.zeroCreate 2
+                        if findGenericDuCaseTemplate src tok ast ex sym ns nl gPair && ast.[gPair.[1] * 8 + 3] = 0 then
+                            let gtId = gPair.[0]
+                            let tpCnt = sym.[SYM_GTYPE_BASE + gtId * 8 + 5]
+                            let concDuTy = instantiateGenericType gtId tpCnt TY_INT TY_INT TY_INT src tok ast ex sym st
+                            dci <- findDuCaseForDu src sym (concDuTy - TY_DU_BASE) ns nl
                     if dci >= 0 && sym.[SYM_DU_CASE_BASE + dci * 8 + 4] = 0 then
                         ast.[o + 4] <- 5
                         ast.[o + 5] <- dci
@@ -1545,6 +2256,34 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 elif fCnt > 0 then
                     let firstFTok = ex.[fStart]
                     recId <- findRecByField src sym st (tokStart tok firstFTok) (tokLen tok firstFTok)
+                    if recId < 0 then
+                        let gtId = findGenericRecTemplateByField src tok ast ex sym (tokStart tok firstFTok) (tokLen tok firstFTok)
+                        if gtId >= 0 then
+                            let go = SYM_GTYPE_BASE + gtId * 8
+                            let tDn = sym.[go + 3]
+                            let tpStart = sym.[go + 4]
+                            let tpCnt = sym.[go + 5]
+                            let tFStart = ast.[tDn * 8 + 2]
+                            let tFCnt = ast.[tDn * 8 + 3]
+                            let inferred : int array = Array.create 4 TY_UNKNOWN
+                            let mutable fi0 = 0
+                            while fi0 < fCnt do
+                                let fTok = ex.[fStart + fi0 * 2]
+                                let vExpr = ex.[fStart + fi0 * 2 + 1]
+                                let vt = checkExpr vExpr TY_UNKNOWN src tok ast ex sym strBuf st
+                                let mutable ti0 = 0
+                                while ti0 < tFCnt do
+                                    let tfn = ex.[tFStart + ti0]
+                                    let tft = ast.[tfn * 8 + 1]
+                                    if bytesEq src (tokStart tok tft) (tokLen tok tft) src (tokStart tok fTok) (tokLen tok fTok) then
+                                        tcUnifyTypePattern ast.[tfn * 8 + 2] vt tpStart tpCnt inferred src tok ast ex sym 0
+                                    ti0 <- ti0 + 1
+                                fi0 <- fi0 + 1
+                            let a0 = if inferred.[0] <> TY_UNKNOWN then inferred.[0] else TY_INT
+                            let a1 = if inferred.[1] <> TY_UNKNOWN then inferred.[1] else TY_INT
+                            let a2 = if inferred.[2] <> TY_UNKNOWN then inferred.[2] else TY_INT
+                            let concRecTy = instantiateGenericType gtId tpCnt a0 a1 a2 src tok ast ex sym st
+                            recId <- concRecTy - TY_REC_BASE
             if recId >= 0 then
                 ast.[o + 4] <- recId
                 let ro = SYM_REC_BASE + recId * 6
@@ -1665,7 +2404,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 st.[ST_USE_BOX_REF] <- 1
                 ty <- TY_STR
             elif isGenericArrTy at then
-                ty <- arrElemTy at sym
+                let et = arrElemTy at sym
+                noteBoxNeed et st
+                ty <- et
             elif isForeignTy at then
                 let atok = tcAstTok ast arrN 0
                 reportOblDiagAt "CCS8091 [ForeignOpForbidden]: indexing is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_FOREIGN_OP sym st
@@ -1838,9 +2579,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             st.[ST_USE_BOX_REF] <- 1
                             ty <- TY_STR_ARR
                         elif argCnt >= 2 && ast.[ex.[argStart + 1] * 8 + 6] <> TY_INT && ast.[ex.[argStart + 1] * 8 + 6] <> TY_UNKNOWN then
-                            ty <- internArrType sym ast.[ex.[argStart + 1] * 8 + 6]
+                            let vTy = ast.[ex.[argStart + 1] * 8 + 6]
+                            noteBoxNeed vTy st
+                            if vTy >= TY_FN_BASE && vTy < TY_TVAR_BASE then
+                                tcMarkEscapeExpr ex.[argStart + 1] ast ex sym st 0
+                            ty <- internArrType sym vTy
                         elif isAnyArrTy expectedTy then
                             if expectedTy = TY_STR_ARR then st.[ST_USE_BOX_REF] <- 1
+                            elif isGenericArrTy expectedTy then noteBoxNeed (arrElemTy expectedTy sym) st
                             ty <- expectedTy
                         else ty <- TY_INT_ARR
                     elif bi = CK_CON_WRITELN || bi = CK_CON_WRITE then
@@ -2100,7 +2846,42 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             else
                                 ty <- TY_INT
                     else
-                        let dci = findDuCase src sym st nns nnl
+                        let mutable dci =
+                            if expectedTy >= TY_DU_BASE && expectedTy < TY_TUP_BASE then
+                                let c0 = findDuCaseForDu src sym (expectedTy - TY_DU_BASE) nns nnl
+                                if c0 >= 0 then c0 else findDuCase src sym st nns nnl
+                            else findDuCase src sym st nns nnl
+                        if dci < 0 then
+                            // Infer generic DU type arguments from constructor payload arguments (e.g. `Cons (head, tail)` with `expectedTy = TY_UNKNOWN`)!
+                            let gPair : int array = Array.zeroCreate 2
+                            if findGenericDuCaseTemplate src tok ast ex sym nns nnl gPair then
+                                let gtId = gPair.[0]
+                                let cn = gPair.[1]
+                                let go = SYM_GTYPE_BASE + gtId * 8
+                                let tpStart = sym.[go + 4]
+                                let tpCnt = sym.[go + 5]
+                                let pExStart = ast.[cn * 8 + 2]
+                                let pCnt = ast.[cn * 8 + 3]
+                                let inferred : int array = Array.create 4 TY_UNKNOWN
+                                if pCnt > 1 && argCnt = 1 && ast.[ex.[argStart] * 8] = NK_TUPLE then
+                                    let tStart = ast.[ex.[argStart] * 8 + 1]
+                                    let tCnt = ast.[ex.[argStart] * 8 + 2]
+                                    let mutable ti0 = 0
+                                    while ti0 < tCnt && ti0 < pCnt do
+                                        let at0 = checkExpr ex.[tStart + ti0] TY_UNKNOWN src tok ast ex sym strBuf st
+                                        tcUnifyTypePattern ex.[pExStart + ti0] at0 tpStart tpCnt inferred src tok ast ex sym 0
+                                        ti0 <- ti0 + 1
+                                else
+                                    let mutable ti0 = 0
+                                    while ti0 < argCnt && ti0 < pCnt do
+                                        let at0 = checkExpr ex.[argStart + ti0] TY_UNKNOWN src tok ast ex sym strBuf st
+                                        tcUnifyTypePattern ex.[pExStart + ti0] at0 tpStart tpCnt inferred src tok ast ex sym 0
+                                        ti0 <- ti0 + 1
+                                let a0 = if inferred.[0] <> TY_UNKNOWN then inferred.[0] else TY_INT
+                                let a1 = if inferred.[1] <> TY_UNKNOWN then inferred.[1] else TY_INT
+                                let a2 = if inferred.[2] <> TY_UNKNOWN then inferred.[2] else TY_INT
+                                let concDuTy = instantiateGenericType gtId tpCnt a0 a1 a2 src tok ast ex sym st
+                                dci <- findDuCaseForDu src sym (concDuTy - TY_DU_BASE) nns nnl
                         if dci >= 0 then
                             let co = SYM_DU_CASE_BASE + dci * 8
                             ast.[o + 4] <- CK_CTOR_DU
@@ -2129,27 +2910,115 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 let fo = SYM_FN_BASE + fi * 8
                                 if (sym.[fo + 6] &&& 32) <> 0 && st.[ST_IN_CONTRACT] = 0 then
                                     reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" nns nnl DIAG_CONTRACT_RUNTIME sym st
-                                ast.[o + 4] <- CK_USER
-                                ast.[o + 5] <- fi
-                                let pStart = sym.[fo + 3]
-                                let pCnt = sym.[fo + 4]
-                                let mutable i = 0
-                                let mutable polyFloatTy = TY_UNKNOWN
-                                while i < argCnt do
-                                    let expArgTy = if i < pCnt then ast.[ex.[pStart + i] * 8 + 6] else TY_UNKNOWN
-                                    let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
-                                    let at = tcAstTok ast ex.[argStart + i] 0
-                                    checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
-                                    if isFloatTy expArgTy && isFloatTy actArgTy && expArgTy <> actArgTy then
-                                        reportOblDiagAt "CCS8710 [UnitMismatch]: argument unit of measure does not match parameter" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) DIAG_UNIT_MISMATCH sym st
-                                    elif expArgTy = TY_TVAR_BASE + 250 && isFloatTy actArgTy then
-                                        polyFloatTy <- actArgTy
-                                    i <- i + 1
-                                let rawRet = sym.[fo + 5]
-                                ty <-
-                                    if rawRet = TY_TVAR_BASE + 250 && polyFloatTy <> TY_UNKNOWN then polyFloatTy
-                                    elif rawRet = TY_UNKNOWN then TY_INT
-                                    else rawRet
+                                if (sym.[fo + 6] &&& FN_FLAG_GENERIC_TMPL) <> 0 then
+                                    // Generic function / polymorphic prove lemma call: infer type args & monomorphize via 4-wide SIMD cache!
+                                    let tdn = sym.[fo + 2]
+                                    let tpStart = sym.[fo + 7] >>> 8
+                                    let tpCntG = sym.[fo + 7] &&& 255
+                                    let pStart = sym.[fo + 3]
+                                    let pCnt = sym.[fo + 4]
+                                    let inferred : int array = Array.create 4 TY_UNKNOWN
+                                    // 1. Apply any explicit call-site type arguments (`id<int> 42`, `id<'T> x`)
+                                    let expTaStart = ast.[callee * 8 + 2]
+                                    let expTaCnt = ast.[callee * 8 + 3]
+                                    let mutable tai = 0
+                                    while tai < expTaCnt && tai < tpCntG && tai < 4 do
+                                        inferred.[tai] <- resolveTypeNode ex.[expTaStart + tai] src tok ast ex sym st
+                                        tai <- tai + 1
+                                    // 2. Check informative non-lambda, non-nullary-generic-ctor arguments first & unify against parameter type patterns
+                                    let argTys : int array = Array.create (if argCnt > 0 then argCnt else 1) TY_UNKNOWN
+                                    let deferredArg : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
+                                    let gTmpPair : int array = Array.zeroCreate 2
+                                    let mutable ai1 = 0
+                                    while ai1 < argCnt do
+                                        let argN = ex.[argStart + ai1]
+                                        let isNullaryGenCtor =
+                                            argN >= 0 && ast.[argN * 8] = NK_VAR && ast.[argN * 8 + 1] >= 0 &&
+                                            findLocal src sym st (tokStart tok ast.[argN * 8 + 1]) (tokLen tok ast.[argN * 8 + 1]) < 0 &&
+                                            findGenericDuCaseTemplate src tok ast ex sym (tokStart tok ast.[argN * 8 + 1]) (tokLen tok ast.[argN * 8 + 1]) gTmpPair &&
+                                            ast.[gTmpPair.[1] * 8 + 3] = 0
+                                        if argN >= 0 && ast.[argN * 8] <> NK_LAMBDA && not isNullaryGenCtor then
+                                            let at = checkExpr argN TY_UNKNOWN src tok ast ex sym strBuf st
+                                            argTys.[ai1] <- at
+                                            if ai1 < pCnt then
+                                                tcUnifyTypePattern ast.[ex.[pStart + ai1] * 8 + 2] at tpStart tpCntG inferred src tok ast ex sym 0
+                                        elif isNullaryGenCtor then
+                                            deferredArg.[ai1] <- 1
+                                        ai1 <- ai1 + 1
+                                    // 3. Check lambda & deferred nullary-ctor arguments (with already-inferred type params pushed on SYM_TSUB_*) & unify!
+                                    let mutable ai2 = 0
+                                    while ai2 < argCnt do
+                                        let argN = ex.[argStart + ai2]
+                                        if argN >= 0 && (ast.[argN * 8] = NK_LAMBDA || deferredArg.[ai2] <> 0) then
+                                            let savedSubL = sym.[SYM_TSUB_CNT]
+                                            let mutable tiL = 0
+                                            while tiL < tpCntG && tiL < 4 && sym.[SYM_TSUB_CNT] < SYM_TSUB_CAP do
+                                                if inferred.[tiL] <> TY_UNKNOWN then
+                                                    let so = SYM_TSUB_BASE + sym.[SYM_TSUB_CNT] * 3
+                                                    let tpo = SYM_TPARAM_BASE + (tpStart + tiL) * 2
+                                                    sym.[so] <- sym.[tpo]
+                                                    sym.[so + 1] <- sym.[tpo + 1]
+                                                    sym.[so + 2] <- inferred.[tiL]
+                                                    sym.[SYM_TSUB_CNT] <- sym.[SYM_TSUB_CNT] + 1
+                                                tiL <- tiL + 1
+                                            let expArgT = if ai2 < pCnt then resolveTypeNode ast.[ex.[pStart + ai2] * 8 + 2] src tok ast ex sym st else TY_UNKNOWN
+                                            sym.[SYM_TSUB_CNT] <- savedSubL
+                                            let at = checkExpr argN expArgT src tok ast ex sym strBuf st
+                                            argTys.[ai2] <- at
+                                            if ai2 < pCnt then
+                                                tcUnifyTypePattern ast.[ex.[pStart + ai2] * 8 + 2] at tpStart tpCntG inferred src tok ast ex sym 0
+                                        ai2 <- ai2 + 1
+                                    // 4. Unify expected return type against return type pattern (e.g. `empty () : List<int>`)
+                                    if expectedTy <> TY_UNKNOWN && ast.[tdn * 8 + 4] >= 0 then
+                                        tcUnifyTypePattern ast.[tdn * 8 + 4] expectedTy tpStart tpCntG inferred src tok ast ex sym 0
+                                    // 5. Push concrete type bindings & specialize!
+                                    let savedSubG = sym.[SYM_TSUB_CNT]
+                                    let mutable tiG = 0
+                                    while tiG < tpCntG && tiG < 4 && sym.[SYM_TSUB_CNT] < SYM_TSUB_CAP do
+                                        let so = SYM_TSUB_BASE + sym.[SYM_TSUB_CNT] * 3
+                                        let tpo = SYM_TPARAM_BASE + (tpStart + tiG) * 2
+                                        sym.[so] <- sym.[tpo]
+                                        sym.[so + 1] <- sym.[tpo + 1]
+                                        sym.[so + 2] <- if inferred.[tiG] <> TY_UNKNOWN then inferred.[tiG] else TY_INT
+                                        sym.[SYM_TSUB_CNT] <- sym.[SYM_TSUB_CNT] + 1
+                                        tiG <- tiG + 1
+                                    let cfi = checkExpr (-1000 - fi) tiG src tok ast ex sym strBuf st
+                                    sym.[SYM_TSUB_CNT] <- savedSubG
+                                    ast.[o + 4] <- CK_USER
+                                    ast.[o + 5] <- cfi
+                                    let cfo = SYM_FN_BASE + cfi * 8
+                                    let cpStart = sym.[cfo + 3]
+                                    let cpCnt = sym.[cfo + 4]
+                                    let mutable ci3 = 0
+                                    while ci3 < argCnt && ci3 < cpCnt do
+                                        let expArgTy = ast.[ex.[cpStart + ci3] * 8 + 6]
+                                        let atTok = tcAstTok ast ex.[argStart + ci3] 0
+                                        checkForeignCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                        ci3 <- ci3 + 1
+                                    let rawRet = sym.[cfo + 5]
+                                    ty <- if rawRet = TY_UNKNOWN then TY_INT else rawRet
+                                else
+                                    ast.[o + 4] <- CK_USER
+                                    ast.[o + 5] <- fi
+                                    let pStart = sym.[fo + 3]
+                                    let pCnt = sym.[fo + 4]
+                                    let mutable i = 0
+                                    let mutable polyFloatTy = TY_UNKNOWN
+                                    while i < argCnt do
+                                        let expArgTy = if i < pCnt then ast.[ex.[pStart + i] * 8 + 6] else TY_UNKNOWN
+                                        let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                        let at = tcAstTok ast ex.[argStart + i] 0
+                                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                                        if isFloatTy expArgTy && isFloatTy actArgTy && expArgTy <> actArgTy then
+                                            reportOblDiagAt "CCS8710 [UnitMismatch]: argument unit of measure does not match parameter" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) DIAG_UNIT_MISMATCH sym st
+                                        elif expArgTy = TY_TVAR_BASE + 250 && isFloatTy actArgTy then
+                                            polyFloatTy <- actArgTy
+                                        i <- i + 1
+                                    let rawRet = sym.[fo + 5]
+                                    ty <-
+                                        if rawRet = TY_TVAR_BASE + 250 && polyFloatTy <> TY_UNKNOWN then polyFloatTy
+                                        elif rawRet = TY_UNKNOWN then TY_INT
+                                        else rawRet
         elif k = NK_LET then
             let nameTok = ast.[o + 1]
             let isMut = ast.[o + 2]
@@ -2318,6 +3187,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let mutable i = 0
             while i < cnt do
                 let et = checkExpr ex.[eStart + i] elemTy src tok ast ex sym strBuf st
+                if et >= TY_FN_BASE && et < TY_TVAR_BASE then
+                    tcMarkEscapeExpr ex.[eStart + i] ast ex sym st 0
                 if i = 0 && elemTy = TY_UNKNOWN then elemTy <- et
                 else
                     let etok = tcAstTok ast ex.[eStart + i] 0
@@ -2329,6 +3200,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             elif elemTy = TY_INT || elemTy = TY_UNKNOWN then
                 ty <- if isAnyArrTy expectedTy then expectedTy else TY_INT_ARR
             else
+                noteBoxNeed elemTy st
                 ty <- internArrType sym elemTy
         elif k = NK_ASSIGN_FIELD then
             let recN = ast.[o + 1]
@@ -2454,42 +3326,74 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
         let dn = ex.[dStart + i]
         let o = dn * 8
         let dk = ast.[o]
-        if dk = NK_DECL_REC then
-            let nt = ast.[o + 1]
-            let fCnt = ast.[o + 3]
-            let ri = st.[ST_REC_CNT]
-            st.[ST_REC_CNT] <- ri + 1
-            let fldStart = st.[ST_REC_FLD_CNT]
-            st.[ST_REC_FLD_CNT] <- fldStart + fCnt
-            let ro = SYM_REC_BASE + ri * 6
-            let rNs = tokStart tok nt
-            let rNl = tokLen tok nt
-            sym.[ro] <- rNs
-            sym.[ro + 1] <- rNl
-            sym.[ro + 2] <- fldStart
-            sym.[ro + 3] <- fCnt
-            sym.[ro + 4] <- ownerModId
-            sym.[ro + 5] <- 0
-            insertRecHash src sym ri rNs rNl
-            ast.[o + 4] <- ri
-        elif dk = NK_DECL_DU then
-            let nt = ast.[o + 1]
-            let cCnt = ast.[o + 3]
-            let di = st.[ST_DU_CNT]
-            st.[ST_DU_CNT] <- di + 1
-            let caseStart = st.[ST_DU_CASE_CNT]
-            st.[ST_DU_CASE_CNT] <- caseStart + cCnt
-            let doo = SYM_DU_BASE + di * 6
-            let dNs = tokStart tok nt
-            let dNl = tokLen tok nt
-            sym.[doo] <- dNs
-            sym.[doo + 1] <- dNl
-            sym.[doo + 2] <- caseStart
-            sym.[doo + 3] <- cCnt
-            sym.[doo + 4] <- 1
-            sym.[doo + 5] <- ownerModId
-            insertDuHash src sym di dNs dNl
-            ast.[o + 4] <- di
+        if dk = NK_DECL_REC || dk = NK_DECL_DU then
+            let tpCnt = ast.[o + 7]
+            if tpCnt > 0 then
+                // Generic record/DU template: register in 4-wide SIMD-probed `SYM_GTYPE_*` (monomorphized on demand!)
+                let nt = ast.[o + 1]
+                let tpExStart = ast.[o + 5]
+                let gCnt = sym.[SYM_GTYPE_CNT]
+                if gCnt < SYM_GTYPE_CAP then
+                    let tpStart = sym.[SYM_TPARAM_CNT]
+                    let mutable ti = 0
+                    while ti < tpCnt && (tpStart + ti) < SYM_TPARAM_CAP do
+                        let tpt = ex.[tpExStart + ti]
+                        let tpo = SYM_TPARAM_BASE + (tpStart + ti) * 2
+                        sym.[tpo] <- tokStart tok tpt
+                        sym.[tpo + 1] <- tokLen tok tpt
+                        ti <- ti + 1
+                    sym.[SYM_TPARAM_CNT] <- tpStart + ti
+                    let ns = tokStart tok nt
+                    let nl = tokLen tok nt
+                    let go = SYM_GTYPE_BASE + gCnt * 8
+                    sym.[go] <- ns
+                    sym.[go + 1] <- nl
+                    sym.[go + 2] <- if dk = NK_DECL_REC then 0 else 1
+                    sym.[go + 3] <- dn
+                    sym.[go + 4] <- tpStart
+                    sym.[go + 5] <- ti
+                    sym.[go + 6] <- ownerModId
+                    let nh = hashSlice src ns nl 17
+                    sym.[go + 7] <- nh
+                    sym.[SYM_GTYPE_KEY_BASE + gCnt] <- nh
+                    sym.[SYM_GTYPE_CNT] <- gCnt + 1
+                    ast.[o + 4] <- -1
+            elif dk = NK_DECL_REC then
+                let nt = ast.[o + 1]
+                let fCnt = ast.[o + 3]
+                let ri = st.[ST_REC_CNT]
+                st.[ST_REC_CNT] <- ri + 1
+                let fldStart = st.[ST_REC_FLD_CNT]
+                st.[ST_REC_FLD_CNT] <- fldStart + fCnt
+                let ro = SYM_REC_BASE + ri * 6
+                let rNs = tokStart tok nt
+                let rNl = tokLen tok nt
+                sym.[ro] <- rNs
+                sym.[ro + 1] <- rNl
+                sym.[ro + 2] <- fldStart
+                sym.[ro + 3] <- fCnt
+                sym.[ro + 4] <- ownerModId
+                sym.[ro + 5] <- 0
+                insertRecHash src sym ri rNs rNl
+                ast.[o + 4] <- ri
+            else
+                let nt = ast.[o + 1]
+                let cCnt = ast.[o + 3]
+                let di = st.[ST_DU_CNT]
+                st.[ST_DU_CNT] <- di + 1
+                let caseStart = st.[ST_DU_CASE_CNT]
+                st.[ST_DU_CASE_CNT] <- caseStart + cCnt
+                let doo = SYM_DU_BASE + di * 6
+                let dNs = tokStart tok nt
+                let dNl = tokLen tok nt
+                sym.[doo] <- dNs
+                sym.[doo + 1] <- dNl
+                sym.[doo + 2] <- caseStart
+                sym.[doo + 3] <- cCnt
+                sym.[doo + 4] <- 1
+                sym.[doo + 5] <- ownerModId
+                insertDuHash src sym di dNs dNl
+                ast.[o + 4] <- di
         i <- i + 1
 
 let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
@@ -2498,7 +3402,7 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: int array
         let dn = ex.[dStart + i]
         let o = dn * 8
         let dk = ast.[o]
-        if dk = NK_DECL_REC then
+        if dk = NK_DECL_REC && ast.[o + 4] >= 0 then
             let fExStart = ast.[o + 2]
             let fCnt = ast.[o + 3]
             let ri = ast.[o + 4]
@@ -2517,7 +3421,7 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: int array
                 sym.[fo + 3] <- ri
                 ast.[fn * 8 + 6] <- fTy
                 fi <- fi + 1
-        elif dk = NK_DECL_DU then
+        elif dk = NK_DECL_DU && ast.[o + 4] >= 0 then
             let cExStart = ast.[o + 2]
             let cCnt = ast.[o + 3]
             let di = ast.[o + 4]
@@ -2599,30 +3503,44 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             let pStart = ast.[o + 2]
             let pCnt = ast.[o + 3]
             let retTyNode = ast.[o + 4]
-            let retTy =
-                if retTyNode >= 0 then resolveTypeNode retTyNode src tok ast ex sym st
-                elif dk = NK_DECL_REQUIRE then TY_BOOL
-                elif dk = NK_DECL_PROVE then TY_UNIT
-                elif (ast.[o + 7] &&& (1 ||| 4)) = 0 && dk = NK_DECL_FN then TY_UNKNOWN
-                else TY_INT
-            let mutable pi = 0
-            while pi < pCnt do
-                let pn = ex.[pStart + pi]
-                let pTyNode = ast.[pn * 8 + 2]
-                let pty =
-                    if pTyNode = -2 then TY_UNIT
-                    elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
-                    else TY_INT
-                ast.[pn * 8 + 6] <- pty
-                pi <- pi + 1
             let baseFlags = ast.[o + 7]
             let isExt = baseFlags &&& 1
+            // Scan parameter & return type AST nodes for `'T` type variables -> auto-mark as `FN_FLAG_GENERIC_TMPL`!
+            let tpStart = sym.[SYM_TPARAM_CNT]
+            let tpCntRef : int array = Array.zeroCreate 1
+            if isExt = 0 then
+                let mutable piG = 0
+                while piG < pCnt do
+                    tcCollectTypeVarsInNode ast.[ex.[pStart + piG] * 8 + 2] tpStart tpCntRef src tok ast ex sym 0
+                    piG <- piG + 1
+                if retTyNode >= 0 then
+                    tcCollectTypeVarsInNode retTyNode tpStart tpCntRef src tok ast ex sym 0
+            let gTpCnt = tpCntRef.[0]
+            if gTpCnt > 0 then sym.[SYM_TPARAM_CNT] <- tpStart + gTpCnt
+            let retTy =
+                if gTpCnt > 0 then TY_UNKNOWN
+                elif retTyNode >= 0 then resolveTypeNode retTyNode src tok ast ex sym st
+                elif dk = NK_DECL_REQUIRE then TY_BOOL
+                elif dk = NK_DECL_PROVE then TY_UNIT
+                elif (baseFlags &&& (1 ||| 4)) = 0 && dk = NK_DECL_FN then TY_UNKNOWN
+                else TY_INT
+            if gTpCnt = 0 then
+                let mutable pi = 0
+                while pi < pCnt do
+                    let pn = ex.[pStart + pi]
+                    let pTyNode = ast.[pn * 8 + 2]
+                    let pty =
+                        if pTyNode = -2 then TY_UNIT
+                        elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
+                        else TY_INT
+                    ast.[pn * 8 + 6] <- pty
+                    pi <- pi + 1
             let isEntry = (baseFlags >>> 1) &&& 1
             let ownerTag = if ownerModId < 0 then 0 else ownerModId + 1
             let isHidden =
                 if sigIdx >= 0 && not (sigHasElem sigIdx 1 src sym st (tokStart tok nt) (tokLen tok nt)) && not (sigHasElem sigIdx 4 src sym st (tokStart tok nt) (tokLen tok nt)) then 16
                 else 0
-            let flags = baseFlags ||| isHidden ||| (ownerTag <<< 16)
+            let flags = baseFlags ||| isHidden ||| (ownerTag <<< 16) ||| (if gTpCnt > 0 then FN_FLAG_GENERIC_TMPL else 0)
             let fi = st.[ST_FN_CNT]
             st.[ST_FN_CNT] <- fi + 1
             let fo = SYM_FN_BASE + fi * 8
@@ -2635,7 +3553,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             sym.[fo + 4] <- pCnt
             sym.[fo + 5] <- retTy
             sym.[fo + 6] <- flags
-            sym.[fo + 7] <- if isExt = 1 then ast.[o + 5] else -1
+            sym.[fo + 7] <- if isExt = 1 then ast.[o + 5] elif gTpCnt > 0 then (tpStart <<< 8) ||| gTpCnt else -1
             insertFnHash src sym fi ownerTag fNs fNl
             if isExt = 1 then
                 let mutable pi2 = 0
@@ -2656,6 +3574,11 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
     sym.[SYM_JSREF_CNT] <- 0
     sym.[SYM_CAP_CNT] <- 0
     sym.[SYM_ARR_CNT] <- 0
+    sym.[SYM_GTYPE_CNT] <- 0
+    sym.[SYM_TPARAM_CNT] <- 0
+    sym.[SYM_MONO_TYPE_CNT] <- 0
+    sym.[SYM_TSUB_CNT] <- 0
+    sym.[SYM_MONO_FN_CNT] <- 0
     let dStart = st.[ST_DECL_START]
     let dCnt = st.[ST_DECL_CNT]
     st.[ST_ENTRY_FN] <- -1
@@ -2783,13 +3706,13 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
                             reportOblDiagAt "CCS8460 [SignatureConformance]: module missing required prove law from signature" ens enl DIAG_SIG_CONFORM sym st
                 ei <- ei + 1
         m1 <- m1 + 1
-    // Pass 2: type-check every non-extern, non-lambda function body (lambdas are checked inline when lifted)
+    // Pass 2: type-check every non-extern, non-lambda, non-template function body (lambdas are checked inline when lifted)
     let origFnCnt = st.[ST_FN_CNT]
     let mutable fi = 0
     while fi < origFnCnt do
         let fo = SYM_FN_BASE + fi * 8
         let flags = sym.[fo + 6]
-        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 then
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 then
             let dn = sym.[fo + 2]
             let pStart = sym.[fo + 3]
             let pCnt = sym.[fo + 4]
@@ -2823,6 +3746,55 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
             st.[ST_LOC_CNT] <- 0
             st.[ST_CUR_MOD] <- -1
         fi <- fi + 1
+    // Pass 2a-bis: Zero-Bypass Parametric Witness Verification for ALL generic `prove [rec]` AND uninstantiated generic `let` templates!
+    // Witness specializations of `NK_DECL_FN` are marked `FN_FLAG_UNREACHABLE` (64) so they emit 0 MLIR/JSIR code while running full TypeChecker + ContractChecker + ProofKernel!
+    let mutable wTy0 = TY_UNKNOWN
+    let mutable wTy1 = TY_UNKNOWN
+    let mutable wTy2 = TY_UNKNOWN
+    let mutable pfi = 0
+    while pfi < origFnCnt do
+        let pfo = SYM_FN_BASE + pfi * 8
+        let pflags = sym.[pfo + 6]
+        let pdn = sym.[pfo + 2]
+        if (pflags &&& FN_FLAG_GENERIC_TMPL) <> 0 && pdn >= 0 && (ast.[pdn * 8] = NK_DECL_PROVE || ast.[pdn * 8] = NK_DECL_FN) then
+            if wTy0 = TY_UNKNOWN then
+                let mutable wi = 0
+                while wi < 3 do
+                    let ri = st.[ST_REC_CNT]
+                    st.[ST_REC_CNT] <- ri + 1
+                    let ro = SYM_REC_BASE + ri * 6
+                    sym.[ro] <- 0
+                    sym.[ro + 1] <- 0
+                    sym.[ro + 2] <- st.[ST_REC_FLD_CNT]
+                    sym.[ro + 3] <- 0
+                    sym.[ro + 4] <- -1
+                    sym.[ro + 5] <- 1
+                    if wi = 0 then wTy0 <- TY_REC_BASE + ri
+                    elif wi = 1 then wTy1 <- TY_REC_BASE + ri
+                    else wTy2 <- TY_REC_BASE + ri
+                    wi <- wi + 1
+            let tpStartW = sym.[pfo + 7] >>> 8
+            let tpCntW = sym.[pfo + 7] &&& 255
+            let savedSubW = sym.[SYM_TSUB_CNT]
+            let mutable tiW = 0
+            while tiW < tpCntW && tiW < 3 && sym.[SYM_TSUB_CNT] < SYM_TSUB_CAP do
+                let so = SYM_TSUB_BASE + sym.[SYM_TSUB_CNT] * 3
+                let tpo = SYM_TPARAM_BASE + (tpStartW + tiW) * 2
+                sym.[so] <- sym.[tpo]
+                sym.[so + 1] <- sym.[tpo + 1]
+                sym.[so + 2] <- if tiW = 0 then wTy0 elif tiW = 1 then wTy1 else wTy2
+                sym.[SYM_TSUB_CNT] <- sym.[SYM_TSUB_CNT] + 1
+                tiW <- tiW + 1
+            let prevFnCntW = st.[ST_FN_CNT]
+            let _ = checkExpr (-1000 - pfi) tiW src tok ast ex sym strBuf st
+            if ast.[pdn * 8] = NK_DECL_FN then
+                let mutable kfi = prevFnCntW
+                while kfi < st.[ST_FN_CNT] do
+                    if (sym.[SYM_FN_BASE + kfi * 8 + 6] &&& 32) = 0 then
+                        sym.[SYM_FN_BASE + kfi * 8 + 6] <- sym.[SYM_FN_BASE + kfi * 8 + 6] ||| FN_FLAG_UNREACHABLE
+                    kfi <- kfi + 1
+            sym.[SYM_TSUB_CNT] <- savedSubW
+        pfi <- pfi + 1
     // Pass 2b: type-check module-level bare `prove (P)` assertions under ST_IN_CONTRACT = 1
     let mutable di2 = 0
     while di2 < dCnt do
@@ -2855,11 +3827,47 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: int array) (buf: int ar
         formatTypeToBuf sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)] src sym buf pos
         bufEmitStr buf pos " array"
     elif ty >= TY_REC_BASE && ty < TY_DU_BASE then
-        let ro = SYM_REC_BASE + (ty - TY_REC_BASE) * 6
+        let cid = ty - TY_REC_BASE
+        let ro = SYM_REC_BASE + cid * 6
         bufEmitSlice buf pos src sym.[ro] sym.[ro + 1]
+        let mCnt = sym.[SYM_MONO_TYPE_CNT]
+        let mutable mi = 0
+        let mutable foundM = -1
+        while mi < mCnt && foundM < 0 do
+            let mo = SYM_MONO_TYPE_META_BASE + mi * 6
+            if (sym.[mo] >>> 16) = 0 && sym.[mo + 5] = cid then foundM <- mi
+            mi <- mi + 1
+        if foundM >= 0 then
+            let mo = SYM_MONO_TYPE_META_BASE + foundM * 6
+            let ac = sym.[mo + 1]
+            bufEmitStr buf pos "<"
+            let mutable ai = 0
+            while ai < ac && ai < 3 do
+                if ai > 0 then bufEmitStr buf pos ", "
+                formatTypeToBuf sym.[mo + 2 + ai] src sym buf pos
+                ai <- ai + 1
+            bufEmitStr buf pos ">"
     elif ty >= TY_DU_BASE && ty < TY_TUP_BASE then
-        let doo = SYM_DU_BASE + (ty - TY_DU_BASE) * 6
+        let cid = ty - TY_DU_BASE
+        let doo = SYM_DU_BASE + cid * 6
         bufEmitSlice buf pos src sym.[doo] sym.[doo + 1]
+        let mCnt = sym.[SYM_MONO_TYPE_CNT]
+        let mutable mi = 0
+        let mutable foundM = -1
+        while mi < mCnt && foundM < 0 do
+            let mo = SYM_MONO_TYPE_META_BASE + mi * 6
+            if (sym.[mo] >>> 16) = 1 && sym.[mo + 5] = cid then foundM <- mi
+            mi <- mi + 1
+        if foundM >= 0 then
+            let mo = SYM_MONO_TYPE_META_BASE + foundM * 6
+            let ac = sym.[mo + 1]
+            bufEmitStr buf pos "<"
+            let mutable ai = 0
+            while ai < ac && ai < 3 do
+                if ai > 0 then bufEmitStr buf pos ", "
+                formatTypeToBuf sym.[mo + 2 + ai] src sym buf pos
+                ai <- ai + 1
+            bufEmitStr buf pos ">"
     elif ty >= TY_TUP_BASE && ty < TY_OPT_BASE then
         let toff = SYM_TUP_BASE + (ty - TY_TUP_BASE) * 8
         let arity = sym.[toff]

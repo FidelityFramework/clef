@@ -27,6 +27,10 @@ let [<Literal>] FE_EQ_OFF = 7
 // Immutable `let` / `prove let` expression definitions packed at tail of `fEnv` (64 slots: hash, exprNode)
 let [<Literal>] FE_DEF_BASE = 1792
 let [<Literal>] FE_DEF_MAX = 64
+// Active mutable local variable hashes packed at 1920..2043 (124 slots + 4 SIMD padding lanes = 2048).
+// Count stored in `fMeta.[7]`. Soundly drops ALL mutable outer facts on closure/nested-fn entry & opaque indirect calls!
+let [<Literal>] FE_MUT_BASE = 1920
+let [<Literal>] FE_MUT_MAX = 124
 
 // Relational pair layout (stride 4: lhsHash <= rhsHash + delta)
 let [<Literal>] REL_STRIDE = 4
@@ -59,6 +63,22 @@ let [<Literal>] CC_POOL_STRIDE = 10248
 let [<Literal>] CC_POOL_MAX = 80
 let [<Literal>] CC_POOL_LEN = 819841
 prove (CC_POOL_FENV_LEN = 256 * FE_STRIDE && CC_POOL_STRIDE = CC_POOL_FENV_LEN + REL_ENV_LEN + FMETA_LEN && CC_POOL_LEN = 1 + CC_POOL_MAX * CC_POOL_STRIDE)
+// Proof-first Phase 0 invariants (discharged statically by ProofKernel; 0 runtime MLIR ops):
+prove (FE_DEF_BASE + FE_DEF_MAX * 2 <= FE_MUT_BASE && FE_MUT_BASE + FE_MUT_MAX + 4 <= CC_POOL_FENV_LEN)
+prove cc_lambda_capture_framing_sound (isMut: int) (hasOuterFact: int) =
+    require (0 <= isMut && isMut <= 1 && 0 <= hasOuterFact && hasOuterFact <= 1)
+    let retained = if isMut <> 0 then 0 else hasOuterFact
+    ensure ((isMut = 1 && retained = 0) || (isMut = 0 && retained = hasOuterFact))
+prove cc_if_interval_join_lo_sound (tLo: int) (eLo: int) (x: int) =
+    let jLo = if tLo < eLo then tLo else eLo
+    if tLo <= x then prove (jLo <= x)
+    elif eLo <= x then prove (jLo <= x)
+    else prove (tLo > x && eLo > x)
+prove cc_if_interval_join_hi_sound (tHi: int) (eHi: int) (x: int) =
+    let jHi = if tHi > eHi then tHi else eHi
+    if x <= tHi then prove (x <= jHi)
+    elif x <= eHi then prove (x <= jHi)
+    else prove (x > tHi && x > eHi)
 
 let ccPoolPush (ccPool: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) : int =
     let sp = ccPool.[0]
@@ -71,6 +91,8 @@ let ccPoolPush (ccPool: int array) (fEnv: int array) (relEnv: int array) (fMeta:
         if fCnt > 0 then Array.blit fEnv 0 ccPool bo (fCnt * FE_STRIDE)
         let dCnt = fMeta.[2]
         if dCnt > 0 then Array.blit fEnv FE_DEF_BASE ccPool (bo + FE_DEF_BASE) (dCnt * 2)
+        let mCnt = fMeta.[7]
+        if mCnt > 0 then Array.blit fEnv FE_MUT_BASE ccPool (bo + FE_MUT_BASE) mCnt
         let rCnt = fMeta.[1]
         if rCnt > 0 then Array.blit relEnv 0 ccPool rBase (rCnt * REL_STRIDE)
         let sCnt = fMeta.[3]
@@ -102,6 +124,8 @@ let ccPoolRestore (ccPool: int array) (sp: int) (fEnv: int array) (relEnv: int a
         if fCnt > 0 then Array.blit ccPool bo fEnv 0 (fCnt * FE_STRIDE)
         let dCnt = fMeta.[2]
         if dCnt > 0 then Array.blit ccPool (bo + FE_DEF_BASE) fEnv FE_DEF_BASE (dCnt * 2)
+        let mCnt = fMeta.[7]
+        if mCnt > 0 then Array.blit ccPool (bo + FE_MUT_BASE) fEnv FE_MUT_BASE mCnt
         let rCnt = fMeta.[1]
         if rCnt > 0 then Array.blit ccPool rBase relEnv 0 (rCnt * REL_STRIDE)
         let sCnt = fMeta.[3]
@@ -548,6 +572,38 @@ let feDropVar (fEnv: int array) (relEnv: int array) (fMeta: int array) (h: int) 
                 relEnv.[no] <- 0
             ni <- ni + 1
         egReset relEnv
+
+/// Record a mutable local variable hash into `fEnv.[FE_MUT_BASE ..]` using 4-wide SIMD deduplication.
+let feAddMut (fEnv: int array) (fMeta: int array) (h: int) : unit =
+    if h <> 0 then
+        let mCnt = fMeta.[7]
+        let mutable found = false
+        let mutable i = 0
+        while i + 4 <= mCnt && not found do
+            if Simd.matchEq4 fEnv (FE_MUT_BASE + i) h <> 0 then found <- true
+            i <- i + 4
+        while i < mCnt && not found do
+            if fEnv.[FE_MUT_BASE + i] = h then found <- true
+            i <- i + 1
+        if not found && mCnt < FE_MUT_MAX then
+            fEnv.[FE_MUT_BASE + mCnt] <- h
+            fMeta.[7] <- mCnt + 1
+
+/// Soundly invalidate all facts about every active mutable local variable (used on closure entry & opaque indirect calls).
+let feDropAllMut (fEnv: int array) (relEnv: int array) (fMeta: int array) : unit =
+    let mCnt = fMeta.[7]
+    let mutable i = 0
+    while i < mCnt do
+        feDropVar fEnv relEnv fMeta fEnv.[FE_MUT_BASE + i]
+        i <- i + 1
+
+/// Return the body AST node of function `fi` (works uniformly for `NK_DECL_FN`/`NK_DECL_PROVE` at slot +5 and `NK_LAMBDA` at slot +3).
+let ccFnBodyNode (fi: int) (ast: int array) (sym: int array) : int =
+    let fo = SYM_FN_BASE + fi * 8
+    let dn = sym.[fo + 2]
+    if dn < 0 then -1
+    elif ast.[dn * 8] = NK_LAMBDA then ast.[dn * 8 + 3]
+    else ast.[dn * 8 + 5]
 
 let feAddNeqTag (relEnv: int array) (lhsH: int) (rhsH: int) (constOff: int) (tag: int) : unit =
     if lhsH <> 0 then
@@ -1133,6 +1189,8 @@ let rec ccFindFirstIndexNode (nid: int) (ast: int array) (ex: int array) (depth:
         let o = nid * 8
         let k = ast.[o]
         if k = NK_INDEX then nid
+        elif k = NK_FIELD || k = NK_LENGTH then
+            ccFindFirstIndexNode ast.[o + 1] ast ex (depth + 1)
         elif k = NK_BINOP then
             let l = ccFindFirstIndexNode ast.[o + 2] ast ex (depth + 1)
             if l >= 0 then l else ccFindFirstIndexNode ast.[o + 3] ast ex (depth + 1)
@@ -1148,6 +1206,100 @@ let rec ccFindFirstIndexNode (nid: int) (ast: int array) (ex: int array) (depth:
                 i <- i + 1
             found
         else -1
+
+/// Substitution-aware `NK_INDEX` search (follows `subParamH -> subArgNode`, e.g. `ensure fun r -> r >= 0` with `r -> pts.[i].X`).
+let rec ccFindFirstIndexNodeSub (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    if nid < 0 || depth > 14 then -1
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INDEX then nid
+        elif k = NK_VAR && subCnt > 0 then
+            let nt = ast.[o + 1]
+            let vh = if nt >= 0 then ccHashSlice src (tokStart tok nt) (tokLen tok nt) else 0
+            let mutable si = 0
+            let mutable hit = -1
+            while si < subCnt && hit < 0 do
+                if subParamH.[si] = vh then hit <- subArgNode.[si]
+                si <- si + 1
+            if hit >= 0 then ccFindFirstIndexNode hit ast ex (depth + 1) else -1
+        elif k = NK_FIELD || k = NK_LENGTH then
+            ccFindFirstIndexNodeSub ast.[o + 1] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+        elif k = NK_BINOP then
+            let l = ccFindFirstIndexNodeSub ast.[o + 2] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+            if l >= 0 then l else ccFindFirstIndexNodeSub ast.[o + 3] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+        elif k = NK_UNARY then
+            ccFindFirstIndexNodeSub ast.[o + 2] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+        elif k = NK_CALL then
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable i = 0
+            let mutable found = -1
+            while i < aCnt && found < 0 do
+                found <- ccFindFirstIndexNodeSub ex.[aStart + i] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                i <- i + 1
+            found
+        else -1
+
+/// Lookup an immutable `let` binding expression in `fEnv.[FE_DEF_BASE ..]`.
+let ccLookupDefEarly (nid: int) (src: int array) (tok: int array) (ast: int array) (fEnv: int array) (fMeta: int array) : int =
+    if nid >= 0 && ast.[nid * 8] = NK_VAR then
+        let nt = ast.[nid * 8 + 1]
+        if nt >= 0 then
+            let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+            let dc = fMeta.[2]
+            let mutable found = -1
+            let mutable di = dc - 1
+            while di >= 0 && found < 0 do
+                let oo = FE_DEF_BASE + di * 2
+                if fEnv.[oo] = vh then found <- fEnv.[oo + 1]
+                di <- di - 1
+            if found >= 0 then found else nid
+        else nid
+    else nid
+
+/// Record projection & copy-update beta-reduction: `({ X = a; Y = b }).X -> a`, `({ r with X = a }).Y -> r.Y`.
+let rec ccReduceRecFieldExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    if nid < 0 || depth > 8 then nid
+    elif ast.[nid * 8] <> NK_FIELD then nid
+    else
+        let fTok = ast.[nid * 8 + 2]
+        if fTok < 0 then nid
+        else
+            let fOff = tokStart tok fTok
+            let fLen = tokLen tok fTok
+            let mutable baseN = ast.[nid * 8 + 1]
+            if baseN >= 0 && ast.[baseN * 8] = NK_VAR && subCnt > 0 then
+                let nt = ast.[baseN * 8 + 1]
+                if nt >= 0 then
+                    let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+                    let mutable si = 0
+                    let mutable hit = -1
+                    while si < subCnt && hit < 0 do
+                        if subParamH.[si] = vh then hit <- subArgNode.[si]
+                        si <- si + 1
+                    if hit >= 0 then baseN <- hit
+            baseN <- ccLookupDefEarly baseN src tok ast fEnv fMeta
+            let mutable curRec = baseN
+            let mutable resN = -1
+            let mutable steps = 0
+            while curRec >= 0 && ast.[curRec * 8] = NK_RECORD && resN < 0 && steps < 8 do
+                let fStart = ast.[curRec * 8 + 2]
+                let fCnt = ast.[curRec * 8 + 3]
+                let mutable fi = 0
+                while fi < fCnt && resN < 0 do
+                    let ft = ex.[fStart + fi * 2]
+                    if ft >= 0 && bytesEq src (tokStart tok ft) (tokLen tok ft) src fOff fLen then
+                        resN <- ex.[fStart + fi * 2 + 1]
+                    fi <- fi + 1
+                if resN < 0 then
+                    let nextBase = ast.[curRec * 8 + 1]
+                    if nextBase >= 0 then
+                        curRec <- ccLookupDefEarly nextBase src tok ast fEnv fMeta
+                    else
+                        curRec <- -1
+                steps <- steps + 1
+            if resN >= 0 then resN else nid
 
 /// Compute linear decomposition (baseH, offset) OR interval bounds [hasLo, lo, hasHi, hi, neq0] into `outB` (size 8).
 /// outB: [0]=hasLo, [1]=lo, [2]=hasHi, [3]=hi, [4]=neq0, [5]=baseH, [6]=baseOff
@@ -1348,6 +1500,12 @@ let rec ccEvalArith (nid: int) (src: int array) (tok: int array) (ast: int array
                         outB.[1] <- lB.[1] / rB.[1]
                         outB.[2] <- 1
                         outB.[3] <- lB.[3] / rB.[1]
+                elif lB.[0] <> 0 && lB.[1] >= 0 && rB.[0] <> 0 && rB.[1] > 0 then
+                    outB.[0] <- 1
+                    outB.[1] <- 0
+                    if lB.[2] <> 0 then
+                        outB.[2] <- 1
+                        outB.[3] <- lB.[3] / rB.[1]
             elif op = TK_MOD then
                 if rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] > 0 then
                     let kMod = rB.[1]
@@ -1395,6 +1553,19 @@ let rec ccEvalArith (nid: int) (src: int array) (tok: int array) (ast: int array
                         outB.[3] <- rB.[3] - 1
             if outB.[0] <> 0 && outB.[1] > 0 then outB.[4] <- 1
             elif outB.[2] <> 0 && outB.[3] < 0 then outB.[4] <- 1
+        elif k = NK_CALL then
+            // Look up constant lower/upper bounds recorded from callee `ensure fun r -> r >= c / r <= c`!
+            let ck = 1371783000000 ^^^ (nid + 1)
+            let cIdx = feFind fEnv fMeta ck
+            if cIdx >= 0 then
+                let fo = cIdx * FE_STRIDE
+                if fEnv.[fo + FE_HAS_LO] <> 0 then
+                    outB.[0] <- 1
+                    outB.[1] <- fEnv.[fo + FE_LO]
+                if fEnv.[fo + FE_HAS_HI] <> 0 then
+                    outB.[2] <- 1
+                    outB.[3] <- fEnv.[fo + FE_HI]
+                if fEnv.[fo + FE_NEQ0] <> 0 then outB.[4] <- 1
 
 /// Check whether AST expression `nid` references any variable hash in `hashes.[0..cnt-1]`.
 let rec ccExprMentionsAny (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (hashes: int array) (cnt: int) (depth: int) : bool =
@@ -1852,12 +2023,20 @@ let ccCheckLeHelper (xN: int) (yN: int) (strict: bool) (src: int array) (tok: in
             let op = if strict then TK_LT else TK_LE
             ccCheckLiaEntails xN yN op src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt = CC_PROVED
 
+prove cc_sub_ge0_from_le (a: int) (b: int) =
+    require (b <= a)
+    ensure (a - b >= 0)
+
 let ccCheckGe0Helper (xN: int) (strict: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     let xB : int array = Array.zeroCreate 8
     ccEvalArith xN src tok ast fEnv fMeta subParamH subArgNode subCnt xB 0
     let need = if strict then 1 else 0
     if xB.[0] <> 0 && xB.[1] >= need then true
-    else false
+    elif xN >= 0 && ast.[xN * 8] = NK_BINOP && ast.[xN * 8 + 1] = TK_MINUS &&
+         ccCheckLeHelper ast.[xN * 8 + 3] ast.[xN * 8 + 2] strict src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
+        true
+    else
+        ccCheckLiaEntails xN (-1) (if strict then TK_GT else TK_GE) src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt = CC_PROVED
 
 // =========================================================================
 // Rocq-vs-Clef Algebraic & Well-Definedness Proof Helpers (Zero Runtime MLIR)
@@ -2624,6 +2803,8 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                         else CC_UNSETTLED
                     else CC_UNSETTLED
             else
+                let lN = ccReduceRecFieldExpr lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt 0
+                let rN = ccReduceRecFieldExpr rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt 0
                 let lB : int array = Array.zeroCreate 8
                 let rB : int array = Array.zeroCreate 8
                 ccEvalArith lN src tok ast fEnv fMeta subParamH subArgNode subCnt lB 0
@@ -2954,7 +3135,7 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                         res <- CC_PROVED
                 // Stage 2e: Hard depth-1 `qFacts` instantiation on ground `arr.[k]` accesses!
                 if res = CC_UNSETTLED && fMeta.[5] > 0 && depth <= 10 then
-                    let idxN = ccFindFirstIndexNode nid ast ex 0
+                    let idxN = ccFindFirstIndexNodeSub nid src tok ast ex subParamH subArgNode subCnt 0
                     if idxN >= 0 then
                         let arrN = ast.[idxN * 8 + 1]
                         let kN = ast.[idxN * 8 + 2]
@@ -3092,13 +3273,65 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                 else
                     CC_UNSETTLED
             else
-                // Collection domain `for x in xs -> pred`: check symbolically over an arbitrary element `x`
-                let spC = ccPoolPush ccPool fEnv relEnv fMeta
+                // Collection domain `for x in xs -> pred`:
+                // 1) If `xs` resolves to an array literal `[| e0; ... |]` (<= 32 elems) or `Array.create n v`, verify each element!
                 let vh = if vTok >= 0 then ccHashSlice src (tokStart tok vTok) (tokLen tok vTok) else 0
-                if vh <> 0 then feDropVar fEnv relEnv fMeta vh
-                let cRes = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
-                ccPoolPop ccPool spC fEnv relEnv fMeta
-                cRes
+                let mutable domN = loN
+                if domN >= 0 && ast.[domN * 8] = NK_VAR && subCnt > 0 then
+                    let dnt = ast.[domN * 8 + 1]
+                    if dnt >= 0 then
+                        let dh = ccHashSlice src (tokStart tok dnt) (tokLen tok dnt)
+                        let mutable si = 0
+                        let mutable hit = -1
+                        while si < subCnt && hit < 0 do
+                            if subParamH.[si] = dh then hit <- subArgNode.[si]
+                            si <- si + 1
+                        if hit >= 0 then domN <- hit
+                domN <- ccLookupDefEarly domN src tok ast fEnv fMeta
+                if vh <> 0 && subCnt < 15 && domN >= 0 && ast.[domN * 8] = NK_ARR_LIT && ast.[domN * 8 + 2] <= 32 then
+                    let eStart = ast.[domN * 8 + 1]
+                    let eCnt = ast.[domN * 8 + 2]
+                    let eSubP : int array = Array.zeroCreate 16
+                    let eSubA : int array = Array.zeroCreate 16
+                    let mutable si = 0
+                    while si < subCnt do
+                        eSubP.[si] <- subParamH.[si]
+                        eSubA.[si] <- subArgNode.[si]
+                        si <- si + 1
+                    eSubP.[subCnt] <- vh
+                    let mutable allOk = true
+                    let mutable anyRef = false
+                    let mutable ei = 0
+                    while ei < eCnt && not anyRef do
+                        eSubA.[subCnt] <- ex.[eStart + ei]
+                        let ev = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool eSubP eSubA (subCnt + 1) (depth + 1)
+                        if ev = CC_REFUTED then
+                            anyRef <- true
+                            allOk <- false
+                        elif ev <> CC_PROVED then
+                            allOk <- false
+                        ei <- ei + 1
+                    if anyRef then CC_REFUTED
+                    elif allOk then CC_PROVED
+                    else CC_UNSETTLED
+                elif vh <> 0 && subCnt < 15 && domN >= 0 && ast.[domN * 8] = NK_CALL && ast.[domN * 8 + 4] = CK_ARR_CREATE && ast.[domN * 8 + 3] >= 2 then
+                    let eSubP : int array = Array.zeroCreate 16
+                    let eSubA : int array = Array.zeroCreate 16
+                    let mutable si = 0
+                    while si < subCnt do
+                        eSubP.[si] <- subParamH.[si]
+                        eSubA.[si] <- subArgNode.[si]
+                        si <- si + 1
+                    eSubP.[subCnt] <- vh
+                    eSubA.[subCnt] <- ex.[ast.[domN * 8 + 2] + 1]
+                    ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool eSubP eSubA (subCnt + 1) (depth + 1)
+                else
+                    // 2) Symbolic check over an arbitrary element `x`
+                    let spC = ccPoolPush ccPool fEnv relEnv fMeta
+                    if vh <> 0 then feDropVar fEnv relEnv fMeta vh
+                    let cRes = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                    ccPoolPop ccPool spC fEnv relEnv fMeta
+                    cRes
         else CC_UNSETTLED
 
 let ccReportDiag (code: string) (st: int array) : unit =
@@ -3245,9 +3478,61 @@ let ccVerifyEnsuresAt (retNid: int) (ownerNid: int) (ensList: int array) (ensCnt
                 subA.[0] <- retNid
                 1
             else 0
-        let outc =
+        let mutable outc =
             if rTok >= 0 && retNid < 0 then CC_UNSETTLED
             else ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+        // If return leaf is a `CK_USER` or `CK_FN_LAMBDA` call with `ensure` postconditions, use callee `ensure` to discharge caller `ensure`!
+        if outc = CC_UNSETTLED && rTok >= 0 && retNid >= 0 && ast.[retNid * 8] = NK_CALL &&
+           (ast.[retNid * 8 + 4] = CK_USER || ast.[retNid * 8 + 4] = CK_FN_LAMBDA) then
+            let cfi = ast.[retNid * 8 + 5]
+            let cBody = ccFnBodyNode cfi ast sym
+            if cBody >= 0 then
+                let cReqs : int array = Array.zeroCreate 16
+                let cEnss : int array = Array.zeroCreate 16
+                let cCnts : int array = Array.zeroCreate 2
+                ccCollectFnClauses cBody ast ex cReqs cEnss cCnts
+                if cCnts.[1] > 0 then
+                    let cfo = SYM_FN_BASE + cfi * 8
+                    let cpStart = sym.[cfo + 3]
+                    let cpCnt = sym.[cfo + 4]
+                    let caStart = ast.[retNid * 8 + 2]
+                    let caCnt = ast.[retNid * 8 + 3]
+                    if cpCnt = caCnt && cpCnt <= 14 then
+                        let spE = ccPoolPush ccPool fEnv relEnv fMeta
+                        let rHash = ccHashSlice src (tokStart tok rTok) (tokLen tok rTok)
+                        feDropVar fEnv relEnv fMeta rHash
+                        let cSubP : int array = Array.zeroCreate 16
+                        let cSubA : int array = Array.zeroCreate 16
+                        let mutable csc = 0
+                        let mutable cpi = 0
+                        while cpi < cpCnt do
+                            let pnt = ast.[ex.[cpStart + cpi] * 8 + 1]
+                            if pnt >= 0 then
+                                cSubP.[csc] <- ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                                cSubA.[csc] <- ex.[caStart + cpi]
+                                csc <- csc + 1
+                            cpi <- cpi + 1
+                        let savedEnK = ast.[en * 8]
+                        let savedEnT = ast.[en * 8 + 1]
+                        ast.[en * 8] <- NK_VAR
+                        ast.[en * 8 + 1] <- rTok
+                        let mutable cei = 0
+                        while cei < cCnts.[1] do
+                            let cen = cEnss.[cei]
+                            let crTok = ast.[cen * 8 + 3]
+                            let cPred = ast.[cen * 8 + 2]
+                            if crTok >= 0 then
+                                cSubP.[csc] <- ccHashSlice src (tokStart tok crTok) (tokLen tok crTok)
+                                cSubA.[csc] <- en
+                                ccAssumePred cPred true src tok ast ex sym st fEnv relEnv fMeta cSubP cSubA (csc + 1) 0
+                            else
+                                ccAssumePred cPred true src tok ast ex sym st fEnv relEnv fMeta cSubP cSubA csc 0
+                            cei <- cei + 1
+                        ast.[en * 8] <- savedEnK
+                        ast.[en * 8 + 1] <- savedEnT
+                        let retryOut = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA 0 0
+                        ccPoolPop ccPool spE fEnv relEnv fMeta
+                        if retryOut <> CC_UNSETTLED then outc <- retryOut
         if outc = CC_PROVED then
             let _ = phgAddContract phgHdr phgCts ownerNid (en + 1) (predN + 1) (-1) CT_ENSURE CT_DS_PROVED 0 (-1)
             ()
@@ -3525,7 +3810,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         pi <- pi + 1
                     let mutable allReqOk = true
                     let ownerDn = ownerNid - 1
-                    if ldn > ownerDn then
+                    let lSrcPos = if ldn >= 0 && ast.[ldn * 8 + 1] >= 0 then tokStart tok ast.[ldn * 8 + 1] else ldn
+                    let oSrcPos = if ownerDn >= 0 && ast.[ownerDn * 8 + 1] >= 0 then tokStart tok ast.[ownerDn * 8 + 1] else ownerDn
+                    if lSrcPos > oSrcPos then
                         // Acyclicity gate: forbid forward / mutually-recursive lemma instantiation!
                         allReqOk <- false
                         ccReportDiagAt "CCS8486 [LemmaNotTotal]: forward or mutually recursive prove lemma instantiation is not well-founded" tok ast predN DIAG_LEMMA_TOTAL sym st
@@ -3628,11 +3915,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             if mN >= 0 && ast.[mN * 8] = NK_TUPLE && ast.[mN * 8 + 2] = 2 then
                 // T3 Lexicographic pair `decreases (e1, e2)`: both components must be >= 0!
                 let tStart = ast.[mN * 8 + 1]
-                let m1B : int array = Array.zeroCreate 8
-                let m2B : int array = Array.zeroCreate 8
-                ccEvalArith ex.[tStart] src tok ast fEnv fMeta emptyP emptyA 0 m1B 0
-                ccEvalArith ex.[tStart + 1] src tok ast fEnv fMeta emptyP emptyA 0 m2B 0
-                if m1B.[0] <> 0 && m1B.[1] >= 0 && m2B.[0] <> 0 && m2B.[1] >= 0 then
+                let ok1 = ccCheckGe0Helper ex.[tStart] false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
+                let ok2 = ccCheckGe0Helper ex.[tStart + 1] false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0
+                if ok1 && ok2 then
                     pkRecordKernelCert ownerNid (nid + 1) (mN + 1) CT_DECREASES PK_PROVED phgHdr phgCts
                 else
                     pkRecordKernelCert ownerNid (nid + 1) (mN + 1) CT_DECREASES PK_UNSETTLED phgHdr phgCts
@@ -3643,9 +3928,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     // T3b Structural ADT `decreases xs`: rank(xs) >= 0 holds for all inductive ADTs (`adt_structural_decreases_sound`)!
                     pkRecordKernelCert ownerNid (nid + 1) (mN + 1) CT_DECREASES PK_PROVED phgHdr phgCts
                 else
-                    let mB : int array = Array.zeroCreate 8
-                    ccEvalArith mN src tok ast fEnv fMeta emptyP emptyA 0 mB 0
-                    if mB.[0] <> 0 && mB.[1] >= 0 then
+                    if ccCheckGe0Helper mN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 then
                         let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (mN + 1) (-1) CT_DECREASES CT_DS_PROVED 0 (-1)
                         ()
                     else
@@ -3684,8 +3967,30 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
                 let rB : int array = Array.zeroCreate 8
                 ccEvalArith rhsN src tok ast fEnv fMeta emptyP emptyA 0 rB 0
+                // Interval join for `let x = if cond then t else e` (`cc_if_interval_join_sound`)
+                if rB.[0] = 0 && rB.[2] = 0 && rhsN >= 0 && ast.[rhsN * 8] = NK_IF && ast.[rhsN * 8 + 3] >= 0 then
+                    let ifCond = ast.[rhsN * 8 + 1]
+                    let ifThen = ast.[rhsN * 8 + 2]
+                    let ifElse = ast.[rhsN * 8 + 3]
+                    let tB : int array = Array.zeroCreate 8
+                    let eB : int array = Array.zeroCreate 8
+                    let spJ = ccPoolPush ccPool fEnv relEnv fMeta
+                    ccAssumePred ifCond true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                    ccEvalArith ifThen src tok ast fEnv fMeta emptyP emptyA 0 tB 0
+                    ccPoolRestore ccPool spJ fEnv relEnv fMeta
+                    ccAssumePred ifCond false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                    ccEvalArith ifElse src tok ast fEnv fMeta emptyP emptyA 0 eB 0
+                    ccPoolPop ccPool spJ fEnv relEnv fMeta
+                    if tB.[0] <> 0 && eB.[0] <> 0 then
+                        rB.[0] <- 1
+                        rB.[1] <- if tB.[1] < eB.[1] then tB.[1] else eB.[1]
+                    if tB.[2] <> 0 && eB.[2] <> 0 then
+                        rB.[2] <- 1
+                        rB.[3] <- if tB.[3] > eB.[3] then tB.[3] else eB.[3]
+                    if tB.[4] <> 0 && eB.[4] <> 0 then rB.[4] <- 1
                 let alreadyExists = feFind fEnv fMeta vh >= 0
                 if alreadyExists then feDropVar fEnv relEnv fMeta vh
+                if isMut <> 0 then feAddMut fEnv fMeta vh
                 if isMut = 0 then feAddDef fEnv fMeta vh rhsN
                 if rB.[0] <> 0 then feAddLo fEnv fMeta vh rB.[1]
                 if rB.[2] <> 0 then feAddHi fEnv fMeta vh rB.[3]
@@ -3707,7 +4012,36 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     feAddLo fEnv fMeta lh nElem
                     feAddHi fEnv fMeta lh nElem
                 elif rhsN >= 0 && ast.[rhsN * 8] = NK_RECORD && isMut = 0 then
-                    // Record constructor field projection (`let r = { a = x; b = y }` / `{ base with ... }`)
+                    // Record constructor & copy-update field projection (`let r = { a = x; b = y }` / `{ base with ... }`)
+                    let baseRecN = ast.[rhsN * 8 + 1]
+                    let recIdL = ast.[rhsN * 8 + 4]
+                    if baseRecN >= 0 && recIdL >= 0 then
+                        let baseH = ccKeyHash baseRecN src tok ast emptyP emptyA 0 0
+                        if baseH <> 0 then
+                            let ro = SYM_REC_BASE + recIdL * 6
+                            let rfStart = sym.[ro + 2]
+                            let rfCnt = sym.[ro + 3]
+                            let mutable rfi = 0
+                            while rfi < rfCnt do
+                                let rfo = SYM_REC_FLD_BASE + (rfStart + rfi) * 4
+                                let bfh = ccHashAppendSlice baseH src sym.[rfo] sym.[rfo + 1]
+                                let fh = ccHashAppendSlice vh src sym.[rfo] sym.[rfo + 1]
+                                feDropVar fEnv relEnv fMeta fh
+                                let bIdx = feFind fEnv fMeta bfh
+                                if bIdx >= 0 then
+                                    let bo = bIdx * FE_STRIDE
+                                    if fEnv.[bo + FE_HAS_LO] <> 0 then feAddLo fEnv fMeta fh fEnv.[bo + FE_LO]
+                                    if fEnv.[bo + FE_HAS_HI] <> 0 then feAddHi fEnv fMeta fh fEnv.[bo + FE_HI]
+                                    if fEnv.[bo + FE_NEQ0] <> 0 then feAddNeq0 fEnv fMeta fh
+                                    if fEnv.[bo + FE_EQ_BASE] <> 0 && fEnv.[bo + FE_EQ_BASE] <> fh then
+                                        feAddEq fEnv fMeta fh fEnv.[bo + FE_EQ_BASE] fEnv.[bo + FE_EQ_OFF]
+                                        feAddRelLe relEnv fMeta fh fEnv.[bo + FE_EQ_BASE] fEnv.[bo + FE_EQ_OFF]
+                                        feAddRelLe relEnv fMeta fEnv.[bo + FE_EQ_BASE] fh (-fEnv.[bo + FE_EQ_OFF])
+                                else
+                                    feAddEq fEnv fMeta fh bfh 0
+                                    feAddRelLe relEnv fMeta fh bfh 0
+                                    feAddRelLe relEnv fMeta bfh fh 0
+                                rfi <- rfi + 1
                     let fStart = ast.[rhsN * 8 + 2]
                     let fCnt = ast.[rhsN * 8 + 3]
                     let mutable fi = 0
@@ -3739,16 +4073,16 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         feAddEq fEnv fMeta lh lB.[5] lB.[6]
                         feAddRelLe relEnv fMeta lh lB.[5] lB.[6]
                         feAddRelLe relEnv fMeta lB.[5] lh (-lB.[6])
-                // Propagate callee `ensure fun r -> P` onto bound local variable `vh`!
-                if rhsN >= 0 && ast.[rhsN * 8] = NK_CALL && ast.[rhsN * 8 + 4] = CK_USER then
+                // Propagate callee `ensure fun r -> P` onto bound local variable `vh` (both top-level & nested functions)!
+                if rhsN >= 0 && ast.[rhsN * 8] = NK_CALL && (ast.[rhsN * 8 + 4] = CK_USER || ast.[rhsN * 8 + 4] = CK_FN_LAMBDA) then
                     let cfi = ast.[rhsN * 8 + 5]
                     let cfo = SYM_FN_BASE + cfi * 8
-                    let cdn = sym.[cfo + 2]
-                    if cdn >= 0 then
+                    let cBody = ccFnBodyNode cfi ast sym
+                    if cBody >= 0 then
                         let cReqs : int array = Array.zeroCreate 16
                         let cEnss : int array = Array.zeroCreate 16
                         let cCnts : int array = Array.zeroCreate 2
-                        ccCollectFnClauses ast.[cdn * 8 + 5] ast ex cReqs cEnss cCnts
+                        ccCollectFnClauses cBody ast ex cReqs cEnss cCnts
                         if cCnts.[1] > 0 then
                             let pStart = sym.[cfo + 3]
                             let pCnt = sym.[cfo + 4]
@@ -4231,7 +4565,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             subA.[pi] <- ex.[aStart + pi]
                             pi <- pi + 1
                         let mutable callOk = true
-                        if dn > ownerDn then
+                        let dSrcPos = if dn >= 0 && ast.[dn * 8 + 1] >= 0 then tokStart tok ast.[dn * 8 + 1] else dn
+                        let oSrcPos = if ownerDn >= 0 && ast.[ownerDn * 8 + 1] >= 0 then tokStart tok ast.[ownerDn * 8 + 1] else ownerDn
+                        if dSrcPos > oSrcPos then
                             callOk <- false
                             ccReportDiagAt "CCS8486 [LemmaNotTotal]: forward or mutually recursive prove lemma call is not well-founded" tok ast nid DIAG_LEMMA_TOTAL sym st
                         elif dn = ownerDn then
@@ -4313,6 +4649,31 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_REQUIRE CT_DS_UNSETTLED 0 (dn + 1)
                                 ccReportDiag "CCS8483 [ContractUnsettled]: callee require precondition not statically discharged" st
                             ri <- ri + 1
+                    // Record constant return bounds from callee `ensure fun r -> r >= c / r <= c` for inline arithmetic (`1 + treeSize l + treeSize r`)!
+                    if cCnts.[1] > 0 then
+                        let ck = 1371783000000 ^^^ (nid + 1)
+                        let mutable ei = 0
+                        while ei < cCnts.[1] do
+                            let en = cEnss.[ei]
+                            let rTok = ast.[en * 8 + 3]
+                            let ePred = ast.[en * 8 + 2]
+                            if rTok >= 0 && ePred >= 0 && ast.[ePred * 8] = NK_BINOP then
+                                let eOp = ast.[ePred * 8 + 1]
+                                let eL = ast.[ePred * 8 + 2]
+                                let eR = ast.[ePred * 8 + 3]
+                                let rh = ccHashSlice src (tokStart tok rTok) (tokLen tok rTok)
+                                if eL >= 0 && ast.[eL * 8] = NK_VAR && ast.[eL * 8 + 1] >= 0 &&
+                                   ccHashSlice src (tokStart tok ast.[eL * 8 + 1]) (tokLen tok ast.[eL * 8 + 1]) = rh then
+                                    let cv = evalConstInt eR src tok ast sym st
+                                    if st.[ST_CONST_EVAL_OK] <> 0 then
+                                        if eOp = TK_GE then feAddLo fEnv fMeta ck cv
+                                        elif eOp = TK_GT then feAddLo fEnv fMeta ck (cv + 1)
+                                        elif eOp = TK_LE then feAddHi fEnv fMeta ck cv
+                                        elif eOp = TK_LT then feAddHi fEnv fMeta ck (cv - 1)
+                                        elif eOp = TK_EQ then
+                                            feAddLo fEnv fMeta ck cv
+                                            feAddHi fEnv fMeta ck cv
+                            ei <- ei + 1
                     // Interprocedural heap-mutation havoc: if any argument is a record, havoc fields written by callee!
                     let mutable hasRecArg = false
                     let mutable rai = 0
@@ -4322,6 +4683,126 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         rai <- rai + 1
                     if hasRecArg then
                         ccHavocCalleeFieldWrites ast.[dn * 8 + 5] src tok ast ex sym fEnv relEnv fMeta 0 0
+            elif ck = CK_FN_LAMBDA then
+                // Direct call to a nested local function or known local closure: ZERO proof-kernel bypass!
+                let fi = ast.[o + 5]
+                let fo = SYM_FN_BASE + fi * 8
+                let dn = sym.[fo + 2]
+                let pStart = sym.[fo + 3]
+                let pCnt = sym.[fo + 4]
+                let cBody = ccFnBodyNode fi ast sym
+                let lamId = sym.[fo + 7]
+                if dn >= 0 && cBody >= 0 && pCnt = aCnt && pCnt <= 16 then
+                    let subP : int array = Array.zeroCreate 16
+                    let subA : int array = Array.zeroCreate 16
+                    let mutable pi = 0
+                    while pi < pCnt do
+                        let pnt = ast.[ex.[pStart + pi] * 8 + 1]
+                        subP.[pi] <- if pnt >= 0 then ccHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                        subA.[pi] <- ex.[aStart + pi]
+                        pi <- pi + 1
+                    // Self-recursive nested `let rec`: verify `decreases` measure strictly decreases!
+                    if dn + 1 = ownerNid then
+                        let decInfo : int array = Array.zeroCreate 4
+                        pkExtractDecreases cBody ast ex decInfo
+                        if decInfo.[0] > 0 then
+                            let decTy = if decInfo.[1] >= 0 then ast.[decInfo.[1] * 8 + 6] else TY_INT
+                            let dv =
+                                if decInfo.[0] = 1 && decTy >= TY_DU_BASE && decTy < TY_TUP_BASE then
+                                    let paramH = pkKeyHash decInfo.[1] src tok ast subP subA 0 0
+                                    let argH = pkKeyHash decInfo.[1] src tok ast subP subA pCnt 0
+                                    if feIsStrictSubterm relEnv fMeta argH paramH 0 then PK_PROVED else PK_REFUTED
+                                else
+                                    pkCheckLexStepExact decInfo.[1] decInfo.[2] decInfo.[0] src tok ast ex sym st subP subA pCnt
+                            pkRecordKernelCert ownerNid (nid + 1) (decInfo.[1] + 1) CT_DECREASES dv phgHdr phgCts
+                            if dv <> PK_PROVED then
+                                ccReportDiagAt "CCS8487 [DecreasesNotWellFounded]: recursive nested function call does not strictly decrease measure" tok ast nid DIAG_DECREASES_WF sym st
+                    // Verify nested callee `require` preconditions at call site!
+                    let cReqs : int array = Array.zeroCreate 16
+                    let cEnss : int array = Array.zeroCreate 16
+                    let cCnts : int array = Array.zeroCreate 2
+                    ccCollectFnClauses cBody ast ex cReqs cEnss cCnts
+                    let mutable ri = 0
+                    while ri < cCnts.[0] do
+                        let reqN = cReqs.[ri]
+                        let predN = ast.[reqN * 8 + 2]
+                        let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA pCnt 0
+                        if outc = CC_PROVED then
+                            let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_REQUIRE CT_DS_PROVED 0 (dn + 1)
+                            ()
+                        elif outc = CC_REFUTED then
+                            let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_REQUIRE CT_DS_REFUTED 0 (dn + 1)
+                            ccReportDiag "CCS8482 [ContractRefuted]: nested function require precondition statically violated" st
+                        else
+                            let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_REQUIRE CT_DS_UNSETTLED 0 (dn + 1)
+                            ccReportDiag "CCS8483 [ContractUnsettled]: nested function require precondition not statically discharged" st
+                        ri <- ri + 1
+                    // Havoc record fields written by nested callee
+                    let mutable hasRecArg = false
+                    let mutable rai = 0
+                    while rai < aCnt && not hasRecArg do
+                        let aty = ast.[ex.[aStart + rai] * 8 + 6]
+                        if aty >= TY_REC_BASE && aty < TY_DU_BASE then hasRecArg <- true
+                        rai <- rai + 1
+                    if hasRecArg then
+                        ccHavocCalleeFieldWrites cBody src tok ast ex sym fEnv relEnv fMeta 0 0
+                // Sound mutable-capture havoc: calling a nested fn/closure may mutate any mutable outer var it captures!
+                if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                    let mo = SYM_LAM_META_BASE + lamId * 4
+                    let capStart = sym.[mo]
+                    let capCnt = sym.[mo + 1]
+                    let mutable ci = 0
+                    while ci < capCnt do
+                        let co = SYM_CAP_BASE + (capStart + ci) * 4
+                        if (sym.[co + 3] &&& 1) <> 0 then
+                            feDropVar fEnv relEnv fMeta (ccHashSlice src sym.[co] sym.[co + 1])
+                        ci <- ci + 1
+            elif ck = CK_FN_INDIRECT then
+                // Opaque first-class closure call: soundly havoc all active mutable local variables!
+                feDropAllMut fEnv relEnv fMeta
+        elif k = NK_LAMBDA then
+            // Verify nested local functions & stack/heap closures through full ContractChecker + ProofKernel (zero bypass!).
+            let lfi = ast.[o + 5]
+            let lfo = SYM_FN_BASE + lfi * 8
+            let lflags = sym.[lfo + 6]
+            let lBody = ast.[o + 3]
+            if (lflags &&& 32) = 0 && lBody >= 0 && ccPool.[0] < 48 then
+                let spL = ccPoolPush ccPool fEnv relEnv fMeta
+                // Soundness Law 1 & 2 (`cc_lambda_capture_framing_sound`): drop ALL outer mutable variables & mutable captures!
+                feDropAllMut fEnv relEnv fMeta
+                let lamId = sym.[lfo + 7]
+                if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                    let mo = SYM_LAM_META_BASE + lamId * 4
+                    let capStart = sym.[mo]
+                    let capCnt = sym.[mo + 1]
+                    let mutable ci = 0
+                    while ci < capCnt do
+                        let co = SYM_CAP_BASE + (capStart + ci) * 4
+                        if (sym.[co + 3] &&& 1) <> 0 then
+                            feDropVar fEnv relEnv fMeta (ccHashSlice src sym.[co] sym.[co + 1])
+                        ci <- ci + 1
+                // Soundness Law 3: drop any shadowed outer facts for formal parameters & register params in fEnv
+                let lpStart = ast.[o + 1]
+                let lpCnt = ast.[o + 2]
+                let mutable lpi = 0
+                while lpi < lpCnt do
+                    let pnt = ast.[ex.[lpStart + lpi] * 8 + 1]
+                    if pnt >= 0 then
+                        let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                        feDropVar fEnv relEnv fMeta ph
+                        let _ = feFindOrAdd fEnv fMeta ph
+                        ()
+                    lpi <- lpi + 1
+                let lamReqs : int array = Array.zeroCreate 16
+                let lamEnss : int array = Array.zeroCreate 16
+                let lamCnts : int array = Array.zeroCreate 2
+                ccCollectFnClauses lBody ast ex lamReqs lamEnss lamCnts
+                // Behavioral subtyping gate: a closure carrying unchecked `require` preconditions cannot escape as an uncontracted function value!
+                if lamCnts.[0] > 0 && lamId >= 0 && lamId < SYM_LAM_META_CAP && (sym.[SYM_LAM_META_BASE + lamId * 4 + 2] &&& LAM_FLAG_DIRECT) = 0 then
+                    ccReportDiagAt "CCS8483 [ContractUnsettled]: closure with unchecked require precondition cannot escape as an uncontracted function value" tok ast lamReqs.[0] DIAG_PROOF_UNSETTLED sym st
+                // Pass depth = 0 so entry `require`/`ensure`/`decreases` clauses of nested fn/closure are recognized as valid header clauses!
+                ccCheckExpr lBody (nid + 1) (lamCnts.[1] > 0) lamEnss lamCnts.[1] src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts 0
+                ccPoolPop ccPool spL fEnv relEnv fMeta
 
         // Verify enclosing `ensure` postconditions on ALL return leaves (including bare contract-only bodies!)
         if isRetPos && ensCnt > 0 && k <> NK_BLOCK && k <> NK_IF && k <> NK_MATCH then
@@ -4374,8 +4855,8 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
         let fo = SYM_FN_BASE + fi * 8
         let flags = sym.[fo + 6]
         let dn = sym.[fo + 2]
-        // Check all non-extern, non-lambda functions AND `prove` lemmas (skip named `require` predicate decls)
-        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && ast.[dn * 8] <> NK_DECL_REQUIRE then
+        // Check all non-extern, non-lambda, non-template functions AND `prove` lemmas (generic `prove` templates are checked via parametric witness specialization!)
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 && dn >= 0 && ast.[dn * 8] <> NK_DECL_REQUIRE then
             let bodyN = ast.[dn * 8 + 5]
             if modFMeta.[0] > 0 || modFMeta.[1] > 0 || modFMeta.[4] > 0 || modFMeta.[5] > 0 || modRelEnv.[EG_CNT] > 0 || modRelEnv.[NEQ_CNT_SLOT] > 0 then
                 Array.blit modFEnv 0 fEnv 0 fEnv.Length
