@@ -8,10 +8,233 @@ open ClefCompiler.PhgStore
 // Cleanly separated from `Fidelity.PHG` (`PHG001`-`PHG003` boundary).
 // =========================================================================
 
-let phgPlacementForType (ty: int) : int =
-    if ty = TY_INT || ty = TY_BOOL || ty = TY_UNIT || ty = TY_CHAR then PLC_STACK
+let phgIsPayloadDuTy (sym: int array) (ty: int) : bool =
+    ty >= TY_DU_BASE && ty < TY_TUP_BASE && not (isTagOnlyDuTy sym ty)
+
+let phgPlacementForType (sym: int array) (ty: int) : int =
+    if ty = TY_INT || ty = TY_BOOL || ty = TY_UNIT || ty = TY_CHAR || isFloatTy ty || isEnumTy ty || isTagOnlyDuTy sym ty then PLC_STACK
     elif ty = TY_INT_ARR || ty = TY_STR_ARR || ty = TY_STR || ty >= TY_REC_BASE then PLC_ARENA
     else PLC_STACK
+
+/// Collect all payload-DU constructor AST nodes flowing directly into an RHS expression.
+/// Fail-closed: returns `false` on any non-ctor leaf, depth >= 16, or > 16 ctors.
+let rec phgCollectDuCtors (nid: int) (ast: int array) (ex: int array) (sym: int array) (outIds: int array) (outCnt: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if nid < 0 || depth >= 16 || outIds.Length < 16 || outCnt.Length < 1 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if (k = NK_CALL && ast.[o + 4] = CK_CTOR_DU) || (k = NK_VAR && ast.[o + 4] = 5 && phgIsPayloadDuTy sym ast.[o + 6]) then
+            let c = outCnt.[0]
+            if c >= 0 && c < 16 then
+                outIds.[c] <- nid
+                outCnt.[0] <- c + 1
+                true
+            else false
+        elif k = NK_IF && ast.[o + 3] >= 0 then
+            if phgCollectDuCtors ast.[o + 2] ast ex sym outIds outCnt (depth + 1) then
+                phgCollectDuCtors ast.[o + 3] ast ex sym outIds outCnt (depth + 1)
+            else false
+        elif k = NK_BLOCK && ast.[o + 2] = 1 then
+            phgCollectDuCtors ex.[ast.[o + 1]] ast ex sym outIds outCnt (depth + 1)
+        else false
+
+/// Fail-closed escape predicate: returns `true` if variable `varHash` appears in ANY non-scrutinee
+/// position (return, call arg, array/record/tuple/ctor store, alias, reassignment, lambda capture, or depth >= 48).
+let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 48)
+    decreases (48 - depth)
+    if nid < 0 then false
+    elif depth >= 48 then true
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_VAR then
+            if ast.[o + 4] = 0 && ast.[o + 1] >= 0 then
+                let nt = ast.[o + 1]
+                if hashSlice src (tokStart tok nt) (tokLen tok nt) 7 = varHash then not isMatchScrut
+                else false
+            else false
+        elif k = NK_MATCH then
+            if phgVarEscapes ast.[o + 1] varHash true src tok ast ex sym (depth + 1) then true
+            else
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                let mutable esc = false
+                let mutable i = 0
+                while i < aCnt && not esc do
+                    let armN = ex.[aStart + i]
+                    if phgVarEscapes ast.[armN * 8 + 2] varHash false src tok ast ex sym (depth + 1) ||
+                       phgVarEscapes ast.[armN * 8 + 3] varHash false src tok ast ex sym (depth + 1) then
+                        esc <- true
+                    i <- i + 1
+                esc
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable esc = false
+            let mutable i = 0
+            while i < bCnt && not esc do
+                if phgVarEscapes ex.[bStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
+                i <- i + 1
+            esc
+        elif k = NK_LET then
+            phgVarEscapes ast.[o + 4] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_LET_TUP then
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_ASSIGN_VAR then
+            let vt = ast.[o + 1]
+            if vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
+            else phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_ASSIGN_FIELD then
+            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_ASSIGN_IDX then
+            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_IF then
+            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_WHILE then
+            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_FOR then
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 5] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_CALL then
+            if phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) then true
+            else
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                let mutable esc = false
+                let mutable i = 0
+                while i < aCnt && not esc do
+                    if phgVarEscapes ex.[aStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
+                    i <- i + 1
+                esc
+        elif k = NK_BINOP then
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_UNARY then
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_ENUM_CAST then
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_FIELD || k = NK_LENGTH then
+            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_INDEX then
+            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_RECORD then
+            if phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) then true
+            else
+                let fStart = ast.[o + 2]
+                let fCnt = ast.[o + 3]
+                let mutable esc = false
+                let mutable i = 0
+                while i < fCnt && not esc do
+                    if phgVarEscapes ex.[fStart + i * 2 + 1] varHash false src tok ast ex sym (depth + 1) then esc <- true
+                    i <- i + 1
+                esc
+        elif k = NK_ARR_LIT || k = NK_TUPLE then
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable esc = false
+            let mutable i = 0
+            while i < eCnt && not esc do
+                if phgVarEscapes ex.[eStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
+                i <- i + 1
+            esc
+        elif k = NK_LAMBDA then
+            let mutable capEsc = false
+            let lfi = ast.[o + 5]
+            if lfi >= 0 then
+                let lid = sym.[SYM_FN_BASE + lfi * 8 + 7]
+                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                    let lmo = SYM_LAM_META_BASE + lid * 4
+                    let cStart = sym.[lmo]
+                    let cCnt = sym.[lmo + 1]
+                    let mutable ci = 0
+                    while ci < cCnt && not capEsc do
+                        let co = SYM_CAP_BASE + (cStart + ci) * 4
+                        if hashSlice src sym.[co] sym.[co + 1] 7 = varHash then capEsc <- true
+                        ci <- ci + 1
+            if capEsc then true
+            else phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        elif k = NK_PROVE || k = NK_REQUIRE || k = NK_ENSURE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
+            false
+        else false
+
+/// Scan function body for local non-escaping payload-DU bindings and direct match scrutinees; promote to `PLC_STACK`.
+let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (phgHdr: int array) (phgNodes: int array) (ctorIds: int array) (ctorCnt: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 48)
+    decreases (48 - depth)
+    if nid >= 0 && depth < 48 then
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable i = 0
+            while i < bCnt do
+                phgScanFnStackDus ex.[bStart + i] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+                i <- i + 1
+        elif k = NK_LET then
+            let vTok = ast.[o + 1]
+            let isMut = ast.[o + 2]
+            let rhsN = ast.[o + 4]
+            let varTy = ast.[o + 5]
+            if isMut = 0 && vTok >= 0 && phgIsPayloadDuTy sym varTy then
+                ctorCnt.[0] <- 0
+                if phgCollectDuCtors rhsN ast ex sym ctorIds ctorCnt 0 && ctorCnt.[0] > 0 then
+                    let vh = hashSlice src (tokStart tok vTok) (tokLen tok vTok) 7
+                    if not (phgVarEscapes fnBody vh false src tok ast ex sym 0) then
+                        let lno = (nid + 1) * PN_STRIDE
+                        if lno + PN_PLC < phgNodes.Length then
+                            phgNodes.[lno + PN_ESC] <- ESC_LOCAL
+                            phgNodes.[lno + PN_PLC] <- PLC_STACK
+                        let mutable ci = 0
+                        while ci < ctorCnt.[0] do
+                            let cid = ctorIds.[ci]
+                            let cno = (cid + 1) * PN_STRIDE
+                            if cno + PN_PLC < phgNodes.Length then
+                                phgNodes.[cno + PN_ESC] <- ESC_LOCAL
+                                phgNodes.[cno + PN_PLC] <- PLC_STACK
+                                phgHdr.[PHG_STACK_DU_CNT] <- phgHdr.[PHG_STACK_DU_CNT] + 1
+                            ci <- ci + 1
+            phgScanFnStackDus rhsN fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        elif k = NK_MATCH then
+            let scrutN = ast.[o + 1]
+            if scrutN >= 0 && phgIsPayloadDuTy sym ast.[scrutN * 8 + 6] then
+                ctorCnt.[0] <- 0
+                if phgCollectDuCtors scrutN ast ex sym ctorIds ctorCnt 0 && ctorCnt.[0] > 0 then
+                    let mutable ci = 0
+                    while ci < ctorCnt.[0] do
+                        let cid = ctorIds.[ci]
+                        let cno = (cid + 1) * PN_STRIDE
+                        if cno + PN_PLC < phgNodes.Length then
+                            phgNodes.[cno + PN_ESC] <- ESC_LOCAL
+                            phgNodes.[cno + PN_PLC] <- PLC_STACK
+                            phgHdr.[PHG_STACK_DU_CNT] <- phgHdr.[PHG_STACK_DU_CNT] + 1
+                        ci <- ci + 1
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable i = 0
+            while i < aCnt do
+                let armN = ex.[aStart + i]
+                phgScanFnStackDus ast.[armN * 8 + 3] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+                i <- i + 1
+        elif k = NK_IF then
+            phgScanFnStackDus ast.[o + 1] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+            phgScanFnStackDus ast.[o + 2] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+            phgScanFnStackDus ast.[o + 3] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        elif k = NK_WHILE then
+            phgScanFnStackDus ast.[o + 2] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        elif k = NK_FOR then
+            phgScanFnStackDus ast.[o + 5] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
 
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
 let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
@@ -25,6 +248,17 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
     phgHdr.[PHG_FP] <- phg4Fnv1a64 src 0 st.[ST_SRC_LEN]
     phgHdr.[PHG_REV_ID] <- 1
     phgHdr.[PHG_STR_BYTES] <- st.[ST_STR_BYTES]
+    phgHdr.[PHG_ENUM_CNT] <- sym.[SYM_ENUM_CNT]
+    let mutable tagDuCnt = 0
+    let duCnt = st.[ST_DU_CNT]
+    let mutable tdi = 0
+    while tdi < duCnt && tdi < SYM_DU_FLAGS_CAP do
+        if (sym.[SYM_DU_FLAGS_BASE + tdi] &&& DU_FLAG_TAG_ONLY) <> 0 then
+            tagDuCnt <- tagDuCnt + 1
+        tdi <- tdi + 1
+    phgHdr.[PHG_TAG_DU_CNT] <- tagDuCnt
+    phgHdr.[PHG_STACK_DU_CNT] <- 0
+    let enumEnvB : int array = Array.zeroCreate 2
 
     // Dense 64-bit word-packed reachability bitset (padded to multiple of 4 words = 256 bits)
     let reachWords = phgBitsetWords n
@@ -60,18 +294,18 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
         phgNodes.[no + PN_REFTGT] <- -1
         phgNodes.[no + PN_TYPE] <- ty
         phgNodes.[no + PN_ESC] <- ESC_LOCAL
-        phgNodes.[no + PN_PLC] <- phgPlacementForType ty
+        phgNodes.[no + PN_PLC] <- phgPlacementForType sym ty
         phgNodes.[no + PN_REACH] <- 1
         phgBitsetSet reachBits nid
         phgNodes.[no + PN_RVALID] <- 0
         if k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT ||
-           k = NK_DECREASES || k = NK_DECL_PROVE || k = NK_DECL_REQUIRE || k = NK_PROVE_LET || k = NK_FORALL then
+           k = NK_DECREASES || k = NK_DECL_PROVE || k = NK_DECL_REQUIRE || k = NK_PROVE_LET || k = NK_FORALL || k = NK_ENUM_CAST then
             phgHdr.[PHG_HAS_CONTRACTS] <- 1
         phgNodes.[no + PN_RMIN] <- 0
         phgNodes.[no + PN_RMAX] <- 0
         phgNodes.[no + PN_SELW] <- 64
 
-        // Constant integer point range
+        // Constant integer point range, Enum & Tag-Only DU static width stamping
         if k = NK_INT then
             let v = parseIntVal src tok ast.[ao + 1]
             phgNodes.[no + PN_RVALID] <- 1
@@ -85,6 +319,72 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
             phgNodes.[no + PN_RMIN] <- 0
             phgNodes.[no + PN_RMAX] <- 1
             phgNodes.[no + PN_SELW] <- 1
+        elif k = NK_DECL_ENUM then
+            let ei = ast.[ao + 4]
+            if ei >= 0 && ei < sym.[SYM_ENUM_CNT] && ei < SYM_ENUM_CAP then
+                let eo = SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE
+                let meta = sym.[eo + 6]
+                let cb = enumMetaCarrierBits meta
+                let isU = if enumMetaIsUnsigned meta then 256 else 0
+                let eb = enumMetaExactBits meta
+                phgNodes.[no + PN_TYPE] <- TY_ENUM_BASE + ei
+                phgNodes.[no + PN_RVALID] <- 1
+                phgNodes.[no + PN_RMIN] <- sym.[eo + 4]
+                phgNodes.[no + PN_RMAX] <- sym.[eo + 5]
+                phgNodes.[no + PN_SELW] <- cb ||| isU
+                if eb >= 0 && eb <= 64 then phgSetExactBits phgNodes nid eb
+                phgNodes.[no + PN_ESC] <- ESC_LOCAL
+                phgNodes.[no + PN_PLC] <- PLC_STACK
+        elif k = NK_DECL_DU then
+            let di = ast.[ao + 4]
+            if di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.[SYM_DU_FLAGS_BASE + di] &&& DU_FLAG_TAG_ONLY) <> 0 then
+                let cCnt = sym.[SYM_DU_BASE + di * 6 + 3]
+                let hiV = if cCnt > 0 then cCnt - 1 else 0
+                let eb = phgExactBitsRange 0 hiV
+                let cb = phgNativeCarrierBits eb
+                phgNodes.[no + PN_TYPE] <- TY_DU_BASE + di
+                phgNodes.[no + PN_RVALID] <- 1
+                phgNodes.[no + PN_RMIN] <- 0
+                phgNodes.[no + PN_RMAX] <- hiV
+                phgNodes.[no + PN_SELW] <- cb ||| 256
+                phgSetExactBits phgNodes nid eb
+                phgNodes.[no + PN_ESC] <- ESC_LOCAL
+                phgNodes.[no + PN_PLC] <- PLC_STACK
+        elif isEnumTy ty then
+            let ei = ty - TY_ENUM_BASE
+            if ei >= 0 && ei < sym.[SYM_ENUM_CNT] && ei < SYM_ENUM_CAP then
+                let eo = SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE
+                let meta = sym.[eo + 6]
+                let cb = enumMetaCarrierBits meta
+                let isU = if enumMetaIsUnsigned meta then 256 else 0
+                let eb = enumMetaExactBits meta
+                phgNodes.[no + PN_RVALID] <- 1
+                if k = NK_FIELD && ast.[ao + 4] = 5 then
+                    let cv = ast.[ao + 5]
+                    phgNodes.[no + PN_RMIN] <- cv
+                    phgNodes.[no + PN_RMAX] <- cv
+                else
+                    enumCarrierEnvelope sym ei enumEnvB
+                    phgNodes.[no + PN_RMIN] <- enumEnvB.[0]
+                    phgNodes.[no + PN_RMAX] <- enumEnvB.[1]
+                phgNodes.[no + PN_SELW] <- cb ||| isU
+                if eb >= 0 && eb <= 64 then phgSetExactBits phgNodes nid eb
+                phgNodes.[no + PN_PLC] <- PLC_STACK
+        elif isTagOnlyDuTy sym ty then
+            let di = ty - TY_DU_BASE
+            let cCnt = sym.[SYM_DU_BASE + di * 6 + 3]
+            let hiV = if cCnt > 0 then cCnt - 1 else 0
+            let eb = phgExactBitsRange 0 hiV
+            let cb = phgNativeCarrierBits eb
+            phgNodes.[no + PN_RVALID] <- 1
+            phgNodes.[no + PN_RMIN] <- 0
+            phgNodes.[no + PN_RMAX] <- hiV
+            phgNodes.[no + PN_SELW] <- cb ||| 256
+            phgSetExactBits phgNodes nid eb
+            phgNodes.[no + PN_PLC] <- PLC_STACK
+        elif (k = NK_CALL && ast.[ao + 4] = CK_CTOR_DU) || (k = NK_VAR && ast.[ao + 4] = 5 && phgIsPayloadDuTy sym ty) then
+            phgNodes.[no + PN_ESC] <- ESC_RETURN
+            phgNodes.[no + PN_PLC] <- PLC_HEAP
 
         // Structural edge from root (placeholder parent refined below for declarations)
         let _ = phgAddEdge phgHdr phgEdges ((aid &&& 65535) <<< 16) 0 nid 1
@@ -189,6 +489,36 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
                     phgNodes.[(dn + 1) * PN_STRIDE + PN_REACH] <- 0
                     phgBitsetClear reachBits (dn + 1)
             fi <- fi + 1
+
+    // Payload-DU escape & placement pass (`ESC_LOCAL` -> `PLC_STACK`, `ESC_RETURN` -> `PLC_HEAP`)
+    let fnCntAll = st.[ST_FN_CNT]
+    if duCnt > 0 && fnCntAll > 0 then
+        let ctorIds : int array = Array.zeroCreate 16
+        let ctorCnt : int array = Array.zeroCreate 1
+        let mutable fni = 0
+        while fni < fnCntAll do
+            let fo = SYM_FN_BASE + fni * 8
+            let flags = sym.[fo + 6]
+            let dn = sym.[fo + 2]
+            if (flags &&& FN_FLAG_EXTERN) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 && dn >= 0 && dn < astCnt then
+                let isLam = (flags >>> 3) &&& 1
+                let bN = if isLam <> 0 then ast.[dn * 8 + 3] else ast.[dn * 8 + 5]
+                if bN >= 0 then
+                    phgScanFnStackDus bN bN src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt 0
+            fni <- fni + 1
+        // Reject escaping [<Struct>] payload DUs (box-free stack guarantee; tag-only [<Struct>] DUs are scalar i64 and never escape by-ref)
+        let mutable si = 0
+        while si < astCnt do
+            let so = si * 8
+            let sk = ast.[so]
+            let sty = ast.[so + 6]
+            if isStructDuTy sym sty && not (isTagOnlyDuTy sym sty) &&
+               ((sk = NK_CALL && ast.[so + 4] = CK_CTOR_DU) || (sk = NK_VAR && ast.[so + 4] = 5)) then
+                let sno = (si + 1) * PN_STRIDE
+                if sno + PN_PLC < phgNodes.Length && phgNodes.[sno + PN_PLC] <> PLC_STACK then
+                    let stok = tcAstTok ast si 0
+                    reportOblDiagAt "CCS8023 [StructDuEscape]: [<Struct>] payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) DIAG_STRUCT_ESCAPE sym st
+            si <- si + 1
 
     // Vectorized reachability count via `phgBitsetPopcount` (`Simd.anyNonZero4` + `Bits.popcount`)
     phgHdr.[PHG_REACH_CNT] <- phgBitsetPopcount reachBits reachWords

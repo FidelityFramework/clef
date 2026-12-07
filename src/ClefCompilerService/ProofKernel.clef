@@ -188,8 +188,8 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
     else
         let o = nid * 8
         let k = ast.[o]
-        if k = NK_INT then
-            let v = parseIntVal src tok ast.[o + 1]
+        if k = NK_INT || (k = NK_FIELD && ast.[o + 4] = 5) then
+            let v = if k = NK_INT then parseIntVal src tok ast.[o + 1] else ast.[o + 5]
             let aScale = pkAbs scale
             let maxV = PK_SAFE_SUM / aScale
             if v < -maxV || v > maxV then
@@ -199,6 +199,10 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
                 let nSum = meta.[1] + prod
                 if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
                 else meta.[1] <- nSum
+        elif k = NK_ENUM_CAST then
+            pkAccumLinear ast.[o + 3] scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
+        elif k = NK_CALL && ast.[o + 4] = CK_CAST_INT && ast.[o + 5] >= 0 then
+            pkAccumLinear ast.[o + 5] scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
         elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
             pkAccumLinear ast.[o + 2] (0 - scale) src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
         elif k = NK_BINOP then

@@ -100,6 +100,8 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     elif diagId = DIAG_DECREASES_WF then "CCS8487"
     elif diagId = DIAG_CONTRACT_IMPURE then "CCS8480"
     elif diagId = DIAG_CONTRACT_UNDEF then "CCS8481"
+    elif diagId = DIAG_RANGE_OVERFLOW then "CCS8012"
+    elif diagId = DIAG_STRUCT_ESCAPE then "CCS8023"
     else "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -141,6 +143,8 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
         else "ContractUnsettled"
     elif diagId = DIAG_LEMMA_TOTAL then "LemmaNotTotal"
     elif diagId = DIAG_DECREASES_WF then "DecreasesNotWellFounded"
+    elif diagId = DIAG_RANGE_OVERFLOW then "RangeOverflow"
+    elif diagId = DIAG_STRUCT_ESCAPE then "StructDuEscape"
     else "TypeMismatch"
 
 let diagMessageStr (diagId: int) (aux: int) : string =
@@ -195,6 +199,8 @@ let diagMessageStr (diagId: int) (aux: int) : string =
         else "Contract / prove predicate could not be discharged statically"
     elif diagId = DIAG_LEMMA_TOTAL then "Recursive or forward prove lemma is not total (requires prove rec with decreases, and acyclic order)"
     elif diagId = DIAG_DECREASES_WF then "Recursive prove lemma call does not strictly decrease its termination measure"
+    elif diagId = DIAG_RANGE_OVERFLOW then "Value is provably outside the statically-derived carrier range"
+    elif diagId = DIAG_STRUCT_ESCAPE then "[<Struct>] payload DU cannot escape its stack frame (box-free guarantee)"
     else "Type error in Clef source"
 
 let diagHintStr (diagId: int) (aux: int) : string =

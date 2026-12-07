@@ -228,7 +228,18 @@ let rec parsePatRec (mode: int) (src: int array) (tok: int array) (ast: int arra
         if k = TK_IDENT && not (tokEqLit src tok (curTok st) "_") then
             let nameT = advance tok st
             let nk = curKind tok st
-            if canStartPatAtom nk && not (curIsLineStart tok st) then
+            if nk = TK_DOT && not (curIsLineStart tok st) then
+                let _ = advance tok st
+                let mutable qualT = nameT
+                let mutable memT = advance tok st
+                let mutable modT = -1
+                while curKind tok st = TK_DOT && not (curIsLineStart tok st) do
+                    let _ = advance tok st
+                    modT <- qualT
+                    qualT <- memT
+                    memT <- advance tok st
+                allocAst ast st NK_PAT_QUAL qualT memT modT 0 0
+            elif canStartPatAtom nk && not (curIsLineStart tok st) then
                 let subP = parsePatRec 3 src tok ast ex stk st
                 if ast.[subP * 8] = NK_PAT_TUP then
                     allocAst ast st NK_PAT_CTOR nameT ast.[subP * 8 + 1] ast.[subP * 8 + 2] 0 0
@@ -787,7 +798,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                     if sk = TK_LT then depthLt <- depthLt + 1
                     elif sk = TK_GT then depthLt <- depthLt - 1
                     elif sk = TK_SHR then depthLt <- depthLt - 3
-                    elif sk = TK_IDENT || sk = TK_COMMA || sk = TK_STAR || sk = TK_RARROW || sk = TK_LPAREN || sk = TK_RPAREN || sk = TK_LBRACK || sk = TK_RBRACK then
+                    elif sk = TK_IDENT || sk = TK_DOT || sk = TK_COMMA || sk = TK_STAR || sk = TK_RARROW || sk = TK_LPAREN || sk = TK_RPAREN || sk = TK_LBRACK || sk = TK_RBRACK then
                         ()
                     else
                         looksOk <- false
@@ -811,7 +822,13 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                         expectTypeGt tok st
                         tArgCnt <- st.[ST_STK_TOP] - taBase
                         tArgStart <- flushStkToEx stk ex st taBase
-            node <- allocAst ast st NK_VAR t tArgStart tArgCnt 0 0
+            if tokEqLit src tok t "enum" && tArgCnt = 1 && curKind tok st = TK_LPAREN then
+                let _ = advance tok st
+                let argExpr = parseRec 1 0 0 src tok ast ex stk st
+                let _ = expect tok st TK_RPAREN
+                node <- allocAst ast st NK_ENUM_CAST t ex.[tArgStart] argExpr 0 0
+            else
+                node <- allocAst ast st NK_VAR t tArgStart tArgCnt 0 0
         elif k = TK_LPAREN then
             let _ = advance tok st
             if curKind tok st = TK_RPAREN then
@@ -1126,6 +1143,35 @@ let parseTypeDecl (src: int array) (tok: int array) (ast: int array) (ex: int ar
         let dn = allocAst ast st NK_DECL_REC nameTok fStart fCnt 0 tpStart
         ast.[dn * 8 + 7] <- tpCnt
         dn
+    elif (curKind tok st = TK_BAR && tokKind tok (curTok st + 1) = TK_IDENT && tokKind tok (curTok st + 2) = TK_EQ) ||
+         (curKind tok st = TK_IDENT && tokKind tok (curTok st + 1) = TK_EQ) then
+        // Pure-NTU statically-sized enumeration: `type Color = | Red = 0 | Green = 1 | Blue = 2`
+        let cBase = st.[ST_STK_TOP]
+        let mutable firstCase = true
+        let mutable moreCases = true
+        while moreCases do
+            let ck = curKind tok st
+            if ck = TK_BAR && (not (curIsLineStart tok st) || curCol tok st >= tCol) then
+                let _ = advance tok st
+                let cTok = advance tok st
+                let _ = expect tok st TK_EQ
+                let vExpr = parseRec 2 (tCol + 1) 1 src tok ast ex stk st
+                let cn = allocAst ast st NK_DU_CASE_DECL cTok vExpr 0 1 0
+                pushStk stk st cn
+                firstCase <- false
+            elif firstCase && ck = TK_IDENT then
+                let cTok = advance tok st
+                let _ = expect tok st TK_EQ
+                let vExpr = parseRec 2 (tCol + 1) 1 src tok ast ex stk st
+                let cn = allocAst ast st NK_DU_CASE_DECL cTok vExpr 0 1 0
+                pushStk stk st cn
+                firstCase <- false
+            else
+                moreCases <- false
+        let cCnt = st.[ST_STK_TOP] - cBase
+        let cStart = flushStkToEx stk ex st cBase
+        let dn = allocAst ast st NK_DECL_ENUM nameTok cStart cCnt 0 0
+        dn
     else
         // Discriminated union: `type Shape = | Empty | Circle of int | Rect of int * int`
         let cBase = st.[ST_STK_TOP]
@@ -1249,6 +1295,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                 let mutable isEntry = 0
                 let mutable isReadOnly = 0
                 let mutable isMeasure = 0
+                let mutable isStruct = 0
                 let mutable isGradeZero = 0
                 let mutable isJsExtern = 0
                 let mutable isJsTier0 = 0
@@ -1263,6 +1310,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         isReadOnly <- 1
                     elif tokEqLit src tok atok "Measure" then
                         isMeasure <- 1
+                    elif tokEqLit src tok atok "Struct" then
+                        isStruct <- 1
                     elif tokEqLit src tok atok "GradeZero" then
                         isGradeZero <- 1
                     elif tokEqLit src tok atok "JsExtern" then
@@ -1322,6 +1371,11 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         mCnt <- curTok st - mStart
                     let d = allocAst ast st NK_DECL_MEASURE nameTok mStart mCnt 0 0
                     pushStk stk st d
+                elif curKind tok st = TK_TYPE then
+                    let td = parseTypeDecl src tok ast ex stk st
+                    if isStruct <> 0 then
+                        ast.[td * 8 + 4] <- ast.[td * 8 + 4] ||| 1
+                    pushStk stk st td
                 elif curKind tok st = TK_VAL && isExtern = 1 then
                     let valCol = curCol tok st
                     let _ = advance tok st

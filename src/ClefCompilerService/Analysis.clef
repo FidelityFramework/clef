@@ -1473,7 +1473,7 @@ let anAllocMatchLut (sym: int array) (len: int) : int =
         cur
     else -1
 
-/// Stamp settled dispatch plan onto `phgNodes` while strictly preserving existing NTU width word (bits 0..8) and inLoop bit (bit 10).
+/// Stamp settled dispatch plan onto `phgNodes` while strictly preserving NTU width word (bits 0..8), inLoop (bit 10), and exactBits (bits 44..50).
 let anStampDispatchPlan (phgNodes: int array) (aid: int) (dp: int) (rsn: int) (meta: int) (planIdx1: int) : unit =
     require (0 <= dp && dp <= 15 && 0 <= rsn && rsn <= 15 && 0 <= meta && meta <= 255 && 0 <= planIdx1 && planIdx1 <= 65535)
     let nid = aid + 1
@@ -1482,7 +1482,8 @@ let anStampDispatchPlan (phgNodes: int array) (aid: int) (dp: int) (rsn: int) (m
         let prev = phgNodes.[no + PN_SELW]
         let wWord = prev &&& 511
         let inLoopBit = prev &&& 1024
-        phgNodes.[no + PN_SELW] <- (phgPackSelwDispatch wWord dp rsn meta planIdx1) ||| inLoopBit
+        let exactBitsField = prev &&& (127 <<< 44)
+        phgNodes.[no + PN_SELW] <- (phgPackSelwDispatch wWord dp rsn meta planIdx1) ||| inLoopBit ||| exactBitsField
 
 let anIsUnconditionalPat (pid: int) (ast: int array) : bool =
     if pid < 0 then false
@@ -1543,6 +1544,14 @@ let rec anFlattenConstPat (pid: int) (src: int array) (tok: int array) (ast: int
                 outDom.[0] <- 2
                 true
             else false
+        elif k = NK_PAT_QUAL then
+            let cnt = outCnt.[0]
+            if cnt >= 0 && cnt < 64 && (outDom.[0] = 0 || outDom.[0] = 1) then
+                outVals.[cnt] <- ast.[o + 5]
+                outCnt.[0] <- cnt + 1
+                outDom.[0] <- 1
+                true
+            else false
         elif k = NK_PAT_OR then
             if anFlattenConstPat ast.[o + 1] src tok ast outVals outCnt outDom (depth + 1) then
                 anFlattenConstPat ast.[o + 2] src tok ast outVals outCnt outDom (depth + 1)
@@ -1559,6 +1568,9 @@ let anTryPureConstInt (nid: int) (src: int array) (tok: int array) (ast: int arr
         if k = NK_INT then
             okOut.[0] <- 1
             parseIntVal src tok ast.[o + 1]
+        elif k = NK_FIELD && ast.[o + 4] = 5 then
+            okOut.[0] <- 1
+            ast.[o + 5]
         elif k = NK_UNARY && ast.[o + 1] = TK_MINUS && ast.[o + 2] >= 0 && ast.[ast.[o + 2] * 8] = NK_INT then
             okOut.[0] <- 1
             -(parseIntVal src tok ast.[ast.[o + 2] * 8 + 1])
@@ -1579,8 +1591,9 @@ let rec anIsPureSelectExpr (nid: int) (ast: int array) (depth: int) : bool =
     else
         let o = nid * 8
         let k = ast.[o]
-        if k = NK_INT || k = NK_BOOL || k = NK_VAR then true
+        if k = NK_INT || k = NK_BOOL || k = NK_VAR || (k = NK_FIELD && ast.[o + 4] = 5) then true
         elif k = NK_UNARY then anIsPureSelectExpr ast.[o + 2] ast (depth + 1)
+        elif k = NK_ENUM_CAST then anIsPureSelectExpr ast.[o + 3] ast (depth + 1)
         elif k = NK_BINOP then
             let op = ast.[o + 1]
             op <> TK_SLASH && op <> TK_MOD && op <> TK_SHL && op <> TK_SHR &&
@@ -1673,7 +1686,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: int array) (ast: int array
             let hasWildTail = anIsUnconditionalPat lastPat ast
             let isOptRes = scrutTy >= TY_OPT_BASE && scrutTy < TY_FN_BASE
             let isDu = scrutTy >= TY_DU_BASE && scrutTy < TY_TUP_BASE
-            let isScalarTag = scrutTy = TY_INT || scrutTy = TY_CHAR || scrutTy = TY_BOOL
+            let isScalarTag = scrutTy = TY_INT || scrutTy = TY_CHAR || scrutTy = TY_BOOL || isEnumTy scrutTy
             let mutable exhaustive = hasWildTail
             let mutable duTotalCases = 0
             if not exhaustive && isOptRes && armCnt = 2 then
@@ -1776,8 +1789,8 @@ let anClassifyMatch (aid: int) (src: int array) (tok: int array) (ast: int array
                     ti <- ti + 1
 
                 let mutable settled = false
-                // 4A. DP_LUT_O1: dense pure integer constant-returning match (armCnt >= 3, span < 256)
-                if allTagArms && allI32 && not hasCtorPayload && hasWildTail && armCnt >= 3 && resTy = TY_INT && hasMinMax && (maxTag - minTag) >= 0 && (maxTag - minTag) < 256 then
+                // 4A. DP_LUT_O1: dense pure integer/enum constant-returning match (armCnt >= 3, span < 256)
+                if allTagArms && allI32 && not hasCtorPayload && hasWildTail && armCnt >= 3 && (resTy = TY_INT || isEnumTy resTy) && hasMinMax && (maxTag - minTag) >= 0 && (maxTag - minTag) < 256 then
                     let okB : int array = Array.zeroCreate 1
                     let armVals : int array = Array.zeroCreate (if armCnt <= 256 then armCnt else 1)
                     let mutable allConstRes = armCnt <= 256
@@ -1863,12 +1876,12 @@ let anClassifyMatch (aid: int) (src: int array) (tok: int array) (ast: int array
 
                 // 4C. DP_BRANCHLESS_SELECT: 2-arm pure non-OR scalar match outside T4 branchless regions
                 if not settled && armCnt = 2 && (st.[ST_T4_FLAGS] &&& 2) = 0 &&
-                   (resTy = TY_INT || resTy = TY_BOOL || resTy = TY_CHAR || resTy = TY_FLOAT) then
+                   (resTy = TY_INT || resTy = TY_BOOL || resTy = TY_CHAR || resTy = TY_FLOAT || isEnumTy resTy || isTagOnlyDuTy sym resTy) then
                     let p0 = ast.[ex.[armStart] * 8 + 1]
                     let b0 = ast.[ex.[armStart] * 8 + 3]
                     let b1 = ast.[ex.[armStart + 1] * 8 + 3]
                     let p0k = ast.[p0 * 8]
-                    let isSimpleConstPat = p0k = NK_PAT_INT || p0k = NK_PAT_BOOL || (p0k = NK_PAT_VAR && ast.[p0 * 8 + 4] >= 1)
+                    let isSimpleConstPat = p0k = NK_PAT_INT || p0k = NK_PAT_BOOL || p0k = NK_PAT_QUAL || (p0k = NK_PAT_VAR && ast.[p0 * 8 + 4] >= 1)
                     if isSimpleConstPat && hasWildTail && ast.[lastPat * 8] = NK_PAT_WILD &&
                        anIsPureSelectExpr b0 ast 0 && anIsPureSelectExpr b1 ast 0 then
                         anStampDispatchPlan phgNodes aid DP_BRANCHLESS_SELECT DPR_NONE meta 0
@@ -2138,6 +2151,7 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
                                 phgNodes.[no + PN_RMIN] <- resB.[1]
                                 phgNodes.[no + PN_RMAX] <- resB.[3]
                                 phgNodes.[no + PN_SELW] <- selectNtuWidth resB.[1] resB.[3]
+                                phgSetExactBits phgNodes (sn + 1) (phgExactBitsRange resB.[1] resB.[3])
                             let vTok = ast.[sn * 8 + 1]
                             if vTok >= 0 then
                                 let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
@@ -2154,13 +2168,17 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
                     let idx = feFind fEnv fMeta ph
                     if idx >= 0 then
                         let feo = idx * FE_STRIDE
-                        if fEnv.[feo + FE_HAS_LO] <> 0 && fEnv.[feo + FE_HAS_HI] <> 0 && fEnv.[feo + FE_LO] <= fEnv.[feo + FE_HI] then
-                            let no = (pn + 1) * PN_STRIDE
-                            if no + PN_SELW < phgNodes.Length then
-                                phgNodes.[no + PN_RVALID] <- 1
-                                phgNodes.[no + PN_RMIN] <- fEnv.[feo + FE_LO]
-                                phgNodes.[no + PN_RMAX] <- fEnv.[feo + FE_HI]
-                                phgNodes.[no + PN_SELW] <- selectNtuWidth fEnv.[feo + FE_LO] fEnv.[feo + FE_HI]
+                        if fEnv.[feo + FE_HAS_LO] <> 0 && fEnv.[feo + FE_HAS_HI] <> 0 then
+                            let pLo = fEnv.[feo + FE_LO]
+                            let pHi = fEnv.[feo + FE_HI]
+                            if pLo <= pHi then
+                                let no = (pn + 1) * PN_STRIDE
+                                if no + PN_SELW < phgNodes.Length then
+                                    phgNodes.[no + PN_RVALID] <- 1
+                                    phgNodes.[no + PN_RMIN] <- pLo
+                                    phgNodes.[no + PN_RMAX] <- pHi
+                                    phgNodes.[no + PN_SELW] <- selectNtuWidth pLo pHi
+                                    phgSetExactBits phgNodes (pn + 1) (phgExactBitsRange pLo pHi)
                 pi2 <- pi2 + 1
         fi <- fi + 1
     if st.[ST_ERR_CNT] = 0 then

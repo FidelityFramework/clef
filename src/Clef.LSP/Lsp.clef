@@ -288,7 +288,7 @@ let rec lspAstTokenRec (ast: int array) (aid: int) (depth: int) : int =
     else
         let o = aid * 8
         let k = ast.[o]
-        if k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_MOD || k = NK_DECL_REQUIRE || k = NK_DECL_PROVE then
+        if k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_ENUM || k = NK_DECL_MOD || k = NK_DECL_REQUIRE || k = NK_DECL_PROVE then
             ast.[o + 1]
         elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
             ast.[o + 1]
@@ -807,7 +807,7 @@ let lspFindAstForTok (ast: int array) (astCnt: int) (hitTok: int) : int =
         let k = ast.[o]
         if k = NK_PARAM || k = NK_LET || k = NK_VAR || k = NK_ASSIGN_VAR || k = NK_FOR || k = NK_PAT_VAR
            || k = NK_PAT_CTOR || k = NK_FORALL || k = NK_PROVE_LET
-           || k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_MOD
+           || k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_ENUM || k = NK_DECL_MOD
            || k = NK_DECL_REQUIRE || k = NK_DECL_PROVE || k = NK_INT || k = NK_STR || k = NK_BOOL
            || k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
             if ast.[o + 1] = hitTok then
@@ -1001,10 +1001,11 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
             let ci = findConst workBuf sym st ns nl
             let ri = findRecByName workBuf sym st ns nl
             let di = findDuByName workBuf sym st ns nl
+            let ei = findEnumByName workBuf sym ns nl
             let dci = findDuCase workBuf sym st ns nl
             let mi = findMod workBuf sym st ns nl
             let isLocalAst =
-                hitAid >= 0 && (hitKind = NK_PARAM || hitKind = NK_LET || hitKind = NK_PROVE_LET || hitKind = NK_ASSIGN_VAR || hitKind = NK_FOR || hitKind = NK_FORALL || hitKind = NK_PAT_VAR || hitKind = NK_FIELD || hitKind = NK_ASSIGN_FIELD || (hitKind = NK_VAR && fi < 0 && ci < 0 && ri < 0 && di < 0 && dci < 0))
+                hitAid >= 0 && (hitKind = NK_PARAM || hitKind = NK_LET || hitKind = NK_PROVE_LET || hitKind = NK_ASSIGN_VAR || hitKind = NK_FOR || hitKind = NK_FORALL || hitKind = NK_PAT_VAR || hitKind = NK_FIELD || hitKind = NK_ASSIGN_FIELD || (hitKind = NK_VAR && fi < 0 && ci < 0 && ri < 0 && di < 0 && ei < 0 && dci < 0))
             let isDotLength =
                 hitTok > 0 && tokKind tok (hitTok - 1) = TK_DOT && bytesEqLit workBuf ns nl "Length"
             let isBuiltinDotCall =
@@ -1163,6 +1164,44 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                     jsonEmitEscaped resp rpos workBuf sym.[cco] sym.[cco + 1]
                     cIdx <- cIdx + 1
                 bufEmitStr resp rpos "\\n```"
+                if di < SYM_DU_FLAGS_CAP && (sym.[SYM_DU_FLAGS_BASE + di] &&& DU_FLAG_TAG_ONLY) <> 0 then
+                    bufEmitStr resp rpos "\\n\\n**Representation:** unboxed scalar tag (0 heap alloc)"
+                elif di < SYM_DU_FLAGS_CAP && (sym.[SYM_DU_FLAGS_BASE + di] &&& DU_FLAG_STRUCT) <> 0 then
+                    bufEmitStr resp rpos "\\n\\n**Representation:** `[<Struct>]` stack-only value DU"
+                lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
+                bufEmitStr resp rpos "\"}"
+                lspEmitHoverRange resp rpos workBuf activeStart ns nl
+            elif ei >= 0 && ei < SYM_ENUM_CAP then
+                let eo = SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE
+                let cStart = sym.[eo + 2]
+                let cCnt = sym.[eo + 3]
+                let minV = sym.[eo + 4]
+                let maxV = sym.[eo + 5]
+                let meta = sym.[eo + 6]
+                let cb = enumMetaCarrierBits meta
+                let eb = enumMetaExactBits meta
+                let isU = enumMetaIsUnsigned meta
+                bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ntype "
+                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitStr resp rpos " ="
+                let mutable cIdx = 0
+                while cIdx < cCnt && cIdx < 12 do
+                    let cco = SYM_ENUM_CASE_BASE + (cStart + cIdx) * SYM_ENUM_CASE_STRIDE
+                    bufEmitStr resp rpos " | "
+                    jsonEmitEscaped resp rpos workBuf sym.[cco] sym.[cco + 1]
+                    bufEmitStr resp rpos " = "
+                    bufEmitInt resp rpos sym.[cco + 3]
+                    cIdx <- cIdx + 1
+                bufEmitStr resp rpos "\\n```\\n\\n**Static Width:** `"
+                bufEmitStr resp rpos (if isU then "u" else "s")
+                bufEmitInt resp rpos eb
+                bufEmitStr resp rpos " -> i"
+                bufEmitInt resp rpos cb
+                bufEmitStr resp rpos "` (range `["
+                bufEmitInt resp rpos minV
+                bufEmitStr resp rpos ".."
+                bufEmitInt resp rpos maxV
+                bufEmitStr resp rpos "]`)"
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 bufEmitStr resp rpos "\"}"
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
@@ -1572,7 +1611,7 @@ let lspHandleSemanticTokens (idRaw: string) (workBuf: int array) (activeStart: i
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (st: int array) (phgNodes: int array) : unit =
+let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) (phgNodes: int array) : unit =
     let resp : int array = Array.zeroCreate 65536
     let rpos : int array = Array.zeroCreate 1
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
@@ -1584,10 +1623,66 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
     while aid < astCnt && rpos.[0] < 60000 do
         let ao = aid * 8
         let k = ast.[ao]
-        if k = NK_PARAM || k = NK_LET then
+        if k = NK_DECL_ENUM then
+            let nt = ast.[ao + 1]
+            let ei = ast.[ao + 4]
+            if nt >= 0 && ei >= 0 && ei < sym.[SYM_ENUM_CNT] && ei < SYM_ENUM_CAP then
+                let ts = tokStart tok nt
+                if ts >= activeStart && ts < activeEnd then
+                    let meta = sym.[SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE + 6]
+                    let cb = enumMetaCarrierBits meta
+                    let eb = enumMetaExactBits meta
+                    let isU = enumMetaIsUnsigned meta
+                    let endOff = ts + tokLen tok nt
+                    let ln = lspLineInFile workBuf activeStart endOff
+                    let col = lspColInFile workBuf activeStart endOff
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"position\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos col
+                    bufEmitStr resp rpos "},\"label\":\"["
+                    bufEmitStr resp rpos (if isU then "u" else "s")
+                    bufEmitInt resp rpos eb
+                    bufEmitStr resp rpos " -> i"
+                    bufEmitInt resp rpos cb
+                    bufEmitStr resp rpos "]\",\"kind\":1,\"paddingLeft\":true}"
+                    emitted <- emitted + 1
+        elif k = NK_DECL_DU then
+            let nt = ast.[ao + 1]
+            let di = ast.[ao + 4]
+            if nt >= 0 && di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.[SYM_DU_FLAGS_BASE + di] &&& DU_FLAG_TAG_ONLY) <> 0 then
+                let ts = tokStart tok nt
+                if ts >= activeStart && ts < activeEnd then
+                    let endOff = ts + tokLen tok nt
+                    let ln = lspLineInFile workBuf activeStart endOff
+                    let col = lspColInFile workBuf activeStart endOff
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"position\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos col
+                    bufEmitStr resp rpos "},\"label\":\"[unboxed tag]\",\"kind\":1,\"paddingLeft\":true}"
+                    emitted <- emitted + 1
+        elif k = NK_PARAM || k = NK_LET then
             let nt = ast.[ao + 1]
             let no = (aid + 1) * PN_STRIDE
-            if nt >= 0 && no + PN_SELW < phgNodes.Length && phgNodes.[no + PN_RVALID] <> 0 then
+            let varTy = if k = NK_LET then ast.[ao + 5] else ast.[ao + 6]
+            if k = NK_LET && nt >= 0 && no + PN_PLC < phgNodes.Length && phgNodes.[no + PN_PLC] = PLC_STACK &&
+               varTy >= TY_DU_BASE && varTy < TY_TUP_BASE && not (isTagOnlyDuTy sym varTy) then
+                let ts = tokStart tok nt
+                if ts >= activeStart && ts < activeEnd then
+                    let endOff = ts + tokLen tok nt
+                    let ln = lspLineInFile workBuf activeStart endOff
+                    let col = lspColInFile workBuf activeStart endOff
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"position\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos col
+                    bufEmitStr resp rpos "},\"label\":\"[stack alloca]\",\"kind\":2,\"paddingLeft\":true}"
+                    emitted <- emitted + 1
+            elif nt >= 0 && no + PN_SELW < phgNodes.Length && phgNodes.[no + PN_RVALID] <> 0 then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
                     let sw = phgNodes.[no + PN_SELW]
@@ -2073,6 +2168,12 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitInt resp rpos phgHdr.[PHG_DP_LOOP_SIMD4]
     bufEmitStr resp rpos ",\"loopsScalar\":"
     bufEmitInt resp rpos phgHdr.[PHG_DP_LOOP_SCALAR]
+    bufEmitStr resp rpos ",\"enumCount\":"
+    bufEmitInt resp rpos phgHdr.[PHG_ENUM_CNT]
+    bufEmitStr resp rpos ",\"tagOnlyDuCount\":"
+    bufEmitInt resp rpos phgHdr.[PHG_TAG_DU_CNT]
+    bufEmitStr resp rpos ",\"stackDuCount\":"
+    bufEmitInt resp rpos phgHdr.[PHG_STACK_DU_CNT]
     bufEmitStr resp rpos ",\"regions\":0,\"continuations\":0},\"nodes\":["
     let dStart = st.[ST_DECL_START]
     let dCnt = st.[ST_DECL_CNT]
@@ -2092,7 +2193,7 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
         elif dk = NK_DECL_LIT then
             nt <- ast.[dn * 8 + 1]
             kStr <- "value"
-        elif dk = NK_DECL_REC || dk = NK_DECL_DU then
+        elif dk = NK_DECL_REC || dk = NK_DECL_DU || dk = NK_DECL_ENUM then
             nt <- ast.[dn * 8 + 1]
             kStr <- "type"
         elif dk = NK_DECL_MOD then
@@ -2134,20 +2235,41 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitStr resp rpos "],\"edges\":[]}}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (phgHdr: int array) (phgNodes: int array) : unit =
-    let nid = jsonGetInt reqBuf reqLen "nodeId"
+let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) : unit =
+    let mutable nid = jsonGetInt reqBuf reqLen "nodeId"
+    if nid < 0 then
+        let targetLine = jsonGetInt reqBuf reqLen "line"
+        let targetChar = jsonGetInt reqBuf reqLen "character"
+        if targetLine >= 0 then
+            let targetOff = lspOffsetInFile workBuf activeStart activeEnd targetLine targetChar
+            let tokCnt = st.[ST_TOK_CNT]
+            let mutable hitTok = -1
+            let mutable ti = 0
+            while ti < tokCnt && hitTok < 0 do
+                let ts = tokStart tok ti
+                let tl = tokLen tok ti
+                if ts >= activeStart && ts < activeEnd && targetOff >= ts && targetOff < ts + tl then
+                    hitTok <- ti
+                ti <- ti + 1
+            if hitTok >= 0 then
+                let hitAid = lspFindAstForTok ast st.[ST_AST_CNT] hitTok
+                if hitAid >= 0 then nid <- hitAid + 1
     let n = phgHdr.[PHG_NODE_CNT]
     let resp : int array = Array.zeroCreate 4096
     let rpos : int array = Array.zeroCreate 1
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
-    if nid < 0 || nid >= n || nid * PN_STRIDE + PN_RMAX >= phgNodes.Length then
+    if nid < 0 || nid >= n || nid * PN_STRIDE + PN_SELW >= phgNodes.Length then
         bufEmitStr resp rpos ",\"result\":null}"
     else
         let no = nid * PN_STRIDE
         let sw = phgNodes.[no + PN_SELW]
         let dp = phgGetDispatchPlan phgNodes nid
         let rsn = phgGetFallbackReason phgNodes nid
+        let eb = phgGetExactBits phgNodes nid
+        let isU = phgIsUnsigned phgNodes nid
+        let esc = phgNodes.[no + PN_ESC]
+        let escName = if esc = ESC_RETURN then "return" elif esc = ESC_GLOBAL then "global" else "local"
         let isVec =
             dp = DP_BITMASK_O1 || dp = DP_SIMD4_EQ || dp = DP_INDEX_SWITCH || dp = DP_LUT_O1 || dp = DP_BRANCHLESS_SELECT || dp = DP_LOOP_SIMD4
         bufEmitStr resp rpos ",\"result\":{\"nodeId\":"
@@ -2156,10 +2278,16 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (p
         bufEmitInt resp rpos phgNodes.[no + PN_KIND]
         bufEmitStr resp rpos ",\"placement\":"
         bufEmitInt resp rpos phgNodes.[no + PN_PLC]
-        bufEmitStr resp rpos ",\"reachable\":"
+        bufEmitStr resp rpos ",\"escape\":\""
+        bufEmitStr resp rpos escName
+        bufEmitStr resp rpos "\",\"reachable\":"
         bufEmitStr resp rpos (if phgNodes.[no + PN_REACH] <> 0 then "true" else "false")
         bufEmitStr resp rpos ",\"widthBits\":"
         bufEmitInt resp rpos (sw &&& 255)
+        bufEmitStr resp rpos ",\"exactBits\":"
+        bufEmitInt resp rpos eb
+        bufEmitStr resp rpos ",\"isUnsigned\":"
+        bufEmitStr resp rpos (if isU then "true" else "false")
         bufEmitStr resp rpos ",\"rangeMin\":"
         bufEmitInt resp rpos phgNodes.[no + PN_RMIN]
         bufEmitStr resp rpos ",\"rangeMax\":"
@@ -2448,7 +2576,7 @@ let cmdLsp () : int =
                 elif meth = "textDocument/inlayHint" then
                     let reqUri = jsonGetString reqBuf clen "uri"
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleInlayHints idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast st phgNodes
+                    lspHandleInlayHints idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgNodes
                 elif meth = "textDocument/codeLens" then
                     let reqUri = jsonGetString reqBuf clen "uri"
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
@@ -2470,7 +2598,10 @@ let cmdLsp () : int =
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
                     lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgEdges
                 elif meth = "clef/nodeDetail" then
-                    lspHandleClefNodeDetail idRaw reqBuf clen phgHdr phgNodes
+                    let reqUri = jsonGetString reqBuf clen "uri"
+                    if reqUri.Length > 0 then
+                        docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                    lspHandleClefNodeDetail idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast st phgHdr phgNodes
                 elif meth = "clef/workspaceStatus" || meth = "clef/workspaceGraph" then
                     if not wsLoaded && (wsRootCnt.[0] > 0 || wsExtraCnt.[0] > 0) then
                         lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters

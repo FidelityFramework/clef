@@ -1,5 +1,6 @@
 module ClefCompiler.TypeChecker
 open ClefCompiler.PhgIrContract
+open ClefCompiler.PhgStore
 open ClefCompiler.Core
 open ClefCompiler.Lexer
 open ClefCompiler.Parser
@@ -97,7 +98,7 @@ let rec tcAstTok (ast: int array) (aid: int) (depth: int) : int =
         let o = aid * 8
         let k = ast.[o]
         match k with
-        | NK_VAR | NK_INT | NK_BOOL | NK_STR | NK_LET | NK_PARAM | NK_ASSIGN_VAR | NK_FOR | NK_FORALL | NK_PROVE_LET | NK_PAT_VAR | NK_PAT_CTOR | NK_TY_NAMED | NK_DECL_FN | NK_DECL_LIT | NK_DECL_REC | NK_DECL_DU | NK_DECL_MOD | NK_DECL_PROVE | NK_DECL_REQUIRE | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_CHECK | NK_INVARIANT | NK_DECREASES ->
+        | NK_VAR | NK_INT | NK_BOOL | NK_STR | NK_LET | NK_PARAM | NK_ASSIGN_VAR | NK_FOR | NK_FORALL | NK_PROVE_LET | NK_PAT_VAR | NK_PAT_CTOR | NK_PAT_QUAL | NK_TY_NAMED | NK_DECL_FN | NK_DECL_LIT | NK_DECL_REC | NK_DECL_DU | NK_DECL_ENUM | NK_ENUM_CAST | NK_DECL_MOD | NK_DECL_PROVE | NK_DECL_REQUIRE | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_CHECK | NK_INVARIANT | NK_DECREASES ->
             ast.[o + 1]
         | NK_FIELD | NK_ASSIGN_FIELD ->
             ast.[o + 2]
@@ -256,6 +257,73 @@ let findDuByName (src: int array) (sym: int array) (st: int array) (ns: int) (nl
                 slot <- (slot + 1) &&& SYM_HASH_DU_MASK
                 probes <- probes + 1
     found
+
+let findEnumByName (src: int array) (sym: int array) (ns: int) (nl: int) : int =
+    ensure fun r -> r >= -1 && r < SYM_ENUM_CAP
+    let cnt = sym.[SYM_ENUM_CNT]
+    let lim = if cnt > SYM_ENUM_CAP then SYM_ENUM_CAP else cnt
+    let mutable i = 0
+    let mutable found = -1
+    while i < lim && found < 0 do
+        invariant (i >= 0 && found >= -1 && found < SYM_ENUM_CAP)
+        let eo = SYM_ENUM_BASE + i * SYM_ENUM_STRIDE
+        if bytesEq src sym.[eo] sym.[eo + 1] src ns nl then found <- i
+        i <- i + 1
+    found
+
+let findEnumInMod (src: int array) (sym: int array) (modId: int) (ns: int) (nl: int) : int =
+    ensure fun r -> r >= -1 && r < SYM_ENUM_CAP
+    let cnt = sym.[SYM_ENUM_CNT]
+    let lim = if cnt > SYM_ENUM_CAP then SYM_ENUM_CAP else cnt
+    let wantTag = modId + 1
+    let mutable i = 0
+    let mutable found = -1
+    while i < lim && found < 0 do
+        invariant (i >= 0 && found >= -1 && found < SYM_ENUM_CAP)
+        let eo = SYM_ENUM_BASE + i * SYM_ENUM_STRIDE
+        let om = (sym.[eo + 6] >>> 17) &&& 4095
+        if om = wantTag && bytesEq src sym.[eo] sym.[eo + 1] src ns nl then found <- i
+        i <- i + 1
+    found
+
+let findEnumCase (src: int array) (sym: int array) (enumId: int) (ns: int) (nl: int) : int =
+    require (enumId >= 0 && enumId < SYM_ENUM_CAP)
+    let eo = SYM_ENUM_BASE + enumId * SYM_ENUM_STRIDE
+    let cStart = sym.[eo + 2]
+    let cCnt = sym.[eo + 3]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cCnt && found < 0 do
+        let co = SYM_ENUM_CASE_BASE + (cStart + i) * SYM_ENUM_CASE_STRIDE
+        if bytesEq src sym.[co] sym.[co + 1] src ns nl then found <- cStart + i
+        i <- i + 1
+    found
+
+/// Compute exact signed/unsigned carrier envelope `[lo, hi]` for an enum `enumId` into `outB.[0..1]`.
+let enumCarrierEnvelope (sym: int array) (enumId: int) (outB: int array) : unit =
+    require (enumId >= 0 && enumId < SYM_ENUM_CAP && outB.Length >= 2)
+    let meta = sym.[SYM_ENUM_BASE + enumId * SYM_ENUM_STRIDE + 6]
+    let cb = enumMetaCarrierBits meta
+    let isU = enumMetaIsUnsigned meta
+    if isU then
+        outB.[0] <- 0
+        if cb <= 8 then outB.[1] <- 255
+        elif cb <= 16 then outB.[1] <- 65535
+        elif cb <= 32 then outB.[1] <- 4294967295
+        else outB.[1] <- 9223372036854775807
+    else
+        if cb <= 8 then
+            outB.[0] <- -128
+            outB.[1] <- 127
+        elif cb <= 16 then
+            outB.[0] <- -32768
+            outB.[1] <- 32767
+        elif cb <= 32 then
+            outB.[0] <- -2147483648
+            outB.[1] <- 2147483647
+        else
+            outB.[0] <- -9223372036854775808
+            outB.[1] <- 9223372036854775807
 
 let insertDuCaseHash (src: int array) (sym: int array) (ci: int) (ns: int) (nl: int) : unit =
     let mutable slot = (hashSlice src ns nl 11) &&& SYM_HASH_CASE_MASK
@@ -910,8 +978,12 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         if di >= 0 then
                             TY_DU_BASE + di
                         else
-                            recordTypeDiag (tokStart tok nt) (tokLen tok nt) DIAG_UNDEF_TYPE sym st
-                            TY_INT
+                            let ei = findEnumByName src sym (tokStart tok nt) (tokLen tok nt)
+                            if ei >= 0 then
+                                TY_ENUM_BASE + ei
+                            else
+                                recordTypeDiag (tokStart tok nt) (tokLen tok nt) DIAG_UNDEF_TYPE sym st
+                                TY_INT
         elif k = NK_TY_ARR then
             let inner = resolveTypeNodeRec 0 ast.[o + 1] 0 0 0 0 src tok ast ex sym st
             internArrType sym inner
@@ -1092,6 +1164,9 @@ let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int arra
                 else
                     st.[ST_CONST_EVAL_OK] <- 0
                     0
+        elif k = NK_FIELD && ast.[o + 4] = 5 then
+            st.[ST_CONST_EVAL_OK] <- 1
+            ast.[o + 5]
         elif k = NK_UNARY then
             let op = ast.[o + 1]
             let v = evalConstInt ast.[o + 2] src tok ast sym st
@@ -1499,6 +1574,8 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
                     bad <- true
                 i <- i + 1
             bad
+        elif k = NK_ENUM_CAST then
+            tcExprIsImpure ast.[o + 3] rootFi src tok ast ex sym st (depth + 1) budget
         elif k = NK_RECORD then
             if tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget then true
             else
@@ -1642,6 +1719,27 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: int array)
                     else
                         ast.[o + 4] <- 0
                         pushLocal sym st (tokStart tok nt) (tokLen tok nt) scrutTy 0
+        elif k = NK_PAT_QUAL then
+            let qualT = ast.[o + 1]
+            let memT = ast.[o + 2]
+            let modT = ast.[o + 3]
+            let mutable ei = -1
+            if modT >= 0 then
+                let mId = findMod src sym st (tokStart tok modT) (tokLen tok modT)
+                if mId >= 0 then ei <- findEnumInMod src sym mId (tokStart tok qualT) (tokLen tok qualT)
+            if ei < 0 then
+                ei <- findEnumByName src sym (tokStart tok qualT) (tokLen tok qualT)
+            if ei >= 0 && (scrutTy = TY_UNKNOWN || scrutTy = TY_ENUM_BASE + ei) then
+                let eci = findEnumCase src sym ei (tokStart tok memT) (tokLen tok memT)
+                if eci >= 0 then
+                    ast.[o + 4] <- 1
+                    ast.[o + 5] <- sym.[SYM_ENUM_CASE_BASE + eci * SYM_ENUM_CASE_STRIDE + 3]
+                    ast.[o + 6] <- TY_ENUM_BASE + ei
+                    ast.[o + 7] <- ei
+                else
+                    recordTypeDiag (tokStart tok memT) (tokLen tok memT) DIAG_BAD_PATTERN sym st
+            else
+                recordTypeDiag (tokStart tok qualT) (tokLen tok qualT) DIAG_BAD_PATTERN sym st
         elif k = NK_PAT_TUP then
             let pStart = ast.[o + 1]
             let pCnt = ast.[o + 2]
@@ -1947,6 +2045,8 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
         elif k = NK_ASSIGN_FIELD then
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_ENUM_CAST then
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
         elif k = NK_RECORD then
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             let fStart = ast.[o + 1]
@@ -2103,6 +2203,8 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
                     ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
                     i <- i + 1
                 ast.[no + 2] <- newS
+        elif k = NK_ENUM_CAST then
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
         elif k = NK_RECORD then
             ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
             let oldS = ast.[o + 2]
@@ -2396,6 +2498,39 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 ast.[o + 5] <- fi
                                 ty <- getFnTypeTag fi ast ex sym st
                             handled <- true
+                    if not handled then
+                        let ei = findEnumByName src sym mns mnl
+                        if ei >= 0 then
+                            let eci = findEnumCase src sym ei (tokStart tok fTok) (tokLen tok fTok)
+                            if eci >= 0 then
+                                ast.[o + 4] <- 5
+                                ast.[o + 5] <- sym.[SYM_ENUM_CASE_BASE + eci * SYM_ENUM_CASE_STRIDE + 3]
+                                ast.[o + 7] <- ei
+                                ty <- TY_ENUM_BASE + ei
+                                handled <- true
+                            else
+                                reportOblDiagAt "CCS0039 [UndefinedIdent]: enum does not define requested member" (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
+                                ty <- TY_ENUM_BASE + ei
+                                handled <- true
+            elif ast.[lhsN * 8] = NK_FIELD && ast.[lhsN * 8 + 1] >= 0 && ast.[ast.[lhsN * 8 + 1] * 8] = NK_VAR then
+                // Module-qualified enum member: `Mod.EnumType.Case`
+                let modTok = ast.[ast.[lhsN * 8 + 1] * 8 + 1]
+                let enumTok = ast.[lhsN * 8 + 2]
+                let mId = findMod src sym st (tokStart tok modTok) (tokLen tok modTok)
+                if mId >= 0 then
+                    let ei = findEnumInMod src sym mId (tokStart tok enumTok) (tokLen tok enumTok)
+                    if ei >= 0 then
+                        let eci = findEnumCase src sym ei (tokStart tok fTok) (tokLen tok fTok)
+                        if eci >= 0 then
+                            ast.[o + 4] <- 5
+                            ast.[o + 5] <- sym.[SYM_ENUM_CASE_BASE + eci * SYM_ENUM_CASE_STRIDE + 3]
+                            ast.[o + 7] <- ei
+                            ty <- TY_ENUM_BASE + ei
+                            handled <- true
+                        else
+                            reportOblDiagAt "CCS0039 [UndefinedIdent]: enum does not define requested member" (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
+                            ty <- TY_ENUM_BASE + ei
+                            handled <- true
             if not handled then
                 let lhsTy = checkExpr lhsN TY_UNKNOWN src tok ast ex sym strBuf st
                 if lhsTy >= TY_REC_BASE && lhsTy < TY_DU_BASE then
@@ -2428,6 +2563,26 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     else
                         reportOblDiagAt "CCS0039 [UndefinedIdent]: dot-access target is not a record" (tokStart tok fTok) (tokLen tok fTok) DIAG_NOT_RECORD sym st
                         ty <- TY_INT
+        elif k = NK_ENUM_CAST then
+            let kwT = ast.[o + 1]
+            let tyNode = ast.[o + 2]
+            let argN = ast.[o + 3]
+            let targetTy = resolveTypeNode tyNode src tok ast ex sym st
+            let _ = checkExpr argN TY_INT src tok ast ex sym strBuf st
+            if isEnumTy targetTy then
+                let ei = targetTy - TY_ENUM_BASE
+                ast.[o + 4] <- ei
+                ty <- targetTy
+                if ei >= 0 && ei < SYM_ENUM_CAP then
+                    let cv = evalConstInt argN src tok ast sym st
+                    if st.[ST_CONST_EVAL_OK] <> 0 then
+                        let envB : int array = [| 0; 0 |]
+                        enumCarrierEnvelope sym ei envB
+                        if cv < envB.[0] || cv > envB.[1] then
+                            reportOblDiagAt "CCS8012 [RangeOverflow]: enum<E>(n) constant outside enum carrier range" (tokStart tok kwT) (tokLen tok kwT) DIAG_RANGE_OVERFLOW sym st
+            else
+                reportOblDiagAt "CCS0001 [TypeMismatch]: enum<E>(x) target must be an enum type" (tokStart tok kwT) (tokLen tok kwT) DIAG_TYPE_MISMATCH sym st
+                ty <- TY_INT
         elif k = NK_RECORD then
             let baseN = ast.[o + 1]
             let fStart = ast.[o + 2]
@@ -3045,7 +3200,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         while i < argCnt do
                             let _ = checkExpr ex.[argStart + i] TY_UNKNOWN src tok ast ex sym strBuf st
                             i <- i + 1
-                        if castKind = CK_CAST_INT || castKind = CK_SIGN then ty <- TY_INT
+                        if castKind = CK_CAST_INT then
+                            ty <- TY_INT
+                            if argCnt = 1 then
+                                let a0N = ex.[argStart]
+                                let a0Ty = ast.[a0N * 8 + 6]
+                                if a0Ty = TY_INT || a0Ty = TY_CHAR || isEnumTy a0Ty then ast.[o + 5] <- a0N
+                                else ast.[o + 5] <- -1
+                            else ast.[o + 5] <- -1
+                        elif castKind = CK_SIGN then ty <- TY_INT
                         elif castKind = CK_ABS then
                             let a0Ty = if argCnt >= 1 then ast.[ex.[argStart] * 8 + 6] else TY_INT
                             if a0Ty = TY_BOOL then
@@ -3449,7 +3612,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             elif elemTy = TY_INT || elemTy = TY_UNKNOWN then
                 ty <- if isAnyArrTy expectedTy then expectedTy else TY_INT_ARR
             else
-                noteBoxNeed elemTy st
+                if not (isEnumTy elemTy) && not (isTagOnlyDuTy sym elemTy) then
+                    noteBoxNeed elemTy st
                 ty <- internArrType sym elemTy
         elif k = NK_ASSIGN_FIELD then
             let recN = ast.[o + 1]
@@ -3637,6 +3801,7 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
             else
                 let nt = ast.[o + 1]
                 let cCnt = ast.[o + 3]
+                let isStructDu = (ast.[o + 4] &&& 1) <> 0
                 let di = st.[ST_DU_CNT]
                 st.[ST_DU_CNT] <- di + 1
                 let caseStart = st.[ST_DU_CASE_CNT]
@@ -3650,8 +3815,30 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 sym.[doo + 3] <- cCnt
                 sym.[doo + 4] <- 1
                 sym.[doo + 5] <- ownerModId
+                if di >= 0 && di < SYM_DU_FLAGS_CAP then
+                    sym.[SYM_DU_FLAGS_BASE + di] <- if isStructDu then DU_FLAG_STRUCT else 0
                 insertDuHash src sym di dNs dNl
                 ast.[o + 4] <- di
+        elif dk = NK_DECL_ENUM then
+            let nt = ast.[o + 1]
+            let cCnt = ast.[o + 3]
+            let ei = sym.[SYM_ENUM_CNT]
+            if ei >= 0 && ei < SYM_ENUM_CAP then
+                sym.[SYM_ENUM_CNT] <- ei + 1
+                let caseStart = sym.[SYM_ENUM_CASE_CNT]
+                sym.[SYM_ENUM_CASE_CNT] <- caseStart + cCnt
+                let eo = SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE
+                sym.[eo] <- tokStart tok nt
+                sym.[eo + 1] <- tokLen tok nt
+                sym.[eo + 2] <- caseStart
+                sym.[eo + 3] <- cCnt
+                sym.[eo + 4] <- 0
+                sym.[eo + 5] <- 0
+                let omTag = if ownerModId >= 0 && ownerModId < 4095 then ownerModId + 1 else 0
+                sym.[eo + 6] <- packEnumMeta 8 1 1 0 omTag
+                sym.[eo + 7] <- dn
+                ast.[o + 4] <- ei
+                ast.[o + 6] <- TY_ENUM_BASE + ei
         i <- i + 1
 
 let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
@@ -3685,12 +3872,14 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: int array
             let di = ast.[o + 4]
             let caseStart = sym.[SYM_DU_BASE + di * 6 + 2]
             let mutable maxPay = 1
+            let mutable anyPayload = false
             let mutable ci = 0
             while ci < cCnt do
                 let cn = ex.[cExStart + ci]
                 let cTok = ast.[cn * 8 + 1]
                 let pExStart = ast.[cn * 8 + 2]
                 let pCnt = ast.[cn * 8 + 3]
+                if pCnt > 0 then anyPayload <- true
                 if pCnt > maxPay then maxPay <- pCnt
                 let p0 = if pCnt >= 1 then resolveTypeNode ex.[pExStart] src tok ast ex sym st else TY_UNKNOWN
                 let p1 = if pCnt >= 2 then resolveTypeNode ex.[pExStart + 1] src tok ast ex sym st else TY_UNKNOWN
@@ -3712,6 +3901,55 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: int array
                 insertDuCaseHash src sym (caseStart + ci) cNs cNl
                 ci <- ci + 1
             sym.[SYM_DU_BASE + di * 6 + 4] <- maxPay
+            if not anyPayload && cCnt > 0 && di >= 0 && di < SYM_DU_FLAGS_CAP then
+                sym.[SYM_DU_FLAGS_BASE + di] <- sym.[SYM_DU_FLAGS_BASE + di] ||| DU_FLAG_TAG_ONLY
+        elif dk = NK_DECL_ENUM && ast.[o + 4] >= 0 && ast.[o + 4] < SYM_ENUM_CAP then
+            let ei = ast.[o + 4]
+            let eo = SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE
+            let cExStart = ast.[o + 2]
+            let cCnt = ast.[o + 3]
+            let caseStart = sym.[eo + 2]
+            let omTag = (sym.[eo + 6] >>> 17) &&& 4095
+            let mutable minV = 0
+            let mutable maxV = 0
+            let mutable hasV = false
+            let mutable isChar = 0
+            let mutable ci = 0
+            while ci < cCnt do
+                invariant (0 <= isChar && isChar <= 1)
+                let cn = ex.[cExStart + ci]
+                let cTok = ast.[cn * 8 + 1]
+                let vExpr = ast.[cn * 8 + 2]
+                let mutable cv = 0
+                if vExpr >= 0 && ast.[vExpr * 8] = NK_INT && tokKind tok ast.[vExpr * 8 + 1] = TK_CHAR then
+                    isChar <- 1
+                    cv <- parseIntVal src tok ast.[vExpr * 8 + 1]
+                else
+                    cv <- evalConstInt vExpr src tok ast sym st
+                if not hasV then
+                    minV <- cv
+                    maxV <- cv
+                    hasV <- true
+                else
+                    if cv < minV then minV <- cv
+                    if cv > maxV then maxV <- cv
+                if caseStart + ci < SYM_ENUM_CASE_CAP then
+                    let co = SYM_ENUM_CASE_BASE + (caseStart + ci) * SYM_ENUM_CASE_STRIDE
+                    sym.[co] <- tokStart tok cTok
+                    sym.[co + 1] <- tokLen tok cTok
+                    sym.[co + 2] <- ei
+                    sym.[co + 3] <- cv
+                ci <- ci + 1
+            let loV = minV
+            let hiV = if maxV < loV then loV else maxV
+            let mutable eb = 1
+            if loV <= hiV then
+                eb <- phgExactBitsRange loV hiV
+            let cb = phgNativeCarrierBits eb
+            let isU = if loV >= 0 then 1 else 0
+            sym.[eo + 4] <- loV
+            sym.[eo + 5] <- hiV
+            sym.[eo + 6] <- packEnumMeta cb isU eb isChar omTag
         i <- i + 1
 
 let sigHasElem (sigIdx: int) (wantKind: int) (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : bool =
@@ -3843,6 +4081,8 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
     sym.[SYM_MONO_TYPE_CNT] <- 0
     sym.[SYM_TSUB_CNT] <- 0
     sym.[SYM_MONO_FN_CNT] <- 0
+    sym.[SYM_ENUM_CNT] <- 0
+    sym.[SYM_ENUM_CASE_CNT] <- 0
     sym.[SYM_TC_FLAGS] <- 0
     sym.[SYM_TC_FLAGS + 1] <- 0
     sym.[SYM_TC_FLAGS + 2] <- TY_INT
@@ -3963,9 +4203,11 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
                     elif ek = 2 || ek = 3 then
                         let ri = findRecByName src sym st ens enl
                         let di = findDuByName src sym st ens enl
+                        let ei = findEnumInMod src sym m1 ens enl
                         let hasRec = ri >= 0 && sym.[SYM_REC_BASE + ri * 6 + 4] = m1
                         let hasDu = di >= 0 && sym.[SYM_DU_BASE + di * 6 + 5] = m1
-                        if not hasRec && not hasDu then
+                        let hasEnum = ei >= 0
+                        if not hasRec && not hasDu && not hasEnum then
                             reportOblDiagAt "CCS8460 [SignatureConformance]: module missing required type from signature" ens enl DIAG_SIG_CONFORM sym st
                     elif ek = 4 then
                         let fi = findFnInMod src sym st m1 ens enl
