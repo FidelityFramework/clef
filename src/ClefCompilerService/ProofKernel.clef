@@ -48,6 +48,13 @@ let pkHashAppendSlice (baseH: int) (src: int array) (off: int) (len: int) : int 
         i <- i + 1
     if h = 0 then 1 else h
 
+/// Deterministic collision-free Skolem hash for a quantifier or formal parameter AST node `nid`.
+let pkSkolemHash (nid: int) (vTok: int) (src: int array) (tok: int array) : int =
+    require (nid >= 0)
+    ensure fun r -> r <> 0
+    let baseH = if vTok >= 0 then pkHashSlice src (tokStart tok vTok) (tokLen tok vTok) else 1469598103934665603
+    pkHashAppendLit (pkHashStep baseH (nid + 1)) "#sk"
+
 /// Canonical FNV-1a key hash for a variable, field, or `.Length` with formal-to-actual substitution.
 let rec pkKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0)
@@ -55,7 +62,9 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
     else
         let o = nid * 8
         let k = ast.[o]
-        if k = NK_VAR then
+        if k = NK_FORALL || k = NK_PARAM then
+            pkSkolemHash nid ast.[o + 1] src tok
+        elif k = NK_VAR then
             let nt = ast.[o + 1]
             let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
             let mutable found = -1
@@ -425,12 +434,37 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
                             meta.[0] <- 0
                     else
                         pkAddTerm vHash vCoeff meta vh scale
-        elif k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME || k = NK_INDEX then
+        elif k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME || k = NK_INDEX || k = NK_FORALL || k = NK_PARAM then
             let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
             if kh <> 0 then pkAddTerm vHash vCoeff meta kh scale
             else meta.[0] <- 0
         else
             meta.[0] <- 0
+
+/// Exact algebraic equality comparison of `lhsN` (under `lSubP`/`lSubA`) vs `rhsN` (under `rSubP`/`rSubA`) over Z.
+/// Used for capture-avoiding alpha-equivalent functional extensionality (`fun x y -> ...` vs `fun y x -> ...`).
+let pkCompareLinearSubst2 (lhsN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: int) (rhsN: int) (rSubP: int array) (rSubA: int array) (rSubCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
+    require (lSubCnt >= 0 && rSubCnt >= 0 && defCnt >= 0)
+    ensure fun r -> r = PK_UNSETTLED || r = PK_PROVED || r = PK_REFUTED
+    let vHash : int array = Array.zeroCreate PK_MAX_TERMS
+    let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
+    let meta : int array = Array.zeroCreate 4
+    meta.[0] <- 1
+    meta.[1] <- 0
+    meta.[2] <- 0
+    pkAccumLinear lhsN 1 src tok ast ex sym st lSubP lSubA lSubCnt defHash defNode defCnt vHash vCoeff meta 2 0
+    pkAccumLinear rhsN (-1) src tok ast ex sym st rSubP rSubA rSubCnt defHash defNode defCnt vHash vCoeff meta 2 0
+    if meta.[0] = 0 then
+        PK_UNSETTLED
+    else
+        let mutable anyVar = false
+        let mutable i = 0
+        while i < meta.[2] do
+            if vCoeff.[i] <> 0 then anyVar <- true
+            i <- i + 1
+        if anyVar then PK_UNSETTLED
+        elif meta.[1] = 0 then PK_PROVED
+        else PK_REFUTED
 
 /// Exact algebraic comparison of `lhsN <op> rhsN` over Z via linear normal form cancellation + fuel-bounded unfolding.
 /// Returns `PK_PROVED` iff valid for all Z, `PK_REFUTED` iff unsatisfiable for all Z, else `PK_UNSETTLED`.
@@ -3504,6 +3538,11 @@ let rec egInternExpr (nid: int) (eg: int array) (src: int array) (tok: int array
             egInternRaw eg EGK_INT v 0 (-1) (-1) (-1) (-1) astTag
         elif k = NK_BOOL then
             egInternRaw eg EGK_BOOL ast.[o + 1] 0 (-1) (-1) (-1) (-1) astTag
+        elif k = NK_FORALL || k = NK_PARAM then
+            egInternRaw eg EGK_VAR (pkSkolemHash nid ast.[o + 1] src tok) 0 (-1) (-1) (-1) (-1) astTag
+        elif k = NK_LAMBDA then
+            let lh = pkHashAppendLit (pkHashStep 1469598103934665603 (nid + 1)) "#lam"
+            egInternRaw eg EGK_VAR lh 0 (-1) (-1) (-1) (-1) astTag
         elif k = NK_VAR then
             let vk = ast.[o + 4]
             if vk = 4 then
@@ -3843,6 +3882,11 @@ let rec egInternExpr (nid: int) (eg: int array) (src: int array) (tok: int array
                                     let ufId = egInternExpr bodyN eg src tok ast ex sym st calH calEg pCnt (fuel - 1) (depth + 1)
                                     if ufId >= 0 then egUnion eg appId ufId
                     appId
+            elif (ck = CK_ARR_MAP || ck = CK_LIST_MAP || ck = CK_ARR_FILTER || ck = CK_LIST_FILTER || ck = CK_ARR_EXISTS || ck = CK_LIST_EXISTS) && aCnt = 2 then
+                let n0 = egInternExpr ex.[aStart] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+                let n1 = egInternExpr ex.[aStart + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
+                if n0 < 0 || n1 < 0 then -1
+                else egInternRaw eg EGK_APP (1000000 + ck) 2 n0 n1 (-1) (-1) astTag
             elif ck = CK_FN_INDIRECT && aCnt <= 3 then
                 let cId = egInternExpr ast.[o + 1] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1)
                 let n0 = if aCnt >= 1 then egInternExpr ex.[aStart] eg src tok ast ex sym st subH subEg subCnt fuel (depth + 1) else -1

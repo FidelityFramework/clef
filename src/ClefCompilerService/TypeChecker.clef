@@ -1421,10 +1421,12 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
         elif tokEqLit src tok memT "init" then CK_ARR_INIT
         elif tokEqLit src tok memT "map" then CK_ARR_MAP
         elif tokEqLit src tok memT "filter" then CK_ARR_FILTER
+        elif tokEqLit src tok memT "exists" then CK_ARR_EXISTS
         else -1
     elif tokEqLit src tok modT "List" then
         if tokEqLit src tok memT "map" then CK_LIST_MAP
         elif tokEqLit src tok memT "filter" then CK_LIST_FILTER
+        elif tokEqLit src tok memT "exists" then CK_LIST_EXISTS
         else -1
     elif tokEqLit src tok modT "Console" then
         if tokEqLit src tok memT "writeln" then CK_CON_WRITELN
@@ -1475,6 +1477,7 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
     elif tokEqLit src tok modT "Proof" then
         if tokEqLit src tok memT "equals" then CK_PROOF_EQUALS
         elif tokEqLit src tok memT "atMost" then CK_PROOF_ATMOST
+        elif tokEqLit src tok memT "equalsPointwise" then CK_PROOF_EQUALS_POINTWISE
         else -1
     elif tokEqLit src tok modT "Trace" then
         if tokEqLit src tok memT "of" then CK_TRACE_OF
@@ -2938,7 +2941,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     ast.[o + 4] <- bi
                     let prevTraceTgt = sym.[SYM_TC_FLAGS + 1]
                     if bi = CK_TRACE_OF || bi = CK_DIST_OF then sym.[SYM_TC_FLAGS + 1] <- 1
-                    let isCollHof = bi = CK_ARR_INIT || bi = CK_ARR_MAP || bi = CK_ARR_FILTER || bi = CK_LIST_MAP || bi = CK_LIST_FILTER
+                    let isCollHof = bi = CK_ARR_INIT || bi = CK_ARR_MAP || bi = CK_ARR_FILTER || bi = CK_ARR_EXISTS || bi = CK_LIST_MAP || bi = CK_LIST_FILTER || bi = CK_LIST_EXISTS || bi = CK_PROOF_EQUALS_POINTWISE
                     if not isCollHof then
                         let mutable i = 0
                         while i < argCnt do
@@ -2999,7 +3002,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         noteBoxNeed elemTy st
                         if elemTy = TY_STR then st.[ST_USE_BOX_REF] <- 1
                         ty <- internArrType sym elemTy
-                    elif bi = CK_ARR_FILTER then
+                    elif bi = CK_ARR_FILTER || bi = CK_ARR_EXISTS then
                         let xsTy = if argCnt >= 2 then checkExpr ex.[argStart + 1] TY_UNKNOWN src tok ast ex sym strBuf st else TY_INT_ARR
                         let elemTy = if isAnyArrTy xsTy then arrElemTy xsTy sym else TY_INT
                         if argCnt >= 1 then
@@ -3010,7 +3013,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 sym.[SYM_FNSIG_BASE + (pTy - TY_FN_BASE) * 8 + 2] <- 1
                         noteBoxNeed elemTy st
                         if xsTy = TY_STR_ARR then st.[ST_USE_BOX_REF] <- 1
-                        ty <- xsTy
+                        ty <- if bi = CK_ARR_EXISTS then TY_BOOL else xsTy
                     elif bi = CK_ARR_MAP then
                         let xsTy = if argCnt >= 2 then checkExpr ex.[argStart + 1] TY_UNKNOWN src tok ast ex sym strBuf st else TY_INT_ARR
                         let inElemTy = if isAnyArrTy xsTy then arrElemTy xsTy sym else TY_INT
@@ -3028,7 +3031,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         noteBoxNeed outElemTy st
                         if outElemTy = TY_STR then st.[ST_USE_BOX_REF] <- 1
                         ty <- internArrType sym outElemTy
-                    elif bi = CK_LIST_FILTER then
+                    elif bi = CK_LIST_FILTER || bi = CK_LIST_EXISTS then
                         let xsTy = if argCnt >= 2 then checkExpr ex.[argStart + 1] TY_UNKNOWN src tok ast ex sym strBuf st else TY_INT
                         let lay : int array = Array.zeroCreate 4
                         lay.[0] <- -1
@@ -3043,7 +3046,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         noteBoxNeed elemTy st
                         noteBoxNeed xsTy st
                         ast.[o + 5] <- xsTy
-                        ty <- xsTy
+                        ty <- if bi = CK_LIST_EXISTS then TY_BOOL else xsTy
                     elif bi = CK_LIST_MAP then
                         let xsTy = if argCnt >= 2 then checkExpr ex.[argStart + 1] TY_UNKNOWN src tok ast ex sym strBuf st else TY_INT
                         let lay : int array = Array.zeroCreate 4
@@ -3145,6 +3148,25 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             reportOblDiagAt "CCS8485 [ErasedContractUsedAtRuntime]: Proof combinator cannot be called in runtime code" (tokStart tok memT) (tokLen tok memT) DIAG_CONTRACT_RUNTIME sym st
                         if argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
                         else ty <- TY_INT
+                    elif bi = CK_PROOF_EQUALS_POINTWISE then
+                        if st.[ST_IN_CONTRACT] <> 1 then
+                            reportOblDiagAt "CCS8485 [ErasedContractUsedAtRuntime]: Proof.equalsPointwise cannot be called in runtime code" (tokStart tok memT) (tokLen tok memT) DIAG_CONTRACT_RUNTIME sym st
+                        let gTy = if argCnt >= 1 then checkExpr ex.[argStart] TY_UNKNOWN src tok ast ex sym strBuf st else TY_INT
+                        let fTy = if argCnt >= 3 then checkExpr ex.[argStart + 2] gTy src tok ast ex sym strBuf st else gTy
+                        if argCnt >= 2 then
+                            let sigTy = if gTy >= TY_FN_BASE && gTy < TY_TVAR_BASE then gTy else fTy
+                            let lamHint =
+                                if sigTy >= TY_FN_BASE && sigTy < TY_TVAR_BASE then
+                                    let so = SYM_FNSIG_BASE + (sigTy - TY_FN_BASE) * 8
+                                    internFnSig sym st sym.[so] TY_UNKNOWN sym.[so + 3] sym.[so + 4] sym.[so + 5] sym.[so + 6]
+                                else TY_UNKNOWN
+                            let _ = checkExpr ex.[argStart + 1] lamHint src tok ast ex sym strBuf st
+                            ()
+                        let mutable ei = 3
+                        while ei < argCnt do
+                            let _ = checkExpr ex.[argStart + ei] TY_UNKNOWN src tok ast ex sym strBuf st
+                            ei <- ei + 1
+                        ty <- gTy
                     elif (bi >= CK_TRACE_OF && bi <= CK_DIST_DIVERGENCE) || bi = CK_DIST_COMPOSE then
                         if st.[ST_IN_CONTRACT] <> 1 then
                             reportOblDiagAt "CCS8485 [ErasedContractUsedAtRuntime]: Trace/Distribution combinator is erased and cannot be called in runtime code" (tokStart tok memT) (tokLen tok memT) DIAG_CONTRACT_RUNTIME sym st

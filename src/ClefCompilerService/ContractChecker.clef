@@ -424,7 +424,9 @@ let rec ccKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
     else
         let o = nid * 8
         let k = ast.[o]
-        if k = NK_VAR then
+        if k = NK_FORALL || k = NK_PARAM then
+            pkSkolemHash nid ast.[o + 1] src tok
+        elif k = NK_VAR then
             let nt = ast.[o + 1]
             let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
             let mutable found = -1
@@ -2873,7 +2875,7 @@ let rec ccEvalArith (nid: int) (src: int array) (tok: int array) (ast: int array
                 outB.[2] <- 1
                 outB.[3] <- bv
                 outB.[4] <- if bv <> 0 then 1 else 0
-        elif k = NK_VAR || k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME || k = NK_INDEX || (k = NK_CALL && ast.[o + 4] = CK_CONTRACT_OLD && ast.[o + 5] >= 0) then
+        elif k = NK_VAR || k = NK_FIELD || k = NK_LENGTH || k = NK_QNAME || k = NK_INDEX || k = NK_FORALL || k = NK_PARAM || (k = NK_CALL && ast.[o + 4] = CK_CONTRACT_OLD && ast.[o + 5] >= 0) then
             // Handle substituted expression directly when `nid` is a formal param mapped to a complex arg expr
             let mutable didSubstExpr = false
             if k = NK_VAR && subCnt > 0 then
@@ -3172,7 +3174,7 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: int array) (ast: int array
                 outB.[2] <- iB.[0]
                 outB.[3] <- -iB.[1]
             outB.[4] <- iB.[4]
-        elif k = NK_VAR || k = NK_FIELD || k = NK_INDEX then
+        elif k = NK_VAR || k = NK_FIELD || k = NK_INDEX || k = NK_FORALL || k = NK_PARAM then
             let mutable didSubstExpr = false
             if k = NK_VAR && subCnt > 0 then
                 let nt = ast.[o + 1]
@@ -3936,6 +3938,116 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                         let arrH = if idxN >= 0 then ccKeyHash ast.[idxN * 8 + 1] src tok ast subParamH subArgNode subCnt 0 else 0
                         if arrH <> 0 then
                             feAddQFactBnd fEnv relEnv fMeta 0 vh arrH domN hiN predN subParamH subArgNode subCnt loK loV loO hiK hiV hiO 0
+        elif k = NK_FORALL && not truth then
+            // Wave 2 (T1-B): Skolem bounded existential elimination for `not (for i in lo..hi -> P)` and `not (for x in xs -> P)`!
+            let vTok = ast.[o + 1]
+            let domN = ast.[o + 2]
+            let hiN = ast.[o + 3]
+            let predN = ast.[o + 4]
+            if vTok >= 0 && predN >= 0 then
+                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                let skH = pkSkolemHash nid vTok src tok
+                let nSubP : int array = Array.zeroCreate 8
+                let nSubA : int array = Array.zeroCreate 8
+                let mutable nSc = 0
+                let mutable replaced = false
+                let mutable si = 0
+                while si < subCnt && si < 8 do
+                    invariant (0 <= si && si <= 8 && 0 <= nSc && nSc <= si)
+                    decreases (8 - si)
+                    nSubP.[nSc] <- subParamH.[si]
+                    if subParamH.[si] = vh then
+                        nSubA.[nSc] <- nid
+                        replaced <- true
+                    else
+                        nSubA.[nSc] <- subArgNode.[si]
+                    nSc <- nSc + 1
+                    si <- si + 1
+                if not replaced && nSc < 8 then
+                    nSubP.[nSc] <- vh
+                    nSubA.[nSc] <- nid
+                    nSc <- nSc + 1
+                if hiN >= 0 then
+                    let loB : int array = Array.zeroCreate 8
+                    let hiB : int array = Array.zeroCreate 8
+                    ccEvalArith domN src tok ast fEnv fMeta subParamH subArgNode subCnt loB 0
+                    ccEvalArith hiN src tok ast fEnv fMeta subParamH subArgNode subCnt hiB 0
+                    let isEmpty =
+                        (loB.[0] <> 0 && hiB.[2] <> 0 && loB.[1] > hiB.[3]) ||
+                        (loB.[5] <> 0 && hiB.[5] <> 0 && ((loB.[5] = hiB.[5] && loB.[6] > hiB.[6]) || feCheckRelLe relEnv fMeta hiB.[5] loB.[5] (loB.[6] - hiB.[6] - 1)))
+                    if isEmpty then
+                        relEnv.[EG_CONTRADICTION] <- 1
+                    else
+                        if loB.[0] <> 0 then feAddLo fEnv fMeta skH loB.[1]
+                        if hiB.[2] <> 0 then feAddHi fEnv fMeta skH hiB.[3]
+                        if loB.[5] <> 0 && pkAbs loB.[6] <= PK_SAFE_SUM then feAddRelLe relEnv fMeta loB.[5] skH (-loB.[6])
+                        if hiB.[5] <> 0 && pkAbs hiB.[6] <= PK_SAFE_SUM then feAddRelLe relEnv fMeta skH hiB.[5] hiB.[6]
+                        // Non-empty witness implies `lo <= hi`: propagate directly onto `lo`/`hi` variables!
+                        if loB.[0] <> 0 && hiB.[5] <> 0 && pkAbs loB.[1] <= PK_SAFE_SUM && pkAbs hiB.[6] <= PK_SAFE_SUM then
+                            feAddLo fEnv fMeta hiB.[5] (loB.[1] - hiB.[6])
+                        if hiB.[2] <> 0 && loB.[5] <> 0 && pkAbs hiB.[3] <= PK_SAFE_SUM && pkAbs loB.[6] <= PK_SAFE_SUM then
+                            feAddHi fEnv fMeta loB.[5] (hiB.[3] - loB.[6])
+                        if loB.[5] <> 0 && hiB.[5] <> 0 && pkAbs loB.[6] <= PK_SAFE_SUM && pkAbs hiB.[6] <= PK_SAFE_SUM then
+                            feAddRelLe relEnv fMeta loB.[5] hiB.[5] (hiB.[6] - loB.[6])
+                        if feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta then
+                            relEnv.[EG_CONTRADICTION] <- 1
+                        elif replaced || subCnt < 8 then
+                            ccAssumePred predN false src tok ast ex sym st fEnv relEnv fMeta nSubP nSubA nSc (depth + 1)
+                            if feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta then
+                                relEnv.[EG_CONTRADICTION] <- 1
+                else
+                    // Collection form `not (for x in xs -> P)`: collection must be non-empty (`xs.Length >= 1`)!
+                    let arrH = ccKeyHash domN src tok ast subParamH subArgNode subCnt 0
+                    if arrH <> 0 then
+                        let lenH = ccHashAppendLit arrH ".Length"
+                        feAddLo fEnv fMeta lenH 1
+                        if feHasIntervalContradiction fEnv fMeta then
+                            relEnv.[EG_CONTRADICTION] <- 1
+                    if replaced || subCnt < 8 then
+                        ccAssumePred predN false src tok ast ex sym st fEnv relEnv fMeta nSubP nSubA nSc (depth + 1)
+                        if feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta then
+                            relEnv.[EG_CONTRADICTION] <- 1
+        elif k = NK_CALL && (ast.[o + 4] = CK_ARR_EXISTS || ast.[o + 4] = CK_LIST_EXISTS) && truth && ast.[o + 3] >= 2 then
+            // Wave 2 (T1-B): Skolemize `Array.exists pred xs` / `List.exists pred xs`!
+            let predLam = ex.[ast.[o + 2]]
+            let xsN = ex.[ast.[o + 2] + 1]
+            if ast.[o + 4] = CK_ARR_EXISTS then
+                let arrH = ccKeyHash xsN src tok ast subParamH subArgNode subCnt 0
+                if arrH <> 0 then
+                    let lenH = ccHashAppendLit arrH ".Length"
+                    feAddLo fEnv fMeta lenH 1
+                    if feHasIntervalContradiction fEnv fMeta then
+                        relEnv.[EG_CONTRADICTION] <- 1
+            if predLam >= 0 && ast.[predLam * 8] = NK_LAMBDA && ast.[predLam * 8 + 2] = 1 then
+                let pNode = ex.[ast.[predLam * 8 + 1]]
+                let pBody = ast.[predLam * 8 + 3]
+                let pTok = if pNode >= 0 then ast.[pNode * 8 + 1] else -1
+                if pNode >= 0 && pTok >= 0 && pBody >= 0 then
+                    let pvh = ccHashSlice src (tokStart tok pTok) (tokLen tok pTok)
+                    let nSubP : int array = Array.zeroCreate 8
+                    let nSubA : int array = Array.zeroCreate 8
+                    let mutable nSc = 0
+                    let mutable replaced = false
+                    let mutable si = 0
+                    while si < subCnt && si < 8 do
+                        invariant (0 <= si && si <= 8 && 0 <= nSc && nSc <= si)
+                        decreases (8 - si)
+                        nSubP.[nSc] <- subParamH.[si]
+                        if subParamH.[si] = pvh then
+                            nSubA.[nSc] <- pNode
+                            replaced <- true
+                        else
+                            nSubA.[nSc] <- subArgNode.[si]
+                        nSc <- nSc + 1
+                        si <- si + 1
+                    if not replaced && nSc < 8 then
+                        nSubP.[nSc] <- pvh
+                        nSubA.[nSc] <- pNode
+                        nSc <- nSc + 1
+                    if replaced || subCnt < 8 then
+                        ccAssumePred pBody true src tok ast ex sym st fEnv relEnv fMeta nSubP nSubA nSc (depth + 1)
+                        if feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta then
+                            relEnv.[EG_CONTRADICTION] <- 1
         elif k = NK_CALL && ast.[o + 4] = CK_USER then
             let fi = ast.[o + 5]
             let fo = SYM_FN_BASE + fi * 8
@@ -4193,9 +4305,15 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                         if lh <> 0 && rConst then
                             feAddLo fEnv fMeta lh (rB.[1] - lB.[6])
                             feAddHi fEnv fMeta lh (rB.[1] - lB.[6])
+                        elif lh <> 0 && pkAbs lB.[6] <= PK_SAFE_SUM then
+                            if rB.[0] <> 0 && pkAbs rB.[1] <= PK_SAFE_SUM then feAddLo fEnv fMeta lh (rB.[1] - lB.[6])
+                            if rB.[2] <> 0 && pkAbs rB.[3] <= PK_SAFE_SUM then feAddHi fEnv fMeta lh (rB.[3] - lB.[6])
                         if rh <> 0 && lConst then
                             feAddLo fEnv fMeta rh (lB.[1] - rB.[6])
                             feAddHi fEnv fMeta rh (lB.[1] - rB.[6])
+                        elif rh <> 0 && pkAbs rB.[6] <= PK_SAFE_SUM then
+                            if lB.[0] <> 0 && pkAbs lB.[1] <= PK_SAFE_SUM then feAddLo fEnv fMeta rh (lB.[1] - rB.[6])
+                            if lB.[2] <> 0 && pkAbs lB.[3] <= PK_SAFE_SUM then feAddHi fEnv fMeta rh (lB.[3] - rB.[6])
                         if lh <> 0 && rh <> 0 && lB.[6] = 0 then
                             feAddEq fEnv fMeta lh rh rB.[6]
                             if pkAbs rB.[6] <= PK_SAFE_SUM then
@@ -4676,6 +4794,411 @@ let ccPolyEqual (lN: int) (rN: int) (src: int array) (tok: int array) (ast: int 
                 if lT.[i * 4] <> 0 then allZero <- false
                 i <- i + 1
             allZero
+
+// =========================================================================
+// Wave 2 (T1-B): Closed-Form Quadratic & Sum-of-Squares NIA (`ccCheckQuadSos`)
+// Exact overflow-free discriminant & SOS discharge for degree-<=2 polynomials.
+// =========================================================================
+
+let [<Literal>] CC_QUAD_COEFF_LIM = 1000000
+let [<Literal>] CC_QUAD_SCHUR_LIM = 1000
+
+// Live soundness lemmas (zero runtime MLIR)
+prove cc_quad_coeff_envelope (a: int) (b: int) (c: int) =
+    require (a > 0 && a <= CC_QUAD_COEFF_LIM && b >= -CC_QUAD_COEFF_LIM && b <= CC_QUAD_COEFF_LIM && c >= -CC_QUAD_COEFF_LIM && c <= CC_QUAD_COEFF_LIM)
+    let ab = if b < 0 then 0 - b else b
+    let ac = if c < 0 then 0 - c else c
+    prove (ab >= 0 && ab <= CC_QUAD_COEFF_LIM && ac >= 0 && ac <= CC_QUAD_COEFF_LIM)
+    prove (ab * ab >= 0 && ab * ab <= 1000000000000 && 4 * a * ac >= 0 && 4 * a * ac <= 4000000000000)
+
+prove cc_quad_skolem_nonempty_bounds (lo: int) (hi: int) (sk: int) =
+    require (lo <= sk && sk <= hi)
+    ensure (lo <= hi)
+
+let rec ccExprHasMul (nid: int) (ast: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 14)
+    decreases (14 - depth)
+    if nid < 0 || depth = 14 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_BINOP then
+            if ast.[o + 1] = TK_STAR then true
+            else ccExprHasMul ast.[o + 2] ast (depth + 1) || ccExprHasMul ast.[o + 3] ast (depth + 1)
+        elif k = NK_UNARY then
+            ccExprHasMul ast.[o + 2] ast (depth + 1)
+        else false
+
+/// Check if masked polynomial variable hash `polyH` is provably non-zero in `fEnv`.
+let ccPolyVarIsNeq0 (polyH: int) (fEnv: int array) (fMeta: int array) : bool =
+    require (fEnv.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    if polyH = 0 then false
+    else
+        let cnt = fMeta.[0]
+        let lim = if cnt < 0 then 0 elif cnt > FE_VAR_MAX then FE_VAR_MAX else cnt
+        let mutable i = 0
+        let mutable nz = false
+        while i < lim && not nz do
+            invariant (0 <= i && i <= lim)
+            decreases (lim - i)
+            let fo = i * FE_STRIDE
+            let hPos = fEnv.[fo + FE_HASH] &&& 4611686018427387903
+            let mh = if hPos = 0 then 1 else hPos
+            if mh = polyH then
+                if fEnv.[fo + FE_NEQ0] <> 0 ||
+                   (fEnv.[fo + FE_HAS_LO] <> 0 && fEnv.[fo + FE_LO] > 0) ||
+                   (fEnv.[fo + FE_HAS_HI] <> 0 && fEnv.[fo + FE_HI] < 0) then
+                    nz <- true
+            i <- i + 1
+        nz
+
+/// Closed-form quadratic & sum-of-squares NIA checker for `lN <op> rN` (`>=`, `>`, `<=`, `<`).
+/// Handles all 4 comparison orientations identically (Cardinal Sin #9) and fails closed on degree >= 3 or coeff overflow.
+let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (subCnt >= 0 && fEnv.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure fun r -> r = CC_UNSETTLED || r = CC_PROVED
+    if (op <> TK_GE && op <> TK_GT && op <> TK_LE && op <> TK_LT) ||
+       (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
+        CC_UNSETTLED
+    else
+        let isStrict = op = TK_GT || op = TK_LT
+        let posN = if op = TK_GE || op = TK_GT then lN else rN
+        let negN = if op = TK_GE || op = TK_GT then rN else lN
+        let pT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let pC : int array = Array.zeroCreate 1
+        let nT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let nC : int array = Array.zeroCreate 1
+        if not (ccPolyBuild posN src tok ast ex fEnv fMeta subParamH subArgNode subCnt pT pC 0) then CC_UNSETTLED
+        elif not (ccPolyBuild negN src tok ast ex fEnv fMeta subParamH subArgNode subCnt nT nC 0) then CC_UNSETTLED
+        else
+            let mutable ok = true
+            let mutable j = 0
+            while j < nC.[0] && ok do
+                let ro = j * 4
+                ok <- ccPolyAddTerm pT pC (0 - nT.[ro]) nT.[ro + 1] nT.[ro + 2] nT.[ro + 3]
+                j <- j + 1
+            if not ok then CC_UNSETTLED
+            else
+                let cnt = pC.[0]
+                let mutable safe = true
+                let mutable c0 = 0
+                let mutable allPureSqNonNeg = true
+                let mutable hasPosNzSq = false
+                let mutable v0 = 0
+                let mutable v1 = 0
+                let mutable nVars = 0
+                let mutable i = 0
+                while i < cnt && safe do
+                    let o = i * 4
+                    let c = pT.[o]
+                    let h1 = pT.[o + 1]
+                    let h2 = pT.[o + 2]
+                    let h3 = pT.[o + 3]
+                    if c <> 0 then
+                        if h1 <> 0 || pkAbs c > CC_QUAD_COEFF_LIM then
+                            safe <- false
+                        elif h2 = 0 && h3 = 0 then
+                            c0 <- c
+                        else
+                            if not (h2 <> 0 && h2 = h3 && c > 0) then
+                                allPureSqNonNeg <- false
+                            elif ccPolyVarIsNeq0 h2 fEnv fMeta then
+                                hasPosNzSq <- true
+                            if h2 <> 0 then
+                                if nVars = 0 then
+                                    v0 <- h2
+                                    nVars <- 1
+                                elif h2 <> v0 then
+                                    if nVars = 1 then
+                                        v1 <- h2
+                                        nVars <- 2
+                                    elif h2 <> v1 then
+                                        nVars <- 3
+                            if h3 <> 0 then
+                                if nVars = 0 then
+                                    v0 <- h3
+                                    nVars <- 1
+                                elif h3 <> v0 then
+                                    if nVars = 1 then
+                                        v1 <- h3
+                                        nVars <- 2
+                                    elif h3 <> v1 then
+                                        nVars <- 3
+                    i <- i + 1
+                if not safe then CC_UNSETTLED
+                elif allPureSqNonNeg && c0 >= 0 then
+                    if not isStrict || c0 > 0 || hasPosNzSq then CC_PROVED
+                    else CC_UNSETTLED
+                elif nVars = 1 then
+                    // Univariate quadratic `a*x^2 + b*x + c0`
+                    let mutable a = 0
+                    let mutable b = 0
+                    let mutable k = 0
+                    while k < cnt do
+                        let o = k * 4
+                        let c = pT.[o]
+                        let h2 = pT.[o + 2]
+                        let h3 = pT.[o + 3]
+                        if c <> 0 then
+                            if h2 = v0 && h3 = v0 then a <- c
+                            elif h2 = 0 && h3 = v0 then b <- c
+                        k <- k + 1
+                    if a > 0 && pkAbs a <= CC_QUAD_COEFF_LIM && pkAbs b <= CC_QUAD_COEFF_LIM && pkAbs c0 <= CC_QUAD_COEFF_LIM then
+                        let disc = b * b - 4 * a * c0
+                        if disc < 0 then CC_PROVED
+                        elif disc <= 0 && not isStrict then CC_PROVED
+                        else CC_UNSETTLED
+                    else CC_UNSETTLED
+                elif nVars = 2 then
+                    // Bivariate quadratic `a*x^2 + b*x*y + c*y^2 + d*x + e*y + c0`
+                    let mutable a = 0
+                    let mutable b = 0
+                    let mutable c = 0
+                    let mutable d = 0
+                    let mutable e = 0
+                    let mutable k = 0
+                    while k < cnt do
+                        let o = k * 4
+                        let cf = pT.[o]
+                        let h2 = pT.[o + 2]
+                        let h3 = pT.[o + 3]
+                        if cf <> 0 then
+                            if h2 = v0 && h3 = v0 then a <- cf
+                            elif h2 = v1 && h3 = v1 then c <- cf
+                            elif (h2 = v0 && h3 = v1) || (h2 = v1 && h3 = v0) then b <- cf
+                            elif h2 = 0 && h3 = v0 then d <- cf
+                            elif h2 = 0 && h3 = v1 then e <- cf
+                        k <- k + 1
+                    if d = 0 && e = 0 then
+                        // Homogeneous quadratic + constant: `a*x^2 + b*x*y + c*y^2 + c0`
+                        if a > 0 && c > 0 && c0 >= 0 && pkAbs a <= CC_QUAD_COEFF_LIM && pkAbs b <= CC_QUAD_COEFF_LIM && pkAbs c <= CC_QUAD_COEFF_LIM then
+                            let disc = b * b - 4 * a * c
+                            if disc <= 0 then
+                                if not isStrict || c0 > 0 then CC_PROVED
+                                elif disc < 0 && (ccPolyVarIsNeq0 v0 fEnv fMeta || ccPolyVarIsNeq0 v1 fEnv fMeta) then CC_PROVED
+                                else CC_UNSETTLED
+                            else CC_UNSETTLED
+                        else CC_UNSETTLED
+                    elif a > 0 && pkAbs a <= CC_QUAD_SCHUR_LIM && pkAbs b <= CC_QUAD_SCHUR_LIM && pkAbs c <= CC_QUAD_SCHUR_LIM &&
+                         pkAbs d <= CC_QUAD_SCHUR_LIM && pkAbs e <= CC_QUAD_SCHUR_LIM && pkAbs c0 <= CC_QUAD_SCHUR_LIM then
+                        // Completing the square (Schur complement): `4*a*P = (2*a*x + b*y + d)^2 + A2*y^2 + B2*y + C2`
+                        let a2 = 4 * a * c - b * b
+                        let b2 = 4 * a * e - 2 * b * d
+                        let c2 = 4 * a * c0 - d * d
+                        if a2 = 0 && b2 = 0 then
+                            if c2 > 0 then CC_PROVED
+                            elif c2 >= 0 && not isStrict then CC_PROVED
+                            else CC_UNSETTLED
+                        elif a2 > 0 && pkAbs a2 <= CC_QUAD_COEFF_LIM && pkAbs b2 <= CC_QUAD_COEFF_LIM && pkAbs c2 <= CC_QUAD_COEFF_LIM then
+                            let disc2 = b2 * b2 - 4 * a2 * c2
+                            if disc2 < 0 then CC_PROVED
+                            elif disc2 <= 0 && not isStrict then CC_PROVED
+                            else CC_UNSETTLED
+                        else CC_UNSETTLED
+                    else CC_UNSETTLED
+                else CC_UNSETTLED
+
+// =========================================================================
+// Wave 2 (T1-B): Pure Functional Extensionality (`funext`)
+// Supports implicit `Proof.equals` / `=` on pure closures & named functions
+// and explicit `Proof.equalsPointwise` with downstream e-graph congruence.
+// =========================================================================
+
+let ccIsFnTy (t: int) : bool =
+    t >= TY_FN_BASE && t < TY_TVAR_BASE
+
+/// Resolve a pure callable AST node (`NK_LAMBDA`, top-level `CK_USER` fn ref, or local fn var) into `outInfo`:
+///   outInfo.[0] = bodyExprN, outInfo.[1] = pStart, outInfo.[2] = pCnt, outInfo.[3] = fi (-1 for anonymous lambda)
+/// Fails closed (returns `false`) for externs, impure bodies, or closures capturing active mutable locals.
+let ccResolvePureCallable (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (fEnv: int array) (fMeta: int array) (outInfo: int array) : bool =
+    require (fEnv.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN && outInfo.Length >= 4)
+    outInfo.[0] <- -1
+    outInfo.[1] <- 0
+    outInfo.[2] <- 0
+    outInfo.[3] <- -1
+    if nid < 0 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        let mutable bodyN = -1
+        let mutable pStart = 0
+        let mutable pCnt = 0
+        let mutable fnIdx = -1
+        let mutable checkMutCapture = false
+        if k = NK_LAMBDA then
+            pStart <- ast.[o + 1]
+            pCnt <- ast.[o + 2]
+            bodyN <- pkBodyExprNode ast.[o + 3] ast ex
+            checkMutCapture <- true
+        elif k = NK_VAR && ast.[o + 4] = 3 then
+            let fi = ast.[o + 5]
+            let fo = SYM_FN_BASE + fi * 8
+            if (sym.[fo + 6] &&& 1) = 0 then
+                let dn = sym.[fo + 2]
+                if dn >= 0 && ast.[dn * 8] = NK_DECL_FN then
+                    pStart <- sym.[fo + 3]
+                    pCnt <- sym.[fo + 4]
+                    bodyN <- pkBodyExprNode ast.[dn * 8 + 5] ast ex
+                    fnIdx <- fi
+        elif k = NK_VAR && ast.[o + 4] = 2 && ast.[o + 7] > 0 then
+            let lfi = ast.[o + 7] - 1
+            let fo = SYM_FN_BASE + lfi * 8
+            if (sym.[fo + 6] &&& 1) = 0 then
+                pStart <- sym.[fo + 3]
+                pCnt <- sym.[fo + 4]
+                bodyN <- pkBodyExprNode (ccFnBodyNode lfi ast sym) ast ex
+                fnIdx <- lfi
+                checkMutCapture <- true
+        if bodyN < 0 || pCnt < 1 || pCnt > 4 || not (pkIsPureExpr bodyN ast ex sym 0) then
+            false
+        else
+            let mutable impureCapture = false
+            if checkMutCapture then
+                if (fEnv.[FE_OVF_SLOT] &&& FE_OVF_MUT_BIT) <> 0 then
+                    impureCapture <- true
+                else
+                    let mCnt = fMeta.[7]
+                    if mCnt > 0 then
+                        let lim = if mCnt > FE_MUT_MAX then FE_MUT_MAX else mCnt
+                        let mutBuf : int array = Array.zeroCreate (if lim > 0 then lim else 1)
+                        let mutable fc = 0
+                        let mutable mi = 0
+                        while mi < lim do
+                            invariant (0 <= mi && mi <= lim && 0 <= fc && fc <= mi)
+                            decreases (lim - mi)
+                            let mh = fEnv.[FE_MUT_BASE + mi]
+                            let mutable shadowed = false
+                            let mutable pi = 0
+                            while pi < pCnt && not shadowed do
+                                let pTok = ast.[ex.[pStart + pi] * 8 + 1]
+                                if pTok >= 0 && ccHashSlice src (tokStart tok pTok) (tokLen tok pTok) = mh then
+                                    shadowed <- true
+                                pi <- pi + 1
+                            if not shadowed then
+                                mutBuf.[fc] <- mh
+                                fc <- fc + 1
+                            mi <- mi + 1
+                        if fc > 0 && ccExprMentionsAny bodyN src tok ast ex mutBuf fc 0 then
+                            impureCapture <- true
+            if impureCapture then false
+            else
+                outInfo.[0] <- bodyN
+                outInfo.[1] <- pStart
+                outInfo.[2] <- pCnt
+                outInfo.[3] <- fnIdx
+                true
+
+/// Degree-<=3 polynomial equality between `lN` (under `lSubP`/`lSubA`) and `rN` (under `rSubP`/`rSubA`).
+let ccPolyEqualSubst2 (lN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: int) (rN: int) (rSubP: int array) (rSubA: int array) (rSubCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (fMeta: int array) : bool =
+    require (lSubCnt >= 0 && rSubCnt >= 0)
+    let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let lC : int array = Array.zeroCreate 1
+    let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let rC : int array = Array.zeroCreate 1
+    if not (ccPolyBuild lN src tok ast ex fEnv fMeta lSubP lSubA lSubCnt lT lC 0) then false
+    elif not (ccPolyBuild rN src tok ast ex fEnv fMeta rSubP rSubA rSubCnt rT rC 0) then false
+    else
+        let mutable ok = true
+        let mutable j = 0
+        while j < rC.[0] && ok do
+            let ro = j * 4
+            ok <- ccPolyAddTerm lT lC (0 - rT.[ro]) rT.[ro + 1] rT.[ro + 2] rT.[ro + 3]
+            j <- j + 1
+        if not ok then false
+        else
+            let mutable allZero = true
+            let mutable i = 0
+            while i < lC.[0] && allZero do
+                if lT.[i * 4] <> 0 then allZero <- false
+                i <- i + 1
+            allZero
+
+/// Implicit 1-shot functional extensionality: verifies `forall ext#0..ext#{k-1}, f(ext#) = g(ext#)`
+/// over alpha-equivalent linear, degree-<=3 polynomial, and e-graph domains. On `PK_PROVED`, unions `f` and `g` in `relEnv`.
+let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) : int =
+    require (fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure fun r -> r = PK_UNSETTLED || r = PK_PROVED || r = PK_REFUTED
+    let fInfo : int array = Array.zeroCreate 4
+    let gInfo : int array = Array.zeroCreate 4
+    if not (ccResolvePureCallable fN src tok ast ex sym fEnv fMeta fInfo) ||
+       not (ccResolvePureCallable gN src tok ast ex sym fEnv fMeta gInfo) then
+        PK_UNSETTLED
+    elif fInfo.[2] <> gInfo.[2] || fInfo.[2] < 1 || fInfo.[2] > 4 then
+        PK_UNSETTLED
+    else
+        let pCnt = fInfo.[2]
+        let fBody = fInfo.[0]
+        let gBody = gInfo.[0]
+        let fSubP : int array = Array.zeroCreate 4
+        let gSubP : int array = Array.zeroCreate 4
+        let sharedA : int array = Array.zeroCreate 4
+        let mutable pi = 0
+        let mutable paramsOk = true
+        while pi < pCnt && paramsOk do
+            invariant (0 <= pi && pi <= pCnt)
+            decreases (pCnt - pi)
+            let fpn = ex.[fInfo.[1] + pi]
+            let gpn = ex.[gInfo.[1] + pi]
+            let fpt = if fpn >= 0 then ast.[fpn * 8 + 1] else -1
+            let gpt = if gpn >= 0 then ast.[gpn * 8 + 1] else -1
+            if fpn < 0 || fpt < 0 || gpn < 0 || gpt < 0 then
+                paramsOk <- false
+            else
+                fSubP.[pi] <- ccHashSlice src (tokStart tok fpt) (tokLen tok fpt)
+                gSubP.[pi] <- ccHashSlice src (tokStart tok gpt) (tokLen tok gpt)
+                sharedA.[pi] <- fpn
+            pi <- pi + 1
+        if not paramsOk then
+            PK_UNSETTLED
+        else
+            let dc = if fMeta.[2] > 0 then fMeta.[2] else 0
+            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let mutable di = 0
+            while di < dc && di < FE_DEF_MAX do
+                invariant (0 <= di && di <= dc)
+                decreases (dc - di)
+                dH.[di] <- fEnv.[FE_DEF_BASE + di * 2]
+                dN.[di] <- fEnv.[FE_DEF_BASE + di * 2 + 1]
+                di <- di + 1
+            let mutable res = pkCompareLinearSubst2 fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex sym st dH dN di
+            if res = PK_UNSETTLED && ccPolyEqualSubst2 fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex fEnv fMeta then
+                res <- PK_PROVED
+            if res = PK_UNSETTLED then
+                let mk : int array = Array.zeroCreate 4
+                egMark relEnv mk
+                let skEg : int array = Array.zeroCreate 4
+                let mutable egOk = true
+                let mutable ei = 0
+                while ei < pCnt && egOk do
+                    invariant (0 <= ei && ei <= pCnt)
+                    decreases (pCnt - ei)
+                    let sn = sharedA.[ei]
+                    if sn < 0 then
+                        egOk <- false
+                    else
+                        let skH = pkSkolemHash sn ast.[sn * 8 + 1] src tok
+                        let id = egInternRaw relEnv EGK_VAR skH 0 (-1) (-1) (-1) (-1) (-1)
+                        if id < 0 then egOk <- false
+                        else skEg.[ei] <- id
+                    ei <- ei + 1
+                if egOk then
+                    let fEgB = egInternExpr fBody relEnv src tok ast ex sym st fSubP skEg pCnt 4 0
+                    let gEgB = egInternExpr gBody relEnv src tok ast ex sym st gSubP skEg pCnt 4 0
+                    if fEgB >= 0 && gEgB >= 0 then
+                        let eqV = egCheckEqual fEgB gEgB relEnv src tok ast ex sym st fEnv fMeta.[0] fMeta.[2] 0
+                        if eqV = PK_PROVED then res <- PK_PROVED
+                        elif eqV = PK_REFUTED then res <- PK_REFUTED
+                egRollback relEnv mk
+            if res = PK_PROVED then
+                let eArr : int array = Array.zeroCreate 1
+                let fEg = egInternExpr fN relEnv src tok ast ex sym st eArr eArr 0 4 0
+                let gEg = egInternExpr gN relEnv src tok ast ex sym st eArr eArr 0 4 0
+                if fEg >= 0 && gEg >= 0 then
+                    egUnion relEnv fEg gEg
+            if res = PK_PROVED then PK_PROVED
+            elif res = PK_REFUTED then PK_REFUTED
+            else PK_UNSETTLED
 
 /// Universal bitwise AC/idempotent/identity normalizer (`|||`, `&&&`, `^^^`) for `TK_EQ`.
 let rec ccBitCollect (nid: int) (bitOp: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atoms: int array) (cntBox: int array) (constBox: int array) (depth: int) : bool =
@@ -5943,9 +6466,72 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
         if k = NK_BOOL then
             if ast.[o + 1] <> 0 then CC_PROVED else CC_REFUTED
         elif k = NK_UNARY && ast.[o + 1] = TK_NOT then
-            let inner = ccEvalPredCore ast.[o + 2] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+            let inN = ast.[o + 2]
+            let inner = ccEvalPredCore inN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
             if inner = CC_PROVED then CC_REFUTED
             elif inner = CC_REFUTED then CC_PROVED
+            elif inN >= 0 && ast.[inN * 8] = NK_FORALL && ast.[inN * 8 + 3] >= 0 && depth <= 10 then
+                // Wave 2 (T1-B): Existential witness discharge for `not (for i in lo .. hi -> P)`!
+                let vTok = ast.[inN * 8 + 1]
+                let loN = ast.[inN * 8 + 2]
+                let hiN = ast.[inN * 8 + 3]
+                let predN = ast.[inN * 8 + 4]
+                let vh = if vTok >= 0 then ccHashSlice src (tokStart tok vTok) (tokLen tok vTok) else 0
+                if vh = 0 || predN < 0 then CC_UNSETTLED
+                else
+                    let loB : int array = Array.zeroCreate 8
+                    let hiB : int array = Array.zeroCreate 8
+                    ccEvalArith loN src tok ast fEnv fMeta subParamH subArgNode subCnt loB 0
+                    ccEvalArith hiN src tok ast fEnv fMeta subParamH subArgNode subCnt hiB 0
+                    let mutable exRes = CC_UNSETTLED
+                    // Path 1: Bounded concrete integer witness search (`0 <= hi - lo <= 64`)
+                    if loB.[0] <> 0 && loB.[2] <> 0 && loB.[1] = loB.[3] &&
+                       hiB.[0] <> 0 && hiB.[2] <> 0 && hiB.[1] = hiB.[3] &&
+                       loB.[1] <= hiB.[1] && hiB.[1] - loB.[1] <= 64 then
+                        let mutable curV = loB.[1]
+                        while curV <= hiB.[1] && exRes = CC_UNSETTLED do
+                            let spW = ccPoolPush ccPool fEnv relEnv fMeta
+                            if spW >= 0 then
+                                feDropVar fEnv relEnv fMeta vh
+                                feAddLo fEnv fMeta vh curV
+                                feAddHi fEnv fMeta vh curV
+                                let cv = ccEvalPredCore predN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                ccPoolPop ccPool spW fEnv relEnv fMeta
+                                if cv = CC_REFUTED then exRes <- CC_PROVED
+                            curV <- curV + 1
+                    // Path 2: In-scope symbolic witness search over `fEnv` scalar variables (`lo <= w <= hi`)
+                    if exRes = CC_UNSETTLED then
+                        let rawCnt = fMeta.[0]
+                        let scanLim = if rawCnt < 0 then 0 elif rawCnt > 64 then 64 else rawCnt
+                        let mutable wi = 0
+                        while wi < scanLim && exRes = CC_UNSETTLED do
+                            let wfo = wi * FE_STRIDE
+                            let candH = fEnv.[wfo + FE_HASH]
+                            if candH <> 0 && candH <> vh && fEnv.[wfo + FE_EQ_BASE] <> -2 then
+                                let cHasLo = fEnv.[wfo + FE_HAS_LO] <> 0
+                                let cLo = fEnv.[wfo + FE_LO]
+                                let cHasHi = fEnv.[wfo + FE_HAS_HI] <> 0
+                                let cHi = fEnv.[wfo + FE_HI]
+                                let geLo =
+                                    (loB.[2] <> 0 && cHasLo && loB.[3] <= cLo) ||
+                                    (loB.[5] <> 0 && ((loB.[5] = candH && loB.[6] <= 0) || feCheckRelLe relEnv fMeta loB.[5] candH (-loB.[6])))
+                                let leHi =
+                                    (hiB.[0] <> 0 && cHasHi && cHi <= hiB.[1]) ||
+                                    (hiB.[5] <> 0 && ((hiB.[5] = candH && 0 <= hiB.[6]) || feCheckRelLe relEnv fMeta candH hiB.[5] hiB.[6]))
+                                if geLo && leHi then
+                                    let spW = ccPoolPush ccPool fEnv relEnv fMeta
+                                    if spW >= 0 then
+                                        feDropVar fEnv relEnv fMeta vh
+                                        if cHasLo then feAddLo fEnv fMeta vh cLo
+                                        if cHasHi then feAddHi fEnv fMeta vh cHi
+                                        feAddEq fEnv fMeta vh candH 0
+                                        feAddRelLe relEnv fMeta vh candH 0
+                                        feAddRelLe relEnv fMeta candH vh 0
+                                        let cv = ccEvalPredCore predN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                        ccPoolPop ccPool spW fEnv relEnv fMeta
+                                        if cv = CC_REFUTED then exRes <- CC_PROVED
+                            wi <- wi + 1
+                    exRes
             else CC_UNSETTLED
         elif k = NK_IF then
             let cN = ast.[o + 1]
@@ -6596,6 +7182,9 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                                 qi <- qi + 1
                 // Stage 3b: Pooled SoA e-graph + ADT beta-reduction + T2<->T3 Nelson-Oppen equality check!
                 if res = CC_UNSETTLED && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
+                    let qv = ccCheckQuadSos lN rN op src tok ast ex fEnv fMeta subParamH subArgNode subCnt
+                    if qv = CC_PROVED then res <- CC_PROVED
+                if res = CC_UNSETTLED && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
                     let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
                     let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
                     if sL <> 0 && sR <> 0 then
@@ -6632,6 +7221,12 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                                 if eqV = PK_REFUTED then res <- CC_PROVED
                                 elif eqV = PK_PROVED then res <- CC_REFUTED
                     egRollback relEnv mk
+                // Wave 2 (T1-B): Implicit pure functional extensionality for `f = g` when both sides have function type!
+                if res = CC_UNSETTLED && op = TK_EQ && lN >= 0 && rN >= 0 &&
+                   ccIsFnTy ast.[lN * 8 + 6] && ccIsFnTy ast.[rN * 8 + 6] then
+                    let fev = ccVerifyFunExtImplicit lN rN src tok ast ex sym st fEnv relEnv fMeta
+                    if fev = PK_PROVED then res <- CC_PROVED
+                    elif fev = PK_REFUTED then res <- CC_REFUTED
                 // Wave 1 (T1-A): Exact 64-bit truth-table symbolic bitwise solver (`&&&`, `|||`, `^^^`, `~~~`, constants, <= 6 leaves)!
                 if res = CC_UNSETTLED && (op = TK_EQ || op = TK_NEQ) then
                     let fcB = if fMeta.[0] > 0 then fMeta.[0] else 0
@@ -10822,7 +11417,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let ck = ast.[o + 4]
             let skipArgIdx =
                 if ck = CK_ARR_INIT then 1
-                elif ck = CK_ARR_FILTER || ck = CK_ARR_MAP || ck = CK_LIST_FILTER || ck = CK_LIST_MAP then 0
+                elif ck = CK_ARR_FILTER || ck = CK_ARR_MAP || ck = CK_ARR_EXISTS || ck = CK_LIST_FILTER || ck = CK_LIST_MAP || ck = CK_LIST_EXISTS then 0
+                elif ck = CK_PROOF_EQUALS_POINTWISE then 1
                 else -1
             let mutable ai = 0
             while ai < aCnt do
@@ -10850,7 +11446,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccPoolPop ccPool spInit fEnv relEnv fMeta
                 else
                     ccCheckExpr fArg ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-            elif (ck = CK_ARR_FILTER || ck = CK_ARR_MAP || ck = CK_LIST_FILTER || ck = CK_LIST_MAP) && aCnt >= 2 then
+            elif (ck = CK_ARR_FILTER || ck = CK_ARR_MAP || ck = CK_ARR_EXISTS || ck = CK_LIST_FILTER || ck = CK_LIST_MAP || ck = CK_LIST_EXISTS) && aCnt >= 2 then
                 let fnArg = ex.[aStart]
                 let xsArg = ex.[aStart + 1]
                 let xsH = ccKeyHash xsArg src tok ast emptyP emptyA 0 0
@@ -10894,7 +11490,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         ex.[ast.[curN * 8 + 2]]
                     else curN
                 let cmpOp = if ck = CK_PROOF_EQUALS then TK_EQ else TK_LE
-                let mutable stepV = ccLinearCompare effCur targetN cmpOp src tok ast ex sym st fEnv fMeta emptyP emptyA 0
+                let mutable stepV =
+                    if cmpOp = TK_EQ && effCur >= 0 && targetN >= 0 && ccIsFnTy ast.[effCur * 8 + 6] && ccIsFnTy ast.[targetN * 8 + 6] then
+                        ccVerifyFunExtImplicit effCur targetN src tok ast ex sym st fEnv relEnv fMeta
+                    else
+                        ccLinearCompare effCur targetN cmpOp src tok ast ex sym st fEnv fMeta emptyP emptyA 0
                 if stepV = PK_UNSETTLED then
                     // Fall back to fact environment interval/relational comparison
                     let cB : int array = Array.zeroCreate 8
@@ -10970,6 +11570,113 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccReportDiag "CCS8482 [ContractRefuted]: Proof combinator step is statically false" st
                 elif stepV = PK_UNSETTLED then
                     ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Proof combinator step" st
+            elif ck = CK_PROOF_EQUALS_POINTWISE && aCnt >= 3 then
+                // Wave 2 (T1-B): Explicit pointwise functional extensionality (`f |> Proof.equalsPointwise g (fun x -> ...)`).
+                // Pipe desugars to `arg0 = g`, `arg1 = proofLam`, `arg2 = f`.
+                let gNode = ex.[aStart]
+                let proofLamN = ex.[aStart + 1]
+                let fNode = ex.[aStart + 2]
+                let effF =
+                    if fNode >= 0 && ast.[fNode * 8] = NK_CALL && (ast.[fNode * 8 + 4] = CK_PROOF_EQUALS || ast.[fNode * 8 + 4] = CK_PROOF_EQUALS_POINTWISE) && ast.[fNode * 8 + 3] >= 1 then
+                        ex.[ast.[fNode * 8 + 2]]
+                    else fNode
+                let mutable stepV = PK_UNSETTLED
+                let fInfo : int array = Array.zeroCreate 4
+                let gInfo : int array = Array.zeroCreate 4
+                if proofLamN >= 0 && ast.[proofLamN * 8] = NK_LAMBDA &&
+                   ccResolvePureCallable effF src tok ast ex sym fEnv fMeta fInfo &&
+                   ccResolvePureCallable gNode src tok ast ex sym fEnv fMeta gInfo then
+                    let pCnt = ast.[proofLamN * 8 + 2]
+                    let lamPStart = ast.[proofLamN * 8 + 1]
+                    let lamBody = ast.[proofLamN * 8 + 3]
+                    if pCnt >= 1 && pCnt <= 4 && pCnt = fInfo.[2] && pCnt = gInfo.[2] && lamBody >= 0 then
+                        let spPw = ccPoolPush ccPool fEnv relEnv fMeta
+                        if spPw >= 0 then
+                            let lamParamH : int array = Array.zeroCreate 4
+                            let fSubP : int array = Array.zeroCreate 4
+                            let gSubP : int array = Array.zeroCreate 4
+                            let mutable pOk = true
+                            let mutable pi = 0
+                            while pi < pCnt && pOk do
+                                invariant (0 <= pi && pi <= pCnt)
+                                decreases (pCnt - pi)
+                                let lpn = ex.[lamPStart + pi]
+                                let fpn = ex.[fInfo.[1] + pi]
+                                let gpn = ex.[gInfo.[1] + pi]
+                                let lpt = if lpn >= 0 then ast.[lpn * 8 + 1] else -1
+                                let fpt = if fpn >= 0 then ast.[fpn * 8 + 1] else -1
+                                let gpt = if gpn >= 0 then ast.[gpn * 8 + 1] else -1
+                                if lpt < 0 || fpt < 0 || gpt < 0 then
+                                    pOk <- false
+                                else
+                                    let lh = ccHashSlice src (tokStart tok lpt) (tokLen tok lpt)
+                                    lamParamH.[pi] <- lh
+                                    fSubP.[pi] <- ccHashSlice src (tokStart tok fpt) (tokLen tok fpt)
+                                    gSubP.[pi] <- ccHashSlice src (tokStart tok gpt) (tokLen tok gpt)
+                                    feDropVar fEnv relEnv fMeta lh
+                                    let pTy = ast.[lpn * 8 + 6]
+                                    if isEnumTy pTy then
+                                        let eIdx = pTy - TY_ENUM_BASE
+                                        if eIdx >= 0 && eIdx < SYM_ENUM_CAP then
+                                            let eo = SYM_ENUM_BASE + eIdx * 6
+                                            if sym.[eo + 5] <> 0 then
+                                                feAddLo fEnv fMeta lh sym.[eo + 3]
+                                                feAddHi fEnv fMeta lh sym.[eo + 4]
+                                    elif isTagOnlyDuTy sym pTy then
+                                        let duIdx = pTy - TY_DU_BASE
+                                        let cCnt = sym.[SYM_DU_BASE + duIdx * 6 + 3]
+                                        if cCnt > 0 then
+                                            feAddLo fEnv fMeta lh 0
+                                            feAddHi fEnv fMeta lh (cCnt - 1)
+                                pi <- pi + 1
+                            if pOk then
+                                let errBefore = st.[ST_ERR_CNT]
+                                ccCheckExpr lamBody ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
+                                if st.[ST_ERR_CNT] = errBefore then
+                                    // Verify `f(p_0..p_{k-1}) = g(p_0..p_{k-1})` in post-body `(fEnv, relEnv)` e-graph!
+                                    let pEg : int array = Array.zeroCreate 4
+                                    let mutable egOk = true
+                                    let mutable ei = 0
+                                    while ei < pCnt && egOk do
+                                        invariant (0 <= ei && ei <= pCnt)
+                                        decreases (pCnt - ei)
+                                        let id = egInternRaw relEnv EGK_VAR lamParamH.[ei] 0 (-1) (-1) (-1) (-1) (-1)
+                                        if id < 0 then egOk <- false
+                                        else pEg.[ei] <- id
+                                        ei <- ei + 1
+                                    if egOk then
+                                        let p0 = pEg.[0]
+                                        let p1 = if pCnt >= 2 then pEg.[1] else -1
+                                        let p2 = if pCnt >= 3 then pEg.[2] else -1
+                                        let p3 = if pCnt >= 4 then pEg.[3] else -1
+                                        let fBodyEg = egInternExpr fInfo.[0] relEnv src tok ast ex sym st fSubP pEg pCnt 4 0
+                                        let gBodyEg = egInternExpr gInfo.[0] relEnv src tok ast ex sym st gSubP pEg pCnt 4 0
+                                        let fAppEg =
+                                            if fInfo.[3] >= 0 then
+                                                let aid = egInternRaw relEnv EGK_APP fInfo.[3] pCnt p0 p1 p2 p3 (-1)
+                                                if aid >= 0 && fBodyEg >= 0 then egUnion relEnv aid fBodyEg
+                                                aid
+                                            else fBodyEg
+                                        let gAppEg =
+                                            if gInfo.[3] >= 0 then
+                                                let aid = egInternRaw relEnv EGK_APP gInfo.[3] pCnt p0 p1 p2 p3 (-1)
+                                                if aid >= 0 && gBodyEg >= 0 then egUnion relEnv aid gBodyEg
+                                                aid
+                                            else gBodyEg
+                                        if fAppEg >= 0 && gAppEg >= 0 then
+                                            stepV <- egCheckEqual fAppEg gAppEg relEnv src tok ast ex sym st fEnv fMeta.[0] fMeta.[2] 0
+                            ccPoolPop ccPool spPw fEnv relEnv fMeta
+                if stepV = PK_PROVED then
+                    let eArr : int array = Array.zeroCreate 1
+                    let fEg = egInternExpr effF relEnv src tok ast ex sym st eArr eArr 0 4 0
+                    let gEg = egInternExpr gNode relEnv src tok ast ex sym st eArr eArr 0 4 0
+                    if fEg >= 0 && gEg >= 0 then
+                        egUnion relEnv fEg gEg
+                pkRecordKernelCert ownerNid (nid + 1) (gNode + 1) CT_THEOREM_APP stepV phgHdr phgCts
+                if stepV = PK_REFUTED then
+                    ccReportDiag "CCS8482 [ContractRefuted]: Proof.equalsPointwise pointwise equality is statically false" st
+                elif stepV = PK_UNSETTLED then
+                    ccReportDiag "CCS8488 [KernelProofRejected]: in-process proof kernel could not verify Proof.equalsPointwise" st
             elif (ck = CK_TRACE_SAME_BRANCHES || ck = CK_TRACE_SAME_MEM || ck = CK_TRACE_SAME_RESULT) && aCnt >= 1 then
                 // T4a Relational Trace Verification (Constant-Time Non-Interference & Product-PHG Equivalence)!
                 let pairArgN = ex.[aStart]
