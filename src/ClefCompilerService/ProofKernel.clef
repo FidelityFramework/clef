@@ -4230,6 +4230,282 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: int array) (src: int arra
                             elif (flags &&& 4) = 0 then
                                 egAssumeBoolExpr bodyN truth eg src tok ast ex sym st calH calEg pCnt (fuel - 1) (depth + 1)
 
+// =========================================================================
+// Wave 3 (T1-C): Bounded E-Graph `simp` (Automatic Proved-Lemma Rewriting)
+// Hard cap: 3 saturation rounds, +64 e-nodes growth, 4-wide SIMD op probing.
+// =========================================================================
+
+let [<Literal>] EG_SIMP_MAX_ROUNDS = 3
+let [<Literal>] EG_SIMP_MAX_GROWTH = 64
+let [<Literal>] EG_RW_CAP = 32
+let [<Literal>] EG_RW_STRIDE = 10
+
+prove eg_simp_bounds_sanity () =
+    ensure (EG_SIMP_MAX_ROUNDS = 3 && EG_SIMP_MAX_GROWTH = 64 && EG_RW_CAP = 32 && EG_RW_STRIDE = 10 && EG_SIMP_MAX_GROWTH < EG_CAP)
+
+/// Extract e-graph pattern head `(kind, sym, arity, arg0..arg3)` of a structured AST expression into `outH.[0..6]`.
+/// Returns `true` iff `patN` has a matchable structured head (`NK_CALL`, `NK_BINOP`, `NK_UNARY`, `NK_FIELD`, `NK_LENGTH`, `NK_INDEX`).
+let egExtractPatHead (patN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (outH: int array) : bool =
+    require (outH.Length >= 7)
+    outH.[0] <- -1
+    outH.[1] <- 0
+    outH.[2] <- 0
+    outH.[3] <- -1
+    outH.[4] <- -1
+    outH.[5] <- -1
+    outH.[6] <- -1
+    if patN < 0 then false
+    else
+        let o = patN * 8
+        let k = ast.[o]
+        if k = NK_CALL then
+            let ck = ast.[o + 4]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if ck = CK_USER && aCnt >= 0 && aCnt <= 4 then
+                outH.[0] <- EGK_APP
+                outH.[1] <- ast.[o + 5]
+                outH.[2] <- aCnt
+                if aCnt >= 1 then outH.[3] <- ex.[aStart]
+                if aCnt >= 2 then outH.[4] <- ex.[aStart + 1]
+                if aCnt >= 3 then outH.[5] <- ex.[aStart + 2]
+                if aCnt >= 4 then outH.[6] <- ex.[aStart + 3]
+                true
+            elif (ck = CK_CTOR_DU || ck = CK_CTOR_SOME || ck = CK_CTOR_OK || ck = CK_CTOR_ERR) then
+                let cTag =
+                    if ck = CK_CTOR_DU then ast.[o + 5]
+                    elif ck = CK_CTOR_SOME then 10001
+                    elif ck = CK_CTOR_OK then 10002
+                    else 10003
+                let mutable effS = aStart
+                let mutable effC = aCnt
+                if ck = CK_CTOR_DU && aCnt = 1 && ex.[aStart] >= 0 && ast.[ex.[aStart] * 8] = NK_TUPLE then
+                    effS <- ast.[ex.[aStart] * 8 + 1]
+                    effC <- ast.[ex.[aStart] * 8 + 2]
+                if effC >= 0 && effC <= 4 then
+                    outH.[0] <- EGK_CTOR
+                    outH.[1] <- cTag
+                    outH.[2] <- effC
+                    if effC >= 1 then outH.[3] <- ex.[effS]
+                    if effC >= 2 then outH.[4] <- ex.[effS + 1]
+                    if effC >= 3 then outH.[5] <- ex.[effS + 2]
+                    if effC >= 4 then outH.[6] <- ex.[effS + 3]
+                    true
+                else false
+            elif (ck = CK_ARR_MAP || ck = CK_LIST_MAP || ck = CK_ARR_FILTER || ck = CK_LIST_FILTER || ck = CK_ARR_EXISTS || ck = CK_LIST_EXISTS) && aCnt = 2 then
+                outH.[0] <- EGK_APP
+                outH.[1] <- 1000000 + ck
+                outH.[2] <- 2
+                outH.[3] <- ex.[aStart]
+                outH.[4] <- ex.[aStart + 1]
+                true
+            else false
+        elif k = NK_BINOP then
+            outH.[0] <- EGK_BINOP
+            outH.[1] <- ast.[o + 1]
+            outH.[2] <- 2
+            outH.[3] <- ast.[o + 2]
+            outH.[4] <- ast.[o + 3]
+            true
+        elif k = NK_UNARY then
+            outH.[0] <- EGK_UNARY
+            outH.[1] <- ast.[o + 1]
+            outH.[2] <- 1
+            outH.[3] <- ast.[o + 2]
+            true
+        elif k = NK_LENGTH then
+            outH.[0] <- EGK_LENGTH
+            outH.[1] <- 0
+            outH.[2] <- 1
+            outH.[3] <- ast.[o + 1]
+            true
+        elif k = NK_INDEX then
+            outH.[0] <- EGK_INDEX
+            outH.[1] <- 0
+            outH.[2] <- 2
+            outH.[3] <- ast.[o + 1]
+            outH.[4] <- ast.[o + 2]
+            true
+        elif k = NK_FIELD && ast.[o + 4] <> 3 && ast.[o + 2] >= 0 then
+            let ft = ast.[o + 2]
+            outH.[0] <- EGK_FIELD
+            outH.[1] <- pkHashSlice src (tokStart tok ft) (tokLen tok ft)
+            outH.[2] <- 1
+            outH.[3] <- ast.[o + 1]
+            true
+        else false
+
+/// E-graph pattern matcher: matches AST pattern `patN` against e-node `eNode` (or any equivalent node in `eNode`'s e-class when `depth > 0`).
+/// Binds pattern variables `pHashes.[0..pCnt-1]` into `bindEg.[0..pCnt-1]` (initialized to `-1`) with non-linear consistency checking.
+let rec egMatchPat (patN: int) (eNode: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (pHashes: int array) (pCnt: int) (bindEg: int array) (depth: int) : bool =
+    require (eg.Length >= EG_TOTAL_LEN && pCnt >= 0 && pCnt <= 4 && pHashes.Length >= 4 && bindEg.Length >= 4 && depth >= 0 && depth <= 10)
+    decreases (10 - depth)
+    if patN < 0 || eNode < 0 || depth = 10 then false
+    else
+        let cntE = eg.[EG_CNT]
+        if eNode >= cntE then false
+        else
+            let eRoot = egFind eg eNode
+            let po = patN * 8
+            let pk = ast.[po]
+            if pk = NK_INT then
+                eg.[EG_INT_HAS_BASE + eRoot] <> 0 && eg.[EG_INT_VAL_BASE + eRoot] = parseIntVal src tok ast.[po + 1]
+            elif pk = NK_BOOL then
+                let bv = egGetBoolVal eg eRoot
+                bv = (if ast.[po + 1] <> 0 then 1 else 0)
+            elif pk = NK_VAR then
+                let vk = ast.[po + 4]
+                if vk = 4 then
+                    egGetCtorTag eg eRoot = 10000
+                elif vk = 5 then
+                    egGetCtorTag eg eRoot = ast.[po + 5]
+                elif vk = 1 then
+                    let cv = sym.[SYM_CONST_BASE + ast.[po + 5] * 4 + 2]
+                    eg.[EG_INT_HAS_BASE + eRoot] <> 0 && eg.[EG_INT_VAL_BASE + eRoot] = cv
+                else
+                    let nt = ast.[po + 1]
+                    if nt < 0 then false
+                    else
+                        let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                        let mutable pIdx = -1
+                        let mutable pi = 0
+                        while pi < pCnt && pIdx < 0 do
+                            invariant (0 <= pi && pi <= pCnt)
+                            decreases (pCnt - pi)
+                            if pHashes.[pi] = vh then pIdx <- pi
+                            pi <- pi + 1
+                        if pIdx >= 0 then
+                            if bindEg.[pIdx] < 0 then
+                                bindEg.[pIdx] <- eRoot
+                                true
+                            else
+                                egFind eg bindEg.[pIdx] = eRoot
+                        else
+                            let lim = if cntE > EG_CAP then EG_CAP else cntE
+                            let mutable hit = false
+                            let mutable ci = 0
+                            while ci < lim && not hit do
+                                invariant (0 <= ci && ci <= lim)
+                                decreases (lim - ci)
+                                if eg.[EG_KIND_BASE + ci] = EGK_VAR && eg.[EG_SYM_BASE + ci] = vh && egFind eg ci = eRoot then
+                                    hit <- true
+                                ci <- ci + 1
+                            hit
+            else
+                let hd : int array = Array.zeroCreate 7
+                if not (egExtractPatHead patN src tok ast ex hd) then false
+                else
+                    let wantK = hd.[0]
+                    let wantS = hd.[1]
+                    let wantA = hd.[2]
+                    let isComm = wantA = 2 && egIsCommBinop wantK wantS
+                    let lim = if cntE > EG_CAP then EG_CAP else cntE
+                    let startI = if depth = 0 then eNode else 0
+                    let endI = if depth = 0 then (if eNode + 1 < lim then eNode + 1 else lim) else lim
+                    let mutable matched = false
+                    let mutable ni = startI
+                    while ni < endI && not matched do
+                        if eg.[EG_KIND_BASE + ni] = wantK &&
+                           eg.[EG_SYM_BASE + ni] = wantS &&
+                           eg.[EG_ARITY_BASE + ni] = wantA &&
+                           (depth = 0 || egFind eg ni = eRoot) then
+                            let b0 = bindEg.[0]
+                            let b1 = bindEg.[1]
+                            let b2 = bindEg.[2]
+                            let b3 = bindEg.[3]
+                            let okDirect =
+                                (wantA < 1 || egMatchPat hd.[3] eg.[EG_ARG0_BASE + ni] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
+                                (wantA < 2 || egMatchPat hd.[4] eg.[EG_ARG1_BASE + ni] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
+                                (wantA < 3 || egMatchPat hd.[5] eg.[EG_ARG2_BASE + ni] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
+                                (wantA < 4 || egMatchPat hd.[6] eg.[EG_ARG3_BASE + ni] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1))
+                            if okDirect then
+                                matched <- true
+                            else
+                                bindEg.[0] <- b0
+                                bindEg.[1] <- b1
+                                bindEg.[2] <- b2
+                                bindEg.[3] <- b3
+                                if isComm then
+                                    let okSwap =
+                                        egMatchPat hd.[3] eg.[EG_ARG1_BASE + ni] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1) &&
+                                        egMatchPat hd.[4] eg.[EG_ARG0_BASE + ni] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)
+                                    if okSwap then
+                                        matched <- true
+                                    else
+                                        bindEg.[0] <- b0
+                                        bindEg.[1] <- b1
+                                        bindEg.[2] <- b2
+                                        bindEg.[3] <- b3
+                        ni <- ni + 1
+                    matched
+
+/// Bounded e-graph `simp` rewriting over proved unconditional module equalities (`rwBuf.[rwBase..]`, cap 32).
+/// Hard caps: at most `EG_SIMP_MAX_ROUNDS` (3) rounds and `+EG_SIMP_MAX_GROWTH` (+64) new e-nodes.
+/// Uses 4-wide SIMD `Simd.matchEq4` + `Bits.ctz` to probe candidate root e-nodes in O(N/4).
+let egApplySimpRulesBounded (lId: int) (rId: int) (eg: int array) (rwBuf: int array) (rwBase: int) (rwCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    require (eg.Length >= EG_TOTAL_LEN && rwBase >= 0 && rwCnt >= 0 && rwCnt <= EG_RW_CAP && rwBase + EG_RW_CAP * EG_RW_STRIDE <= rwBuf.Length)
+    ensure fun r -> r = PK_UNSETTLED || r = PK_PROVED
+    if lId < 0 || rId < 0 || rwCnt = 0 then PK_UNSETTLED
+    elif egFind eg lId = egFind eg rId then PK_PROVED
+    else
+        let startCnt = eg.[EG_CNT]
+        let maxCnt = if startCnt + EG_SIMP_MAX_GROWTH < EG_CAP then startCnt + EG_SIMP_MAX_GROWTH else EG_CAP
+        let pHashes : int array = Array.zeroCreate 4
+        let bindEg : int array = Array.zeroCreate 4
+        let mutable round = 0
+        let mutable changed = true
+        while round < EG_SIMP_MAX_ROUNDS && changed && egFind eg lId <> egFind eg rId && eg.[EG_CNT] < maxCnt do
+            invariant (0 <= round && round <= EG_SIMP_MAX_ROUNDS)
+            decreases (EG_SIMP_MAX_ROUNDS - round)
+            changed <- false
+            let snapCnt = eg.[EG_CNT]
+            let limCnt = if snapCnt < 0 then 0 elif snapCnt > EG_CAP then EG_CAP else snapCnt
+            let mutable ri = 0
+            while ri < rwCnt && egFind eg lId <> egFind eg rId && eg.[EG_CNT] < maxCnt do
+                invariant (0 <= ri && ri <= rwCnt)
+                decreases (rwCnt - ri)
+                let ro = rwBase + ri * EG_RW_STRIDE
+                let lhsN = rwBuf.[ro]
+                let rhsN = rwBuf.[ro + 1]
+                let pCnt = rwBuf.[ro + 2]
+                let wantK = rwBuf.[ro + 7]
+                let wantS = rwBuf.[ro + 8]
+                let wantA = rwBuf.[ro + 9]
+                if lhsN >= 0 && rhsN >= 0 && pCnt >= 0 && pCnt <= 4 then
+                    pHashes.[0] <- rwBuf.[ro + 3]
+                    pHashes.[1] <- rwBuf.[ro + 4]
+                    pHashes.[2] <- rwBuf.[ro + 5]
+                    pHashes.[3] <- rwBuf.[ro + 6]
+                    let mutable ni = 0
+                    while ni < limCnt && egFind eg lId <> egFind eg rId && eg.[EG_CNT] < maxCnt do
+                        let mutable m = Simd.matchEq4 eg (EG_KIND_BASE + ni) wantK
+                        while m <> 0 && eg.[EG_CNT] < maxCnt do
+                            let lane = Bits.ctz m
+                            m <- m &&& (m - 1)
+                            let cand = ni + lane
+                            if cand < limCnt && eg.[EG_SYM_BASE + cand] = wantS && eg.[EG_ARITY_BASE + cand] = wantA then
+                                bindEg.[0] <- -1
+                                bindEg.[1] <- -1
+                                bindEg.[2] <- -1
+                                bindEg.[3] <- -1
+                                if egMatchPat lhsN cand eg src tok ast ex sym pHashes pCnt bindEg 0 then
+                                    let mutable allBound = true
+                                    let mutable bi = 0
+                                    while bi < pCnt do
+                                        invariant (0 <= bi && bi <= pCnt)
+                                        decreases (pCnt - bi)
+                                        if bindEg.[bi] < 0 then allBound <- false
+                                        bi <- bi + 1
+                                    if allBound then
+                                        let rhsId = egInternExpr rhsN eg src tok ast ex sym st pHashes bindEg pCnt 2 0
+                                        if rhsId >= 0 && egFind eg cand <> egFind eg rhsId then
+                                            egUnion eg cand rhsId
+                                            changed <- true
+                        ni <- ni + 4
+                ri <- ri + 1
+            round <- round + 1
+        if egFind eg lId = egFind eg rId then PK_PROVED else PK_UNSETTLED
+
 /// Re-evaluate active boolean `CK_USER` hypotheses (`validDeriv d1 e v1`, etc.) whenever a new constructor is learned!
 let egPropagateBoolHyps (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
     require (eg.Length >= EG_TOTAL_LEN)
