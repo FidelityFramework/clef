@@ -406,6 +406,9 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: int array) (phgCts: in
     if outStats.Length >= 26 then
         outStats.[24] <- phgHdr.[PHG_T3_CACHE_HITS]
         outStats.[25] <- phgHdr.[PHG_THM_CNT]
+    if outStats.Length >= 28 then
+        outStats.[26] <- phgHdr.[PHG_SAT_CNT]
+        outStats.[27] <- phgHdr.[PHG_SAT_MASK]
 
 // -------------------------------------------------------------------------
 // 3b. Zero-Allocation Context Token Quoting & Fuzzy "Did You Mean?" Search
@@ -708,6 +711,13 @@ let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int a
         bufEmitStr buf pos " | cache: "
         bufEmitInt buf pos outStats.[24]
         bufEmitStr buf pos " hits"
+    if outStats.Length >= 28 then
+        bufEmitStr buf pos " | sat: "
+        bufEmitInt buf pos outStats.[26]
+        if outStats.[27] <> 0 then
+            bufEmitStr buf pos " (mask="
+            bufEmitInt buf pos outStats.[27]
+            bufEmitStr buf pos ")"
 
 /// Render collected diagnostics in human-readable CLI format (file:line:col + source line + caret + hint) to stderr.
 let diagRenderCli (src: int array) (sym: int array) (st: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (outStats: int array) (showAnalysis: bool) (useColor: bool) : unit =
@@ -848,6 +858,15 @@ let diagRenderJson (ok: bool) (src: int array) (sym: int array) (st: int array) 
     bufEmitInt outBuf pos outStats.[6]
     bufEmitStr outBuf pos ",\"unsettled\":"
     bufEmitInt outBuf pos outStats.[7]
+    if outStats.Length >= 28 then
+        bufEmitStr outBuf pos "},\"proofTables\":{\"cacheHits\":"
+        bufEmitInt outBuf pos outStats.[24]
+        bufEmitStr outBuf pos ",\"theorems\":"
+        bufEmitInt outBuf pos outStats.[25]
+        bufEmitStr outBuf pos ",\"satCount\":"
+        bufEmitInt outBuf pos outStats.[26]
+        bufEmitStr outBuf pos ",\"satMask\":"
+        bufEmitInt outBuf pos outStats.[27]
     bufEmitStr outBuf pos "}},\"diagnostics\":["
     let mutable i = 0
     while i < dCnt && pos.[0] < outBuf.Length - 1024 do

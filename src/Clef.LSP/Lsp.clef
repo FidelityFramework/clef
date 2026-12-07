@@ -2174,6 +2174,14 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitInt resp rpos phgHdr.[PHG_TAG_DU_CNT]
     bufEmitStr resp rpos ",\"stackDuCount\":"
     bufEmitInt resp rpos phgHdr.[PHG_STACK_DU_CNT]
+    bufEmitStr resp rpos ",\"thmCacheHits\":"
+    bufEmitInt resp rpos phgHdr.[PHG_T3_CACHE_HITS]
+    bufEmitStr resp rpos ",\"thmCount\":"
+    bufEmitInt resp rpos phgHdr.[PHG_THM_CNT]
+    bufEmitStr resp rpos ",\"satCount\":"
+    bufEmitInt resp rpos phgHdr.[PHG_SAT_CNT]
+    bufEmitStr resp rpos ",\"satMask\":"
+    bufEmitInt resp rpos phgHdr.[PHG_SAT_MASK]
     bufEmitStr resp rpos ",\"regions\":0,\"continuations\":0},\"nodes\":["
     let dStart = st.[ST_DECL_START]
     let dCnt = st.[ST_DECL_CNT]

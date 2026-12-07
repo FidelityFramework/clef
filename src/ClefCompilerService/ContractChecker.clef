@@ -24,89 +24,105 @@ let [<Literal>] FE_HI = 4
 let [<Literal>] FE_NEQ0 = 5
 let [<Literal>] FE_EQ_BASE = 6
 let [<Literal>] FE_EQ_OFF = 7
-// Immutable `let` / `prove let` expression definitions packed at tail of `fEnv` (64 slots: hash, exprNode)
-let [<Literal>] FE_DEF_BASE = 1792
-let [<Literal>] FE_DEF_MAX = 64
-// Active mutable local variable hashes packed at 1920..1987 (64 slots + 4 SIMD padding lanes).
-// Parallel columnar SoA record-field tables:
-//   - FE_FLD_KEY_BASE  (1988..2046): full projection hash (`o.inner.n`), 55 slots + 4 SIMD pad lanes
-//   - FE_FLD_NAME_BASE (2048..2106): leaf field-name hash (`n`), 55 slots + 4 SIMD pad lanes
-//   - FE_FLD_CNT_SLOT  (2174): active tracked field count `0 .. FE_FLD_MAX`
-//   - FE_OVF_SLOT      (2175): sticky fail-closed overflow bitmask (bit 0 = FE_MUT overflow, bit 1 = FE_FLD overflow)
-// Count of mutable locals stored in `fMeta.[7]`. Soundly drops mutable locals & record fields on closure entry / indirect calls!
-let [<Literal>] FE_MUT_BASE = 1920
-let [<Literal>] FE_MUT_MAX = 64
-let [<Literal>] FE_FLD_KEY_BASE = 1988
-let [<Literal>] FE_FLD_NAME_BASE = 2048
-let [<Literal>] FE_FLD_MAX = 55
-// Hypothesis-based symbolic bitmask equality table `bmEq` packed at 2108..2171 (16 entries * stride 4: [0]=pKey, [1]=mask, [2]=wKey, [3]=pVarH).
-// Slot 2172 holds entry count (`0 .. FE_BMEQ_MAX`).
-let [<Literal>] FE_BMEQ_BASE = 2108
-let [<Literal>] FE_BMEQ_MAX = 16
+// Scalable SoA FactEnv layout (CC_POOL_FENV_LEN = 6144):
+//   - Variables: 0..4095 (FE_VAR_MAX = 512 entries * FE_STRIDE = 8)
+//   - Immutable `let` / `prove let` definitions: 4096..4351 (128 slots: hash, exprNode)
+//   - Mutable locals: 4352..4547 (192 slots + 4 SIMD pad lanes)
+//   - Parallel columnar SoA record-field tables (4-aligned for `Simd.matchEq4`):
+//     - FE_FLD_KEY_BASE  (4548..4679): full projection hash (`o.inner.n`), 128 slots + 4 SIMD pad lanes
+//     - FE_FLD_NAME_BASE (4680..4811): leaf field-name hash (`n`), 128 slots + 4 SIMD pad lanes
+//   - Bitmask equality table `bmEq`: 4812..4939 (32 entries * stride 4)
+//   - Counters/overflow: FE_BMEQ_CNT_SLOT (4940), FE_FLD_CNT_SLOT (4941), FE_OVF_SLOT (4942)
+//   - Fresh local arrays: 4944..4995 (48 slots + 4 SIMD pad lanes), count at 4996
+//   - Tracked indexed `a.[k]` metadata: 5000..5575 (96 entries * stride 6), count at 5576
+//   - Quantifier bound metadata parallel to `qFacts`: 5580..5963 (48 entries * stride 8)
+//   - Active e-graph array version map: 5964..5995 (16 entries * stride 2), count at 5996
+//   - Per-env saturation telemetry slots (flushed monotonically into `ccPool`): 6016..6017
+let [<Literal>] FE_VAR_MAX = 512
+let [<Literal>] FE_DEF_BASE = 4096
+let [<Literal>] FE_DEF_MAX = 256
+let [<Literal>] FE_MUT_BASE = 4608
+let [<Literal>] FE_MUT_MAX = 192
+let [<Literal>] FE_FLD_KEY_BASE = 4804
+let [<Literal>] FE_FLD_NAME_BASE = 4936
+let [<Literal>] FE_FLD_MAX = 128
+let [<Literal>] FE_BMEQ_BASE = 5068
+let [<Literal>] FE_BMEQ_MAX = 32
 let [<Literal>] FE_BMEQ_STRIDE = 4
-let [<Literal>] FE_BMEQ_CNT_SLOT = 2172
-let [<Literal>] FE_FLD_CNT_SLOT = 2174
-let [<Literal>] FE_OVF_SLOT = 2175
+let [<Literal>] FE_BMEQ_CNT_SLOT = 5196
+let [<Literal>] FE_FLD_CNT_SLOT = 5197
+let [<Literal>] FE_OVF_SLOT = 5198
 let [<Literal>] FE_OVF_MUT_BIT = 1
 let [<Literal>] FE_OVF_FLD_BIT = 2
 let [<Literal>] FE_OVF_IDX_BIT = 4
-// Fresh unaliased local array hashes packed at 2176..2203 (24 slots + 4 SIMD pad lanes); count at 2204.
-let [<Literal>] FE_FRESH_BASE = 2176
-let [<Literal>] FE_FRESH_MAX = 24
-let [<Literal>] FE_FRESH_CNT_SLOT = 2204
-// Tracked indexed `a.[k]` metadata packed at 2208..2399 (32 entries * stride 6: [0]=active, [1]=elemKeyH, [2]=arrH, [3]=idxKind(1=const,2=sym), [4]=idxVal, [5]=idxOff).
-let [<Literal>] FE_IDX_BASE = 2208
-let [<Literal>] FE_IDX_MAX = 32
+let [<Literal>] FE_FRESH_BASE = 5200
+let [<Literal>] FE_FRESH_MAX = 128
+let [<Literal>] FE_FRESH_CNT_SLOT = 5332
+let [<Literal>] FE_IDX_BASE = 5336
+let [<Literal>] FE_IDX_MAX = 256
 let [<Literal>] FE_IDX_STRIDE = 6
-let [<Literal>] FE_IDX_CNT_SLOT = 2400
-// Resolved quantifier bound metadata parallel to `qFacts` packed at 2408..2535 (16 entries * stride 8: [0]=loKind, [1]=loVal, [2]=loOff, [3]=hiKind, [4]=hiVal, [5]=hiOff, [6]=arr2H, [7]=flags).
-let [<Literal>] FE_QBND_BASE = 2408
+let [<Literal>] FE_IDX_CNT_SLOT = 6872
+let [<Literal>] FE_QBND_BASE = 6876
 let [<Literal>] FE_QBND_STRIDE = 8
-// Active e-graph array version map `(arrH -> curStoreEgId)` packed at 2536..2551 (8 entries * stride 2), count at 2552.
-let [<Literal>] FE_ARR_EG_BASE = 2536
-let [<Literal>] FE_ARR_EG_MAX = 8
-let [<Literal>] FE_ARR_EG_CNT_SLOT = 2552
+let [<Literal>] FE_ARR_EG_BASE = 7260
+let [<Literal>] FE_ARR_EG_MAX = 16
+let [<Literal>] FE_ARR_EG_CNT_SLOT = 7292
+let [<Literal>] FE_SAT_CNT_SLOT = 7296
+let [<Literal>] FE_SAT_MASK_SLOT = 7297
 // QF_LRA exact scaled rational constants (10^6 ticks per 1.0; strictness tracked in FE_HAS_LO/FE_HAS_HI = 2)
 let [<Literal>] LRA_SCALE = 1000000
 let [<Literal>] LRA_SAFE_VAL = 1000000000000000
 let [<Literal>] LRA_MUL_LIM = 1000000000
 
 // Relational pair layout (stride 4: lhsHash <= rhsHash + delta; tag 1=le, 2=sym-le, 3=strict-lt, 4=sym-strict-lt)
+// Packed at 0..1535 (REL_MAX = 384 relational edges)
 let [<Literal>] REL_STRIDE = 4
-// Structural ADT subterm pairs packed at 896..1023 (64 slots: childH, parentH)
-let [<Literal>] REL_SUB_BASE = 896
-let [<Literal>] REL_SUB_MAX = 64
-// Columnar SoA linear inequality table `linEnv` packed at 1024..2559 (32 constraints, stride 48)
+let [<Literal>] REL_MAX = 384
+// Structural ADT subterm pairs packed at 1536..1791 (128 slots: childH, parentH)
+let [<Literal>] REL_SUB_BASE = 1536
+let [<Literal>] REL_SUB_MAX = 128
+// Columnar SoA linear inequality table `linEnv` packed at 1792..6399 (96 constraints, stride 48)
 // Slot layout: [0]=vCnt, [1]=rhs, [2]=active, [3]=varMask64, [4..11]=vHashes, [12..19]=vCoeffs
-let [<Literal>] LIN_BASE = 1024
+let [<Literal>] LIN_BASE = 1792
 let [<Literal>] LIN_STRIDE = 48
-let [<Literal>] LIN_MAX = 32
-// Pooled SoA quantified-fact table `qFacts` packed at 2560..2815 (16 active facts, stride 16)
+let [<Literal>] LIN_MAX = 96
+// Pooled SoA quantified-fact table `qFacts` packed at 6400..7167 (48 active facts, stride 16)
 // Slot layout: [0]=active, [1]=kind(0=range,1=coll,2=nested2d), [2]=varH, [3]=arrH, [4]=loN, [5]=hiN, [6]=predN, [7]=subCnt, [8..11]=subP, [12..15]=subA
-let [<Literal>] QF_BASE = 2560
+let [<Literal>] QF_BASE = 6400
 let [<Literal>] QF_STRIDE = 16
-let [<Literal>] QF_MAX = 16
-// Pooled disequality table `neqEnv` packed at 2816..3071 (63 entries * stride 4: [0]=active, [1]=lhsH, [2]=rhsH, [3]=constOff)
-// Represents `lhsH <> rhsH + constOff` (with `rhsH = 0` for `lhsH <> constOff`). Slot 3071 holds entry count.
-let [<Literal>] NEQ_BASE = 2816
+let [<Literal>] QF_MAX = 48
+// Pooled disequality table `neqEnv` packed at 7168..7935 (192 entries * stride 4: [0]=active, [1]=lhsH, [2]=rhsH, [3]=constOff)
+// Represents `lhsH <> rhsH + constOff` (with `rhsH = 0` for `lhsH <> constOff`). Slot 7936 holds entry count.
+let [<Literal>] NEQ_BASE = 7168
 let [<Literal>] NEQ_STRIDE = 4
-let [<Literal>] NEQ_MAX = 63
-let [<Literal>] NEQ_CNT_SLOT = 3071
-prove (QF_BASE + QF_MAX * QF_STRIDE <= NEQ_BASE && NEQ_BASE + NEQ_MAX * NEQ_STRIDE <= NEQ_CNT_SLOT && NEQ_CNT_SLOT < EG_BASE)
-let [<Literal>] REL_ENV_LEN = 8192
+let [<Literal>] NEQ_MAX = 192
+let [<Literal>] NEQ_CNT_SLOT = 7936
+let [<Literal>] REL_SAT_CNT_SLOT = 7940
+let [<Literal>] REL_SAT_MASK_SLOT = 7941
+prove rel_layout_slots =
+    ensure (REL_MAX * REL_STRIDE = REL_SUB_BASE && REL_SUB_BASE + REL_SUB_MAX * 2 = LIN_BASE && LIN_BASE + LIN_MAX * LIN_STRIDE = QF_BASE && QF_BASE + QF_MAX * QF_STRIDE = NEQ_BASE && NEQ_BASE + NEQ_MAX * NEQ_STRIDE = NEQ_CNT_SLOT && NEQ_CNT_SLOT < REL_SAT_CNT_SLOT && REL_SAT_CNT_SLOT + 1 = REL_SAT_MASK_SLOT && REL_SAT_MASK_SLOT < EG_BASE)
+let [<Literal>] REL_ENV_LEN = 29696
 let [<Literal>] FMETA_LEN = 8
 // Depth-indexed branch snapshot pool allocated ONCE per `checkContractsSlow` (eliminates per-branch heap clones!).
-// Frame layout (stride 10760): [0..2559]=fEnv, [2560..10751]=relEnv, [10752..10759]=fMeta. Slot 0 = stack top.
-let [<Literal>] CC_POOL_FENV_LEN = 2560
-let [<Literal>] CC_POOL_STRIDE = 10760
-let [<Literal>] CC_POOL_MAX = 80
-let [<Literal>] CC_POOL_THM_HDR = 860804
-let [<Literal>] CC_POOL_THM_BASE = 860808
-let [<Literal>] CC_POOL_LEN = 864908
-prove (CC_POOL_FENV_LEN = 320 * FE_STRIDE && CC_POOL_STRIDE = CC_POOL_FENV_LEN + REL_ENV_LEN + FMETA_LEN && 1 + CC_POOL_MAX * CC_POOL_STRIDE < CC_POOL_THM_HDR && CC_POOL_THM_HDR + 4 = CC_POOL_THM_BASE && CC_POOL_THM_BASE + THM_STRIDE * THM_CAP <= CC_POOL_LEN)
-// Proof-first Phase 0, Phase 1A, Phase 1.5 R1, Phase 2A & Phase 2B-1 layout + fail-closed invariants (discharged statically; 0 runtime MLIR ops):
-prove (FE_DEF_BASE + FE_DEF_MAX * 2 <= FE_MUT_BASE && FE_MUT_BASE + FE_MUT_MAX + 4 <= FE_FLD_KEY_BASE && FE_FLD_KEY_BASE + FE_FLD_MAX + 4 <= FE_FLD_NAME_BASE && FE_FLD_NAME_BASE + FE_FLD_MAX + 4 <= FE_BMEQ_BASE && FE_BMEQ_BASE + FE_BMEQ_MAX * FE_BMEQ_STRIDE <= FE_BMEQ_CNT_SLOT && FE_BMEQ_CNT_SLOT < FE_FLD_CNT_SLOT && FE_FLD_CNT_SLOT + 1 = FE_OVF_SLOT && FE_OVF_SLOT + 1 = FE_FRESH_BASE && FE_FRESH_BASE + FE_FRESH_MAX + 4 = FE_FRESH_CNT_SLOT && FE_FRESH_CNT_SLOT < FE_IDX_BASE && FE_IDX_BASE + FE_IDX_MAX * FE_IDX_STRIDE = FE_IDX_CNT_SLOT && FE_IDX_CNT_SLOT < FE_QBND_BASE && FE_QBND_BASE + QF_MAX * FE_QBND_STRIDE <= CC_POOL_FENV_LEN && (FE_OVF_MUT_BIT &&& FE_OVF_FLD_BIT) = 0 && (FE_OVF_MUT_BIT &&& FE_OVF_IDX_BIT) = 0 && (FE_OVF_FLD_BIT &&& FE_OVF_IDX_BIT) = 0)
-prove (FE_QBND_BASE + QF_MAX * FE_QBND_STRIDE <= FE_ARR_EG_BASE && FE_ARR_EG_BASE + FE_ARR_EG_MAX * 2 = FE_ARR_EG_CNT_SLOT && FE_ARR_EG_CNT_SLOT < CC_POOL_FENV_LEN)
+// Frame layout (stride 37016): [0..7311]=fEnv, [7312..37007]=relEnv, [37008..37015]=fMeta. Slot 0 = stack top.
+// Header at CC_POOL_THM_HDR: [+0]=thmCnt, [+1]=cacheHits, [+2]=satCnt, [+3]=satMask.
+let [<Literal>] CC_POOL_FENV_LEN = 7312
+let [<Literal>] CC_POOL_STRIDE = 37016
+let [<Literal>] CC_POOL_MAX = 128
+let [<Literal>] CC_POOL_THM_HDR = 4738052
+let [<Literal>] CC_POOL_SAT_CNT = 4738054
+let [<Literal>] CC_POOL_SAT_MASK = 4738055
+let [<Literal>] CC_POOL_THM_BASE = 4738056
+let [<Literal>] CC_POOL_LEN = 4754444
+prove cc_pool_layout_slots =
+    ensure (REL_ENV_LEN = EG_TOTAL_LEN && CC_POOL_FENV_LEN = 914 * FE_STRIDE && CC_POOL_STRIDE = CC_POOL_FENV_LEN + REL_ENV_LEN + FMETA_LEN && 1 + CC_POOL_MAX * CC_POOL_STRIDE < CC_POOL_THM_HDR && CC_POOL_THM_HDR + 2 = CC_POOL_SAT_CNT && CC_POOL_THM_HDR + 3 = CC_POOL_SAT_MASK && CC_POOL_THM_HDR + 4 = CC_POOL_THM_BASE && (CC_POOL_THM_BASE &&& 3) = 0 && CC_POOL_THM_BASE + THM_STRIDE * THM_CAP <= CC_POOL_LEN)
+// Proof-first Phase 0..Phase 3B layout + 4-wide SIMD alignment + fail-closed invariants (discharged statically; 0 runtime MLIR ops):
+prove fe_layout_slots_a =
+    ensure (FE_VAR_MAX * FE_STRIDE = FE_DEF_BASE && FE_DEF_BASE + FE_DEF_MAX * 2 = FE_MUT_BASE && (FE_MUT_BASE &&& 3) = 0 && FE_MUT_BASE + FE_MUT_MAX + 4 = FE_FLD_KEY_BASE && (FE_FLD_KEY_BASE &&& 3) = 0 && FE_FLD_KEY_BASE + FE_FLD_MAX + 4 = FE_FLD_NAME_BASE && (FE_FLD_NAME_BASE &&& 3) = 0 && FE_FLD_NAME_BASE + FE_FLD_MAX + 4 = FE_BMEQ_BASE && FE_BMEQ_BASE + FE_BMEQ_MAX * FE_BMEQ_STRIDE = FE_BMEQ_CNT_SLOT && FE_BMEQ_CNT_SLOT < FE_FLD_CNT_SLOT && FE_FLD_CNT_SLOT + 1 = FE_OVF_SLOT)
+prove fe_layout_slots_b =
+    ensure (FE_OVF_SLOT < FE_FRESH_BASE && (FE_FRESH_BASE &&& 3) = 0 && FE_FRESH_BASE + FE_FRESH_MAX + 4 = FE_FRESH_CNT_SLOT && FE_FRESH_CNT_SLOT < FE_IDX_BASE && FE_IDX_BASE + FE_IDX_MAX * FE_IDX_STRIDE = FE_IDX_CNT_SLOT && FE_IDX_CNT_SLOT < FE_QBND_BASE && FE_QBND_BASE + QF_MAX * FE_QBND_STRIDE = FE_ARR_EG_BASE && FE_ARR_EG_BASE + FE_ARR_EG_MAX * 2 = FE_ARR_EG_CNT_SLOT && FE_ARR_EG_CNT_SLOT < FE_SAT_CNT_SLOT && FE_SAT_CNT_SLOT + 1 = FE_SAT_MASK_SLOT && FE_SAT_MASK_SLOT < CC_POOL_FENV_LEN)
+prove fe_ovf_bits_disjoint =
+    ensure ((FE_OVF_MUT_BIT &&& FE_OVF_FLD_BIT) = 0 && (FE_OVF_MUT_BIT &&& FE_OVF_IDX_BIT) = 0 && (FE_OVF_FLD_BIT &&& FE_OVF_IDX_BIT) = 0 && PK_FE_STRIDE = FE_STRIDE && PK_FE_DEF_BASE = FE_DEF_BASE && REL_ENV_LEN = EG_TOTAL_LEN)
 // Proof-first Phase 2B-1 soundness laws (QF_LRA strict open bounds, array frame disjointness, for-loop exit bound):
 prove cc_lra_open_join_strictness_sound (s1: int) (s2: int) =
     require (1 <= s1 && s1 <= 2 && 1 <= s2 && s2 <= 2)
@@ -181,9 +197,70 @@ prove cc_if_interval_join_hi_sound (tHi: int) (eHi: int) (x: int) =
     elif x <= eHi then prove (x <= jHi)
     else prove (x > tHi && x > eHi)
 
+/// Atomically reset the e-graph AND clear its array-version map `FE_ARR_EG` so no stale e-node ID can survive a reset.
+let ccResetEg (fEnv: int array) (relEnv: int array) : unit =
+    require (fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN)
+    fEnv.[FE_ARR_EG_CNT_SLOT] <- 0
+    egReset relEnv
+
+/// Record a fail-closed proof-table ceiling saturation event in `fEnv`.
+let feRecordSat (fEnv: int array) (maskBit: int) : unit =
+    require (maskBit > 0)
+    if fEnv.Length >= CC_POOL_FENV_LEN then
+        fEnv.[FE_SAT_CNT_SLOT] <- fEnv.[FE_SAT_CNT_SLOT] + 1
+        fEnv.[FE_SAT_MASK_SLOT] <- fEnv.[FE_SAT_MASK_SLOT] ||| maskBit
+
+/// Record a fail-closed proof-table ceiling saturation event in `relEnv`.
+let relRecordSat (relEnv: int array) (maskBit: int) : unit =
+    require (maskBit > 0)
+    if relEnv.Length >= REL_ENV_LEN then
+        relEnv.[REL_SAT_CNT_SLOT] <- relEnv.[REL_SAT_CNT_SLOT] + 1
+        relEnv.[REL_SAT_MASK_SLOT] <- relEnv.[REL_SAT_MASK_SLOT] ||| maskBit
+
+/// Monotonically bank local `fEnv`/`relEnv`/e-graph saturation telemetry into `ccPool` and zero local slots.
+let ccFlushSat (ccPool: int array) (fEnv: int array) (relEnv: int array) : unit =
+    require (ccPool.Length >= CC_POOL_LEN && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN)
+    let fSat = fEnv.[FE_SAT_CNT_SLOT]
+    let rSat = relEnv.[REL_SAT_CNT_SLOT]
+    let eSat = relEnv.[EG_SAT_CNT]
+    if fSat > 0 || rSat > 0 || eSat > 0 then
+        ccPool.[CC_POOL_SAT_CNT] <- ccPool.[CC_POOL_SAT_CNT] + fSat + rSat + eSat
+        let eMask = if eSat > 0 then SAT_EG else 0
+        ccPool.[CC_POOL_SAT_MASK] <- ccPool.[CC_POOL_SAT_MASK] ||| fEnv.[FE_SAT_MASK_SLOT] ||| relEnv.[REL_SAT_MASK_SLOT] ||| eMask
+        fEnv.[FE_SAT_CNT_SLOT] <- 0
+        fEnv.[FE_SAT_MASK_SLOT] <- 0
+        relEnv.[REL_SAT_CNT_SLOT] <- 0
+        relEnv.[REL_SAT_MASK_SLOT] <- 0
+        relEnv.[EG_SAT_CNT] <- 0
+
+/// Sparse columnar blit of live e-graph state (`0 .. egCnt - 1` per column + live hyp/wl/trail) instead of full 172 KB copy.
+let ccBlitEgSparse (srcArr: int array) (srcBase: int) (dstArr: int array) (dstBase: int) : unit =
+    require (srcBase >= 0 && dstBase >= 0 && srcBase + REL_ENV_LEN <= srcArr.Length && dstBase + REL_ENV_LEN <= dstArr.Length)
+    Array.blit srcArr (srcBase + EG_BASE) dstArr (dstBase + EG_BASE) (EG_KIND_BASE - EG_BASE)
+    let rawCnt = srcArr.[srcBase + EG_CNT]
+    let egCnt = if rawCnt < 0 then 0 elif rawCnt > EG_CAP then EG_CAP else rawCnt
+    if egCnt > 0 then
+        let mutable col = 0
+        while col < 16 do
+            invariant (0 <= col && col <= 16)
+            decreases (16 - col)
+            let off = EG_KIND_BASE + col * EG_CAP
+            Array.blit srcArr (srcBase + off) dstArr (dstBase + off) egCnt
+            col <- col + 1
+    let rawHyp = srcArr.[srcBase + EG_HYP_CNT]
+    let hypCnt = if rawHyp < 0 then 0 elif rawHyp > EG_HYP_CAP then EG_HYP_CAP else rawHyp
+    if hypCnt > 0 then Array.blit srcArr (srcBase + EG_HYP_BASE) dstArr (dstBase + EG_HYP_BASE) hypCnt
+    let rawWl = srcArr.[srcBase + EG_WL_CNT]
+    let wlCnt = if rawWl < 0 then 0 elif rawWl > EG_WL_CAP then EG_WL_CAP else rawWl
+    if wlCnt > 0 then Array.blit srcArr (srcBase + EG_WL_BASE) dstArr (dstBase + EG_WL_BASE) (wlCnt * 2)
+    let rawTr = srcArr.[srcBase + EG_TRAIL_TOP]
+    let trCnt = if rawTr < 0 then 0 elif rawTr > EG_TRAIL_CAP then EG_TRAIL_CAP else rawTr
+    if trCnt > 0 then Array.blit srcArr (srcBase + EG_TRAIL_BASE) dstArr (dstBase + EG_TRAIL_BASE) (trCnt * 2)
+
 let ccPoolPush (ccPool: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) : int =
     require (ccPool.Length >= CC_POOL_LEN && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ensure fun r -> r >= -1 && r < CC_POOL_MAX
+    ccFlushSat ccPool fEnv relEnv
     let sp = ccPool.[0]
     if sp >= 0 && sp < CC_POOL_MAX then
         ccPool.[0] <- sp + 1
@@ -230,16 +307,19 @@ let ccPoolPush (ccPool: int array) (fEnv: int array) (relEnv: int array) (fMeta:
         ccPool.[rBase + NEQ_CNT_SLOT] <- nCnt
         let egCnt = relEnv.[EG_CNT]
         if egCnt > 0 then
-            Array.blit relEnv EG_BASE ccPool (rBase + EG_BASE) (REL_ENV_LEN - EG_BASE)
+            ccBlitEgSparse relEnv 0 ccPool rBase
         else
             ccPool.[rBase + EG_CNT] <- 0
         Array.blit fMeta 0 ccPool mBase FMETA_LEN
         sp
     else
+        ccPool.[CC_POOL_SAT_CNT] <- ccPool.[CC_POOL_SAT_CNT] + 1
+        ccPool.[CC_POOL_SAT_MASK] <- ccPool.[CC_POOL_SAT_MASK] ||| SAT_POOL
         -1
 
 let ccPoolRestore (ccPool: int array) (sp: int) (fEnv: int array) (relEnv: int array) (fMeta: int array) : unit =
     require (sp >= -1 && sp < CC_POOL_MAX && ccPool.Length >= CC_POOL_LEN && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    ccFlushSat ccPool fEnv relEnv
     if sp >= 0 then
         let bo = 1 + sp * CC_POOL_STRIDE
         let rBase = bo + CC_POOL_FENV_LEN
@@ -284,9 +364,10 @@ let ccPoolRestore (ccPool: int array) (sp: int) (fEnv: int array) (relEnv: int a
         if nCnt > 0 then Array.blit ccPool (rBase + NEQ_BASE) relEnv NEQ_BASE (nCnt * NEQ_STRIDE)
         relEnv.[NEQ_CNT_SLOT] <- nCnt
         if ccPool.[rBase + EG_CNT] > 0 then
-            Array.blit ccPool (rBase + EG_BASE) relEnv EG_BASE (REL_ENV_LEN - EG_BASE)
+            ccBlitEgSparse ccPool rBase relEnv 0
+            relEnv.[EG_SAT_CNT] <- 0
         else
-            egReset relEnv
+            ccResetEg fEnv relEnv
 
 let ccPoolPop (ccPool: int array) (sp: int) (fEnv: int array) (relEnv: int array) (fMeta: int array) : unit =
     require (sp >= -1 && sp < CC_POOL_MAX && ccPool.Length >= CC_POOL_LEN && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -464,7 +545,9 @@ let feFindOrAdd (fEnv: int array) (fMeta: int array) (h: int) : int =
         fEnv.[o + FE_EQ_OFF] <- 0
         fMeta.[0] <- cnt + 1
         cnt
-    else -1
+    else
+        feRecordSat fEnv SAT_FENV
+        -1
 
 let feFind (fEnv: int array) (fMeta: int array) (h: int) : int =
     ensure fun r -> r >= -1
@@ -704,17 +787,31 @@ let feAddRelLeTag (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int)
                         relEnv.[o + 3] <- 2
                 updated <- true
             i <- i + 1
-        if not updated && (cnt + 1) * REL_STRIDE <= REL_SUB_BASE then
-            let o = cnt * REL_STRIDE
-            relEnv.[o] <- lhsH
-            relEnv.[o + 1] <- rhsH
-            relEnv.[o + 2] <- delta
-            relEnv.[o + 3] <- tag
-            fMeta.[1] <- cnt + 1
+        if not updated then
+            if (cnt + 1) * REL_STRIDE <= REL_SUB_BASE then
+                let o = cnt * REL_STRIDE
+                relEnv.[o] <- lhsH
+                relEnv.[o + 1] <- rhsH
+                relEnv.[o + 2] <- delta
+                relEnv.[o + 3] <- tag
+                fMeta.[1] <- cnt + 1
+            else
+                relRecordSat relEnv SAT_REL
 
 let feAddRelLe (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) (delta: int) : unit =
     require (relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     feAddRelLeTag relEnv fMeta lhsH rhsH delta 1
+
+let feIsTrivialConstExpr (nid: int) (ast: int array) : bool =
+    if nid < 0 then true
+    else
+        let k = ast.[nid * 8]
+        if k = NK_INT || k = NK_BOOL || k = NK_STR || k = NK_UNIT then true
+        elif k = NK_BINOP then
+            let lN = ast.[nid * 8 + 2]
+            let rN = ast.[nid * 8 + 3]
+            lN >= 0 && rN >= 0 && ast.[lN * 8] = NK_INT && ast.[rN * 8] = NK_INT
+        else false
 
 let feAddDef (fEnv: int array) (fMeta: int array) (h: int) (exprN: int) : unit =
     require (fEnv.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -725,6 +822,8 @@ let feAddDef (fEnv: int array) (fMeta: int array) (h: int) (exprN: int) : unit =
             fEnv.[o] <- h
             fEnv.[o + 1] <- exprN
             fMeta.[2] <- dc + 1
+        else
+            feRecordSat fEnv SAT_AUX
 
 let feAddSubterm (relEnv: int array) (fMeta: int array) (childH: int) (parentH: int) : unit =
     if childH <> 0 && parentH <> 0 && childH <> parentH then
@@ -734,6 +833,8 @@ let feAddSubterm (relEnv: int array) (fMeta: int array) (childH: int) (parentH: 
             relEnv.[o] <- childH
             relEnv.[o + 1] <- parentH
             fMeta.[3] <- sc + 1
+        else
+            relRecordSat relEnv SAT_AUX
 
 let rec feIsStrictSubterm (relEnv: int array) (fMeta: int array) (childH: int) (parentH: int) (depth: int) : bool =
     if childH = 0 || parentH = 0 || childH = parentH || depth > 8 then false
@@ -917,28 +1018,31 @@ let ccTraceCheck (pairArgN: int) (ck: int) (src: int array) (tok: int array) (as
     pkVerifyTraceObs pairArgN ck src tok ast ex sym st fEnv fMeta dH dN dc
 
 let feAddLinLe (relEnv: int array) (fMeta: int array) (vH: int array) (vC: int array) (vCnt: int) (rhs: int) : unit =
-    if vCnt >= 1 && vCnt <= 8 && fMeta.[4] < LIN_MAX && LIN_BASE + (fMeta.[4] + 1) * LIN_STRIDE <= relEnv.Length then
-        let lo = LIN_BASE + fMeta.[4] * LIN_STRIDE
-        let mutable mask = 0
-        let mutable g = 0
-        let mutable i = 0
-        while i < vCnt do
-            let c = vC.[i]
-            let ac = if c < 0 then 0 - c else c
-            if ac > 0 then g <- if g = 0 then ac else pkGcd g ac
-            mask <- mask ||| feVarBit vH.[i]
-            i <- i + 1
-        if g > 0 then
-            relEnv.[lo] <- vCnt
-            relEnv.[lo + 1] <- if g > 1 then pkFloorDiv rhs g else rhs
-            relEnv.[lo + 2] <- 1
-            relEnv.[lo + 3] <- mask
-            i <- 0
+    if vCnt >= 1 && vCnt <= 8 then
+        if fMeta.[4] < LIN_MAX && LIN_BASE + (fMeta.[4] + 1) * LIN_STRIDE <= relEnv.Length then
+            let lo = LIN_BASE + fMeta.[4] * LIN_STRIDE
+            let mutable mask = 0
+            let mutable g = 0
+            let mutable i = 0
             while i < vCnt do
-                relEnv.[lo + 4 + i] <- vH.[i]
-                relEnv.[lo + 12 + i] <- if g > 1 then vC.[i] / g else vC.[i]
+                let c = vC.[i]
+                let ac = if c < 0 then 0 - c else c
+                if ac > 0 then g <- if g = 0 then ac else pkGcd g ac
+                mask <- mask ||| feVarBit vH.[i]
                 i <- i + 1
-            fMeta.[4] <- fMeta.[4] + 1
+            if g > 0 then
+                relEnv.[lo] <- vCnt
+                relEnv.[lo + 1] <- if g > 1 then pkFloorDiv rhs g else rhs
+                relEnv.[lo + 2] <- 1
+                relEnv.[lo + 3] <- mask
+                i <- 0
+                while i < vCnt do
+                    relEnv.[lo + 4 + i] <- vH.[i]
+                    relEnv.[lo + 12 + i] <- if g > 1 then vC.[i] / g else vC.[i]
+                    i <- i + 1
+                fMeta.[4] <- fMeta.[4] + 1
+        else
+            relRecordSat relEnv SAT_LIN
 
 let ccHashIdxConst (arrH: int) (iv: int) : int =
     let h1 = ccHashStep (ccHashStep arrH 91) (iv &&& 255)
@@ -962,9 +1066,12 @@ let feAddFreshArr (fEnv: int array) (h: int) : unit =
         while i < cnt && not found do
             if fEnv.[FE_FRESH_BASE + i] = h then found <- true
             i <- i + 1
-        if not found && cnt >= 0 && cnt < FE_FRESH_MAX then
-            fEnv.[FE_FRESH_BASE + cnt] <- h
-            fEnv.[FE_FRESH_CNT_SLOT] <- cnt + 1
+        if not found then
+            if cnt >= 0 && cnt < FE_FRESH_MAX then
+                fEnv.[FE_FRESH_BASE + cnt] <- h
+                fEnv.[FE_FRESH_CNT_SLOT] <- cnt + 1
+            else
+                feRecordSat fEnv SAT_AUX
 
 /// Remove an array hash from `FE_FRESH_BASE` (when aliased via `let b = a` or passed to a call that may retain/alias it).
 let feClearFreshArr (fEnv: int array) (h: int) : unit =
@@ -1042,6 +1149,7 @@ let feRecordIdxMeta (fEnv: int array) (elemKeyH: int) (arrH: int) (idxKind: int)
             fEnv.[FE_IDX_CNT_SLOT] <- cnt + 1
         else
             fEnv.[FE_OVF_SLOT] <- fEnv.[FE_OVF_SLOT] ||| FE_OVF_IDX_BIT
+            feRecordSat fEnv SAT_AUX
 
 let feAddQFactBnd (fEnv: int array) (relEnv: int array) (fMeta: int array) (qKind: int) (varH: int) (arrH: int) (loN: int) (hiN: int) (predN: int) (subP: int array) (subA: int array) (subCnt: int) (loKind: int) (loVal: int) (loOff: int) (hiKind: int) (hiVal: int) (hiOff: int) (arr2H: int) : unit =
     let qc = fMeta.[5]
@@ -1073,6 +1181,8 @@ let feAddQFactBnd (fEnv: int array) (relEnv: int array) (fMeta: int array) (qKin
         fMeta.[5] <- qc + 1
         if arrH <> 0 then fMeta.[6] <- fMeta.[6] ||| feVarBit arrH
         if arr2H <> 0 then fMeta.[6] <- fMeta.[6] ||| feVarBit arr2H
+    else
+        relRecordSat relEnv SAT_QF
 
 let feAddQFact (fEnv: int array) (relEnv: int array) (fMeta: int array) (qKind: int) (varH: int) (arrH: int) (loN: int) (hiN: int) (predN: int) (subP: int array) (subA: int array) (subCnt: int) : unit =
     feAddQFactBnd fEnv relEnv fMeta qKind varH arrH loN hiN predN subP subA subCnt 0 0 0 0 0 0 0
@@ -1218,6 +1328,8 @@ let feAddBmEq (fEnv: int array) (pKey: int) (mask: int) (wKey: int) (pVarH: int)
             fEnv.[o + 2] <- wKey
             fEnv.[o + 3] <- pVarH
             fEnv.[FE_BMEQ_CNT_SLOT] <- cnt + 1
+        else
+            feRecordSat fEnv SAT_AUX
 
 let feDropVarCore (fEnv: int array) (relEnv: int array) (fMeta: int array) (h: int) : unit =
     require (fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -1322,7 +1434,7 @@ let feDropVarCore (fEnv: int array) (relEnv: int array) (fMeta: int array) (h: i
             if relEnv.[no] <> 0 && (relEnv.[no] = 2 || relEnv.[no + 1] = h || relEnv.[no + 2] = h) then
                 relEnv.[no] <- 0
             ni <- ni + 1
-        egReset relEnv
+        ccResetEg fEnv relEnv
         fMeta.[2] <- 0
 
 /// Soundly drop `h` AND any derived `h.Length` array-length facts / fresh-array status whenever `h` is mutated, shadowed, or havocked!
@@ -1356,6 +1468,7 @@ let feAddMut (fEnv: int array) (fMeta: int array) (h: int) : unit =
                 fMeta.[7] <- mCnt + 1
             else
                 fEnv.[FE_OVF_SLOT] <- fEnv.[FE_OVF_SLOT] ||| FE_OVF_MUT_BIT
+                feRecordSat fEnv SAT_AUX
 
 /// Check whether variable hash `h` is in the active mutable local set using 4-wide SIMD probing.
 let feIsMutHash (fEnv: int array) (fMeta: int array) (h: int) : bool =
@@ -1455,7 +1568,7 @@ let feDropAllEntries (fEnv: int array) (relEnv: int array) (fMeta: int array) : 
     fMeta.[6] <- 0
     relEnv.[NEQ_CNT_SLOT] <- 0
     fEnv.[FE_BMEQ_CNT_SLOT] <- 0
-    egReset relEnv
+    ccResetEg fEnv relEnv
 
 /// Soundly invalidate all facts about every active mutable local variable (used on closure entry & opaque indirect calls).
 /// Fails closed (`feDropAllEntries`) if `FE_OVF_MUT_BIT` was set on capacity overflow.
@@ -1491,6 +1604,7 @@ let feAddFld (fEnv: int array) (keyH: int) (nameH: int) : unit =
                 fEnv.[FE_FLD_CNT_SLOT] <- fldCnt + 1
             else
                 fEnv.[FE_OVF_SLOT] <- fEnv.[FE_OVF_SLOT] ||| FE_OVF_FLD_BIT
+                feRecordSat fEnv SAT_AUX
 
 /// Soundly invalidate all facts about every active record-field projection while preserving scalar immutable locals.
 /// Fails closed (`feDropAllEntries`) if `FE_OVF_FLD_BIT` was set on capacity overflow.
@@ -1553,13 +1667,16 @@ let feAddNeqTag (relEnv: int array) (lhsH: int) (rhsH: int) (constOff: int) (tag
                 (rhsH <> 0 && relEnv.[o + 1] = rhsH && relEnv.[o + 2] = lhsH && relEnv.[o + 3] = -constOff)) then
                 exists <- true
             i <- i + 1
-        if not exists && cnt < NEQ_MAX then
-            let o = NEQ_BASE + cnt * NEQ_STRIDE
-            relEnv.[o] <- tag
-            relEnv.[o + 1] <- lhsH
-            relEnv.[o + 2] <- rhsH
-            relEnv.[o + 3] <- constOff
-            relEnv.[NEQ_CNT_SLOT] <- cnt + 1
+        if not exists then
+            if cnt >= 0 && cnt < NEQ_MAX then
+                let o = NEQ_BASE + cnt * NEQ_STRIDE
+                relEnv.[o] <- tag
+                relEnv.[o + 1] <- lhsH
+                relEnv.[o + 2] <- rhsH
+                relEnv.[o + 3] <- constOff
+                relEnv.[NEQ_CNT_SLOT] <- cnt + 1
+            else
+                relRecordSat relEnv SAT_NEQ
 
 let feAddNeq (relEnv: int array) (lhsH: int) (rhsH: int) (constOff: int) : unit =
     feAddNeqTag relEnv lhsH rhsH constOff 1
@@ -1595,18 +1712,20 @@ let feSetArrEgId (fEnv: int array) (arrH: int) (egId: int) : unit =
             fEnv.[FE_ARR_EG_BASE + cnt * 2] <- arrH
             fEnv.[FE_ARR_EG_BASE + cnt * 2 + 1] <- egId
             fEnv.[FE_ARR_EG_CNT_SLOT] <- cnt + 1
+        else
+            feRecordSat fEnv SAT_AUX
 
 let ccEgBuildSubWithArr (fEnv: int array) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outH: int array) (outEg: int array) : int =
-    require (subCnt >= 0 && eg.Length >= REL_ENV_LEN && outH.Length >= 24 && outEg.Length >= 24)
-    ensure fun r -> r >= -1 && r <= 24
+    require (subCnt >= 0 && eg.Length >= REL_ENV_LEN && outH.Length >= 32 && outEg.Length >= 32)
+    ensure fun r -> r >= -1 && r <= 32
     if fEnv.Length < CC_POOL_FENV_LEN then -1
     else
         let mutable tot = 0
         let aegRaw = fEnv.[FE_ARR_EG_CNT_SLOT]
         let aegCnt = if aegRaw < 0 then 0 elif aegRaw > FE_ARR_EG_MAX then FE_ARR_EG_MAX else aegRaw
         let mutable ai = 0
-        while ai < aegCnt && tot < 8 do
-            invariant (0 <= ai && ai <= aegCnt && 0 <= tot && tot <= 8)
+        while ai < aegCnt && tot < FE_ARR_EG_MAX do
+            invariant (0 <= ai && ai <= aegCnt && 0 <= tot && tot <= FE_ARR_EG_MAX)
             outH.[tot] <- fEnv.[FE_ARR_EG_BASE + ai * 2]
             outEg.[tot] <- fEnv.[FE_ARR_EG_BASE + ai * 2 + 1]
             tot <- tot + 1
@@ -1614,7 +1733,7 @@ let ccEgBuildSubWithArr (fEnv: int array) (eg: int array) (src: int array) (tok:
         let eArr : int array = Array.zeroCreate 1
         let mutable ok = true
         let mutable i = 0
-        while i < subCnt && ok && tot < 24 do
+        while i < subCnt && ok && tot < 32 do
             invariant (0 <= i && i <= subCnt)
             let id = egInternExpr subArgNode.[i] eg src tok ast ex sym st eArr eArr 0 4 0
             if id < 0 then ok <- false
@@ -1623,14 +1742,14 @@ let ccEgBuildSubWithArr (fEnv: int array) (eg: int array) (src: int array) (tok:
                 outEg.[tot] <- id
                 tot <- tot + 1
             i <- i + 1
-        if ok && 0 <= tot && tot <= 24 then tot else -1
+        if ok && 0 <= tot && tot <= 32 then tot else -1
 
 /// Record `a.[idxN] <- valN` in the e-graph using `EGK_STORE` and preserve `select(store(a,i,v),k) = select(a,k)` for provably distinct indices `i <> k`.
 let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) : unit =
     require (fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    if arrH <> 0 && arrN >= 0 && idxN >= 0 && valN >= 0 then
-        let sH : int array = Array.zeroCreate 24
-        let sEg : int array = Array.zeroCreate 24
+    if arrH <> 0 && arrN >= 0 && idxN >= 0 && valN >= 0 && (relEnv.[EG_CNT] > 0 || ast.[valN * 8] <> NK_INT) then
+        let sH : int array = Array.zeroCreate 32
+        let sEg : int array = Array.zeroCreate 32
         sH.[0] <- -1
         sEg.[0] <- -1
         let emptyA : int array = Array.zeroCreate 1
@@ -1694,7 +1813,7 @@ let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: in
                                     else
                                         aliasedUnknown <- true
                             ai2 <- ai2 + 1
-                        if aliasedUnknown then egReset relEnv
+                        if aliasedUnknown then ccResetEg fEnv relEnv
 
 let ccEgBuildSub (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outEg: int array) : bool =
     require (eg.Length >= REL_ENV_LEN)
@@ -2303,7 +2422,9 @@ let ccAddLiaTargetRow (qRows: int array) (qRhs: int array) (rowIdx: int) (vCnt: 
     qRhs.[rowIdx] <- rhsVal
 
 /// Solve linear target `(tVH, tVC, tMeta)` (`c0 + sum(tVC * tVH) <op> 0`) against `(fEnv, relEnv, linEnv)` via `pkLiaCheckUnsat`.
-let ccCheckLiaTerms (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (fEnv: int array) (relEnv: int array) (fMeta: int array) : int =
+/// When `requireLinTouch` is true (used by `NK_INDEX` / `ccArrIdxLtLen` after interval+relational checks already ran),
+/// exits BEFORE allocating the FM matrices if zero active `linEnv` constraints touch the connected variable closure!
+let ccCheckLiaTermsOpt (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (requireLinTouch: bool) (fEnv: int array) (relEnv: int array) (fMeta: int array) : int =
     if op <> TK_LE && op <> TK_LT && op <> TK_GE && op <> TK_GT && op <> TK_EQ && op <> TK_NEQ then
         CC_UNSETTLED
     elif tMeta.[0] = 0 || tMeta.[2] > 8 then
@@ -2321,6 +2442,7 @@ let ccCheckLiaTerms (tVH: int array) (tVC: int array) (tMeta: int array) (op: in
                 vCnt <- vCnt + 1
             i <- i + 1
         // 2-round closure to pull in variables connected via `linEnv` or `relEnv`
+        let mutable touchedLin = false
         let mutable growRound = 0
         while growRound < 2 && vCnt < 8 do
             let lCnt = fMeta.[4]
@@ -2339,6 +2461,7 @@ let ccCheckLiaTerms (tVH: int array) (tVC: int array) (tMeta: int array) (op: in
                             m <- m + 1
                         k <- k + 1
                     if touches then
+                        touchedLin <- true
                         k <- 0
                         while k < lvc && vCnt < 8 do
                             let vh = relEnv.[lo + 4 + k]
@@ -2385,6 +2508,8 @@ let ccCheckLiaTerms (tVH: int array) (tVC: int array) (tMeta: int array) (op: in
             elif op = TK_GT then (if c0 > 0 then CC_PROVED else CC_REFUTED)
             elif op = TK_EQ then (if c0 = 0 then CC_PROVED else CC_REFUTED)
             else (if c0 <> 0 then CC_PROVED else CC_REFUTED)
+        elif requireLinTouch && not touchedLin then
+            CC_UNSETTLED
         else
             // Build premise matrix `baseRows` (max 48 rows)
             let baseRows : int array = Array.zeroCreate (48 * 8)
@@ -2506,6 +2631,9 @@ let ccCheckLiaTerms (tVH: int array) (tVC: int array) (tMeta: int array) (op: in
                 ccAddLiaTargetRow qRows qRhs (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
                 if pkLiaCheckUnsat qRows qRhs (bCnt + 2) vCnt then CC_PROVED
                 else CC_UNSETTLED
+
+let ccCheckLiaTerms (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (fEnv: int array) (relEnv: int array) (fMeta: int array) : int =
+    ccCheckLiaTermsOpt tVH tVC tMeta op false fEnv relEnv fMeta
 
 /// Build a bounded working linear system from `(fEnv, relEnv, linEnv)` and check if `lN op rN`
 /// is entailed (`CC_PROVED`), refuted (`CC_REFUTED`), or unsettled (`CC_UNSETTLED`) via `pkLiaCheckUnsat`.
@@ -3406,7 +3534,7 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: int 
     if wArrH = 0 || idxOvf then
         feInvalidateAllQFacts relEnv fMeta
         feDropIndexedEntries fEnv relEnv fMeta
-        egReset relEnv
+        ccResetEg fEnv relEnv
         fMeta.[2] <- 0
     else
         let emptyP = fMeta
@@ -3751,8 +3879,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
     else
         // Stage 3b: Also mirror assumption into the SoA e-graph (equalities, boolean predicates, ADT hypotheses)!
         if depth = 0 then
-            let sH : int array = Array.zeroCreate 24
-            let sEg : int array = Array.zeroCreate 24
+            let sH : int array = Array.zeroCreate 32
+            let sEg : int array = Array.zeroCreate 32
             sH.[0] <- -1
             sEg.[0] <- -1
             let sc = ccEgBuildSubWithArr fEnv relEnv src tok ast ex sym st subParamH subArgNode subCnt sH sEg
@@ -5088,6 +5216,9 @@ let ccThmInsert (ccPool: int array) (thmId: int) (premiseFp: int) (bodyFp: int) 
             ccPool.[CC_POOL_THM_BASE + THM_FLAGS * THM_CAP + cnt] <- flags
             ccPool.[CC_POOL_THM_BASE + THM_HITS * THM_CAP + cnt] <- 0
             ccPool.[CC_POOL_THM_HDR] <- cnt + 1
+        else
+            ccPool.[CC_POOL_SAT_CNT] <- ccPool.[CC_POOL_SAT_CNT] + 1
+            ccPool.[CC_POOL_SAT_MASK] <- ccPool.[CC_POOL_SAT_MASK] ||| SAT_THM
 
 /// Structural AST hash + variable-key collector for sound theorem-store keying.
 /// Returns `false` (fail-closed, skips cache) on unsupported calls, deep trees, or > 16 keys.
@@ -6008,8 +6139,8 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                 if res = CC_UNSETTLED && (op = TK_EQ || op = TK_NEQ) then
                     let mk : int array = Array.zeroCreate 4
                     egMark relEnv mk
-                    let sH : int array = Array.zeroCreate 24
-                    let sEg : int array = Array.zeroCreate 24
+                    let sH : int array = Array.zeroCreate 32
+                    let sEg : int array = Array.zeroCreate 32
                     sH.[0] <- -1
                     sEg.[0] <- -1
                     let sc = ccEgBuildSubWithArr fEnv relEnv src tok ast ex sym st subParamH subArgNode subCnt sH sEg
@@ -7130,7 +7261,7 @@ let ccVerifyRefinedHofArg (rfnId: int) (argN: int) (ownerNid: int) (src: int arr
                 fEnv.[FE_IDX_CNT_SLOT] <- 0
                 fEnv.[FE_ARR_EG_CNT_SLOT] <- 0
                 relEnv.[NEQ_CNT_SLOT] <- 0
-                egReset relEnv
+                ccResetEg fEnv relEnv
                 let subP : int array = Array.zeroCreate 4
                 let subA : int array = Array.zeroCreate 4
                 let savedK : int array = Array.zeroCreate 4
@@ -7235,7 +7366,7 @@ let ccVerifyRefinedHofArg (rfnId: int) (argN: int) (ownerNid: int) (src: int arr
                 fMeta.[4] <- 0
                 fMeta.[5] <- 0
                 relEnv.[NEQ_CNT_SLOT] <- 0
-                egReset relEnv
+                ccResetEg fEnv relEnv
                 let emptyH2 : int array = Array.zeroCreate 1
                 if reqF >= 0 then
                     ccAssumePred reqF true src tok ast ex sym st fEnv relEnv fMeta emptyH2 emptyH2 0 0
@@ -8574,7 +8705,7 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
             let emptyP = fMeta
             pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyP 0 dH dN dc tVH tVC tMeta 2 0
             pkAddTerm tVH tVC tMeta lenH (-1)
-            if tMeta.[0] <> 0 && ccCheckLiaTerms tVH tVC tMeta TK_LT fEnv relEnv fMeta = CC_PROVED then
+            if tMeta.[0] <> 0 && ccCheckLiaTermsOpt tVH tVC tMeta TK_LT true fEnv relEnv fMeta = CC_PROVED then
                 ok <- true
         ok
 
@@ -8885,7 +9016,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 feClearFreshArr fEnv vh
                 let rhsReadsIdx = rhsN >= 0 && ccFindFirstIndexNode rhsN ast ex 0 >= 0
                 if isMut <> 0 then feAddMut fEnv fMeta vh
-                if isMut = 0 && rhsArithOk && not rhsReadsIdx then feAddDef fEnv fMeta vh rhsN
+                if isMut = 0 && rhsArithOk && not rhsReadsIdx && not (feIsTrivialConstExpr rhsN ast) then feAddDef fEnv fMeta vh rhsN
                 if rhsArithOk then
                     if isFltLet then
                         if rB.[0] <> 0 then feAddFloatLo fEnv fMeta vh rB.[1] (rB.[0] = 2)
@@ -8922,9 +9053,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 else
                                     fEnv.[FE_OVF_SLOT] <- fEnv.[FE_OVF_SLOT] ||| FE_OVF_IDX_BIT
                             lii <- lii + 1
-                    if isMut = 0 then
-                        let sHL : int array = Array.zeroCreate 24
-                        let sEgL : int array = Array.zeroCreate 24
+                    if isMut = 0 && not (feIsTrivialConstExpr rhsN ast) then
+                        let sHL : int array = Array.zeroCreate 32
+                        let sEgL : int array = Array.zeroCreate 32
                         sHL.[0] <- -1
                         sEgL.[0] <- -1
                         let scL = ccEgBuildSubWithArr fEnv relEnv src tok ast ex sym st emptyP emptyA 0 sHL sEgL
@@ -9023,7 +9154,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ccEvalArith fvN src tok ast fEnv fMeta emptyP emptyA 0 fB 0
                             if feFind fEnv fMeta fh >= 0 then feDropVar fEnv relEnv fMeta fh
                             feAddFld fEnv fh fnH
-                            feAddDef fEnv fMeta fh fvN
+                            if not (feIsTrivialConstExpr fvN ast) then feAddDef fEnv fMeta fh fvN
                             if fB.[0] <> 0 then feAddLo fEnv fMeta fh fB.[1]
                             if fB.[2] <> 0 then feAddHi fEnv fMeta fh fB.[3]
                             if fB.[4] <> 0 then feAddNeq0 fEnv fMeta fh
@@ -10062,7 +10193,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 tMetaG.[1] <- 0
                 tMetaG.[2] <- 0
                 pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tVHG tVCG tMetaG 1 0
-                if tMetaG.[0] <> 0 && ccCheckLiaTerms tVHG tVCG tMetaG TK_GE fEnv relEnv fMeta = CC_PROVED then
+                if tMetaG.[0] <> 0 && ccCheckLiaTermsOpt tVHG tVCG tMetaG TK_GE true fEnv relEnv fMeta = CC_PROVED then
                     ge0 <- true
             let ltLen = ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta
             let negIdx = iB.[2] <> 0 && iB.[3] < 0
@@ -10708,7 +10839,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let lfo = SYM_FN_BASE + lfi * 8
             let lflags = sym.[lfo + 6]
             let lBody = ast.[o + 3]
-            if (lflags &&& 32) = 0 && lBody >= 0 && ccPool.[0] < 48 then
+            if (lflags &&& 32) = 0 && lBody >= 0 && ccPool.[0] < 96 then
                 let spL = ccPoolPush ccPool fEnv relEnv fMeta
                 // Soundness Law 1 & 2 (`cc_lambda_capture_framing_sound`): drop ALL outer mutable variables, record fields & mutable captures!
                 feDropAllMut fEnv relEnv fMeta
@@ -10840,7 +10971,7 @@ let ccCheckSignatureSubtyping (src: int array) (tok: int array) (ast: int array)
                                 fEnv.[FE_FLD_CNT_SLOT] <- 0
                                 fEnv.[FE_OVF_SLOT] <- 0
                                 relEnv.[NEQ_CNT_SLOT] <- 0
-                                egReset relEnv
+                                ccResetEg fEnv relEnv
                                 // Assume all signature `require` premises (mapped into `impl` param names)
                                 let mutable sri = 0
                                 while sri < sigCnts.[0] do
@@ -10952,6 +11083,7 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
                 let _ = phgAddContract phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) CT_PROVE CT_DS_UNSETTLED 0 (-1)
                 ccReportDiag "CCS8483 [ContractUnsettled]: top-level prove assertion could not be discharged statically" st
         mdi <- mdi + 1
+    ccFlushSat ccPool modFEnv modRelEnv
     let mutable fi = 0
     while fi < fnCnt do
         let fo = SYM_FN_BASE + fi * 8
@@ -10979,7 +11111,12 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
                 fEnv.[FE_FRESH_CNT_SLOT] <- 0
                 fEnv.[FE_IDX_CNT_SLOT] <- 0
                 fEnv.[FE_ARR_EG_CNT_SLOT] <- 0
+                fEnv.[FE_SAT_CNT_SLOT] <- 0
+                fEnv.[FE_SAT_MASK_SLOT] <- 0
                 relEnv.[NEQ_CNT_SLOT] <- 0
+                relEnv.[REL_SAT_CNT_SLOT] <- 0
+                relEnv.[REL_SAT_MASK_SLOT] <- 0
+                relEnv.[EG_SAT_CNT] <- 0
                 egReset relEnv
             // Pre-register formal parameter names in `fEnv` (and seed enum / tag-only DU carrier envelopes!)
             let pStart = sym.[fo + 3]
@@ -11032,13 +11169,17 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
                 else
                     let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) CT_PROVE CT_DS_UNSETTLED 0 (-1)
                     ccReportDiagAt "CCS8483 [ContractUnsettled]: prove declaration body could not be discharged statically" tok ast dn DIAG_PROOF_UNSETTLED sym st
+            ccFlushSat ccPool fEnv relEnv
         fi <- fi + 1
     if st.[ST_SIG_CNT] > 0 then
         ccCheckSignatureSubtyping src tok ast ex sym st fEnv relEnv fMeta ccPool
+        ccFlushSat ccPool fEnv relEnv
     if st.[ST_T4_FLAGS] <> 0 then
         phgSetT4Flag phgHdr st.[ST_T4_FLAGS]
     phgHdr.[PHG_THM_CNT] <- ccPool.[CC_POOL_THM_HDR]
     phgHdr.[PHG_T3_CACHE_HITS] <- ccPool.[CC_POOL_THM_HDR + 1]
+    phgHdr.[PHG_SAT_CNT] <- ccPool.[CC_POOL_SAT_CNT]
+    phgHdr.[PHG_SAT_MASK] <- ccPool.[CC_POOL_SAT_MASK]
     phgRecountObligations phgHdr phgObs
 
 /// Run full RFC 0004 contract verification & symbolic obligation discharge over all functions in the module.
