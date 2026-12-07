@@ -291,22 +291,24 @@ let lspPathToUri (path: string) : string =
         let mutable i = 2
         while i < n do
             let c = b.[i]
-            if c = 92 then bufEmitOctet out pos 47
-            elif c = 32 then bufEmitStr out pos "%20"
-            elif c = 35 then bufEmitStr out pos "%23"
-            elif c = 37 then bufEmitStr out pos "%25"
-            else bufEmitOctet out pos c
+            match c with
+            | 92 -> bufEmitOctet out pos 47
+            | 32 -> bufEmitStr out pos "%20"
+            | 35 -> bufEmitStr out pos "%23"
+            | 37 -> bufEmitStr out pos "%25"
+            | _ -> bufEmitOctet out pos c
             i <- i + 1
     else
         let mutable i = 0
         if n > 0 && b.[0] <> 47 then bufEmitOctet out pos 47
         while i < n do
             let c = b.[i]
-            if c = 92 then bufEmitOctet out pos 47
-            elif c = 32 then bufEmitStr out pos "%20"
-            elif c = 35 then bufEmitStr out pos "%23"
-            elif c = 37 then bufEmitStr out pos "%25"
-            else bufEmitOctet out pos c
+            match c with
+            | 92 -> bufEmitOctet out pos 47
+            | 32 -> bufEmitStr out pos "%20"
+            | 35 -> bufEmitStr out pos "%23"
+            | 37 -> bufEmitStr out pos "%25"
+            | _ -> bufEmitOctet out pos c
             i <- i + 1
     bufToString out pos.[0]
 

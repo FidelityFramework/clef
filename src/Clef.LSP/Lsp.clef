@@ -83,12 +83,13 @@ let jsonEmitEscaped (out: int array) (pos: int array) (src: int array) (off: int
     let mutable i = 0
     while i < len do
         let c = src.[off + i]
-        if c = 34 then bufEmitStr out pos "\\\""
-        elif c = 92 then bufEmitStr out pos "\\\\"
-        elif c = 10 then bufEmitStr out pos "\\n"
-        elif c = 13 then bufEmitStr out pos "\\r"
-        elif c = 9 then bufEmitStr out pos "\\t"
-        else bufEmitOctet out pos c
+        match c with
+        | 34 -> bufEmitStr out pos "\\\""
+        | 92 -> bufEmitStr out pos "\\\\"
+        | 10 -> bufEmitStr out pos "\\n"
+        | 13 -> bufEmitStr out pos "\\r"
+        | 9 -> bufEmitStr out pos "\\t"
+        | _ -> bufEmitOctet out pos c
         i <- i + 1
 
 let jsonEmitStrLit (out: int array) (pos: int array) (s: string) : unit =
@@ -140,13 +141,13 @@ let jsonDecodeStringAt (buf: int array) (len: int) (valPos: int) (dst: int array
             elif c = 92 && i + 1 < len then
                 let e = buf.[i + 1]
                 if outLen < maxOut then
-                    if e = 110 then dst.[outLen] <- 10
-                    elif e = 114 then dst.[outLen] <- 13
-                    elif e = 116 then dst.[outLen] <- 9
-                    elif e = 34 then dst.[outLen] <- 34
-                    elif e = 92 then dst.[outLen] <- 92
-                    elif e = 47 then dst.[outLen] <- 47
-                    else dst.[outLen] <- e
+                    dst.[outLen] <-
+                        match e with
+                        | 110 -> 10
+                        | 114 -> 13
+                        | 116 -> 9
+                        | 34 | 92 | 47 -> e
+                        | _ -> e
                     outLen <- outLen + 1
                 i <- i + 2
             else
@@ -733,21 +734,23 @@ let lspHandleDocSymbols (idRaw: string) (workBuf: int array) (activeStart: int) 
         let dk = ast.[dn * 8]
         let mutable nt = -1
         let mutable symKind = 12
-        if dk = NK_DECL_FN || dk = NK_DECL_REQUIRE || dk = NK_DECL_PROVE then
+        match dk with
+        | NK_DECL_FN | NK_DECL_REQUIRE | NK_DECL_PROVE ->
             nt <- ast.[dn * 8 + 1]
             symKind <- 12
-        elif dk = NK_DECL_LIT then
+        | NK_DECL_LIT ->
             nt <- ast.[dn * 8 + 1]
             symKind <- 14
-        elif dk = NK_DECL_REC then
+        | NK_DECL_REC ->
             nt <- ast.[dn * 8 + 1]
             symKind <- 23
-        elif dk = NK_DECL_DU then
+        | NK_DECL_DU ->
             nt <- ast.[dn * 8 + 1]
             symKind <- 10
-        elif dk = NK_DECL_MOD then
+        | NK_DECL_MOD ->
             nt <- ast.[dn * 8 + 1]
             symKind <- 2
+        | _ -> ()
         if nt >= 0 then
             let ns = tokStart tok nt
             let nl = tokLen tok nt
@@ -808,26 +811,23 @@ let lspFindAstForTok (ast: int array) (astCnt: int) (hitTok: int) : int =
     let mutable i = 0
     while i < astCnt do
         let o = i * 8
-        let k = ast.[o]
-        if k = NK_PARAM || k = NK_LET || k = NK_VAR || k = NK_ASSIGN_VAR || k = NK_FOR || k = NK_PAT_VAR
-           || k = NK_PAT_CTOR || k = NK_FORALL || k = NK_PROVE_LET
-           || k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_ENUM || k = NK_DECL_MOD
-           || k = NK_DECL_REQUIRE || k = NK_DECL_PROVE || k = NK_INT || k = NK_STR || k = NK_BOOL
-           || k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
+        match ast.[o] with
+        | NK_PARAM | NK_LET | NK_VAR | NK_ASSIGN_VAR | NK_PAT_VAR | NK_PAT_CTOR | NK_FORALL | NK_PROVE_LET | NK_DECL_FN | NK_DECL_LIT | NK_DECL_REC | NK_DECL_DU | NK_DECL_ENUM | NK_DECL_MOD | NK_DECL_REQUIRE | NK_DECL_PROVE | NK_INT | NK_STR | NK_BOOL | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_CHECK | NK_INVARIANT | NK_DECREASES ->
             if ast.[o + 1] = hitTok then
                 best <- i
-        elif k = NK_FIELD || k = NK_ASSIGN_FIELD then
+        | NK_FIELD | NK_ASSIGN_FIELD ->
             if ast.[o + 2] = hitTok then
                 best <- i
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             if ast.[o + 4] = hitTok then
                 best <- i
-        elif k = NK_WHILE || k = NK_PAT_OR then
+        | NK_WHILE | NK_PAT_OR ->
             if ast.[o + 3] = hitTok then
                 best <- i
-        elif k = NK_FOR then
+        | NK_FOR ->
             if ast.[o + 1] = hitTok || ast.[o + 7] = hitTok then
                 best <- i
+        | _ -> ()
         i <- i + 1
     best
 
@@ -2101,12 +2101,13 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
             if off >= activeStart && off < activeEnd then
                 let ln = lspLineInFile workBuf activeStart off
                 let label =
-                    if cKind = CT_DIST_BOUND then "T4 Privacy Coupling"
-                    elif cKind = CT_TRACE_PROP then "T4 Trace/ConstTime"
-                    elif cKind = CT_RELATIONAL_EQ then "T4 Product-PHG"
-                    elif cKind = CT_FORALL_QUANT then "T3 Universal"
-                    elif cKind = CT_THEOREM_APP then "T3 Kernel Proof"
-                    else "T3 Contract"
+                    match cKind with
+                    | CT_DIST_BOUND -> "T4 Privacy Coupling"
+                    | CT_TRACE_PROP -> "T4 Trace/ConstTime"
+                    | CT_RELATIONAL_EQ -> "T4 Product-PHG"
+                    | CT_FORALL_QUANT -> "T3 Universal"
+                    | CT_THEOREM_APP -> "T3 Kernel Proof"
+                    | _ -> "T3 Contract"
                 let badgeHint = if cDs = CT_DS_PRODUCT then "T4 product-proved" else "T3 kernel-proved"
                 if emitted > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"line\":"
@@ -2220,21 +2221,23 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
         let dk = ast.[dn * 8]
         let mutable nt = -1
         let mutable kStr = "value"
-        if dk = NK_DECL_FN then
+        match dk with
+        | NK_DECL_FN ->
             nt <- ast.[dn * 8 + 1]
             kStr <- "function"
-        elif dk = NK_DECL_REQUIRE || dk = NK_DECL_PROVE then
+        | NK_DECL_REQUIRE | NK_DECL_PROVE ->
             nt <- ast.[dn * 8 + 1]
             kStr <- "lemma"
-        elif dk = NK_DECL_LIT then
+        | NK_DECL_LIT ->
             nt <- ast.[dn * 8 + 1]
             kStr <- "value"
-        elif dk = NK_DECL_REC || dk = NK_DECL_DU || dk = NK_DECL_ENUM then
+        | NK_DECL_REC | NK_DECL_DU | NK_DECL_ENUM ->
             nt <- ast.[dn * 8 + 1]
             kStr <- "type"
-        elif dk = NK_DECL_MOD then
+        | NK_DECL_MOD ->
             nt <- ast.[dn * 8 + 1]
             kStr <- "module"
+        | _ -> ()
         if nt >= 0 then
             let ns = tokStart tok nt
             let nl = tokLen tok nt
@@ -2245,7 +2248,11 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
                 let no = nid * PN_STRIDE
                 let plc = if no + PN_PLC < phgNodes.Length then phgNodes.[no + PN_PLC] else PLC_STACK
                 let rch = if no + PN_REACH < phgNodes.Length then phgNodes.[no + PN_REACH] else 1
-                let plcStr = if plc = PLC_ARENA then "Arena" elif plc = PLC_HEAP then "Heap" else "Stack"
+                let plcStr =
+                    match plc with
+                    | PLC_ARENA -> "Arena"
+                    | PLC_HEAP -> "Heap"
+                    | _ -> "Stack"
                 if emitted > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"id\":"
                 bufEmitInt resp rpos nid

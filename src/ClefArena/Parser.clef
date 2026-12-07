@@ -106,28 +106,32 @@ let skipRefinedPredTokens (tok: int array) (st: int array) : unit =
     let mutable pDepth = 0
     let mutable keep = true
     while keep && curKind tok st <> TK_EOF do
-        let k = curKind tok st
-        if k = TK_LPAREN || k = TK_LBRACK || k = TK_LBRACE then
+        match curKind tok st with
+        | TK_LPAREN | TK_LBRACK | TK_LBRACE ->
             pDepth <- pDepth + 1
             let _ = advance tok st
             ()
-        elif k = TK_RPAREN || k = TK_RBRACK || k = TK_RBRACE then
+        | TK_RPAREN | TK_RBRACK | TK_RBRACE ->
             if pDepth = 0 then
                 keep <- false
             else
                 pDepth <- pDepth - 1
                 let _ = advance tok st
                 ()
-        elif pDepth = 0 && (k = TK_RARROW || k = TK_COMMA) then
-            keep <- false
-        else
+        | TK_RARROW | TK_COMMA ->
+            if pDepth = 0 then keep <- false
+            else
+                let _ = advance tok st
+                ()
+        | _ ->
             let _ = advance tok st
             ()
 
 // mode = 1 : tuple type `T1 * T2 * ...`
 // mode = 2 : atom + postfix (`array`, `[]`, `option`)
 let rec parseTypeRec (mode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
-    if mode = 0 then
+    match mode with
+    | 0 ->
         let mutable isNamedFn = curKind tok st = TK_IDENT && tokKind tok (curTok st + 1) = TK_COLON
         if isNamedFn then
             let pName0 = advance tok st
@@ -202,7 +206,7 @@ let rec parseTypeRec (mode: int) (src: int array) (tok: int array) (ast: int arr
                 allocAst ast st NK_TY_FN pStart pCnt retNode 0 0
             else
                 first
-    elif mode = 1 then
+    | 1 ->
         let first = parseTypeRec 2 src tok ast ex stk st
         if curKind tok st = TK_STAR then
             let baseTop = st.[ST_STK_TOP]
@@ -216,7 +220,7 @@ let rec parseTypeRec (mode: int) (src: int array) (tok: int array) (ast: int arr
             allocAst ast st NK_TY_TUP eStart cnt 0 0 0
         else
             first
-    else
+    | _ ->
         let mutable node = -1
         if curKind tok st = TK_LPAREN then
             let _ = advance tok st
@@ -293,14 +297,15 @@ let canStartPatAtom (k: int) : bool =
 // mode = 2 : constructor app `Some x`, `Rect (w, h)`
 // mode = 3 : pattern atom
 let rec parsePatRec (mode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
-    if mode = 0 then
+    match mode with
+    | 0 ->
         let mutable lhs = parsePatRec 1 src tok ast ex stk st
         while curKind tok st = TK_BAR && not (curIsLineStart tok st) do
             let barTok = advance tok st
             let rhs = parsePatRec 1 src tok ast ex stk st
             lhs <- allocAst ast st NK_PAT_OR lhs rhs barTok 0 0
         lhs
-    elif mode = 1 then
+    | 1 ->
         let first = parsePatRec 2 src tok ast ex stk st
         if curKind tok st = TK_COMMA then
             let baseTop = st.[ST_STK_TOP]
@@ -314,7 +319,7 @@ let rec parsePatRec (mode: int) (src: int array) (tok: int array) (ast: int arra
             allocAst ast st NK_PAT_TUP pStart cnt 0 0 0
         else
             first
-    elif mode = 2 then
+    | 2 ->
         let k = curKind tok st
         if k = TK_IDENT && not (tokEqLit src tok (curTok st) "_") then
             let nameT = advance tok st
@@ -343,25 +348,25 @@ let rec parsePatRec (mode: int) (src: int array) (tok: int array) (ast: int arra
                 allocAst ast st NK_PAT_VAR nameT 0 0 0 0
         else
             parsePatRec 3 src tok ast ex stk st
-    else
-        let k = curKind tok st
-        if k = TK_INT || k = TK_CHAR then
+    | _ ->
+        match curKind tok st with
+        | TK_INT | TK_CHAR ->
             let t = advance tok st
             allocAst ast st NK_PAT_INT t 0 0 0 0
-        elif k = TK_MINUS then
+        | TK_MINUS ->
             let _ = advance tok st
             let t = advance tok st
             allocAst ast st NK_PAT_INT t 1 0 0 0
-        elif k = TK_TRUE then
+        | TK_TRUE ->
             let _ = advance tok st
             allocAst ast st NK_PAT_BOOL 1 0 0 0 0
-        elif k = TK_FALSE then
+        | TK_FALSE ->
             let _ = advance tok st
             allocAst ast st NK_PAT_BOOL 0 0 0 0 0
-        elif k = TK_STR then
+        | TK_STR ->
             let t = advance tok st
             allocAst ast st NK_PAT_STR t 0 0 0 0
-        elif k = TK_LPAREN then
+        | TK_LPAREN ->
             let _ = advance tok st
             if curKind tok st = TK_RPAREN then
                 let _ = advance tok st
@@ -370,13 +375,13 @@ let rec parsePatRec (mode: int) (src: int array) (tok: int array) (ast: int arra
                 let inner = parsePatRec 0 src tok ast ex stk st
                 let _ = expect tok st TK_RPAREN
                 inner
-        elif k = TK_IDENT then
+        | TK_IDENT ->
             let t = advance tok st
             if tokEqLit src tok t "_" then
                 allocAst ast st NK_PAT_WILD 0 0 0 0 0
             else
                 allocAst ast st NK_PAT_VAR t 0 0 0 0
-        else
+        | _ ->
             let cp = st.[ST_POS]
             recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_PAT st
             let _ = advance tok st
@@ -466,7 +471,8 @@ let parseParam (src: int array) (tok: int array) (ast: int array) (ex: int array
 // mode = 3 : unary / application / postfix / atom (minCol)
 // mode = 4 : single atom + postfix (.Length / .[idx] / .Field)
 let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
-    if mode = 0 then
+    match mode with
+    | 0 ->
         let baseTop = st.[ST_STK_TOP]
         let isMulti = curIsLineStart tok st
         let blockCol = curCol tok st
@@ -494,9 +500,10 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
         else
             let startEx = flushStkToEx stk ex st baseTop
             allocAst ast st NK_BLOCK startEx cnt 0 0 0
-    elif mode = 1 then
+    | 1 ->
         let k = curKind tok st
-        if k = TK_LET then
+        match k with
+        | TK_LET ->
             let letCol = curCol tok st
             let _ = advance tok st
             if curKind tok st = TK_LPAREN then
@@ -551,7 +558,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                     allocAst ast st NK_LET finalName isMut (-1) lamN 0
                 else
                     allocAst ast st NK_LET finalName isMut tyNode rhs 0
-        elif k = TK_IF then
+        | TK_IF ->
             let ifCol = curCol tok st
             let _ = advance tok st
             let cond = parseRec 2 (ifCol + 1) 1 src tok ast ex stk st
@@ -589,14 +596,14 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 let _ = advance tok st
                 elseBr <- parseRec 0 (ifCol + 1) 0 src tok ast ex stk st
             allocAst ast st NK_IF cond thenBr elseBr 0 0
-        elif k = TK_WHILE then
+        | TK_WHILE ->
             let wCol = curCol tok st
             let wTok = advance tok st
             let cond = parseRec 2 (wCol + 1) 1 src tok ast ex stk st
             let _ = expect tok st TK_DO
             let body = parseRec 0 (wCol + 1) 0 src tok ast ex stk st
             allocAst ast st NK_WHILE cond body wTok 0 0
-        elif k = TK_REQUIRE || k = TK_PROVE || k = TK_INVARIANT || k = TK_DECREASES then
+        | TK_REQUIRE | TK_PROVE | TK_INVARIANT | TK_DECREASES ->
             let cCol = curCol tok st
             let kwTok = advance tok st
             if k = TK_PROVE && curKind tok st = TK_LET then
@@ -621,7 +628,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                     elif k = TK_INVARIANT then NK_INVARIANT
                     else NK_DECREASES
                 allocAst ast st nk kwTok pred (-1) 0 0
-        elif k = TK_ENSURE then
+        | TK_ENSURE ->
             let cCol = curCol tok st
             let kwTok = advance tok st
             let mutable retPatTok = -1
@@ -647,7 +654,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                     if curKind tok st = TK_FOR then parseRec 1 (cCol + 1) 0 src tok ast ex stk st
                     else parseRec 2 (cCol + 1) 1 src tok ast ex stk st
             allocAst ast st NK_ENSURE kwTok pred retPatTok 0 0
-        elif k = TK_CHECK then
+        | TK_CHECK ->
             let cCol = curCol tok st
             let kwTok = advance tok st
             let pred = parseRec 2 (cCol + 1) 1 src tok ast ex stk st
@@ -656,7 +663,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 let _ = advance tok st
                 elseBr <- parseRec 0 (cCol + 1) 0 src tok ast ex stk st
             allocAst ast st NK_CHECK kwTok pred elseBr 0 0
-        elif k = TK_FOR then
+        | TK_FOR ->
             let fCol = curCol tok st
             let fTok = advance tok st
             let vTok = advance tok st
@@ -689,7 +696,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 let fnid = allocAst ast st NK_FOR finalVar loExpr hiExpr isDown body
                 ast.[fnid * 8 + 7] <- fTok
                 fnid
-        elif k = TK_MATCH then
+        | TK_MATCH ->
             let mCol = curCol tok st
             let mTok = advance tok st
             let firstScrut = parseRec 2 (mCol + 1) 1 src tok ast ex stk st
@@ -740,7 +747,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let armCnt = st.[ST_STK_TOP] - armBase
             let armStart = flushStkToEx stk ex st armBase
             allocAst ast st NK_MATCH scrut armStart armCnt mTok 0
-        elif k = TK_FUN then
+        | TK_FUN ->
             let fCol = curCol tok st
             let _ = advance tok st
             let pBase = st.[ST_STK_TOP]
@@ -752,7 +759,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let _ = expect tok st TK_RARROW
             let body = parseRec 0 (fCol + 1) 0 src tok ast ex stk st
             allocAst ast st NK_LAMBDA pStart pCnt body (-1) 0
-        else
+        | _ ->
             let lhs = parseRec 2 minCol 1 src tok ast ex stk st
             if curKind tok st = TK_LARROW then
                 let eqTok = advance tok st
@@ -760,33 +767,32 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                     if curIsLineStart tok st then parseRec 0 (minCol + 1) 0 src tok ast ex stk st
                     else parseRec 1 (minCol + 1) 0 src tok ast ex stk st
                 let lo = lhs * 8
-                let lk = ast.[lo]
-                if lk = NK_VAR then
-                    // Mutate `lhs` in-place so no orphaned NK_VAR/NK_INDEX/NK_FIELD node remains in the arena
+                match ast.[lo] with
+                | NK_VAR ->
                     ast.[lo] <- NK_ASSIGN_VAR
                     ast.[lo + 2] <- rhs
                     ast.[lo + 3] <- 0
                     ast.[lo + 4] <- 0
                     ast.[lo + 5] <- 0
                     lhs
-                elif lk = NK_INDEX then
+                | NK_INDEX ->
                     ast.[lo] <- NK_ASSIGN_IDX
                     ast.[lo + 3] <- rhs
                     ast.[lo + 4] <- 0
                     ast.[lo + 5] <- 0
                     lhs
-                elif lk = NK_FIELD then
+                | NK_FIELD ->
                     ast.[lo] <- NK_ASSIGN_FIELD
                     ast.[lo + 3] <- rhs
                     ast.[lo + 4] <- 0
                     ast.[lo + 5] <- 0
                     lhs
-                else
+                | _ ->
                     recordParseErr (tokStart tok eqTok) (tokLen tok eqTok) DIAG_SYNTAX_ASSIGN st
                     lhs
             else
                 lhs
-    elif mode = 2 then
+    | 2 ->
         let mutable lhs = parseRec 3 minCol 0 src tok ast ex stk st
         let mutable keepGoing = true
         while keepGoing do
@@ -827,7 +833,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             else
                 keepGoing <- false
         lhs
-    elif mode = 3 then
+    | 3 ->
         let k = curKind tok st
         if k = TK_MINUS || k = TK_NOT || k = TK_BNOT then
             let _ = advance tok st
@@ -855,14 +861,14 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 else
                     let argStart = flushStkToEx stk ex st baseTop
                     allocAst ast st NK_CALL callee argStart cnt 0 0
-    else
+    | _ ->
         // mode = 4: atom + postfix (.Length / .[idx] / .Field)
-        let k = curKind tok st
         let mutable node = -1
-        if k = TK_INT || k = TK_CHAR then
+        match curKind tok st with
+        | TK_INT | TK_CHAR ->
             let t = advance tok st
             node <- allocAst ast st NK_INT t 0 0 0 0
-        elif k = TK_FLOAT then
+        | TK_FLOAT ->
             let t = advance tok st
             let mutable mStart = 0
             let mutable mCnt = 0
@@ -874,40 +880,39 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 mCnt <- curTok st - mStart
                 let _ = expect tok st TK_GT
             node <- allocAst ast st NK_FLOAT t mStart mCnt 0 0
-        elif k = TK_TRUE then
+        | TK_TRUE ->
             let _ = advance tok st
             node <- allocAst ast st NK_BOOL 1 0 0 0 0
-        elif k = TK_FALSE then
+        | TK_FALSE ->
             let _ = advance tok st
             node <- allocAst ast st NK_BOOL 0 0 0 0 0
-        elif k = TK_STR then
+        | TK_STR ->
             let t = advance tok st
             node <- allocAst ast st NK_STR t 0 0 0 0
-        elif k = TK_IDENT then
+        | TK_IDENT ->
             let t = advance tok st
             let mutable tArgStart = 0
             let mutable tArgCnt = 0
-            // Unambiguous explicit call-site type arguments: `id<int> 42`, `id<'T> (f x)`, `empty<List<int>> ()`
             if curKind tok st = TK_LT then
                 let mutable scanPos = curTok st + 1
                 let mutable depthLt = 1
                 let mutable looksOk = true
                 let mutable steps = 0
                 while depthLt > 0 && looksOk && steps < 32 do
-                    let sk = tokKind tok scanPos
-                    if sk = TK_LT then depthLt <- depthLt + 1
-                    elif sk = TK_GT then depthLt <- depthLt - 1
-                    elif sk = TK_SHR then depthLt <- depthLt - 3
-                    elif sk = TK_IDENT || sk = TK_DOT || sk = TK_COMMA || sk = TK_STAR || sk = TK_RARROW || sk = TK_LPAREN || sk = TK_RPAREN || sk = TK_LBRACK || sk = TK_RBRACK then
-                        ()
-                    else
-                        looksOk <- false
+                    match tokKind tok scanPos with
+                    | TK_LT -> depthLt <- depthLt + 1
+                    | TK_GT -> depthLt <- depthLt - 1
+                    | TK_SHR -> depthLt <- depthLt - 3
+                    | TK_IDENT | TK_DOT | TK_COMMA | TK_STAR | TK_RARROW | TK_LPAREN | TK_RPAREN | TK_LBRACK | TK_RBRACK -> ()
+                    | _ -> looksOk <- false
                     scanPos <- scanPos + 1
                     steps <- steps + 1
                 if looksOk && depthLt = 0 && steps >= 2 then
-                    let afterK = tokKind tok scanPos
-                    if afterK = TK_LPAREN || afterK = TK_INT || afterK = TK_FLOAT || afterK = TK_STR || afterK = TK_CHAR ||
-                       afterK = TK_TRUE || afterK = TK_FALSE || afterK = TK_IDENT || afterK = TK_LBRACK || afterK = TK_LBRACE then
+                    let afterOk =
+                        match tokKind tok scanPos with
+                        | TK_LPAREN | TK_INT | TK_FLOAT | TK_STR | TK_CHAR | TK_TRUE | TK_FALSE | TK_IDENT | TK_LBRACK | TK_LBRACE -> true
+                        | _ -> false
+                    if afterOk then
                         let _ = advance tok st
                         let taBase = st.[ST_STK_TOP]
                         let mutable moreTa = true
@@ -929,7 +934,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 node <- allocAst ast st NK_ENUM_CAST t ex.[tArgStart] argExpr 0 0
             else
                 node <- allocAst ast st NK_VAR t tArgStart tArgCnt 0 0
-        elif k = TK_LPAREN then
+        | TK_LPAREN ->
             let _ = advance tok st
             if curKind tok st = TK_RPAREN then
                 let _ = advance tok st
@@ -962,8 +967,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 else
                     let _ = expect tok st TK_RPAREN
                     node <- first
-        elif k = TK_LBRACE then
-            // Record literal `{ X = 1; Y = 2 }` or copy-update `{ r with X = 10 }`
+        | TK_LBRACE ->
             let _ = advance tok st
             let mutable baseExpr = -1
             if not (curKind tok st = TK_IDENT && tokKind tok (curTok st + 1) = TK_EQ) then
@@ -983,8 +987,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let fCnt = (st.[ST_STK_TOP] - fBase) / 2
             let fStart = flushStkToEx stk ex st fBase
             node <- allocAst ast st NK_RECORD baseExpr fStart fCnt 0 0
-        elif k = TK_LBARR then
-            // Array literal `[| e1; e2; ... |]`
+        | TK_LBARR ->
             let _ = advance tok st
             let eBase = st.[ST_STK_TOP]
             while curKind tok st <> TK_RBARR && curKind tok st <> TK_EOF do
@@ -997,7 +1000,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let eCnt = st.[ST_STK_TOP] - eBase
             let eStart = flushStkToEx stk ex st eBase
             node <- allocAst ast st NK_ARR_LIT eStart eCnt 0 0 0
-        else
+        | _ ->
             let cp = st.[ST_POS]
             recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_EXPR st
             let _ = advance tok st
