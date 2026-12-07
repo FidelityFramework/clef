@@ -111,9 +111,9 @@ let rec tcAstTok (ast: int array) (aid: int) (depth: int) : int =
         else -1
 
 let noteBoxNeed (ty: int) (st: int array) : unit =
-    if ty = TY_STR then
+    if ty = TY_STR || ty = TY_OCTET_ARR then
         st.[ST_USE_BOX_REF] <- 1
-    elif ty = TY_INT_ARR || ty = TY_STR_ARR || (ty >= TY_REC_BASE && ty < TY_FN_BASE) then
+    elif ty = TY_INT_ARR || ty = TY_STR_ARR || (ty >= TY_REC_BASE && ty < TY_TVAR_BASE) || isGenericArrTy ty then
         st.[ST_USE_BOX_I64REF] <- 1
 
 let insertConstHash (src: int array) (sym: int array) (ci: int) (ns: int) (nl: int) : unit =
@@ -1147,6 +1147,249 @@ let checkStaticArrBounds (arrN: int) (idxN: int) (arrTy: int) (src: int array) (
                     let itok = tcAstTok ast idxN 0
                     reportOblDiagAt "CCS8350 [ArrayIndexBounds]: compile-time out-of-bounds string index" (if itok >= 0 then tokStart tok itok else 0) (if itok >= 0 then tokLen tok itok else 1) DIAG_OBL_BOUNDS sym st
 
+// =========================================================================
+// Flat Closure Capture & Escape Analysis (`spec/closure-representation.md`)
+// =========================================================================
+
+let tcStampCapCells (lamId: int) (markEscaping: bool) (ast: int array) (sym: int array) (st: int array) : unit =
+    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+        let mo = SYM_LAM_META_BASE + lamId * 4
+        let cStart = sym.[mo]
+        let cCnt = sym.[mo + 1]
+        let mutable ci = 0
+        while ci < cCnt do
+            let co = SYM_CAP_BASE + (cStart + ci) * 4
+            let cTy = sym.[co + 2]
+            let cFl = sym.[co + 3]
+            if (cFl &&& 1) <> 0 then
+                st.[ST_USE_BOX_I64REF] <- 1
+                let letN = (cFl >>> 1) - 1
+                if letN >= 0 then
+                    let bits = if markEscaping then 3 else 1
+                    ast.[letN * 8 + 7] <- ast.[letN * 8 + 7] ||| bits
+            else
+                noteBoxNeed cTy st
+            ci <- ci + 1
+
+let tcDemoteLocalFn (fi: int) (markEscaping: bool) (ast: int array) (sym: int array) (st: int array) : unit =
+    if fi >= 0 && fi < st.[ST_FN_CNT] then
+        let fo = SYM_FN_BASE + fi * 8
+        let fFlags = sym.[fo + 6]
+        if (fFlags &&& FN_FLAG_LAMBDA) <> 0 then
+            let lamId = sym.[fo + 7]
+            if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                let mo = SYM_LAM_META_BASE + lamId * 4
+                let prevFl = sym.[mo + 2]
+                let cleared = prevFl &&& (~~~LAM_FLAG_DIRECT)
+                let nextFl = if markEscaping then (cleared ||| LAM_FLAG_ESCAPES) else cleared
+                sym.[mo + 2] <- nextFl
+                tcStampCapCells lamId ((nextFl &&& LAM_FLAG_ESCAPES) <> 0) ast sym st
+        // Ensure indirect apply dispatcher is emitted for this function's signature
+        let dn = sym.[fo + 2]
+        if dn >= 0 then
+            let fnTy = ast.[dn * 8 + 6]
+            if fnTy >= TY_FN_BASE && fnTy < TY_TVAR_BASE then
+                sym.[SYM_FNSIG_BASE + (fnTy - TY_FN_BASE) * 8 + 2] <- 1
+
+let rec tcMarkEscapeExpr (nid: int) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : unit =
+    if nid < 0 || depth > 48 then ()
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        let ty = ast.[o + 6]
+        if k = NK_LAMBDA then
+            tcDemoteLocalFn ast.[o + 5] true ast sym st
+        elif k = NK_VAR then
+            let fi1 = ast.[o + 7]
+            if fi1 > 0 then
+                tcDemoteLocalFn (fi1 - 1) true ast sym st
+            elif ast.[o + 4] = 3 then
+                // Top-level function value escaping — mark its signature used and flag heap descriptor
+                ast.[o + 7] <- -2
+                if ty >= TY_FN_BASE && ty < TY_TVAR_BASE then
+                    sym.[SYM_FNSIG_BASE + (ty - TY_FN_BASE) * 8 + 2] <- 1
+        elif k = NK_BLOCK then
+            let cnt = ast.[o + 2]
+            if cnt > 0 then
+                tcMarkEscapeExpr ex.[ast.[o + 1] + cnt - 1] ast ex sym st (depth + 1)
+        elif k = NK_IF then
+            tcMarkEscapeExpr ast.[o + 2] ast ex sym st (depth + 1)
+            tcMarkEscapeExpr ast.[o + 3] ast ex sym st (depth + 1)
+        elif k = NK_MATCH then
+            let armStart = ast.[o + 2]
+            let armCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < armCnt do
+                let armN = ex.[armStart + ai]
+                tcMarkEscapeExpr ast.[armN * 8 + 3] ast ex sym st (depth + 1)
+                ai <- ai + 1
+
+let tcFindOuterLocByName (src: int array) (sym: int array) (outerLocLim: int) (ns: int) (nl: int) : int =
+    let mutable i = outerLocLim - 1
+    let mutable found = -1
+    while i >= 0 && found < 0 do
+        let lo = SYM_LOC_BASE + i * 6
+        if bytesEq src sym.[lo] sym.[lo + 1] src ns nl then found <- i
+        i <- i - 1
+    found
+
+let tcAddCapDedup (src: int array) (sym: int array) (capStart: int) (capCntRef: int array) (off: int) (len: int) (ty: int) (capFlags: int) : unit =
+    let curCnt = capCntRef.[0]
+    let mutable dup = false
+    let mutable i = 0
+    while i < curCnt && not dup do
+        let co = SYM_CAP_BASE + (capStart + i) * 4
+        if bytesEq src sym.[co] sym.[co + 1] src off len then dup <- true
+        i <- i + 1
+    if not dup && (capStart + curCnt) < SYM_CAP_CAP then
+        let co = SYM_CAP_BASE + (capStart + curCnt) * 4
+        sym.[co] <- off
+        sym.[co + 1] <- len
+        sym.[co + 2] <- ty
+        sym.[co + 3] <- capFlags
+        capCntRef.[0] <- curCnt + 1
+
+let tcAddOuterLocCap (li: int) (src: int array) (sym: int array) (capStart: int) (capCntRef: int array) : unit =
+    if li >= 0 then
+        let lo = SYM_LOC_BASE + li * 6
+        // Skip erased `prove let` bindings (bit 29)
+        if ((sym.[lo + 3] >>> 29) &&& 1) = 0 then
+            let isMut = sym.[lo + 3] &&& 1
+            let letN = if isMut <> 0 && sym.[lo + 4] = 4 then sym.[lo + 5] else -1
+            let capFlags = (if isMut <> 0 then 1 else 0) ||| (if letN >= 0 then ((letN + 1) <<< 1) else 0)
+            tcAddCapDedup src sym capStart capCntRef sym.[lo] sym.[lo + 1] sym.[lo + 2] capFlags
+
+let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (capStart: int) (capCntRef: int array) (depth: int) : unit =
+    if nid < 0 || depth > 96 then ()
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_PROVE_LET then
+            ()
+        elif k = NK_VAR then
+            if ast.[o + 4] = 2 then
+                let li = ast.[o + 5]
+                if li >= 0 && li < outerLocLim then
+                    tcAddOuterLocCap li src sym capStart capCntRef
+        elif k = NK_ASSIGN_VAR then
+            let li = ast.[o + 5]
+            if li >= 0 && li < outerLocLim then
+                tcAddOuterLocCap li src sym capStart capCntRef
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_LAMBDA then
+            let innerFi = ast.[o + 5]
+            if innerFi >= 0 && innerFi < st.[ST_FN_CNT] && innerFi <> selfFi then
+                let ilam = sym.[SYM_FN_BASE + innerFi * 8 + 7]
+                if ilam >= 0 && ilam < SYM_LAM_META_CAP then
+                    let imo = SYM_LAM_META_BASE + ilam * 4
+                    let icStart = sym.[imo]
+                    let icCnt = sym.[imo + 1]
+                    let mutable ci = 0
+                    while ci < icCnt do
+                        let ico = SYM_CAP_BASE + (icStart + ci) * 4
+                        let outerLi = tcFindOuterLocByName src sym outerLocLim sym.[ico] sym.[ico + 1]
+                        if outerLi >= 0 then
+                            tcAddOuterLocCap outerLi src sym capStart capCntRef
+                        ci <- ci + 1
+        elif k = NK_CALL then
+            let ck = ast.[o + 4]
+            let calleeN = ast.[o + 1]
+            if ck = CK_FN_LAMBDA then
+                let cFi = ast.[o + 5]
+                if cFi >= 0 && cFi < st.[ST_FN_CNT] && cFi <> selfFi then
+                    let clam = sym.[SYM_FN_BASE + cFi * 8 + 7]
+                    if clam >= 0 && clam < SYM_LAM_META_CAP then
+                        let cmo = SYM_LAM_META_BASE + clam * 4
+                        if (sym.[cmo + 2] &&& LAM_FLAG_DIRECT) <> 0 then
+                            // Direct nested callee: transitively pull any of its captures that live in outer scope
+                            let ccStart = sym.[cmo]
+                            let ccCnt = sym.[cmo + 1]
+                            let mutable ci = 0
+                            while ci < ccCnt do
+                                let cco = SYM_CAP_BASE + (ccStart + ci) * 4
+                                let outerLi = tcFindOuterLocByName src sym outerLocLim sym.[cco] sym.[cco + 1]
+                                if outerLi >= 0 then
+                                    tcAddOuterLocCap outerLi src sym capStart capCntRef
+                                ci <- ci + 1
+                        else
+                            tcCollectCapturesRec calleeN outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            elif ck = CK_FN_INDIRECT || ck = CK_USER then
+                if calleeN >= 0 && ast.[calleeN * 8] = NK_VAR && ast.[calleeN * 8 + 4] = 2 then
+                    tcCollectCapturesRec calleeN outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < aCnt do
+                tcCollectCapturesRec ex.[aStart + ai] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                ai <- ai + 1
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable bi = 0
+            while bi < bCnt do
+                tcCollectCapturesRec ex.[bStart + bi] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                bi <- bi + 1
+        elif k = NK_LET then
+            tcCollectCapturesRec ast.[o + 4] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_LET_TUP then
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_IF then
+            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_WHILE then
+            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_FOR then
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 5] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_MATCH then
+            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            let armStart = ast.[o + 2]
+            let armCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < armCnt do
+                let armN = ex.[armStart + ai]
+                tcCollectCapturesRec ast.[armN * 8 + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                tcCollectCapturesRec ast.[armN * 8 + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                ai <- ai + 1
+        elif k = NK_BINOP then
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_UNARY then
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_FIELD || k = NK_LENGTH then
+            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_INDEX then
+            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_ASSIGN_IDX then
+            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_ASSIGN_FIELD then
+            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        elif k = NK_RECORD then
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            let fStart = ast.[o + 1]
+            let fCnt = ast.[o + 2]
+            let mutable fi = 0
+            while fi < fCnt do
+                tcCollectCapturesRec ex.[fStart + fi * 2 + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                fi <- fi + 1
+        elif k = NK_TUPLE || k = NK_ARR_LIT then
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable ei = 0
+            while ei < eCnt do
+                tcCollectCapturesRec ex.[eStart + ei] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                ei <- ei + 1
+        elif k = NK_CHECK then
+            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : int =
     if nid < 0 then TY_UNIT
     else
@@ -1185,6 +1428,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 ast.[o + 4] <- 2
                 ast.[o + 5] <- li
                 ty <- sym.[SYM_LOC_BASE + li * 6 + 2]
+                if sym.[SYM_LOC_BASE + li * 6 + 4] = 3 then
+                    // Local nested function / lambda referenced as a first-class value -> demote from direct-only
+                    let lfi = sym.[SYM_LOC_BASE + li * 6 + 5]
+                    ast.[o + 7] <- lfi + 1
+                    tcDemoteLocalFn lfi false ast sym st
             else
                 let ci = findConst src sym st ns nl
                 if ci >= 0 then
@@ -1312,6 +1560,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
                             TY_INT
                     let actFTy = checkExpr vExpr fTy src tok ast ex sym strBuf st
+                    if actFTy >= TY_FN_BASE && actFTy < TY_TVAR_BASE then
+                        tcMarkEscapeExpr vExpr ast ex sym st 0
                     checkForeignCompat fTy actFTy (tokStart tok fTok) (tokLen tok fTok) sym st
                     noteBoxNeed fTy st
                     i <- i + 1
@@ -1335,6 +1585,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         if i < sym.[toff] then sym.[toff + 1 + i] else TY_UNKNOWN
                     else TY_UNKNOWN
                 let et = checkExpr ex.[eStart + i] expI src tok ast ex sym strBuf st
+                if et >= TY_FN_BASE && et < TY_TVAR_BASE then
+                    tcMarkEscapeExpr ex.[eStart + i] ast ex sym st 0
+                noteBoxNeed et st
                 if i = 0 then t0 <- et
                 elif i = 1 then t1 <- et
                 elif i = 2 then t2 <- et
@@ -1434,10 +1687,17 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let pStart = ast.[o + 1]
             let pCnt = ast.[o + 2]
             let bodyN = ast.[o + 3]
+            let retTyNode = ast.[o + 4]
+            let boundNameTok = ast.[o + 5] - 1
+            let rawLamAux = ast.[o + 7]
+            let isRec = (rawLamAux &&& 1) <> 0
+            let isNamed = ((rawLamAux >>> 1) &&& 1) <> 0
             let hasExpFn = expectedTy >= TY_FN_BASE && expectedTy < TY_TVAR_BASE
             let expSigOff = if hasExpFn then SYM_FNSIG_BASE + (expectedTy - TY_FN_BASE) * 8 else 0
             let expPCnt = if hasExpFn then sym.[expSigOff] else 0
             let expRet = if hasExpFn then sym.[expSigOff + 1] else TY_UNKNOWN
+            let annotRet = if retTyNode >= 0 then resolveTypeNode retTyNode src tok ast ex sym st else TY_UNKNOWN
+            let targetRet = if annotRet <> TY_UNKNOWN then annotRet else expRet
             let savedLoc = st.[ST_LOC_CNT]
             let savedFloor = st.[ST_LOC_FLOOR]
             let mutable p0 = TY_INT
@@ -1447,7 +1707,6 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let mutable pi = 0
             while pi < pCnt do
                 let pn = ex.[pStart + pi]
-                let pnt = ast.[pn * 8 + 1]
                 let pTyNode = ast.[pn * 8 + 2]
                 let pty =
                     if pTyNode = -2 then TY_UNIT
@@ -1459,28 +1718,65 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 elif pi = 1 then p1 <- pty
                 elif pi = 2 then p2 <- pty
                 elif pi = 3 then p3 <- pty
-                if pnt >= 0 then
-                    pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
                 pi <- pi + 1
-            let bodyTy = checkExpr bodyN expRet src tok ast ex sym strBuf st
-            st.[ST_LOC_CNT] <- savedLoc
-            st.[ST_LOC_FLOOR] <- savedFloor
+            // Pre-allocate function & lambda metadata slots so recursive nested functions can resolve themselves!
             let fi = st.[ST_FN_CNT]
             st.[ST_FN_CNT] <- fi + 1
             let lamId = st.[ST_LAM_CNT]
             st.[ST_LAM_CNT] <- lamId + 1
             let fo = SYM_FN_BASE + fi * 8
-            sym.[fo] <- 0
-            sym.[fo + 1] <- 0
+            sym.[fo] <- if boundNameTok >= 0 then tokStart tok boundNameTok else 0
+            sym.[fo + 1] <- if boundNameTok >= 0 then tokLen tok boundNameTok else 0
             sym.[fo + 2] <- nid
             sym.[fo + 3] <- pStart
             sym.[fo + 4] <- pCnt
-            sym.[fo + 5] <- bodyTy
+            let initRet = if targetRet <> TY_UNKNOWN then targetRet else TY_INT
+            sym.[fo + 5] <- initRet
             // Lambdas lifted inside erased contracts/proofs (e.g. Trace.alignLoops invariant) carry bit 32 -> 0 MLIR symbols!
             sym.[fo + 6] <- if st.[ST_IN_CONTRACT] <> 0 then 8 ||| 32 else 8
             sym.[fo + 7] <- lamId
+            if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                let mo = SYM_LAM_META_BASE + lamId * 4
+                sym.[mo] <- 0
+                sym.[mo + 1] <- 0
+                sym.[mo + 2] <-
+                    (if isNamed && st.[ST_IN_CONTRACT] = 0 then LAM_FLAG_DIRECT ||| LAM_FLAG_NAMED else 0)
+                    ||| (if isRec then LAM_FLAG_REC else 0)
+                sym.[mo + 3] <- 0
             ast.[o + 5] <- fi
-            ty <- internFnSig sym st pCnt bodyTy p0 p1 p2 p3
+            let initFnTy = internFnSig sym st pCnt initRet p0 p1 p2 p3
+            ast.[o + 6] <- initFnTy
+            if isRec && boundNameTok >= 0 then
+                pushLocalEx sym st (tokStart tok boundNameTok) (tokLen tok boundNameTok) initFnTy 0 3 fi
+            let mutable pi2 = 0
+            while pi2 < pCnt do
+                let pn = ex.[pStart + pi2]
+                let pnt = ast.[pn * 8 + 1]
+                let pty = ast.[pn * 8 + 6]
+                if pnt >= 0 then
+                    pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                pi2 <- pi2 + 1
+            let bodyTy = checkExpr bodyN targetRet src tok ast ex sym strBuf st
+            let finalRet = if annotRet <> TY_UNKNOWN then annotRet else bodyTy
+            sym.[fo + 5] <- finalRet
+            let finalFnTy = internFnSig sym st pCnt finalRet p0 p1 p2 p3
+            ast.[o + 6] <- finalFnTy
+            if st.[ST_IN_CONTRACT] = 0 && lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                let capStart = sym.[SYM_CAP_CNT]
+                let capCntRef : int array = Array.zeroCreate 1
+                tcCollectCapturesRec bodyN savedLoc fi src tok ast ex sym st capStart capCntRef 0
+                let capCnt = capCntRef.[0]
+                sym.[SYM_CAP_CNT] <- capStart + capCnt
+                let mo = SYM_LAM_META_BASE + lamId * 4
+                sym.[mo] <- capStart
+                sym.[mo + 1] <- capCnt
+                if (sym.[mo + 2] &&& LAM_FLAG_DIRECT) = 0 then
+                    tcStampCapCells lamId ((sym.[mo + 2] &&& LAM_FLAG_ESCAPES) <> 0) ast sym st
+                if finalRet >= TY_FN_BASE && finalRet < TY_TVAR_BASE then
+                    tcMarkEscapeExpr bodyN ast ex sym st 0
+            st.[ST_LOC_CNT] <- savedLoc
+            st.[ST_LOC_FLOOR] <- savedFloor
+            ty <- finalFnTy
         elif k = NK_CALL then
             let callee = ast.[o + 1]
             let argStart = ast.[o + 2]
@@ -1699,6 +1995,26 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     let _ = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
                     reportOblDiagAt "CCS8091 [ForeignOpForbidden]: direct invocation is forbidden on foreign JsValue/JsRef<'T>" nns nnl DIAG_FOREIGN_OP sym st
                     ty <- TY_INT
+                elif li >= 0 && sym.[SYM_LOC_BASE + li * 6 + 4] = 3 then
+                    // Direct call to known local nested function / lambda binding (does NOT demote LAM_FLAG_DIRECT!)
+                    let fi = sym.[SYM_LOC_BASE + li * 6 + 5]
+                    let fTy = sym.[SYM_LOC_BASE + li * 6 + 2]
+                    ast.[callee * 8 + 4] <- 2
+                    ast.[callee * 8 + 5] <- li
+                    ast.[callee * 8 + 6] <- fTy
+                    ast.[o + 4] <- CK_FN_LAMBDA
+                    ast.[o + 5] <- fi
+                    let fo = SYM_FN_BASE + fi * 8
+                    let pStart = sym.[fo + 3]
+                    let pCnt = sym.[fo + 4]
+                    let mutable i = 0
+                    while i < argCnt do
+                        let expArgTy = if i < pCnt then ast.[ex.[pStart + i] * 8 + 6] else TY_UNKNOWN
+                        let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                        let at = tcAstTok ast ex.[argStart + i] 0
+                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                        i <- i + 1
+                    ty <- sym.[fo + 5]
                 elif li >= 0 && sym.[SYM_LOC_BASE + li * 6 + 2] >= TY_FN_BASE && sym.[SYM_LOC_BASE + li * 6 + 2] < TY_TVAR_BASE then
                     // Higher-order indirect call through local function value `f arg0 ...`
                     let _ = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
@@ -1724,6 +2040,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             sym.[SYM_OPT_BASE + (expectedTy - TY_OPT_BASE)]
                         else TY_UNKNOWN
                     let et = if argCnt >= 1 then checkExpr ex.[argStart] expElem src tok ast ex sym strBuf st else TY_INT
+                    if argCnt >= 1 && et >= TY_FN_BASE && et < TY_TVAR_BASE then
+                        tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
+                    noteBoxNeed et st
                     ty <- internOptType sym st et
                 elif tokEqLit src tok nameTok "Ok" then
                     ast.[o + 4] <- CK_CTOR_OK
@@ -1732,6 +2051,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             sym.[SYM_RES_BASE + (expectedTy - TY_RES_BASE) * 2]
                         else TY_UNKNOWN
                     let ot = if argCnt >= 1 then checkExpr ex.[argStart] expOk src tok ast ex sym strBuf st else TY_INT
+                    if argCnt >= 1 && ot >= TY_FN_BASE && ot < TY_TVAR_BASE then
+                        tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
+                    noteBoxNeed ot st
                     if expectedTy >= TY_RES_BASE && expectedTy < TY_FN_BASE then ty <- expectedTy
                     else ty <- internResType sym st ot TY_INT
                 elif tokEqLit src tok nameTok "Error" then
@@ -1741,6 +2063,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             sym.[SYM_RES_BASE + (expectedTy - TY_RES_BASE) * 2 + 1]
                         else TY_UNKNOWN
                     let et = if argCnt >= 1 then checkExpr ex.[argStart] expErr src tok ast ex sym strBuf st else TY_INT
+                    if argCnt >= 1 && et >= TY_FN_BASE && et < TY_TVAR_BASE then
+                        tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
+                    noteBoxNeed et st
                     if expectedTy >= TY_RES_BASE && expectedTy < TY_FN_BASE then ty <- expectedTy
                     else ty <- internResType sym st TY_INT et
                 else
@@ -1789,7 +2114,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 let mutable i = 0
                                 while i < argCnt do
                                     let expP = if i < payCnt && i < 3 then sym.[co + 5 + i] else TY_UNKNOWN
-                                    let _ = checkExpr ex.[argStart + i] expP src tok ast ex sym strBuf st
+                                    let pt = checkExpr ex.[argStart + i] expP src tok ast ex sym strBuf st
+                                    if pt >= TY_FN_BASE && pt < TY_TVAR_BASE then
+                                        tcMarkEscapeExpr ex.[argStart + i] ast ex sym st 0
+                                    noteBoxNeed pt st
                                     i <- i + 1
                             ty <- TY_DU_BASE + sym.[co + 2]
                         else
@@ -1828,6 +2156,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let tyNode = ast.[o + 3]
             let rhsN = ast.[o + 4]
             let tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else TY_UNKNOWN
+            if isMut = 0 && nameTok >= 0 && rhsN >= 0 && ast.[rhsN * 8] = NK_LAMBDA then
+                ast.[rhsN * 8 + 5] <- nameTok + 1
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
             checkForeignCompat tyAnnot rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) sym st
             if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
@@ -1838,7 +2168,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 let mutable cFlags = 0
                 let mutable cVal = 0
                 if isMut = 0 then
-                    if finalTy = TY_INT then
+                    if rhsN >= 0 && ast.[rhsN * 8] = NK_LAMBDA then
+                        cFlags <- 3
+                        cVal <- ast.[rhsN * 8 + 5]
+                    elif finalTy = TY_INT then
                         let cv = evalConstInt rhsN src tok ast sym st
                         if st.[ST_CONST_EVAL_OK] <> 0 then
                             cFlags <- 1
@@ -1851,6 +2184,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     elif isAnyArrTy finalTy && ast.[rhsN * 8] = NK_ARR_LIT then
                         cFlags <- 2
                         cVal <- ast.[rhsN * 8 + 2]
+                else
+                    // Track defining NK_LET node for mutable locals so closure capture can stamp boxed-cell flag
+                    cFlags <- 4
+                    cVal <- nid
+                    if finalTy >= TY_FN_BASE && finalTy < TY_TVAR_BASE then
+                        tcMarkEscapeExpr rhsN ast ex sym st 0
                 pushLocalEx sym st (tokStart tok nameTok) (tokLen tok nameTok) finalTy isMut cFlags cVal
             ty <- TY_UNIT
         elif k = NK_LET_TUP then
@@ -1883,9 +2222,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             if st.[ST_IN_CONTRACT] = 1 then
                 reportOblDiagAt "CCS8484 [ContractNotPure]: mutable assignment is forbidden inside erased contracts" (tokStart tok ti) (tokLen tok ti) DIAG_CONTRACT_PURE sym st
             let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
+            ast.[o + 5] <- li
             let varTy = if li >= 0 then sym.[SYM_LOC_BASE + li * 6 + 2] else TY_INT
             if li < 0 then recordTypeDiag (tokStart tok ti) (tokLen tok ti) DIAG_UNDEF_IDENT sym st
             let rhsTy = checkExpr ast.[o + 2] varTy src tok ast ex sym strBuf st
+            if rhsTy >= TY_FN_BASE && rhsTy < TY_TVAR_BASE then
+                tcMarkEscapeExpr ast.[o + 2] ast ex sym st 0
             checkForeignCompat varTy rhsTy (tokStart tok ti) (tokLen tok ti) sym st
             ty <- TY_UNIT
         elif k = NK_ASSIGN_IDX then
@@ -1909,6 +2251,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     TY_INT
                 else TY_INT
             let valTy = checkExpr ast.[o + 3] elemTy src tok ast ex sym strBuf st
+            if valTy >= TY_FN_BASE && valTy < TY_TVAR_BASE then
+                tcMarkEscapeExpr ast.[o + 3] ast ex sym st 0
+            noteBoxNeed valTy st
             let vt = tcAstTok ast ast.[o + 3] 0
             checkForeignCompat elemTy valTy (if vt >= 0 then tokStart tok vt else 0) (if vt >= 0 then tokLen tok vt else 1) sym st
             ty <- TY_UNIT
@@ -2003,7 +2348,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     let fTy = sym.[SYM_REC_FLD_BASE + (fStart + fIdx) * 4 + 2]
                     ast.[o + 4] <- fIdx
                     ast.[o + 5] <- fTy
-                    let _ = checkExpr rhsN fTy src tok ast ex sym strBuf st
+                    let rFTy = checkExpr rhsN fTy src tok ast ex sym strBuf st
+                    if rFTy >= TY_FN_BASE && rFTy < TY_TVAR_BASE then
+                        tcMarkEscapeExpr rhsN ast ex sym st 0
                     noteBoxNeed fTy st
                 else
                     recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
@@ -2307,6 +2654,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
 let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : unit =
     clearSymHashTables sym
     sym.[SYM_JSREF_CNT] <- 0
+    sym.[SYM_CAP_CNT] <- 0
     sym.[SYM_ARR_CNT] <- 0
     let dStart = st.[ST_DECL_START]
     let dCnt = st.[ST_DECL_CNT]
@@ -2463,6 +2811,8 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
             let prevInC = st.[ST_IN_CONTRACT]
             if (flags &&& 32) <> 0 then st.[ST_IN_CONTRACT] <- 1
             let bodyTy = checkExpr bodyNode retTy src tok ast ex sym strBuf st
+            if bodyTy >= TY_FN_BASE && bodyTy < TY_TVAR_BASE then
+                tcMarkEscapeExpr bodyNode ast ex sym st 0
             if retTy = TY_UNKNOWN then
                 sym.[fo + 5] <- if bodyTy <> TY_UNKNOWN then bodyTy else TY_INT
             else

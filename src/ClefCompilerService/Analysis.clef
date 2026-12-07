@@ -611,7 +611,21 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: int array) 
                 octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
         elif k = NK_LAMBDA then
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octPoisonFnParams ast.[o + 5] sym fnParamArr fnRetArr eligible
+            let lfi = ast.[o + 5]
+            octPoisonFnParams lfi sym fnParamArr fnRetArr eligible
+            if lfi >= 0 then
+                let lid = sym.[SYM_FN_BASE + lfi * 8 + 7]
+                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                    let lmo = SYM_LAM_META_BASE + lid * 4
+                    let cStart = sym.[lmo]
+                    let cCnt = sym.[lmo + 1]
+                    let mutable ci = 0
+                    while ci < cCnt do
+                        let co = SYM_CAP_BASE + (cStart + ci) * 4
+                        let scIdx = octFindSc scHash scTopArr.[0] (ccHashSlice src sym.[co] sym.[co + 1])
+                        if scIdx >= 0 && scArr.[scIdx] >= 0 then
+                            eligible.[scArr.[scIdx]] <- 0
+                        ci <- ci + 1
         elif k = NK_INDEX then
             if tailRet >= 0 then eligible.[tailRet] <- 0
             let arrN = ast.[o + 1]

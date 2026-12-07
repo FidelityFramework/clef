@@ -395,10 +395,12 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 allocAst ast st NK_LET_TUP nStart arity rhs tyNode 0
             else
                 let mutable isMut = 0
+                let mutable isRec = 0
                 if curKind tok st = TK_MUTABLE then
                     isMut <- 1
                     let _ = advance tok st
                 elif curKind tok st = TK_REC then
+                    isRec <- 1
                     let _ = advance tok st
                 let nameTok = advance tok st
                 let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
@@ -415,7 +417,8 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 let rhs = parseRec 0 (letCol + 1) 0 src tok ast ex stk st
                 if pCnt > 0 then
                     let pStart = flushStkToEx stk ex st pBase
-                    let lamN = allocAst ast st NK_LAMBDA pStart pCnt rhs 0 0
+                    let lamN = allocAst ast st NK_LAMBDA pStart pCnt rhs tyNode 0
+                    ast.[lamN * 8 + 7] <- (if isRec <> 0 then 1 else 0) ||| 2
                     allocAst ast st NK_LET finalName isMut (-1) lamN 0
                 else
                     allocAst ast st NK_LET finalName isMut tyNode rhs 0
@@ -609,7 +612,7 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let pStart = flushStkToEx stk ex st pBase
             let _ = expect tok st TK_RARROW
             let body = parseRec 0 (fCol + 1) 0 src tok ast ex stk st
-            allocAst ast st NK_LAMBDA pStart pCnt body 0 0
+            allocAst ast st NK_LAMBDA pStart pCnt body (-1) 0
         else
             let lhs = parseRec 2 minCol 1 src tok ast ex stk st
             if curKind tok st = TK_LARROW then
