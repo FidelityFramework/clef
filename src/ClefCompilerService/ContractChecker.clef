@@ -116,9 +116,18 @@ let [<Literal>] CC_POOL_THM_BASE = 4738056
 // Wave 3 (T1-C): Pooled SoA unconditional module rewrite table `modRwTable` (EG_RW_CAP=32 rules * stride 10 = 320 ints)
 let [<Literal>] CC_POOL_RW_CNT = 4770824
 let [<Literal>] CC_POOL_RW_BASE = 4770828
-let [<Literal>] CC_POOL_LEN = 4771152
+// Wave 5 (M11): Pooled SoA conditional lemma table `modAutoTable` (CC_AUTO_CAP=32 lemmas * stride 6 = 192 ints)
+let [<Literal>] CC_AUTO_CAP = 32
+let [<Literal>] CC_AUTO_STRIDE = 6
+let [<Literal>] CC_AUTO_MAX_DEPTH = 2
+let [<Literal>] CC_AUTO_MAX_STEPS = 16
+let [<Literal>] CC_POOL_AUTO_CNT = 4771148
+let [<Literal>] CC_POOL_AUTO_DEPTH = 4771149
+let [<Literal>] CC_POOL_AUTO_STEPS = 4771150
+let [<Literal>] CC_POOL_AUTO_BASE = 4771152
+let [<Literal>] CC_POOL_LEN = 4771344
 prove cc_pool_layout_slots =
-    ensure (REL_ENV_LEN = EG_TOTAL_LEN && CC_POOL_FENV_LEN = 914 * FE_STRIDE && CC_POOL_STRIDE = CC_POOL_FENV_LEN + REL_ENV_LEN + FMETA_LEN && 1 + CC_POOL_MAX * CC_POOL_STRIDE < CC_POOL_THM_HDR && CC_POOL_THM_HDR + 2 = CC_POOL_SAT_CNT && CC_POOL_THM_HDR + 3 = CC_POOL_SAT_MASK && CC_POOL_THM_HDR + 4 = CC_POOL_THM_BASE && (CC_POOL_THM_BASE &&& 3) = 0 && CC_POOL_THM_BASE + THM_STRIDE * THM_CAP = CC_POOL_RW_CNT && CC_POOL_RW_CNT + 4 = CC_POOL_RW_BASE && (CC_POOL_RW_BASE &&& 3) = 0 && CC_POOL_RW_BASE + EG_RW_CAP * EG_RW_STRIDE <= CC_POOL_LEN)
+    ensure (REL_ENV_LEN = EG_TOTAL_LEN && CC_POOL_FENV_LEN = 914 * FE_STRIDE && CC_POOL_STRIDE = CC_POOL_FENV_LEN + REL_ENV_LEN + FMETA_LEN && 1 + CC_POOL_MAX * CC_POOL_STRIDE < CC_POOL_THM_HDR && CC_POOL_THM_HDR + 2 = CC_POOL_SAT_CNT && CC_POOL_THM_HDR + 3 = CC_POOL_SAT_MASK && CC_POOL_THM_HDR + 4 = CC_POOL_THM_BASE && (CC_POOL_THM_BASE &&& 3) = 0 && CC_POOL_THM_BASE + THM_STRIDE * THM_CAP = CC_POOL_RW_CNT && CC_POOL_RW_CNT + 4 = CC_POOL_RW_BASE && (CC_POOL_RW_BASE &&& 3) = 0 && CC_POOL_RW_BASE + EG_RW_CAP * EG_RW_STRIDE = CC_POOL_AUTO_CNT && CC_POOL_AUTO_CNT + 4 = CC_POOL_AUTO_BASE && (CC_POOL_AUTO_BASE &&& 3) = 0 && CC_POOL_AUTO_BASE + CC_AUTO_CAP * CC_AUTO_STRIDE <= CC_POOL_LEN)
 // Proof-first Phase 0..Phase 3B layout + 4-wide SIMD alignment + fail-closed invariants (discharged statically; 0 runtime MLIR ops):
 prove fe_layout_slots_a =
     ensure (FE_VAR_MAX * FE_STRIDE = FE_DEF_BASE && FE_DEF_BASE + FE_DEF_MAX * 2 = FE_MUT_BASE && (FE_MUT_BASE &&& 3) = 0 && FE_MUT_BASE + FE_MUT_MAX + 4 = FE_FLD_KEY_BASE && (FE_FLD_KEY_BASE &&& 3) = 0 && FE_FLD_KEY_BASE + FE_FLD_MAX + 4 = FE_FLD_NAME_BASE && (FE_FLD_NAME_BASE &&& 3) = 0 && FE_FLD_NAME_BASE + FE_FLD_MAX + 4 = FE_BMEQ_BASE && FE_BMEQ_BASE + FE_BMEQ_MAX * FE_BMEQ_STRIDE = FE_BMEQ_CNT_SLOT && FE_BMEQ_CNT_SLOT < FE_FLD_CNT_SLOT && FE_FLD_CNT_SLOT + 1 = FE_OVF_SLOT)
@@ -534,8 +543,15 @@ let feFindOrAdd (fEnv: int array) (fMeta: int array) (h: int) : int =
     let cnt = fMeta.[0]
     let mutable i = 0
     let mutable found = -1
+    while i + 4 <= cnt && found < 0 do
+        let b = i * FE_STRIDE
+        if fEnv.[b] = h then found <- i
+        elif fEnv.[b + FE_STRIDE] = h then found <- i + 1
+        elif fEnv.[b + FE_STRIDE * 2] = h then found <- i + 2
+        elif fEnv.[b + FE_STRIDE * 3] = h then found <- i + 3
+        i <- i + 4
     while i < cnt && found < 0 do
-        if fEnv.[i * FE_STRIDE + FE_HASH] = h then found <- i
+        if fEnv.[i * FE_STRIDE] = h then found <- i
         i <- i + 1
     if found >= 0 then found
     elif cnt >= 0 && (cnt + 1) * FE_STRIDE <= FE_DEF_BASE then
@@ -559,8 +575,15 @@ let feFind (fEnv: int array) (fMeta: int array) (h: int) : int =
     let cnt = fMeta.[0]
     let mutable i = 0
     let mutable found = -1
+    while i + 4 <= cnt && found < 0 do
+        let b = i * FE_STRIDE
+        if fEnv.[b] = h then found <- i
+        elif fEnv.[b + FE_STRIDE] = h then found <- i + 1
+        elif fEnv.[b + FE_STRIDE * 2] = h then found <- i + 2
+        elif fEnv.[b + FE_STRIDE * 3] = h then found <- i + 3
+        i <- i + 4
     while i < cnt && found < 0 do
-        if fEnv.[i * FE_STRIDE + FE_HASH] = h then found <- i
+        if fEnv.[i * FE_STRIDE] = h then found <- i
         i <- i + 1
     if found >= 0 then found else -1
 
@@ -755,6 +778,8 @@ let rec ccIsFloatExpr (nid: int) (src: int array) (tok: int array) (ast: int arr
             elif k = NK_BINOP && (ast.[nid * 8 + 1] = TK_PLUS || ast.[nid * 8 + 1] = TK_MINUS || ast.[nid * 8 + 1] = TK_STAR || ast.[nid * 8 + 1] = TK_SLASH) then
                 ccIsFloatExpr ast.[nid * 8 + 2] src tok ast subParamH subArgNode subCnt (depth + 1) ||
                 ccIsFloatExpr ast.[nid * 8 + 3] src tok ast subParamH subArgNode subCnt (depth + 1)
+            elif k = NK_CALL && (ast.[nid * 8 + 4] = CK_SIN || ast.[nid * 8 + 4] = CK_COS || ast.[nid * 8 + 4] = CK_EXP || ast.[nid * 8 + 4] = CK_LOG || ast.[nid * 8 + 4] = CK_SQRT) then
+                true
             elif k = NK_IF then
                 ccIsFloatExpr ast.[nid * 8 + 2] src tok ast subParamH subArgNode subCnt (depth + 1)
             else false
@@ -987,15 +1012,18 @@ let ccNegatePriorPat (patN: int) (scrutH: int) (src: int array) (tok: int array)
 let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (subCnt >= 0)
     let dc = if fMeta.[2] > 0 then fMeta.[2] else 0
-    let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-    let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-    let mutable i = 0
-    while i < dc do
-        let o = FE_DEF_BASE + i * 2
-        dH.[i] <- fEnv.[o]
-        dN.[i] <- fEnv.[o + 1]
-        i <- i + 1
-    pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
+    if dc = 0 then
+        pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0
+    else
+        let dH : int array = Array.zeroCreate dc
+        let dN : int array = Array.zeroCreate dc
+        let mutable i = 0
+        while i < dc do
+            let o = FE_DEF_BASE + i * 2
+            dH.[i] <- fEnv.[o]
+            dN.[i] <- fEnv.[o + 1]
+            i <- i + 1
+        pkCompareLinearExact lhsN rhsN op src tok ast ex sym st subParamH subArgNode subCnt dH dN dc
 
 let ccAbsBoundCheck (innerN: int) (boundN: int) (isStrict: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (subCnt >= 0)
@@ -2237,15 +2265,22 @@ let feCheckRelLe (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) 
     elif lhsH = rhsH then 0 <= needDelta
     else
         let rCnt = fMeta.[1]
-        // O(rCnt) fast path: direct 1-hop edge check
+        // O(rCnt) zero-alloc fast path: direct 1-hop check + endpoint reachability pre-filter
         let mutable i = 0
         let mutable ok = false
+        let mutable hasOut = false
+        let mutable hasIn = false
         while i < rCnt && not ok do
             let o = i * REL_STRIDE
-            if relEnv.[o + 3] <> 0 && relEnv.[o] = lhsH && relEnv.[o + 1] = rhsH && relEnv.[o + 2] <= needDelta then
-                ok <- true
+            if relEnv.[o + 3] <> 0 then
+                let u = relEnv.[o]
+                let v = relEnv.[o + 1]
+                if u = lhsH then
+                    hasOut <- true
+                    if v = rhsH && relEnv.[o + 2] <= needDelta then ok <- true
+                if v = rhsH then hasIn <- true
             i <- i + 1
-        if ok || rCnt < 2 then ok
+        if ok || rCnt < 2 || not hasOut || not hasIn then ok
         else
             // Multi-hop shortest-path closure using 64-bit bitset worklist (`Bits.ctz`)
             let nodes : int array = Array.zeroCreate 64
@@ -2326,14 +2361,22 @@ let feCheckFloatRelLt (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: 
         let rCnt = fMeta.[1]
         let mutable i = 0
         let mutable ok = false
+        let mutable hasOut = false
+        let mutable hasIn = false
         while i < rCnt && not ok do
             let o = i * REL_STRIDE
             let tg = relEnv.[o + 3]
-            if tg <> 0 && relEnv.[o] = lhsH && relEnv.[o + 1] = rhsH then
-                let w = relEnv.[o + 2]
-                if w < needDelta || (w = needDelta && (tg = 3 || tg = 4)) then ok <- true
+            if tg <> 0 then
+                let u = relEnv.[o]
+                let v = relEnv.[o + 1]
+                if u = lhsH then
+                    hasOut <- true
+                    if v = rhsH then
+                        let w = relEnv.[o + 2]
+                        if w < needDelta || (w = needDelta && (tg = 3 || tg = 4)) then ok <- true
+                if v = rhsH then hasIn <- true
             i <- i + 1
-        if ok || rCnt < 2 then ok
+        if ok || rCnt < 2 || not hasOut || not hasIn then ok
         else
             let nodes : int array = Array.zeroCreate 64
             let dist : int array = Array.zeroCreate 64
@@ -2515,6 +2558,9 @@ let ccCheckLiaTermsOpt (tVH: int array) (tVC: int array) (tMeta: int array) (op:
             else (if c0 <> 0 then CC_PROVED else CC_REFUTED)
         elif requireLinTouch && not touchedLin then
             CC_UNSETTLED
+        elif vCnt = 1 && not touchedLin && tMeta.[2] = 1 && pkAbs tVC.[0] = 1 then
+            // Isolated single variable with no connected `relEnv`/`linEnv` edges: `ccEvalArith` already checked exact interval bounds!
+            CC_UNSETTLED
         else
             // Build premise matrix `baseRows` (max 48 rows)
             let baseRows : int array = Array.zeroCreate (48 * 8)
@@ -2587,55 +2633,58 @@ let ccCheckLiaTermsOpt (tVH: int array) (tVC: int array) (tMeta: int array) (op:
                 li <- li + 1
             let c0 = tMeta.[1]
             let tCnt = tMeta.[2]
-            let qRows : int array = Array.zeroCreate (48 * 8)
-            let qRhs : int array = Array.zeroCreate 48
-            if op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT then
-                let mulPos = if op = TK_LE || op = TK_LT then 1 else -1
-                let rhsPos =
-                    if op = TK_LE then 0 - c0
-                    elif op = TK_LT then 0 - c0 - 1
-                    elif op = TK_GE then c0
-                    else c0 - 1
-                let mulNeg = 0 - mulPos
-                let rhsNeg = 0 - rhsPos - 1
-                Array.blit baseRows 0 qRows 0 (bCnt * 8)
-                Array.blit baseRhs 0 qRhs 0 bCnt
-                ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt mulNeg rhsNeg
-                if pkLiaCheckUnsat qRows qRhs (bCnt + 1) vCnt then
-                    CC_PROVED
-                else
+            if bCnt = 0 && tCnt >= 1 && pkAbs tVC.[0] = 1 then
+                CC_UNSETTLED
+            else
+                let qRows : int array = Array.zeroCreate (48 * 8)
+                let qRhs : int array = Array.zeroCreate 48
+                if op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT then
+                    let mulPos = if op = TK_LE || op = TK_LT then 1 else -1
+                    let rhsPos =
+                        if op = TK_LE then 0 - c0
+                        elif op = TK_LT then 0 - c0 - 1
+                        elif op = TK_GE then c0
+                        else c0 - 1
+                    let mulNeg = 0 - mulPos
+                    let rhsNeg = 0 - rhsPos - 1
                     Array.blit baseRows 0 qRows 0 (bCnt * 8)
                     Array.blit baseRhs 0 qRhs 0 bCnt
-                    ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt mulPos rhsPos
+                    ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt mulNeg rhsNeg
                     if pkLiaCheckUnsat qRows qRhs (bCnt + 1) vCnt then
-                        CC_REFUTED
+                        CC_PROVED
                     else
-                        CC_UNSETTLED
-            elif op = TK_EQ then
-                Array.blit baseRows 0 qRows 0 (bCnt * 8)
-                Array.blit baseRhs 0 qRhs 0 bCnt
-                ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt (-1) (c0 - 1)
-                let leOk = pkLiaCheckUnsat qRows qRhs (bCnt + 1) vCnt
-                if leOk then
+                        Array.blit baseRows 0 qRows 0 (bCnt * 8)
+                        Array.blit baseRhs 0 qRhs 0 bCnt
+                        ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt mulPos rhsPos
+                        if pkLiaCheckUnsat qRows qRhs (bCnt + 1) vCnt then
+                            CC_REFUTED
+                        else
+                            CC_UNSETTLED
+                elif op = TK_EQ then
                     Array.blit baseRows 0 qRows 0 (bCnt * 8)
                     Array.blit baseRhs 0 qRhs 0 bCnt
-                    ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt 1 (0 - c0 - 1)
-                    if pkLiaCheckUnsat qRows qRhs (bCnt + 1) vCnt then CC_PROVED
-                    else CC_UNSETTLED
+                    ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt (-1) (c0 - 1)
+                    let leOk = pkLiaCheckUnsat qRows qRhs (bCnt + 1) vCnt
+                    if leOk then
+                        Array.blit baseRows 0 qRows 0 (bCnt * 8)
+                        Array.blit baseRhs 0 qRhs 0 bCnt
+                        ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt 1 (0 - c0 - 1)
+                        if pkLiaCheckUnsat qRows qRhs (bCnt + 1) vCnt then CC_PROVED
+                        else CC_UNSETTLED
+                    else
+                        Array.blit baseRows 0 qRows 0 (bCnt * 8)
+                        Array.blit baseRhs 0 qRhs 0 bCnt
+                        ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
+                        ccAddLiaTargetRow qRows qRhs (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
+                        if pkLiaCheckUnsat qRows qRhs (bCnt + 2) vCnt then CC_REFUTED
+                        else CC_UNSETTLED
                 else
                     Array.blit baseRows 0 qRows 0 (bCnt * 8)
                     Array.blit baseRhs 0 qRhs 0 bCnt
                     ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
                     ccAddLiaTargetRow qRows qRhs (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
-                    if pkLiaCheckUnsat qRows qRhs (bCnt + 2) vCnt then CC_REFUTED
+                    if pkLiaCheckUnsat qRows qRhs (bCnt + 2) vCnt then CC_PROVED
                     else CC_UNSETTLED
-            else
-                Array.blit baseRows 0 qRows 0 (bCnt * 8)
-                Array.blit baseRhs 0 qRhs 0 bCnt
-                ccAddLiaTargetRow qRows qRhs bCnt vCnt vars tVH tVC tCnt 1 (0 - c0)
-                ccAddLiaTargetRow qRows qRhs (bCnt + 1) vCnt vars tVH tVC tCnt (-1) c0
-                if pkLiaCheckUnsat qRows qRhs (bCnt + 2) vCnt then CC_PROVED
-                else CC_UNSETTLED
 
 let ccCheckLiaTerms (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (fEnv: int array) (relEnv: int array) (fMeta: int array) : int =
     ccCheckLiaTermsOpt tVH tVC tMeta op false fEnv relEnv fMeta
@@ -2650,23 +2699,26 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: int a
         CC_UNSETTLED
     else
         let dc = if fMeta.[2] > 0 then fMeta.[2] else 0
-        let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-        let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-        let mutable di = 0
-        while di < dc do
-            let o = FE_DEF_BASE + di * 2
-            dH.[di] <- fEnv.[o]
-            dN.[di] <- fEnv.[o + 1]
-            di <- di + 1
         let tVH : int array = Array.zeroCreate PK_MAX_TERMS
         let tVC : int array = Array.zeroCreate PK_MAX_TERMS
         let tMeta : int array = Array.zeroCreate 4
         tMeta.[0] <- 1
         tMeta.[1] <- 0
         tMeta.[2] <- 0
-        // Accumulate `lN - rN = c0 + sum(tVC.[i] * tVH.[i])`
-        pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tVH tVC tMeta 2 0
-        pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tVH tVC tMeta 2 0
+        if dc = 0 then
+            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tVH tVC tMeta 2 0
+            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tVH tVC tMeta 2 0
+        else
+            let dH : int array = Array.zeroCreate dc
+            let dN : int array = Array.zeroCreate dc
+            let mutable di = 0
+            while di < dc do
+                let o = FE_DEF_BASE + di * 2
+                dH.[di] <- fEnv.[o]
+                dN.[di] <- fEnv.[o + 1]
+                di <- di + 1
+            pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tVH tVC tMeta 2 0
+            pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt dH dN dc tVH tVC tMeta 2 0
         ccCheckLiaTerms tVH tVC tMeta op fEnv relEnv fMeta
 
 /// Find the first `NK_INDEX` node inside AST expression `nid` (for depth-1 `qFacts` instantiation).
@@ -2996,177 +3048,247 @@ let rec ccEvalArith (nid: int) (src: int array) (tok: int array) (ast: int array
                                     outB.[3] <- candHi
         elif k = NK_BINOP then
             let op = ast.[o + 1]
-            let lB : int array = Array.zeroCreate 8
-            let rB : int array = Array.zeroCreate 8
-            ccEvalArith ast.[o + 2] src tok ast fEnv fMeta subParamH subArgNode subCnt lB (depth + 1)
-            ccEvalArith ast.[o + 3] src tok ast fEnv fMeta subParamH subArgNode subCnt rB (depth + 1)
-            if op = TK_PLUS then
-                if lB.[0] <> 0 && rB.[0] <> 0 && pkAbs lB.[1] <= PK_SAFE_SUM && pkAbs rB.[1] <= PK_SAFE_SUM then
-                    let s = lB.[1] + rB.[1]
-                    if pkAbs s <= PK_SAFE_SUM then
+            let lNode = ast.[o + 2]
+            let rNode = ast.[o + 3]
+            let rIsConst =
+                rNode >= 0 && (ast.[rNode * 8] = NK_INT || (ast.[rNode * 8] = NK_VAR && ast.[rNode * 8 + 4] = 1 && (ast.[rNode * 8 + 6] = TY_INT || ast.[rNode * 8 + 6] = TY_CHAR)))
+            if (op = TK_PLUS || op = TK_MINUS) && rIsConst then
+                // Zero-alloc in-place fast path for `x + const` / `x - const` (dominates SoA indexing & [<Literal>] offsets!)
+                let rawC = if ast.[rNode * 8] = NK_INT then parseIntVal src tok ast.[rNode * 8 + 1] else ast.[rNode * 8 + 7]
+                let delta = if op = TK_PLUS then rawC else 0 - rawC
+                ccEvalArith lNode src tok ast fEnv fMeta subParamH subArgNode subCnt outB (depth + 1)
+                if pkAbs delta <= PK_SAFE_SUM then
+                    if outB.[0] <> 0 && pkAbs outB.[1] <= PK_SAFE_SUM && pkAbs (outB.[1] + delta) <= PK_SAFE_SUM then
+                        outB.[1] <- outB.[1] + delta
+                    else
+                        outB.[0] <- 0
+                        outB.[1] <- 0
+                    if outB.[2] <> 0 && pkAbs outB.[3] <= PK_SAFE_SUM && pkAbs (outB.[3] + delta) <= PK_SAFE_SUM then
+                        outB.[3] <- outB.[3] + delta
+                    else
+                        outB.[2] <- 0
+                        outB.[3] <- 0
+                    if outB.[5] <> 0 && pkAbs outB.[6] <= PK_SAFE_SUM && pkAbs (outB.[6] + delta) <= PK_SAFE_SUM then
+                        outB.[6] <- outB.[6] + delta
+                    else
+                        outB.[5] <- 0
+                        outB.[6] <- 0
+                else
+                    outB.[0] <- 0
+                    outB.[1] <- 0
+                    outB.[2] <- 0
+                    outB.[3] <- 0
+                    outB.[5] <- 0
+                    outB.[6] <- 0
+                outB.[4] <- 0
+                if outB.[0] <> 0 && outB.[1] > 0 then outB.[4] <- 1
+                elif outB.[2] <> 0 && outB.[3] < 0 then outB.[4] <- 1
+            elif op = TK_STAR && rIsConst then
+                // Zero-alloc in-place fast path for `x * const` (dominates stride arithmetic `i * 8`, `i * FE_STRIDE`!)
+                let c = if ast.[rNode * 8] = NK_INT then parseIntVal src tok ast.[rNode * 8 + 1] else ast.[rNode * 8 + 7]
+                ccEvalArith lNode src tok ast fEnv fMeta subParamH subArgNode subCnt outB (depth + 1)
+                let lHasLo = outB.[0] <> 0
+                let lLo = outB.[1]
+                let lHasHi = outB.[2] <> 0
+                let lHi = outB.[3]
+                outB.[0] <- 0
+                outB.[1] <- 0
+                outB.[2] <- 0
+                outB.[3] <- 0
+                outB.[4] <- 0
+                outB.[5] <- 0
+                outB.[6] <- 0
+                if c = 0 then
+                    outB.[0] <- 1
+                    outB.[2] <- 1
+                elif c > 0 && c <= PK_SAFE_LIM then
+                    if lHasLo && pkAbs lLo <= PK_SAFE_LIM then
                         outB.[0] <- 1
-                        outB.[1] <- s
-                if lB.[2] <> 0 && rB.[2] <> 0 && pkAbs lB.[3] <= PK_SAFE_SUM && pkAbs rB.[3] <= PK_SAFE_SUM then
-                    let s = lB.[3] + rB.[3]
-                    if pkAbs s <= PK_SAFE_SUM then
+                        outB.[1] <- lLo * c
+                    if lHasHi && pkAbs lHi <= PK_SAFE_LIM then
                         outB.[2] <- 1
-                        outB.[3] <- s
-                if lB.[5] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && pkAbs lB.[6] <= PK_SAFE_SUM && pkAbs rB.[1] <= PK_SAFE_SUM then
-                    outB.[5] <- lB.[5]
-                    outB.[6] <- lB.[6] + rB.[1]
-                elif rB.[5] <> 0 && lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && pkAbs rB.[6] <= PK_SAFE_SUM && pkAbs lB.[1] <= PK_SAFE_SUM then
-                    outB.[5] <- rB.[5]
-                    outB.[6] <- rB.[6] + lB.[1]
-            elif op = TK_MINUS then
-                if lB.[0] <> 0 && rB.[2] <> 0 && pkAbs lB.[1] <= PK_SAFE_SUM && pkAbs rB.[3] <= PK_SAFE_SUM then
-                    let s = lB.[1] - rB.[3]
-                    if pkAbs s <= PK_SAFE_SUM then
+                        outB.[3] <- lHi * c
+                elif c < 0 && pkAbs c <= PK_SAFE_LIM then
+                    if lHasHi && pkAbs lHi <= PK_SAFE_LIM then
                         outB.[0] <- 1
-                        outB.[1] <- s
-                if lB.[2] <> 0 && rB.[0] <> 0 && pkAbs lB.[3] <= PK_SAFE_SUM && pkAbs rB.[1] <= PK_SAFE_SUM then
-                    let s = lB.[3] - rB.[1]
-                    if pkAbs s <= PK_SAFE_SUM then
+                        outB.[1] <- lHi * c
+                    if lHasLo && pkAbs lLo <= PK_SAFE_LIM then
                         outB.[2] <- 1
-                        outB.[3] <- s
-                if lB.[5] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && pkAbs lB.[6] <= PK_SAFE_SUM && pkAbs rB.[1] <= PK_SAFE_SUM then
-                    outB.[5] <- lB.[5]
-                    outB.[6] <- lB.[6] - rB.[1]
-            elif op = TK_BAND then
-                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
-                    let bv = lB.[1] &&& rB.[1]
-                    outB.[0] <- 1
-                    outB.[1] <- bv
-                    outB.[2] <- 1
-                    outB.[3] <- bv
-                    outB.[4] <- if bv <> 0 then 1 else 0
-                elif rB.[0] <> 0 && rB.[1] >= 0 then
-                    outB.[0] <- 1
-                    outB.[1] <- 0
-                    if rB.[2] <> 0 then
+                        outB.[3] <- lLo * c
+                if outB.[0] <> 0 && outB.[1] > 0 then outB.[4] <- 1
+                elif outB.[2] <> 0 && outB.[3] < 0 then outB.[4] <- 1
+            else
+                let lB : int array = Array.zeroCreate 8
+                let rB : int array = Array.zeroCreate 8
+                ccEvalArith lNode src tok ast fEnv fMeta subParamH subArgNode subCnt lB (depth + 1)
+                ccEvalArith rNode src tok ast fEnv fMeta subParamH subArgNode subCnt rB (depth + 1)
+                if op = TK_PLUS then
+                    if lB.[0] <> 0 && rB.[0] <> 0 && pkAbs lB.[1] <= PK_SAFE_SUM && pkAbs rB.[1] <= PK_SAFE_SUM then
+                        let s = lB.[1] + rB.[1]
+                        if pkAbs s <= PK_SAFE_SUM then
+                            outB.[0] <- 1
+                            outB.[1] <- s
+                    if lB.[2] <> 0 && rB.[2] <> 0 && pkAbs lB.[3] <= PK_SAFE_SUM && pkAbs rB.[3] <= PK_SAFE_SUM then
+                        let s = lB.[3] + rB.[3]
+                        if pkAbs s <= PK_SAFE_SUM then
+                            outB.[2] <- 1
+                            outB.[3] <- s
+                    if lB.[5] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && pkAbs lB.[6] <= PK_SAFE_SUM && pkAbs rB.[1] <= PK_SAFE_SUM then
+                        outB.[5] <- lB.[5]
+                        outB.[6] <- lB.[6] + rB.[1]
+                    elif rB.[5] <> 0 && lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && pkAbs rB.[6] <= PK_SAFE_SUM && pkAbs lB.[1] <= PK_SAFE_SUM then
+                        outB.[5] <- rB.[5]
+                        outB.[6] <- rB.[6] + lB.[1]
+                elif op = TK_MINUS then
+                    if lB.[0] <> 0 && rB.[2] <> 0 && pkAbs lB.[1] <= PK_SAFE_SUM && pkAbs rB.[3] <= PK_SAFE_SUM then
+                        let s = lB.[1] - rB.[3]
+                        if pkAbs s <= PK_SAFE_SUM then
+                            outB.[0] <- 1
+                            outB.[1] <- s
+                    if lB.[2] <> 0 && rB.[0] <> 0 && pkAbs lB.[3] <= PK_SAFE_SUM && pkAbs rB.[1] <= PK_SAFE_SUM then
+                        let s = lB.[3] - rB.[1]
+                        if pkAbs s <= PK_SAFE_SUM then
+                            outB.[2] <- 1
+                            outB.[3] <- s
+                    if lB.[5] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && pkAbs lB.[6] <= PK_SAFE_SUM && pkAbs rB.[1] <= PK_SAFE_SUM then
+                        outB.[5] <- lB.[5]
+                        outB.[6] <- lB.[6] - rB.[1]
+                elif op = TK_BAND then
+                    if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
+                        let bv = lB.[1] &&& rB.[1]
+                        outB.[0] <- 1
+                        outB.[1] <- bv
                         outB.[2] <- 1
-                        outB.[3] <- rB.[3]
-                elif lB.[0] <> 0 && lB.[1] >= 0 then
-                    outB.[0] <- 1
-                    outB.[1] <- 0
-                    if lB.[2] <> 0 then
+                        outB.[3] <- bv
+                        outB.[4] <- if bv <> 0 then 1 else 0
+                    elif rB.[0] <> 0 && rB.[1] >= 0 then
+                        outB.[0] <- 1
+                        outB.[1] <- 0
+                        if rB.[2] <> 0 then
+                            outB.[2] <- 1
+                            outB.[3] <- rB.[3]
+                    elif lB.[0] <> 0 && lB.[1] >= 0 then
+                        outB.[0] <- 1
+                        outB.[1] <- 0
+                        if lB.[2] <> 0 then
+                            outB.[2] <- 1
+                            outB.[3] <- lB.[3]
+                elif op = TK_BOR then
+                    if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
+                        let bv = lB.[1] ||| rB.[1]
+                        outB.[0] <- 1
+                        outB.[1] <- bv
                         outB.[2] <- 1
-                        outB.[3] <- lB.[3]
-            elif op = TK_BOR then
-                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
-                    let bv = lB.[1] ||| rB.[1]
-                    outB.[0] <- 1
-                    outB.[1] <- bv
-                    outB.[2] <- 1
-                    outB.[3] <- bv
-                    outB.[4] <- if bv <> 0 then 1 else 0
-            elif op = TK_BXOR then
-                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
-                    let bv = lB.[1] ^^^ rB.[1]
-                    outB.[0] <- 1
-                    outB.[1] <- bv
-                    outB.[2] <- 1
-                    outB.[3] <- bv
-                    outB.[4] <- if bv <> 0 then 1 else 0
-            elif op = TK_SHL then
-                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] >= 0 && rB.[1] < 64 then
-                    let bv = lB.[1] <<< rB.[1]
-                    outB.[0] <- 1
-                    outB.[1] <- bv
-                    outB.[2] <- 1
-                    outB.[3] <- bv
-                    outB.[4] <- if bv <> 0 then 1 else 0
-                elif lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] >= 0 && lB.[3] <= PK_SAFE_LIM && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] >= 0 && rB.[3] <= 30 then
-                    let loV = lB.[1] <<< rB.[1]
-                    let hiV = lB.[3] <<< rB.[3]
-                    outB.[0] <- 1
-                    outB.[1] <- loV
-                    outB.[2] <- 1
-                    outB.[3] <- hiV
-                    if loV > 0 then outB.[4] <- 1
-            elif op = TK_SHR then
-                if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] >= 0 && rB.[1] < 64 then
-                    let bv = lB.[1] >>> rB.[1]
-                    outB.[0] <- 1
-                    outB.[1] <- bv
-                    outB.[2] <- 1
-                    outB.[3] <- bv
-                    outB.[4] <- if bv <> 0 then 1 else 0
-            elif op = TK_STAR then
-                if lB.[0] <> 0 && lB.[2] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && lB.[1] >= 0 && rB.[1] >= 0 &&
-                   lB.[3] <= PK_SAFE_LIM && rB.[3] <= PK_SAFE_LIM then
-                    outB.[0] <- 1
-                    outB.[1] <- lB.[1] * rB.[1]
-                    outB.[2] <- 1
-                    outB.[3] <- lB.[3] * rB.[3]
-                elif lB.[0] <> 0 && rB.[0] <> 0 && lB.[1] >= 0 && rB.[1] >= 0 then
-                    outB.[0] <- 1
-                    outB.[1] <- if lB.[1] <= PK_SAFE_LIM && rB.[1] <= PK_SAFE_LIM then lB.[1] * rB.[1] else 0
-            elif op = TK_SLASH then
-                if lB.[0] <> 0 && lB.[2] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] > 0 then
-                    // Truncating division by a positive constant `d > 0` is monotone on all `i64` (`a <= b => a / d <= b / d`).
-                    outB.[0] <- 1
-                    outB.[1] <- lB.[1] / rB.[1]
-                    outB.[2] <- 1
-                    outB.[3] <- lB.[3] / rB.[1]
-                elif lB.[0] <> 0 && lB.[1] >= 0 && rB.[0] <> 0 && rB.[1] > 0 then
-                    outB.[0] <- 1
-                    outB.[1] <- 0
-                    if lB.[2] <> 0 then
+                        outB.[3] <- bv
+                        outB.[4] <- if bv <> 0 then 1 else 0
+                elif op = TK_BXOR then
+                    if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] then
+                        let bv = lB.[1] ^^^ rB.[1]
+                        outB.[0] <- 1
+                        outB.[1] <- bv
                         outB.[2] <- 1
-                        outB.[3] <- lB.[3] / rB.[1]
-                elif lB.[2] <> 0 && lB.[3] <= 0 && rB.[0] <> 0 && rB.[1] > 0 then
-                    outB.[2] <- 1
-                    outB.[3] <- if rB.[2] <> 0 && rB.[1] = rB.[3] then lB.[3] / rB.[1] else 0
-                    if lB.[0] <> 0 then
+                        outB.[3] <- bv
+                        outB.[4] <- if bv <> 0 then 1 else 0
+                elif op = TK_SHL then
+                    if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] >= 0 && rB.[1] < 64 then
+                        let bv = lB.[1] <<< rB.[1]
+                        outB.[0] <- 1
+                        outB.[1] <- bv
+                        outB.[2] <- 1
+                        outB.[3] <- bv
+                        outB.[4] <- if bv <> 0 then 1 else 0
+                    elif lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] >= 0 && lB.[3] <= PK_SAFE_LIM && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] >= 0 && rB.[3] <= 30 then
+                        let loV = lB.[1] <<< rB.[1]
+                        let hiV = lB.[3] <<< rB.[3]
+                        outB.[0] <- 1
+                        outB.[1] <- loV
+                        outB.[2] <- 1
+                        outB.[3] <- hiV
+                        if loV > 0 then outB.[4] <- 1
+                elif op = TK_SHR then
+                    if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] >= 0 && rB.[1] < 64 then
+                        let bv = lB.[1] >>> rB.[1]
+                        outB.[0] <- 1
+                        outB.[1] <- bv
+                        outB.[2] <- 1
+                        outB.[3] <- bv
+                        outB.[4] <- if bv <> 0 then 1 else 0
+                elif op = TK_STAR then
+                    if lB.[0] <> 0 && lB.[2] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && lB.[1] >= 0 && rB.[1] >= 0 &&
+                       lB.[3] <= PK_SAFE_LIM && rB.[3] <= PK_SAFE_LIM then
+                        outB.[0] <- 1
+                        outB.[1] <- lB.[1] * rB.[1]
+                        outB.[2] <- 1
+                        outB.[3] <- lB.[3] * rB.[3]
+                    elif lB.[0] <> 0 && rB.[0] <> 0 && lB.[1] >= 0 && rB.[1] >= 0 then
+                        outB.[0] <- 1
+                        outB.[1] <- if lB.[1] <= PK_SAFE_LIM && rB.[1] <= PK_SAFE_LIM then lB.[1] * rB.[1] else 0
+                elif op = TK_SLASH then
+                    if lB.[0] <> 0 && lB.[2] <> 0 && rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] > 0 then
+                        // Truncating division by a positive constant `d > 0` is monotone on all `i64` (`a <= b => a / d <= b / d`).
                         outB.[0] <- 1
                         outB.[1] <- lB.[1] / rB.[1]
-            elif op = TK_MOD then
-                if rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] > 0 then
-                    let kMod = rB.[1]
-                    if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] then
-                        let remV = lB.[1] % kMod
+                        outB.[2] <- 1
+                        outB.[3] <- lB.[3] / rB.[1]
+                    elif lB.[0] <> 0 && lB.[1] >= 0 && rB.[0] <> 0 && rB.[1] > 0 then
                         outB.[0] <- 1
-                        outB.[1] <- remV
-                        outB.[2] <- 1
-                        outB.[3] <- remV
-                    else
-                        let mutable resolvedMod = false
-                        if lB.[5] <> 0 then
-                            let dk = pkHashDivKey lB.[5] kMod
-                            let dIdx = feFind fEnv fMeta dk
-                            if dIdx >= 0 then
-                                let tag = fEnv.[dIdx * FE_STRIDE + FE_NEQ0]
-                                if tag = 2 then
-                                    if (lB.[6] % kMod) = 0 then
-                                        outB.[0] <- 1
-                                        outB.[1] <- 0
-                                        outB.[2] <- 1
-                                        outB.[3] <- 0
-                                        resolvedMod <- true
-                                    else
-                                        outB.[4] <- 1
-                                elif kMod = 2 && tag = 3 then
-                                    if (lB.[6] % 2) <> 0 then
-                                        outB.[0] <- 1
-                                        outB.[1] <- 0
-                                        outB.[2] <- 1
-                                        outB.[3] <- 0
-                                        resolvedMod <- true
-                                    else
-                                        outB.[4] <- 1
-                        if not resolvedMod && lB.[0] <> 0 && lB.[1] >= 0 then
-                            outB.[0] <- 1
-                            outB.[1] <- 0
+                        outB.[1] <- 0
+                        if lB.[2] <> 0 then
                             outB.[2] <- 1
-                            outB.[3] <- kMod - 1
-                elif lB.[0] <> 0 && lB.[1] >= 0 && rB.[0] <> 0 && rB.[1] > 0 then
-                    outB.[0] <- 1
-                    outB.[1] <- 0
-                    if rB.[2] <> 0 && rB.[3] > 0 then
+                            outB.[3] <- lB.[3] / rB.[1]
+                    elif lB.[2] <> 0 && lB.[3] <= 0 && rB.[0] <> 0 && rB.[1] > 0 then
                         outB.[2] <- 1
-                        outB.[3] <- rB.[3] - 1
-            if outB.[0] <> 0 && outB.[1] > 0 then outB.[4] <- 1
-            elif outB.[2] <> 0 && outB.[3] < 0 then outB.[4] <- 1
+                        outB.[3] <- if rB.[2] <> 0 && rB.[1] = rB.[3] then lB.[3] / rB.[1] else 0
+                        if lB.[0] <> 0 then
+                            outB.[0] <- 1
+                            outB.[1] <- lB.[1] / rB.[1]
+                elif op = TK_MOD then
+                    if rB.[0] <> 0 && rB.[2] <> 0 && rB.[1] = rB.[3] && rB.[1] > 0 then
+                        let kMod = rB.[1]
+                        if lB.[0] <> 0 && lB.[2] <> 0 && lB.[1] = lB.[3] then
+                            let remV = lB.[1] % kMod
+                            outB.[0] <- 1
+                            outB.[1] <- remV
+                            outB.[2] <- 1
+                            outB.[3] <- remV
+                        else
+                            let mutable resolvedMod = false
+                            if lB.[5] <> 0 then
+                                let dk = pkHashDivKey lB.[5] kMod
+                                let dIdx = feFind fEnv fMeta dk
+                                if dIdx >= 0 then
+                                    let tag = fEnv.[dIdx * FE_STRIDE + FE_NEQ0]
+                                    if tag = 2 then
+                                        if (lB.[6] % kMod) = 0 then
+                                            outB.[0] <- 1
+                                            outB.[1] <- 0
+                                            outB.[2] <- 1
+                                            outB.[3] <- 0
+                                            resolvedMod <- true
+                                        else
+                                            outB.[4] <- 1
+                                    elif kMod = 2 && tag = 3 then
+                                        if (lB.[6] % 2) <> 0 then
+                                            outB.[0] <- 1
+                                            outB.[1] <- 0
+                                            outB.[2] <- 1
+                                            outB.[3] <- 0
+                                            resolvedMod <- true
+                                        else
+                                            outB.[4] <- 1
+                            if not resolvedMod && lB.[0] <> 0 && lB.[1] >= 0 then
+                                outB.[0] <- 1
+                                outB.[1] <- 0
+                                outB.[2] <- 1
+                                outB.[3] <- kMod - 1
+                    elif lB.[0] <> 0 && lB.[1] >= 0 && rB.[0] <> 0 && rB.[1] > 0 then
+                        outB.[0] <- 1
+                        outB.[1] <- 0
+                        if rB.[2] <> 0 && rB.[3] > 0 then
+                            outB.[2] <- 1
+                            outB.[3] <- rB.[3] - 1
+                if outB.[0] <> 0 && outB.[1] > 0 then outB.[4] <- 1
+                elif outB.[2] <> 0 && outB.[3] < 0 then outB.[4] <- 1
         elif k = NK_CALL then
             // Look up constant lower/upper bounds recorded from callee `ensure fun r -> r >= c / r <= c`!
             let ck = 1371783000000 ^^^ (nid + 1)
@@ -3435,6 +3557,80 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: int array) (ast: int array
                     let hiM = if absL > absH then absL else absH
                     outB.[2] <- 1
                     outB.[3] <- hiM
+            elif (ast.[o + 4] = CK_SIN || ast.[o + 4] = CK_COS || ast.[o + 4] = CK_EXP || ast.[o + 4] = CK_LOG || ast.[o + 4] = CK_SQRT) && ast.[o + 3] >= 1 then
+                // Wave 5 (M11): O(1) sound transcendental range & anchor transfer rules (fail-closed on domain violations!)
+                let tck = ast.[o + 4]
+                let aB : int array = Array.zeroCreate 8
+                ccEvalFloat ex.[ast.[o + 2]] src tok ast ex fEnv fMeta subParamH subArgNode subCnt aB (depth + 1)
+                let aExact = aB.[0] = 1 && aB.[2] = 1 && aB.[1] = aB.[3]
+                if tck = CK_SIN then
+                    if aExact && aB.[1] = 0 then
+                        outB.[0] <- 1
+                        outB.[1] <- 0
+                        outB.[2] <- 1
+                        outB.[3] <- 0
+                    else
+                        outB.[0] <- 1
+                        outB.[1] <- 0 - LRA_SCALE
+                        outB.[2] <- 1
+                        outB.[3] <- LRA_SCALE
+                elif tck = CK_COS then
+                    if aExact && aB.[1] = 0 then
+                        outB.[0] <- 1
+                        outB.[1] <- LRA_SCALE
+                        outB.[2] <- 1
+                        outB.[3] <- LRA_SCALE
+                    else
+                        outB.[0] <- 1
+                        outB.[1] <- 0 - LRA_SCALE
+                        outB.[2] <- 1
+                        outB.[3] <- LRA_SCALE
+                elif tck = CK_EXP then
+                    if aExact && aB.[1] = 0 then
+                        outB.[0] <- 1
+                        outB.[1] <- LRA_SCALE
+                        outB.[2] <- 1
+                        outB.[3] <- LRA_SCALE
+                    elif aB.[0] <> 0 && aB.[1] >= 0 then
+                        outB.[0] <- if aB.[1] > 0 || aB.[0] = 2 then 2 else 1
+                        outB.[1] <- LRA_SCALE
+                    else
+                        outB.[0] <- 2
+                        outB.[1] <- 0
+                elif tck = CK_SQRT then
+                    // Domain guard: ONLY valid when `arg >= 0.0` is statically proved!
+                    if aB.[0] <> 0 && aB.[1] >= 0 then
+                        if aExact && aB.[1] = 0 then
+                            outB.[0] <- 1
+                            outB.[1] <- 0
+                            outB.[2] <- 1
+                            outB.[3] <- 0
+                        elif aExact && aB.[1] = LRA_SCALE then
+                            outB.[0] <- 1
+                            outB.[1] <- LRA_SCALE
+                            outB.[2] <- 1
+                            outB.[3] <- LRA_SCALE
+                        else
+                            outB.[0] <- if aB.[1] > 0 || aB.[0] = 2 then 2 else 1
+                            outB.[1] <- 0
+                            if aB.[2] <> 0 && aB.[3] <= LRA_SCALE then
+                                outB.[2] <- aB.[2]
+                                outB.[3] <- LRA_SCALE
+                elif tck = CK_LOG then
+                    // Domain guard: ONLY valid when `arg > 0.0` is strictly proved!
+                    if aB.[0] <> 0 && (aB.[1] > 0 || (aB.[1] = 0 && aB.[0] = 2)) then
+                        if aExact && aB.[1] = LRA_SCALE then
+                            outB.[0] <- 1
+                            outB.[1] <- 0
+                            outB.[2] <- 1
+                            outB.[3] <- 0
+                        else
+                            if aB.[1] >= LRA_SCALE then
+                                outB.[0] <- if aB.[1] > LRA_SCALE || aB.[0] = 2 then 2 else 1
+                                outB.[1] <- 0
+                            if aB.[2] <> 0 && aB.[3] <= LRA_SCALE then
+                                outB.[2] <- if aB.[3] < LRA_SCALE || aB.[2] = 2 then 2 else 1
+                                outB.[3] <- 0
             else
                 let ck = 1371783000000 ^^^ (nid + 1)
                 let cIdx = feFind fEnv fMeta ck
@@ -4839,6 +5035,7 @@ let ccPolyEqual (lN: int) (rN: int) (src: int array) (tok: int array) (ast: int 
                 i <- i + 1
             allZero
 
+
 // =========================================================================
 // Wave 2 (T1-B): Closed-Form Quadratic & Sum-of-Squares NIA (`ccCheckQuadSos`)
 // Exact overflow-free discriminant & SOS discharge for degree-<=2 polynomials.
@@ -5156,6 +5353,7 @@ let ccPolyEqualSubst2 (lN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: 
                 if lT.[i * 4] <> 0 then allZero <- false
                 i <- i + 1
             allZero
+
 
 /// Implicit 1-shot functional extensionality: verifies `forall ext#0..ext#{k-1}, f(ext#) = g(ext#)`
 /// over alpha-equivalent linear, degree-<=3 polynomial, and e-graph domains. On `PK_PROVED`, unions `f` and `g` in `relEnv`.
@@ -5540,6 +5738,7 @@ let ccFloatPolyEqual (aN: int) (bN: int) (src: int array) (tok: int array) (ast:
                 if lT.[i * 4] <> 0 then allZero <- false
                 i <- i + 1
             allZero
+
 
 /// Directed-rounding IEEE-754 affine error-envelope evaluator (pure integer arithmetic).
 /// Output `outE.[0..4]`: `[0]=ok(1/0), [1]=loLra, [2]=hiLra, [3]=errAtto(>=0), [4]=isExactConstDyadic(1/0)`.
@@ -6394,6 +6593,439 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: int arr
                         if nT.[k * 4] <> 0 then allZero <- false
                         k <- k + 1
                     allZero
+
+// =========================================================================
+// Wave 5 (M11): Degree-Bounded Polynomial Ideal Elimination (Groebner-Lite)
+// + Word-Level Bitvector Carry/Shift/Mod/Parity Identities (`bv-word`)
+// =========================================================================
+
+let [<Literal>] CC_GB_MAX_RULES = 8
+let [<Literal>] CC_GB_MAX_VARS = 6
+let [<Literal>] CC_GB_MAX_STEPS = 16
+
+let ccMaskPolyHash (hRaw: int) : int =
+    ensure fun r -> r >= 0
+    if hRaw = 0 then 0
+    else
+        let hp = hRaw &&& 4611686018427387903
+        if hp = 0 then 1 else hp
+
+/// Pick largest unit-coefficient (`+-1`) variable in linear equation `r` as canonical lex pivot,
+/// and normalize equation `r` so pivot has coefficient `+1` (`pivot + sum(c_j * h_j) = rhs`).
+let ccGbOrientRule (r: int) (gbVCnt: int array) (gbRhs: int array) (gbH: int array) (gbC: int array) (gbPivot: int array) : unit =
+    require (0 <= r && r < CC_GB_MAX_RULES && gbVCnt.Length >= CC_GB_MAX_RULES && gbRhs.Length >= CC_GB_MAX_RULES && gbH.Length >= CC_GB_MAX_RULES * CC_GB_MAX_VARS && gbC.Length >= CC_GB_MAX_RULES * CC_GB_MAX_VARS && gbPivot.Length >= CC_GB_MAX_RULES)
+    let baseO = r * CC_GB_MAX_VARS
+    let rawVc = gbVCnt.[r]
+    let vc = if rawVc < 0 then 0 elif rawVc > CC_GB_MAX_VARS then CC_GB_MAX_VARS else rawVc
+    let mutable bestH = 0
+    let mutable bestC = 0
+    let mutable i = 0
+    while i < vc do
+        invariant (0 <= i && i <= vc)
+        decreases (vc - i)
+        let h = gbH.[baseO + i]
+        let c = gbC.[baseO + i]
+        if (c = 1 || c = -1) && h > bestH then
+            bestH <- h
+            bestC <- c
+        i <- i + 1
+    gbPivot.[r] <- bestH
+    if bestH > 0 && bestC = -1 then
+        gbRhs.[r] <- 0 - gbRhs.[r]
+        i <- 0
+        while i < vc do
+            invariant (0 <= i && i <= vc)
+            decreases (vc - i)
+            gbC.[baseO + i] <- 0 - gbC.[baseO + i]
+            i <- i + 1
+
+/// Add a linear equality term `(hPos, c)` into rule `r` (merging duplicates; dropping zero coeffs).
+let ccGbAddRuleTerm (r: int) (hPos: int) (coeff: int) (gbVCnt: int array) (gbH: int array) (gbC: int array) : bool =
+    require (0 <= r && r < CC_GB_MAX_RULES && gbVCnt.Length >= CC_GB_MAX_RULES && gbH.Length >= CC_GB_MAX_RULES * CC_GB_MAX_VARS && gbC.Length >= CC_GB_MAX_RULES * CC_GB_MAX_VARS)
+    if coeff = 0 || hPos <= 0 then true
+    elif pkAbs coeff > PK_SAFE_LIM then false
+    else
+        let baseO = r * CC_GB_MAX_VARS
+        let rawVc = gbVCnt.[r]
+        let vc = if rawVc < 0 then 0 elif rawVc > CC_GB_MAX_VARS then CC_GB_MAX_VARS else rawVc
+        let mutable hit = -1
+        let mutable i = 0
+        while i < vc && hit < 0 do
+            invariant (0 <= i && i <= vc)
+            decreases (vc - i)
+            if gbH.[baseO + i] = hPos then hit <- i
+            i <- i + 1
+        if hit >= 0 && hit < CC_GB_MAX_VARS then
+            let nc = gbC.[baseO + hit] + coeff
+            if pkAbs nc > PK_SAFE_LIM then false
+            else
+                gbC.[baseO + hit] <- nc
+                true
+        elif vc < CC_GB_MAX_VARS then
+            gbH.[baseO + vc] <- hPos
+            gbC.[baseO + vc] <- coeff
+            gbVCnt.[r] <- vc + 1
+            true
+        else false
+
+/// Degree-<=3 polynomial ideal membership modulo linear equality hypotheses (Groebner-lite).
+/// Builds a confluent row-echelon reduced basis (<= 8 rules) from exact `relEnv`/`linEnv` equalities
+/// and reduces `lN - rN` in <= 16 steps; fails closed (`false`) on degree > 3 or budget exhaustion.
+let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (subCnt >= 0 && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if (fMeta.[1] <= 0 && fMeta.[4] <= 0) || (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
+        false
+    else
+        let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let lC : int array = Array.zeroCreate 1
+        let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let rC : int array = Array.zeroCreate 1
+        if not (ccPolyBuild lN src tok ast ex fEnv fMeta subParamH subArgNode subCnt lT lC 0) then false
+        elif not (ccPolyBuild rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt rT rC 0) then false
+        else
+            let mutable ok = true
+            let mutable j = 0
+            while j < rC.[0] && ok do
+                let ro = j * 4
+                ok <- ccPolyAddTerm lT lC (0 - rT.[ro]) rT.[ro + 1] rT.[ro + 2] rT.[ro + 3]
+                j <- j + 1
+            if not ok then false
+            else
+                // 1. Collect exact linear equality hypotheses from `relEnv` (`u = v + d`) and `LIN_BASE` (`L <= rhs && -L <= -rhs`)
+                let gbVCnt : int array = Array.zeroCreate CC_GB_MAX_RULES
+                let gbRhs : int array = Array.zeroCreate CC_GB_MAX_RULES
+                let gbH : int array = Array.zeroCreate (CC_GB_MAX_RULES * CC_GB_MAX_VARS)
+                let gbC : int array = Array.zeroCreate (CC_GB_MAX_RULES * CC_GB_MAX_VARS)
+                let gbPivot : int array = Array.zeroCreate CC_GB_MAX_RULES
+                let mutable ruleCnt = 0
+                let relLim = if fMeta.[1] < 0 then 0 elif fMeta.[1] > REL_MAX then REL_MAX else fMeta.[1]
+                let mutable ri = 0
+                while ri < relLim && ruleCnt < CC_GB_MAX_RULES do
+                    invariant (0 <= ri && ri <= relLim && 0 <= ruleCnt && ruleCnt <= CC_GB_MAX_RULES)
+                    decreases (relLim - ri)
+                    let ro = ri * REL_STRIDE
+                    let mutable addRule = false
+                    if relEnv.[ro + 3] = 1 then
+                        let u = relEnv.[ro]
+                        let v = relEnv.[ro + 1]
+                        let d = relEnv.[ro + 2]
+                        let pu = ccMaskPolyHash u
+                        let pv = ccMaskPolyHash v
+                        if pu > 0 && pv > 0 && pu <> pv && pkAbs d <= PK_SAFE_LIM && feCheckRelLe relEnv fMeta v u (0 - d) then
+                            let mutable dup = false
+                            let mutable di = 0
+                            while di < ruleCnt && not dup do
+                                invariant (0 <= di && di <= ruleCnt)
+                                decreases (ruleCnt - di)
+                                let db = di * CC_GB_MAX_VARS
+                                if gbVCnt.[di] = 2 && ((gbH.[db] = pu && gbH.[db + 1] = pv) || (gbH.[db] = pv && gbH.[db + 1] = pu)) then
+                                    dup <- true
+                                di <- di + 1
+                            if not dup then
+                                let rIdx = ruleCnt
+                                gbVCnt.[rIdx] <- 0
+                                gbRhs.[rIdx] <- d
+                                let _ = ccGbAddRuleTerm rIdx pu 1 gbVCnt gbH gbC
+                                let _ = ccGbAddRuleTerm rIdx pv (-1) gbVCnt gbH gbC
+                                ccGbOrientRule rIdx gbVCnt gbRhs gbH gbC gbPivot
+                                if gbPivot.[rIdx] > 0 then addRule <- true
+                    if addRule then ruleCnt <- ruleCnt + 1
+                    ri <- ri + 1
+                let linLim = if fMeta.[4] < 0 then 0 elif fMeta.[4] > LIN_MAX then LIN_MAX else fMeta.[4]
+                let mutable li = 0
+                while li < linLim && ruleCnt < CC_GB_MAX_RULES do
+                    invariant (0 <= li && li <= linLim && 0 <= ruleCnt && ruleCnt <= CC_GB_MAX_RULES)
+                    decreases (linLim - li)
+                    let lo1 = LIN_BASE + li * LIN_STRIDE
+                    let vc1 = relEnv.[lo1]
+                    let mutable addRule2 = false
+                    if relEnv.[lo1 + 2] <> 0 && vc1 >= 2 && vc1 <= CC_GB_MAX_VARS && pkAbs relEnv.[lo1 + 1] <= PK_SAFE_LIM then
+                        let mutable lj = li + 1
+                        let mutable matched = false
+                        while lj < linLim && not matched do
+                            invariant (li + 1 <= lj && lj <= linLim)
+                            decreases (linLim - lj)
+                            let lo2 = LIN_BASE + lj * LIN_STRIDE
+                            if relEnv.[lo2 + 2] <> 0 && relEnv.[lo2] = vc1 && relEnv.[lo1 + 1] + relEnv.[lo2 + 1] = 0 then
+                                let mutable allOpp = true
+                                let mutable t1 = 0
+                                while t1 < vc1 && allOpp do
+                                    invariant (0 <= t1 && t1 <= vc1)
+                                    decreases (vc1 - t1)
+                                    let h1 = relEnv.[lo1 + 4 + t1]
+                                    let c1 = relEnv.[lo1 + 12 + t1]
+                                    let mutable foundOpp = false
+                                    let mutable t2 = 0
+                                    while t2 < vc1 && not foundOpp do
+                                        invariant (0 <= t2 && t2 <= vc1)
+                                        decreases (vc1 - t2)
+                                        if relEnv.[lo2 + 4 + t2] = h1 && relEnv.[lo2 + 12 + t2] + c1 = 0 then foundOpp <- true
+                                        t2 <- t2 + 1
+                                    if not foundOpp then allOpp <- false
+                                    t1 <- t1 + 1
+                                if allOpp then matched <- true
+                            lj <- lj + 1
+                        if matched then
+                            let rIdx = ruleCnt
+                            gbVCnt.[rIdx] <- 0
+                            gbRhs.[rIdx] <- relEnv.[lo1 + 1]
+                            let mutable okR = true
+                            let mutable ti = 0
+                            while ti < vc1 && okR do
+                                invariant (0 <= ti && ti <= vc1)
+                                decreases (vc1 - ti)
+                                let hp = ccMaskPolyHash relEnv.[lo1 + 4 + ti]
+                                if hp <= 0 || not (ccGbAddRuleTerm rIdx hp relEnv.[lo1 + 12 + ti] gbVCnt gbH gbC) then
+                                    okR <- false
+                                ti <- ti + 1
+                            if okR then
+                                ccGbOrientRule rIdx gbVCnt gbRhs gbH gbC gbPivot
+                                if gbPivot.[rIdx] > 0 then addRule2 <- true
+                    if addRule2 then ruleCnt <- ruleCnt + 1
+                    li <- li + 1
+                if ruleCnt = 0 then false
+                else
+                    // 2. Inter-reduce linear rules into confluent row-echelon reduced Groebner basis (S-polynomial elimination!)
+                    let mutable interSteps = 0
+                    let mutable interChanged = true
+                    while interSteps < CC_GB_MAX_STEPS && interChanged do
+                        invariant (0 <= interSteps && interSteps <= CC_GB_MAX_STEPS)
+                        decreases (CC_GB_MAX_STEPS - interSteps)
+                        interChanged <- false
+                        let mutable a = 0
+                        while a < ruleCnt && not interChanged do
+                            invariant (0 <= a && a <= ruleCnt)
+                            decreases (ruleCnt - a)
+                            let pa = gbPivot.[a]
+                            if pa > 0 then
+                                let mutable b = 0
+                                while b < ruleCnt && not interChanged do
+                                    invariant (0 <= b && b <= ruleCnt)
+                                    decreases (ruleCnt - b)
+                                    if b <> a && gbPivot.[b] > 0 then
+                                        let baseB = b * CC_GB_MAX_VARS
+                                        let vcB = if gbVCnt.[b] < 0 then 0 elif gbVCnt.[b] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[b]
+                                        let mutable coeffInB = 0
+                                        let mutable kb = 0
+                                        while kb < vcB && coeffInB = 0 do
+                                            invariant (0 <= kb && kb <= vcB)
+                                            decreases (vcB - kb)
+                                            if gbH.[baseB + kb] = pa && gbC.[baseB + kb] <> 0 then
+                                                coeffInB <- gbC.[baseB + kb]
+                                            kb <- kb + 1
+                                        if coeffInB <> 0 && pkAbs coeffInB <= 100 && (gbPivot.[b] <> pa || a < b) then
+                                            // Eliminate `pa` from rule `b`: `rule_b <- rule_b - coeffInB * rule_a`
+                                            let baseA = a * CC_GB_MAX_VARS
+                                            let vcA = if gbVCnt.[a] < 0 then 0 elif gbVCnt.[a] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[a]
+                                            let nr = gbRhs.[b] - coeffInB * gbRhs.[a]
+                                            if pkAbs nr <= PK_SAFE_LIM then
+                                                let mutable okSub = true
+                                                let mutable ka = 0
+                                                while ka < vcA && okSub do
+                                                    invariant (0 <= ka && ka <= vcA)
+                                                    decreases (vcA - ka)
+                                                    let ca = gbC.[baseA + ka]
+                                                    if ca <> 0 then
+                                                        okSub <- ccGbAddRuleTerm b gbH.[baseA + ka] (0 - coeffInB * ca) gbVCnt gbH gbC
+                                                    ka <- ka + 1
+                                                if okSub then
+                                                    gbRhs.[b] <- nr
+                                                    ccGbOrientRule b gbVCnt gbRhs gbH gbC gbPivot
+                                                    interChanged <- true
+                                    b <- b + 1
+                            a <- a + 1
+                        interSteps <- interSteps + 1
+                    // 3. Reduce polynomial `lT` modulo the reduced linear basis (<= 16 reduction steps)
+                    let mutable pSteps = 0
+                    let mutable pChanged = true
+                    while pSteps < CC_GB_MAX_STEPS && pChanged && ok do
+                        invariant (0 <= pSteps && pSteps <= CC_GB_MAX_STEPS)
+                        decreases (CC_GB_MAX_STEPS - pSteps)
+                        pChanged <- false
+                        let curCnt = lC.[0]
+                        let mutable ti = 0
+                        while ti < curCnt && not pChanged && ok do
+                            let toff = ti * 4
+                            let cf = lT.[toff]
+                            if cf <> 0 then
+                                let h1 = lT.[toff + 1]
+                                let h2 = lT.[toff + 2]
+                                let h3 = lT.[toff + 3]
+                                let mutable hitR = -1
+                                let mutable hitPos = 0
+                                let mutable rr = 0
+                                while rr < ruleCnt && hitR < 0 do
+                                    invariant (0 <= rr && rr <= ruleCnt)
+                                    decreases (ruleCnt - rr)
+                                    let p = gbPivot.[rr]
+                                    if p > 0 then
+                                        if h3 = p then
+                                            hitR <- rr
+                                            hitPos <- 3
+                                        elif h2 = p then
+                                            hitR <- rr
+                                            hitPos <- 2
+                                        elif h1 = p then
+                                            hitR <- rr
+                                            hitPos <- 1
+                                    rr <- rr + 1
+                                if hitR >= 0 && hitR < CC_GB_MAX_RULES then
+                                    let p = gbPivot.[hitR]
+                                    let rem1 = if hitPos = 1 then h2 else h1
+                                    let rem2 = if hitPos = 3 then h2 else h3
+                                    lT.[toff] <- 0
+                                    if pkAbs cf > PK_SAFE_LIM || pkAbs gbRhs.[hitR] > PK_SAFE_LIM then
+                                        ok <- false
+                                    else
+                                        // Add `cf * rhs * rem1 * rem2`
+                                        if gbRhs.[hitR] <> 0 then
+                                            ok <- ccPolyAddTerm lT lC (cf * gbRhs.[hitR]) 0 rem1 rem2
+                                        // Add `cf * (-c_k) * h_k * rem1 * rem2` for each non-pivot term in rule `hitR`
+                                        let baseR = hitR * CC_GB_MAX_VARS
+                                        let vcR = if gbVCnt.[hitR] < 0 then 0 elif gbVCnt.[hitR] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[hitR]
+                                        let mutable rk = 0
+                                        while rk < vcR && ok do
+                                            invariant (0 <= rk && rk <= vcR)
+                                            decreases (vcR - rk)
+                                            let hk = gbH.[baseR + rk]
+                                            let ck = gbC.[baseR + rk]
+                                            if ck <> 0 && hk <> p then
+                                                if pkAbs ck > PK_SAFE_LIM then ok <- false
+                                                else ok <- ccPolyAddTerm lT lC (cf * (0 - ck)) hk rem1 rem2
+                                            rk <- rk + 1
+                                        pChanged <- true
+                            ti <- ti + 1
+                        pSteps <- pSteps + 1
+                    if not ok then false
+                    else
+                        let mutable allZero = true
+                        let mutable i = 0
+                        while i < lC.[0] && allZero do
+                            if lT.[i * 4] <> 0 then allZero <- false
+                            i <- i + 1
+                        allZero
+
+/// Collect GF(2) LSB parity signature of `nid` over `{+, -, ^^^, unary -, const}` into `(leaves.[0..7], cntBox.[0], constBit.[0])`.
+/// Duplicate leaves cancel mod 2 (`x + x == 0 (mod 2)`). Returns `false` if unsupported ops or > 8 leaves appear.
+let rec ccCollectParityGf2 (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leaves: int array) (cntBox: int array) (constBit: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 12 && subCnt >= 0 && leaves.Length >= 8 && cntBox.Length >= 1 && constBit.Length >= 1)
+    decreases (12 - depth)
+    if nid < 0 || depth = 12 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            let v = parseIntVal src tok ast.[o + 1]
+            constBit.[0] <- constBit.[0] ^^^ (v &&& 1)
+            true
+        elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
+            ccCollectParityGf2 ast.[o + 2] src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1)
+        elif k = NK_BINOP && (ast.[o + 1] = TK_PLUS || ast.[o + 1] = TK_MINUS || ast.[o + 1] = TK_BXOR) then
+            ccCollectParityGf2 ast.[o + 2] src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1) &&
+            ccCollectParityGf2 ast.[o + 3] src tok ast ex subParamH subArgNode subCnt leaves cntBox constBit (depth + 1)
+        else
+            let h = ccSymKeyHash nid src tok ast ex subParamH subArgNode subCnt 0
+            if h = 0 then false
+            else
+                let rawC = cntBox.[0]
+                let c = if rawC < 0 then 0 elif rawC > 8 then 8 else rawC
+                let mutable hit = -1
+                let mutable i = 0
+                while i < c && hit < 0 do
+                    invariant (0 <= i && i <= c)
+                    decreases (c - i)
+                    if leaves.[i] = h then hit <- i
+                    i <- i + 1
+                if hit >= 0 && hit < 8 then
+                    // Cancel duplicate mod 2 by swapping with last slot
+                    leaves.[hit] <- leaves.[c - 1]
+                    leaves.[c - 1] <- 0
+                    cntBox.[0] <- c - 1
+                    true
+                elif c < 8 then
+                    leaves.[c] <- h
+                    cntBox.[0] <- c + 1
+                    true
+                else false
+
+/// Strip `(&&& 1)` / `(1 &&& _)` parity mask from `nid`; returns inner node id or -1.
+let ccStripParityMask1 (nid: int) (src: int array) (tok: int array) (ast: int array) : int =
+    if nid >= 0 && ast.[nid * 8] = NK_BINOP && ast.[nid * 8 + 1] = TK_BAND then
+        let a = ast.[nid * 8 + 2]
+        let b = ast.[nid * 8 + 3]
+        if b >= 0 && ast.[b * 8] = NK_INT && parseIntVal src tok ast.[b * 8 + 1] = 1 then a
+        elif a >= 0 && ast.[a * 8] = NK_INT && parseIntVal src tok ast.[a * 8 + 1] = 1 then b
+        else -1
+    else -1
+
+/// Word-level O(1) bitvector shift/mul, non-negative mask/mod, non-negative shift/div, and GF(2) add/sub/xor parity identities.
+let ccCheckBvWordEquiv (lN: int) (rN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (subCnt >= 0 && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if lN < 0 || rN < 0 then false
+    else
+        let mutable ok = false
+        // 1. Power-of-two shift/multiply equivalence: `(x <<< k) = x * 2^k` (both directions & factor orders, overflow-guarded!)
+        let lo = lN * 8
+        let ro = rN * 8
+        if ast.[lo] = NK_BINOP && ast.[lo + 1] = TK_SHL && ast.[ro] = NK_BINOP && ast.[ro + 1] = TK_STAR then
+            let shX = ast.[lo + 2]
+            let shK = ast.[lo + 3]
+            if shK >= 0 && ast.[shK * 8] = NK_INT then
+                let k = parseIntVal src tok ast.[shK * 8 + 1]
+                if k >= 0 && k <= 50 then
+                    let p2 = 1 <<< k
+                    let m1 = ast.[ro + 2]
+                    let m2 = ast.[ro + 3]
+                    let matched =
+                        (m2 >= 0 && ast.[m2 * 8] = NK_INT && parseIntVal src tok ast.[m2 * 8 + 1] = p2 && ccExprSame shX m1 src tok ast ex subParamH subArgNode subCnt) ||
+                        (m1 >= 0 && ast.[m1 * 8] = NK_INT && parseIntVal src tok ast.[m1 * 8 + 1] = p2 && ccExprSame shX m2 src tok ast ex subParamH subArgNode subCnt)
+                    if matched then
+                        let xB : int array = Array.zeroCreate 8
+                        ccEvalArith shX src tok ast fEnv fMeta subParamH subArgNode subCnt xB 0
+                        let safeLim = 1 <<< (61 - k)
+                        if xB.[0] <> 0 && xB.[2] <> 0 && xB.[1] >= (0 - safeLim) && xB.[3] <= safeLim then
+                            ok <- true
+        // 2. Non-negative power-of-two mask/mod equivalence: `x >= 0 => (x &&& (2^k - 1)) = (x % 2^k)`
+        if not ok && ast.[lo] = NK_BINOP && ast.[lo + 1] = TK_BAND && ast.[ro] = NK_BINOP && ast.[ro + 1] = TK_MOD then
+            let mA = ast.[lo + 2]
+            let mB = ast.[lo + 3]
+            let dX = ast.[ro + 2]
+            let dC = ast.[ro + 3]
+            if dC >= 0 && ast.[dC * 8] = NK_INT then
+                let dVal = parseIntVal src tok ast.[dC * 8 + 1]
+                if dVal >= 2 && (dVal &&& (dVal - 1)) = 0 then
+                    let maskVal = dVal - 1
+                    let matched =
+                        (mB >= 0 && ast.[mB * 8] = NK_INT && parseIntVal src tok ast.[mB * 8 + 1] = maskVal && ccExprSame mA dX src tok ast ex subParamH subArgNode subCnt) ||
+                        (mA >= 0 && ast.[mA * 8] = NK_INT && parseIntVal src tok ast.[mA * 8 + 1] = maskVal && ccExprSame mB dX src tok ast ex subParamH subArgNode subCnt)
+                    if matched && ccCheckGe0Helper dX false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
+                        ok <- true
+        // 3. Non-negative power-of-two logical/arith right-shift vs division: `x >= 0 => (x >>> k) = (x / 2^k)`
+        if not ok && ast.[lo] = NK_BINOP && ast.[lo + 1] = TK_SHR && ast.[ro] = NK_BINOP && ast.[ro + 1] = TK_SLASH then
+            let shX = ast.[lo + 2]
+            let shK = ast.[lo + 3]
+            let dX = ast.[ro + 2]
+            let dC = ast.[ro + 3]
+            if shK >= 0 && ast.[shK * 8] = NK_INT && dC >= 0 && ast.[dC * 8] = NK_INT then
+                let k = parseIntVal src tok ast.[shK * 8 + 1]
+                let dVal = parseIntVal src tok ast.[dC * 8 + 1]
+                if k >= 0 && k <= 62 && dVal = (1 <<< k) &&
+                   ccExprSame shX dX src tok ast ex subParamH subArgNode subCnt &&
+                   ccCheckGe0Helper dX false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
+                    ok <- true
+        // 4. GF(2) LSB parity equivalence: `((a + b) &&& 1) = ((a ^^^ b) &&& 1)`, `((a - b) &&& 1) = ((a ^^^ b) &&& 1)`
+        if not ok then
+            let pL = ccStripParityMask1 lN src tok ast
+            let pR = ccStripParityMask1 rN src tok ast
+            if pL >= 0 && pR >= 0 then
+                let leaves : int array = Array.zeroCreate 8
+                let cntBox : int array = Array.zeroCreate 1
+                let cBit : int array = Array.zeroCreate 1
+                if ccCollectParityGf2 pL src tok ast ex subParamH subArgNode subCnt leaves cntBox cBit 0 &&
+                   ccCollectParityGf2 pR src tok ast ex subParamH subArgNode subCnt leaves cntBox cBit 0 &&
+                   cntBox.[0] = 0 && cBit.[0] = 0 then
+                    ok <- true
+        ok
 
 /// Check universal odd-parity `(2*k ± 1) % 2 <> 0` via polynomial parity inspection.
 let ccCheckOddMod2Neq0 (modN: int) (zeroN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
@@ -7273,13 +7905,53 @@ let ccTryProveByContra (nid: int) (src: int array) (tok: int array) (ast: int ar
     require (subCnt >= 0 && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Length >= CC_POOL_LEN)
     if nid < 0 then false
     else
-        let sp = ccPoolPush ccPool fEnv relEnv fMeta
-        if sp < 0 then false
+        // Fast skip: integer order comparisons (`<, <=, >, >=`) with empty `linEnv`/`neqEnv`/`e-graph` were already completely
+        // decided for interval + difference-graph contradictions by `ccEvalPredCore`.
+        let k0 = ast.[nid * 8]
+        let op0 = if k0 = NK_BINOP then ast.[nid * 8 + 1] else 0
+        let skipRedundantOrder =
+            k0 = NK_BINOP && (op0 = TK_LT || op0 = TK_LE || op0 = TK_GT || op0 = TK_GE) &&
+            fMeta.[4] = 0 && relEnv.[NEQ_CNT_SLOT] = 0 && relEnv.[EG_CNT] = 0 &&
+            not (ccIsFloatExpr ast.[nid * 8 + 2] src tok ast subParamH subArgNode subCnt 0) &&
+            not (ccIsFloatExpr ast.[nid * 8 + 3] src tok ast subParamH subArgNode subCnt 0)
+        if skipRedundantOrder then false
         else
-            ccAssumePred nid false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
-            let contra = ccStateIsContradictory fEnv relEnv fMeta
-            ccPoolPop ccPool sp fEnv relEnv fMeta
-            contra
+            let prevRelCnt = fMeta.[1]
+            let mutable prevRelSum = 0
+            let rLim0 = if prevRelCnt < 0 then 0 elif prevRelCnt > REL_MAX then REL_MAX else prevRelCnt
+            let mutable ri0 = 0
+            while ri0 < rLim0 do
+                invariant (0 <= ri0 && ri0 <= rLim0)
+                decreases (rLim0 - ri0)
+                prevRelSum <- prevRelSum ^^^ (relEnv.[ri0 * REL_STRIDE + 2] + ri0 * 131)
+                ri0 <- ri0 + 1
+            let sp = ccPoolPush ccPool fEnv relEnv fMeta
+            if sp < 0 then false
+            else
+                ccAssumePred nid false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
+                let mutable contra =
+                    feHasIntervalContradiction fEnv fMeta ||
+                    relEnv.[EG_CONTRADICTION] <> 0 ||
+                    feHasNeqContradiction fEnv relEnv fMeta
+                if not contra then
+                    let curRelCnt = fMeta.[1]
+                    let mutable relChanged = curRelCnt <> prevRelCnt
+                    if not relChanged && curRelCnt >= 2 then
+                        let mutable curRelSum = 0
+                        let rLim1 = if curRelCnt > REL_MAX then REL_MAX else curRelCnt
+                        let mutable ri1 = 0
+                        while ri1 < rLim1 do
+                            invariant (0 <= ri1 && ri1 <= rLim1)
+                            decreases (rLim1 - ri1)
+                            curRelSum <- curRelSum ^^^ (relEnv.[ri1 * REL_STRIDE + 2] + ri1 * 131)
+                            ri1 <- ri1 + 1
+                        if curRelSum <> prevRelSum then relChanged <- true
+                    if relChanged && feHasOctagonNegCycle relEnv fMeta then
+                        contra <- true
+                    elif fMeta.[4] > 0 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta then
+                        contra <- true
+                ccPoolPop ccPool sp fEnv relEnv fMeta
+                contra
 
 /// Canonicalize an atomic boolean sub-predicate `(canonHash, flipped)` so symmetric & negated comparisons
 /// (`a <= b` == `b >= a` == `not (a > b)` == `not (b < a)`, `a = b` == `b = a` == `not (a <> b)`) collapse to the exact same SAT atom (Sin #9).
@@ -7978,6 +8650,27 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                     ccEvalFloat lN2 src tok ast ex fEnv fMeta subParamH subArgNode subCnt lB 0
                     ccEvalFloat rN2 src tok ast ex fEnv fMeta subParamH subArgNode subCnt rB 0
                     fres <- ccEvalFloatCmp op lB rB relEnv fMeta
+                    // Wave 5 (M11): O(1) transcendental monotonicity for strictly increasing `exp`, `sqrt`, `log`!
+                    if fres = CC_UNSETTLED &&
+                       (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT || op = TK_EQ) &&
+                       lN2 >= 0 && rN2 >= 0 && ast.[lN2 * 8] = NK_CALL && ast.[rN2 * 8] = NK_CALL &&
+                       ast.[lN2 * 8 + 4] = ast.[rN2 * 8 + 4] && ast.[lN2 * 8 + 3] >= 1 && ast.[rN2 * 8 + 3] >= 1 then
+                        let mck = ast.[lN2 * 8 + 4]
+                        if mck = CK_EXP || mck = CK_SQRT || mck = CK_LOG then
+                            let a1B : int array = Array.zeroCreate 8
+                            let a2B : int array = Array.zeroCreate 8
+                            ccEvalFloat ex.[ast.[lN2 * 8 + 2]] src tok ast ex fEnv fMeta subParamH subArgNode subCnt a1B 0
+                            ccEvalFloat ex.[ast.[rN2 * 8 + 2]] src tok ast ex fEnv fMeta subParamH subArgNode subCnt a2B 0
+                            let domOk =
+                                if mck = CK_EXP then true
+                                elif mck = CK_SQRT then
+                                    a1B.[0] <> 0 && a1B.[1] >= 0 && a2B.[0] <> 0 && a2B.[1] >= 0
+                                else
+                                    a1B.[0] <> 0 && (a1B.[1] > 0 || (a1B.[1] = 0 && a1B.[0] = 2)) &&
+                                    a2B.[0] <> 0 && (a2B.[1] > 0 || (a2B.[1] = 0 && a2B.[0] = 2))
+                            if domOk then
+                                let mv = ccEvalFloatCmp op a1B a2B relEnv fMeta
+                                if mv = CC_PROVED || mv = CC_REFUTED then fres <- mv
                     // Wave 4 (T2-D): Float quadratic SOS + O(1) exact degree-<=3 critical-point box bounds!
                     if fres = CC_UNSETTLED && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
                         fres <- ccCheckFloatQuadSos lN2 rN2 op src tok ast ex subParamH subArgNode subCnt
@@ -8150,8 +8843,14 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                              (lB.[5] <> 0 && rB.[5] <> 0 && feHasNeq relEnv lB.[5] rB.[5] (rB.[6] - lB.[6])) then CC_PROVED
                         else CC_UNSETTLED
                     else CC_UNSETTLED
+                let lK0 = if lN >= 0 then ast.[lN * 8] else 0
+                let rK0 = if rN >= 0 then ast.[rN * 8] else 0
+                let bothSimpleLeaves =
+                    fMeta.[2] = 0 &&
+                    (lK0 = NK_INT || lK0 = NK_VAR || lK0 = NK_LENGTH || lK0 = NK_FIELD) &&
+                    (rK0 = NK_INT || rK0 = NK_VAR || rK0 = NK_LENGTH || rK0 = NK_FIELD)
                 // Stage 2a: Exact linear identity / T4 abs bound
-                if res = CC_UNSETTLED then
+                if res = CC_UNSETTLED && not bothSimpleLeaves then
                     if (op = TK_LE || op = TK_LT) && lN >= 0 && ast.[lN * 8] = NK_CALL && ast.[lN * 8 + 4] = CK_ABS && ast.[lN * 8 + 3] >= 1 then
                         res <- ccAbsBoundCheck ex.[ast.[lN * 8 + 2]] rN (op = TK_LT) src tok ast ex sym st fEnv fMeta subParamH subArgNode subCnt
                         if res = CC_PROVED then
@@ -8162,7 +8861,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                 if res = CC_UNSETTLED then
                     res <- ccCheckLiaEntails lN rN op src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt
                 // Stage 2c: CAV-2023 `tnum` modular reduced product & bit-slice symbolic recovery (QF_BV)
-                if res = CC_UNSETTLED then
+                if res = CC_UNSETTLED && (not bothSimpleLeaves || op = TK_EQ || op = TK_NEQ) then
                     let lT : int array = Array.zeroCreate 2
                     let rT : int array = Array.zeroCreate 2
                     pkTnumEval lN src tok ast ex sym st fEnv fMeta.[0] fMeta.[2] subParamH subArgNode subCnt lT 0
@@ -8203,7 +8902,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                             if lvh <> 0 && lvh <> -1 && lvh = rvh then res <- CC_PROVED
                             elif lvh = -1 && rvh = -1 then res <- CC_PROVED
                 // Stage 2d: Sound `nia` product monotonicity (`0 <= a <= b && 0 <= c <= d => a * c <= b * d`)
-                if res = CC_UNSETTLED && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
+                if res = CC_UNSETTLED && not bothSimpleLeaves && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
                     let lhsE = if op = TK_LE || op = TK_LT then lN else rN
                     let rhsE = if op = TK_LE || op = TK_LT then rN else lN
                     let isStrict = op = TK_LT || op = TK_GT
@@ -8316,7 +9015,10 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                        ccCheckBitAlgebra lN rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
                        ccCheckBitAlgebra rN lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
                        ccBitwiseEqual lN rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt ||
-                       ccPolyEqual lN rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt then
+                       ccPolyEqual lN rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt ||
+                       ccCheckGroebnerLite lN rN src tok ast ex fEnv relEnv fMeta subParamH subArgNode subCnt ||
+                       ccCheckBvWordEquiv lN rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
+                       ccCheckBvWordEquiv rN lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt then
                         res <- CC_PROVED
                 if res = CC_UNSETTLED && op = TK_NEQ then
                     if ccCheckOddMod2Neq0 lN rN src tok ast ex fEnv fMeta subParamH subArgNode subCnt ||
@@ -8515,10 +9217,10 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: int array) (ast: int ar
                                     res <- ccEvalPredCore nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                                 ccPoolPop ccPool spQ2M fEnv relEnv fMeta
                 // Stage 3b: Pooled SoA e-graph + ADT beta-reduction + T2<->T3 Nelson-Oppen equality check!
-                if res = CC_UNSETTLED && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
+                if res = CC_UNSETTLED && not bothSimpleLeaves && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
                     let qv = ccCheckQuadSos lN rN op src tok ast ex fEnv fMeta subParamH subArgNode subCnt
                     if qv = CC_PROVED then res <- CC_PROVED
-                if res = CC_UNSETTLED && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
+                if res = CC_UNSETTLED && not bothSimpleLeaves && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
                     let bv = ccCheckPolyBoxExact lN rN op false src tok ast ex fEnv fMeta subParamH subArgNode subCnt
                     if bv <> CC_UNSETTLED then res <- bv
                 if res = CC_UNSETTLED && (op = TK_LE || op = TK_LT || op = TK_GE || op = TK_GT) then
@@ -8886,8 +9588,97 @@ let ccEvalBoolSat (nid: int) (src: int array) (tok: int array) (ast: int array) 
                                 if hitCap.[0] <> 0 then feRecordSat fEnv SAT_AUX
                                 CC_UNSETTLED
 
-/// Wave 1 (T1-A) top-level tactics cascade wrapping `ccEvalPredCore`:
-/// decomposes top-level `&&`, then falls back on residual `CC_UNSETTLED` to `ccEvalBoolSat` (64-bit TT / DPLL) and `ccTryProveByContra` (RAA).
+// =========================================================================
+// Wave 5 (M11): Bounded Depth-2 Conditional Lemma Chaining (`auto`-lite)
+// Hard caps: CC_AUTO_MAX_DEPTH = 2, CC_AUTO_MAX_STEPS = 16, only CT_DS_PROVED lemmas.
+// =========================================================================
+
+/// Collect up to 4 outermost 1-arg `NK_CALL CK_USER` nodes in `nid` (resolving `NK_VAR` via substitution).
+/// Does NOT recurse into arguments of a matched call so depth-2 chaining stays strictly capped at 2 hops!
+let rec ccCollectAutoCalls (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outC: int array) (outCnt: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 12 && subCnt >= 0 && outC.Length >= 4 && outCnt.Length >= 1)
+    decreases (12 - depth)
+    if nid >= 0 && depth < 12 && outCnt.[0] < 4 then
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_VAR && subCnt > 0 then
+            let nt = ast.[o + 1]
+            if nt >= 0 then
+                let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let mutable hit = -1
+                let mutable si = 0
+                while si < subCnt && hit < 0 do
+                    if subParamH.[si] = vh then hit <- subArgNode.[si]
+                    si <- si + 1
+                if hit >= 0 then
+                    ccCollectAutoCalls hit src tok ast ex subParamH subArgNode 0 outC outCnt (depth + 1)
+        elif k = NK_CALL && ast.[o + 4] = CK_USER && ast.[o + 3] = 1 then
+            let cur = outCnt.[0]
+            let lim = if cur < 0 then 0 elif cur > 4 then 4 else cur
+            let mutable dup = false
+            let mutable i = 0
+            while i < lim && not dup do
+                invariant (0 <= i && i <= lim)
+                decreases (lim - i)
+                if outC.[i] = nid then dup <- true
+                i <- i + 1
+            if not dup && lim < 4 then
+                outC.[lim] <- nid
+                outCnt.[0] <- lim + 1
+        elif k = NK_BINOP then
+            ccCollectAutoCalls ast.[o + 2] src tok ast ex subParamH subArgNode subCnt outC outCnt (depth + 1)
+            ccCollectAutoCalls ast.[o + 3] src tok ast ex subParamH subArgNode subCnt outC outCnt (depth + 1)
+        elif k = NK_UNARY then
+            ccCollectAutoCalls ast.[o + 2] src tok ast ex subParamH subArgNode subCnt outC outCnt (depth + 1)
+
+/// Record a proved conditional lemma's conclusion `ensN` onto concrete call-site node `callN` in `fEnv`/`relEnv`.
+let ccAssumeAutoConclusion (ensN: int) (callN: int) (headFnIdx: int) (param0H: int) (argNode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) : unit =
+    require (fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if ensN >= 0 && callN >= 0 && ast.[ensN * 8] = NK_BINOP then
+        let op = ast.[ensN * 8 + 1]
+        let lN = ast.[ensN * 8 + 2]
+        let rN = ast.[ensN * 8 + 3]
+        let lIsHead = lN >= 0 && ast.[lN * 8] = NK_CALL && ast.[lN * 8 + 4] = CK_USER && ast.[lN * 8 + 5] = headFnIdx && ast.[lN * 8 + 3] = 1
+        let rIsHead = rN >= 0 && ast.[rN * 8] = NK_CALL && ast.[rN * 8 + 4] = CK_USER && ast.[rN * 8 + 5] = headFnIdx && ast.[rN * 8 + 3] = 1
+        let lSubP : int array = Array.zeroCreate 2
+        let lSubA : int array = Array.zeroCreate 2
+        lSubP.[0] <- param0H
+        lSubA.[0] <- argNode
+        if lIsHead || rIsHead then
+            let otherN = if lIsHead then rN else lN
+            let effOp =
+                if lIsHead then op
+                elif op = TK_LT then TK_GT
+                elif op = TK_LE then TK_GE
+                elif op = TK_GT then TK_LT
+                elif op = TK_GE then TK_LE
+                else op
+            let oB : int array = Array.zeroCreate 8
+            ccEvalArith otherN src tok ast fEnv fMeta lSubP lSubA 1 oB 0
+            let ck = 1371783000000 ^^^ (callN + 1)
+            if effOp = TK_GE then
+                if oB.[0] <> 0 then feAddLo fEnv fMeta ck oB.[1]
+                if oB.[5] <> 0 then feAddRelLe relEnv fMeta oB.[5] ck (0 - oB.[6])
+            elif effOp = TK_GT then
+                if oB.[0] <> 0 && oB.[1] < PK_SAFE_SUM then feAddLo fEnv fMeta ck (oB.[1] + 1)
+                if oB.[5] <> 0 then feAddRelLe relEnv fMeta oB.[5] ck (0 - oB.[6] - 1)
+            elif effOp = TK_LE then
+                if oB.[2] <> 0 then feAddHi fEnv fMeta ck oB.[3]
+                if oB.[5] <> 0 then feAddRelLe relEnv fMeta ck oB.[5] oB.[6]
+            elif effOp = TK_LT then
+                if oB.[2] <> 0 && oB.[3] > (0 - PK_SAFE_SUM) then feAddHi fEnv fMeta ck (oB.[3] - 1)
+                if oB.[5] <> 0 then feAddRelLe relEnv fMeta ck oB.[5] (oB.[6] - 1)
+            elif effOp = TK_EQ then
+                if oB.[0] <> 0 then feAddLo fEnv fMeta ck oB.[1]
+                if oB.[2] <> 0 then feAddHi fEnv fMeta ck oB.[3]
+                if oB.[5] <> 0 then
+                    feAddRelLe relEnv fMeta ck oB.[5] oB.[6]
+                    feAddRelLe relEnv fMeta oB.[5] ck (0 - oB.[6])
+        ccAssumePred ensN true src tok ast ex sym st fEnv relEnv fMeta lSubP lSubA 1 0
+
+/// Wave 1 (T1-A) + Wave 5 (M11) top-level tactics cascade wrapping `ccEvalPredCore`:
+/// decomposes top-level `&&`, then falls back on residual `CC_UNSETTLED` to `ccEvalBoolSat`, `ccTryProveByContra` (RAA),
+/// and bounded depth-2 conditional lemma chaining (`auto`-lite, <= 16 steps).
 let rec ccEvalPredTactics (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (ccPool: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Length >= CC_POOL_LEN)
     if nid < 0 || depth > 16 then CC_UNSETTLED
@@ -8919,16 +9710,85 @@ let rec ccEvalPredTactics (nid: int) (src: int array) (tok: int array) (ast: int
             res <- ccEvalBoolSat nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
             if res = CC_UNSETTLED && ccTryProveByContra nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt then
                 res <- CC_PROVED
+        // Wave 5 (M11): Bounded depth-2 head-symbol-indexed conditional lemma chaining (`auto`-lite, <= 16 steps)
+        if res = CC_UNSETTLED && depth <= 10 &&
+           ccPool.[CC_POOL_AUTO_CNT] > 0 && ccPool.[CC_POOL_AUTO_DEPTH] < CC_AUTO_MAX_DEPTH &&
+           ccPool.[CC_POOL_AUTO_STEPS] < CC_AUTO_MAX_STEPS then
+            let callNodes : int array = Array.zeroCreate 4
+            let callCnt : int array = Array.zeroCreate 1
+            ccCollectAutoCalls nid src tok ast ex subParamH subArgNode subCnt callNodes callCnt 0
+            let cLim = if callCnt.[0] < 0 then 0 elif callCnt.[0] > 4 then 4 else callCnt.[0]
+            let aCntRaw = ccPool.[CC_POOL_AUTO_CNT]
+            let aLim = if aCntRaw < 0 then 0 elif aCntRaw > CC_AUTO_CAP then CC_AUTO_CAP else aCntRaw
+            let prevD = ccPool.[CC_POOL_AUTO_DEPTH]
+            let mutable ci = 0
+            while ci < cLim && res = CC_UNSETTLED && ccPool.[CC_POOL_AUTO_STEPS] < CC_AUTO_MAX_STEPS do
+                invariant (0 <= ci && ci <= cLim)
+                decreases (cLim - ci)
+                let callN = callNodes.[ci]
+                if callN >= 0 && ast.[callN * 8] = NK_CALL && ast.[callN * 8 + 4] = CK_USER && ast.[callN * 8 + 3] = 1 then
+                    let cFn = ast.[callN * 8 + 5]
+                    let mutable cArg = ex.[ast.[callN * 8 + 2]]
+                    if subCnt > 0 && cArg >= 0 && ast.[cArg * 8] = NK_VAR then
+                        let at = ast.[cArg * 8 + 1]
+                        if at >= 0 then
+                            let ah = ccHashSlice src (tokStart tok at) (tokLen tok at)
+                            let mutable si = 0
+                            while si < subCnt do
+                                if subParamH.[si] = ah then cArg <- subArgNode.[si]
+                                si <- si + 1
+                    let mutable ai = 0
+                    while ai < aLim && res = CC_UNSETTLED && ccPool.[CC_POOL_AUTO_STEPS] < CC_AUTO_MAX_STEPS do
+                        invariant (0 <= ai && ai <= aLim)
+                        decreases (aLim - ai)
+                        let ao = CC_POOL_AUTO_BASE + ai * CC_AUTO_STRIDE
+                        if ccPool.[ao + 1] = cFn then
+                            ccPool.[CC_POOL_AUTO_STEPS] <- ccPool.[CC_POOL_AUTO_STEPS] + 1
+                            let lReqN = ccPool.[ao + 2]
+                            let lEnsN = ccPool.[ao + 3]
+                            let lParamH = ccPool.[ao + 4]
+                            let lSubP : int array = Array.zeroCreate 2
+                            let lSubA : int array = Array.zeroCreate 2
+                            lSubP.[0] <- lParamH
+                            lSubA.[0] <- cArg
+                            ccPool.[CC_POOL_AUTO_DEPTH] <- prevD + 1
+                            let premRes = ccEvalPredTactics lReqN src tok ast ex sym st fEnv relEnv fMeta ccPool lSubP lSubA 1 (depth + 1)
+                            ccPool.[CC_POOL_AUTO_DEPTH] <- prevD
+                            if premRes = CC_PROVED then
+                                let spAu = ccPoolPush ccPool fEnv relEnv fMeta
+                                if spAu >= 0 then
+                                    ccAssumeAutoConclusion lEnsN callN cFn lParamH cArg src tok ast ex sym st fEnv relEnv fMeta
+                                    ccPool.[CC_POOL_AUTO_DEPTH] <- CC_AUTO_MAX_DEPTH
+                                    let r2 = ccEvalPredCore nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                    ccPool.[CC_POOL_AUTO_DEPTH] <- prevD
+                                    ccPoolPop ccPool spAu fEnv relEnv fMeta
+                                    if r2 = CC_PROVED then res <- CC_PROVED
+                        ai <- ai + 1
+                ci <- ci + 1
         res
 
 /// Cached top-level predicate evaluator backed by the 4-wide SIMD pooled SoA `PhgTheoremStore`.
 let ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (ccPool: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Length >= CC_POOL_LEN)
+    if depth = 0 && ccPool.[CC_POOL_AUTO_DEPTH] = 0 then
+        ccPool.[CC_POOL_AUTO_STEPS] <- 0
     if nid < 0 || depth > 16 then CC_UNSETTLED
     elif relEnv.[EG_CONTRADICTION] <> 0 then CC_PROVED
     elif depth = 0 then
         let k0 = ast.[nid * 8]
-        if k0 = NK_BINOP || k0 = NK_UNARY || k0 = NK_FORALL then
+        let isTrivLeafOrder =
+            if k0 = NK_BINOP then
+                let op0 = ast.[nid * 8 + 1]
+                if op0 = TK_LT || op0 = TK_LE || op0 = TK_GT || op0 = TK_GE then
+                    let l0 = ast.[nid * 8 + 2]
+                    let r0 = ast.[nid * 8 + 3]
+                    let lk0 = if l0 >= 0 then ast.[l0 * 8] else 0
+                    let rk0 = if r0 >= 0 then ast.[r0 * 8] else 0
+                    (lk0 = NK_INT || lk0 = NK_VAR || lk0 = NK_LENGTH) &&
+                    (rk0 = NK_INT || rk0 = NK_VAR || rk0 = NK_LENGTH)
+                else false
+            else false
+        if (k0 = NK_BINOP || k0 = NK_UNARY || k0 = NK_FORALL) && not isTrivLeafOrder then
             let thmKey : int array = Array.zeroCreate 3
             thmKey.[0] <- -1
             let rwCnt0 = if ccPool.[CC_POOL_RW_CNT] >= 0 then ccPool.[CC_POOL_RW_CNT] else 0
@@ -11337,7 +12197,7 @@ let rec ccCollectAssignedScalarVars (nid: int) (src: int array) (tok: int array)
         elif k = NK_BLOCK then
             let bS = ast.[o + 1]
             let bC = ast.[o + 2]
-            if bC > 40 then false
+            if bC > 16 then false
             else
                 let mutable ok = true
                 let mutable i = 0
@@ -11515,7 +12375,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (src: int a
         elif k = NK_BLOCK then
             let bS = ast.[o + 1]
             let bC = ast.[o + 2]
-            if bC > 40 then false
+            if bC > 16 then false
             else
                 let mutable ok = true
                 let mutable i = 0
@@ -11619,9 +12479,9 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (src: int a
                     let tLo : int array = Array.zeroCreate CC_SYNTH_MAX_VARS
                     let tHasHi : int array = Array.zeroCreate CC_SYNTH_MAX_VARS
                     let tHi : int array = Array.zeroCreate CC_SYNTH_MAX_VARS
-                    let pLim = if asgnCnt <= 6 then asgnCnt else 0
-                    let tRelOk : int array = Array.zeroCreate 36
-                    let tRelOff : int array = Array.zeroCreate 36
+                    let pLim = if asgnCnt >= 2 && asgnCnt <= 6 then asgnCnt else 0
+                    let tRelOk : int array = Array.zeroCreate (if pLim > 0 then 36 else 1)
+                    let tRelOff : int array = Array.zeroCreate (if pLim > 0 then 36 else 1)
                     let mutable vi = 0
                     while vi < asgnCnt && vi < CC_SYNTH_MAX_VARS do
                         invariant (0 <= vi && vi <= CC_SYNTH_MAX_VARS)
@@ -11666,8 +12526,8 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (src: int a
                         let eLo : int array = Array.zeroCreate CC_SYNTH_MAX_VARS
                         let eHasHi : int array = Array.zeroCreate CC_SYNTH_MAX_VARS
                         let eHi : int array = Array.zeroCreate CC_SYNTH_MAX_VARS
-                        let eRelOk : int array = Array.zeroCreate 36
-                        let eRelOff : int array = Array.zeroCreate 36
+                        let eRelOk : int array = Array.zeroCreate (if pLim > 0 then 36 else 1)
+                        let eRelOff : int array = Array.zeroCreate (if pLim > 0 then 36 else 1)
                         vi <- 0
                         while vi < asgnCnt && vi < CC_SYNTH_MAX_VARS do
                             invariant (0 <= vi && vi <= CC_SYNTH_MAX_VARS)
@@ -11801,11 +12661,13 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt
                 else
                     let mutable round = 0
                     let mutable anyDropped = true
+                    let mutable anyActive = true
                     let mutable stepFailed = false
-                    while round < CC_SYNTH_MAX_ROUNDS && anyDropped && not stepFailed do
+                    while round < CC_SYNTH_MAX_ROUNDS && anyDropped && anyActive && not stepFailed do
                         invariant (0 <= round && round <= CC_SYNTH_MAX_ROUNDS)
                         decreases (CC_SYNTH_MAX_ROUNDS - round)
                         anyDropped <- false
+                        anyActive <- false
                         ccPoolRestore ccPool spH fEnv relEnv fMeta
                         ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta 0
                         let mutable ci = 0
@@ -11846,10 +12708,12 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt
                                     if not preserved then
                                         cAct.[ci] <- 0
                                         anyDropped <- true
+                                    else
+                                        anyActive <- true
                                 ci <- ci + 1
                         round <- round + 1
                     ccPoolPop ccPool spH fEnv relEnv fMeta
-                    if anyDropped || stepFailed then 0
+                    if anyDropped || stepFailed || not anyActive then 0
                     else totC
 
 /// Verify contracts, propagate facts, and discharge obligations across an expression subtree.
@@ -12573,25 +13437,29 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             else
                 ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
             // Capture linear pre-drop relation `vh = rhs(pre)` when `vh` has an active `#pre` snapshot (for loop invariants & decreases)!
-            let preH = ccHashAppendLit vh "#pre"
-            let hasPre = feFind fEnv fMeta preH >= 0
-            let linVH : int array = Array.zeroCreate PK_MAX_TERMS
-            let linVC : int array = Array.zeroCreate PK_MAX_TERMS
-            let linMeta : int array = Array.zeroCreate 4
+            let preH = if not isFltAsg && fMeta.[0] > 0 then ccHashAppendLit vh "#pre" else 0
+            let hasPre = preH <> 0 && feFind fEnv fMeta preH >= 0
+            let needLinEq = not isFltAsg && hasPre && (rB.[5] = 0 || (rB.[5] = vh && pkAbs rB.[6] > PK_SAFE_SUM))
+            let linVH : int array = if needLinEq then Array.zeroCreate PK_MAX_TERMS else emptyP
+            let linVC : int array = if needLinEq then Array.zeroCreate PK_MAX_TERMS else emptyP
+            let linMeta : int array = if needLinEq then Array.zeroCreate 4 else emptyP
             let mutable hasLinEq = false
-            if not isFltAsg && hasPre && (rB.[5] = 0 || rB.[5] = vh) then
+            if needLinEq && linVH.Length >= PK_MAX_TERMS && linVC.Length >= PK_MAX_TERMS && linMeta.Length >= 4 then
                 linMeta.[0] <- 1
                 linMeta.[1] <- 0
                 linMeta.[2] <- 0
                 let dc = if fMeta.[2] > 0 then fMeta.[2] else 0
-                let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-                let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
-                let mutable di = 0
-                while di < dc do
-                    dH.[di] <- fEnv.[FE_DEF_BASE + di * 2]
-                    dN.[di] <- fEnv.[FE_DEF_BASE + di * 2 + 1]
-                    di <- di + 1
-                pkAccumLinear rhsN 1 src tok ast ex sym st emptyP emptyA 0 dH dN dc linVH linVC linMeta 1 0
+                if dc > 0 then
+                    let dH : int array = Array.zeroCreate dc
+                    let dN : int array = Array.zeroCreate dc
+                    let mutable di = 0
+                    while di < dc do
+                        dH.[di] <- fEnv.[FE_DEF_BASE + di * 2]
+                        dN.[di] <- fEnv.[FE_DEF_BASE + di * 2 + 1]
+                        di <- di + 1
+                    pkAccumLinear rhsN 1 src tok ast ex sym st emptyP emptyA 0 dH dN dc linVH linVC linMeta 1 0
+                else
+                    pkAccumLinear rhsN 1 src tok ast ex sym st emptyP emptyA 0 emptyP emptyA 0 linVH linVC linMeta 1 0
                 if linMeta.[0] <> 0 && linMeta.[2] > 0 && linMeta.[2] <= 7 then
                     let mutable ti = 0
                     while ti < linMeta.[2] do
@@ -12633,22 +13501,25 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         feAddEq fEnv fMeta vh preH rB.[6]
                         feAddRelLe relEnv fMeta vh preH rB.[6]
                         feAddRelLe relEnv fMeta preH vh (-rB.[6])
-                    elif hasLinEq then
+                    elif hasLinEq && linVH.Length >= PK_MAX_TERMS && linVC.Length >= PK_MAX_TERMS && linMeta.Length >= 4 then
                         let vc = linMeta.[2]
-                        let pH : int array = Array.zeroCreate 8
-                        let pC : int array = Array.zeroCreate 8
-                        let nC : int array = Array.zeroCreate 8
-                        pH.[0] <- vh
-                        pC.[0] <- 1
-                        nC.[0] <- -1
-                        let mutable ti = 0
-                        while ti < vc do
-                            pH.[1 + ti] <- linVH.[ti]
-                            pC.[1 + ti] <- 0 - linVC.[ti]
-                            nC.[1 + ti] <- linVC.[ti]
-                            ti <- ti + 1
-                        feAddLinLe relEnv fMeta pH pC (vc + 1) linMeta.[1]
-                        feAddLinLe relEnv fMeta pH nC (vc + 1) (0 - linMeta.[1])
+                        if vc > 0 && vc <= 7 then
+                            let pH : int array = Array.zeroCreate 8
+                            let pC : int array = Array.zeroCreate 8
+                            let nC : int array = Array.zeroCreate 8
+                            pH.[0] <- vh
+                            pC.[0] <- 1
+                            nC.[0] <- -1
+                            let mutable ti = 0
+                            while ti < vc do
+                                invariant (0 <= ti && ti <= vc)
+                                decreases (vc - ti)
+                                pH.[1 + ti] <- linVH.[ti]
+                                pC.[1 + ti] <- 0 - linVC.[ti]
+                                nC.[1 + ti] <- linVC.[ti]
+                                ti <- ti + 1
+                            feAddLinLe relEnv fMeta pH pC (vc + 1) linMeta.[1]
+                            feAddLinLe relEnv fMeta pH nC (vc + 1) (0 - linMeta.[1])
                 if rhsReadsIdxA then
                     let ixA : int array = Array.zeroCreate 4
                     let ixACnt : int array = Array.zeroCreate 1
@@ -12749,12 +13620,13 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     partners.[pCnt] <- cand
                                     pCnt <- pCnt + 1
                     ri <- ri + 1
+            let doRelJoin = doMutJoin && pCnt > 0
             let tScal : int array = Array.zeroCreate (if doMutJoin then 80 else 1)
-            let tRelHi : int array = Array.zeroCreate (if doMutJoin then 256 else 1)
-            let tRelLo : int array = Array.zeroCreate (if doMutJoin then 256 else 1)
+            let tRelHi : int array = Array.zeroCreate (if doRelJoin then 256 else 1)
+            let tRelLo : int array = Array.zeroCreate (if doRelJoin then 256 else 1)
             let eScal : int array = Array.zeroCreate (if doMutJoin then 80 else 1)
-            let eRelHi : int array = Array.zeroCreate (if doMutJoin then 256 else 1)
-            let eRelLo : int array = Array.zeroCreate (if doMutJoin then 256 else 1)
+            let eRelHi : int array = Array.zeroCreate (if doRelJoin then 256 else 1)
+            let eRelLo : int array = Array.zeroCreate (if doRelJoin then 256 else 1)
             let mutable tDead = false
             let mutable eDead = false
             let spI = ccPoolPush ccPool fEnv relEnv fMeta
@@ -12983,15 +13855,28 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             riM <- riM + 1
                     mi <- mi + 1
                 // Wave 4 (T2-D): Real-time Houdini numeric loop-invariant synthesis (verified by entry + inductive step!)
-                let synVarH : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
-                let synKind : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
-                let synVal : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
-                let synOff : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
-                let synAct : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
-                let safeInvCnt = if invCnt < 0 then 0 elif invCnt > 8 then 8 else invCnt
-                let synCnt = ccSynthLoopInvariants condN bodyN invList safeInvCnt invAllOk src tok ast ex sym st fEnv relEnv fMeta ccPool synVarH synKind synVal synOff synAct
-                ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta 0
-                // Restore verified overflow-safe monotone counter invariants & inductively verified synthesized invariants after havoc!
+                if invCnt > 0 && invAllOk then
+                    ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta 0
+                else
+                    let synVarH : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
+                    let synKind : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
+                    let synVal : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
+                    let synOff : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
+                    let synAct : int array = Array.zeroCreate CC_SYNTH_MAX_CANDS
+                    let safeInvCnt = if invCnt < 0 then 0 elif invCnt > 8 then 8 else invCnt
+                    let synCnt = ccSynthLoopInvariants condN bodyN invList safeInvCnt invAllOk src tok ast ex sym st fEnv relEnv fMeta ccPool synVarH synKind synVal synOff synAct
+                    ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta 0
+                    let mutable syi = 0
+                    while syi < synCnt do
+                        invariant (0 <= syi && syi <= synCnt)
+                        decreases (synCnt - syi)
+                        if synAct.[syi] <> 0 then
+                            let sk = synKind.[syi]
+                            if sk = 1 then feAddLo fEnv fMeta synVarH.[syi] synVal.[syi]
+                            elif sk = 2 then feAddHi fEnv fMeta synVarH.[syi] synVal.[syi]
+                            elif sk = 3 then feAddRelLe relEnv fMeta synVarH.[syi] synVal.[syi] synOff.[syi]
+                        syi <- syi + 1
+                // Restore verified overflow-safe monotone counter invariants after havoc!
                 mi <- 0
                 while mi < mTot do
                     if mHasBnd.[mi] = 1 then
@@ -13001,16 +13886,6 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     if mDecRelRhs.[mi] <> 0 then
                         feAddRelLe relEnv fMeta mVarH.[mi] mDecRelRhs.[mi] mDecRelOff.[mi]
                     mi <- mi + 1
-                let mutable syi = 0
-                while syi < synCnt do
-                    invariant (0 <= syi && syi <= synCnt)
-                    decreases (synCnt - syi)
-                    if synAct.[syi] <> 0 then
-                        let sk = synKind.[syi]
-                        if sk = 1 then feAddLo fEnv fMeta synVarH.[syi] synVal.[syi]
-                        elif sk = 2 then feAddHi fEnv fMeta synVarH.[syi] synVal.[syi]
-                        elif sk = 3 then feAddRelLe relEnv fMeta synVarH.[syi] synVal.[syi] synOff.[syi]
-                    syi <- syi + 1
                 // 3. Assume verified invariants before checking condition and loop body
                 if invAllOk then
                     ii <- 0
@@ -13021,11 +13896,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let spW = ccPoolPush ccPool fEnv relEnv fMeta
                 ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                 // Snapshot pre-iteration mutable vars & verify loop `decreases` measure >= 0
-                let preDecVH : int array = Array.zeroCreate PK_MAX_TERMS
-                let preDecVC : int array = Array.zeroCreate PK_MAX_TERMS
-                let preDecMeta : int array = Array.zeroCreate 4
+                let preDecVH : int array = if decNode >= 0 then Array.zeroCreate PK_MAX_TERMS else emptyP
+                let preDecVC : int array = if decNode >= 0 then Array.zeroCreate PK_MAX_TERMS else emptyP
+                let preDecMeta : int array = if decNode >= 0 then Array.zeroCreate 4 else emptyP
                 let mutable checkLoopDec = false
-                if decNode >= 0 then
+                if decNode >= 0 && preDecVH.Length >= PK_MAX_TERMS && preDecVC.Length >= PK_MAX_TERMS && preDecMeta.Length >= 4 then
                     let mN = ast.[decNode * 8 + 2]
                     if ccCheckGe0Helper mN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 then
                         feSnapshotMutVars fEnv relEnv fMeta
@@ -13073,7 +13948,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ccReportDiagAt "CCS8483 [ContractUnsettled]: loop invariant unsettled on inductive step" tok ast invList.[ii] DIAG_PROOF_UNSETTLED sym st
                         ii <- ii + 1
                 // 4b. Termination back-edge: verify loop `decreases` strictly dropped (`m_post < m_pre`)!
-                if checkLoopDec then
+                if checkLoopDec && preDecVH.Length >= PK_MAX_TERMS && preDecVC.Length >= PK_MAX_TERMS && preDecMeta.Length >= 4 then
                     let mN = ast.[decNode * 8 + 2]
                     let diffVH : int array = Array.zeroCreate PK_MAX_TERMS
                     let diffVC : int array = Array.zeroCreate PK_MAX_TERMS
@@ -13365,17 +14240,20 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tVHG tVCG tMetaG 1 0
                 if tMetaG.[0] <> 0 && ccCheckLiaTermsOpt tVHG tVCG tMetaG TK_GE true fEnv relEnv fMeta = CC_PROVED then
                     ge0 <- true
-            let ltLen = ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta
-            let negIdx = iB.[2] <> 0 && iB.[3] < 0
-            let lenIdxO = if lenH <> 0 then feFind fEnv fMeta lenH else -1
-            let geLenConst = lenIdxO >= 0 && fEnv.[lenIdxO * FE_STRIDE + FE_HAS_HI] <> 0 && iB.[0] <> 0 && iB.[1] >= fEnv.[lenIdxO * FE_STRIDE + FE_HI]
-            let geLenRel = lenH <> 0 && iB.[5] <> 0 && ((iB.[5] = lenH && iB.[6] >= 0) || feCheckRelLe relEnv fMeta lenH iB.[5] iB.[6])
-            let geLen = geLenConst || geLenRel
+            let ltLen = if ge0 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
             if ge0 && ltLen then
                 ccDischargeOblAtSite (nid + 1) OB_ARR_BOUNDS OB_ST_STATIC phgHdr phgObs
-            elif negIdx || geLen then
-                ccDischargeOblAtSite (nid + 1) OB_ARR_BOUNDS OB_ST_VIOLATED phgHdr phgObs
-                ccReportDiag "CCS8350 [ArrayIndexBounds]: array index is statically out of bounds" st
+            else
+                let negIdx = iB.[2] <> 0 && iB.[3] < 0
+                let geLen =
+                    if negIdx then false
+                    else
+                        let lenIdxO = if lenH <> 0 then feFind fEnv fMeta lenH else -1
+                        let geLenConst = lenIdxO >= 0 && fEnv.[lenIdxO * FE_STRIDE + FE_HAS_HI] <> 0 && iB.[0] <> 0 && iB.[1] >= fEnv.[lenIdxO * FE_STRIDE + FE_HI]
+                        geLenConst || (lenH <> 0 && iB.[5] <> 0 && ((iB.[5] = lenH && iB.[6] >= 0) || feCheckRelLe relEnv fMeta lenH iB.[5] iB.[6]))
+                if negIdx || geLen then
+                    ccDischargeOblAtSite (nid + 1) OB_ARR_BOUNDS OB_ST_VIOLATED phgHdr phgObs
+                    ccReportDiag "CCS8350 [ArrayIndexBounds]: array index is statically out of bounds" st
         elif k = NK_CALL then
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
@@ -14570,6 +15448,38 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
                         ccTryIndexRwRule ccPool ast.[ep * 8 + 2] ast.[ep * 8 + 3] pStart pCnt src tok ast ex
                 elif cCnts.[1] = 0 && bodyN >= 0 && ast.[bodyN * 8] = NK_BINOP && ast.[bodyN * 8 + 1] = TK_EQ then
                     ccTryIndexRwRule ccPool ast.[bodyN * 8 + 2] ast.[bodyN * 8 + 3] pStart pCnt src tok ast ex
+            // Wave 5 (M11): Index 100%-proved 1-param conditional `prove` lemmas into `ccPool`'s `modAutoTable`!
+            if ast.[dn * 8] = NK_DECL_PROVE && cCnts.[0] = 1 && cCnts.[1] = 1 && pCnt = 1 &&
+               (st.[ST_ERR_CNT] + st.[ST_CONTRACT_ERR]) = errBeforeFn then
+                let aCntNow = ccPool.[CC_POOL_AUTO_CNT]
+                if aCntNow >= 0 && aCntNow < CC_AUTO_CAP then
+                    let rp = ast.[reqList.[0] * 8 + 2]
+                    let ep = ast.[ensList.[0] * 8 + 2]
+                    let p0Tok = ast.[ex.[pStart] * 8 + 1]
+                    if rp >= 0 && ep >= 0 && p0Tok >= 0 && ast.[ep * 8] = NK_BINOP then
+                        let p0H = ccHashSlice src (tokStart tok p0Tok) (tokLen tok p0Tok)
+                        let elN = ast.[ep * 8 + 2]
+                        let erN = ast.[ep * 8 + 3]
+                        let mutable headFn = -1
+                        if elN >= 0 && ast.[elN * 8] = NK_CALL && ast.[elN * 8 + 4] = CK_USER && ast.[elN * 8 + 3] = 1 then
+                            let arg0 = ex.[ast.[elN * 8 + 2]]
+                            if arg0 >= 0 && ast.[arg0 * 8] = NK_VAR && ast.[arg0 * 8 + 1] >= 0 &&
+                               ccHashSlice src (tokStart tok ast.[arg0 * 8 + 1]) (tokLen tok ast.[arg0 * 8 + 1]) = p0H then
+                                headFn <- ast.[elN * 8 + 5]
+                        elif erN >= 0 && ast.[erN * 8] = NK_CALL && ast.[erN * 8 + 4] = CK_USER && ast.[erN * 8 + 3] = 1 then
+                            let arg0 = ex.[ast.[erN * 8 + 2]]
+                            if arg0 >= 0 && ast.[arg0 * 8] = NK_VAR && ast.[arg0 * 8 + 1] >= 0 &&
+                               ccHashSlice src (tokStart tok ast.[arg0 * 8 + 1]) (tokLen tok ast.[arg0 * 8 + 1]) = p0H then
+                                headFn <- ast.[erN * 8 + 5]
+                        if headFn >= 0 && p0H <> 0 then
+                            let ao = CC_POOL_AUTO_BASE + aCntNow * CC_AUTO_STRIDE
+                            ccPool.[ao] <- fi
+                            ccPool.[ao + 1] <- headFn
+                            ccPool.[ao + 2] <- rp
+                            ccPool.[ao + 3] <- ep
+                            ccPool.[ao + 4] <- p0H
+                            ccPool.[ao + 5] <- 0
+                            ccPool.[CC_POOL_AUTO_CNT] <- aCntNow + 1
             ccFlushSat ccPool fEnv relEnv
         fi <- fi + 1
     if st.[ST_SIG_CNT] > 0 then

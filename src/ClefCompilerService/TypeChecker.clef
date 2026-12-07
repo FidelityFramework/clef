@@ -1700,6 +1700,11 @@ let classifyCastName (src: int array) (tok: int array) (t: int) : int =
     elif tokEqLit src tok t "ceiling" then CK_FLOAT_CEIL
     elif tokEqLit src tok t "round" then CK_FLOAT_ROUND
     elif tokEqLit src tok t "truncate" then CK_FLOAT_TRUNC
+    elif tokEqLit src tok t "sin" then CK_SIN
+    elif tokEqLit src tok t "cos" then CK_COS
+    elif tokEqLit src tok t "exp" then CK_EXP
+    elif tokEqLit src tok t "log" then CK_LOG
+    elif tokEqLit src tok t "sqrt" then CK_SQRT
     else -1
 
 let getFnTypeTag (fi: int) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
@@ -3383,7 +3388,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         elif castKind = CK_MIN || castKind = CK_MAX || castKind = CK_CLAMP then
                             let a0Ty = if argCnt >= 1 then ast.[ex.[argStart] * 8 + 6] else TY_INT
                             ty <- a0Ty
-                        elif castKind = CK_FLOAT_CONV || castKind = CK_FLOAT_FLOOR || castKind = CK_FLOAT_CEIL || castKind = CK_FLOAT_ROUND || castKind = CK_FLOAT_TRUNC then
+                        elif castKind = CK_FLOAT_CONV || castKind = CK_FLOAT_FLOOR || castKind = CK_FLOAT_CEIL || castKind = CK_FLOAT_ROUND || castKind = CK_FLOAT_TRUNC ||
+                             castKind = CK_SIN || castKind = CK_COS || castKind = CK_EXP || castKind = CK_LOG || castKind = CK_SQRT then
                             ty <- TY_FLOAT
                         elif castKind = CK_CAST_CHAR then ty <- TY_CHAR
                         elif castKind = CK_IGNORE then ty <- TY_UNIT
