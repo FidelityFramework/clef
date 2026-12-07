@@ -403,6 +403,9 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: int array) (phgCts: in
         outStats.[21] <- phgHdr.[PHG_DP_LOOP_SIMD4]
         outStats.[22] <- phgHdr.[PHG_DP_LOOP_SCALAR]
         outStats.[23] <- 1
+    if outStats.Length >= 26 then
+        outStats.[24] <- phgHdr.[PHG_T3_CACHE_HITS]
+        outStats.[25] <- phgHdr.[PHG_THM_CNT]
 
 // -------------------------------------------------------------------------
 // 3b. Zero-Allocation Context Token Quoting & Fuzzy "Did You Mean?" Search
@@ -701,6 +704,10 @@ let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int a
             bufEmitStr buf pos " simd4, "
             bufEmitInt buf pos outStats.[22]
             bufEmitStr buf pos " scalar"
+    if outStats.Length >= 26 && (outStats.[24] > 0 || outStats.[25] > 0) then
+        bufEmitStr buf pos " | cache: "
+        bufEmitInt buf pos outStats.[24]
+        bufEmitStr buf pos " hits"
 
 /// Render collected diagnostics in human-readable CLI format (file:line:col + source line + caret + hint) to stderr.
 let diagRenderCli (src: int array) (sym: int array) (st: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (outStats: int array) (showAnalysis: bool) (useColor: bool) : unit =

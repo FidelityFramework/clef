@@ -315,6 +315,10 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             if ast.[o + 3] >= 0 then
                 checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+        elif k = NK_CHECK then
+            checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
+            if ast.[o + 3] >= 0 then
+                checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
         elif k = NK_WHILE then
             checkAccessAndLinearExpr ast.[o + 1] true src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.[o + 2] true src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
@@ -879,8 +883,10 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: int array) 
             let bCnt = ast.[o + 2]
             let mutable bi = 0
             while bi < bCnt do
-                let subMode = if bi = bCnt - 1 && tailRet >= 0 then ctxMode else 0
-                octScanExpr ex.[bStart + bi] subMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                let sn = ex.[bStart + bi]
+                let isChkRet = sn >= 0 && ast.[sn * 8] = NK_CHECK && ast.[sn * 8 + 3] >= 0
+                let subMode = if (bi = bCnt - 1 || isChkRet) && tailRet >= 0 then ctxMode else 0
+                octScanExpr sn subMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
                 bi <- bi + 1
             scTopArr.[0] <- savedTop
         elif k = NK_IF then
@@ -895,6 +901,15 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: int array) 
             if ast.[o + 3] >= 0 then
                 octScanExpr ast.[o + 3] brMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
                 scTopArr.[0] <- st1
+        elif k = NK_CHECK then
+            octScanExpr ast.[o + 2] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+            if ast.[o + 3] >= 0 then
+                let brMode = if tailRet >= 0 then ctxMode else 0
+                let st1 = scTopArr.[0]
+                octScanExpr ast.[o + 3] brMode src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
+                scTopArr.[0] <- st1
+            elif tailRet >= 0 then
+                eligible.[tailRet] <- 0
         elif k = NK_WHILE then
             if tailRet >= 0 then eligible.[tailRet] <- 0
             octScanExpr ast.[o + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible eSrc eDst rwNode rwSlot rwId meta scHash scArr scVK scVS scTopArr (depth + 1)
@@ -1162,6 +1177,10 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: int array) (ex: int array) (
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             if ast.[o + 3] >= 0 then
                 reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        elif k = NK_CHECK then
+            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            if ast.[o + 3] >= 0 then
+                reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
         elif k = NK_WHILE then
             reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
@@ -1313,6 +1332,9 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
         elif k = NK_IF then
             gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
+            || (ast.[o + 3] >= 0 && gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1))
+        elif k = NK_CHECK then
+            gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
             || (ast.[o + 3] >= 0 && gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1))
         elif k = NK_WHILE then
             gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
@@ -1963,6 +1985,9 @@ let rec anScanLoopBody (nid: int) (ast: int array) (ex: int array) (phgNodes: in
             anScanLoopBody ast.[o + 1] ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
+        elif k = NK_CHECK then
+            anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+            anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
         elif k = NK_WHILE then
             anScanLoopBody ast.[o + 1] ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
@@ -2067,7 +2092,7 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
     let accCnt : int array = Array.zeroCreate 1
     let linTbl : int array = Array.zeroCreate 384
     let linCnt : int array = Array.zeroCreate 1
-    let fEnv : int array = Array.zeroCreate (256 * FE_STRIDE)
+    let fEnv : int array = Array.zeroCreate CC_POOL_FENV_LEN
     let relEnv : int array = Array.zeroCreate REL_ENV_LEN
     let fMeta : int array = Array.zeroCreate FMETA_LEN
     let emptyP : int array = Array.zeroCreate 1
@@ -2132,6 +2157,14 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
             fMeta.[5] <- 0
             fMeta.[6] <- 0
             fMeta.[7] <- 0
+            fEnv.[FE_BMEQ_CNT_SLOT] <- 0
+            fEnv.[FE_FLD_CNT_SLOT] <- 0
+            fEnv.[FE_OVF_SLOT] <- 0
+            fEnv.[FE_FRESH_CNT_SLOT] <- 0
+            fEnv.[FE_IDX_CNT_SLOT] <- 0
+            fEnv.[FE_ARR_EG_CNT_SLOT] <- 0
+            relEnv.[NEQ_CNT_SLOT] <- 0
+            egReset relEnv
             if bodyN >= 0 && ast.[bodyN * 8] = NK_BLOCK then
                 let bStart = ast.[bodyN * 8 + 1]
                 let bCnt = ast.[bodyN * 8 + 2]

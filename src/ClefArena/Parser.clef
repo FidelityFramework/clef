@@ -93,26 +93,107 @@ let expectTypeGt (tok: int array) (st: int array) : unit =
         let _ = expect tok st TK_GT
         ()
 
+/// Skip balanced tokens inside a refined function type's `require`/`ensure` predicate until top-level `->` or `)`.
+let skipRefinedPredTokens (tok: int array) (st: int array) : unit =
+    let mutable pDepth = 0
+    let mutable keep = true
+    while keep && curKind tok st <> TK_EOF do
+        let k = curKind tok st
+        if k = TK_LPAREN || k = TK_LBRACK || k = TK_LBRACE then
+            pDepth <- pDepth + 1
+            let _ = advance tok st
+            ()
+        elif k = TK_RPAREN || k = TK_RBRACK || k = TK_RBRACE then
+            if pDepth = 0 then
+                keep <- false
+            else
+                pDepth <- pDepth - 1
+                let _ = advance tok st
+                ()
+        elif pDepth = 0 && (k = TK_RARROW || k = TK_COMMA) then
+            keep <- false
+        else
+            let _ = advance tok st
+            ()
+
 // mode = 1 : tuple type `T1 * T2 * ...`
 // mode = 2 : atom + postfix (`array`, `[]`, `option`)
 let rec parseTypeRec (mode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
     if mode = 0 then
-        let first = parseTypeRec 1 src tok ast ex stk st
-        if curKind tok st = TK_RARROW then
+        let mutable isNamedFn = curKind tok st = TK_IDENT && tokKind tok (curTok st + 1) = TK_COLON
+        if isNamedFn then
+            let pName0 = advance tok st
+            let _ = advance tok st // ':'
+            let first = parseTypeRec 1 src tok ast ex stk st
             let baseTop = st.[ST_STK_TOP]
             pushStk stk st first
+            let mutable pName1 = -1
+            let mutable reqTokPos = -1
+            let mutable ensTokPos = -1
+            let mutable ensRetTok = -1
             while curKind tok st = TK_RARROW do
                 let _ = advance tok st
-                let nextT = parseTypeRec 1 src tok ast ex stk st
-                pushStk stk st nextT
+                if curKind tok st = TK_REQUIRE then
+                    let _ = advance tok st
+                    reqTokPos <- curTok st
+                    skipRefinedPredTokens tok st
+                elif curKind tok st = TK_ENSURE then
+                    let _ = advance tok st
+                    if curKind tok st = TK_LPAREN && tokKind tok (curTok st + 1) = TK_FUN then
+                        let _ = advance tok st // '('
+                        let _ = advance tok st // 'fun'
+                        ensRetTok <- advance tok st
+                        let _ = expect tok st TK_RARROW
+                        ensTokPos <- curTok st
+                        skipRefinedPredTokens tok st
+                        let _ = expect tok st TK_RPAREN
+                        ()
+                    elif curKind tok st = TK_FUN then
+                        let _ = advance tok st // 'fun'
+                        ensRetTok <- advance tok st
+                        let _ = expect tok st TK_RARROW
+                        ensTokPos <- curTok st
+                        skipRefinedPredTokens tok st
+                    else
+                        ensTokPos <- curTok st
+                        skipRefinedPredTokens tok st
+                elif curKind tok st = TK_IDENT && tokKind tok (curTok st + 1) = TK_COLON then
+                    pName1 <- advance tok st
+                    let _ = advance tok st // ':'
+                    let nextT = parseTypeRec 1 src tok ast ex stk st
+                    pushStk stk st nextT
+                else
+                    let nextT = parseTypeRec 1 src tok ast ex stk st
+                    pushStk stk st nextT
             let tot = st.[ST_STK_TOP] - baseTop
             let retNode = stk.[baseTop + tot - 1]
             st.[ST_STK_TOP] <- baseTop + tot - 1
             let pCnt = tot - 1
             let pStart = flushStkToEx stk ex st baseTop
-            allocAst ast st NK_TY_FN pStart pCnt retNode 0 0
+            let baseFn = allocAst ast st NK_TY_FN pStart pCnt retNode 0 0
+            if reqTokPos >= 0 || ensTokPos >= 0 then
+                let rfn = allocAst ast st NK_TY_RFN baseFn pName0 reqTokPos ensTokPos ensRetTok
+                ast.[rfn * 8 + 7] <- pName1
+                rfn
+            else
+                baseFn
         else
-            first
+            let first = parseTypeRec 1 src tok ast ex stk st
+            if curKind tok st = TK_RARROW then
+                let baseTop = st.[ST_STK_TOP]
+                pushStk stk st first
+                while curKind tok st = TK_RARROW do
+                    let _ = advance tok st
+                    let nextT = parseTypeRec 1 src tok ast ex stk st
+                    pushStk stk st nextT
+                let tot = st.[ST_STK_TOP] - baseTop
+                let retNode = stk.[baseTop + tot - 1]
+                st.[ST_STK_TOP] <- baseTop + tot - 1
+                let pCnt = tot - 1
+                let pStart = flushStkToEx stk ex st baseTop
+                allocAst ast st NK_TY_FN pStart pCnt retNode 0 0
+            else
+                first
     elif mode = 1 then
         let first = parseTypeRec 2 src tok ast ex stk st
         if curKind tok st = TK_STAR then
@@ -1462,6 +1543,33 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                     let d = allocAst ast st dKind nameTok pStart pCnt retTyNode bodyExpr
                     ast.[d * 8 + 7] <- flags
                     pushStk stk st d
+                    if declKw = TK_PROVE && isRec <> 0 then
+                        while curKind tok st = TK_IDENT && tokEqLit src tok (curTok st) "and" && curIsLineStart tok st && curCol tok st = dCol do
+                            let _ = advance tok st
+                            let sNameTok = advance tok st
+                            if curKind tok st = TK_LT then
+                                let _ = advance tok st
+                                while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                                    let _ = advance tok st
+                                    ()
+                                let _ = expect tok st TK_GT
+                                ()
+                            let spBase = st.[ST_STK_TOP]
+                            while curKind tok st = TK_LPAREN || curKind tok st = TK_IDENT do
+                                let spNode = parseParam src tok ast ex stk st
+                                pushStk stk st spNode
+                            let spCnt = st.[ST_STK_TOP] - spBase
+                            let spStart = flushStkToEx stk ex st spBase
+                            let mutable sRetTyNode = -1
+                            if curKind tok st = TK_COLON then
+                                let _ = advance tok st
+                                sRetTyNode <- parseType src tok ast ex stk st
+                            let _ = expect tok st TK_EQ
+                            let sBodyExpr = parseRec 0 (dCol + 1) 0 src tok ast ex stk st
+                            ast.[d * 8 + 7] <- ast.[d * 8 + 7] ||| 128
+                            let sd = allocAst ast st NK_DECL_PROVE sNameTok spStart spCnt sRetTyNode sBodyExpr
+                            ast.[sd * 8 + 7] <- 32 ||| 64 ||| 128 ||| 256
+                            pushStk stk st sd
                 elif curKind tok st = TK_LET then
                     let letCol = curCol tok st
                     let _ = advance tok st
@@ -1523,7 +1631,27 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
     st.[ST_DECL_CNT] <- dCnt
     dStart
 
+/// Post-pass: parse deferred predicate token positions stored in `NK_TY_RFN` nodes into full AST predicate expressions.
+let resolveRefinedTypePreds (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : unit =
+    let origCnt = st.[ST_AST_CNT]
+    let savedPos = st.[ST_POS]
+    let mutable ni = 0
+    while ni < origCnt do
+        let o = ni * 8
+        if ast.[o] = NK_TY_RFN then
+            let reqPos = ast.[o + 3]
+            let ensPos = ast.[o + 4]
+            if reqPos >= 0 then
+                st.[ST_POS] <- reqPos
+                ast.[o + 3] <- parseRec 2 0 1 src tok ast ex stk st
+            if ensPos >= 0 then
+                st.[ST_POS] <- ensPos
+                ast.[o + 4] <- parseRec 2 0 1 src tok ast ex stk st
+        ni <- ni + 1
+    st.[ST_POS] <- savedPos
+
 let parseFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : unit =
     let dStart = parseDeclList 0 false src tok ast ex stk st
+    resolveRefinedTypePreds src tok ast ex stk st
     st.[ST_DECL_START] <- dStart
 
