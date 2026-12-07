@@ -22,6 +22,7 @@ let pkHashStep (h0: int) (b: int) : int =
     (h0 ^^^ (b &&& 255)) * 1099511628211
 
 let pkHashSlice (src: int array) (off: int) (len: int) : int =
+    ensure fun r -> r <> 0
     let mutable h = -3750763034362895579
     let mutable i = 0
     while i < len do
@@ -30,6 +31,7 @@ let pkHashSlice (src: int array) (off: int) (len: int) : int =
     if h = 0 then 1 else h
 
 let pkHashAppendLit (baseH: int) (lit: string) : int =
+    ensure fun r -> r <> 0
     let mutable h = baseH
     let mutable i = 0
     while i < lit.Length do
@@ -38,6 +40,7 @@ let pkHashAppendLit (baseH: int) (lit: string) : int =
     if h = 0 then 1 else h
 
 let pkHashAppendSlice (baseH: int) (src: int array) (off: int) (len: int) : int =
+    ensure fun r -> r <> 0
     let mutable h = pkHashStep baseH 46 // '.'
     let mutable i = 0
     while i < len do
@@ -47,6 +50,7 @@ let pkHashAppendSlice (baseH: int) (src: int array) (off: int) (len: int) : int 
 
 /// Canonical FNV-1a key hash for a variable, field, or `.Length` with formal-to-actual substitution.
 let rec pkKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    require (subCnt >= 0 && depth >= 0)
     if nid < 0 || depth > 12 then 0
     else
         let o = nid * 8
@@ -100,6 +104,12 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
 
 let [<Literal>] PK_SAFE_LIM = 1000000000
 let [<Literal>] PK_SAFE_SUM = 1000000000000000
+let [<Literal>] PK_FM_MAX_COEFF = 1000000
+
+// Phase 1.5 R3: Solver Arithmetic Envelope Theorem (zero runtime MLIR ops)
+// Guarantees Fourier-Motzkin coefficient scaling (`FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM`)
+// and two-term interval sums (`PK_SAFE_SUM + PK_SAFE_SUM`) never wrap 64-bit signed arithmetic.
+prove (PK_SAFE_LIM > 0 && PK_FM_MAX_COEFF > 0 && PK_FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM && PK_SAFE_SUM + PK_SAFE_SUM = 2000000000000000)
 
 let pkAbs (x: int) : int = if x < 0 then 0 - x else x
 
@@ -170,6 +180,7 @@ let pkBodyExprNode (bodyN: int) (ast: int array) (ex: int array) : int =
 /// expanding immutable `let` / `prove let` definitions `(defHash, defNode, defCnt)` and
 /// unfolding pure user functions up to `fuel` steps (T3b/T4a Product-PHG reduction).
 let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) (vHash: int array) (vCoeff: int array) (meta: int array) (fuel: int) (depth: int) : unit =
+    require (subCnt >= 0 && defCnt >= 0 && fuel >= 0 && depth >= 0)
     if nid < 0 || depth > 24 || meta.[0] = 0 || pkAbs scale > PK_SAFE_LIM then
         meta.[0] <- 0
     elif scale = 0 then

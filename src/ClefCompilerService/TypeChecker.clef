@@ -1417,10 +1417,32 @@ let tcBodyHasDecreases (bodyN: int) (ast: int array) (ex: int array) : bool =
         hit
     else false
 
+/// Guard against `CK_USER = 0` sentinel collision on un-typechecked `NK_CALL` AST slots (`Phase 1.5 R5`).
+prove (TY_UNKNOWN = 0 && TY_INT > TY_UNKNOWN && CK_USER = 0)
+let tcCallIsResolved (nid: int) (ast: int array) : bool =
+    nid >= 0 && ast.[nid * 8] = NK_CALL && ast.[nid * 8 + 6] <> TY_UNKNOWN
+
+/// Resolve the owning implementing module ID for signature instance `sigIdx` (`Phase 1.5 R4` contracted helper).
+let tcFindSigOwnerMod (sigIdx: int) (sym: int array) (st: int array) : int =
+    require (sigIdx >= 0)
+    ensure fun r -> r >= -1
+    let mutable ownerMod = -1
+    let mutable om = 0
+    let mCnt = st.[ST_MOD_CNT]
+    while om < mCnt && ownerMod < 0 do
+        let mo2 = SYM_MOD_BASE + om * 6
+        if sym.[mo2 + 2] <> 0 && sym.[mo2 + 3] = sigIdx then
+            ownerMod <- om
+        om <- om + 1
+    if ownerMod >= 0 then ownerMod else -1
+
 /// Bounded AST impurity scanner (`erasable-contracts.md` §3.1 `CCS8480`): rejects calling runtime
 /// user helpers that mutate state, loop, perform Console/Array.blit I/O, or invoke extern FFI inside contracts.
+/// Fail-closed lattice top `⊤`: exceeding `depth > 12` or `budget.[0] <= 0` conservatively returns `true` (impure).
 let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) (budget: int array) : bool =
-    if nid < 0 || depth > 12 || budget.[0] <= 0 then false
+    require (depth >= 0)
+    if nid < 0 then false
+    elif depth > 12 || budget.[0] <= 0 then true
     else
         budget.[0] <- budget.[0] - 1
         let o = nid * 8
@@ -1432,7 +1454,9 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
         elif k = NK_BINOP then
             tcExprIsImpure ast.[o + 2] rootFi src tok ast ex sym st (depth + 1) budget ||
             tcExprIsImpure ast.[o + 3] rootFi src tok ast ex sym st (depth + 1) budget
-        elif k = NK_UNARY || k = NK_LENGTH || k = NK_FIELD then
+        elif k = NK_UNARY then
+            tcExprIsImpure ast.[o + 2] rootFi src tok ast ex sym st (depth + 1) budget
+        elif k = NK_LENGTH || k = NK_FIELD then
             tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget
         elif k = NK_INDEX then
             tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget ||
@@ -1489,11 +1513,12 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
                 bad
         elif k = NK_CALL then
             let ck = ast.[o + 4]
+            let isRes = tcCallIsResolved nid ast
             let calleeN = ast.[o + 1]
             let argStart = ast.[o + 2]
             let argCnt = ast.[o + 3]
             let mutable bad = false
-            if ck = CK_ARR_BLIT || ck = CK_CON_WRITELN || ck = CK_CON_WRITE || ck = CK_CON_EWRITELN || ck = CK_CON_EWRITE || ck = CK_FN_INDIRECT then
+            if isRes && (ck = CK_ARR_BLIT || ck = CK_CON_WRITELN || ck = CK_CON_WRITE || ck = CK_CON_EWRITELN || ck = CK_CON_EWRITE || ck = CK_FN_INDIRECT) then
                 bad <- true
             elif calleeN >= 0 then
                 let calK = ast.[calleeN * 8]
@@ -1547,7 +1572,7 @@ let tcFnIsImpure (fi: int) (src: int array) (tok: int array) (ast: int array) (e
             if dn < 0 then false
             else
                 let budget : int array = Array.zeroCreate 1
-                budget.[0] <- 256
+                budget.[0] <- 512
                 tcExprIsImpure ast.[dn * 8 + 5] fi src tok ast ex sym st 0 budget
 
 let classifyCastName (src: int array) (tok: int array) (t: int) : int =
@@ -4013,13 +4038,7 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
             if (ek = 1 || ek = 4) && ctBlk >= 0 then
                 let eo2 = SYM_SIG_ELEM_BASE + sei2 * 4
                 let sigIdx2 = sym.[eo2]
-                let mutable ownerMod = -1
-                let mutable om = 0
-                while om < st.[ST_MOD_CNT] && ownerMod < 0 do
-                    let mo2 = SYM_MOD_BASE + om * 6
-                    if sym.[mo2 + 2] <> 0 && sym.[mo2 + 3] = sigIdx2 then
-                        ownerMod <- om
-                    om <- om + 1
+                let ownerMod = if sigIdx2 >= 0 then tcFindSigOwnerMod sigIdx2 sym st else -1
                 let implFi2 =
                     if ownerMod >= 0 then findFnInMod src sym st ownerMod sym.[eo2 + 2] sym.[eo2 + 3]
                     else -1
