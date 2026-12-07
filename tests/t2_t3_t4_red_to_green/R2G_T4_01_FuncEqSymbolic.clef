@@ -3,11 +3,13 @@ type IntTree =
     | Node of IntTree * IntTree
 
 let rec sumTreeSpec (t: IntTree) : int =
+    decreases t
     match t with
     | Leaf x -> x
     | Node (l, r) -> sumTreeSpec l + sumTreeSpec r
 
 let rec sumTreeAcc (t: IntTree) (acc: int) : int =
+    decreases t
     match t with
     | Leaf x -> acc + x
     | Node (l, r) -> sumTreeAcc r (sumTreeAcc l acc)

@@ -86,6 +86,10 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
                 else h1
             if baseH = 0 then 0
             else pkHashAppendSlice baseH src (tokStart tok q2) (tokLen tok q2)
+        elif k = NK_CALL && ast.[o + 4] = CK_CONTRACT_OLD && ast.[o + 5] >= 0 then
+            let ih = pkKeyHash ast.[o + 5] src tok ast subParamH subArgNode subCnt (depth + 1)
+            if ih = 0 then 0
+            else pkHashAppendLit ih "#old"
         else 0
 
 // Linear normal form accumulator:
@@ -217,6 +221,10 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
                         meta.[0] <- 0
             else
                 meta.[0] <- 0
+        elif k = NK_CALL && ast.[o + 4] = CK_CONTRACT_OLD && ast.[o + 5] >= 0 then
+            let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+            if kh <> 0 then pkAddTerm vHash vCoeff meta kh scale
+            else meta.[0] <- 0
         elif k = NK_CALL && ast.[o + 4] = CK_USER && fuel > 0 then
             // Capture-avoiding fuel-bounded linear function unfolding:
             // First reduce callee body in a CLOSED environment (subCnt=0, defCnt=0) to exact linear form
@@ -307,7 +315,25 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: int array) 
                     if defHash.[di] = vh then foundDef <- di
                     di <- di - 1
                 if foundDef >= 0 then
-                    pkAccumLinear defNode.[foundDef] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef vHash vCoeff meta fuel (depth + 1)
+                    let dVH : int array = Array.zeroCreate PK_MAX_TERMS
+                    let dVC : int array = Array.zeroCreate PK_MAX_TERMS
+                    let dMeta : int array = Array.zeroCreate 4
+                    dMeta.[0] <- 1
+                    dMeta.[1] <- 0
+                    dMeta.[2] <- 0
+                    pkAccumLinear defNode.[foundDef] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dVH dVC dMeta fuel (depth + 1)
+                    if dMeta.[0] <> 0 then
+                        let nSum = meta.[1] + dMeta.[1]
+                        if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
+                        else
+                            meta.[1] <- nSum
+                            let mutable ti = 0
+                            while ti < dMeta.[2] && meta.[0] <> 0 do
+                                pkAddTerm vHash vCoeff meta dVH.[ti] dVC.[ti]
+                                ti <- ti + 1
+                    else
+                        // Opaque/recursive/branching `let` binding (e.g. `let s = sumTo (n - 1)`): retain `vh` as a constrained linear variable!
+                        pkAddTerm vHash vCoeff meta vh scale
                 else
                     let ci = findConst src sym st ns nl
                     if ci >= 0 && ast.[o + 4] <> 2 then

@@ -107,7 +107,7 @@ prove badTrail (xs: IntList) =
     | Cons (h, t) -> ()
 let main () : int = 0
 "@ },
-    @{ Id='B04_ImpureFnNotUnfolded'; Expect='CCS8483'; Code=@"
+    @{ Id='B04_ImpureFnNotUnfolded'; Expect='CCS8480'; Code=@"
 let impureBump (arr: int array) : int =
     arr.[0] <- arr.[0] + 1
     arr.[0]
@@ -120,6 +120,7 @@ let main () : int = 0
     @{ Id='B05_MissingInductionHyp'; Expect='CCS8483'; Code=@"
 type IntList = | Nil | Cons of int * IntList
 let rec append (xs: IntList) (ys: IntList) : IntList =
+    decreases xs
     match xs with
     | Nil -> ys
     | Cons (h, t) -> Cons (h, append t ys)
@@ -501,6 +502,7 @@ let main () : int = 0
     @{ Id='D09_ProofEqualsFalseChainNoIH'; Expect='CCS8488'; Code=@"
 type IntList = | Nil | Cons of int * IntList
 let rec append (xs: IntList) (ys: IntList) : IntList =
+    decreases xs
     match xs with
     | Nil -> ys
     | Cons (h, t) -> Cons (h, append t ys)

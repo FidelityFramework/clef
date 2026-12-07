@@ -7,6 +7,7 @@ type EvalDeriv =
     | DAdd of EvalDeriv * EvalDeriv * int * int
 
 let rec validDeriv (d: EvalDeriv) (e: Expr) (v: int) : bool =
+    decreases d
     match d with
     | DLit n ->
         match e with

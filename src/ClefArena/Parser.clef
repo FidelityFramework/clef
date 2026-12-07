@@ -916,6 +916,23 @@ let isContextualSignature (src: int array) (tok: int array) (st: int array) : bo
     else
         false
 
+/// Parse zero or more indented trailing `require` / `ensure` clauses after a `val` or `prove` declaration (`erasable-contracts.md` §2.2).
+let parseTrailingContracts (baseCol: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
+    let cBase = st.[ST_STK_TOP]
+    let mutable keep = true
+    while keep && curKind tok st <> TK_EOF do
+        let k = curKind tok st
+        if (k = TK_REQUIRE || k = TK_ENSURE) && curIsLineStart tok st && curCol tok st > baseCol then
+            let cn = parseRec 1 (baseCol + 1) 0 src tok ast ex stk st
+            pushStk stk st cn
+        else
+            keep <- false
+    let cCnt = st.[ST_STK_TOP] - cBase
+    if cCnt = 0 then -1
+    else
+        let cStart = flushStkToEx stk ex st cBase
+        allocAst ast st NK_BLOCK cStart cCnt 0 0 0
+
 let parseSigBlock (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
     let sigCol = curCol tok st
     let _ = advance tok st
@@ -943,18 +960,31 @@ let parseSigBlock (src: int array) (tok: int array) (ast: int array) (ex: int ar
         if not hasBegin && curIsLineStart tok st && curCol tok st <= sigCol && k = TK_MODULE then
             keepSig <- false
         elif k = TK_VAL then
+            let valCol = curCol tok st
             let _ = advance tok st
             if curKind tok st = TK_MUTABLE then
                 let _ = advance tok st
             let vTok = advance tok st
+            if curKind tok st = TK_LT then
+                let _ = advance tok st
+                while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                    let _ = advance tok st
+                let _ = expectTypeGt tok st
+                ()
+            let pBase = st.[ST_STK_TOP]
+            while (curKind tok st = TK_LPAREN || curKind tok st = TK_IDENT) && not (curIsLineStart tok st) do
+                let pNode = parseParam src tok ast ex stk st
+                pushStk stk st pNode
+            let pCnt = st.[ST_STK_TOP] - pBase
+            let pStart = if pCnt > 0 then flushStkToEx stk ex st pBase else 0
+            let mutable retTyNode = -1
             if curKind tok st = TK_COLON then
                 let _ = advance tok st
-                let _ = parseType src tok ast ex stk st
-                let el = allocAst ast st NK_SIG_ELEM 1 vTok 0 0 0
-                pushStk stk st el
-            else
-                let el = allocAst ast st NK_SIG_ELEM 1 vTok 0 0 0
-                pushStk stk st el
+                retTyNode <- parseType src tok ast ex stk st
+            let ctBlk = parseTrailingContracts valCol src tok ast ex stk st
+            let el = allocAst ast st NK_SIG_ELEM 1 vTok pStart pCnt ctBlk
+            ast.[el * 8 + 7] <- retTyNode
+            pushStk stk st el
         elif k = TK_TYPE then
             let tCol = curCol tok st
             let _ = advance tok st
@@ -988,6 +1018,25 @@ let parseSigBlock (src: int array) (tok: int array) (ast: int array) (ex: int ar
             if curKind tok st = TK_REC then
                 let _ = advance tok st
             let pTok = advance tok st
+            if curKind tok st = TK_LT then
+                let _ = advance tok st
+                while curKind tok st <> TK_GT && curKind tok st <> TK_EOF do
+                    let _ = advance tok st
+                let _ = expectTypeGt tok st
+                ()
+            let pBase = st.[ST_STK_TOP]
+            while (curKind tok st = TK_LPAREN || curKind tok st = TK_IDENT) && not (curIsLineStart tok st) do
+                let pNode = parseParam src tok ast ex stk st
+                pushStk stk st pNode
+            let pCnt = st.[ST_STK_TOP] - pBase
+            let pStart = if pCnt > 0 then flushStkToEx stk ex st pBase else 0
+            if curKind tok st = TK_COLON then
+                let _ = advance tok st
+                let _ = parseType src tok ast ex stk st
+                ()
+            if curKind tok st = TK_EQ then
+                let _ = advance tok st
+            let ctBlk = parseTrailingContracts pCol src tok ast ex stk st
             let mutable skipLaw = true
             while skipLaw && curKind tok st <> TK_EOF && curKind tok st <> TK_END do
                 let sk = curKind tok st
@@ -995,7 +1044,7 @@ let parseSigBlock (src: int array) (tok: int array) (ast: int array) (ex: int ar
                     skipLaw <- false
                 else
                     let _ = advance tok st
-            let el = allocAst ast st NK_SIG_ELEM 4 pTok 0 0 0
+            let el = allocAst ast st NK_SIG_ELEM 4 pTok pStart pCnt ctBlk
             pushStk stk st el
         elif k = TK_OPEN then
             let _ = advance tok st
@@ -1272,6 +1321,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                     let d = allocAst ast st NK_DECL_MEASURE nameTok mStart mCnt 0 0
                     pushStk stk st d
                 elif curKind tok st = TK_VAL && isExtern = 1 then
+                    let valCol = curCol tok st
                     let _ = advance tok st
                     let nameTok = advance tok st
                     if curKind tok st = TK_LT then
@@ -1282,7 +1332,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         let _ = expect tok st TK_GT
                         ()
                     let pBase = st.[ST_STK_TOP]
-                    while curKind tok st = TK_LPAREN || curKind tok st = TK_IDENT do
+                    while (curKind tok st = TK_LPAREN || curKind tok st = TK_IDENT) && not (curIsLineStart tok st) do
                         let pNode = parseParam src tok ast ex stk st
                         pushStk stk st pNode
                     let pCnt = st.[ST_STK_TOP] - pBase
@@ -1294,6 +1344,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                     if curKind tok st = TK_EQ then
                         let cp = st.[ST_POS]
                         recordParseErr (tokStart tok cp) (tokLen tok cp) DIAG_SYNTAX_EXTERN st
+                    let ctBlk = parseTrailingContracts valCol src tok ast ex stk st
                     let flags =
                         1
                         ||| (isEntry <<< 1)
@@ -1303,6 +1354,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                         ||| (if isJsExtern <> 0 && isJsTier0 <> 0 then FN_FLAG_JS_TIER0 else 0)
                         ||| (if isJsExtern <> 0 && pCnt = 0 then FN_FLAG_JS_GLOBAL else 0)
                     let d = allocAst ast st NK_DECL_FN nameTok pStart pCnt retTyNode cSymTok
+                    ast.[d * 8 + 6] <- if ctBlk >= 0 then ctBlk + 1 else 0
                     ast.[d * 8 + 7] <- flags
                     pushStk stk st d
                 elif curKind tok st = TK_PROVE && tokKind tok (curTok st + 1) = TK_LPAREN then

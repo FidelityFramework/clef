@@ -3,11 +3,13 @@ type IntList =
     | Cons of int * IntList
 
 let rec append (xs: IntList) (ys: IntList) : IntList =
+    decreases xs
     match xs with
     | Nil -> ys
     | Cons (h, t) -> Cons (h, append t ys)
 
 let rec rev (xs: IntList) : IntList =
+    decreases xs
     match xs with
     | Nil -> Nil
     | Cons (h, t) -> append (rev t) (Cons (h, Nil))

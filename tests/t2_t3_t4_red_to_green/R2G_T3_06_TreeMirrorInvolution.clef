@@ -3,6 +3,7 @@ type IntTree =
     | Node of IntTree * IntTree
 
 let rec mirror (t: IntTree) : IntTree =
+    decreases t
     match t with
     | Leaf x -> Leaf x
     | Node (l, r) -> Node (mirror r, mirror l)

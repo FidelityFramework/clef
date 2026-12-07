@@ -3,6 +3,7 @@ type MyList<'T> =
     | Cons of 'T * MyList<'T>
 
 let rec append (xs: MyList<'T>) (ys: MyList<'T>) : MyList<'T> =
+    decreases xs
     match xs with
     | Nil -> ys
     | Cons (head, tail) -> Cons (head, append tail ys)
