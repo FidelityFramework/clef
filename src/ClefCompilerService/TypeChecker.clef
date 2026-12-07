@@ -739,8 +739,10 @@ prove rocq_sem_iv_abs_sound (x: int) (la: int) (ha: int) =
             prove (0 <= 0 - x && 0 - x <= 0 - la)
         else
             prove (0 <= x && x <= ha)
-// Rocq: Semantics.NumericWidthInference.iv_bitand_mask_sound [DECIDABLE-MODEL]
-prove (for x in -4 .. 3 -> (for m in 0 .. 7 -> (0 <= (x &&& m)) && ((x &&& m) <= m)))
+// Rocq: Semantics.NumericWidthInference.iv_bitand_mask_sound [DIRECT]
+prove rocq_nwi_iv_bitand_mask_sound (x: int) (m: int) =
+    require (m >= 0)
+    ensure (0 <= (x &&& m) && (x &&& m) <= m)
 // Rocq: Semantics.NumericWidthInference.iv_refine_lt_sound [DIRECT]
 prove rocq_sem_iv_refine_lt_sound (x: int) (la: int) (ha: int) (c: int) =
     require (la <= x && x <= ha && x < c)

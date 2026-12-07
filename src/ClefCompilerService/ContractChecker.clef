@@ -288,7 +288,7 @@ let feAddEq (fEnv: int array) (fMeta: int array) (h: int) (baseH: int) (off: int
             fEnv.[o + FE_EQ_BASE] <- baseH
             fEnv.[o + FE_EQ_OFF] <- off
 
-let feAddRelLe (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) (delta: int) : unit =
+let feAddRelLeTag (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) (delta: int) (tag: int) : unit =
     if lhsH <> 0 && rhsH <> 0 && lhsH <> rhsH then
         let cnt = fMeta.[1]
         let mutable i = 0
@@ -297,6 +297,7 @@ let feAddRelLe (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) (d
             let o = i * REL_STRIDE
             if relEnv.[o + 3] <> 0 && relEnv.[o] = lhsH && relEnv.[o + 1] = rhsH then
                 if delta < relEnv.[o + 2] then relEnv.[o + 2] <- delta
+                if tag = 2 then relEnv.[o + 3] <- 2
                 updated <- true
             i <- i + 1
         if not updated && (cnt + 1) * REL_STRIDE <= REL_SUB_BASE then
@@ -304,8 +305,11 @@ let feAddRelLe (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) (d
             relEnv.[o] <- lhsH
             relEnv.[o + 1] <- rhsH
             relEnv.[o + 2] <- delta
-            relEnv.[o + 3] <- 1
+            relEnv.[o + 3] <- tag
             fMeta.[1] <- cnt + 1
+
+let feAddRelLe (relEnv: int array) (fMeta: int array) (lhsH: int) (rhsH: int) (delta: int) : unit =
+    feAddRelLeTag relEnv fMeta lhsH rhsH delta 1
 
 let feAddDef (fEnv: int array) (fMeta: int array) (h: int) (exprN: int) : unit =
     if h <> 0 && exprN >= 0 then
@@ -500,7 +504,7 @@ let feDropVar (fEnv: int array) (relEnv: int array) (fMeta: int array) (h: int) 
         let mutable i = 0
         while i < rCnt do
             let o = i * REL_STRIDE
-            if relEnv.[o] = h || relEnv.[o + 1] = h then
+            if relEnv.[o + 3] <> 0 && (relEnv.[o + 3] = 2 || relEnv.[o] = h || relEnv.[o + 1] = h) then
                 relEnv.[o + 3] <- 0
             i <- i + 1
         let sCnt = fMeta.[3]
@@ -1630,7 +1634,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                         let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
                         let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
                         if sL <> 0 && sR <> 0 then
-                            feAddRelLe relEnv fMeta sL sR (if op = TK_LT then -1 else 0)
+                            feAddRelLeTag relEnv fMeta sL sR (if op = TK_LT then -1 else 0) 2
                     if (op = TK_LE || op = TK_LT) && rB.[2] <> 0 then
                         let dBound = if op = TK_LT then rB.[3] - 1 else rB.[3]
                         if lN >= 0 && ast.[lN * 8] = NK_CALL && ast.[lN * 8 + 4] = CK_ABS && ast.[lN * 8 + 3] >= 1 then
@@ -1656,18 +1660,34 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                         if lh <> 0 && rB.[0] <> 0 then feAddLo fEnv fMeta lh (rB.[1] - lB.[6])
                         if rh <> 0 && lB.[2] <> 0 then feAddHi fEnv fMeta rh (lB.[3] - rB.[6])
                         if lh <> 0 && rh <> 0 then feAddRelLe relEnv fMeta rh lh (lB.[6] - rB.[6])
+                        elif not lConst && not rConst then
+                            let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
+                            let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
+                            if sL <> 0 && sR <> 0 then feAddRelLeTag relEnv fMeta sR sL 0 2
                     elif op = TK_GT then
                         if lh <> 0 && rB.[0] <> 0 then feAddLo fEnv fMeta lh (rB.[1] + 1 - lB.[6])
                         if rh <> 0 && lB.[2] <> 0 then feAddHi fEnv fMeta rh (lB.[3] - 1 - rB.[6])
                         if lh <> 0 && rh <> 0 then feAddRelLe relEnv fMeta rh lh (lB.[6] - rB.[6] - 1)
+                        elif not lConst && not rConst then
+                            let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
+                            let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
+                            if sL <> 0 && sR <> 0 then feAddRelLeTag relEnv fMeta sR sL (-1) 2
                     elif op = TK_LE then
                         if lh <> 0 && rB.[2] <> 0 then feAddHi fEnv fMeta lh (rB.[3] - lB.[6])
                         if rh <> 0 && lB.[0] <> 0 then feAddLo fEnv fMeta rh (lB.[1] - rB.[6])
                         if lh <> 0 && rh <> 0 then feAddRelLe relEnv fMeta lh rh (rB.[6] - lB.[6])
+                        elif not lConst && not rConst then
+                            let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
+                            let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
+                            if sL <> 0 && sR <> 0 then feAddRelLeTag relEnv fMeta sL sR 0 2
                     elif op = TK_LT then
                         if lh <> 0 && rB.[2] <> 0 then feAddHi fEnv fMeta lh (rB.[3] - 1 - lB.[6])
                         if rh <> 0 && lB.[0] <> 0 then feAddLo fEnv fMeta rh (lB.[1] + 1 - rB.[6])
                         if lh <> 0 && rh <> 0 then feAddRelLe relEnv fMeta lh rh (rB.[6] - lB.[6] - 1)
+                        elif not lConst && not rConst then
+                            let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
+                            let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
+                            if sL <> 0 && sR <> 0 then feAddRelLeTag relEnv fMeta sL sR (-1) 2
                     elif op = TK_EQ then
                         // Record exact divisibility facts: `n % k = 0` (k > 0) -> `pkHashDivKey h k = 0` tagged with base `vh`!
                         if rConst && rB.[1] = 0 && lN >= 0 && ast.[lN * 8] = NK_BINOP && ast.[lN * 8 + 1] = TK_MOD then
@@ -1714,6 +1734,9 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                         if lh = 0 || rh = 0 then
                             let sL = ccSymKeyHash lN src tok ast ex subParamH subArgNode subCnt 0
                             let sR = ccSymKeyHash rN src tok ast ex subParamH subArgNode subCnt 0
+                            if not lConst && not rConst && sL <> 0 && sR <> 0 then
+                                feAddRelLeTag relEnv fMeta sL sR 0 2
+                                feAddRelLeTag relEnv fMeta sR sL 0 2
                             if sL <> 0 && rConst && rB.[1] = 0 && feHasNeq relEnv sL 0 0 then
                                 relEnv.[EG_CONTRADICTION] <- 1
                             elif sR <> 0 && lConst && lB.[1] = 0 && feHasNeq relEnv sR 0 0 then
@@ -1723,6 +1746,15 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: int array) 
                     elif op = TK_NEQ then
                         if lh <> 0 && rConst && rB.[1] = 0 && lB.[6] = 0 then feAddNeq0 fEnv fMeta lh
                         if rh <> 0 && lConst && lB.[1] = 0 && rB.[6] = 0 then feAddNeq0 fEnv fMeta rh
+                        // Sound integer interval boundary tightening: `x <= k && x <> k => x <= k - 1`, `x >= k && x <> k => x >= k + 1`
+                        if lh <> 0 && rConst && lB.[6] = 0 then
+                            let kv = rB.[1]
+                            if lB.[0] <> 0 && lB.[1] = kv then feAddLo fEnv fMeta lh (kv + 1)
+                            if lB.[2] <> 0 && lB.[3] = kv then feAddHi fEnv fMeta lh (kv - 1)
+                        if rh <> 0 && lConst && rB.[6] = 0 then
+                            let kv = lB.[1]
+                            if rB.[0] <> 0 && rB.[1] = kv then feAddLo fEnv fMeta rh (kv + 1)
+                            if rB.[2] <> 0 && rB.[3] = kv then feAddHi fEnv fMeta rh (kv - 1)
                         if lh <> 0 && rConst && pkAbs (rB.[1] - lB.[6]) <= PK_SAFE_SUM then
                             feAddNeq relEnv lh 0 (rB.[1] - lB.[6])
                         if rh <> 0 && lConst && pkAbs (lB.[1] - rB.[6]) <= PK_SAFE_SUM then
@@ -1813,8 +1845,12 @@ let ccCheckLeHelper (xN: int) (yN: int) (strict: bool) (src: int array) (tok: in
     elif xB.[5] <> 0 && yB.[5] <> 0 && feCheckRelLe relEnv fMeta xB.[5] yB.[5] (yB.[6] - xB.[6] + delta) then
         true
     else
-        let op = if strict then TK_LT else TK_LE
-        ccCheckLiaEntails xN yN op src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt = CC_PROVED
+        let sX = ccSymKeyHash xN src tok ast ex subParamH subArgNode subCnt 0
+        let sY = ccSymKeyHash yN src tok ast ex subParamH subArgNode subCnt 0
+        if sX <> 0 && sY <> 0 && feCheckRelLe relEnv fMeta sX sY delta then true
+        else
+            let op = if strict then TK_LT else TK_LE
+            ccCheckLiaEntails xN yN op src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt = CC_PROVED
 
 let ccCheckGe0Helper (xN: int) (strict: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     let xB : int array = Array.zeroCreate 8
@@ -1846,7 +1882,8 @@ let ccExprSame (aN: int) (bN: int) (src: int array) (tok: int array) (ast: int a
         ha <> 0 && ha = hb
 
 let rec ccAllDivisorsNonZero (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
-    if nid < 0 || depth > 24 then true
+    if nid < 0 then true
+    elif depth > 24 then false
     else
         let o = nid * 8
         let k = ast.[o]
@@ -1870,6 +1907,22 @@ let rec ccAllDivisorsNonZero (nid: int) (src: int array) (tok: int array) (ast: 
         elif k = NK_INDEX then
             ccAllDivisorsNonZero ast.[o + 1] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
             && ccAllDivisorsNonZero ast.[o + 2] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+        elif k = NK_FIELD then
+            ccAllDivisorsNonZero ast.[o + 1] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+        elif k = NK_IF then
+            ccAllDivisorsNonZero ast.[o + 1] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+            && ccAllDivisorsNonZero ast.[o + 2] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)
+            && (ast.[o + 3] < 0 || ccAllDivisorsNonZero ast.[o + 3] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1))
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable ok = true
+            let mutable bi = 0
+            while bi < bCnt && ok do
+                if not (ccAllDivisorsNonZero ex.[bStart + bi] src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt (depth + 1)) then
+                    ok <- false
+                bi <- bi + 1
+            ok
         elif k = NK_CALL then
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
@@ -2344,6 +2397,31 @@ prove cc_bit_extract_or_dist_sound =
 prove cc_odd_parity_sound =
     ensure (for z in -16 .. 16 -> ((2 * z + 1) % 2 <> 0) && ((2 * z - 1) % 2 <> 0))
 
+/// Check universal small-modulo reduction: `0 <= t < d => (t % d = t)` and `((t + d) % d = t)`.
+let ccCheckModSmall (modN: int) (targetN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    if modN < 0 || ast.[modN * 8] <> NK_BINOP || ast.[modN * 8 + 1] <> TK_MOD then false
+    else
+        let numN = ast.[modN * 8 + 2]
+        let denN = ast.[modN * 8 + 3]
+        if not (ccCheckGe0Helper targetN false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
+        elif not (ccCheckLeHelper targetN denN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then false
+        elif ccPolyEqual numN targetN src tok ast ex fEnv fMeta subParamH subArgNode subCnt then true
+        elif numN >= 0 && ast.[numN * 8] = NK_BINOP && ast.[numN * 8 + 1] = TK_PLUS then
+            let p1 = ast.[numN * 8 + 2]
+            let p2 = ast.[numN * 8 + 3]
+            (ccPolyEqual p1 targetN src tok ast ex fEnv fMeta subParamH subArgNode subCnt &&
+             ccPolyEqual p2 denN src tok ast ex fEnv fMeta subParamH subArgNode subCnt) ||
+            (ccPolyEqual p2 targetN src tok ast ex fEnv fMeta subParamH subArgNode subCnt &&
+             ccPolyEqual p1 denN src tok ast ex fEnv fMeta subParamH subArgNode subCnt)
+        else false
+
+prove cc_mod_small_sound =
+    ensure (for t in 0 .. 7 -> (t % 8 = t) && ((t + 8) % 8 = t))
+
+prove cc_sum_mono_sound (a1: int) (b1: int) (a2: int) (b2: int) =
+    require (a1 <= b1 && a2 <= b2)
+    ensure (a1 + a2 <= b1 + b2)
+
 /// Check whether `exprN = (num / d) * d` (or `d * (num / d)`) with `d > 0`, `num >= 0`, and `lhsN <= num - d + 1`.
 let ccCheckAlignUpLe (lhsN: int) (rhsN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     if rhsN < 0 || ast.[rhsN * 8] <> NK_BINOP || ast.[rhsN * 8 + 1] <> TK_STAR then false
@@ -2513,7 +2591,9 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                             ccAssumePred lN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0
                             rv <- ccEvalPred rN src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                             ccPoolPop ccPool spA fEnv relEnv fMeta
-                    if rv = CC_REFUTED then CC_REFUTED
+                    if rv = CC_REFUTED then
+                        if ccAllDivisorsNonZero lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0 then CC_REFUTED
+                        else CC_UNSETTLED
                     elif lv = CC_PROVED && rv = CC_PROVED then CC_PROVED
                     else CC_UNSETTLED
             elif op = TK_OR then
@@ -2822,6 +2902,19 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                                (bGe0 && cGt0 && ccCheckLeHelper lhsE bN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) ||
                                (cGe0 && bGt0 && ccCheckLeHelper lhsE cN true src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then
                                 res <- CC_PROVED
+                    // Additive monotonicity for arbitrary compound/non-linear terms: `a1 <= b1 && a2 <= b2 => a1 + a2 <= b1 + b2`
+                    if res = CC_UNSETTLED && not isStrict &&
+                       lhsE >= 0 && ast.[lhsE * 8] = NK_BINOP && ast.[lhsE * 8 + 1] = TK_PLUS &&
+                       rhsE >= 0 && ast.[rhsE * 8] = NK_BINOP && ast.[rhsE * 8 + 1] = TK_PLUS then
+                        let a1 = ast.[lhsE * 8 + 2]
+                        let a2 = ast.[lhsE * 8 + 3]
+                        let b1 = ast.[rhsE * 8 + 2]
+                        let b2 = ast.[rhsE * 8 + 3]
+                        if (ccCheckLeHelper a1 b1 false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt &&
+                            ccCheckLeHelper a2 b2 false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) ||
+                           (ccCheckLeHelper a1 b2 false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt &&
+                            ccCheckLeHelper a2 b1 false src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt) then
+                            res <- CC_PROVED
                     // Stage 2d+: Universal symbolic bitmask, modulo upper bound, and alignment bounds
                     if res = CC_UNSETTLED && not isStrict && lhsE >= 0 && ast.[lhsE * 8] = NK_BINOP && ast.[lhsE * 8 + 1] = TK_BAND then
                         // `m >= 0 => (x &&& m) <= m` and `(m &&& x) <= m`
@@ -2846,6 +2939,8 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                        ccCheckEuclidDivRem rN lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
                        ccCheckMulModZero lN rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
                        ccCheckMulModZero rN lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
+                       ccCheckModSmall lN rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
+                       ccCheckModSmall rN lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
                        ccCheckExactDivMul lN rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
                        ccCheckExactDivMul rN lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
                        ccCheckBitAlgebra lN rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt ||
@@ -2963,8 +3058,8 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
                                 if eqV = PK_REFUTED then res <- CC_PROVED
                                 elif eqV = PK_PROVED then res <- CC_REFUTED
                     egRollback relEnv mk
-                // Soundness gate: never discharge an atomic predicate containing an unguarded division/modulo (`x / y = x / y`)!
-                if res = CC_PROVED then
+                // Soundness gate: never settle (prove OR refute) an atomic predicate containing an unguarded division/modulo!
+                if res = CC_PROVED || res = CC_REFUTED then
                     if not (ccAllDivisorsNonZero lN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0 &&
                             ccAllDivisorsNonZero rN src tok ast ex sym st fEnv relEnv fMeta subParamH subArgNode subCnt 0) then
                         res <- CC_UNSETTLED
@@ -3097,8 +3192,10 @@ let ccAbiBoundsForFlag (abiTag: int) (boundsOut: int array) : bool =
     else false
 
 // Localized signed/unsigned RangeBounds & NTU surface proofs directly beside `ccAbiBoundsForFlag` (`ObligationElisionSoundness.v`).
-// Rocq: Phg.ObligationElisionSoundness.range_aux_roundtrip [DECIDABLE-MODEL]
-prove ((for bits in 0 .. 63 -> (((bits + 0) % 256 = bits) && (bits + 0 < 256) && ((bits + 256) % 256 = bits) && (bits + 256 >= 256))) && ((64 + 256) % 256 = 64) && ((255 + 256) % 256 = 255))
+// Rocq: Phg.ObligationElisionSoundness.range_aux_roundtrip [DIRECT]
+prove rocq_oe_range_aux_roundtrip (bits: int) =
+    require (0 <= bits && bits < 256)
+    ensure (((bits + 0) % 256 = bits) && (bits + 0 < 256) && ((bits + 256) % 256 = bits) && (bits + 256 >= 256))
 // Rocq: Phg.ObligationElisionSoundness.range_fits_b_sound [DIRECT]
 prove rocq_oe_range_fits_b_sound (rMin: int) (rMax: int) (lo: int) (hi: int) (x: int) =
     require (rMin <= lo && hi <= rMax && lo <= x && x <= hi)
@@ -4318,8 +4415,13 @@ let checkContracts (src: int array) (tok: int array) (ast: int array) (ex: int a
 prove (for k in 0 .. 5 -> (for v in 0 .. 2 -> (k = CT_CHECK) || (not (k = CT_CHECK && v = CC_UNSETTLED))))
 // Rocq: Semantics.ErasableContracts.proved_check_erases_to_zero_cost [DIRECT]
 prove (CT_CHECK = 3 && CC_PROVED = 1 && CT_DS_PROVED = 0 && CT_DS_PROVED <> CT_DS_DYNAMIC)
-// Rocq: Semantics.ErasableContracts.check_else_continuation_equiv [DECIDABLE-MODEL]
-prove (for p in 0 .. 1 -> (for rest in 0 .. 3 -> (for errVal in 0 .. 3 -> (p = 0 || (p * rest + (1 - p) * errVal) = rest) && (p = 1 || (p * rest + (1 - p) * errVal) = errVal))))
+// Rocq: Semantics.ErasableContracts.check_else_continuation_equiv [DIRECT]
+prove rocq_sem_check_else_continuation_equiv (p: int) (rest: int) (errVal: int) =
+    require (0 <= p && p <= 1)
+    if p = 1 then
+        prove (p * rest + (1 - p) * errVal = rest)
+    else
+        prove (p = 0 && p * rest + (1 - p) * errVal = errVal)
 // Rocq: Semantics.ErasableContracts.guarded_div_always_defined [DIRECT]
 prove (for d in -2 .. 2 -> (1 <> 3 && 1 <> 2 && 2 <> 0 && 3 <> 0 && (d = 0 || ((d * 2) / d) = 2)))
 // Rocq: Semantics.ErasableContracts.recursive_lemma_requires_well_founded_decreases [DIRECT]
@@ -4363,7 +4465,18 @@ prove rocq_sem_thm_cache_invalidates_on_fp_change (tid: int) (pfp1: int) (pfp2: 
 prove rocq_sem_thm_cache_hits_exact_key (tid: int) (pfp: int) (bfp: int) (v: int) =
     require (tid >= 0 && pfp >= 0 && bfp >= 0 && CC_UNSETTLED <= v && v <= CC_REFUTED)
     ensure (tid - tid = 0 && pfp - pfp = 0 && bfp - bfp = 0 && CC_UNSETTLED <= v && v <= CC_REFUTED)
-// Rocq: Semantics.ErasableContracts.laplace_coupling_sound [DECIDABLE-MODEL]
-prove (for d in -2 .. 2 -> (for s in 1 .. 3 -> (for e in 0 .. 3 -> (not ((d >= 0 && d <= e * s) || (d < 0 && (0 - d) <= e * s))) || (s > 0 && e >= 0 && d <= e * s && (0 - d) <= e * s))))
-// Rocq: Semantics.ErasableContracts.sequential_laplace_composition_sound [DECIDABLE-MODEL]
-prove (for e1 in 0 .. 1 -> (for e2 in 0 .. 1 -> (for s1 in 1 .. 2 -> (for s2 in 1 .. 2 -> (for d1 in 0 .. 1 -> (for d2 in 0 .. 1 -> (d1 > e1 * s1 || d2 > e2 * s2) || (0 <= e1 + e2 && 0 < s1 * s2 && d1 * s2 + d2 * s1 <= (e1 + e2) * (s1 * s2))))))))
+// Rocq: Semantics.ErasableContracts.laplace_coupling_sound [DIRECT]
+prove rocq_sem_laplace_coupling_sound (d: int) (s: int) (e: int) =
+    require (s > 0 && e >= 0)
+    if d >= 0 then
+        prove (not (d <= e * s) || (d <= e * s && (0 - d) <= e * s))
+    else
+        prove (not ((0 - d) <= e * s) || (d <= e * s && (0 - d) <= e * s))
+// Rocq: Semantics.ErasableContracts.sequential_laplace_composition_sound [DIRECT]
+prove rocq_sem_sequential_laplace_composition_sound (ad1: int) (s1: int) (e1: int) (ad2: int) (s2: int) (e2: int) =
+    require (0 < s1 && 0 <= e1 && 0 <= ad1 && ad1 <= e1 * s1)
+    require (0 < s2 && 0 <= e2 && 0 <= ad2 && ad2 <= e2 * s2)
+    prove (ad1 * s2 <= (e1 * s1) * s2 && ad2 * s1 <= (e2 * s2) * s1)
+    prove (ad1 * s2 + ad2 * s1 <= (e1 * s1) * s2 + (e2 * s2) * s1)
+    prove ((e1 * s1) * s2 + (e2 * s2) * s1 = (e1 + e2) * (s1 * s2))
+    ensure (0 <= e1 + e2 && 0 < s1 * s2 && ad1 * s2 + ad2 * s1 <= (e1 + e2) * (s1 * s2))

@@ -1,7 +1,7 @@
 ﻿# Rocq-vs-Clef Adversarial Soundness & Direct-Fidelity Duel Suite
 # Pits Rocq 9.1 mathematical truth against Clef's erasable proof kernel (`ContractChecker.clef`):
-#   Part 1: 32 FALSE conjectures rejected by Rocq — Clef MUST reject every single one (0 soundness holes!).
-#   Part 2: 23 TRUE universal Rocq theorems — Clef MUST prove every single one DIRECTLY (no finite loops!).
+#   Part 1: 38 FALSE conjectures rejected by Rocq — Clef MUST reject every single one (0 soundness holes!).
+#   Part 2: 29 TRUE universal Rocq theorems — Clef MUST prove every single one DIRECTLY (no finite loops!).
 
 $ErrorActionPreference = 'Stop'
 
@@ -57,7 +57,13 @@ try {
         @{ Name = 'F29_BitExtractShiftTooBig'; Code = "module T`nprove bad (k: int) =`n    require (k >= 0)`n    ensure ((((1 <<< k) >>> k) &&& 1) = 1)`n" },
         @{ Name = 'F30_OddParityNonEvenCoeff'; Code = "module T`nprove bad (z: int) =`n    ensure ((3 * z + 1) % 2 <> 0)`n" },
         @{ Name = 'F31_BitAbsorptionWrongOp'; Code = "module T`nprove bad (a: int) (b: int) (c: int) =`n    ensure (((a ||| b) &&& c) = a)`n" },
-        @{ Name = 'F32_CompoundNeqShadowLeak'; Code = "module T`nprove bad (a: int) (b: int) =`n    require ((a &&& b) <> 0)`n    let a = 0`n    prove ((a &&& b) <> 0)`n" }
+        @{ Name = 'F32_CompoundNeqShadowLeak'; Code = "module T`nprove bad (a: int) (b: int) =`n    require ((a &&& b) <> 0)`n    let a = 0`n    prove ((a &&& b) <> 0)`n" },
+        @{ Name = 'F33_NotLhsDivSymAndFalse'; Code = "module T`nprove bad (x: int) (y: int) =`n    ensure (not ((x / y = 1) && false))`n" },
+        @{ Name = 'F34_NotRefutedDivSymMul0'; Code = "module T`nprove bad (x: int) (y: int) =`n    ensure (not ((x / y) * 0 = 1))`n" },
+        @{ Name = 'F35_NotLhsDivSymAnd0Eq1'; Code = "module T`nprove bad (x: int) (y: int) =`n    ensure (not ((x / y = 1) && (0 = 1)))`n" },
+        @{ Name = 'F36_CompoundRelLeShadowLeak'; Code = "module T`nprove bad (a: int) (b: int) (c: int) =`n    require (a <= b * c)`n    let b = 0`n    prove (a <= b * c)`n" },
+        @{ Name = 'F37_DeepNestedDivSym'; Code = "module T`nprove bad (x: int) (y: int) =`n    ensure (-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(x / y)))))))))))))))))))))))))) = -(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(x / y)))))))))))))))))))))))))))`n" },
+        @{ Name = 'F38_ModSmallNegTarget'; Code = "module T`nprove bad (t: int) =`n    require (t < 256)`n    ensure ((t + 256) % 256 = t)`n" }
     )
 
     foreach ($fc in $falseCases) {
@@ -94,7 +100,13 @@ try {
         @{ Name = 'T20_SupAddSoundUniversal'; Code = "module T`nprove ok (a: int) (b: int) (bl: int) =`n    require (0 <= bl && bl <= 62)`n    ensure ((((a ||| b) >>> bl) &&& 1) = (((a >>> bl) &&& 1) ||| ((b >>> bl) &&& 1)))`n" },
         @{ Name = 'T21_BitSetExtractUniversal'; Code = "module T`nprove ok (acc: int) (k: int) =`n    require (0 <= k && k <= 62)`n    ensure ((((acc ||| (1 <<< k)) >>> k) &&& 1) = 1 && (((1 <<< k) >>> k) &&& 1) = 1)`n" },
         @{ Name = 'T22_CompoundNeqBranchDead'; Code = "module T`nprove ok (a: int) (b: int) (m: int) =`n    require (((a &&& b) &&& m) <> 0)`n    if ((a &&& b) &&& m) <> 0 then prove (0 = 0) else prove (0 = 1)`n" },
-        @{ Name = 'T23_StrideAlignmentLem'; Code = "module T`nprove ok (sA: int) (sB: int) (stepA: int) (stepB: int) =`n    ensure ((not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)) && ((sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)))`n" }
+        @{ Name = 'T23_StrideAlignmentLem'; Code = "module T`nprove ok (sA: int) (sB: int) (stepA: int) (stepB: int) =`n    ensure ((not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)) && ((sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)))`n" },
+        @{ Name = 'T24_RangeAuxRoundtripUniversal'; Code = "module T`nprove ok (bits: int) =`n    require (0 <= bits && bits < 256)`n    ensure (((bits + 0) % 256 = bits) && (bits + 0 < 256) && ((bits + 256) % 256 = bits) && (bits + 256 >= 256))`n" },
+        @{ Name = 'T25_CheckElseContinuationUniversal'; Code = "module T`nprove ok (p: int) (rest: int) (errVal: int) =`n    require (0 <= p && p <= 1)`n    if p = 1 then`n        prove (p * rest + (1 - p) * errVal = rest)`n    else`n        prove (p = 0 && p * rest + (1 - p) * errVal = errVal)`n" },
+        @{ Name = 'T26_LaplaceCouplingUniversal'; Code = "module T`nprove ok (d: int) (s: int) (e: int) =`n    require (s > 0 && e >= 0)`n    if d >= 0 then`n        prove (not (d <= e * s) || (d <= e * s && (0 - d) <= e * s))`n    else`n        prove (not ((0 - d) <= e * s) || (d <= e * s && (0 - d) <= e * s))`n" },
+        @{ Name = 'T27_SequentialLaplaceCompositionUniversal'; Code = "module T`nprove ok (ad1: int) (s1: int) (e1: int) (ad2: int) (s2: int) (e2: int) =`n    require (0 < s1 && 0 <= e1 && 0 <= ad1 && ad1 <= e1 * s1)`n    require (0 < s2 && 0 <= e2 && 0 <= ad2 && ad2 <= e2 * s2)`n    prove (ad1 * s2 <= (e1 * s1) * s2 && ad2 * s1 <= (e2 * s2) * s1)`n    prove (ad1 * s2 + ad2 * s1 <= (e1 * s1) * s2 + (e2 * s2) * s1)`n    prove ((e1 * s1) * s2 + (e2 * s2) * s1 = (e1 + e2) * (s1 * s2))`n    ensure (0 <= e1 + e2 && 0 < s1 * s2 && ad1 * s2 + ad2 * s1 <= (e1 + e2) * (s1 * s2))`n" },
+        @{ Name = 'T28_NeqBoundaryTightenUniversal'; Code = "module T`nprove ok (x: int) =`n    require (0 <= x && x <= 2 && x <> 0 && x <> 2)`n    ensure (x = 1)`n" },
+        @{ Name = 'T29_SumMonoNonLinearUniversal'; Code = "module T`nprove ok (a: int) (b: int) (c: int) (d: int) (e: int) (f: int) =`n    require (a <= b * c && d <= e * f)`n    ensure (a + d <= b * c + e * f)`n" }
     )
 
     foreach ($tc in $trueCases) {
