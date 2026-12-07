@@ -1443,21 +1443,22 @@ let checkBoundaryGrades (ast: int array) (ex: int array) (sym: int array) (st: i
 // so `Alex` lowers in O(1) and `clef-lsp` reports identical design-time plans.
 // =========================================================================
 
-prove an_or_bitmask_insert_in_range =
-    for off in 0 .. 63 -> (((1 <<< off) >>> off) &&& 1) = 1
+prove an_or_bitmask_insert_in_range (mask: int) (off: int) =
+    require (0 <= off && off <= 63)
+    ensure ((((mask ||| (1 <<< off)) >>> off) &&& 1) = 1)
 
 /// Contracted clamp helper for 8-bit metadata byte.
 let anClampU8 (v: int) : int =
     ensure fun r -> 0 <= r && r <= 255
     if v < 0 then 0
-    else
-        if v > 255 then 255 else v
+    elif v > 255 then 255
+    else v
 
 /// Contracted fail-closed allocator for a MatchDispatch side-table slot in `sym`.
 let anAllocMatchPlan (sym: int array) : int =
-    ensure fun r -> -1 <= r && r <= 2047
+    ensure fun r -> r >= -1 && r < SYM_MATCH_PLAN_CAP
     let cnt = sym.[SYM_MATCH_PLAN_CNT]
-    if cnt >= 0 && cnt <= 2047 then
+    if cnt >= 0 && cnt < SYM_MATCH_PLAN_CAP then
         sym.[SYM_MATCH_PLAN_CNT] <- cnt + 1
         cnt
     else -1
@@ -1651,7 +1652,7 @@ let anClassifyMatch (aid: int) (src: int array) (tok: int array) (ast: int array
     let armStart = ast.[o + 2]
     let armCnt = ast.[o + 3]
     let resTy = ast.[o + 6]
-    let meta = anClampU8 armCnt
+    let meta = if armCnt > 255 then 255 elif armCnt < 0 then 0 else armCnt
     if armCnt < 1 || scrutN < 0 then
         anStampDispatchPlan phgNodes aid DP_ALLOCA_FALLBACK DPR_NON_EXHAUSTIVE_TAIL meta 0
         phgHdr.[PHG_DP_ALLOCA] <- phgHdr.[PHG_DP_ALLOCA] + 1

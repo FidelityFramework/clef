@@ -1068,6 +1068,9 @@ let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int arra
         if k = NK_INT then
             st.[ST_CONST_EVAL_OK] <- 1
             parseIntVal src tok ast.[o + 1]
+        elif k = NK_BOOL then
+            st.[ST_CONST_EVAL_OK] <- 1
+            if ast.[o + 1] <> 0 then 1 else 0
         elif k = NK_VAR then
             let ti = ast.[o + 1]
             let ns = tokStart tok ti
@@ -2328,6 +2331,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 if ci >= 0 then
                     ast.[o + 4] <- 1
                     ast.[o + 5] <- ci
+                    ast.[o + 7] <- sym.[SYM_CONST_BASE + ci * 4 + 2]
                     ty <- sym.[SYM_CONST_BASE + ci * 4 + 3]
                 elif tokEqLit src tok ti "None" then
                     ast.[o + 4] <- 4
@@ -3732,19 +3736,20 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             let valNode = ast.[o + 2]
             let mutable iv = 0
             let mutable cty = TY_INT
-            if ast.[valNode * 8] = NK_INT then
+            if valNode >= 0 && ast.[valNode * 8] = NK_INT then
                 let ti = ast.[valNode * 8 + 1]
                 iv <- parseIntVal src tok ti
                 let tk = tokKind tok ti
                 if tk = TK_CHAR then cty <- TY_CHAR
                 else cty <- TY_INT
-            elif ast.[valNode * 8] = NK_BOOL then
+            elif valNode >= 0 && ast.[valNode * 8] = NK_BOOL then
                 iv <- if ast.[valNode * 8 + 1] <> 0 then 1 else 0
                 cty <- TY_BOOL
-            elif ast.[valNode * 8] = NK_UNARY && ast.[valNode * 8 + 1] = TK_MINUS then
-                let inner = ast.[valNode * 8 + 2]
-                if ast.[inner * 8] = NK_INT then
-                    iv <- -(parseIntVal src tok ast.[inner * 8 + 1])
+            elif valNode >= 0 then
+                let cv = evalConstInt valNode src tok ast sym st
+                if st.[ST_CONST_EVAL_OK] <> 0 then
+                    iv <- cv
+                    cty <- TY_INT
             let ci = st.[ST_CONST_CNT]
             st.[ST_CONST_CNT] <- ci + 1
             let co = SYM_CONST_BASE + ci * 4

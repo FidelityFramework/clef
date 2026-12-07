@@ -2453,9 +2453,17 @@ let rec pkTnumEval (nid: int) (src: int array) (tok: int array) (ast: int array)
                     if okSub then
                         pkTnumEval retExpr src tok ast ex sym st fEnv fCnt defCnt calSubP calSubA pCnt outT (depth + 1)
 
+/// Canonical non-zero slice key combining variable hash, effective mask, and right shift.
+let pkHashBvSlice (vh: int) (effMask: int) (shiftR: int) : int =
+    let mutable h = -3750763034362895579
+    h <- (h ^^^ vh) * 1099511628211
+    h <- (h ^^^ effMask) * 1099511628211
+    h <- (h ^^^ (shiftR + 7919)) * 1099511628211
+    if h = 0 || h = -1 then 2 else h
+
 /// Sound bit-slice symbolic reduction using `tnum` masks:
-/// Determines if `((nid &&& srcMask) >>> shiftR)` identically equals a single variable hash (returns hash),
-/// or `-1` if it reduces to constant 0, or `0` if unsettled.
+/// Determines if `((nid &&& srcMask) >>> shiftR)` identically equals a single variable hash (returns `vh` when unmasked/unshifted),
+/// a canonical `(vh, effMask, shiftR)` sub-mask slice key, `-1` if it reduces to constant 0, or `0` if unsettled.
 let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     if nid < 0 || depth > 14 || shiftR < 0 || shiftR >= 63 then 0
     else
@@ -2485,7 +2493,9 @@ let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array
                         defRes
                     elif shiftR = 0 && ((tB.[0] ||| tB.[1]) &&& (~~~srcMask)) = 0 then
                         vh
-                    else 0
+                    else
+                        let effMask = (tB.[0] ||| tB.[1]) &&& srcMask
+                        pkHashBvSlice vh effMask shiftR
             elif k = NK_BINOP then
                 let op = ast.[o + 1]
                 let lN = ast.[o + 2]
@@ -2721,20 +2731,30 @@ let egPushWl (eg: int array) (a: int) (b: int) : unit =
         eg.[EG_WL_BASE + c * 2 + 1] <- b
         eg.[EG_WL_CNT] <- c + 1
 
+let egIsCommBinop (kind: int) (symV: int) : bool =
+    kind = EGK_BINOP && (symV = TK_PLUS || symV = TK_STAR || symV = TK_BAND || symV = TK_BOR || symV = TK_BXOR)
+
 let egNodeHash (kind: int) (symV: int) (arity: int) (c0: int) (c1: int) (c2: int) (c3: int) : int =
     let mutable h = 2166136261
     h <- (h ^^^ kind) * 16777619
     h <- (h ^^^ symV) * 16777619
     h <- (h ^^^ arity) * 16777619
-    if arity >= 1 then h <- (h ^^^ c0) * 16777619
-    if arity >= 2 then h <- (h ^^^ c1) * 16777619
-    if arity >= 3 then h <- (h ^^^ c2) * 16777619
-    if arity >= 4 then h <- (h ^^^ c3) * 16777619
+    if arity = 2 && egIsCommBinop kind symV then
+        let lo = if c0 <= c1 then c0 else c1
+        let hi = if c0 <= c1 then c1 else c0
+        h <- (h ^^^ lo) * 16777619
+        h <- (h ^^^ hi) * 16777619
+    else
+        if arity >= 1 then h <- (h ^^^ c0) * 16777619
+        if arity >= 2 then h <- (h ^^^ c1) * 16777619
+        if arity >= 3 then h <- (h ^^^ c2) * 16777619
+        if arity >= 4 then h <- (h ^^^ c3) * 16777619
     if h = 0 then 1 else h
 
 /// Vectorized 4-wide SIMD hash-consing lookup across `EG_HASH_BASE.[0..cnt-1]`.
 let egLookupRaw (eg: int array) (kind: int) (symV: int) (arity: int) (c0: int) (c1: int) (c2: int) (c3: int) (h: int) : int =
     let cnt = eg.[EG_CNT]
+    let comm2 = arity = 2 && egIsCommBinop kind symV
     let mutable found = -1
     let mutable idx = 0
     while idx < cnt && found < 0 do
@@ -2746,18 +2766,25 @@ let egLookupRaw (eg: int array) (kind: int) (symV: int) (arity: int) (c0: int) (
             if cand < cnt &&
                eg.[EG_KIND_BASE + cand] = kind &&
                eg.[EG_SYM_BASE + cand] = symV &&
-               eg.[EG_ARITY_BASE + cand] = arity &&
-               (arity < 1 || egFind eg eg.[EG_ARG0_BASE + cand] = c0) &&
-               (arity < 2 || egFind eg eg.[EG_ARG1_BASE + cand] = c1) &&
-               (arity < 3 || egFind eg eg.[EG_ARG2_BASE + cand] = c2) &&
-               (arity < 4 || egFind eg eg.[EG_ARG3_BASE + cand] = c3) then
-                found <- cand
+               eg.[EG_ARITY_BASE + cand] = arity then
+                if comm2 then
+                    let rc0 = egFind eg eg.[EG_ARG0_BASE + cand]
+                    let rc1 = egFind eg eg.[EG_ARG1_BASE + cand]
+                    if (rc0 = c0 && rc1 = c1) || (rc0 = c1 && rc1 = c0) then found <- cand
+                elif (arity < 1 || egFind eg eg.[EG_ARG0_BASE + cand] = c0) &&
+                     (arity < 2 || egFind eg eg.[EG_ARG1_BASE + cand] = c1) &&
+                     (arity < 3 || egFind eg eg.[EG_ARG2_BASE + cand] = c2) &&
+                     (arity < 4 || egFind eg eg.[EG_ARG3_BASE + cand] = c3) then
+                    found <- cand
         idx <- idx + 4
     found
 
 let egInternRaw (eg: int array) (kind: int) (symV: int) (arity: int) (a0: int) (a1: int) (a2: int) (a3: int) (astN: int) : int =
-    let c0 = if arity >= 1 then egFind eg a0 else -1
-    let c1 = if arity >= 2 then egFind eg a1 else -1
+    let rawC0 = if arity >= 1 then egFind eg a0 else -1
+    let rawC1 = if arity >= 2 then egFind eg a1 else -1
+    let swapC = arity = 2 && egIsCommBinop kind symV && rawC0 > rawC1
+    let c0 = if swapC then rawC1 else rawC0
+    let c1 = if swapC then rawC0 else rawC1
     let c2 = if arity >= 3 then egFind eg a2 else -1
     let c3 = if arity >= 4 then egFind eg a3 else -1
     let h = egNodeHash kind symV arity c0 c1 c2 c3
@@ -2901,10 +2928,13 @@ let egRebuild (eg: int array) : unit =
                                eg.[EG_KIND_BASE + cand] = kindI &&
                                eg.[EG_SYM_BASE + cand] = symI &&
                                eg.[EG_ARITY_BASE + cand] = ar &&
-                               egFind eg eg.[EG_ARG0_BASE + cand] = c0 &&
-                               (ar < 2 || egFind eg eg.[EG_ARG1_BASE + cand] = c1) &&
-                               (ar < 3 || egFind eg eg.[EG_ARG2_BASE + cand] = c2) &&
-                               (ar < 4 || egFind eg eg.[EG_ARG3_BASE + cand] = c3) then
+                               ((ar = 2 && egIsCommBinop kindI symI &&
+                                 ((egFind eg eg.[EG_ARG0_BASE + cand] = c0 && egFind eg eg.[EG_ARG1_BASE + cand] = c1) ||
+                                  (egFind eg eg.[EG_ARG0_BASE + cand] = c1 && egFind eg eg.[EG_ARG1_BASE + cand] = c0))) ||
+                                (egFind eg eg.[EG_ARG0_BASE + cand] = c0 &&
+                                 (ar < 2 || egFind eg eg.[EG_ARG1_BASE + cand] = c1) &&
+                                 (ar < 3 || egFind eg eg.[EG_ARG2_BASE + cand] = c2) &&
+                                 (ar < 4 || egFind eg eg.[EG_ARG3_BASE + cand] = c3))) then
                                 egPushWl eg i cand
                                 progress <- true
                         j <- j + 4
