@@ -28,7 +28,7 @@ let expect (tok: int array) (st: int array) (k: int) : int =
     if tokKind tok p = k then
         advance tok st
     else
-        recordParseErr (tokStart tok p) (tokLen tok p) DIAG_SYNTAX_EXPECT st
+        recordParseErr (tokStart tok p) (tokLen tok p) (DIAG_SYNTAX_EXPECT ||| (k <<< 8)) st
         p
 
 let opPrec (k: int) : int =

@@ -561,9 +561,10 @@ let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) 
     while di < dCnt && emitted.[0] < 64 do
         let off = dOff.[di]
         if off >= fileStart && off < fileEnd then
+            let len = dLen.[di]
             let cid = dId.[di]
             let aux = dAux.[di]
-            lspEmitOneDiag resp rpos workBuf fileStart off dLen.[di] (diagCodeStr cid aux) (diagMessageStr cid aux) (diagHintStr cid aux) emitted
+            lspEmitOneDiag resp rpos workBuf fileStart off len (diagCodeStr cid aux) (diagFormatRichMessage workBuf off len cid aux) (diagFormatRichHint workBuf sym st off len cid aux) emitted
         di <- di + 1
     bufEmitStr resp rpos "]}}"
     if not onlyIfNonEmpty || emitted.[0] > 0 then
@@ -1639,7 +1640,7 @@ let lspHandleCodeLens (idRaw: string) (workBuf: int array) (activeStart: int) (a
     bufEmitStr resp rpos "]}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (phgHdr: int array) (phgObs: int array) : unit =
+let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) : unit =
     let targetLine = jsonGetInt reqBuf reqLen "line"
     let resp : int array = Array.zeroCreate 16384
     let rpos : int array = Array.zeroCreate 1
@@ -1647,9 +1648,65 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":["
     let mutable emitted = 0
+    // 1. Unified diagnostic quick-fixes (typo replacements & Pure-NTU width-type replacements)
+    let dOff : int array = Array.zeroCreate 128
+    let dLen : int array = Array.zeroCreate 128
+    let dId : int array = Array.zeroCreate 128
+    let dAux : int array = Array.zeroCreate 128
+    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 128
+    let matchSpan : int array = Array.zeroCreate 2
+    let mutable di = 0
+    while di < dCnt && emitted < 6 && rpos.[0] < resp.Length - 1024 do
+        let off = dOff.[di]
+        let len = dLen.[di]
+        let cid = dId.[di]
+        if off >= activeStart && off < activeEnd then
+            let ln = lspLineInFile workBuf activeStart off
+            if targetLine < 0 || ln = targetLine then
+                let col = lspColInFile workBuf activeStart off
+                if (cid = DIAG_UNDEF_IDENT || cid = DIAG_UNDEF_FN || cid = DIAG_UNDEF_TYPE || cid = DIAG_UNDEF_FIELD) && diagFindTypoMatch workBuf sym st off len cid matchSpan then
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"title\":\"Replace with '"
+                    jsonEmitEscaped resp rpos workBuf matchSpan.[0] matchSpan.[1]
+                    bufEmitStr resp rpos "'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
+                    jsonEmitStrLit resp rpos uri
+                    bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos col
+                    bufEmitStr resp rpos "},\"end\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos (col + len)
+                    bufEmitStr resp rpos "}},\"newText\":\""
+                    jsonEmitEscaped resp rpos workBuf matchSpan.[0] matchSpan.[1]
+                    bufEmitStr resp rpos "\"}]}}}"
+                    emitted <- emitted + 1
+                elif cid = DIAG_WIDTH_NAMED_TYPE then
+                    let isFl = len >= 5 && (workBuf.[off] = 102 || workBuf.[off] = 70)
+                    let repl = if isFl then "float" else "int"
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"title\":\"Replace with Pure-NTU '"
+                    bufEmitStr resp rpos repl
+                    bufEmitStr resp rpos "'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
+                    jsonEmitStrLit resp rpos uri
+                    bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos col
+                    bufEmitStr resp rpos "},\"end\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos (col + len)
+                    bufEmitStr resp rpos "}},\"newText\":\""
+                    bufEmitStr resp rpos repl
+                    bufEmitStr resp rpos "\"}]}}}"
+                    emitted <- emitted + 1
+        di <- di + 1
+    // 2. Obligation quick-fixes (insert require guard)
     let obCnt = phgHdr.[PHG_OB_CNT]
     let mutable oi = 0
-    while oi < obCnt && emitted < 4 do
+    while oi < obCnt && emitted < 8 do
         let oo = oi * 6
         let siteN = phgObs.[oo]
         let kind = phgObs.[oo + 1]
@@ -2261,7 +2318,7 @@ let cmdLsp () : int =
                 elif meth = "textDocument/codeAction" then
                     let reqUri = jsonGetString reqBuf clen "uri"
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleCodeAction idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgObs
+                    lspHandleCodeAction idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgObs phgCts
                 elif meth = "clef/obligations" then
                     let reqUri = jsonGetString reqBuf clen "uri"
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts

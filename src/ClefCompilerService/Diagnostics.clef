@@ -25,6 +25,51 @@ prove diag_dedup_cap_safe (cnt: int) (cap: int) =
     require (cnt >= 0 && cap > 0 && cnt < cap)
     ensure (cnt + 1 <= cap)
 
+prove diag_edit_dist_bounded (la: int) (lb: int) =
+    require (la >= 1 && lb >= 1 && la <= 64 && lb <= 64)
+    let diff = if la >= lb then la - lb else lb - la
+    ensure (diff >= 0 && diff <= 63)
+
+prove diag_stats_tier_sum (t2: int) (t3: int) (t4: int) =
+    require (t2 >= 0 && t3 >= 0 && t4 >= 0)
+    ensure (t2 + t3 + t4 >= t2 && t2 + t3 + t4 >= t3 && t2 + t3 + t4 >= t4)
+
+prove diag_parse_err_pack_roundtrip =
+    ensure (for tk in 0 .. 83 -> (((DIAG_SYNTAX_EXPECT ||| (tk <<< 8)) &&& 255) = DIAG_SYNTAX_EXPECT) && (((DIAG_SYNTAX_EXPECT ||| (tk <<< 8)) >>> 8) = tk))
+
+let diagTokName (tk: int) : string =
+    if tk = TK_EOF then "end of file"
+    elif tk = TK_IDENT then "identifier"
+    elif tk = TK_INT then "integer literal"
+    elif tk = TK_STR then "string literal"
+    elif tk = TK_THEN then "'then'"
+    elif tk = TK_ELSE then "'else'"
+    elif tk = TK_DO then "'do'"
+    elif tk = TK_IN then "'in'"
+    elif tk = TK_OF then "'of'"
+    elif tk = TK_WITH then "'with'"
+    elif tk = TK_END then "'end'"
+    elif tk = TK_LPAREN then "'('"
+    elif tk = TK_RPAREN then "')'"
+    elif tk = TK_LBRACK then "'['"
+    elif tk = TK_RBRACK then "']'"
+    elif tk = TK_LATTR then "'[<'"
+    elif tk = TK_RATTR then "'>]'"
+    elif tk = TK_COLON then "':'"
+    elif tk = TK_SEMI then "';'"
+    elif tk = TK_COMMA then "','"
+    elif tk = TK_DOT then "'.'"
+    elif tk = TK_LBRACE then "'{'"
+    elif tk = TK_RBRACE then "'}'"
+    elif tk = TK_BAR then "'|'"
+    elif tk = TK_RARROW then "'->'"
+    elif tk = TK_LARROW then "'<-'"
+    elif tk = TK_EQ then "'='"
+    elif tk = TK_LBARR then "'[|'"
+    elif tk = TK_RBARR then "'|]'"
+    elif tk = TK_TO then "'to'"
+    else "token"
+
 // -------------------------------------------------------------------------
 // 1. Canonical Diagnostic Code / Category / Message / Actionable Hint
 // -------------------------------------------------------------------------
@@ -49,9 +94,10 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     elif diagId = DIAG_GRADE_ZERO then "CCS8090"
     elif diagId = DIAG_LINEAR_LEAK then "CCS8470"
     elif diagId = DIAG_FRAC_LEAK then "CCS8471"
-    elif diagId = DIAG_PROOF_REFUTED then
-        if aux = CT_REQUIRE then "CCS8481" else "CCS8482"
+    elif diagId = DIAG_PROOF_REFUTED then "CCS8482"
     elif diagId = DIAG_PROOF_UNSETTLED then "CCS8483"
+    elif diagId = DIAG_LEMMA_TOTAL then "CCS8486"
+    elif diagId = DIAG_DECREASES_WF then "CCS8487"
     else "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -89,6 +135,8 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
         elif aux = CT_INVARIANT then "InvariantUnsettled"
         elif aux = CT_DECREASES then "DecreasesUnsettled"
         else "ContractUnsettled"
+    elif diagId = DIAG_LEMMA_TOTAL then "LemmaNotTotal"
+    elif diagId = DIAG_DECREASES_WF then "DecreasesNotWellFounded"
     else "TypeMismatch"
 
 let diagMessageStr (diagId: int) (aux: int) : string =
@@ -139,6 +187,8 @@ let diagMessageStr (diagId: int) (aux: int) : string =
         elif aux = CT_INVARIANT then "Loop invariant could not be discharged statically"
         elif aux = CT_DECREASES then "Termination measure (decreases) could not be discharged statically"
         else "Contract / prove predicate could not be discharged statically"
+    elif diagId = DIAG_LEMMA_TOTAL then "Recursive or forward prove lemma is not total (requires prove rec with decreases, and acyclic order)"
+    elif diagId = DIAG_DECREASES_WF then "Recursive prove lemma call does not strictly decrease its termination measure"
     else "Type error in Clef source"
 
 let diagHintStr (diagId: int) (aux: int) : string =
@@ -158,6 +208,8 @@ let diagHintStr (diagId: int) (aux: int) : string =
         else "Add explicit `require` bounds, split intermediate `prove` steps, or annotate range constraints"
     elif diagId = DIAG_LINEAR_LEAK then "Cancel each linear Neg<'T> token exactly once with `Neg.eps` outside loops"
     elif diagId = DIAG_FRAC_LEAK then "Recombine split Frac<'T> shares via `Frac.join` before scope exit"
+    elif diagId = DIAG_LEMMA_TOTAL then "Use `prove rec` with a `decreases` measure, and define helper lemmas before their callers"
+    elif diagId = DIAG_DECREASES_WF then "Ensure each recursive call passes a strictly smaller non-negative measure (or strict ADT subterm)"
     elif diagId = DIAG_SYNTAX_EXTERN then "Extern bindings use bodyless `val name (p: T) : R` without `= expr`"
     else ""
 
@@ -238,9 +290,12 @@ let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (outOff: int ar
 /// vectorized PHG obligations (`phgObs`), and PHG contracts (`phgCts`) into flat parallel arrays.
 let diagCollectAll (tok: int array) (ast: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) (outOff: int array) (outLen: int array) (outId: int array) (outAux: int array) (cap: int) : int =
     let cntRef : int array = Array.zeroCreate 1
-    // 1. Lex / parse error
+    // 1. Lex / parse error (upper bits of ST_PARSE_ERR_CODE carry expected TK_* when DIAG_SYNTAX_EXPECT)
     if st.[ST_PARSE_ERR_CODE] <> 0 then
-        diagPushDedup st.[ST_PARSE_ERR_OFF] st.[ST_PARSE_ERR_LEN] st.[ST_PARSE_ERR_CODE] 0 outOff outLen outId outAux cntRef cap
+        let rawCode = st.[ST_PARSE_ERR_CODE]
+        let baseCode = rawCode &&& 255
+        let expTok = rawCode >>> 8
+        diagPushDedup st.[ST_PARSE_ERR_OFF] st.[ST_PARSE_ERR_LEN] baseCode expTok outOff outLen outId outAux cntRef cap
     // 2. Recorded type / obligation / access / foreign / boundary diagnostics
     let dCnt = st.[ST_DIAG_CNT]
     let mutable di = 0
@@ -279,13 +334,14 @@ let diagCollectAll (tok: int array) (ast: int array) (sym: int array) (st: int a
     cntRef.[0]
 
 /// Compute flat PHG analysis & proof feedback counters in one linear pass.
-/// `outStats` (length >= 12):
+/// `outStats` (length >= 16):
 ///   [0]=obTotal [1]=obDischarged [2]=obViolated [3]=obPending
 ///   [4]=ctTotal [5]=ctProved     [6]=ctRefuted  [7]=ctUnsettled
 ///   [8]=fnTotal [9]=fnGradeZero  [10]=fnJsExt   [11]=fnNativeExt
+///   [12]=ctT2Proved [13]=ctT3Kernel [14]=ctT4Product [15]=fnReadOnly
 let diagComputeAnalysisStats (phgHdr: int array) (phgObs: int array) (phgCts: int array) (sym: int array) (st: int array) (outStats: int array) : unit =
     let mutable k = 0
-    while k < 12 do
+    while k < 16 do
         outStats.[k] <- 0
         k <- k + 1
     let obCnt = phgHdr.[PHG_OB_CNT]
@@ -302,7 +358,15 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: int array) (phgCts: in
     let mutable ci = 0
     while ci < ctCnt do
         let ds = phgContractDischarge phgCts ci
-        if ds = CT_DS_PROVED || ds = CT_DS_KERNEL || ds = CT_DS_PRODUCT then outStats.[5] <- outStats.[5] + 1
+        if ds = CT_DS_PROVED then
+            outStats.[5] <- outStats.[5] + 1
+            outStats.[12] <- outStats.[12] + 1
+        elif ds = CT_DS_KERNEL then
+            outStats.[5] <- outStats.[5] + 1
+            outStats.[13] <- outStats.[13] + 1
+        elif ds = CT_DS_PRODUCT then
+            outStats.[5] <- outStats.[5] + 1
+            outStats.[14] <- outStats.[14] + 1
         elif ds = CT_DS_REFUTED then outStats.[6] <- outStats.[6] + 1
         elif ds = CT_DS_UNSETTLED then outStats.[7] <- outStats.[7] + 1
         ci <- ci + 1
@@ -314,7 +378,197 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: int array) (phgCts: in
         if (flags &&& FN_FLAG_GRADE_ZERO) <> 0 then outStats.[9] <- outStats.[9] + 1
         if (flags &&& FN_FLAG_JS_EXTERN) <> 0 then outStats.[10] <- outStats.[10] + 1
         elif (flags &&& FN_FLAG_EXTERN) <> 0 then outStats.[11] <- outStats.[11] + 1
+        if (flags &&& FN_FLAG_READONLY) <> 0 then outStats.[15] <- outStats.[15] + 1
         fi <- fi + 1
+
+// -------------------------------------------------------------------------
+// 3b. Zero-Allocation Context Token Quoting & Fuzzy "Did You Mean?" Search
+// -------------------------------------------------------------------------
+
+let diagIsCleanIdent (src: int array) (off: int) (len: int) : bool =
+    if off < 0 || len <= 0 || len > 64 || off + len > src.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let c = src.[off + i]
+            let isAlnum = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 39
+            if not isAlnum then ok <- false
+            i <- i + 1
+        ok
+
+/// Bounded Levenshtein edit distance (returns 0..3; 3 means > 2). Zero heap pressure; error-path only.
+let diagEditDist2 (src: int array) (aOff: int) (aLen: int) (bOff: int) (bLen: int) (prevRow: int array) (curRow: int array) : int =
+    if aLen <= 0 || bLen <= 0 || aLen > 64 || bLen > 64 then 3
+    else
+        let diff = if aLen >= bLen then aLen - bLen else bLen - aLen
+        if diff > 2 then 3
+        else
+            let mutable j = 0
+            while j <= bLen do
+                prevRow.[j] <- j
+                j <- j + 1
+            let mutable i = 1
+            let mutable aborted = false
+            while i <= aLen && not aborted do
+                curRow.[0] <- i
+                let mutable rowMin = i
+                let ac = src.[aOff + i - 1]
+                let mutable jj = 1
+                while jj <= bLen do
+                    let bc = src.[bOff + jj - 1]
+                    let cost = if ac = bc then 0 else 1
+                    let dDel = prevRow.[jj] + 1
+                    let dIns = curRow.[jj - 1] + 1
+                    let dSub = prevRow.[jj - 1] + cost
+                    let m0 = if dDel < dIns then dDel else dIns
+                    let m1 = if m0 < dSub then m0 else dSub
+                    curRow.[jj] <- m1
+                    if m1 < rowMin then rowMin <- m1
+                    jj <- jj + 1
+                if rowMin > 2 then aborted <- true
+                else
+                    let mutable k = 0
+                    while k <= bLen do
+                        prevRow.[k] <- curRow.[k]
+                        k <- k + 1
+                i <- i + 1
+            if aborted then 3
+            elif prevRow.[bLen] > 2 then 3
+            else prevRow.[bLen]
+
+/// Scan flat symbol tables for closest typo match (distance 1..2). Writes `[bestOff, bestLen]` to `outSpan`.
+let diagFindTypoMatch (src: int array) (sym: int array) (st: int array) (off: int) (len: int) (diagId: int) (outSpan: int array) : bool =
+    outSpan.[0] <- -1
+    outSpan.[1] <- 0
+    if not (diagIsCleanIdent src off len) || len < 2 then false
+    else
+        let prevRow : int array = Array.zeroCreate 66
+        let curRow : int array = Array.zeroCreate 66
+        let mutable bestDist = 3
+        let mutable bestOff = -1
+        let mutable bestLen = 0
+        if diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN then
+            let fnCnt = st.[ST_FN_CNT]
+            let mutable fi = 0
+            while fi < fnCnt do
+                let fo = SYM_FN_BASE + fi * 8
+                let flags = sym.[fo + 6]
+                if (flags &&& (FN_FLAG_HIDDEN ||| FN_FLAG_LAMBDA)) = 0 then
+                    let cOff = sym.[fo]
+                    let cLen = sym.[fo + 1]
+                    if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                        let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                        if d > 0 && d < bestDist then
+                            bestDist <- d
+                            bestOff <- cOff
+                            bestLen <- cLen
+                fi <- fi + 1
+            let cCnt = st.[ST_CONST_CNT]
+            let mutable ci = 0
+            while ci < cCnt do
+                let co = SYM_CONST_BASE + ci * 4
+                let cOff = sym.[co]
+                let cLen = sym.[co + 1]
+                if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                    let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                    if d > 0 && d < bestDist then
+                        bestDist <- d
+                        bestOff <- cOff
+                        bestLen <- cLen
+                ci <- ci + 1
+        elif diagId = DIAG_UNDEF_TYPE then
+            let recCnt = st.[ST_REC_CNT]
+            let mutable ri = 0
+            while ri < recCnt do
+                let ro = SYM_REC_BASE + ri * 6
+                let cOff = sym.[ro]
+                let cLen = sym.[ro + 1]
+                if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                    let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                    if d > 0 && d < bestDist then
+                        bestDist <- d
+                        bestOff <- cOff
+                        bestLen <- cLen
+                ri <- ri + 1
+            let duCnt = st.[ST_DU_CNT]
+            let mutable di = 0
+            while di < duCnt do
+                let duO = SYM_DU_BASE + di * 6
+                let cOff = sym.[duO]
+                let cLen = sym.[duO + 1]
+                if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                    let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                    if d > 0 && d < bestDist then
+                        bestDist <- d
+                        bestOff <- cOff
+                        bestLen <- cLen
+                di <- di + 1
+        elif diagId = DIAG_UNDEF_FIELD then
+            let fldCnt = st.[ST_REC_FLD_CNT]
+            let mutable fi = 0
+            while fi < fldCnt do
+                let fo = SYM_REC_FLD_BASE + fi * 4
+                let cOff = sym.[fo]
+                let cLen = sym.[fo + 1]
+                if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                    let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                    if d > 0 && d < bestDist then
+                        bestDist <- d
+                        bestOff <- cOff
+                        bestLen <- cLen
+                fi <- fi + 1
+        if bestOff >= 0 then
+            outSpan.[0] <- bestOff
+            outSpan.[1] <- bestLen
+            true
+        else false
+
+/// Build a context-rich message (expected token for parse errors, or offending token from `src`).
+let diagFormatRichMessage (src: int array) (off: int) (len: int) (diagId: int) (aux: int) : string =
+    if diagId = DIAG_SYNTAX_EXPECT && aux > 0 then
+        let mbuf : int array = Array.zeroCreate 512
+        let mpos : int array = Array.zeroCreate 1
+        bufEmitStr mbuf mpos "Syntax error: expected "
+        bufEmitStr mbuf mpos (diagTokName aux)
+        if off >= 0 && len > 0 && len <= 32 && off + len <= src.Length && src.[off] >= 33 && src.[off] < 127 then
+            bufEmitStr mbuf mpos ", found '"
+            bufEmitSlice mbuf mpos src off len
+            bufEmitStr mbuf mpos "'"
+        bufToString mbuf mpos.[0]
+    else
+        let baseMsg = diagMessageStr diagId aux
+        let wantsName =
+            diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN || diagId = DIAG_UNDEF_TYPE
+            || diagId = DIAG_UNDEF_FIELD || diagId = DIAG_UNDEF_BUILTIN || diagId = DIAG_GRADE_ZERO
+            || diagId = DIAG_WIDTH_NAMED_TYPE || diagId = DIAG_SIG_CONFORM || diagId = DIAG_OPAQUE_TYPE
+            || diagId = DIAG_ACCESS_IMMUT || diagId = DIAG_ACCESS_WIDEN || diagId = DIAG_ACCESS_WRITEONLY
+        if wantsName && diagIsCleanIdent src off len then
+            let mbuf : int array = Array.zeroCreate 512
+            let mpos : int array = Array.zeroCreate 1
+            bufEmitStr mbuf mpos baseMsg
+            bufEmitStr mbuf mpos " ('"
+            bufEmitSlice mbuf mpos src off len
+            bufEmitStr mbuf mpos "')"
+            bufToString mbuf mpos.[0]
+        else
+            baseMsg
+
+/// Build a context-rich hint (including "Did you mean '...'?" typo suggestions for undefined names & fields).
+let diagFormatRichHint (src: int array) (sym: int array) (st: int array) (off: int) (len: int) (diagId: int) (aux: int) : string =
+    let baseHint = diagHintStr diagId aux
+    if baseHint.Length > 0 then baseHint
+    elif diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN || diagId = DIAG_UNDEF_TYPE || diagId = DIAG_UNDEF_FIELD then
+        let matchSpan : int array = Array.zeroCreate 2
+        if diagFindTypoMatch src sym st off len diagId matchSpan then
+            let hbuf : int array = Array.zeroCreate 256
+            let hpos : int array = Array.zeroCreate 1
+            bufEmitStr hbuf hpos (if diagId = DIAG_UNDEF_FIELD then "Did you mean '." else "Did you mean '")
+            bufEmitSlice hbuf hpos src matchSpan.[0] matchSpan.[1]
+            bufEmitStr hbuf hpos "'?"
+            bufToString hbuf hpos.[0]
+        else ""
+    else ""
 
 // -------------------------------------------------------------------------
 // 4. Shared Buffer & CLI / JSON Renderers
@@ -360,6 +614,11 @@ let diagBufEmitCarets (buf: int array) (pos: int array) (n: int) : unit =
         bufEmitOctet buf pos 94
         i <- i + 1
 
+let diagBufEmitAnsi (buf: int array) (pos: int array) (useColor: bool) (code: string) : unit =
+    if useColor then
+        bufEmitOctet buf pos 27
+        bufEmitStr buf pos code
+
 /// Render concise PHG analysis & proof summary line into `buf`.
 let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int array) : unit =
     bufEmitStr buf pos "analysis: "
@@ -386,6 +645,14 @@ let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int a
     bufEmitStr buf pos "/"
     bufEmitInt buf pos outStats.[4]
     bufEmitStr buf pos " proved"
+    if outStats.[5] > 0 then
+        bufEmitStr buf pos " ("
+        bufEmitInt buf pos outStats.[12]
+        bufEmitStr buf pos " T2, "
+        bufEmitInt buf pos outStats.[13]
+        bufEmitStr buf pos " T3, "
+        bufEmitInt buf pos outStats.[14]
+        bufEmitStr buf pos " T4)"
     if outStats.[6] > 0 || outStats.[7] > 0 then
         bufEmitStr buf pos " ("
         bufEmitInt buf pos outStats.[6]
@@ -394,7 +661,7 @@ let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int a
         bufEmitStr buf pos " unsettled)"
 
 /// Render collected diagnostics in human-readable CLI format (file:line:col + source line + caret + hint) to stderr.
-let diagRenderCli (src: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (outStats: int array) (showAnalysis: bool) : unit =
+let diagRenderCli (src: int array) (sym: int array) (st: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (outStats: int array) (showAnalysis: bool) (useColor: bool) : unit =
     let lineBuf : int array = Array.zeroCreate 2048
     let lpos : int array = Array.zeroCreate 1
     let maxShow = if dCnt > 32 then 32 else dCnt
@@ -412,19 +679,24 @@ let diagRenderCli (src: int array) (filePaths: string array) (fileStarts: int ar
         let (ls, le) = diagLineBounds src fStart fEnd off
         let codeStr = diagCodeStr cid aux
         let catStr = diagCategoryStr cid aux
-        let msgStr = diagMessageStr cid aux
-        let hintStr = diagHintStr cid aux
+        let msgStr = diagFormatRichMessage src off len cid aux
+        let hintStr = diagFormatRichHint src sym st off len cid aux
         lpos.[0] <- 0
+        diagBufEmitAnsi lineBuf lpos useColor "[1;31m"
         bufEmitStr lineBuf lpos "error["
         bufEmitStr lineBuf lpos codeStr
         bufEmitStr lineBuf lpos "] ["
         bufEmitStr lineBuf lpos catStr
-        bufEmitStr lineBuf lpos "]: "
+        bufEmitStr lineBuf lpos "]"
+        diagBufEmitAnsi lineBuf lpos useColor "[0m"
+        bufEmitStr lineBuf lpos ": "
         bufEmitStr lineBuf lpos msgStr
         Console.ewriteln (bufToString lineBuf lpos.[0])
 
         lpos.[0] <- 0
+        diagBufEmitAnsi lineBuf lpos useColor "[36m"
         bufEmitStr lineBuf lpos "  --> "
+        diagBufEmitAnsi lineBuf lpos useColor "[0m"
         bufEmitStr lineBuf lpos fPath
         bufEmitStr lineBuf lpos ":"
         bufEmitInt lineBuf lpos (ln0 + 1)
@@ -436,25 +708,51 @@ let diagRenderCli (src: int array) (filePaths: string array) (fileStarts: int ar
             let lnStr = Format.int (ln0 + 1)
             let pad = lnStr.Length
             lpos.[0] <- 0
+            diagBufEmitAnsi lineBuf lpos useColor "[36m"
             diagBufEmitSpaces lineBuf lpos pad
             bufEmitStr lineBuf lpos " | "
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
             Console.ewriteln (bufToString lineBuf lpos.[0])
 
+            if ln0 > 0 && ls > fStart then
+                let (pls, ple) = diagLineBounds src fStart fEnd (ls - 1)
+                if ple > pls && ple - pls < 512 then
+                    let plnStr = Format.int ln0
+                    lpos.[0] <- 0
+                    diagBufEmitAnsi lineBuf lpos useColor "[2m"
+                    diagBufEmitSpaces lineBuf lpos (if pad > plnStr.Length then pad - plnStr.Length else 0)
+                    bufEmitStr lineBuf lpos plnStr
+                    bufEmitStr lineBuf lpos " | "
+                    bufEmitSlice lineBuf lpos src pls (ple - pls)
+                    diagBufEmitAnsi lineBuf lpos useColor "[0m"
+                    Console.ewriteln (bufToString lineBuf lpos.[0])
+
             lpos.[0] <- 0
+            diagBufEmitAnsi lineBuf lpos useColor "[36m"
             bufEmitStr lineBuf lpos lnStr
             bufEmitStr lineBuf lpos " | "
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
             bufEmitSlice lineBuf lpos src ls (le - ls)
             Console.ewriteln (bufToString lineBuf lpos.[0])
 
             lpos.[0] <- 0
+            diagBufEmitAnsi lineBuf lpos useColor "[36m"
             diagBufEmitSpaces lineBuf lpos pad
             bufEmitStr lineBuf lpos " | "
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
             diagBufEmitSpaces lineBuf lpos col0
+            diagBufEmitAnsi lineBuf lpos useColor "[1;31m"
             diagBufEmitCarets lineBuf lpos len
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
             Console.ewriteln (bufToString lineBuf lpos.[0])
 
         if hintStr.Length > 0 then
-            Console.ewriteln (String.concat2 "  = hint: " hintStr)
+            lpos.[0] <- 0
+            diagBufEmitAnsi lineBuf lpos useColor "[32m"
+            bufEmitStr lineBuf lpos "  = hint: "
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
+            bufEmitStr lineBuf lpos hintStr
+            Console.ewriteln (bufToString lineBuf lpos.[0])
         i <- i + 1
 
     if dCnt > maxShow then
@@ -465,7 +763,7 @@ let diagRenderCli (src: int array) (filePaths: string array) (fileStarts: int ar
         Console.ewriteln (bufToString lineBuf lpos.[0])
 
 /// Render machine-readable JSON diagnostics + analysis summary into `outBuf` (returns byte length).
-let diagRenderJson (ok: bool) (src: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (errCnt: int) (outStats: int array) (outBuf: int array) : int =
+let diagRenderJson (ok: bool) (src: int array) (sym: int array) (st: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (errCnt: int) (outStats: int array) (outBuf: int array) : int =
     let pos : int array = Array.zeroCreate 1
     bufEmitStr outBuf pos "{\"schemaVersion\":1,\"ok\":"
     bufEmitStr outBuf pos (if ok then "true" else "false")
@@ -491,6 +789,12 @@ let diagRenderJson (ok: bool) (src: int array) (filePaths: string array) (fileSt
     bufEmitInt outBuf pos outStats.[4]
     bufEmitStr outBuf pos ",\"proved\":"
     bufEmitInt outBuf pos outStats.[5]
+    bufEmitStr outBuf pos ",\"t2Proved\":"
+    bufEmitInt outBuf pos outStats.[12]
+    bufEmitStr outBuf pos ",\"t3Kernel\":"
+    bufEmitInt outBuf pos outStats.[13]
+    bufEmitStr outBuf pos ",\"t4Product\":"
+    bufEmitInt outBuf pos outStats.[14]
     bufEmitStr outBuf pos ",\"refuted\":"
     bufEmitInt outBuf pos outStats.[6]
     bufEmitStr outBuf pos ",\"unsettled\":"
@@ -522,13 +826,23 @@ let diagRenderJson (ok: bool) (src: int array) (filePaths: string array) (fileSt
         bufEmitStr outBuf pos ",\"length\":"
         bufEmitInt outBuf pos len
         bufEmitStr outBuf pos ",\"message\":\""
-        diagBufEmitJsonStr outBuf pos (diagMessageStr cid aux)
+        diagBufEmitJsonStr outBuf pos (diagFormatRichMessage src off len cid aux)
         bufEmitStr outBuf pos "\",\"hint\":\""
-        diagBufEmitJsonStr outBuf pos (diagHintStr cid aux)
+        diagBufEmitJsonStr outBuf pos (diagFormatRichHint src sym st off len cid aux)
         bufEmitStr outBuf pos "\",\"snippet\":\""
         if le > ls && le - ls < 512 then
             diagBufEmitJsonEsc outBuf pos src ls (le - ls)
         bufEmitStr outBuf pos "\"}"
         i <- i + 1
     bufEmitStr outBuf pos "]}\n"
+    pos.[0]
+
+/// Emit a minimal valid schemaVersion=1 JSON error object when input cannot be opened.
+let diagRenderIoErrorJson (inPath: string) (msg: string) (outBuf: int array) : int =
+    let pos : int array = Array.zeroCreate 1
+    bufEmitStr outBuf pos "{\"schemaVersion\":1,\"ok\":false,\"summary\":{\"errors\":1,\"functions\":{\"total\":0,\"gradeZero\":0,\"jsExtern\":0,\"cExtern\":0},\"obligations\":{\"total\":0,\"discharged\":0,\"violated\":0,\"pending\":0},\"contracts\":{\"total\":0,\"proved\":0,\"t2Proved\":0,\"t3Kernel\":0,\"t4Product\":0,\"refuted\":0,\"unsettled\":0}},\"diagnostics\":[{\"code\":\"CCS0001\",\"category\":\"IoError\",\"severity\":\"error\",\"file\":\""
+    diagBufEmitJsonStr outBuf pos inPath
+    bufEmitStr outBuf pos "\",\"line\":1,\"col\":1,\"length\":1,\"message\":\""
+    diagBufEmitJsonStr outBuf pos msg
+    bufEmitStr outBuf pos "\",\"hint\":\"Check that the file or .fidproj path exists and is readable\",\"snippet\":\"\"}]}\n"
     pos.[0]

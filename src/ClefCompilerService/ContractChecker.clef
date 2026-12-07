@@ -3103,7 +3103,20 @@ let rec ccEvalPred (nid: int) (src: int array) (tok: int array) (ast: int array)
 
 let ccReportDiag (code: string) (st: int array) : unit =
     st.[ST_CONTRACT_ERR] <- st.[ST_CONTRACT_ERR] + 1
+    let prevSilent = st.[ST_SILENT_DIAGS]
+    // In structured CLI mode (2), CCS8482/CCS8483 are already recorded in `phgCts`
+    // and rendered once with file:line:col + snippet + hint by `Diagnostics.diagRenderCli`.
+    if prevSilent = 2 && code.Length >= 7 && (int code.[6] = 50 || int code.[6] = 51) then
+        st.[ST_SILENT_DIAGS] <- 1
     reportOblDiag code st
+    st.[ST_SILENT_DIAGS] <- prevSilent
+
+let ccReportDiagAt (code: string) (tok: int array) (ast: int array) (aid: int) (diagId: int) (sym: int array) (st: int array) : unit =
+    st.[ST_CONTRACT_ERR] <- st.[ST_CONTRACT_ERR] + 1
+    let ti = tcAstTok ast aid 0
+    let off = if ti >= 0 then tokStart tok ti else 0
+    let len = if ti >= 0 then tokLen tok ti else 1
+    reportOblDiagAt code off len diagId sym st
 
 let ccDischargeOblAtSite (siteNid: int) (kind: int) (newSt: int) (phgHdr: int array) (phgObs: int array) : unit =
     let cnt = phgHdr.[PHG_OB_CNT]
@@ -3472,14 +3485,14 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let predN = ast.[o + 2]
             if depth > 0 then
                 // Misplaced `require` inside branch/loop or mid-body is NOT checked by callers — reject soundly!
-                ccReportDiag "CCS8484 [MisplacedRequire]: require clause is only valid at function or lemma entry" st
+                ccReportDiagAt "CCS8484 [MisplacedRequire]: require clause is only valid at function or lemma entry" tok ast nid DIAG_CONTRACT_PURE sym st
             else
                 ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                 let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) CT_REQUIRE CT_DS_PROVED 0 (-1)
                 ()
         elif k = NK_ENSURE then
             if depth > 0 then
-                ccReportDiag "CCS8484 [MisplacedEnsure]: ensure clause is only valid at function or lemma entry" st
+                ccReportDiagAt "CCS8484 [MisplacedEnsure]: ensure clause is only valid at function or lemma entry" tok ast nid DIAG_CONTRACT_PURE sym st
             // Checked at return leaves!
             ()
         elif k = NK_PROVE then
@@ -3515,11 +3528,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     if ldn > ownerDn then
                         // Acyclicity gate: forbid forward / mutually-recursive lemma instantiation!
                         allReqOk <- false
-                        ccReportDiag "CCS8486 [LemmaNotTotal]: forward or mutually recursive prove lemma instantiation is not well-founded" st
+                        ccReportDiagAt "CCS8486 [LemmaNotTotal]: forward or mutually recursive prove lemma instantiation is not well-founded" tok ast predN DIAG_LEMMA_TOTAL sym st
                     elif ldn = ownerDn then
                         if (lflags &&& 64) = 0 then
                             allReqOk <- false
-                            ccReportDiag "CCS8486 [LemmaNotTotal]: recursive prove lemma requires prove rec and decreases" st
+                            ccReportDiagAt "CCS8486 [LemmaNotTotal]: recursive prove lemma requires prove rec and decreases" tok ast predN DIAG_LEMMA_TOTAL sym st
                         else
                             let decInfo : int array = Array.zeroCreate 4
                             pkExtractDecreases ast.[ldn * 8 + 5] ast ex decInfo
@@ -3535,7 +3548,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 pkRecordKernelCert ownerNid (predN + 1) (decInfo.[1] + 1) CT_DECREASES dv phgHdr phgCts
                                 if dv <> PK_PROVED then
                                     allReqOk <- false
-                                    ccReportDiag "CCS8487 [DecreasesNotWellFounded]: recursive prove lemma call does not strictly decrease measure" st
+                                    ccReportDiagAt "CCS8487 [DecreasesNotWellFounded]: recursive prove lemma call does not strictly decrease measure" tok ast predN DIAG_DECREASES_WF sym st
                             else
                                 allReqOk <- false
                                 ccReportDiag "CCS8486 [LemmaNotTotal]: recursive prove rec lemma requires a decreases measure" st
@@ -4220,11 +4233,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let mutable callOk = true
                         if dn > ownerDn then
                             callOk <- false
-                            ccReportDiag "CCS8486 [LemmaNotTotal]: forward or mutually recursive prove lemma call is not well-founded" st
+                            ccReportDiagAt "CCS8486 [LemmaNotTotal]: forward or mutually recursive prove lemma call is not well-founded" tok ast nid DIAG_LEMMA_TOTAL sym st
                         elif dn = ownerDn then
                             if (flags &&& 64) = 0 then
                                 callOk <- false
-                                ccReportDiag "CCS8486 [LemmaNotTotal]: recursive prove lemma requires prove rec and decreases" st
+                                ccReportDiagAt "CCS8486 [LemmaNotTotal]: recursive prove lemma requires prove rec and decreases" tok ast nid DIAG_LEMMA_TOTAL sym st
                             else
                                 let decInfo : int array = Array.zeroCreate 4
                                 pkExtractDecreases ast.[dn * 8 + 5] ast ex decInfo
@@ -4240,10 +4253,10 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                     pkRecordKernelCert ownerNid (nid + 1) (decInfo.[1] + 1) CT_DECREASES dv phgHdr phgCts
                                     if dv <> PK_PROVED then
                                         callOk <- false
-                                        ccReportDiag "CCS8487 [DecreasesNotWellFounded]: recursive prove lemma call does not strictly decrease measure" st
+                                        ccReportDiagAt "CCS8487 [DecreasesNotWellFounded]: recursive prove lemma call does not strictly decrease measure" tok ast nid DIAG_DECREASES_WF sym st
                                 else
                                     callOk <- false
-                                    ccReportDiag "CCS8486 [LemmaNotTotal]: recursive prove rec lemma requires a decreases measure" st
+                                    ccReportDiagAt "CCS8486 [LemmaNotTotal]: recursive prove rec lemma requires a decreases measure" tok ast nid DIAG_LEMMA_TOTAL sym st
                         // Always verify callee lemma `require` preconditions!
                         let cReqs : int array = Array.zeroCreate 16
                         let cEnss : int array = Array.zeroCreate 16
@@ -4255,9 +4268,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let rv = ccEvalPred rPred src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA pCnt 0
                             if rv = CC_REFUTED then
                                 callOk <- false
+                                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (rPred + 1) (-1) CT_REQUIRE CT_DS_REFUTED 0 (dn + 1)
                                 ccReportDiag "CCS8482 [ContractRefuted]: lemma require premise statically violated" st
                             elif rv <> CC_PROVED then
                                 callOk <- false
+                                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (rPred + 1) (-1) CT_REQUIRE CT_DS_UNSETTLED 0 (dn + 1)
                                 ccReportDiag "CCS8483 [ContractUnsettled]: lemma require premise not statically discharged" st
                             ri <- ri + 1
                         if callOk then
@@ -4267,7 +4282,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 ccAssumePred ePred true src tok ast ex sym st fEnv relEnv fMeta subP subA pCnt 0
                                 ei <- ei + 1
                     else
-                        ccReportDiag "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" st
+                        ccReportDiagAt "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" tok ast nid DIAG_CONTRACT_RUNTIME sym st
                 elif dn >= 0 && pCnt = aCnt && pCnt <= 16 then
                     // Verify callee `require` preconditions at call site!
                     let cReqs : int array = Array.zeroCreate 16
@@ -4392,10 +4407,10 @@ let checkContractsSlow (src: int array) (tok: int array) (ast: int array) (ex: i
                 let decInfo : int array = Array.zeroCreate 4
                 pkExtractDecreases bodyN ast ex decInfo
                 if decInfo.[0] = 0 then
-                    ccReportDiag "CCS8486 [LemmaNotTotal]: recursive prove rec lemma requires a decreases measure" st
+                    ccReportDiagAt "CCS8486 [LemmaNotTotal]: recursive prove rec lemma requires a decreases measure" tok ast dn DIAG_LEMMA_TOTAL sym st
             ccCollectFnClauses bodyN ast ex reqList ensList cCnts
             if ast.[dn * 8] = NK_DECL_FN && ast.[dn * 8 + 1] >= 0 && tokEqLit src tok ast.[dn * 8 + 1] "main" && cCnts.[0] > 0 then
-                ccReportDiag "CCS8484 [EntryPointRequire]: main entry point cannot declare unchecked require preconditions" st
+                ccReportDiagAt "CCS8484 [EntryPointRequire]: main entry point cannot declare unchecked require preconditions" tok ast reqList.[0] DIAG_CONTRACT_PURE sym st
             ccCheckExpr bodyN (dn + 1) (cCnts.[1] > 0) ensList cCnts.[1] src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts 0
         fi <- fi + 1
     if st.[ST_T4_FLAGS] <> 0 then
