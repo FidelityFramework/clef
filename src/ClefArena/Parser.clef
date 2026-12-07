@@ -747,7 +747,9 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let lhs = parseRec 2 minCol 1 src tok ast ex stk st
             if curKind tok st = TK_LARROW then
                 let eqTok = advance tok st
-                let rhs = parseRec 0 (minCol + 1) 0 src tok ast ex stk st
+                let rhs =
+                    if curIsLineStart tok st then parseRec 0 (minCol + 1) 0 src tok ast ex stk st
+                    else parseRec 1 (minCol + 1) 0 src tok ast ex stk st
                 let lo = lhs * 8
                 let lk = ast.[lo]
                 if lk = NK_VAR then
