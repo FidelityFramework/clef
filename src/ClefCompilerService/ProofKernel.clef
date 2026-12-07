@@ -4327,3 +4327,484 @@ prove rocq_sem_triangle_inequality_Z_sound (b: int) (c: int) =
             prove (b + c <= c - b && 0 - (b + c) <= c - b && b - c <= c - b && c - b <= c - b)
         else
             prove (b + c <= 0 - b - c && 0 - (b + c) <= 0 - b - c && b - c <= 0 - b - c && c - b <= 0 - b - c)
+
+// =========================================================================
+// M7 (Wave 1 / T1-A): Bit-Parallel 64-Bit SAT Masks, Capped SoA DPLL,
+//                     & Exact 64-Bit Symbolic Bitwise Algebra
+// =========================================================================
+
+// Canonical 64-bit orthogonal truth-table variable masks (all 2^6 = 64 assignments in 1 i64 word):
+//   M0 = 0xAAAAAAAAAAAAAAAA, M1 = 0xCCCCCCCCCCCCCCCC, M2 = 0xF0F0F0F0F0F0F0F0,
+//   M3 = 0xFF00FF00FF00FF00, M4 = 0xFFFF0000FFFF0000, M5 = 0xFFFFFFFF00000000
+let [<Literal>] PK_TT_M0 = -6148914691236517206
+let [<Literal>] PK_TT_M1 = -3689348814741910324
+let [<Literal>] PK_TT_M2 = -1085102592571150096
+let [<Literal>] PK_TT_M3 = -71777214294589696
+let [<Literal>] PK_TT_M4 = -281470681808896
+let [<Literal>] PK_TT_M5 = -4294967296
+
+let [<Literal>] PK_SAT_MAX_VARS = 64
+let [<Literal>] PK_SAT_MAX_CLAUSES = 192
+let [<Literal>] PK_SAT_DEC_CAP = 64
+
+prove pk_tt64_masks_orthogonal =
+    ensure ((PK_TT_M0 &&& 255) = 170 && (PK_TT_M1 &&& 255) = 204 && (PK_TT_M2 &&& 255) = 240 &&
+            (PK_TT_M3 &&& 255) = 0 && ((PK_TT_M3 >>> 8) &&& 255) = 255 &&
+            (PK_TT_M4 &&& 65535) = 0 && ((PK_TT_M4 >>> 16) &&& 65535) = 65535 &&
+            (PK_TT_M5 &&& 4294967295) = 0 && ((PK_TT_M5 >>> 32) &&& 4294967295) = 4294967295)
+
+prove pk_bv64_soundness_laws =
+    ensure ((~~~(PK_TT_M0 &&& PK_TT_M1)) = ((~~~PK_TT_M0) ||| (~~~PK_TT_M1)) &&
+            (((PK_TT_M0 ||| PK_TT_M1) &&& PK_TT_M2) = ((PK_TT_M0 &&& PK_TT_M2) ||| (PK_TT_M1 &&& PK_TT_M2))) &&
+            (((PK_TT_M0 ^^^ PK_TT_M1) ^^^ PK_TT_M1) = PK_TT_M0) &&
+            ((PK_TT_M0 ^^^ PK_TT_M0) = 0))
+
+/// Return the canonical 64-bit truth-table mask for variable `0 .. 5`.
+let pkTtMask (idx: int) : int =
+    require (0 <= idx && idx < 6)
+    if idx = 0 then PK_TT_M0
+    elif idx = 1 then PK_TT_M1
+    elif idx = 2 then PK_TT_M2
+    elif idx = 3 then PK_TT_M3
+    elif idx = 4 then PK_TT_M4
+    else PK_TT_M5
+
+/// Append a ternary clause `(a \/ b \/ c)` (1-based signed literals; `0` = unused) to fixed SoA buffers.
+let pkSatAddClause (clL0: int array) (clL1: int array) (clL2: int array) (clCnt: int array) (a: int) (b: int) (c: int) : bool =
+    require (clL0.Length >= PK_SAT_MAX_CLAUSES && clL1.Length >= PK_SAT_MAX_CLAUSES && clL2.Length >= PK_SAT_MAX_CLAUSES && clCnt.Length >= 1)
+    let cnt = clCnt.[0]
+    if cnt >= 0 && cnt < PK_SAT_MAX_CLAUSES then
+        clL0.[cnt] <- a
+        clL1.[cnt] <- b
+        clL2.[cnt] <- c
+        clCnt.[0] <- cnt + 1
+        true
+    else false
+
+/// Evaluate a 1-based signed literal under `valArr` (`1` = true, `-1` = false, `0` = unassigned).
+let pkSatLitVal (valArr: int array) (lit: int) : int =
+    require (valArr.Length >= PK_SAT_MAX_VARS + 1)
+    if lit = 0 then -1
+    elif lit > 0 then
+        if lit <= PK_SAT_MAX_VARS then valArr.[lit] else 0
+    else
+        let v = 0 - lit
+        if v <= PK_SAT_MAX_VARS then 0 - valArr.[v] else 0
+
+/// Fixed-SoA iterative DPLL UNSAT checker capped at `PK_SAT_DEC_CAP = 64` decisions.
+/// Returns `1` iff provably UNSAT (every branch hit conflict within budget), `0` if SAT or cap exhausted (fail-closed!).
+let pkDpllSolveUnsat (numVars: int) (clL0: int array) (clL1: int array) (clL2: int array) (cCnt: int) (outHitCap: int array) : int =
+    require (0 <= numVars && numVars <= PK_SAT_MAX_VARS && 0 <= cCnt && cCnt <= PK_SAT_MAX_CLAUSES &&
+             clL0.Length >= PK_SAT_MAX_CLAUSES && clL1.Length >= PK_SAT_MAX_CLAUSES && clL2.Length >= PK_SAT_MAX_CLAUSES && outHitCap.Length >= 1)
+    ensure fun r -> r = 0 || r = 1
+    outHitCap.[0] <- 0
+    if numVars = 0 || cCnt = 0 then 0
+    else
+        let valArr : int array = Array.zeroCreate (PK_SAT_MAX_VARS + 1)
+        let trVar : int array = Array.zeroCreate (PK_SAT_MAX_VARS + 1)
+        let decVar : int array = Array.zeroCreate (PK_SAT_MAX_VARS + 1)
+        let decTrBase : int array = Array.zeroCreate (PK_SAT_MAX_VARS + 1)
+        let decTried : int array = Array.zeroCreate (PK_SAT_MAX_VARS + 1)
+        let mutable trTop = 0
+        let mutable decTop = 0
+        let mutable decisions = 0
+        let mutable doneFlag = false
+        let mutable res = 0
+        let mutable stepGuard = 0
+        while not doneFlag && stepGuard < 256 do
+            invariant (0 <= trTop && trTop <= PK_SAT_MAX_VARS && 0 <= decTop && decTop <= PK_SAT_MAX_VARS && 0 <= res && res <= 1)
+            decreases (256 - stepGuard)
+            stepGuard <- stepGuard + 1
+            // Unit propagation fixpoint
+            let mutable conflict = false
+            let mutable prop = true
+            let mutable propGuard = 0
+            while prop && not conflict && propGuard < PK_SAT_MAX_VARS + 2 do
+                invariant (0 <= trTop && trTop <= PK_SAT_MAX_VARS && 0 <= decTop && decTop <= PK_SAT_MAX_VARS)
+                decreases (PK_SAT_MAX_VARS + 2 - propGuard)
+                propGuard <- propGuard + 1
+                prop <- false
+                let mutable ci = 0
+                while ci < cCnt && not conflict do
+                    invariant (0 <= trTop && trTop <= PK_SAT_MAX_VARS && 0 <= ci && ci <= cCnt)
+                    let l0 = clL0.[ci]
+                    let l1 = clL1.[ci]
+                    let l2 = clL2.[ci]
+                    let v0 = pkSatLitVal valArr l0
+                    let v1 = pkSatLitVal valArr l1
+                    let v2 = pkSatLitVal valArr l2
+                    if v0 <> 1 && v1 <> 1 && v2 <> 1 then
+                        let u0 = if l0 <> 0 && v0 = 0 then 1 else 0
+                        let u1 = if l1 <> 0 && v1 = 0 then 1 else 0
+                        let u2 = if l2 <> 0 && v2 = 0 then 1 else 0
+                        let uTot = u0 + u1 + u2
+                        if uTot = 0 then
+                            conflict <- true
+                        elif uTot = 1 then
+                            let uLit = if u0 = 1 then l0 elif u1 = 1 then l1 else l2
+                            let uVar = if uLit > 0 then uLit else 0 - uLit
+                            if uVar >= 1 && uVar <= numVars && trTop < PK_SAT_MAX_VARS then
+                                valArr.[uVar] <- if uLit > 0 then 1 else -1
+                                trVar.[trTop] <- uVar
+                                trTop <- trTop + 1
+                                prop <- true
+                    ci <- ci + 1
+            let mutable backtracked = false
+            // Backtrack to most recent decision that has only tried one polarity
+            let mutable btGuard = 0
+            while conflict && decTop > 0 && not backtracked && btGuard < PK_SAT_MAX_VARS + 2 do
+                invariant (0 <= trTop && trTop <= PK_SAT_MAX_VARS && 0 <= decTop && decTop <= PK_SAT_MAX_VARS)
+                decreases (PK_SAT_MAX_VARS + 2 - btGuard)
+                btGuard <- btGuard + 1
+                let dIdx = decTop - 1
+                let baseTop = decTrBase.[dIdx]
+                while trTop > 0 && trTop > baseTop do
+                    invariant (0 <= trTop && trTop <= PK_SAT_MAX_VARS)
+                    trTop <- trTop - 1
+                    let uv = trVar.[trTop]
+                    if uv >= 1 && uv <= PK_SAT_MAX_VARS then valArr.[uv] <- 0
+                if decTried.[dIdx] = 0 then
+                    decTried.[dIdx] <- 1
+                    let dv = decVar.[dIdx]
+                    if dv >= 1 && dv <= numVars && trTop >= 0 && trTop < PK_SAT_MAX_VARS then
+                        valArr.[dv] <- -1
+                        trVar.[trTop] <- dv
+                        trTop <- trTop + 1
+                        backtracked <- true
+                else
+                    decTop <- dIdx
+            // Pick next unassigned variable when no conflict occurred
+            let mutable nextV = 0
+            let mutable vi = 1
+            while not conflict && vi <= numVars && nextV = 0 do
+                invariant (1 <= vi && vi <= numVars + 1 && 0 <= trTop && trTop <= PK_SAT_MAX_VARS && 0 <= decTop && decTop <= PK_SAT_MAX_VARS && 0 <= res && res <= 1)
+                if valArr.[vi] = 0 then nextV <- vi
+                vi <- vi + 1
+            if conflict then
+                if not backtracked then
+                    res <- 1 // UNSAT!
+                    doneFlag <- true
+            elif nextV = 0 then
+                res <- 0 // SAT!
+                doneFlag <- true
+            elif decisions >= PK_SAT_DEC_CAP || decTop >= PK_SAT_MAX_VARS || trTop >= PK_SAT_MAX_VARS then
+                outHitCap.[0] <- 1
+                res <- 0 // Fail-closed on decision cap!
+                doneFlag <- true
+            else
+                decisions <- decisions + 1
+                decVar.[decTop] <- nextV
+                decTrBase.[decTop] <- trTop
+                decTried.[decTop] <- 0
+                decTop <- decTop + 1
+                valArr.[nextV] <- 1
+                trVar.[trTop] <- nextV
+                trTop <- trTop + 1
+        if not doneFlag then
+            outHitCap.[0] <- 1
+            0
+        elif res = 1 then 1
+        else 0
+
+/// Fast check whether an expression subtree contains at least one bit-lane bitwise op (`&&&`, `|||`, `^^^`, `~~~`).
+let rec pkExprHasPureBitwiseOp (nid: int) (ast: int array) (depth: int) : bool =
+    require (depth >= 0)
+    if nid < 0 || depth > 12 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_UNARY && ast.[o + 1] = TK_BNOT then true
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            if op = TK_BAND || op = TK_BOR || op = TK_BXOR then true
+            else false
+        else false
+
+/// Structural hash for a leaf sub-expression inside `pkBitwiseBoolEquiv64` (commutativity-aware on `+`/`*`).
+let rec pkBvLeafHash (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
+    require (subCnt >= 0 && depth >= 0)
+    if nid < 0 || depth > 8 then 0
+    else
+        let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+        if kh <> 0 then kh
+        else
+            let o = nid * 8
+            let k = ast.[o]
+            if k = NK_INT then
+                let v = parseIntVal src tok ast.[o + 1]
+                let h = ((2166136261 ^^^ 71) * 16777619 ^^^ v) * 16777619
+                if h = 0 then 1 else h
+            elif k = NK_UNARY then
+                let ih = pkBvLeafHash ast.[o + 2] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                if ih = 0 then 0
+                else
+                    let h = (((2166136261 ^^^ ast.[o + 1]) * 16777619) ^^^ ih) * 16777619
+                    if h = 0 then 1 else h
+            elif k = NK_BINOP then
+                let op = ast.[o + 1]
+                let lh = pkBvLeafHash ast.[o + 2] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                let rh = pkBvLeafHash ast.[o + 3] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                if lh = 0 || rh = 0 then 0
+                else
+                    let isComm = op = TK_PLUS || op = TK_STAR || op = TK_BAND || op = TK_BOR || op = TK_BXOR
+                    let a = if isComm && lh > rh then rh else lh
+                    let b = if isComm && lh > rh then lh else rh
+                    let h = ((((2166136261 ^^^ op) * 16777619) ^^^ a) * 16777619 ^^^ b) * 16777619
+                    if h = 0 then 1 else h
+            elif k = NK_CALL && ast.[o + 4] = CK_USER then
+                let mutable h = (2166136261 ^^^ ast.[o + 5]) * 16777619
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                let mutable ok = true
+                let mutable i = 0
+                while i < aCnt && ok do
+                    let ah = pkBvLeafHash ex.[aStart + i] src tok ast ex subParamH subArgNode subCnt (depth + 1)
+                    if ah = 0 then ok <- false
+                    else h <- (h ^^^ ah) * 16777619
+                    i <- i + 1
+                if not ok then 0
+                elif h = 0 then 1
+                else h
+            else 0
+
+/// Extract an exact integer constant (literals, `-c`, `~~~c`, or exact `fEnv` `[c,c]`) into `outVal.[0]`.
+let rec pkBvTryConst (nid: int) (src: int array) (tok: int array) (ast: int array) (fEnv: int array) (fCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outVal: int array) (depth: int) : bool =
+    require (fCnt >= 0 && subCnt >= 0 && depth >= 0 && outVal.Length >= 1)
+    if nid < 0 || depth > 6 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            outVal.[0] <- parseIntVal src tok ast.[o + 1]
+            true
+        elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
+            if pkBvTryConst ast.[o + 2] src tok ast fEnv fCnt subParamH subArgNode subCnt outVal (depth + 1) then
+                outVal.[0] <- 0 - outVal.[0]
+                true
+            else false
+        elif k = NK_UNARY && ast.[o + 1] = TK_BNOT then
+            if pkBvTryConst ast.[o + 2] src tok ast fEnv fCnt subParamH subArgNode subCnt outVal (depth + 1) then
+                outVal.[0] <- ~~~outVal.[0]
+                true
+            else false
+        elif k = NK_VAR then
+            let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+            if kh = 0 then false
+            else
+                let mutable found = false
+                let mutable i = 0
+                while i < fCnt && not found do
+                    let fo = i * PK_FE_STRIDE
+                    if fEnv.[fo] = kh && fEnv.[fo + 1] = 1 && fEnv.[fo + 3] = 1 && fEnv.[fo + 2] = fEnv.[fo + 4] then
+                        outVal.[0] <- fEnv.[fo + 2]
+                        found <- true
+                    i <- i + 1
+                found
+        else false
+
+/// Lookup `FE_DEF` expression for a variable hash inside `fEnv`.
+let pkBvLookupDef (fEnv: int array) (defCnt: int) (kh: int) : int =
+    require (defCnt >= 0)
+    if kh = 0 || defCnt <= 0 then -1
+    else
+        let mutable di = defCnt - 1
+        let mutable found = -1
+        while di >= 0 && found < 0 do
+            let oo = PK_FE_DEF_BASE + di * 2
+            if oo + 1 < fEnv.Length && fEnv.[oo] = kh then found <- fEnv.[oo + 1]
+            di <- di - 1
+        found
+
+/// Follow zero-offset `FE_EQ_BASE` variable equalities (`a = b` with `off = 0`) up to 4 hops to a canonical leaf hash.
+let pkBvCanonVarHash (fEnv: int array) (fCnt: int) (h0: int) : int =
+    require (fCnt >= 0)
+    if h0 = 0 || fCnt <= 0 then h0
+    else
+        let mutable cur = h0
+        let mutable hops = 0
+        let mutable moved = true
+        while hops < 4 && moved do
+            invariant (0 <= hops && hops <= 4)
+            decreases (4 - hops)
+            moved <- false
+            let mutable i = 0
+            while i < fCnt && not moved do
+                let fo = i * PK_FE_STRIDE
+                if fo + 7 < fEnv.Length && fEnv.[fo] = cur then
+                    let b = fEnv.[fo + 6]
+                    let off = fEnv.[fo + 7]
+                    if b <> 0 && b <> -2 && b <> cur && off = 0 then
+                        cur <- b
+                        moved <- true
+                i <- i + 1
+            hops <- hops + 1
+        cur
+
+/// Fast check whether an expression (or a 1-hop `FE_DEF` immutable binding) has a bit-lane bitwise op.
+let pkExprHasPureBitwiseOpDef (nid: int) (src: int array) (tok: int array) (ast: int array) (fEnv: int array) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (defCnt >= 0 && subCnt >= 0)
+    if nid < 0 then false
+    elif pkExprHasPureBitwiseOp nid ast 0 then true
+    elif ast.[nid * 8] = NK_VAR && defCnt > 0 then
+        let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+        let defN = pkBvLookupDef fEnv defCnt kh
+        defN >= 0 && defN <> nid && pkExprHasPureBitwiseOp defN ast 0
+    else false
+
+/// Collect up to 6 distinct symbolic leaves and up to 16 distinct integer constants in a pure bit-lane expression.
+let rec pkBvCollect (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leafH: int array) (leafCnt: int array) (consts: int array) (constCnt: int array) (depth: int) : bool =
+    require (fCnt >= 0 && defCnt >= 0 && subCnt >= 0 && depth >= 0 && leafH.Length >= 6 && leafCnt.Length >= 1 && consts.Length >= 16 && constCnt.Length >= 1)
+    if nid < 0 || depth > 14 then false
+    else
+        let cBox : int array = Array.zeroCreate 1
+        if pkBvTryConst nid src tok ast fEnv fCnt subParamH subArgNode subCnt cBox 0 then
+            let cv = cBox.[0]
+            let cc = constCnt.[0]
+            let mutable seen = false
+            let mutable ci = 0
+            while ci < cc && not seen do
+                if consts.[ci] = cv then seen <- true
+                ci <- ci + 1
+            if seen then true
+            elif cc < 16 then
+                consts.[cc] <- cv
+                constCnt.[0] <- cc + 1
+                true
+            else false
+        else
+            let o = nid * 8
+            let k = ast.[o]
+            if k = NK_UNARY && ast.[o + 1] = TK_BNOT then
+                pkBvCollect ast.[o + 2] src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt consts constCnt (depth + 1)
+            elif k = NK_BINOP && (ast.[o + 1] = TK_BAND || ast.[o + 1] = TK_BOR || ast.[o + 1] = TK_BXOR) then
+                pkBvCollect ast.[o + 2] src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt consts constCnt (depth + 1) &&
+                pkBvCollect ast.[o + 3] src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt consts constCnt (depth + 1)
+            else
+                // Expand immutable `FE_DEF` if RHS is itself a pure bitwise op
+                let mutable expanded = false
+                let mutable expOk = false
+                if k = NK_VAR && depth < 6 then
+                    let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+                    let defN = pkBvLookupDef fEnv defCnt kh
+                    if defN >= 0 && defN <> nid && pkExprHasPureBitwiseOp defN ast 0 then
+                        expanded <- true
+                        expOk <- pkBvCollect defN src tok ast ex fEnv fCnt defCnt subParamH subArgNode 0 leafH leafCnt consts constCnt (depth + 1)
+                if expanded then expOk
+                else
+                    let rawLh = pkBvLeafHash nid src tok ast ex subParamH subArgNode subCnt 0
+                    let lh = if rawLh <> 0 then pkBvCanonVarHash fEnv fCnt rawLh else 0
+                    if lh = 0 then false
+                    else
+                        let lc = leafCnt.[0]
+                        let mutable found = -1
+                        let mutable li = 0
+                        while li < lc && found < 0 do
+                            if leafH.[li] = lh then found <- li
+                            li <- li + 1
+                        if found >= 0 then true
+                        elif lc < 6 then
+                            leafH.[lc] <- lh
+                            leafCnt.[0] <- lc + 1
+                            true
+                        else false
+
+/// Evaluate a pure bit-lane expression over all 64 leaf truth-table assignments at constant bit position `bitPos` (`0..63`).
+let rec pkBvEvalBit (nid: int) (bitPos: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leafH: int array) (leafCnt: int) (depth: int) : int =
+    require (0 <= bitPos && bitPos <= 63 && fCnt >= 0 && defCnt >= 0 && subCnt >= 0 && depth >= 0 && leafH.Length >= 6 && 0 <= leafCnt && leafCnt <= 6)
+    if nid < 0 || depth > 14 then 0
+    else
+        let cBox : int array = Array.zeroCreate 1
+        if pkBvTryConst nid src tok ast fEnv fCnt subParamH subArgNode subCnt cBox 0 then
+            if ((Bits.shrUnsigned cBox.[0] bitPos) &&& 1) <> 0 then -1 else 0
+        else
+            let o = nid * 8
+            let k = ast.[o]
+            if k = NK_UNARY && ast.[o + 1] = TK_BNOT then
+                ~~~(pkBvEvalBit ast.[o + 2] bitPos src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt (depth + 1))
+            elif k = NK_BINOP && ast.[o + 1] = TK_BAND then
+                (pkBvEvalBit ast.[o + 2] bitPos src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt (depth + 1)) &&&
+                (pkBvEvalBit ast.[o + 3] bitPos src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt (depth + 1))
+            elif k = NK_BINOP && ast.[o + 1] = TK_BOR then
+                (pkBvEvalBit ast.[o + 2] bitPos src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt (depth + 1)) |||
+                (pkBvEvalBit ast.[o + 3] bitPos src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt (depth + 1))
+            elif k = NK_BINOP && ast.[o + 1] = TK_BXOR then
+                (pkBvEvalBit ast.[o + 2] bitPos src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt (depth + 1)) ^^^
+                (pkBvEvalBit ast.[o + 3] bitPos src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt (depth + 1))
+            else
+                let mutable expanded = false
+                let mutable expVal = 0
+                if k = NK_VAR && depth < 6 then
+                    let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+                    let defN = pkBvLookupDef fEnv defCnt kh
+                    if defN >= 0 && defN <> nid && pkExprHasPureBitwiseOp defN ast 0 then
+                        expanded <- true
+                        expVal <- pkBvEvalBit defN bitPos src tok ast ex fEnv fCnt defCnt subParamH subArgNode 0 leafH leafCnt (depth + 1)
+                if expanded then expVal
+                else
+                    let rawLh = pkBvLeafHash nid src tok ast ex subParamH subArgNode subCnt 0
+                    let lh = if rawLh <> 0 then pkBvCanonVarHash fEnv fCnt rawLh else 0
+                    let mutable idx = 0
+                    let mutable i = 0
+                    while i < leafCnt do
+                        if leafH.[i] = lh then idx <- i
+                        i <- i + 1
+                    if idx >= 0 && idx < 6 then pkTtMask idx else 0
+
+/// Exact 64-bit truth-table symbolic bitwise solver (`&&&`, `|||`, `^^^`, `~~~`, constants, <= 6 leaves).
+/// Returns `PK_PROVED` iff `lhs = rhs` holds identically across all 64 bits and all leaf values,
+/// `PK_REFUTED` iff some bit position differs for EVERY leaf assignment, else `PK_UNSETTLED`.
+let pkBitwiseBoolEquiv64 (lN: int) (rN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (fEnv: int array) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (fCnt >= 0 && defCnt >= 0 && subCnt >= 0)
+    ensure fun r -> r = PK_UNSETTLED || r = PK_PROVED || r = PK_REFUTED
+    if not (pkExprHasPureBitwiseOpDef lN src tok ast fEnv defCnt subParamH subArgNode subCnt ||
+            pkExprHasPureBitwiseOpDef rN src tok ast fEnv defCnt subParamH subArgNode subCnt) then
+        PK_UNSETTLED
+    else
+        let leafH : int array = Array.zeroCreate 6
+        let leafCnt : int array = Array.zeroCreate 1
+        let consts : int array = Array.zeroCreate 16
+        let constCnt : int array = Array.zeroCreate 1
+        if not (pkBvCollect lN src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt consts constCnt 0 &&
+                pkBvCollect rN src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH leafCnt consts constCnt 0) then
+            PK_UNSETTLED
+        else
+            let lc = leafCnt.[0]
+            let cc = constCnt.[0]
+            if lc < 0 || lc > 6 || cc < 0 || cc > 16 then
+                PK_UNSETTLED
+            elif cc = 0 then
+                let lv = pkBvEvalBit lN 0 src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH lc 0
+                let rv = pkBvEvalBit rN 0 src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH lc 0
+                let diff = lv ^^^ rv
+                if diff = 0 then PK_PROVED
+                elif diff = -1 then PK_REFUTED
+                else PK_UNSETTLED
+            else
+                let mutable allEq = true
+                let mutable anyAlwaysNeq = false
+                let mutable seenSigMask = 0
+                let mutable b = 0
+                while b < 64 && not anyAlwaysNeq do
+                    invariant (0 <= b && b <= 64)
+                    decreases (64 - b)
+                    let mutable skip = false
+                    if cc <= 6 then
+                        let mutable sigBits = 0
+                        let mutable ci = 0
+                        while ci < cc do
+                            if ((Bits.shrUnsigned consts.[ci] b) &&& 1) <> 0 then
+                                sigBits <- sigBits ||| (1 <<< ci)
+                            ci <- ci + 1
+                        let sBit = 1 <<< (sigBits &&& 63)
+                        if (seenSigMask &&& sBit) <> 0 then skip <- true
+                        else seenSigMask <- seenSigMask ||| sBit
+                    if not skip then
+                        let lv = pkBvEvalBit lN b src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH lc 0
+                        let rv = pkBvEvalBit rN b src tok ast ex fEnv fCnt defCnt subParamH subArgNode subCnt leafH lc 0
+                        let diff = lv ^^^ rv
+                        if diff <> 0 then allEq <- false
+                        if diff = -1 then anyAlwaysNeq <- true
+                    b <- b + 1
+                if allEq then PK_PROVED
+                elif anyAlwaysNeq then PK_REFUTED
+                else PK_UNSETTLED
