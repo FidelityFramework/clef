@@ -96,19 +96,16 @@ let rec tcAstTok (ast: int array) (aid: int) (depth: int) : int =
     else
         let o = aid * 8
         let k = ast.[o]
-        if k = NK_VAR || k = NK_INT || k = NK_BOOL || k = NK_STR || k = NK_LET || k = NK_PARAM || k = NK_ASSIGN_VAR
-           || k = NK_FOR || k = NK_FORALL || k = NK_PROVE_LET || k = NK_PAT_VAR || k = NK_PAT_CTOR || k = NK_TY_NAMED
-           || k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_MOD
-           || k = NK_DECL_PROVE || k = NK_DECL_REQUIRE
-           || k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
+        match k with
+        | NK_VAR | NK_INT | NK_BOOL | NK_STR | NK_LET | NK_PARAM | NK_ASSIGN_VAR | NK_FOR | NK_FORALL | NK_PROVE_LET | NK_PAT_VAR | NK_PAT_CTOR | NK_TY_NAMED | NK_DECL_FN | NK_DECL_LIT | NK_DECL_REC | NK_DECL_DU | NK_DECL_MOD | NK_DECL_PROVE | NK_DECL_REQUIRE | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_CHECK | NK_INVARIANT | NK_DECREASES ->
             ast.[o + 1]
-        elif k = NK_FIELD || k = NK_ASSIGN_FIELD then
+        | NK_FIELD | NK_ASSIGN_FIELD ->
             ast.[o + 2]
-        elif k = NK_INDEX || k = NK_ASSIGN_IDX || k = NK_CALL || k = NK_LENGTH then
+        | NK_INDEX | NK_ASSIGN_IDX | NK_CALL | NK_LENGTH ->
             tcAstTok ast ast.[o + 1] (depth + 1)
-        elif k = NK_BINOP || k = NK_UNARY then
+        | NK_BINOP | NK_UNARY ->
             tcAstTok ast ast.[o + 2] (depth + 1)
-        else -1
+        | _ -> -1
 
 let noteBoxNeed (ty: int) (st: int array) : unit =
     if ty = TY_STR || ty = TY_OCTET_ARR then
@@ -1634,8 +1631,14 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: int array)
                     ast.[o + 4] <- 2
                     ast.[o + 5] <- sym.[SYM_DU_CASE_BASE + ci * 8 + 3]
                 else
-                    ast.[o + 4] <- 0
-                    pushLocal sym st (tokStart tok nt) (tokLen tok nt) scrutTy 0
+                    let lci = findConst src sym st (tokStart tok nt) (tokLen tok nt)
+                    let lcty = if lci >= 0 then sym.[SYM_CONST_BASE + lci * 4 + 3] else TY_UNKNOWN
+                    if lci >= 0 && (lcty = TY_INT || lcty = TY_CHAR || lcty = TY_BOOL) && (scrutTy = lcty || scrutTy = TY_UNKNOWN) then
+                        ast.[o + 4] <- 3
+                        ast.[o + 5] <- sym.[SYM_CONST_BASE + lci * 4 + 2]
+                    else
+                        ast.[o + 4] <- 0
+                        pushLocal sym st (tokStart tok nt) (tokLen tok nt) scrutTy 0
         elif k = NK_PAT_TUP then
             let pStart = ast.[o + 1]
             let pCnt = ast.[o + 2]
@@ -3735,6 +3738,9 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 let tk = tokKind tok ti
                 if tk = TK_CHAR then cty <- TY_CHAR
                 else cty <- TY_INT
+            elif ast.[valNode * 8] = NK_BOOL then
+                iv <- if ast.[valNode * 8 + 1] <> 0 then 1 else 0
+                cty <- TY_BOOL
             elif ast.[valNode * 8] = NK_UNARY && ast.[valNode * 8 + 1] = TK_MINUS then
                 let inner = ast.[valNode * 8 + 2]
                 if ast.[inner * 8] = NK_INT then

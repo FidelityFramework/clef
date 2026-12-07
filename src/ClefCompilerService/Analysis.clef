@@ -1436,7 +1436,617 @@ let checkBoundaryGrades (ast: int array) (ex: int array) (sym: int array) (st: i
                     reportOblDiagAt "CCS8090 [BoundaryGradeViolation]: [<GradeZero>] function transitively reaches JS host boundary" sym.[jfo] sym.[jfo + 1] DIAG_GRADE_ZERO sym st
                 j <- j + 1
 
-/// Run Pure-NTU AccessLattice, Neg/Frac linear/fractional analysis, and NTU Width Inference across all functions.
+// =========================================================================
+// Vectorized PHG `MatchDispatch` & Loop-Vectorization Classifier
+// Computes settled dispatch plans (`DP_*`) and fallback reasons (`DPR_*`)
+// once in the PHG using 4-wide `Simd.matchEq4` + `Bits.ctz` kind-filtering
+// so `Alex` lowers in O(1) and `clef-lsp` reports identical design-time plans.
+// =========================================================================
+
+prove an_or_bitmask_insert_in_range =
+    for off in 0 .. 63 -> (((1 <<< off) >>> off) &&& 1) = 1
+
+/// Contracted clamp helper for 8-bit metadata byte.
+let anClampU8 (v: int) : int =
+    ensure fun r -> 0 <= r && r <= 255
+    if v < 0 then 0
+    else
+        if v > 255 then 255 else v
+
+/// Contracted fail-closed allocator for a MatchDispatch side-table slot in `sym`.
+let anAllocMatchPlan (sym: int array) : int =
+    ensure fun r -> -1 <= r && r <= 2047
+    let cnt = sym.[SYM_MATCH_PLAN_CNT]
+    if cnt >= 0 && cnt <= 2047 then
+        sym.[SYM_MATCH_PLAN_CNT] <- cnt + 1
+        cnt
+    else -1
+
+/// Contracted fail-closed bump allocator for the MatchDispatch LUT / SIMD4 constant pool in `sym`.
+let anAllocMatchLut (sym: int array) (len: int) : int =
+    require (len >= 0 && len <= SYM_MATCH_LUT_CAP)
+    ensure fun r -> r >= -1 && r + len <= SYM_MATCH_LUT_CAP
+    let cur = sym.[SYM_MATCH_LUT_CNT]
+    if cur >= 0 && cur + len <= SYM_MATCH_LUT_CAP then
+        sym.[SYM_MATCH_LUT_CNT] <- cur + len
+        cur
+    else -1
+
+/// Stamp settled dispatch plan onto `phgNodes` while strictly preserving existing NTU width word (bits 0..8) and inLoop bit (bit 10).
+let anStampDispatchPlan (phgNodes: int array) (aid: int) (dp: int) (rsn: int) (meta: int) (planIdx1: int) : unit =
+    require (0 <= dp && dp <= 15 && 0 <= rsn && rsn <= 15 && 0 <= meta && meta <= 255 && 0 <= planIdx1 && planIdx1 <= 65535)
+    let nid = aid + 1
+    if nid >= 0 && nid * PN_STRIDE + PN_SELW < phgNodes.Length then
+        let no = nid * PN_STRIDE
+        let prev = phgNodes.[no + PN_SELW]
+        let wWord = prev &&& 511
+        let inLoopBit = prev &&& 1024
+        phgNodes.[no + PN_SELW] <- (phgPackSelwDispatch wWord dp rsn meta planIdx1) ||| inLoopBit
+
+let anIsUnconditionalPat (pid: int) (ast: int array) : bool =
+    if pid < 0 then false
+    else
+        let o = pid * 8
+        let k = ast.[o]
+        k = NK_PAT_WILD || (k = NK_PAT_VAR && ast.[o + 4] = 0)
+
+let anCtorUnconditionalSubs (pid: int) (ast: int array) (ex: int array) : bool =
+    let o = pid * 8
+    let sStart = ast.[o + 2]
+    let sCnt = ast.[o + 3]
+    let mutable ok = true
+    let mutable i = 0
+    while i < sCnt && ok do
+        if not (anIsUnconditionalPat ex.[sStart + i] ast) then ok <- false
+        i <- i + 1
+    ok
+
+/// Flatten a constant pattern (`NK_PAT_INT`, `NK_PAT_VAR kind=3`, `NK_PAT_BOOL`, nullary Option/DU `kind=1/2`, or `NK_PAT_OR` thereof).
+/// Records `outDom.[0]`: 1 = scalar int/char/bool/literal, 2 = nullary Option/DU tag, -1 = mixed/invalid.
+/// Fail-closed: returns `false` on non-const leaf, mixed domain, depth >= 64, or leaf count > 64.
+let rec anFlattenConstPat (pid: int) (src: int array) (tok: int array) (ast: int array) (outVals: int array) (outCnt: int array) (outDom: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 64)
+    decreases (64 - depth)
+    if pid < 0 || depth >= 64 || outVals.Length < 64 || outCnt.Length < 1 || outDom.Length < 1 then false
+    else
+        let o = pid * 8
+        let k = ast.[o]
+        if k = NK_PAT_INT then
+            let cnt = outCnt.[0]
+            if cnt >= 0 && cnt < 64 && (outDom.[0] = 0 || outDom.[0] = 1) then
+                let rawV = parseIntVal src tok ast.[o + 1]
+                outVals.[cnt] <- if ast.[o + 2] <> 0 then -rawV else rawV
+                outCnt.[0] <- cnt + 1
+                outDom.[0] <- 1
+                true
+            else false
+        elif k = NK_PAT_BOOL then
+            let cnt = outCnt.[0]
+            if cnt >= 0 && cnt < 64 && (outDom.[0] = 0 || outDom.[0] = 1) then
+                outVals.[cnt] <- if ast.[o + 1] <> 0 then 1 else 0
+                outCnt.[0] <- cnt + 1
+                outDom.[0] <- 1
+                true
+            else false
+        elif k = NK_PAT_VAR then
+            let ck = ast.[o + 4]
+            let cnt = outCnt.[0]
+            if ck = 3 && cnt >= 0 && cnt < 64 && (outDom.[0] = 0 || outDom.[0] = 1) then
+                outVals.[cnt] <- ast.[o + 5]
+                outCnt.[0] <- cnt + 1
+                outDom.[0] <- 1
+                true
+            elif (ck = 1 || ck = 2) && cnt >= 0 && cnt < 64 && (outDom.[0] = 0 || outDom.[0] = 2) then
+                outVals.[cnt] <- ast.[o + 5]
+                outCnt.[0] <- cnt + 1
+                outDom.[0] <- 2
+                true
+            else false
+        elif k = NK_PAT_OR then
+            if anFlattenConstPat ast.[o + 1] src tok ast outVals outCnt outDom (depth + 1) then
+                anFlattenConstPat ast.[o + 2] src tok ast outVals outCnt outDom (depth + 1)
+            else false
+        else false
+
+/// Evaluate a pure compile-time integer constant expression (for `DP_LUT_O1`), setting `okOut.[0] <- 1` on success.
+let anTryPureConstInt (nid: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) (okOut: int array) : int =
+    okOut.[0] <- 0
+    if nid < 0 then 0
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            okOut.[0] <- 1
+            parseIntVal src tok ast.[o + 1]
+        elif k = NK_UNARY && ast.[o + 1] = TK_MINUS && ast.[o + 2] >= 0 && ast.[ast.[o + 2] * 8] = NK_INT then
+            okOut.[0] <- 1
+            -(parseIntVal src tok ast.[ast.[o + 2] * 8 + 1])
+        elif k = NK_VAR then
+            let ti = ast.[o + 1]
+            let ci = findConst src sym st (tokStart tok ti) (tokLen tok ti)
+            if ci >= 0 && sym.[SYM_CONST_BASE + ci * 4 + 3] = TY_INT then
+                okOut.[0] <- 1
+                sym.[SYM_CONST_BASE + ci * 4 + 2]
+            else 0
+        else 0
+
+/// Check whether an expression is pure, total, and branchless-safe for `DP_BRANCHLESS_SELECT`.
+let rec anIsPureSelectExpr (nid: int) (ast: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if nid < 0 || depth >= 16 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT || k = NK_BOOL || k = NK_VAR then true
+        elif k = NK_UNARY then anIsPureSelectExpr ast.[o + 2] ast (depth + 1)
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            op <> TK_SLASH && op <> TK_MOD && op <> TK_SHL && op <> TK_SHR &&
+            anIsPureSelectExpr ast.[o + 2] ast (depth + 1) && anIsPureSelectExpr ast.[o + 3] ast (depth + 1)
+        else false
+
+/// Classify a root `NK_PAT_OR` node into `DP_BITMASK_O1`, `DP_SIMD4_EQ`, or `DP_DIRECT_CHAIN`.
+let anClassifyPatOr (aid: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (phgHdr: int array) (phgNodes: int array) (vals: int array) (vcnt: int array) (vdom: int array) : unit =
+    vcnt.[0] <- 0
+    vdom.[0] <- 0
+    if anFlattenConstPat aid src tok ast vals vcnt vdom 0 && vcnt.[0] > 0 && vdom.[0] > 0 then
+        let n = vcnt.[0]
+        let dom = vdom.[0]
+        let mutable minT = vals.[0]
+        let mutable maxT = vals.[0]
+        let mutable j = 1
+        while j < n do
+            if vals.[j] < minT then minT <- vals.[j]
+            if vals.[j] > maxT then maxT <- vals.[j]
+            j <- j + 1
+        let safeSpan = minT >= -4611686018427387904 && maxT <= 4611686018427387903 && (maxT - minT) < 64
+        let meta = anClampU8 n
+        if safeSpan then
+            let pSlot = anAllocMatchPlan sym
+            if pSlot >= 0 then
+                let mutable mask = 0
+                let mutable k = 0
+                while k < n do
+                    let off = vals.[k] - minT
+                    if off >= 0 && off <= 63 then mask <- mask ||| (1 <<< off)
+                    k <- k + 1
+                let po = SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE
+                sym.[po + MP_KIND] <- DP_BITMASK_O1
+                sym.[po + MP_MIN_TAG] <- minT
+                sym.[po + MP_MASK] <- mask
+                sym.[po + MP_AUX] <- (n <<< 2) ||| dom
+                anStampDispatchPlan phgNodes aid DP_BITMASK_O1 DPR_NONE meta (pSlot + 1)
+                phgHdr.[PHG_DP_BITMASK] <- phgHdr.[PHG_DP_BITMASK] + 1
+            else
+                anStampDispatchPlan phgNodes aid DP_DIRECT_CHAIN DPR_ARM_CNT_LIMIT meta 0
+        elif n >= 2 then
+            let padded = ((n + 3) / 4) * 4
+            let pSlot = anAllocMatchPlan sym
+            let lutOff = if pSlot >= 0 && padded >= 0 && padded <= SYM_MATCH_LUT_CAP then anAllocMatchLut sym padded else -1
+            if pSlot >= 0 && lutOff >= 0 then
+                let mutable k = 0
+                while k < padded do
+                    let v = if k < n then vals.[k] else vals.[0]
+                    sym.[SYM_MATCH_LUT_BASE + lutOff + k] <- v
+                    k <- k + 1
+                let po = SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE
+                sym.[po + MP_KIND] <- DP_SIMD4_EQ
+                sym.[po + MP_MIN_TAG] <- 0
+                sym.[po + MP_MASK] <- lutOff
+                sym.[po + MP_AUX] <- (n <<< 2) ||| dom
+                anStampDispatchPlan phgNodes aid DP_SIMD4_EQ DPR_SPAN_GT_64 meta (pSlot + 1)
+                phgHdr.[PHG_DP_SIMD4] <- phgHdr.[PHG_DP_SIMD4] + 1
+            else
+                anStampDispatchPlan phgNodes aid DP_DIRECT_CHAIN DPR_ARM_CNT_LIMIT meta 0
+        else
+            anStampDispatchPlan phgNodes aid DP_DIRECT_CHAIN DPR_NONE meta 0
+    else
+        anStampDispatchPlan phgNodes aid DP_DIRECT_CHAIN DPR_NON_CONST_PAT 0 0
+
+/// Classify an `NK_MATCH` node into a settled PHG dispatch plan (zero scalar re-scan in `Alex`!).
+let anClassifyMatch (aid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (vals: int array) (vcnt: int array) (vdom: int array) : unit =
+    let o = aid * 8
+    let scrutN = ast.[o + 1]
+    let armStart = ast.[o + 2]
+    let armCnt = ast.[o + 3]
+    let resTy = ast.[o + 6]
+    let meta = anClampU8 armCnt
+    if armCnt < 1 || scrutN < 0 then
+        anStampDispatchPlan phgNodes aid DP_ALLOCA_FALLBACK DPR_NON_EXHAUSTIVE_TAIL meta 0
+        phgHdr.[PHG_DP_ALLOCA] <- phgHdr.[PHG_DP_ALLOCA] + 1
+    else
+        let scrutTy = ast.[scrutN * 8 + 6]
+        // 1. Any `when` guard -> DP_ALLOCA_FALLBACK (exact short-circuit guard order!)
+        let mutable hasGuard = false
+        let mutable ai = 0
+        while ai < armCnt && not hasGuard do
+            if ast.[ex.[armStart + ai] * 8 + 2] >= 0 then hasGuard <- true
+            ai <- ai + 1
+        if hasGuard then
+            anStampDispatchPlan phgNodes aid DP_ALLOCA_FALLBACK DPR_WHEN_GUARD meta 0
+            phgHdr.[PHG_DP_ALLOCA] <- phgHdr.[PHG_DP_ALLOCA] + 1
+        else
+            // 2. Check exhaustiveness: unconditional tail OR exhaustive Option/Result/DU coverage
+            let lastPat = ast.[ex.[armStart + armCnt - 1] * 8 + 1]
+            let hasWildTail = anIsUnconditionalPat lastPat ast
+            let isOptRes = scrutTy >= TY_OPT_BASE && scrutTy < TY_FN_BASE
+            let isDu = scrutTy >= TY_DU_BASE && scrutTy < TY_TUP_BASE
+            let isScalarTag = scrutTy = TY_INT || scrutTy = TY_CHAR || scrutTy = TY_BOOL
+            let mutable exhaustive = hasWildTail
+            let mutable duTotalCases = 0
+            if not exhaustive && isOptRes && armCnt = 2 then
+                let p0 = ast.[ex.[armStart] * 8 + 1]
+                let k0 = ast.[p0 * 8]
+                let k1 = ast.[lastPat * 8]
+                let t0 =
+                    if k0 = NK_PAT_VAR && ast.[p0 * 8 + 4] = 1 then 0
+                    elif k0 = NK_PAT_CTOR && (ast.[p0 * 8 + 4] = 1 || ast.[p0 * 8 + 4] = 2) && anCtorUnconditionalSubs p0 ast ex then ast.[p0 * 8 + 5]
+                    else -1
+                let t1 =
+                    if k1 = NK_PAT_VAR && ast.[lastPat * 8 + 4] = 1 then 0
+                    elif k1 = NK_PAT_CTOR && (ast.[lastPat * 8 + 4] = 1 || ast.[lastPat * 8 + 4] = 2) && anCtorUnconditionalSubs lastPat ast ex then ast.[lastPat * 8 + 5]
+                    else -1
+                if (t0 = 0 && t1 = 1) || (t0 = 1 && t1 = 0) then exhaustive <- true
+            elif not exhaustive && isDu then
+                let duIdx = scrutTy - TY_DU_BASE
+                duTotalCases <- sym.[SYM_DU_BASE + duIdx * 6 + 3]
+                if duTotalCases > 0 && duTotalCases <= 64 then
+                    let mutable covMask = 0
+                    let mutable di = 0
+                    while di < armCnt do
+                        let p = ast.[ex.[armStart + di] * 8 + 1]
+                        let pk = ast.[p * 8]
+                        if pk = NK_PAT_VAR && ast.[p * 8 + 4] = 2 then
+                            let tg = ast.[p * 8 + 5]
+                            if tg >= 0 && tg < duTotalCases then covMask <- covMask ||| (1 <<< tg)
+                        elif pk = NK_PAT_CTOR && ast.[p * 8 + 4] = 3 && anCtorUnconditionalSubs p ast ex then
+                            let tg = ast.[p * 8 + 5]
+                            if tg >= 0 && tg < duTotalCases then covMask <- covMask ||| (1 <<< tg)
+                        elif pk = NK_PAT_OR then
+                            vcnt.[0] <- 0
+                            vdom.[0] <- 0
+                            if anFlattenConstPat p src tok ast vals vcnt vdom 0 && vdom.[0] = 2 then
+                                let mutable lj = 0
+                                while lj < vcnt.[0] do
+                                    let tg = vals.[lj]
+                                    if tg >= 0 && tg < duTotalCases then covMask <- covMask ||| (1 <<< tg)
+                                    lj <- lj + 1
+                        di <- di + 1
+                    let mutable allCov = true
+                    let mutable ci = 0
+                    while ci < duTotalCases && allCov do
+                        if ((covMask >>> ci) &&& 1) = 0 then allCov <- false
+                        ci <- ci + 1
+                    exhaustive <- allCov
+            if not exhaustive then
+                anStampDispatchPlan phgNodes aid DP_ALLOCA_FALLBACK DPR_NON_EXHAUSTIVE_TAIL meta 0
+                phgHdr.[PHG_DP_ALLOCA] <- phgHdr.[PHG_DP_ALLOCA] + 1
+            else
+                // 3. Inspect tag arms (all arms except trailing unconditional wildcard/var)
+                let nonDefCnt = if hasWildTail then armCnt - 1 else armCnt
+                let mutable allTagArms = nonDefCnt >= 1 && (isScalarTag || isDu || isOptRes)
+                let mutable hasMultiOr = false
+                let mutable hasCtorPayload = false
+                let mutable hasMinMax = false
+                let mutable minTag = 0
+                let mutable maxTag = 0
+                let mutable allI32 = true
+                let mutable ti = 0
+                while ti < nonDefCnt && allTagArms do
+                    let patN = ast.[ex.[armStart + ti] * 8 + 1]
+                    let pk = ast.[patN * 8]
+                    if pk = NK_PAT_CTOR then
+                        if (isDu || isOptRes) && anCtorUnconditionalSubs patN ast ex then
+                            let tg = ast.[patN * 8 + 5]
+                            if ast.[patN * 8 + 3] > 0 then hasCtorPayload <- true
+                            if not hasMinMax then
+                                minTag <- tg
+                                maxTag <- tg
+                                hasMinMax <- true
+                            else
+                                if tg < minTag then minTag <- tg
+                                if tg > maxTag then maxTag <- tg
+                        else
+                            allTagArms <- false
+                    else
+                        vcnt.[0] <- 0
+                        vdom.[0] <- 0
+                        if anFlattenConstPat patN src tok ast vals vcnt vdom 0 && vcnt.[0] > 0 then
+                            let wantDom = if isScalarTag then 1 else 2
+                            if vdom.[0] <> wantDom then
+                                allTagArms <- false
+                            else
+                                if vcnt.[0] > 1 then hasMultiOr <- true
+                                let mutable lj = 0
+                                while lj < vcnt.[0] do
+                                    let v = vals.[lj]
+                                    if v < -2147483648 || v > 2147483647 then allI32 <- false
+                                    if not hasMinMax then
+                                        minTag <- v
+                                        maxTag <- v
+                                        hasMinMax <- true
+                                    else
+                                        if v < minTag then minTag <- v
+                                        if v > maxTag then maxTag <- v
+                                    lj <- lj + 1
+                        else
+                            allTagArms <- false
+                    ti <- ti + 1
+
+                let mutable settled = false
+                // 4A. DP_LUT_O1: dense pure integer constant-returning match (armCnt >= 3, span < 256)
+                if allTagArms && allI32 && not hasCtorPayload && hasWildTail && armCnt >= 3 && resTy = TY_INT && hasMinMax && (maxTag - minTag) >= 0 && (maxTag - minTag) < 256 then
+                    let okB : int array = Array.zeroCreate 1
+                    let armVals : int array = Array.zeroCreate (if armCnt <= 256 then armCnt else 1)
+                    let mutable allConstRes = armCnt <= 256
+                    let mutable ci = 0
+                    while ci < armCnt && allConstRes do
+                        let bodyN = ast.[ex.[armStart + ci] * 8 + 3]
+                        let cv = anTryPureConstInt bodyN src tok ast sym st okB
+                        if okB.[0] = 0 then allConstRes <- false
+                        else armVals.[ci] <- cv
+                        ci <- ci + 1
+                    if allConstRes then
+                        let spanLen = maxTag - minTag + 1
+                        let pSlot = anAllocMatchPlan sym
+                        let lutOff = if pSlot >= 0 && spanLen >= 0 && spanLen + 1 <= SYM_MATCH_LUT_CAP then anAllocMatchLut sym (spanLen + 1) else -1
+                        if pSlot >= 0 && lutOff >= 0 then
+                            let defVal = armVals.[armCnt - 1]
+                            let mutable li = 0
+                            while li < spanLen do
+                                sym.[SYM_MATCH_LUT_BASE + lutOff + li] <- defVal
+                                li <- li + 1
+                            sym.[SYM_MATCH_LUT_BASE + lutOff + spanLen] <- defVal
+                            // Fill in reverse arm order so first matching arm in source order wins!
+                            let mutable ri = nonDefCnt - 1
+                            while ri >= 0 do
+                                let patN = ast.[ex.[armStart + ri] * 8 + 1]
+                                vcnt.[0] <- 0
+                                vdom.[0] <- 0
+                                if anFlattenConstPat patN src tok ast vals vcnt vdom 0 then
+                                    let mutable lj = 0
+                                    while lj < vcnt.[0] do
+                                        let idx = vals.[lj] - minTag
+                                        if idx >= 0 && idx < spanLen then
+                                            sym.[SYM_MATCH_LUT_BASE + lutOff + idx] <- armVals.[ri]
+                                        lj <- lj + 1
+                                ri <- ri - 1
+                            let po = SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE
+                            sym.[po + MP_KIND] <- DP_LUT_O1
+                            sym.[po + MP_MIN_TAG] <- minTag
+                            sym.[po + MP_MASK] <- lutOff
+                            sym.[po + MP_AUX] <- (spanLen <<< 2) ||| (if isScalarTag then 0 else 2)
+                            anStampDispatchPlan phgNodes aid DP_LUT_O1 DPR_NONE meta (pSlot + 1)
+                            phgHdr.[PHG_DP_LUT] <- phgHdr.[PHG_DP_LUT] + 1
+                            settled <- true
+
+                // 4B. DP_INDEX_SWITCH: dense/multi-arm scalar or DU tag switch (NO 16-arm cap!)
+                if not settled && allTagArms && allI32 && armCnt >= 3 then
+                    if not hasMultiOr then
+                        anStampDispatchPlan phgNodes aid DP_INDEX_SWITCH DPR_NONE meta 0
+                        phgHdr.[PHG_DP_SWITCH] <- phgHdr.[PHG_DP_SWITCH] + 1
+                        settled <- true
+                    elif not hasCtorPayload && hasMinMax && (maxTag - minTag) >= 0 && (maxTag - minTag) < 256 then
+                        // Zero-duplication 2-step arm-index LUT + scf.index_switch!
+                        let spanLen = maxTag - minTag + 1
+                        let pSlot = anAllocMatchPlan sym
+                        let lutOff = if pSlot >= 0 && spanLen >= 0 && spanLen <= SYM_MATCH_LUT_CAP then anAllocMatchLut sym spanLen else -1
+                        if pSlot >= 0 && lutOff >= 0 then
+                            let defArm = armCnt - 1
+                            let mutable li = 0
+                            while li < spanLen do
+                                sym.[SYM_MATCH_LUT_BASE + lutOff + li] <- defArm
+                                li <- li + 1
+                            let mutable ri = nonDefCnt - 1
+                            while ri >= 0 do
+                                let patN = ast.[ex.[armStart + ri] * 8 + 1]
+                                vcnt.[0] <- 0
+                                vdom.[0] <- 0
+                                if anFlattenConstPat patN src tok ast vals vcnt vdom 0 then
+                                    let mutable lj = 0
+                                    while lj < vcnt.[0] do
+                                        let idx = vals.[lj] - minTag
+                                        if idx >= 0 && idx < spanLen then
+                                            sym.[SYM_MATCH_LUT_BASE + lutOff + idx] <- ri
+                                        lj <- lj + 1
+                                ri <- ri - 1
+                            let po = SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE
+                            sym.[po + MP_KIND] <- DP_INDEX_SWITCH
+                            sym.[po + MP_MIN_TAG] <- minTag
+                            sym.[po + MP_MASK] <- lutOff
+                            sym.[po + MP_AUX] <- (spanLen <<< 2) ||| (if isScalarTag then 0 else 2) ||| MP_FLAG_ARM_LUT
+                            anStampDispatchPlan phgNodes aid DP_INDEX_SWITCH DPR_NONE meta (pSlot + 1)
+                            phgHdr.[PHG_DP_SWITCH] <- phgHdr.[PHG_DP_SWITCH] + 1
+                            settled <- true
+
+                // 4C. DP_BRANCHLESS_SELECT: 2-arm pure non-OR scalar match outside T4 branchless regions
+                if not settled && armCnt = 2 && (st.[ST_T4_FLAGS] &&& 2) = 0 &&
+                   (resTy = TY_INT || resTy = TY_BOOL || resTy = TY_CHAR || resTy = TY_FLOAT) then
+                    let p0 = ast.[ex.[armStart] * 8 + 1]
+                    let b0 = ast.[ex.[armStart] * 8 + 3]
+                    let b1 = ast.[ex.[armStart + 1] * 8 + 3]
+                    let p0k = ast.[p0 * 8]
+                    let isSimpleConstPat = p0k = NK_PAT_INT || p0k = NK_PAT_BOOL || (p0k = NK_PAT_VAR && ast.[p0 * 8 + 4] >= 1)
+                    if isSimpleConstPat && hasWildTail && ast.[lastPat * 8] = NK_PAT_WILD &&
+                       anIsPureSelectExpr b0 ast 0 && anIsPureSelectExpr b1 ast 0 then
+                        anStampDispatchPlan phgNodes aid DP_BRANCHLESS_SELECT DPR_NONE meta 0
+                        settled <- true
+
+                // 4D. DP_DIRECT_CHAIN vs DP_ALLOCA_FALLBACK
+                if not settled then
+                    if armCnt <= 16 then
+                        if not allTagArms then
+                            anStampDispatchPlan phgNodes aid DP_DIRECT_CHAIN DPR_NON_CONST_PAT meta 0
+                        elif hasMultiOr then
+                            anStampDispatchPlan phgNodes aid DP_DIRECT_CHAIN DPR_SPAN_GT_64 meta 0
+                        else
+                            anStampDispatchPlan phgNodes aid DP_DIRECT_CHAIN DPR_NONE meta 0
+                    else
+                        anStampDispatchPlan phgNodes aid DP_ALLOCA_FALLBACK DPR_ARM_CNT_LIMIT meta 0
+                        phgHdr.[PHG_DP_ALLOCA] <- phgHdr.[PHG_DP_ALLOCA] + 1
+
+let anStampLoopPlan (phgHdr: int array) (phgNodes: int array) (aid: int) (lf: int) : unit =
+    if (lf &&& 1) <> 0 then
+        anStampDispatchPlan phgNodes aid DP_LOOP_SIMD4 DPR_NONE 0 0
+        phgHdr.[PHG_DP_LOOP_SIMD4] <- phgHdr.[PHG_DP_LOOP_SIMD4] + 1
+    else
+        if (lf &&& 2) <> 0 then
+            anStampDispatchPlan phgNodes aid DP_LOOP_SCALAR DPR_DIVERGENT_ARMS 0 0
+        elif (lf &&& 4) <> 0 then
+            anStampDispatchPlan phgNodes aid DP_LOOP_SCALAR DPR_LOOP_CARRIED_DEP 0 0
+        else
+            anStampDispatchPlan phgNodes aid DP_LOOP_SCALAR DPR_NONE 0 0
+        phgHdr.[PHG_DP_LOOP_SCALAR] <- phgHdr.[PHG_DP_LOOP_SCALAR] + 1
+
+/// Scan loop body (depth-capped <= 32) to classify SIMD4 vs scalar + diagnostic reason.
+/// `flags.[0]` bit 0 = hasSimd, bit 1 = hasDivergentMatch, bit 2 = hasMutAssign.
+let rec anScanLoopBody (nid: int) (ast: int array) (ex: int array) (phgNodes: int array) (flags: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid >= 0 && depth < 32 then
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_CALL then
+            let ck = ast.[o + 4]
+            if ck = CK_SIMD_MATCH_EQ4 || ck = CK_SIMD_ANY_NZ4 || ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then
+                flags.[0] <- flags.[0] ||| 1
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable i = 0
+            while i < aCnt do
+                anScanLoopBody ex.[aStart + i] ast ex phgNodes flags (depth + 1)
+                i <- i + 1
+        elif k = NK_MATCH then
+            flags.[0] <- flags.[0] ||| 2
+            phgMarkInLoop phgNodes (nid + 1)
+            anScanLoopBody ast.[o + 1] ast ex phgNodes flags (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable i = 0
+            while i < aCnt do
+                let armN = ex.[aStart + i]
+                anScanLoopBody ast.[armN * 8 + 2] ast ex phgNodes flags (depth + 1)
+                anScanLoopBody ast.[armN * 8 + 3] ast ex phgNodes flags (depth + 1)
+                i <- i + 1
+        elif k = NK_ASSIGN_VAR || k = NK_ASSIGN_FIELD || k = NK_ASSIGN_IDX then
+            flags.[0] <- flags.[0] ||| 4
+            if k = NK_ASSIGN_VAR then anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+            elif k = NK_ASSIGN_FIELD then anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
+            else
+                anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+                anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable i = 0
+            while i < bCnt do
+                anScanLoopBody ex.[bStart + i] ast ex phgNodes flags (depth + 1)
+                i <- i + 1
+        elif k = NK_LET then
+            anScanLoopBody ast.[o + 4] ast ex phgNodes flags (depth + 1)
+        elif k = NK_IF then
+            anScanLoopBody ast.[o + 1] ast ex phgNodes flags (depth + 1)
+            anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+            anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
+        elif k = NK_WHILE then
+            anScanLoopBody ast.[o + 1] ast ex phgNodes flags (depth + 1)
+            anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+        elif k = NK_FOR then
+            anScanLoopBody ast.[o + 5] ast ex phgNodes flags (depth + 1)
+        elif k = NK_BINOP then
+            anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+            anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
+        elif k = NK_UNARY then
+            anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+
+/// Vectorized 4-wide PHG MatchDispatch & Loop-Vectorization saturation pass.
+let runDispatchPlanAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) : unit =
+    sym.[SYM_MATCH_PLAN_CNT] <- 0
+    sym.[SYM_MATCH_LUT_CNT] <- 0
+    phgHdr.[PHG_DP_BITMASK] <- 0
+    phgHdr.[PHG_DP_SIMD4] <- 0
+    phgHdr.[PHG_DP_SWITCH] <- 0
+    phgHdr.[PHG_DP_LUT] <- 0
+    phgHdr.[PHG_DP_ALLOCA] <- 0
+    phgHdr.[PHG_DP_LOOP_SIMD4] <- 0
+    phgHdr.[PHG_DP_LOOP_SCALAR] <- 0
+    let astCnt = st.[ST_AST_CNT]
+    if astCnt > 0 then
+        // Extract contiguous kind column (+4 SIMD padding) for 4-wide `Simd.matchEq4` + `Bits.ctz` filtering!
+        let kindCol : int array = Array.zeroCreate (astCnt + 4)
+        let subOr : int array = Array.zeroCreate (astCnt + 4)
+        let mutable ki = 0
+        while ki < astCnt do
+            let k = ast.[ki * 8]
+            kindCol.[ki] <- k
+            if k = NK_PAT_OR then
+                let l = ast.[ki * 8 + 1]
+                let r = ast.[ki * 8 + 2]
+                if l >= 0 && l < astCnt then subOr.[l] <- 1
+                if r >= 0 && r < astCnt then subOr.[r] <- 1
+            ki <- ki + 1
+        let vals : int array = Array.zeroCreate 64
+        let vcnt : int array = Array.zeroCreate 1
+        let vdom : int array = Array.zeroCreate 1
+        let lflags : int array = Array.zeroCreate 1
+
+        // Pass 1 (4-wide SIMD): classify root NK_PAT_OR nodes first so NK_MATCH sees settled OR plans
+        let mutable i = 0
+        while i + 4 <= astCnt do
+            let mutable mOr = Simd.matchEq4 kindCol i NK_PAT_OR
+            while mOr <> 0 do
+                let lane = Bits.ctz mOr
+                mOr <- mOr &&& (mOr - 1)
+                let aid = i + lane
+                if subOr.[aid] = 0 then
+                    anClassifyPatOr aid src tok ast sym phgHdr phgNodes vals vcnt vdom
+            i <- i + 4
+        while i < astCnt do
+            if kindCol.[i] = NK_PAT_OR && subOr.[i] = 0 then
+                anClassifyPatOr i src tok ast sym phgHdr phgNodes vals vcnt vdom
+            i <- i + 1
+
+        // Pass 2 (4-wide SIMD): classify NK_MATCH, NK_WHILE, and NK_FOR nodes
+        i <- 0
+        while i + 4 <= astCnt do
+            let mutable mM = Simd.matchEq4 kindCol i NK_MATCH
+            while mM <> 0 do
+                let lane = Bits.ctz mM
+                mM <- mM &&& (mM - 1)
+                anClassifyMatch (i + lane) src tok ast ex sym st phgHdr phgNodes vals vcnt vdom
+            let mutable mW = Simd.matchEq4 kindCol i NK_WHILE
+            while mW <> 0 do
+                let lane = Bits.ctz mW
+                mW <- mW &&& (mW - 1)
+                let aid = i + lane
+                lflags.[0] <- 0
+                anScanLoopBody ast.[aid * 8 + 2] ast ex phgNodes lflags 0
+                anStampLoopPlan phgHdr phgNodes aid lflags.[0]
+            let mutable mF = Simd.matchEq4 kindCol i NK_FOR
+            while mF <> 0 do
+                let lane = Bits.ctz mF
+                mF <- mF &&& (mF - 1)
+                let aid = i + lane
+                lflags.[0] <- 0
+                anScanLoopBody ast.[aid * 8 + 5] ast ex phgNodes lflags 0
+                anStampLoopPlan phgHdr phgNodes aid lflags.[0]
+            i <- i + 4
+        while i < astCnt do
+            let k = kindCol.[i]
+            if k = NK_MATCH then
+                anClassifyMatch i src tok ast ex sym st phgHdr phgNodes vals vcnt vdom
+            elif k = NK_WHILE then
+                lflags.[0] <- 0
+                anScanLoopBody ast.[i * 8 + 2] ast ex phgNodes lflags 0
+                anStampLoopPlan phgHdr phgNodes i lflags.[0]
+            elif k = NK_FOR then
+                lflags.[0] <- 0
+                anScanLoopBody ast.[i * 8 + 5] ast ex phgNodes lflags 0
+                anStampLoopPlan phgHdr phgNodes i lflags.[0]
+            i <- i + 1
+
+/// Run Pure-NTU AccessLattice, Neg/Frac linear/fractional analysis, NTU Width Inference, and MatchDispatch saturation across all functions.
 let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) : unit =
     let fnCnt = st.[ST_FN_CNT]
     let accEnv : int array = Array.zeroCreate 512
@@ -1556,6 +2166,7 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
         promoteOctetArrays src tok ast ex sym st phgNodes
         markReachableFunctions ast ex sym st
         checkBoundaryGrades ast ex sym st
+        runDispatchPlanAnalysis src tok ast ex sym st phgHdr phgNodes
 
 // Localized Rocq proofs for MemoryRegions (`theories/Semantics/MemoryRegions.v`; zero runtime MLIR ops).
 // Rocq: Semantics.MemoryRegions.flash_write_rejected [DIRECT]

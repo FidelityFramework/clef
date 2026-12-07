@@ -296,6 +296,12 @@ let rec lspAstTokenRec (ast: int array) (aid: int) (depth: int) : int =
             ast.[o + 1]
         elif k = NK_FIELD then
             ast.[o + 2]
+        elif k = NK_MATCH then
+            if ast.[o + 4] > 0 then ast.[o + 4] else -1
+        elif k = NK_WHILE || k = NK_PAT_OR then
+            if ast.[o + 3] > 0 then ast.[o + 3] else -1
+        elif k = NK_FOR then
+            if ast.[o + 7] > 0 then ast.[o + 7] else ast.[o + 1]
         elif (k = NK_BINOP || k = NK_UNARY) && ast.[o + 2] >= 0 then
             lspAstTokenRec ast ast.[o + 2] (depth + 1)
         elif (k = NK_INDEX || k = NK_ASSIGN_IDX || k = NK_CALL) && ast.[o + 1] >= 0 then
@@ -809,6 +815,15 @@ let lspFindAstForTok (ast: int array) (astCnt: int) (hitTok: int) : int =
         elif k = NK_FIELD || k = NK_ASSIGN_FIELD then
             if ast.[o + 2] = hitTok then
                 best <- i
+        elif k = NK_MATCH then
+            if ast.[o + 4] = hitTok then
+                best <- i
+        elif k = NK_WHILE || k = NK_PAT_OR then
+            if ast.[o + 3] = hitTok then
+                best <- i
+        elif k = NK_FOR then
+            if ast.[o + 1] = hitTok || ast.[o + 7] = hitTok then
+                best <- i
         i <- i + 1
     best
 
@@ -855,6 +870,16 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
         bufEmitStr resp rpos escStr
         bufEmitStr resp rpos "` · Reachable: `"
         bufEmitStr resp rpos (if rch <> 0 then "true`" else "false` (dead)")
+        let dp = phgGetDispatchPlan phgNodes phgNodeId
+        if dp <> DP_NONE then
+            let rsn = phgGetFallbackReason phgNodes phgNodeId
+            bufEmitStr resp rpos " · Dispatch: `"
+            bufEmitStr resp rpos (phgDispatchPlanName dp)
+            bufEmitStr resp rpos "`"
+            if rsn <> DPR_NONE then
+                bufEmitStr resp rpos " (reason: `"
+                bufEmitStr resp rpos (phgFallbackReasonName rsn)
+                bufEmitStr resp rpos "`)"
     // Matching obligations on this node or hovered line
     let obCnt = phgHdr.[PHG_OB_CNT]
     let mutable obShown = 0
@@ -1206,6 +1231,13 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
             bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
             jsonEmitEscaped resp rpos workBuf ns nl
             bufEmitStr resp rpos " (RFC 0004 / T3-T4 erasable contract)\\n```"
+            lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
+            bufEmitStr resp rpos "\"}"
+            lspEmitHoverRange resp rpos workBuf activeStart ns nl
+        elif tk = TK_MATCH || tk = TK_WHILE || tk = TK_FOR || tk = TK_BAR then
+            bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
+            jsonEmitEscaped resp rpos workBuf ns nl
+            bufEmitStr resp rpos " (PHG settled dispatch / loop plan)\\n```"
             lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
             bufEmitStr resp rpos "\"}"
             lspEmitHoverRange resp rpos workBuf activeStart ns nl
@@ -1580,6 +1612,42 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                     bufEmitInt resp rpos hi
                     bufEmitStr resp rpos "]\",\"kind\":1,\"paddingLeft\":true}"
                     emitted <- emitted + 1
+        elif k = NK_MATCH || k = NK_PAT_OR || k = NK_WHILE || k = NK_FOR then
+            let dp = phgGetDispatchPlan phgNodes (aid + 1)
+            if dp <> DP_NONE then
+                let nt = lspAstToken ast aid
+                if nt >= 0 then
+                    let ts = tokStart tok nt
+                    if ts >= activeStart && ts < activeEnd then
+                        let rsn = phgGetFallbackReason phgNodes (aid + 1)
+                        let endOff = ts + tokLen tok nt
+                        let ln = lspLineInFile workBuf activeStart endOff
+                        let col = lspColInFile workBuf activeStart endOff
+                        if emitted > 0 then bufEmitStr resp rpos ","
+                        bufEmitStr resp rpos "{\"position\":{\"line\":"
+                        bufEmitInt resp rpos ln
+                        bufEmitStr resp rpos ",\"character\":"
+                        bufEmitInt resp rpos col
+                        bufEmitStr resp rpos "},\"label\":\"["
+                        if dp = DP_BITMASK_O1 then bufEmitStr resp rpos "O(1) bitmask"
+                        elif dp = DP_SIMD4_EQ then bufEmitStr resp rpos "simd4"
+                        elif dp = DP_INDEX_SWITCH then bufEmitStr resp rpos "index_switch"
+                        elif dp = DP_LUT_O1 then bufEmitStr resp rpos "O(1) lut"
+                        elif dp = DP_BRANCHLESS_SELECT then bufEmitStr resp rpos "branchless select"
+                        elif dp = DP_DIRECT_CHAIN then bufEmitStr resp rpos "direct_chain"
+                        elif dp = DP_ALLOCA_FALLBACK then
+                            bufEmitStr resp rpos "⚠ alloca fallback"
+                            if rsn <> DPR_NONE then
+                                bufEmitStr resp rpos ": "
+                                bufEmitStr resp rpos (phgFallbackReasonName rsn)
+                        elif dp = DP_LOOP_SIMD4 then bufEmitStr resp rpos "simd4"
+                        else
+                            bufEmitStr resp rpos "scalar"
+                            if rsn <> DPR_NONE then
+                                bufEmitStr resp rpos ": "
+                                bufEmitStr resp rpos (phgFallbackReasonName rsn)
+                        bufEmitStr resp rpos "]\",\"kind\":2,\"paddingLeft\":true}"
+                        emitted <- emitted + 1
         aid <- aid + 1
     bufEmitStr resp rpos "]}"
     lspSendMessage resp rpos.[0]
@@ -1640,7 +1708,7 @@ let lspHandleCodeLens (idRaw: string) (workBuf: int array) (activeStart: int) (a
     bufEmitStr resp rpos "]}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) : unit =
+let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgObs: int array) (phgCts: int array) : unit =
     let targetLine = jsonGetInt reqBuf reqLen "line"
     let resp : int array = Array.zeroCreate 16384
     let rpos : int array = Array.zeroCreate 1
@@ -1725,6 +1793,26 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                 bufEmitStr resp rpos ",\"character\":0}},\"newText\":\"    require (d <> 0)\\n\"}]}}}"
                 emitted <- emitted + 1
         oi <- oi + 1
+    // 3. MatchDispatch advisory quick-fix when a match fell back solely due to non-exhaustive tail
+    let nNodes = phgHdr.[PHG_NODE_CNT]
+    let mutable nid = 1
+    while nid < nNodes && emitted < 10 && rpos.[0] < resp.Length - 512 do
+        if nid * PN_STRIDE + PN_SELW < phgNodes.Length && phgNodes.[nid * PN_STRIDE + PN_KIND] = NK_MATCH then
+            if phgGetDispatchPlan phgNodes nid = DP_ALLOCA_FALLBACK && phgGetFallbackReason phgNodes nid = DPR_NON_EXHAUSTIVE_TAIL then
+                let off = lspAstOff tok ast (nid - 1)
+                if off >= activeStart && off < activeEnd then
+                    let ln = lspLineInFile workBuf activeStart off
+                    if targetLine < 0 || ln = targetLine then
+                        if emitted > 0 then bufEmitStr resp rpos ","
+                        bufEmitStr resp rpos "{\"title\":\"Add trailing '| _ -> ...' catch-all for zero-alloca dispatch\",\"kind\":\"refactor.rewrite\",\"edit\":{\"changes\":{\""
+                        jsonEmitStrLit resp rpos uri
+                        bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
+                        bufEmitInt resp rpos (ln + 1)
+                        bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
+                        bufEmitInt resp rpos (ln + 1)
+                        bufEmitStr resp rpos ",\"character\":0}},\"newText\":\"    | _ -> 0\\n\"}]}}}"
+                        emitted <- emitted + 1
+        nid <- nid + 1
     if emitted > 0 then bufEmitStr resp rpos ","
     bufEmitStr resp rpos "{\"title\":\"Inspect in Clef Hypergraph Workbench\",\"kind\":\"source\",\"command\":{\"title\":\"Inspect in Clef Hypergraph Workbench\",\"command\":\"clef.openWorkbench\",\"arguments\":[]}}]}"
     lspSendMessage resp rpos.[0]
@@ -1822,7 +1910,7 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) : unit =
+let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (phgHdr: int array) (phgNodes: int array) (phgObs: int array) (phgCts: int array) : unit =
     let resp : int array = Array.zeroCreate 131072
     let rpos : int array = Array.zeroCreate 1
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
@@ -1911,6 +1999,28 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
                 bufEmitStr resp rpos "}"
                 emitted <- emitted + 1
         ci <- ci + 1
+    // Emit MatchDispatch gutter hint markers on loop-nested DP_ALLOCA_FALLBACK matches
+    let gNodes = phgHdr.[PHG_NODE_CNT]
+    let mutable gn = 1
+    while gn < gNodes && rpos.[0] < 128000 do
+        if gn * PN_STRIDE + PN_SELW < phgNodes.Length && phgNodes.[gn * PN_STRIDE + PN_KIND] = NK_MATCH then
+            if phgGetDispatchPlan phgNodes gn = DP_ALLOCA_FALLBACK && phgIsInLoop phgNodes gn then
+                let off = lspAstOff tok ast (gn - 1)
+                if off >= activeStart && off < activeEnd then
+                    let ln = lspLineInFile workBuf activeStart off
+                    let rsnStr = phgFallbackReasonName (phgGetFallbackReason phgNodes gn)
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"kind\":\"dispatch\",\"tooltip\":\"MatchDispatch alloca fallback ("
+                    bufEmitStr resp rpos rsnStr
+                    bufEmitStr resp rpos ") inside loop\",\"inlineHint\":\"alloca fallback: "
+                    bufEmitStr resp rpos rsnStr
+                    bufEmitStr resp rpos "\",\"nodeId\":"
+                    bufEmitInt resp rpos gn
+                    bufEmitStr resp rpos "}"
+                    emitted <- emitted + 1
+        gn <- gn + 1
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
@@ -1949,6 +2059,20 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitInt resp rpos obDis
     bufEmitStr resp rpos ",\"callables\":"
     bufEmitInt resp rpos st.[ST_FN_CNT]
+    bufEmitStr resp rpos ",\"matchBitmaskO1\":"
+    bufEmitInt resp rpos phgHdr.[PHG_DP_BITMASK]
+    bufEmitStr resp rpos ",\"matchSimd4\":"
+    bufEmitInt resp rpos phgHdr.[PHG_DP_SIMD4]
+    bufEmitStr resp rpos ",\"matchIndexSwitch\":"
+    bufEmitInt resp rpos phgHdr.[PHG_DP_SWITCH]
+    bufEmitStr resp rpos ",\"matchLutO1\":"
+    bufEmitInt resp rpos phgHdr.[PHG_DP_LUT]
+    bufEmitStr resp rpos ",\"matchAllocaFallback\":"
+    bufEmitInt resp rpos phgHdr.[PHG_DP_ALLOCA]
+    bufEmitStr resp rpos ",\"loopsSimd4\":"
+    bufEmitInt resp rpos phgHdr.[PHG_DP_LOOP_SIMD4]
+    bufEmitStr resp rpos ",\"loopsScalar\":"
+    bufEmitInt resp rpos phgHdr.[PHG_DP_LOOP_SCALAR]
     bufEmitStr resp rpos ",\"regions\":0,\"continuations\":0},\"nodes\":["
     let dStart = st.[ST_DECL_START]
     let dCnt = st.[ST_DECL_CNT]
@@ -2022,6 +2146,10 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (p
     else
         let no = nid * PN_STRIDE
         let sw = phgNodes.[no + PN_SELW]
+        let dp = phgGetDispatchPlan phgNodes nid
+        let rsn = phgGetFallbackReason phgNodes nid
+        let isVec =
+            dp = DP_BITMASK_O1 || dp = DP_SIMD4_EQ || dp = DP_INDEX_SWITCH || dp = DP_LUT_O1 || dp = DP_BRANCHLESS_SELECT || dp = DP_LOOP_SIMD4
         bufEmitStr resp rpos ",\"result\":{\"nodeId\":"
         bufEmitInt resp rpos nid
         bufEmitStr resp rpos ",\"kind\":"
@@ -2036,6 +2164,16 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (p
         bufEmitInt resp rpos phgNodes.[no + PN_RMIN]
         bufEmitStr resp rpos ",\"rangeMax\":"
         bufEmitInt resp rpos phgNodes.[no + PN_RMAX]
+        bufEmitStr resp rpos ",\"dispatchPlan\":"
+        bufEmitInt resp rpos dp
+        bufEmitStr resp rpos ",\"dispatchPlanName\":\""
+        bufEmitStr resp rpos (phgDispatchPlanName dp)
+        bufEmitStr resp rpos "\",\"fallbackReason\":"
+        bufEmitInt resp rpos rsn
+        bufEmitStr resp rpos ",\"fallbackReasonName\":\""
+        bufEmitStr resp rpos (phgFallbackReasonName rsn)
+        bufEmitStr resp rpos "\",\"vectorized\":"
+        bufEmitStr resp rpos (if isVec then "true" else "false")
         bufEmitStr resp rpos "}}"
     lspSendMessage resp rpos.[0]
 
@@ -2318,7 +2456,7 @@ let cmdLsp () : int =
                 elif meth = "textDocument/codeAction" then
                     let reqUri = jsonGetString reqBuf clen "uri"
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleCodeAction idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgObs phgCts
+                    lspHandleCodeAction idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgNodes phgObs phgCts
                 elif meth = "clef/obligations" then
                     let reqUri = jsonGetString reqBuf clen "uri"
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
@@ -2326,7 +2464,7 @@ let cmdLsp () : int =
                 elif meth = "clef/gutter" then
                     let reqUri = jsonGetString reqBuf clen "uri"
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgObs phgCts
+                    lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgNodes phgObs phgCts
                 elif meth = "clef/hypergraph" then
                     let reqUri = jsonGetString reqBuf clen "uri"
                     docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts

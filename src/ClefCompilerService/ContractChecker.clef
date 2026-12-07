@@ -475,6 +475,94 @@ let rec ccCollectPatSubterms (patN: int) (scrutH: int) (isInsideCtor: bool) (src
             ccCollectPatSubterms ast.[po + 1] scrutH isInsideCtor src tok ast ex relEnv fMeta (depth + 1)
             ccCollectPatSubterms ast.[po + 2] scrutH isInsideCtor src tok ast ex relEnv fMeta (depth + 1)
 
+/// Flatten a constant pattern (`NK_PAT_INT`, `NK_PAT_VAR kind=3`, `NK_PAT_BOOL`, or `NK_PAT_OR` thereof) into `outVals` (cap 64).
+/// Fail-closed: returns `false` if ANY leaf is non-constant, depth >= 64, or leaf count > 64.
+let rec ccFlattenConstPat (patN: int) (src: int array) (tok: int array) (ast: int array) (outVals: int array) (outCnt: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 64)
+    decreases (64 - depth)
+    if patN < 0 || depth >= 64 || outVals.Length < 64 || outCnt.Length < 1 then false
+    else
+        let po = patN * 8
+        let pk = ast.[po]
+        if pk = NK_PAT_INT then
+            let cnt = outCnt.[0]
+            if cnt >= 0 && cnt < 64 then
+                let rawV = parseIntVal src tok ast.[po + 1]
+                outVals.[cnt] <- if ast.[po + 2] <> 0 then -rawV else rawV
+                outCnt.[0] <- cnt + 1
+                true
+            else false
+        elif pk = NK_PAT_VAR && ast.[po + 4] = 3 then
+            let cnt = outCnt.[0]
+            if cnt >= 0 && cnt < 64 then
+                outVals.[cnt] <- ast.[po + 5]
+                outCnt.[0] <- cnt + 1
+                true
+            else false
+        elif pk = NK_PAT_BOOL then
+            let cnt = outCnt.[0]
+            if cnt >= 0 && cnt < 64 then
+                outVals.[cnt] <- if ast.[po + 1] <> 0 then 1 else 0
+                outCnt.[0] <- cnt + 1
+                true
+            else false
+        elif pk = NK_PAT_OR then
+            if ccFlattenConstPat ast.[po + 1] src tok ast outVals outCnt (depth + 1) then
+                ccFlattenConstPat ast.[po + 2] src tok ast outVals outCnt (depth + 1)
+            else false
+        else false
+
+/// Soundly assume positive facts induced by matching `patN` against `scrutH` inside a `match` arm.
+let ccAssumeMatchPat (patN: int) (scrutH: int) (src: int array) (tok: int array) (ast: int array) (fEnv: int array) (fMeta: int array) : unit =
+    if patN >= 0 && scrutH <> 0 then
+        let po = patN * 8
+        let pk = ast.[po]
+        if pk = NK_PAT_VAR && ast.[po + 4] = 0 then
+            let vt = ast.[po + 1]
+            if vt >= 0 then
+                let vh = ccHashSlice src (tokStart tok vt) (tokLen tok vt)
+                if vh <> 0 && vh <> scrutH then
+                    feAddEq fEnv fMeta vh scrutH 0
+                    let si = feFind fEnv fMeta scrutH
+                    if si >= 0 then
+                        let so = si * FE_STRIDE
+                        if fEnv.[so + FE_HAS_LO] <> 0 then feAddLo fEnv fMeta vh fEnv.[so + FE_LO]
+                        if fEnv.[so + FE_HAS_HI] <> 0 then feAddHi fEnv fMeta vh fEnv.[so + FE_HI]
+                        if fEnv.[so + FE_NEQ0] <> 0 then feAddNeq0 fEnv fMeta vh
+        else
+            let vals : int array = Array.zeroCreate 64
+            let vcnt : int array = Array.zeroCreate 1
+            if ccFlattenConstPat patN src tok ast vals vcnt 0 && vcnt.[0] > 0 then
+                let n = vcnt.[0]
+                let mutable lo = vals.[0]
+                let mutable hi = vals.[0]
+                let mutable hasZero = (vals.[0] = 0)
+                let mutable i = 1
+                while i < n do
+                    let v = vals.[i]
+                    if v < lo then lo <- v
+                    if v > hi then hi <- v
+                    if v = 0 then hasZero <- true
+                    i <- i + 1
+                feAddLo fEnv fMeta scrutH lo
+                feAddHi fEnv fMeta scrutH hi
+                if not hasZero then feAddNeq0 fEnv fMeta scrutH
+
+/// Soundly accumulate negated facts from an UNGUARDED prior `match` arm into subsequent arms.
+/// Fail-closed: if `patN` is non-constant or exceeds leaf/depth cap, asserts nothing.
+let ccNegatePriorPat (patN: int) (scrutH: int) (src: int array) (tok: int array) (ast: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array) : unit =
+    if patN >= 0 && scrutH <> 0 then
+        let vals : int array = Array.zeroCreate 64
+        let vcnt : int array = Array.zeroCreate 1
+        if ccFlattenConstPat patN src tok ast vals vcnt 0 && vcnt.[0] > 0 then
+            let n = vcnt.[0]
+            let mutable i = 0
+            while i < n do
+                let v = vals.[i]
+                feAddNeq relEnv scrutH 0 v
+                if v = 0 then feAddNeq0 fEnv fMeta scrutH
+                i <- i + 1
+
 let ccLinearCompare (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     let dc = fMeta.[2]
     let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
@@ -5159,21 +5247,31 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             ccCheckExpr scrutN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             let scrutH = ccKeyHash scrutN src tok ast emptyP emptyA 0 0
             let spM = ccPoolPush ccPool fEnv relEnv fMeta
+            let spNeg = ccPoolPush ccPool fEnv relEnv fMeta
             let mutable ai = 0
             while ai < aCnt do
-                if ai > 0 then ccPoolRestore ccPool spM fEnv relEnv fMeta
+                if ai > 0 then ccPoolRestore ccPool spNeg fEnv relEnv fMeta
                 let armN = ex.[aStart + ai]
                 let patN = ast.[armN * 8 + 1]
                 let guardN = ast.[armN * 8 + 2]
                 let armBodyN = ast.[armN * 8 + 3]
                 if scrutH <> 0 then
                     ccCollectPatSubterms patN scrutH false src tok ast ex relEnv fMeta 0
+                    ccAssumeMatchPat patN scrutH src tok ast fEnv fMeta
                 egAssertMatchPat scrutN patN relEnv src tok ast ex sym st
                 if guardN >= 0 then
                     ccAssumePred guardN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                 if relEnv.[EG_CONTRADICTION] = 0 then
                     ccCheckExpr armBodyN ownerNid isRetPos ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
+                // Only unguarded prior arms may be negated into subsequent arms (soundness!)
+                if guardN < 0 && scrutH <> 0 && ai + 1 < aCnt && spNeg >= 0 then
+                    ccPoolRestore ccPool spNeg fEnv relEnv fMeta
+                    ccNegatePriorPat patN scrutH src tok ast fEnv relEnv fMeta
+                    ccPool.[0] <- spNeg
+                    let _ = ccPoolPush ccPool fEnv relEnv fMeta
+                    ()
                 ai <- ai + 1
+            ccPoolPop ccPool spNeg fEnv relEnv fMeta
             ccPoolPop ccPool spM fEnv relEnv fMeta
             // Sound join: havoc any variable or field mutated in any match arm!
             let mutable hi = 0

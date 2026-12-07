@@ -388,6 +388,15 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: int array) (phgCts: in
         elif (flags &&& FN_FLAG_EXTERN) <> 0 then outStats.[11] <- outStats.[11] + 1
         if (flags &&& FN_FLAG_READONLY) <> 0 then outStats.[15] <- outStats.[15] + 1
         fi <- fi + 1
+    if outStats.Length >= 24 then
+        outStats.[16] <- phgHdr.[PHG_DP_BITMASK]
+        outStats.[17] <- phgHdr.[PHG_DP_SIMD4]
+        outStats.[18] <- phgHdr.[PHG_DP_SWITCH]
+        outStats.[19] <- phgHdr.[PHG_DP_LUT]
+        outStats.[20] <- phgHdr.[PHG_DP_ALLOCA]
+        outStats.[21] <- phgHdr.[PHG_DP_LOOP_SIMD4]
+        outStats.[22] <- phgHdr.[PHG_DP_LOOP_SCALAR]
+        outStats.[23] <- 1
 
 // -------------------------------------------------------------------------
 // 3b. Zero-Allocation Context Token Quoting & Fuzzy "Did You Mean?" Search
@@ -667,6 +676,25 @@ let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int a
         bufEmitStr buf pos " refuted, "
         bufEmitInt buf pos outStats.[7]
         bufEmitStr buf pos " unsettled)"
+    if outStats.Length >= 24 && outStats.[23] <> 0 then
+        let dpTot = outStats.[16] + outStats.[17] + outStats.[18] + outStats.[19] + outStats.[20]
+        let lpTot = outStats.[21] + outStats.[22]
+        if dpTot > 0 || lpTot > 0 then
+            bufEmitStr buf pos " | dispatch: "
+            bufEmitInt buf pos outStats.[16]
+            bufEmitStr buf pos " bitmask, "
+            bufEmitInt buf pos outStats.[17]
+            bufEmitStr buf pos " simd4, "
+            bufEmitInt buf pos outStats.[18]
+            bufEmitStr buf pos " switch, "
+            bufEmitInt buf pos outStats.[19]
+            bufEmitStr buf pos " lut, "
+            bufEmitInt buf pos outStats.[20]
+            bufEmitStr buf pos " fallback | loops: "
+            bufEmitInt buf pos outStats.[21]
+            bufEmitStr buf pos " simd4, "
+            bufEmitInt buf pos outStats.[22]
+            bufEmitStr buf pos " scalar"
 
 /// Render collected diagnostics in human-readable CLI format (file:line:col + source line + caret + hint) to stderr.
 let diagRenderCli (src: int array) (sym: int array) (st: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (outStats: int array) (showAnalysis: bool) (useColor: bool) : unit =
