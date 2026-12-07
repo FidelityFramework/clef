@@ -322,6 +322,72 @@ let internResType (sym: int array) (st: int array) (okTy: int) (errTy: int) : in
         st.[ST_RES_CNT] <- cnt + 1
         TY_RES_BASE + cnt
 
+let isForeignTy (ty: int) : bool =
+    ty = TY_JSVALUE || (ty >= TY_JSREF_BASE && ty <= TY_JSREF_MAX)
+
+let isGenericArrTy (ty: int) : bool =
+    ty >= TY_ARR_BASE && ty <= TY_ARR_MAX
+
+let isAnyArrTy (ty: int) : bool =
+    ty = TY_INT_ARR || ty = TY_STR_ARR || ty = TY_OCTET_ARR || isGenericArrTy ty
+
+let arrElemTy (ty: int) (sym: int array) : int =
+    if ty = TY_INT_ARR || ty = TY_OCTET_ARR then TY_INT
+    elif ty = TY_STR_ARR then TY_STR
+    elif ty >= TY_ARR_BASE && ty <= TY_ARR_MAX then sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)]
+    else TY_UNKNOWN
+
+let internJsRefType (sym: int array) (innerTy: int) : int =
+    let it = if innerTy = TY_UNKNOWN then TY_UNIT else innerTy
+    let cnt = sym.[SYM_JSREF_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if sym.[SYM_JSREF_BASE + i] = it then found <- i
+        i <- i + 1
+    if found >= 0 then
+        TY_JSREF_BASE + found
+    elif cnt < SYM_JSREF_CAP then
+        sym.[SYM_JSREF_BASE + cnt] <- it
+        sym.[SYM_JSREF_CNT] <- cnt + 1
+        TY_JSREF_BASE + cnt
+    else
+        TY_JSREF_BASE
+
+let internArrType (sym: int array) (elemTy: int) : int =
+    if elemTy = TY_INT || elemTy = TY_UNKNOWN then TY_INT_ARR
+    elif elemTy = TY_STR then TY_STR_ARR
+    else
+        let cnt = sym.[SYM_ARR_CNT]
+        let mutable i = 0
+        let mutable found = -1
+        while i < cnt && found < 0 do
+            if sym.[SYM_ARR_BASE + i] = elemTy then found <- i
+            i <- i + 1
+        if found >= 0 then
+            TY_ARR_BASE + found
+        elif cnt < SYM_ARR_CAP then
+            sym.[SYM_ARR_BASE + cnt] <- elemTy
+            sym.[SYM_ARR_CNT] <- cnt + 1
+            TY_ARR_BASE + cnt
+        else
+            TY_INT_ARR
+
+let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: int array) (st: int array) : unit =
+    if (isForeignTy expTy || isForeignTy actTy) && expTy <> TY_UNKNOWN && actTy <> TY_UNKNOWN && expTy <> actTy then
+        let expIsTvar = expTy >= TY_TVAR_BASE && expTy < TY_FLOAT_DIM_BASE
+        let actIsTvar = actTy >= TY_TVAR_BASE && actTy < TY_FLOAT_DIM_BASE
+        if not expIsTvar && not actIsTvar then
+            reportOblDiagAt "CCS8092 [ForeignSubsumptionForbidden]: JsValue and JsRef<'T> admit no implicit subsumption or cross-handle coercion" off len DIAG_FOREIGN_SUBSUMPTION sym st
+
+// Live Clef proof guard: Foreign pair tags are strictly disjoint from native scalar/array/aggregate ranges (`Phase4Substrates.v §2`).
+prove tc_foreign_types_disjoint_from_native =
+    ensure (
+        TY_JSVALUE > TY_OCTET_ARR && TY_JSVALUE < TY_REC_BASE
+        && TY_JSREF_BASE > TY_FLOAT_DIM_MAX && TY_JSREF_MAX < TY_ARR_BASE
+        && TY_JSVALUE <> TY_JSREF_BASE
+    )
+
 let internTupType (sym: int array) (st: int array) (arity: int) (t0: int) (t1: int) (t2: int) (t3: int) : int =
     noteBoxNeed t0 st
     if arity >= 2 then noteBoxNeed t1 st
@@ -558,6 +624,11 @@ let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int 
             elif isWidthNamedType src tok nt then
                 reportOblDiagAt "CCS8706 [WidthNamedTypeForbidden]: width-named primitive types are forbidden in pure NTU Clef; use int or float" (tokStart tok nt) (tokLen tok nt) DIAG_WIDTH_NAMED_TYPE sym st
                 TY_INT
+            elif tokEqLit src tok nt "JsValue" then
+                TY_JSVALUE
+            elif tokEqLit src tok nt "JsRef" && aCnt >= 1 then
+                let inner = resolveTypeNode ex.[aStart] src tok ast ex sym st
+                internJsRefType sym inner
             elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then
                 let et = resolveTypeNode ex.[aStart] src tok ast ex sym st
                 internOptType sym st et
@@ -583,8 +654,7 @@ let rec resolveTypeNode (tnid: int) (src: int array) (tok: int array) (ast: int 
                         TY_INT
         elif k = NK_TY_ARR then
             let inner = resolveTypeNode ast.[o + 1] src tok ast ex sym st
-            if inner = TY_STR then TY_STR_ARR
-            else TY_INT_ARR
+            internArrType sym inner
         elif k = NK_TY_OPT then
             let inner = resolveTypeNode ast.[o + 1] src tok ast ex sym st
             internOptType sym st inner
@@ -1191,6 +1261,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         ast.[o + 4] <- 4
                         ast.[o + 5] <- 0
                         ty <- TY_INT
+                    elif isForeignTy lhsTy then
+                        reportOblDiagAt "CCS8091 [ForeignOpForbidden]: property access is forbidden on foreign JsValue/JsRef<'T>" (tokStart tok fTok) (tokLen tok fTok) DIAG_FOREIGN_OP sym st
+                        ty <- TY_INT
                     else
                         reportOblDiagAt "CCS0039 [UndefinedIdent]: dot-access target is not a record" (tokStart tok fTok) (tokLen tok fTok) DIAG_NOT_RECORD sym st
                         ty <- TY_INT
@@ -1230,7 +1303,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         else
                             recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
                             TY_INT
-                    let _ = checkExpr vExpr fTy src tok ast ex sym strBuf st
+                    let actFTy = checkExpr vExpr fTy src tok ast ex sym strBuf st
+                    checkForeignCompat fTy actFTy (tokStart tok fTok) (tokLen tok fTok) sym st
                     noteBoxNeed fTy st
                     i <- i + 1
                 ty <- TY_REC_BASE + recId
@@ -1262,6 +1336,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
         elif k = NK_UNARY then
             let op = ast.[o + 1]
             let subTy = checkExpr ast.[o + 2] expectedTy src tok ast ex sym strBuf st
+            if isForeignTy subTy then
+                let ut = tcAstTok ast ast.[o + 2] 0
+                reportOblDiagAt "CCS8091 [ForeignOpForbidden]: unary operation is forbidden on foreign JsValue/JsRef<'T>" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) DIAG_FOREIGN_OP sym st
             if op = TK_NOT then ty <- TY_BOOL
             else ty <- subTy
         elif k = NK_BINOP then
@@ -1270,6 +1347,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let rhsN = ast.[o + 3]
             let lt = checkExpr lhsN TY_UNKNOWN src tok ast ex sym strBuf st
             let rt = checkExpr rhsN lt src tok ast ex sym strBuf st
+            if isForeignTy lt || isForeignTy rt then
+                let bt = tcAstTok ast lhsN 0
+                reportOblDiagAt "CCS8091 [ForeignOpForbidden]: arithmetic and comparison operations are forbidden on foreign JsValue/JsRef<'T>" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) DIAG_FOREIGN_OP sym st
             // Static obligation checks (CCS8350): DivisorNonZero & BitwiseBounds
             if (op = TK_SLASH || op = TK_MOD) && not (isFloatTy lt) then
                 let rv = evalConstInt rhsN src tok ast sym st
@@ -1319,13 +1399,22 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             elif at = TY_STR_ARR then
                 st.[ST_USE_BOX_REF] <- 1
                 ty <- TY_STR
+            elif isGenericArrTy at then
+                ty <- arrElemTy at sym
+            elif isForeignTy at then
+                let atok = tcAstTok ast arrN 0
+                reportOblDiagAt "CCS8091 [ForeignOpForbidden]: indexing is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_FOREIGN_OP sym st
+                ty <- TY_INT
             else
                 let atok = tcAstTok ast arrN 0
                 recordTypeDiag (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_NOT_INDEXABLE sym st
                 ty <- TY_INT
         elif k = NK_LENGTH then
             let tgtTy = checkExpr ast.[o + 1] TY_UNKNOWN src tok ast ex sym strBuf st
-            if tgtTy <> TY_INT_ARR && tgtTy <> TY_STR_ARR && tgtTy <> TY_STR then
+            if isForeignTy tgtTy then
+                let atok = tcAstTok ast ast.[o + 1] 0
+                reportOblDiagAt "CCS8091 [ForeignOpForbidden]: .Length is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_FOREIGN_OP sym st
+            elif not (isAnyArrTy tgtTy) && tgtTy <> TY_STR then
                 let atok = tcAstTok ast ast.[o + 1] 0
                 reportOblDiagAt "CCS0039 [UndefinedIdent]: .Length is only defined on array or string types" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_BAD_LENGTH sym st
             ty <- TY_INT
@@ -1339,7 +1428,6 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let expRet = if hasExpFn then sym.[expSigOff + 1] else TY_UNKNOWN
             let savedLoc = st.[ST_LOC_CNT]
             let savedFloor = st.[ST_LOC_FLOOR]
-            st.[ST_LOC_FLOOR] <- savedLoc
             let mutable p0 = TY_INT
             let mutable p1 = TY_INT
             let mutable p2 = TY_INT
@@ -1425,7 +1513,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             let lv = evalConstInt ex.[argStart] src tok ast sym st
                             if st.[ST_CONST_EVAL_OK] <> 0 && lv < 0 then
                                 reportOblDiag "CCS8350 [ArrayIndexBounds]: negative static array allocation length" st
-                        if expectedTy >= TY_INT_ARR && expectedTy <= TY_STR_ARR then ty <- expectedTy
+                        if isAnyArrTy expectedTy then ty <- expectedTy
                         else ty <- TY_INT_ARR
                     elif bi = CK_ARR_BLIT then
                         ty <- TY_UNIT
@@ -1439,9 +1527,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         if argCnt >= 2 && ast.[ex.[argStart + 1] * 8 + 6] = TY_STR then
                             st.[ST_USE_BOX_REF] <- 1
                             ty <- TY_STR_ARR
-                        elif expectedTy = TY_STR_ARR then
-                            st.[ST_USE_BOX_REF] <- 1
-                            ty <- TY_STR_ARR
+                        elif argCnt >= 2 && ast.[ex.[argStart + 1] * 8 + 6] <> TY_INT && ast.[ex.[argStart + 1] * 8 + 6] <> TY_UNKNOWN then
+                            ty <- internArrType sym ast.[ex.[argStart + 1] * 8 + 6]
+                        elif isAnyArrTy expectedTy then
+                            if expectedTy = TY_STR_ARR then st.[ST_USE_BOX_REF] <- 1
+                            ty <- expectedTy
                         else ty <- TY_INT_ARR
                     elif bi = CK_CON_WRITELN || bi = CK_CON_WRITE then
                         st.[ST_USE_STDOUT] <- 1
@@ -1530,7 +1620,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         let mutable i = 0
                         while i < argCnt do
                             let expArgTy = if i < pCnt then ast.[ex.[pStart + i] * 8 + 6] else TY_UNKNOWN
-                            let _ = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                            let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                            let at = tcAstTok ast ex.[argStart + i] 0
+                            checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                             i <- i + 1
                         ty <- sym.[fo + 5]
                     else
@@ -1545,18 +1637,53 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             let mutable i = 0
                             while i < argCnt do
                                 let expArgTy = if i < pCnt && i < 4 then sym.[so + 3 + i] else TY_UNKNOWN
-                                let _ = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                let at = tcAstTok ast ex.[argStart + i] 0
+                                checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                                 i <- i + 1
                             ty <- sym.[so + 1]
+                        elif isForeignTy cTy then
+                            reportOblDiagAt "CCS8091 [ForeignOpForbidden]: direct invocation is forbidden on foreign JsValue/JsRef<'T>" (tokStart tok memT) (tokLen tok memT) DIAG_FOREIGN_OP sym st
+                            ty <- TY_INT
                         else
                             recordTypeDiag (tokStart tok memT) (tokLen tok memT) DIAG_NOT_CALLABLE sym st
                             ty <- TY_INT
+            elif ck <> NK_VAR then
+                // Higher-order indirect call through arbitrary callable expression, e.g. `(cbs.[i]) ()`
+                let cTy = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
+                if cTy >= TY_FN_BASE && cTy < TY_TVAR_BASE then
+                    let sigId = cTy - TY_FN_BASE
+                    let so = SYM_FNSIG_BASE + sigId * 8
+                    sym.[so + 2] <- 1
+                    ast.[o + 4] <- CK_FN_INDIRECT
+                    ast.[o + 5] <- sigId
+                    let pCnt = sym.[so]
+                    let mutable i = 0
+                    while i < argCnt do
+                        let expArgTy = if i < pCnt && i < 4 then sym.[so + 3 + i] else TY_UNKNOWN
+                        let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                        let at = tcAstTok ast ex.[argStart + i] 0
+                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                        i <- i + 1
+                    ty <- sym.[so + 1]
+                elif isForeignTy cTy then
+                    let ct = tcAstTok ast callee 0
+                    reportOblDiagAt "CCS8091 [ForeignOpForbidden]: direct invocation is forbidden on foreign JsValue/JsRef<'T>" (if ct >= 0 then tokStart tok ct else 0) (if ct >= 0 then tokLen tok ct else 1) DIAG_FOREIGN_OP sym st
+                    ty <- TY_INT
+                else
+                    let ct = tcAstTok ast callee 0
+                    recordTypeDiag (if ct >= 0 then tokStart tok ct else 0) (if ct >= 0 then tokLen tok ct else 1) DIAG_NOT_CALLABLE sym st
+                    ty <- TY_INT
             else
                 let nameTok = ast.[callee * 8 + 1]
                 let nns = tokStart tok nameTok
                 let nnl = tokLen tok nameTok
                 let li = findLocal src sym st nns nnl
-                if li >= 0 && sym.[SYM_LOC_BASE + li * 6 + 2] >= TY_FN_BASE && sym.[SYM_LOC_BASE + li * 6 + 2] < TY_TVAR_BASE then
+                if li >= 0 && isForeignTy sym.[SYM_LOC_BASE + li * 6 + 2] then
+                    let _ = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
+                    reportOblDiagAt "CCS8091 [ForeignOpForbidden]: direct invocation is forbidden on foreign JsValue/JsRef<'T>" nns nnl DIAG_FOREIGN_OP sym st
+                    ty <- TY_INT
+                elif li >= 0 && sym.[SYM_LOC_BASE + li * 6 + 2] >= TY_FN_BASE && sym.[SYM_LOC_BASE + li * 6 + 2] < TY_TVAR_BASE then
                     // Higher-order indirect call through local function value `f arg0 ...`
                     let _ = checkExpr callee TY_UNKNOWN src tok ast ex sym strBuf st
                     let fTy = sym.[SYM_LOC_BASE + li * 6 + 2]
@@ -1569,7 +1696,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     let mutable i = 0
                     while i < argCnt do
                         let expArgTy = if i < pCnt && i < 4 then sym.[so + 3 + i] else TY_UNKNOWN
-                        let _ = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                        let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                        let at = tcAstTok ast ex.[argStart + i] 0
+                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                         i <- i + 1
                     ty <- sym.[so + 1]
                 elif tokEqLit src tok nameTok "Some" then
@@ -1664,6 +1793,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 while i < argCnt do
                                     let expArgTy = if i < pCnt then ast.[ex.[pStart + i] * 8 + 6] else TY_UNKNOWN
                                     let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                    let at = tcAstTok ast ex.[argStart + i] 0
+                                    checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                                     if isFloatTy expArgTy && isFloatTy actArgTy && expArgTy <> actArgTy then
                                         reportOblDiag "CCS8710 [UnitMismatch]: argument unit of measure does not match parameter" st
                                     elif expArgTy = TY_TVAR_BASE + 250 && isFloatTy actArgTy then
@@ -1681,6 +1812,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let rhsN = ast.[o + 4]
             let tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else TY_UNKNOWN
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
+            checkForeignCompat tyAnnot rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) sym st
             if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
                 reportOblDiag "CCS8710 [UnitMismatch]: let binding unit of measure does not match annotation" st
             let finalTy = if tyAnnot <> TY_UNKNOWN then tyAnnot else rhsTy
@@ -1694,12 +1826,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         if st.[ST_CONST_EVAL_OK] <> 0 then
                             cFlags <- 1
                             cVal <- cv
-                    elif (finalTy = TY_INT_ARR || finalTy = TY_STR_ARR) && ast.[rhsN * 8] = NK_CALL && (ast.[rhsN * 8 + 4] = CK_ARR_ZERO || ast.[rhsN * 8 + 4] = CK_ARR_CREATE) && ast.[rhsN * 8 + 3] >= 1 then
+                    elif isAnyArrTy finalTy && ast.[rhsN * 8] = NK_CALL && (ast.[rhsN * 8 + 4] = CK_ARR_ZERO || ast.[rhsN * 8 + 4] = CK_ARR_CREATE) && ast.[rhsN * 8 + 3] >= 1 then
                         let lv = evalConstInt ex.[ast.[rhsN * 8 + 2]] src tok ast sym st
                         if st.[ST_CONST_EVAL_OK] <> 0 && lv >= 0 then
                             cFlags <- 2
                             cVal <- lv
-                    elif (finalTy = TY_INT_ARR || finalTy = TY_STR_ARR) && ast.[rhsN * 8] = NK_ARR_LIT then
+                    elif isAnyArrTy finalTy && ast.[rhsN * 8] = NK_ARR_LIT then
                         cFlags <- 2
                         cVal <- ast.[rhsN * 8 + 2]
                 pushLocalEx sym st (tokStart tok nameTok) (tokLen tok nameTok) finalTy isMut cFlags cVal
@@ -1735,7 +1867,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
             let varTy = if li >= 0 then sym.[SYM_LOC_BASE + li * 6 + 2] else TY_INT
             if li < 0 then recordTypeDiag (tokStart tok ti) (tokLen tok ti) DIAG_UNDEF_IDENT sym st
-            let _ = checkExpr ast.[o + 2] varTy src tok ast ex sym strBuf st
+            let rhsTy = checkExpr ast.[o + 2] varTy src tok ast ex sym strBuf st
+            checkForeignCompat varTy rhsTy (tokStart tok ti) (tokLen tok ti) sym st
             ty <- TY_UNIT
         elif k = NK_ASSIGN_IDX then
             if st.[ST_IN_CONTRACT] = 1 then
@@ -1749,8 +1882,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 if at = TY_STR_ARR then
                     st.[ST_USE_BOX_REF] <- 1
                     TY_STR
+                elif isGenericArrTy at then
+                    arrElemTy at sym
+                elif isForeignTy at then
+                    let atok = tcAstTok ast arrN 0
+                    reportOblDiagAt "CCS8091 [ForeignOpForbidden]: indexed assignment is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_FOREIGN_OP sym st
+                    TY_INT
                 else TY_INT
-            let _ = checkExpr ast.[o + 3] elemTy src tok ast ex sym strBuf st
+            let valTy = checkExpr ast.[o + 3] elemTy src tok ast ex sym strBuf st
+            let vt = tcAstTok ast ast.[o + 3] 0
+            checkForeignCompat elemTy valTy (if vt >= 0 then tokStart tok vt else 0) (if vt >= 0 then tokLen tok vt else 1) sym st
             ty <- TY_UNIT
         elif k = NK_IF then
             let _ = checkExpr ast.[o + 1] TY_BOOL src tok ast ex sym strBuf st
@@ -1761,7 +1902,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             else
                 let et = checkExpr elseN (if expectedTy <> TY_UNKNOWN then expectedTy else tt) src tok ast ex sym strBuf st
                 if expectedTy = TY_UNIT || tt = TY_UNIT || et = TY_UNIT then ty <- TY_UNIT
-                else ty <- tt
+                else
+                    let etok = tcAstTok ast elseN 0
+                    checkForeignCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
+                    ty <- tt
         elif k = NK_MATCH then
             let scrutN = ast.[o + 1]
             let armStart = ast.[o + 2]
@@ -1781,6 +1925,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     ()
                 let armTy = checkExpr bodyN resTy src tok ast ex sym strBuf st
                 if resTy = TY_UNKNOWN then resTy <- armTy
+                elif resTy <> TY_UNIT && armTy <> TY_UNIT then
+                    let btok = tcAstTok ast bodyN 0
+                    checkForeignCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
                 st.[ST_LOC_CNT] <- savedLoc
                 ai <- ai + 1
             ty <- if resTy = TY_UNKNOWN then TY_UNIT else resTy
@@ -1801,17 +1948,24 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
         elif k = NK_ARR_LIT then
             let eStart = ast.[o + 1]
             let cnt = ast.[o + 2]
-            let mutable elemTy = if expectedTy = TY_STR_ARR then TY_STR else TY_UNKNOWN
+            let mutable elemTy =
+                if isAnyArrTy expectedTy then arrElemTy expectedTy sym
+                else TY_UNKNOWN
             let mutable i = 0
             while i < cnt do
                 let et = checkExpr ex.[eStart + i] elemTy src tok ast ex sym strBuf st
                 if i = 0 && elemTy = TY_UNKNOWN then elemTy <- et
+                else
+                    let etok = tcAstTok ast ex.[eStart + i] 0
+                    checkForeignCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                 i <- i + 1
             if elemTy = TY_STR then
                 st.[ST_USE_BOX_REF] <- 1
                 ty <- TY_STR_ARR
+            elif elemTy = TY_INT || elemTy = TY_UNKNOWN then
+                ty <- if isAnyArrTy expectedTy then expectedTy else TY_INT_ARR
             else
-                ty <- TY_INT_ARR
+                ty <- internArrType sym elemTy
         elif k = NK_ASSIGN_FIELD then
             if st.[ST_IN_CONTRACT] = 1 then
                 reportOblDiag "CCS8484 [ContractNotPure]: field mutation is forbidden inside erased contracts" st
@@ -1889,7 +2043,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 ()
             let elemTy =
                 if hiN >= 0 then TY_INT
-                elif domTy = TY_STR_ARR then TY_STR
+                elif isAnyArrTy domTy then arrElemTy domTy sym
                 else TY_INT
             if vTok >= 0 then
                 pushLocal sym st (tokStart tok vTok) (tokLen tok vTok) elemTy 0
@@ -2133,6 +2287,8 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
 
 let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : unit =
     clearSymHashTables sym
+    sym.[SYM_JSREF_CNT] <- 0
+    sym.[SYM_ARR_CNT] <- 0
     let dStart = st.[ST_DECL_START]
     let dCnt = st.[ST_DECL_CNT]
     st.[ST_ENTRY_FN] <- -1
@@ -2289,8 +2445,10 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
             let bodyTy = checkExpr bodyNode retTy src tok ast ex sym strBuf st
             if retTy = TY_UNKNOWN then
                 sym.[fo + 5] <- if bodyTy <> TY_UNKNOWN then bodyTy else TY_INT
-            elif isFloatTy retTy && isFloatTy bodyTy && retTy <> bodyTy then
-                reportOblDiag "CCS8710 [UnitMismatch]: function return unit of measure does not match annotation" st
+            else
+                checkForeignCompat retTy bodyTy sym.[fo] sym.[fo + 1] sym st
+                if isFloatTy retTy && isFloatTy bodyTy && retTy <> bodyTy then
+                    reportOblDiag "CCS8710 [UnitMismatch]: function return unit of measure does not match annotation" st
             st.[ST_IN_CONTRACT] <- prevInC
             st.[ST_LOC_CNT] <- 0
             st.[ST_CUR_MOD] <- -1
@@ -2318,6 +2476,14 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: int array) (buf: int ar
     elif ty = TY_STR then bufEmitStr buf pos "string"
     elif ty = TY_INT_ARR then bufEmitStr buf pos "int array"
     elif ty = TY_STR_ARR then bufEmitStr buf pos "string array"
+    elif ty = TY_JSVALUE then bufEmitStr buf pos "JsValue"
+    elif ty >= TY_JSREF_BASE && ty <= TY_JSREF_MAX then
+        bufEmitStr buf pos "JsRef<"
+        formatTypeToBuf sym.[SYM_JSREF_BASE + (ty - TY_JSREF_BASE)] src sym buf pos
+        bufEmitStr buf pos ">"
+    elif ty >= TY_ARR_BASE && ty <= TY_ARR_MAX then
+        formatTypeToBuf sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)] src sym buf pos
+        bufEmitStr buf pos " array"
     elif ty >= TY_REC_BASE && ty < TY_DU_BASE then
         let ro = SYM_REC_BASE + (ty - TY_REC_BASE) * 6
         bufEmitSlice buf pos src sym.[ro] sym.[ro + 1]

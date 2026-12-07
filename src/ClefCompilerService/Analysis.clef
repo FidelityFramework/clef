@@ -1237,7 +1237,7 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
                 cfi >= 0 && cfi < fnCnt && fnGrade.[cfi] <> 0
             else false
         elif k = NK_FIELD then
-            if ast.[o + 4] = 2 then
+            if ast.[o + 4] = 2 || ast.[o + 4] = 3 then
                 let cfi = ast.[o + 5]
                 cfi >= 0 && cfi < fnCnt && fnGrade.[cfi] <> 0
             else
@@ -1334,6 +1334,38 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
             hit
         else false
 
+let rec typeTouchesForeign (ty: int) (sym: int array) (depth: int) : bool =
+    if depth > 16 then false
+    elif ty = TY_JSVALUE || (ty >= TY_JSREF_BASE && ty <= TY_JSREF_MAX) then true
+    elif ty >= TY_OPT_BASE && ty < TY_RES_BASE then
+        typeTouchesForeign sym.[SYM_OPT_BASE + (ty - TY_OPT_BASE)] sym (depth + 1)
+    elif ty >= TY_RES_BASE && ty < TY_FN_BASE then
+        let ro = SYM_RES_BASE + (ty - TY_RES_BASE) * 2
+        typeTouchesForeign sym.[ro] sym (depth + 1) || typeTouchesForeign sym.[ro + 1] sym (depth + 1)
+    elif ty >= TY_ARR_BASE && ty <= TY_ARR_MAX then
+        typeTouchesForeign sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)] sym (depth + 1)
+    elif ty >= TY_TUP_BASE && ty < TY_OPT_BASE then
+        let toff = SYM_TUP_BASE + (ty - TY_TUP_BASE) * 8
+        let arity = sym.[toff]
+        let mutable hit = false
+        let mutable i = 0
+        while i < arity && i < 4 && not hit do
+            if typeTouchesForeign sym.[toff + 1 + i] sym (depth + 1) then hit <- true
+            i <- i + 1
+        hit
+    elif ty >= TY_FN_BASE && ty < TY_TVAR_BASE then
+        let so = SYM_FNSIG_BASE + (ty - TY_FN_BASE) * 8
+        if typeTouchesForeign sym.[so + 1] sym (depth + 1) then true
+        else
+            let pCnt = sym.[so]
+            let mutable hit = false
+            let mutable i = 0
+            while i < pCnt && i < 4 && not hit do
+                if typeTouchesForeign sym.[so + 3 + i] sym (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+    else false
+
 /// Enforce transitive boundary-grade coeffects (`CCS8090`) across all functions.
 let checkBoundaryGrades (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
     let fnCnt = st.[ST_FN_CNT]
@@ -1342,8 +1374,20 @@ let checkBoundaryGrades (ast: int array) (ex: int array) (sym: int array) (st: i
         let mutable anyJs = false
         let mutable fi = 0
         while fi < fnCnt do
-            let flags = sym.[SYM_FN_BASE + fi * 8 + 6]
-            if (flags &&& FN_FLAG_JS_EXTERN) <> 0 then
+            let fo = SYM_FN_BASE + fi * 8
+            let flags = sym.[fo + 6]
+            let mutable touches = (flags &&& FN_FLAG_JS_EXTERN) <> 0
+            if not touches && typeTouchesForeign sym.[fo + 5] sym 0 then
+                touches <- true
+            if not touches then
+                let pStart = sym.[fo + 3]
+                let pCnt = sym.[fo + 4]
+                let mutable pi = 0
+                while pi < pCnt && not touches do
+                    if typeTouchesForeign ast.[ex.[pStart + pi] * 8 + 6] sym 0 then
+                        touches <- true
+                    pi <- pi + 1
+            if touches then
                 fnGrade.[fi] <- 1
                 anyJs <- true
             fi <- fi + 1
