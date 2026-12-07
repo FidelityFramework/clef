@@ -283,14 +283,15 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
             let idx = accFind accEnv accCnt.[0] vh
             if idx >= 0 && accEnv.[idx * 2 + 1] = ACC_WRITEONLY then
-                reportOblDiag "CCS8022 [WriteOnlyRead]: cannot read from a WriteOnly parameter" st
+                reportOblDiagAt "CCS8022 [WriteOnlyRead]: cannot read from a WriteOnly parameter" (tokStart tok nt) (tokLen tok nt) DIAG_ACCESS_WRITEONLY sym st
         elif k = NK_ASSIGN_FIELD then
             let recN = ast.[o + 1]
+            let fTok = ast.[o + 2]
             let rhsN = ast.[o + 3]
             checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             let effPerm = accProjectPerm (accExprMask recN src tok ast accEnv accCnt.[0] 0) ACC_READWRITE
             if not (accCanConvert effPerm ACC_WRITEONLY) then
-                reportOblDiag "CCS8020 [ImmutableMutation]: cannot mutate field through ReadOnly projection" st
+                reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate field through ReadOnly projection" (if fTok >= 0 then tokStart tok fTok else 0) (if fTok >= 0 then tokLen tok fTok else 1) DIAG_ACCESS_IMMUT sym st
         elif k = NK_ASSIGN_IDX then
             let arrN = ast.[o + 1]
             let idxN = ast.[o + 2]
@@ -299,7 +300,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             checkAccessAndLinearExpr valN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             let effPerm = accProjectPerm (accExprMask arrN src tok ast accEnv accCnt.[0] 0) ACC_READWRITE
             if not (accCanConvert effPerm ACC_WRITEONLY) then
-                reportOblDiag "CCS8020 [ImmutableMutation]: cannot mutate array element through ReadOnly projection" st
+                let atok = tcAstTok ast arrN 0
+                reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate array element through ReadOnly projection" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_ACCESS_IMMUT sym st
         elif k = NK_ASSIGN_VAR then
             let vTok = ast.[o + 1]
             let rhsN = ast.[o + 2]
@@ -307,7 +309,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
             let idx = accFind accEnv accCnt.[0] vh
             if idx >= 0 && not (accCanConvert accEnv.[idx * 2 + 1] ACC_WRITEONLY) then
-                reportOblDiag "CCS8020 [ImmutableMutation]: cannot mutate ReadOnly binding" st
+                reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate ReadOnly binding" (tokStart tok vTok) (tokLen tok vTok) DIAG_ACCESS_IMMUT sym st
         elif k = NK_IF then
             checkAccessAndLinearExpr ast.[o + 1] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
@@ -335,13 +337,14 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             if isQNamePair cN src tok ast "Neg" "eps" && aCnt >= 2 then
                 let nArg = ex.[aStart + 1]
                 if nArg >= 0 && ast.[nArg * 8] = NK_VAR then
-                    let nh = ccHashSlice src (tokStart tok ast.[nArg * 8 + 1]) (tokLen tok ast.[nArg * 8 + 1])
+                    let nTok = ast.[nArg * 8 + 1]
+                    let nh = ccHashSlice src (tokStart tok nTok) (tokLen tok nTok)
                     let li = linFind linTbl linCnt.[0] nh
                     if inLoop then
-                        reportOblDiag "CCS8470 [LinearInverseMultiplicityError]: Neg.eps cannot cancel linear inverse inside loop" st
+                        reportOblDiagAt "CCS8470 [LinearInverseMultiplicityError]: Neg.eps cannot cancel linear inverse inside loop" (tokStart tok nTok) (tokLen tok nTok) DIAG_LINEAR_LEAK sym st
                     elif li >= 0 then
                         if linTbl.[li * 3 + 2] <= 0 then
-                            reportOblDiag "CCS8470 [LinearInverseMultiplicityError]: duplicate Neg.eps cancellation of linear inverse" st
+                            reportOblDiagAt "CCS8470 [LinearInverseMultiplicityError]: duplicate Neg.eps cancellation of linear inverse" (tokStart tok nTok) (tokLen tok nTok) DIAG_LINEAR_LEAK sym st
                         else
                             linTbl.[li * 3 + 2] <- linTbl.[li * 3 + 2] - 1
             // Check Frac.join share accounting
@@ -370,7 +373,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                         let dstMask = accParamMask pAttr
                         let srcMask = accExprMask ex.[aStart + pi] src tok ast accEnv accCnt.[0] 0
                         if not (accCanConvert srcMask dstMask) then
-                            reportOblDiag "CCS8021 [AccessKindWidening]: cannot widen ReadOnly/WriteOnly access at call boundary" st
+                            let atok = tcAstTok ast ex.[aStart + pi] 0
+                            reportOblDiagAt "CCS8021 [AccessKindWidening]: cannot widen ReadOnly/WriteOnly access at call boundary" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_ACCESS_WIDEN sym st
                     pi <- pi + 1
 
 /// Compute minimal NTU native carrier width & unsignedness from an interval [lo, hi] (`spec/width-inference.md` §3).
@@ -1412,9 +1416,10 @@ let checkBoundaryGrades (ast: int array) (ex: int array) (sym: int array) (st: i
                     i <- i + 1
             let mutable j = 0
             while j < fnCnt do
-                let flags = sym.[SYM_FN_BASE + j * 8 + 6]
+                let jfo = SYM_FN_BASE + j * 8
+                let flags = sym.[jfo + 6]
                 if (flags &&& FN_FLAG_GRADE_ZERO) <> 0 && fnGrade.[j] <> 0 then
-                    reportOblDiag "CCS8090 [BoundaryGradeViolation]: [<GradeZero>] function transitively reaches JS host boundary" st
+                    reportOblDiagAt "CCS8090 [BoundaryGradeViolation]: [<GradeZero>] function transitively reaches JS host boundary" sym.[jfo] sym.[jfo + 1] DIAG_GRADE_ZERO sym st
                 j <- j + 1
 
 /// Run Pure-NTU AccessLattice, Neg/Frac linear/fractional analysis, and NTU Width Inference across all functions.
@@ -1475,9 +1480,9 @@ let runNtuAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int a
                 let lKind = linTbl.[li * 3 + 1]
                 let rem = linTbl.[li * 3 + 2]
                 if lKind = 1 && rem <> 0 then
-                    reportOblDiag "CCS8470 [LinearInverseMultiplicityError]: linear Neg<T> inverse leaked without Neg.eps cancellation" st
+                    reportOblDiagAt "CCS8470 [LinearInverseMultiplicityError]: linear Neg<T> inverse leaked without Neg.eps cancellation" sym.[fo] sym.[fo + 1] DIAG_LINEAR_LEAK sym st
                 elif lKind = 2 && rem <> 0 then
-                    reportOblDiag "CCS8471 [FractionalShareLeakOrImbalance]: Frac<T> shares leaked without Frac.join" st
+                    reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: Frac<T> shares leaked without Frac.join" sym.[fo] sym.[fo + 1] DIAG_FRAC_LEAK sym st
                 li <- li + 1
 
             // 2. NTU Width Inference seeding from leading `require` clauses into `phgNodes`!

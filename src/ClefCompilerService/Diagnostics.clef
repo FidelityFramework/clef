@@ -1,0 +1,534 @@
+module ClefCompiler.Diagnostics
+
+open ClefCompiler.PhgIrContract
+open ClefCompiler.Core
+open ClefCompiler.PhgStore
+open ClefCompiler.PhgBuilder
+open ClefCompiler.TypeChecker
+
+// =========================================================================
+// Unified Diagnostic & Analysis Feedback Schema (CLI, JSON, clefx, clef-lsp)
+// Single source of truth over flat SoA tables (`SYM_DIAG_BASE`, `phgObs`,
+// `phgCts`, `phgNodes`). Zero heap/object bloat; preserves vectorized PHG SoA.
+// =========================================================================
+
+// Live Clef proof guards (zero runtime MLIR ops).
+prove diag_line_col_1based_positive (ln0: int) (col0: int) =
+    require (ln0 >= 0 && col0 >= 0)
+    ensure (ln0 + 1 >= 1 && col0 + 1 >= 1)
+
+prove diag_span_len_positive (rawLen: int) =
+    let spanLen = if rawLen > 0 then rawLen else 1
+    ensure (spanLen >= 1)
+
+prove diag_dedup_cap_safe (cnt: int) (cap: int) =
+    require (cnt >= 0 && cap > 0 && cnt < cap)
+    ensure (cnt + 1 <= cap)
+
+// -------------------------------------------------------------------------
+// 1. Canonical Diagnostic Code / Category / Message / Actionable Hint
+// -------------------------------------------------------------------------
+
+let diagCodeStr (diagId: int) (aux: int) : string =
+    if diagId >= 1 && diagId <= 6 then "CCS0010"
+    elif diagId = DIAG_UNDEF_TYPE || diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN
+         || diagId = DIAG_UNDEF_FIELD || diagId = DIAG_NOT_RECORD || diagId = DIAG_UNDEF_BUILTIN
+         || diagId = DIAG_BAD_LENGTH then "CCS0039"
+    elif diagId = DIAG_OBL_DIV0 || diagId = DIAG_OBL_BOUNDS || diagId = DIAG_OBL_SHIFT || diagId = DIAG_SMT_COUNTEREX then "CCS8350"
+    elif diagId = DIAG_SIG_CONFORM then "CCS8460"
+    elif diagId = DIAG_OPAQUE_TYPE then "CCS8461"
+    elif diagId = DIAG_CONTRACT_PURE then "CCS8484"
+    elif diagId = DIAG_CONTRACT_RUNTIME then "CCS8485"
+    elif diagId = DIAG_WIDTH_NAMED_TYPE then "CCS8706"
+    elif diagId = DIAG_UNIT_MISMATCH then "CCS8710"
+    elif diagId = DIAG_FOREIGN_OP then "CCS8091"
+    elif diagId = DIAG_FOREIGN_SUBSUMPTION then "CCS8092"
+    elif diagId = DIAG_ACCESS_IMMUT then "CCS8020"
+    elif diagId = DIAG_ACCESS_WIDEN then "CCS8021"
+    elif diagId = DIAG_ACCESS_WRITEONLY then "CCS8022"
+    elif diagId = DIAG_GRADE_ZERO then "CCS8090"
+    elif diagId = DIAG_LINEAR_LEAK then "CCS8470"
+    elif diagId = DIAG_FRAC_LEAK then "CCS8471"
+    elif diagId = DIAG_PROOF_REFUTED then
+        if aux = CT_REQUIRE then "CCS8481" else "CCS8482"
+    elif diagId = DIAG_PROOF_UNSETTLED then "CCS8483"
+    else "CCS0001"
+
+let diagCategoryStr (diagId: int) (aux: int) : string =
+    if diagId >= 1 && diagId <= 6 then "SyntaxError"
+    elif diagId = DIAG_UNDEF_TYPE || diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN
+         || diagId = DIAG_UNDEF_FIELD || diagId = DIAG_NOT_RECORD || diagId = DIAG_UNDEF_BUILTIN
+         || diagId = DIAG_BAD_LENGTH then "UndefinedIdent"
+    elif diagId = DIAG_OBL_DIV0 then "DivisorNonZero"
+    elif diagId = DIAG_OBL_BOUNDS then "ArrayIndexBounds"
+    elif diagId = DIAG_OBL_SHIFT then "BitwiseBounds"
+    elif diagId = DIAG_SMT_COUNTEREX then "SmtObligationCounterexample"
+    elif diagId = DIAG_SIG_CONFORM then "SignatureConformance"
+    elif diagId = DIAG_OPAQUE_TYPE then "AbstractTypeOpacity"
+    elif diagId = DIAG_CONTRACT_PURE then "ContractNotPure"
+    elif diagId = DIAG_CONTRACT_RUNTIME then "ErasedContractAtRuntime"
+    elif diagId = DIAG_WIDTH_NAMED_TYPE then "WidthNamedTypeForbidden"
+    elif diagId = DIAG_UNIT_MISMATCH then "UnitMismatch"
+    elif diagId = DIAG_FOREIGN_OP then "ForeignOpForbidden"
+    elif diagId = DIAG_FOREIGN_SUBSUMPTION then "ForeignSubsumptionForbidden"
+    elif diagId = DIAG_ACCESS_IMMUT then "ImmutableMutation"
+    elif diagId = DIAG_ACCESS_WIDEN then "AccessKindWidening"
+    elif diagId = DIAG_ACCESS_WRITEONLY then "WriteOnlyRead"
+    elif diagId = DIAG_GRADE_ZERO then "BoundaryGradeViolation"
+    elif diagId = DIAG_LINEAR_LEAK then "LinearInverseMultiplicityError"
+    elif diagId = DIAG_FRAC_LEAK then "FractionalShareLeakOrImbalance"
+    elif diagId = DIAG_PROOF_REFUTED then
+        if aux = CT_REQUIRE then "PreconditionRefuted"
+        elif aux = CT_ENSURE then "PostconditionRefuted"
+        elif aux = CT_INVARIANT then "InvariantRefuted"
+        elif aux = CT_DECREASES then "DecreasesRefuted"
+        else "ContractRefuted"
+    elif diagId = DIAG_PROOF_UNSETTLED then
+        if aux = CT_REQUIRE then "PreconditionUnsettled"
+        elif aux = CT_ENSURE then "PostconditionUnsettled"
+        elif aux = CT_INVARIANT then "InvariantUnsettled"
+        elif aux = CT_DECREASES then "DecreasesUnsettled"
+        else "ContractUnsettled"
+    else "TypeMismatch"
+
+let diagMessageStr (diagId: int) (aux: int) : string =
+    if diagId = DIAG_SYNTAX_CHAR then "Unexpected character in Clef source"
+    elif diagId = DIAG_SYNTAX_EXPECT then "Syntax error: unexpected token"
+    elif diagId = DIAG_SYNTAX_ASSIGN then "Invalid assignment target (left-hand side must be a mutable binding, array element, or field)"
+    elif diagId = DIAG_SYNTAX_EXPR then "Syntax error: unexpected token in expression or declaration"
+    elif diagId = DIAG_SYNTAX_PAT then "Syntax error: invalid pattern"
+    elif diagId = DIAG_SYNTAX_EXTERN then "Invalid [<Extern>] declaration (must be bodyless val)"
+    elif diagId = DIAG_UNDEF_TYPE then "Undefined type name"
+    elif diagId = DIAG_UNDEF_IDENT then "Undefined value or identifier"
+    elif diagId = DIAG_UNDEF_FN then "Undefined function or constructor"
+    elif diagId = DIAG_UNDEF_FIELD then "Record type does not define this field"
+    elif diagId = DIAG_NOT_RECORD then "Dot-access or record expression target is not a known record type"
+    elif diagId = DIAG_NOT_INDEXABLE then "Indexing target is not an array or string"
+    elif diagId = DIAG_BAD_PATTERN then "Pattern does not match scrutinee type"
+    elif diagId = DIAG_BAD_TUPLE then "Tuple destructuring requires a tuple value"
+    elif diagId = DIAG_NOT_CALLABLE then "Expression is not callable as a function"
+    elif diagId = DIAG_UNDEF_BUILTIN then "Unknown builtin module member"
+    elif diagId = DIAG_OBL_DIV0 then "Static obligation violated: divisor can be zero"
+    elif diagId = DIAG_OBL_BOUNDS then "Static obligation violated: array or string index out of bounds"
+    elif diagId = DIAG_OBL_SHIFT then "Static obligation violated: shift amount must be in 0..63"
+    elif diagId = DIAG_SMT_COUNTEREX then "cvc5 found a counterexample violating this safety obligation"
+    elif diagId = DIAG_SIG_CONFORM then "Signature conformance violation: module does not satisfy declared signature"
+    elif diagId = DIAG_OPAQUE_TYPE then "Abstract type opacity violation outside defining module"
+    elif diagId = DIAG_CONTRACT_PURE then "Mutable assignment is forbidden inside erased contracts"
+    elif diagId = DIAG_CONTRACT_RUNTIME then "Erased contract construct cannot be referenced in runtime code"
+    elif diagId = DIAG_BAD_LENGTH then ".Length is only defined on array or string types"
+    elif diagId = DIAG_WIDTH_NAMED_TYPE then "Width-named primitive types are forbidden in Pure-NTU Clef; use int or float"
+    elif diagId = DIAG_UNIT_MISMATCH then "Incompatible units of measure in arithmetic or comparison"
+    elif diagId = DIAG_FOREIGN_OP then "Direct operation (property access, arithmetic, indexing, invocation) is forbidden on foreign JsValue/JsRef<'T>"
+    elif diagId = DIAG_FOREIGN_SUBSUMPTION then "JsValue and JsRef<'T> admit no implicit subsumption or cross-handle coercion"
+    elif diagId = DIAG_ACCESS_IMMUT then "Cannot mutate binding, field, or array element through a ReadOnly projection"
+    elif diagId = DIAG_ACCESS_WIDEN then "Cannot widen ReadOnly/WriteOnly access permission at call boundary"
+    elif diagId = DIAG_ACCESS_WRITEONLY then "Cannot read from a WriteOnly parameter"
+    elif diagId = DIAG_GRADE_ZERO then "[<GradeZero>] function transitively reaches the foreign JS host boundary"
+    elif diagId = DIAG_LINEAR_LEAK then "Linear Neg<'T> inverse leaked, duplicated, or cancelled inside a loop"
+    elif diagId = DIAG_FRAC_LEAK then "Fractional Frac<'T> shares leaked or unbalanced without Frac.join"
+    elif diagId = DIAG_PROOF_REFUTED then
+        if aux = CT_REQUIRE then "Precondition (require) refuted statically"
+        elif aux = CT_ENSURE then "Postcondition (ensure) refuted statically"
+        elif aux = CT_INVARIANT then "Loop invariant refuted statically"
+        elif aux = CT_DECREASES then "Termination measure (decreases) refuted statically"
+        else "Contract / prove predicate refuted statically"
+    elif diagId = DIAG_PROOF_UNSETTLED then
+        if aux = CT_REQUIRE then "Precondition (require) could not be discharged statically"
+        elif aux = CT_ENSURE then "Postcondition (ensure) could not be discharged statically"
+        elif aux = CT_INVARIANT then "Loop invariant could not be discharged statically"
+        elif aux = CT_DECREASES then "Termination measure (decreases) could not be discharged statically"
+        else "Contract / prove predicate could not be discharged statically"
+    else "Type error in Clef source"
+
+let diagHintStr (diagId: int) (aux: int) : string =
+    if diagId = DIAG_WIDTH_NAMED_TYPE then "Use Pure-NTU `int` or `float` with `require` range bounds instead of fixed-width names"
+    elif diagId = DIAG_FOREIGN_OP then "Pass JsRef<'T> handles only to Farscape [<JsExtern>] boundary functions; eliminate JsValue via narrowing"
+    elif diagId = DIAG_FOREIGN_SUBSUMPTION then "Use an explicit Farscape boundary conversion or schema narrower returning Result<'T, JsValue>"
+    elif diagId = DIAG_GRADE_ZERO then "Move foreign JS calls/handles out of [<GradeZero>] functions or remove [<GradeZero>]"
+    elif diagId = DIAG_ACCESS_IMMUT || diagId = DIAG_ACCESS_WIDEN then "AccessLattice permits narrowing only (ReadWrite -> ReadOnly/WriteOnly); remove [<ReadOnly>] or copy first"
+    elif diagId = DIAG_ACCESS_WRITEONLY then "WriteOnly parameters can only be written before leaving scope"
+    elif diagId = DIAG_OBL_DIV0 then "Guard the divisor with `if d <> 0` or add `require (d <> 0)`"
+    elif diagId = DIAG_OBL_BOUNDS then "Guard index `0 <= i && i < arr.Length` or add a `require` bound"
+    elif diagId = DIAG_OBL_SHIFT then "Ensure shift amount is statically within 0 .. 63"
+    elif diagId = DIAG_PROOF_REFUTED then "Check the predicate logic and function preconditions; the solver proved a contradiction"
+    elif diagId = DIAG_PROOF_UNSETTLED then
+        if aux = CT_INVARIANT then "Strengthen the loop invariant so it is both established on entry and preserved by the body"
+        elif aux = CT_DECREASES then "Supply a non-negative measure that strictly decreases on every iteration or recursive call"
+        else "Add explicit `require` bounds, split intermediate `prove` steps, or annotate range constraints"
+    elif diagId = DIAG_LINEAR_LEAK then "Cancel each linear Neg<'T> token exactly once with `Neg.eps` outside loops"
+    elif diagId = DIAG_FRAC_LEAK then "Recombine split Frac<'T> shares via `Frac.join` before scope exit"
+    elif diagId = DIAG_SYNTAX_EXTERN then "Extern bindings use bodyless `val name (p: T) : R` without `= expr`"
+    else ""
+
+// -------------------------------------------------------------------------
+// 2. Span Resolution & Multi-File Source Mapping
+// -------------------------------------------------------------------------
+
+let diagFindFileIdx (off: int) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) : int =
+    let mutable i = 0
+    let mutable found = 0
+    let mutable hit = false
+    while i < fileCnt && not hit do
+        if off >= fileStarts.[i] && off < fileEnds.[i] then
+            found <- i
+            hit <- true
+        i <- i + 1
+    found
+
+let diagLineCol (src: int array) (fileStart: int) (off: int) : int * int =
+    let mutable ln = 0
+    let mutable lineStart = fileStart
+    let mutable i = fileStart
+    let lim = if off < src.Length then off else src.Length
+    while i < lim do
+        if src.[i] = 10 then
+            ln <- ln + 1
+            lineStart <- i + 1
+        i <- i + 1
+    let col = if off >= lineStart then off - lineStart else 0
+    (ln, col)
+
+let diagLineBounds (src: int array) (fileStart: int) (fileEnd: int) (off: int) : int * int =
+    let safeEnd = if fileEnd <= src.Length then fileEnd else src.Length
+    let clamped =
+        if off < fileStart then fileStart
+        elif off >= safeEnd then (if safeEnd > fileStart then safeEnd - 1 else fileStart)
+        else off
+    let mutable ls = clamped
+    while ls > fileStart && src.[ls - 1] <> 10 do
+        ls <- ls - 1
+    let mutable le = clamped
+    while le < safeEnd && src.[le] <> 10 && src.[le] <> 13 do
+        le <- le + 1
+    (ls, le)
+
+let diagAstSpan (tok: int array) (ast: int array) (aid: int) : int * int =
+    if aid < 0 then (0, 1)
+    else
+        let ti = tcAstTok ast aid 0
+        if ti >= 0 then
+            let off = tokStart tok ti
+            let len = tokLen tok ti
+            (off, (if len > 0 then len else 1))
+        else (0, 1)
+
+// -------------------------------------------------------------------------
+// 3. Flat SoA Diagnostic Collector & Analysis Summary Extractor
+// -------------------------------------------------------------------------
+
+let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (outOff: int array) (outLen: int array) (outId: int array) (outAux: int array) (cntRef: int array) (cap: int) : unit =
+    let c = cntRef.[0]
+    if c < cap then
+        let safeOff = if off >= 0 then off else 0
+        let safeLen = if len > 0 then len else 1
+        let mutable dup = false
+        let mutable i = 0
+        while i < c && not dup do
+            if outOff.[i] = safeOff && outId.[i] = diagId then dup <- true
+            i <- i + 1
+        if not dup then
+            outOff.[c] <- safeOff
+            outLen.[c] <- safeLen
+            outId.[c] <- diagId
+            outAux.[c] <- aux
+            cntRef.[0] <- c + 1
+
+/// Collect all located diagnostics across Lex/Parse, TypeChecker/Analysis (`SYM_DIAG_BASE`),
+/// vectorized PHG obligations (`phgObs`), and PHG contracts (`phgCts`) into flat parallel arrays.
+let diagCollectAll (tok: int array) (ast: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) (outOff: int array) (outLen: int array) (outId: int array) (outAux: int array) (cap: int) : int =
+    let cntRef : int array = Array.zeroCreate 1
+    // 1. Lex / parse error
+    if st.[ST_PARSE_ERR_CODE] <> 0 then
+        diagPushDedup st.[ST_PARSE_ERR_OFF] st.[ST_PARSE_ERR_LEN] st.[ST_PARSE_ERR_CODE] 0 outOff outLen outId outAux cntRef cap
+    // 2. Recorded type / obligation / access / foreign / boundary diagnostics
+    let dCnt = st.[ST_DIAG_CNT]
+    let mutable di = 0
+    while di < dCnt && di < SYM_DIAG_CAP do
+        let o = SYM_DIAG_BASE + di * 4
+        diagPushDedup sym.[o] sym.[o + 1] sym.[o + 2] sym.[o + 3] outOff outLen outId outAux cntRef cap
+        di <- di + 1
+    // 3. Vectorized PHG violated obligations (`OB_ST_VIOLATED`)
+    let obCnt = phgHdr.[PHG_OB_CNT]
+    let mutable oi = 0
+    while oi < obCnt do
+        let oo = oi * 6
+        if phgObs.[oo + 2] = OB_ST_VIOLATED then
+            let siteN = phgObs.[oo]
+            let (off, len) = diagAstSpan tok ast (siteN - 1)
+            let ok = phgObs.[oo + 1]
+            let cid =
+                if ok = OB_DIV_NONZERO then DIAG_OBL_DIV0
+                elif ok = OB_ARR_BOUNDS then DIAG_OBL_BOUNDS
+                elif ok = OB_BITWISE_BOUNDS then DIAG_OBL_SHIFT
+                else DIAG_OBL_BOUNDS
+            diagPushDedup off len cid ok outOff outLen outId outAux cntRef cap
+        oi <- oi + 1
+    // 4. Vectorized PHG refuted / unsettled contracts & proofs
+    let ctCnt = phgHdr.[PHG_CT_CNT]
+    let mutable ci = 0
+    while ci < ctCnt do
+        let cDs = phgContractDischarge phgCts ci
+        if cDs = CT_DS_REFUTED || cDs = CT_DS_UNSETTLED then
+            let siteN = phgContractSite phgCts ci
+            let (off, len) = diagAstSpan tok ast (siteN - 1)
+            let cKind = phgContractKind phgCts ci
+            let cid = if cDs = CT_DS_REFUTED then DIAG_PROOF_REFUTED else DIAG_PROOF_UNSETTLED
+            diagPushDedup off len cid cKind outOff outLen outId outAux cntRef cap
+        ci <- ci + 1
+    cntRef.[0]
+
+/// Compute flat PHG analysis & proof feedback counters in one linear pass.
+/// `outStats` (length >= 12):
+///   [0]=obTotal [1]=obDischarged [2]=obViolated [3]=obPending
+///   [4]=ctTotal [5]=ctProved     [6]=ctRefuted  [7]=ctUnsettled
+///   [8]=fnTotal [9]=fnGradeZero  [10]=fnJsExt   [11]=fnNativeExt
+let diagComputeAnalysisStats (phgHdr: int array) (phgObs: int array) (phgCts: int array) (sym: int array) (st: int array) (outStats: int array) : unit =
+    let mutable k = 0
+    while k < 12 do
+        outStats.[k] <- 0
+        k <- k + 1
+    let obCnt = phgHdr.[PHG_OB_CNT]
+    outStats.[0] <- obCnt
+    let mutable oi = 0
+    while oi < obCnt do
+        let os = phgObs.[oi * 6 + 2]
+        if os = OB_ST_STATIC || os = OB_ST_SOLVER then outStats.[1] <- outStats.[1] + 1
+        elif os = OB_ST_VIOLATED then outStats.[2] <- outStats.[2] + 1
+        else outStats.[3] <- outStats.[3] + 1
+        oi <- oi + 1
+    let ctCnt = phgHdr.[PHG_CT_CNT]
+    outStats.[4] <- ctCnt
+    let mutable ci = 0
+    while ci < ctCnt do
+        let ds = phgContractDischarge phgCts ci
+        if ds = CT_DS_PROVED || ds = CT_DS_KERNEL || ds = CT_DS_PRODUCT then outStats.[5] <- outStats.[5] + 1
+        elif ds = CT_DS_REFUTED then outStats.[6] <- outStats.[6] + 1
+        elif ds = CT_DS_UNSETTLED then outStats.[7] <- outStats.[7] + 1
+        ci <- ci + 1
+    let fnCnt = st.[ST_FN_CNT]
+    outStats.[8] <- fnCnt
+    let mutable fi = 0
+    while fi < fnCnt do
+        let flags = sym.[SYM_FN_BASE + fi * 8 + 6]
+        if (flags &&& FN_FLAG_GRADE_ZERO) <> 0 then outStats.[9] <- outStats.[9] + 1
+        if (flags &&& FN_FLAG_JS_EXTERN) <> 0 then outStats.[10] <- outStats.[10] + 1
+        elif (flags &&& FN_FLAG_EXTERN) <> 0 then outStats.[11] <- outStats.[11] + 1
+        fi <- fi + 1
+
+// -------------------------------------------------------------------------
+// 4. Shared Buffer & CLI / JSON Renderers
+// -------------------------------------------------------------------------
+
+let diagBufEmitJsonEsc (buf: int array) (pos: int array) (src: int array) (sOff: int) (sLen: int) : unit =
+    let mutable i = 0
+    while i < sLen && pos.[0] < buf.Length - 8 do
+        let b = src.[sOff + i]
+        if b = 34 then
+            bufEmitOctet buf pos 92
+            bufEmitOctet buf pos 34
+        elif b = 92 then
+            bufEmitOctet buf pos 92
+            bufEmitOctet buf pos 92
+        elif b = 10 then
+            bufEmitOctet buf pos 92
+            bufEmitOctet buf pos 110
+        elif b = 13 then
+            bufEmitOctet buf pos 92
+            bufEmitOctet buf pos 114
+        elif b = 9 then
+            bufEmitOctet buf pos 92
+            bufEmitOctet buf pos 116
+        elif b >= 32 && b < 127 then
+            bufEmitOctet buf pos b
+        i <- i + 1
+
+let diagBufEmitJsonStr (buf: int array) (pos: int array) (s: string) : unit =
+    let sb = String.toBytes s
+    diagBufEmitJsonEsc buf pos sb 0 sb.Length
+
+let diagBufEmitSpaces (buf: int array) (pos: int array) (n: int) : unit =
+    let mutable i = 0
+    while i < n && pos.[0] < buf.Length - 2 do
+        bufEmitOctet buf pos 32
+        i <- i + 1
+
+let diagBufEmitCarets (buf: int array) (pos: int array) (n: int) : unit =
+    let cnt = if n > 0 then (if n > 80 then 80 else n) else 1
+    let mutable i = 0
+    while i < cnt && pos.[0] < buf.Length - 2 do
+        bufEmitOctet buf pos 94
+        i <- i + 1
+
+/// Render concise PHG analysis & proof summary line into `buf`.
+let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int array) : unit =
+    bufEmitStr buf pos "analysis: "
+    bufEmitInt buf pos outStats.[8]
+    bufEmitStr buf pos " fn ("
+    bufEmitInt buf pos outStats.[9]
+    bufEmitStr buf pos " grade0, "
+    bufEmitInt buf pos outStats.[10]
+    bufEmitStr buf pos " jsExtern, "
+    bufEmitInt buf pos outStats.[11]
+    bufEmitStr buf pos " cExtern) | obligations: "
+    bufEmitInt buf pos outStats.[1]
+    bufEmitStr buf pos "/"
+    bufEmitInt buf pos outStats.[0]
+    bufEmitStr buf pos " discharged"
+    if outStats.[2] > 0 || outStats.[3] > 0 then
+        bufEmitStr buf pos " ("
+        bufEmitInt buf pos outStats.[2]
+        bufEmitStr buf pos " violated, "
+        bufEmitInt buf pos outStats.[3]
+        bufEmitStr buf pos " pending)"
+    bufEmitStr buf pos " | contracts: "
+    bufEmitInt buf pos outStats.[5]
+    bufEmitStr buf pos "/"
+    bufEmitInt buf pos outStats.[4]
+    bufEmitStr buf pos " proved"
+    if outStats.[6] > 0 || outStats.[7] > 0 then
+        bufEmitStr buf pos " ("
+        bufEmitInt buf pos outStats.[6]
+        bufEmitStr buf pos " refuted, "
+        bufEmitInt buf pos outStats.[7]
+        bufEmitStr buf pos " unsettled)"
+
+/// Render collected diagnostics in human-readable CLI format (file:line:col + source line + caret + hint) to stderr.
+let diagRenderCli (src: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (outStats: int array) (showAnalysis: bool) : unit =
+    let lineBuf : int array = Array.zeroCreate 2048
+    let lpos : int array = Array.zeroCreate 1
+    let maxShow = if dCnt > 32 then 32 else dCnt
+    let mutable i = 0
+    while i < maxShow do
+        let off = dOff.[i]
+        let len = dLen.[i]
+        let cid = dId.[i]
+        let aux = dAux.[i]
+        let fIdx = if fileCnt > 0 then diagFindFileIdx off fileStarts fileEnds fileCnt else 0
+        let fStart = if fileCnt > 0 then fileStarts.[fIdx] else 0
+        let fEnd = if fileCnt > 0 then fileEnds.[fIdx] else src.Length
+        let fPath = if fileCnt > 0 && filePaths.[fIdx].Length > 0 then filePaths.[fIdx] else "<input>"
+        let (ln0, col0) = diagLineCol src fStart off
+        let (ls, le) = diagLineBounds src fStart fEnd off
+        let codeStr = diagCodeStr cid aux
+        let catStr = diagCategoryStr cid aux
+        let msgStr = diagMessageStr cid aux
+        let hintStr = diagHintStr cid aux
+        lpos.[0] <- 0
+        bufEmitStr lineBuf lpos "error["
+        bufEmitStr lineBuf lpos codeStr
+        bufEmitStr lineBuf lpos "] ["
+        bufEmitStr lineBuf lpos catStr
+        bufEmitStr lineBuf lpos "]: "
+        bufEmitStr lineBuf lpos msgStr
+        Console.ewriteln (bufToString lineBuf lpos.[0])
+
+        lpos.[0] <- 0
+        bufEmitStr lineBuf lpos "  --> "
+        bufEmitStr lineBuf lpos fPath
+        bufEmitStr lineBuf lpos ":"
+        bufEmitInt lineBuf lpos (ln0 + 1)
+        bufEmitStr lineBuf lpos ":"
+        bufEmitInt lineBuf lpos (col0 + 1)
+        Console.ewriteln (bufToString lineBuf lpos.[0])
+
+        if le > ls && le - ls < 512 then
+            let lnStr = Format.int (ln0 + 1)
+            let pad = lnStr.Length
+            lpos.[0] <- 0
+            diagBufEmitSpaces lineBuf lpos pad
+            bufEmitStr lineBuf lpos " | "
+            Console.ewriteln (bufToString lineBuf lpos.[0])
+
+            lpos.[0] <- 0
+            bufEmitStr lineBuf lpos lnStr
+            bufEmitStr lineBuf lpos " | "
+            bufEmitSlice lineBuf lpos src ls (le - ls)
+            Console.ewriteln (bufToString lineBuf lpos.[0])
+
+            lpos.[0] <- 0
+            diagBufEmitSpaces lineBuf lpos pad
+            bufEmitStr lineBuf lpos " | "
+            diagBufEmitSpaces lineBuf lpos col0
+            diagBufEmitCarets lineBuf lpos len
+            Console.ewriteln (bufToString lineBuf lpos.[0])
+
+        if hintStr.Length > 0 then
+            Console.ewriteln (String.concat2 "  = hint: " hintStr)
+        i <- i + 1
+
+    if dCnt > maxShow then
+        Console.ewriteln (String.concat2 "... and " (String.concat2 (Format.int (dCnt - maxShow)) " more diagnostic(s)"))
+    if showAnalysis then
+        lpos.[0] <- 0
+        diagFormatAnalysisSummary outStats lineBuf lpos
+        Console.ewriteln (bufToString lineBuf lpos.[0])
+
+/// Render machine-readable JSON diagnostics + analysis summary into `outBuf` (returns byte length).
+let diagRenderJson (ok: bool) (src: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (dOff: int array) (dLen: int array) (dId: int array) (dAux: int array) (dCnt: int) (errCnt: int) (outStats: int array) (outBuf: int array) : int =
+    let pos : int array = Array.zeroCreate 1
+    bufEmitStr outBuf pos "{\"schemaVersion\":1,\"ok\":"
+    bufEmitStr outBuf pos (if ok then "true" else "false")
+    bufEmitStr outBuf pos ",\"summary\":{\"errors\":"
+    bufEmitInt outBuf pos errCnt
+    bufEmitStr outBuf pos ",\"functions\":{\"total\":"
+    bufEmitInt outBuf pos outStats.[8]
+    bufEmitStr outBuf pos ",\"gradeZero\":"
+    bufEmitInt outBuf pos outStats.[9]
+    bufEmitStr outBuf pos ",\"jsExtern\":"
+    bufEmitInt outBuf pos outStats.[10]
+    bufEmitStr outBuf pos ",\"cExtern\":"
+    bufEmitInt outBuf pos outStats.[11]
+    bufEmitStr outBuf pos "},\"obligations\":{\"total\":"
+    bufEmitInt outBuf pos outStats.[0]
+    bufEmitStr outBuf pos ",\"discharged\":"
+    bufEmitInt outBuf pos outStats.[1]
+    bufEmitStr outBuf pos ",\"violated\":"
+    bufEmitInt outBuf pos outStats.[2]
+    bufEmitStr outBuf pos ",\"pending\":"
+    bufEmitInt outBuf pos outStats.[3]
+    bufEmitStr outBuf pos "},\"contracts\":{\"total\":"
+    bufEmitInt outBuf pos outStats.[4]
+    bufEmitStr outBuf pos ",\"proved\":"
+    bufEmitInt outBuf pos outStats.[5]
+    bufEmitStr outBuf pos ",\"refuted\":"
+    bufEmitInt outBuf pos outStats.[6]
+    bufEmitStr outBuf pos ",\"unsettled\":"
+    bufEmitInt outBuf pos outStats.[7]
+    bufEmitStr outBuf pos "}},\"diagnostics\":["
+    let mutable i = 0
+    while i < dCnt && pos.[0] < outBuf.Length - 1024 do
+        let off = dOff.[i]
+        let len = dLen.[i]
+        let cid = dId.[i]
+        let aux = dAux.[i]
+        let fIdx = if fileCnt > 0 then diagFindFileIdx off fileStarts fileEnds fileCnt else 0
+        let fStart = if fileCnt > 0 then fileStarts.[fIdx] else 0
+        let fEnd = if fileCnt > 0 then fileEnds.[fIdx] else src.Length
+        let fPath = if fileCnt > 0 && filePaths.[fIdx].Length > 0 then filePaths.[fIdx] else "<input>"
+        let (ln0, col0) = diagLineCol src fStart off
+        let (ls, le) = diagLineBounds src fStart fEnd off
+        if i > 0 then bufEmitOctet outBuf pos 44
+        bufEmitStr outBuf pos "{\"code\":\""
+        diagBufEmitJsonStr outBuf pos (diagCodeStr cid aux)
+        bufEmitStr outBuf pos "\",\"category\":\""
+        diagBufEmitJsonStr outBuf pos (diagCategoryStr cid aux)
+        bufEmitStr outBuf pos "\",\"severity\":\"error\",\"file\":\""
+        diagBufEmitJsonStr outBuf pos fPath
+        bufEmitStr outBuf pos "\",\"line\":"
+        bufEmitInt outBuf pos (ln0 + 1)
+        bufEmitStr outBuf pos ",\"col\":"
+        bufEmitInt outBuf pos (col0 + 1)
+        bufEmitStr outBuf pos ",\"length\":"
+        bufEmitInt outBuf pos len
+        bufEmitStr outBuf pos ",\"message\":\""
+        diagBufEmitJsonStr outBuf pos (diagMessageStr cid aux)
+        bufEmitStr outBuf pos "\",\"hint\":\""
+        diagBufEmitJsonStr outBuf pos (diagHintStr cid aux)
+        bufEmitStr outBuf pos "\",\"snippet\":\""
+        if le > ls && le - ls < 512 then
+            diagBufEmitJsonEsc outBuf pos src ls (le - ls)
+        bufEmitStr outBuf pos "\"}"
+        i <- i + 1
+    bufEmitStr outBuf pos "]}\n"
+    pos.[0]

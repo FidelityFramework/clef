@@ -19,5 +19,6 @@ sources = [
     "PhgBuilder.clef",
     "ProofKernel.clef",
     "ContractChecker.clef",
-    "Analysis.clef"
+    "Analysis.clef",
+    "Diagnostics.clef"
 ]

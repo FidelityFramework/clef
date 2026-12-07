@@ -7,6 +7,7 @@ open ClefCompiler.PhgStore
 open ClefCompiler.PhgBuilder
 open ClefCompiler.ContractChecker
 open ClefCompiler.Analysis
+open ClefCompiler.Diagnostics
 open ClefCompiler.Platform
 open ClefCompiler.FidprojWorkspace
 
@@ -471,16 +472,7 @@ let lspAnalyzeWorkBuf (workBuf: int array) (workLen: int) (tok: int array) (ast:
     runNtuAnalysis workBuf tok ast ex sym st phgHdr phgNodes
 
 let lspDiagCodeStr (diagId: int) : string =
-    if diagId >= 1 && diagId <= 6 then "CCS0010"
-    elif diagId = DIAG_UNDEF_TYPE || diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN
-         || diagId = DIAG_UNDEF_FIELD || diagId = DIAG_NOT_RECORD || diagId = DIAG_UNDEF_BUILTIN
-         || diagId = DIAG_BAD_LENGTH then "CCS0039"
-    elif diagId = DIAG_OBL_DIV0 || diagId = DIAG_OBL_BOUNDS || diagId = DIAG_OBL_SHIFT then "CCS8350"
-    elif diagId = DIAG_SIG_CONFORM then "CCS8460"
-    elif diagId = DIAG_OPAQUE_TYPE then "CCS8461"
-    elif diagId = DIAG_CONTRACT_PURE then "CCS8484"
-    elif diagId = DIAG_CONTRACT_RUNTIME then "CCS8485"
-    else "CCS0001"
+    diagCodeStr diagId 0
 
 // --- Localized Rocq Proofs: Semantics.Phase5InteractiveAndConcurrency (Signatures, RPC Wait Order) ---
 
@@ -527,33 +519,9 @@ prove rocq_lsp_contradicted_explicit_priority_rejected (cp: int) (qp: int) =
         ()
 
 let lspDiagMsgStr (diagId: int) : string =
-    if diagId = DIAG_SYNTAX_CHAR then "Unexpected character in Clef source"
-    elif diagId = DIAG_SYNTAX_EXPECT then "Syntax error: unexpected token"
-    elif diagId = DIAG_SYNTAX_ASSIGN then "Invalid assignment target (left-hand side must be a mutable binding, array element, or field)"
-    elif diagId = DIAG_SYNTAX_EXPR then "Syntax error: unexpected token in expression or declaration"
-    elif diagId = DIAG_SYNTAX_PAT then "Syntax error: invalid pattern"
-    elif diagId = DIAG_SYNTAX_EXTERN then "Invalid [<Extern>] declaration (must be bodyless val)"
-    elif diagId = DIAG_UNDEF_TYPE then "Undefined type name"
-    elif diagId = DIAG_UNDEF_IDENT then "Undefined value or identifier"
-    elif diagId = DIAG_UNDEF_FN then "Undefined function or constructor"
-    elif diagId = DIAG_UNDEF_FIELD then "Record type does not define this field"
-    elif diagId = DIAG_NOT_RECORD then "Dot-access or record expression target is not a known record type"
-    elif diagId = DIAG_NOT_INDEXABLE then "Indexing target is not an array or string"
-    elif diagId = DIAG_BAD_PATTERN then "Pattern does not match scrutinee type"
-    elif diagId = DIAG_BAD_TUPLE then "Tuple destructuring requires a tuple value"
-    elif diagId = DIAG_NOT_CALLABLE then "Expression is not callable as a function"
-    elif diagId = DIAG_UNDEF_BUILTIN then "Unknown builtin module member"
-    elif diagId = DIAG_OBL_DIV0 then "Static obligation violation [DivisorNonZero]: compile-time division or remainder by zero"
-    elif diagId = DIAG_OBL_BOUNDS then "Static obligation violation [ArrayIndexBounds]: compile-time out-of-bounds or negative index"
-    elif diagId = DIAG_OBL_SHIFT then "Static obligation violation [BitwiseBounds]: shift amount must be in 0..63"
-    elif diagId = DIAG_SIG_CONFORM then "Signature conformance violation"
-    elif diagId = DIAG_OPAQUE_TYPE then "Abstract type opacity violation outside defining module"
-    elif diagId = DIAG_CONTRACT_PURE then "Mutable assignment is forbidden inside erased contracts"
-    elif diagId = DIAG_CONTRACT_RUNTIME then "Erased contract construct cannot be used in runtime code"
-    elif diagId = DIAG_BAD_LENGTH then ".Length is only defined on array or string types"
-    else "Type error in Clef source"
+    diagMessageStr diagId 0
 
-let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fileStart: int) (off: int) (len: int) (codeStr: string) (msgStr: string) (emitted: int array) : unit =
+let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fileStart: int) (off: int) (len: int) (codeStr: string) (msgStr: string) (hintStr: string) (emitted: int array) : unit =
     if rpos.[0] < resp.Length - 512 then
         let ln = lspLineInFile workBuf fileStart off
         let col = lspColInFile workBuf fileStart off
@@ -568,9 +536,12 @@ let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fil
         bufEmitStr resp rpos ",\"character\":"
         bufEmitInt resp rpos (col + spanLen)
         bufEmitStr resp rpos "}},\"severity\":1,\"code\":\""
-        bufEmitStr resp rpos codeStr
+        jsonEmitStrLit resp rpos codeStr
         bufEmitStr resp rpos "\",\"source\":\"clef-lsp\",\"message\":\""
-        bufEmitStr resp rpos msgStr
+        jsonEmitStrLit resp rpos msgStr
+        if hintStr.Length > 0 then
+            bufEmitStr resp rpos " — hint: "
+            jsonEmitStrLit resp rpos hintStr
         bufEmitStr resp rpos "\"}"
         emitted.[0] <- emitted.[0] + 1
 
@@ -578,70 +549,22 @@ let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) 
     let resp : int array = Array.zeroCreate 32768
     let rpos : int array = Array.zeroCreate 1
     let emitted : int array = Array.zeroCreate 1
+    let dOff : int array = Array.zeroCreate 256
+    let dLen : int array = Array.zeroCreate 256
+    let dId : int array = Array.zeroCreate 256
+    let dAux : int array = Array.zeroCreate 256
+    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 256
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
     jsonEmitStrLit resp rpos targetUri
     bufEmitStr resp rpos "\",\"diagnostics\":["
-    // 1. Lex / parse error (exact byte offset & token length)
-    if st.[ST_PARSE_ERR_CODE] <> 0 then
-        let pOff = st.[ST_PARSE_ERR_OFF]
-        let pLen = st.[ST_PARSE_ERR_LEN]
-        let pCode = st.[ST_PARSE_ERR_CODE]
-        if pOff >= fileStart && pOff < fileEnd then
-            lspEmitOneDiag resp rpos workBuf fileStart pOff pLen (lspDiagCodeStr pCode) (lspDiagMsgStr pCode) emitted
-    // 2. Recorded type / obligation / signature / opacity diagnostics
-    let dCnt = st.[ST_DIAG_CNT]
     let mutable di = 0
-    while di < dCnt && di < SYM_DIAG_CAP && emitted.[0] < 64 do
-        let o = SYM_DIAG_BASE + di * 4
-        let off = sym.[o]
-        let len = sym.[o + 1]
-        let cid = sym.[o + 2]
+    while di < dCnt && emitted.[0] < 64 do
+        let off = dOff.[di]
         if off >= fileStart && off < fileEnd then
-            lspEmitOneDiag resp rpos workBuf fileStart off len (lspDiagCodeStr cid) (lspDiagMsgStr cid) emitted
+            let cid = dId.[di]
+            let aux = dAux.[di]
+            lspEmitOneDiag resp rpos workBuf fileStart off dLen.[di] (diagCodeStr cid aux) (diagMessageStr cid aux) (diagHintStr cid aux) emitted
         di <- di + 1
-    // 3. Violated PHG obligations (`OB_ST_VIOLATED`) not already covered
-    let obCnt = phgHdr.[PHG_OB_CNT]
-    let mutable oi = 0
-    while oi < obCnt && emitted.[0] < 64 do
-        let oo = oi * 6
-        if phgObs.[oo + 2] = OB_ST_VIOLATED then
-            let siteN = phgObs.[oo]
-            let off = lspAstOff tok ast (siteN - 1)
-            if off >= fileStart && off < fileEnd then
-                let kName = lspObKindName phgObs.[oo + 1]
-                let msg =
-                    if kName = "DivisorNonZero" then "Static obligation violated [DivisorNonZero]: divisor can be zero"
-                    elif kName = "ArrayIndexBounds" then "Static obligation violated [ArrayIndexBounds]: array index out of bounds"
-                    elif kName = "BitwiseBounds" then "Static obligation violated [BitwiseBounds]: shift amount out of 0..63"
-                    else "Static obligation violated"
-                lspEmitOneDiag resp rpos workBuf fileStart off 1 "CCS8350" msg emitted
-        oi <- oi + 1
-    // 4. Refuted / unsettled RFC 0004 & T3/T4 contract clauses
-    let ctCnt = phgHdr.[PHG_CT_CNT]
-    let mutable ci = 0
-    while ci < ctCnt && emitted.[0] < 64 do
-        let cDs = phgContractDischarge phgCts ci
-        if cDs = CT_DS_REFUTED || cDs = CT_DS_UNSETTLED then
-            let siteN = phgContractSite phgCts ci
-            let off = lspAstOff tok ast (siteN - 1)
-            if off >= fileStart && off < fileEnd then
-                let cKind = phgContractKind phgCts ci
-                let cCode = if cDs = CT_DS_REFUTED then "CCS8481" else "CCS8483"
-                let cMsg =
-                    if cDs = CT_DS_REFUTED then
-                        if cKind = CT_REQUIRE then "Precondition (require) refuted statically"
-                        elif cKind = CT_ENSURE then "Postcondition (ensure) refuted statically"
-                        elif cKind = CT_INVARIANT then "Loop invariant refuted statically"
-                        elif cKind = CT_DECREASES then "Termination measure (decreases) refuted statically"
-                        else "Contract / proof predicate refuted statically"
-                    else
-                        if cKind = CT_REQUIRE then "Precondition (require) could not be discharged statically"
-                        elif cKind = CT_ENSURE then "Postcondition (ensure) could not be discharged statically"
-                        elif cKind = CT_INVARIANT then "Loop invariant could not be discharged statically"
-                        elif cKind = CT_DECREASES then "Termination measure (decreases) could not be discharged statically"
-                        else "Contract / proof predicate could not be discharged statically"
-                lspEmitOneDiag resp rpos workBuf fileStart off 1 cCode cMsg emitted
-        ci <- ci + 1
     bufEmitStr resp rpos "]}}"
     if not onlyIfNonEmpty || emitted.[0] > 0 then
         lspSendMessage resp rpos.[0]
@@ -1151,6 +1074,15 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 bufEmitStr resp rpos " : "
                 jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
                 bufEmitStr resp rpos "\\n```"
+                if (fnFlags &&& FN_FLAG_GRADE_ZERO) <> 0 then
+                    bufEmitStr resp rpos "\\n\\n**Boundary:** `[<GradeZero>]` (pure Clef interior; zero JS host reachability)"
+                elif (fnFlags &&& FN_FLAG_JS_EXTERN) <> 0 then
+                    if (fnFlags &&& FN_FLAG_JS_TIER0) <> 0 then
+                        bufEmitStr resp rpos "\\n\\n**Boundary:** `[<JsExtern>]` (Tier 0 — direct elided JS binding)"
+                    else
+                        bufEmitStr resp rpos "\\n\\n**Boundary:** `[<JsExtern>]` (Guarded JS host boundary)"
+                elif (fnFlags &&& FN_FLAG_EXTERN) <> 0 then
+                    bufEmitStr resp rpos "\\n\\n**Boundary:** `[<Extern>]` (native C ABI)"
                 let gUse = if dn >= 0 then dn + 1 else hitPhgG
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
                 bufEmitStr resp rpos "\"}"

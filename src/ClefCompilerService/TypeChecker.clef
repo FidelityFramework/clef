@@ -62,7 +62,7 @@ let internStringTok (src: int array) (tok: int array) (sym: int array) (strBuf: 
         cnt
 
 let reportOblDiag (msg: string) (st: int array) : unit =
-    if st.[ST_SILENT_DIAGS] = 0 then
+    if st.[ST_SILENT_DIAGS] <> 1 then
         Console.ewriteln msg
     st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
     st.[ST_OBL_ERR_CNT] <- st.[ST_OBL_ERR_CNT] + 1
@@ -75,6 +75,7 @@ let reportOblDiag (msg: string) (st: int array) : unit =
 
 let reportOblDiagAt (msg: string) (off: int) (len: int) (diagId: int) (sym: int array) (st: int array) : unit =
     let cnt = st.[ST_DIAG_CNT]
+    let mutable recorded = false
     if cnt >= 0 && cnt < SYM_DIAG_CAP then
         let o = SYM_DIAG_BASE + cnt * 4
         sym.[o] <- if off >= 0 then off else 0
@@ -82,7 +83,13 @@ let reportOblDiagAt (msg: string) (off: int) (len: int) (diagId: int) (sym: int 
         sym.[o + 2] <- diagId
         sym.[o + 3] <- 0
         st.[ST_DIAG_CNT] <- cnt + 1
+        recorded <- true
+    // When ST_SILENT_DIAGS = 2 (structured CLI mode), skip raw print for recorded spans;
+    // Diagnostics.diagRenderCli will render them once with exact file:line:col + snippet + hint.
+    let prevSilent = st.[ST_SILENT_DIAGS]
+    if recorded && prevSilent = 2 then st.[ST_SILENT_DIAGS] <- 1
     reportOblDiag msg st
+    st.[ST_SILENT_DIAGS] <- prevSilent
 
 let rec tcAstTok (ast: int array) (aid: int) (depth: int) : int =
     if aid < 0 || depth > 8 then -1
@@ -1364,11 +1371,13 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             if op = TK_EQ || op = TK_NEQ then
                 if lt = TY_STR || rt = TY_STR then st.[ST_USE_STR_EQ] <- 1
                 if isFloatTy lt && isFloatTy rt && lt <> rt then
-                    reportOblDiag "CCS8710 [UnitMismatch]: incompatible units of measure in equality comparison" st
+                    let bt = tcAstTok ast lhsN 0
+                    reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in equality comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) DIAG_UNIT_MISMATCH sym st
                 ty <- TY_BOOL
             elif op = TK_LT || op = TK_LE || op = TK_GT || op = TK_GE then
                 if isFloatTy lt && isFloatTy rt && lt <> rt then
-                    reportOblDiag "CCS8710 [UnitMismatch]: incompatible units of measure in comparison" st
+                    let bt = tcAstTok ast lhsN 0
+                    reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) DIAG_UNIT_MISMATCH sym st
                 ty <- TY_BOOL
             elif op = TK_AND || op = TK_OR then
                 ty <- TY_BOOL
@@ -1376,11 +1385,13 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 st.[ST_USE_STR_CAT] <- 1
                 ty <- TY_STR
             elif (op = TK_PLUS || op = TK_MINUS) && ((lt = TY_BOOL && rt = TY_BOOL) || (lt = TY_INT && rt = TY_STR) || (lt = TY_STR && rt = TY_INT)) then
-                reportOblDiag "CCS0001 [TypeMismatch]: invalid operands to arithmetic operator" st
+                let bt = tcAstTok ast lhsN 0
+                reportOblDiagAt "CCS0001 [TypeMismatch]: invalid operands to arithmetic operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) DIAG_TYPE_MISMATCH sym st
                 ty <- lt
             elif (op = TK_PLUS || op = TK_MINUS) && isFloatTy lt && isFloatTy rt then
                 if lt <> rt then
-                    reportOblDiag "CCS8710 [UnitMismatch]: incompatible units of measure in addition/subtraction" st
+                    let bt = tcAstTok ast lhsN 0
+                    reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in addition/subtraction" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) DIAG_UNIT_MISMATCH sym st
                 ty <- lt
             elif op = TK_STAR && isFloatTy lt && isFloatTy rt then
                 ty <- combineFloatDim lt rt 1 sym st
