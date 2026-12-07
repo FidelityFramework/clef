@@ -51,7 +51,7 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
         let o = nid * 8
         match ast.[o] with
         | NK_VAR ->
-            if ast.[o + 4] = 0 && ast.[o + 1] >= 0 then
+            if (ast.[o + 4] = 0 || ast.[o + 4] = 2) && ast.[o + 1] >= 0 then
                 let nt = ast.[o + 1]
                 if hashSlice src (tokStart tok nt) (tokLen tok nt) 7 = varHash then not isMatchScrut
                 else false
@@ -234,6 +234,344 @@ let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int ar
             phgScanFnStackDus ast.[o + 2] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
         | NK_FOR ->
             phgScanFnStackDus ast.[o + 5] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        | _ -> ()
+
+/// Fail-closed escape predicate for local `TY_INT_ARR` scratch buffers: returns `true` if `varHash`
+/// appears in ANY position other than `arr.[i]`, `arr.[i] <- v`, `arr.Length`, `Array.blit`, `Simd.*`,
+/// or a non-escaping `CK_USER` parameter slot (`fnEscMask`), or if shadowed / depth >= 48.
+let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 48 && fnCnt >= 0)
+    decreases (48 - depth)
+    if nid < 0 then false
+    elif depth >= 48 then true
+    else
+        let o = nid * 8
+        match ast.[o] with
+        | NK_VAR ->
+            if (ast.[o + 4] = 0 || ast.[o + 4] = 2) && ast.[o + 1] >= 0 then
+                let nt = ast.[o + 1]
+                if hashSlice src (tokStart tok nt) (tokLen tok nt) 7 = varHash then not inSafePos
+                else false
+            else false
+        | NK_INDEX ->
+            phgArrVarEscapes ast.[o + 1] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_ASSIGN_IDX ->
+            phgArrVarEscapes ast.[o + 1] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_LENGTH ->
+            phgArrVarEscapes ast.[o + 1] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_CALL ->
+            let ck = ast.[o + 4]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
+            else
+                let cfi = if ck = CK_USER then ast.[o + 5] else -1
+                let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
+                let mutable esc = false
+                let mutable i = 0
+                while i < aCnt && not esc do
+                    let argSafe =
+                        if ck = CK_ARR_BLIT then (i = 0 || i = 2)
+                        elif ck = CK_SIMD_MATCH_EQ4 || ck = CK_SIMD_ANY_NZ4 || ck = CK_SIMD_FIND_EQ4 then i = 0
+                        elif ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then (i = 0 || i = 1)
+                        elif ck = CK_USER && cfi >= 0 && cfi < fnCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
+                        else false
+                    if phgArrVarEscapes ex.[aStart + i] defLetNid varHash argSafe fnEscMask fnCnt src tok ast ex sym (depth + 1) then
+                        esc <- true
+                    i <- i + 1
+                esc
+        | NK_BLOCK ->
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable esc = false
+            let mutable i = 0
+            while i < bCnt && not esc do
+                if phgArrVarEscapes ex.[bStart + i] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then esc <- true
+                i <- i + 1
+            esc
+        | NK_LET ->
+            let vt = ast.[o + 1]
+            if nid <> defLetNid && vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
+            else phgArrVarEscapes ast.[o + 4] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_LET_TUP ->
+            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_ASSIGN_VAR ->
+            let vt = ast.[o + 1]
+            if vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
+            else phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_ASSIGN_FIELD ->
+            phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_IF ->
+            phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_WHILE ->
+            phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_FOR ->
+            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 5] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_MATCH ->
+            if phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
+            else
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                let mutable esc = false
+                let mutable i = 0
+                while i < aCnt && not esc do
+                    let armN = ex.[aStart + i]
+                    if phgArrVarEscapes ast.[armN * 8 + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+                       phgArrVarEscapes ast.[armN * 8 + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then
+                        esc <- true
+                    i <- i + 1
+                esc
+        | NK_BINOP ->
+            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_UNARY ->
+            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_ENUM_CAST ->
+            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_FIELD ->
+            phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_RECORD ->
+            if phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
+            else
+                let fStart = ast.[o + 2]
+                let fCnt = ast.[o + 3]
+                let mutable esc = false
+                let mutable i = 0
+                while i < fCnt && not esc do
+                    if phgArrVarEscapes ex.[fStart + i * 2 + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then esc <- true
+                    i <- i + 1
+                esc
+        | NK_ARR_LIT | NK_TUPLE ->
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable esc = false
+            let mutable i = 0
+            while i < eCnt && not esc do
+                if phgArrVarEscapes ex.[eStart + i] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then esc <- true
+                i <- i + 1
+            esc
+        | NK_LAMBDA ->
+            let mutable capEsc = false
+            let lfi = ast.[o + 5]
+            if lfi >= 0 then
+                let lid = sym.[SYM_FN_BASE + lfi * 8 + 7]
+                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                    let lmo = SYM_LAM_META_BASE + lid * 4
+                    let cStart = sym.[lmo]
+                    let cCnt = sym.[lmo + 1]
+                    let mutable ci = 0
+                    while ci < cCnt && not capEsc do
+                        let co = SYM_CAP_BASE + (cStart + ci) * 4
+                        if hashSlice src sym.[co] sym.[co + 1] 7 = varHash then capEsc <- true
+                        ci <- ci + 1
+            if capEsc then true
+            else phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_CHECK | NK_INVARIANT | NK_DECREASES -> false
+        | _ -> false
+
+/// Single-pass fail-closed collector for all escaping `TY_INT_ARR` parameters of a function simultaneously.
+/// Uses AVX2 `Simd.findEq4` against `pHashes.[0..pCnt-1]` so a function with 15 array params is walked ONCE per round instead of 15x!
+let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSafePos: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (outMask: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 48 && fnCnt >= 0 && pCnt >= 0 && pCnt <= 60 && outMask.Length >= 1)
+    decreases (48 - depth)
+    if nid < 0 || outMask.[0] = -1 then ()
+    elif depth >= 48 then
+        outMask.[0] <- -1
+    else
+        let o = nid * 8
+        match ast.[o] with
+        | NK_VAR ->
+            if not inSafePos && (ast.[o + 4] = 0 || ast.[o + 4] = 2) && ast.[o + 1] >= 0 && pCnt > 0 then
+                let nt = ast.[o + 1]
+                let vh = hashSlice src (tokStart tok nt) (tokLen tok nt) 7
+                if vh <> 0 then
+                    let s = Simd.findEq4 pHashes 0 pCnt vh
+                    if s >= 0 && s < 60 then
+                        outMask.[0] <- outMask.[0] ||| (1 <<< s)
+        | NK_INDEX ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_ASSIGN_IDX ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_LENGTH ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_CALL ->
+            let ck = ast.[o + 4]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            let cfi = if ck = CK_USER then ast.[o + 5] else -1
+            let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
+            let mutable i = 0
+            while i < aCnt && outMask.[0] <> -1 do
+                let argSafe =
+                    if ck = CK_ARR_BLIT then (i = 0 || i = 2)
+                    elif ck = CK_SIMD_MATCH_EQ4 || ck = CK_SIMD_ANY_NZ4 || ck = CK_SIMD_FIND_EQ4 then i = 0
+                    elif ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then (i = 0 || i = 1)
+                    elif ck = CK_USER && cfi >= 0 && cfi < fnCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
+                    else false
+                phgCollectParamEscMask ex.[aStart + i] pHashes pCnt argSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                i <- i + 1
+        | NK_BLOCK ->
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable i = 0
+            while i < bCnt && outMask.[0] <> -1 do
+                phgCollectParamEscMask ex.[bStart + i] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                i <- i + 1
+        | NK_LET ->
+            let vt = ast.[o + 1]
+            if vt >= 0 && pCnt > 0 then
+                let vh = hashSlice src (tokStart tok vt) (tokLen tok vt) 7
+                if vh <> 0 then
+                    let s = Simd.findEq4 pHashes 0 pCnt vh
+                    if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
+            phgCollectParamEscMask ast.[o + 4] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_LET_TUP ->
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_ASSIGN_VAR ->
+            let vt = ast.[o + 1]
+            if vt >= 0 && pCnt > 0 then
+                let vh = hashSlice src (tokStart tok vt) (tokLen tok vt) 7
+                if vh <> 0 then
+                    let s = Simd.findEq4 pHashes 0 pCnt vh
+                    if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_ASSIGN_FIELD ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_IF ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_WHILE ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_FOR ->
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 5] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_MATCH ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable i = 0
+            while i < aCnt && outMask.[0] <> -1 do
+                let armN = ex.[aStart + i]
+                phgCollectParamEscMask ast.[armN * 8 + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                phgCollectParamEscMask ast.[armN * 8 + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                i <- i + 1
+        | NK_BINOP ->
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_UNARY ->
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_ENUM_CAST ->
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_FIELD ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_RECORD ->
+            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let mutable i = 0
+            while i < fCnt && outMask.[0] <> -1 do
+                phgCollectParamEscMask ex.[fStart + i * 2 + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                i <- i + 1
+        | NK_ARR_LIT | NK_TUPLE ->
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable i = 0
+            while i < eCnt && outMask.[0] <> -1 do
+                phgCollectParamEscMask ex.[eStart + i] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                i <- i + 1
+        | NK_LAMBDA ->
+            let lfi = ast.[o + 5]
+            if lfi >= 0 && pCnt > 0 then
+                let lid = sym.[SYM_FN_BASE + lfi * 8 + 7]
+                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                    let lmo = SYM_LAM_META_BASE + lid * 4
+                    let cStart = sym.[lmo]
+                    let cCnt = sym.[lmo + 1]
+                    let mutable ci = 0
+                    while ci < cCnt do
+                        let co = SYM_CAP_BASE + (cStart + ci) * 4
+                        let ch = hashSlice src sym.[co] sym.[co + 1] 7
+                        if ch <> 0 then
+                            let s = Simd.findEq4 pHashes 0 pCnt ch
+                            if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
+                        ci <- ci + 1
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_CHECK | NK_INVARIANT | NK_DECREASES -> ()
+        | _ -> ()
+
+/// Promote strictly local, non-escaping, non-loop constant-size `TY_INT_ARR` scratch buffers (`1 <= K <= 32`) to `PLC_STACK`.
+let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (phgNodes: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 48 && fnCnt >= 0)
+    decreases (48 - depth)
+    if nid >= 0 && depth < 48 && not inLoop then
+        let o = nid * 8
+        match ast.[o] with
+        | NK_BLOCK ->
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            let mutable i = 0
+            while i < bCnt do
+                phgScanFnStackArrs ex.[bStart + i] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+                i <- i + 1
+        | NK_LET ->
+            let vTok = ast.[o + 1]
+            let isMut = ast.[o + 2]
+            let rhsN = ast.[o + 4]
+            let varTy = ast.[o + 5]
+            if isMut = 0 && vTok >= 0 && varTy = TY_INT_ARR && rhsN >= 0 &&
+               ast.[rhsN * 8] = NK_CALL && ast.[rhsN * 8 + 4] = CK_ARR_ZERO && ast.[rhsN * 8 + 3] = 1 then
+                let nArg = ex.[ast.[rhsN * 8 + 2]]
+                let kVal =
+                    if nArg >= 0 && ast.[nArg * 8] = NK_INT then
+                        parseIntVal src tok ast.[nArg * 8 + 1]
+                    elif nArg >= 0 && ast.[nArg * 8] = NK_VAR && ast.[nArg * 8 + 4] = 1 && ast.[nArg * 8 + 6] = TY_INT then
+                        ast.[nArg * 8 + 7]
+                    else 0
+                if kVal >= 1 && kVal <= 32 then
+                    let vh = hashSlice src (tokStart tok vTok) (tokLen tok vTok) 7
+                    if not (phgArrVarEscapes fnBody nid vh false fnEscMask fnCnt src tok ast ex sym 0) then
+                        let lno = (nid + 1) * PN_STRIDE
+                        if lno + PN_PLC < phgNodes.Length then
+                            phgNodes.[lno + PN_ESC] <- ESC_LOCAL
+                            phgNodes.[lno + PN_PLC] <- PLC_STACK
+                        let cno = (rhsN + 1) * PN_STRIDE
+                        if cno + PN_RMAX < phgNodes.Length then
+                            phgNodes.[cno + PN_ESC] <- ESC_LOCAL
+                            phgNodes.[cno + PN_PLC] <- PLC_STACK
+                            phgNodes.[cno + PN_RVALID] <- 1
+                            phgNodes.[cno + PN_RMIN] <- kVal
+                            phgNodes.[cno + PN_RMAX] <- kVal
+            phgScanFnStackArrs rhsN fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+        | NK_IF ->
+            phgScanFnStackArrs ast.[o + 1] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+            phgScanFnStackArrs ast.[o + 2] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+            phgScanFnStackArrs ast.[o + 3] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+        | NK_MATCH ->
+            phgScanFnStackArrs ast.[o + 1] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable i = 0
+            while i < aCnt do
+                let armN = ex.[aStart + i]
+                phgScanFnStackArrs ast.[armN * 8 + 3] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+                i <- i + 1
         | _ -> ()
 
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
@@ -537,6 +875,88 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
                     let stok = tcAstTok ast si 0
                     reportOblDiagAt "CCS8023 [StructDuEscape]: [<Struct>] payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) DIAG_STRUCT_ESCAPE sym st
             si <- si + 1
+
+    // Local non-escaping scratch array stack-promotion pass (`ESC_LOCAL` -> `PLC_STACK`, 1 <= K <= 32, non-loop)
+    if fnCntAll > 0 then
+        let fnEscMask : int array = Array.zeroCreate fnCntAll
+        let mutable fni0 = 0
+        while fni0 < fnCntAll do
+            let fo = SYM_FN_BASE + fni0 * 8
+            let flags = sym.[fo + 6]
+            let dn = sym.[fo + 2]
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            if (flags &&& FN_FLAG_EXTERN) <> 0 || (flags &&& FN_FLAG_GENERIC_TMPL) <> 0 || ((flags >>> 3) &&& 1) <> 0 || dn < 0 || dn >= astCnt || pCnt > 60 then
+                fnEscMask.[fni0] <- -1
+            else
+                let mutable m = 0
+                let mutable pi = 0
+                while pi < pCnt do
+                    let pn = ex.[pStart + pi]
+                    if pn < 0 || ast.[pn * 8 + 6] <> TY_INT_ARR then
+                        m <- m ||| (1 <<< pi)
+                    pi <- pi + 1
+                fnEscMask.[fni0] <- m
+            fni0 <- fni0 + 1
+        let pHashes : int array = Array.zeroCreate 64
+        let outMask : int array = Array.zeroCreate 1
+        let mutable round = 0
+        let mutable changed = true
+        while round < 8 && changed do
+            changed <- false
+            let mutable fni1 = 0
+            while fni1 < fnCntAll do
+                let fo = SYM_FN_BASE + fni1 * 8
+                let flags = sym.[fo + 6]
+                let dn = sym.[fo + 2]
+                let pStart = sym.[fo + 3]
+                let pCnt = sym.[fo + 4]
+                if fnEscMask.[fni1] <> -1 && (flags &&& FN_FLAG_EXTERN) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && dn < astCnt && pCnt > 0 && pCnt <= 60 then
+                    let bN = ast.[dn * 8 + 5]
+                    if bN >= 0 then
+                        let oldM = fnEscMask.[fni1]
+                        let mutable anyArrParam = false
+                        let mutable initM = oldM
+                        let mutable pi = 0
+                        while pi < pCnt do
+                            if ((oldM >>> pi) &&& 1) = 0 then
+                                let pn = ex.[pStart + pi]
+                                let pnt = ast.[pn * 8 + 1]
+                                if pnt < 0 then
+                                    pHashes.[pi] <- 0
+                                    initM <- initM ||| (1 <<< pi)
+                                else
+                                    let ph = hashSlice src (tokStart tok pnt) (tokLen tok pnt) 7
+                                    pHashes.[pi] <- ph
+                                    if ph = 0 then initM <- initM ||| (1 <<< pi)
+                                    else anyArrParam <- true
+                            else
+                                pHashes.[pi] <- 0
+                            pi <- pi + 1
+                        outMask.[0] <- initM
+                        if anyArrParam then
+                            phgCollectParamEscMask bN pHashes pCnt false fnEscMask fnCntAll src tok ast ex sym outMask 0
+                        if outMask.[0] <> oldM then
+                            fnEscMask.[fni1] <- outMask.[0]
+                            changed <- true
+                fni1 <- fni1 + 1
+            round <- round + 1
+        // Fail-closed: if fixed-point did not converge within 8 rounds, assume all array params escape!
+        if changed then
+            let mutable fniF = 0
+            while fniF < fnCntAll do
+                fnEscMask.[fniF] <- -1
+                fniF <- fniF + 1
+        let mutable fni2 = 0
+        while fni2 < fnCntAll do
+            let fo = SYM_FN_BASE + fni2 * 8
+            let flags = sym.[fo + 6]
+            let dn = sym.[fo + 2]
+            if (flags &&& FN_FLAG_EXTERN) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && dn < astCnt then
+                let bN = ast.[dn * 8 + 5]
+                if bN >= 0 then
+                    phgScanFnStackArrs bN bN false fnEscMask fnCntAll src tok ast ex sym phgNodes 0
+            fni2 <- fni2 + 1
 
     // Vectorized reachability count via `phgBitsetPopcount` (`Simd.anyNonZero4` + `Bits.popcount`)
     phgHdr.[PHG_REACH_CNT] <- phgBitsetPopcount reachBits reachWords

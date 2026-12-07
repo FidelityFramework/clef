@@ -682,6 +682,164 @@ prove rocq_rn_teardown_lifo_strict (l0: int) (l1: int) (c0: int) (c1: int) =
     else
         ()
 
+let [<Literal>] LSP_OPEN_CAP = 32
+
+let lspOpenFind (normKey: string) (openKeys: string array) (openLens: int array) (openMeta: int array) : int =
+    require (openKeys.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    let cnt = openMeta.[0]
+    let lim = if cnt < LSP_OPEN_CAP then cnt else LSP_OPEN_CAP
+    let mutable found = -1
+    let mutable i = 0
+    while i < lim && found < 0 do
+        if openLens.[i] >= 0 && openKeys.[i] = normKey then
+            found <- i
+        i <- i + 1
+    found
+
+let lspOpenCompact (openOffs: int array) (openLens: int array) (openCaps: int array) (openSlab: int array) (openMeta: int array) : unit =
+    require (openOffs.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openCaps.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    let cnt = openMeta.[0]
+    let lim = if cnt < LSP_OPEN_CAP then cnt else LSP_OPEN_CAP
+    let mutable dst = 0
+    let mutable i = 0
+    while i < lim do
+        let l = openLens.[i]
+        if l >= 0 then
+            let srcOff = openOffs.[i]
+            if srcOff <> dst && l > 0 && srcOff + l <= openSlab.Length && dst + l <= openSlab.Length then
+                Array.blit openSlab srcOff openSlab dst l
+            openOffs.[i] <- dst
+            openCaps.[i] <- l
+            dst <- dst + l
+        else
+            openOffs.[i] <- 0
+            openCaps.[i] <- 0
+        i <- i + 1
+    openMeta.[1] <- dst
+
+let lspOpenSet (normKey: string) (srcBuf: int array) (srcLen: int) (openKeys: string array) (openOffs: int array) (openLens: int array) (openCaps: int array) (openSlab: int array) (openMeta: int array) : unit =
+    require (openKeys.Length >= LSP_OPEN_CAP && openOffs.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openCaps.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    if normKey.Length > 0 && srcLen >= 0 && srcLen <= srcBuf.Length && srcLen <= openSlab.Length then
+        if srcLen > 0 then stripBomAndShebang srcBuf srcLen
+        let existing = lspOpenFind normKey openKeys openLens openMeta
+        if existing >= 0 && srcLen <= openCaps.[existing] && openOffs.[existing] + srcLen <= openSlab.Length then
+            if srcLen > 0 then Array.blit srcBuf 0 openSlab openOffs.[existing] srcLen
+            openLens.[existing] <- srcLen
+        else
+            if existing >= 0 then openLens.[existing] <- -1
+            let allocCap = if srcLen + 4096 <= openSlab.Length then srcLen + 4096 else srcLen
+            if openMeta.[1] + allocCap > openSlab.Length then
+                lspOpenCompact openOffs openLens openCaps openSlab openMeta
+            let needCap = if openMeta.[1] + allocCap <= openSlab.Length then allocCap else srcLen
+            if openMeta.[1] + needCap <= openSlab.Length then
+                let mutable slot = existing
+                if slot < 0 then
+                    let cnt = openMeta.[0]
+                    let lim = if cnt < LSP_OPEN_CAP then cnt else LSP_OPEN_CAP
+                    let mutable i = 0
+                    while i < lim && slot < 0 do
+                        if openLens.[i] < 0 then slot <- i
+                        i <- i + 1
+                    if slot < 0 && cnt < LSP_OPEN_CAP then
+                        slot <- cnt
+                        openMeta.[0] <- cnt + 1
+                if slot >= 0 && slot < LSP_OPEN_CAP then
+                    let off = openMeta.[1]
+                    if srcLen > 0 then Array.blit srcBuf 0 openSlab off srcLen
+                    openKeys.[slot] <- normKey
+                    openOffs.[slot] <- off
+                    openLens.[slot] <- srcLen
+                    openCaps.[slot] <- needCap
+                    openMeta.[1] <- off + needCap
+
+let lspOpenClose (normKey: string) (openKeys: string array) (openLens: int array) (openMeta: int array) : unit =
+    require (openKeys.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    let idx = lspOpenFind normKey openKeys openLens openMeta
+    if idx >= 0 && idx < LSP_OPEN_CAP then
+        openLens.[idx] <- -1
+
+let lspResetDagCache (diskLens: int array) (dagCacheMeta: int array) : unit =
+    require (dagCacheMeta.Length >= 4)
+    dagCacheMeta.[0] <- -1
+    dagCacheMeta.[1] <- 0
+    dagCacheMeta.[2] <- 0
+    let lim = if diskLens.Length < 512 then diskLens.Length else 512
+    let mutable i = 0
+    while i < lim do
+        diskLens.[i] <- 0
+        i <- i + 1
+
+/// Zero-syscall cached DAG + multi-document overlay composer.
+/// Copies open unsaved files from `openSlab` and closed dependency files from `diskSlab` (reading from disk only on cache miss).
+/// `diskLens.[k]`: 0 = uncached, `fl + 1` = cached byte length `fl`.
+let lspComposeCachedDag
+    (dagFiles: string array) (fileCnt: int) (activeKey: string)
+    (workBuf: int array) (fileStarts: int array) (fileEnds: int array) (activeSpan: int array)
+    (openKeys: string array) (openOffs: int array) (openLens: int array) (openSlab: int array) (openMeta: int array)
+    (diskOffs: int array) (diskLens: int array) (diskSlab: int array) (dagCacheMeta: int array) : int =
+    require (openKeys.Length >= LSP_OPEN_CAP && openOffs.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openMeta.Length >= 4 && dagCacheMeta.Length >= 4 && activeSpan.Length >= 4)
+    activeSpan.[0] <- 0
+    activeSpan.[1] <- 0
+    activeSpan.[2] <- -1
+    let mutable combLen = 0
+    let mutable k = 0
+    let mutable ok = true
+    while k < fileCnt && ok do
+        fileStarts.[k] <- combLen
+        let fk = lspNormKey dagFiles.[k]
+        let isActive = activeKey.Length > 0 && fk = activeKey
+        if isActive then activeSpan.[0] <- combLen
+        let openIdx = lspOpenFind fk openKeys openLens openMeta
+        if openIdx >= 0 && openIdx < LSP_OPEN_CAP then
+            let fl = openLens.[openIdx]
+            let fo = openOffs.[openIdx]
+            if fl > 0 && fo + fl <= openSlab.Length && combLen + fl + 1 <= workBuf.Length then
+                Array.blit openSlab fo workBuf combLen fl
+                combLen <- combLen + fl
+            elif combLen + fl + 1 > workBuf.Length then
+                ok <- false
+        else
+            let mutable copiedDirect = false
+            if diskLens.[k] = 0 then
+                let fSt : int array = Array.zeroCreate 64
+                let fBuf = readFileBytes dagFiles.[k] fSt
+                if fSt.[ST_ERR_CNT] = 0 && fSt.[ST_SRC_LEN] > 0 then
+                    let fl = fSt.[ST_SRC_LEN]
+                    stripBomAndShebang fBuf fl
+                    let dPos = dagCacheMeta.[2]
+                    if dPos + fl <= diskSlab.Length then
+                        Array.blit fBuf 0 diskSlab dPos fl
+                        diskOffs.[k] <- dPos
+                        diskLens.[k] <- fl + 1
+                        dagCacheMeta.[2] <- dPos + fl
+                    elif combLen + fl + 1 <= workBuf.Length then
+                        Array.blit fBuf 0 workBuf combLen fl
+                        combLen <- combLen + fl
+                        copiedDirect <- true
+                    else
+                        ok <- false
+                else
+                    diskOffs.[k] <- 0
+                    diskLens.[k] <- 1
+            if ok && not copiedDirect && diskLens.[k] > 1 then
+                let fl = diskLens.[k] - 1
+                let fo = diskOffs.[k]
+                if fo + fl <= diskSlab.Length && combLen + fl + 1 <= workBuf.Length then
+                    Array.blit diskSlab fo workBuf combLen fl
+                    combLen <- combLen + fl
+                else
+                    ok <- false
+        if ok then
+            if isActive then
+                activeSpan.[1] <- combLen
+                activeSpan.[2] <- k
+            fileEnds.[k] <- combLen
+            if combLen < workBuf.Length then
+                workBuf.[combLen] <- 10
+                combLen <- combLen + 1
+        k <- k + 1
+    if ok then combLen else -1
+
 let lspLoadConcatWithOverride (files: string array) (fileCnt: int) (overrideKey: string) (overrideBuf: int array) (overrideLen: int) (fileStarts: int array) (fileEnds: int array) (activeSpan: int array) (st: int array) : int array =
     // activeSpan.[0] = activeStart, activeSpan.[1] = activeEnd, activeSpan.[2] = activeIdx
     activeSpan.[0] <- 0

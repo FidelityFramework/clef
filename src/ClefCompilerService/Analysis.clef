@@ -1941,7 +1941,7 @@ let rec anScanLoopBody (nid: int) (ast: int array) (ex: int array) (phgNodes: in
         match ast.[o] with
         | NK_CALL ->
             match ast.[o + 4] with
-            | CK_SIMD_MATCH_EQ4 | CK_SIMD_ANY_NZ4 | CK_SIMD_OR4 | CK_SIMD_AND4 ->
+            | CK_SIMD_MATCH_EQ4 | CK_SIMD_ANY_NZ4 | CK_SIMD_OR4 | CK_SIMD_AND4 | CK_SIMD_FIND_EQ4 ->
                 flags.[0] <- flags.[0] ||| 1
             | _ -> ()
             let aStart = ast.[o + 2]

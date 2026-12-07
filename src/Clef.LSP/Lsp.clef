@@ -468,7 +468,15 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
     bufEmitStr resp rpos "}}"
     lspSendMessage resp rpos.[0]
 
-let lspAnalyzeWorkBuf (workBuf: int array) (workLen: int) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
+let lspAnalyzeWorkBuf
+    (workBuf: int array) (workLen: int) (tok: int array) (ast: int array) (ex: int array) (stk: int array)
+    (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array)
+    (phgEdges: int array) (phgObs: int array) (phgCts: int array)
+    (ccPool: int array) (fEnv: int array) (relEnv: int array) (fMeta: int array)
+    (modFEnv: int array) (modRelEnv: int array) (modFMeta: int array)
+    (fnCacheKeys: int array) (fnCacheMeta: int array) (fnCacheObs: int array) (fnCacheCts: int array) (fnCacheHdr: int array) : unit =
+    require (ccPool.Length >= CC_POOL_LEN && fEnv.Length >= CC_POOL_FENV_LEN && relEnv.Length >= REL_LIA_ALLOC_LEN && fMeta.Length >= FMETA_LEN && modFEnv.Length >= CC_POOL_FENV_LEN && modRelEnv.Length >= REL_LIA_ALLOC_LEN && modFMeta.Length >= FMETA_LEN)
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheMeta.Length >= CC_INC_FN_CAP * CC_INC_META_STRIDE && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheCts.Length >= CC_INC_CTS_CAP * 3 && fnCacheHdr.Length >= 8)
     let mutable zi = 0
     while zi < 64 do
         st.[zi] <- 0
@@ -479,7 +487,7 @@ let lspAnalyzeWorkBuf (workBuf: int array) (workLen: int) (tok: int array) (ast:
     parseFile workBuf tok ast ex stk st
     checkFile workBuf tok ast ex sym strBuf st
     buildPhgFromAst workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-    checkContracts workBuf tok ast ex sym st phgHdr phgObs phgCts
+    checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
     runNtuAnalysis workBuf tok ast ex sym st phgHdr phgNodes
 
 let lspDiagCodeStr (diagId: int) : string =
@@ -582,43 +590,68 @@ let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) 
         lspSendMessage resp rpos.[0]
     emitted.[0]
 
-let lspPrepareAndPublish (uri: string) (docBuf: int array) (docLen: int) (workBuf: int array) (activeMeta: int array) (dagFiles: string array) (fileStarts: int array) (fileEnds: int array) (wsProjPaths: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsCounters: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
-    // activeMeta: [0]=workLen, [1]=activeStart, [2]=activeEnd, [3]=dagFileCnt, [4]=generation
-    activeMeta.[4] <- activeMeta.[4] + 1
+let lspComposeWorkBuf
+    (uri: string) (docBuf: int array) (docLen: int) (workBuf: int array) (activeMeta: int array)
+    (dagFiles: string array) (fileStarts: int array) (fileEnds: int array)
+    (wsProjPaths: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsCounters: int array)
+    (openKeys: string array) (openOffs: int array) (openLens: int array) (openSlab: int array) (openMeta: int array)
+    (diskOffs: int array) (diskLens: int array) (diskSlab: int array) (dagCacheMeta: int array) : unit =
+    require (openKeys.Length >= LSP_OPEN_CAP && openOffs.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openMeta.Length >= 4 && dagCacheMeta.Length >= 4 && activeMeta.Length >= 8)
+    // activeMeta: [0]=workLen, [1]=activeStart, [2]=activeEnd, [3]=dagFileCnt, [4]=generation, [5]=docDirty, [6]=analyzedGen
     let ownerIdx = lspFindOwningProject uri wsCounters.[0] wsProjInts wsFilePaths
     let mutable useProject = false
     if ownerIdx >= 0 then
-        let visPaths : string array = Array.zeroCreate 256
-        let visState : int array = Array.zeroCreate 256
-        let dagMeta : int array = Array.zeroCreate 2
-        lspCollectDagSources wsProjPaths.[ownerIdx] visPaths visState dagFiles dagMeta
-        let cnt = dagMeta.[1]
+        if dagCacheMeta.[0] <> ownerIdx || dagCacheMeta.[1] <= 0 then
+            lspResetDagCache diskLens dagCacheMeta
+            let visPaths : string array = Array.zeroCreate 256
+            let visState : int array = Array.zeroCreate 256
+            let dagMeta : int array = Array.zeroCreate 2
+            lspCollectDagSources wsProjPaths.[ownerIdx] visPaths visState dagFiles dagMeta
+            dagCacheMeta.[0] <- ownerIdx
+            dagCacheMeta.[1] <- dagMeta.[1]
+        let cnt = dagCacheMeta.[1]
         if cnt > 0 then
             let fPath = lspUriToPath uri
             let activeSpan : int array = Array.zeroCreate 4
-            let tmpSt : int array = Array.zeroCreate 64
-            let combined = lspLoadConcatWithOverride dagFiles cnt (lspNormKey fPath) docBuf docLen fileStarts fileEnds activeSpan tmpSt
-            let combLen = tmpSt.[ST_SRC_LEN]
+            let combLen =
+                lspComposeCachedDag dagFiles cnt (lspNormKey fPath) workBuf fileStarts fileEnds activeSpan openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
             if combLen > 0 && combLen <= workBuf.Length && activeSpan.[2] >= 0 then
-                Array.blit combined 0 workBuf 0 combLen
                 activeMeta.[0] <- combLen
                 activeMeta.[1] <- activeSpan.[0]
                 activeMeta.[2] <- activeSpan.[1]
                 activeMeta.[3] <- cnt
                 useProject <- true
     if not useProject then
-        let cLen = if docLen < workBuf.Length then docLen else workBuf.Length
-        if cLen > 0 then
-            Array.blit docBuf 0 workBuf 0 cLen
-            stripBomAndShebang workBuf cLen
-        activeMeta.[0] <- cLen
-        activeMeta.[1] <- 0
-        activeMeta.[2] <- cLen
+        let fk = lspNormKey (lspUriToPath uri)
+        let oIdx = lspOpenFind fk openKeys openLens openMeta
+        if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
+            let ol = openLens.[oIdx]
+            let oo = openOffs.[oIdx]
+            let cLen = if ol < workBuf.Length then ol else workBuf.Length
+            if cLen > 0 && oo + cLen <= openSlab.Length then
+                Array.blit openSlab oo workBuf 0 cLen
+            activeMeta.[0] <- cLen
+            activeMeta.[1] <- 0
+            activeMeta.[2] <- cLen
+        else
+            let cLen = if docLen < workBuf.Length then docLen else workBuf.Length
+            if cLen > 0 then
+                Array.blit docBuf 0 workBuf 0 cLen
+                stripBomAndShebang workBuf cLen
+            activeMeta.[0] <- cLen
+            activeMeta.[1] <- 0
+            activeMeta.[2] <- cLen
         activeMeta.[3] <- 1
         dagFiles.[0] <- lspUriToPath uri
         fileStarts.[0] <- 0
-        fileEnds.[0] <- cLen
-    lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+        fileEnds.[0] <- activeMeta.[0]
+
+let lspPublishAfterAnalyze
+    (uri: string) (workBuf: int array) (activeMeta: int array) (dagFiles: string array) (fileStarts: int array) (fileEnds: int array)
+    (tok: int array) (ast: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) (fnCacheHdr: int array) : unit =
+    require (activeMeta.Length >= 8 && fnCacheHdr.Length >= 8)
+    activeMeta.[5] <- 0
+    activeMeta.[6] <- activeMeta.[4]
     // Publish exact per-file diagnostics for active document (never attribute dependency errors to line 1 of active file!)
     let activeEmitted =
         lspPublishDiagsForRange uri activeMeta.[1] activeMeta.[2] workBuf tok ast sym st phgHdr phgObs phgCts false
@@ -668,8 +701,39 @@ let lspPrepareAndPublish (uri: string) (docBuf: int array) (docLen: int) (workBu
     bufEmitInt wsResp wsPos phgHdr.[PHG_OB_CNT]
     bufEmitStr wsResp wsPos ",\"contracts\":"
     bufEmitInt wsResp wsPos phgHdr.[PHG_CT_CNT]
+    bufEmitStr wsResp wsPos ",\"incCacheHits\":"
+    bufEmitInt wsResp wsPos fnCacheHdr.[3]
+    bufEmitStr wsResp wsPos ",\"incCacheMisses\":"
+    bufEmitInt wsResp wsPos fnCacheHdr.[4]
+    bufEmitStr wsResp wsPos ",\"thmCacheHits\":"
+    bufEmitInt wsResp wsPos phgHdr.[PHG_T3_CACHE_HITS]
     bufEmitStr wsResp wsPos "}}"
     lspSendMessage wsResp wsPos.[0]
+
+let lspSendStaleGenError (idRaw: string) (reqGen: int) (curGen: int) : unit =
+    let resp : int array = Array.zeroCreate 512
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"error\":{\"code\":-32801,\"message\":\"ContentModified: requested snapshot generation is stale\",\"data\":{\"requested\":"
+    bufEmitInt resp rpos reqGen
+    bufEmitStr resp rpos ",\"current\":"
+    bufEmitInt resp rpos curGen
+    bufEmitStr resp rpos "}}}"
+    lspSendMessage resp rpos.[0]
+
+let lspRejectIfStaleGen (idRaw: string) (reqBuf: int array) (clen: int) (curGen: int) : bool =
+    let reqRev = jsonGetInt reqBuf clen "revision"
+    if reqRev >= 0 && reqRev <> curGen then
+        lspSendStaleGenError idRaw reqRev curGen
+        true
+    else
+        let reqGen = jsonGetInt reqBuf clen "generation"
+        if reqGen >= 0 && reqGen <> curGen then
+            lspSendStaleGenError idRaw reqGen curGen
+            true
+        else
+            false
 
 // --- Localized Rocq Proofs: Phg.EditorRevision (Monotonic Generation & Stale-Query Rejection -32801) ---
 
@@ -2017,7 +2081,19 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
             bufEmitStr resp rpos kName
             bufEmitStr resp rpos "\",\"status\":\""
             bufEmitStr resp rpos sName
-            bufEmitStr resp rpos "\",\"logic\":\"QF_LIA\",\"loBound\":0,\"hiBound\":0,\"hasBounds\":false,\"auxBits\":0,\"canonicalKey\":\""
+            let loB = phgObs.[oo + 3]
+            let hiB = phgObs.[oo + 4]
+            let auxB = phgObs.[oo + 5]
+            let hasB = loB <= hiB
+            bufEmitStr resp rpos "\",\"logic\":\"QF_LIA\",\"loBound\":"
+            bufEmitInt resp rpos loB
+            bufEmitStr resp rpos ",\"hiBound\":"
+            bufEmitInt resp rpos hiB
+            bufEmitStr resp rpos ",\"hasBounds\":"
+            bufEmitStr resp rpos (if hasB then "true" else "false")
+            bufEmitStr resp rpos ",\"auxBits\":"
+            bufEmitInt resp rpos auxB
+            bufEmitStr resp rpos ",\"canonicalKey\":\""
             bufEmitStr resp rpos kName
             bufEmitStr resp rpos "#"
             bufEmitInt resp rpos siteN
@@ -2148,7 +2224,7 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) : unit =
+let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (fnCacheHdr: int array) : unit =
     let resp : int array = Array.zeroCreate 262144
     let rpos : int array = Array.zeroCreate 1
     let n = phgHdr.[PHG_NODE_CNT]
@@ -2205,6 +2281,10 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitInt resp rpos phgHdr.[PHG_STACK_DU_CNT]
     bufEmitStr resp rpos ",\"thmCacheHits\":"
     bufEmitInt resp rpos phgHdr.[PHG_T3_CACHE_HITS]
+    bufEmitStr resp rpos ",\"incCacheHits\":"
+    bufEmitInt resp rpos fnCacheHdr.[3]
+    bufEmitStr resp rpos ",\"incCacheMisses\":"
+    bufEmitInt resp rpos fnCacheHdr.[4]
     bufEmitStr resp rpos ",\"thmCount\":"
     bufEmitInt resp rpos phgHdr.[PHG_THM_CNT]
     bufEmitStr resp rpos ",\"satCount\":"
@@ -2348,46 +2428,15 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (w
         bufEmitStr resp rpos "}}"
     lspSendMessage resp rpos.[0]
 
-let lspPrepareOnly (uri: string) (docBuf: int array) (docLen: int) (workBuf: int array) (activeMeta: int array) (dagFiles: string array) (fileStarts: int array) (fileEnds: int array) (wsProjPaths: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsCounters: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
-    activeMeta.[4] <- activeMeta.[4] + 1
-    let ownerIdx = lspFindOwningProject uri wsCounters.[0] wsProjInts wsFilePaths
-    let mutable useProject = false
-    if ownerIdx >= 0 then
-        let visPaths : string array = Array.zeroCreate 256
-        let visState : int array = Array.zeroCreate 256
-        let dagMeta : int array = Array.zeroCreate 2
-        lspCollectDagSources wsProjPaths.[ownerIdx] visPaths visState dagFiles dagMeta
-        let cnt = dagMeta.[1]
-        if cnt > 0 then
-            let fPath = lspUriToPath uri
-            let activeSpan : int array = Array.zeroCreate 4
-            let tmpSt : int array = Array.zeroCreate 64
-            let combined = lspLoadConcatWithOverride dagFiles cnt (lspNormKey fPath) docBuf docLen fileStarts fileEnds activeSpan tmpSt
-            let combLen = tmpSt.[ST_SRC_LEN]
-            if combLen > 0 && combLen <= workBuf.Length && activeSpan.[2] >= 0 then
-                Array.blit combined 0 workBuf 0 combLen
-                activeMeta.[0] <- combLen
-                activeMeta.[1] <- activeSpan.[0]
-                activeMeta.[2] <- activeSpan.[1]
-                activeMeta.[3] <- cnt
-                useProject <- true
-    if not useProject then
-        let cLen = if docLen < workBuf.Length then docLen else workBuf.Length
-        if cLen > 0 then
-            Array.blit docBuf 0 workBuf 0 cLen
-            stripBomAndShebang workBuf cLen
-        activeMeta.[0] <- cLen
-        activeMeta.[1] <- 0
-        activeMeta.[2] <- cLen
-        activeMeta.[3] <- 1
-        dagFiles.[0] <- lspUriToPath uri
-        fileStarts.[0] <- 0
-        fileEnds.[0] <- cLen
-    lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-
-let lspEnsureUriActive (reqUri: string) (curUri: string) (docBuf: int array) (workBuf: int array) (activeMeta: int array) (dagFiles: string array) (fileStarts: int array) (fileEnds: int array) (wsProjPaths: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsCounters: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : string =
-    if reqUri.Length = 0 then curUri
-    elif curUri.Length > 0 && lspNormKey (lspUriToPath reqUri) = lspNormKey (lspUriToPath curUri) && activeMeta.[0] > 0 then curUri
+/// Resolve whether a read-only request for `reqUri` can be served from the current PHG snapshot (`0`),
+/// switched to another file already in the current DAG (`1`), or needs re-composing & re-analyzing (`2`).
+let lspResolveUriSwitch
+    (reqUri: string) (curUri: string) (docBuf: int array) (activeMeta: int array)
+    (dagFiles: string array) (fileStarts: int array) (fileEnds: int array)
+    (openKeys: string array) (openLens: int array) (openMeta: int array) : int =
+    require (openKeys.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openMeta.Length >= 4 && activeMeta.Length >= 8)
+    if reqUri.Length = 0 then 0
+    elif curUri.Length > 0 && lspNormKey (lspUriToPath reqUri) = lspNormKey (lspUriToPath curUri) && activeMeta.[0] > 0 then 0
     else
         let targetKey = lspNormKey (lspUriToPath reqUri)
         let dagCnt = activeMeta.[3]
@@ -2395,18 +2444,31 @@ let lspEnsureUriActive (reqUri: string) (curUri: string) (docBuf: int array) (wo
         if inDag >= 0 && activeMeta.[0] > 0 then
             activeMeta.[1] <- fileStarts.[inDag]
             activeMeta.[2] <- fileEnds.[inDag]
-            reqUri
+            1
         else
-            let fPath = lspUriToPath reqUri
-            let fSt : int array = Array.zeroCreate 64
-            let fBytes = readFileBytes fPath fSt
-            if fSt.[ST_ERR_CNT] = 0 && fSt.[ST_SRC_LEN] > 0 then
-                let fl = if fSt.[ST_SRC_LEN] < docBuf.Length then fSt.[ST_SRC_LEN] else docBuf.Length
-                Array.blit fBytes 0 docBuf 0 fl
-                lspPrepareOnly reqUri docBuf fl workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                reqUri
+            let oIdx = lspOpenFind targetKey openKeys openLens openMeta
+            if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
+                activeMeta.[4] <- activeMeta.[4] + 1
+                activeMeta.[7] <- openLens.[oIdx]
+                2
             else
-                curUri
+                let fPath = lspUriToPath reqUri
+                let fSt : int array = Array.zeroCreate 64
+                let fBytes = readFileBytes fPath fSt
+                if fSt.[ST_ERR_CNT] = 0 && fSt.[ST_SRC_LEN] > 0 then
+                    let fl = if fSt.[ST_SRC_LEN] < docBuf.Length then fSt.[ST_SRC_LEN] else docBuf.Length
+                    Array.blit fBytes 0 docBuf 0 fl
+                    activeMeta.[4] <- activeMeta.[4] + 1
+                    activeMeta.[7] <- fl
+                    2
+                else
+                    0
+
+let lspIsDocQueryMethod (meth: string) : bool =
+    meth = "textDocument/documentSymbol" || meth = "textDocument/hover" || meth = "textDocument/definition" ||
+    meth = "textDocument/completion" || meth = "textDocument/semanticTokens/full" || meth = "textDocument/inlayHint" ||
+    meth = "textDocument/codeLens" || meth = "textDocument/codeAction" ||
+    meth = "clef/obligations" || meth = "clef/gutter" || meth = "clef/hypergraph" || meth = "clef/nodeDetail"
 
 // --- Localized Rocq Proofs: Semantics.Phase5InteractiveAndConcurrency (Observable, Ariel Scheduler, Interactive clefx Session) ---
 
@@ -2490,9 +2552,9 @@ prove rocq_lsp_clefx_target_change_invalidates_session (rev: int) (newTarget: in
 
 let cmdLsp () : int =
     let one : int array = Array.zeroCreate 1
-    let reqBuf : int array = Array.zeroCreate 524288
-    let docBuf : int array = Array.zeroCreate 524288
-    let workBuf : int array = Array.zeroCreate 1048576
+    let reqBuf : int array = Array.zeroCreate 1048576
+    let docBuf : int array = Array.zeroCreate 1048576
+    let workBuf : int array = Array.zeroCreate 2097152
     let tok : int array = Array.zeroCreate 1048576
     let ast : int array = Array.zeroCreate 1048576
     let ex : int array = Array.zeroCreate 524288
@@ -2505,6 +2567,32 @@ let cmdLsp () : int =
     let phgEdges : int array = Array.zeroCreate (262144 * 4)
     let phgObs : int array = Array.zeroCreate (32768 * 6)
     let phgCts : int array = Array.zeroCreate (16384 * 6)
+    // Persistent Incremental Proof Engine buffers (allocated ONCE per LSP session — zero 40 MB/keystroke alloc!)
+    let ccPool : int array = Array.zeroCreate CC_POOL_LEN
+    let fEnv : int array = Array.zeroCreate CC_POOL_FENV_LEN
+    let relEnv : int array = Array.zeroCreate REL_LIA_ALLOC_LEN
+    let fMeta : int array = Array.zeroCreate FMETA_LEN
+    let modFEnv : int array = Array.zeroCreate CC_POOL_FENV_LEN
+    let modRelEnv : int array = Array.zeroCreate REL_LIA_ALLOC_LEN
+    let modFMeta : int array = Array.zeroCreate FMETA_LEN
+    let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
+    let fnCacheMeta : int array = Array.zeroCreate (CC_INC_FN_CAP * CC_INC_META_STRIDE)
+    let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
+    let fnCacheCts : int array = Array.zeroCreate (CC_INC_CTS_CAP * 3)
+    let fnCacheHdr : int array = Array.zeroCreate 8
+    // Multi-document open overlay table (up to 32 open buffers, 2 MB combined slab)
+    let openKeys : string array = Array.zeroCreate LSP_OPEN_CAP
+    let openOffs : int array = Array.zeroCreate LSP_OPEN_CAP
+    let openLens : int array = Array.zeroCreate LSP_OPEN_CAP
+    let openCaps : int array = Array.zeroCreate LSP_OPEN_CAP
+    let openSlab : int array = Array.zeroCreate 2097152
+    let openMeta : int array = Array.zeroCreate 4
+    // Cached project DAG + disk file bytes (zero per-keystroke `.fidproj` / dependency disk I/O)
+    let diskOffs : int array = Array.zeroCreate 512
+    let diskLens : int array = Array.zeroCreate 512
+    let diskSlab : int array = Array.zeroCreate 2097152
+    let dagCacheMeta : int array = Array.zeroCreate 4
+    dagCacheMeta.[0] <- -1
     // Workspace project graph tables
     let wsRoots : string array = Array.zeroCreate 32
     let wsRootCnt : int array = Array.zeroCreate 1
@@ -2521,7 +2609,8 @@ let cmdLsp () : int =
     let wsDepNames : string array = Array.zeroCreate 512
     let wsCounters : int array = Array.zeroCreate 6
     let mutable wsLoaded = false
-    // Active document & multi-file span state
+    // Active document & multi-file span state:
+    // [0]=workLen, [1]=activeStart, [2]=activeEnd, [3]=dagFileCnt, [4]=generation, [5]=docDirty, [6]=analyzedGen, [7]=docLen
     let activeMeta : int array = Array.zeroCreate 8
     let dagFiles : string array = Array.zeroCreate 512
     let fileStarts : int array = Array.zeroCreate 512
@@ -2533,7 +2622,7 @@ let cmdLsp () : int =
     let mutable exitCode = 0
     while running do
         let clen = lspReadHeaderLen one
-        if clen <= 0 || clen > 524288 then
+        if clen <= 0 || clen > 1048576 then
             running <- false
         else
             let got = readStdinExact reqBuf clen
@@ -2548,7 +2637,7 @@ let cmdLsp () : int =
                     let rpos : int array = Array.zeroCreate 1
                     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
                     bufEmitStr resp rpos idRaw
-                    bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp-selfhost\",\"version\":\"0.5.0\"}}}"
+                    bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp-selfhost\",\"version\":\"0.6.0\"}}}"
                     lspSendMessage resp rpos.[0]
                 elif meth = "initialized" then
                     if wsRootCnt.[0] > 0 && not wsLoaded then
@@ -2559,92 +2648,125 @@ let cmdLsp () : int =
                     let vp = jsonFindValPos reqBuf clen "text"
                     let dl = jsonDecodeStringAt reqBuf clen vp docBuf
                     docLen <- if dl > 0 then dl else 0
+                    activeMeta.[7] <- docLen
+                    activeMeta.[4] <- activeMeta.[4] + 1
+                    if docUri.Length > 0 then
+                        lspOpenSet (lspNormKey (lspUriToPath docUri)) docBuf docLen openKeys openOffs openLens openCaps openSlab openMeta
                     if wsCounters.[0] = 0 && docUri.Length > 0 then
                         let beforeExtra = wsExtraCnt.[0]
                         lspFindEnclosingFidproj (lspUriToPath docUri) wsExtraProjs wsExtraCnt
                         if wsExtraCnt.[0] > beforeExtra then
                             lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
                             wsLoaded <- true
-                    lspPrepareAndPublish docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                            lspResetDagCache diskLens dagCacheMeta
+                    lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
+                    lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                    lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                 elif meth = "textDocument/didChange" then
                     let u = jsonGetString reqBuf clen "uri"
                     if u.Length > 0 then docUri <- u
                     let vp = jsonFindValPos reqBuf clen "text"
                     let dl = jsonDecodeStringAt reqBuf clen vp docBuf
-                    if dl >= 0 then docLen <- dl
-                    lspPrepareAndPublish docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                    if dl >= 0 then
+                        docLen <- dl
+                        activeMeta.[7] <- docLen
+                        if docUri.Length > 0 then
+                            lspOpenSet (lspNormKey (lspUriToPath docUri)) docBuf docLen openKeys openOffs openLens openCaps openSlab openMeta
+                    activeMeta.[4] <- activeMeta.[4] + 1
+                    activeMeta.[5] <- 1
+                    // Cooperative coalescing: if newer LSP messages are already queued in stdin pipe, defer check to drain burst!
+                    if not (stdinHasPendingBytes ()) then
+                        lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
+                        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                        lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                 elif meth = "textDocument/didSave" then
                     let u = jsonGetString reqBuf clen "uri"
                     if u.Length > 0 then docUri <- u
                     let vp = jsonFindValPos reqBuf clen "text"
                     if vp >= 0 then
                         let dl = jsonDecodeStringAt reqBuf clen vp docBuf
-                        if dl >= 0 then docLen <- dl
-                    lspPrepareAndPublish docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                        if dl >= 0 then
+                            docLen <- dl
+                            activeMeta.[7] <- docLen
+                            if docUri.Length > 0 then
+                                lspOpenSet (lspNormKey (lspUriToPath docUri)) docBuf docLen openKeys openOffs openLens openCaps openSlab openMeta
+                    // Invalidate cached disk bytes for this saved file (if closed later, re-read fresh from disk)
+                    if docUri.Length > 0 && dagCacheMeta.[1] > 0 then
+                        let savedIdx = lspHasPathInList dagFiles dagCacheMeta.[1] (lspNormKey (lspUriToPath docUri))
+                        if savedIdx >= 0 && savedIdx < 512 then diskLens.[savedIdx] <- 0
+                    activeMeta.[4] <- activeMeta.[4] + 1
+                    lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
+                    lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                    lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                 elif meth = "workspace/didChangeWatchedFiles" then
                     lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
                     wsLoaded <- true
+                    lspResetDagCache diskLens dagCacheMeta
                     if docUri.Length > 0 && docLen > 0 then
-                        lspPrepareAndPublish docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                        activeMeta.[4] <- activeMeta.[4] + 1
+                        lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
+                        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                        lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                 elif meth = "textDocument/didClose" then
                     let u = jsonGetString reqBuf clen "uri"
+                    if u.Length > 0 then
+                        lspOpenClose (lspNormKey (lspUriToPath u)) openKeys openLens openMeta
                     if docUri.Length > 0 && lspNormKey (lspUriToPath u) = lspNormKey (lspUriToPath docUri) then
                         docLen <- 0
+                        activeMeta.[7] <- 0
                     let resp : int array = Array.zeroCreate 1024
                     let rpos : int array = Array.zeroCreate 1
                     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
                     jsonEmitStrLit resp rpos u
                     bufEmitStr resp rpos "\",\"diagnostics\":[]}}"
                     lspSendMessage resp rpos.[0]
-                elif meth = "textDocument/documentSymbol" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleDocSymbols idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast ex st
-                elif meth = "textDocument/hover" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleHover idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts
-                elif meth = "textDocument/definition" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleDefinition idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] dagFiles fileStarts fileEnds activeMeta.[3] tok ast sym st
-                elif meth = "textDocument/completion" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleCompletion idRaw workBuf sym st
-                elif meth = "textDocument/semanticTokens/full" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleSemanticTokens idRaw workBuf activeMeta.[1] activeMeta.[2] tok sym st
-                elif meth = "textDocument/inlayHint" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleInlayHints idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgNodes
-                elif meth = "textDocument/codeLens" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleCodeLens idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgCts
-                elif meth = "textDocument/codeAction" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleCodeAction idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgNodes phgObs phgCts
-                elif meth = "clef/obligations" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleClefObligations idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgObs
-                elif meth = "clef/gutter" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgNodes phgObs phgCts
-                elif meth = "clef/hypergraph" then
-                    let reqUri = jsonGetString reqBuf clen "uri"
-                    docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgEdges
-                elif meth = "clef/nodeDetail" then
+                elif lspIsDocQueryMethod meth then
+                    // 1. Flush any coalesced dirty edit before answering any read-only query.
+                    if activeMeta.[5] <> 0 && docUri.Length > 0 then
+                        lspComposeWorkBuf docUri docBuf activeMeta.[7] workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
+                        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                        lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
+                    // 2. Ensure target URI is active in `workBuf` / PHG snapshot.
                     let reqUri = jsonGetString reqBuf clen "uri"
                     if reqUri.Length > 0 then
-                        docUri <- lspEnsureUriActive reqUri docUri docBuf workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    lspHandleClefNodeDetail idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast st phgHdr phgNodes
+                        let sw = lspResolveUriSwitch reqUri docUri docBuf activeMeta dagFiles fileStarts fileEnds openKeys openLens openMeta
+                        if sw = 1 then
+                            docUri <- reqUri
+                        elif sw = 2 then
+                            docUri <- reqUri
+                            lspComposeWorkBuf docUri docBuf activeMeta.[7] workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
+                            lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                            activeMeta.[5] <- 0
+                            activeMeta.[6] <- activeMeta.[4]
+                    // 3. Dispatch handler (with `EditorRevision` `-32801` stale-generation guard on `clef/*` snapshot queries).
+                    if meth = "textDocument/documentSymbol" then
+                        lspHandleDocSymbols idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast ex st
+                    elif meth = "textDocument/hover" then
+                        lspHandleHover idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts
+                    elif meth = "textDocument/definition" then
+                        lspHandleDefinition idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] dagFiles fileStarts fileEnds activeMeta.[3] tok ast sym st
+                    elif meth = "textDocument/completion" then
+                        lspHandleCompletion idRaw workBuf sym st
+                    elif meth = "textDocument/semanticTokens/full" then
+                        lspHandleSemanticTokens idRaw workBuf activeMeta.[1] activeMeta.[2] tok sym st
+                    elif meth = "textDocument/inlayHint" then
+                        lspHandleInlayHints idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgNodes
+                    elif meth = "textDocument/codeLens" then
+                        lspHandleCodeLens idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgCts
+                    elif meth = "textDocument/codeAction" then
+                        lspHandleCodeAction idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgNodes phgObs phgCts
+                    elif meth = "clef/obligations" then
+                        if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
+                            lspHandleClefObligations idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgObs
+                    elif meth = "clef/gutter" then
+                        if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
+                            lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgNodes phgObs phgCts
+                    elif meth = "clef/hypergraph" then
+                        if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
+                            lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgEdges fnCacheHdr
+                    elif meth = "clef/nodeDetail" then
+                        if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
+                            lspHandleClefNodeDetail idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast st phgHdr phgNodes
                 elif meth = "clef/workspaceStatus" || meth = "clef/workspaceGraph" then
                     if not wsLoaded && (wsRootCnt.[0] > 0 || wsExtraCnt.[0] > 0) then
                         lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
@@ -2653,6 +2775,7 @@ let cmdLsp () : int =
                 elif meth = "clef/rebuildDag" then
                     lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
                     wsLoaded <- true
+                    lspResetDagCache diskLens dagCacheMeta
                     lspHandleWorkspaceStatus idRaw wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
                 elif meth = "shutdown" then
                     gotShutdown <- true

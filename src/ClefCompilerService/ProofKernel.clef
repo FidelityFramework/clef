@@ -2586,46 +2586,69 @@ let pkLiaTightenRow (rows: int array) (rowRhs: int array) (r: int) (varCnt: int)
             rowRhs.[r] <- pkFloorDiv rowRhs.[r] g
         0
 
-/// Exact integer UNSAT checker via GCD-tightened bounded Fourier-Motzkin elimination.
-/// Strict tri-state soundness: returns `true` ONLY when an exact integer contradiction `0 <= -1`
-/// is derived (never assumes rational feasibility implies integer satisfiability!).
-let pkLiaCheckUnsat (inRows: int array) (inRhs: int array) (inCnt: int) (varCnt: int) : bool =
+/// Exact integer UNSAT checker via GCD-tightened bounded Fourier-Motzkin elimination using pooled ping-pong scratch (`>= 1160` ints).
+/// Strict tri-state soundness: returns `true` ONLY when an exact integer contradiction `0 <= -1` is derived.
+let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) : bool =
+    require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= scratch.Length)
     if inCnt <= 0 || varCnt < 0 || varCnt > 8 then false
     else
         let maxR = 64
-        let curRows : int array = Array.zeroCreate (maxR * 8)
-        let curRhs : int array = Array.zeroCreate maxR
-        let nxtRows : int array = Array.zeroCreate (maxR * 8)
-        let nxtRhs : int array = Array.zeroCreate maxR
-        let elimDone : int array = Array.zeroCreate 8
+        let rowsAOff = scratchOff
+        let rhsAOff = scratchOff + 512
+        let rowsBOff = scratchOff + 576
+        let rhsBOff = scratchOff + 1088
+        let elimOff = scratchOff + 1152
+        let mutable ei0 = 0
+        while ei0 < varCnt do
+            scratch.[elimOff + ei0] <- 0
+            ei0 <- ei0 + 1
         let mutable curCnt = 0
         let mutable unsat = false
         let mutable i = 0
         while i < inCnt && curCnt < maxR && not unsat do
-            let mutO = curCnt * 8
-            let srcO = i * 8
+            let dstBase = rowsAOff + curCnt * 8
+            let srcO = inRowsOff + i * 8
             let mutable v = 0
+            let mutable g = 0
             while v < varCnt do
-                curRows.[mutO + v] <- inRows.[srcO + v]
+                let c = inRows.[srcO + v]
+                scratch.[dstBase + v] <- c
+                if c <> 0 then
+                    let ac = if c < 0 then 0 - c else c
+                    g <- if g = 0 then ac else pkGcd g ac
                 v <- v + 1
-            curRhs.[curCnt] <- inRhs.[i]
-            let st0 = pkLiaTightenRow curRows curRhs curCnt varCnt
-            if st0 = 1 then unsat <- true
-            elif st0 = 0 then curCnt <- curCnt + 1
+            let rv0 = inRhs.[inRhsOff + i]
+            if g = 0 then
+                if rv0 < 0 then unsat <- true
+            else
+                if g > 1 then
+                    v <- 0
+                    while v < varCnt do
+                        scratch.[dstBase + v] <- scratch.[dstBase + v] / g
+                        v <- v + 1
+                    scratch.[rhsAOff + curCnt] <- pkFloorDiv rv0 g
+                else
+                    scratch.[rhsAOff + curCnt] <- rv0
+                curCnt <- curCnt + 1
             i <- i + 1
+        let mutable useA = true
         let mutable step = 0
         while step < varCnt && not unsat && curCnt > 0 do
+            let curRowsOff = if useA then rowsAOff else rowsBOff
+            let curRhsOff = if useA then rhsAOff else rhsBOff
+            let nxtRowsOff = if useA then rowsBOff else rowsAOff
+            let nxtRhsOff = if useA then rhsBOff else rhsAOff
             // Pick uneliminated variable with smallest `posCnt * negCnt` to avoid row blowup
             let mutable bestV = -1
             let mutable bestCost = 1000000
             let mutable v = 0
             while v < varCnt do
-                if elimDone.[v] = 0 then
+                if scratch.[elimOff + v] = 0 then
                     let mutable pc = 0
                     let mutable nc = 0
                     let mutable r = 0
                     while r < curCnt do
-                        let c = curRows.[r * 8 + v]
+                        let c = scratch.[curRowsOff + r * 8 + v]
                         if c > 0 then pc <- pc + 1
                         elif c < 0 then nc <- nc + 1
                         r <- r + 1
@@ -2637,29 +2660,29 @@ let pkLiaCheckUnsat (inRows: int array) (inRhs: int array) (inCnt: int) (varCnt:
             if bestV < 0 then
                 step <- varCnt
             else
-                elimDone.[bestV] <- 1
+                scratch.[elimOff + bestV] <- 1
                 let mutable nxtCnt = 0
                 // Keep all rows that do not mention `bestV`
                 let mutable r = 0
                 while r < curCnt && nxtCnt < maxR do
-                    if curRows.[r * 8 + bestV] = 0 then
-                        let dstO = nxtCnt * 8
-                        let srcO = r * 8
+                    if scratch.[curRowsOff + r * 8 + bestV] = 0 then
+                        let dstO = nxtRowsOff + nxtCnt * 8
+                        let srcO = curRowsOff + r * 8
                         let mutable k = 0
                         while k < varCnt do
-                            nxtRows.[dstO + k] <- curRows.[srcO + k]
+                            scratch.[dstO + k] <- scratch.[srcO + k]
                             k <- k + 1
-                        nxtRhs.[nxtCnt] <- curRhs.[r]
+                        scratch.[nxtRhsOff + nxtCnt] <- scratch.[curRhsOff + r]
                         nxtCnt <- nxtCnt + 1
                     r <- r + 1
                 // Combine every (pos, neg) pair on `bestV` with exact GCD scaling
                 let mutable rp = 0
                 while rp < curCnt && not unsat && nxtCnt < maxR do
-                    let cp = curRows.[rp * 8 + bestV]
+                    let cp = scratch.[curRowsOff + rp * 8 + bestV]
                     if cp > 0 then
                         let mutable rn = 0
                         while rn < curCnt && not unsat && nxtCnt < maxR do
-                            let cn = curRows.[rn * 8 + bestV]
+                            let cn = scratch.[curRowsOff + rn * 8 + bestV]
                             if cn < 0 then
                                 let a = cp
                                 let b = 0 - cn
@@ -2667,27 +2690,32 @@ let pkLiaCheckUnsat (inRows: int array) (inRhs: int array) (inCnt: int) (varCnt:
                                 let mp = b / g
                                 let mn = a / g
                                 if mp <= PK_SAFE_LIM && mn <= PK_SAFE_LIM then
-                                    let dstO = nxtCnt * 8
-                                    let pO = rp * 8
-                                    let nO = rn * 8
+                                    let dstO = nxtRowsOff + nxtCnt * 8
+                                    let pO = curRowsOff + rp * 8
+                                    let nO = curRowsOff + rn * 8
                                     let mutable ok = true
+                                    let mutable gRow = 0
                                     let mutable k = 0
                                     while k < varCnt && ok do
                                         if k = bestV then
-                                            nxtRows.[dstO + k] <- 0
+                                            scratch.[dstO + k] <- 0
                                         else
-                                            let c1 = curRows.[pO + k]
-                                            let c2 = curRows.[nO + k]
+                                            let c1 = scratch.[pO + k]
+                                            let c2 = scratch.[nO + k]
                                             if pkAbs c1 > PK_SAFE_LIM || pkAbs c2 > PK_SAFE_LIM then
                                                 ok <- false
                                             else
                                                 let s = mp * c1 + mn * c2
                                                 if pkAbs s > PK_SAFE_LIM then ok <- false
-                                                else nxtRows.[dstO + k] <- s
+                                                else
+                                                    scratch.[dstO + k] <- s
+                                                    if s <> 0 then
+                                                        let ac = if s < 0 then 0 - s else s
+                                                        gRow <- if gRow = 0 then ac else pkGcd gRow ac
                                         k <- k + 1
                                     if ok then
-                                        let r1 = curRhs.[rp]
-                                        let r2 = curRhs.[rn]
+                                        let r1 = scratch.[curRhsOff + rp]
+                                        let r2 = scratch.[curRhsOff + rn]
                                         let lim1 = PK_SAFE_SUM / mp
                                         let lim2 = PK_SAFE_SUM / mn
                                         if r1 < -lim1 || r1 > lim1 || r2 < -lim2 || r2 > lim2 then
@@ -2695,26 +2723,31 @@ let pkLiaCheckUnsat (inRows: int array) (inRhs: int array) (inCnt: int) (varCnt:
                                         else
                                             let nr = mp * r1 + mn * r2
                                             if nr < -PK_SAFE_SUM || nr > PK_SAFE_SUM then ok <- false
+                                            elif gRow = 0 then
+                                                if nr < 0 then unsat <- true
                                             else
-                                                nxtRhs.[nxtCnt] <- nr
-                                                let st1 = pkLiaTightenRow nxtRows nxtRhs nxtCnt varCnt
-                                                if st1 = 1 then unsat <- true
-                                                elif st1 = 0 then nxtCnt <- nxtCnt + 1
+                                                if gRow > 1 then
+                                                    k <- 0
+                                                    while k < varCnt do
+                                                        scratch.[dstO + k] <- scratch.[dstO + k] / gRow
+                                                        k <- k + 1
+                                                    scratch.[nxtRhsOff + nxtCnt] <- pkFloorDiv nr gRow
+                                                else
+                                                    scratch.[nxtRhsOff + nxtCnt] <- nr
+                                                nxtCnt <- nxtCnt + 1
                             rn <- rn + 1
                     rp <- rp + 1
-                // Copy next working set to current
-                let mutable ci = 0
-                while ci < nxtCnt do
-                    let co = ci * 8
-                    let mutable k = 0
-                    while k < varCnt do
-                        curRows.[co + k] <- nxtRows.[co + k]
-                        k <- k + 1
-                    curRhs.[ci] <- nxtRhs.[ci]
-                    ci <- ci + 1
+                // Ping-pong swap: zero row-copy overhead!
+                useA <- not useA
                 curCnt <- nxtCnt
                 step <- step + 1
         unsat
+
+let pkLiaCheckUnsat (inRows: int array) (inRhs: int array) (inCnt: int) (varCnt: int) : bool =
+    if inCnt <= 0 || varCnt < 0 || varCnt > 8 then false
+    else
+        let scratch : int array = Array.zeroCreate 1160
+        pkLiaCheckUnsatPooled inRows 0 inRhs 0 inCnt varCnt scratch 0
 
 // --- Proven-Sound `tnum` (Tristate Numbers) + Modular Interval Reduced Product (CGO 2022 / CAV 2023) ---
 // Invariant: `outT.[0]` = known-1 bits `v`, `outT.[1]` = unknown-bit mask `m`, ALWAYS `v &&& m = 0`.
@@ -3393,9 +3426,10 @@ let egUnionCore (eg: int array) (a: int) (b: int) : unit =
             egMarkDirty eg win
             egMarkDirty eg lose
 
-/// Amortized congruence closure rebuilding using `Bits.ctz` dirty-bitset + 4-wide `Simd.matchEq4` probing.
+/// Amortized congruence closure rebuilding using 4-wide `Simd.anyNonZero4` dirty-bitset + selective dirty-child `Simd.matchEq4` probing.
 let egRebuild (eg: int array) : unit =
     require (eg.Length >= EG_TOTAL_LEN)
+    let dirtySnap : int array = Array.zeroCreate 16
     let mutable rounds = 0
     let mutable progress = true
     while progress && rounds < 24 do
@@ -3410,19 +3444,18 @@ let egRebuild (eg: int array) : unit =
                 egUnionCore eg u v
                 progress <- true
         eg.[EG_WL_CNT] <- 0
-        // 2. Check if any dirty bits are set via word OR (16 words covering 1024 nodes)
-        let mutable dirtyAcc = 0
-        let mutable dw = 0
-        while dw < EG_WORDS do
-            invariant (0 <= dw && dw <= EG_WORDS)
-            decreases (EG_WORDS - dw)
-            dirtyAcc <- dirtyAcc ||| eg.[EG_DIRTY_BITS + dw]
-            dw <- dw + 1
+        // 2. Check dirty bitset with 4-wide `Simd.anyNonZero4` (4 AVX2 vector loads covering 1024 nodes)
+        let dirtyAcc =
+            Simd.anyNonZero4 eg EG_DIRTY_BITS |||
+            Simd.anyNonZero4 eg (EG_DIRTY_BITS + 4) |||
+            Simd.anyNonZero4 eg (EG_DIRTY_BITS + 8) |||
+            Simd.anyNonZero4 eg (EG_DIRTY_BITS + 12)
         if dirtyAcc <> 0 then
             let mutable cw = 0
             while cw < EG_WORDS do
                 invariant (0 <= cw && cw <= EG_WORDS)
                 decreases (EG_WORDS - cw)
+                dirtySnap.[cw] <- eg.[EG_DIRTY_BITS + cw]
                 eg.[EG_DIRTY_BITS + cw] <- 0
                 cw <- cw + 1
             let cnt = eg.[EG_CNT]
@@ -3430,38 +3463,56 @@ let egRebuild (eg: int array) : unit =
             while i < cnt do
                 let ar = eg.[EG_ARITY_BASE + i]
                 if ar > 0 then
-                    let c0 = egFind eg eg.[EG_ARG0_BASE + i]
-                    let c1 = if ar >= 2 then egFind eg eg.[EG_ARG1_BASE + i] else -1
-                    let c2 = if ar >= 3 then egFind eg eg.[EG_ARG2_BASE + i] else -1
-                    let c3 = if ar >= 4 then egFind eg eg.[EG_ARG3_BASE + i] else -1
+                    let a0 = eg.[EG_ARG0_BASE + i]
+                    let c0 = egFind eg a0
+                    let a1 = if ar >= 2 then eg.[EG_ARG1_BASE + i] else -1
+                    let c1 = if ar >= 2 then egFind eg a1 else -1
+                    let a2 = if ar >= 3 then eg.[EG_ARG2_BASE + i] else -1
+                    let c2 = if ar >= 3 then egFind eg a2 else -1
+                    let a3 = if ar >= 4 then eg.[EG_ARG3_BASE + i] else -1
+                    let c3 = if ar >= 4 then egFind eg a3 else -1
+                    let oldH = eg.[EG_HASH_BASE + i]
                     let nh = egNodeHash eg.[EG_KIND_BASE + i] eg.[EG_SYM_BASE + i] ar c0 c1 c2 c3
-                    if nh <> eg.[EG_HASH_BASE + i] then
+                    let mutable needProbe = nh <> oldH
+                    if needProbe then
                         egTrailWrite eg (EG_HASH_BASE + i) nh
-                    // Probe for congruent twin using 4-wide SIMD matchEq4 + Bits.ctz
-                    let kindI = eg.[EG_KIND_BASE + i]
-                    let symI = eg.[EG_SYM_BASE + i]
-                    let rootI = egFind eg i
-                    let mutable j = 0
-                    while j < cnt do
-                        let mutable m = Simd.matchEq4 eg (EG_HASH_BASE + j) nh
-                        while m <> 0 do
-                            let lane = Bits.ctz m
-                            m <- m &&& (m - 1)
-                            let cand = j + lane
-                            if cand < cnt && cand <> i && egFind eg cand <> rootI &&
-                               eg.[EG_KIND_BASE + cand] = kindI &&
-                               eg.[EG_SYM_BASE + cand] = symI &&
-                               eg.[EG_ARITY_BASE + cand] = ar &&
-                               ((ar = 2 && egIsCommBinop kindI symI &&
-                                 ((egFind eg eg.[EG_ARG0_BASE + cand] = c0 && egFind eg eg.[EG_ARG1_BASE + cand] = c1) ||
-                                  (egFind eg eg.[EG_ARG0_BASE + cand] = c1 && egFind eg eg.[EG_ARG1_BASE + cand] = c0))) ||
-                                (egFind eg eg.[EG_ARG0_BASE + cand] = c0 &&
-                                 (ar < 2 || egFind eg eg.[EG_ARG1_BASE + cand] = c1) &&
-                                 (ar < 3 || egFind eg eg.[EG_ARG2_BASE + cand] = c2) &&
-                                 (ar < 4 || egFind eg eg.[EG_ARG3_BASE + cand] = c3))) then
-                                egPushWl eg i cand
-                                progress <- true
-                        j <- j + 4
+                    else
+                        // Soundness guard even under 64-bit hash collision: check if any child's class was touched!
+                        if (c0 >= 0 && c0 < EG_CAP && ((dirtySnap.[c0 >>> 6] >>> (c0 &&& 63)) &&& 1) <> 0) ||
+                           (a0 >= 0 && a0 < EG_CAP && ((dirtySnap.[a0 >>> 6] >>> (a0 &&& 63)) &&& 1) <> 0) ||
+                           (ar >= 2 && ((c1 >= 0 && c1 < EG_CAP && ((dirtySnap.[c1 >>> 6] >>> (c1 &&& 63)) &&& 1) <> 0) ||
+                                        (a1 >= 0 && a1 < EG_CAP && ((dirtySnap.[a1 >>> 6] >>> (a1 &&& 63)) &&& 1) <> 0))) ||
+                           (ar >= 3 && ((c2 >= 0 && c2 < EG_CAP && ((dirtySnap.[c2 >>> 6] >>> (c2 &&& 63)) &&& 1) <> 0) ||
+                                        (a2 >= 0 && a2 < EG_CAP && ((dirtySnap.[a2 >>> 6] >>> (a2 &&& 63)) &&& 1) <> 0))) ||
+                           (ar >= 4 && ((c3 >= 0 && c3 < EG_CAP && ((dirtySnap.[c3 >>> 6] >>> (c3 &&& 63)) &&& 1) <> 0) ||
+                                        (a3 >= 0 && a3 < EG_CAP && ((dirtySnap.[a3 >>> 6] >>> (a3 &&& 63)) &&& 1) <> 0))) then
+                            needProbe <- true
+                    if needProbe then
+                        // Probe for congruent twin using 4-wide SIMD matchEq4 + Bits.ctz
+                        let kindI = eg.[EG_KIND_BASE + i]
+                        let symI = eg.[EG_SYM_BASE + i]
+                        let rootI = egFind eg i
+                        let mutable j = 0
+                        while j < cnt do
+                            let mutable m = Simd.matchEq4 eg (EG_HASH_BASE + j) nh
+                            while m <> 0 do
+                                let lane = Bits.ctz m
+                                m <- m &&& (m - 1)
+                                let cand = j + lane
+                                if cand < cnt && cand <> i && egFind eg cand <> rootI &&
+                                   eg.[EG_KIND_BASE + cand] = kindI &&
+                                   eg.[EG_SYM_BASE + cand] = symI &&
+                                   eg.[EG_ARITY_BASE + cand] = ar &&
+                                   ((ar = 2 && egIsCommBinop kindI symI &&
+                                     ((egFind eg eg.[EG_ARG0_BASE + cand] = c0 && egFind eg eg.[EG_ARG1_BASE + cand] = c1) ||
+                                      (egFind eg eg.[EG_ARG0_BASE + cand] = c1 && egFind eg eg.[EG_ARG1_BASE + cand] = c0))) ||
+                                    (egFind eg eg.[EG_ARG0_BASE + cand] = c0 &&
+                                     (ar < 2 || egFind eg eg.[EG_ARG1_BASE + cand] = c1) &&
+                                     (ar < 3 || egFind eg eg.[EG_ARG2_BASE + cand] = c2) &&
+                                     (ar < 4 || egFind eg eg.[EG_ARG3_BASE + cand] = c3))) then
+                                    egPushWl eg i cand
+                                    progress <- true
+                            j <- j + 4
                 i <- i + 1
         rounds <- rounds + 1
 
@@ -4567,9 +4618,10 @@ let egApplySimpRulesBounded (lId: int) (rId: int) (eg: int array) (rwBuf: int ar
                     pHashes.[2] <- rwBuf.[ro + 5]
                     pHashes.[3] <- rwBuf.[ro + 6]
                     let mutable ni = 0
-                    while ni < limCnt && egFind eg lId <> egFind eg rId && eg.[EG_CNT] < maxCnt do
+                    let mutable eqSolved = egFind eg lId = egFind eg rId
+                    while ni < limCnt && not eqSolved && eg.[EG_CNT] < maxCnt do
                         let mutable m = Simd.matchEq4 eg (EG_KIND_BASE + ni) wantK
-                        while m <> 0 && eg.[EG_CNT] < maxCnt do
+                        while m <> 0 && not eqSolved && eg.[EG_CNT] < maxCnt do
                             let lane = Bits.ctz m
                             m <- m &&& (m - 1)
                             let cand = ni + lane
@@ -4591,6 +4643,7 @@ let egApplySimpRulesBounded (lId: int) (rId: int) (eg: int array) (rwBuf: int ar
                                         if rhsId >= 0 && egFind eg cand <> egFind eg rhsId then
                                             egUnion eg cand rhsId
                                             changed <- true
+                                            eqSolved <- egFind eg lId = egFind eg rId
                         ni <- ni + 4
                 ri <- ri + 1
             round <- round + 1

@@ -1475,6 +1475,7 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
         elif tokEqLit src tok memT "anyNonZero4" then CK_SIMD_ANY_NZ4
         elif tokEqLit src tok memT "or4" then CK_SIMD_OR4
         elif tokEqLit src tok memT "and4" then CK_SIMD_AND4
+        elif tokEqLit src tok memT "findEq4" then CK_SIMD_FIND_EQ4
         else -1
     elif tokEqLit src tok modT "Option" then
         if tokEqLit src tok memT "defaultValue" then CK_OPT_DEFAULT
@@ -3103,7 +3104,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         ty <- TY_INT
                     | CK_BITS_LT_U | CK_BITS_LE_U | CK_BITS_GT_U | CK_BITS_GE_U ->
                         ty <- TY_BOOL
-                    | CK_BITS_CTZ | CK_BITS_POPCOUNT | CK_BITS_SELECT | CK_SIMD_MATCH_EQ4 | CK_SIMD_ANY_NZ4 ->
+                    | CK_BITS_CTZ | CK_BITS_POPCOUNT | CK_BITS_SELECT | CK_SIMD_MATCH_EQ4 | CK_SIMD_ANY_NZ4 | CK_SIMD_FIND_EQ4 ->
                         ty <- TY_INT
                     | CK_SIMD_OR4 | CK_SIMD_AND4 ->
                         ty <- TY_UNIT
