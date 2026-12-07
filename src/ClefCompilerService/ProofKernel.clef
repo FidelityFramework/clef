@@ -619,14 +619,14 @@ let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCn
         0
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_INT then
+        match ast.[o] with
+        | NK_INT ->
             let v = parseIntVal src tok ast.[o + 1]
             if pkAbs v > PK_SAFE_SUM then
                 okOut.[0] <- 0
                 0
             else v
-        elif k = NK_VAR then
+        | NK_VAR ->
             let nt = ast.[o + 1]
             let ns = tokStart tok nt
             let nl = tokLen tok nt
@@ -653,77 +653,84 @@ let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCn
                 else
                     okOut.[0] <- 0
                     0
-        elif k = NK_UNARY && ast.[o + 1] = TK_MINUS then
-            let iv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
-            if okOut.[0] = 0 || pkAbs iv > PK_SAFE_SUM then
+        | NK_UNARY ->
+            match ast.[o + 1] with
+            | TK_MINUS ->
+                let iv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+                if okOut.[0] = 0 || pkAbs iv > PK_SAFE_SUM then
+                    okOut.[0] <- 0
+                    0
+                else 0 - iv
+            | TK_BNOT ->
+                let iv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+                if okOut.[0] = 0 then 0 else ~~~iv
+            | _ ->
                 okOut.[0] <- 0
                 0
-            else 0 - iv
-        elif k = NK_UNARY && ast.[o + 1] = TK_BNOT then
-            let iv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
-            if okOut.[0] = 0 then 0 else ~~~iv
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             let op = ast.[o + 1]
             let lv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
             let rv = pkEvalClosedIntEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
             if okOut.[0] = 0 then 0
-            elif op = TK_PLUS then
-                if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then
-                    okOut.[0] <- 0
-                    0
-                else
-                    let s = lv + rv
-                    if pkAbs s > PK_SAFE_SUM then
-                        okOut.[0] <- 0
-                        0
-                    else s
-            elif op = TK_MINUS then
-                if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then
-                    okOut.[0] <- 0
-                    0
-                else
-                    let s = lv - rv
-                    if pkAbs s > PK_SAFE_SUM then
-                        okOut.[0] <- 0
-                        0
-                    else s
-            elif op = TK_STAR then
-                if pkAbs lv > PK_SAFE_LIM || pkAbs rv > PK_SAFE_LIM then
-                    okOut.[0] <- 0
-                    0
-                else
-                    let p = lv * rv
-                    if pkAbs p > PK_SAFE_SUM then
-                        okOut.[0] <- 0
-                        0
-                    else p
-            elif op = TK_SLASH then
-                if rv = 0 then
-                    okOut.[0] <- 0
-                    0
-                else lv / rv
-            elif op = TK_MOD then
-                if rv = 0 then
-                    okOut.[0] <- 0
-                    0
-                else lv % rv
-            elif op = TK_BAND then lv &&& rv
-            elif op = TK_BOR then lv ||| rv
-            elif op = TK_BXOR then lv ^^^ rv
-            elif op = TK_SHL then
-                if rv < 0 || rv >= 64 then
-                    okOut.[0] <- 0
-                    0
-                else lv <<< rv
-            elif op = TK_SHR then
-                if rv < 0 || rv >= 64 then
-                    okOut.[0] <- 0
-                    0
-                else lv >>> rv
             else
-                okOut.[0] <- 0
-                0
-        else
+                match op with
+                | TK_PLUS ->
+                    if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then
+                        okOut.[0] <- 0
+                        0
+                    else
+                        let s = lv + rv
+                        if pkAbs s > PK_SAFE_SUM then
+                            okOut.[0] <- 0
+                            0
+                        else s
+                | TK_MINUS ->
+                    if pkAbs lv > PK_SAFE_SUM || pkAbs rv > PK_SAFE_SUM then
+                        okOut.[0] <- 0
+                        0
+                    else
+                        let s = lv - rv
+                        if pkAbs s > PK_SAFE_SUM then
+                            okOut.[0] <- 0
+                            0
+                        else s
+                | TK_STAR ->
+                    if pkAbs lv > PK_SAFE_LIM || pkAbs rv > PK_SAFE_LIM then
+                        okOut.[0] <- 0
+                        0
+                    else
+                        let p = lv * rv
+                        if pkAbs p > PK_SAFE_SUM then
+                            okOut.[0] <- 0
+                            0
+                        else p
+                | TK_SLASH ->
+                    if rv = 0 then
+                        okOut.[0] <- 0
+                        0
+                    else lv / rv
+                | TK_MOD ->
+                    if rv = 0 then
+                        okOut.[0] <- 0
+                        0
+                    else lv % rv
+                | TK_BAND -> lv &&& rv
+                | TK_BOR -> lv ||| rv
+                | TK_BXOR -> lv ^^^ rv
+                | TK_SHL ->
+                    if rv < 0 || rv >= 64 then
+                        okOut.[0] <- 0
+                        0
+                    else lv <<< rv
+                | TK_SHR ->
+                    if rv < 0 || rv >= 64 then
+                        okOut.[0] <- 0
+                        0
+                    else lv >>> rv
+                | _ ->
+                    okOut.[0] <- 0
+                    0
+        | _ ->
             okOut.[0] <- 0
             0
 
@@ -733,46 +740,55 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
         false
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_BOOL then
+        match ast.[o] with
+        | NK_BOOL ->
             ast.[o + 1] <> 0
-        elif k = NK_UNARY && ast.[o + 1] = TK_NOT then
-            not (pkEvalClosedBoolEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1))
-        elif k = NK_FORALL && ast.[o + 3] >= 0 && envCnt < 8 then
-            let vt = ast.[o + 1]
-            let loV = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
-            let hiV = pkEvalClosedIntEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
-            if okOut.[0] = 0 || vt < 0 then
-                okOut.[0] <- 0
-                false
-            elif loV > hiV then
-                true
-            elif pkAbs loV > PK_SAFE_LIM || pkAbs hiV > PK_SAFE_LIM || hiV - loV > 64 then
-                okOut.[0] <- 0
-                false
+        | NK_UNARY ->
+            if ast.[o + 1] = TK_NOT then
+                not (pkEvalClosedBoolEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1))
             else
-                let vh = pkHashSlice src (tokStart tok vt) (tokLen tok vt)
-                envH.[envCnt] <- vh
-                let mutable cur = loV
-                let mutable allOk = true
-                while cur <= hiV && allOk && okOut.[0] <> 0 do
-                    envV.[envCnt] <- cur
-                    allOk <- pkEvalClosedBoolEnv ast.[o + 4] envH envV (envCnt + 1) src tok ast sym st okOut (depth + 1)
-                    cur <- cur + 1
-                allOk
-        elif k = NK_BINOP then
+                okOut.[0] <- 0
+                false
+        | NK_FORALL ->
+            if ast.[o + 3] >= 0 && envCnt < 8 then
+                let vt = ast.[o + 1]
+                let loV = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
+                let hiV = pkEvalClosedIntEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
+                if okOut.[0] = 0 || vt < 0 then
+                    okOut.[0] <- 0
+                    false
+                elif loV > hiV then
+                    true
+                elif pkAbs loV > PK_SAFE_LIM || pkAbs hiV > PK_SAFE_LIM || hiV - loV > 64 then
+                    okOut.[0] <- 0
+                    false
+                else
+                    let vh = pkHashSlice src (tokStart tok vt) (tokLen tok vt)
+                    envH.[envCnt] <- vh
+                    let mutable cur = loV
+                    let mutable allOk = true
+                    while cur <= hiV && allOk && okOut.[0] <> 0 do
+                        envV.[envCnt] <- cur
+                        allOk <- pkEvalClosedBoolEnv ast.[o + 4] envH envV (envCnt + 1) src tok ast sym st okOut (depth + 1)
+                        cur <- cur + 1
+                    allOk
+            else
+                okOut.[0] <- 0
+                false
+        | NK_BINOP ->
             let op = ast.[o + 1]
-            if op = TK_AND then
+            match op with
+            | TK_AND ->
                 let lb = pkEvalClosedBoolEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
                 if okOut.[0] = 0 then false
                 elif not lb then false
                 else pkEvalClosedBoolEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
-            elif op = TK_OR then
+            | TK_OR ->
                 let lb = pkEvalClosedBoolEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
                 if okOut.[0] = 0 then false
                 elif lb then true
                 else pkEvalClosedBoolEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
-            else
+            | _ ->
                 let lv = pkEvalClosedIntEnv ast.[o + 2] envH envV envCnt src tok ast sym st okOut (depth + 1)
                 let rv = pkEvalClosedIntEnv ast.[o + 3] envH envV envCnt src tok ast sym st okOut (depth + 1)
                 if okOut.[0] = 0 then
@@ -785,16 +801,18 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
                         else lb <> rb
                     else
                         false
-                elif op = TK_EQ then lv = rv
-                elif op = TK_NEQ then lv <> rv
-                elif op = TK_LT then lv < rv
-                elif op = TK_LE then lv <= rv
-                elif op = TK_GT then lv > rv
-                elif op = TK_GE then lv >= rv
                 else
-                    okOut.[0] <- 0
-                    false
-        else
+                    match op with
+                    | TK_EQ -> lv = rv
+                    | TK_NEQ -> lv <> rv
+                    | TK_LT -> lv < rv
+                    | TK_LE -> lv <= rv
+                    | TK_GT -> lv > rv
+                    | TK_GE -> lv >= rv
+                    | _ ->
+                        okOut.[0] <- 0
+                        false
+        | _ ->
             okOut.[0] <- 0
             false
 
@@ -949,22 +967,22 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int arr
     elif depth > 32 then true
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_INT || k = NK_BOOL || k = NK_UNIT || k = NK_STR then false
-        elif k = NK_VAR then
+        match ast.[o] with
+        | NK_INT | NK_BOOL | NK_UNIT | NK_STR -> false
+        | NK_VAR ->
             let nt = ast.[o + 1]
             pkTaintHas tArr tCnt (pkHashSlice src (tokStart tok nt) (tokLen tok nt))
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1)
-        elif k = NK_FIELD || k = NK_LENGTH then
+        | NK_FIELD | NK_LENGTH ->
             pkExprTainted ast.[o + 1] src tok ast ex tArr tCnt (depth + 1)
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1) ||
             pkExprTainted ast.[o + 3] src tok ast ex tArr tCnt (depth + 1)
-        elif k = NK_INDEX then
+        | NK_INDEX ->
             pkExprTainted ast.[o + 1] src tok ast ex tArr tCnt (depth + 1) ||
             pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1)
-        elif k = NK_CALL then
+        | NK_CALL ->
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
             let mutable anyT =
@@ -975,13 +993,13 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int arr
                 if pkExprTainted ex.[aStart + i] src tok ast ex tArr tCnt (depth + 1) then anyT <- true
                 i <- i + 1
             anyT
-        elif k = NK_LAMBDA then
+        | NK_LAMBDA ->
             pkExprTainted ast.[o + 3] src tok ast ex tArr tCnt (depth + 1)
-        elif k = NK_IF then
+        | NK_IF ->
             pkExprTainted ast.[o + 1] src tok ast ex tArr tCnt (depth + 1) ||
             pkExprTainted ast.[o + 2] src tok ast ex tArr tCnt (depth + 1) ||
             pkExprTainted ast.[o + 3] src tok ast ex tArr tCnt (depth + 1)
-        elif k = NK_TUPLE || k = NK_ARR_LIT then
+        | NK_TUPLE | NK_ARR_LIT | NK_BLOCK ->
             let eStart = ast.[o + 1]
             let eCnt = ast.[o + 2]
             let mutable anyT = false
@@ -990,7 +1008,7 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int arr
                 if pkExprTainted ex.[eStart + i] src tok ast ex tArr tCnt (depth + 1) then anyT <- true
                 i <- i + 1
             anyT
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             let baseE = ast.[o + 1]
             let fStart = ast.[o + 2]
             let fCnt = ast.[o + 3]
@@ -1000,7 +1018,7 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int arr
                 if pkExprTainted ex.[fStart + i * 2 + 1] src tok ast ex tArr tCnt (depth + 1) then anyT <- true
                 i <- i + 1
             anyT
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             let scrutN = ast.[o + 1]
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
@@ -1015,18 +1033,9 @@ let rec pkExprTainted (nid: int) (src: int array) (tok: int array) (ast: int arr
                     anyT <- true
                 i <- i + 1
             anyT
-        elif k = NK_BLOCK then
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
-            let mutable anyT = false
-            let mutable i = 0
-            while i < bCnt && not anyT do
-                if pkExprTainted ex.[bStart + i] src tok ast ex tArr tCnt (depth + 1) then anyT <- true
-                i <- i + 1
-            anyT
-        elif k = NK_LET then
+        | NK_LET ->
             pkExprTainted ast.[o + 4] src tok ast ex tArr tCnt (depth + 1)
-        else true
+        | _ -> true
 
 /// Closure-binding map in `tArr.[128..159]` (16 pairs `[varH, fnIdx]`, count at `tCnt.[2]`) for constant-time HOF propagation.
 let pkFnBindAdd (tArr: int array) (tCnt: int array) (vh: int) (fi: int) : unit =

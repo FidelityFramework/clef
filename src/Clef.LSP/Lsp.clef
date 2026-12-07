@@ -849,8 +849,16 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
         let esc = phgNodes.[no + PN_ESC]
         let rch = phgNodes.[no + PN_REACH]
         let rval = phgNodes.[no + PN_RVALID]
-        let plcStr = if plc = PLC_ARENA then "Arena" elif plc = PLC_HEAP then "Heap" else "Stack"
-        let escStr = if esc = ESC_GLOBAL then "Global" elif esc = ESC_RETURN then "Return" else "Local"
+        let plcStr =
+            match plc with
+            | PLC_ARENA -> "Arena"
+            | PLC_HEAP -> "Heap"
+            | _ -> "Stack"
+        let escStr =
+            match esc with
+            | ESC_GLOBAL -> "Global"
+            | ESC_RETURN -> "Return"
+            | _ -> "Local"
         bufEmitStr resp rpos "\\n\\n---\\n**PHG Node #"
         bufEmitInt resp rpos phgNodeId
         bufEmitStr resp rpos "**"
@@ -905,12 +913,10 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
             bufEmitStr resp rpos "` — **"
             bufEmitStr resp rpos (lspObStatusName status)
             bufEmitStr resp rpos "**"
-            if status = OB_ST_STATIC || status = OB_ST_SOLVER then
-                bufEmitStr resp rpos " (elided in MLIR)"
-            elif status = OB_ST_VIOLATED then
-                bufEmitStr resp rpos " (violated)"
-            else
-                bufEmitStr resp rpos " (runtime check)"
+            match status with
+            | OB_ST_STATIC | OB_ST_SOLVER -> bufEmitStr resp rpos " (elided in MLIR)"
+            | OB_ST_VIOLATED -> bufEmitStr resp rpos " (violated)"
+            | _ -> bufEmitStr resp rpos " (runtime check)"
             obShown <- obShown + 1
         oi <- oi + 1
     // Matching contracts & T3/T4 proofs on this node or hovered line
@@ -1490,6 +1496,35 @@ let lspFindNextComment (buf: int array) (startPos: int) (endPos: int) (outSpan: 
             i <- i + 1
     found
 
+type SemTokKind =
+    | None = -1
+    | Namespace = 0
+    | Type = 1
+    | Struct = 2
+    | Enum = 3
+    | EnumMember = 4
+    | Interface = 5
+    | Module = 6
+    | Function = 7
+    | Parameter = 8
+    | Variable = 9
+    | Property = 10
+    | Keyword = 11
+    | Contract = 12
+    | Number = 13
+    | String = 14
+    | Comment = 15
+    | Operator = 16
+
+let lspFixedTokSemKind (k: int) : SemTokKind =
+    match k with
+    | TK_REQUIRE | TK_ENSURE | TK_PROVE | TK_CHECK | TK_INVARIANT | TK_DECREASES -> SemTokKind.Contract
+    | TK_LET | TK_REC | TK_MUTABLE | TK_IF | TK_THEN | TK_ELIF | TK_ELSE | TK_WHILE | TK_FOR | TK_TO | TK_DOWNTO | TK_DO | TK_IN | TK_MATCH | TK_WITH | TK_WHEN | TK_MODULE | TK_OPEN | TK_TYPE | TK_OF | TK_FUN | TK_VAL | TK_BEGIN | TK_END | TK_TRUE | TK_FALSE | TK_NOT -> SemTokKind.Keyword
+    | TK_INT | TK_FLOAT -> SemTokKind.Number
+    | TK_STR | TK_CHAR -> SemTokKind.String
+    | TK_LARROW | TK_OR | TK_AND | TK_EQ | TK_NEQ | TK_LT | TK_LE | TK_GT | TK_GE | TK_BAND | TK_BOR | TK_BXOR | TK_SHL | TK_SHR | TK_PLUS | TK_MINUS | TK_STAR | TK_SLASH | TK_MOD | TK_BNOT | TK_RARROW | TK_PIPE | TK_BAR | TK_DOTDOT -> SemTokKind.Operator
+    | _ -> SemTokKind.None
+
 let lspHandleSemanticTokens (idRaw: string) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (sym: int array) (st: int array) : unit =
     // Exact `Client.fs` legend:
     //   0=namespace 1=type 2=struct 3=enum 4=enumMember 5=interface 6=module
@@ -1530,21 +1565,10 @@ let lspHandleSemanticTokens (idRaw: string) (workBuf: int array) (activeStart: i
             let nextK = if ti + 1 < tokCnt && tokStart tok (ti + 1) < activeEnd then tokKind tok (ti + 1) else -1
             let mutable semType = -1
             let mutable semMod = 0
-            if k = TK_REQUIRE || k = TK_ENSURE || k = TK_PROVE || k = TK_CHECK || k = TK_INVARIANT || k = TK_DECREASES then
-                semType <- 12
-                if k <> TK_CHECK then semMod <- 16
-            elif k = TK_LET || k = TK_REC || k = TK_MUTABLE || k = TK_IF || k = TK_THEN || k = TK_ELIF || k = TK_ELSE
-                 || k = TK_WHILE || k = TK_FOR || k = TK_TO || k = TK_DOWNTO || k = TK_DO || k = TK_IN
-                 || k = TK_MATCH || k = TK_WITH || k = TK_WHEN || k = TK_MODULE || k = TK_OPEN
-                 || k = TK_TYPE || k = TK_OF || k = TK_FUN || k = TK_VAL || k = TK_BEGIN || k = TK_END
-                 || k = TK_TRUE || k = TK_FALSE || k = TK_NOT then
-                semType <- 11
-            elif k = TK_INT then
-                semType <- 13
-            elif k = TK_STR || k = TK_CHAR then
-                semType <- 14
-            elif (k >= TK_LARROW && k <= TK_BNOT) || k = TK_RARROW || k = TK_PIPE || k = TK_BAR || k = TK_DOTDOT then
-                semType <- 16
+            let fixedKind = lspFixedTokSemKind k
+            if fixedKind <> SemTokKind.None then
+                semType <- int fixedKind
+                if fixedKind = SemTokKind.Contract && k <> TK_CHECK then semMod <- 16
             elif k = TK_IDENT && tl > 0 then
                 if prevK = TK_MODULE then
                     semType <- 6

@@ -1156,14 +1156,14 @@ let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int arra
         0
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_INT then
+        match ast.[o] with
+        | NK_INT ->
             st.[ST_CONST_EVAL_OK] <- 1
             parseIntVal src tok ast.[o + 1]
-        elif k = NK_BOOL then
+        | NK_BOOL ->
             st.[ST_CONST_EVAL_OK] <- 1
             if ast.[o + 1] <> 0 then 1 else 0
-        elif k = NK_VAR then
+        | NK_VAR ->
             let ti = ast.[o + 1]
             let ns = tokStart tok ti
             let nl = tokLen tok ti
@@ -1184,55 +1184,63 @@ let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int arra
                 else
                     st.[ST_CONST_EVAL_OK] <- 0
                     0
-        elif k = NK_FIELD && ast.[o + 4] = 5 then
-            st.[ST_CONST_EVAL_OK] <- 1
-            ast.[o + 5]
-        elif k = NK_UNARY then
-            let op = ast.[o + 1]
-            let v = evalConstInt ast.[o + 2] src tok ast sym st
-            if st.[ST_CONST_EVAL_OK] = 0 then 0
-            elif op = TK_MINUS then -v
-            elif op = TK_BNOT then ~~~v
+        | NK_FIELD ->
+            if ast.[o + 4] = 5 then
+                st.[ST_CONST_EVAL_OK] <- 1
+                ast.[o + 5]
             else
                 st.[ST_CONST_EVAL_OK] <- 0
                 0
-        elif k = NK_BINOP then
+        | NK_UNARY ->
+            let op = ast.[o + 1]
+            let v = evalConstInt ast.[o + 2] src tok ast sym st
+            if st.[ST_CONST_EVAL_OK] = 0 then 0
+            else
+                match op with
+                | TK_MINUS -> -v
+                | TK_BNOT -> ~~~v
+                | _ ->
+                    st.[ST_CONST_EVAL_OK] <- 0
+                    0
+        | NK_BINOP ->
             let op = ast.[o + 1]
             let lv = evalConstInt ast.[o + 2] src tok ast sym st
             if st.[ST_CONST_EVAL_OK] = 0 then 0
             else
                 let rv = evalConstInt ast.[o + 3] src tok ast sym st
                 if st.[ST_CONST_EVAL_OK] = 0 then 0
-                elif op = TK_PLUS then lv + rv
-                elif op = TK_MINUS then lv - rv
-                elif op = TK_STAR then lv * rv
-                elif op = TK_SLASH then
-                    if rv = 0 then
-                        st.[ST_CONST_EVAL_OK] <- 0
-                        0
-                    else lv / rv
-                elif op = TK_MOD then
-                    if rv = 0 then
-                        st.[ST_CONST_EVAL_OK] <- 0
-                        0
-                    else lv % rv
-                elif op = TK_BAND then lv &&& rv
-                elif op = TK_BOR then lv ||| rv
-                elif op = TK_BXOR then lv ^^^ rv
-                elif op = TK_SHL then
-                    if rv < 0 || rv >= 64 then
-                        st.[ST_CONST_EVAL_OK] <- 0
-                        0
-                    else lv <<< rv
-                elif op = TK_SHR then
-                    if rv < 0 || rv >= 64 then
-                        st.[ST_CONST_EVAL_OK] <- 0
-                        0
-                    else lv >>> rv
                 else
-                    st.[ST_CONST_EVAL_OK] <- 0
-                    0
-        else
+                    match op with
+                    | TK_PLUS -> lv + rv
+                    | TK_MINUS -> lv - rv
+                    | TK_STAR -> lv * rv
+                    | TK_SLASH ->
+                        if rv = 0 then
+                            st.[ST_CONST_EVAL_OK] <- 0
+                            0
+                        else lv / rv
+                    | TK_MOD ->
+                        if rv = 0 then
+                            st.[ST_CONST_EVAL_OK] <- 0
+                            0
+                        else lv % rv
+                    | TK_BAND -> lv &&& rv
+                    | TK_BOR -> lv ||| rv
+                    | TK_BXOR -> lv ^^^ rv
+                    | TK_SHL ->
+                        if rv < 0 || rv >= 64 then
+                            st.[ST_CONST_EVAL_OK] <- 0
+                            0
+                        else lv <<< rv
+                    | TK_SHR ->
+                        if rv < 0 || rv >= 64 then
+                            st.[ST_CONST_EVAL_OK] <- 0
+                            0
+                        else lv >>> rv
+                    | _ ->
+                        st.[ST_CONST_EVAL_OK] <- 0
+                        0
+        | _ ->
             st.[ST_CONST_EVAL_OK] <- 0
             0
 
@@ -1977,20 +1985,19 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
     if nid < 0 || depth > 96 then ()
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_PROVE_LET then
-            ()
-        elif k = NK_VAR then
+        match ast.[o] with
+        | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_INVARIANT | NK_DECREASES | NK_PROVE_LET -> ()
+        | NK_VAR ->
             if ast.[o + 4] = 2 then
                 let li = ast.[o + 5]
                 if li >= 0 && li < outerLocLim then
                     tcAddOuterLocCap li src sym capStart capCntRef
-        elif k = NK_ASSIGN_VAR then
+        | NK_ASSIGN_VAR ->
             let li = ast.[o + 5]
             if li >= 0 && li < outerLocLim then
                 tcAddOuterLocCap li src sym capStart capCntRef
             tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_LAMBDA then
+        | NK_LAMBDA ->
             let innerFi = ast.[o + 5]
             if innerFi >= 0 && innerFi < st.[ST_FN_CNT] && innerFi <> selfFi then
                 let ilam = sym.[SYM_FN_BASE + innerFi * 8 + 7]
@@ -2005,7 +2012,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
                         if outerLi >= 0 then
                             tcAddOuterLocCap outerLi src sym capStart capCntRef
                         ci <- ci + 1
-        elif k = NK_CALL then
+        | NK_CALL ->
             let ck = ast.[o + 4]
             let calleeN = ast.[o + 1]
             if ck = CK_FN_LAMBDA then
@@ -2015,7 +2022,6 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
                     if clam >= 0 && clam < SYM_LAM_META_CAP then
                         let cmo = SYM_LAM_META_BASE + clam * 4
                         if (sym.[cmo + 2] &&& LAM_FLAG_DIRECT) <> 0 then
-                            // Direct nested callee: transitively pull any of its captures that live in outer scope
                             let ccStart = sym.[cmo]
                             let ccCnt = sym.[cmo + 1]
                             let mutable ci = 0
@@ -2036,29 +2042,29 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
             while ai < aCnt do
                 tcCollectCapturesRec ex.[aStart + ai] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
                 ai <- ai + 1
-        elif k = NK_BLOCK then
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
-            let mutable bi = 0
-            while bi < bCnt do
-                tcCollectCapturesRec ex.[bStart + bi] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-                bi <- bi + 1
-        elif k = NK_LET then
+        | NK_BLOCK | NK_TUPLE | NK_ARR_LIT ->
+            let sStart = ast.[o + 1]
+            let sCnt = ast.[o + 2]
+            let mutable si = 0
+            while si < sCnt do
+                tcCollectCapturesRec ex.[sStart + si] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                si <- si + 1
+        | NK_LET ->
             tcCollectCapturesRec ast.[o + 4] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_LET_TUP then
+        | NK_LET_TUP | NK_ENUM_CAST ->
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_IF then
+        | NK_IF | NK_ASSIGN_IDX ->
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_WHILE then
+        | NK_WHILE | NK_INDEX ->
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 5] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             let armStart = ast.[o + 2]
             let armCnt = ast.[o + 3]
@@ -2068,26 +2074,17 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
                 tcCollectCapturesRec ast.[armN * 8 + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
                 tcCollectCapturesRec ast.[armN * 8 + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
                 ai <- ai + 1
-        elif k = NK_BINOP then
+        | NK_BINOP | NK_CHECK ->
             tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_FIELD || k = NK_LENGTH then
+        | NK_FIELD | NK_LENGTH ->
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_INDEX then
-            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_ASSIGN_IDX then
-            tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_ENUM_CAST then
-            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             let fStart = ast.[o + 1]
             let fCnt = ast.[o + 2]
@@ -2095,16 +2092,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
             while fi < fCnt do
                 tcCollectCapturesRec ex.[fStart + fi * 2 + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
                 fi <- fi + 1
-        elif k = NK_TUPLE || k = NK_ARR_LIT then
-            let eStart = ast.[o + 1]
-            let eCnt = ast.[o + 2]
-            let mutable ei = 0
-            while ei < eCnt do
-                tcCollectCapturesRec ex.[eStart + ei] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-                ei <- ei + 1
-        elif k = NK_CHECK then
-            tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | _ -> ()
 
 /// Pack 64-bit monomorphized function key `[tmplFi:11 | ac:3 | a0:15 | a1:15 | a2:15]` (injective by `phg_mono_key_bitfields_disjoint`).
 let packMonoFnKey (tmplFi: int) (ac: int) (a0: int) (a1: int) (a2: int) : int =
@@ -2178,51 +2166,38 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
         ast.[no + 5] <- 0
         ast.[no + 6] <- 0
         ast.[no + 7] <- 0
-        if k = NK_UNARY then
+        match k with
+        | NK_UNARY | NK_ASSIGN_VAR | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_INVARIANT | NK_DECREASES ->
             ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-        elif k = NK_BINOP then
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
-        elif k = NK_INDEX then
-            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-        elif k = NK_LENGTH || k = NK_FIELD then
-            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
-        elif k = NK_ASSIGN_VAR then
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-        elif k = NK_ASSIGN_IDX then
-            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+        | NK_BINOP | NK_CHECK ->
             ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
             ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
-        elif k = NK_ASSIGN_FIELD then
+        | NK_INDEX | NK_WHILE | NK_PAT_OR ->
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+        | NK_LENGTH | NK_FIELD ->
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+        | NK_ASSIGN_IDX | NK_IF | NK_MATCH_ARM ->
+            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
+            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
+        | NK_ASSIGN_FIELD ->
             ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
             ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
-        elif k = NK_LET then
+        | NK_LET ->
             ast.[no + 4] <- tcCloneAstSubtree ast.[o + 4] ast ex st (depth + 1)
-        elif k = NK_LET_TUP || k = NK_PROVE_LET then
+        | NK_LET_TUP | NK_PROVE_LET | NK_ENUM_CAST ->
             ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
-        elif k = NK_IF then
-            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
-        elif k = NK_WHILE then
-            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
             ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
             ast.[no + 4] <- ast.[o + 4]
             ast.[no + 5] <- tcCloneAstSubtree ast.[o + 5] ast ex st (depth + 1)
-        elif k = NK_FORALL then
+        | NK_FORALL ->
             ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
             ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
             ast.[no + 4] <- tcCloneAstSubtree ast.[o + 4] ast ex st (depth + 1)
-        elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES then
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-        elif k = NK_CHECK then
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
-        elif k = NK_BLOCK || k = NK_TUPLE || k = NK_ARR_LIT || k = NK_PAT_TUP then
+        | NK_BLOCK | NK_TUPLE | NK_ARR_LIT | NK_PAT_TUP ->
             let oldS = ast.[o + 1]
             let cnt = ast.[o + 2]
             if cnt > 0 && st.[ST_EX_CNT] + cnt <= ex.Length then
@@ -2233,7 +2208,7 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
                     ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
                     i <- i + 1
                 ast.[no + 1] <- newS
-        elif k = NK_CALL then
+        | NK_CALL | NK_MATCH ->
             ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
             let oldS = ast.[o + 2]
             let cnt = ast.[o + 3]
@@ -2245,9 +2220,7 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
                     ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
                     i <- i + 1
                 ast.[no + 2] <- newS
-        elif k = NK_ENUM_CAST then
-            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
             let oldS = ast.[o + 2]
             let fCnt = ast.[o + 3]
@@ -2260,8 +2233,7 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
                     ex.[newS + i * 2 + 1] <- tcCloneAstSubtree ex.[oldS + i * 2 + 1] ast ex st (depth + 1)
                     i <- i + 1
                 ast.[no + 2] <- newS
-        elif k = NK_MATCH then
-            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
+        | NK_PAT_CTOR ->
             let oldS = ast.[o + 2]
             let cnt = ast.[o + 3]
             if cnt > 0 && st.[ST_EX_CNT] + cnt <= ex.Length then
@@ -2272,25 +2244,7 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
                     ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
                     i <- i + 1
                 ast.[no + 2] <- newS
-        elif k = NK_MATCH_ARM then
-            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-            ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
-        elif k = NK_PAT_CTOR then
-            let oldS = ast.[o + 2]
-            let cnt = ast.[o + 3]
-            if cnt > 0 && st.[ST_EX_CNT] + cnt <= ex.Length then
-                let newS = st.[ST_EX_CNT]
-                st.[ST_EX_CNT] <- newS + cnt
-                let mutable i = 0
-                while i < cnt do
-                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
-                    i <- i + 1
-                ast.[no + 2] <- newS
-        elif k = NK_PAT_OR then
-            ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
-            ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-        elif k = NK_LAMBDA then
+        | NK_LAMBDA ->
             let oldS = ast.[o + 1]
             let pCnt = ast.[o + 2]
             if pCnt > 0 && st.[ST_EX_CNT] + pCnt <= ex.Length then
@@ -2304,6 +2258,7 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
             ast.[no + 3] <- tcCloneAstSubtree ast.[o + 3] ast ex st (depth + 1)
             ast.[no + 4] <- ast.[o + 4]
             ast.[no + 7] <- ast.[o + 7]
+        | _ -> ()
         nn
 
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : int =

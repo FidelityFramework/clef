@@ -435,10 +435,10 @@ let rec ccKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
     if nid < 0 || depth > 12 then 0
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_FORALL || k = NK_PARAM then
+        match ast.[o] with
+        | NK_FORALL | NK_PARAM ->
             pkSkolemHash nid ast.[o + 1] src tok
-        elif k = NK_VAR then
+        | NK_VAR ->
             let nt = ast.[o + 1]
             let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
             let mutable found = -1
@@ -449,7 +449,7 @@ let rec ccKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
             if found >= 0 then
                 ccKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
             else vh
-        elif k = NK_FIELD then
+        | NK_FIELD ->
             if ast.[o + 4] = 5 then 0
             else
                 let bh = ccKeyHash ast.[o + 1] src tok ast subParamH subArgNode subCnt (depth + 1)
@@ -457,15 +457,24 @@ let rec ccKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
                 else
                     let ft = ast.[o + 2]
                     ccHashAppendSlice bh src (tokStart tok ft) (tokLen tok ft)
-        elif k = NK_ENUM_CAST then
+        | NK_ENUM_CAST ->
             ccKeyHash ast.[o + 3] src tok ast subParamH subArgNode subCnt (depth + 1)
-        elif k = NK_CALL && ast.[o + 4] = CK_CAST_INT && ast.[o + 5] >= 0 then
-            ccKeyHash ast.[o + 5] src tok ast subParamH subArgNode subCnt (depth + 1)
-        elif k = NK_LENGTH then
+        | NK_CALL ->
+            match ast.[o + 4] with
+            | CK_CAST_INT ->
+                if ast.[o + 5] >= 0 then ccKeyHash ast.[o + 5] src tok ast subParamH subArgNode subCnt (depth + 1)
+                else 0
+            | CK_CONTRACT_OLD ->
+                if ast.[o + 5] >= 0 then
+                    let ih = ccKeyHash ast.[o + 5] src tok ast subParamH subArgNode subCnt (depth + 1)
+                    if ih = 0 then 0 else ccHashAppendLit ih "#old"
+                else 0
+            | _ -> 0
+        | NK_LENGTH ->
             let bh = ccKeyHash ast.[o + 1] src tok ast subParamH subArgNode subCnt (depth + 1)
             if bh = 0 then 0
             else ccHashAppendLit bh ".Length"
-        elif k = NK_QNAME then
+        | NK_QNAME ->
             let q1 = ast.[o + 1]
             let q2 = ast.[o + 2]
             let h1 = ccHashSlice src (tokStart tok q1) (tokLen tok q1)
@@ -479,7 +488,7 @@ let rec ccKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
                 else h1
             if baseH = 0 then 0
             else ccHashAppendSlice baseH src (tokStart tok q2) (tokLen tok q2)
-        elif k = NK_INDEX then
+        | NK_INDEX ->
             let arrH = ccKeyHash ast.[o + 1] src tok ast subParamH subArgNode subCnt (depth + 1)
             let mutable idxN = ast.[o + 2]
             if idxN >= 0 && ast.[idxN * 8] = NK_VAR && subCnt > 0 then
@@ -532,11 +541,7 @@ let rec ccKeyHash (nid: int) (src: int array) (tok: int array) (ast: int array) 
                     let h1 = ccHashStep arrH 91
                     let h2 = (h1 ^^^ idxH) * 1099511628211
                     if h2 = 0 then 1 else h2
-        elif k = NK_CALL && ast.[o + 4] = CK_CONTRACT_OLD && ast.[o + 5] >= 0 then
-            let ih = ccKeyHash ast.[o + 5] src tok ast subParamH subArgNode subCnt (depth + 1)
-            if ih = 0 then 0
-            else ccHashAppendLit ih "#old"
-        else 0
+        | _ -> 0
 
 let feFindOrAdd (fEnv: int array) (fMeta: int array) (h: int) : int =
     ensure fun r -> r >= -1
@@ -11922,8 +11927,8 @@ let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: int array) 
     elif depth > 32 then false
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_ASSIGN_VAR then
+        match ast.[o] with
+        | NK_ASSIGN_VAR ->
             let vt = ast.[o + 1]
             let rhsN = ast.[o + 2]
             if vt < 0 then false
@@ -11934,7 +11939,7 @@ let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: int array) 
                 let stepVal = if stepB.[0] >= 0 then stepB.[0] else 0
                 let okM = ccMergeWhileMutDir vh dir stepVal varH varDir varMaxStep varCnt
                 okM && ccScanWhileMutMonotonicity rhsN src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_BLOCK then
+        | NK_BLOCK | NK_TUPLE | NK_ARR_LIT ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let mutable bi = 0
@@ -11943,18 +11948,18 @@ let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: int array) 
                 ok <- ccScanWhileMutMonotonicity ex.[bStart + bi] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
                 bi <- bi + 1
             ok
-        elif k = NK_IF then
+        | NK_IF | NK_ASSIGN_IDX ->
             ccScanWhileMutMonotonicity ast.[o + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
             ccScanWhileMutMonotonicity ast.[o + 2] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
             ccScanWhileMutMonotonicity ast.[o + 3] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_WHILE then
+        | NK_WHILE | NK_INDEX ->
             ccScanWhileMutMonotonicity ast.[o + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
             ccScanWhileMutMonotonicity ast.[o + 2] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             ccScanWhileMutMonotonicity ast.[o + 2] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
             ccScanWhileMutMonotonicity ast.[o + 3] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
             ccScanWhileMutMonotonicity ast.[o + 5] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             let mutable ok = ccScanWhileMutMonotonicity ast.[o + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
@@ -11965,26 +11970,19 @@ let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: int array) 
                       ccScanWhileMutMonotonicity ast.[armN * 8 + 3] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
                 ai <- ai + 1
             ok
-        elif k = NK_LET then
+        | NK_LET ->
             ccScanWhileMutMonotonicity ast.[o + 4] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             ccScanWhileMutMonotonicity ast.[o + 2] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
             ccScanWhileMutMonotonicity ast.[o + 3] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             ccScanWhileMutMonotonicity ast.[o + 2] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_INDEX then
-            ccScanWhileMutMonotonicity ast.[o + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
-            ccScanWhileMutMonotonicity ast.[o + 2] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_ASSIGN_IDX then
-            ccScanWhileMutMonotonicity ast.[o + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
-            ccScanWhileMutMonotonicity ast.[o + 2] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
-            ccScanWhileMutMonotonicity ast.[o + 3] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             ccScanWhileMutMonotonicity ast.[o + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1) &&
             ccScanWhileMutMonotonicity ast.[o + 3] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_FIELD || k = NK_LENGTH then
+        | NK_FIELD | NK_LENGTH ->
             ccScanWhileMutMonotonicity ast.[o + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-        elif k = NK_CALL then
+        | NK_CALL ->
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
             let mutable ai = 0
@@ -11993,7 +11991,7 @@ let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: int array) 
                 ok <- ccScanWhileMutMonotonicity ex.[aStart + ai] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
                 ai <- ai + 1
             ok
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             let mutable ok = ccScanWhileMutMonotonicity ast.[o + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
             let fStart = ast.[o + 2]
             let fCnt = ast.[o + 3]
@@ -12002,19 +12000,9 @@ let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: int array) 
                 ok <- ccScanWhileMutMonotonicity ex.[fStart + fi * 2 + 1] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
                 fi <- fi + 1
             ok
-        elif k = NK_TUPLE || k = NK_ARR_LIT then
-            let eStart = ast.[o + 1]
-            let eCnt = ast.[o + 2]
-            let mutable ei = 0
-            let mutable ok = true
-            while ei < eCnt && ok do
-                ok <- ccScanWhileMutMonotonicity ex.[eStart + ei] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
-                ei <- ei + 1
-            ok
-        elif k = NK_INT || k = NK_FLOAT || k = NK_BOOL || k = NK_STR || k = NK_UNIT || k = NK_VAR || k = NK_QNAME || k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES then
+        | NK_INT | NK_FLOAT | NK_BOOL | NK_STR | NK_UNIT | NK_VAR | NK_QNAME | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_INVARIANT | NK_DECREASES ->
             true
-        else
-            false
+        | _ -> false
 
 /// Check if `condN` (possibly a conjunction `A && B`) guarantees `vh + maxStep <= Int64.MaxValue` on loop entry,
 /// making monotone `vh <- vh + k` (`0 <= k <= maxStep`) provably free of signed 64-bit wraparound!
@@ -12171,8 +12159,8 @@ let rec ccCollectAssignedScalarVars (nid: int) (src: int array) (tok: int array)
     elif depth = 24 then false
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_ASSIGN_VAR then
+        match ast.[o] with
+        | NK_ASSIGN_VAR ->
             let vt = ast.[o + 1]
             let mutable ok = true
             if vt >= 0 then
@@ -12194,7 +12182,7 @@ let rec ccCollectAssignedScalarVars (nid: int) (src: int array) (tok: int array)
                         ok <- false
             if ok then ccCollectAssignedScalarVars ast.[o + 2] src tok ast ex outV outCnt (depth + 1)
             else false
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let bS = ast.[o + 1]
             let bC = ast.[o + 2]
             if bC > 16 then false
@@ -12205,16 +12193,16 @@ let rec ccCollectAssignedScalarVars (nid: int) (src: int array) (tok: int array)
                     if not (ccCollectAssignedScalarVars ex.[bS + i] src tok ast ex outV outCnt (depth + 1)) then ok <- false
                     i <- i + 1
                 ok
-        elif k = NK_IF then
+        | NK_IF ->
             ccCollectAssignedScalarVars ast.[o + 2] src tok ast ex outV outCnt (depth + 1) &&
             ccCollectAssignedScalarVars ast.[o + 3] src tok ast ex outV outCnt (depth + 1)
-        elif k = NK_LET then
+        | NK_LET ->
             ccCollectAssignedScalarVars ast.[o + 4] src tok ast ex outV outCnt (depth + 1)
-        elif k = NK_WHILE then
+        | NK_WHILE ->
             ccCollectAssignedScalarVars ast.[o + 2] src tok ast ex outV outCnt (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             ccCollectAssignedScalarVars ast.[o + 5] src tok ast ex outV outCnt (depth + 1)
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             let aS = ast.[o + 2]
             let aC = ast.[o + 3]
             let mutable ok = true
@@ -12223,7 +12211,7 @@ let rec ccCollectAssignedScalarVars (nid: int) (src: int array) (tok: int array)
                 if not (ccCollectAssignedScalarVars ast.[ex.[aS + i] * 8 + 3] src tok ast ex outV outCnt (depth + 1)) then ok <- false
                 i <- i + 1
             ok
-        else true
+        | _ -> true
 
 let ccSynthHashInSet (h: int) (arr: int array) (cnt: int) : bool =
     require (cnt >= 0 && cnt <= arr.Length)

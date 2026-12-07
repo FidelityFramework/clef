@@ -236,15 +236,15 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
     if nid < 0 || depth > 48 then ()
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_BLOCK then
+        match ast.[o] with
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let mutable i = 0
             while i < bCnt do
                 checkAccessAndLinearExpr ex.[bStart + i] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
                 i <- i + 1
-        elif k = NK_LET then
+        | NK_LET ->
             let vTok = ast.[o + 1]
             let isMut = ast.[o + 2]
             let rhsN = ast.[o + 4]
@@ -254,14 +254,13 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                 let rhsMask = accExprMask rhsN src tok ast accEnv accCnt.[0] 0
                 let bindMask = if (ast.[o + 7] &&& 128) <> 0 then ACC_READONLY elif isMut = 0 && ast.[o + 6] = TY_INT then ACC_READONLY else rhsMask
                 accSet accEnv accCnt vh bindMask
-                // Track `let n = Neg.alloc p` or `let f = Frac.split r`
                 if rhsN >= 0 && ast.[rhsN * 8] = NK_CALL then
                     let cN = ast.[rhsN * 8 + 1]
                     if isQNamePair cN src tok ast "Neg" "alloc" then
                         linAdd linTbl linCnt vh 1 1
                     elif isQNamePair cN src tok ast "Frac" "split" then
                         linAdd linTbl linCnt vh 2 512
-        elif k = NK_LET_TUP then
+        | NK_LET_TUP ->
             let rhsN = ast.[o + 3]
             checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             if rhsN >= 0 && ast.[rhsN * 8] = NK_CALL then
@@ -278,13 +277,13 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     let t1 = ex.[vStart + 1]
                     if t0 >= 0 then linAdd linTbl linCnt (ccHashSlice src (tokStart tok t0) (tokLen tok t0)) 2 512
                     if t1 >= 0 then linAdd linTbl linCnt (ccHashSlice src (tokStart tok t1) (tokLen tok t1)) 2 512
-        elif k = NK_VAR then
+        | NK_VAR ->
             let nt = ast.[o + 1]
             let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
             let idx = accFind accEnv accCnt.[0] vh
             if idx >= 0 && accEnv.[idx * 2 + 1] = ACC_WRITEONLY then
                 reportOblDiagAt "CCS8022 [WriteOnlyRead]: cannot read from a WriteOnly parameter" (tokStart tok nt) (tokLen tok nt) DIAG_ACCESS_WRITEONLY sym st
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             let recN = ast.[o + 1]
             let fTok = ast.[o + 2]
             let rhsN = ast.[o + 3]
@@ -292,7 +291,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let effPerm = accProjectPerm (accExprMask recN src tok ast accEnv accCnt.[0] 0) ACC_READWRITE
             if not (accCanConvert effPerm ACC_WRITEONLY) then
                 reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate field through ReadOnly projection" (if fTok >= 0 then tokStart tok fTok else 0) (if fTok >= 0 then tokLen tok fTok else 1) DIAG_ACCESS_IMMUT sym st
-        elif k = NK_ASSIGN_IDX then
+        | NK_ASSIGN_IDX ->
             let arrN = ast.[o + 1]
             let idxN = ast.[o + 2]
             let valN = ast.[o + 3]
@@ -302,7 +301,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             if not (accCanConvert effPerm ACC_WRITEONLY) then
                 let atok = tcAstTok ast arrN 0
                 reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate array element through ReadOnly projection" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_ACCESS_IMMUT sym st
-        elif k = NK_ASSIGN_VAR then
+        | NK_ASSIGN_VAR ->
             let vTok = ast.[o + 1]
             let rhsN = ast.[o + 2]
             checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
@@ -310,26 +309,26 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let idx = accFind accEnv accCnt.[0] vh
             if idx >= 0 && not (accCanConvert accEnv.[idx * 2 + 1] ACC_WRITEONLY) then
                 reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate ReadOnly binding" (tokStart tok vTok) (tokLen tok vTok) DIAG_ACCESS_IMMUT sym st
-        elif k = NK_IF then
+        | NK_IF ->
             checkAccessAndLinearExpr ast.[o + 1] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             if ast.[o + 3] >= 0 then
                 checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
-        elif k = NK_CHECK then
+        | NK_CHECK ->
             checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             if ast.[o + 3] >= 0 then
                 checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
-        elif k = NK_WHILE then
+        | NK_WHILE ->
             checkAccessAndLinearExpr ast.[o + 1] true src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.[o + 2] true src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.[o + 5] true src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             checkAccessAndLinearExpr ast.[o + 2] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.[o + 3] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
-        elif k = NK_CALL then
+        | NK_CALL ->
             let cN = ast.[o + 1]
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
@@ -337,7 +336,6 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             while ai < aCnt do
                 checkAccessAndLinearExpr ex.[aStart + ai] inLoop src tok ast ex sym st accEnv accCnt linTbl linCnt (depth + 1)
                 ai <- ai + 1
-            // Check Neg.eps linear cancellation (multiplicity = 1, forbidden in loops!)
             if isQNamePair cN src tok ast "Neg" "eps" && aCnt >= 2 then
                 let nArg = ex.[aStart + 1]
                 if nArg >= 0 && ast.[nArg * 8] = NK_VAR then
@@ -351,7 +349,6 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                             reportOblDiagAt "CCS8470 [LinearInverseMultiplicityError]: duplicate Neg.eps cancellation of linear inverse" (tokStart tok nTok) (tokLen tok nTok) DIAG_LINEAR_LEAK sym st
                         else
                             linTbl.[li * 3 + 2] <- linTbl.[li * 3 + 2] - 1
-            // Check Frac.join share accounting
             elif isQNamePair cN src tok ast "Frac" "join" && aCnt >= 2 then
                 let a0 = ex.[aStart]
                 let a1 = ex.[aStart + 1]
@@ -363,7 +360,6 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     let h1 = ccHashSlice src (tokStart tok ast.[a1 * 8 + 1]) (tokLen tok ast.[a1 * 8 + 1])
                     let li1 = linFind linTbl linCnt.[0] h1
                     if li1 >= 0 then linTbl.[li1 * 3 + 2] <- 0
-            // Check AccessLattice narrowing at user / extern ByRef call sites (`CCS8021`)!
             elif ast.[o + 4] = CK_USER then
                 let fi = ast.[o + 5]
                 let fo = SYM_FN_BASE + fi * 8
@@ -380,6 +376,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                             let atok = tcAstTok ast ex.[aStart + pi] 0
                             reportOblDiagAt "CCS8021 [AccessKindWidening]: cannot widen ReadOnly/WriteOnly access at call boundary" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) DIAG_ACCESS_WIDEN sym st
                     pi <- pi + 1
+        | _ -> ()
 
 /// Compute minimal NTU native carrier width & unsignedness from an interval [lo, hi] (`spec/width-inference.md` §3).
 /// Returns `bits ||| (if unsigned then 256 else 0)`.
@@ -1933,18 +1930,19 @@ let rec anScanLoopBody (nid: int) (ast: int array) (ex: int array) (phgNodes: in
     decreases (32 - depth)
     if nid >= 0 && depth < 32 then
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_CALL then
-            let ck = ast.[o + 4]
-            if ck = CK_SIMD_MATCH_EQ4 || ck = CK_SIMD_ANY_NZ4 || ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then
+        match ast.[o] with
+        | NK_CALL ->
+            match ast.[o + 4] with
+            | CK_SIMD_MATCH_EQ4 | CK_SIMD_ANY_NZ4 | CK_SIMD_OR4 | CK_SIMD_AND4 ->
                 flags.[0] <- flags.[0] ||| 1
+            | _ -> ()
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
             let mutable i = 0
             while i < aCnt do
                 anScanLoopBody ex.[aStart + i] ast ex phgNodes flags (depth + 1)
                 i <- i + 1
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             flags.[0] <- flags.[0] ||| 2
             phgMarkInLoop phgNodes (nid + 1)
             anScanLoopBody ast.[o + 1] ast ex phgNodes flags (depth + 1)
@@ -1956,39 +1954,40 @@ let rec anScanLoopBody (nid: int) (ast: int array) (ex: int array) (phgNodes: in
                 anScanLoopBody ast.[armN * 8 + 2] ast ex phgNodes flags (depth + 1)
                 anScanLoopBody ast.[armN * 8 + 3] ast ex phgNodes flags (depth + 1)
                 i <- i + 1
-        elif k = NK_ASSIGN_VAR || k = NK_ASSIGN_FIELD || k = NK_ASSIGN_IDX then
+        | NK_ASSIGN_VAR ->
             flags.[0] <- flags.[0] ||| 4
-            if k = NK_ASSIGN_VAR then anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
-            elif k = NK_ASSIGN_FIELD then anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
-            else
-                anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
-                anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
-        elif k = NK_BLOCK then
+            anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+        | NK_ASSIGN_FIELD ->
+            flags.[0] <- flags.[0] ||| 4
+            anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
+        | NK_ASSIGN_IDX ->
+            flags.[0] <- flags.[0] ||| 4
+            anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+            anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let mutable i = 0
             while i < bCnt do
                 anScanLoopBody ex.[bStart + i] ast ex phgNodes flags (depth + 1)
                 i <- i + 1
-        elif k = NK_LET then
+        | NK_LET ->
             anScanLoopBody ast.[o + 4] ast ex phgNodes flags (depth + 1)
-        elif k = NK_IF then
+        | NK_IF ->
             anScanLoopBody ast.[o + 1] ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
-        elif k = NK_CHECK then
+        | NK_CHECK | NK_BINOP ->
             anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
-        elif k = NK_WHILE then
+        | NK_WHILE ->
             anScanLoopBody ast.[o + 1] ast ex phgNodes flags (depth + 1)
             anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             anScanLoopBody ast.[o + 5] ast ex phgNodes flags (depth + 1)
-        elif k = NK_BINOP then
+        | NK_UNARY ->
             anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
-            anScanLoopBody ast.[o + 3] ast ex phgNodes flags (depth + 1)
-        elif k = NK_UNARY then
-            anScanLoopBody ast.[o + 2] ast ex phgNodes flags (depth + 1)
+        | _ -> ()
 
 /// Vectorized 4-wide PHG MatchDispatch & Loop-Vectorization saturation pass.
 let runDispatchPlanAnalysis (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) : unit =
