@@ -522,7 +522,9 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 let rhs = parseRec 0 (cCol + 1) 0 src tok ast ex stk st
                 allocAst ast st NK_PROVE_LET finalName tyNode rhs kwTok 0
             else
-                let pred = parseRec 2 (cCol + 1) 1 src tok ast ex stk st
+                let pred =
+                    if curKind tok st = TK_FOR then parseRec 1 (cCol + 1) 0 src tok ast ex stk st
+                    else parseRec 2 (cCol + 1) 1 src tok ast ex stk st
                 let nk =
                     if k = TK_REQUIRE then NK_REQUIRE
                     elif k = TK_PROVE then NK_PROVE
@@ -547,9 +549,13 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 else
                     retPatTok <- advance tok st
                 let _ = expect tok st TK_RARROW
-                pred <- parseRec 2 (cCol + 1) 1 src tok ast ex stk st
+                pred <-
+                    if curKind tok st = TK_FOR then parseRec 1 (cCol + 1) 0 src tok ast ex stk st
+                    else parseRec 2 (cCol + 1) 1 src tok ast ex stk st
             else
-                pred <- parseRec 2 (cCol + 1) 1 src tok ast ex stk st
+                pred <-
+                    if curKind tok st = TK_FOR then parseRec 1 (cCol + 1) 0 src tok ast ex stk st
+                    else parseRec 2 (cCol + 1) 1 src tok ast ex stk st
             allocAst ast st NK_ENSURE kwTok pred retPatTok 0 0
         elif k = TK_CHECK then
             let cCol = curCol tok st
@@ -574,7 +580,9 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                     let _ = advance tok st
                     hiExpr <- parseRec 2 (fCol + 1) 1 src tok ast ex stk st
                 let _ = expect tok st TK_RARROW
-                let predExpr = parseRec 2 (fCol + 1) 1 src tok ast ex stk st
+                let predExpr =
+                    if curKind tok st = TK_FOR then parseRec 1 (fCol + 1) 0 src tok ast ex stk st
+                    else parseRec 2 (fCol + 1) 1 src tok ast ex stk st
                 allocAst ast st NK_FORALL finalVar domExpr hiExpr predExpr 0
             else
                 let _ = expect tok st TK_EQ
