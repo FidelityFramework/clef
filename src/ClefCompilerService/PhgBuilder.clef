@@ -414,6 +414,21 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
             let _ = phgAddObligation phgHdr phgObs nid OB_DIV_NONZERO obSt lo hi 0
             ()
 
+        // Bitwise shift obligation (`BitwiseShiftBounds`: 0 <= shift < 64)
+        if k = NK_BINOP && (ast.[ao + 1] = TK_SHL || ast.[ao + 1] = TK_SHR) then
+            let rhsN = ast.[ao + 3]
+            let mutable obSt = OB_ST_PENDING
+            let mutable lo = 1
+            let mutable hi = 0
+            if rhsN >= 0 && rhsN < astCnt && ast.[rhsN * 8] = NK_INT then
+                let rv = parseIntVal src tok ast.[rhsN * 8 + 1]
+                lo <- rv
+                hi <- rv
+                if rv >= 0 && rv < 64 then obSt <- OB_ST_STATIC
+                else obSt <- OB_ST_VIOLATED
+            let _ = phgAddObligation phgHdr phgObs nid OB_BITWISE_BOUNDS obSt lo hi 0
+            ()
+
         // Array indexing obligation (`ArrayIndexBounds`)
         if k = NK_INDEX || k = NK_ASSIGN_IDX then
             let idxN = ast.[ao + 2]

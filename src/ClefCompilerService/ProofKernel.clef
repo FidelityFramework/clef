@@ -3037,6 +3037,7 @@ prove rocq_sem_congruence_closure_and_ctor_laws (x: int) (y: int) =
     ensure (x = y && EGK_VAR <> EGK_CTOR && (1 * 1 = (-1) * (-1)) && (1 <> -1))
 
 let egReset (eg: int array) : unit =
+    require (eg.Length >= 8192)
     eg.[EG_CNT] <- 0
     eg.[EG_TRAIL_TOP] <- 0
     eg.[EG_CONTRADICTION] <- 0
@@ -3049,14 +3050,16 @@ let egReset (eg: int array) : unit =
     eg.[EG_DIRTY_BITS + 3] <- 0
 
 let egTrailWrite (eg: int array) (slot: int) (newVal: int) : unit =
-    let oldVal = eg.[slot]
-    if oldVal <> newVal then
-        let top = eg.[EG_TRAIL_TOP]
-        if top < EG_TRAIL_CAP then
-            eg.[EG_TRAIL_BASE + top * 2] <- slot
-            eg.[EG_TRAIL_BASE + top * 2 + 1] <- oldVal
-            eg.[EG_TRAIL_TOP] <- top + 1
-        eg.[slot] <- newVal
+    require (eg.Length >= 8192)
+    if slot >= 0 && slot < 8192 then
+        let oldVal = eg.[slot]
+        if oldVal <> newVal then
+            let top = eg.[EG_TRAIL_TOP]
+            if top >= 0 && top < EG_TRAIL_CAP then
+                eg.[EG_TRAIL_BASE + top * 2] <- slot
+                eg.[EG_TRAIL_BASE + top * 2 + 1] <- oldVal
+                eg.[EG_TRAIL_TOP] <- top + 1
+            eg.[slot] <- newVal
 
 let egMark (eg: int array) (markOut: int array) : unit =
     markOut.[0] <- eg.[EG_CNT]
@@ -3083,6 +3086,7 @@ let egRollback (eg: int array) (mark: int array) : unit =
     eg.[EG_DIRTY_BITS + 3] <- 0
 
 let egFind (eg: int array) (id: int) : int =
+    require (eg.Length >= 8192)
     if id < 0 || id >= eg.[EG_CNT] then id
     else
         let mutable cur = id
@@ -3095,14 +3099,17 @@ let egFind (eg: int array) (id: int) : int =
         cur
 
 let egGetCtorTag (eg: int array) (id: int) : int =
+    require (eg.Length >= 8192)
     if id < 0 || id >= eg.[EG_CNT] then -1
     else eg.[EG_CTOR_TAG_BASE + egFind eg id]
 
 let egGetCtorNode (eg: int array) (id: int) : int =
+    require (eg.Length >= 8192)
     if id < 0 || id >= eg.[EG_CNT] then -1
     else eg.[EG_CTOR_NODE_BASE + egFind eg id]
 
 let egGetBoolVal (eg: int array) (id: int) : int =
+    require (eg.Length >= 8192)
     if id < 0 || id >= eg.[EG_CNT] then -1
     else eg.[EG_BOOL_VAL_BASE + egFind eg id]
 
@@ -3141,6 +3148,7 @@ let egNodeHash (kind: int) (symV: int) (arity: int) (c0: int) (c1: int) (c2: int
 
 /// Vectorized 4-wide SIMD hash-consing lookup across `EG_HASH_BASE.[0..cnt-1]`.
 let egLookupRaw (eg: int array) (kind: int) (symV: int) (arity: int) (c0: int) (c1: int) (c2: int) (c3: int) (h: int) : int =
+    require (eg.Length >= 8192)
     let cnt = eg.[EG_CNT]
     let comm2 = arity = 2 && egIsCommBinop kind symV
     let mutable found = -1
@@ -3168,6 +3176,7 @@ let egLookupRaw (eg: int array) (kind: int) (symV: int) (arity: int) (c0: int) (
     found
 
 let egInternRaw (eg: int array) (kind: int) (symV: int) (arity: int) (a0: int) (a1: int) (a2: int) (a3: int) (astN: int) : int =
+    require (eg.Length >= 8192)
     let rawC0 = if arity >= 1 then egFind eg a0 else -1
     let rawC1 = if arity >= 2 then egFind eg a1 else -1
     let swapC = arity = 2 && egIsCommBinop kind symV && rawC0 > rawC1
@@ -3205,10 +3214,12 @@ let egInternRaw (eg: int array) (kind: int) (symV: int) (arity: int) (a0: int) (
             cnt
 
 let egLookupVar (eg: int array) (vh: int) : int =
+    require (eg.Length >= 8192)
     let h = egNodeHash EGK_VAR vh 0 (-1) (-1) (-1) (-1)
     egLookupRaw eg EGK_VAR vh 0 (-1) (-1) (-1) (-1) h
 
 let egFreshSkolem (eg: int array) : int =
+    require (eg.Length >= 8192)
     let seq = eg.[EG_SKOLEM_SEQ]
     eg.[EG_SKOLEM_SEQ] <- seq + 1
     let sh = (1397444428 ^^^ (seq * 16777619))
@@ -3217,6 +3228,7 @@ let egFreshSkolem (eg: int array) : int =
 /// Trail-logged union-by-rank with constructor disjointness/injectivity & bool/int contradiction detection.
 /// Injectivity & disjointness apply STRICTLY to `EGK_CTOR` (DU constructors), NEVER to `EGK_APP`!
 let egUnionCore (eg: int array) (a: int) (b: int) : unit =
+    require (eg.Length >= 8192)
     if a >= 0 && b >= 0 && a < eg.[EG_CNT] && b < eg.[EG_CNT] then
         let ra = egFind eg a
         let rb = egFind eg b
@@ -3268,6 +3280,7 @@ let egUnionCore (eg: int array) (a: int) (b: int) : unit =
 
 /// Amortized congruence closure rebuilding using `Bits.ctz` dirty-bitset + 4-wide `Simd.matchEq4` probing.
 let egRebuild (eg: int array) : unit =
+    require (eg.Length >= 8192)
     let mutable rounds = 0
     let mutable progress = true
     while progress && rounds < 24 do
@@ -3330,6 +3343,7 @@ let egRebuild (eg: int array) : unit =
         rounds <- rounds + 1
 
 let egUnion (eg: int array) (a: int) (b: int) : unit =
+    require (eg.Length >= 8192)
     if a >= 0 && b >= 0 && egFind eg a <> egFind eg b then
         egUnionCore eg a b
         egRebuild eg
@@ -3440,6 +3454,7 @@ let egPatCtorTag (patN: int) (src: int array) (tok: int array) (ast: int array) 
 /// Intern an AST expression into the SoA e-graph with capture-avoiding e-node substitutions and
 /// fuel-bounded acyclic symbolic ADT beta-reduction.
 let rec egInternExpr (nid: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subH: int array) (subEg: int array) (subCnt: int) (fuel: int) (depth: int) : int =
+    require (eg.Length >= 8192)
     if nid < 0 || depth > 24 then -1
     else
         let o = nid * 8
@@ -3801,6 +3816,7 @@ let rec egInternExpr (nid: int) (eg: int array) (src: int array) (tok: int array
 
 /// Linear combination over canonical e-class roots: resolves `1 + (len t + len ys) = (1 + len t) + len ys`, etc.
 let rec egAccumLinear (nodeId: int) (scale: int) (eg: int array) (vRoot: int array) (vCoeff: int array) (meta: int array) (depth: int) : unit =
+    require (eg.Length >= 8192)
     if meta.[0] = 0 || nodeId < 0 || depth > 16 then
         meta.[0] <- 0
     else
@@ -3852,6 +3868,7 @@ let rec egAccumLinear (nodeId: int) (scale: int) (eg: int array) (vRoot: int arr
                     meta.[0] <- 0
 
 let egCheckLinearEq (eg: int array) (n1: int) (n2: int) : bool =
+    require (eg.Length >= 8192)
     let vRoot : int array = Array.zeroCreate PK_MAX_TERMS
     let vCoeff : int array = Array.zeroCreate PK_MAX_TERMS
     let meta : int array = Array.zeroCreate 4
@@ -3872,6 +3889,7 @@ let egCheckLinearEq (eg: int array) (n1: int) (n2: int) : bool =
 /// Nelson-Oppen T2<->T3 equality check across e-graph congruence, linear sums over e-classes,
 /// constructor congruence, and `tnum`/bit-slice symbolic recovery!
 let rec egCheckEqual (n1: int) (n2: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (fEnv: int array) (fCnt: int) (defCnt: int) (depth: int) : int =
+    require (eg.Length >= 8192)
     if eg.[EG_CONTRADICTION] <> 0 then PK_PROVED
     elif n1 < 0 || n2 < 0 || depth > 8 then PK_UNSETTLED
     else
@@ -3935,6 +3953,7 @@ let rec egCheckEqual (n1: int) (n2: int) (eg: int array) (src: int array) (tok: 
 
 /// Assume a boolean AST predicate in the e-graph (with Sole Non-False Arm Inversion on `NK_MATCH`!).
 let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (subH: int array) (subEg: int array) (subCnt: int) (fuel: int) (depth: int) : unit =
+    require (eg.Length >= 8192)
     if nid < 0 || depth > 20 || eg.[EG_CONTRADICTION] <> 0 then ()
     else
         let o = nid * 8
@@ -4130,6 +4149,7 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: int array) (src: int arra
 
 /// Re-evaluate active boolean `CK_USER` hypotheses (`validDeriv d1 e v1`, etc.) whenever a new constructor is learned!
 let egPropagateBoolHyps (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    require (eg.Length >= 8192)
     let mutable pass = 0
     while pass < 3 && eg.[EG_CONTRADICTION] = 0 do
         let snapCnt = eg.[EG_HYP_CNT]
@@ -4168,6 +4188,7 @@ let egPropagateBoolHyps (eg: int array) (src: int array) (tok: int array) (ast: 
 
 /// Intern a `match` arm pattern `patN` and assert `scrut == pat` in the e-graph, then propagate active boolean hypotheses!
 let rec egInternPat (patN: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    require (eg.Length >= 8192)
     if patN < 0 || depth > 8 then -1
     else
         let po = patN * 8
@@ -4204,6 +4225,7 @@ let rec egInternPat (patN: int) (eg: int array) (src: int array) (tok: int array
         else -1
 
 let egAssertMatchPat (scrutN: int) (patN: int) (eg: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    require (eg.Length >= 8192)
     let eArr : int array = Array.zeroCreate 1
     let sId = egInternExpr scrutN eg src tok ast ex sym st eArr eArr 0 4 0
     let pId = egInternPat patN eg src tok ast ex sym st 0
