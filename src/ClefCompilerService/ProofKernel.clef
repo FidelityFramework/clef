@@ -3438,36 +3438,29 @@ let rec pkIsPureExpr (nid: int) (ast: int array) (ex: int array) (sym: int array
     if nid < 0 || depth > 24 then true
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_INT || k = NK_BOOL || k = NK_UNIT || k = NK_STR || k = NK_VAR then true
-        elif k = NK_ASSIGN_VAR || k = NK_ASSIGN_IDX || k = NK_ASSIGN_FIELD || k = NK_WHILE || k = NK_FOR then false
-        elif k = NK_UNARY || k = NK_LENGTH || k = NK_FIELD then
-            pkIsPureExpr ast.[o + 1] ast ex sym (depth + 1) && (if k = NK_UNARY then pkIsPureExpr ast.[o + 2] ast ex sym (depth + 1) else true)
-        elif k = NK_BINOP || k = NK_INDEX then
+        match ast.[o] with
+        | NK_INT | NK_BOOL | NK_UNIT | NK_STR | NK_VAR -> true
+        | NK_ASSIGN_VAR | NK_ASSIGN_IDX | NK_ASSIGN_FIELD | NK_WHILE | NK_FOR -> false
+        | NK_UNARY ->
+            pkIsPureExpr ast.[o + 1] ast ex sym (depth + 1) && pkIsPureExpr ast.[o + 2] ast ex sym (depth + 1)
+        | NK_LENGTH | NK_FIELD ->
+            pkIsPureExpr ast.[o + 1] ast ex sym (depth + 1)
+        | NK_BINOP | NK_INDEX ->
             pkIsPureExpr ast.[o + 2] ast ex sym (depth + 1) && pkIsPureExpr ast.[o + 3] ast ex sym (depth + 1)
-        elif k = NK_IF then
+        | NK_IF ->
             pkIsPureExpr ast.[o + 1] ast ex sym (depth + 1) && pkIsPureExpr ast.[o + 2] ast ex sym (depth + 1) && pkIsPureExpr ast.[o + 3] ast ex sym (depth + 1)
-        elif k = NK_TUPLE then
-            let tStart = ast.[o + 1]
-            let tCnt = ast.[o + 2]
+        | NK_TUPLE | NK_BLOCK ->
+            let sStart = ast.[o + 1]
+            let sCnt = ast.[o + 2]
             let mutable ok = true
             let mutable i = 0
-            while i < tCnt && ok do
-                if not (pkIsPureExpr ex.[tStart + i] ast ex sym (depth + 1)) then ok <- false
+            while i < sCnt && ok do
+                if not (pkIsPureExpr ex.[sStart + i] ast ex sym (depth + 1)) then ok <- false
                 i <- i + 1
             ok
-        elif k = NK_BLOCK then
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
-            let mutable ok = true
-            let mutable i = 0
-            while i < bCnt && ok do
-                if not (pkIsPureExpr ex.[bStart + i] ast ex sym (depth + 1)) then ok <- false
-                i <- i + 1
-            ok
-        elif k = NK_LET then
+        | NK_LET ->
             ast.[o + 2] = 0 && pkIsPureExpr ast.[o + 4] ast ex sym (depth + 1)
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             if not (pkIsPureExpr ast.[o + 1] ast ex sym (depth + 1)) then false
             else
                 let aStart = ast.[o + 2]
@@ -3479,9 +3472,12 @@ let rec pkIsPureExpr (nid: int) (ast: int array) (ex: int array) (sym: int array
                     if not (pkIsPureExpr ast.[armN * 8 + 3] ast ex sym (depth + 1)) then ok <- false
                     i <- i + 1
                 ok
-        elif k = NK_CALL then
+        | NK_CALL ->
             let ck = ast.[o + 4]
-            let impure = (ck = CK_ARR_BLIT || ck = CK_CON_WRITELN || ck = CK_CON_WRITE || ck = CK_CON_EWRITELN || ck = CK_CON_EWRITE || ck = CK_FN_INDIRECT)
+            let impure =
+                match ck with
+                | CK_ARR_BLIT | CK_CON_WRITELN | CK_CON_WRITE | CK_CON_EWRITELN | CK_CON_EWRITE | CK_FN_INDIRECT -> true
+                | _ -> false
             if impure then false
             elif ck = CK_USER && (sym.[SYM_FN_BASE + ast.[o + 5] * 8 + 6] &&& 1) <> 0 then false
             else
@@ -3493,7 +3489,7 @@ let rec pkIsPureExpr (nid: int) (ast: int array) (ex: int array) (sym: int array
                     if not (pkIsPureExpr ex.[aStart + i] ast ex sym (depth + 1)) then ok <- false
                     i <- i + 1
                 ok
-        else true
+        | _ -> true
 
 /// Resolve the globally unique constructor tag (`dci >= 0` for DU, `10000..10003` for Option/Result) of a pattern node.
 let egPatCtorTag (patN: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =

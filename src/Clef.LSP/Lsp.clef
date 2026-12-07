@@ -287,26 +287,22 @@ let rec lspAstTokenRec (ast: int array) (aid: int) (depth: int) : int =
     if aid < 0 || depth > 8 then -1
     else
         let o = aid * 8
-        let k = ast.[o]
-        if k = NK_DECL_FN || k = NK_DECL_LIT || k = NK_DECL_REC || k = NK_DECL_DU || k = NK_DECL_ENUM || k = NK_DECL_MOD || k = NK_DECL_REQUIRE || k = NK_DECL_PROVE then
+        match ast.[o] with
+        | NK_DECL_FN | NK_DECL_LIT | NK_DECL_REC | NK_DECL_DU | NK_DECL_ENUM | NK_DECL_MOD | NK_DECL_REQUIRE | NK_DECL_PROVE | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_CHECK | NK_INVARIANT | NK_DECREASES | NK_VAR | NK_INT | NK_STR | NK_LET | NK_ASSIGN_VAR | NK_FORALL | NK_PROVE_LET ->
             ast.[o + 1]
-        elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
-            ast.[o + 1]
-        elif k = NK_VAR || k = NK_INT || k = NK_STR || k = NK_LET || k = NK_ASSIGN_VAR || k = NK_FORALL || k = NK_PROVE_LET then
-            ast.[o + 1]
-        elif k = NK_FIELD then
+        | NK_FIELD ->
             ast.[o + 2]
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             if ast.[o + 4] > 0 then ast.[o + 4] else -1
-        elif k = NK_WHILE || k = NK_PAT_OR then
+        | NK_WHILE | NK_PAT_OR ->
             if ast.[o + 3] > 0 then ast.[o + 3] else -1
-        elif k = NK_FOR then
+        | NK_FOR ->
             if ast.[o + 7] > 0 then ast.[o + 7] else ast.[o + 1]
-        elif (k = NK_BINOP || k = NK_UNARY) && ast.[o + 2] >= 0 then
-            lspAstTokenRec ast ast.[o + 2] (depth + 1)
-        elif (k = NK_INDEX || k = NK_ASSIGN_IDX || k = NK_CALL) && ast.[o + 1] >= 0 then
-            lspAstTokenRec ast ast.[o + 1] (depth + 1)
-        else -1
+        | NK_BINOP | NK_UNARY ->
+            if ast.[o + 2] >= 0 then lspAstTokenRec ast ast.[o + 2] (depth + 1) else -1
+        | NK_INDEX | NK_ASSIGN_IDX | NK_CALL ->
+            if ast.[o + 1] >= 0 then lspAstTokenRec ast ast.[o + 1] (depth + 1) else -1
+        | _ -> -1
 
 let lspAstToken (ast: int array) (aid: int) : int =
     lspAstTokenRec ast aid 0
@@ -316,39 +312,47 @@ let lspAstOff (tok: int array) (ast: int array) (aid: int) : int =
     if tIdx >= 0 then tokStart tok tIdx else -1
 
 let lspObKindName (k: int) : string =
-    if k = OB_DIV_NONZERO then "DivisorNonZero"
-    elif k = OB_ARR_BOUNDS then "ArrayIndexBounds"
-    elif k = OB_RANGE_BOUNDS then "RangeBounds"
-    elif k = OB_MATCH_EXHAUSTIVE then "MatchExhaustive"
-    elif k = OB_REGION_LIFETIME then "RegionLifetime"
-    elif k = OB_BITWISE_BOUNDS then "BitwiseBounds"
-    elif k = OB_REAL_RANGE then "RealRangeBounds"
-    elif k = OB_CONTRACT_CHECK then "ContractCheck"
-    else "Obligation"
+    match k with
+    | OB_DIV_NONZERO -> "DivisorNonZero"
+    | OB_ARR_BOUNDS -> "ArrayIndexBounds"
+    | OB_RANGE_BOUNDS -> "RangeBounds"
+    | OB_MATCH_EXHAUSTIVE -> "MatchExhaustive"
+    | OB_REGION_LIFETIME -> "RegionLifetime"
+    | OB_BITWISE_BOUNDS -> "BitwiseBounds"
+    | OB_REAL_RANGE -> "RealRangeBounds"
+    | OB_CONTRACT_CHECK -> "ContractCheck"
+    | _ -> "Obligation"
 
 let lspObStatusName (st: int) : string =
-    if st = OB_ST_STATIC then "static"
-    elif st = OB_ST_SOLVER then "solver"
-    elif st = OB_ST_VIOLATED then "violated"
-    else "pending"
+    match st with
+    | OB_ST_STATIC -> "static"
+    | OB_ST_SOLVER -> "solver"
+    | OB_ST_VIOLATED -> "violated"
+    | _ -> "pending"
 
 let lspGutterKind (k: int) (status: int) : string =
     if k = OB_REGION_LIFETIME then "region"
-    elif status = OB_ST_STATIC then "proved"
-    elif status = OB_ST_SOLVER then "solver"
-    elif status = OB_ST_VIOLATED then "violated"
-    else "pending"
+    else
+        match status with
+        | OB_ST_STATIC -> "proved"
+        | OB_ST_SOLVER -> "solver"
+        | OB_ST_VIOLATED -> "violated"
+        | _ -> "pending"
 
 let lspInlineHintText (k: int) (status: int) : string =
     if k = OB_REGION_LIFETIME then "arena"
-    elif status = OB_ST_STATIC then "proved (elided)"
-    elif status = OB_ST_SOLVER then "solver (elided)"
-    elif status = OB_ST_VIOLATED then "VIOLATED"
-    elif k = OB_ARR_BOUNDS then "bounds?"
-    elif k = OB_DIV_NONZERO then "div!=0?"
-    elif k = OB_RANGE_BOUNDS then "range?"
-    elif k = OB_CONTRACT_CHECK then "check"
-    else "pending"
+    else
+        match status with
+        | OB_ST_STATIC -> "proved (elided)"
+        | OB_ST_SOLVER -> "solver (elided)"
+        | OB_ST_VIOLATED -> "VIOLATED"
+        | _ ->
+            match k with
+            | OB_ARR_BOUNDS -> "bounds?"
+            | OB_DIV_NONZERO -> "div!=0?"
+            | OB_RANGE_BOUNDS -> "range?"
+            | OB_CONTRACT_CHECK -> "check"
+            | _ -> "pending"
 
 // --- Localized Rocq Proof: Phg.EditorRevision (Single-Authority 6-State Proof Verdict Classification) ---
 

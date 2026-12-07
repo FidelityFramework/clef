@@ -1553,26 +1553,25 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
     else
         budget.[0] <- budget.[0] - 1
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_ASSIGN_VAR || k = NK_ASSIGN_FIELD || k = NK_ASSIGN_IDX || k = NK_WHILE || k = NK_FOR then
-            true
-        elif k = NK_LET then
+        match ast.[o] with
+        | NK_ASSIGN_VAR | NK_ASSIGN_FIELD | NK_ASSIGN_IDX | NK_WHILE | NK_FOR -> true
+        | NK_LET ->
             ast.[o + 2] <> 0 || tcExprIsImpure ast.[o + 4] rootFi src tok ast ex sym st (depth + 1) budget
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             tcExprIsImpure ast.[o + 2] rootFi src tok ast ex sym st (depth + 1) budget ||
             tcExprIsImpure ast.[o + 3] rootFi src tok ast ex sym st (depth + 1) budget
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             tcExprIsImpure ast.[o + 2] rootFi src tok ast ex sym st (depth + 1) budget
-        elif k = NK_LENGTH || k = NK_FIELD then
+        | NK_LENGTH | NK_FIELD ->
             tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget
-        elif k = NK_INDEX then
+        | NK_INDEX ->
             tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget ||
             tcExprIsImpure ast.[o + 2] rootFi src tok ast ex sym st (depth + 1) budget
-        elif k = NK_IF then
+        | NK_IF ->
             tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget ||
             tcExprIsImpure ast.[o + 2] rootFi src tok ast ex sym st (depth + 1) budget ||
             tcExprIsImpure ast.[o + 3] rootFi src tok ast ex sym st (depth + 1) budget
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let mutable i = 0
@@ -1582,7 +1581,7 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
                     bad <- true
                 i <- i + 1
             bad
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             if tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget then true
             else
                 let aStart = ast.[o + 2]
@@ -1596,7 +1595,7 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
                         bad <- true
                     i <- i + 1
                 bad
-        elif k = NK_TUPLE || k = NK_ARR_LIT then
+        | NK_TUPLE | NK_ARR_LIT ->
             let eStart = ast.[o + 1]
             let eCnt = ast.[o + 2]
             let mutable i = 0
@@ -1606,9 +1605,9 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
                     bad <- true
                 i <- i + 1
             bad
-        elif k = NK_ENUM_CAST then
+        | NK_ENUM_CAST ->
             tcExprIsImpure ast.[o + 3] rootFi src tok ast ex sym st (depth + 1) budget
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             if tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget then true
             else
                 let fStart = ast.[o + 2]
@@ -1620,14 +1619,18 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
                         bad <- true
                     i <- i + 1
                 bad
-        elif k = NK_CALL then
+        | NK_CALL ->
             let ck = ast.[o + 4]
             let isRes = tcCallIsResolved nid ast
             let calleeN = ast.[o + 1]
             let argStart = ast.[o + 2]
             let argCnt = ast.[o + 3]
+            let isImpureCk =
+                match ck with
+                | CK_ARR_BLIT | CK_CON_WRITELN | CK_CON_WRITE | CK_CON_EWRITELN | CK_CON_EWRITE | CK_FN_INDIRECT -> true
+                | _ -> false
             let mutable bad = false
-            if isRes && (ck = CK_ARR_BLIT || ck = CK_CON_WRITELN || ck = CK_CON_WRITE || ck = CK_CON_EWRITELN || ck = CK_CON_EWRITE || ck = CK_FN_INDIRECT) then
+            if isRes && isImpureCk then
                 bad <- true
             elif calleeN >= 0 then
                 let calK = ast.[calleeN * 8]
@@ -1667,7 +1670,7 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
                     bad <- true
                 ai <- ai + 1
             bad
-        else false
+        | _ -> false
 
 let tcFnIsImpure (fi: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : bool =
     if fi < 0 || fi >= st.[ST_FN_CNT] then false
@@ -4617,100 +4620,102 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
         di2 <- di2 + 1
 
 let rec formatTypeToBuf (ty: int) (src: int array) (sym: int array) (buf: int array) (pos: int array) : unit =
-    if ty = TY_INT then bufEmitStr buf pos "int"
-    elif ty = TY_BOOL then bufEmitStr buf pos "bool"
-    elif ty = TY_UNIT then bufEmitStr buf pos "unit"
-    elif ty = TY_CHAR then bufEmitStr buf pos "char"
-    elif ty = TY_STR then bufEmitStr buf pos "string"
-    elif ty = TY_INT_ARR then bufEmitStr buf pos "int array"
-    elif ty = TY_STR_ARR then bufEmitStr buf pos "string array"
-    elif ty = TY_JSVALUE then bufEmitStr buf pos "JsValue"
-    elif ty >= TY_JSREF_BASE && ty <= TY_JSREF_MAX then
-        bufEmitStr buf pos "JsRef<"
-        formatTypeToBuf sym.[SYM_JSREF_BASE + (ty - TY_JSREF_BASE)] src sym buf pos
-        bufEmitStr buf pos ">"
-    elif ty >= TY_ARR_BASE && ty <= TY_ARR_MAX then
-        formatTypeToBuf sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)] src sym buf pos
-        bufEmitStr buf pos " array"
-    elif ty >= TY_REC_BASE && ty < TY_DU_BASE then
-        let cid = ty - TY_REC_BASE
-        let ro = SYM_REC_BASE + cid * 6
-        bufEmitSlice buf pos src sym.[ro] sym.[ro + 1]
-        let mCnt = sym.[SYM_MONO_TYPE_CNT]
-        let mutable mi = 0
-        let mutable foundM = -1
-        while mi < mCnt && foundM < 0 do
-            let mo = SYM_MONO_TYPE_META_BASE + mi * 6
-            if (sym.[mo] >>> 16) = 0 && sym.[mo + 5] = cid then foundM <- mi
-            mi <- mi + 1
-        if foundM >= 0 then
-            let mo = SYM_MONO_TYPE_META_BASE + foundM * 6
-            let ac = sym.[mo + 1]
-            bufEmitStr buf pos "<"
-            let mutable ai = 0
-            while ai < ac && ai < 3 do
-                if ai > 0 then bufEmitStr buf pos ", "
-                formatTypeToBuf sym.[mo + 2 + ai] src sym buf pos
-                ai <- ai + 1
+    match ty with
+    | TY_INT -> bufEmitStr buf pos "int"
+    | TY_BOOL -> bufEmitStr buf pos "bool"
+    | TY_UNIT -> bufEmitStr buf pos "unit"
+    | TY_CHAR -> bufEmitStr buf pos "char"
+    | TY_STR -> bufEmitStr buf pos "string"
+    | TY_INT_ARR -> bufEmitStr buf pos "int array"
+    | TY_STR_ARR -> bufEmitStr buf pos "string array"
+    | TY_JSVALUE -> bufEmitStr buf pos "JsValue"
+    | _ ->
+        if ty >= TY_JSREF_BASE && ty <= TY_JSREF_MAX then
+            bufEmitStr buf pos "JsRef<"
+            formatTypeToBuf sym.[SYM_JSREF_BASE + (ty - TY_JSREF_BASE)] src sym buf pos
             bufEmitStr buf pos ">"
-    elif ty >= TY_DU_BASE && ty < TY_TUP_BASE then
-        let cid = ty - TY_DU_BASE
-        let doo = SYM_DU_BASE + cid * 6
-        bufEmitSlice buf pos src sym.[doo] sym.[doo + 1]
-        let mCnt = sym.[SYM_MONO_TYPE_CNT]
-        let mutable mi = 0
-        let mutable foundM = -1
-        while mi < mCnt && foundM < 0 do
-            let mo = SYM_MONO_TYPE_META_BASE + mi * 6
-            if (sym.[mo] >>> 16) = 1 && sym.[mo + 5] = cid then foundM <- mi
-            mi <- mi + 1
-        if foundM >= 0 then
-            let mo = SYM_MONO_TYPE_META_BASE + foundM * 6
-            let ac = sym.[mo + 1]
-            bufEmitStr buf pos "<"
-            let mutable ai = 0
-            while ai < ac && ai < 3 do
-                if ai > 0 then bufEmitStr buf pos ", "
-                formatTypeToBuf sym.[mo + 2 + ai] src sym buf pos
-                ai <- ai + 1
-            bufEmitStr buf pos ">"
-    elif ty >= TY_TUP_BASE && ty < TY_OPT_BASE then
-        let toff = SYM_TUP_BASE + (ty - TY_TUP_BASE) * 8
-        let arity = sym.[toff]
-        let mutable i = 0
-        while i < arity do
-            if i > 0 then bufEmitStr buf pos " * "
-            formatTypeToBuf sym.[toff + 1 + i] src sym buf pos
-            i <- i + 1
-    elif ty >= TY_OPT_BASE && ty < TY_RES_BASE then
-        let et = sym.[SYM_OPT_BASE + (ty - TY_OPT_BASE)]
-        formatTypeToBuf et src sym buf pos
-        bufEmitStr buf pos " option"
-    elif ty >= TY_RES_BASE && ty < TY_FN_BASE then
-        let ro = SYM_RES_BASE + (ty - TY_RES_BASE) * 2
-        bufEmitStr buf pos "Result<"
-        formatTypeToBuf sym.[ro] src sym buf pos
-        bufEmitStr buf pos ", "
-        formatTypeToBuf sym.[ro + 1] src sym buf pos
-        bufEmitStr buf pos ">"
-    elif ty >= TY_FN_BASE && ty < TY_TVAR_BASE then
-        let so = SYM_FNSIG_BASE + (ty - TY_FN_BASE) * 8
-        let pCnt = sym.[so]
-        let retTy = sym.[so + 1]
-        if pCnt = 0 then
-            bufEmitStr buf pos "unit -> "
-            formatTypeToBuf retTy src sym buf pos
-        else
+        elif ty >= TY_ARR_BASE && ty <= TY_ARR_MAX then
+            formatTypeToBuf sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)] src sym buf pos
+            bufEmitStr buf pos " array"
+        elif ty >= TY_REC_BASE && ty < TY_DU_BASE then
+            let cid = ty - TY_REC_BASE
+            let ro = SYM_REC_BASE + cid * 6
+            bufEmitSlice buf pos src sym.[ro] sym.[ro + 1]
+            let mCnt = sym.[SYM_MONO_TYPE_CNT]
+            let mutable mi = 0
+            let mutable foundM = -1
+            while mi < mCnt && foundM < 0 do
+                let mo = SYM_MONO_TYPE_META_BASE + mi * 6
+                if (sym.[mo] >>> 16) = 0 && sym.[mo + 5] = cid then foundM <- mi
+                mi <- mi + 1
+            if foundM >= 0 then
+                let mo = SYM_MONO_TYPE_META_BASE + foundM * 6
+                let ac = sym.[mo + 1]
+                bufEmitStr buf pos "<"
+                let mutable ai = 0
+                while ai < ac && ai < 3 do
+                    if ai > 0 then bufEmitStr buf pos ", "
+                    formatTypeToBuf sym.[mo + 2 + ai] src sym buf pos
+                    ai <- ai + 1
+                bufEmitStr buf pos ">"
+        elif ty >= TY_DU_BASE && ty < TY_TUP_BASE then
+            let cid = ty - TY_DU_BASE
+            let doo = SYM_DU_BASE + cid * 6
+            bufEmitSlice buf pos src sym.[doo] sym.[doo + 1]
+            let mCnt = sym.[SYM_MONO_TYPE_CNT]
+            let mutable mi = 0
+            let mutable foundM = -1
+            while mi < mCnt && foundM < 0 do
+                let mo = SYM_MONO_TYPE_META_BASE + mi * 6
+                if (sym.[mo] >>> 16) = 1 && sym.[mo + 5] = cid then foundM <- mi
+                mi <- mi + 1
+            if foundM >= 0 then
+                let mo = SYM_MONO_TYPE_META_BASE + foundM * 6
+                let ac = sym.[mo + 1]
+                bufEmitStr buf pos "<"
+                let mutable ai = 0
+                while ai < ac && ai < 3 do
+                    if ai > 0 then bufEmitStr buf pos ", "
+                    formatTypeToBuf sym.[mo + 2 + ai] src sym buf pos
+                    ai <- ai + 1
+                bufEmitStr buf pos ">"
+        elif ty >= TY_TUP_BASE && ty < TY_OPT_BASE then
+            let toff = SYM_TUP_BASE + (ty - TY_TUP_BASE) * 8
+            let arity = sym.[toff]
             let mutable i = 0
-            while i < pCnt do
-                if i > 0 then bufEmitStr buf pos " -> "
-                let pt = if i < 4 then sym.[so + 3 + i] else TY_INT
-                formatTypeToBuf pt src sym buf pos
+            while i < arity do
+                if i > 0 then bufEmitStr buf pos " * "
+                formatTypeToBuf sym.[toff + 1 + i] src sym buf pos
                 i <- i + 1
-            bufEmitStr buf pos " -> "
-            formatTypeToBuf retTy src sym buf pos
-    elif ty >= TY_TVAR_BASE then
-        bufEmitStr buf pos "'T"
-    else
-        bufEmitStr buf pos "int"
+        elif ty >= TY_OPT_BASE && ty < TY_RES_BASE then
+            let et = sym.[SYM_OPT_BASE + (ty - TY_OPT_BASE)]
+            formatTypeToBuf et src sym buf pos
+            bufEmitStr buf pos " option"
+        elif ty >= TY_RES_BASE && ty < TY_FN_BASE then
+            let ro = SYM_RES_BASE + (ty - TY_RES_BASE) * 2
+            bufEmitStr buf pos "Result<"
+            formatTypeToBuf sym.[ro] src sym buf pos
+            bufEmitStr buf pos ", "
+            formatTypeToBuf sym.[ro + 1] src sym buf pos
+            bufEmitStr buf pos ">"
+        elif ty >= TY_FN_BASE && ty < TY_TVAR_BASE then
+            let so = SYM_FNSIG_BASE + (ty - TY_FN_BASE) * 8
+            let pCnt = sym.[so]
+            let retTy = sym.[so + 1]
+            if pCnt = 0 then
+                bufEmitStr buf pos "unit -> "
+                formatTypeToBuf retTy src sym buf pos
+            else
+                let mutable i = 0
+                while i < pCnt do
+                    if i > 0 then bufEmitStr buf pos " -> "
+                    let pt = if i < 4 then sym.[so + 3 + i] else TY_INT
+                    formatTypeToBuf pt src sym buf pos
+                    i <- i + 1
+                bufEmitStr buf pos " -> "
+                formatTypeToBuf retTy src sym buf pos
+        elif ty >= TY_TVAR_BASE then
+            bufEmitStr buf pos "'T"
+        else
+            bufEmitStr buf pos "int"
 

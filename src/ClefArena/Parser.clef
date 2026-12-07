@@ -32,13 +32,14 @@ let expect (tok: int array) (st: int array) (k: int) : int =
         p
 
 let opPrec (k: int) : int =
-    if k = TK_OR then 2
-    elif k = TK_AND then 3
-    elif k = TK_EQ || k = TK_NEQ || k = TK_LT || k = TK_LE || k = TK_GT || k = TK_GE || k = TK_BAND || k = TK_BOR || k = TK_SHL || k = TK_SHR || k = TK_PIPE then 4
-    elif k = TK_BXOR then 5
-    elif k = TK_PLUS || k = TK_MINUS then 7
-    elif k = TK_STAR || k = TK_SLASH || k = TK_MOD then 8
-    else 0
+    match k with
+    | TK_OR -> 2
+    | TK_AND -> 3
+    | TK_EQ | TK_NEQ | TK_LT | TK_LE | TK_GT | TK_GE | TK_BAND | TK_BOR | TK_SHL | TK_SHR | TK_PIPE -> 4
+    | TK_BXOR -> 5
+    | TK_PLUS | TK_MINUS -> 7
+    | TK_STAR | TK_SLASH | TK_MOD -> 8
+    | _ -> 0
 
 // Rocq: Arena.ClefArenaPlan.tok_prec_level_in_bounds [DIRECT]
 prove (for prec in 0 .. 10 -> prec >= 0 && prec <= 10 && prec <= 11)
@@ -68,7 +69,14 @@ prove rocq_ar_pop_deeper_preserves (col: int) (d0: int) (d1: int) (d2: int) =
         prove (col >= d2 && d1 <= d2 && d0 <= d1 && 3 + 0 = 3)
 
 let canStartAtom (k: int) : bool =
-    k = TK_IDENT || k = TK_INT || k = TK_FLOAT || k = TK_STR || k = TK_CHAR || k = TK_TRUE || k = TK_FALSE || k = TK_LPAREN || k = TK_LBRACE || k = TK_LBARR
+    match k with
+    | TK_IDENT | TK_INT | TK_FLOAT | TK_STR | TK_CHAR | TK_TRUE | TK_FALSE | TK_LPAREN | TK_LBRACE | TK_LBARR -> true
+    | _ -> false
+
+let isBlockTermTok (k: int) : bool =
+    match k with
+    | TK_EOF | TK_RPAREN | TK_RBRACK | TK_RBRACE | TK_RBARR | TK_ELSE | TK_ELIF | TK_THEN | TK_DO | TK_TO | TK_DOWNTO | TK_BAR | TK_END | TK_WITH -> true
+    | _ -> false
 
 // Type expression parser returning a Type AST node:
 // mode = 0 : function arrow type `T1 -> T2 -> R`
@@ -275,7 +283,9 @@ let parseType (src: int array) (tok: int array) (ast: int array) (ex: int array)
     parseTypeRec 0 src tok ast ex stk st
 
 let canStartPatAtom (k: int) : bool =
-    k = TK_IDENT || k = TK_INT || k = TK_CHAR || k = TK_TRUE || k = TK_FALSE || k = TK_STR || k = TK_LPAREN || k = TK_MINUS
+    match k with
+    | TK_IDENT | TK_INT | TK_CHAR | TK_TRUE | TK_FALSE | TK_STR | TK_LPAREN | TK_MINUS -> true
+    | _ -> false
 
 // Pattern parser:
 // mode = 0 : or-pattern `p1 | p2` (same-line `|`)
@@ -467,13 +477,12 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let k = curKind tok st
             if k = TK_SEMI then
                 let _ = advance tok st
-                let k2 = curKind tok st
-                if k2 = TK_EOF || k2 = TK_RPAREN || k2 = TK_RBRACK || k2 = TK_RBRACE || k2 = TK_RBARR || k2 = TK_ELSE || k2 = TK_ELIF || k2 = TK_THEN || k2 = TK_DO || k2 = TK_TO || k2 = TK_DOWNTO || k2 = TK_BAR || k2 = TK_END || k2 = TK_WITH then
+                if isBlockTermTok (curKind tok st) then
                     keepGoing <- false
             elif k = TK_IN && (ast.[stmtId * 8] = NK_LET || ast.[stmtId * 8] = NK_LET_TUP) then
                 let _ = advance tok st
                 keepGoing <- true
-            elif isMulti && curIsLineStart tok st && curCol tok st = blockCol && k <> TK_EOF && k <> TK_ELSE && k <> TK_ELIF && k <> TK_RPAREN && k <> TK_RBRACK && k <> TK_RBRACE && k <> TK_RBARR && k <> TK_THEN && k <> TK_DO && k <> TK_TO && k <> TK_DOWNTO && k <> TK_BAR && k <> TK_END && k <> TK_WITH then
+            elif isMulti && curIsLineStart tok st && curCol tok st = blockCol && not (isBlockTermTok k) then
                 keepGoing <- true
             else
                 keepGoing <- false

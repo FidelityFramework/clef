@@ -38,194 +38,200 @@ prove diag_parse_err_pack_roundtrip =
     ensure (for tk in 0 .. 83 -> (((DIAG_SYNTAX_EXPECT ||| (tk <<< 8)) &&& 255) = DIAG_SYNTAX_EXPECT) && (((DIAG_SYNTAX_EXPECT ||| (tk <<< 8)) >>> 8) = tk))
 
 let diagTokName (tk: int) : string =
-    if tk = TK_EOF then "end of file"
-    elif tk = TK_IDENT then "identifier"
-    elif tk = TK_INT then "integer literal"
-    elif tk = TK_STR then "string literal"
-    elif tk = TK_THEN then "'then'"
-    elif tk = TK_ELSE then "'else'"
-    elif tk = TK_DO then "'do'"
-    elif tk = TK_IN then "'in'"
-    elif tk = TK_OF then "'of'"
-    elif tk = TK_WITH then "'with'"
-    elif tk = TK_END then "'end'"
-    elif tk = TK_LPAREN then "'('"
-    elif tk = TK_RPAREN then "')'"
-    elif tk = TK_LBRACK then "'['"
-    elif tk = TK_RBRACK then "']'"
-    elif tk = TK_LATTR then "'[<'"
-    elif tk = TK_RATTR then "'>]'"
-    elif tk = TK_COLON then "':'"
-    elif tk = TK_SEMI then "';'"
-    elif tk = TK_COMMA then "','"
-    elif tk = TK_DOT then "'.'"
-    elif tk = TK_LBRACE then "'{'"
-    elif tk = TK_RBRACE then "'}'"
-    elif tk = TK_BAR then "'|'"
-    elif tk = TK_RARROW then "'->'"
-    elif tk = TK_LARROW then "'<-'"
-    elif tk = TK_EQ then "'='"
-    elif tk = TK_LBARR then "'[|'"
-    elif tk = TK_RBARR then "'|]'"
-    elif tk = TK_TO then "'to'"
-    else "token"
+    match tk with
+    | TK_EOF -> "end of file"
+    | TK_IDENT -> "identifier"
+    | TK_INT -> "integer literal"
+    | TK_STR -> "string literal"
+    | TK_THEN -> "'then'"
+    | TK_ELSE -> "'else'"
+    | TK_DO -> "'do'"
+    | TK_IN -> "'in'"
+    | TK_OF -> "'of'"
+    | TK_WITH -> "'with'"
+    | TK_END -> "'end'"
+    | TK_LPAREN -> "'('"
+    | TK_RPAREN -> "')'"
+    | TK_LBRACK -> "'['"
+    | TK_RBRACK -> "']'"
+    | TK_LATTR -> "'[<'"
+    | TK_RATTR -> "'>]'"
+    | TK_COLON -> "':'"
+    | TK_SEMI -> "';'"
+    | TK_COMMA -> "','"
+    | TK_DOT -> "'.'"
+    | TK_LBRACE -> "'{'"
+    | TK_RBRACE -> "'}'"
+    | TK_BAR -> "'|'"
+    | TK_RARROW -> "'->'"
+    | TK_LARROW -> "'<-'"
+    | TK_EQ -> "'='"
+    | TK_LBARR -> "'[|'"
+    | TK_RBARR -> "'|]'"
+    | TK_TO -> "'to'"
+    | _ -> "token"
 
 // -------------------------------------------------------------------------
 // 1. Canonical Diagnostic Code / Category / Message / Actionable Hint
 // -------------------------------------------------------------------------
 
 let diagCodeStr (diagId: int) (aux: int) : string =
-    if diagId >= 1 && diagId <= 6 then "CCS0010"
-    elif diagId = DIAG_UNDEF_TYPE || diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN
-         || diagId = DIAG_UNDEF_FIELD || diagId = DIAG_NOT_RECORD || diagId = DIAG_UNDEF_BUILTIN
-         || diagId = DIAG_BAD_LENGTH then "CCS0039"
-    elif diagId = DIAG_OBL_DIV0 || diagId = DIAG_OBL_BOUNDS || diagId = DIAG_OBL_SHIFT || diagId = DIAG_SMT_COUNTEREX then "CCS8350"
-    elif diagId = DIAG_SIG_CONFORM then "CCS8460"
-    elif diagId = DIAG_OPAQUE_TYPE then "CCS8461"
-    elif diagId = DIAG_CONTRACT_PURE then "CCS8484"
-    elif diagId = DIAG_CONTRACT_RUNTIME then "CCS8485"
-    elif diagId = DIAG_WIDTH_NAMED_TYPE then "CCS8706"
-    elif diagId = DIAG_UNIT_MISMATCH then "CCS8710"
-    elif diagId = DIAG_FOREIGN_OP then "CCS8091"
-    elif diagId = DIAG_FOREIGN_SUBSUMPTION then "CCS8092"
-    elif diagId = DIAG_ACCESS_IMMUT then "CCS8020"
-    elif diagId = DIAG_ACCESS_WIDEN then "CCS8021"
-    elif diagId = DIAG_ACCESS_WRITEONLY then "CCS8022"
-    elif diagId = DIAG_GRADE_ZERO then "CCS8090"
-    elif diagId = DIAG_LINEAR_LEAK then "CCS8470"
-    elif diagId = DIAG_FRAC_LEAK then "CCS8471"
-    elif diagId = DIAG_PROOF_REFUTED then "CCS8482"
-    elif diagId = DIAG_PROOF_UNSETTLED then "CCS8483"
-    elif diagId = DIAG_LEMMA_TOTAL then "CCS8486"
-    elif diagId = DIAG_DECREASES_WF then "CCS8487"
-    elif diagId = DIAG_CONTRACT_IMPURE then "CCS8480"
-    elif diagId = DIAG_CONTRACT_UNDEF then "CCS8481"
-    elif diagId = DIAG_RANGE_OVERFLOW then "CCS8012"
-    elif diagId = DIAG_STRUCT_ESCAPE then "CCS8023"
-    else "CCS0001"
+    match toDiagKind diagId with
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern -> "CCS0010"
+    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength -> "CCS0039"
+    | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblShift | DiagKind.SmtCounterex -> "CCS8350"
+    | DiagKind.SigConform -> "CCS8460"
+    | DiagKind.OpaqueType -> "CCS8461"
+    | DiagKind.ContractPure -> "CCS8484"
+    | DiagKind.ContractRuntime -> "CCS8485"
+    | DiagKind.WidthNamedType -> "CCS8706"
+    | DiagKind.UnitMismatch -> "CCS8710"
+    | DiagKind.ForeignOp -> "CCS8091"
+    | DiagKind.ForeignSubsumption -> "CCS8092"
+    | DiagKind.AccessImmut -> "CCS8020"
+    | DiagKind.AccessWiden -> "CCS8021"
+    | DiagKind.AccessWriteOnly -> "CCS8022"
+    | DiagKind.GradeZero -> "CCS8090"
+    | DiagKind.LinearLeak -> "CCS8470"
+    | DiagKind.FracLeak -> "CCS8471"
+    | DiagKind.ProofRefuted -> "CCS8482"
+    | DiagKind.ProofUnsettled -> "CCS8483"
+    | DiagKind.LemmaTotal -> "CCS8486"
+    | DiagKind.DecreasesWf -> "CCS8487"
+    | DiagKind.ContractImpure -> "CCS8480"
+    | DiagKind.ContractUndef -> "CCS8481"
+    | DiagKind.RangeOverflow -> "CCS8012"
+    | DiagKind.StructEscape -> "CCS8023"
+    | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
-    if diagId >= 1 && diagId <= 6 then "SyntaxError"
-    elif diagId = DIAG_UNDEF_TYPE || diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN
-         || diagId = DIAG_UNDEF_FIELD || diagId = DIAG_NOT_RECORD || diagId = DIAG_UNDEF_BUILTIN
-         || diagId = DIAG_BAD_LENGTH then "UndefinedIdent"
-    elif diagId = DIAG_OBL_DIV0 then "DivisorNonZero"
-    elif diagId = DIAG_OBL_BOUNDS then "ArrayIndexBounds"
-    elif diagId = DIAG_OBL_SHIFT then "BitwiseBounds"
-    elif diagId = DIAG_SMT_COUNTEREX then "SmtObligationCounterexample"
-    elif diagId = DIAG_SIG_CONFORM then "SignatureConformance"
-    elif diagId = DIAG_OPAQUE_TYPE then "AbstractTypeOpacity"
-    elif diagId = DIAG_CONTRACT_PURE then "ContractPlacementInvalid"
-    elif diagId = DIAG_CONTRACT_RUNTIME then "ErasedContractAtRuntime"
-    elif diagId = DIAG_CONTRACT_IMPURE then "ContractImpureExpression"
-    elif diagId = DIAG_CONTRACT_UNDEF then "ContractUndefinedOperation"
-    elif diagId = DIAG_WIDTH_NAMED_TYPE then "WidthNamedTypeForbidden"
-    elif diagId = DIAG_UNIT_MISMATCH then "UnitMismatch"
-    elif diagId = DIAG_FOREIGN_OP then "ForeignOpForbidden"
-    elif diagId = DIAG_FOREIGN_SUBSUMPTION then "ForeignSubsumptionForbidden"
-    elif diagId = DIAG_ACCESS_IMMUT then "ImmutableMutation"
-    elif diagId = DIAG_ACCESS_WIDEN then "AccessKindWidening"
-    elif diagId = DIAG_ACCESS_WRITEONLY then "WriteOnlyRead"
-    elif diagId = DIAG_GRADE_ZERO then "BoundaryGradeViolation"
-    elif diagId = DIAG_LINEAR_LEAK then "LinearInverseMultiplicityError"
-    elif diagId = DIAG_FRAC_LEAK then "FractionalShareLeakOrImbalance"
-    elif diagId = DIAG_PROOF_REFUTED then
-        if aux = CT_REQUIRE then "PreconditionRefuted"
-        elif aux = CT_ENSURE then "PostconditionRefuted"
-        elif aux = CT_INVARIANT then "InvariantRefuted"
-        elif aux = CT_DECREASES then "DecreasesRefuted"
-        else "ContractRefuted"
-    elif diagId = DIAG_PROOF_UNSETTLED then
-        if aux = CT_REQUIRE then "PreconditionUnsettled"
-        elif aux = CT_ENSURE then "PostconditionUnsettled"
-        elif aux = CT_INVARIANT then "InvariantUnsettled"
-        elif aux = CT_DECREASES then "DecreasesUnsettled"
-        else "ContractUnsettled"
-    elif diagId = DIAG_LEMMA_TOTAL then "LemmaNotTotal"
-    elif diagId = DIAG_DECREASES_WF then "DecreasesNotWellFounded"
-    elif diagId = DIAG_RANGE_OVERFLOW then "RangeOverflow"
-    elif diagId = DIAG_STRUCT_ESCAPE then "StructDuEscape"
-    else "TypeMismatch"
+    match toDiagKind diagId with
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern -> "SyntaxError"
+    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength -> "UndefinedIdent"
+    | DiagKind.OblDiv0 -> "DivisorNonZero"
+    | DiagKind.OblBounds -> "ArrayIndexBounds"
+    | DiagKind.OblShift -> "BitwiseBounds"
+    | DiagKind.SmtCounterex -> "SmtObligationCounterexample"
+    | DiagKind.SigConform -> "SignatureConformance"
+    | DiagKind.OpaqueType -> "AbstractTypeOpacity"
+    | DiagKind.ContractPure -> "ContractPlacementInvalid"
+    | DiagKind.ContractRuntime -> "ErasedContractAtRuntime"
+    | DiagKind.ContractImpure -> "ContractImpureExpression"
+    | DiagKind.ContractUndef -> "ContractUndefinedOperation"
+    | DiagKind.WidthNamedType -> "WidthNamedTypeForbidden"
+    | DiagKind.UnitMismatch -> "UnitMismatch"
+    | DiagKind.ForeignOp -> "ForeignOpForbidden"
+    | DiagKind.ForeignSubsumption -> "ForeignSubsumptionForbidden"
+    | DiagKind.AccessImmut -> "ImmutableMutation"
+    | DiagKind.AccessWiden -> "AccessKindWidening"
+    | DiagKind.AccessWriteOnly -> "WriteOnlyRead"
+    | DiagKind.GradeZero -> "BoundaryGradeViolation"
+    | DiagKind.LinearLeak -> "LinearInverseMultiplicityError"
+    | DiagKind.FracLeak -> "FractionalShareLeakOrImbalance"
+    | DiagKind.ProofRefuted ->
+        match aux with
+        | CT_REQUIRE -> "PreconditionRefuted"
+        | CT_ENSURE -> "PostconditionRefuted"
+        | CT_INVARIANT -> "InvariantRefuted"
+        | CT_DECREASES -> "DecreasesRefuted"
+        | _ -> "ContractRefuted"
+    | DiagKind.ProofUnsettled ->
+        match aux with
+        | CT_REQUIRE -> "PreconditionUnsettled"
+        | CT_ENSURE -> "PostconditionUnsettled"
+        | CT_INVARIANT -> "InvariantUnsettled"
+        | CT_DECREASES -> "DecreasesUnsettled"
+        | _ -> "ContractUnsettled"
+    | DiagKind.LemmaTotal -> "LemmaNotTotal"
+    | DiagKind.DecreasesWf -> "DecreasesNotWellFounded"
+    | DiagKind.RangeOverflow -> "RangeOverflow"
+    | DiagKind.StructEscape -> "StructDuEscape"
+    | _ -> "TypeMismatch"
 
 let diagMessageStr (diagId: int) (aux: int) : string =
-    if diagId = DIAG_SYNTAX_CHAR then "Unexpected character in Clef source"
-    elif diagId = DIAG_SYNTAX_EXPECT then "Syntax error: unexpected token"
-    elif diagId = DIAG_SYNTAX_ASSIGN then "Invalid assignment target (left-hand side must be a mutable binding, array element, or field)"
-    elif diagId = DIAG_SYNTAX_EXPR then "Syntax error: unexpected token in expression or declaration"
-    elif diagId = DIAG_SYNTAX_PAT then "Syntax error: invalid pattern"
-    elif diagId = DIAG_SYNTAX_EXTERN then "Invalid [<Extern>] declaration (must be bodyless val)"
-    elif diagId = DIAG_UNDEF_TYPE then "Undefined type name"
-    elif diagId = DIAG_UNDEF_IDENT then "Undefined value or identifier"
-    elif diagId = DIAG_UNDEF_FN then "Undefined function or constructor"
-    elif diagId = DIAG_UNDEF_FIELD then "Record type does not define this field"
-    elif diagId = DIAG_NOT_RECORD then "Dot-access or record expression target is not a known record type"
-    elif diagId = DIAG_NOT_INDEXABLE then "Indexing target is not an array or string"
-    elif diagId = DIAG_BAD_PATTERN then "Pattern does not match scrutinee type"
-    elif diagId = DIAG_BAD_TUPLE then "Tuple destructuring requires a tuple value"
-    elif diagId = DIAG_NOT_CALLABLE then "Expression is not callable as a function"
-    elif diagId = DIAG_UNDEF_BUILTIN then "Unknown builtin module member"
-    elif diagId = DIAG_OBL_DIV0 then "Static obligation violated: divisor can be zero"
-    elif diagId = DIAG_OBL_BOUNDS then "Static obligation violated: array or string index out of bounds"
-    elif diagId = DIAG_OBL_SHIFT then "Static obligation violated: shift amount must be in 0..63"
-    elif diagId = DIAG_SMT_COUNTEREX then "cvc5 found a counterexample violating this safety obligation"
-    elif diagId = DIAG_SIG_CONFORM then "Signature conformance violation: module does not satisfy declared signature"
-    elif diagId = DIAG_OPAQUE_TYPE then "Abstract type opacity violation outside defining module"
-    elif diagId = DIAG_CONTRACT_PURE then "Invalid contract clause placement (must appear in preamble, Contract.old only in ensure, check...else needs continuation)"
-    elif diagId = DIAG_CONTRACT_RUNTIME then "Erased contract construct cannot be referenced in runtime code"
-    elif diagId = DIAG_CONTRACT_IMPURE then "Impure expression (mutation, loop, mutable binding, or FFI call) is forbidden inside erased contracts"
-    elif diagId = DIAG_CONTRACT_UNDEF then "Unguarded partial operation (division, modulo, or indexing) inside contract predicate"
-    elif diagId = DIAG_BAD_LENGTH then ".Length is only defined on array or string types"
-    elif diagId = DIAG_WIDTH_NAMED_TYPE then "Width-named primitive types are forbidden in Pure-NTU Clef; use int or float"
-    elif diagId = DIAG_UNIT_MISMATCH then "Incompatible units of measure in arithmetic or comparison"
-    elif diagId = DIAG_FOREIGN_OP then "Direct operation (property access, arithmetic, indexing, invocation) is forbidden on foreign JsValue/JsRef<'T>"
-    elif diagId = DIAG_FOREIGN_SUBSUMPTION then "JsValue and JsRef<'T> admit no implicit subsumption or cross-handle coercion"
-    elif diagId = DIAG_ACCESS_IMMUT then "Cannot mutate binding, field, or array element through a ReadOnly projection"
-    elif diagId = DIAG_ACCESS_WIDEN then "Cannot widen ReadOnly/WriteOnly access permission at call boundary"
-    elif diagId = DIAG_ACCESS_WRITEONLY then "Cannot read from a WriteOnly parameter"
-    elif diagId = DIAG_GRADE_ZERO then "[<GradeZero>] function transitively reaches the foreign JS host boundary"
-    elif diagId = DIAG_LINEAR_LEAK then "Linear Neg<'T> inverse leaked, duplicated, or cancelled inside a loop"
-    elif diagId = DIAG_FRAC_LEAK then "Fractional Frac<'T> shares leaked or unbalanced without Frac.join"
-    elif diagId = DIAG_PROOF_REFUTED then
-        if aux = CT_REQUIRE then "Precondition (require) refuted statically"
-        elif aux = CT_ENSURE then "Postcondition (ensure) refuted statically"
-        elif aux = CT_INVARIANT then "Loop invariant refuted statically"
-        elif aux = CT_DECREASES then "Termination measure (decreases) refuted statically"
-        else "Contract / prove predicate refuted statically"
-    elif diagId = DIAG_PROOF_UNSETTLED then
-        if aux = CT_REQUIRE then "Precondition (require) could not be discharged statically"
-        elif aux = CT_ENSURE then "Postcondition (ensure) could not be discharged statically"
-        elif aux = CT_INVARIANT then "Loop invariant could not be discharged statically"
-        elif aux = CT_DECREASES then "Termination measure (decreases) could not be discharged statically"
-        else "Contract / prove predicate could not be discharged statically"
-    elif diagId = DIAG_LEMMA_TOTAL then "Recursive or forward prove lemma is not total (requires prove rec with decreases, and acyclic order)"
-    elif diagId = DIAG_DECREASES_WF then "Recursive prove lemma call does not strictly decrease its termination measure"
-    elif diagId = DIAG_RANGE_OVERFLOW then "Value is provably outside the statically-derived carrier range"
-    elif diagId = DIAG_STRUCT_ESCAPE then "[<Struct>] payload DU cannot escape its stack frame (box-free guarantee)"
-    else "Type error in Clef source"
+    match toDiagKind diagId with
+    | DiagKind.SyntaxChar -> "Unexpected character in Clef source"
+    | DiagKind.SyntaxExpect -> "Syntax error: unexpected token"
+    | DiagKind.SyntaxAssign -> "Invalid assignment target (left-hand side must be a mutable binding, array element, or field)"
+    | DiagKind.SyntaxExpr -> "Syntax error: unexpected token in expression or declaration"
+    | DiagKind.SyntaxPat -> "Syntax error: invalid pattern"
+    | DiagKind.SyntaxExtern -> "Invalid [<Extern>] declaration (must be bodyless val)"
+    | DiagKind.UndefType -> "Undefined type name"
+    | DiagKind.UndefIdent -> "Undefined value or identifier"
+    | DiagKind.UndefFn -> "Undefined function or constructor"
+    | DiagKind.UndefField -> "Record type does not define this field"
+    | DiagKind.NotRecord -> "Dot-access or record expression target is not a known record type"
+    | DiagKind.NotIndexable -> "Indexing target is not an array or string"
+    | DiagKind.BadPattern -> "Pattern does not match scrutinee type"
+    | DiagKind.BadTuple -> "Tuple destructuring requires a tuple value"
+    | DiagKind.NotCallable -> "Expression is not callable as a function"
+    | DiagKind.UndefBuiltin -> "Unknown builtin module member"
+    | DiagKind.OblDiv0 -> "Static obligation violated: divisor can be zero"
+    | DiagKind.OblBounds -> "Static obligation violated: array or string index out of bounds"
+    | DiagKind.OblShift -> "Static obligation violated: shift amount must be in 0..63"
+    | DiagKind.SmtCounterex -> "cvc5 found a counterexample violating this safety obligation"
+    | DiagKind.SigConform -> "Signature conformance violation: module does not satisfy declared signature"
+    | DiagKind.OpaqueType -> "Abstract type opacity violation outside defining module"
+    | DiagKind.ContractPure -> "Invalid contract clause placement (must appear in preamble, Contract.old only in ensure, check...else needs continuation)"
+    | DiagKind.ContractRuntime -> "Erased contract construct cannot be referenced in runtime code"
+    | DiagKind.ContractImpure -> "Impure expression (mutation, loop, mutable binding, or FFI call) is forbidden inside erased contracts"
+    | DiagKind.ContractUndef -> "Unguarded partial operation (division, modulo, or indexing) inside contract predicate"
+    | DiagKind.BadLength -> ".Length is only defined on array or string types"
+    | DiagKind.WidthNamedType -> "Width-named primitive types are forbidden in Pure-NTU Clef; use int or float"
+    | DiagKind.UnitMismatch -> "Incompatible units of measure in arithmetic or comparison"
+    | DiagKind.ForeignOp -> "Direct operation (property access, arithmetic, indexing, invocation) is forbidden on foreign JsValue/JsRef<'T>"
+    | DiagKind.ForeignSubsumption -> "JsValue and JsRef<'T> admit no implicit subsumption or cross-handle coercion"
+    | DiagKind.AccessImmut -> "Cannot mutate binding, field, or array element through a ReadOnly projection"
+    | DiagKind.AccessWiden -> "Cannot widen ReadOnly/WriteOnly access permission at call boundary"
+    | DiagKind.AccessWriteOnly -> "Cannot read from a WriteOnly parameter"
+    | DiagKind.GradeZero -> "[<GradeZero>] function transitively reaches the foreign JS host boundary"
+    | DiagKind.LinearLeak -> "Linear Neg<'T> inverse leaked, duplicated, or cancelled inside a loop"
+    | DiagKind.FracLeak -> "Fractional Frac<'T> shares leaked or unbalanced without Frac.join"
+    | DiagKind.ProofRefuted ->
+        match aux with
+        | CT_REQUIRE -> "Precondition (require) refuted statically"
+        | CT_ENSURE -> "Postcondition (ensure) refuted statically"
+        | CT_INVARIANT -> "Loop invariant refuted statically"
+        | CT_DECREASES -> "Termination measure (decreases) refuted statically"
+        | _ -> "Contract / prove predicate refuted statically"
+    | DiagKind.ProofUnsettled ->
+        match aux with
+        | CT_REQUIRE -> "Precondition (require) could not be discharged statically"
+        | CT_ENSURE -> "Postcondition (ensure) could not be discharged statically"
+        | CT_INVARIANT -> "Loop invariant could not be discharged statically"
+        | CT_DECREASES -> "Termination measure (decreases) could not be discharged statically"
+        | _ -> "Contract / prove predicate could not be discharged statically"
+    | DiagKind.LemmaTotal -> "Recursive or forward prove lemma is not total (requires prove rec with decreases, and acyclic order)"
+    | DiagKind.DecreasesWf -> "Recursive prove lemma call does not strictly decrease its termination measure"
+    | DiagKind.RangeOverflow -> "Value is provably outside the statically-derived carrier range"
+    | DiagKind.StructEscape -> "[<Struct>] payload DU cannot escape its stack frame (box-free guarantee)"
+    | _ -> "Type error in Clef source"
 
 let diagHintStr (diagId: int) (aux: int) : string =
-    if diagId = DIAG_WIDTH_NAMED_TYPE then "Use Pure-NTU `int` or `float` with `require` range bounds instead of fixed-width names"
-    elif diagId = DIAG_FOREIGN_OP then "Pass JsRef<'T> handles only to Farscape [<JsExtern>] boundary functions; eliminate JsValue via narrowing"
-    elif diagId = DIAG_FOREIGN_SUBSUMPTION then "Use an explicit Farscape boundary conversion or schema narrower returning Result<'T, JsValue>"
-    elif diagId = DIAG_GRADE_ZERO then "Move foreign JS calls/handles out of [<GradeZero>] functions or remove [<GradeZero>]"
-    elif diagId = DIAG_ACCESS_IMMUT || diagId = DIAG_ACCESS_WIDEN then "AccessLattice permits narrowing only (ReadWrite -> ReadOnly/WriteOnly); remove [<ReadOnly>] or copy first"
-    elif diagId = DIAG_ACCESS_WRITEONLY then "WriteOnly parameters can only be written before leaving scope"
-    elif diagId = DIAG_OBL_DIV0 then "Guard the divisor with `if d <> 0` or add `require (d <> 0)`"
-    elif diagId = DIAG_OBL_BOUNDS then "Guard index `0 <= i && i < arr.Length` or add a `require` bound"
-    elif diagId = DIAG_OBL_SHIFT then "Ensure shift amount is statically within 0 .. 63"
-    elif diagId = DIAG_PROOF_REFUTED then "Check the predicate logic and function preconditions; the solver proved a contradiction"
-    elif diagId = DIAG_PROOF_UNSETTLED then
-        if aux = CT_INVARIANT then "Strengthen the loop invariant so it is both established on entry and preserved by the body"
-        elif aux = CT_DECREASES then "Supply a non-negative measure that strictly decreases on every iteration or recursive call"
-        else "Add explicit `require` bounds, split intermediate `prove` steps, or annotate range constraints"
-    elif diagId = DIAG_LINEAR_LEAK then "Cancel each linear Neg<'T> token exactly once with `Neg.eps` outside loops"
-    elif diagId = DIAG_FRAC_LEAK then "Recombine split Frac<'T> shares via `Frac.join` before scope exit"
-    elif diagId = DIAG_LEMMA_TOTAL then "Use `prove rec` with a `decreases` measure, and define helper lemmas before their callers"
-    elif diagId = DIAG_DECREASES_WF then "Ensure each recursive call passes a strictly smaller non-negative measure (or strict ADT subterm)"
-    elif diagId = DIAG_CONTRACT_IMPURE then "Remove mutation, loops, mutable locals, and FFI calls from erased contract expressions"
-    elif diagId = DIAG_CONTRACT_UNDEF then "Guard `/`, `%`, and array indexing left-to-right with `d <> 0 && ...` or `0 <= i && i < arr.Length && ...`"
-    elif diagId = DIAG_SYNTAX_EXTERN then "Extern bindings use bodyless `val name (p: T) : R` without `= expr`"
-    else ""
+    match toDiagKind diagId with
+    | DiagKind.WidthNamedType -> "Use Pure-NTU `int` or `float` with `require` range bounds instead of fixed-width names"
+    | DiagKind.ForeignOp -> "Pass JsRef<'T> handles only to Farscape [<JsExtern>] boundary functions; eliminate JsValue via narrowing"
+    | DiagKind.ForeignSubsumption -> "Use an explicit Farscape boundary conversion or schema narrower returning Result<'T, JsValue>"
+    | DiagKind.GradeZero -> "Move foreign JS calls/handles out of [<GradeZero>] functions or remove [<GradeZero>]"
+    | DiagKind.AccessImmut | DiagKind.AccessWiden -> "AccessLattice permits narrowing only (ReadWrite -> ReadOnly/WriteOnly); remove [<ReadOnly>] or copy first"
+    | DiagKind.AccessWriteOnly -> "WriteOnly parameters can only be written before leaving scope"
+    | DiagKind.OblDiv0 -> "Guard the divisor with `if d <> 0` or add `require (d <> 0)`"
+    | DiagKind.OblBounds -> "Guard index `0 <= i && i < arr.Length` or add a `require` bound"
+    | DiagKind.OblShift -> "Ensure shift amount is statically within 0 .. 63"
+    | DiagKind.ProofRefuted -> "Check the predicate logic and function preconditions; the solver proved a contradiction"
+    | DiagKind.ProofUnsettled ->
+        match aux with
+        | CT_INVARIANT -> "Strengthen the loop invariant so it is both established on entry and preserved by the body"
+        | CT_DECREASES -> "Supply a non-negative measure that strictly decreases on every iteration or recursive call"
+        | _ -> "Add explicit `require` bounds, split intermediate `prove` steps, or annotate range constraints"
+    | DiagKind.LinearLeak -> "Cancel each linear Neg<'T> token exactly once with `Neg.eps` outside loops"
+    | DiagKind.FracLeak -> "Recombine split Frac<'T> shares via `Frac.join` before scope exit"
+    | DiagKind.LemmaTotal -> "Use `prove rec` with a `decreases` measure, and define helper lemmas before their callers"
+    | DiagKind.DecreasesWf -> "Ensure each recursive call passes a strictly smaller non-negative measure (or strict ADT subterm)"
+    | DiagKind.ContractImpure -> "Remove mutation, loops, mutable locals, and FFI calls from erased contract expressions"
+    | DiagKind.ContractUndef -> "Guard `/`, `%`, and array indexing left-to-right with `d <> 0 && ...` or `0 <= i && i < arr.Length && ...`"
+    | DiagKind.SyntaxExtern -> "Extern bindings use bodyless `val name (p: T) : R` without `= expr`"
+    | _ -> ""
 
 // -------------------------------------------------------------------------
 // 2. Span Resolution & Multi-File Source Mapping
@@ -327,10 +333,11 @@ let diagCollectAll (tok: int array) (ast: int array) (sym: int array) (st: int a
             let (off, len) = diagAstSpan tok ast (siteN - 1)
             let ok = phgObs.[oo + 1]
             let cid =
-                if ok = OB_DIV_NONZERO then DIAG_OBL_DIV0
-                elif ok = OB_ARR_BOUNDS then DIAG_OBL_BOUNDS
-                elif ok = OB_BITWISE_BOUNDS then DIAG_OBL_SHIFT
-                else DIAG_OBL_BOUNDS
+                match ok with
+                | OB_DIV_NONZERO -> DIAG_OBL_DIV0
+                | OB_ARR_BOUNDS -> DIAG_OBL_BOUNDS
+                | OB_BITWISE_BOUNDS -> DIAG_OBL_SHIFT
+                | _ -> DIAG_OBL_BOUNDS
             diagPushDedup off len cid ok outOff outLen outId outAux cntRef cap
         oi <- oi + 1
     // 4. Vectorized PHG refuted / unsettled contracts & proofs
@@ -362,27 +369,28 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: int array) (phgCts: in
     outStats.[0] <- obCnt
     let mutable oi = 0
     while oi < obCnt do
-        let os = phgObs.[oi * 6 + 2]
-        if os = OB_ST_STATIC || os = OB_ST_SOLVER then outStats.[1] <- outStats.[1] + 1
-        elif os = OB_ST_VIOLATED then outStats.[2] <- outStats.[2] + 1
-        else outStats.[3] <- outStats.[3] + 1
+        match phgObs.[oi * 6 + 2] with
+        | OB_ST_STATIC | OB_ST_SOLVER -> outStats.[1] <- outStats.[1] + 1
+        | OB_ST_VIOLATED -> outStats.[2] <- outStats.[2] + 1
+        | _ -> outStats.[3] <- outStats.[3] + 1
         oi <- oi + 1
     let ctCnt = phgHdr.[PHG_CT_CNT]
     outStats.[4] <- ctCnt
     let mutable ci = 0
     while ci < ctCnt do
-        let ds = phgContractDischarge phgCts ci
-        if ds = CT_DS_PROVED then
+        match phgContractDischarge phgCts ci with
+        | CT_DS_PROVED ->
             outStats.[5] <- outStats.[5] + 1
             outStats.[12] <- outStats.[12] + 1
-        elif ds = CT_DS_KERNEL then
+        | CT_DS_KERNEL ->
             outStats.[5] <- outStats.[5] + 1
             outStats.[13] <- outStats.[13] + 1
-        elif ds = CT_DS_PRODUCT then
+        | CT_DS_PRODUCT ->
             outStats.[5] <- outStats.[5] + 1
             outStats.[14] <- outStats.[14] + 1
-        elif ds = CT_DS_REFUTED then outStats.[6] <- outStats.[6] + 1
-        elif ds = CT_DS_UNSETTLED then outStats.[7] <- outStats.[7] + 1
+        | CT_DS_REFUTED -> outStats.[6] <- outStats.[6] + 1
+        | CT_DS_UNSETTLED -> outStats.[7] <- outStats.[7] + 1
+        | _ -> ()
         ci <- ci + 1
     let fnCnt = st.[ST_FN_CNT]
     outStats.[8] <- fnCnt
@@ -568,10 +576,9 @@ let diagFormatRichMessage (src: int array) (off: int) (len: int) (diagId: int) (
     else
         let baseMsg = diagMessageStr diagId aux
         let wantsName =
-            diagId = DIAG_UNDEF_IDENT || diagId = DIAG_UNDEF_FN || diagId = DIAG_UNDEF_TYPE
-            || diagId = DIAG_UNDEF_FIELD || diagId = DIAG_UNDEF_BUILTIN || diagId = DIAG_GRADE_ZERO
-            || diagId = DIAG_WIDTH_NAMED_TYPE || diagId = DIAG_SIG_CONFORM || diagId = DIAG_OPAQUE_TYPE
-            || diagId = DIAG_ACCESS_IMMUT || diagId = DIAG_ACCESS_WIDEN || diagId = DIAG_ACCESS_WRITEONLY
+            match toDiagKind diagId with
+            | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefType | DiagKind.UndefField | DiagKind.UndefBuiltin | DiagKind.GradeZero | DiagKind.WidthNamedType | DiagKind.SigConform | DiagKind.OpaqueType | DiagKind.AccessImmut | DiagKind.AccessWiden | DiagKind.AccessWriteOnly -> true
+            | _ -> false
         if wantsName && diagIsCleanIdent src off len then
             let mbuf : int array = Array.zeroCreate 512
             let mpos : int array = Array.zeroCreate 1
@@ -607,23 +614,24 @@ let diagBufEmitJsonEsc (buf: int array) (pos: int array) (src: int array) (sOff:
     let mutable i = 0
     while i < sLen && pos.[0] < buf.Length - 8 do
         let b = src.[sOff + i]
-        if b = 34 then
+        match b with
+        | 34 ->
             bufEmitOctet buf pos 92
             bufEmitOctet buf pos 34
-        elif b = 92 then
+        | 92 ->
             bufEmitOctet buf pos 92
             bufEmitOctet buf pos 92
-        elif b = 10 then
+        | 10 ->
             bufEmitOctet buf pos 92
             bufEmitOctet buf pos 110
-        elif b = 13 then
+        | 13 ->
             bufEmitOctet buf pos 92
             bufEmitOctet buf pos 114
-        elif b = 9 then
+        | 9 ->
             bufEmitOctet buf pos 92
             bufEmitOctet buf pos 116
-        elif b >= 32 && b < 127 then
-            bufEmitOctet buf pos b
+        | _ ->
+            if b >= 32 && b < 127 then bufEmitOctet buf pos b
         i <- i + 1
 
 let diagBufEmitJsonStr (buf: int array) (pos: int array) (s: string) : unit =

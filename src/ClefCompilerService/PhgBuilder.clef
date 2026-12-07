@@ -49,14 +49,14 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
     elif depth >= 48 then true
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_VAR then
+        match ast.[o] with
+        | NK_VAR ->
             if ast.[o + 4] = 0 && ast.[o + 1] >= 0 then
                 let nt = ast.[o + 1]
                 if hashSlice src (tokStart tok nt) (tokLen tok nt) 7 = varHash then not isMatchScrut
                 else false
             else false
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             if phgVarEscapes ast.[o + 1] varHash true src tok ast ex sym (depth + 1) then true
             else
                 let aStart = ast.[o + 2]
@@ -70,7 +70,7 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                         esc <- true
                     i <- i + 1
                 esc
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let mutable esc = false
@@ -79,33 +79,33 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                 if phgVarEscapes ex.[bStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
                 i <- i + 1
             esc
-        elif k = NK_LET then
+        | NK_LET ->
             phgVarEscapes ast.[o + 4] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_LET_TUP then
+        | NK_LET_TUP ->
             phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_ASSIGN_VAR then
+        | NK_ASSIGN_VAR ->
             let vt = ast.[o + 1]
             if vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
             else phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
             phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_ASSIGN_IDX then
-            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_IF then
+        | NK_ASSIGN_IDX ->
             phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
             phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
             phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_WHILE then
+        | NK_IF ->
+            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        | NK_WHILE ->
             phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
             phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
             phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1) ||
             phgVarEscapes ast.[o + 5] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_CALL then
+        | NK_CALL ->
             if phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) then true
             else
                 let aStart = ast.[o + 2]
@@ -116,19 +116,19 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                     if phgVarEscapes ex.[aStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
                     i <- i + 1
                 esc
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
             phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_ENUM_CAST then
+        | NK_ENUM_CAST ->
             phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_FIELD || k = NK_LENGTH then
+        | NK_FIELD | NK_LENGTH ->
             phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_INDEX then
+        | NK_INDEX ->
             phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
             phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             if phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) then true
             else
                 let fStart = ast.[o + 2]
@@ -139,7 +139,7 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                     if phgVarEscapes ex.[fStart + i * 2 + 1] varHash false src tok ast ex sym (depth + 1) then esc <- true
                     i <- i + 1
                 esc
-        elif k = NK_ARR_LIT || k = NK_TUPLE then
+        | NK_ARR_LIT | NK_TUPLE ->
             let eStart = ast.[o + 1]
             let eCnt = ast.[o + 2]
             let mutable esc = false
@@ -148,7 +148,7 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                 if phgVarEscapes ex.[eStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
                 i <- i + 1
             esc
-        elif k = NK_LAMBDA then
+        | NK_LAMBDA ->
             let mutable capEsc = false
             let lfi = ast.[o + 5]
             if lfi >= 0 then
@@ -164,9 +164,8 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                         ci <- ci + 1
             if capEsc then true
             else phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        elif k = NK_PROVE || k = NK_REQUIRE || k = NK_ENSURE || k = NK_CHECK || k = NK_INVARIANT || k = NK_DECREASES then
-            false
-        else false
+        | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_CHECK | NK_INVARIANT | NK_DECREASES -> false
+        | _ -> false
 
 /// Scan function body for local non-escaping payload-DU bindings and direct match scrutinees; promote to `PLC_STACK`.
 let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (phgHdr: int array) (phgNodes: int array) (ctorIds: int array) (ctorCnt: int array) (depth: int) : unit =
@@ -174,15 +173,15 @@ let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int ar
     decreases (48 - depth)
     if nid >= 0 && depth < 48 then
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_BLOCK then
+        match ast.[o] with
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let mutable i = 0
             while i < bCnt do
                 phgScanFnStackDus ex.[bStart + i] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
                 i <- i + 1
-        elif k = NK_LET then
+        | NK_LET ->
             let vTok = ast.[o + 1]
             let isMut = ast.[o + 2]
             let rhsN = ast.[o + 4]
@@ -206,7 +205,7 @@ let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int ar
                                 phgHdr.[PHG_STACK_DU_CNT] <- phgHdr.[PHG_STACK_DU_CNT] + 1
                             ci <- ci + 1
             phgScanFnStackDus rhsN fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             let scrutN = ast.[o + 1]
             if scrutN >= 0 && phgIsPayloadDuTy sym ast.[scrutN * 8 + 6] then
                 ctorCnt.[0] <- 0
@@ -227,14 +226,15 @@ let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int ar
                 let armN = ex.[aStart + i]
                 phgScanFnStackDus ast.[armN * 8 + 3] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
                 i <- i + 1
-        elif k = NK_IF then
+        | NK_IF ->
             phgScanFnStackDus ast.[o + 1] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
             phgScanFnStackDus ast.[o + 2] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
             phgScanFnStackDus ast.[o + 3] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
-        elif k = NK_WHILE then
+        | NK_WHILE ->
             phgScanFnStackDus ast.[o + 2] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             phgScanFnStackDus ast.[o + 5] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        | _ -> ()
 
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
 let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
@@ -298,8 +298,11 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
         phgNodes.[no + PN_REACH] <- 1
         phgBitsetSet reachBits nid
         phgNodes.[no + PN_RVALID] <- 0
-        if k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_CHECK || k = NK_INVARIANT ||
-           k = NK_DECREASES || k = NK_DECL_PROVE || k = NK_DECL_REQUIRE || k = NK_PROVE_LET || k = NK_FORALL || k = NK_ENUM_CAST then
+        let isContractNode =
+            match k with
+            | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_CHECK | NK_INVARIANT | NK_DECREASES | NK_DECL_PROVE | NK_DECL_REQUIRE | NK_PROVE_LET | NK_FORALL | NK_ENUM_CAST -> true
+            | _ -> false
+        if isContractNode then
             phgHdr.[PHG_HAS_CONTRACTS] <- 1
         phgNodes.[no + PN_RMIN] <- 0
         phgNodes.[no + PN_RMAX] <- 0

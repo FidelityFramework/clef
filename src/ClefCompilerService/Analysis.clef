@@ -1118,19 +1118,19 @@ let reachMarkFn (fi: int) (fnCnt: int) (reachBits: int array) (qBuf: int array) 
 let rec reachScanExpr (nid: int) (fnCnt: int) (ast: int array) (ex: int array) (reachBits: int array) (qBuf: int array) (qTail: int array) (depth: int) : unit =
     if nid >= 0 && depth <= 96 then
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_VAR then
+        match ast.[o] with
+        | NK_VAR ->
             let vk = ast.[o + 4]
             if vk = 3 || vk = 6 then
                 reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
-        elif k = NK_FIELD then
+        | NK_FIELD ->
             if ast.[o + 4] = 2 then
                 reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
             else
                 reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_LAMBDA then
+        | NK_LAMBDA ->
             reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
-        elif k = NK_CALL then
+        | NK_CALL ->
             let ck = ast.[o + 4]
             if ck = CK_USER || ck = CK_FN_LAMBDA then
                 reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
@@ -1142,53 +1142,48 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: int array) (ex: int array) (
             while ai < aCnt do
                 reachScanExpr ex.[aStart + ai] fnCnt ast ex reachBits qBuf qTail (depth + 1)
                 ai <- ai + 1
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let mutable bi = 0
             while bi < bCnt do
                 reachScanExpr ex.[bStart + bi] fnCnt ast ex reachBits qBuf qTail (depth + 1)
                 bi <- bi + 1
-        elif k = NK_LET then
+        | NK_LET ->
             reachScanExpr ast.[o + 4] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_LET_TUP then
+        | NK_LET_TUP ->
             reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_ASSIGN_VAR then
+        | NK_ASSIGN_VAR | NK_UNARY ->
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_ASSIGN_IDX then
+        | NK_ASSIGN_IDX ->
             reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_INDEX then
+        | NK_INDEX | NK_WHILE ->
             reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_LENGTH then
+        | NK_LENGTH ->
             reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_UNARY then
-            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_IF then
+        | NK_IF ->
             reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             if ast.[o + 3] >= 0 then
                 reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_CHECK then
+        | NK_CHECK ->
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             if ast.[o + 3] >= 0 then
                 reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_WHILE then
-            reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-            reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             reachScanExpr ast.[o + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.[o + 5] fnCnt ast ex reachBits qBuf qTail (depth + 1)
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
@@ -1199,7 +1194,7 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: int array) (ex: int array) (
                     reachScanExpr ast.[arm * 8 + 2] fnCnt ast ex reachBits qBuf qTail (depth + 1)
                 reachScanExpr ast.[arm * 8 + 3] fnCnt ast ex reachBits qBuf qTail (depth + 1)
                 ai <- ai + 1
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             if ast.[o + 1] >= 0 then
                 reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
             let fStart = ast.[o + 2]
@@ -1208,13 +1203,14 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: int array) (ex: int array) (
             while fi2 < fCnt do
                 reachScanExpr ex.[fStart + fi2 * 2 + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
                 fi2 <- fi2 + 1
-        elif k = NK_TUPLE || k = NK_ARR_LIT then
+        | NK_TUPLE | NK_ARR_LIT ->
             let eStart = ast.[o + 1]
             let eCnt = ast.[o + 2]
             let mutable ei = 0
             while ei < eCnt do
                 reachScanExpr ex.[eStart + ei] fnCnt ast ex reachBits qBuf qTail (depth + 1)
                 ei <- ei + 1
+        | _ -> ()
 
 /// Compute transitive reachability from `ST_ENTRY_FN` into a dense bitset and soft-delete unreachable functions.
 let markReachableFunctions (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
@@ -1266,23 +1262,23 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
     if nid < 0 || depth > 96 then false
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_VAR then
+        match ast.[o] with
+        | NK_VAR ->
             let vk = ast.[o + 4]
             if vk = 3 || vk = 6 then
                 let cfi = ast.[o + 5]
                 cfi >= 0 && cfi < fnCnt && fnGrade.[cfi] <> 0
             else false
-        elif k = NK_FIELD then
+        | NK_FIELD ->
             if ast.[o + 4] = 2 || ast.[o + 4] = 3 then
                 let cfi = ast.[o + 5]
                 cfi >= 0 && cfi < fnCnt && fnGrade.[cfi] <> 0
             else
                 gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_LAMBDA then
+        | NK_LAMBDA ->
             let lfi = ast.[o + 5]
             lfi >= 0 && lfi < fnCnt && fnGrade.[lfi] <> 0
-        elif k = NK_CALL then
+        | NK_CALL ->
             let ck = ast.[o + 4]
             let mutable hit = false
             if ck = CK_USER || ck = CK_FN_LAMBDA then
@@ -1297,7 +1293,7 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
                 if gradeExprTouchesBoundary ex.[aStart + ai] fnCnt ast ex fnGrade (depth + 1) then hit <- true
                 ai <- ai + 1
             hit
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let mutable hit = false
@@ -1306,44 +1302,39 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
                 if gradeExprTouchesBoundary ex.[bStart + bi] fnCnt ast ex fnGrade (depth + 1) then hit <- true
                 bi <- bi + 1
             hit
-        elif k = NK_LET then
+        | NK_LET ->
             gradeExprTouchesBoundary ast.[o + 4] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_LET_TUP then
+        | NK_LET_TUP ->
             gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_ASSIGN_VAR then
+        | NK_ASSIGN_VAR | NK_UNARY ->
             gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_ASSIGN_IDX then
+        | NK_ASSIGN_IDX ->
             gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_INDEX then
+        | NK_INDEX | NK_WHILE ->
             gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_LENGTH then
+        | NK_LENGTH ->
             gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_UNARY then
-            gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_IF then
+        | NK_IF ->
             gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
             || (ast.[o + 3] >= 0 && gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1))
-        elif k = NK_CHECK then
+        | NK_CHECK ->
             gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
             || (ast.[o + 3] >= 0 && gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1))
-        elif k = NK_WHILE then
-            gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
-            || gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             gradeExprTouchesBoundary ast.[o + 2] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 3] fnCnt ast ex fnGrade (depth + 1)
             || gradeExprTouchesBoundary ast.[o + 5] fnCnt ast ex fnGrade (depth + 1)
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             let mutable hit = gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
@@ -1354,7 +1345,7 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
                 if not hit && gradeExprTouchesBoundary ast.[arm * 8 + 3] fnCnt ast ex fnGrade (depth + 1) then hit <- true
                 ai <- ai + 1
             hit
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             let mutable hit = ast.[o + 1] >= 0 && gradeExprTouchesBoundary ast.[o + 1] fnCnt ast ex fnGrade (depth + 1)
             let fStart = ast.[o + 2]
             let fCnt = ast.[o + 3]
@@ -1363,7 +1354,7 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
                 if gradeExprTouchesBoundary ex.[fStart + fi2 * 2 + 1] fnCnt ast ex fnGrade (depth + 1) then hit <- true
                 fi2 <- fi2 + 1
             hit
-        elif k = NK_TUPLE || k = NK_ARR_LIT then
+        | NK_TUPLE | NK_ARR_LIT ->
             let eStart = ast.[o + 1]
             let eCnt = ast.[o + 2]
             let mutable hit = false
@@ -1372,7 +1363,7 @@ let rec gradeExprTouchesBoundary (nid: int) (fnCnt: int) (ast: int array) (ex: i
                 if gradeExprTouchesBoundary ex.[eStart + ei] fnCnt ast ex fnGrade (depth + 1) then hit <- true
                 ei <- ei + 1
             hit
-        else false
+        | _ -> false
 
 let rec typeTouchesForeign (ty: int) (sym: int array) (depth: int) : bool =
     if depth > 16 then false
