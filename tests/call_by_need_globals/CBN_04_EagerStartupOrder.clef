@@ -1,0 +1,25 @@
+module CBN_04_EagerStartupOrder
+
+module EarlyMod =
+    let a : int = eager (Console.writeln "EAGER_A"; 10)
+
+let unusedEager : int = eager (Console.writeln "EAGER_UNUSED"; 20)
+
+let deferredVal : int =
+    Console.writeln "DEFERRED"
+    30
+
+let b : int = (eager (Console.writeln "EAGER_B"; EarlyMod.a + 5) : int)
+
+let c : int = begin eager (Console.writeln "EAGER_C"; 7) end
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln "MAIN"
+    let s1 = EarlyMod.a + EarlyMod.a + b + b + c + c
+    let s2 = deferredVal + deferredVal
+    if s1 = 64 && s2 = 60 then
+        Console.writeln "OK"
+        0
+    else
+        1

@@ -1124,7 +1124,7 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: int array) (ex: int array) (
             if vk = 3 || vk = 6 then
                 reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
         | NK_FIELD ->
-            if ast.[o + 4] = 2 then
+            if ast.[o + 4] = 2 || ast.[o + 4] = 3 then
                 reachMarkFn ast.[o + 5] fnCnt reachBits qBuf qTail
             else
                 reachScanExpr ast.[o + 1] fnCnt ast ex reachBits qBuf qTail (depth + 1)
@@ -1222,6 +1222,14 @@ let markReachableFunctions (ast: int array) (ex: int array) (sym: int array) (st
         let qBuf : int array = Array.zeroCreate (fnCnt + 1)
         let qTail : int array = Array.zeroCreate 1
         reachMarkFn entryFi fnCnt reachBits qBuf qTail
+        // Explicit module-level `let x = eager expr` startup frontiers are unconditional roots (`spec/program-structure-and-execution.md`).
+        let mutable eiRoot = 0
+        while eiRoot < fnCnt do
+            let efo = SYM_FN_BASE + eiRoot * 8
+            let efl = sym.[efo + 6]
+            if (efl &&& FN_FLAG_EAGER) <> 0 && sym.[efo + 4] = 0 && (efl &&& (1 ||| 32 ||| FN_FLAG_GENERIC_TMPL)) = 0 then
+                reachMarkFn eiRoot fnCnt reachBits qBuf qTail
+            eiRoot <- eiRoot + 1
         let mutable qHead = 0
         while qHead < qTail.[0] do
             let fi = qBuf.[qHead]

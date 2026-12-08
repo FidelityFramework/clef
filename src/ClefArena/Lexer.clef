@@ -67,6 +67,7 @@ let classifyKeyword (src: int array) (s: int) (l: int) : int =
         | 102 -> if bytesEqLit src s l "false" then TK_FALSE else TK_IDENT
         | 109 -> if bytesEqLit src s l "match" then TK_MATCH else TK_IDENT
         | 98 -> if bytesEqLit src s l "begin" then TK_BEGIN else TK_IDENT
+        | 101 -> if bytesEqLit src s l "eager" then TK_EAGER else TK_IDENT
         | 112 -> if bytesEqLit src s l "prove" then TK_PROVE else TK_IDENT
         | 99 -> if bytesEqLit src s l "check" then TK_CHECK else TK_IDENT
         | 121 -> if bytesEqLit src s l "yield" then TK_YIELD else TK_IDENT

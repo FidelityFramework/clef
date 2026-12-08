@@ -577,7 +577,7 @@ let rec ceExprUsesIdent (nid: int) (ns: int) (nl: int) (src: int array) (tok: in
             ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1)
         | NK_CHECK ->
             ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1)
-        | NK_CE_RETURN | NK_CE_YIELD | NK_CE_DO_BANG | NK_TY_ANNOT ->
+        | NK_CE_RETURN | NK_CE_YIELD | NK_CE_DO_BANG | NK_TY_ANNOT | NK_EAGER ->
             ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1)
         | NK_CE_USE -> ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1)
         | NK_CE_LET_BANG ->
@@ -878,6 +878,9 @@ let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt
         | NK_TY_ANNOT ->
             let inner = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
             allocAst ast st NK_TY_ANNOT inner ast.[o + 2] 0 0 0
+        | NK_EAGER ->
+            let inner = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_EAGER inner ast.[o + 2] 0 0 0
         | NK_INTERP_STR ->
             let ps = ast.[o + 1]
             let pc = ast.[o + 2]
@@ -1487,6 +1490,8 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: int array) (ast: int arr
             | NK_FLOAT -> TY_FLOAT
             | NK_TY_ANNOT ->
                 ceInferTyNode ast.[o + 2] src tok ast ex sym st (depth + 1)
+            | NK_EAGER ->
+                ceInferExprTy ast.[o + 1] src tok ast ex sym st (depth + 1)
             | NK_CE_EXPR ->
                 let bExpr = ast.[o + 1]
                 let mutable bMod = -1

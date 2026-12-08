@@ -1,0 +1,62 @@
+module CBN_02_MemoizedExactOnce
+
+type Cfg = { Host: string; Port: int }
+type Boxed = | Empty | Hold of int
+
+let scalarInt : int =
+    Console.writeln "INIT_INT"
+    40 + 2
+
+let scalarFloat : float =
+    Console.writeln "INIT_FLOAT"
+    1.5 + 2.0
+
+let scalarBool : bool =
+    Console.writeln "INIT_BOOL"
+    scalarInt > 10
+
+let heapStr : string =
+    Console.writeln "INIT_STR"
+    "clef-" + "cbn"
+
+let sharedArr : int array =
+    Console.writeln "INIT_ARR"
+    [| 10; 20; 30 |]
+
+let sharedDu : Boxed =
+    Console.writeln "INIT_DU"
+    Hold 77
+
+let sharedFn : int -> int =
+    Console.writeln "INIT_FN"
+    let baseVal = 100
+    fun x -> x + baseVal
+
+module Config =
+    let defaultCfg : Cfg =
+        Console.writeln "INIT_CFG"
+        { Host = "localhost"; Port = 8080 }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let iSum = scalarInt + scalarInt + scalarInt
+    let fOk = if scalarFloat + scalarFloat > 6.5 then 1 else 0
+    let bOk = if scalarBool && scalarBool then 1 else 0
+    let sOk = if heapStr = "clef-cbn" && heapStr.Length = 8 then 1 else 0
+    sharedArr.[0] <- 99
+    let aOk = if sharedArr.[0] = 99 && sharedArr.[1] = 20 then 1 else 0
+    let dOk =
+        match sharedDu with
+        | Hold v ->
+            match sharedDu with
+            | Hold v2 -> if v + v2 = 154 then 1 else 0
+            | Empty -> 0
+        | Empty -> 0
+    let fnOk = if sharedFn 5 + sharedFn 7 = 212 then 1 else 0
+    let cfgOk = if Config.defaultCfg.Port = 8080 && Config.defaultCfg.Host = "localhost" then 1 else 0
+    if iSum = 126 && fOk = 1 && bOk = 1 && sOk = 1 && aOk = 1 && dOk = 1 && fnOk = 1 && cfgOk = 1 then
+        Console.writeln "ALL_OK"
+        0
+    else
+        Console.writeln "CHECK_FAILED"
+        1

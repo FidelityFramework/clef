@@ -150,7 +150,7 @@ let rec tcAstTok (ast: int array) (aid: int) (depth: int) : int =
             ast.[o + 2]
         | NK_INTERP_STR ->
             ast.[o + 3]
-        | NK_INDEX | NK_ASSIGN_IDX | NK_CALL | NK_LENGTH ->
+        | NK_INDEX | NK_ASSIGN_IDX | NK_CALL | NK_LENGTH | NK_EAGER ->
             tcAstTok ast ast.[o + 1] (depth + 1)
         | NK_BINOP | NK_UNARY ->
             tcAstTok ast ast.[o + 2] (depth + 1)
@@ -1712,7 +1712,7 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: int array
             tcExprIsImpure ast.[o + 3] rootFi src tok ast ex sym st (depth + 1) budget
         | NK_UNARY ->
             tcExprIsImpure ast.[o + 2] rootFi src tok ast ex sym st (depth + 1) budget
-        | NK_LENGTH | NK_FIELD ->
+        | NK_LENGTH | NK_FIELD | NK_EAGER ->
             tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget
         | NK_INDEX ->
             tcExprIsImpure ast.[o + 1] rootFi src tok ast ex sym st (depth + 1) budget ||
@@ -2243,7 +2243,7 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
         | NK_UNARY ->
             tcCollectCapturesRec ast.[o + 2] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-        | NK_FIELD | NK_LENGTH ->
+        | NK_FIELD | NK_LENGTH | NK_EAGER ->
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
         | NK_ASSIGN_FIELD ->
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
@@ -2341,7 +2341,7 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
         | NK_INDEX | NK_WHILE | NK_PAT_OR ->
             ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
             ast.[no + 2] <- tcCloneAstSubtree ast.[o + 2] ast ex st (depth + 1)
-        | NK_LENGTH | NK_FIELD ->
+        | NK_LENGTH | NK_FIELD | NK_EAGER ->
             ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
         | NK_ASSIGN_IDX | NK_IF | NK_MATCH_ARM ->
             ast.[no + 1] <- tcCloneAstSubtree ast.[o + 1] ast ex st (depth + 1)
@@ -3465,7 +3465,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                     let flags = sym.[SYM_FN_BASE + modFi * 8 + 6]
                                     if (flags &&& 16) <> 0 && st.[ST_CUR_MOD] <> modId then
                                         reportOblDiagAt "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" (tokStart tok memT) (tokLen tok memT) DIAG_SIG_CONFORM sym st
-                    if modFi >= 0 then
+                    let modIsZeroArgFnVal = modFi >= 0 && sym.[SYM_FN_BASE + modFi * 8 + 4] = 0 && argCnt > 0 && sym.[SYM_FN_BASE + modFi * 8 + 5] >= TY_FN_BASE && sym.[SYM_FN_BASE + modFi * 8 + 5] < TY_TVAR_BASE
+                    if modFi >= 0 && not modIsZeroArgFnVal then
                         let mFo = SYM_FN_BASE + modFi * 8
                         let mFlags = sym.[mFo + 6]
                         let mDn = sym.[mFo + 2]
@@ -3826,6 +3827,25 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                         ci3 <- ci3 + 1
                                     let rawRet = sym.[cfo + 5]
                                     ty <- if rawRet = TY_UNKNOWN then TY_INT else rawRet
+                                elif sym.[fo + 4] = 0 && argCnt > 0 && sym.[fo + 5] >= TY_FN_BASE && sym.[fo + 5] < TY_TVAR_BASE then
+                                    let fnTy = sym.[fo + 5]
+                                    let sigId = fnTy - TY_FN_BASE
+                                    let so = SYM_FNSIG_BASE + sigId * 8
+                                    sym.[so + 2] <- 1
+                                    ast.[callee * 8 + 4] <- 6
+                                    ast.[callee * 8 + 5] <- fi
+                                    ast.[callee * 8 + 6] <- fnTy
+                                    ast.[o + 4] <- CK_FN_INDIRECT
+                                    ast.[o + 5] <- sigId
+                                    let pCnt = sym.[so]
+                                    let mutable i = 0
+                                    while i < argCnt do
+                                        let expArgTy = if i < pCnt && i < 4 then sym.[so + 3 + i] else TY_UNKNOWN
+                                        let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                        let at = tcAstTok ast ex.[argStart + i] 0
+                                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                                        i <- i + 1
+                                    ty <- sym.[so + 1]
                                 else
                                     ast.[o + 4] <- CK_USER
                                     ast.[o + 5] <- fi
@@ -4393,6 +4413,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let tyN = ast.[o + 2]
             let annTy = resolveTypeNode tyN src tok ast ex sym st
             let finalTy = checkExpr innerN (if annTy <> TY_UNKNOWN then annTy else expectedTy) src tok ast ex sym strBuf st
+            ceReplaceNodeInPlace nid innerN ast
+            ty <- finalTy
+        | NK_EAGER ->
+            let innerN = ast.[o + 1]
+            let finalTy = checkExpr innerN expectedTy src tok ast ex sym strBuf st
             ceReplaceNodeInPlace nid innerN ast
             ty <- finalTy
         | NK_CE_SEQ_FOR ->
@@ -5036,6 +5061,8 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
                 checkForeignCompat retTy bodyTy sym.[fo] sym.[fo + 1] sym st
                 if isFloatTy retTy && isFloatTy bodyTy && retTy <> bodyTy then
                     reportOblDiagAt "CCS8710 [UnitMismatch]: function return unit of measure does not match annotation" sym.[fo] sym.[fo + 1] DIAG_UNIT_MISMATCH sym st
+            if pCnt = 0 then
+                noteBoxNeed sym.[fo + 5] st
             st.[ST_IN_CONTRACT] <- prevInC
             st.[ST_LOC_CNT] <- 0
             st.[ST_CUR_MOD] <- -1
@@ -5238,7 +5265,7 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
                     acc <- acc ||| tcScanParamEscapes rhsN fi false (depth + 1)
                 | NK_LET_TUP ->
                     acc <- acc ||| tcScanParamEscapes ast.[o + 3] fi false (depth + 1)
-                | NK_TY_ANNOT ->
+                | NK_TY_ANNOT | NK_EAGER ->
                     acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi inRetPos (depth + 1)
                 | NK_ASSIGN_VAR ->
                     acc <- acc ||| tcParamBitInSink ast.[o + 2] fi 0
@@ -5370,7 +5397,7 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
                     tcApplyInterprocEscapes ast.[o + 4] (depth + 1)
                 | NK_LET_TUP ->
                     tcApplyInterprocEscapes ast.[o + 3] (depth + 1)
-                | NK_TY_ANNOT ->
+                | NK_TY_ANNOT | NK_EAGER ->
                     tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
                 | NK_ASSIGN_VAR ->
                     tcApplyInterprocEscapes ast.[o + 2] (depth + 1)

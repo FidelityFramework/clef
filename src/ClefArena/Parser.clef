@@ -70,7 +70,7 @@ prove rocq_ar_pop_deeper_preserves (col: int) (d0: int) (d1: int) (d2: int) =
 
 let canStartAtom (k: int) : bool =
     match k with
-    | TK_IDENT | TK_INT | TK_FLOAT | TK_STR | TK_INTERP_FULL | TK_INTERP_START | TK_CHAR | TK_TRUE | TK_FALSE | TK_LPAREN | TK_LBRACE | TK_LBARR -> true
+    | TK_IDENT | TK_INT | TK_FLOAT | TK_STR | TK_INTERP_FULL | TK_INTERP_START | TK_CHAR | TK_TRUE | TK_FALSE | TK_LPAREN | TK_BEGIN | TK_LBRACE | TK_LBARR -> true
     | _ -> false
 
 let isBlockTermTok (k: int) : bool =
@@ -947,6 +947,13 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let isBang = if k = TK_YIELD_BANG then 1 else 0
             let expr = parseRec 2 (cCol + 1) 1 src tok ast ex stk st
             allocAst ast st NK_CE_YIELD expr isBang kwTok 0 0
+        | TK_EAGER ->
+            let eCol = curCol tok st
+            let kwTok = advance tok st
+            let expr =
+                if curIsLineStart tok st then parseRec 0 (eCol + 1) 0 src tok ast ex stk st
+                else parseRec 1 minCol 0 src tok ast ex stk st
+            allocAst ast st NK_EAGER expr kwTok 0 0 0
         | TK_TRY ->
             let tCol = curCol tok st
             let tTok = advance tok st
@@ -1035,6 +1042,10 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
             let _ = advance tok st
             let opnd = parseRec 3 minCol 0 src tok ast ex stk st
             allocAst ast st NK_UNARY k opnd 0 0 0
+        elif k = TK_EAGER then
+            let kwTok = advance tok st
+            let opnd = parseRec 3 minCol 0 src tok ast ex stk st
+            allocAst ast st NK_EAGER opnd kwTok 0 0 0
         else
             let callee = parseRec 4 minCol 0 src tok ast ex stk st
             let ck = ast.[callee * 8]
@@ -1209,6 +1220,11 @@ let rec parseRec (mode: int) (minCol: int) (minPrec: int) (src: int array) (tok:
                 else
                     let _ = expect tok st TK_RPAREN
                     node <- first
+        | TK_BEGIN ->
+            let _ = advance tok st
+            let inner = parseRec 0 0 0 src tok ast ex stk st
+            let _ = expect tok st TK_END
+            node <- inner
         | TK_LBRACE ->
             let _ = advance tok st
             let mutable baseExpr = -1
@@ -1427,6 +1443,16 @@ let parseSigBlock (src: int array) (tok: int array) (ast: int array) (ex: int ar
     let eCnt = st.[ST_STK_TOP] - elemBase
     let eStart = flushStkToEx stk ex st elemBase
     allocAst ast st NK_DECL_SIG sigNameTok eStart eCnt 0 0
+
+let rec isDirectEagerExpr (nid: int) (ast: int array) (ex: int array) (depth: int) : bool =
+    if nid < 0 || depth > 16 then false
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_EAGER then true
+        elif k = NK_TY_ANNOT then isDirectEagerExpr ast.[o + 1] ast ex (depth + 1)
+        elif k = NK_BLOCK && ast.[o + 2] = 1 then isDirectEagerExpr ex.[ast.[o + 1]] ast ex (depth + 1)
+        else false
 
 let parseTypeDecl (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (st: int array) : int =
     let tCol = curCol tok st
@@ -2109,6 +2135,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: int 
                             ||| (if isJsHostClass <> 0 then FN_FLAG_JS_HOST_CLASS else 0)
                             ||| (if isCeOp <> 0 then FN_FLAG_CE_OP else 0)
                             ||| (if isCeCustomOp <> 0 then FN_FLAG_CE_CUSTOM_OP else 0)
+                            ||| (if pCnt = 0 && isDirectEagerExpr bodyNode ast ex 0 then FN_FLAG_EAGER else 0)
                         let d = allocAst ast st NK_DECL_FN nameTok pStart pCnt retTyNode bodyNode
                         ast.[d * 8 + 6] <- if jsMetaTok >= 0 then jsMetaTok + 1 else 0
                         ast.[d * 8 + 7] <- flags

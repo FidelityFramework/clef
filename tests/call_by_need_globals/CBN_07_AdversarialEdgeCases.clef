@@ -1,0 +1,44 @@
+module CBN_07_AdversarialEdgeCases
+
+// 1. Unit-typed explicit eager startup global (unused, must still run once at startup)
+let bootBanner : unit = eager (Console.writeln "BOOT_UNIT")
+
+// 2. Non-hoisted nested eager inside an unused deferred global (spec/expressions.md:567-571 -> MUST NOT run!)
+let unusedWithNestedEager : int =
+    let inner = eager (Console.writeln "FAIL_HOISTED"; 999)
+    inner + 1
+
+// 3. Module-qualified 0-param function-valued global + HOF passing (must init ONCE total)
+module Ops =
+    let mul : int -> int =
+        Console.writeln "INIT_OPS_MUL"
+        let factor = 3
+        fun x -> x * factor
+
+// 4. Unannotated inferred 0-param global
+let inferredVal =
+    Console.writeln "INIT_INF"
+    50 + 5
+
+let applyFn (f: int -> int) (v: int) : int = f v
+
+let tick (n: int) : int =
+    Console.writeln ("LOOP_" + Format.int n)
+    n
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln "MAIN_START"
+    let r1 = Ops.mul 4
+    let r2 = applyFn Ops.mul 5
+    let r3 = inferredVal + inferredVal
+    let mutable acc = 0
+    for i = 1 to 3 do
+        let v = eager (tick i)
+        acc <- acc + v
+    if r1 = 12 && r2 = 15 && r3 = 110 && acc = 6 then
+        Console.writeln "EDGE_OK"
+        0
+    else
+        Console.writeln "EDGE_FAIL"
+        1

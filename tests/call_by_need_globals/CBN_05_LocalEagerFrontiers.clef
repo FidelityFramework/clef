@@ -1,0 +1,30 @@
+module CBN_05_LocalEagerFrontiers
+
+type Pair = { A: int; B: int }
+
+let work (tag: int) : int =
+    Console.writeln ("W" + Format.int tag)
+    tag * 10
+
+let addTwo (x: int) (y: int) : int = x + y
+
+let idEager (v: 'T) : 'T = eager v
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let x = eager (work 1)
+    let y = (eager (work 2) : int)
+    let z = addTwo (eager (work 3)) 4
+    let r = { A = eager (work 4); B = 5 }
+    let arr = [| eager (work 5); 6 |]
+    let k = 100
+    let adder = fun n -> eager (n + k)
+    let u = if false then eager (work 99) else 0
+    let g = idEager 42
+    let total = x + y + z + r.A + r.B + arr.[0] + arr.[1] + adder 7 + u + g
+    if total = 314 then
+        Console.writeln "LOCAL_EAGER_OK"
+        0
+    else
+        Console.writeln ("BAD_" + Format.int total)
+        1
