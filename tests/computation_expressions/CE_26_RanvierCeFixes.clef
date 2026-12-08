@@ -1,0 +1,66 @@
+module Ce26RanvierCeFixes
+
+// 1. FlatYield Init runs ONCE (tracked by counter array) + 0-arg Init ()
+type AccBuf = { mutable sum: int }
+
+[<CeBuilder; CeFlatYield>]
+module AccumCe =
+    let Init (initCnt: int array) : AccBuf =
+        initCnt.[0] <- initCnt.[0] + 1
+        { sum = 0 }
+    let YieldInto (acc: AccBuf) (v: int) : unit =
+        acc.sum <- acc.sum + v
+    let Run (acc: AccBuf) : int = acc.sum
+
+// 2. Outer FlatYield overloaded on nested InnerCe return type (int vs string) + 0-arg TagCe.Init ()
+type OuterAcc = { mutable total: int; mutable tag: string }
+
+[<CeBuilder; CeFlatYield>]
+module OuterCe =
+    let Init (seed: int) : OuterAcc = { total = seed; tag = "" }
+    let YieldInto (acc: OuterAcc) (v: int) : unit = acc.total <- acc.total + v
+    let YieldInto (acc: OuterAcc) (s: string) : unit = acc.tag <- String.concat2 acc.tag s
+    let Run (acc: OuterAcc) : string = String.concat2 (Format.int acc.total) (String.concat2 ":" acc.tag)
+
+[<CeBuilder; CeFlatYield>]
+module TagCe =
+    let Init () : string array =
+        let a : string array = Array.zeroCreate 1
+        a.[0] <- ""
+        a
+    let YieldInto (acc: string array) (s: string) : unit =
+        acc.[0] <- String.concat2 acc.[0] s
+    let Run (acc: string array) : string = acc.[0]
+
+// 3. Deep 16-step typestate builder (must compile cleanly on BOTH Native & JSIR with O(1) depth!)
+[<CeBuilder>]
+module Step16Ce =
+    let Init (v: int) : int = v
+    [<CustomOperation("add")>]
+    let Add (st: int) (d: int) : int = st + d
+    let Run (st: int) : int = st
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let initCnt : int array = Array.zeroCreate 1
+    let res =
+        OuterCe 10 {
+            yield (AccumCe initCnt {
+                yield 1
+                yield 2
+                yield 3
+            })
+            yield (TagCe {
+                yield "o"
+                yield "k"
+            })
+        }
+    let s16 =
+        Step16Ce 0 {
+            add 1; add 1; add 1; add 1
+            add 1; add 1; add 1; add 1
+            add 1; add 1; add 1; add 1
+            add 1; add 1; add 1; add 1
+        }
+    Console.writeln (String.concat2 res (String.concat2 ";init=" (String.concat2 (Format.int initCnt.[0]) (String.concat2 ";s16=" (Format.int s16)))))
+    0

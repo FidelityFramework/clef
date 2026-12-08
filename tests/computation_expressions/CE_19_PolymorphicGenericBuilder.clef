@@ -1,0 +1,49 @@
+module CE_19_PolymorphicGenericBuilder
+
+[<CeBuilder>]
+module PolyResultCe =
+    let Bind (m: Result<'A, 'E>) (f: 'A -> Result<'B, 'E>) : Result<'B, 'E> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: 'A) : Result<'A, 'E> = Ok x
+    let ReturnFrom (m: Result<'A, 'E>) : Result<'A, 'E> = m
+    [<CeOp("Source")>]
+    let sourceOpt (o: Option<'A>) : Result<'A, string> =
+        match o with
+        | Some v -> Ok v
+        | None -> Error "missing"
+
+let getInt () : Result<int, string> = Ok 20
+let getName () : Option<string> = Some "clef"
+let getFlag () : Result<bool, string> = Ok true
+let getNums () : Result<int array, string> = Ok [| 5; 18; 99 |]
+
+let runPoly () : Result<int, string> =
+    PolyResultCe {
+        let! a = getInt ()
+        let! name = getName ()
+        let! ok = getFlag ()
+        let! nums = getNums ()
+        return (if ok then a + name.Length + nums.[1] else 0)
+    }
+
+let runPolyErr () : Result<int, string> =
+    PolyResultCe {
+        let! a = getInt ()
+        let! _ = (None : Option<string>)
+        return a
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let r1 =
+        match runPoly () with
+        | Ok v -> Format.int v
+        | Error e -> e
+    let r2 =
+        match runPolyErr () with
+        | Ok v -> Format.int v
+        | Error e -> e
+    Console.writeln ("POLY=" + r1 + ";ERR=" + r2)
+    0

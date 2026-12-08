@@ -1,0 +1,9 @@
+module CE_24_Neg_BadExtension
+
+[<CeExtension(DoesNotExist)>]
+module BadExt =
+    [<CustomOperation("noop")>]
+    let noop (x: int) : unit = ()
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

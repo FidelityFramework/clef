@@ -1,0 +1,11 @@
+module Interp03ProofKernelBounds
+
+let fmtAt (xs: int array) (i: int) : string =
+    require (0 <= i && i < xs.Length)
+    $"at[{i}]={xs.[i]}"
+
+[<EntryPoint>]
+let main () : int =
+    let xs = [| 10; 20; 30 |]
+    Console.writeln (fmtAt xs 1)
+    0

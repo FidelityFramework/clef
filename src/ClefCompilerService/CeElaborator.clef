@@ -1,0 +1,3027 @@
+module ClefCompiler.CeElaborator
+
+open ClefCompiler.PhgIrContract
+open ClefCompiler.Core
+
+// =========================================================================
+// Pure-NTU User-Defined Computation Expression Elaborator Helpers
+// Spec: `spec/expressions.md` (§T(e,V,C,q)), `spec/native-type-mappings.md`
+//       (§2.7 zero-overhead CEs), `spec/fractional-permissions.md` (`and!`),
+//       `spec/dcont-representation.md` (`[<CeAsync>]`, `[<CeSeq>]`).
+//
+// Zero OOP classes, zero compiler-hardcoded stdlib builders (`result`/`option`
+// are pure user/library Clef modules), zero heap closures for transparent
+// builders via hygienic AST beta-inlining before ProofKernel & MLIR/JSIR.
+// =========================================================================
+
+// Live Clef proof guards (zero runtime MLIR ops).
+prove ce_op_table_slot_in_bounds (idx: int) =
+    require (0 <= idx && idx < SYM_CE_OP_CAP)
+    let o = SYM_CE_OP_BASE + idx * SYM_CE_OP_STRIDE
+    ensure (o >= SYM_CE_OP_BASE && o + 3 < SYM_CE_SEQ_CNT && SYM_CE_SEQ_CNT < 524288)
+
+prove ce_specificity_strict_order =
+    let exactScore = 3
+    let genericScore = 1
+    let noMatchScore = 0
+    ensure (exactScore > genericScore && genericScore > noMatchScore)
+
+prove ce_seq_table_slot_in_bounds (idx: int) =
+    require (0 <= idx && idx < SYM_CE_SEQ_CAP)
+    let o = SYM_CE_SEQ_BASE + idx * SYM_CE_SEQ_STRIDE
+    ensure (o >= SYM_CE_SEQ_BASE && o + 7 < 524288)
+
+/// Map canonical CE builder operation name bytes (`src.[s .. s+l-1]`) to `CE_OP_*`.
+let ceClassifyOpName (src: int array) (s: int) (l: int) : int =
+    match l with
+    | 3 ->
+        if bytesEqLit src s l "Run" then CE_OP_RUN
+        elif bytesEqLit src s l "For" then CE_OP_FOR
+        else CE_OP_NONE
+    | 4 ->
+        if bytesEqLit src s l "Bind" then CE_OP_BIND
+        elif bytesEqLit src s l "Zero" then CE_OP_ZERO
+        elif bytesEqLit src s l "Init" then CE_OP_INIT
+        else CE_OP_NONE
+    | 5 ->
+        if bytesEqLit src s l "Yield" then CE_OP_YIELD
+        elif bytesEqLit src s l "Delay" then CE_OP_DELAY
+        elif bytesEqLit src s l "While" then CE_OP_WHILE
+        elif bytesEqLit src s l "Using" then CE_OP_USING
+        elif bytesEqLit src s l "Bind2" then CE_OP_BIND2
+        elif bytesEqLit src s l "Bind3" then CE_OP_BIND3
+        else CE_OP_NONE
+    | 6 ->
+        if bytesEqLit src s l "Return" then CE_OP_RETURN
+        elif bytesEqLit src s l "Source" then CE_OP_SOURCE
+        else CE_OP_NONE
+    | 7 ->
+        if bytesEqLit src s l "Combine" then CE_OP_COMBINE
+        else CE_OP_NONE
+    | 9 ->
+        if bytesEqLit src s l "YieldFrom" then CE_OP_YIELD_FROM
+        elif bytesEqLit src s l "YieldInto" then CE_OP_YIELD_INTO
+        else CE_OP_NONE
+    | 10 ->
+        if bytesEqLit src s l "ReturnFrom" then CE_OP_RETURN_FROM
+        elif bytesEqLit src s l "BindReturn" then CE_OP_BIND_RETURN
+        elif bytesEqLit src s l "AppendHole" then CE_OP_APPEND_HOLE
+        else CE_OP_NONE
+    | 11 ->
+        if bytesEqLit src s l "Bind2Return" then CE_OP_BIND2_RETURN
+        elif bytesEqLit src s l "Bind3Return" then CE_OP_BIND3_RETURN
+        else CE_OP_NONE
+    | 12 ->
+        if bytesEqLit src s l "MergeSources" then CE_OP_MERGE_SOURCES
+        else CE_OP_NONE
+    | 13 ->
+        if bytesEqLit src s l "MergeSources3" then CE_OP_MERGE_SOURCES3
+        elif bytesEqLit src s l "YieldFromInto" then CE_OP_YIELD_FROM_INTO
+        elif bytesEqLit src s l "AppendLiteral" then CE_OP_APPEND_LIT
+        else CE_OP_NONE
+    | _ -> CE_OP_NONE
+
+/// Return unquoted slice `(off, len)` of a `TK_STR` token.
+let ceStrTokSlice (tok: int array) (t: int) : int * int =
+    if t < 0 then (0, 0)
+    else
+        let s = tokStart tok t
+        let l = tokLen tok t
+        if l >= 2 then (s + 1, l - 2) else (s, l)
+
+/// Append one CE operation entry `[modId, opKind, fi, customTok]` into `SYM_CE_OP_BASE`.
+let ceAddOp (modId: int) (opKind: int) (fi: int) (customTok: int) (sym: int array) : unit =
+    let cnt = sym.[SYM_CE_OP_CNT]
+    if cnt >= 0 && cnt < SYM_CE_OP_CAP then
+        let o = SYM_CE_OP_BASE + cnt * SYM_CE_OP_STRIDE
+        sym.[o] <- modId
+        sym.[o + 1] <- opKind
+        sym.[o + 2] <- fi
+        sym.[o + 3] <- customTok
+        sym.[SYM_CE_OP_CNT] <- cnt + 1
+
+/// Register all public CE builder operations (canonical names, `[<CeOp("...")>]`, and `[<CustomOperation("...")>]`)
+/// belonging to module `modId`.
+let ceRegisterModOps (modId: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : unit =
+    let fnCnt = st.[ST_FN_CNT]
+    let ownerWant = modId + 1
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        let ownerTag = (flags >>> 16) &&& 4095
+        if ownerTag = ownerWant && (flags &&& (FN_FLAG_HIDDEN ||| FN_FLAG_ERASED ||| FN_FLAG_LAMBDA)) = 0 then
+            let dn = sym.[fo + 2]
+            if (flags &&& FN_FLAG_CE_CUSTOM_OP) <> 0 then
+                let metaTok = if dn >= 0 then ast.[dn * 8 + 6] - 1 else -1
+                if metaTok >= 0 then
+                    ceAddOp modId CE_OP_CUSTOM fi metaTok sym
+            elif (flags &&& FN_FLAG_CE_OP) <> 0 then
+                let metaTok = if dn >= 0 then ast.[dn * 8 + 6] - 1 else -1
+                if metaTok >= 0 then
+                    let (os, ol) = ceStrTokSlice tok metaTok
+                    let ok = ceClassifyOpName src os ol
+                    if ok <> CE_OP_NONE then
+                        ceAddOp modId ok fi (-1) sym
+            else
+                let ok = ceClassifyOpName src sym.[fo] sym.[fo + 1]
+                if ok <> CE_OP_NONE then
+                    ceAddOp modId ok fi (-1) sym
+        fi <- fi + 1
+
+/// True iff CE operation row owned by `ownerMod` is visible on builder `targetMod` at source byte offset `siteOff`:
+/// either directly on `targetMod`, or via an active `[<CeExtension(targetMod)>]` module opened before `siteOff`.
+let ceIsOwnerActiveFor (ownerMod: int) (targetMod: int) (sym: int array) : bool =
+    if ownerMod = targetMod then true
+    else
+        let siteOff = sym.[SYM_TC_FLAGS + 5]
+        let extCnt = sym.[SYM_CE_EXT_CNT]
+        let mutable isExt = false
+        let mutable ei = 0
+        while ei < extCnt && not isExt do
+            let eo = SYM_CE_EXT_BASE + ei * SYM_CE_EXT_STRIDE
+            if sym.[eo] = ownerMod && sym.[eo + 1] = targetMod then isExt <- true
+            ei <- ei + 1
+        if not isExt then false
+        else
+            let openCnt = sym.[SYM_CE_OPEN_CNT]
+            let mutable isOpen = false
+            let mutable oi = 0
+            while oi < openCnt && not isOpen do
+                let oo = SYM_CE_OPEN_BASE + oi * SYM_CE_OPEN_STRIDE
+                if sym.[oo] = ownerMod && sym.[oo + 1] < siteOff && siteOff <= sym.[oo + 2] then
+                    isOpen <- true
+                oi <- oi + 1
+            isOpen
+
+/// True iff module `modId` (or an active opened `[<CeExtension(modId)>]`) has at least one registered CE op of kind `opKind`.
+let ceModHasOp (modId: int) (opKind: int) (sym: int array) : bool =
+    let cnt = sym.[SYM_CE_OP_CNT]
+    let mutable i = 0
+    let mutable found = false
+    while i < cnt && not found do
+        let o = SYM_CE_OP_BASE + i * SYM_CE_OP_STRIDE
+        if (sym.[o + 1] &&& 255) = opKind && ceIsOwnerActiveFor sym.[o] modId sym then
+            found <- true
+        i <- i + 1
+    found
+
+/// True iff module `modId` (or an active opened `[<CeExtension(modId)>]`) has a registered `[<CustomOperation(name)>]` matching `src.[ns .. ns+nl-1]`.
+let ceModHasCustomOp (modId: int) (ns: int) (nl: int) (src: int array) (tok: int array) (sym: int array) : bool =
+    let cnt = sym.[SYM_CE_OP_CNT]
+    let mutable i = 0
+    let mutable found = false
+    while i < cnt && not found do
+        let o = SYM_CE_OP_BASE + i * SYM_CE_OP_STRIDE
+        if (sym.[o + 1] &&& 255) = CE_OP_CUSTOM && ceIsOwnerActiveFor sym.[o] modId sym then
+            let (cs, cl) = ceStrTokSlice tok sym.[o + 3]
+            if bytesEq src cs cl src ns nl then
+                found <- true
+        i <- i + 1
+    found
+
+let ceLookupOptTy (sym: int array) (st: int array) (elemTy: int) : int =
+    let et = if elemTy = TY_UNKNOWN then TY_INT else elemTy
+    let cnt = st.[ST_OPT_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if sym.[SYM_OPT_BASE + i] = et then found <- i
+        i <- i + 1
+    if found >= 0 then TY_OPT_BASE + found
+    else
+        sym.[SYM_OPT_BASE + cnt] <- et
+        st.[ST_OPT_CNT] <- cnt + 1
+        TY_OPT_BASE + cnt
+
+let ceLookupResTy (sym: int array) (st: int array) (okTy: int) (errTy: int) : int =
+    let ot = if okTy = TY_UNKNOWN then TY_INT else okTy
+    let et = if errTy = TY_UNKNOWN then TY_INT else errTy
+    let cnt = st.[ST_RES_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        let o = SYM_RES_BASE + i * 2
+        if sym.[o] = ot && sym.[o + 1] = et then found <- i
+        i <- i + 1
+    if found >= 0 then TY_RES_BASE + found
+    else
+        let o = SYM_RES_BASE + cnt * 2
+        sym.[o] <- ot
+        sym.[o + 1] <- et
+        st.[ST_RES_CNT] <- cnt + 1
+        TY_RES_BASE + cnt
+
+/// Type specificity score for a single CE overload parameter:
+/// 3 = exact concrete match, 2 = parametric type-constructor family match, 1 = polymorphic/unknown match, 0 = incompatible.
+let ceParamScore (paramTy: int) (argTy: int) : int =
+    if argTy = TY_UNKNOWN then 1
+    elif paramTy = argTy then 3
+    elif paramTy = TY_UNKNOWN || paramTy >= TY_TVAR_BASE then 1
+    else 0
+
+/// AST-level parametric specificity scorer for generic template CE operations (`FN_FLAG_GENERIC_TMPL`):
+/// Concrete (3) > Parametric Constructor Family (`Result`, `Option`, `array`, tuple, fn) (2) > Unconstrained `'A` (1) > Incompatible (0).
+let ceTyNodeScore (tyNode: int) (argTy: int) (src: int array) (tok: int array) (ast: int array) : int =
+    if argTy = TY_UNKNOWN || tyNode < 0 then 1
+    else
+        let o = tyNode * 8
+        match ast.[o] with
+        | NK_TY_NAMED ->
+            let nt = ast.[o + 1]
+            if nt < 0 then 1
+            elif tokLen tok nt > 0 && src.[tokStart tok nt] = 39 then 1
+            elif tokEqLit src tok nt "Result" then
+                if argTy >= TY_RES_BASE && argTy < TY_FN_BASE then 2 else 0
+            elif tokEqLit src tok nt "Option" then
+                if argTy >= TY_OPT_BASE && argTy < TY_RES_BASE then 2 else 0
+            elif tokEqLit src tok nt "int" then
+                if argTy = TY_INT then 3 else 0
+            elif tokEqLit src tok nt "string" then
+                if argTy = TY_STR then 3 else 0
+            elif tokEqLit src tok nt "bool" then
+                if argTy = TY_BOOL then 3 else 0
+            elif tokEqLit src tok nt "unit" then
+                if argTy = TY_UNIT then 3 else 0
+            elif tokEqLit src tok nt "float" then
+                if argTy >= TY_FLOAT_DIM_BASE && argTy <= TY_FLOAT_DIM_MAX then 3 else 0
+            else 1
+        | NK_TY_OPT ->
+            if argTy >= TY_OPT_BASE && argTy < TY_RES_BASE then 2 else 0
+        | NK_TY_ARR ->
+            if argTy = TY_INT_ARR || argTy = TY_STR_ARR || argTy = TY_OCTET_ARR || (argTy >= TY_ARR_BASE && argTy <= TY_ARR_MAX) then 2 else 0
+        | NK_TY_TUP ->
+            if argTy >= TY_TUP_BASE && argTy < TY_OPT_BASE then 2 else 0
+        | NK_TY_FN ->
+            if argTy >= TY_FN_BASE && argTy < TY_TVAR_BASE then 2 else 0
+        | _ -> 1
+
+/// Derive a representative `TY_*` tag from a type syntax node (for `(expr : Type)` annotations and generic `Source` return families).
+let rec ceInferTyNode (tyNode: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    if tyNode < 0 || depth > 12 then TY_UNKNOWN
+    else
+        let o = tyNode * 8
+        match ast.[o] with
+        | NK_TY_NAMED ->
+            let nt = ast.[o + 1]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if nt < 0 then TY_UNKNOWN
+            elif tokEqLit src tok nt "int" then TY_INT
+            elif tokEqLit src tok nt "string" then TY_STR
+            elif tokEqLit src tok nt "bool" then TY_BOOL
+            elif tokEqLit src tok nt "unit" then TY_UNIT
+            elif tokEqLit src tok nt "float" then TY_FLOAT
+            elif tokEqLit src tok nt "Option" then
+                let et = if aCnt >= 1 then ceInferTyNode ex.[aStart] src tok ast ex sym st (depth + 1) else TY_INT
+                ceLookupOptTy sym st et
+            elif tokEqLit src tok nt "Result" then
+                let ot = if aCnt >= 1 then ceInferTyNode ex.[aStart] src tok ast ex sym st (depth + 1) else TY_INT
+                let et = if aCnt >= 2 then ceInferTyNode ex.[aStart + 1] src tok ast ex sym st (depth + 1) else TY_INT
+                ceLookupResTy sym st ot et
+            else TY_UNKNOWN
+        | NK_TY_OPT ->
+            let et = ceInferTyNode ast.[o + 1] src tok ast ex sym st (depth + 1)
+            ceLookupOptTy sym st et
+        | NK_TY_ARR ->
+            let et = ceInferTyNode ast.[o + 1] src tok ast ex sym st (depth + 1)
+            if et = TY_STR then TY_STR_ARR else TY_INT_ARR
+        | _ -> TY_UNKNOWN
+
+/// Core overload resolver supporting optional exact arity (`exactArity`) and minimum per-parameter specificity (`minParamScore`: 1 = any, 2 = concrete/constructor-family for `[<CeImplicitYield>]`).
+let ceResolveOpEx (modId: int) (opKind: int) (cOff: int) (cLen: int) (pSkip: int) (arg0Ty: int) (arg1Ty: int) (arg2Ty: int) (matchCnt: int) (exactArity: bool) (minParamScore: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) : int =
+    let cnt = sym.[SYM_CE_OP_CNT]
+    let mutable bestScore = 0
+    let mutable bestFi = -1
+    let mutable ties = 0
+    let mutable i = 0
+    while i < cnt do
+        let o = SYM_CE_OP_BASE + i * SYM_CE_OP_STRIDE
+        let rawOp = sym.[o + 1]
+        if (rawOp &&& 255) = opKind && ceIsOwnerActiveFor sym.[o] modId sym then
+            let nameOk =
+                if opKind <> CE_OP_CUSTOM then true
+                else
+                    let (cs, cl) = ceStrTokSlice tok sym.[o + 3]
+                    bytesEq src cs cl src cOff cLen
+            if nameOk then
+                let fi = sym.[o + 2]
+                let fo = SYM_FN_BASE + fi * 8
+                let pStart = sym.[fo + 3]
+                let pCnt = sym.[fo + 4]
+                let isGen = (sym.[fo + 6] &&& FN_FLAG_GENERIC_TMPL) <> 0
+                let arityOk = if exactArity then pCnt = pSkip + matchCnt else pCnt >= pSkip + matchCnt
+                if arityOk then
+                    let mutable typeScore = 1
+                    let mutable ok = true
+                    if matchCnt >= 1 then
+                        let pn0 = ex.[pStart + pSkip]
+                        let p0 = ast.[pn0 * 8 + 6]
+                        let s0 = if isGen && p0 = TY_UNKNOWN then ceTyNodeScore ast.[pn0 * 8 + 2] arg0Ty src tok ast else ceParamScore p0 arg0Ty
+                        if s0 < minParamScore then ok <- false else typeScore <- typeScore + s0
+                    if ok && matchCnt >= 2 then
+                        let pn1 = ex.[pStart + pSkip + 1]
+                        let p1 = ast.[pn1 * 8 + 6]
+                        let s1 = if isGen && p1 = TY_UNKNOWN then ceTyNodeScore ast.[pn1 * 8 + 2] arg1Ty src tok ast else ceParamScore p1 arg1Ty
+                        if s1 < minParamScore then ok <- false else typeScore <- typeScore + s1
+                    if ok && matchCnt >= 3 then
+                        let pn2 = ex.[pStart + pSkip + 2]
+                        let p2 = ast.[pn2 * 8 + 6]
+                        let s2 = if isGen && p2 = TY_UNKNOWN then ceTyNodeScore ast.[pn2 * 8 + 2] arg2Ty src tok ast else ceParamScore p2 arg2Ty
+                        if s2 < minParamScore then ok <- false else typeScore <- typeScore + s2
+                    if ok then
+                        let isInh = (rawOp &&& CE_OP_INHERITED_BIT) <> 0
+                        let totalScore = typeScore * 4 + (if isInh then 0 else 1)
+                        if totalScore > bestScore then
+                            bestScore <- totalScore
+                            bestFi <- fi
+                            ties <- 1
+                        elif totalScore = bestScore then
+                            if bestFi <> fi then
+                                ties <- ties + 1
+        i <- i + 1
+    if ties > 1 then -2 else bestFi
+
+/// Resolve a builder operation overload on `modId` (including `[<CeExtends>]` inherited ops and lexically opened `[<CeExtension>]` ops).
+/// Direct/extension ops beat inherited ops of identical type specificity (+1 override), while diamond inherited ops or colliding extensions tie -> `-2` (`CCS8493`).
+let ceResolveOp (modId: int) (opKind: int) (cOff: int) (cLen: int) (pSkip: int) (arg0Ty: int) (arg1Ty: int) (arg2Ty: int) (matchCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) : int =
+    ceResolveOpEx modId opKind cOff cLen pSkip arg0Ty arg1Ty arg2Ty matchCnt false 1 src tok ast ex sym
+
+/// Find a unique `[<CeOp("Source")>]` lift on `modId` (or active opened `[<CeExtension(modId)>]`) accepting `argTy` whose return type matches `targetOpKind`.
+let ceFindSourceLift (modId: int) (argTy: int) (targetOpKind: int) (pSkip: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int * int =
+    let cnt = sym.[SYM_CE_OP_CNT]
+    let mutable bestScore = 0
+    let mutable bestSrc = -1
+    let mutable bestTgt = -1
+    let mutable ties = 0
+    let mutable i = 0
+    while i < cnt do
+        let o = SYM_CE_OP_BASE + i * SYM_CE_OP_STRIDE
+        let rawOp = sym.[o + 1]
+        if (rawOp &&& 255) = CE_OP_SOURCE && ceIsOwnerActiveFor sym.[o] modId sym then
+            let sfi = sym.[o + 2]
+            let sfo = SYM_FN_BASE + sfi * 8
+            let spStart = sym.[sfo + 3]
+            let spCnt = sym.[sfo + 4]
+            let isGen = (sym.[sfo + 6] &&& FN_FLAG_GENERIC_TMPL) <> 0
+            if spCnt >= 1 then
+                let spn0 = ex.[spStart]
+                let p0 = ast.[spn0 * 8 + 6]
+                let sc = if isGen && p0 = TY_UNKNOWN then ceTyNodeScore ast.[spn0 * 8 + 2] argTy src tok ast else ceParamScore p0 argTy
+                if sc > 0 then
+                    let sRetRaw = sym.[sfo + 5]
+                    let sRet =
+                        if isGen && sRetRaw = TY_UNKNOWN && sym.[sfo + 2] >= 0 then
+                            ceInferTyNode ast.[sym.[sfo + 2] * 8 + 4] src tok ast ex sym st 0
+                        else sRetRaw
+                    let tfi = ceResolveOp modId targetOpKind 0 0 pSkip sRet TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                    if tfi >= 0 then
+                        let isInh = (rawOp &&& CE_OP_INHERITED_BIT) <> 0
+                        let fullSc = sc * 4 + (if isInh then 0 else 1)
+                        if fullSc > bestScore then
+                            bestScore <- fullSc
+                            bestSrc <- sfi
+                            bestTgt <- tfi
+                            ties <- 1
+                        elif fullSc = bestScore then
+                            if bestSrc <> sfi then ties <- ties + 1
+        i <- i + 1
+    if ties > 1 then (-2, -2) else (bestSrc, bestTgt)
+
+/// True iff AST `nid` contains any explicit `require` or `ensure` contract clause (must preserve direct call for ProofKernel!).
+let rec ceAstHasContract (nid: int) (ast: int array) (ex: int array) (depth: int) : bool =
+    if nid < 0 || depth > 24 then false
+    else
+        let o = nid * 8
+        match ast.[o] with
+        | NK_REQUIRE | NK_ENSURE -> true
+        | NK_BLOCK ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                if ceAstHasContract ex.[s + i] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NK_IF ->
+            ceAstHasContract ast.[o + 2] ast ex (depth + 1) || ceAstHasContract ast.[o + 3] ast ex (depth + 1)
+        | _ -> false
+
+/// True iff module function `fi` is transparent, non-recursive, and contract-free so direct beta-inlining is 100% sound.
+/// Generic template builder ops (`FN_FLAG_GENERIC_TMPL`) beta-inline cleanly at the AST level before `TypeChecker` checks each instantiation.
+let ceCanBetaInline (fi: int) (ast: int array) (ex: int array) (sym: int array) : bool =
+    if fi < 0 then false
+    else
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        if (flags &&& (FN_FLAG_EXTERN ||| FN_FLAG_REC ||| FN_FLAG_ERASED ||| FN_FLAG_JS_EXTERN)) <> 0 then
+            false
+        else
+            let ownerTag = (flags >>> 16) &&& 4095
+            let isSigSealed =
+                ownerTag > 0 && (ownerTag - 1) < SYM_CE_MOD_FLAGS_CAP && sym.[SYM_MOD_BASE + (ownerTag - 1) * 6 + 2] <> 0
+            if isSigSealed then false
+            else
+                let dn = sym.[fo + 2]
+                if dn < 0 then false
+                else
+                    let bodyN = ast.[dn * 8 + 5]
+                    bodyN >= 0 && not (ceAstHasContract bodyN ast ex 0)
+
+/// True iff pattern AST `patN` binds identifier bytes `src.[ns .. ns+nl-1]`.
+let rec cePatBindsIdent (patN: int) (ns: int) (nl: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (depth: int) : bool =
+    if patN < 0 || depth > 12 then false
+    else
+        let po = patN * 8
+        match ast.[po] with
+        | NK_PAT_VAR ->
+            let pt = ast.[po + 1]
+            pt >= 0 && bytesEq src (tokStart tok pt) (tokLen tok pt) src ns nl
+        | NK_PAT_CTOR ->
+            let s = ast.[po + 2]
+            let c = ast.[po + 3]
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                if cePatBindsIdent ex.[s + i] ns nl src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NK_PAT_TUP ->
+            let s = ast.[po + 1]
+            let c = ast.[po + 2]
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                if cePatBindsIdent ex.[s + i] ns nl src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | _ -> false
+
+/// True iff expression `nid` contains a FREE reference to identifier bytes `src.[ns .. ns+nl-1]`
+/// (properly respecting shadowing by `NK_LET`, `NK_MATCH` pattern binders, `NK_FOR`, and `NK_LAMBDA`!).
+let rec ceExprUsesIdent (nid: int) (ns: int) (nl: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (depth: int) : bool =
+    if nid < 0 || depth > 28 then false
+    else
+        let o = nid * 8
+        match ast.[o] with
+        | NK_VAR ->
+            let t = ast.[o + 1]
+            t >= 0 && bytesEq src (tokStart tok t) (tokLen tok t) src ns nl
+        | NK_UNARY -> ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1)
+        | NK_BINOP ->
+            ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1)
+        | NK_INDEX ->
+            ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1)
+        | NK_FIELD | NK_LENGTH -> ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1)
+        | NK_LET ->
+            ceExprUsesIdent ast.[o + 4] ns nl src tok ast ex (depth + 1)
+        | NK_LET_TUP ->
+            ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1)
+        | NK_ASSIGN_VAR ->
+            let t = ast.[o + 1]
+            (t >= 0 && bytesEq src (tokStart tok t) (tokLen tok t) src ns nl) || ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1)
+        | NK_ASSIGN_IDX ->
+            ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1)
+        | NK_ASSIGN_FIELD ->
+            ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1)
+        | NK_IF ->
+            ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1)
+        | NK_WHILE ->
+            ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1)
+        | NK_FOR ->
+            let vt = ast.[o + 1]
+            let shadowed = vt >= 0 && bytesEq src (tokStart tok vt) (tokLen tok vt) src ns nl
+            ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1) || (not shadowed && ceExprUsesIdent ast.[o + 5] ns nl src tok ast ex (depth + 1))
+        | NK_BLOCK ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let mutable i = 0
+            let mutable hit = false
+            let mutable shadowed = false
+            while i < c && not hit && not shadowed do
+                let sn = ex.[s + i]
+                if ceExprUsesIdent sn ns nl src tok ast ex (depth + 1) then hit <- true
+                elif sn >= 0 && ast.[sn * 8] = NK_LET then
+                    let lt = ast.[sn * 8 + 1]
+                    if lt >= 0 && bytesEq src (tokStart tok lt) (tokLen tok lt) src ns nl then
+                        shadowed <- true
+                elif sn >= 0 && ast.[sn * 8] = NK_LET_TUP then
+                    let ts = ast.[sn * 8 + 1]
+                    let tc = ast.[sn * 8 + 2]
+                    let mutable ti = 0
+                    while ti < tc && not shadowed do
+                        let lt = ex.[ts + ti]
+                        if lt >= 0 && bytesEq src (tokStart tok lt) (tokLen tok lt) src ns nl then
+                            shadowed <- true
+                        ti <- ti + 1
+                i <- i + 1
+            hit
+        | NK_TUPLE | NK_ARR_LIT ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                if ceExprUsesIdent ex.[s + i] ns nl src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NK_CALL ->
+            if ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1) then true
+            else
+                let s = ast.[o + 2]
+                let c = ast.[o + 3]
+                let mutable i = 0
+                let mutable hit = false
+                while i < c && not hit do
+                    if ceExprUsesIdent ex.[s + i] ns nl src tok ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NK_MATCH | NK_CE_MATCH_BANG ->
+            if ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1) then true
+            else
+                let s = ast.[o + 2]
+                let c = ast.[o + 3]
+                let mutable i = 0
+                let mutable hit = false
+                while i < c && not hit do
+                    let armN = ex.[s + i]
+                    let patN = ast.[armN * 8 + 1]
+                    if not (cePatBindsIdent patN ns nl src tok ast ex 0) then
+                        if ceExprUsesIdent ast.[armN * 8 + 2] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[armN * 8 + 3] ns nl src tok ast ex (depth + 1) then
+                            hit <- true
+                    i <- i + 1
+                hit
+        | NK_RECORD ->
+            if ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1) then true
+            else
+                let s = ast.[o + 2]
+                let c = ast.[o + 3]
+                let mutable i = 0
+                let mutable hit = false
+                while i < c && not hit do
+                    if ceExprUsesIdent ex.[s + i * 2 + 1] ns nl src tok ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NK_LAMBDA ->
+            let ps = ast.[o + 1]
+            let pc = ast.[o + 2]
+            let mutable shadowed = false
+            let mutable pi = 0
+            while pi < pc && not shadowed do
+                let pt = ast.[ex.[ps + pi] * 8 + 1]
+                if pt >= 0 && bytesEq src (tokStart tok pt) (tokLen tok pt) src ns nl then shadowed <- true
+                pi <- pi + 1
+            not shadowed && ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1)
+        | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_INVARIANT | NK_DECREASES ->
+            ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1)
+        | NK_CHECK ->
+            ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1) || ceExprUsesIdent ast.[o + 3] ns nl src tok ast ex (depth + 1)
+        | NK_CE_RETURN | NK_CE_YIELD | NK_CE_DO_BANG | NK_TY_ANNOT ->
+            ceExprUsesIdent ast.[o + 1] ns nl src tok ast ex (depth + 1)
+        | NK_CE_USE -> ceExprUsesIdent ast.[o + 2] ns nl src tok ast ex (depth + 1)
+        | NK_CE_LET_BANG ->
+            let s = ast.[o + 3]
+            let c = ast.[o + 4]
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                if ceExprUsesIdent ex.[s + i * 2 + 1] ns nl src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NK_INTERP_STR ->
+            let ps = ast.[o + 1]
+            let pc = ast.[o + 2]
+            let mutable i = 1
+            let mutable hit = false
+            while i < pc && not hit do
+                if ceExprUsesIdent ex.[ps + i] ns nl src tok ast ex (depth + 1) then hit <- true
+                i <- i + 2
+            hit
+        | _ -> false
+
+/// True iff identifier `t` is explicitly shadowed by a continuation parameter (single ident or tuple pattern) in `contPats.[0..contPatCnt-1]`.
+let ceTokIsContParam (t: int) (contPats: int array) (contPatCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) : bool =
+    if t < 0 then false
+    else
+        let mutable hit = false
+        let mutable i = 0
+        while i < contPatCnt && not hit do
+            let pt = contPats.[i]
+            if pt >= 0 && bytesEq src (tokStart tok pt) (tokLen tok pt) src (tokStart tok t) (tokLen tok t) then
+                hit <- true
+            elif pt <= -100 then
+                let tupNode = -(pt + 100)
+                let ts = ast.[tupNode * 8 + 1]
+                let tc = ast.[tupNode * 8 + 2]
+                let mutable ti = 0
+                while ti < tc && not hit do
+                    let elt = ex.[ts + ti]
+                    if elt >= 0 && bytesEq src (tokStart tok elt) (tokLen tok elt) src (tokStart tok t) (tokLen tok t) then
+                        hit <- true
+                    ti <- ti + 1
+            i <- i + 1
+        hit
+
+/// Check whether `fnBodyN` binds any local or pattern variable whose name collides with a free identifier in `contBodyN`.
+let rec ceBodyHasHygieneClash (fnBodyN: int) (contTok: int) (contPats: int array) (contPatCnt: int) (contBodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (depth: int) : bool =
+    if fnBodyN < 0 || contBodyN < 0 || depth > 24 then false
+    else
+        let o = fnBodyN * 8
+        match ast.[o] with
+        | NK_LET ->
+            let nt = ast.[o + 1]
+            if nt >= 0 && not (ceTokIsContParam nt contPats contPatCnt src tok ast ex) && ceExprUsesIdent contBodyN (tokStart tok nt) (tokLen tok nt) src tok ast ex 0 then true
+            else ceBodyHasHygieneClash ast.[o + 4] contTok contPats contPatCnt contBodyN src tok ast ex (depth + 1)
+        | NK_BLOCK ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let mutable i = 0
+            let mutable clash = false
+            while i < c && not clash do
+                if ceBodyHasHygieneClash ex.[s + i] contTok contPats contPatCnt contBodyN src tok ast ex (depth + 1) then clash <- true
+                i <- i + 1
+            clash
+        | NK_IF ->
+            ceBodyHasHygieneClash ast.[o + 2] contTok contPats contPatCnt contBodyN src tok ast ex (depth + 1)
+            || ceBodyHasHygieneClash ast.[o + 3] contTok contPats contPatCnt contBodyN src tok ast ex (depth + 1)
+        | NK_MATCH ->
+            let s = ast.[o + 2]
+            let c = ast.[o + 3]
+            let mutable i = 0
+            let mutable clash = false
+            while i < c && not clash do
+                let armN = ex.[s + i]
+                let patN = ast.[armN * 8 + 1]
+                let armBody = ast.[armN * 8 + 3]
+                // Only arms that invoke the continuation can capture `contBodyN`!
+                if contTok >= 0 && ceExprUsesIdent armBody (tokStart tok contTok) (tokLen tok contTok) src tok ast ex 0 then
+                    if patN >= 0 then
+                        let po = patN * 8
+                        let pk = ast.[po]
+                        if pk = NK_PAT_VAR then
+                            let pt = ast.[po + 1]
+                            if pt >= 0 && not (ceTokIsContParam pt contPats contPatCnt src tok ast ex) && ceExprUsesIdent contBodyN (tokStart tok pt) (tokLen tok pt) src tok ast ex 0 then clash <- true
+                        elif pk = NK_PAT_CTOR && ast.[po + 3] = 1 then
+                            let subP = ex.[ast.[po + 2]]
+                            if subP >= 0 && ast.[subP * 8] = NK_PAT_VAR then
+                                let pt = ast.[subP * 8 + 1]
+                                let isDirectFused =
+                                    contPatCnt = 1 && contPats.[0] <> -2 && ast.[armN * 8 + 2] < 0 &&
+                                    armBody >= 0 && ast.[armBody * 8] = NK_CALL && ast.[armBody * 8 + 3] = 1 &&
+                                    ast.[armBody * 8 + 1] >= 0 && ast.[ast.[armBody * 8 + 1] * 8] = NK_VAR &&
+                                    ex.[ast.[armBody * 8 + 2]] >= 0 && ast.[ex.[ast.[armBody * 8 + 2]] * 8] = NK_VAR &&
+                                    ast.[ast.[armBody * 8 + 1] * 8 + 1] >= 0 && ast.[ex.[ast.[armBody * 8 + 2]] * 8 + 1] >= 0 &&
+                                    bytesEq src (tokStart tok contTok) (tokLen tok contTok) src (tokStart tok ast.[ast.[armBody * 8 + 1] * 8 + 1]) (tokLen tok ast.[ast.[armBody * 8 + 1] * 8 + 1]) &&
+                                    bytesEq src (tokStart tok pt) (tokLen tok pt) src (tokStart tok ast.[ex.[ast.[armBody * 8 + 2]] * 8 + 1]) (tokLen tok ast.[ex.[ast.[armBody * 8 + 2]] * 8 + 1])
+                                if not isDirectFused && pt >= 0 && not (ceTokIsContParam pt contPats contPatCnt src tok ast ex) && ceExprUsesIdent contBodyN (tokStart tok pt) (tokLen tok pt) src tok ast ex 0 then clash <- true
+                    if not clash && ceBodyHasHygieneClash armBody contTok contPats contPatCnt contBodyN src tok ast ex (depth + 1) then
+                        clash <- true
+                i <- i + 1
+            clash
+        | _ -> false
+
+/// Deep-clone a pattern AST node so each beta-inlined polymorphic `match` arm gets fresh independent `ty` slots.
+let rec ceClonePat (patN: int) (ast: int array) (ex: int array) (st: int array) (depth: int) : int =
+    if patN < 0 || depth > 12 then patN
+    else
+        let po = patN * 8
+        match ast.[po] with
+        | NK_PAT_CTOR ->
+            let s = ast.[po + 2]
+            let c = ast.[po + 3]
+            let tmp : int array = Array.zeroCreate (if c > 0 then c else 1)
+            let mutable i = 0
+            while i < c do
+                tmp.[i] <- ceClonePat ex.[s + i] ast ex st (depth + 1)
+                i <- i + 1
+            let ns = st.[ST_EX_CNT]
+            let mutable j = 0
+            while j < c do
+                ex.[ns + j] <- tmp.[j]
+                j <- j + 1
+            st.[ST_EX_CNT] <- ns + c
+            allocAst ast st NK_PAT_CTOR ast.[po + 1] ns c ast.[po + 4] ast.[po + 5]
+        | NK_PAT_TUP ->
+            let s = ast.[po + 1]
+            let c = ast.[po + 2]
+            let tmp : int array = Array.zeroCreate (if c > 0 then c else 1)
+            let mutable i = 0
+            while i < c do
+                tmp.[i] <- ceClonePat ex.[s + i] ast ex st (depth + 1)
+                i <- i + 1
+            let ns = st.[ST_EX_CNT]
+            let mutable j = 0
+            while j < c do
+                ex.[ns + j] <- tmp.[j]
+                j <- j + 1
+            st.[ST_EX_CNT] <- ns + c
+            allocAst ast st NK_PAT_TUP ns c 0 0 0
+        | NK_PAT_OR ->
+            let l = ceClonePat ast.[po + 1] ast ex st (depth + 1)
+            let r = ceClonePat ast.[po + 2] ast ex st (depth + 1)
+            allocAst ast st NK_PAT_OR l r 0 0 0
+        | k ->
+            allocAst ast st k ast.[po + 1] ast.[po + 2] ast.[po + 3] ast.[po + 4] ast.[po + 5]
+
+/// Allocate a clean copy of AST `nid` substituting `subToks.[k] -> subVals.[k]` and replacing direct calls
+/// `contTok arg0 [arg1 arg2]` with `let pat0 = arg0; ...; contBodyN` (zero closures, zero heap allocation!).
+let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt: int) (contTok: int) (contPats: int array) (contPatCnt: int) (contBodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (st: int array) (depth: int) : int =
+    if nid < 0 || depth > 28 then nid
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        match k with
+        | NK_VAR ->
+            let t = ast.[o + 1]
+            let mutable found = -1
+            let mutable i = 0
+            while i < subCnt && found < 0 do
+                let stTok = subToks.[i]
+                if stTok >= 0 && t >= 0 && bytesEq src (tokStart tok stTok) (tokLen tok stTok) src (tokStart tok t) (tokLen tok t) then
+                    found <- subVals.[i]
+                i <- i + 1
+            if found >= 0 then found
+            else allocAst ast st NK_VAR t ast.[o + 2] ast.[o + 3] 0 0
+        | NK_INT | NK_BOOL | NK_UNIT | NK_STR | NK_FLOAT ->
+            allocAst ast st k ast.[o + 1] ast.[o + 2] ast.[o + 3] ast.[o + 4] ast.[o + 5]
+        | NK_UNARY ->
+            let opnd = ceCloneBeta ast.[o + 2] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_UNARY ast.[o + 1] opnd 0 0 0
+        | NK_BINOP ->
+            let l = ceCloneBeta ast.[o + 2] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let r = ceCloneBeta ast.[o + 3] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_BINOP ast.[o + 1] l r 0 0
+        | NK_INDEX ->
+            let a = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let idx = ceCloneBeta ast.[o + 2] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_INDEX a idx 0 0 0
+        | NK_FIELD ->
+            let t = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_FIELD t ast.[o + 2] 0 0 0
+        | NK_LENGTH ->
+            let t = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_LENGTH t 0 0 0 0
+        | NK_LET ->
+            let rhs = ceCloneBeta ast.[o + 4] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_LET ast.[o + 1] ast.[o + 2] ast.[o + 3] rhs 0
+        | NK_ASSIGN_VAR ->
+            let rhs = ceCloneBeta ast.[o + 2] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_ASSIGN_VAR ast.[o + 1] rhs 0 0 0
+        | NK_ASSIGN_IDX ->
+            let a = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let ix = ceCloneBeta ast.[o + 2] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let rv = ceCloneBeta ast.[o + 3] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_ASSIGN_IDX a ix rv 0 0
+        | NK_ASSIGN_FIELD ->
+            let a = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let rv = ceCloneBeta ast.[o + 3] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_ASSIGN_FIELD a ast.[o + 2] rv 0 0
+        | NK_IF ->
+            let c = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let tb = ceCloneBeta ast.[o + 2] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let eb = ceCloneBeta ast.[o + 3] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_IF c tb eb 0 0
+        | NK_WHILE ->
+            let c = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let b = ceCloneBeta ast.[o + 2] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_WHILE c b ast.[o + 3] 0 0
+        | NK_FOR ->
+            let lo = ceCloneBeta ast.[o + 2] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let hi = ceCloneBeta ast.[o + 3] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let b = ceCloneBeta ast.[o + 5] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let fnid = allocAst ast st NK_FOR ast.[o + 1] lo hi ast.[o + 4] b
+            ast.[fnid * 8 + 7] <- ast.[o + 7]
+            fnid
+        | NK_BLOCK | NK_TUPLE | NK_ARR_LIT ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let tmp : int array = Array.zeroCreate (if c > 0 then c else 1)
+            let mutable i = 0
+            while i < c do
+                tmp.[i] <- ceCloneBeta ex.[s + i] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+                i <- i + 1
+            let ns = st.[ST_EX_CNT]
+            let mutable j = 0
+            while j < c do
+                ex.[ns + j] <- tmp.[j]
+                j <- j + 1
+            st.[ST_EX_CNT] <- ns + c
+            allocAst ast st k ns c 0 0 0
+        | NK_MATCH ->
+            let scrut = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let tmp : int array = Array.zeroCreate (if aCnt > 0 then aCnt else 1)
+            let mutable i = 0
+            while i < aCnt do
+                let armN = ex.[aStart + i]
+                let origPat = ast.[armN * 8 + 1]
+                let origGuard = ast.[armN * 8 + 2]
+                let origBody = ast.[armN * 8 + 3]
+                // Direct pattern fusion for `| Ctor pv -> contTok pv` eliminates intermediate `let` & JS TDZ (`let [v,s] = v`)!
+                let mutable fusedArm = -1
+                if contTok >= 0 && contBodyN >= 0 && contPatCnt = 1 && contPats.[0] <> -2 && origGuard < 0 &&
+                   origPat >= 0 && ast.[origPat * 8] = NK_PAT_CTOR && ast.[origPat * 8 + 3] = 1 &&
+                   origBody >= 0 && ast.[origBody * 8] = NK_CALL && ast.[origBody * 8 + 3] = 1 then
+                    let subP = ex.[ast.[origPat * 8 + 2]]
+                    let callee = ast.[origBody * 8 + 1]
+                    let callArg = ex.[ast.[origBody * 8 + 2]]
+                    if subP >= 0 && ast.[subP * 8] = NK_PAT_VAR && ast.[subP * 8 + 1] >= 0 &&
+                       callee >= 0 && ast.[callee * 8] = NK_VAR && ast.[callee * 8 + 1] >= 0 &&
+                       callArg >= 0 && ast.[callArg * 8] = NK_VAR && ast.[callArg * 8 + 1] >= 0 &&
+                       bytesEq src (tokStart tok contTok) (tokLen tok contTok) src (tokStart tok ast.[callee * 8 + 1]) (tokLen tok ast.[callee * 8 + 1]) &&
+                       bytesEq src (tokStart tok ast.[subP * 8 + 1]) (tokLen tok ast.[subP * 8 + 1]) src (tokStart tok ast.[callArg * 8 + 1]) (tokLen tok ast.[callArg * 8 + 1]) then
+                        let pt0 = contPats.[0]
+                        let newSubP =
+                            if pt0 = -1 then
+                                allocAst ast st NK_PAT_WILD 0 0 0 0 0
+                            elif pt0 >= 0 then
+                                allocAst ast st NK_PAT_VAR pt0 0 0 0 0
+                            else
+                                let tupNode = -(pt0 + 100)
+                                let ts = ast.[tupNode * 8 + 1]
+                                let tc = ast.[tupNode * 8 + 2]
+                                let tpNodes : int array = Array.zeroCreate (if tc > 0 then tc else 1)
+                                let mutable ti = 0
+                                while ti < tc do
+                                    let elt = ex.[ts + ti]
+                                    tpNodes.[ti] <- if elt >= 0 then allocAst ast st NK_PAT_VAR elt 0 0 0 0 else allocAst ast st NK_PAT_WILD 0 0 0 0 0
+                                    ti <- ti + 1
+                                let pns = st.[ST_EX_CNT]
+                                let mutable tj = 0
+                                while tj < tc do
+                                    ex.[pns + tj] <- tpNodes.[tj]
+                                    tj <- tj + 1
+                                st.[ST_EX_CNT] <- pns + tc
+                                allocAst ast st NK_PAT_TUP pns tc 0 0 0
+                        let cns = st.[ST_EX_CNT]
+                        ex.[cns] <- newSubP
+                        st.[ST_EX_CNT] <- cns + 1
+                        let fusedPat = allocAst ast st NK_PAT_CTOR ast.[origPat * 8 + 1] cns 1 ast.[origPat * 8 + 4] ast.[origPat * 8 + 5]
+                        fusedArm <- allocAst ast st NK_MATCH_ARM fusedPat (-1) contBodyN 0 0
+                if fusedArm >= 0 then
+                    tmp.[i] <- fusedArm
+                else
+                    let patN = ceClonePat origPat ast ex st 0
+                    let guardN = ceCloneBeta origGuard subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+                    let bodyN = ceCloneBeta origBody subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+                    tmp.[i] <- allocAst ast st NK_MATCH_ARM patN guardN bodyN 0 0
+                i <- i + 1
+            let ns = st.[ST_EX_CNT]
+            let mutable j = 0
+            while j < aCnt do
+                ex.[ns + j] <- tmp.[j]
+                j <- j + 1
+            st.[ST_EX_CNT] <- ns + aCnt
+            allocAst ast st NK_MATCH scrut ns aCnt ast.[o + 4] 0
+        | NK_TY_ANNOT ->
+            let inner = ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            allocAst ast st NK_TY_ANNOT inner ast.[o + 2] 0 0 0
+        | NK_INTERP_STR ->
+            let ps = ast.[o + 1]
+            let pc = ast.[o + 2]
+            let tmp : int array = Array.zeroCreate (if pc > 0 then pc else 1)
+            let mutable i = 0
+            while i < pc do
+                if (i &&& 1) = 0 then tmp.[i] <- ex.[ps + i]
+                else tmp.[i] <- ceCloneBeta ex.[ps + i] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+                i <- i + 1
+            let ns = st.[ST_EX_CNT]
+            let mutable j = 0
+            while j < pc do
+                ex.[ns + j] <- tmp.[j]
+                j <- j + 1
+            st.[ST_EX_CNT] <- ns + pc
+            allocAst ast st NK_INTERP_STR ns pc ast.[o + 3] 0 0
+        | NK_RECORD ->
+            let baseN = if ast.[o + 1] >= 0 then ceCloneBeta ast.[o + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1) else -1
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let tmp : int array = Array.zeroCreate (if fCnt > 0 then fCnt * 2 else 2)
+            let mutable i = 0
+            while i < fCnt do
+                tmp.[i * 2] <- ex.[fStart + i * 2]
+                tmp.[i * 2 + 1] <- ceCloneBeta ex.[fStart + i * 2 + 1] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+                i <- i + 1
+            let ns = st.[ST_EX_CNT]
+            let mutable j = 0
+            while j < fCnt * 2 do
+                ex.[ns + j] <- tmp.[j]
+                j <- j + 1
+            st.[ST_EX_CNT] <- ns + fCnt * 2
+            allocAst ast st NK_RECORD baseN ns fCnt 0 0
+        | NK_LAMBDA ->
+            let pStart = ast.[o + 1]
+            let pCnt = ast.[o + 2]
+            let pTmp : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
+            let subToks2 : int array = Array.zeroCreate (if subCnt > 0 then subCnt else 1)
+            let mutable si = 0
+            while si < subCnt do
+                subToks2.[si] <- subToks.[si]
+                si <- si + 1
+            let mutable contTok2 = contTok
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                pTmp.[pi] <- allocAst ast st NK_PARAM pnt ast.[pn * 8 + 2] 0 0 0
+                if pnt >= 0 then
+                    let mutable sj = 0
+                    while sj < subCnt do
+                        if subToks2.[sj] >= 0 && bytesEq src (tokStart tok subToks2.[sj]) (tokLen tok subToks2.[sj]) src (tokStart tok pnt) (tokLen tok pnt) then
+                            subToks2.[sj] <- -1
+                        sj <- sj + 1
+                    if contTok2 >= 0 && bytesEq src (tokStart tok contTok2) (tokLen tok contTok2) src (tokStart tok pnt) (tokLen tok pnt) then
+                        contTok2 <- -1
+                pi <- pi + 1
+            let nsP = st.[ST_EX_CNT]
+            let mutable pj = 0
+            while pj < pCnt do
+                ex.[nsP + pj] <- pTmp.[pj]
+                pj <- pj + 1
+            st.[ST_EX_CNT] <- nsP + pCnt
+            let bodyC = ceCloneBeta ast.[o + 3] subToks2 subVals subCnt contTok2 contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+            let ln = allocAst ast st NK_LAMBDA nsP pCnt bodyC ast.[o + 4] ast.[o + 5]
+            ast.[ln * 8 + 7] <- ast.[o + 7]
+            ln
+        | NK_CALL ->
+            let callee = ast.[o + 1]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            // Direct beta-reduction when calling the continuation parameter `f arg0 [arg1 ...]`!
+            let isContCall =
+                contTok >= 0 && contBodyN >= 0 && callee >= 0 && ast.[callee * 8] = NK_VAR &&
+                ast.[callee * 8 + 1] >= 0 &&
+                bytesEq src (tokStart tok contTok) (tokLen tok contTok) src (tokStart tok ast.[callee * 8 + 1]) (tokLen tok ast.[callee * 8 + 1])
+            if isContCall then
+                let clonedArgs : int array = Array.zeroCreate (if aCnt > 0 then aCnt else 1)
+                let mutable ai = 0
+                while ai < aCnt do
+                    clonedArgs.[ai] <- ceCloneBeta ex.[aStart + ai] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+                    ai <- ai + 1
+                // Bind each continuation pattern parameter to its corresponding cloned argument!
+                if contPatCnt = 0 || (contPatCnt = 1 && contPats.[0] = -1) then
+                    contBodyN
+                elif contPatCnt = 1 && contPats.[0] = -2 && contBodyN >= 0 && ast.[contBodyN * 8] = NK_MATCH then
+                    // Direct match! scrutinee substitution (no synthetic `let match! = ...` binding!)
+                    allocAst ast st NK_MATCH clonedArgs.[0] ast.[contBodyN * 8 + 2] ast.[contBodyN * 8 + 3] ast.[contBodyN * 8 + 4] 0
+                elif contPatCnt = 1 && contPats.[0] <= -100 && aCnt >= 1 then
+                    // Tuple destructuring `let! (a, b, ...) = ...` (`-(patNode + 100)`)
+                    let tupPatN = -(contPats.[0] + 100)
+                    let letTup = allocAst ast st NK_LET_TUP ast.[tupPatN * 8 + 1] ast.[tupPatN * 8 + 2] clonedArgs.[0] (-1) 0
+                    let bs = st.[ST_EX_CNT]
+                    ex.[bs] <- letTup
+                    ex.[bs + 1] <- contBodyN
+                    st.[ST_EX_CNT] <- bs + 2
+                    allocAst ast st NK_BLOCK bs 2 0 0 0
+                elif contPatCnt = 2 && aCnt = 1 && contPats.[0] >= 0 && contPats.[1] >= 0 then
+                    // Tuple destructuring continuation (e.g. `BindReturn` after `MergeSources`: `let (p0, p1) = arg0; contBody`)
+                    let nsP = st.[ST_EX_CNT]
+                    ex.[nsP] <- contPats.[0]
+                    ex.[nsP + 1] <- contPats.[1]
+                    st.[ST_EX_CNT] <- nsP + 2
+                    let letTup = allocAst ast st NK_LET_TUP nsP 2 clonedArgs.[0] (-1) 0
+                    let bs = st.[ST_EX_CNT]
+                    ex.[bs] <- letTup
+                    ex.[bs + 1] <- contBodyN
+                    st.[ST_EX_CNT] <- bs + 2
+                    allocAst ast st NK_BLOCK bs 2 0 0 0
+                else
+                    let bindCnt = if contPatCnt < aCnt then contPatCnt else aCnt
+                    let stmtTmp : int array = Array.zeroCreate (bindCnt + 1)
+                    let mutable sc = 0
+                    let mutable bi = 0
+                    while bi < bindCnt do
+                        let pt = contPats.[bi]
+                        if pt <= -100 then
+                            let tupPatN = -(pt + 100)
+                            stmtTmp.[sc] <- allocAst ast st NK_LET_TUP ast.[tupPatN * 8 + 1] ast.[tupPatN * 8 + 2] clonedArgs.[bi] (-1) 0
+                            sc <- sc + 1
+                        elif pt >= 0 then
+                            let argN = clonedArgs.[bi]
+                            let sameVar =
+                                argN >= 0 && ast.[argN * 8] = NK_VAR && ast.[argN * 8 + 1] >= 0 &&
+                                bytesEq src (tokStart tok pt) (tokLen tok pt) src (tokStart tok ast.[argN * 8 + 1]) (tokLen tok ast.[argN * 8 + 1])
+                            if not sameVar then
+                                stmtTmp.[sc] <- allocAst ast st NK_LET pt 0 (-1) argN 0
+                                sc <- sc + 1
+                        bi <- bi + 1
+                    stmtTmp.[sc] <- contBodyN
+                    sc <- sc + 1
+                    if sc = 1 then contBodyN
+                    else
+                        let bs = st.[ST_EX_CNT]
+                        let mutable si = 0
+                        while si < sc do
+                            ex.[bs + si] <- stmtTmp.[si]
+                            si <- si + 1
+                        st.[ST_EX_CNT] <- bs + sc
+                        allocAst ast st NK_BLOCK bs sc 0 0 0
+            else
+                let cCallee = ceCloneBeta callee subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+                let tmp : int array = Array.zeroCreate (if aCnt > 0 then aCnt else 1)
+                let mutable i = 0
+                while i < aCnt do
+                    tmp.[i] <- ceCloneBeta ex.[aStart + i] subToks subVals subCnt contTok contPats contPatCnt contBodyN src tok ast ex st (depth + 1)
+                    i <- i + 1
+                let ns = st.[ST_EX_CNT]
+                let mutable j = 0
+                while j < aCnt do
+                    ex.[ns + j] <- tmp.[j]
+                    j <- j + 1
+                st.[ST_EX_CNT] <- ns + aCnt
+                allocAst ast st NK_CALL cCallee ns aCnt 0 0
+        | _ ->
+            allocAst ast st k ast.[o + 1] ast.[o + 2] ast.[o + 3] ast.[o + 4] ast.[o + 5]
+
+/// Build a direct `NK_CALL` to known module function `fi` (used when `fi` has contracts or cannot be beta-inlined).
+let ceMakeFnCall (fi: int) (args: int array) (argCnt: int) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+    let fNameTok = if dn >= 0 then ast.[dn * 8 + 1] else 0
+    let ownerTag = (sym.[SYM_FN_BASE + fi * 8 + 6] >>> 16) &&& 4095
+    let calleeN =
+        if ownerTag > 0 then
+            let modId = ownerTag - 1
+            // Build `ModName.fnName` using the module decl's name token if needed, or direct `NK_VAR` + stamped `CK_USER`?
+            // Note: `TypeChecker.checkExpr` checks `NK_CALL` callee; using `NK_FIELD (NK_VAR modNameTok) fNameTok` resolves cleanly!
+            // Find modNameTok from top-level declarations
+            let dStart = st.[ST_DECL_START]
+            let dCnt = st.[ST_DECL_CNT]
+            let mutable mTok = -1
+            let mutable di = 0
+            while di < dCnt && mTok < 0 do
+                let d = ex.[dStart + di]
+                if ast.[d * 8] = NK_DECL_MOD && ast.[d * 8 + 5] = modId then
+                    mTok <- ast.[d * 8 + 1]
+                di <- di + 1
+            if mTok >= 0 then
+                let mv = allocAst ast st NK_VAR mTok 0 0 0 0
+                allocAst ast st NK_FIELD mv fNameTok 0 0 0
+            else
+                allocAst ast st NK_VAR fNameTok 0 0 0 0
+        else
+            allocAst ast st NK_VAR fNameTok 0 0 0 0
+    let ns = st.[ST_EX_CNT]
+    let mutable i = 0
+    while i < argCnt do
+        ex.[ns + i] <- args.[i]
+        i <- i + 1
+    st.[ST_EX_CNT] <- ns + argCnt
+    allocAst ast st NK_CALL calleeN ns argCnt 0 0
+
+/// Deforest `Bind(Source(e), fun pat -> cont)` commuting conversion:
+/// When `srcElabN` is `[let tmp = e;] match tmp with | C1 x -> Ok x | C2 -> Error err` and `bindBody` matches `m` on `Ok`/`Error`/`Some`,
+/// fuse the outer `Bind` match directly into each arm of `Source`, eliminating 100% of intermediate `Ok`/`Error` wrapper allocations!
+let ceTryFuseSourceMatch (srcElabN: int) (bindBodyN: int) (bindParamTok: int) (contTok: int) (contPats: int array) (contPatCnt: int) (contBodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (st: int array) : int =
+    // Peel optional `NK_BLOCK [let ...; NK_MATCH]` around the inner Source match
+    let mutable prefixLet = -1
+    let mutable innerMatch = srcElabN
+    if srcElabN >= 0 && ast.[srcElabN * 8] = NK_BLOCK && ast.[srcElabN * 8 + 2] = 2 then
+        let s0 = ex.[ast.[srcElabN * 8 + 1]]
+        let s1 = ex.[ast.[srcElabN * 8 + 1] + 1]
+        if ast.[s0 * 8] = NK_LET && ast.[s1 * 8] = NK_MATCH then
+            prefixLet <- s0
+            innerMatch <- s1
+    if innerMatch < 0 || ast.[innerMatch * 8] <> NK_MATCH || bindBodyN < 0 || ast.[bindBodyN * 8] <> NK_MATCH then -1
+    else
+        let bmScrut = ast.[bindBodyN * 8 + 1]
+        if bmScrut < 0 || ast.[bmScrut * 8] <> NK_VAR || bindParamTok < 0 ||
+           not (bytesEq src (tokStart tok bindParamTok) (tokLen tok bindParamTok) src (tokStart tok ast.[bmScrut * 8 + 1]) (tokLen tok ast.[bmScrut * 8 + 1])) then -1
+        else
+            let inStart = ast.[innerMatch * 8 + 2]
+            let inCnt = ast.[innerMatch * 8 + 3]
+            let outStart = ast.[bindBodyN * 8 + 2]
+            let outCnt = ast.[bindBodyN * 8 + 3]
+            let fusedArms : int array = Array.zeroCreate (if inCnt > 0 then inCnt else 1)
+            let subT : int array = Array.zeroCreate 1
+            let subV : int array = Array.zeroCreate 1
+            let mutable allFused = inCnt > 0
+            let mutable ii = 0
+            while ii < inCnt && allFused do
+                let iArm = ex.[inStart + ii]
+                let iBody = ast.[iArm * 8 + 3]
+                // Check if inner arm body is `Ok e` / `Error e` / `Some e`
+                if iBody >= 0 && ast.[iBody * 8] = NK_CALL && ast.[iBody * 8 + 3] = 1 && ast.[iBody * 8 + 1] >= 0 && ast.[ast.[iBody * 8 + 1] * 8] = NK_VAR then
+                    let ctorTok = ast.[ast.[iBody * 8 + 1] * 8 + 1]
+                    let ctorArg = ex.[ast.[iBody * 8 + 2]]
+                    let mutable oi = 0
+                    let mutable hitBody = -1
+                    let mutable hitDirectFused = false
+                    while oi < outCnt && hitBody < 0 do
+                        let oArm = ex.[outStart + oi]
+                        let oPat = ast.[oArm * 8 + 1]
+                        let oGuard = ast.[oArm * 8 + 2]
+                        let oBody = ast.[oArm * 8 + 3]
+                        if oGuard < 0 && oPat >= 0 && ast.[oPat * 8] = NK_PAT_CTOR && ast.[oPat * 8 + 3] = 1 then
+                            let opTok = ast.[oPat * 8 + 1]
+                            if bytesEq src (tokStart tok ctorTok) (tokLen tok ctorTok) src (tokStart tok opTok) (tokLen tok opTok) then
+                                let subP = ex.[ast.[oPat * 8 + 2]]
+                                if subP >= 0 && ast.[subP * 8] = NK_PAT_VAR && ast.[subP * 8 + 1] >= 0 then
+                                    let ovTok = ast.[subP * 8 + 1]
+                                    // Direct pattern fusion: `| Some ipv -> Ok ipv` fused with `| Ok ov -> contTok ov` -> `| Some <contPat> -> contBodyN`!
+                                    let iPat0 = ast.[iArm * 8 + 1]
+                                    let canDirectFuse =
+                                        contTok >= 0 && contBodyN >= 0 && contPatCnt = 1 && contPats.[0] <> -2 && ast.[iArm * 8 + 2] < 0 &&
+                                        iPat0 >= 0 && ast.[iPat0 * 8] = NK_PAT_CTOR && ast.[iPat0 * 8 + 3] = 1 &&
+                                        ex.[ast.[iPat0 * 8 + 2]] >= 0 && ast.[ex.[ast.[iPat0 * 8 + 2]] * 8] = NK_PAT_VAR &&
+                                        ast.[ex.[ast.[iPat0 * 8 + 2]] * 8 + 1] >= 0 &&
+                                        ctorArg >= 0 && ast.[ctorArg * 8] = NK_VAR && ast.[ctorArg * 8 + 1] >= 0 &&
+                                        bytesEq src (tokStart tok ast.[ex.[ast.[iPat0 * 8 + 2]] * 8 + 1]) (tokLen tok ast.[ex.[ast.[iPat0 * 8 + 2]] * 8 + 1]) src (tokStart tok ast.[ctorArg * 8 + 1]) (tokLen tok ast.[ctorArg * 8 + 1]) &&
+                                        oBody >= 0 && ast.[oBody * 8] = NK_CALL && ast.[oBody * 8 + 3] = 1 &&
+                                        ast.[oBody * 8 + 1] >= 0 && ast.[ast.[oBody * 8 + 1] * 8] = NK_VAR && ast.[ast.[oBody * 8 + 1] * 8 + 1] >= 0 &&
+                                        ex.[ast.[oBody * 8 + 2]] >= 0 && ast.[ex.[ast.[oBody * 8 + 2]] * 8] = NK_VAR && ast.[ex.[ast.[oBody * 8 + 2]] * 8 + 1] >= 0 &&
+                                        bytesEq src (tokStart tok contTok) (tokLen tok contTok) src (tokStart tok ast.[ast.[oBody * 8 + 1] * 8 + 1]) (tokLen tok ast.[ast.[oBody * 8 + 1] * 8 + 1]) &&
+                                        bytesEq src (tokStart tok ovTok) (tokLen tok ovTok) src (tokStart tok ast.[ex.[ast.[oBody * 8 + 2]] * 8 + 1]) (tokLen tok ast.[ex.[ast.[oBody * 8 + 2]] * 8 + 1])
+                                    if canDirectFuse then
+                                        hitBody <- contBodyN
+                                        hitDirectFused <- true
+                                    else
+                                        // Fail-closed hygiene check: never let an unfused inner pattern var capture a free var of `contBodyN`!
+                                        let iPatH = ast.[iArm * 8 + 1]
+                                        let mutable hyClash = false
+                                        if contTok >= 0 && ceExprUsesIdent oBody (tokStart tok contTok) (tokLen tok contTok) src tok ast ex 0 && iPatH >= 0 && ast.[iPatH * 8] = NK_PAT_CTOR && ast.[iPatH * 8 + 3] = 1 then
+                                            let isub = ex.[ast.[iPatH * 8 + 2]]
+                                            if isub >= 0 && ast.[isub * 8] = NK_PAT_VAR && ast.[isub * 8 + 1] >= 0 then
+                                                let ipv = ast.[isub * 8 + 1]
+                                                if not (ceTokIsContParam ipv contPats contPatCnt src tok ast ex) && ceExprUsesIdent contBodyN (tokStart tok ipv) (tokLen tok ipv) src tok ast ex 0 then
+                                                    hyClash <- true
+                                        if not hyClash then
+                                            subT.[0] <- ovTok
+                                            subV.[0] <- ctorArg
+                                            hitBody <- ceCloneBeta oBody subT subV 1 contTok contPats contPatCnt contBodyN src tok ast ex st 0
+                        oi <- oi + 1
+                    if hitBody >= 0 then
+                        let cPat =
+                            if hitDirectFused then
+                                let origP = ast.[iArm * 8 + 1]
+                                let pt0 = contPats.[0]
+                                let newSubP =
+                                    if pt0 = -1 then allocAst ast st NK_PAT_WILD 0 0 0 0 0
+                                    elif pt0 >= 0 then allocAst ast st NK_PAT_VAR pt0 0 0 0 0
+                                    else
+                                        let tupNode = -(pt0 + 100)
+                                        let ts = ast.[tupNode * 8 + 1]
+                                        let tc = ast.[tupNode * 8 + 2]
+                                        let tpNodes : int array = Array.zeroCreate (if tc > 0 then tc else 1)
+                                        let mutable ti = 0
+                                        while ti < tc do
+                                            let elt = ex.[ts + ti]
+                                            tpNodes.[ti] <- if elt >= 0 then allocAst ast st NK_PAT_VAR elt 0 0 0 0 else allocAst ast st NK_PAT_WILD 0 0 0 0 0
+                                            ti <- ti + 1
+                                        let pns = st.[ST_EX_CNT]
+                                        let mutable tj = 0
+                                        while tj < tc do
+                                            ex.[pns + tj] <- tpNodes.[tj]
+                                            tj <- tj + 1
+                                        st.[ST_EX_CNT] <- pns + tc
+                                        allocAst ast st NK_PAT_TUP pns tc 0 0 0
+                                let cns = st.[ST_EX_CNT]
+                                ex.[cns] <- newSubP
+                                st.[ST_EX_CNT] <- cns + 1
+                                allocAst ast st NK_PAT_CTOR ast.[origP * 8 + 1] cns 1 ast.[origP * 8 + 4] ast.[origP * 8 + 5]
+                            else
+                                ceClonePat ast.[iArm * 8 + 1] ast ex st 0
+                        fusedArms.[ii] <- allocAst ast st NK_MATCH_ARM cPat ast.[iArm * 8 + 2] hitBody 0 0
+                    else
+                        allFused <- false
+                else
+                    allFused <- false
+                ii <- ii + 1
+            if not allFused then -1
+            else
+                let ns = st.[ST_EX_CNT]
+                let mutable j = 0
+                while j < inCnt do
+                    ex.[ns + j] <- fusedArms.[j]
+                    j <- j + 1
+                st.[ST_EX_CNT] <- ns + inCnt
+                let fusedMatch = allocAst ast st NK_MATCH ast.[innerMatch * 8 + 1] ns inCnt ast.[innerMatch * 8 + 4] 0
+                if prefixLet >= 0 then
+                    let bs = st.[ST_EX_CNT]
+                    ex.[bs] <- prefixLet
+                    ex.[bs + 1] <- fusedMatch
+                    st.[ST_EX_CNT] <- bs + 2
+                    allocAst ast st NK_BLOCK bs 2 0 0 0
+                else fusedMatch
+
+/// Try to beta-inline a call to builder op `fi` with value args `valArgs.[0..valCnt-1]` and optional continuation `(contPats, contPatCnt, contBodyN)`.
+/// If `fi` carries contracts (`require`/`ensure`) or has a hygiene collision, emits a clean direct `NK_CALL` instead!
+let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: bool) (contPats: int array) (contPatCnt: int) (contBodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let fo = SYM_FN_BASE + fi * 8
+    let pStart = sym.[fo + 3]
+    let pCnt = sym.[fo + 4]
+    let dn = sym.[fo + 2]
+    let bodyN = if dn >= 0 then ast.[dn * 8 + 5] else -1
+    let contTok =
+        if hasCont && valCnt < pCnt then ast.[ex.[pStart + valCnt] * 8 + 1] else -1
+    let canInline =
+        ceCanBetaInline fi ast ex sym
+        && (not hasCont || (contTok >= 0 && not (ceBodyHasHygieneClash bodyN contTok contPats contPatCnt contBodyN src tok ast ex 0)))
+    if canInline then
+        let fused =
+            if hasCont && valCnt = 1 && pCnt >= 2 then
+                ceTryFuseSourceMatch valArgs.[0] bodyN ast.[ex.[pStart] * 8 + 1] contTok contPats contPatCnt contBodyN src tok ast ex st
+            else -1
+        if fused >= 0 then fused
+        else
+            // Bind non-trivial value args once (`let p_i = arg_i`) before cloning body so side effects execute exactly once!
+            let subToks : int array = Array.zeroCreate (if valCnt > 0 then valCnt else 1)
+            let subVals : int array = Array.zeroCreate (if valCnt > 0 then valCnt else 1)
+            let bindStmts : int array = Array.zeroCreate (valCnt + 1)
+            let mutable bCnt = 0
+            let mutable i = 0
+            while i < valCnt && i < pCnt do
+                let pNode = ex.[pStart + i]
+                let pt = ast.[pNode * 8 + 1]
+                let pTyNode = if (sym.[fo + 6] &&& FN_FLAG_GENERIC_TMPL) = 0 then ast.[pNode * 8 + 2] else -1
+                let argN0 = valArgs.[i]
+                let argN =
+                    if pTyNode >= 0 && argN0 >= 0 && ast.[argN0 * 8] = NK_INTERP_STR then
+                        allocAst ast st NK_TY_ANNOT argN0 pTyNode 0 0 0
+                    else argN0
+                subToks.[i] <- pt
+                let ak = if argN >= 0 then ast.[argN * 8] else NK_UNIT
+                if ak = NK_VAR || ak = NK_INT || ak = NK_BOOL || ak = NK_STR || ak = NK_UNIT then
+                    subVals.[i] <- argN
+                elif pt >= 0 && not (ceExprUsesIdent argN (tokStart tok pt) (tokLen tok pt) src tok ast ex 0) && (not hasCont || not (ceExprUsesIdent contBodyN (tokStart tok pt) (tokLen tok pt) src tok ast ex 0)) then
+                    bindStmts.[bCnt] <- allocAst ast st NK_LET pt 0 pTyNode argN 0
+                    bCnt <- bCnt + 1
+                    subVals.[i] <- allocAst ast st NK_VAR pt 0 0 0 0
+                else
+                    // Direct substitution when parameter name collides with outer var in `contBodyN`
+                    subVals.[i] <- argN
+                i <- i + 1
+            let cloned0 = ceCloneBeta bodyN subToks subVals valCnt contTok contPats contPatCnt contBodyN src tok ast ex st 0
+            let retTyNode = if not hasCont && dn >= 0 && (sym.[fo + 6] &&& FN_FLAG_GENERIC_TMPL) = 0 then ast.[dn * 8 + 4] else -1
+            let cloned =
+                if retTyNode >= 0 then allocAst ast st NK_TY_ANNOT cloned0 retTyNode 0 0 0
+                else cloned0
+            if bCnt = 0 then cloned
+            else
+                let bs = st.[ST_EX_CNT]
+                let mutable j = 0
+                while j < bCnt do
+                    ex.[bs + j] <- bindStmts.[j]
+                    j <- j + 1
+                ex.[bs + bCnt] <- cloned
+                st.[ST_EX_CNT] <- bs + bCnt + 1
+                allocAst ast st NK_BLOCK bs (bCnt + 1) 0 0 0
+    else
+        // Fall back to direct `NK_CALL` (preserving contracts / typestate / recursion / hygiene)
+        let totalArgs = valCnt + (if hasCont then 1 else 0)
+        let allArgs : int array = Array.zeroCreate (if totalArgs > 0 then totalArgs else 1)
+        let mutable i = 0
+        while i < valCnt do
+            allArgs.[i] <- valArgs.[i]
+            i <- i + 1
+        if hasCont then
+            let lamPStart = st.[ST_EX_CNT]
+            let actualPatCnt = if contPatCnt > 0 then contPatCnt else 1
+            let mutable pi = 0
+            while pi < actualPatCnt do
+                let pt = if pi < contPatCnt then contPats.[pi] else -1
+                ex.[lamPStart + pi] <- allocAst ast st NK_PARAM pt (-1) 0 0 0
+                pi <- pi + 1
+            st.[ST_EX_CNT] <- lamPStart + actualPatCnt
+            let lamN = allocAst ast st NK_LAMBDA lamPStart actualPatCnt contBodyN (-1) 0
+            allArgs.[valCnt] <- lamN
+        ceMakeFnCall fi allArgs totalArgs ast ex sym st
+
+/// Collect identifiers written (`NK_ASSIGN_VAR`, `NK_ASSIGN_IDX`, `NK_ASSIGN_FIELD`) in `nid` into `(outS, outL, cntRef)` for `and!` fractional-permission conflict checking (`CCS8470`).
+let rec ceCollectWrites (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (outS: int array) (outL: int array) (outTok: int array) (cntRef: int array) (depth: int) : unit =
+    if nid >= 0 && depth <= 24 then
+        let o = nid * 8
+        match ast.[o] with
+        | NK_ASSIGN_VAR ->
+            let t = ast.[o + 1]
+            let c = cntRef.[0]
+            if t >= 0 && c < 32 then
+                outS.[c] <- tokStart tok t
+                outL.[c] <- tokLen tok t
+                outTok.[c] <- t
+                cntRef.[0] <- c + 1
+            ceCollectWrites ast.[o + 2] src tok ast ex outS outL outTok cntRef (depth + 1)
+        | NK_ASSIGN_IDX ->
+            let arrN = ast.[o + 1]
+            if arrN >= 0 && ast.[arrN * 8] = NK_VAR then
+                let t = ast.[arrN * 8 + 1]
+                let c = cntRef.[0]
+                if t >= 0 && c < 32 then
+                    outS.[c] <- tokStart tok t
+                    outL.[c] <- tokLen tok t
+                    outTok.[c] <- t
+                    cntRef.[0] <- c + 1
+            ceCollectWrites ast.[o + 2] src tok ast ex outS outL outTok cntRef (depth + 1)
+            ceCollectWrites ast.[o + 3] src tok ast ex outS outL outTok cntRef (depth + 1)
+        | NK_ASSIGN_FIELD ->
+            let recN = ast.[o + 1]
+            if recN >= 0 && ast.[recN * 8] = NK_VAR then
+                let t = ast.[recN * 8 + 1]
+                let c = cntRef.[0]
+                if t >= 0 && c < 32 then
+                    outS.[c] <- tokStart tok t
+                    outL.[c] <- tokLen tok t
+                    outTok.[c] <- t
+                    cntRef.[0] <- c + 1
+            ceCollectWrites ast.[o + 3] src tok ast ex outS outL outTok cntRef (depth + 1)
+        | NK_BLOCK | NK_TUPLE | NK_ARR_LIT ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let mutable i = 0
+            while i < c do
+                ceCollectWrites ex.[s + i] src tok ast ex outS outL outTok cntRef (depth + 1)
+                i <- i + 1
+        | NK_LET -> ceCollectWrites ast.[o + 4] src tok ast ex outS outL outTok cntRef (depth + 1)
+        | NK_IF ->
+            ceCollectWrites ast.[o + 1] src tok ast ex outS outL outTok cntRef (depth + 1)
+            ceCollectWrites ast.[o + 2] src tok ast ex outS outL outTok cntRef (depth + 1)
+            ceCollectWrites ast.[o + 3] src tok ast ex outS outL outTok cntRef (depth + 1)
+        | NK_WHILE ->
+            ceCollectWrites ast.[o + 1] src tok ast ex outS outL outTok cntRef (depth + 1)
+            ceCollectWrites ast.[o + 2] src tok ast ex outS outL outTok cntRef (depth + 1)
+        | NK_FOR ->
+            ceCollectWrites ast.[o + 5] src tok ast ex outS outL outTok cntRef (depth + 1)
+        | NK_CALL ->
+            let s = ast.[o + 2]
+            let c = ast.[o + 3]
+            let mutable i = 0
+            while i < c do
+                ceCollectWrites ex.[s + i] src tok ast ex outS outL outTok cntRef (depth + 1)
+                i <- i + 1
+        | _ -> ()
+
+/// Verify fractional-permission disjointness across sibling `and!` arms (`spec/fractional-permissions.md`):
+/// returns offending token >= 0 if arm `i` writes an outer container also accessed by another arm `j <> i` (`CCS8470`), else -1.
+let ceCheckAndBangConflict (andStart: int) (armCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) : int =
+    if armCnt <= 1 then -1
+    else
+        let wS : int array = Array.zeroCreate 32
+        let wL : int array = Array.zeroCreate 32
+        let wTok : int array = Array.zeroCreate 32
+        let wCnt : int array = Array.zeroCreate 1
+        let mutable conflictTok = -1
+        let mutable i = 0
+        while i < armCnt && conflictTok < 0 do
+            wCnt.[0] <- 0
+            ceCollectWrites ex.[andStart + i * 2 + 1] src tok ast ex wS wL wTok wCnt 0
+            let wc = wCnt.[0]
+            let mutable wi = 0
+            while wi < wc && conflictTok < 0 do
+                let mutable j = 0
+                while j < armCnt && conflictTok < 0 do
+                    if j <> i && ceExprUsesIdent ex.[andStart + j * 2 + 1] wS.[wi] wL.[wi] src tok ast ex 0 then
+                        conflictTok <- wTok.[wi]
+                    j <- j + 1
+                wi <- wi + 1
+            i <- i + 1
+        conflictTok
+
+/// Copy all 8 SoA words of AST node `srcN` into `dstN` in-place (replaces `NK_CE_EXPR` with its elaborated Pure-NTU AST).
+let ceReplaceNodeInPlace (dstN: int) (srcN: int) (ast: int array) : unit =
+    if dstN >= 0 && srcN >= 0 && dstN <> srcN then
+        let doff = dstN * 8
+        let soff = srcN * 8
+        ast.[doff] <- ast.[soff]
+        ast.[doff + 1] <- ast.[soff + 1]
+        ast.[doff + 2] <- ast.[soff + 2]
+        ast.[doff + 3] <- ast.[soff + 3]
+        ast.[doff + 4] <- ast.[soff + 4]
+        ast.[doff + 5] <- ast.[soff + 5]
+        ast.[doff + 6] <- ast.[soff + 6]
+        ast.[doff + 7] <- ast.[soff + 7]
+
+// =========================================================================
+// 2. Operand Type Inference, Builder Lookup & Full CE Elaboration Engine
+// =========================================================================
+
+let ceFindModByBytes (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let modCnt = st.[ST_MOD_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < modCnt && found < 0 do
+        let mo = SYM_MOD_BASE + i * 6
+        if bytesEq src sym.[mo] sym.[mo + 1] src ns nl then
+            found <- i
+        i <- i + 1
+    found
+
+let ceFindLocalTy (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let mutable i = st.[ST_LOC_CNT] - 1
+    let mutable found = TY_UNKNOWN
+    while i >= 0 && found = TY_UNKNOWN do
+        let o = SYM_LOC_BASE + i * 6
+        if bytesEq src sym.[o] sym.[o + 1] src ns nl then
+            found <- sym.[o + 2]
+        i <- i - 1
+    found
+
+let ceFindFnByBytes (src: int array) (sym: int array) (st: int array) (modId: int) (ns: int) (nl: int) : int =
+    let wantTag = if modId < 0 then 0 else modId + 1
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < fnCnt && found < 0 do
+        let fo = SYM_FN_BASE + i * 8
+        let flags = sym.[fo + 6]
+        let ownerTag = (flags >>> 16) &&& 4095
+        if ownerTag = wantTag && ((flags >>> 3) &&& 1) = 0 && bytesEq src sym.[fo] sym.[fo + 1] src ns nl then
+            found <- i
+        i <- i + 1
+    found
+
+let ceFindDuByCaseBytes (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
+    let cnt = st.[ST_DU_CASE_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        let co = SYM_DU_CASE_BASE + i * 8
+        if bytesEq src sym.[co] sym.[co + 1] src ns nl then
+            found <- TY_DU_BASE + sym.[co + 2]
+        i <- i + 1
+    found
+
+let ceFindRecByAllFields (src: int array) (tok: int array) (ex: int array) (sym: int array) (st: int array) (fStart: int) (fCnt: int) : int =
+    let recCnt = st.[ST_REC_CNT]
+    let mutable exact = -1
+    let mutable partial = -1
+    let mutable ri = 0
+    while ri < recCnt && exact < 0 do
+        let ro = SYM_REC_BASE + ri * 6
+        let rfStart = sym.[ro + 2]
+        let rfCnt = sym.[ro + 3]
+        let mutable allMatch = fCnt > 0
+        let mutable fi = 0
+        while fi < fCnt && allMatch do
+            let fTok = ex.[fStart + fi * 2]
+            let mutable hit = false
+            let mutable j = 0
+            while j < rfCnt && not hit do
+                let fo = SYM_REC_FLD_BASE + (rfStart + j) * 4
+                if bytesEq src sym.[fo] sym.[fo + 1] src (tokStart tok fTok) (tokLen tok fTok) then
+                    hit <- true
+                j <- j + 1
+            if not hit then allMatch <- false
+            fi <- fi + 1
+        if allMatch then
+            if rfCnt = fCnt then exact <- ri
+            elif partial < 0 then partial <- ri
+        ri <- ri + 1
+    if exact >= 0 then TY_REC_BASE + exact
+    elif partial >= 0 then TY_REC_BASE + partial
+    else TY_UNKNOWN
+
+/// Fast type-directed operand peeker used BEFORE picking overloaded CE ops (`Bind`, `Source`, `YieldInto`, `CustomOperation`).
+let rec ceInferExprTy (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    if nid < 0 || depth > 20 then TY_UNKNOWN
+    else
+        let o = nid * 8
+        if ast.[o + 6] <> TY_UNKNOWN then ast.[o + 6]
+        else
+            match ast.[o] with
+            | NK_INT -> TY_INT
+            | NK_BOOL -> TY_BOOL
+            | NK_UNIT -> TY_UNIT
+            | NK_STR -> TY_STR
+            | NK_INTERP_STR -> TY_STR
+            | NK_FLOAT -> TY_FLOAT
+            | NK_TY_ANNOT ->
+                ceInferTyNode ast.[o + 2] src tok ast ex sym st (depth + 1)
+            | NK_CE_EXPR ->
+                let bExpr = ast.[o + 1]
+                let mutable bMod = -1
+                if bExpr >= 0 && ast.[bExpr * 8] = NK_VAR && ast.[bExpr * 8 + 1] >= 0 then
+                    let bt = ast.[bExpr * 8 + 1]
+                    bMod <- ceFindModByBytes src sym st (tokStart tok bt) (tokLen tok bt)
+                elif bExpr >= 0 && ast.[bExpr * 8] = NK_CALL && ast.[bExpr * 8 + 1] >= 0 && ast.[ast.[bExpr * 8 + 1] * 8] = NK_VAR && ast.[ast.[bExpr * 8 + 1] * 8 + 1] >= 0 then
+                    let bt = ast.[ast.[bExpr * 8 + 1] * 8 + 1]
+                    bMod <- ceFindModByBytes src sym st (tokStart tok bt) (tokLen tok bt)
+                if bMod >= 0 then
+                    let rFi = ceResolveOp bMod CE_OP_RUN 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+                    if rFi >= 0 then sym.[SYM_FN_BASE + rFi * 8 + 5]
+                    else
+                        let retFi = ceResolveOp bMod CE_OP_RETURN 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+                        if retFi >= 0 then sym.[SYM_FN_BASE + retFi * 8 + 5]
+                        else TY_UNKNOWN
+                else TY_UNKNOWN
+            | NK_VAR ->
+                let t = ast.[o + 1]
+                if t < 0 then TY_UNKNOWN
+                else
+                    let ns = tokStart tok t
+                    let nl = tokLen tok t
+                    let lTy = ceFindLocalTy src sym st ns nl
+                    if lTy <> TY_UNKNOWN then lTy
+                    elif tokEqLit src tok t "None" then ceLookupOptTy sym st TY_INT
+                    else
+                        let fi = ceFindFnByBytes src sym st (-1) ns nl
+                        if fi >= 0 then sym.[SYM_FN_BASE + fi * 8 + 5]
+                        else
+                            let duTy = ceFindDuByCaseBytes src sym st ns nl
+                            if duTy >= 0 then duTy else TY_UNKNOWN
+            | NK_RECORD ->
+                if ast.[o + 1] >= 0 then ceInferExprTy ast.[o + 1] src tok ast ex sym st (depth + 1)
+                else ceFindRecByAllFields src tok ex sym st ast.[o + 2] ast.[o + 3]
+            | NK_FIELD ->
+                let lhs = ast.[o + 1]
+                let fTok = ast.[o + 2]
+                let lhsTy = ceInferExprTy lhs src tok ast ex sym st (depth + 1)
+                if lhsTy >= TY_REC_BASE && lhsTy < TY_DU_BASE && fTok >= 0 then
+                    let ri = lhsTy - TY_REC_BASE
+                    let ro = SYM_REC_BASE + ri * 6
+                    let rfStart = sym.[ro + 2]
+                    let rfCnt = sym.[ro + 3]
+                    let mutable resTy = TY_UNKNOWN
+                    let mutable j = 0
+                    while j < rfCnt && resTy = TY_UNKNOWN do
+                        let fo = SYM_REC_FLD_BASE + (rfStart + j) * 4
+                        if bytesEq src sym.[fo] sym.[fo + 1] src (tokStart tok fTok) (tokLen tok fTok) then
+                            resTy <- sym.[fo + 2]
+                        j <- j + 1
+                    resTy
+                else TY_UNKNOWN
+            | NK_BINOP ->
+                let op = ast.[o + 1]
+                if op = TK_EQ || op = TK_NEQ || op = TK_LT || op = TK_LE || op = TK_GT || op = TK_GE || op = TK_AND || op = TK_OR then TY_BOOL
+                else ceInferExprTy ast.[o + 2] src tok ast ex sym st (depth + 1)
+            | NK_UNARY ->
+                if ast.[o + 1] = TK_NOT then TY_BOOL
+                else ceInferExprTy ast.[o + 2] src tok ast ex sym st (depth + 1)
+            | NK_LENGTH -> TY_INT
+            | NK_ARR_LIT ->
+                if ast.[o + 2] > 0 then
+                    let et = ceInferExprTy ex.[ast.[o + 1]] src tok ast ex sym st (depth + 1)
+                    if et = TY_STR then TY_STR_ARR else TY_INT_ARR
+                else TY_INT_ARR
+            | NK_INDEX ->
+                let aTy = ceInferExprTy ast.[o + 1] src tok ast ex sym st (depth + 1)
+                if aTy = TY_STR_ARR then TY_STR
+                elif aTy = TY_INT_ARR || aTy = TY_OCTET_ARR || aTy = TY_STR then TY_INT
+                else TY_UNKNOWN
+            | NK_BLOCK ->
+                let c = ast.[o + 2]
+                if c > 0 then ceInferExprTy ex.[ast.[o + 1] + c - 1] src tok ast ex sym st (depth + 1)
+                else TY_UNIT
+            | NK_IF ->
+                ceInferExprTy ast.[o + 2] src tok ast ex sym st (depth + 1)
+            | NK_CALL ->
+                let callee = ast.[o + 1]
+                let aStart = ast.[o + 2]
+                let aCnt = ast.[o + 3]
+                if callee >= 0 && ast.[callee * 8] = NK_VAR then
+                    let ct = ast.[callee * 8 + 1]
+                    if ct >= 0 then
+                        if tokEqLit src tok ct "Ok" && aCnt >= 1 then
+                            let vt = ceInferExprTy ex.[aStart] src tok ast ex sym st (depth + 1)
+                            ceLookupResTy sym st vt TY_INT
+                        elif tokEqLit src tok ct "Error" && aCnt >= 1 then
+                            let et = ceInferExprTy ex.[aStart] src tok ast ex sym st (depth + 1)
+                            ceLookupResTy sym st TY_INT et
+                        elif tokEqLit src tok ct "Some" && aCnt >= 1 then
+                            let vt = ceInferExprTy ex.[aStart] src tok ast ex sym st (depth + 1)
+                            ceLookupOptTy sym st vt
+                        else
+                            let fi = ceFindFnByBytes src sym st (-1) (tokStart tok ct) (tokLen tok ct)
+                            if fi >= 0 then sym.[SYM_FN_BASE + fi * 8 + 5]
+                            else
+                                let duTy = ceFindDuByCaseBytes src sym st (tokStart tok ct) (tokLen tok ct)
+                                if duTy >= 0 then duTy else TY_UNKNOWN
+                    else TY_UNKNOWN
+                elif callee >= 0 && ast.[callee * 8] = NK_FIELD then
+                    let lhs = ast.[callee * 8 + 1]
+                    let mt = ast.[callee * 8 + 2]
+                    if lhs >= 0 && ast.[lhs * 8] = NK_VAR && mt >= 0 then
+                        let mTok = ast.[lhs * 8 + 1]
+                        let mId = ceFindModByBytes src sym st (tokStart tok mTok) (tokLen tok mTok)
+                        if mId >= 0 then
+                            let fi = ceFindFnByBytes src sym st mId (tokStart tok mt) (tokLen tok mt)
+                            if fi >= 0 then sym.[SYM_FN_BASE + fi * 8 + 5]
+                            else TY_UNKNOWN
+                        else TY_UNKNOWN
+                    else TY_UNKNOWN
+                else TY_UNKNOWN
+            | _ -> TY_UNKNOWN
+
+/// Extract the unwrapped value type `'A` from a `Bind`/`BindReturn` function's continuation parameter `f: 'A -> ...`,
+/// or from a `Result<'A,'E>` / `Option<'A>` type.
+let ceUnwrapBoundTy (bindFi: int) (rhsTy: int) (ast: int array) (ex: int array) (sym: int array) : int =
+    let mutable outTy = TY_UNKNOWN
+    if bindFi >= 0 then
+        let fo = SYM_FN_BASE + bindFi * 8
+        let pStart = sym.[fo + 3]
+        let pCnt = sym.[fo + 4]
+        if pCnt >= 2 then
+            let contParamTy = ast.[ex.[pStart + pCnt - 1] * 8 + 6]
+            if contParamTy >= TY_FN_BASE && contParamTy < TY_TVAR_BASE then
+                let so = SYM_FNSIG_BASE + (contParamTy - TY_FN_BASE) * 8
+                if sym.[so] >= 1 then
+                    outTy <- sym.[so + 3]
+    if outTy = TY_UNKNOWN then
+        if rhsTy >= TY_RES_BASE && rhsTy < TY_FN_BASE then
+            outTy <- sym.[SYM_RES_BASE + (rhsTy - TY_RES_BASE) * 2]
+        elif rhsTy >= TY_OPT_BASE && rhsTy < TY_RES_BASE then
+            outTy <- sym.[SYM_OPT_BASE + (rhsTy - TY_OPT_BASE)]
+        elif rhsTy <> TY_UNKNOWN then
+            outTy <- rhsTy
+        else
+            outTy <- TY_INT
+    outTy
+
+/// Extract the `i`-th parameter type of a multi-arg continuation `f: 'A -> 'B -> 'C -> ...` (for `Bind3Return` / `Bind2Return`).
+let ceContParamAt (bindFi: int) (argIdx: int) (fallbackRhsTy: int) (ast: int array) (ex: int array) (sym: int array) : int =
+    let mutable outTy = TY_UNKNOWN
+    if bindFi >= 0 then
+        let fo = SYM_FN_BASE + bindFi * 8
+        let pStart = sym.[fo + 3]
+        let pCnt = sym.[fo + 4]
+        if pCnt >= 2 then
+            let contParamTy = ast.[ex.[pStart + pCnt - 1] * 8 + 6]
+            if contParamTy >= TY_FN_BASE && contParamTy < TY_TVAR_BASE then
+                let so = SYM_FNSIG_BASE + (contParamTy - TY_FN_BASE) * 8
+                if argIdx >= 0 && argIdx < sym.[so] && argIdx < 5 then
+                    outTy <- sym.[so + 3 + argIdx]
+    if outTy = TY_UNKNOWN then ceUnwrapBoundTy (-1) fallbackRhsTy ast ex sym
+    else outTy
+
+let cePushTempLocal (src: int array) (tok: int array) (sym: int array) (st: int array) (t: int) (ty: int) : unit =
+    if t >= 0 then
+        let idx = st.[ST_LOC_CNT]
+        let o = SYM_LOC_BASE + idx * 6
+        sym.[o] <- tokStart tok t
+        sym.[o + 1] <- tokLen tok t
+        sym.[o + 2] <- ty
+        sym.[o + 3] <- 0
+        sym.[o + 4] <- 0
+        sym.[o + 5] <- 0
+        st.[ST_LOC_CNT] <- idx + 1
+
+/// Collect flat statement array from `bodyN` (`NK_BLOCK` or single node).
+let ceFlattenStmts (bodyN: int) (ast: int array) (ex: int array) (outStmts: int array) : int =
+    if bodyN < 0 then 0
+    elif ast.[bodyN * 8] = NK_BLOCK then
+        let s = ast.[bodyN * 8 + 1]
+        let c = ast.[bodyN * 8 + 2]
+        let lim = if c < outStmts.Length then c else outStmts.Length
+        let mutable i = 0
+        while i < lim do
+            outStmts.[i] <- ex.[s + i]
+            i <- i + 1
+        lim
+    else
+        outStmts.[0] <- bodyN
+        1
+
+/// Search current function's AST for `let <varName> = { field0 = fn0; field1 = fn1; ... }` so first-class record
+/// builders resolve statically to their concrete functions and beta-inline with ZERO `malloc`!
+let rec ceFindRecLitForVar (nid: int) (ns: int) (nl: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (depth: int) : int =
+    if nid < 0 || depth > 20 then -1
+    else
+        let o = nid * 8
+        match ast.[o] with
+        | NK_LET ->
+            let lt = ast.[o + 1]
+            let rhs = ast.[o + 4]
+            if lt >= 0 && rhs >= 0 && ast.[rhs * 8] = NK_RECORD && bytesEq src (tokStart tok lt) (tokLen tok lt) src ns nl then
+                rhs
+            else -1
+        | NK_BLOCK ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let mutable i = 0
+            let mutable found = -1
+            while i < c && found < 0 do
+                found <- ceFindRecLitForVar ex.[s + i] ns nl src tok ast ex (depth + 1)
+                i <- i + 1
+            found
+        | _ -> -1
+
+/// Resolve a named op (`"Bind"`, `"Return"`, etc.) on a static record literal `{ Bind = optBind; Return = optReturn }`.
+let ceResolveRecLitOp (recLitN: int) (opName: string) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    if recLitN < 0 || ast.[recLitN * 8] <> NK_RECORD then -1
+    else
+        let fStart = ast.[recLitN * 8 + 2]
+        let fCnt = ast.[recLitN * 8 + 3]
+        let mutable i = 0
+        let mutable foundFi = -1
+        while i < fCnt && foundFi < 0 do
+            let fTok = ex.[fStart + i * 2]
+            let vNode = ex.[fStart + i * 2 + 1]
+            if fTok >= 0 && tokEqLit src tok fTok opName && vNode >= 0 && ast.[vNode * 8] = NK_VAR then
+                let vt = ast.[vNode * 8 + 1]
+                if vt >= 0 then
+                    foundFi <- ceFindFnByBytes src sym st (-1) (tokStart tok vt) (tokLen tok vt)
+            i <- i + 1
+        foundFi
+
+/// Emit a record-field indirect call `builderVar.opName(arg0, ...)` when a record builder is dynamic.
+let ceMakeRecFieldCall (builderVarN: int) (opTok: int) (args: int array) (argCnt: int) (ast: int array) (ex: int array) (st: int array) : int =
+    let callee = allocAst ast st NK_FIELD builderVarN opTok 0 0 0
+    let ns = st.[ST_EX_CNT]
+    let mutable i = 0
+    while i < argCnt do
+        ex.[ns + i] <- args.[i]
+        i <- i + 1
+    st.[ST_EX_CNT] <- ns + argCnt
+    allocAst ast st NK_CALL callee ns argCnt 0 0
+
+/// Find a unique `[<InterpolatedHandler>]` module whose `Run` return type matches `expectedTy`.
+/// Returns `modId >= 0` on unique match, `-1` on no match, or `-2` on ambiguity (`CCS8493`).
+let ceFindInterpHandlerForTarget (expectedTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    if expectedTy = TY_UNKNOWN || expectedTy = TY_STR then -1
+    else
+        let modCnt = st.[ST_MOD_CNT]
+        let lim = if modCnt < SYM_CE_MOD_FLAGS_CAP then modCnt else SYM_CE_MOD_FLAGS_CAP
+        let mutable found = -1
+        let mutable ties = 0
+        let mutable m = 0
+        while m < lim do
+            if (sym.[SYM_CE_MOD_FLAGS_BASE + m] &&& MOD_FLAG_INTERP_HANDLER) <> 0 then
+                let runFi = ceResolveOp m CE_OP_RUN 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+                if runFi >= 0 && sym.[SYM_FN_BASE + runFi * 8 + 5] = expectedTy then
+                    if found < 0 then
+                        found <- m
+                        ties <- 1
+                    else
+                        ties <- ties + 1
+            m <- m + 1
+        if ties > 1 then -2 else found
+
+/// Find a `Yield`/`YieldInto` overload on `modId` whose payload parameter accepts a unique `[<InterpolatedHandler>]` target type.
+let ceResolveInterpYieldOp (modId: int) (opKind: int) (pSkip: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let cnt = sym.[SYM_CE_OP_CNT]
+    let mutable found = -1
+    let mutable ties = 0
+    let mutable i = 0
+    while i < cnt do
+        let o = SYM_CE_OP_BASE + i * SYM_CE_OP_STRIDE
+        if (sym.[o + 1] &&& 255) = opKind && ceIsOwnerActiveFor sym.[o] modId sym then
+            let fi = sym.[o + 2]
+            let fo = SYM_FN_BASE + fi * 8
+            if sym.[fo + 4] > pSkip then
+                let pTy = ast.[ex.[sym.[fo + 3] + pSkip] * 8 + 6]
+                if pTy <> TY_UNKNOWN && pTy <> TY_STR && ceFindInterpHandlerForTarget pTy src tok ast ex sym st >= 0 then
+                    if found < 0 then
+                        found <- fi
+                        ties <- 1
+                    elif found <> fi then
+                        ties <- ties + 1
+        i <- i + 1
+    if ties > 1 then -2 else found
+
+/// True iff `modId` carries `[<CeImplicitYield>]`.
+let ceModHasImplicitYield (modId: int) (sym: int array) : bool =
+    modId >= 0 && modId < SYM_CE_MOD_FLAGS_CAP && ((sym.[SYM_CE_MOD_FLAGS_BASE + modId] &&& MOD_FLAG_CE_IMPLICIT_YIELD) <> 0)
+
+/// Attempt opt-in implicit `YieldInto(acc, nid)` under `[<CeImplicitYield>]` with specificity >= 2 (never matching `'T` wildcard).
+/// Returns `(handled, resultNode)` where `handled = false` leaves `nid` untouched so `[<MustUse>]` (`CCS8900`) still fires.
+let ceTryImplicitYieldFlat (nid: int) (modId: int) (accExprN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : bool * int =
+    if not (ceModHasImplicitYield modId sym) || nid < 0 then (false, nid)
+    else
+        let k = ast.[nid * 8]
+        if k = NK_UNIT || k = NK_LET || k = NK_LET_TUP || k = NK_ASSIGN_VAR || k = NK_ASSIGN_IDX || k = NK_ASSIGN_FIELD ||
+           k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_CHECK ||
+           k = NK_WHILE || k = NK_FOR then
+            (false, nid)
+        else
+            let eTy = ceInferExprTy nid src tok ast ex sym st 0
+            if eTy = TY_UNKNOWN || eTy = TY_UNIT then (false, nid)
+            else
+                let mutable fi = ceResolveOpEx modId CE_OP_YIELD_INTO 0 0 1 eTy TY_UNKNOWN TY_UNKNOWN 1 false 2 src tok ast ex sym
+                if fi = -1 && k = NK_INTERP_STR then
+                    fi <- ceResolveInterpYieldOp modId CE_OP_YIELD_INTO 1 src tok ast ex sym st
+                if fi = -2 then
+                    let siteOff = sym.[SYM_TC_FLAGS + 5]
+                    recordTypeDiag siteOff 1 DIAG_CE_AMBIG_OVERLOAD sym st
+                    (true, allocAst ast st NK_UNIT 0 0 0 0 0)
+                elif fi >= 0 then
+                    let args : int array = Array.zeroCreate 2
+                    args.[0] <- accExprN
+                    args.[1] <- nid
+                    let emptyP : int array = Array.zeroCreate 1
+                    (true, ceEmitOpCallOrInline fi args 2 false emptyP 0 (-1) src tok ast ex sym st)
+                else (false, nid)
+
+/// Attempt opt-in implicit `Yield(nid)` inside a monadic/applicative builder under `[<CeImplicitYield>]` (specificity >= 2).
+let ceTryImplicitYieldMonadic (nid: int) (modId: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : bool * int =
+    if not (ceModHasImplicitYield modId sym) || nid < 0 then (false, nid)
+    else
+        let k = ast.[nid * 8]
+        if k = NK_UNIT || k = NK_LET || k = NK_LET_TUP || k = NK_ASSIGN_VAR || k = NK_ASSIGN_IDX || k = NK_ASSIGN_FIELD ||
+           k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_CHECK ||
+           k = NK_WHILE || k = NK_FOR then
+            (false, nid)
+        else
+            let eTy = ceInferExprTy nid src tok ast ex sym st 0
+            if eTy = TY_UNKNOWN || eTy = TY_UNIT then (false, nid)
+            else
+                let mutable fi = ceResolveOpEx modId CE_OP_YIELD 0 0 0 eTy TY_UNKNOWN TY_UNKNOWN 1 false 2 src tok ast ex sym
+                if fi = -1 && k = NK_INTERP_STR then
+                    fi <- ceResolveInterpYieldOp modId CE_OP_YIELD 0 src tok ast ex sym st
+                if fi = -2 then
+                    let siteOff = sym.[SYM_TC_FLAGS + 5]
+                    recordTypeDiag siteOff 1 DIAG_CE_AMBIG_OVERLOAD sym st
+                    (true, allocAst ast st NK_UNIT 0 0 0 0 0)
+                elif fi >= 0 then
+                    let args : int array = Array.zeroCreate 1
+                    args.[0] <- nid
+                    let emptyP : int array = Array.zeroCreate 1
+                    (true, ceEmitOpCallOrInline fi args 1 false emptyP 0 (-1) src tok ast ex sym st)
+                else (false, nid)
+
+/// Elaborate a `[<CeFlatYield>]` statement/block recursively into flat accumulator calls (`YieldInto`, `YieldFromInto`, `[<CustomOperation>]`) with ZERO closures!
+let rec ceElabFlatStmt (nid: int) (modId: int) (accExprN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    if nid < 0 || depth > 24 then allocAst ast st NK_UNIT 0 0 0 0 0
+    else
+        let o = nid * 8
+        match ast.[o] with
+        | NK_BLOCK ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let tmp : int array = Array.zeroCreate (if c > 0 then c else 1)
+            let savedLoc = st.[ST_LOC_CNT]
+            let mutable i = 0
+            while i < c do
+                let sn = ex.[s + i]
+                let sk = ast.[sn * 8]
+                if sk = NK_LET then
+                    let rt = ceInferExprTy ast.[sn * 8 + 4] src tok ast ex sym st 0
+                    cePushTempLocal src tok sym st ast.[sn * 8 + 1] rt
+                    tmp.[i] <- sn
+                else
+                    tmp.[i] <- ceElabFlatStmt sn modId accExprN src tok ast ex sym st (depth + 1)
+                i <- i + 1
+            st.[ST_LOC_CNT] <- savedLoc
+            let ns = st.[ST_EX_CNT]
+            let mutable j = 0
+            while j < c do
+                ex.[ns + j] <- tmp.[j]
+                j <- j + 1
+            st.[ST_EX_CNT] <- ns + c
+            allocAst ast st NK_BLOCK ns c 0 0 0
+        | NK_CE_LET_BANG | NK_CE_DO_BANG | NK_CE_USE | NK_CE_MATCH_BANG ->
+            // `[<CeFlatYield>]` forbids continuation-capturing bindings to preserve stack-accumulator lifetime soundness (`CCS8491`).
+            let kwTok =
+                if ast.[o] = NK_CE_LET_BANG then ast.[o + 5]
+                elif ast.[o] = NK_CE_DO_BANG then ast.[o + 2]
+                else ast.[o + 4]
+            recordTypeDiag (if kwTok >= 0 then tokStart tok kwTok else 0) (if kwTok >= 0 then tokLen tok kwTok else 1) DIAG_CE_CUSTOM_OP_CTX sym st
+            allocAst ast st NK_UNIT 0 0 0 0 0
+        | NK_CE_YIELD ->
+            let exprN = ast.[o + 1]
+            let isBang = ast.[o + 2]
+            let kwTok = ast.[o + 3]
+            let eTy = ceInferExprTy exprN src tok ast ex sym st 0
+            let opKind = if isBang <> 0 then CE_OP_YIELD_FROM_INTO else CE_OP_YIELD_INTO
+            let fi = ceResolveOp modId opKind 0 0 1 eTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+            if fi = -2 then
+                recordTypeDiag (if kwTok >= 0 then tokStart tok kwTok else 0) (if kwTok >= 0 then tokLen tok kwTok else 1) DIAG_CE_AMBIG_OVERLOAD sym st
+                allocAst ast st NK_UNIT 0 0 0 0 0
+            elif fi < 0 then
+                recordTypeDiag (if kwTok >= 0 then tokStart tok kwTok else 0) (if kwTok >= 0 then tokLen tok kwTok else 1) DIAG_CE_NO_OVERLOAD sym st
+                allocAst ast st NK_UNIT 0 0 0 0 0
+            else
+                let args : int array = Array.zeroCreate 2
+                args.[0] <- accExprN
+                args.[1] <- exprN
+                let emptyP : int array = Array.zeroCreate 1
+                ceEmitOpCallOrInline fi args 2 false emptyP 0 (-1) src tok ast ex sym st
+        | NK_FOR ->
+            let savedLoc = st.[ST_LOC_CNT]
+            cePushTempLocal src tok sym st ast.[o + 1] TY_INT
+            let nb = ceElabFlatStmt ast.[o + 5] modId accExprN src tok ast ex sym st (depth + 1)
+            st.[ST_LOC_CNT] <- savedLoc
+            let fnid = allocAst ast st NK_FOR ast.[o + 1] ast.[o + 2] ast.[o + 3] ast.[o + 4] nb
+            ast.[fnid * 8 + 7] <- ast.[o + 7]
+            fnid
+        | NK_WHILE ->
+            let nb = ceElabFlatStmt ast.[o + 2] modId accExprN src tok ast ex sym st (depth + 1)
+            allocAst ast st NK_WHILE ast.[o + 1] nb ast.[o + 3] 0 0
+        | NK_IF ->
+            let tb = ceElabFlatStmt ast.[o + 2] modId accExprN src tok ast ex sym st (depth + 1)
+            let eb = if ast.[o + 3] >= 0 then ceElabFlatStmt ast.[o + 3] modId accExprN src tok ast ex sym st (depth + 1) else -1
+            allocAst ast st NK_IF ast.[o + 1] tb eb 0 0
+        | NK_CALL ->
+            let callee = ast.[o + 1]
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            if callee >= 0 && ast.[callee * 8] = NK_VAR && ast.[callee * 8 + 1] >= 0 then
+                let opTok = ast.[callee * 8 + 1]
+                let ns = tokStart tok opTok
+                let nl = tokLen tok opTok
+                if ceModHasCustomOp modId ns nl src tok sym then
+                    let a0Ty = if aCnt >= 1 then ceInferExprTy ex.[aStart] src tok ast ex sym st 0 else TY_UNKNOWN
+                    let a1Ty = if aCnt >= 2 then ceInferExprTy ex.[aStart + 1] src tok ast ex sym st 0 else TY_UNKNOWN
+                    let mutable fi = ceResolveOp modId CE_OP_CUSTOM ns nl 1 a0Ty a1Ty TY_UNKNOWN aCnt src tok ast ex sym
+                    if fi = -1 && aCnt >= 1 && ast.[ex.[aStart] * 8] = NK_INTERP_STR then
+                        fi <- ceResolveOp modId CE_OP_CUSTOM ns nl 1 TY_UNKNOWN a1Ty TY_UNKNOWN aCnt src tok ast ex sym
+                    if fi = -2 then
+                        recordTypeDiag ns nl DIAG_CE_AMBIG_OVERLOAD sym st
+                        allocAst ast st NK_UNIT 0 0 0 0 0
+                    elif fi < 0 then
+                        recordTypeDiag ns nl DIAG_CE_NO_OVERLOAD sym st
+                        allocAst ast st NK_UNIT 0 0 0 0 0
+                    else
+                        let args : int array = Array.zeroCreate (aCnt + 1)
+                        args.[0] <- accExprN
+                        let mutable ai = 0
+                        while ai < aCnt do
+                            args.[ai + 1] <- ex.[aStart + ai]
+                            ai <- ai + 1
+                        let emptyP : int array = Array.zeroCreate 1
+                        ceEmitOpCallOrInline fi args (aCnt + 1) false emptyP 0 (-1) src tok ast ex sym st
+                else
+                    let (_, r) = ceTryImplicitYieldFlat nid modId accExprN src tok ast ex sym st
+                    r
+            else
+                let (_, r) = ceTryImplicitYieldFlat nid modId accExprN src tok ast ex sym st
+                r
+        | NK_VAR ->
+            let opTok = ast.[o + 1]
+            if opTok >= 0 && ceModHasCustomOp modId (tokStart tok opTok) (tokLen tok opTok) src tok sym then
+                let fi = ceResolveOp modId CE_OP_CUSTOM (tokStart tok opTok) (tokLen tok opTok) 1 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+                if fi >= 0 then
+                    let args : int array = Array.zeroCreate 1
+                    args.[0] <- accExprN
+                    let emptyP : int array = Array.zeroCreate 1
+                    ceEmitOpCallOrInline fi args 1 false emptyP 0 (-1) src tok ast ex sym st
+                else
+                    let (_, r) = ceTryImplicitYieldFlat nid modId accExprN src tok ast ex sym st
+                    r
+            else
+                let (_, r) = ceTryImplicitYieldFlat nid modId accExprN src tok ast ex sym st
+                r
+        | _ ->
+            let (_, r) = ceTryImplicitYieldFlat nid modId accExprN src tok ast ex sym st
+            r
+
+/// Elaborate a pure state-threading typestate builder (`Init ()` -> `Header st 10` -> `Body st 20` -> `Run st`)
+/// into a flat O(1)-depth `NK_BLOCK` (`let st = Init (); let st = Op1 st ...; Run st`) so long chains
+/// never produce deep right-nested IIFEs on JSIR or stack-deep MLIR regions.
+let ceElabTypestate (modId: int) (stateArgN: int) (bodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let initFi = ceResolveOp modId CE_OP_INIT 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+    let runFi = ceResolveOp modId CE_OP_RUN 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+    let emptyP : int array = Array.zeroCreate 1
+    let initExpr =
+        if initFi >= 0 then
+            let iArgs : int array = Array.zeroCreate 1
+            let iCnt =
+                if stateArgN >= 0 then
+                    iArgs.[0] <- stateArgN
+                    1
+                else
+                    iArgs.[0] <- allocAst ast st NK_UNIT 0 0 0 0 0
+                    1
+            ceEmitOpCallOrInline initFi iArgs iCnt false emptyP 0 (-1) src tok ast ex sym st
+        elif stateArgN >= 0 then stateArgN
+        else allocAst ast st NK_UNIT 0 0 0 0 0
+    // Pick a hygienic state-binding token unused inside `bodyN`.
+    // When all custom-op steps preserve the initial state type (e.g. 16-step builder chains),
+    // bind `let mutable st = init` and emit flat `st <- step` updates (O(1) JSIR depth, zero JS `let` redeclaration!).
+    // When steps change state types (true typestate `StateA -> StateB`), thread `curSt` directly.
+    let initTy = ceInferExprTy initExpr src tok ast ex sym st 0
+    let stmts : int array = Array.zeroCreate 64
+    let cnt = ceFlattenStmts bodyN ast ex stmts
+    let mutable sameTypeChain = initTy <> TY_UNKNOWN
+    let mutable checkI = 0
+    while checkI < cnt && sameTypeChain do
+        let sn = stmts.[checkI]
+        let so = sn * 8
+        if ast.[so] = NK_CALL then
+            let callee = ast.[so + 1]
+            let aStart = ast.[so + 2]
+            let aCnt = ast.[so + 3]
+            if callee >= 0 && ast.[callee * 8] = NK_VAR && ast.[callee * 8 + 1] >= 0 then
+                let opTok = ast.[callee * 8 + 1]
+                let ns = tokStart tok opTok
+                let nl = tokLen tok opTok
+                if ceModHasCustomOp modId ns nl src tok sym then
+                    let a0Ty = if aCnt >= 1 then ceInferExprTy ex.[aStart] src tok ast ex sym st 0 else TY_UNKNOWN
+                    let fi = ceResolveOp modId CE_OP_CUSTOM ns nl 1 a0Ty TY_UNKNOWN TY_UNKNOWN aCnt src tok ast ex sym
+                    if fi < 0 || sym.[SYM_FN_BASE + fi * 8 + 5] <> initTy then
+                        sameTypeChain <- false
+        checkI <- checkI + 1
+    let mutable stTok = -1
+    if sameTypeChain then
+        if initFi >= 0 && sym.[SYM_FN_BASE + initFi * 8 + 2] >= 0 then
+            let cand = ast.[sym.[SYM_FN_BASE + initFi * 8 + 2] * 8 + 1]
+            if cand >= 0 && not (ceExprUsesIdent bodyN (tokStart tok cand) (tokLen tok cand) src tok ast ex 0) then
+                stTok <- cand
+        if stTok < 0 && runFi >= 0 && sym.[SYM_FN_BASE + runFi * 8 + 4] >= 1 then
+            let cand = ast.[ex.[sym.[SYM_FN_BASE + runFi * 8 + 3]] * 8 + 1]
+            if cand >= 0 && not (ceExprUsesIdent bodyN (tokStart tok cand) (tokLen tok cand) src tok ast ex 0) then
+                stTok <- cand
+    let flatStmts : int array = Array.zeroCreate 128
+    let mutable flatCnt = 0
+    let mutable curSt = initExpr
+    if stTok >= 0 && flatCnt < 120 then
+        flatStmts.[flatCnt] <- allocAst ast st NK_LET stTok 1 (-1) initExpr 0
+        flatCnt <- flatCnt + 1
+        curSt <- allocAst ast st NK_VAR stTok 0 0 0 0
+    let mutable i = 0
+    while i < cnt do
+        let sn = stmts.[i]
+        let so = sn * 8
+        if ast.[so] = NK_CALL then
+            let callee = ast.[so + 1]
+            let aStart = ast.[so + 2]
+            let aCnt = ast.[so + 3]
+            if callee >= 0 && ast.[callee * 8] = NK_VAR && ast.[callee * 8 + 1] >= 0 then
+                let opTok = ast.[callee * 8 + 1]
+                let ns = tokStart tok opTok
+                let nl = tokLen tok opTok
+                if ceModHasCustomOp modId ns nl src tok sym then
+                    let a0Ty = if aCnt >= 1 then ceInferExprTy ex.[aStart] src tok ast ex sym st 0 else TY_UNKNOWN
+                    let fi = ceResolveOp modId CE_OP_CUSTOM ns nl 1 a0Ty TY_UNKNOWN TY_UNKNOWN aCnt src tok ast ex sym
+                    if fi >= 0 then
+                        let args : int array = Array.zeroCreate (aCnt + 1)
+                        args.[0] <- curSt
+                        let mutable ai = 0
+                        while ai < aCnt do
+                            args.[ai + 1] <- ex.[aStart + ai]
+                            ai <- ai + 1
+                        let stepExpr = ceEmitOpCallOrInline fi args (aCnt + 1) false emptyP 0 (-1) src tok ast ex sym st
+                        if stTok >= 0 && flatCnt < 120 then
+                            flatStmts.[flatCnt] <- allocAst ast st NK_ASSIGN_VAR stTok stepExpr 0 0 0
+                            flatCnt <- flatCnt + 1
+                            curSt <- allocAst ast st NK_VAR stTok 0 0 0 0
+                        else
+                            curSt <- stepExpr
+                    elif fi = -2 then
+                        recordTypeDiag ns nl DIAG_CE_AMBIG_OVERLOAD sym st
+                    else
+                        recordTypeDiag ns nl DIAG_CE_NO_OVERLOAD sym st
+        i <- i + 1
+    let finalExpr =
+        if runFi >= 0 then
+            let rArgs : int array = Array.zeroCreate 1
+            rArgs.[0] <- curSt
+            ceEmitOpCallOrInline runFi rArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+        else curSt
+    if flatCnt = 0 then finalExpr
+    else
+        let bs = st.[ST_EX_CNT]
+        let mutable j = 0
+        while j < flatCnt do
+            ex.[bs + j] <- flatStmts.[j]
+            j <- j + 1
+        ex.[bs + flatCnt] <- finalExpr
+        st.[ST_EX_CNT] <- bs + flatCnt + 1
+        allocAst ast st NK_BLOCK bs (flatCnt + 1) 0 0 0
+
+/// Elaborate a `[<CeAsync>]` suspension builder (`PromiseCe { let! a = ...; and! b = ...; return ... }`) directly into native JSIR `await` / `Promise.all`.
+let ceElabAsync (bodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let stmts : int array = Array.zeroCreate 64
+    let cnt = ceFlattenStmts bodyN ast ex stmts
+    let outStmts : int array = Array.zeroCreate 128
+    let mutable oc = 0
+    let mutable i = 0
+    while i < cnt do
+        let sn = stmts.[i]
+        let so = sn * 8
+        match ast.[so] with
+        | NK_CE_LET_BANG ->
+            let andStart = ast.[so + 3]
+            let armCnt = ast.[so + 4]
+            let kwTok = ast.[so + 5]
+            if armCnt = 1 then
+                let pTok = ast.[so + 1]
+                let rhs = ast.[so + 2]
+                let aStart = st.[ST_EX_CNT]
+                ex.[aStart] <- rhs
+                st.[ST_EX_CNT] <- aStart + 1
+                let awaitN = allocAst ast st NK_CALL (-1) aStart 1 CK_PROMISE_AWAIT 0
+                if pTok <= -100 then
+                    let tupPatN = -(pTok + 100)
+                    outStmts.[oc] <- allocAst ast st NK_LET_TUP ast.[tupPatN * 8 + 1] ast.[tupPatN * 8 + 2] awaitN (-1) 0
+                else
+                    outStmts.[oc] <- allocAst ast st NK_LET pTok 0 (-1) awaitN 0
+                oc <- oc + 1
+            else
+                let confTok = ceCheckAndBangConflict andStart armCnt src tok ast ex
+                if confTok >= 0 then
+                    recordTypeDiag (tokStart tok confTok) (tokLen tok confTok) DIAG_LINEAR_LEAK sym st
+                // Emit `NK_LET_TUP [p0, p1, ...] = NK_CE_ASYNC_ALL [e0, e1, ...]`!
+                let pStart = st.[ST_EX_CNT]
+                let mutable ai = 0
+                while ai < armCnt do
+                    ex.[pStart + ai] <- ex.[andStart + ai * 2]
+                    ai <- ai + 1
+                let eStart = pStart + armCnt
+                let mutable bi = 0
+                while bi < armCnt do
+                    ex.[eStart + bi] <- ex.[andStart + bi * 2 + 1]
+                    bi <- bi + 1
+                st.[ST_EX_CNT] <- eStart + armCnt
+                let allN = allocAst ast st NK_CE_ASYNC_ALL eStart armCnt kwTok 0 0
+                outStmts.[oc] <- allocAst ast st NK_LET_TUP pStart armCnt allN (-1) 0
+                oc <- oc + 1
+        | NK_CE_DO_BANG ->
+            let rhs = ast.[so + 1]
+            let aStart = st.[ST_EX_CNT]
+            ex.[aStart] <- rhs
+            st.[ST_EX_CNT] <- aStart + 1
+            let awaitN = allocAst ast st NK_CALL (-1) aStart 1 CK_PROMISE_AWAIT 0
+            outStmts.[oc] <- allocAst ast st NK_LET (-1) 0 (-1) awaitN 0
+            oc <- oc + 1
+        | NK_CE_RETURN ->
+            let expr = ast.[so + 1]
+            let isBang = ast.[so + 2]
+            if isBang <> 0 then
+                let aStart = st.[ST_EX_CNT]
+                ex.[aStart] <- expr
+                st.[ST_EX_CNT] <- aStart + 1
+                outStmts.[oc] <- allocAst ast st NK_CALL (-1) aStart 1 CK_PROMISE_AWAIT 0
+            else
+                outStmts.[oc] <- expr
+            oc <- oc + 1
+        | _ ->
+            outStmts.[oc] <- sn
+            oc <- oc + 1
+        i <- i + 1
+    if oc = 0 then allocAst ast st NK_UNIT 0 0 0 0 0
+    elif oc = 1 then outStmts.[0]
+    else
+        let bs = st.[ST_EX_CNT]
+        let mutable j = 0
+        while j < oc do
+            ex.[bs + j] <- outStmts.[j]
+            j <- j + 1
+        st.[ST_EX_CNT] <- bs + oc
+        allocAst ast st NK_BLOCK bs oc 0 0 0
+
+/// Elaborate a `[<CeSeq>]` pull state-machine builder (`for i in lo .. hi do [if cond then] yield expr`) into `NK_CE_SEQ_FOR`.
+let ceElabSeq (bodyN: int) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let mutable forN = bodyN
+    if forN >= 0 && ast.[forN * 8] = NK_BLOCK && ast.[forN * 8 + 2] = 1 then
+        forN <- ex.[ast.[forN * 8 + 1]]
+    if forN >= 0 && ast.[forN * 8] = NK_FOR then
+        let varTok = ast.[forN * 8 + 1]
+        let loN = ast.[forN * 8 + 2]
+        let hiN = ast.[forN * 8 + 3]
+        let inner = ast.[forN * 8 + 5]
+        let mutable condN = -1
+        let mutable yieldN = inner
+        if inner >= 0 && ast.[inner * 8] = NK_IF then
+            condN <- ast.[inner * 8 + 1]
+            yieldN <- ast.[inner * 8 + 2]
+        if yieldN >= 0 && ast.[yieldN * 8] = NK_CE_YIELD then
+            yieldN <- ast.[yieldN * 8 + 1]
+        let seqIdx = sym.[SYM_CE_SEQ_CNT]
+        if seqIdx >= 0 && seqIdx < SYM_CE_SEQ_CAP then
+            let so = SYM_CE_SEQ_BASE + seqIdx * SYM_CE_SEQ_STRIDE
+            sym.[so] <- varTok
+            sym.[so + 1] <- loN
+            sym.[so + 2] <- hiN
+            sym.[so + 3] <- condN
+            sym.[so + 4] <- yieldN
+            sym.[so + 5] <- TY_INT
+            sym.[so + 6] <- 0
+            sym.[so + 7] <- 0
+            sym.[SYM_CE_SEQ_CNT] <- seqIdx + 1
+            let sn = allocAst ast st NK_CE_SEQ_FOR seqIdx varTok loN hiN condN
+            ast.[sn * 8 + 7] <- yieldN
+            sn
+        else allocAst ast st NK_UNIT 0 0 0 0 0
+    else allocAst ast st NK_UNIT 0 0 0 0 0
+
+/// True iff AST subtree `nid` contains any monadic CE syntax (`let!`, `do!`, `use`/`use!`, `match!`, `return`/`return!`, `yield`/`yield!`, or registered `[<CustomOperation>]`).
+let rec ceHasCeSyntax (nid: int) (modId: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (depth: int) : bool =
+    if nid < 0 || depth > 24 then false
+    else
+        let o = nid * 8
+        match ast.[o] with
+        | NK_CE_LET_BANG | NK_CE_DO_BANG | NK_CE_USE | NK_CE_MATCH_BANG | NK_CE_RETURN | NK_CE_YIELD -> true
+        | NK_CALL ->
+            let callee = ast.[o + 1]
+            if modId >= 0 && callee >= 0 && ast.[callee * 8] = NK_VAR && ast.[callee * 8 + 1] >= 0 then
+                let opTok = ast.[callee * 8 + 1]
+                ceModHasCustomOp modId (tokStart tok opTok) (tokLen tok opTok) src tok sym
+            else false
+        | NK_VAR ->
+            let opTok = ast.[o + 1]
+            modId >= 0 && opTok >= 0 && ceModHasCustomOp modId (tokStart tok opTok) (tokLen tok opTok) src tok sym
+        | NK_BLOCK ->
+            let s = ast.[o + 1]
+            let c = ast.[o + 2]
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                if ceHasCeSyntax ex.[s + i] modId src tok ast ex sym (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NK_IF ->
+            ceHasCeSyntax ast.[o + 2] modId src tok ast ex sym (depth + 1) || ceHasCeSyntax ast.[o + 3] modId src tok ast ex sym (depth + 1)
+        | NK_MATCH ->
+            let s = ast.[o + 2]
+            let c = ast.[o + 3]
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                let armN = ex.[s + i]
+                if ceHasCeSyntax ast.[armN * 8 + 3] modId src tok ast ex sym (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NK_WHILE -> ceHasCeSyntax ast.[o + 2] modId src tok ast ex sym (depth + 1)
+        | NK_FOR -> ceHasCeSyntax ast.[o + 5] modId src tok ast ex sym (depth + 1)
+        | _ -> false
+
+/// Push local bindings for a single `let!` pattern (`pTok >= 0` or tuple pattern `pTok <= -100`) into `sym` locals.
+let cePushPatLocals (pTok: int) (valTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    if pTok >= 0 then
+        cePushTempLocal src tok sym st pTok valTy
+    elif pTok <= -100 then
+        let tupPatN = -(pTok + 100)
+        let nStart = ast.[tupPatN * 8 + 1]
+        let arity = ast.[tupPatN * 8 + 2]
+        let mutable i = 0
+        while i < arity do
+            let nt = ex.[nStart + i]
+            let eTy =
+                if valTy >= TY_TUP_BASE && valTy < TY_OPT_BASE then
+                    let toff = SYM_TUP_BASE + (valTy - TY_TUP_BASE) * 8
+                    if i < sym.[toff] then sym.[toff + 1 + i] else TY_INT
+                else TY_INT
+            if nt >= 0 then
+                cePushTempLocal src tok sym st nt eTy
+            i <- i + 1
+
+/// Sequence two monadic CE expressions `firstN` followed by `contN` via builder `Combine` (thunked if 2nd param is `unit -> ...`, else strict).
+let ceEmitCombine (firstN: int) (contN: int) (modId: int) (recLitN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let combFi =
+        if modId >= 0 then ceResolveOp modId CE_OP_COMBINE 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+        else ceResolveRecLitOp recLitN "Combine" src tok ast ex sym st
+    if combFi >= 0 then
+        let fo = SYM_FN_BASE + combFi * 8
+        let pStart = sym.[fo + 3]
+        let pCnt = sym.[fo + 4]
+        let isThunk =
+            if pCnt >= 2 then
+                let p1N = ex.[pStart + 1]
+                let p1Ty = ast.[p1N * 8 + 6]
+                let p1AstTy = ast.[p1N * 8 + 2]
+                (p1Ty >= TY_FN_BASE && p1Ty < TY_TVAR_BASE) || (p1AstTy >= 0 && ast.[p1AstTy * 8] = NK_TY_FN)
+            else false
+        if isThunk then
+            let args : int array = Array.zeroCreate 1
+            args.[0] <- firstN
+            let pats : int array = Array.zeroCreate 1
+            pats.[0] <- -1
+            ceEmitOpCallOrInline combFi args 1 true pats 1 contN src tok ast ex sym st
+        else
+            let args : int array = Array.zeroCreate 2
+            args.[0] <- firstN
+            args.[1] <- contN
+            let emptyP : int array = Array.zeroCreate 1
+            ceEmitOpCallOrInline combFi args 2 false emptyP 0 (-1) src tok ast ex sym st
+    else
+        let bs = st.[ST_EX_CNT]
+        ex.[bs] <- firstN
+        ex.[bs + 1] <- contN
+        st.[ST_EX_CNT] <- bs + 2
+        allocAst ast st NK_BLOCK bs 2 0 0 0
+
+/// Elaborate a general monadic/applicative statement sequence `stmts.[idx .. cnt-1]` for module builder `modId` (or record builder `recLitN`).
+let rec ceElabMonadicSeq (stmts: int array) (idx: int) (cnt: int) (modId: int) (recLitN: int) (recVarN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (depth: int) : int =
+    if idx >= cnt || depth > 40 then
+        let emptyP : int array = Array.zeroCreate 1
+        let zFi = if modId >= 0 then ceResolveOp modId CE_OP_ZERO 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym else ceResolveRecLitOp recLitN "Zero" src tok ast ex sym st
+        if zFi >= 0 then
+            let zArgs : int array = Array.zeroCreate 1
+            zArgs.[0] <- allocAst ast st NK_UNIT 0 0 0 0 0
+            ceEmitOpCallOrInline zFi zArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+        else allocAst ast st NK_UNIT 0 0 0 0 0
+    else
+        let sn = stmts.[idx]
+        let so = sn * 8
+        let sk = ast.[so]
+        let emptyP : int array = Array.zeroCreate 1
+        match sk with
+        | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_INVARIANT | NK_DECREASES | NK_CHECK ->
+            // First-class erased contract passthrough: never wrap contracts in Combine/Zero!
+            if idx = cnt - 1 then sn
+            else
+                let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                let bs = st.[ST_EX_CNT]
+                ex.[bs] <- sn
+                ex.[bs + 1] <- contN
+                st.[ST_EX_CNT] <- bs + 2
+                allocAst ast st NK_BLOCK bs 2 0 0 0
+        | NK_LET ->
+            let lt = ast.[so + 1]
+            let rt = ceInferExprTy ast.[so + 4] src tok ast ex sym st 0
+            let savedLoc = st.[ST_LOC_CNT]
+            cePushTempLocal src tok sym st lt rt
+            let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+            st.[ST_LOC_CNT] <- savedLoc
+            if idx = cnt - 1 then sn
+            else
+                let bs = st.[ST_EX_CNT]
+                ex.[bs] <- sn
+                ex.[bs + 1] <- contN
+                st.[ST_EX_CNT] <- bs + 2
+                allocAst ast st NK_BLOCK bs 2 0 0 0
+        | NK_CE_YIELD ->
+            let expr = ast.[so + 1]
+            let isBang = ast.[so + 2]
+            let kwTok = ast.[so + 3]
+            let kwOff = if kwTok >= 0 then tokStart tok kwTok else 0
+            let kwLen = if kwTok >= 0 then tokLen tok kwTok else 1
+            let eTy = ceInferExprTy expr src tok ast ex sym st 0
+            let opKind = if isBang <> 0 then CE_OP_YIELD_FROM else CE_OP_YIELD
+            let yFi =
+                if modId >= 0 then ceResolveOp modId opKind 0 0 0 eTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                else ceResolveRecLitOp recLitN (if isBang <> 0 then "YieldFrom" else "Yield") src tok ast ex sym st
+            let stepN =
+                if yFi = -2 then
+                    recordTypeDiag kwOff kwLen DIAG_CE_AMBIG_OVERLOAD sym st
+                    allocAst ast st NK_UNIT 0 0 0 0 0
+                elif yFi < 0 then
+                    recordTypeDiag kwOff kwLen DIAG_CE_NO_OVERLOAD sym st
+                    allocAst ast st NK_UNIT 0 0 0 0 0
+                else
+                    let args : int array = Array.zeroCreate 1
+                    args.[0] <- expr
+                    ceEmitOpCallOrInline yFi args 1 false emptyP 0 (-1) src tok ast ex sym st
+            if idx = cnt - 1 then stepN
+            else
+                let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                ceEmitCombine stepN contN modId recLitN src tok ast ex sym st
+        | NK_CALL ->
+            let callee = ast.[so + 1]
+            let aStart = ast.[so + 2]
+            let aCnt = ast.[so + 3]
+            let mutable handled = false
+            let mutable resN = sn
+            if modId >= 0 && callee >= 0 && ast.[callee * 8] = NK_VAR && ast.[callee * 8 + 1] >= 0 then
+                let opTok = ast.[callee * 8 + 1]
+                let ns = tokStart tok opTok
+                let nl = tokLen tok opTok
+                if ceModHasCustomOp modId ns nl src tok sym then
+                    handled <- true
+                    let a0Ty = if aCnt >= 1 then ceInferExprTy ex.[aStart] src tok ast ex sym st 0 else TY_UNKNOWN
+                    let a1Ty = if aCnt >= 2 then ceInferExprTy ex.[aStart + 1] src tok ast ex sym st 0 else TY_UNKNOWN
+                    let a2Ty = if aCnt >= 3 then ceInferExprTy ex.[aStart + 2] src tok ast ex sym st 0 else TY_UNKNOWN
+                    // 1. Step-producing custom op (`op(args...) : M<unit>`, exact arity = aCnt), combined with continuation
+                    let mutable stepFi = ceResolveOpEx modId CE_OP_CUSTOM ns nl 0 a0Ty a1Ty a2Ty aCnt true 1 src tok ast ex sym
+                    if stepFi = -1 && aCnt >= 1 && ast.[ex.[aStart] * 8] = NK_INTERP_STR then
+                        stepFi <- ceResolveOpEx modId CE_OP_CUSTOM ns nl 0 TY_UNKNOWN a1Ty a2Ty aCnt true 1 src tok ast ex sym
+                    // 2. Continuation-wrapping custom op (`op(cont, args...) : M<'A>`, exact arity = aCnt + 1)
+                    let mutable wrapFi = if stepFi = -1 then ceResolveOpEx modId CE_OP_CUSTOM ns nl 1 a0Ty a1Ty a2Ty aCnt true 1 src tok ast ex sym else -1
+                    if stepFi = -1 && wrapFi = -1 && aCnt >= 1 && ast.[ex.[aStart] * 8] = NK_INTERP_STR then
+                        wrapFi <- ceResolveOpEx modId CE_OP_CUSTOM ns nl 1 TY_UNKNOWN a1Ty a2Ty aCnt true 1 src tok ast ex sym
+                    if stepFi = -2 || wrapFi = -2 then
+                        recordTypeDiag ns nl DIAG_CE_AMBIG_OVERLOAD sym st
+                        resN <- allocAst ast st NK_UNIT 0 0 0 0 0
+                    elif stepFi >= 0 then
+                        let args : int array = Array.zeroCreate (if aCnt > 0 then aCnt else 1)
+                        let mutable ai = 0
+                        while ai < aCnt do
+                            args.[ai] <- ex.[aStart + ai]
+                            ai <- ai + 1
+                        let stepN = ceEmitOpCallOrInline stepFi args aCnt false emptyP 0 (-1) src tok ast ex sym st
+                        if idx = cnt - 1 then resN <- stepN
+                        else
+                            let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                            resN <- ceEmitCombine stepN contN modId recLitN src tok ast ex sym st
+                    elif wrapFi >= 0 then
+                        let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                        let args : int array = Array.zeroCreate (aCnt + 1)
+                        args.[0] <- contN
+                        let mutable ai = 0
+                        while ai < aCnt do
+                            args.[ai + 1] <- ex.[aStart + ai]
+                            ai <- ai + 1
+                        resN <- ceEmitOpCallOrInline wrapFi args (aCnt + 1) false emptyP 0 (-1) src tok ast ex sym st
+                    else
+                        recordTypeDiag ns nl DIAG_CE_NO_OVERLOAD sym st
+                        resN <- allocAst ast st NK_UNIT 0 0 0 0 0
+            if handled then resN
+            else
+                let (iyOk, iyStep) = ceTryImplicitYieldMonadic sn modId src tok ast ex sym st
+                if iyOk then
+                    if idx = cnt - 1 then iyStep
+                    else
+                        let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                        ceEmitCombine iyStep contN modId recLitN src tok ast ex sym st
+                elif idx = cnt - 1 then sn
+                else
+                    let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    let bs = st.[ST_EX_CNT]
+                    ex.[bs] <- sn
+                    ex.[bs + 1] <- contN
+                    st.[ST_EX_CNT] <- bs + 2
+                    allocAst ast st NK_BLOCK bs 2 0 0 0
+        | NK_VAR ->
+            let opTok = ast.[so + 1]
+            let mutable handled = false
+            let mutable resN = sn
+            if modId >= 0 && opTok >= 0 && ceModHasCustomOp modId (tokStart tok opTok) (tokLen tok opTok) src tok sym then
+                let ns = tokStart tok opTok
+                let nl = tokLen tok opTok
+                handled <- true
+                let stepFi = ceResolveOpEx modId CE_OP_CUSTOM ns nl 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 true 1 src tok ast ex sym
+                let wrapFi = if stepFi = -1 then ceResolveOpEx modId CE_OP_CUSTOM ns nl 1 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 true 1 src tok ast ex sym else -1
+                if stepFi = -2 || wrapFi = -2 then
+                    recordTypeDiag ns nl DIAG_CE_AMBIG_OVERLOAD sym st
+                    resN <- allocAst ast st NK_UNIT 0 0 0 0 0
+                elif stepFi >= 0 then
+                    let stepN = ceEmitOpCallOrInline stepFi emptyP 0 false emptyP 0 (-1) src tok ast ex sym st
+                    if idx = cnt - 1 then resN <- stepN
+                    else
+                        let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                        resN <- ceEmitCombine stepN contN modId recLitN src tok ast ex sym st
+                elif wrapFi >= 0 then
+                    let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    let args : int array = Array.zeroCreate 1
+                    args.[0] <- contN
+                    resN <- ceEmitOpCallOrInline wrapFi args 1 false emptyP 0 (-1) src tok ast ex sym st
+                else
+                    recordTypeDiag ns nl DIAG_CE_NO_OVERLOAD sym st
+                    resN <- allocAst ast st NK_UNIT 0 0 0 0 0
+            if handled then resN
+            else
+                let (iyOk, iyStep) = ceTryImplicitYieldMonadic sn modId src tok ast ex sym st
+                if iyOk then
+                    if idx = cnt - 1 then iyStep
+                    else
+                        let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                        ceEmitCombine iyStep contN modId recLitN src tok ast ex sym st
+                elif idx = cnt - 1 then sn
+                else
+                    let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    let bs = st.[ST_EX_CNT]
+                    ex.[bs] <- sn
+                    ex.[bs + 1] <- contN
+                    st.[ST_EX_CNT] <- bs + 2
+                    allocAst ast st NK_BLOCK bs 2 0 0 0
+        | NK_CE_RETURN ->
+            let expr = ast.[so + 1]
+            let isBang = ast.[so + 2]
+            let kwTok = ast.[so + 3]
+            let eTy = ceInferExprTy expr src tok ast ex sym st 0
+            if isBang <> 0 then
+                let rfFi =
+                    if modId >= 0 then ceResolveOp modId CE_OP_RETURN_FROM 0 0 0 eTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                    else ceResolveRecLitOp recLitN "ReturnFrom" src tok ast ex sym st
+                if rfFi >= 0 then
+                    let args : int array = Array.zeroCreate 1
+                    args.[0] <- expr
+                    ceEmitOpCallOrInline rfFi args 1 false emptyP 0 (-1) src tok ast ex sym st
+                else expr
+            else
+                let rFi =
+                    if modId >= 0 then ceResolveOp modId CE_OP_RETURN 0 0 0 eTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                    else ceResolveRecLitOp recLitN "Return" src tok ast ex sym st
+                if rFi = -2 then
+                    recordTypeDiag (if kwTok >= 0 then tokStart tok kwTok else 0) (if kwTok >= 0 then tokLen tok kwTok else 1) DIAG_CE_AMBIG_OVERLOAD sym st
+                    expr
+                elif rFi >= 0 then
+                    let args : int array = Array.zeroCreate 1
+                    args.[0] <- expr
+                    ceEmitOpCallOrInline rFi args 1 false emptyP 0 (-1) src tok ast ex sym st
+                else
+                    recordTypeDiag (if kwTok >= 0 then tokStart tok kwTok else 0) (if kwTok >= 0 then tokLen tok kwTok else 1) DIAG_CE_NO_OVERLOAD sym st
+                    expr
+        | NK_CE_LET_BANG ->
+            let andStart = ast.[so + 3]
+            let armCnt = ast.[so + 4]
+            let kwTok = ast.[so + 5]
+            let kwOff = if kwTok >= 0 then tokStart tok kwTok else 0
+            let kwLen = if kwTok >= 0 then tokLen tok kwTok else 1
+            if armCnt = 1 then
+                let pTok = ast.[so + 1]
+                let mutable rhs = ast.[so + 2]
+                let rTy = ceInferExprTy rhs src tok ast ex sym st 0
+                let mutable bindFi =
+                    if modId >= 0 then ceResolveOp modId CE_OP_BIND 0 0 0 rTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                    else ceResolveRecLitOp recLitN "Bind" src tok ast ex sym st
+                if bindFi = -2 then
+                    recordTypeDiag kwOff kwLen DIAG_CE_AMBIG_OVERLOAD sym st
+                    allocAst ast st NK_UNIT 0 0 0 0 0
+                else
+                    if bindFi < 0 && modId >= 0 then
+                        let (sFi, tFi) = ceFindSourceLift modId rTy CE_OP_BIND 0 src tok ast ex sym st
+                        if sFi = -2 then
+                            recordTypeDiag kwOff kwLen DIAG_CE_AMBIG_OVERLOAD sym st
+                            bindFi <- -2
+                        elif sFi >= 0 && tFi >= 0 then
+                            let sArgs : int array = Array.zeroCreate 1
+                            sArgs.[0] <- rhs
+                            rhs <- ceEmitOpCallOrInline sFi sArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+                            bindFi <- tFi
+                    if bindFi = -2 then
+                        allocAst ast st NK_UNIT 0 0 0 0 0
+                    elif bindFi < 0 then
+                        recordTypeDiag kwOff kwLen DIAG_CE_NO_OVERLOAD sym st
+                        allocAst ast st NK_UNIT 0 0 0 0 0
+                    else
+                        let innerTy = ceUnwrapBoundTy bindFi rTy ast ex sym
+                        let savedLoc = st.[ST_LOC_CNT]
+                        cePushPatLocals pTok innerTy src tok ast ex sym st
+                        let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                        st.[ST_LOC_CNT] <- savedLoc
+                        let args : int array = Array.zeroCreate 1
+                        args.[0] <- rhs
+                        let pats : int array = Array.zeroCreate 1
+                        pats.[0] <- pTok
+                        ceEmitOpCallOrInline bindFi args 1 true pats 1 contN src tok ast ex sym st
+            else
+                // Multi-arm `let! p0 = e0 and! p1 = e1 ...`: fractional-permission check + arity-aware Bind{k}Return / MergeSources!
+                let confTok = ceCheckAndBangConflict andStart armCnt src tok ast ex
+                if confTok >= 0 then
+                    recordTypeDiag (tokStart tok confTok) (tokLen tok confTok) DIAG_LINEAR_LEAK sym st
+                let tailIsRet = (idx + 1 = cnt - 1) && ast.[stmts.[idx + 1] * 8] = NK_CE_RETURN && ast.[stmts.[idx + 1] * 8 + 2] = 0
+                let retExpr = if tailIsRet then ast.[stmts.[idx + 1] * 8 + 1] else -1
+                let r0 = ex.[andStart + 1]
+                let r1 = ex.[andStart + 3]
+                let t0 = ceInferExprTy r0 src tok ast ex sym st 0
+                let t1 = ceInferExprTy r1 src tok ast ex sym st 0
+                let t2 = if armCnt >= 3 then ceInferExprTy ex.[andStart + 5] src tok ast ex sym st 0 else TY_UNKNOWN
+                let b3rFi = if armCnt = 3 && tailIsRet && modId >= 0 then ceResolveOp modId CE_OP_BIND3_RETURN 0 0 0 t0 t1 t2 3 src tok ast ex sym else -1
+                let b2rFi = if armCnt = 2 && tailIsRet && modId >= 0 then ceResolveOp modId CE_OP_BIND2_RETURN 0 0 0 t0 t1 TY_UNKNOWN 2 src tok ast ex sym else -1
+                if b3rFi >= 0 then
+                    let args : int array = Array.zeroCreate 3
+                    args.[0] <- r0
+                    args.[1] <- r1
+                    args.[2] <- ex.[andStart + 5]
+                    let pats : int array = Array.zeroCreate 3
+                    pats.[0] <- ex.[andStart]
+                    pats.[1] <- ex.[andStart + 2]
+                    pats.[2] <- ex.[andStart + 4]
+                    ceEmitOpCallOrInline b3rFi args 3 true pats 3 retExpr src tok ast ex sym st
+                elif b2rFi >= 0 then
+                    let args : int array = Array.zeroCreate 2
+                    args.[0] <- r0
+                    args.[1] <- r1
+                    let pats : int array = Array.zeroCreate 2
+                    pats.[0] <- ex.[andStart]
+                    pats.[1] <- ex.[andStart + 2]
+                    ceEmitOpCallOrInline b2rFi args 2 true pats 2 retExpr src tok ast ex sym st
+                else
+                    let mrgFi = if modId >= 0 then ceResolveOp modId CE_OP_MERGE_SOURCES 0 0 0 t0 t1 TY_UNKNOWN 2 src tok ast ex sym else ceResolveRecLitOp recLitN "MergeSources" src tok ast ex sym st
+                    if mrgFi = -2 then
+                        recordTypeDiag kwOff kwLen DIAG_CE_AMBIG_OVERLOAD sym st
+                        allocAst ast st NK_UNIT 0 0 0 0 0
+                    elif mrgFi < 0 then
+                        recordTypeDiag kwOff kwLen DIAG_CE_NO_OVERLOAD sym st
+                        allocAst ast st NK_UNIT 0 0 0 0 0
+                    else
+                        let mArgs : int array = Array.zeroCreate 2
+                        mArgs.[0] <- r0
+                        mArgs.[1] <- r1
+                        let mergedN = ceEmitOpCallOrInline mrgFi mArgs 2 false emptyP 0 (-1) src tok ast ex sym st
+                        let brFi = if tailIsRet && modId >= 0 then ceResolveOp modId CE_OP_BIND_RETURN 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym else -1
+                        let finFi = if brFi >= 0 then brFi elif modId >= 0 then ceResolveOp modId CE_OP_BIND 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym else ceResolveRecLitOp recLitN "Bind" src tok ast ex sym st
+                        if finFi < 0 then
+                            recordTypeDiag kwOff kwLen DIAG_CE_NO_OVERLOAD sym st
+                            allocAst ast st NK_UNIT 0 0 0 0 0
+                        else
+                            let pats : int array = Array.zeroCreate 2
+                            pats.[0] <- ex.[andStart]
+                            pats.[1] <- ex.[andStart + 2]
+                            let contBody =
+                                if brFi >= 0 then retExpr
+                                else
+                                    let savedLoc = st.[ST_LOC_CNT]
+                                    cePushTempLocal src tok sym st pats.[0] (ceUnwrapBoundTy (-1) t0 ast ex sym)
+                                    cePushTempLocal src tok sym st pats.[1] (ceUnwrapBoundTy (-1) t1 ast ex sym)
+                                    let cn = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                                    st.[ST_LOC_CNT] <- savedLoc
+                                    cn
+                            let fArgs : int array = Array.zeroCreate 1
+                            fArgs.[0] <- mergedN
+                            ceEmitOpCallOrInline finFi fArgs 1 true pats 2 contBody src tok ast ex sym st
+        | NK_CE_DO_BANG ->
+            let rhs = ast.[so + 1]
+            let kwTok = ast.[so + 2]
+            let rTy = ceInferExprTy rhs src tok ast ex sym st 0
+            let bindFi =
+                if modId >= 0 then ceResolveOp modId CE_OP_BIND 0 0 0 rTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                else ceResolveRecLitOp recLitN "Bind" src tok ast ex sym st
+            if bindFi < 0 then
+                recordTypeDiag (if kwTok >= 0 then tokStart tok kwTok else 0) (if kwTok >= 0 then tokLen tok kwTok else 1) DIAG_CE_NO_OVERLOAD sym st
+                allocAst ast st NK_UNIT 0 0 0 0 0
+            else
+                let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                let args : int array = Array.zeroCreate 1
+                args.[0] <- rhs
+                let pats : int array = Array.zeroCreate 1
+                pats.[0] <- -1
+                ceEmitOpCallOrInline bindFi args 1 true pats 1 contN src tok ast ex sym st
+        | NK_CE_USE ->
+            let uTok = ast.[so + 1]
+            let rhs = ast.[so + 2]
+            let isBang = ast.[so + 3]
+            let kwTok = ast.[so + 4]
+            let kwOff = if kwTok >= 0 then tokStart tok kwTok else 0
+            let kwLen = if kwTok >= 0 then tokLen tok kwTok else 1
+            let rTy = ceInferExprTy rhs src tok ast ex sym st 0
+            let usingFi = if modId >= 0 then ceResolveOp modId CE_OP_USING 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym else ceResolveRecLitOp recLitN "Using" src tok ast ex sym st
+            if usingFi < 0 then
+                recordTypeDiag kwOff kwLen DIAG_CE_NO_OVERLOAD sym st
+                allocAst ast st NK_UNIT 0 0 0 0 0
+            elif isBang = 0 then
+                let savedLoc = st.[ST_LOC_CNT]
+                cePushTempLocal src tok sym st uTok rTy
+                let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                st.[ST_LOC_CNT] <- savedLoc
+                let uArgs : int array = Array.zeroCreate 1
+                uArgs.[0] <- rhs
+                let pats : int array = Array.zeroCreate 1
+                pats.[0] <- uTok
+                ceEmitOpCallOrInline usingFi uArgs 1 true pats 1 contN src tok ast ex sym st
+            else
+                let bindFi = if modId >= 0 then ceResolveOp modId CE_OP_BIND 0 0 0 rTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym else ceResolveRecLitOp recLitN "Bind" src tok ast ex sym st
+                if bindFi < 0 then
+                    recordTypeDiag kwOff kwLen DIAG_CE_NO_OVERLOAD sym st
+                    allocAst ast st NK_UNIT 0 0 0 0 0
+                else
+                    let innerTy = ceUnwrapBoundTy bindFi rTy ast ex sym
+                    let savedLoc = st.[ST_LOC_CNT]
+                    cePushTempLocal src tok sym st uTok innerTy
+                    let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    st.[ST_LOC_CNT] <- savedLoc
+                    // Inner `Using(uTok, fun uTok -> contN)` wrapped inside `Bind(rhs, fun uTok -> ...)`!
+                    let uVar = allocAst ast st NK_VAR uTok 0 0 0 0
+                    let uArgs : int array = Array.zeroCreate 1
+                    uArgs.[0] <- uVar
+                    let pats : int array = Array.zeroCreate 1
+                    pats.[0] <- uTok
+                    let innerUsing = ceEmitOpCallOrInline usingFi uArgs 1 true pats 1 contN src tok ast ex sym st
+                    let bArgs : int array = Array.zeroCreate 1
+                    bArgs.[0] <- rhs
+                    ceEmitOpCallOrInline bindFi bArgs 1 true pats 1 innerUsing src tok ast ex sym st
+        | NK_CE_MATCH_BANG ->
+            let scrut = ast.[so + 1]
+            let armStart = ast.[so + 2]
+            let armCnt = ast.[so + 3]
+            let kwTok = ast.[so + 4]
+            let rTy = ceInferExprTy scrut src tok ast ex sym st 0
+            let bindFi = if modId >= 0 then ceResolveOp modId CE_OP_BIND 0 0 0 rTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym else ceResolveRecLitOp recLitN "Bind" src tok ast ex sym st
+            if bindFi < 0 then
+                recordTypeDiag (if kwTok >= 0 then tokStart tok kwTok else 0) (if kwTok >= 0 then tokLen tok kwTok else 1) DIAG_CE_NO_OVERLOAD sym st
+                allocAst ast st NK_UNIT 0 0 0 0 0
+            else
+                // Elaborate each match arm body recursively as a CE body!
+                let newArms : int array = Array.zeroCreate (if armCnt > 0 then armCnt else 1)
+                let armBuf : int array = Array.zeroCreate 64
+                let mutable ai = 0
+                while ai < armCnt do
+                    let armN = ex.[armStart + ai]
+                    let aCnt2 = ceFlattenStmts ast.[armN * 8 + 3] ast ex armBuf
+                    let elabArmBody = ceElabMonadicSeq armBuf 0 aCnt2 modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    newArms.[ai] <- allocAst ast st NK_MATCH_ARM ast.[armN * 8 + 1] ast.[armN * 8 + 2] elabArmBody 0 0
+                    ai <- ai + 1
+                let nsA = st.[ST_EX_CNT]
+                let mutable aj = 0
+                while aj < armCnt do
+                    ex.[nsA + aj] <- newArms.[aj]
+                    aj <- aj + 1
+                st.[ST_EX_CNT] <- nsA + armCnt
+                let scrutVar = allocAst ast st NK_UNIT 0 0 0 0 0
+                let matchNode = allocAst ast st NK_MATCH scrutVar nsA armCnt kwTok 0
+                let bArgs : int array = Array.zeroCreate 1
+                bArgs.[0] <- scrut
+                let pats : int array = Array.zeroCreate 1
+                pats.[0] <- -2
+                ceEmitOpCallOrInline bindFi bArgs 1 true pats 1 matchNode src tok ast ex sym st
+        | NK_IF ->
+            if ceHasCeSyntax sn modId src tok ast ex sym 0 then
+                let thenBuf : int array = Array.zeroCreate 64
+                let thenCnt = ceFlattenStmts ast.[so + 2] ast ex thenBuf
+                let elabThen = ceElabMonadicSeq thenBuf 0 thenCnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                let elabElse =
+                    if ast.[so + 3] >= 0 then
+                        let elseBuf : int array = Array.zeroCreate 64
+                        let elseCnt = ceFlattenStmts ast.[so + 3] ast ex elseBuf
+                        ceElabMonadicSeq elseBuf 0 elseCnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    else
+                        ceElabMonadicSeq stmts cnt cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                let ifN = allocAst ast st NK_IF ast.[so + 1] elabThen elabElse 0 0
+                if idx = cnt - 1 then ifN
+                else
+                    let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    ceEmitCombine ifN contN modId recLitN src tok ast ex sym st
+            elif idx = cnt - 1 then sn
+            else
+                let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                let bs = st.[ST_EX_CNT]
+                ex.[bs] <- sn
+                ex.[bs + 1] <- contN
+                st.[ST_EX_CNT] <- bs + 2
+                allocAst ast st NK_BLOCK bs 2 0 0 0
+        | NK_MATCH ->
+            if ceHasCeSyntax sn modId src tok ast ex sym 0 then
+                let armStart = ast.[so + 2]
+                let armCnt = ast.[so + 3]
+                let newArms : int array = Array.zeroCreate (if armCnt > 0 then armCnt else 1)
+                let armBuf : int array = Array.zeroCreate 64
+                let mutable ai = 0
+                while ai < armCnt do
+                    let armN = ex.[armStart + ai]
+                    let aCnt2 = ceFlattenStmts ast.[armN * 8 + 3] ast ex armBuf
+                    let elabArmBody = ceElabMonadicSeq armBuf 0 aCnt2 modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    newArms.[ai] <- allocAst ast st NK_MATCH_ARM ast.[armN * 8 + 1] ast.[armN * 8 + 2] elabArmBody 0 0
+                    ai <- ai + 1
+                let nsA = st.[ST_EX_CNT]
+                let mutable aj = 0
+                while aj < armCnt do
+                    ex.[nsA + aj] <- newArms.[aj]
+                    aj <- aj + 1
+                st.[ST_EX_CNT] <- nsA + armCnt
+                let matchN = allocAst ast st NK_MATCH ast.[so + 1] nsA armCnt ast.[so + 4] 0
+                if idx = cnt - 1 then matchN
+                else
+                    let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    ceEmitCombine matchN contN modId recLitN src tok ast ex sym st
+            elif idx = cnt - 1 then sn
+            else
+                let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                let bs = st.[ST_EX_CNT]
+                ex.[bs] <- sn
+                ex.[bs + 1] <- contN
+                st.[ST_EX_CNT] <- bs + 2
+                allocAst ast st NK_BLOCK bs 2 0 0 0
+        | _ ->
+            // Opt-in implicit `Yield` or imperative statement (`while`, `for`, assignment) inside CE before continuation
+            let (iyOk, iyStep) = ceTryImplicitYieldMonadic sn modId src tok ast ex sym st
+            if iyOk then
+                if idx = cnt - 1 then iyStep
+                else
+                    let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                    ceEmitCombine iyStep contN modId recLitN src tok ast ex sym st
+            elif idx = cnt - 1 then sn
+            else
+                let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                let bs = st.[ST_EX_CNT]
+                ex.[bs] <- sn
+                ex.[bs + 1] <- contN
+                st.[ST_EX_CNT] <- bs + 2
+                allocAst ast st NK_BLOCK bs 2 0 0 0
+
+/// Register lexical `open Mod` declarations in `SYM_CE_OPEN_BASE` for scoped `[<CeExtension(Target)>]` resolution.
+/// Clamps each top-level `open` to the byte offset of the next top-level `module A.B` header (`NK_DECL_MOD_HDR`) so
+/// multi-file `.fidproj` builds never leak `open` directives across file boundaries!
+let ceRegisterOpenDecls (dStart: int) (dCnt: int) (scopeEndOff: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        if ast.[dn * 8] = NK_DECL_OPEN then
+            let lastTok = ast.[dn * 8 + 1]
+            let kwTok = ast.[dn * 8 + 4]
+            if lastTok >= 0 && kwTok >= 0 then
+                let mId = ceFindModByBytes src sym st (tokStart tok lastTok) (tokLen tok lastTok)
+                let cnt = sym.[SYM_CE_OPEN_CNT]
+                if mId >= 0 && cnt >= 0 && cnt < SYM_CE_OPEN_CAP then
+                    // Clamp `scopeEndOff` at the next `NK_DECL_MOD_HDR` (next file/top-level module boundary)!
+                    let mutable clampedEnd = scopeEndOff
+                    let mutable j = i + 1
+                    let mutable hitHdr = false
+                    while j < dCnt && not hitHdr do
+                        let jdn = ex.[dStart + j]
+                        if ast.[jdn * 8] = NK_DECL_MOD_HDR && ast.[jdn * 8 + 1] >= 0 then
+                            let hOff = tokStart tok ast.[jdn * 8 + 1]
+                            if hOff < clampedEnd then clampedEnd <- hOff
+                            hitHdr <- true
+                        j <- j + 1
+                    let oo = SYM_CE_OPEN_BASE + cnt * SYM_CE_OPEN_STRIDE
+                    sym.[oo] <- mId
+                    sym.[oo + 1] <- tokStart tok kwTok
+                    sym.[oo + 2] <- clampedEnd
+                    sym.[oo + 3] <- 0
+                    sym.[SYM_CE_OPEN_CNT] <- cnt + 1
+        i <- i + 1
+
+/// Resolve `[<CeExtends(B1, ...)>]` builder inheritance (copying base flavor flags & ops with `CE_OP_INHERITED_BIT`)
+/// and `[<CeExtension(Target)>]` plugin registrations into `SYM_CE_EXT_BASE`.
+let ceApplyInheritanceAndExtensions (src: int array) (tok: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let modCnt = st.[ST_MOD_CNT]
+    let lim = if modCnt < SYM_CE_MOD_FLAGS_CAP then modCnt else SYM_CE_MOD_FLAGS_CAP
+    // 1. Register `[<CeExtension(Target)>]` targets
+    let mutable m = 0
+    while m < lim do
+        let packed = sym.[SYM_CE_MOD_FLAGS_BASE + m]
+        let flags = packed &&& 255
+        let extCnt = (packed >>> 8) &&& 255
+        let extStart = packed >>> 16
+        if (flags &&& MOD_FLAG_CE_EXTENSION) <> 0 && extCnt >= 1 then
+            let tTok = ex.[extStart]
+            if tTok >= 0 then
+                let targetId = ceFindModByBytes src sym st (tokStart tok tTok) (tokLen tok tTok)
+                if targetId < 0 then
+                    recordTypeDiag (tokStart tok tTok) (tokLen tok tTok) DIAG_CE_BAD_BUILDER sym st
+                else
+                    let ec = sym.[SYM_CE_EXT_CNT]
+                    if ec >= 0 && ec < SYM_CE_EXT_CAP then
+                        let eo = SYM_CE_EXT_BASE + ec * SYM_CE_EXT_STRIDE
+                        sym.[eo] <- m
+                        sym.[eo + 1] <- targetId
+                        sym.[SYM_CE_EXT_CNT] <- ec + 1
+        m <- m + 1
+    // 2. Transitive `[<CeExtends(B1, B2, ...)>]` inheritance (bounded fixed-point up to 8 hops)
+    let mutable pass = 0
+    let mutable changed = true
+    while pass < 8 && changed do
+        changed <- false
+        let mutable mi = 0
+        while mi < lim do
+            let packed = sym.[SYM_CE_MOD_FLAGS_BASE + mi]
+            let flags = packed &&& 255
+            let extCnt = (packed >>> 8) &&& 255
+            let extStart = packed >>> 16
+            if (flags &&& MOD_FLAG_CE_EXTENDS) <> 0 && extCnt >= 1 then
+                let mutable bi = 0
+                while bi < extCnt do
+                    let bTok = ex.[extStart + bi]
+                    if bTok >= 0 then
+                        let baseId = ceFindModByBytes src sym st (tokStart tok bTok) (tokLen tok bTok)
+                        if baseId < 0 then
+                            if pass = 0 then
+                                recordTypeDiag (tokStart tok bTok) (tokLen tok bTok) DIAG_CE_BAD_BUILDER sym st
+                        elif baseId <> mi && baseId < SYM_CE_MOD_FLAGS_CAP then
+                            // Inherit builder flavor bits (FlatYield / Async / Seq / ImplicitYield)
+                            let bFlags = sym.[SYM_CE_MOD_FLAGS_BASE + baseId] &&& (MOD_FLAG_CE_FLAT_YIELD ||| MOD_FLAG_CE_ASYNC ||| MOD_FLAG_CE_SEQ ||| MOD_FLAG_CE_IMPLICIT_YIELD)
+                            if (packed &&& bFlags) <> bFlags then
+                                sym.[SYM_CE_MOD_FLAGS_BASE + mi] <- packed ||| bFlags
+                                changed <- true
+                            // Copy base CE ops not yet inherited for `mi`
+                            let opTot = sym.[SYM_CE_OP_CNT]
+                            let mutable oi = 0
+                            while oi < opTot do
+                                let oo = SYM_CE_OP_BASE + oi * SYM_CE_OP_STRIDE
+                                if sym.[oo] = baseId then
+                                    let opK = (sym.[oo + 1] &&& 255) ||| CE_OP_INHERITED_BIT
+                                    let fi = sym.[oo + 2]
+                                    let cTok = sym.[oo + 3]
+                                    let mutable already = false
+                                    let curTot = sym.[SYM_CE_OP_CNT]
+                                    let mutable ci = 0
+                                    while ci < curTot && not already do
+                                        let co = SYM_CE_OP_BASE + ci * SYM_CE_OP_STRIDE
+                                        if sym.[co] = mi && sym.[co + 2] = fi && (sym.[co + 1] &&& 255) = (opK &&& 255) then
+                                            already <- true
+                                        ci <- ci + 1
+                                    if not already then
+                                        ceAddOp mi opK fi cTok sym
+                                        changed <- true
+                                oi <- oi + 1
+                    bi <- bi + 1
+            mi <- mi + 1
+        pass <- pass + 1
+
+/// Top-level entry point called by `TypeChecker.checkExpr` on `NK_CE_EXPR`.
+/// Resolves builder (module, parameterized module, or record value), elaborates according to flavor, and returns the settled AST node.
+let ceElaborateExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) : int =
+    let o = nid * 8
+    let bExpr = ast.[o + 1]
+    let bodyN = ast.[o + 2]
+    let lbTok = ast.[o + 4]
+    let lbOff = if lbTok >= 0 then tokStart tok lbTok else 0
+    let lbLen = if lbTok >= 0 then tokLen tok lbTok else 1
+    let prevSiteOff = sym.[SYM_TC_FLAGS + 5]
+    sym.[SYM_TC_FLAGS + 5] <- lbOff
+    let mutable outNode = -1
+    // 1. Resolve builder expression: `Mod`, `Mod arg`, or local record value `opt`
+    let mutable modId = -1
+    let mutable stateArgN = -1
+    let mutable recLitN = -1
+    let mutable recVarN = -1
+    if bExpr >= 0 && ast.[bExpr * 8] = NK_VAR then
+        let bt = ast.[bExpr * 8 + 1]
+        if bt >= 0 then
+            let ns = tokStart tok bt
+            let nl = tokLen tok bt
+            modId <- ceFindModByBytes src sym st ns nl
+            if modId < 0 then
+                let lTy = ceFindLocalTy src sym st ns nl
+                if lTy >= TY_REC_BASE && lTy < TY_DU_BASE then
+                    recVarN <- bExpr
+                    let curFi = st.[ST_CUR_FN]
+                    if curFi >= 0 && curFi < st.[ST_FN_CNT] then
+                        let fnDn = sym.[SYM_FN_BASE + curFi * 8 + 2]
+                        if fnDn >= 0 then
+                            recLitN <- ceFindRecLitForVar ast.[fnDn * 8 + 5] ns nl src tok ast ex 0
+    elif bExpr >= 0 && ast.[bExpr * 8] = NK_CALL then
+        let callee = ast.[bExpr * 8 + 1]
+        let aStart = ast.[bExpr * 8 + 2]
+        let aCnt = ast.[bExpr * 8 + 3]
+        if callee >= 0 && ast.[callee * 8] = NK_VAR && ast.[callee * 8 + 1] >= 0 then
+            let bt = ast.[callee * 8 + 1]
+            modId <- ceFindModByBytes src sym st (tokStart tok bt) (tokLen tok bt)
+            if modId >= 0 && aCnt >= 1 then
+                stateArgN <- ex.[aStart]
+    if modId < 0 && recVarN < 0 then
+        recordTypeDiag lbOff lbLen DIAG_CE_BAD_BUILDER sym st
+        outNode <- allocAst ast st NK_UNIT 0 0 0 0 0
+    elif modId >= 0 then
+        let modFlags = if modId < SYM_CE_MOD_FLAGS_CAP then (sym.[SYM_CE_MOD_FLAGS_BASE + modId] &&& 255) else 0
+        if (modFlags &&& MOD_FLAG_CE_SEQ) <> 0 then
+            outNode <- ceElabSeq bodyN ast ex sym st
+        elif (modFlags &&& MOD_FLAG_CE_ASYNC) <> 0 then
+            outNode <- ceElabAsync bodyN src tok ast ex sym st
+        elif (modFlags &&& MOD_FLAG_CE_FLAT_YIELD) <> 0 then
+            let initFi = ceResolveOp modId CE_OP_INIT 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+            let runFi = ceResolveOp modId CE_OP_RUN 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+            let emptyP : int array = Array.zeroCreate 1
+            let accInitN =
+                if initFi >= 0 then
+                    let iArgs : int array = Array.zeroCreate 1
+                    iArgs.[0] <- if stateArgN >= 0 then stateArgN else allocAst ast st NK_UNIT 0 0 0 0 0
+                    ceEmitOpCallOrInline initFi iArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+                elif stateArgN >= 0 then stateArgN
+                else allocAst ast st NK_UNIT 0 0 0 0 0
+            // Bind non-trivial `Init(...)` ONCE so stateful/allocating builders never re-run `Init` on each statement & `Run`!
+            let needBindAcc = accInitN >= 0 && ast.[accInitN * 8] <> NK_VAR && ast.[accInitN * 8] <> NK_UNIT
+            let mutable accBindTok = -1
+            if needBindAcc then
+                if initFi >= 0 && sym.[SYM_FN_BASE + initFi * 8 + 2] >= 0 then
+                    let cand = ast.[sym.[SYM_FN_BASE + initFi * 8 + 2] * 8 + 1]
+                    if cand >= 0 && not (ceExprUsesIdent bodyN (tokStart tok cand) (tokLen tok cand) src tok ast ex 0) then
+                        accBindTok <- cand
+                if accBindTok < 0 && runFi >= 0 && sym.[SYM_FN_BASE + runFi * 8 + 4] >= 1 then
+                    let cand = ast.[ex.[sym.[SYM_FN_BASE + runFi * 8 + 3]] * 8 + 1]
+                    if cand >= 0 then accBindTok <- cand
+            let accExprN =
+                if needBindAcc && accBindTok >= 0 then allocAst ast st NK_VAR accBindTok 0 0 0 0
+                else accInitN
+            let bodyElab = ceElabFlatStmt bodyN modId accExprN src tok ast ex sym st 0
+            let runExpr =
+                if runFi >= 0 then
+                    let rArgs : int array = Array.zeroCreate 1
+                    rArgs.[0] <- accExprN
+                    ceEmitOpCallOrInline runFi rArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+                else accExprN
+            let bs = st.[ST_EX_CNT]
+            if needBindAcc && accBindTok >= 0 then
+                ex.[bs] <- allocAst ast st NK_LET accBindTok 0 (-1) accInitN 0
+                ex.[bs + 1] <- bodyElab
+                ex.[bs + 2] <- runExpr
+                st.[ST_EX_CNT] <- bs + 3
+                outNode <- allocAst ast st NK_BLOCK bs 3 0 0 0
+            else
+                ex.[bs] <- bodyElab
+                ex.[bs + 1] <- runExpr
+                st.[ST_EX_CNT] <- bs + 2
+                outNode <- allocAst ast st NK_BLOCK bs 2 0 0 0
+        elif ceModHasOp modId CE_OP_INIT sym && not (ceModHasOp modId CE_OP_BIND sym) then
+            outNode <- ceElabTypestate modId stateArgN bodyN src tok ast ex sym st
+        else
+            let stmts : int array = Array.zeroCreate 64
+            let cnt = ceFlattenStmts bodyN ast ex stmts
+            let mutable coreElab = ceElabMonadicSeq stmts 0 cnt modId (-1) (-1) src tok ast ex sym st 0
+            // Apply optional Init / Delay / Run wrappers (supporting parameterized monadic builders `Command "check" { ... }`)
+            let emptyP : int array = Array.zeroCreate 1
+            let delayFi = ceResolveOp modId CE_OP_DELAY 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+            let runFi = ceResolveOp modId CE_OP_RUN 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+            let runTakesState = stateArgN >= 0 && runFi >= 0 && sym.[SYM_FN_BASE + runFi * 8 + 4] >= 2
+            if stateArgN >= 0 && not runTakesState && ceModHasOp modId CE_OP_INIT sym then
+                let initFi = ceResolveOp modId CE_OP_INIT 0 0 0 (ceInferExprTy stateArgN src tok ast ex sym st 0) TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                if initFi >= 0 then
+                    let iArgs : int array = Array.zeroCreate 1
+                    iArgs.[0] <- stateArgN
+                    let initN = ceEmitOpCallOrInline initFi iArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+                    coreElab <- ceEmitCombine initN coreElab modId (-1) src tok ast ex sym st
+            let isIdDelay =
+                delayFi >= 0 && ceCanBetaInline delayFi ast ex sym &&
+                (let dBody = ast.[sym.[SYM_FN_BASE + delayFi * 8 + 2] * 8 + 5] in dBody >= 0 && ast.[dBody * 8] = NK_VAR)
+            let isIdRun =
+                not runTakesState && runFi >= 0 && ceCanBetaInline runFi ast ex sym &&
+                (let rBody = ast.[sym.[SYM_FN_BASE + runFi * 8 + 2] * 8 + 5] in rBody >= 0 && ast.[rBody * 8] = NK_CALL)
+            outNode <-
+                if isIdDelay && isIdRun then
+                    coreElab
+                elif delayFi >= 0 then
+                    let lamPStart = st.[ST_EX_CNT]
+                    ex.[lamPStart] <- allocAst ast st NK_PARAM (-1) (-2) 0 0 0
+                    st.[ST_EX_CNT] <- lamPStart + 1
+                    let thunkN = allocAst ast st NK_LAMBDA lamPStart 1 coreElab (-1) 0
+                    let dArgs : int array = Array.zeroCreate 1
+                    dArgs.[0] <- thunkN
+                    let delayed = ceMakeFnCall delayFi dArgs 1 ast ex sym st
+                    if runTakesState then
+                        let rArgs : int array = Array.zeroCreate 2
+                        rArgs.[0] <- stateArgN
+                        rArgs.[1] <- delayed
+                        ceMakeFnCall runFi rArgs 2 ast ex sym st
+                    elif runFi >= 0 then
+                        let rArgs : int array = Array.zeroCreate 1
+                        rArgs.[0] <- delayed
+                        ceMakeFnCall runFi rArgs 1 ast ex sym st
+                    else delayed
+                elif runTakesState then
+                    let rArgs : int array = Array.zeroCreate 2
+                    rArgs.[0] <- stateArgN
+                    rArgs.[1] <- coreElab
+                    ceEmitOpCallOrInline runFi rArgs 2 false emptyP 0 (-1) src tok ast ex sym st
+                elif runFi >= 0 then
+                    let rArgs : int array = Array.zeroCreate 1
+                    rArgs.[0] <- coreElab
+                    ceEmitOpCallOrInline runFi rArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+                else coreElab
+    else
+        // First-class record builder (`opt { ... }`)
+        let stmts : int array = Array.zeroCreate 64
+        let cnt = ceFlattenStmts bodyN ast ex stmts
+        outNode <- ceElabMonadicSeq stmts 0 cnt (-1) recLitN recVarN src tok ast ex sym st 0
+    sym.[SYM_TC_FLAGS + 5] <- prevSiteOff
+    outNode

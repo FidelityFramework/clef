@@ -212,6 +212,35 @@ prove rocq_ar_emit_nary_preserves_wf (nNodes: int) (exLen: int) (oldStart: int) 
 // Rocq: Arena.ClefArenaPlan.node_child_layout_in_bounds [DIRECT]
 prove (for cls in 0 .. 6 -> cls >= 0 && cls <= 6 && ((cls = 0 || cls = 1 || cls = 2 || cls = 3 || cls = 4 || cls = 5 || cls = 6)))
 
+// =========================================================================
+// Phase 4 JSIR Async, Default Export, Host Class & Bridge Constants
+// (Bits 29..32 of `sym.[SYM_FN_BASE + fi * 8 + 6]`; zero PhgIrContract drift)
+// =========================================================================
+let [<Literal>] FN_FLAG_JS_ASYNC = 536870912
+let [<Literal>] FN_FLAG_JS_EXPORT_DEFAULT = 1073741824
+let [<Literal>] FN_FLAG_JS_HOST_CLASS = 2147483648
+let [<Literal>] FN_FLAG_JS_BRIDGE = 4294967296
+
+let [<Literal>] CK_PROMISE_AWAIT = 90
+let [<Literal>] CK_PROMISE_AWAIT_RESULT = 91
+let [<Literal>] CK_JS_NARROW_INT = 92
+let [<Literal>] CK_JS_NARROW_STRING = 93
+let [<Literal>] CK_JS_NARROW_BOOL = 94
+let [<Literal>] CK_JS_NOW_MS = 95
+
+prove phase4_js_flags_disjoint =
+    ensure (
+        (FN_FLAG_JS_ASYNC &&& 536870911) = 0
+        && (FN_FLAG_JS_EXPORT_DEFAULT &&& 1073741823) = 0
+        && (FN_FLAG_JS_HOST_CLASS &&& 2147483647) = 0
+        && (FN_FLAG_JS_BRIDGE &&& 4294967295) = 0
+        && (FN_FLAG_JS_ASYNC &&& FN_FLAG_JS_EXPORT_DEFAULT) = 0
+        && (FN_FLAG_JS_EXPORT_DEFAULT &&& FN_FLAG_JS_HOST_CLASS) = 0
+        && (FN_FLAG_JS_HOST_CLASS &&& FN_FLAG_JS_BRIDGE) = 0
+        && CK_PROMISE_AWAIT > CK_SIMD_FIND_EQ4
+        && CK_JS_NOW_MS = 95
+    )
+
 let recordParseErr (off: int) (len: int) (codeId: int) (st: int array) : unit =
     if st.[ST_PARSE_ERR_CODE] = 0 then
         st.[ST_PARSE_ERR_OFF] <- if off >= 0 then off else 0
@@ -229,4 +258,14 @@ let recordTypeDiag (off: int) (len: int) (codeId: int) (sym: int array) (st: int
         sym.[o + 3] <- 0
         st.[ST_DIAG_CNT] <- cnt + 1
     st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+
+let recordWarnDiag (off: int) (len: int) (codeId: int) (aux: int) (sym: int array) (st: int array) : unit =
+    let cnt = st.[ST_DIAG_CNT]
+    if cnt >= 0 && cnt < SYM_DIAG_CAP then
+        let o = SYM_DIAG_BASE + cnt * 4
+        sym.[o] <- if off >= 0 then off else 0
+        sym.[o + 1] <- if len > 0 then len else 1
+        sym.[o + 2] <- codeId
+        sym.[o + 3] <- aux
+        st.[ST_DIAG_CNT] <- cnt + 1
 

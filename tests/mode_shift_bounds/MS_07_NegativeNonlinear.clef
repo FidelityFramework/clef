@@ -1,0 +1,12 @@
+// Case 7 (Negative Soundness Trap — Out-Of-Fragment Nonlinear Index):
+// `src.[s * l]` is outside the decidable Octagon/affine slice fragment.
+// Expected: MUST stay plain OB_ST_PENDING (never heuristically guessed or promoted!).
+
+let nonlinearRead (src: int array) (s: int) (l: int) : int =
+    src.[s * l]
+
+[<EntryPoint>]
+let main () : int =
+    let src : int array = Array.zeroCreate 16
+    let _ = nonlinearRead src 2 3
+    0

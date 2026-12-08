@@ -1,0 +1,19 @@
+module CE_12_PromiseCeZeroGlueWorker
+
+[<CeBuilder; CeAsync>]
+module PromiseCe =
+    let Bind (m: Promise<'A>) (f: 'A -> Promise<'B>) : Promise<'B> =
+        f (Promise.await m)
+    let Return (x: 'A) : Promise<'A> = Promise.resolve x
+    let ReturnFrom (m: Promise<'A>) : Promise<'A> = m
+
+[<JsAsync>]
+let fetchVal (x: int) : int = x
+
+[<JsAsync>]
+let runDemo () : int =
+    PromiseCe {
+        let! a = fetchVal 20
+        and! b = fetchVal 22
+        return a + b
+    }

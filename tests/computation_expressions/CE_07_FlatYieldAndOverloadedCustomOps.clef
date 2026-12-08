@@ -1,0 +1,60 @@
+module CE_07_FlatYieldAndOverloadedCustomOps
+
+type Acc = { mutable sum: int }
+
+[<CeBuilder; CeFlatYield>]
+module DomAccCe =
+    let Init (a: Acc) : Acc = a
+
+    [<CeOp("YieldInto")>]
+    let yieldInt (a: Acc) (v: int) : unit =
+        a.sum <- a.sum + v
+
+    [<CeOp("YieldInto")>]
+    let yieldStr (a: Acc) (s: string) : unit =
+        a.sum <- a.sum + s.Length
+
+    let YieldFromInto (a: Acc) (xs: int array) : unit =
+        let mutable i = 0
+        while i < xs.Length do
+            a.sum <- a.sum + xs.[i]
+            i <- i + 1
+
+    [<CustomOperation("tag")>]
+    let tagInt (a: Acc) (k: int) : unit =
+        a.sum <- a.sum + k * 100
+
+    [<CustomOperation("tag")>]
+    let tagStr (a: Acc) (s: string) : unit =
+        a.sum <- a.sum + s.Length * 10
+
+    let Run (a: Acc) : int = a.sum
+
+let buildScore () : int =
+    let acc = { sum = 0 }
+    let extra = [| 10; 20 |]
+    DomAccCe acc {
+        tag 10
+        tag "ab"
+        yield 10
+        yield "hello"
+        yield! extra
+        for i in 1 .. 3 do
+            if i % 2 = 0 then
+                yield i * 5
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    // 10*100 + 2*10 + 15 + 5 + (10+20) + (2*5 + 4*5) = 1000 + 20 + 15 + 5 + 30 + 30? Wait: 1000+20+15+5+30+30 = 1100; let's check:
+    // Actually let's check: 1000 + 20 + 15 + 5 + 30 + 5 = 1075 if loop is 1..2? Wait let's make loop 1..3: i=2 -> 2*5=10 -> 1080; or yield 10 -> 1075!
+    // Wait: let's keep the arithmetic crystal clear:
+    // tag 10 -> +1000
+    // tag "ab" -> +20
+    // yield 10 -> +10
+    // yield "hello" -> +5
+    // yield! [|10; 20|] -> +30
+    // for i in 1 .. 3 do if i % 2 = 0 then yield i * 5 -> +10
+    // Total = 1000 + 20 + 10 + 5 + 30 + 10 = 1075!
+    Console.writeln ("FLAT=" + Format.int (buildScore ()))
+    0

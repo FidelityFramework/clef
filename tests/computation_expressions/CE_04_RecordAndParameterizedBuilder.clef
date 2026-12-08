@@ -1,0 +1,48 @@
+module CE_04_RecordAndParameterizedBuilder
+
+type OptBuilder = {
+    Bind: Option<int> -> (int -> Option<int>) -> Option<int>
+    Return: int -> Option<int>
+}
+
+let optBind (m: Option<int>) (f: int -> Option<int>) : Option<int> =
+    match m with
+    | Some v -> f v
+    | None -> None
+
+let optReturn (x: int) : Option<int> = Some x
+
+type Ctx = { mutable total: int }
+
+[<CeBuilder; CeFlatYield>]
+module ParamCe =
+    let Init (c: Ctx) : Ctx = c
+    let YieldInto (c: Ctx) (x: int) : unit =
+        c.total <- c.total + x
+    let Run (c: Ctx) : int = c.total
+
+let runRecordBuilder () : int =
+    let opt = { Bind = optBind; Return = optReturn }
+    let r =
+        opt {
+            let! a = Some 20
+            let! b = Some 22
+            return a + b
+        }
+    match r with
+    | Some v -> v
+    | None -> -1
+
+let runParamBuilder () : int =
+    let c = { total = 100 }
+    ParamCe c {
+        yield 5
+        yield 10
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let r1 = runRecordBuilder ()
+    let r2 = runParamBuilder ()
+    Console.writeln ("REC=" + Format.int r1 + ";PARAM=" + Format.int r2)
+    0

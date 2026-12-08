@@ -1,0 +1,21 @@
+// Case 4 (Negative Soundness Trap — Off-By-One):
+// Inside `| 2 ->`, `src.[s + 2]` accesses index `s + l` (ONE PAST THE END of slice `[s .. s + l)`!).
+// Caller only proves `s + l <= src.Length`.
+// Expected: MUST NOT promote! Synthesized premise requires `s + l + 1 <= src.Length` (or `s + 2 < src.Length`),
+// which caller does NOT discharge -> stays OB_ST_PENDING!
+
+let buggyKeyword (src: int array) (s: int) (l: int) : int =
+    match l with
+    | 2 ->
+        if src.[s] = 105 && src.[s + 2] = 102 then 1 else 0
+    | _ -> 0
+
+[<EntryPoint>]
+let main () : int =
+    let src : int array = Array.zeroCreate 4
+    let s = 2
+    let l = 2
+    if s >= 0 && s + l <= src.Length then
+        let _ = buggyKeyword src s l
+        0
+    else 0

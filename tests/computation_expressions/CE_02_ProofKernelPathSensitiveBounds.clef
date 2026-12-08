@@ -1,0 +1,34 @@
+module CE_02_ProofKernelPathSensitiveBounds
+
+[<CeBuilder>]
+module ResultCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+let parseInRange (raw: int) (len: int) : Result<int, int> =
+    require (len > 0)
+    ensure (fun r ->
+        match r with
+        | Ok i -> 0 <= i && i < len
+        | Error _ -> true)
+    if raw >= 0 && raw < len then Ok raw
+    else Error (-1)
+
+let loadSlot (arr: int array) (raw: int) : Result<int, int> =
+    require (arr.Length > 0)
+    ResultCe {
+        let! i = parseInRange raw arr.Length
+        return arr.[i]
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let a = [| 10; 20; 30; 40 |]
+    match loadSlot a 2 with
+    | Ok v ->
+        Console.writeln (Format.int v)
+        0
+    | Error _ -> 1

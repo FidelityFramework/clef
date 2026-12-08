@@ -1,0 +1,17 @@
+module CE28NegFlatYieldLetBang
+
+[<CeBuilder; CeFlatYield>]
+module BadFlat =
+    let Init () : int array = Array.zeroCreate 4
+    let YieldInto (buf: int array) (x: int) : unit = ()
+    let Bind (x: int) (f: int -> int) : int = f x
+    let Run (buf: int array) : int = buf.Length
+
+[<EntryPoint>]
+let main () : int =
+    let _ =
+        BadFlat {
+            let! x = 10
+            yield x
+        }
+    0

@@ -1,0 +1,19 @@
+module CE29NegImplicitYieldTie
+
+type Acc = { mutable V: int }
+
+[<CeBuilder; CeFlatYield; CeImplicitYield>]
+module TieBuilder =
+    let Init () : Acc = { V = 0 }
+    let YieldInto (a: Acc) (x: int) : unit = a.V <- a.V + x
+    [<CeOp("YieldInto")>]
+    let YieldIntoDup (a: Acc) (x: int) : unit = a.V <- a.V + x * 2
+    let Run (a: Acc) : int = a.V
+
+[<EntryPoint>]
+let main () : int =
+    let _ =
+        TieBuilder {
+            5
+        }
+    0

@@ -11,14 +11,18 @@ word_size = 64
 [dependencies]
 Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
 ClefArena = { path = "../ClefArena/ClefArena.fidproj" }
+Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 
 [build]
 output_kind = "library"
 sources = [
+    "CeElaborator.clef",
     "TypeChecker.clef",
     "PhgBuilder.clef",
     "ProofKernel.clef",
     "ContractChecker.clef",
     "Analysis.clef",
-    "Diagnostics.clef"
+    "Diagnostics.clef",
+    "Dossier.clef",
+    "SourceDocs.clef"
 ]

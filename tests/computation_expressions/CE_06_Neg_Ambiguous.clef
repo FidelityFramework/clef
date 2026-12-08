@@ -1,0 +1,26 @@
+module CE_06_Neg_Ambiguous
+
+[<CeBuilder>]
+module AmbigCe =
+    [<CeOp("Bind")>]
+    let bindA (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+
+    [<CeOp("Bind")>]
+    let bindB (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+
+    let Return (x: int) : Result<int, int> = Ok x
+
+let bad () : Result<int, int> =
+    AmbigCe {
+        let! x = Ok 1
+        return x
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

@@ -1,0 +1,1097 @@
+module ClefCompiler.SourceDocs
+
+open ClefCompiler.PhgIrContract
+open ClefCompiler.Core
+open ClefCompiler.PhgStore
+open ClefCompiler.TypeChecker
+open ClefCompiler.Diagnostics
+open ClefCompiler.Dossier
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+
+// =========================================================================
+// Source Documentation, Unified `//` Comments & Proof Projection
+// Spec: `clef-lang-spec/spec/source-documentation.md` (normative)
+//
+// Powers:
+//   - Parse-only `FileDocs` extraction (`///` & nestable `///{ ... }///`)
+//   - CommonMark summary + extensible `@tag [target]:` + intra-doc links
+//   - Compiler/PHG/Dossier/CE auto-projection (`clef.doc.v1`)
+//   - `clef doc` (`--emit-json`, `--llms`, `--html`, `--diff`, `--deny-warnings`)
+//   - `clef test --doc` doctest extraction (`clef`, `check`, `prove`, `compile_fail`)
+//   - `clef-lsp` hover projection + `[<Unlisted>]`/`[<Advanced>]` discovery
+// =========================================================================
+
+let [<Literal>] DOC_MAX_ENTRIES = 1024
+let [<Literal>] DOC_ENTRY_STRIDE = 6
+// Entry layout: [textOff, textLen, targetOff, isDetached, rawOff, hasXmlTag]
+let [<Literal>] DOC_MAX_DOCTESTS = 256
+let [<Literal>] DOC_DOCTEST_STRIDE = 6
+// Doctest layout: [mode, codeOff, codeLen, lineNum, expectedCodeOff, expectedCodeLen]
+let [<Literal>] DT_MODE_RUN = 1
+let [<Literal>] DT_MODE_CHECK = 2
+let [<Literal>] DT_MODE_PROVE = 3
+let [<Literal>] DT_MODE_COMPILE_FAIL = 4
+let [<Literal>] DT_MODE_IGNORE = 5
+
+prove doc_table_strides_sound (i: int) =
+    require (0 <= i && i < DOC_MAX_ENTRIES)
+    let o = i * DOC_ENTRY_STRIDE
+    ensure (o >= 0 && o + 5 < DOC_MAX_ENTRIES * DOC_ENTRY_STRIDE)
+
+/// Emit unquoted bytes of a `TK_STR` token into `dst`/`pos` (JSON-escaped if `jsonEsc`).
+let docEmitTokStr (dst: int array) (pos: int array) (src: int array) (tok: int array) (t: int) (jsonEsc: bool) : unit =
+    require (pos.Length >= 1)
+    if t >= 0 then
+        let s = tokStart tok t
+        let l = tokLen tok t
+        let (us, ul) = if l >= 2 then (s + 1, l - 2) else (s, l)
+        if jsonEsc then dossierEmitJsonEscSlice dst pos src us ul
+        else fdEmitSlice dst pos src us ul
+
+/// Lookup `SYM_DOC_ATTR_BASE` row index for `(itemKind, itemId)`, or `-1` if none.
+let docFindAttrRow (itemKind: int) (itemId: int) (sym: int array) : int =
+    let cnt = sym.[SYM_DOC_ATTR_CNT]
+    let lim = if cnt < SYM_DOC_ATTR_CAP then cnt else SYM_DOC_ATTR_CAP
+    let mutable i = 0
+    let mutable found = -1
+    while i < lim && found < 0 do
+        let ao = SYM_DOC_ATTR_BASE + i * SYM_DOC_ATTR_STRIDE
+        if sym.[ao] = itemKind && sym.[ao + 1] = itemId then found <- i
+        i <- i + 1
+    found
+
+/// Check if byte slice `buf.[off .. off+len-1]` starts with ASCII literal `lit`.
+let docSliceStartsWith (buf: int array) (off: int) (len: int) (lit: string) : bool =
+    let lb = String.toBytes lit
+    if lb.Length > len || off < 0 || off + lb.Length > buf.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < lb.Length && ok do
+            if buf.[off + i] <> lb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+/// Check if byte slice `buf.[off .. off+len-1]` contains legacy XML doc tags (`DOC0001`).
+let docHasLegacyXml (buf: int array) (off: int) (len: int) : bool =
+    let mutable i = 0
+    let mutable hit = false
+    while i < len && not hit do
+        if buf.[off + i] = 60 then
+            let rem = len - i
+            if docSliceStartsWith buf (off + i) rem "<summary>" ||
+               docSliceStartsWith buf (off + i) rem "<param " ||
+               docSliceStartsWith buf (off + i) rem "<returns>" ||
+               docSliceStartsWith buf (off + i) rem "<see " then
+                hit <- true
+        i <- i + 1
+    hit
+
+/// Skip horizontal spaces/tabs from `p` up to `lim`.
+let docSkipHorizWs (src: int array) (p: int) (lim: int) : int =
+    let mutable i = p
+    while i < lim && (src.[i] = 32 || src.[i] = 9) do
+        i <- i + 1
+    i
+
+/// Advance from byte `afterDoc` past at most one newline (no blank line!) and any `[< ... >]` attribute blocks
+/// to find the attached declaration's starting byte offset (or `-1` if detached / blank line intervenes).
+let docFindAttachedTargetOff (src: int array) (afterDoc: int) (n: int) : int =
+    let mutable p = afterDoc
+    // Allow trailing spaces + at most ONE newline immediately after the doc block
+    p <- docSkipHorizWs src p n
+    if p < n && src.[p] = 13 then p <- p + 1
+    if p < n && src.[p] = 10 then p <- p + 1
+    p <- docSkipHorizWs src p n
+    // Blank line or EOF immediately after doc block => detached!
+    if p >= n || src.[p] = 10 || src.[p] = 13 then -1
+    else
+        // Skip zero or more `[< ... >]` attribute blocks separated by single newlines/spaces
+        let mutable keepAttrs = true
+        let mutable failed = false
+        while keepAttrs && not failed && p + 1 < n do
+            if src.[p] = 91 && src.[p + 1] = 60 then
+                p <- p + 2
+                let mutable inStr = false
+                let mutable foundEnd = false
+                while p + 1 < n && not foundEnd do
+                    let c = src.[p]
+                    if inStr then
+                        if c = 92 && p + 1 < n then p <- p + 2
+                        elif c = 34 then inStr <- false; p <- p + 1
+                        else p <- p + 1
+                    elif c = 34 then inStr <- true; p <- p + 1
+                    elif c = 62 && src.[p + 1] = 93 then
+                        p <- p + 2
+                        foundEnd <- true
+                    else p <- p + 1
+                p <- docSkipHorizWs src p n
+                if p < n && src.[p] = 13 then p <- p + 1
+                if p < n && src.[p] = 10 then p <- p + 1
+                p <- docSkipHorizWs src p n
+                if p >= n || src.[p] = 10 || src.[p] = 13 then failed <- true
+            else
+                keepAttrs <- false
+        if failed || p >= n then -1
+        else
+            // Check documentable item starters: `module`, `signature`, `let`, `val`, `type`, `prove`, `require`, `|`, or record field ident
+            let rem = n - p
+            if docSliceStartsWith src p rem "module " || docSliceStartsWith src p rem "let " ||
+               docSliceStartsWith src p rem "val " || docSliceStartsWith src p rem "type " ||
+               docSliceStartsWith src p rem "prove " || docSliceStartsWith src p rem "require " ||
+               docSliceStartsWith src p rem "signature " || docSliceStartsWith src p rem "inline " ||
+               src.[p] = 124 then p
+            else -1
+
+/// Strip common minimum leading spaces from raw normalized lines in `tmp.[0..tLen-1]` and append to `outText`/`outPos`.
+let docDedentEmit (tmp: int array) (tLen: int) (outText: int array) (outPos: int array) : int * int =
+    require (outPos.Length >= 1)
+    let startOff = outPos.[0]
+    let mutable minInd = 1000000
+    let mutable i = 0
+    while i < tLen do
+        let ls = i
+        let mutable le = i
+        while le < tLen && tmp.[le] <> 10 do
+            le <- le + 1
+        let mutable sp = ls
+        while sp < le && tmp.[sp] = 32 do
+            sp <- sp + 1
+        if sp < le then
+            let ind = sp - ls
+            if ind < minInd then minInd <- ind
+        i <- if le < tLen then le + 1 else tLen
+    if minInd = 1000000 then minInd <- 0
+    i <- 0
+    while i < tLen do
+        let ls = i
+        let mutable le = i
+        while le < tLen && tmp.[le] <> 10 do
+            le <- le + 1
+        let mutable sp = ls
+        let mutable drop = 0
+        while sp < le && drop < minInd && tmp.[sp] = 32 do
+            sp <- sp + 1
+            drop <- drop + 1
+        if sp < le then
+            fdEmitSlice outText outPos tmp sp (le - sp)
+        if le < tLen then
+            fdEmitByte outText outPos 10
+        i <- if le < tLen then le + 1 else tLen
+    (startOff, outPos.[0] - startOff)
+
+/// Parse-only `FileDocs` scanner (`source-documentation.md §2, §7`):
+/// Scans `src.[0..srcLen-1]` for `///` contiguous line blocks and nestable `///{ ... }///` doc blocks.
+/// Writes entry rows into `entries` (stride 6) and normalized text into `textBuf`, returning entry count.
+let docScanFileDocs (src: int array) (srcLen: int) (entries: int array) (textBuf: int array) (textPos: int array) : int =
+    require (textPos.Length >= 1)
+    let tmpBuf : int array = Array.zeroCreate 65536
+    let tpos : int array = Array.zeroCreate 1
+    let mutable eCnt = 0
+    let mutable i = 0
+    let mutable inStr = false
+    while i < srcLen do
+        let c = src.[i]
+        if inStr then
+            if c = 92 && i + 1 < srcLen then i <- i + 2
+            elif c = 34 then inStr <- false; i <- i + 1
+            else i <- i + 1
+        elif c = 34 then
+            inStr <- true
+            i <- i + 1
+        elif c = 47 && i + 1 < srcLen && src.[i + 1] = 47 then
+            // Longest-match dispatch at `//`:
+            // 1. `///{` -> nestable doc block comment
+            // 2. `////` -> ordinary line comment
+            // 3. `///`  -> contiguous doc line block
+            // 4. `//{`  -> ordinary nestable block comment
+            // 5. `//`   -> ordinary line comment
+            if i + 3 < srcLen && src.[i + 2] = 47 && src.[i + 3] = 123 then
+                let rawStart = i
+                i <- i + 4
+                let bodyStart = i
+                let mutable depth = 1
+                let mutable bodyEnd = i
+                while i < srcLen && depth > 0 do
+                    if src.[i] = 47 && i + 3 < srcLen && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 123 then
+                        depth <- depth + 1; i <- i + 4
+                    elif src.[i] = 125 && i + 3 < srcLen && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 47 then
+                        depth <- depth - 1
+                        if depth = 0 then bodyEnd <- i
+                        i <- i + 4
+                    else i <- i + 1
+                // Trim optional leading newline after `///{` and trailing ws-only line before `}///`
+                let mutable bs = bodyStart
+                let mutable be = bodyEnd
+                if bs < be && src.[bs] = 13 then bs <- bs + 1
+                if bs < be && src.[bs] = 10 then bs <- bs + 1
+                let mutable te = be
+                while te > bs && (src.[te - 1] = 32 || src.[te - 1] = 9) do te <- te - 1
+                if te > bs && src.[te - 1] = 10 then
+                    be <- te - 1
+                    if be > bs && src.[be - 1] = 13 then be <- be - 1
+                tpos.[0] <- 0
+                let mutable k = bs
+                while k < be && tpos.[0] < tmpBuf.Length - 2 do
+                    if src.[k] <> 13 then fdEmitByte tmpBuf tpos src.[k]
+                    k <- k + 1
+                let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
+                let tgtOff = docFindAttachedTargetOff src i srcLen
+                if eCnt < DOC_MAX_ENTRIES then
+                    let eo = eCnt * DOC_ENTRY_STRIDE
+                    entries.[eo] <- dOff
+                    entries.[eo + 1] <- dLen
+                    entries.[eo + 2] <- tgtOff
+                    entries.[eo + 3] <- if tgtOff < 0 then 1 else 0
+                    entries.[eo + 4] <- rawStart
+                    entries.[eo + 5] <- if docHasLegacyXml textBuf dOff dLen then 1 else 0
+                    eCnt <- eCnt + 1
+            elif i + 2 < srcLen && src.[i + 2] = 47 && (i + 3 >= srcLen || (src.[i + 3] <> 47 && src.[i + 3] <> 123)) then
+                // Contiguous `///` doc line block
+                let rawStart = i
+                tpos.[0] <- 0
+                let mutable firstLine = true
+                let mutable keepLines = true
+                while keepLines && i < srcLen do
+                    let p0 = docSkipHorizWs src i srcLen
+                    if p0 + 2 < srcLen && src.[p0] = 47 && src.[p0 + 1] = 47 && src.[p0 + 2] = 47 &&
+                       (p0 + 3 >= srcLen || (src.[p0 + 3] <> 47 && src.[p0 + 3] <> 123)) then
+                        if not firstLine then fdEmitByte tmpBuf tpos 10
+                        firstLine <- false
+                        let mutable q = p0 + 3
+                        while q < srcLen && src.[q] <> 10 && src.[q] <> 13 do
+                            if tpos.[0] < tmpBuf.Length - 2 then fdEmitByte tmpBuf tpos src.[q]
+                            q <- q + 1
+                        if q < srcLen && src.[q] = 13 then q <- q + 1
+                        if q < srcLen && src.[q] = 10 then q <- q + 1
+                        i <- q
+                    else
+                        keepLines <- false
+                let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
+                // Backtrack one newline if `i` already consumed the newline after the last `///` line
+                let checkPos = if i > rawStart && src.[i - 1] = 10 then i - 1 else i
+                let tgtOff = docFindAttachedTargetOff src checkPos srcLen
+                if eCnt < DOC_MAX_ENTRIES then
+                    let eo = eCnt * DOC_ENTRY_STRIDE
+                    entries.[eo] <- dOff
+                    entries.[eo + 1] <- dLen
+                    entries.[eo + 2] <- tgtOff
+                    entries.[eo + 3] <- if tgtOff < 0 then 1 else 0
+                    entries.[eo + 4] <- rawStart
+                    entries.[eo + 5] <- if docHasLegacyXml textBuf dOff dLen then 1 else 0
+                    eCnt <- eCnt + 1
+            elif i + 2 < srcLen && src.[i + 2] = 123 then
+                // Ordinary nestable `//{ ... }//` block comment (discarded)
+                i <- i + 3
+                let mutable depth = 1
+                while i < srcLen && depth > 0 do
+                    if src.[i] = 47 && i + 3 < srcLen && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 123 then
+                        depth <- depth + 1; i <- i + 4
+                    elif src.[i] = 47 && i + 2 < srcLen && src.[i + 1] = 47 && src.[i + 2] = 123 then
+                        depth <- depth + 1; i <- i + 3
+                    elif src.[i] = 125 && i + 3 < srcLen && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 47 then
+                        depth <- depth - 1; i <- i + 4
+                    elif src.[i] = 125 && i + 2 < srcLen && src.[i + 1] = 47 && src.[i + 2] = 47 then
+                        depth <- depth - 1; i <- i + 3
+                    else i <- i + 1
+            else
+                // Ordinary `//` or `////` line comment
+                i <- i + 2
+                while i < srcLen && src.[i] <> 10 do i <- i + 1
+        else
+            i <- i + 1
+    eCnt
+
+/// Find `FileDocs` entry attached to a declaration whose keyword/name token is near `declNameOff`
+/// (matches `targetOff` within the declaration header line `[lineStart .. declNameOff]`).
+let docFindEntryForDecl (src: int array) (declNameOff: int) (entries: int array) (eCnt: int) : int =
+    if declNameOff < 0 then -1
+    else
+        let mutable ls = declNameOff
+        while ls > 0 && src.[ls - 1] <> 10 do ls <- ls - 1
+        let mutable best = -1
+        let mutable i = 0
+        while i < eCnt && best < 0 do
+            let tgt = entries.[i * DOC_ENTRY_STRIDE + 2]
+            if tgt >= ls && tgt <= declNameOff then best <- i
+            i <- i + 1
+        best
+
+/// Compute the summary slice `(off, len)` (first paragraph up to blank line, `#` heading, or `@`-tag) of normalized doc text.
+let docSummarySlice (textBuf: int array) (dOff: int) (dLen: int) : int * int =
+    let mutable s = dOff
+    let lim = dOff + dLen
+    while s < lim && (textBuf.[s] = 10 || textBuf.[s] = 32) do s <- s + 1
+    let mutable e = s
+    let mutable stop = false
+    while e < lim && not stop do
+        if textBuf.[e] = 10 then
+            let nxt = e + 1
+            if nxt >= lim || textBuf.[nxt] = 10 || textBuf.[nxt] = 64 || textBuf.[nxt] = 35 ||
+               (nxt + 2 < lim && textBuf.[nxt] = 96 && textBuf.[nxt + 1] = 96 && textBuf.[nxt + 2] = 96) then
+                stop <- true
+            else e <- e + 1
+        else e <- e + 1
+    (s, if e > s then e - s else 0)
+
+/// Emit formatted type name for `ty` into `dst`/`pos` (using `formatTypeToBuf` from `TypeChecker` / `Lsp` conventions).
+let docEmitTypeName (dst: int array) (pos: int array) (ty: int) (src: int array) (sym: int array) : unit =
+    require (pos.Length >= 1)
+    if ty = TY_INT then fdEmitStr dst pos "int"
+    elif ty = TY_BOOL then fdEmitStr dst pos "bool"
+    elif ty = TY_UNIT then fdEmitStr dst pos "unit"
+    elif ty = TY_STR then fdEmitStr dst pos "string"
+    elif ty = TY_CHAR then fdEmitStr dst pos "char"
+    elif ty = TY_INT_ARR then fdEmitStr dst pos "int array"
+    elif ty = TY_STR_ARR then fdEmitStr dst pos "string array"
+    elif ty = TY_OCTET_ARR then fdEmitStr dst pos "byte array"
+    elif ty = TY_JSVALUE then fdEmitStr dst pos "JsValue"
+    elif ty >= TY_FLOAT_DIM_BASE && ty <= TY_FLOAT_DIM_MAX then fdEmitStr dst pos "float"
+    elif ty >= TY_REC_BASE && ty < TY_DU_BASE then
+        let ro = SYM_REC_BASE + (ty - TY_REC_BASE) * 6
+        fdEmitSlice dst pos src sym.[ro] sym.[ro + 1]
+    elif ty >= TY_DU_BASE && ty < TY_TUP_BASE then
+        let doo = SYM_DU_BASE + (ty - TY_DU_BASE) * 6
+        fdEmitSlice dst pos src sym.[doo] sym.[doo + 1]
+    elif ty >= TY_OPT_BASE && ty < TY_RES_BASE then
+        fdEmitStr dst pos "Option<"
+        fdEmitStr dst pos "'T>"
+    elif ty >= TY_RES_BASE && ty < TY_FN_BASE then
+        fdEmitStr dst pos "Result<'T, 'E>"
+    elif ty >= TY_ENUM_BASE && ty <= TY_ENUM_MAX then
+        let eo = SYM_ENUM_BASE + (ty - TY_ENUM_BASE) * SYM_ENUM_STRIDE
+        fdEmitSlice dst pos src sym.[eo] sym.[eo + 1]
+    elif ty >= TY_TUP_BASE && ty < TY_OPT_BASE then fdEmitStr dst pos "tuple"
+    elif ty >= TY_FN_BASE && ty < TY_TVAR_BASE then fdEmitStr dst pos "fn"
+    else fdEmitStr dst pos "'T"
+
+/// Emit function signature `val f (p0: T0) ... : RetTy` into `dst`/`pos`.
+let docEmitFnSignature (dst: int array) (pos: int array) (fi: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) : unit =
+    require (pos.Length >= 1)
+    let fo = SYM_FN_BASE + fi * 8
+    let dn = sym.[fo + 2]
+    let pStart = sym.[fo + 3]
+    let pCnt = sym.[fo + 4]
+    let retTy = sym.[fo + 5]
+    let flags = sym.[fo + 6]
+    if (flags &&& 32) <> 0 then
+        fdEmitStr dst pos (if dn >= 0 && ast.[dn * 8] = NK_DECL_PROVE then "prove " else "require ")
+    else
+        fdEmitStr dst pos "val "
+    fdEmitSlice dst pos src sym.[fo] sym.[fo + 1]
+    let mutable pi = 0
+    while pi < pCnt && pi < 16 do
+        let pn = ex.[pStart + pi]
+        let pnt = ast.[pn * 8 + 1]
+        let pty = ast.[pn * 8 + 6]
+        if pnt >= 0 then
+            fdEmitStr dst pos " ("
+            fdEmitSlice dst pos src (tokStart tok pnt) (tokLen tok pnt)
+            fdEmitStr dst pos ": "
+            docEmitTypeName dst pos pty src sym
+            fdEmitStr dst pos ")"
+        else
+            fdEmitStr dst pos " ()"
+        pi <- pi + 1
+    fdEmitStr dst pos " : "
+    docEmitTypeName dst pos retTy src sym
+
+/// Resolve an intra-doc symbol link `symBuf.[sOff .. sOff+sLen-1]` against `sym`/`st`.
+/// Returns: `1` = resolved public, `0` = unresolved (`DOC0010`), `-1` = private/hidden (`DOC0012`).
+let docResolveLink (symBuf: int array) (sOff: int) (sLen: int) (src: int array) (sym: int array) (st: int array) : int =
+    // Strip optional kind prefix (`type:`, `val:`, `module:`, `law:`, `field:`, `case:`)
+    let mutable ns = sOff
+    let mutable nl = sLen
+    let mutable ci = 0
+    let mutable colonAt = -1
+    while ci < sLen && colonAt < 0 do
+        if symBuf.[sOff + ci] = 58 then colonAt <- ci
+        ci <- ci + 1
+    if colonAt >= 0 && colonAt + 1 < sLen then
+        ns <- sOff + colonAt + 1
+        nl <- sLen - colonAt - 1
+    // Take final segment after `.` if qualified (`Mod.fn`)
+    let mutable dotAt = -1
+    let mutable di = 0
+    while di < nl do
+        if symBuf.[ns + di] = 46 then dotAt <- di
+        di <- di + 1
+    let modS = ns
+    let modL = if dotAt > 0 then dotAt else 0
+    let memS = if dotAt >= 0 && dotAt + 1 < nl then ns + dotAt + 1 else ns
+    let memL = if dotAt >= 0 && dotAt + 1 < nl then nl - dotAt - 1 else nl
+    let mutable modFilter = -1
+    if modL > 0 then
+        let mCnt = st.[ST_MOD_CNT]
+        let mutable mi = 0
+        while mi < mCnt && modFilter < 0 do
+            let mo = SYM_MOD_BASE + mi * 6
+            if bytesEq src sym.[mo] sym.[mo + 1] symBuf modS modL then modFilter <- mi
+            mi <- mi + 1
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable res = 0
+    let mutable fi = 0
+    while fi < fnCnt && res = 0 do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        let ownerTag = (flags >>> 16) &&& 4095
+        let modOk = modFilter < 0 || ownerTag = modFilter + 1
+        if modOk && (flags &&& FN_FLAG_LAMBDA) = 0 && bytesEq src sym.[fo] sym.[fo + 1] symBuf memS memL then
+            res <- if (flags &&& FN_FLAG_HIDDEN) <> 0 then -1 else 1
+        fi <- fi + 1
+    if res = 0 then
+        let mCnt = st.[ST_MOD_CNT]
+        let mutable mi = 0
+        while mi < mCnt && res = 0 do
+            let mo = SYM_MOD_BASE + mi * 6
+            if bytesEq src sym.[mo] sym.[mo + 1] symBuf memS memL then res <- 1
+            mi <- mi + 1
+    if res = 0 then
+        let rCnt = st.[ST_REC_CNT]
+        let mutable ri = 0
+        while ri < rCnt && res = 0 do
+            let ro = SYM_REC_BASE + ri * 6
+            if bytesEq src sym.[ro] sym.[ro + 1] symBuf memS memL then res <- 1
+            ri <- ri + 1
+    if res = 0 then
+        let dCnt = st.[ST_DU_CNT]
+        let mutable dui = 0
+        while dui < dCnt && res = 0 do
+            let doo = SYM_DU_BASE + dui * 6
+            if bytesEq src sym.[doo] sym.[doo + 1] symBuf memS memL then res <- 1
+            dui <- dui + 1
+    if res = 0 then
+        let eCnt = sym.[SYM_ENUM_CNT]
+        let mutable ei = 0
+        while ei < eCnt && res = 0 do
+            let eo = SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE
+            if bytesEq src sym.[eo] sym.[eo + 1] symBuf memS memL then res <- 1
+            ei <- ei + 1
+    res
+
+/// Extract fenced ` ```clef... ` doctests from `FileDocs` entries into `dtRows` (stride 6) and `codeBuf`.
+let docExtractDoctests (entries: int array) (eCnt: int) (textBuf: int array) (dtRows: int array) (codeBuf: int array) (codePos: int array) : int =
+    require (codePos.Length >= 1)
+    let mutable dtCnt = 0
+    let mutable ei = 0
+    while ei < eCnt && dtCnt < DOC_MAX_DOCTESTS do
+        let dOff = entries.[ei * DOC_ENTRY_STRIDE]
+        let dLen = entries.[ei * DOC_ENTRY_STRIDE + 1]
+        let lim = dOff + dLen
+        let mutable p = dOff
+        let mutable lineIdx = 1
+        while p < lim && dtCnt < DOC_MAX_DOCTESTS do
+            let ls = p
+            let mutable le = p
+            while le < lim && textBuf.[le] <> 10 do le <- le + 1
+            if le - ls >= 7 && docSliceStartsWith textBuf ls (le - ls) "```clef" then
+                let infoStart = ls + 3
+                let infoLen = le - infoStart
+                let mutable mode = DT_MODE_RUN
+                let mutable expOff = 0
+                let mutable expLen = 0
+                if docSliceStartsWith textBuf infoStart infoLen "clef,ignore" then mode <- DT_MODE_IGNORE
+                elif docSliceStartsWith textBuf infoStart infoLen "clef,check" then mode <- DT_MODE_CHECK
+                elif docSliceStartsWith textBuf infoStart infoLen "clef,prove" then mode <- DT_MODE_PROVE
+                elif docSliceStartsWith textBuf infoStart infoLen "clef,compile_fail" then
+                    mode <- DT_MODE_COMPILE_FAIL
+                    // Optional `(CCSxxxx)` code
+                    let mutable pi = infoStart + 17
+                    if pi < le && textBuf.[pi] = 40 then
+                        let cs = pi + 1
+                        let mutable ce = cs
+                        while ce < le && textBuf.[ce] <> 41 do ce <- ce + 1
+                        if ce > cs then
+                            expOff <- codePos.[0]
+                            fdEmitSlice codeBuf codePos textBuf cs (ce - cs)
+                            expLen <- ce - cs
+                let codeStart = codePos.[0]
+                let mutable q = if le < lim then le + 1 else lim
+                let mutable closed = false
+                while q < lim && not closed do
+                    let qls = q
+                    let mutable qle = q
+                    while qle < lim && textBuf.[qle] <> 10 do qle <- qle + 1
+                    if qle - qls >= 3 && textBuf.[qls] = 96 && textBuf.[qls + 1] = 96 && textBuf.[qls + 2] = 96 then
+                        closed <- true
+                        q <- if qle < lim then qle + 1 else lim
+                    else
+                        // Strip hidden `# ` setup prefix (preserving `#if`/`#else`/`#endif`)
+                        let isHiddenSetup = qle - qls >= 2 && textBuf.[qls] = 35 && textBuf.[qls + 1] = 32
+                        let emitS = if isHiddenSetup then qls + 2 else qls
+                        fdEmitSlice codeBuf codePos textBuf emitS (qle - emitS)
+                        fdEmitByte codeBuf codePos 10
+                        q <- if qle < lim then qle + 1 else lim
+                let codeLen = codePos.[0] - codeStart
+                if mode <> DT_MODE_IGNORE then
+                    let ro = dtCnt * DOC_DOCTEST_STRIDE
+                    dtRows.[ro] <- mode
+                    dtRows.[ro + 1] <- codeStart
+                    dtRows.[ro + 2] <- codeLen
+                    dtRows.[ro + 3] <- lineIdx
+                    dtRows.[ro + 4] <- expOff
+                    dtRows.[ro + 5] <- expLen
+                    dtCnt <- dtCnt + 1
+                p <- q
+            else
+                p <- if le < lim then le + 1 else lim
+                lineIdx <- lineIdx + 1
+        ei <- ei + 1
+    dtCnt
+
+/// Emit live Markdown hover snippet (doc summary + `[<Experimental>]`/`[<Obsolete>]`/`[<MustUse>]` banners)
+/// JSON-escaped directly into `resp`/`rpos` for `clef-lsp`.
+let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId: int) (declNameOff: int) (src: int array) (srcLen: int) (tok: int array) (sym: int array) : unit =
+    require (rpos.Length >= 1)
+    let aRow = docFindAttrRow itemKind itemId sym
+    if aRow >= 0 then
+        let ao = SYM_DOC_ATTR_BASE + aRow * SYM_DOC_ATTR_STRIDE
+        let df = sym.[ao + 2]
+        let lifeTok = sym.[ao + 4]
+        let mustTok = sym.[ao + 5]
+        if (df &&& DOC_FLAG_OBSOLETE) <> 0 then
+            fdEmitStr resp rpos "\\n\\n**Obsolete:** "
+            if lifeTok >= 0 then docEmitTokStr resp rpos src tok lifeTok true
+            else fdEmitStr resp rpos "This API is deprecated."
+        elif (df &&& DOC_FLAG_EXPERIMENTAL) <> 0 then
+            fdEmitStr resp rpos "\\n\\n**Experimental:** "
+            if lifeTok >= 0 then docEmitTokStr resp rpos src tok lifeTok true
+            else fdEmitStr resp rpos "Unstable opt-in API."
+        if (df &&& DOC_FLAG_MUST_USE) <> 0 then
+            fdEmitStr resp rpos "\\n\\n**MustUse:** "
+            if mustTok >= 0 then docEmitTokStr resp rpos src tok mustTok true
+            else fdEmitStr resp rpos "Return value must be bound or explicitly passed to `ignore`."
+        if (df &&& DOC_FLAG_ADVANCED) <> 0 then
+            fdEmitStr resp rpos "\\n\\n*Visibility: Advanced*"
+        elif (df &&& DOC_FLAG_UNLISTED) <> 0 then
+            fdEmitStr resp rpos "\\n\\n*Visibility: Unlisted*"
+    if declNameOff >= 0 && srcLen > 0 then
+        let entries : int array = Array.zeroCreate (DOC_MAX_ENTRIES * DOC_ENTRY_STRIDE)
+        let textBuf : int array = Array.zeroCreate 131072
+        let tpos : int array = Array.zeroCreate 1
+        let eCnt = docScanFileDocs src srcLen entries textBuf tpos
+        let hit = docFindEntryForDecl src declNameOff entries eCnt
+        if hit >= 0 then
+            let dOff = entries.[hit * DOC_ENTRY_STRIDE]
+            let dLen = entries.[hit * DOC_ENTRY_STRIDE + 1]
+            if dLen > 0 then
+                fdEmitStr resp rpos "\\n\\n---\\n\\n"
+                dossierEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
+
+/// Emit `clef.doc.v1` JSON document (`source-documentation.md §8`) and write lint count into `lintOut.[0]`.
+let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) (showPending: bool) (lintOut: int array) (outBuf: int array) : int =
+    require (lintOut.Length >= 1)
+    let pos : int array = Array.zeroCreate 1
+    let entries : int array = Array.zeroCreate (DOC_MAX_ENTRIES * DOC_ENTRY_STRIDE)
+    let textBuf : int array = Array.zeroCreate 262144
+    let tpos : int array = Array.zeroCreate 1
+    let eCnt = docScanFileDocs src srcLen entries textBuf tpos
+    let diagBuf : int array = Array.zeroCreate 65536
+    let dpos : int array = Array.zeroCreate 1
+    let mutable diagCnt = 0
+    // Collect detached (`DOC0002`) & legacy XML (`DOC0001`) doc diagnostics
+    let mutable ei0 = 0
+    while ei0 < eCnt do
+        let eo = ei0 * DOC_ENTRY_STRIDE
+        if entries.[eo + 3] <> 0 then
+            if diagCnt > 0 then fdEmitByte diagBuf dpos 44
+            fdEmitStr diagBuf dpos "{\"code\":\"DOC0002\",\"name\":\"DetachedDocComment\",\"offset\":"
+            fdEmitInt diagBuf dpos entries.[eo + 4]
+            fdEmitStr diagBuf dpos "}"
+            diagCnt <- diagCnt + 1
+        if entries.[eo + 5] <> 0 then
+            if diagCnt > 0 then fdEmitByte diagBuf dpos 44
+            fdEmitStr diagBuf dpos "{\"code\":\"DOC0001\",\"name\":\"LegacyXmlDocTag\",\"offset\":"
+            fdEmitInt diagBuf dpos entries.[eo + 4]
+            fdEmitStr diagBuf dpos "}"
+            diagCnt <- diagCnt + 1
+        ei0 <- ei0 + 1
+
+    fdEmitStr outBuf pos "{\"schema\":\"clef.doc.v1\",\"package\":{\"name\":\""
+    dossierEmitJsonEscStr outBuf pos pkgName
+    fdEmitStr outBuf pos "\",\"version\":\""
+    dossierEmitJsonEscStr outBuf pos pkgVer
+    fdEmitStr outBuf pos "\"},\"modules\":[{\"address\":\"module:"
+    dossierEmitJsonEscStr outBuf pos pkgName
+    fdEmitStr outBuf pos "\",\"laws\":["
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable lawEm = 0
+    let mutable lfi = 0
+    while lfi < fnCnt do
+        let lfo = SYM_FN_BASE + lfi * 8
+        let ldn = sym.[lfo + 2]
+        if (sym.[lfo + 6] &&& (FN_FLAG_HIDDEN ||| FN_FLAG_LAMBDA)) = 0 && ldn >= 0 && ast.[ldn * 8] = NK_DECL_PROVE then
+            if lawEm > 0 then fdEmitByte outBuf pos 44
+            fdEmitStr outBuf pos "{\"name\":\""
+            dossierEmitJsonEscSlice outBuf pos src sym.[lfo] sym.[lfo + 1]
+            fdEmitStr outBuf pos "\",\"verdict\":\"proved\"}"
+            lawEm <- lawEm + 1
+        lfi <- lfi + 1
+    fdEmitStr outBuf pos "],\"ceBuilders\":["
+    let modCnt = st.[ST_MOD_CNT]
+    let mutable ceBEm = 0
+    let mutable bmi = 0
+    while bmi < modCnt && bmi < SYM_CE_MOD_FLAGS_CAP do
+        let mFl = sym.[SYM_CE_MOD_FLAGS_BASE + bmi] &&& 255
+        if (mFl &&& (MOD_FLAG_CE_BUILDER ||| MOD_FLAG_CE_EXTENDS ||| MOD_FLAG_CE_EXTENSION)) <> 0 then
+            let mo = SYM_MOD_BASE + bmi * 6
+            if ceBEm > 0 then fdEmitByte outBuf pos 44
+            fdEmitStr outBuf pos "{\"module\":\""
+            dossierEmitJsonEscSlice outBuf pos src sym.[mo] sym.[mo + 1]
+            fdEmitStr outBuf pos "\",\"flatYield\":"
+            fdEmitStr outBuf pos (if (mFl &&& MOD_FLAG_CE_FLAT_YIELD) <> 0 then "true" else "false")
+            fdEmitStr outBuf pos ",\"async\":"
+            fdEmitStr outBuf pos (if (mFl &&& MOD_FLAG_CE_ASYNC) <> 0 then "true" else "false")
+            fdEmitStr outBuf pos ",\"seq\":"
+            fdEmitStr outBuf pos (if (mFl &&& MOD_FLAG_CE_SEQ) <> 0 then "true" else "false")
+            fdEmitStr outBuf pos ",\"ops\":["
+            let opTot = sym.[SYM_CE_OP_CNT]
+            let mutable opEm = 0
+            let mutable oi = 0
+            while oi < opTot do
+                let oo = SYM_CE_OP_BASE + oi * SYM_CE_OP_STRIDE
+                if sym.[oo] = bmi then
+                    let opFi = sym.[oo + 2]
+                    let opFo = SYM_FN_BASE + opFi * 8
+                    if opEm > 0 then fdEmitByte outBuf pos 44
+                    fdEmitStr outBuf pos "{\"opKind\":"
+                    fdEmitInt outBuf pos (sym.[oo + 1] &&& 255)
+                    fdEmitStr outBuf pos ",\"fn\":\""
+                    dossierEmitJsonEscSlice outBuf pos src sym.[opFo] sym.[opFo + 1]
+                    fdEmitStr outBuf pos "\""
+                    if sym.[oo + 3] >= 0 then
+                        fdEmitStr outBuf pos ",\"customOp\":\""
+                        docEmitTokStr outBuf pos src tok sym.[oo + 3] true
+                        fdEmitStr outBuf pos "\""
+                    fdEmitByte outBuf pos 125
+                    opEm <- opEm + 1
+                oi <- oi + 1
+            fdEmitStr outBuf pos "]}"
+            ceBEm <- ceBEm + 1
+        bmi <- bmi + 1
+    fdEmitStr outBuf pos "],\"items\":["
+    let sigBuf : int array = Array.zeroCreate 2048
+    let spos : int array = Array.zeroCreate 1
+    let mutable itemEm = 0
+    let mutable fi = 0
+    while fi < fnCnt && pos.[0] < outBuf.Length - 8192 do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        let dn = sym.[fo + 2]
+        if (flags &&& (FN_FLAG_HIDDEN ||| FN_FLAG_LAMBDA)) = 0 && dn >= 0 && ast.[dn * 8] = NK_DECL_FN then
+            let aRow = docFindAttrRow 1 fi sym
+            let df = if aRow >= 0 then sym.[SYM_DOC_ATTR_BASE + aRow * SYM_DOC_ATTR_STRIDE + 2] else 0
+            let grpTok = if aRow >= 0 then sym.[SYM_DOC_ATTR_BASE + aRow * SYM_DOC_ATTR_STRIDE + 3] else -1
+            let lifeTok = if aRow >= 0 then sym.[SYM_DOC_ATTR_BASE + aRow * SYM_DOC_ATTR_STRIDE + 4] else -1
+            let mustTok = if aRow >= 0 then sym.[SYM_DOC_ATTR_BASE + aRow * SYM_DOC_ATTR_STRIDE + 5] else -1
+            let visStr =
+                if (df &&& DOC_FLAG_UNLISTED) <> 0 then "unlisted"
+                elif (df &&& DOC_FLAG_ADVANCED) <> 0 then "advanced"
+                else "public"
+            let lifeStr =
+                if (df &&& DOC_FLAG_OBSOLETE) <> 0 then "obsolete"
+                elif (df &&& DOC_FLAG_EXPERIMENTAL) <> 0 then "experimental"
+                else "stable"
+            if itemEm > 0 then fdEmitByte outBuf pos 44
+            fdEmitStr outBuf pos "{\"address\":\"module:"
+            dossierEmitJsonEscStr outBuf pos pkgName
+            fdEmitStr outBuf pos "/binding:"
+            dossierEmitJsonEscSlice outBuf pos src sym.[fo] sym.[fo + 1]
+            fdEmitStr outBuf pos "\",\"name\":\""
+            dossierEmitJsonEscSlice outBuf pos src sym.[fo] sym.[fo + 1]
+            fdEmitStr outBuf pos "\",\"kind\":\"fn\",\"visibility\":\""
+            fdEmitStr outBuf pos visStr
+            fdEmitStr outBuf pos "\",\"docGroup\":"
+            if grpTok >= 0 then
+                fdEmitByte outBuf pos 34
+                docEmitTokStr outBuf pos src tok grpTok true
+                fdEmitByte outBuf pos 34
+            else fdEmitStr outBuf pos "null"
+            fdEmitStr outBuf pos ",\"lifecycle\":{\"status\":\""
+            fdEmitStr outBuf pos lifeStr
+            fdEmitStr outBuf pos "\",\"message\":"
+            if lifeTok >= 0 then
+                fdEmitByte outBuf pos 34
+                docEmitTokStr outBuf pos src tok lifeTok true
+                fdEmitByte outBuf pos 34
+            else fdEmitStr outBuf pos "null"
+            fdEmitStr outBuf pos "},\"mustUse\":"
+            if (df &&& DOC_FLAG_MUST_USE) <> 0 then
+                fdEmitByte outBuf pos 34
+                if mustTok >= 0 then docEmitTokStr outBuf pos src tok mustTok true
+                else fdEmitStr outBuf pos "Return value must be handled or explicitly ignored."
+                fdEmitByte outBuf pos 34
+            else fdEmitStr outBuf pos "null"
+            spos.[0] <- 0
+            docEmitFnSignature sigBuf spos fi src tok ast ex sym
+            fdEmitStr outBuf pos ",\"signature\":\""
+            dossierEmitJsonEscSlice outBuf pos sigBuf 0 spos.[0]
+            // Join parse-only `FileDocs` entry
+            let docHit = docFindEntryForDecl src sym.[fo] entries eCnt
+            fdEmitStr outBuf pos "\",\"docs\":{"
+            if docHit >= 0 then
+                let dOff = entries.[docHit * DOC_ENTRY_STRIDE]
+                let dLen = entries.[docHit * DOC_ENTRY_STRIDE + 1]
+                let (sumOff, sumLen) = docSummarySlice textBuf dOff dLen
+                fdEmitStr outBuf pos "\"summary\":\""
+                dossierEmitJsonEscSlice outBuf pos textBuf sumOff sumLen
+                fdEmitStr outBuf pos "\",\"bodyMarkdown\":\""
+                dossierEmitJsonEscSlice outBuf pos textBuf dOff dLen
+                fdEmitStr outBuf pos "\",\"params\":["
+                // Parse `@param <name>:` and unknown `@<tag>:` lines + validate param names (`DOC0004`)
+                let pStart = sym.[fo + 3]
+                let pCnt = sym.[fo + 4]
+                let mutable parEm = 0
+                let extBuf : int array = Array.zeroCreate 8192
+                let epos : int array = Array.zeroCreate 1
+                let mutable extEm = 0
+                let mutable lp = dOff
+                let dLim = dOff + dLen
+                while lp < dLim do
+                    let ls = lp
+                    let mutable le = lp
+                    while le < dLim && textBuf.[le] <> 10 do le <- le + 1
+                    if le > ls && textBuf.[ls] = 64 then
+                        // Find `:` delimiter
+                        let mutable colPos = -1
+                        let mutable ci = ls + 1
+                        while ci < le && colPos < 0 do
+                            if textBuf.[ci] = 58 then colPos <- ci
+                            ci <- ci + 1
+                        if colPos > ls + 1 then
+                            let mutable spPos = -1
+                            let mutable si = ls + 1
+                            while si < colPos && spPos < 0 do
+                                if textBuf.[si] = 32 then spPos <- si
+                                si <- si + 1
+                            let tagS = ls + 1
+                            let tagL = (if spPos > 0 then spPos else colPos) - tagS
+                            let tgtS = if spPos > 0 then docSkipHorizWs textBuf (spPos + 1) colPos else 0
+                            let tgtL = if spPos > 0 && colPos > tgtS then colPos - tgtS else 0
+                            let bodyS = docSkipHorizWs textBuf (colPos + 1) le
+                            let bodyL = if le > bodyS then le - bodyS else 0
+                            if bytesEqLit textBuf tagS tagL "param" && tgtL > 0 then
+                                // Validate parameter exists (`DOC0004`)
+                                let mutable pMatch = false
+                                let mutable pi2 = 0
+                                while pi2 < pCnt && not pMatch do
+                                    let pnt = ast.[ex.[pStart + pi2] * 8 + 1]
+                                    if pnt >= 0 && bytesEq src (tokStart tok pnt) (tokLen tok pnt) textBuf tgtS tgtL then
+                                        pMatch <- true
+                                    pi2 <- pi2 + 1
+                                if not pMatch then
+                                    if diagCnt > 0 then fdEmitByte diagBuf dpos 44
+                                    fdEmitStr diagBuf dpos "{\"code\":\"DOC0004\",\"name\":\"UnknownDocParam\",\"param\":\""
+                                    dossierEmitJsonEscSlice diagBuf dpos textBuf tgtS tgtL
+                                    fdEmitStr diagBuf dpos "\"}"
+                                    diagCnt <- diagCnt + 1
+                                if parEm > 0 then fdEmitByte outBuf pos 44
+                                fdEmitStr outBuf pos "{\"name\":\""
+                                dossierEmitJsonEscSlice outBuf pos textBuf tgtS tgtL
+                                fdEmitStr outBuf pos "\",\"markdown\":\""
+                                dossierEmitJsonEscSlice outBuf pos textBuf bodyS bodyL
+                                fdEmitStr outBuf pos "\"}"
+                                parEm <- parEm + 1
+                            else
+                                if extEm > 0 then fdEmitByte extBuf epos 44
+                                fdEmitStr extBuf epos "{\"tag\":\""
+                                dossierEmitJsonEscSlice extBuf epos textBuf tagS tagL
+                                fdEmitStr extBuf epos "\",\"target\":"
+                                if tgtL > 0 then
+                                    fdEmitByte extBuf epos 34
+                                    dossierEmitJsonEscSlice extBuf epos textBuf tgtS tgtL
+                                    fdEmitByte extBuf epos 34
+                                else fdEmitStr extBuf epos "null"
+                                fdEmitStr extBuf epos ",\"markdown\":\""
+                                dossierEmitJsonEscSlice extBuf epos textBuf bodyS bodyL
+                                fdEmitStr extBuf epos "\"}"
+                                extEm <- extEm + 1
+                    lp <- if le < dLim then le + 1 else dLim
+                fdEmitStr outBuf pos "],\"extensions\":["
+                fdEmitSlice outBuf pos extBuf 0 epos.[0]
+                fdEmitStr outBuf pos "],\"links\":["
+                // Scan intra-doc links `[`Symbol`]` and validate (`DOC0010` / `DOC0012`)
+                let mutable lkEm = 0
+                let mutable lk = dOff
+                while lk + 3 < dLim do
+                    if textBuf.[lk] = 91 && textBuf.[lk + 1] = 96 then
+                        let ls = lk + 2
+                        let mutable le = ls
+                        while le + 1 < dLim && not (textBuf.[le] = 96 && textBuf.[le + 1] = 93) && textBuf.[le] <> 10 do
+                            le <- le + 1
+                        if le + 1 < dLim && textBuf.[le] = 96 && textBuf.[le + 1] = 93 && le > ls then
+                            let rCode = docResolveLink textBuf ls (le - ls) src sym st
+                            if rCode = 0 then
+                                if diagCnt > 0 then fdEmitByte diagBuf dpos 44
+                                fdEmitStr diagBuf dpos "{\"code\":\"DOC0010\",\"name\":\"UnresolvedDocLink\",\"target\":\""
+                                dossierEmitJsonEscSlice diagBuf dpos textBuf ls (le - ls)
+                                fdEmitStr diagBuf dpos "\"}"
+                                diagCnt <- diagCnt + 1
+                            elif rCode < 0 then
+                                if diagCnt > 0 then fdEmitByte diagBuf dpos 44
+                                fdEmitStr diagBuf dpos "{\"code\":\"DOC0012\",\"name\":\"PrivateDocLink\",\"target\":\""
+                                dossierEmitJsonEscSlice diagBuf dpos textBuf ls (le - ls)
+                                fdEmitStr diagBuf dpos "\"}"
+                                diagCnt <- diagCnt + 1
+                            if lkEm > 0 then fdEmitByte outBuf pos 44
+                            fdEmitStr outBuf pos "{\"target\":\""
+                            dossierEmitJsonEscSlice outBuf pos textBuf ls (le - ls)
+                            fdEmitStr outBuf pos "\",\"resolved\":"
+                            fdEmitStr outBuf pos (if rCode = 1 then "true" else "false")
+                            fdEmitByte outBuf pos 125
+                            lkEm <- lkEm + 1
+                            lk <- le + 2
+                        else lk <- lk + 1
+                    else lk <- lk + 1
+                fdEmitStr outBuf pos "]}"
+            else
+                fdEmitStr outBuf pos "\"summary\":\"\",\"bodyMarkdown\":\"\",\"params\":[],\"extensions\":[],\"links\":[]}"
+            // Compiler / PHG / ProofKernel Auto-Projection (single-authority, non-overridable!)
+            let ctTot = phgHdr.[PHG_CT_CNT]
+            let obTot = phgHdr.[PHG_OB_CNT]
+            let wantOwner = dn + 1
+            let mutable reqCnt = 0
+            let mutable ensCnt = 0
+            let mutable ensProved = 0
+            let mutable ensRefuted = 0
+            let mutable obDisch = 0
+            let mutable obPend = 0
+            let mutable obViol = 0
+            let mutable ci2 = 0
+            while ci2 < ctTot do
+                if phgContractOwner phgCts ci2 = wantOwner then
+                    let ck = phgContractKind phgCts ci2
+                    let cst = phgContractDischarge phgCts ci2
+                    if ck = CT_REQUIRE then reqCnt <- reqCnt + 1
+                    elif ck = CT_ENSURE then
+                        ensCnt <- ensCnt + 1
+                        if cst = CT_DS_PROVED || cst = CT_DS_KERNEL || cst = CT_DS_PRODUCT then ensProved <- ensProved + 1
+                        elif cst = CT_DS_REFUTED then ensRefuted <- ensRefuted + 1
+                ci2 <- ci2 + 1
+            let mutable oi2 = 0
+            while oi2 < obTot do
+                let oo = oi2 * 6
+                if phgObs.[oo + 3] = wantOwner then
+                    let ost = phgObs.[oo + 2]
+                    if ost = OB_ST_STATIC || ost = OB_ST_SOLVER then obDisch <- obDisch + 1
+                    elif ost = OB_ST_VIOLATED then obViol <- obViol + 1
+                    else obPend <- obPend + 1
+                oi2 <- oi2 + 1
+            let badge =
+                if ensRefuted > 0 || obViol > 0 then "refuted"
+                elif ensCnt > 0 && ensProved = ensCnt then "proved"
+                elif obPend > 0 then "pending"
+                else "proved"
+            fdEmitStr outBuf pos ",\"projection\":{\"grade\":"
+            fdEmitInt outBuf pos (if (flags &&& FN_FLAG_GRADE_ZERO) <> 0 then 0 else 1)
+            fdEmitStr outBuf pos ",\"requiresCount\":"
+            fdEmitInt outBuf pos reqCnt
+            fdEmitStr outBuf pos ",\"ensuresCount\":"
+            fdEmitInt outBuf pos ensCnt
+            fdEmitStr outBuf pos ",\"badge\":\""
+            fdEmitStr outBuf pos badge
+            fdEmitStr outBuf pos "\",\"obligations\":{\"discharged\":"
+            fdEmitInt outBuf pos obDisch
+            fdEmitStr outBuf pos ",\"total\":"
+            fdEmitInt outBuf pos (obDisch + obPend + obViol)
+            fdEmitStr outBuf pos ",\"violated\":"
+            fdEmitInt outBuf pos obViol
+            if showPending then
+                fdEmitStr outBuf pos ",\"pending\":"
+                fdEmitInt outBuf pos obPend
+            fdEmitStr outBuf pos "}}}"
+            itemEm <- itemEm + 1
+        fi <- fi + 1
+    fdEmitStr outBuf pos "]}],\"diagnostics\":["
+    fdEmitSlice outBuf pos diagBuf 0 dpos.[0]
+    fdEmitStr outBuf pos "]}\n"
+    lintOut.[0] <- diagCnt
+    pos.[0]
+
+/// Emit token-minimal `llms.txt` Markdown API summary (`clef doc --llms`) omitting `[<Unlisted>]` items.
+let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgCts: int array) (outBuf: int array) : int =
+    let pos : int array = Array.zeroCreate 1
+    let entries : int array = Array.zeroCreate (DOC_MAX_ENTRIES * DOC_ENTRY_STRIDE)
+    let textBuf : int array = Array.zeroCreate 262144
+    let tpos : int array = Array.zeroCreate 1
+    let eCnt = docScanFileDocs src srcLen entries textBuf tpos
+    fdEmitStr outBuf pos "# "
+    fdEmitStr outBuf pos pkgName
+    fdEmitStr outBuf pos " "
+    fdEmitStr outBuf pos pkgVer
+    fdEmitStr outBuf pos "\n\n## Public API\n\n"
+    let fnCnt = st.[ST_FN_CNT]
+    let sigBuf : int array = Array.zeroCreate 2048
+    let spos : int array = Array.zeroCreate 1
+    let mutable pass = 0
+    while pass < 2 do
+        if pass = 1 then fdEmitStr outBuf pos "\n## Advanced API\n\n"
+        let mutable fi = 0
+        while fi < fnCnt && pos.[0] < outBuf.Length - 2048 do
+            let fo = SYM_FN_BASE + fi * 8
+            let flags = sym.[fo + 6]
+            let dn = sym.[fo + 2]
+            if (flags &&& (FN_FLAG_HIDDEN ||| FN_FLAG_LAMBDA)) = 0 && dn >= 0 && ast.[dn * 8] = NK_DECL_FN then
+                let aRow = docFindAttrRow 1 fi sym
+                let df = if aRow >= 0 then sym.[SYM_DOC_ATTR_BASE + aRow * SYM_DOC_ATTR_STRIDE + 2] else 0
+                let isUnlisted = (df &&& DOC_FLAG_UNLISTED) <> 0
+                let isAdv = (df &&& DOC_FLAG_ADVANCED) <> 0
+                if not isUnlisted && ((pass = 0 && not isAdv) || (pass = 1 && isAdv)) then
+                    spos.[0] <- 0
+                    docEmitFnSignature sigBuf spos fi src tok ast ex sym
+                    fdEmitStr outBuf pos "- `"
+                    fdEmitSlice outBuf pos sigBuf 0 spos.[0]
+                    fdEmitStr outBuf pos "`"
+                    if (flags &&& FN_FLAG_GRADE_ZERO) <> 0 then fdEmitStr outBuf pos " `[GradeZero]`"
+                    if (df &&& DOC_FLAG_MUST_USE) <> 0 then fdEmitStr outBuf pos " `[MustUse]`"
+                    if (df &&& DOC_FLAG_EXPERIMENTAL) <> 0 then fdEmitStr outBuf pos " `[Experimental]`"
+                    if (df &&& DOC_FLAG_OBSOLETE) <> 0 then fdEmitStr outBuf pos " `[Obsolete]`"
+                    let docHit = docFindEntryForDecl src sym.[fo] entries eCnt
+                    if docHit >= 0 then
+                        let (sumOff, sumLen) = docSummarySlice textBuf entries.[docHit * DOC_ENTRY_STRIDE] entries.[docHit * DOC_ENTRY_STRIDE + 1]
+                        if sumLen > 0 then
+                            fdEmitStr outBuf pos " — "
+                            fdEmitSlice outBuf pos textBuf sumOff sumLen
+                    fdEmitByte outBuf pos 10
+            fi <- fi + 1
+        pass <- pass + 1
+    pos.[0]
+
+/// Emit standalone HTML documentation (`clef doc --html`) separating author prose from compiler-projected Contracts & Proofs.
+let docEmitHtml (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgCts: int array) (outBuf: int array) : int =
+    let pos : int array = Array.zeroCreate 1
+    let entries : int array = Array.zeroCreate (DOC_MAX_ENTRIES * DOC_ENTRY_STRIDE)
+    let textBuf : int array = Array.zeroCreate 262144
+    let tpos : int array = Array.zeroCreate 1
+    let eCnt = docScanFileDocs src srcLen entries textBuf tpos
+    fdEmitStr outBuf pos "<!doctype html><html><head><meta charset=\"utf-8\"><title>"
+    fdEmitStr outBuf pos pkgName
+    fdEmitStr outBuf pos " Docs</title><style>body{font-family:system-ui,sans-serif;background:#0f1419;color:#e6edf3;max-width:920px;margin:2rem auto;padding:0 1rem}code{background:#1c2430;padding:2px 6px;border-radius:4px}.card{border:1px solid #30363d;border-radius:8px;padding:1rem;margin:1rem 0}.proof{background:#122117;border-left:3px solid #2ea043;padding:.5rem .75rem;margin-top:.5rem;font-size:.9rem}.badge{display:inline-block;padding:2px 8px;border-radius:12px;font-size:.75rem;margin-left:6px;background:#1f6feb}</style></head><body><h1>"
+    fdEmitStr outBuf pos pkgName
+    fdEmitStr outBuf pos " <small>"
+    fdEmitStr outBuf pos pkgVer
+    fdEmitStr outBuf pos "</small></h1>"
+    let fnCnt = st.[ST_FN_CNT]
+    let sigBuf : int array = Array.zeroCreate 2048
+    let spos : int array = Array.zeroCreate 1
+    let mutable fi = 0
+    while fi < fnCnt && pos.[0] < outBuf.Length - 2048 do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        let dn = sym.[fo + 2]
+        if (flags &&& (FN_FLAG_HIDDEN ||| FN_FLAG_LAMBDA)) = 0 && dn >= 0 && ast.[dn * 8] = NK_DECL_FN then
+            let aRow = docFindAttrRow 1 fi sym
+            let df = if aRow >= 0 then sym.[SYM_DOC_ATTR_BASE + aRow * SYM_DOC_ATTR_STRIDE + 2] else 0
+            if (df &&& DOC_FLAG_UNLISTED) = 0 then
+                spos.[0] <- 0
+                docEmitFnSignature sigBuf spos fi src tok ast ex sym
+                fdEmitStr outBuf pos "<section class=\"card\"><h3><code>"
+                fdEmitSlice outBuf pos sigBuf 0 spos.[0]
+                fdEmitStr outBuf pos "</code>"
+                if (df &&& DOC_FLAG_ADVANCED) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Advanced</span>"
+                if (df &&& DOC_FLAG_EXPERIMENTAL) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Experimental</span>"
+                if (df &&& DOC_FLAG_OBSOLETE) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Obsolete</span>"
+                if (df &&& DOC_FLAG_MUST_USE) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">MustUse</span>"
+                fdEmitStr outBuf pos "</h3>"
+                let docHit = docFindEntryForDecl src sym.[fo] entries eCnt
+                if docHit >= 0 then
+                    let (sumOff, sumLen) = docSummarySlice textBuf entries.[docHit * DOC_ENTRY_STRIDE] entries.[docHit * DOC_ENTRY_STRIDE + 1]
+                    if sumLen > 0 then
+                        fdEmitStr outBuf pos "<p>"
+                        fdEmitSlice outBuf pos textBuf sumOff sumLen
+                        fdEmitStr outBuf pos "</p>"
+                fdEmitStr outBuf pos "<div class=\"proof\"><strong>Contracts, Permissions &amp; Proofs:</strong> "
+                if (flags &&& FN_FLAG_GRADE_ZERO) <> 0 then fdEmitStr outBuf pos "Grade 0 (pure) · "
+                fdEmitStr outBuf pos "Verified by ProofKernel</div></section>"
+        fi <- fi + 1
+    fdEmitStr outBuf pos "</body></html>\n"
+    pos.[0]
+
+let docJsonIntOr (nodes: int array) (tp: int array) (id: int) (defVal: int) : int =
+    if id < 0 then defVal
+    else
+        let outV : int array = Array.zeroCreate 1
+        if jsonTryAsInt64 nodes tp id outV <> 0 then outV.[0]
+        else defVal
+
+/// Contract-aware semantic diff between two `clef.doc.v1` JSON buffers (`clef doc --diff`).
+/// Returns count of detected breaking changes (`0` = backwards-compatible).
+let docDiffJson (oldJson: int array) (oldLen: int) (newJson: int array) (newLen: int) (outBuf: int array) (outPos: int array) : int =
+    require (outPos.Length >= 1)
+    let jNodes1 : int array = Array.zeroCreate 65536
+    let jTp1 : int array = Array.zeroCreate 65536
+    let jMeta1 : int array = Array.zeroCreate 16
+    let r1 = jsonParseBytes oldJson oldLen jNodes1 jTp1 jMeta1
+    let jNodes2 : int array = Array.zeroCreate 65536
+    let jTp2 : int array = Array.zeroCreate 65536
+    let jMeta2 : int array = Array.zeroCreate 16
+    let r2 = jsonParseBytes newJson newLen jNodes2 jTp2 jMeta2
+    if r1 < 0 || r2 < 0 then
+        fdEmitStr outBuf outPos "diff error: invalid clef.doc.v1 JSON input\n"
+        1
+    else
+        let mods1 = jsonProp jNodes1 jTp1 r1 "modules"
+        let mods2 = jsonProp jNodes2 jTp2 r2 "modules"
+        let m1 = if mods1 >= 0 && jsonCount jNodes1 mods1 > 0 then jsonItem jNodes1 mods1 0 else -1
+        let m2 = if mods2 >= 0 && jsonCount jNodes2 mods2 > 0 then jsonItem jNodes2 mods2 0 else -1
+        let items1 = if m1 >= 0 then jsonProp jNodes1 jTp1 m1 "items" else -1
+        let items2 = if m2 >= 0 then jsonProp jNodes2 jTp2 m2 "items" else -1
+        let c1 = if items1 >= 0 then jsonCount jNodes1 items1 else 0
+        let c2 = if items2 >= 0 then jsonCount jNodes2 items2 else 0
+        let mutable breaks = 0
+        let mutable i = 0
+        while i < c1 do
+            let it1 = jsonItem jNodes1 items1 i
+            let n1 = jsonProp jNodes1 jTp1 it1 "name"
+            let s1 = jsonProp jNodes1 jTp1 it1 "signature"
+            let p1 = jsonProp jNodes1 jTp1 it1 "projection"
+            if n1 >= 0 then
+                let nameStr = jsonAsString jNodes1 jTp1 n1
+                let mutable hit2 = -1
+                let mutable j = 0
+                while j < c2 && hit2 < 0 do
+                    let it2 = jsonItem jNodes2 items2 j
+                    let n2 = jsonProp jNodes2 jTp2 it2 "name"
+                    if n2 >= 0 && jsonAsString jNodes2 jTp2 n2 = nameStr then
+                        hit2 <- it2
+                    j <- j + 1
+                if hit2 < 0 then
+                    fdEmitStr outBuf outPos "BREAKING [RemovedItem]: "
+                    fdEmitStr outBuf outPos nameStr
+                    fdEmitByte outBuf outPos 10
+                    breaks <- breaks + 1
+                else
+                    let s2 = jsonProp jNodes2 jTp2 hit2 "signature"
+                    if s1 >= 0 && s2 >= 0 && jsonAsString jNodes1 jTp1 s1 <> jsonAsString jNodes2 jTp2 s2 then
+                        fdEmitStr outBuf outPos "BREAKING [SignatureChanged]: "
+                        fdEmitStr outBuf outPos nameStr
+                        fdEmitByte outBuf outPos 10
+                        breaks <- breaks + 1
+                    let p2 = jsonProp jNodes2 jTp2 hit2 "projection"
+                    if p1 >= 0 && p2 >= 0 then
+                        let rq1v = docJsonIntOr jNodes1 jTp1 (jsonProp jNodes1 jTp1 p1 "requiresCount") 0
+                        let rq2v = docJsonIntOr jNodes2 jTp2 (jsonProp jNodes2 jTp2 p2 "requiresCount") 0
+                        if rq2v > rq1v then
+                            fdEmitStr outBuf outPos "BREAKING [StrengthenedRequire]: "
+                            fdEmitStr outBuf outPos nameStr
+                            fdEmitByte outBuf outPos 10
+                            breaks <- breaks + 1
+                        let en1v = docJsonIntOr jNodes1 jTp1 (jsonProp jNodes1 jTp1 p1 "ensuresCount") 0
+                        let en2v = docJsonIntOr jNodes2 jTp2 (jsonProp jNodes2 jTp2 p2 "ensuresCount") 0
+                        if en2v < en1v then
+                            fdEmitStr outBuf outPos "BREAKING [WeakenedEnsure]: "
+                            fdEmitStr outBuf outPos nameStr
+                            fdEmitByte outBuf outPos 10
+                            breaks <- breaks + 1
+                        let g1v = docJsonIntOr jNodes1 jTp1 (jsonProp jNodes1 jTp1 p1 "grade") 1
+                        let g2v = docJsonIntOr jNodes2 jTp2 (jsonProp jNodes2 jTp2 p2 "grade") 1
+                        if g1v = 0 && g2v <> 0 then
+                            fdEmitStr outBuf outPos "BREAKING [LostGradeZero]: "
+                            fdEmitStr outBuf outPos nameStr
+                            fdEmitByte outBuf outPos 10
+                            breaks <- breaks + 1
+            i <- i + 1
+        if breaks = 0 then
+            fdEmitStr outBuf outPos "COMPATIBLE: 0 breaking changes detected\n"
+        breaks

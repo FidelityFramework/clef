@@ -1,0 +1,18 @@
+// Case 6 (Negative Soundness Trap — Escaped Higher-Order Function Value):
+// `classifyEscaped` is passed as a first-class function value to `applyIt`, so unknown indirect callers can exist.
+// Expected: MUST treat `classifyEscaped` as OPEN (escaped) -> MUST NOT promote!
+
+let classifyEscaped (src: int array) (s: int) (l: int) : int =
+    match l with
+    | 2 -> if src.[s] = 105 && src.[s + 1] = 102 then 1 else 0
+    | _ -> 0
+
+let applyIt (f: int array -> int -> int -> int) (src: int array) : int =
+    f src 0 2
+
+[<EntryPoint>]
+let main () : int =
+    let src : int array = Array.zeroCreate 8
+    let a = classifyEscaped src 0 2
+    let b = applyIt classifyEscaped src
+    if a + b >= 0 then 0 else 1

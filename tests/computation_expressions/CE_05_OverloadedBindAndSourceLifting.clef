@@ -1,0 +1,40 @@
+module CE_05_OverloadedBindAndSourceLifting
+
+[<CeBuilder>]
+module FlexCe =
+    [<CeOp("Source")>]
+    let sourceRes (m: Result<int, int>) : Result<int, int> = m
+
+    [<CeOp("Source")>]
+    let sourceOpt (m: Option<int>) : Result<int, int> =
+        match m with
+        | Some v -> Ok v
+        | None -> Error (-1)
+
+    [<CeOp("Bind")>]
+    let bindRes (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+
+    [<CeOp("Bind")>]
+    let bindInt (x: int) (f: int -> Result<int, int>) : Result<int, int> =
+        f (x + 1)
+
+    let Return (x: int) : Result<int, int> = Ok x
+
+let compute () : Result<int, int> =
+    FlexCe {
+        let! a = Ok 30
+        let! b = Some 40
+        let! c = 6
+        return a + b + c
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    match compute () with
+    | Ok v ->
+        Console.writeln ("OVERLOAD=" + Format.int v)
+        0
+    | Error _ -> 1

@@ -1,0 +1,80 @@
+module CE30RanvierBuildEndToEnd
+
+// Combines ALL 4 ergonomics features in one Ranvier.Build-style command definition:
+// 1. Generic Input<'T> with closure field + direct `input.Read ctx`
+// 2. Mixed `description` custom op + `let!`/`and!` + `cmd` custom op in ONE monadic builder
+// 3. `[<CeImplicitYield>]` for bare `CmdSpec` steps
+// 4. Pure-NTU `[<InterpolatedHandler>]` shell-safe `cmd $"dotnet build {project} {flags}"`
+
+type CliCtx = { Project: string; Strict: bool }
+type Input<'T> = { Read: CliCtx -> 'T }
+
+type CmdBuilderAcc = { mutable Argv: string; mutable Holes: int }
+type CmdSpec = { Argv: string; Holes: int }
+
+[<InterpolatedHandler>]
+module CmdTemplate =
+    let Init (litCnt: int) (holeCnt: int) : CmdBuilderAcc =
+        require (litCnt >= 1 && holeCnt >= 0)
+        { Argv = ""; Holes = holeCnt }
+    let AppendLiteral (b: CmdBuilderAcc) (lit: string) : unit =
+        if lit.Length > 0 then
+            b.Argv <- String.concat2 b.Argv (String.concat2 "L[" (String.concat2 lit "]"))
+    let AppendHole (b: CmdBuilderAcc) (s: string) : unit =
+        b.Argv <- String.concat2 b.Argv (String.concat2 "S(" (String.concat2 s ")"))
+    [<CeOp("AppendHole")>]
+    let AppendHoleArr (b: CmdBuilderAcc) (xs: string array) : unit =
+        let mutable i = 0
+        while i < xs.Length do
+            b.Argv <- String.concat2 b.Argv (String.concat2 "A(" (String.concat2 xs.[i] ")"))
+            i <- i + 1
+    let Run (b: CmdBuilderAcc) : CmdSpec = { Argv = b.Argv; Holes = b.Holes }
+
+type Plan = { Desc: string; RunFn: CliCtx -> string }
+
+[<CeBuilder; CeImplicitYield>]
+module Command =
+    let Return (s: string) : Plan = { Desc = ""; RunFn = fun _ -> s }
+    let Yield (spec: CmdSpec) : Plan = { Desc = ""; RunFn = fun _ -> spec.Argv }
+    let Combine (a: Plan) (b: Plan) : Plan =
+        let d = if a.Desc.Length > 0 then a.Desc else b.Desc
+        let fa = a.RunFn
+        let fb = b.RunFn
+        { Desc = d; RunFn = fun ctx ->
+            let sa = fa ctx
+            let sb = fb ctx
+            if sa.Length = 0 then sb
+            elif sb.Length = 0 then sa
+            else String.concat2 sa (String.concat2 ";" sb) }
+    let Bind (inp: Input<'T>) (f: 'T -> Plan) : Plan =
+        { Desc = ""; RunFn = fun ctx ->
+            let v = inp.Read ctx
+            let p = f v
+            p.RunFn ctx }
+    let MergeSources (a: Input<'A>) (b: Input<'B>) : Input<'A * 'B> =
+        { Read = fun ctx -> (a.Read ctx, b.Read ctx) }
+    [<CustomOperation("description")>]
+    let Description (text: string) : Plan = { Desc = text; RunFn = fun _ -> "" }
+    [<CustomOperation("cmd")>]
+    let Cmd (spec: CmdSpec) : Plan = { Desc = ""; RunFn = fun _ -> spec.Argv }
+    let Run (name: string) (p: Plan) : Plan =
+        let inner = p.RunFn
+        { Desc = String.concat2 name (String.concat2 ":" p.Desc); RunFn = inner }
+
+[<EntryPoint>]
+let main () : int =
+    let projInput = { Read = fun c -> c.Project }
+    let strictInput = { Read = fun c -> c.Strict }
+    let plan =
+        Command "check" {
+            description "Build and verify"
+            let! project = projInput
+            and! strict = strictInput
+            let flags = if strict then [| "-c"; "Release" |] else [| "-c"; "Debug" |]
+            cmd $"dotnet build {project} {flags}"
+            $"dotnet test {project}"
+        }
+    let ctx = { Project = "my app; rm -rf /"; Strict = true }
+    let executed = plan.RunFn ctx
+    Console.writeln (String.concat2 plan.Desc (String.concat2 "=>" executed))
+    0

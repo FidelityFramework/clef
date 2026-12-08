@@ -1,0 +1,55 @@
+module CE_01_ResultMonadicAndShortCircuit
+
+[<CeBuilder>]
+module ResultCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+    let ReturnFrom (m: Result<int, int>) : Result<int, int> = m
+    let Zero () : Result<int, int> = Ok 0
+    let Combine (a: Result<int, int>) (b: unit -> Result<int, int>) : Result<int, int> =
+        match a with
+        | Ok _ -> b ()
+        | Error e -> Error e
+    let Delay (f: unit -> Result<int, int>) : unit -> Result<int, int> = f
+    let Run (f: unit -> Result<int, int>) : Result<int, int> = f ()
+
+let safeDiv (a: int) (b: int) : Result<int, int> =
+    if b = 0 then Error (-1)
+    else Ok (a / b)
+
+let computeOk () : Result<int, int> =
+    ResultCe {
+        let! x = safeDiv 84 4
+        do! Ok 0
+        let! y = safeDiv 63 3
+        return x + y
+    }
+
+let computeErr () : Result<int, int> =
+    ResultCe {
+        let! x = safeDiv 10 0
+        return! safeDiv x 2
+    }
+
+let computeMatch () : Result<int, int> =
+    ResultCe {
+        match! safeDiv 10 2 with
+        | 5 -> return 100
+        | _ -> return 0
+    }
+
+let unwrapOr (r: Result<int, int>) (d: int) : int =
+    match r with
+    | Ok v -> v
+    | Error e -> e
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let a = unwrapOr (computeOk ()) (-99)
+    let b = unwrapOr (computeErr ()) (-99)
+    let c = unwrapOr (computeMatch ()) (-99)
+    Console.writeln ("OK=" + Format.int a + ";ERR=" + Format.int b + ";MATCH=" + Format.int c)
+    0

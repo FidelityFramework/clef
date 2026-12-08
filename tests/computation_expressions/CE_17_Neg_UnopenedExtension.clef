@@ -1,0 +1,26 @@
+module CE_17_Neg_UnopenedExtension
+
+type Elem = { mutable score: int }
+
+[<CeBuilder; CeFlatYield>]
+module ElemCe =
+    let Init (e: Elem) : Elem = e
+    let YieldInto (e: Elem) (n: int) : unit = e.score <- e.score + n
+    let Run (e: Elem) : int = e.score
+
+[<CeExtension(ElemCe)>]
+module ElemCeCss =
+    [<CustomOperation("css")>]
+    let applyCss (e: Elem) (cls: string) : unit =
+        e.score <- e.score + cls.Length * 100
+
+// Intentionally NO `open ElemCeCss` here!
+let bad () : int =
+    let e = { score = 0 }
+    ElemCe e {
+        css "hero"
+        yield 10
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

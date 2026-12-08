@@ -1,0 +1,24 @@
+// Case 3 (Open Library Boundary — NO [<EntryPoint>]):
+// Even though `safeCaller` satisfies `0 <= s && s + l <= src.Length`, `classifyKeyword` is an exported
+// library function (unknown external callers may exist per Width Inference §2.3).
+// Expected: 0 leaves promoted (all stay OB_ST_PENDING), LSP emits 1 signature-level rollup hint
+// (`0 <= s && s + l <= src.Length`) + Quick Fix to hoist `require`.
+
+module OpenLexerLib
+
+let classifyKeyword (src: int array) (s: int) (l: int) : int =
+    match l with
+    | 2 ->
+        match src.[s] with
+        | 105 -> if src.[s + 1] = 102 then 1 else 0
+        | 100 -> if src.[s + 1] = 111 then 2 else 0
+        | _ -> 0
+    | 3 ->
+        match src.[s] with
+        | 108 -> if src.[s + 1] = 101 && src.[s + 2] = 116 then 3 else 0
+        | _ -> 0
+    | _ -> 0
+
+let safeCaller (src: int array) : int =
+    if src.Length >= 3 then classifyKeyword src 0 3
+    else 0

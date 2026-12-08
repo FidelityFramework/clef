@@ -1,0 +1,15 @@
+module Interp01PlainBasic
+
+[<EntryPoint>]
+let main () : int =
+    let name = "Clef"
+    let n = 42
+    let ok = true
+    let ch = 'Z'
+    let f = 3.0
+    let plain = $"static-only"
+    let empty = $""
+    let escaped = $"{{key={name}}}"
+    let full = $"hi {name} #{n} ok={ok} ch={ch} f={f} | {plain} | {empty} | {escaped}"
+    Console.writeln full
+    0

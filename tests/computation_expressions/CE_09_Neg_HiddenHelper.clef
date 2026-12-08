@@ -1,0 +1,20 @@
+module CE_09_Neg_HiddenHelper
+
+module SealedCe : signature
+    val Bind : Result<int, int> -> (int -> Result<int, int>) -> Result<int, int>
+    val Return : int -> Result<int, int>
+end =
+    let secretScale (x: int) : int = x + 5
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok (secretScale x)
+
+let leakSecret () : int =
+    SealedCe.secretScale 10
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln (Format.int (leakSecret ()))
+    0

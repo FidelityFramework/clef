@@ -1,0 +1,10 @@
+module Interp03NegProofKernelOob
+
+let fmtBad (xs: int array) (i: int) : string =
+    $"at[{i}]={xs.[i]}"
+
+[<EntryPoint>]
+let main () : int =
+    let xs = [| 10; 20 |]
+    Console.writeln (fmtBad xs 5)
+    0

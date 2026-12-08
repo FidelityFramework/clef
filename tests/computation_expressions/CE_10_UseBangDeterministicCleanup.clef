@@ -1,0 +1,59 @@
+module CE_10_UseBangDeterministicCleanup
+
+type Handle = { id: int; log: int array; pos: int array }
+
+let pushLog (log: int array) (pos: int array) (v: int) : unit =
+    let p = pos.[0]
+    if p >= 0 && p < log.Length then
+        log.[p] <- v
+        pos.[0] <- p + 1
+
+let acquire (id: int) (log: int array) (pos: int array) : Result<Handle, int> =
+    pushLog log pos id
+    Ok { id = id; log = log; pos = pos }
+
+[<CeBuilder>]
+module ResourceCe =
+    let Bind (m: Result<Handle, int>) (f: Handle -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+    let ReturnFrom (m: Result<int, int>) : Result<int, int> = m
+    let Using (res: Handle) (body: Handle -> Result<int, int>) : Result<int, int> =
+        let out = body res
+        pushLog res.log res.pos (0 - res.id)
+        out
+
+let runOk (log: int array) (pos: int array) : Result<int, int> =
+    ResourceCe {
+        use! h1 = acquire 10 log pos
+        use! h2 = acquire 20 log pos
+        return h1.id + h2.id
+    }
+
+let runErr (log: int array) (pos: int array) : Result<int, int> =
+    ResourceCe {
+        use! h1 = acquire 10 log pos
+        return! Error (-1)
+    }
+
+let fmtLog (log: int array) (n: int) : string =
+    let mutable s = ""
+    let mutable i = 0
+    while i < n do
+        if i > 0 then s <- s + ","
+        s <- s + Format.int log.[i]
+        i <- i + 1
+    s
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let l1 = Array.zeroCreate 8
+    let p1 = Array.zeroCreate 1
+    let _ = runOk l1 p1
+    let l2 = Array.zeroCreate 8
+    let p2 = Array.zeroCreate 1
+    let _ = runErr l2 p2
+    Console.writeln ("OK=" + fmtLog l1 p1.[0] + ";ERR=" + fmtLog l2 p2.[0])
+    0

@@ -1,0 +1,35 @@
+module CE_17_CeExtensionScopedOpen
+
+type Elem = { mutable score: int }
+
+[<CeBuilder; CeFlatYield>]
+module ElemCe =
+    let Init (e: Elem) : Elem = e
+    let YieldInto (e: Elem) (n: int) : unit = e.score <- e.score + n
+    let Run (e: Elem) : int = e.score
+
+[<CeExtension(ElemCe)>]
+module ElemCeCss =
+    [<CustomOperation("css")>]
+    let applyCss (e: Elem) (cls: string) : unit =
+        e.score <- e.score + cls.Length * 100
+
+    [<CeOp("YieldInto")>]
+    let yieldText (e: Elem) (s: string) : unit =
+        e.score <- e.score + s.Length
+
+open ElemCeCss
+
+let build () : int =
+    let e = { score = 0 }
+    ElemCe e {
+        css "hero"
+        yield "hello"
+        yield 10
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    // 4*100 + 5 + 10 = 415
+    Console.writeln ("SCOPED=" + Format.int (build ()))
+    0

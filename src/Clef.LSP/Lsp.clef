@@ -8,6 +8,8 @@ open ClefCompiler.PhgBuilder
 open ClefCompiler.ContractChecker
 open ClefCompiler.Analysis
 open ClefCompiler.Diagnostics
+open ClefCompiler.Dossier
+open ClefCompiler.SourceDocs
 open ClefCompiler.Platform
 open ClefCompiler.FidprojWorkspace
 
@@ -378,7 +380,7 @@ prove rocq_lsp_editor_proof_verdict_sound (v: int) =
         let discharge = CT_DS_UNSETTLED
         prove (discharge = CT_DS_UNSETTLED && discharge <> CT_DS_PROVED && phaseSource <> phaseLowering)
 
-let lspRefreshWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: string array) (extraCnt: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFileInts: int array) (wsDepNames: string array) (wsCounters: int array) : unit =
+let lspRefreshWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: string array) (extraCnt: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFileInts: int array) (wsDepNames: string array) (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array) : unit =
     let discProjs : string array = Array.zeroCreate 128
     let discCnt : int array = Array.zeroCreate 1
     let mutable r = 0
@@ -400,9 +402,13 @@ let lspRefreshWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: st
     let mutable pi = 0
     while pi < discCnt.[0] do
         lspCheckOneProject discProjs.[pi] pi wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
+        if pi < wsProjCheckCounts.Length then
+            wsProjCheckCounts.[pi] <- wsProjCheckCounts.[pi] + 1
+        if pi < wsProjIfaceDigests.Length then
+            wsProjIfaceDigests.[pi] <- 0
         pi <- pi + 1
 
-let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFileInts: int array) (wsDepNames: string array) (wsCounters: int array) : unit =
+let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFileInts: int array) (wsDepNames: string array) (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array) : unit =
     let resp : int array = Array.zeroCreate 262144
     let rpos : int array = Array.zeroCreate 1
     let projCnt = wsCounters.[0]
@@ -447,7 +453,11 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
             fi <- fi + 1
         bufEmitStr resp rpos "],\"cacheStatus\":\"fresh\",\"cachePath\":\"\",\"cacheBytes\":0,\"nodeCount\":"
         bufEmitInt resp rpos wsProjInts.[po + 4]
-        bufEmitStr resp rpos ",\"checkMs\":0,\"dependencies\":["
+        bufEmitStr resp rpos ",\"checkMs\":0,\"checkCount\":"
+        bufEmitInt resp rpos (if pi < wsProjCheckCounts.Length then wsProjCheckCounts.[pi] else 0)
+        bufEmitStr resp rpos ",\"interfaceDigest\":\""
+        bufEmitStr resp rpos (phgHex64 (if pi < wsProjIfaceDigests.Length then wsProjIfaceDigests.[pi] else 0))
+        bufEmitStr resp rpos "\",\"dependencies\":["
         let mutable di = 0
         while di < dCnt do
             if di > 0 then bufEmitStr resp rpos ","
@@ -465,6 +475,10 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
     bufEmitInt resp rpos wsCounters.[4]
     bufEmitStr resp rpos ",\"totalViolated\":"
     bufEmitInt resp rpos wsCounters.[5]
+    bufEmitStr resp rpos ",\"lastDownstreamRechecks\":"
+    bufEmitInt resp rpos (if wsCounters.Length >= 8 then wsCounters.[6] else 0)
+    bufEmitStr resp rpos ",\"cutoffSaves\":"
+    bufEmitInt resp rpos (if wsCounters.Length >= 8 then wsCounters.[7] else 0)
     bufEmitStr resp rpos "}}"
     lspSendMessage resp rpos.[0]
 
@@ -540,7 +554,7 @@ prove rocq_lsp_contradicted_explicit_priority_rejected (cp: int) (qp: int) =
 let lspDiagMsgStr (diagId: int) : string =
     diagMessageStr diagId 0
 
-let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fileStart: int) (off: int) (len: int) (codeStr: string) (msgStr: string) (hintStr: string) (emitted: int array) : unit =
+let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fileStart: int) (off: int) (len: int) (severity: int) (codeStr: string) (msgStr: string) (hintStr: string) (emitted: int array) : unit =
     if rpos.[0] < resp.Length - 512 then
         let ln = lspLineInFile workBuf fileStart off
         let col = lspColInFile workBuf fileStart off
@@ -554,7 +568,9 @@ let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fil
         bufEmitInt resp rpos ln
         bufEmitStr resp rpos ",\"character\":"
         bufEmitInt resp rpos (col + spanLen)
-        bufEmitStr resp rpos "}},\"severity\":1,\"code\":\""
+        bufEmitStr resp rpos "}},\"severity\":"
+        bufEmitInt resp rpos severity
+        bufEmitStr resp rpos ",\"code\":\""
         jsonEmitStrLit resp rpos codeStr
         bufEmitStr resp rpos "\",\"source\":\"clef-lsp\",\"message\":\""
         jsonEmitStrLit resp rpos msgStr
@@ -583,7 +599,8 @@ let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) 
             let len = dLen.[di]
             let cid = dId.[di]
             let aux = dAux.[di]
-            lspEmitOneDiag resp rpos workBuf fileStart off len (diagCodeStr cid aux) (diagFormatRichMessage workBuf off len cid aux) (diagFormatRichHint workBuf sym st off len cid aux) emitted
+            let sev = if diagIsWarning cid then 2 else 1
+            lspEmitOneDiag resp rpos workBuf fileStart off len sev (diagCodeStr cid aux) (diagFormatRichMessage workBuf off len cid aux) (diagFormatRichHint workBuf sym st off len cid aux) emitted
         di <- di + 1
     bufEmitStr resp rpos "]}}"
     if not onlyIfNonEmpty || emitted.[0] > 0 then
@@ -1186,6 +1203,7 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                     bufEmitStr resp rpos "\\n\\n**Boundary:** `[<Extern>]` (native C ABI)"
                 let gUse = if dn >= 0 then dn + 1 else hitPhgG
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
+                docEmitLspHover resp rpos 1 fi sym.[fo] workBuf st.[ST_SRC_LEN] tok sym
                 bufEmitStr resp rpos "\"}"
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif ci >= 0 then
@@ -1435,22 +1453,35 @@ let lspHandleCompletion (idRaw: string) (workBuf: int array) (sym: int array) (s
     let mutable fi = 0
     while fi < fnCnt && rpos.[0] < 60000 do
         let fo = SYM_FN_BASE + fi * 8
-        if (sym.[fo + 6] &&& 8) = 0 then
+        let df = tcGetDocAttrFlags 1 fi sym
+        if (sym.[fo + 6] &&& 8) = 0 && (df &&& DOC_FLAG_UNLISTED) = 0 then
             if cnt > 0 then bufEmitStr resp rpos ","
             bufEmitStr resp rpos "{\"label\":\""
             jsonEmitEscaped resp rpos workBuf sym.[fo] sym.[fo + 1]
-            bufEmitStr resp rpos "\",\"kind\":3}"
+            if (df &&& DOC_FLAG_ADVANCED) <> 0 then
+                bufEmitStr resp rpos "\",\"kind\":3,\"sortText\":\"z_"
+                jsonEmitEscaped resp rpos workBuf sym.[fo] sym.[fo + 1]
+                bufEmitStr resp rpos "\"}"
+            else
+                bufEmitStr resp rpos "\",\"kind\":3}"
             cnt <- cnt + 1
         fi <- fi + 1
     let recCnt = st.[ST_REC_CNT]
     let mutable ri = 0
     while ri < recCnt && rpos.[0] < 62000 do
         let ro = SYM_REC_BASE + ri * 6
-        if cnt > 0 then bufEmitStr resp rpos ","
-        bufEmitStr resp rpos "{\"label\":\""
-        jsonEmitEscaped resp rpos workBuf sym.[ro] sym.[ro + 1]
-        bufEmitStr resp rpos "\",\"kind\":22}"
-        cnt <- cnt + 1
+        let rdf = tcGetDocAttrFlags 3 ri sym
+        if (rdf &&& DOC_FLAG_UNLISTED) = 0 then
+            if cnt > 0 then bufEmitStr resp rpos ","
+            bufEmitStr resp rpos "{\"label\":\""
+            jsonEmitEscaped resp rpos workBuf sym.[ro] sym.[ro + 1]
+            if (rdf &&& DOC_FLAG_ADVANCED) <> 0 then
+                bufEmitStr resp rpos "\",\"kind\":22,\"sortText\":\"z_"
+                jsonEmitEscaped resp rpos workBuf sym.[ro] sym.[ro + 1]
+                bufEmitStr resp rpos "\"}"
+            else
+                bufEmitStr resp rpos "\",\"kind\":22}"
+            cnt <- cnt + 1
         ri <- ri + 1
     let builtins = [| "Console"; "Format"; "String"; "Array"; "Observable"; "Incremental"; "Actor"; "Js"; "Proof"; "Trace"; "Distribution"; "abs"; "ignore"; "writeln"; "write"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" |]
     let mutable bi = 0
@@ -1895,7 +1926,85 @@ let lspHandleCodeLens (idRaw: string) (workBuf: int array) (activeStart: int) (a
     bufEmitStr resp rpos "]}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgObs: int array) (phgCts: int array) : unit =
+let lspModeShiftName (ms: int) : string =
+    match ms with
+    | MS_OPEN_PENDING -> "open_pending"
+    | MS_CLOSED_DISCHARGED -> "closed_discharged"
+    | MS_CLOSED_BLOCKED -> "closed_blocked"
+    | _ -> ""
+
+let lspEmitParamName (fi: int) (pIdx: int) (workBuf: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (dst: int array) (pos: int array) : unit =
+    if fi >= 0 && pIdx >= 0 then
+        let fo = SYM_FN_BASE + fi * 8
+        let pStart = sym.[fo + 3]
+        let pCnt = sym.[fo + 4]
+        if pIdx < pCnt && pStart + pIdx < ex.Length then
+            let pn = ex.[pStart + pIdx]
+            if pn >= 0 && pn * 8 + 1 < ast.Length then
+                let pnt = ast.[pn * 8 + 1]
+                if pnt >= 0 then
+                    jsonEmitEscaped dst pos workBuf (tokStart tok pnt) (tokLen tok pnt)
+
+let lspEmitCondPremiseOne (fi: int) (po: int) (ccPool: int array) (workBuf: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (dst: int array) (pos: int array) : unit =
+    require (ccPool.Length >= CC_POOL_LEN)
+    if po >= 0 && po + 4 < ccPool.Length then
+        let pk = ccPool.[po]
+        let arrP = ccPool.[po + 1]
+        let pA = ccPool.[po + 2]
+        let pB = ccPool.[po + 3]
+        let cOff = ccPool.[po + 4]
+        if pk = CP_GE_ZERO then
+            if cOff = 0 then
+                bufEmitStr dst pos "0 <= "
+                lspEmitParamName fi pA workBuf tok ast ex sym dst pos
+            elif cOff > 0 then
+                lspEmitParamName fi pA workBuf tok ast ex sym dst pos
+                bufEmitStr dst pos " + "
+                bufEmitInt dst pos cOff
+                bufEmitStr dst pos " >= 0"
+            else
+                lspEmitParamName fi pA workBuf tok ast ex sym dst pos
+                bufEmitStr dst pos " >= "
+                bufEmitInt dst pos (0 - cOff)
+        elif pk = CP_SUM_LE_LEN then
+            lspEmitParamName fi pA workBuf tok ast ex sym dst pos
+            bufEmitStr dst pos " + "
+            lspEmitParamName fi pB workBuf tok ast ex sym dst pos
+            if cOff > 0 then
+                bufEmitStr dst pos " + "
+                bufEmitInt dst pos cOff
+            elif cOff < 0 then
+                bufEmitStr dst pos " - "
+                bufEmitInt dst pos (0 - cOff)
+            bufEmitStr dst pos " <= "
+            lspEmitParamName fi arrP workBuf tok ast ex sym dst pos
+            bufEmitStr dst pos ".Length"
+        elif pk = CP_LT_LEN || pk = CP_LE_LEN then
+            lspEmitParamName fi pA workBuf tok ast ex sym dst pos
+            if cOff > 0 then
+                bufEmitStr dst pos " + "
+                bufEmitInt dst pos cOff
+            elif cOff < 0 then
+                bufEmitStr dst pos " - "
+                bufEmitInt dst pos (0 - cOff)
+            bufEmitStr dst pos (if pk = CP_LT_LEN then " < " else " <= ")
+            lspEmitParamName fi arrP workBuf tok ast ex sym dst pos
+            bufEmitStr dst pos ".Length"
+
+let lspEmitCondPremiseList (fi: int) (ccPool: int array) (workBuf: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (dst: int array) (pos: int array) : unit =
+    require (ccPool.Length >= CC_POOL_LEN)
+    if fi >= 0 && fi < COND_FN_CAP then
+        let mo = CC_POOL_COND_FN_META + fi * COND_FN_META_STRIDE
+        let pCnt = ccPool.[mo]
+        let pBase = CC_POOL_COND_PREMS + fi * (COND_PREM_PER_FN * COND_PREM_STRIDE)
+        let mutable pi = 0
+        while pi < pCnt && pi < COND_PREM_PER_FN do
+            if pi > 0 then bufEmitStr dst pos " && "
+            lspEmitCondPremiseOne fi (pBase + pi * COND_PREM_STRIDE) ccPool workBuf tok ast ex sym dst pos
+            pi <- pi + 1
+
+let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgObs: int array) (phgCts: int array) (ccPool: int array) : unit =
+    require (ccPool.Length >= CC_POOL_LEN)
     let targetLine = jsonGetInt reqBuf reqLen "line"
     let resp : int array = Array.zeroCreate 16384
     let rpos : int array = Array.zeroCreate 1
@@ -1980,6 +2089,47 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                 bufEmitStr resp rpos ",\"character\":0}},\"newText\":\"    require (d <> 0)\\n\"}]}}}"
                 emitted <- emitted + 1
         oi <- oi + 1
+    // 2b. Conditional bounds mode-shift quick-fixes (hoist synthesized `require (...)` onto function header)
+    let fnCntCa = st.[ST_FN_CNT]
+    let fLimCa = if fnCntCa < 0 then 0 elif fnCntCa > COND_FN_CAP then COND_FN_CAP else fnCntCa
+    let mutable cfi = 0
+    while cfi < fLimCa && emitted < 10 && rpos.[0] < resp.Length - 1024 do
+        let cmo = CC_POOL_COND_FN_META + cfi * COND_FN_META_STRIDE
+        let pCntC = ccPool.[cmo]
+        let covCnt = ccPool.[cmo + 1]
+        let ms = ccPool.[cmo + 2]
+        if pCntC > 0 && covCnt > 0 && (ms = MS_OPEN_PENDING || ms = MS_CLOSED_BLOCKED) then
+            let dn = sym.[SYM_FN_BASE + cfi * 8 + 2]
+            let fnOff = lspAstOff tok ast dn
+            if fnOff >= activeStart && fnOff < activeEnd then
+                let fnLn = lspLineInFile workBuf activeStart fnOff
+                let mutable lineHit = targetLine < 0 || targetLine = fnLn
+                if not lineHit then
+                    let obLimCa = if obCnt < 0 then 0 elif obCnt > COND_OB_CAP then COND_OB_CAP else obCnt
+                    let mutable lo = 0
+                    while lo < obLimCa && not lineHit do
+                        if ccPool.[CC_POOL_COND_OB_LINK + lo] = cfi + 1 && phgObs.[lo * 6 + 2] = OB_ST_PENDING then
+                            let lOff = lspAstOff tok ast (phgObs.[lo * 6] - 1)
+                            if lOff >= activeStart && lOff < activeEnd && lspLineInFile workBuf activeStart lOff = targetLine then
+                                lineHit <- true
+                        lo <- lo + 1
+                if lineHit then
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"title\":\"Insert require ("
+                    lspEmitCondPremiseList cfi ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos ") (discharges "
+                    bufEmitInt resp rpos covCnt
+                    bufEmitStr resp rpos " bounds)\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
+                    jsonEmitStrLit resp rpos uri
+                    bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
+                    bufEmitInt resp rpos (fnLn + 1)
+                    bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
+                    bufEmitInt resp rpos (fnLn + 1)
+                    bufEmitStr resp rpos ",\"character\":0}},\"newText\":\"    require ("
+                    lspEmitCondPremiseList cfi ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos ")\\n\"}]}}}"
+                    emitted <- emitted + 1
+        cfi <- cfi + 1
     // 3. MatchDispatch advisory quick-fix when a match fell back solely due to non-exhaustive tail
     let nNodes = phgHdr.[PHG_NODE_CNT]
     let mutable nid = 1
@@ -2004,7 +2154,8 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     bufEmitStr resp rpos "{\"title\":\"Inspect in Clef Hypergraph Workbench\",\"kind\":\"source\",\"command\":{\"title\":\"Inspect in Clef Hypergraph Workbench\",\"command\":\"clef.openWorkbench\",\"arguments\":[]}}]}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (phgHdr: int array) (phgObs: int array) : unit =
+let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (ccPool: int array) : unit =
+    require (ccPool.Length >= CC_POOL_LEN)
     let cnt = phgHdr.[PHG_OB_CNT]
     let mutable fTot = 0
     let mutable fStat = 0
@@ -2101,15 +2252,50 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
             bufEmitStr resp rpos kName
             bufEmitStr resp rpos " ("
             bufEmitStr resp rpos sName
+            let mutable hasCondMeta = false
+            let mutable condFiM = -1
+            let mutable condMsM = MS_NONE
+            if i < COND_OB_CAP && ccPool.[CC_POOL_COND_OB_LINK + i] > 0 then
+                let cfi = ccPool.[CC_POOL_COND_OB_LINK + i] - 1
+                if cfi >= 0 && cfi < COND_FN_CAP && cfi < st.[ST_FN_CNT] then
+                    let cmo = CC_POOL_COND_FN_META + cfi * COND_FN_META_STRIDE
+                    if ccPool.[cmo] > 0 && ccPool.[cmo + 2] <> MS_NONE then
+                        hasCondMeta <- true
+                        condFiM <- cfi
+                        condMsM <- ccPool.[cmo + 2]
+            if hasCondMeta then
+                let cfoD = SYM_FN_BASE + condFiM * 8
+                if condMsM = MS_CLOSED_DISCHARGED then
+                    bufEmitStr resp rpos " - mode-shift via "
+                    if sym.[cfoD + 1] > 0 then jsonEmitEscaped resp rpos workBuf sym.[cfoD] sym.[cfoD + 1]
+                else
+                    bufEmitStr resp rpos " - needs "
+                    lspEmitCondPremiseList condFiM ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos " on "
+                    if sym.[cfoD + 1] > 0 then jsonEmitEscaped resp rpos workBuf sym.[cfoD] sym.[cfoD + 1]
             bufEmitStr resp rpos ")\",\"elided\":"
             bufEmitStr resp rpos (if elided then "true" else "false")
+            if hasCondMeta then
+                let cfo = SYM_FN_BASE + condFiM * 8
+                bufEmitStr resp rpos ",\"condOwnerFn\":\""
+                if sym.[cfo + 1] > 0 then
+                    jsonEmitEscaped resp rpos workBuf sym.[cfo] sym.[cfo + 1]
+                bufEmitStr resp rpos "\",\"modeShift\":\""
+                bufEmitStr resp rpos (lspModeShiftName condMsM)
+                bufEmitStr resp rpos "\",\"missingPremises\":["
+                if condMsM = MS_OPEN_PENDING || condMsM = MS_CLOSED_BLOCKED then
+                    bufEmitStr resp rpos "\""
+                    lspEmitCondPremiseList condFiM ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos "\""
+                bufEmitStr resp rpos "]"
             bufEmitStr resp rpos "}"
             emitted <- emitted + 1
         i <- i + 1
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (phgHdr: int array) (phgNodes: int array) (phgObs: int array) (phgCts: int array) : unit =
+let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgObs: int array) (phgCts: int array) (ccPool: int array) : unit =
+    require (ccPool.Length >= CC_POOL_LEN)
     let resp : int array = Array.zeroCreate 131072
     let rpos : int array = Array.zeroCreate 1
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
@@ -2125,13 +2311,20 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
     let mutable seenCnt = 0
     let mutable emitted = 0
     let mutable i = 0
-    while i < cnt && rpos.[0] < 110000 do
+    while i < cnt && rpos.[0] < 100000 do
         let oo = i * 6
         let siteN = phgObs.[oo]
         let kind = phgObs.[oo + 1]
         let status = phgObs.[oo + 2]
+        let mutable suppressRollupLeaf = false
+        if kind = OB_ARR_BOUNDS && status = OB_ST_PENDING && i < COND_OB_CAP && ccPool.[CC_POOL_COND_OB_LINK + i] > 0 then
+            let cfi = ccPool.[CC_POOL_COND_OB_LINK + i] - 1
+            if cfi >= 0 && cfi < COND_FN_CAP then
+                let cmo = CC_POOL_COND_FN_META + cfi * COND_FN_META_STRIDE
+                if ccPool.[cmo] > 0 && (ccPool.[cmo + 2] = MS_OPEN_PENDING || ccPool.[cmo + 2] = MS_CLOSED_BLOCKED) then
+                    suppressRollupLeaf <- true
         let off = lspAstOff tok ast (siteN - 1)
-        if off >= activeStart && off < activeEnd then
+        if not suppressRollupLeaf && off >= activeStart && off < activeEnd then
             let ln = lspLineInFile workBuf activeStart off
             let gKind = lspGutterKind kind status
             let rawHint = lspInlineHintText kind status
@@ -2163,6 +2356,93 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
             bufEmitStr resp rpos "}"
             emitted <- emitted + 1
         i <- i + 1
+    // Emit signature-level conditional bounds mode-shift rollup markers & caller root-blocker markers!
+    let fnCntG = st.[ST_FN_CNT]
+    let fLimG = if fnCntG < 0 then 0 elif fnCntG > COND_FN_CAP then COND_FN_CAP else fnCntG
+    let mutable gfi = 0
+    while gfi < fLimG && rpos.[0] < 116000 do
+        let gmo = CC_POOL_COND_FN_META + gfi * COND_FN_META_STRIDE
+        let pCntG = ccPool.[gmo]
+        let covG = ccPool.[gmo + 1]
+        let msG = ccPool.[gmo + 2]
+        if pCntG > 0 && covG > 0 && (msG = MS_OPEN_PENDING || msG = MS_CLOSED_BLOCKED || msG = MS_CLOSED_DISCHARGED) then
+            let gfo = SYM_FN_BASE + gfi * 8
+            let dn = sym.[gfo + 2]
+            let off = lspAstOff tok ast dn
+            if off >= activeStart && off < activeEnd then
+                let ln = lspLineInFile workBuf activeStart off
+                if msG = MS_OPEN_PENDING then
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"kind\":\"pending\",\"tooltip\":\"Conditional bounds rollup ("
+                    bufEmitInt resp rpos covG
+                    bufEmitStr resp rpos " sites): add require ("
+                    lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos ") to discharge all sites\",\"inlineHint\":\"bounds? ("
+                    bufEmitInt resp rpos covG
+                    bufEmitStr resp rpos " sites) -> require ("
+                    lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos ")\",\"nodeId\":"
+                    bufEmitInt resp rpos (dn + 1)
+                    bufEmitStr resp rpos "}"
+                    emitted <- emitted + 1
+                elif msG = MS_CLOSED_BLOCKED then
+                    let bSite = ccPool.[gmo + 5]
+                    let bOff = if bSite > 0 then lspAstOff tok ast (bSite - 1) else -1
+                    let bInFile = bSite > 0 && bOff >= activeStart && bOff < activeEnd
+                    let bLn = if bInFile then lspLineInFile workBuf activeStart bOff else -1
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"kind\":\"pending\",\"tooltip\":\"Closed-world mode-shift blocked ("
+                    bufEmitInt resp rpos covG
+                    bufEmitStr resp rpos " sites): caller must establish "
+                    lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos "\",\"inlineHint\":\"bounds? ("
+                    bufEmitInt resp rpos covG
+                    bufEmitStr resp rpos " sites) <- missing"
+                    if bInFile then
+                        bufEmitStr resp rpos " at line "
+                        bufEmitInt resp rpos (bLn + 1)
+                    bufEmitStr resp rpos " ("
+                    lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos ")\",\"nodeId\":"
+                    bufEmitInt resp rpos (dn + 1)
+                    bufEmitStr resp rpos "}"
+                    emitted <- emitted + 1
+                    if bInFile then
+                        bufEmitStr resp rpos ",{\"line\":"
+                        bufEmitInt resp rpos bLn
+                        bufEmitStr resp rpos ",\"kind\":\"pending\",\"tooltip\":\"Call site blocks bounds elision for "
+                        if sym.[gfo + 1] > 0 then jsonEmitEscaped resp rpos workBuf sym.[gfo] sym.[gfo + 1]
+                        bufEmitStr resp rpos " ("
+                        bufEmitInt resp rpos covG
+                        bufEmitStr resp rpos " sites): establish "
+                        lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
+                        bufEmitStr resp rpos "\",\"inlineHint\":\"blocks "
+                        if sym.[gfo + 1] > 0 then jsonEmitEscaped resp rpos workBuf sym.[gfo] sym.[gfo + 1]
+                        bufEmitStr resp rpos ": needs "
+                        lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
+                        bufEmitStr resp rpos "\",\"nodeId\":"
+                        bufEmitInt resp rpos bSite
+                        bufEmitStr resp rpos "}"
+                        emitted <- emitted + 1
+                else
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"kind\":\"proved\",\"tooltip\":\"All "
+                    bufEmitInt resp rpos covG
+                    bufEmitStr resp rpos " array bounds elided via closed-world mode-shift ("
+                    lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
+                    bufEmitStr resp rpos ")\",\"inlineHint\":\"proved (mode-shift: "
+                    bufEmitInt resp rpos covG
+                    bufEmitStr resp rpos " bounds elided)\",\"nodeId\":"
+                    bufEmitInt resp rpos (dn + 1)
+                    bufEmitStr resp rpos "}"
+                    emitted <- emitted + 1
+        gfi <- gfi + 1
     // Emit T3/T4 in-process kernel & product-PHG proof discharge gutter badges!
     let ctCnt = phgHdr.[PHG_CT_CNT]
     let mutable ci = 0
@@ -2464,11 +2744,171 @@ let lspResolveUriSwitch
                 else
                     0
 
+let lspHandleClefDossier (idRaw: string) (docUri: string) (gen: int) (workBuf: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) (ccPool: int array) (ifaceDigest: int) (wsProjNames: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsCounters: int array) : unit =
+    require (phgHdr.Length >= 32 && ccPool.Length >= CC_POOL_LEN)
+    let ownerIdx = lspFindOwningProject docUri wsCounters.[0] wsProjInts wsFilePaths
+    let pkgName = if ownerIdx >= 0 && ownerIdx < wsProjNames.Length then wsProjNames.[ownerIdx] else lspStemWithoutExt (basenameOfPath (lspUriToPath docUri))
+    let stats : int array = Array.zeroCreate 28
+    diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
+    let dBuf : int array = Array.zeroCreate 131072
+    let dLen = dossierEmitJson pkgName "0.0.0" workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
+    let resp : int array = Array.zeroCreate (dLen + 512)
+    let rpos : int array = Array.zeroCreate 1
+    bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
+    bufEmitStr resp rpos idRaw
+    bufEmitStr resp rpos ",\"result\":{\"generation\":"
+    bufEmitInt resp rpos gen
+    bufEmitStr resp rpos ",\"dossier\":"
+    // Strip trailing newline from dossier JSON object
+    let cleanLen = if dLen > 0 && dBuf.[dLen - 1] = 10 then dLen - 1 else dLen
+    bufEmitSlice resp rpos dBuf 0 cleanLen
+    bufEmitStr resp rpos "}}"
+    lspSendMessage resp rpos.[0]
+
+/// Re-check a downstream project `projIdx` using live unsaved open editor buffers (`openKeys`/`openSlab`)
+/// and publish fresh diagnostics for its owned files.
+let lspRecomputeDownstreamProject
+    (projIdx: int) (wsProjPaths: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsFileUris: string array) (wsFileInts: int array) (wsProjCheckCounts: int array)
+    (openKeys: string array) (openOffs: int array) (openLens: int array) (openSlab: int array) (openMeta: int array) : unit =
+    require (openKeys.Length >= LSP_OPEN_CAP && openOffs.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    let visPaths : string array = Array.zeroCreate 256
+    let visState : int array = Array.zeroCreate 256
+    let pFiles : string array = Array.zeroCreate 512
+    let pMeta : int array = Array.zeroCreate 2
+    lspCollectDagSources wsProjPaths.[projIdx] visPaths visState pFiles pMeta
+    let dagCnt = pMeta.[1]
+    if dagCnt > 0 then
+        let pBuf : int array = Array.zeroCreate 2097152
+        let pStarts : int array = Array.zeroCreate 512
+        let pEnds : int array = Array.zeroCreate 512
+        let mutable pos = 0
+        let mutable fi = 0
+        let fSt : int array = Array.zeroCreate 64
+        while fi < dagCnt && pos < pBuf.Length do
+            pStarts.[fi] <- pos
+            let fk = lspNormKey pFiles.[fi]
+            let oIdx = lspOpenFind fk openKeys openLens openMeta
+            if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
+                let ol = openLens.[oIdx]
+                let oo = openOffs.[oIdx]
+                let avail = pBuf.Length - pos - 2
+                let cLen = if ol < avail then ol else avail
+                if cLen > 0 && oo + cLen <= openSlab.Length then
+                    Array.blit openSlab oo pBuf pos cLen
+                    pos <- pos + cLen
+            else
+                fSt.[ST_ERR_CNT] <- 0
+                fSt.[ST_SRC_LEN] <- 0
+                let bytes = readFileBytes pFiles.[fi] fSt
+                if fSt.[ST_ERR_CNT] = 0 && fSt.[ST_SRC_LEN] > 0 then
+                    let fl = fSt.[ST_SRC_LEN]
+                    stripBomAndShebang bytes fl
+                    let avail = pBuf.Length - pos - 2
+                    let cLen = if fl < avail then fl else avail
+                    if cLen > 0 then
+                        Array.blit bytes 0 pBuf pos cLen
+                        pos <- pos + cLen
+            pEnds.[fi] <- pos
+            if pos < pBuf.Length then
+                pBuf.[pos] <- 10
+                pos <- pos + 1
+            fi <- fi + 1
+        if pos > 0 then
+            let tokCap = if pos * 4 > 65536 then pos * 4 else 65536
+            let astCap = if pos * 4 > 65536 then pos * 4 else 65536
+            let exCap = if pos * 2 > 32768 then pos * 2 else 32768
+            let stkCap = if pos / 4 > 16384 then pos / 4 else 16384
+            let symCap = if pos > 524288 then pos else 524288
+            let strCap = if pos > 65536 then pos else 65536
+            let pTok : int array = Array.zeroCreate tokCap
+            let pAst : int array = Array.zeroCreate astCap
+            let pEx : int array = Array.zeroCreate exCap
+            let pStk : int array = Array.zeroCreate stkCap
+            let pSym : int array = Array.zeroCreate symCap
+            let pStr : int array = Array.zeroCreate strCap
+            let pSt : int array = Array.zeroCreate 64
+            pSt.[ST_SRC_LEN] <- pos
+            pSt.[ST_SILENT_DIAGS] <- 1
+            lexAll pBuf pTok pSt
+            parseFile pBuf pTok pAst pEx pStk pSt
+            checkFile pBuf pTok pAst pEx pSym pStr pSt
+            let phgN = pSt.[ST_AST_CNT] + 1
+            let obsCap = if phgN > 2048 then phgN else 2048
+            let ctsCap = if phgN / 2 > 1024 then phgN / 2 else 1024
+            let pHdr : int array = Array.zeroCreate 32
+            let pNodes : int array = Array.zeroCreate (phgN * PN_STRIDE + 16)
+            let pEdges : int array = Array.zeroCreate ((phgN * 2 + 32) * 4)
+            let pObs : int array = Array.zeroCreate (obsCap * 6)
+            let pCts : int array = Array.zeroCreate (ctsCap * 6)
+            buildPhgFromAst pBuf pTok pAst pEx pSym pStr pSt pHdr pNodes pEdges pObs pCts
+            checkContracts pBuf pTok pAst pEx pSym pSt pHdr pObs pCts
+            let po = projIdx * WS_PROJ_STRIDE
+            wsProjInts.[po + 4] <- pHdr.[PHG_NODE_CNT]
+            wsProjInts.[po + 5] <- pHdr.[PHG_OB_CNT]
+            wsProjInts.[po + 6] <- pHdr.[PHG_OB_VIOLATED]
+            wsProjInts.[po + 7] <- pSt.[ST_ERR_CNT]
+            if projIdx < wsProjCheckCounts.Length then
+                wsProjCheckCounts.[projIdx] <- wsProjCheckCounts.[projIdx] + 1
+            let ownStart = wsProjInts.[po]
+            let ownCnt = wsProjInts.[po + 1]
+            let mutable oi = 0
+            while oi < ownCnt do
+                let idx = ownStart + oi
+                let fKey = lspNormKey wsFilePaths.[idx]
+                let dIdx = lspHasPathInList pFiles dagCnt fKey
+                if dIdx >= 0 then
+                    let nErr = lspPublishDiagsForRange wsFileUris.[idx] pStarts.[dIdx] pEnds.[dIdx] pBuf pTok pAst pSym pSt pHdr pObs pCts false
+                    let fo = idx * WS_FILE_STRIDE
+                    wsFileInts.[fo] <- nErr
+                oi <- oi + 1
+
+/// Propagate an upstream `.fidproj` edit across dependent workspace projects ONLY when `CallableInterfaceDigest` changed (`CUTOFF-SOUNDNESS-D1`).
+let lspPropagateCrossProjectEdit
+    (editedUri: string) (newIfaceDigest: int) (isEditEvent: bool)
+    (wsProjPaths: string array) (wsProjInts: int array) (wsFilePaths: string array) (wsFileUris: string array) (wsFileInts: int array)
+    (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array)
+    (openKeys: string array) (openOffs: int array) (openLens: int array) (openSlab: int array) (openMeta: int array) : unit =
+    require (wsCounters.Length >= 8 && openKeys.Length >= LSP_OPEN_CAP && openOffs.Length >= LSP_OPEN_CAP && openLens.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    let ownerIdx = lspFindOwningProject editedUri wsCounters.[0] wsProjInts wsFilePaths
+    if ownerIdx >= 0 && ownerIdx < wsProjIfaceDigests.Length then
+        let oldDigest = wsProjIfaceDigests.[ownerIdx]
+        if isEditEvent && ownerIdx < wsProjCheckCounts.Length then
+            wsProjCheckCounts.[ownerIdx] <- wsProjCheckCounts.[ownerIdx] + 1
+        if oldDigest = 0 then
+            wsProjIfaceDigests.[ownerIdx] <- newIfaceDigest
+            if isEditEvent then wsCounters.[6] <- 0
+        elif newIfaceDigest = oldDigest then
+            // EARLY CUTOFF (`CUTOFF-SOUNDNESS-D1`): body-only edit in upstream library -> 0 downstream re-checks!
+            if isEditEvent then
+                wsCounters.[6] <- 0
+                wsCounters.[7] <- wsCounters.[7] + 1
+        else
+            wsProjIfaceDigests.[ownerIdx] <- newIfaceDigest
+            if isEditEvent then
+                let targetKey = lspNormKey wsProjPaths.[ownerIdx]
+                let projCnt = wsCounters.[0]
+                let mutable dsCnt = 0
+                let visPaths : string array = Array.zeroCreate 256
+                let visState : int array = Array.zeroCreate 256
+                let tmpFiles : string array = Array.zeroCreate 512
+                let tmpMeta : int array = Array.zeroCreate 2
+                let mutable pi = 0
+                while pi < projCnt do
+                    if pi <> ownerIdx then
+                        tmpMeta.[0] <- 0
+                        tmpMeta.[1] <- 0
+                        lspCollectDagSources wsProjPaths.[pi] visPaths visState tmpFiles tmpMeta
+                        if lspHasPathInList visPaths tmpMeta.[0] targetKey >= 0 then
+                            lspRecomputeDownstreamProject pi wsProjPaths wsProjInts wsFilePaths wsFileUris wsFileInts wsProjCheckCounts openKeys openOffs openLens openSlab openMeta
+                            dsCnt <- dsCnt + 1
+                    pi <- pi + 1
+                wsCounters.[6] <- dsCnt
+
 let lspIsDocQueryMethod (meth: string) : bool =
     meth = "textDocument/documentSymbol" || meth = "textDocument/hover" || meth = "textDocument/definition" ||
     meth = "textDocument/completion" || meth = "textDocument/semanticTokens/full" || meth = "textDocument/inlayHint" ||
     meth = "textDocument/codeLens" || meth = "textDocument/codeAction" ||
-    meth = "clef/obligations" || meth = "clef/gutter" || meth = "clef/hypergraph" || meth = "clef/nodeDetail"
+    meth = "clef/obligations" || meth = "clef/gutter" || meth = "clef/hypergraph" || meth = "clef/nodeDetail" || meth = "clef/dossier"
 
 // --- Localized Rocq Proofs: Semantics.Phase5InteractiveAndConcurrency (Observable, Ariel Scheduler, Interactive clefx Session) ---
 
@@ -2607,7 +3047,9 @@ let cmdLsp () : int =
     let wsFileNames : string array = Array.zeroCreate 2048
     let wsFileInts : int array = Array.zeroCreate (2048 * WS_FILE_STRIDE)
     let wsDepNames : string array = Array.zeroCreate 512
-    let wsCounters : int array = Array.zeroCreate 6
+    let wsCounters : int array = Array.zeroCreate 8
+    let wsProjIfaceDigests : int array = Array.zeroCreate 128
+    let wsProjCheckCounts : int array = Array.zeroCreate 128
     let mutable wsLoaded = false
     // Active document & multi-file span state:
     // [0]=workLen, [1]=activeStart, [2]=activeEnd, [3]=dagFileCnt, [4]=generation, [5]=docDirty, [6]=analyzedGen, [7]=docLen
@@ -2641,7 +3083,7 @@ let cmdLsp () : int =
                     lspSendMessage resp rpos.[0]
                 elif meth = "initialized" then
                     if wsRootCnt.[0] > 0 && not wsLoaded then
-                        lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
+                        lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                         wsLoaded <- true
                 elif meth = "textDocument/didOpen" then
                     docUri <- jsonGetString reqBuf clen "uri"
@@ -2656,12 +3098,13 @@ let cmdLsp () : int =
                         let beforeExtra = wsExtraCnt.[0]
                         lspFindEnclosingFidproj (lspUriToPath docUri) wsExtraProjs wsExtraCnt
                         if wsExtraCnt.[0] > beforeExtra then
-                            lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
+                            lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                             wsLoaded <- true
                             lspResetDagCache diskLens dagCacheMeta
                     lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
                     lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
                     lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
+                    lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] false wsProjPaths wsProjInts wsFilePaths wsFileUris wsFileInts wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openOffs openLens openSlab openMeta
                 elif meth = "textDocument/didChange" then
                     let u = jsonGetString reqBuf clen "uri"
                     if u.Length > 0 then docUri <- u
@@ -2679,6 +3122,7 @@ let cmdLsp () : int =
                         lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
                         lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
                         lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
+                        lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] true wsProjPaths wsProjInts wsFilePaths wsFileUris wsFileInts wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openOffs openLens openSlab openMeta
                 elif meth = "textDocument/didSave" then
                     let u = jsonGetString reqBuf clen "uri"
                     if u.Length > 0 then docUri <- u
@@ -2698,8 +3142,9 @@ let cmdLsp () : int =
                     lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
                     lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
                     lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
+                    lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] true wsProjPaths wsProjInts wsFilePaths wsFileUris wsFileInts wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openOffs openLens openSlab openMeta
                 elif meth = "workspace/didChangeWatchedFiles" then
-                    lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
+                    lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                     wsLoaded <- true
                     lspResetDagCache diskLens dagCacheMeta
                     if docUri.Length > 0 && docLen > 0 then
@@ -2726,6 +3171,7 @@ let cmdLsp () : int =
                         lspComposeWorkBuf docUri docBuf activeMeta.[7] workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
                         lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
                         lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
+                        lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] true wsProjPaths wsProjInts wsFilePaths wsFileUris wsFileInts wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openOffs openLens openSlab openMeta
                     // 2. Ensure target URI is active in `workBuf` / PHG snapshot.
                     let reqUri = jsonGetString reqBuf clen "uri"
                     if reqUri.Length > 0 then
@@ -2754,29 +3200,37 @@ let cmdLsp () : int =
                     elif meth = "textDocument/codeLens" then
                         lspHandleCodeLens idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgCts
                     elif meth = "textDocument/codeAction" then
-                        lspHandleCodeAction idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast sym st phgHdr phgNodes phgObs phgCts
+                        lspHandleCodeAction idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts ccPool
                     elif meth = "clef/obligations" then
                         if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
-                            lspHandleClefObligations idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgObs
+                            lspHandleClefObligations idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgObs ccPool
                     elif meth = "clef/gutter" then
                         if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
-                            lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast phgHdr phgNodes phgObs phgCts
+                            lspHandleClefGutter idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts ccPool
                     elif meth = "clef/hypergraph" then
                         if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
                             lspHandleClefHypergraph idRaw docUri activeMeta.[4] workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgEdges fnCacheHdr
                     elif meth = "clef/nodeDetail" then
                         if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
                             lspHandleClefNodeDetail idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast st phgHdr phgNodes
+                    elif meth = "clef/dossier" then
+                        if not (lspRejectIfStaleGen idRaw reqBuf clen activeMeta.[4]) then
+                            lspHandleClefDossier idRaw docUri activeMeta.[4] workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fnCacheHdr.[6] wsProjNames wsProjInts wsFilePaths wsCounters
                 elif meth = "clef/workspaceStatus" || meth = "clef/workspaceGraph" then
                     if not wsLoaded && (wsRootCnt.[0] > 0 || wsExtraCnt.[0] > 0) then
-                        lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
+                        lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                         wsLoaded <- true
-                    lspHandleWorkspaceStatus idRaw wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
+                    if activeMeta.[5] <> 0 && docUri.Length > 0 then
+                        lspComposeWorkBuf docUri docBuf activeMeta.[7] workBuf activeMeta dagFiles fileStarts fileEnds wsProjPaths wsProjInts wsFilePaths wsCounters openKeys openOffs openLens openSlab openMeta diskOffs diskLens diskSlab dagCacheMeta
+                        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                        lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileStarts fileEnds tok ast sym st phgHdr phgObs phgCts fnCacheHdr
+                        lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] true wsProjPaths wsProjInts wsFilePaths wsFileUris wsFileInts wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openOffs openLens openSlab openMeta
+                    lspHandleWorkspaceStatus idRaw wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                 elif meth = "clef/rebuildDag" then
-                    lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
+                    lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                     wsLoaded <- true
                     lspResetDagCache diskLens dagCacheMeta
-                    lspHandleWorkspaceStatus idRaw wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters
+                    lspHandleWorkspaceStatus idRaw wsProjNames wsProjPaths wsProjDirs wsProjInts wsFilePaths wsFileUris wsFileNames wsFileInts wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                 elif meth = "shutdown" then
                     gotShutdown <- true
                     let resp : int array = Array.zeroCreate 256

@@ -1,0 +1,16 @@
+module CE20.Opened
+
+open CE20.Base
+open ViewCssExt
+
+let buildStyled () : int =
+    let w = { score = 0 }
+    ViewCe w {
+        css "btn"
+        yield 42
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln ("MF=" + Format.int (buildStyled ()))
+    0

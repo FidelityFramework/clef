@@ -1,0 +1,20 @@
+module CE_14_NoExceptionsInvariant
+
+[<CeBuilder>]
+module ResultCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+let forbidden () : Result<int, int> =
+    ResultCe {
+        try
+            return 1
+        with
+        | _ -> return 0
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

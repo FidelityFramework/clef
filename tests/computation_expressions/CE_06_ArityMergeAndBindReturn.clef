@@ -1,0 +1,57 @@
+module CE_06_ArityMergeAndBindReturn
+
+[<CeBuilder>]
+module AppCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+    let BindReturn (m: Result<int * int, int>) (f: int * int -> int) : Result<int, int> =
+        match m with
+        | Ok p -> Ok (f p)
+        | Error e -> Error e
+    let MergeSources (a: Result<int, int>) (b: Result<int, int>) : Result<int * int, int> =
+        match a with
+        | Ok x ->
+            match b with
+            | Ok y -> Ok (x, y)
+            | Error e -> Error e
+        | Error e -> Error e
+    let Bind3Return (a: Result<int, int>) (b: Result<int, int>) (c: Result<int, int>) (f: int -> int -> int -> int) : Result<int, int> =
+        match a with
+        | Ok x ->
+            match b with
+            | Ok y ->
+                match c with
+                | Ok z -> Ok (f x y z)
+                | Error e -> Error e
+            | Error e -> Error e
+        | Error e -> Error e
+
+let test3 () : Result<int, int> =
+    AppCe {
+        let! a = Ok 10
+        and! b = Ok 20
+        and! c = Ok 12
+        return a + b + c
+    }
+
+let test2 () : Result<int, int> =
+    AppCe {
+        let! x = Ok 7
+        and! y = Ok 6
+        return x * y
+    }
+
+let unwrap (r: Result<int, int>) : int =
+    match r with
+    | Ok v -> v
+    | Error e -> e
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let r1 = unwrap (test3 ())
+    let r2 = unwrap (test2 ())
+    Console.writeln ("B3R=" + Format.int r1 + ";MRG=" + Format.int r2)
+    0

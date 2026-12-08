@@ -1,0 +1,11 @@
+module CE20.NotOpened
+
+open CE20.Base
+
+// Intentionally NO `open ViewCssExt` here — MUST NOT inherit `open ViewCssExt` from File2_Opened.clef!
+let leakCss () : int =
+    let w = { score = 0 }
+    ViewCe w {
+        css "btn"
+        yield 1
+    }

@@ -1,0 +1,57 @@
+module CE27ClosuresAndSharedFields
+
+type ParseRes = { Raw: string; Flag: bool }
+type Input<'T> = { Label: string; Read: ParseRes -> 'T }
+type Cmd = { Name: string; Handler: ParseRes -> int }
+
+// Two distinct records sharing the exact first field name `Spec`!
+type InnerSpec = { Spec: string; Port: int }
+type CmdAcc = { Spec: string; Count: int }
+
+module ModHandlers =
+    let StaticLen (p: ParseRes) : int =
+        if p.Flag then p.Raw.Length + 100 else p.Raw.Length
+
+let makeCapturingCmd (bias: int) : Cmd =
+    let f = fun (p: ParseRes) -> p.Raw.Length + bias
+    { Name = "cap"; Handler = f }
+
+[<CeBuilder; CeFlatYield>]
+module SharedSpecBuilder =
+    let Init () : CmdAcc = { Spec = "init"; Count = 0 }
+    [<CustomOperation("add")>]
+    let Add (acc: CmdAcc) (n: int) : unit =
+        let _ = acc.Spec.Length + n
+        ()
+    let Run (acc: CmdAcc) : string = acc.Spec
+
+[<EntryPoint>]
+let main () : int =
+    let p = { Raw = "hello"; Flag = true }
+    // 1. Generic record with unannotated lambda field inferred from template (`CliParseResult -> 'T`)
+    let strIn = { Label = "name"; Read = fun r -> r.Raw }
+    let boolIn = { Label = "flag"; Read = fun r -> r.Flag }
+    let gotName = strIn.Read p
+    let gotFlag = boolIn.Read p
+    // 2. Module-qualified function stored in record and invoked directly `cmd.Handler p`
+    let c1 = { Name = "mod"; Handler = ModHandlers.StaticLen }
+    let r1 = c1.Handler p
+    // 3. Capturing lambda escaping in a returned record + copy-update `{ c1 with Handler = ... }`
+    let c2 = makeCapturingCmd 20
+    let r2 = c2.Handler p
+    let c3 = { c1 with Handler = fun x -> x.Raw.Length * 3 }
+    let r3 = c3.Handler p
+    // 4. Closures stored in an array and invoked directly (`fns.[0] p + fns.[1] p`)
+    let fns : (ParseRes -> int) array = [| ModHandlers.StaticLen; fun x -> x.Raw.Length + 1 |]
+    let r4 = fns.[0] p + fns.[1] p
+    // 5. Multi-line semicolon-free record literal + shared field name `Spec` + CE beta-inline return type annotation
+    let inner =
+        { Spec = "svc"
+          Port = 8080 }
+    let ceSpec =
+        SharedSpecBuilder {
+            add 1
+        }
+    let fTag = if gotFlag then "T" else "F"
+    Console.writeln $"{gotName}:{fTag};{r1},{r2},{r3},{r4};{inner.Spec}:{inner.Port};{ceSpec}"
+    0

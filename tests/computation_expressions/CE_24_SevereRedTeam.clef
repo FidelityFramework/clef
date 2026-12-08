@@ -1,0 +1,88 @@
+module CE_24_SevereRedTeam
+
+// Severe adversarial stress test:
+// - 3-level transitive [<CeExtends>] (L0 -> L1 -> L2)
+// - Mutual cycle guard ([<CeExtends(CycB)>] / [<CeExtends(CycA)>]) must terminate cleanly!
+// - 3-level nested CEs + outer `and!` + inner `match!` + `use!` LIFO + `if/elif/else` + `prove`
+
+[<CeBuilder>]
+module L0 =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+[<CeBuilder; CeExtends(L0)>]
+module L1 =
+    let MergeSources (a: Result<int, int>) (b: Result<int, int>) : Result<int * int, int> =
+        match a with
+        | Ok x ->
+            match b with
+            | Ok y -> Ok (x, y)
+            | Error e -> Error e
+        | Error e -> Error e
+    let BindReturn (m: Result<int * int, int>) (f: int * int -> int) : Result<int, int> =
+        match m with
+        | Ok p -> Ok (f p)
+        | Error e -> Error e
+
+[<CeBuilder; CeExtends(L1)>]
+module L2 =
+    [<CeOp("Source")>]
+    let fromOpt (o: Option<int>) : Result<int, int> =
+        match o with
+        | Some v -> Ok v
+        | None -> Error (-1)
+
+// Mutual inheritance cycle must NOT hang!
+[<CeBuilder; CeExtends(CycB)>]
+module CycA =
+    let Return (x: int) : Result<int, int> = Ok x
+
+[<CeBuilder; CeExtends(CycA)>]
+module CycB =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+
+let stress () : Result<int, int> =
+    L2 {
+        let! x =
+            L2 {
+                let! inner =
+                    L2 {
+                        match! Ok 5 with
+                        | 5 -> return 10
+                        | _ -> return 0
+                    }
+                let! bonus = Some 7
+                prove (inner >= 0 || inner < 0)
+                return inner + bonus
+            }
+        let! a = Ok x
+        and! b = Ok 25
+        return a + b
+    }
+
+let runCycle () : int =
+    let r =
+        CycA {
+            let! v = Ok 99
+            return v
+        }
+    match r with
+    | Ok n -> n
+    | Error _ -> -1
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let s =
+        match stress () with
+        | Ok v -> v
+        | Error e -> e
+    let c = runCycle ()
+    // s = (10 + 7) + 25 = 42; c = 99
+    Console.writeln ("STRESS=" + Format.int s + ";CYC=" + Format.int c)
+    0

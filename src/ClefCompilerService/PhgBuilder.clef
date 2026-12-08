@@ -82,7 +82,17 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
         | NK_LET ->
             phgVarEscapes ast.[o + 4] varHash false src tok ast ex sym (depth + 1)
         | NK_LET_TUP ->
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+            let nStart = ast.[o + 1]
+            let arity = ast.[o + 2]
+            let mutable shadowed = false
+            let mutable ti = 0
+            while ti < arity && not shadowed do
+                let bt = ex.[nStart + ti]
+                if bt >= 0 && hashSlice src (tokStart tok bt) (tokLen tok bt) 7 = varHash then
+                    shadowed <- true
+                ti <- ti + 1
+            if shadowed then true
+            else phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
         | NK_ASSIGN_VAR ->
             let vt = ast.[o + 1]
             if vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
@@ -162,10 +172,17 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                         let co = SYM_CAP_BASE + (cStart + ci) * 4
                         if hashSlice src sym.[co] sym.[co + 1] 7 = varHash then capEsc <- true
                         ci <- ci + 1
+                else
+                    capEsc <- true
+            else
+                capEsc <- true
             if capEsc then true
             else phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_CHECK | NK_INVARIANT | NK_DECREASES -> false
-        | _ -> false
+        | NK_CHECK ->
+            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
+        | NK_INT | NK_BOOL | NK_UNIT | NK_STR | NK_FLOAT | NK_QNAME | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_INVARIANT | NK_DECREASES | NK_FORALL | NK_PROVE_LET -> false
+        | _ -> true
 
 /// Scan function body for local non-escaping payload-DU bindings and direct match scrutinees; promote to `PLC_STACK`.
 let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (phgHdr: int array) (phgNodes: int array) (ctorIds: int array) (ctorCnt: int array) (depth: int) : unit =
@@ -190,7 +207,7 @@ let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int ar
                 ctorCnt.[0] <- 0
                 if phgCollectDuCtors rhsN ast ex sym ctorIds ctorCnt 0 && ctorCnt.[0] > 0 then
                     let vh = hashSlice src (tokStart tok vTok) (tokLen tok vTok) 7
-                    if not (phgVarEscapes fnBody vh false src tok ast ex sym 0) then
+                    if vh <> 0 && not (phgVarEscapes fnBody vh false src tok ast ex sym 0) then
                         let lno = (nid + 1) * PN_STRIDE
                         if lno + PN_PLC < phgNodes.Length then
                             phgNodes.[lno + PN_ESC] <- ESC_LOCAL
@@ -269,6 +286,7 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: 
             if phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
             else
                 let cfi = if ck = CK_USER then ast.[o + 5] else -1
+                let cPCnt = if cfi >= 0 && cfi < fnCnt then sym.[SYM_FN_BASE + cfi * 8 + 4] else 0
                 let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
                 let mutable esc = false
                 let mutable i = 0
@@ -277,7 +295,7 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: 
                         if ck = CK_ARR_BLIT then (i = 0 || i = 2)
                         elif ck = CK_SIMD_MATCH_EQ4 || ck = CK_SIMD_ANY_NZ4 || ck = CK_SIMD_FIND_EQ4 then i = 0
                         elif ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then (i = 0 || i = 1)
-                        elif ck = CK_USER && cfi >= 0 && cfi < fnCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
+                        elif ck = CK_USER && cfi >= 0 && cfi < fnCnt && i < cPCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
                         else false
                     if phgArrVarEscapes ex.[aStart + i] defLetNid varHash argSafe fnEscMask fnCnt src tok ast ex sym (depth + 1) then
                         esc <- true
@@ -297,7 +315,17 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: 
             if nid <> defLetNid && vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
             else phgArrVarEscapes ast.[o + 4] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
         | NK_LET_TUP ->
-            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+            let nStart = ast.[o + 1]
+            let arity = ast.[o + 2]
+            let mutable shadowed = false
+            let mutable ti = 0
+            while ti < arity && not shadowed do
+                let bt = ex.[nStart + ti]
+                if bt >= 0 && hashSlice src (tokStart tok bt) (tokLen tok bt) 7 = varHash then
+                    shadowed <- true
+                ti <- ti + 1
+            if shadowed then true
+            else phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
         | NK_ASSIGN_VAR ->
             let vt = ast.[o + 1]
             if vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
@@ -373,10 +401,17 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: 
                         let co = SYM_CAP_BASE + (cStart + ci) * 4
                         if hashSlice src sym.[co] sym.[co + 1] 7 = varHash then capEsc <- true
                         ci <- ci + 1
+                else
+                    capEsc <- true
+            else
+                capEsc <- true
             if capEsc then true
             else phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_CHECK | NK_INVARIANT | NK_DECREASES -> false
-        | _ -> false
+        | NK_CHECK ->
+            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NK_INT | NK_BOOL | NK_UNIT | NK_STR | NK_FLOAT | NK_QNAME | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_INVARIANT | NK_DECREASES | NK_FORALL | NK_PROVE_LET -> false
+        | _ -> true
 
 /// Single-pass fail-closed collector for all escaping `TY_INT_ARR` parameters of a function simultaneously.
 /// Uses AVX2 `Simd.findEq4` against `pHashes.[0..pCnt-1]` so a function with 15 array params is walked ONCE per round instead of 15x!
@@ -412,6 +447,7 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSa
             let aCnt = ast.[o + 3]
             phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
             let cfi = if ck = CK_USER then ast.[o + 5] else -1
+            let cPCnt = if cfi >= 0 && cfi < fnCnt then sym.[SYM_FN_BASE + cfi * 8 + 4] else 0
             let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
             let mutable i = 0
             while i < aCnt && outMask.[0] <> -1 do
@@ -419,7 +455,7 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSa
                     if ck = CK_ARR_BLIT then (i = 0 || i = 2)
                     elif ck = CK_SIMD_MATCH_EQ4 || ck = CK_SIMD_ANY_NZ4 || ck = CK_SIMD_FIND_EQ4 then i = 0
                     elif ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then (i = 0 || i = 1)
-                    elif ck = CK_USER && cfi >= 0 && cfi < fnCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
+                    elif ck = CK_USER && cfi >= 0 && cfi < fnCnt && i < cPCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
                     else false
                 phgCollectParamEscMask ex.[aStart + i] pHashes pCnt argSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
@@ -439,6 +475,18 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSa
                     if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
             phgCollectParamEscMask ast.[o + 4] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NK_LET_TUP ->
+            let nStart = ast.[o + 1]
+            let arity = ast.[o + 2]
+            if pCnt > 0 then
+                let mutable ti = 0
+                while ti < arity && outMask.[0] <> -1 do
+                    let bt = ex.[nStart + ti]
+                    if bt >= 0 then
+                        let vh = hashSlice src (tokStart tok bt) (tokLen tok bt) 7
+                        if vh <> 0 then
+                            let s = Simd.findEq4 pHashes 0 pCnt vh
+                            if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
+                    ti <- ti + 1
             phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
         | NK_ASSIGN_VAR ->
             let vt = ast.[o + 1]
@@ -498,23 +546,38 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSa
                 i <- i + 1
         | NK_LAMBDA ->
             let lfi = ast.[o + 5]
-            if lfi >= 0 && pCnt > 0 then
+            if lfi >= 0 then
                 let lid = sym.[SYM_FN_BASE + lfi * 8 + 7]
                 if lid >= 0 && lid < SYM_LAM_META_CAP then
-                    let lmo = SYM_LAM_META_BASE + lid * 4
-                    let cStart = sym.[lmo]
-                    let cCnt = sym.[lmo + 1]
-                    let mutable ci = 0
-                    while ci < cCnt do
-                        let co = SYM_CAP_BASE + (cStart + ci) * 4
-                        let ch = hashSlice src sym.[co] sym.[co + 1] 7
-                        if ch <> 0 then
-                            let s = Simd.findEq4 pHashes 0 pCnt ch
-                            if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
-                        ci <- ci + 1
+                    if pCnt > 0 then
+                        let lmo = SYM_LAM_META_BASE + lid * 4
+                        let cStart = sym.[lmo]
+                        let cCnt = sym.[lmo + 1]
+                        let mutable ci = 0
+                        while ci < cCnt do
+                            let co = SYM_CAP_BASE + (cStart + ci) * 4
+                            let ch = hashSlice src sym.[co] sym.[co + 1] 7
+                            if ch <> 0 then
+                                let s = Simd.findEq4 pHashes 0 pCnt ch
+                                if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
+                            ci <- ci + 1
+                else
+                    outMask.[0] <- -1
+            else
+                outMask.[0] <- -1
             phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_CHECK | NK_INVARIANT | NK_DECREASES -> ()
-        | _ -> ()
+        | NK_CHECK ->
+            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NK_INT | NK_BOOL | NK_UNIT | NK_STR | NK_FLOAT | NK_QNAME | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_INVARIANT | NK_DECREASES | NK_FORALL | NK_PROVE_LET -> ()
+        | _ -> outMask.[0] <- -1
+
+// Proof-first escape soundness invariant: unknown AST nodes fail closed (`esc = 1`) and `NK_CHECK` is runtime-scanned.
+prove phg_escape_fail_closed_sound (isKnownLeaf: int) (isRuntimeCheck: int) =
+    require (0 <= isKnownLeaf && isKnownLeaf <= 1 && 0 <= isRuntimeCheck && isRuntimeCheck <= 1)
+    require (not (isKnownLeaf = 1 && isRuntimeCheck = 1))
+    let mustScanOrFailClosed = if isKnownLeaf = 1 then 0 else 1
+    ensure ((isRuntimeCheck = 1 && mustScanOrFailClosed = 1) || (isKnownLeaf = 1 && mustScanOrFailClosed = 0) || (isKnownLeaf = 0 && mustScanOrFailClosed = 1))
 
 /// Promote strictly local, non-escaping, non-loop constant-size `TY_INT_ARR` scratch buffers (`1 <= K <= 32`) to `PLC_STACK`.
 let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (phgNodes: int array) (depth: int) : unit =
@@ -546,7 +609,7 @@ let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: i
                     else 0
                 if kVal >= 1 && kVal <= 32 then
                     let vh = hashSlice src (tokStart tok vTok) (tokLen tok vTok) 7
-                    if not (phgArrVarEscapes fnBody nid vh false fnEscMask fnCnt src tok ast ex sym 0) then
+                    if vh <> 0 && not (phgArrVarEscapes fnBody nid vh false fnEscMask fnCnt src tok ast ex sym 0) then
                         let lno = (nid + 1) * PN_STRIDE
                         if lno + PN_PLC < phgNodes.Length then
                             phgNodes.[lno + PN_ESC] <- ESC_LOCAL

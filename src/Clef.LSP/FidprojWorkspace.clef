@@ -7,6 +7,8 @@ open ClefCompiler.PhgStore
 open ClefCompiler.PhgBuilder
 open ClefCompiler.ContractChecker
 open ClefCompiler.Platform
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Toml
 
 // =========================================================================
 // Pure-Clef LSP Workspace & Multi-Library `.fidproj` Project Graph
@@ -534,59 +536,52 @@ let lspParseFidprojManifest (fidprojPath: string) (depPathsOut: string array) (d
     else
         let projLen = pSt.[ST_SRC_LEN]
         stripBomAndShebang proj projLen
-        let mutable pkgName = ""
-        let mutable curSec = -1
-        let mutable inSources = false
-        let mutable i = 0
-        while i < projLen do
-            let ls = i
-            while i < projLen && proj.[i] <> 10 do i <- i + 1
-            let mutable le = i
-            if le > ls && proj.[le - 1] = 13 then le <- le - 1
-            if i < projLen then i <- i + 1
-            let sec = lspParseLineSection proj ls le
-            if sec >= 0 then
-                curSec <- sec
-                inSources <- false
-            elif curSec = 0 && pkgName.Length = 0 then
-                let nm = lspExtractQuotedAfterKey proj ls le "name"
-                if nm.Length > 0 then pkgName <- nm
-            elif curSec = 2 then
-                let depRel = lspExtractQuotedAfterKey proj ls le "path"
-                if depRel.Length > 0 && depCntRef.[0] < depPathsOut.Length then
-                    let resolved = lspResolveDepTarget projDir depRel
-                    if strEndsWith resolved ".fidproj" then
-                        depPathsOut.[depCntRef.[0]] <- resolved
-                        depCntRef.[0] <- depCntRef.[0] + 1
-            elif curSec = 1 then
-                let mutable j = ls
-                let mutable stop = false
-                while j < le && not stop do
-                    if proj.[j] = 35 then stop <- true
-                    elif not inSources then
-                        if j + 7 <= le && bytesEqLit proj j 7 "sources" then
-                            let mutable k = j + 7
-                            while k < le && proj.[k] <> 91 do k <- k + 1
-                            if k < le && proj.[k] = 91 then
-                                inSources <- true
-                                j <- k + 1
-                            else j <- k
-                        else j <- j + 1
-                    else
-                        if proj.[j] = 93 then
-                            inSources <- false
-                            j <- j + 1
-                        elif proj.[j] = 34 then
-                            let qs = j + 1
-                            let mutable qe = qs
-                            while qe < le && proj.[qe] <> 34 do qe <- qe + 1
-                            let rel = sliceStr proj qs (qe - qs)
-                            if (strEndsWith rel ".clef" || strEndsWith rel ".clefi" || strEndsWith rel ".fs") && srcCntRef.[0] < srcPathsOut.Length then
-                                srcPathsOut.[srcCntRef.[0]] <- lspJoinPath projDir rel
-                                srcCntRef.[0] <- srcCntRef.[0] + 1
-                            j <- if qe < le then qe + 1 else le
-                        else j <- j + 1
-        if pkgName.Length > 0 then pkgName else fallbackName
+        let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+        let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
+        let tPool : int array = Array.zeroCreate tPoolCap
+        let tMeta : int array = Array.zeroCreate 8
+        let err = tomlParseFidprojBytes proj projLen tNodes tPool tMeta
+        if err <> FD_OK then
+            fallbackName
+        else
+            let rootId = tMeta.[4]
+            let nmNode = tomlTryGetPath tNodes tPool rootId "package.name"
+            let pkgName = if nmNode >= 0 then tomlAsString tNodes tPool nmNode else ""
+            let depsNode = tomlTryGetPath tNodes tPool rootId "dependencies"
+            if depsNode >= 0 then
+                let mutable depChild = tomlFirstChild tNodes depsNode
+                let mutable depGuard = 0
+                while depChild >= 0 && depGuard < 1024 do
+                    let dk = tomlKind tNodes depChild
+                    let depRel =
+                        if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
+                            let pNode = tomlTryGetPath tNodes tPool depChild "path"
+                            if pNode >= 0 then tomlAsString tNodes tPool pNode else ""
+                        elif dk = TOML_STRING then
+                            tomlAsString tNodes tPool depChild
+                        else ""
+                    if depRel.Length > 0 && depCntRef.[0] < depPathsOut.Length then
+                        let resolved = lspResolveDepTarget projDir depRel
+                        if strEndsWith resolved ".fidproj" then
+                            depPathsOut.[depCntRef.[0]] <- resolved
+                            depCntRef.[0] <- depCntRef.[0] + 1
+                    depChild <- tomlNextSibling tNodes depChild
+                    depGuard <- depGuard + 1
+            let mutable srcNode = tomlTryGetPath tNodes tPool rootId "build.sources"
+            if srcNode < 0 then
+                srcNode <- tomlTryGetPath tNodes tPool rootId "sources"
+            if srcNode >= 0 && tomlKind tNodes srcNode = TOML_ARRAY then
+                let mutable sChild = tomlFirstChild tNodes srcNode
+                let mutable sGuard = 0
+                while sChild >= 0 && sGuard < 4096 do
+                    if tomlKind tNodes sChild = TOML_STRING then
+                        let rel = tomlAsString tNodes tPool sChild
+                        if (strEndsWith rel ".clef" || strEndsWith rel ".fs") && srcCntRef.[0] < srcPathsOut.Length then
+                            srcPathsOut.[srcCntRef.[0]] <- lspJoinPath projDir rel
+                            srcCntRef.[0] <- srcCntRef.[0] + 1
+                    sChild <- tomlNextSibling tNodes sChild
+                    sGuard <- sGuard + 1
+            if pkgName.Length > 0 then pkgName else fallbackName
 
 let rec lspCollectDagSources (projPathRaw: string) (visPaths: string array) (visState: int array) (allFiles: string array) (meta: int array) : unit =
     // meta.[0] = visCnt, meta.[1] = fileCnt

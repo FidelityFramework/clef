@@ -1,0 +1,59 @@
+module CE_25_AdversarialLibraryStress
+
+[<CeBuilder>]
+module CoreResultCe =
+    let Bind (m: Result<'A, 'E>) (f: 'A -> Result<'B, 'E>) : Result<'B, 'E> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: 'A) : Result<'A, 'E> = Ok x
+    let ReturnFrom (m: Result<'A, 'E>) : Result<'A, 'E> = m
+    let Zero () : Result<int, string> = Ok 0
+    let Combine (a: Result<int, string>) (b: unit -> Result<int, string>) : Result<int, string> =
+        match a with
+        | Ok _ -> b ()
+        | Error e -> Error e
+    [<CeOp("Source")>]
+    let sourceOpt (o: Option<'A>) : Result<'A, string> =
+        match o with
+        | Some v -> Ok v
+        | None -> Error "none"
+
+let mkPair (x: int) : Result<int * string, string> = Ok (x, "clef")
+let mkOpt (n: int) : Option<int> = if n > 0 then Some (n * 3) else None
+
+// 1. Variable names `m` and `v` deliberately collide with `CoreResultCe.Bind`'s own param `m` and pattern var `v`!
+// 2. Tuple destructuring `let! (v, s) = mkPair ...` + wildcard `let! (k, _) = mkPair ...`!
+// 3. Control flow (`if/elif/else` + 1-armed `if` + `do!` + `match`) inside polymorphic builder + `Source` lifting!
+let stressCombo (flag: int) : Result<int, string> =
+    CoreResultCe {
+        let! (v, s) = mkPair 10
+        let! (k, _) = mkPair 4
+        let! m = mkOpt flag
+        if flag = 1 then
+            return v + s.Length + k + m
+        elif flag = 2 then
+            if v > 5 then
+                do! Ok 0
+            match k with
+            | 4 ->
+                let! m2 = mkOpt 5
+                return v + m + m2
+            | _ -> return 0
+        else
+            let! _ = (None : Option<int>)
+            return 999
+    }
+
+let showRes (r: Result<int, string>) : string =
+    match r with
+    | Ok n -> Format.int n
+    | Error e -> e
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    // flag=1: v=10, s="clef"(4), k=4, m=3 -> 21
+    // flag=2: v=10, m=6, m2=15 -> 31
+    // flag=3: None -> "none"
+    Console.writeln ("ADV=" + showRes (stressCombo 1) + "," + showRes (stressCombo 2) + "," + showRes (stressCombo 3))
+    0

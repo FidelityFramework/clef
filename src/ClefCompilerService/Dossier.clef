@@ -1,0 +1,348 @@
+module ClefCompiler.Dossier
+
+open ClefCompiler.PhgIrContract
+open ClefCompiler.Core
+open ClefCompiler.PhgStore
+open ClefCompiler.ContractChecker
+open ClefCompiler.Diagnostics
+open Fidelity.Data.SpanScanner
+
+// =========================================================================
+// SubstantiationDossier ("clef.dossier.v1") Emitter
+// Spec: `spec/erasable-contracts.md` §6, `spec/program-hypergraph.md` §5.1
+//   - Summarizes guarantees, falsified items, dynamic checks, open assumptions
+//     (including conditional bounds mode-shift `restsOn` & extern FFI),
+//     and fail-closed `admissionVerdict`.
+// =========================================================================
+
+let [<Literal>] DOSSIER_VERDICT_ADMITTED = 0
+let [<Literal>] DOSSIER_VERDICT_OPEN = 1
+let [<Literal>] DOSSIER_VERDICT_REJECTED = 2
+
+let dossierAdmissionCode (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: int) (ctUnsettled: int) (obPending: int) (externCnt: int) : int =
+    if errCnt <> 0 || obViol <> 0 || satCnt <> 0 || ctRefuted <> 0 || ctUnsettled <> 0 then
+        DOSSIER_VERDICT_REJECTED
+    elif obPending > 0 || externCnt > 0 then
+        DOSSIER_VERDICT_OPEN
+    else
+        DOSSIER_VERDICT_ADMITTED
+
+// Fail-closed admission soundness proof (zero runtime MLIR ops).
+prove dossier_verdict_fail_closed (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: int) (ctUnsettled: int) (obPending: int) (externCnt: int) =
+    require (errCnt >= 0 && obViol >= 0 && satCnt >= 0 && ctRefuted >= 0 && ctUnsettled >= 0 && obPending >= 0 && externCnt >= 0)
+    let v =
+        if errCnt > 0 || obViol > 0 || satCnt > 0 || ctRefuted > 0 || ctUnsettled > 0 then DOSSIER_VERDICT_REJECTED
+        elif obPending > 0 || externCnt > 0 then DOSSIER_VERDICT_OPEN
+        else DOSSIER_VERDICT_ADMITTED
+    ensure ((v = DOSSIER_VERDICT_ADMITTED || v = DOSSIER_VERDICT_OPEN || v = DOSSIER_VERDICT_REJECTED) &&
+            (errCnt = 0 || v = DOSSIER_VERDICT_REJECTED) &&
+            (obViol = 0 || v = DOSSIER_VERDICT_REJECTED) &&
+            (satCnt = 0 || v = DOSSIER_VERDICT_REJECTED) &&
+            (ctRefuted = 0 || v = DOSSIER_VERDICT_REJECTED) &&
+            (ctUnsettled = 0 || v = DOSSIER_VERDICT_REJECTED))
+
+let dossierEmitJsonEscSlice (dst: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
+    require (pos.Length >= 1)
+    let mutable i = 0
+    while i < len && off >= 0 && off + i < src.Length && pos.[0] + 6 < dst.Length do
+        let b = src.[off + i] &&& 255
+        if b = 34 then fdEmitStr dst pos "\\\""
+        elif b = 92 then fdEmitStr dst pos "\\\\"
+        elif b = 10 then fdEmitStr dst pos "\\n"
+        elif b = 13 then fdEmitStr dst pos "\\r"
+        elif b = 9 then fdEmitStr dst pos "\\t"
+        elif b >= 32 && b < 127 then fdEmitByte dst pos b
+        else fdEmitByte dst pos 32
+        i <- i + 1
+
+let dossierEmitJsonEscStr (dst: int array) (pos: int array) (s: string) : unit =
+    require (pos.Length >= 1)
+    let b = String.toBytes s
+    dossierEmitJsonEscSlice dst pos b 0 b.Length
+
+let dossierEmitFnName (dst: int array) (pos: int array) (fi: int) (src: int array) (sym: int array) (st: int array) : unit =
+    require (pos.Length >= 1)
+    if fi >= 0 && fi < st.[ST_FN_CNT] then
+        let fo = SYM_FN_BASE + fi * 8
+        let no = sym.[fo]
+        let nl = sym.[fo + 1]
+        if no >= 0 && nl > 0 && no + nl <= src.Length then
+            dossierEmitJsonEscSlice dst pos src no nl
+        else
+            fdEmitStr dst pos "<anon>"
+    else
+        fdEmitStr dst pos "<module>"
+
+let dossierFindFnByDecl (dn: int) (sym: int array) (st: int array) : int =
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable i = 0
+    let mutable found = -1
+    while i < fnCnt && found < 0 do
+        if sym.[SYM_FN_BASE + i * 8 + 2] = dn then found <- i
+        i <- i + 1
+    found
+
+let dossierContractKindStr (k: int) : string =
+    if k = CT_REQUIRE then "require"
+    elif k = CT_ENSURE then "ensure"
+    elif k = CT_PROVE then "prove"
+    elif k = CT_CHECK then "check"
+    elif k = CT_INVARIANT then "invariant"
+    elif k = CT_DECREASES then "decreases"
+    elif k = CT_THEOREM_DECL then "theorem"
+    elif k = CT_FORALL_QUANT then "forall"
+    elif k = CT_RELATIONAL_EQ then "relational_eq"
+    elif k = CT_TRACE_PROP then "trace"
+    elif k = CT_DIST_BOUND then "distribution"
+    else "contract"
+
+let dossierEmitParamName (dst: int array) (pos: int array) (fi: int) (pIdx: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) : unit =
+    require (pos.Length >= 1)
+    let fo = SYM_FN_BASE + fi * 8
+    let pStart = sym.[fo + 3]
+    let pCnt = sym.[fo + 4]
+    if pIdx >= 0 && pIdx < pCnt && pStart + pIdx < ex.Length then
+        let pn = ex.[pStart + pIdx]
+        if pn >= 0 && pn * 8 + 1 < ast.Length then
+            let pt = ast.[pn * 8 + 1]
+            if pt >= 0 then
+                dossierEmitJsonEscSlice dst pos src (tokStart tok pt) (tokLen tok pt)
+            else fdEmitStr dst pos "arg"
+        else fdEmitStr dst pos "arg"
+    else fdEmitStr dst pos "arg"
+
+let dossierEmitCondPremise (dst: int array) (pos: int array) (fi: int) (pOff: int) (ccPool: int array) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) : unit =
+    require (pos.Length >= 1 && pOff >= 0 && pOff + 4 < ccPool.Length)
+    let pk = ccPool.[pOff]
+    let arrP = ccPool.[pOff + 1]
+    let pA = ccPool.[pOff + 2]
+    let pB = ccPool.[pOff + 3]
+    let cOff = ccPool.[pOff + 4]
+    if pk = CP_GE_ZERO then
+        if cOff = 0 then
+            fdEmitStr dst pos "0 <= "
+            dossierEmitParamName dst pos fi pA src tok ast ex sym
+        elif cOff > 0 then
+            dossierEmitParamName dst pos fi pA src tok ast ex sym
+            fdEmitStr dst pos " + "
+            fdEmitInt dst pos cOff
+            fdEmitStr dst pos " >= 0"
+        else
+            dossierEmitParamName dst pos fi pA src tok ast ex sym
+            fdEmitStr dst pos " >= "
+            fdEmitInt dst pos (0 - cOff)
+    elif pk = CP_SUM_LE_LEN then
+        dossierEmitParamName dst pos fi pA src tok ast ex sym
+        fdEmitStr dst pos " + "
+        dossierEmitParamName dst pos fi pB src tok ast ex sym
+        if cOff > 0 then
+            fdEmitStr dst pos " + "
+            fdEmitInt dst pos cOff
+        elif cOff < 0 then
+            fdEmitStr dst pos " - "
+            fdEmitInt dst pos (0 - cOff)
+        fdEmitStr dst pos " <= "
+        dossierEmitParamName dst pos fi arrP src tok ast ex sym
+        fdEmitStr dst pos ".Length"
+    elif pk = CP_LT_LEN || pk = CP_LE_LEN then
+        dossierEmitParamName dst pos fi pA src tok ast ex sym
+        if cOff > 0 then
+            fdEmitStr dst pos " + "
+            fdEmitInt dst pos cOff
+        elif cOff < 0 then
+            fdEmitStr dst pos " - "
+            fdEmitInt dst pos (0 - cOff)
+        fdEmitStr dst pos (if pk = CP_LT_LEN then " < " else " <= ")
+        dossierEmitParamName dst pos fi arrP src tok ast ex sym
+        fdEmitStr dst pos ".Length"
+    else
+        fdEmitStr dst pos "bounds_premise"
+
+/// Emit a complete `"clef.dossier.v1"` SubstantiationDossier JSON document into `outBuf`. Returns byte length written.
+let dossierEmitJson
+    (pkgName: string) (pkgVersion: string)
+    (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array)
+    (phgHdr: int array) (phgObs: int array) (phgCts: int array) (ccPool: int array) (stats: int array)
+    (ifaceDigest: int) (outBuf: int array) : int =
+    require (phgHdr.Length >= 32 && stats.Length >= 28 && ccPool.Length >= CC_POOL_LEN && outBuf.Length >= 4096)
+    let pos : int array = Array.zeroCreate 1
+    pos.[0] <- 0
+    // stats layout (Diagnostics.clef):
+    //   [4]=ctTotal, [5]=ctProved, [6]=ctRefuted, [7]=ctUnsettled,
+    //   [8]=fnCount, [10]=jsExtern, [11]=cExtern, [12]=T2, [13]=T3, [14]=T4, [15]=ctDynamic
+    let externCnt = stats.[10] + stats.[11]
+    let vCode = dossierAdmissionCode st.[ST_ERR_CNT] phgHdr.[PHG_OB_VIOLATED] phgHdr.[PHG_SAT_CNT] stats.[6] stats.[7] phgHdr.[PHG_OB_PENDING] externCnt
+    let verdictStr =
+        if vCode = DOSSIER_VERDICT_ADMITTED then "admitted"
+        elif vCode = DOSSIER_VERDICT_OPEN then "admitted_with_open_assumptions"
+        else "rejected"
+
+    fdEmitStr outBuf pos "{\"schema\":\"clef.dossier.v1\",\"package\":{\"name\":\""
+    dossierEmitJsonEscStr outBuf pos pkgName
+    fdEmitStr outBuf pos "\",\"version\":\""
+    dossierEmitJsonEscStr outBuf pos pkgVersion
+    fdEmitStr outBuf pos "\",\"callableInterfaceDigest\":\""
+    fdEmitStr outBuf pos (phgHex64 ifaceDigest)
+    fdEmitStr outBuf pos "\",\"fnCount\":"
+    fdEmitInt outBuf pos stats.[8]
+    fdEmitStr outBuf pos ",\"saturationCount\":"
+    fdEmitInt outBuf pos phgHdr.[PHG_SAT_CNT]
+    fdEmitStr outBuf pos "},\"summary\":{\"obligationsTotal\":"
+    fdEmitInt outBuf pos phgHdr.[PHG_OB_CNT]
+    fdEmitStr outBuf pos ",\"obligationsStatic\":"
+    fdEmitInt outBuf pos phgHdr.[PHG_OB_STATIC]
+    fdEmitStr outBuf pos ",\"obligationsSolver\":"
+    fdEmitInt outBuf pos phgHdr.[PHG_OB_SOLVER]
+    fdEmitStr outBuf pos ",\"obligationsPending\":"
+    fdEmitInt outBuf pos phgHdr.[PHG_OB_PENDING]
+    fdEmitStr outBuf pos ",\"obligationsViolated\":"
+    fdEmitInt outBuf pos phgHdr.[PHG_OB_VIOLATED]
+    fdEmitStr outBuf pos ",\"contractsTotal\":"
+    fdEmitInt outBuf pos stats.[4]
+    fdEmitStr outBuf pos ",\"contractsProved\":"
+    fdEmitInt outBuf pos stats.[5]
+    fdEmitStr outBuf pos ",\"contractsT2\":"
+    fdEmitInt outBuf pos stats.[12]
+    fdEmitStr outBuf pos ",\"contractsT3\":"
+    fdEmitInt outBuf pos stats.[13]
+    fdEmitStr outBuf pos ",\"contractsT4\":"
+    fdEmitInt outBuf pos stats.[14]
+    fdEmitStr outBuf pos ",\"contractsRefuted\":"
+    fdEmitInt outBuf pos stats.[6]
+    fdEmitStr outBuf pos ",\"contractsUnsettled\":"
+    fdEmitInt outBuf pos stats.[7]
+    fdEmitStr outBuf pos ",\"contractsDynamic\":"
+    fdEmitInt outBuf pos stats.[15]
+    fdEmitStr outBuf pos ",\"externAssumptions\":"
+    fdEmitInt outBuf pos externCnt
+    fdEmitStr outBuf pos "},\"guarantees\":["
+
+    // Guarantees (proved contracts, capped at 512 entries to bound JSON output)
+    let ctCnt = phgHdr.[PHG_CT_CNT]
+    let mutable gEm = 0
+    let mutable ci = 0
+    while ci < ctCnt && gEm < 512 && pos.[0] + 256 < outBuf.Length do
+        let co = ci * CT_STRIDE
+        if co + 4 < phgCts.Length then
+            let packed = phgCts.[co + 4]
+            let ck = packed &&& 255
+            let ds = (packed >>> 8) &&& 255
+            if ds = CT_DS_PROVED || ds = CT_DS_KERNEL || ds = CT_DS_PRODUCT then
+                if gEm > 0 then fdEmitByte outBuf pos 44
+                let ownerDn = phgCts.[co] - 1
+                let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
+                let tierStr = if ds = CT_DS_PRODUCT then "T4" elif ds = CT_DS_KERNEL then "T3" else "T2"
+                fdEmitStr outBuf pos "{\"function\":\""
+                dossierEmitFnName outBuf pos ownerFi src sym st
+                fdEmitStr outBuf pos "\",\"kind\":\""
+                fdEmitStr outBuf pos (dossierContractKindStr ck)
+                fdEmitStr outBuf pos "\",\"tier\":\""
+                fdEmitStr outBuf pos tierStr
+                fdEmitStr outBuf pos "\",\"status\":\"proved\"}"
+                gEm <- gEm + 1
+        ci <- ci + 1
+
+    fdEmitStr outBuf pos "],\"falsified\":["
+    let mutable fEm = 0
+    let obCnt = phgHdr.[PHG_OB_CNT]
+    let mutable oi = 0
+    while oi < obCnt && fEm < 128 && pos.[0] + 256 < outBuf.Length do
+        let oo = oi * 6
+        if oo + 2 < phgObs.Length && phgObs.[oo + 2] = OB_ST_VIOLATED then
+            if fEm > 0 then fdEmitByte outBuf pos 44
+            fdEmitStr outBuf pos "{\"kind\":\"obligation\",\"obligationKind\":"
+            fdEmitInt outBuf pos phgObs.[oo + 1]
+            fdEmitStr outBuf pos ",\"site\":"
+            fdEmitInt outBuf pos phgObs.[oo]
+            fdEmitStr outBuf pos ",\"status\":\"violated\"}"
+            fEm <- fEm + 1
+        oi <- oi + 1
+    ci <- 0
+    while ci < ctCnt && fEm < 128 && pos.[0] + 256 < outBuf.Length do
+        let co = ci * CT_STRIDE
+        if co + 4 < phgCts.Length then
+            let packed = phgCts.[co + 4]
+            let ck = packed &&& 255
+            let ds = (packed >>> 8) &&& 255
+            if ds = CT_DS_REFUTED || ds = CT_DS_UNSETTLED then
+                if fEm > 0 then fdEmitByte outBuf pos 44
+                let ownerDn = phgCts.[co] - 1
+                let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
+                fdEmitStr outBuf pos "{\"kind\":\"contract\",\"function\":\""
+                dossierEmitFnName outBuf pos ownerFi src sym st
+                fdEmitStr outBuf pos "\",\"clauseKind\":\""
+                fdEmitStr outBuf pos (dossierContractKindStr ck)
+                fdEmitStr outBuf pos "\",\"status\":\""
+                fdEmitStr outBuf pos (if ds = CT_DS_REFUTED then "refuted" else "unsettled")
+                fdEmitStr outBuf pos "\"}"
+                fEm <- fEm + 1
+        ci <- ci + 1
+
+    fdEmitStr outBuf pos "],\"checks\":["
+    let mutable kEm = 0
+    ci <- 0
+    while ci < ctCnt && kEm < 256 && pos.[0] + 256 < outBuf.Length do
+        let co = ci * CT_STRIDE
+        if co + 4 < phgCts.Length then
+            let packed = phgCts.[co + 4]
+            let ck = packed &&& 255
+            let ds = (packed >>> 8) &&& 255
+            if ds = CT_DS_DYNAMIC then
+                if kEm > 0 then fdEmitByte outBuf pos 44
+                let ownerDn = phgCts.[co] - 1
+                let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
+                fdEmitStr outBuf pos "{\"function\":\""
+                dossierEmitFnName outBuf pos ownerFi src sym st
+                fdEmitStr outBuf pos "\",\"kind\":\""
+                fdEmitStr outBuf pos (dossierContractKindStr ck)
+                fdEmitStr outBuf pos "\",\"status\":\"dynamic\"}"
+                kEm <- kEm + 1
+        ci <- ci + 1
+
+    fdEmitStr outBuf pos "],\"open\":["
+    let mutable oEm = 0
+    let fnCnt = st.[ST_FN_CNT]
+    let fnLim = if fnCnt < COND_FN_CAP then fnCnt else COND_FN_CAP
+    // 1. Conditional bounds open-world / blocked rollups (`restsOn` premises!)
+    let mutable fi = 0
+    while fi < fnLim && oEm < 256 && pos.[0] + 512 < outBuf.Length do
+        let cmo = CC_POOL_COND_FN_META + fi * COND_FN_META_STRIDE
+        let pCntC = ccPool.[cmo]
+        let covCnt = ccPool.[cmo + 1]
+        let ms = ccPool.[cmo + 2]
+        if pCntC > 0 && covCnt > 0 && (ms = MS_OPEN_PENDING || ms = MS_CLOSED_BLOCKED) then
+            if oEm > 0 then fdEmitByte outBuf pos 44
+            fdEmitStr outBuf pos "{\"kind\":\"conditional_bounds\",\"function\":\""
+            dossierEmitFnName outBuf pos fi src sym st
+            fdEmitStr outBuf pos "\",\"coveredSites\":"
+            fdEmitInt outBuf pos covCnt
+            fdEmitStr outBuf pos ",\"restsOn\":["
+            let pBase = CC_POOL_COND_PREMS + fi * (COND_PREM_PER_FN * COND_PREM_STRIDE)
+            let mutable pi = 0
+            while pi < pCntC && pi < COND_PREM_PER_FN do
+                if pi > 0 then fdEmitByte outBuf pos 44
+                fdEmitByte outBuf pos 34
+                dossierEmitCondPremise outBuf pos fi (pBase + pi * COND_PREM_STRIDE) ccPool src tok ast ex sym
+                fdEmitByte outBuf pos 34
+                pi <- pi + 1
+            fdEmitStr outBuf pos "]}"
+            oEm <- oEm + 1
+        fi <- fi + 1
+    // 2. Extern FFI assumptions (`FN_FLAG_EXTERN` / `FN_FLAG_JSEXTERN`)
+    fi <- 0
+    while fi < fnCnt && oEm < 384 && pos.[0] + 256 < outBuf.Length do
+        let flags = sym.[SYM_FN_BASE + fi * 8 + 6]
+        if (flags &&& 1) <> 0 || ((flags >>> 3) &&& 1) <> 0 then
+            if oEm > 0 then fdEmitByte outBuf pos 44
+            fdEmitStr outBuf pos "{\"kind\":\"extern_ffi\",\"function\":\""
+            dossierEmitFnName outBuf pos fi src sym st
+            fdEmitStr outBuf pos "\",\"abi\":\""
+            fdEmitStr outBuf pos (if (flags &&& 1) <> 0 then "c_extern" else "js_extern")
+            fdEmitStr outBuf pos "\",\"restsOn\":[\"foreign_abi_contract\"]}"
+            oEm <- oEm + 1
+        fi <- fi + 1
+
+    fdEmitStr outBuf pos "],\"admissionVerdict\":\""
+    fdEmitStr outBuf pos verdictStr
+    fdEmitStr outBuf pos "\"}\n"
+    pos.[0]

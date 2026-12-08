@@ -1,0 +1,10 @@
+module Interp04NegUnsupportedRecord
+
+type Point = { X: int; Y: int }
+
+[<EntryPoint>]
+let main () : int =
+    let p = { X = 1; Y = 2 }
+    let s = $"point={p}"
+    Console.writeln s
+    0

@@ -4,6 +4,7 @@ open ClefCompiler.PhgStore
 open ClefCompiler.Core
 open ClefCompiler.Lexer
 open ClefCompiler.Parser
+open ClefCompiler.CeElaborator
 
 // =========================================================================
 // 6. Phase 3: Literal Decoding, Symbol Tables & Type Checking
@@ -16,22 +17,7 @@ let clearSymHashTables (sym: int array) : unit =
             sym.[i] <- 0
             i <- i + 1
 
-let internStringTok (src: int array) (tok: int array) (sym: int array) (strBuf: int array) (st: int array) (ti: int) : int =
-    let s = tokStart tok ti
-    let l = tokLen tok ti
-    let rawOff = st.[ST_STR_BYTES]
-    let mutable outLen = 0
-    let mutable i = s + 1
-    let stop = s + l - 1
-    while i < stop do
-        if src.[i] = 92 && i + 1 < stop then
-            strBuf.[rawOff + outLen] <- (decodeEscape src.[i + 1]) &&& 255
-            outLen <- outLen + 1
-            i <- i + 2
-        else
-            strBuf.[rawOff + outLen] <- src.[i]
-            outLen <- outLen + 1
-            i <- i + 1
+let internStrBufSlice (sym: int array) (strBuf: int array) (st: int array) (rawOff: int) (outLen: int) : int =
     let mutable slot = (hashSlice strBuf rawOff outLen 17) &&& SYM_HASH_STR_MASK
     let mutable found = -1
     let mutable emptySlot = -1
@@ -61,6 +47,66 @@ let internStringTok (src: int array) (tok: int array) (sym: int array) (strBuf: 
             sym.[SYM_HASH_STR_BASE + emptySlot] <- cnt + 1
             sym.[SYM_HASH_DIRTY] <- 1
         cnt
+
+let internConstStrLit (lit: string) (sym: int array) (strBuf: int array) (st: int array) : int =
+    let rawOff = st.[ST_STR_BYTES]
+    let len = lit.Length
+    let mutable i = 0
+    while i < len do
+        strBuf.[rawOff + i] <- (int lit.[i]) &&& 255
+        i <- i + 1
+    internStrBufSlice sym strBuf st rawOff len
+
+/// Decode an interpolated string literal chunk (`TK_INTERP_FULL`/`START`/`MID`/`END`) into `strBuf` and intern it.
+/// Handles `{{` -> `{`, `}}` -> `}`, and standard `\` escapes when `not isTriple` (`$"""..."""` is verbatim).
+let internInterpLitTok (src: int array) (tok: int array) (sym: int array) (strBuf: int array) (st: int array) (ti: int) (isTriple: bool) : int * int =
+    let tk = tokKind tok ti
+    let s = tokStart tok ti
+    let l = tokLen tok ti
+    let startSkip = if tk = TK_INTERP_FULL || tk = TK_INTERP_START then (if isTriple then 4 else 2) else 1
+    let endSkip = if tk = TK_INTERP_FULL || tk = TK_INTERP_END then (if isTriple then 3 else 1) else 1
+    let rawOff = st.[ST_STR_BYTES]
+    let mutable outLen = 0
+    let mutable i = s + startSkip
+    let stop = s + l - endSkip
+    while i < stop do
+        let ch = src.[i]
+        if ch = 123 && i + 1 < stop && src.[i + 1] = 123 then
+            strBuf.[rawOff + outLen] <- 123
+            outLen <- outLen + 1
+            i <- i + 2
+        elif ch = 125 && i + 1 < stop && src.[i + 1] = 125 then
+            strBuf.[rawOff + outLen] <- 125
+            outLen <- outLen + 1
+            i <- i + 2
+        elif not isTriple && ch = 92 && i + 1 < stop then
+            strBuf.[rawOff + outLen] <- (decodeEscape src.[i + 1]) &&& 255
+            outLen <- outLen + 1
+            i <- i + 2
+        else
+            strBuf.[rawOff + outLen] <- ch
+            outLen <- outLen + 1
+            i <- i + 1
+    let sid = internStrBufSlice sym strBuf st rawOff outLen
+    (sid, outLen)
+
+let internStringTok (src: int array) (tok: int array) (sym: int array) (strBuf: int array) (st: int array) (ti: int) : int =
+    let s = tokStart tok ti
+    let l = tokLen tok ti
+    let rawOff = st.[ST_STR_BYTES]
+    let mutable outLen = 0
+    let mutable i = s + 1
+    let stop = s + l - 1
+    while i < stop do
+        if src.[i] = 92 && i + 1 < stop then
+            strBuf.[rawOff + outLen] <- (decodeEscape src.[i + 1]) &&& 255
+            outLen <- outLen + 1
+            i <- i + 2
+        else
+            strBuf.[rawOff + outLen] <- src.[i]
+            outLen <- outLen + 1
+            i <- i + 1
+    internStrBufSlice sym strBuf st rawOff outLen
 
 let reportOblDiag (msg: string) (st: int array) : unit =
     if st.[ST_SILENT_DIAGS] <> 1 then
@@ -102,6 +148,8 @@ let rec tcAstTok (ast: int array) (aid: int) (depth: int) : int =
             ast.[o + 1]
         | NK_FIELD | NK_ASSIGN_FIELD ->
             ast.[o + 2]
+        | NK_INTERP_STR ->
+            ast.[o + 3]
         | NK_INDEX | NK_ASSIGN_IDX | NK_CALL | NK_LENGTH ->
             tcAstTok ast ast.[o + 1] (depth + 1)
         | NK_BINOP | NK_UNARY ->
@@ -216,14 +264,51 @@ let findRecByName (src: int array) (sym: int array) (st: int array) (ns: int) (n
                 probes <- probes + 1
     found
 
+let isMonoRecId (sym: int array) (recId: int) : bool =
+    let mCnt = sym.[SYM_MONO_TYPE_CNT]
+    let mutable mi = 0
+    let mutable hit = false
+    while mi < mCnt && not hit do
+        let mo = SYM_MONO_TYPE_META_BASE + mi * 6
+        if (sym.[mo] >>> 16) = 0 && sym.[mo + 5] = recId then
+            hit <- true
+        mi <- mi + 1
+    hit
+
 let findRecByField (src: int array) (sym: int array) (st: int array) (ns: int) (nl: int) : int =
     let cnt = st.[ST_REC_CNT]
     let mutable i = 0
     let mutable found = -1
     while i < cnt && found < 0 do
-        if findRecField src sym i ns nl >= 0 then found <- i
+        if not (isMonoRecId sym i) && findRecField src sym i ns nl >= 0 then found <- i
         i <- i + 1
     found
+
+/// Resolve a non-generic record type matching ALL provided literal fields `ex.[fStart + 2*k]`, preferring an exact field-count match.
+let findRecByAllFields (src: int array) (tok: int array) (ex: int array) (sym: int array) (st: int array) (fStart: int) (fCnt: int) : int =
+    let cnt = st.[ST_REC_CNT]
+    let mutable exact = -1
+    let mutable partial = -1
+    let mutable i = 0
+    while i < cnt && exact < 0 do
+        if not (isMonoRecId sym i) then
+            let mutable allMatch = fCnt > 0
+            let mutable fi = 0
+            while fi < fCnt && allMatch do
+                let fTok = ex.[fStart + fi * 2]
+                if findRecField src sym i (tokStart tok fTok) (tokLen tok fTok) < 0 then
+                    allMatch <- false
+                fi <- fi + 1
+            if allMatch then
+                if sym.[SYM_REC_BASE + i * 6 + 3] = fCnt then exact <- i
+                elif partial < 0 then partial <- i
+        i <- i + 1
+    if exact >= 0 then exact
+    elif partial >= 0 then partial
+    elif fCnt > 0 then
+        let firstFTok = ex.[fStart]
+        findRecByField src sym st (tokStart tok firstFTok) (tokLen tok firstFTok)
+    else -1
 
 let insertDuHash (src: int array) (sym: int array) (di: int) (ns: int) (nl: int) : unit =
     let mutable slot = (hashSlice src ns nl 7) &&& SYM_HASH_DU_MASK
@@ -954,7 +1039,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 let ot = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 let et = resolveTypeNodeRec 0 ex.[aStart + 1] 0 0 0 0 src tok ast ex sym st
                 internResType sym st ot et
-            elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac") && aCnt >= 1 then
+            elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac" || tokEqLit src tok nt "Promise") && aCnt >= 1 then
                 resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
             elif tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
                 // Active type substitution `'T -> concreteTy` takes priority during monomorphization!
@@ -1155,6 +1240,43 @@ let findGenericRecTemplateByField (src: int array) (tok: int array) (ast: int ar
                 fi <- fi + 1
         gi <- gi + 1
     found
+
+/// Find a generic record template containing ALL provided literal fields, preferring an exact field-count match.
+let findGenericRecTemplateByAllFields (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (fStart: int) (fCnt: int) : int =
+    let gCnt = sym.[SYM_GTYPE_CNT]
+    let mutable exact = -1
+    let mutable partial = -1
+    let mutable gi = 0
+    while gi < gCnt && exact < 0 do
+        let go = SYM_GTYPE_BASE + gi * 8
+        if sym.[go + 2] = 0 then
+            let dn = sym.[go + 3]
+            let tFStart = ast.[dn * 8 + 2]
+            let tFCnt = ast.[dn * 8 + 3]
+            let mutable allMatch = fCnt > 0
+            let mutable fi = 0
+            while fi < fCnt && allMatch do
+                let fTok = ex.[fStart + fi * 2]
+                let mutable hit = false
+                let mutable ti = 0
+                while ti < tFCnt && not hit do
+                    let tfn = ex.[tFStart + ti]
+                    let tft = ast.[tfn * 8 + 1]
+                    if bytesEq src (tokStart tok tft) (tokLen tok tft) src (tokStart tok fTok) (tokLen tok fTok) then
+                        hit <- true
+                    ti <- ti + 1
+                if not hit then allMatch <- false
+                fi <- fi + 1
+            if allMatch then
+                if tFCnt = fCnt then exact <- gi
+                elif partial < 0 then partial <- gi
+        gi <- gi + 1
+    if exact >= 0 then exact
+    elif partial >= 0 then partial
+    elif fCnt > 0 then
+        let firstFTok = ex.[fStart]
+        findGenericRecTemplateByField src tok ast ex sym (tokStart tok firstFTok) (tokLen tok firstFTok)
+    else -1
 
 let rec evalConstInt (nid: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
     if nid < 0 then
@@ -1510,6 +1632,17 @@ let classifyBuiltinQName (src: int array) (tok: int array) (modT: int) (memT: in
         else -1
     elif tokEqLit src tok modT "Contract" then
         if tokEqLit src tok memT "old" then CK_CONTRACT_OLD
+        else -1
+    elif tokEqLit src tok modT "Promise" then
+        if tokEqLit src tok memT "await" then CK_PROMISE_AWAIT
+        elif tokEqLit src tok memT "awaitResult" then CK_PROMISE_AWAIT_RESULT
+        elif tokEqLit src tok memT "resolve" then CK_PROMISE_RESOLVE
+        else -1
+    elif tokEqLit src tok modT "Js" then
+        if tokEqLit src tok memT "narrowInt" then CK_JS_NARROW_INT
+        elif tokEqLit src tok memT "narrowString" then CK_JS_NARROW_STRING
+        elif tokEqLit src tok memT "narrowBool" then CK_JS_NARROW_BOOL
+        elif tokEqLit src tok memT "nowMs" then CK_JS_NOW_MS
         else -1
     else -1
 
@@ -1935,6 +2068,28 @@ let rec tcMarkEscapeExpr (nid: int) (ast: int array) (ex: int array) (sym: int a
                 ast.[o + 7] <- -2
                 if ty >= TY_FN_BASE && ty < TY_TVAR_BASE then
                     sym.[SYM_FNSIG_BASE + (ty - TY_FN_BASE) * 8 + 2] <- 1
+        | NK_FIELD ->
+            if ast.[o + 4] = 2 then
+                // Module-qualified function value escaping — mark its signature used and flag heap descriptor
+                ast.[o + 7] <- -2
+                if ty >= TY_FN_BASE && ty < TY_TVAR_BASE then
+                    sym.[SYM_FNSIG_BASE + (ty - TY_FN_BASE) * 8 + 2] <- 1
+        | NK_RECORD ->
+            if ast.[o + 1] >= 0 then
+                tcMarkEscapeExpr ast.[o + 1] ast ex sym st (depth + 1)
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let mutable fi = 0
+            while fi < fCnt do
+                tcMarkEscapeExpr ex.[fStart + fi * 2 + 1] ast ex sym st (depth + 1)
+                fi <- fi + 1
+        | NK_TUPLE | NK_ARR_LIT ->
+            let eStart = ast.[o + 1]
+            let eCnt = ast.[o + 2]
+            let mutable ei = 0
+            while ei < eCnt do
+                tcMarkEscapeExpr ex.[eStart + ei] ast ex sym st (depth + 1)
+                ei <- ei + 1
         | NK_BLOCK ->
             let cnt = ast.[o + 2]
             if cnt > 0 then
@@ -2039,7 +2194,10 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
                                 ci <- ci + 1
                         else
                             tcCollectCapturesRec calleeN outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-            elif ck = CK_FN_INDIRECT || ck = CK_USER then
+            elif ck = CK_FN_INDIRECT then
+                if calleeN >= 0 then
+                    tcCollectCapturesRec calleeN outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            elif ck = CK_USER then
                 if calleeN >= 0 && ast.[calleeN * 8] = NK_VAR && ast.[calleeN * 8 + 4] = 2 then
                     tcCollectCapturesRec calleeN outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             let aStart = ast.[o + 2]
@@ -2091,9 +2249,10 @@ let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: i
             tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
             tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
         | NK_RECORD ->
-            tcCollectCapturesRec ast.[o + 3] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
-            let fStart = ast.[o + 1]
-            let fCnt = ast.[o + 2]
+            if ast.[o + 1] >= 0 then
+                tcCollectCapturesRec ast.[o + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
             let mutable fi = 0
             while fi < fCnt do
                 tcCollectCapturesRec ex.[fStart + fi * 2 + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
@@ -2268,6 +2427,88 @@ let rec tcCloneAstSubtree (nid: int) (ast: int array) (ex: int array) (st: int a
         | _ -> ()
         nn
 
+/// Lookup discovery/lifecycle/safety attribute bitmask (`DOC_FLAG_*`) for `(itemKind, itemId)`.
+let tcGetDocAttrFlags (itemKind: int) (itemId: int) (sym: int array) : int =
+    let cnt = sym.[SYM_DOC_ATTR_CNT]
+    let lim = if cnt < SYM_DOC_ATTR_CAP then cnt else SYM_DOC_ATTR_CAP
+    let mutable i = 0
+    let mutable res = 0
+    while i < lim && res = 0 do
+        let ao = SYM_DOC_ATTR_BASE + i * SYM_DOC_ATTR_STRIDE
+        if sym.[ao] = itemKind && sym.[ao + 1] = itemId then
+            res <- sym.[ao + 2]
+        i <- i + 1
+    res
+
+/// True iff type `ty` (record, DU, or enum) is annotated with `[<MustUse>]`.
+let tcTypeHasMustUse (ty: int) (sym: int array) : bool =
+    if ty >= TY_REC_BASE && ty < TY_DU_BASE then
+        (tcGetDocAttrFlags 3 (ty - TY_REC_BASE) sym &&& DOC_FLAG_MUST_USE) <> 0
+    elif ty >= TY_DU_BASE && ty < TY_TUP_BASE then
+        (tcGetDocAttrFlags 4 (ty - TY_DU_BASE) sym &&& DOC_FLAG_MUST_USE) <> 0
+    elif ty >= TY_ENUM_BASE && ty <= TY_ENUM_MAX then
+        (tcGetDocAttrFlags 5 (ty - TY_ENUM_BASE) sym &&& DOC_FLAG_MUST_USE) <> 0
+    else false
+
+/// Emit non-fatal `CCS8901` / `CCS8902` lifecycle warning when calling a function marked `[<Experimental>]` or `[<Obsolete>]`.
+let tcWarnFnLifecycle (fi: int) (off: int) (len: int) (sym: int array) (st: int array) : unit =
+    if fi >= 0 && fi <> st.[ST_CUR_FN] && sym.[SYM_DOC_ATTR_CNT] > 0 then
+        let df = tcGetDocAttrFlags 1 fi sym
+        if (df &&& DOC_FLAG_OBSOLETE) <> 0 then
+            recordWarnDiag off len DIAG_OBSOLETE_API fi sym st
+        elif (df &&& DOC_FLAG_EXPERIMENTAL) <> 0 then
+            recordWarnDiag off len DIAG_EXPERIMENTAL_API fi sym st
+
+/// Register `NK_DECL_DOC_ATTR` companion nodes into `SYM_DOC_ATTR_BASE` for functions, modules, records, DUs, and enums.
+let tcRegisterDocAttrDecls (dStart: int) (dCnt: int) (ast: int array) (ex: int array) (sym: int array) (st: int array) : unit =
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        if dn >= 0 && ast.[dn * 8] = NK_DECL_DOC_ATTR then
+            let tgtDn = ast.[dn * 8 + 1]
+            let dFlags = ast.[dn * 8 + 2]
+            let dGrp = ast.[dn * 8 + 3]
+            let dLife = ast.[dn * 8 + 4]
+            let dMust = ast.[dn * 8 + 5]
+            if tgtDn >= 0 then
+                let tk = ast.[tgtDn * 8]
+                let mutable itemKind = 0
+                let mutable itemId = -1
+                if tk = NK_DECL_FN || tk = NK_DECL_PROVE || tk = NK_DECL_REQUIRE then
+                    itemKind <- 1
+                    let mutable fi = 0
+                    while fi < fnCnt && itemId < 0 do
+                        if sym.[SYM_FN_BASE + fi * 8 + 2] = tgtDn then itemId <- fi
+                        fi <- fi + 1
+                elif tk = NK_DECL_MOD then
+                    itemKind <- 2
+                    itemId <- ast.[tgtDn * 8 + 5]
+                elif tk = NK_DECL_REC then
+                    itemKind <- 3
+                    itemId <- ast.[tgtDn * 8 + 4]
+                elif tk = NK_DECL_DU then
+                    itemKind <- 4
+                    itemId <- ast.[tgtDn * 8 + 4]
+                elif tk = NK_DECL_ENUM then
+                    itemKind <- 5
+                    itemId <- ast.[tgtDn * 8 + 4]
+                elif tk = NK_DECL_MOD_HDR then
+                    itemKind <- 7
+                    itemId <- tgtDn
+                if itemKind > 0 && itemId >= 0 then
+                    let cnt = sym.[SYM_DOC_ATTR_CNT]
+                    if cnt >= 0 && cnt < SYM_DOC_ATTR_CAP then
+                        let ao = SYM_DOC_ATTR_BASE + cnt * SYM_DOC_ATTR_STRIDE
+                        sym.[ao] <- itemKind
+                        sym.[ao + 1] <- itemId
+                        sym.[ao + 2] <- dFlags
+                        sym.[ao + 3] <- dGrp
+                        sym.[ao + 4] <- dLife
+                        sym.[ao + 5] <- dMust
+                        sym.[SYM_DOC_ATTR_CNT] <- cnt + 1
+        i <- i + 1
+
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) : int =
     if nid <= -1000 then
         // Phase C: 4-wide SIMD-cached generic function/lemma monomorphization!
@@ -2398,9 +2639,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
         match k with
         | NK_INT ->
             let ti = ast.[o + 1]
-            let tk = tokKind tok ti
-            if tk = TK_CHAR then ty <- TY_CHAR
-            else ty <- TY_INT
+            if ti < 0 then ty <- TY_INT
+            else
+                let tk = tokKind tok ti
+                if tk = TK_CHAR then ty <- TY_CHAR
+                else ty <- TY_INT
         | NK_FLOAT ->
             let mStart = ast.[o + 2]
             let mCnt = ast.[o + 3]
@@ -2413,8 +2656,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
         | NK_UNIT ->
             ty <- TY_UNIT
         | NK_STR ->
-            let sid = internStringTok src tok sym strBuf st ast.[o + 1]
-            ast.[o + 7] <- sid
+            if ast.[o + 1] >= 0 then
+                let sid = internStringTok src tok sym strBuf st ast.[o + 1]
+                ast.[o + 7] <- sid
             ty <- TY_STR
         | NK_VAR ->
             let ti = ast.[o + 1]
@@ -2593,6 +2837,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let fStart = ast.[o + 2]
             let fCnt = ast.[o + 3]
             let mutable recId = -1
+            let mutable isGenInst = false
             if baseN >= 0 then
                 let bTy = checkExpr baseN expectedTy src tok ast ex sym strBuf st
                 if bTy >= TY_REC_BASE && bTy < TY_DU_BASE then
@@ -2608,10 +2853,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 if expectedTy >= TY_REC_BASE && expectedTy < TY_DU_BASE then
                     recId <- expectedTy - TY_REC_BASE
                 elif fCnt > 0 then
-                    let firstFTok = ex.[fStart]
-                    recId <- findRecByField src sym st (tokStart tok firstFTok) (tokLen tok firstFTok)
+                    recId <- findRecByAllFields src tok ex sym st fStart fCnt
                     if recId < 0 then
-                        let gtId = findGenericRecTemplateByField src tok ast ex sym (tokStart tok firstFTok) (tokLen tok firstFTok)
+                        let gtId = findGenericRecTemplateByAllFields src tok ast ex sym fStart fCnt
                         if gtId >= 0 then
                             let go = SYM_GTYPE_BASE + gtId * 8
                             let tDn = sym.[go + 3]
@@ -2624,7 +2868,36 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             while fi0 < fCnt do
                                 let fTok = ex.[fStart + fi0 * 2]
                                 let vExpr = ex.[fStart + fi0 * 2 + 1]
-                                let vt = checkExpr vExpr TY_UNKNOWN src tok ast ex sym strBuf st
+                                // Build partial expected function signature from concrete param types in generic template (`Read: CliParseResult -> 'T`)
+                                let mutable hintTy = TY_UNKNOWN
+                                let mutable tiHint = 0
+                                while tiHint < tFCnt && hintTy = TY_UNKNOWN do
+                                    let tfn = ex.[tFStart + tiHint]
+                                    let tft = ast.[tfn * 8 + 1]
+                                    if bytesEq src (tokStart tok tft) (tokLen tok tft) src (tokStart tok fTok) (tokLen tok fTok) then
+                                        let ftn = ast.[tfn * 8 + 2]
+                                        if ftn >= 0 && ast.[ftn * 8] = NK_TY_FN then
+                                            let fpStart = ast.[ftn * 8 + 1]
+                                            let fpCnt = ast.[ftn * 8 + 2]
+                                            let mutable hp0 = TY_INT
+                                            let mutable hp1 = TY_INT
+                                            let mutable hp2 = TY_INT
+                                            let mutable hp3 = TY_INT
+                                            let mutable hpi = 0
+                                            let mutable allConcrete = fpCnt > 0
+                                            while hpi < fpCnt && hpi < 4 do
+                                                let ptN = ex.[fpStart + hpi]
+                                                let ptT = resolveTypeNode ptN src tok ast ex sym st
+                                                if ptT = TY_UNKNOWN || ptT >= TY_TVAR_BASE then allConcrete <- false
+                                                if hpi = 0 then hp0 <- ptT
+                                                elif hpi = 1 then hp1 <- ptT
+                                                elif hpi = 2 then hp2 <- ptT
+                                                elif hpi = 3 then hp3 <- ptT
+                                                hpi <- hpi + 1
+                                            if allConcrete then
+                                                hintTy <- internFnSig sym st fpCnt TY_UNKNOWN hp0 hp1 hp2 hp3
+                                    tiHint <- tiHint + 1
+                                let vt = checkExpr vExpr hintTy src tok ast ex sym strBuf st
                                 let mutable ti0 = 0
                                 while ti0 < tFCnt do
                                     let tfn = ex.[tFStart + ti0]
@@ -2638,6 +2911,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                             let a2 = if inferred.[2] <> TY_UNKNOWN then inferred.[2] else TY_INT
                             let concRecTy = instantiateGenericType gtId tpCnt a0 a1 a2 src tok ast ex sym st
                             recId <- concRecTy - TY_REC_BASE
+                            isGenInst <- true
             if recId >= 0 then
                 ast.[o + 4] <- recId
                 let ro = SYM_REC_BASE + recId * 6
@@ -2652,7 +2926,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         else
                             recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) DIAG_UNDEF_FIELD sym st
                             TY_INT
-                    let actFTy = checkExpr vExpr fTy src tok ast ex sym strBuf st
+                    let actFTy =
+                        if isGenInst then ast.[vExpr * 8 + 6]
+                        else checkExpr vExpr fTy src tok ast ex sym strBuf st
                     if actFTy >= TY_FN_BASE && actFTy < TY_TVAR_BASE then
                         tcMarkEscapeExpr vExpr ast ex sym st 0
                     checkForeignCompat fTy actFTy (tokStart tok fTok) (tokLen tok fTok) sym st
@@ -2879,8 +3155,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let callee = ast.[o + 1]
             let argStart = ast.[o + 2]
             let argCnt = ast.[o + 3]
-            let ck = ast.[callee * 8]
-            if ck = NK_LAMBDA then
+            let ck = if callee >= 0 then ast.[callee * 8] else -1
+            if callee < 0 && ast.[o + 4] = CK_PROMISE_AWAIT then
+                if argCnt >= 1 then
+                    ty <- checkExpr ex.[argStart] TY_UNKNOWN src tok ast ex sym strBuf st
+                else ty <- TY_UNIT
+            elif ck = NK_LAMBDA then
                 // Direct call to lambda literal (e.g. `(fun x -> x + 1) 5` or `5 |> (fun x -> x + 1)`)
                 let mutable a0 = TY_INT
                 let mutable a1 = TY_INT
@@ -3113,6 +3393,19 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         else ty <- TY_INT
                     | CK_OPT_ISSOME | CK_OPT_ISNONE | CK_RES_ISOK | CK_RES_ISERR ->
                         ty <- TY_BOOL
+                    | CK_PROMISE_AWAIT | CK_PROMISE_RESOLVE ->
+                        if argCnt >= 1 then ty <- ast.[ex.[argStart] * 8 + 6]
+                        else ty <- TY_UNIT
+                    | CK_PROMISE_AWAIT_RESULT ->
+                        ty <- internResType sym st TY_JSVALUE TY_JSVALUE
+                    | CK_JS_NARROW_INT ->
+                        ty <- internResType sym st TY_INT TY_JSVALUE
+                    | CK_JS_NARROW_STRING ->
+                        ty <- internResType sym st TY_STR TY_JSVALUE
+                    | CK_JS_NARROW_BOOL ->
+                        ty <- internResType sym st TY_BOOL TY_JSVALUE
+                    | CK_JS_NOW_MS ->
+                        ty <- TY_INT
                     | CK_NATIVE_ZEROED ->
                         ty <- expectedTy
                     | CK_PROOF_EQUALS | CK_PROOF_ATMOST ->
@@ -3178,6 +3471,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                         let mDn = sym.[mFo + 2]
                         if (mFlags &&& 32) <> 0 && st.[ST_IN_CONTRACT] = 0 then
                             reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" (tokStart tok memT) (tokLen tok memT) DIAG_CONTRACT_RUNTIME sym st
+                        tcWarnFnLifecycle modFi (tokStart tok memT) (tokLen tok memT) sym st
                         if st.[ST_IN_CONTRACT] = 1 && sym.[SYM_TC_FLAGS + 1] = 0 then
                             if (mFlags &&& 1) <> 0 then
                                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: extern FFI call is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) DIAG_CONTRACT_IMPURE sym st
@@ -3437,6 +3731,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                                 let fnDn = sym.[fo + 2]
                                 if (fnFlags &&& 32) <> 0 && st.[ST_IN_CONTRACT] = 0 then
                                     reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be called in runtime code" nns nnl DIAG_CONTRACT_RUNTIME sym st
+                                tcWarnFnLifecycle fi nns nnl sym st
                                 if st.[ST_IN_CONTRACT] = 1 && sym.[SYM_TC_FLAGS + 1] = 0 then
                                     if (fnFlags &&& 1) <> 0 then
                                         reportOblDiagAt "CCS8480 [ContractImpureExpression]: extern FFI call is forbidden inside erased contracts" nns nnl DIAG_CONTRACT_IMPURE sym st
@@ -3573,7 +3868,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                 let mutable cFlags = 0
                 let mutable cVal = 0
                 if isMut = 0 then
-                    if rhsN >= 0 && ast.[rhsN * 8] = NK_LAMBDA then
+                    if rhsN >= 0 && ast.[rhsN * 8] = NK_CE_SEQ_FOR then
+                        cFlags <- 5
+                        cVal <- ast.[rhsN * 8 + 1]
+                    elif rhsN >= 0 && ast.[rhsN * 8] = NK_LAMBDA then
                         cFlags <- 3
                         cVal <- ast.[rhsN * 8 + 5]
                     elif finalTy = TY_INT then
@@ -3721,14 +4019,39 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
             let varTok = ast.[o + 1]
             if st.[ST_IN_CONTRACT] = 1 && sym.[SYM_TC_FLAGS + 1] = 0 then
                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: for loop is forbidden inside erased contracts" (if varTok >= 0 then tokStart tok varTok else 0) (if varTok >= 0 then tokLen tok varTok else 1) DIAG_CONTRACT_IMPURE sym st
-            let _ = checkExpr ast.[o + 2] TY_INT src tok ast ex sym strBuf st
-            let _ = checkExpr ast.[o + 3] TY_INT src tok ast ex sym strBuf st
-            let savedLoc = st.[ST_LOC_CNT]
-            if varTok >= 0 then
-                pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) TY_INT 0
-            let _ = checkExpr ast.[o + 5] TY_UNIT src tok ast ex sym strBuf st
-            st.[ST_LOC_CNT] <- savedLoc
-            ty <- TY_UNIT
+            let forMode = ast.[o + 4]
+            if (forMode &&& 15) = 2 then
+                let domN = ast.[o + 2]
+                let domTy = checkExpr domN TY_UNKNOWN src tok ast ex sym strBuf st
+                let mutable seqIdx = -1
+                if domN >= 0 && ast.[domN * 8] = NK_CE_SEQ_FOR then
+                    seqIdx <- ast.[domN * 8 + 1]
+                elif domN >= 0 && ast.[domN * 8] = NK_VAR && ast.[domN * 8 + 1] >= 0 then
+                    let dt = ast.[domN * 8 + 1]
+                    let dli = findLocal src sym st (tokStart tok dt) (tokLen tok dt)
+                    if dli >= 0 && sym.[SYM_LOC_BASE + dli * 6 + 4] = 5 then
+                        seqIdx <- sym.[SYM_LOC_BASE + dli * 6 + 5]
+                let elemTy =
+                    if seqIdx >= 0 && seqIdx < SYM_CE_SEQ_CAP then
+                        ast.[o + 4] <- 2 ||| ((seqIdx + 1) <<< 4)
+                        sym.[SYM_CE_SEQ_BASE + seqIdx * SYM_CE_SEQ_STRIDE + 5]
+                    elif isAnyArrTy domTy then arrElemTy domTy sym
+                    else TY_INT
+                let savedLoc = st.[ST_LOC_CNT]
+                if varTok >= 0 then
+                    pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) elemTy 0
+                let _ = checkExpr ast.[o + 5] TY_UNIT src tok ast ex sym strBuf st
+                st.[ST_LOC_CNT] <- savedLoc
+                ty <- TY_UNIT
+            else
+                let _ = checkExpr ast.[o + 2] TY_INT src tok ast ex sym strBuf st
+                let _ = checkExpr ast.[o + 3] TY_INT src tok ast ex sym strBuf st
+                let savedLoc = st.[ST_LOC_CNT]
+                if varTok >= 0 then
+                    pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) TY_INT 0
+                let _ = checkExpr ast.[o + 5] TY_UNIT src tok ast ex sym strBuf st
+                st.[ST_LOC_CNT] <- savedLoc
+                ty <- TY_UNIT
         | NK_ARR_LIT ->
             let eStart = ast.[o + 1]
             let cnt = ast.[o + 2]
@@ -3875,9 +4198,239 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: int array)
                     reportOblDiagAt "CCS8484 [ContractPlacementInvalid]: check ... else must be followed by a continuation expression" (if ct >= 0 then tokStart tok ct else 0) (if ct >= 0 then tokLen tok ct else 1) DIAG_CONTRACT_PURE sym st
                 let exp = if i = bCnt - 1 || (sk = NK_CHECK && ast.[stmtN * 8 + 3] >= 0) then expectedTy else TY_UNIT
                 lastTy <- checkExpr stmtN exp src tok ast ex sym strBuf st
+                if i < bCnt - 1 && lastTy <> TY_UNIT && sk = NK_CALL && ast.[stmtN * 8 + 4] <> CK_IGNORE && sym.[SYM_DOC_ATTR_CNT] > 0 then
+                    let fnMust =
+                        ast.[stmtN * 8 + 4] = CK_USER && (tcGetDocAttrFlags 1 ast.[stmtN * 8 + 5] sym &&& DOC_FLAG_MUST_USE) <> 0
+                    if fnMust || tcTypeHasMustUse lastTy sym then
+                        let mt = tcAstTok ast stmtN 0
+                        recordWarnDiag (if mt >= 0 then tokStart tok mt else 0) (if mt >= 0 then tokLen tok mt else 1) DIAG_MUST_USE 0 sym st
                 i <- i + 1
             st.[ST_LOC_CNT] <- savedLoc
             ty <- lastTy
+        | NK_CE_EXPR ->
+            let elabN = ceElaborateExpr nid src tok ast ex sym st
+            ceReplaceNodeInPlace nid elabN ast
+            ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
+        | NK_INTERP_STR ->
+            let ps = ast.[o + 1]
+            let pc = ast.[o + 2]
+            let t0 = ast.[o + 3]
+            let t0Off = if t0 >= 0 then tokStart tok t0 else 0
+            let t0Len = if t0 >= 0 then tokLen tok t0 else 1
+            let isTriple = t0 >= 0 && t0Len >= 4 && src.[t0Off + 1] = 34 && src.[t0Off + 2] = 34 && src.[t0Off + 3] = 34
+            let litCnt = (pc + 1) / 2
+            let holeCnt = pc / 2
+            let hMod = ceFindInterpHandlerForTarget expectedTy src tok ast ex sym st
+            if hMod = -2 then
+                recordTypeDiag t0Off t0Len DIAG_CE_AMBIG_OVERLOAD sym st
+                let emptySid = internConstStrLit "" sym strBuf st
+                let emptyN = allocAst ast st NK_STR (-1) 0 0 0 0
+                ast.[emptyN * 8 + 7] <- emptySid
+                ast.[emptyN * 8 + 6] <- TY_STR
+                ceReplaceNodeInPlace nid emptyN ast
+                ty <- expectedTy
+            elif hMod >= 0 then
+                // Pure-NTU structured `[<InterpolatedHandler>]` lowering:
+                // `let __h = Init litCnt holeCnt; AppendLiteral __h s0; AppendHole __h h0; ...; Run __h`
+                let initFi = ceResolveOp hMod CE_OP_INIT 0 0 0 TY_INT TY_INT TY_UNKNOWN 2 src tok ast ex sym
+                let litFi = ceResolveOp hMod CE_OP_APPEND_LIT 0 0 1 TY_STR TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                let runFi = ceResolveOp hMod CE_OP_RUN 0 0 0 TY_UNKNOWN TY_UNKNOWN TY_UNKNOWN 0 src tok ast ex sym
+                if initFi < 0 || litFi < 0 || runFi < 0 then
+                    recordTypeDiag t0Off t0Len DIAG_CE_NO_OVERLOAD sym st
+                    let emptySid = internConstStrLit "" sym strBuf st
+                    let emptyN = allocAst ast st NK_STR (-1) 0 0 0 0
+                    ast.[emptyN * 8 + 7] <- emptySid
+                    ast.[emptyN * 8 + 6] <- TY_STR
+                    ceReplaceNodeInPlace nid emptyN ast
+                    ty <- expectedTy
+                else
+                    // Pick hygienic builder local token unused inside any hole expression
+                    let mutable hTok = -1
+                    if sym.[SYM_FN_BASE + initFi * 8 + 2] >= 0 then
+                        let cand = ast.[sym.[SYM_FN_BASE + initFi * 8 + 2] * 8 + 1]
+                        if cand >= 0 && not (ceExprUsesIdent nid (tokStart tok cand) (tokLen tok cand) src tok ast ex 0) then
+                            hTok <- cand
+                    if hTok < 0 && sym.[SYM_FN_BASE + runFi * 8 + 4] >= 1 then
+                        let cand = ast.[ex.[sym.[SYM_FN_BASE + runFi * 8 + 3]] * 8 + 1]
+                        if cand >= 0 then hTok <- cand
+                    let stmts : int array = Array.zeroCreate (pc + 3)
+                    let mutable sc = 0
+                    let initArgs : int array = Array.zeroCreate 2
+                    initArgs.[0] <- allocAst ast st NK_INT (-(litCnt + 1)) 0 0 0 0
+                    initArgs.[1] <- allocAst ast st NK_INT (-(holeCnt + 1)) 0 0 0 0
+                    let initCall = ceMakeFnCall initFi initArgs 2 ast ex sym st
+                    stmts.[sc] <- allocAst ast st NK_LET hTok 0 (-1) initCall 0
+                    sc <- sc + 1
+                    let hVar = allocAst ast st NK_VAR hTok 0 0 0 0
+                    let mutable pi = 0
+                    while pi < pc do
+                        if (pi &&& 1) = 0 then
+                            let lTok = ex.[ps + pi]
+                            let (sid, _) = internInterpLitTok src tok sym strBuf st lTok isTriple
+                            let sNode = allocAst ast st NK_STR (-1) 0 0 0 0
+                            ast.[sNode * 8 + 7] <- sid
+                            let lArgs : int array = Array.zeroCreate 2
+                            lArgs.[0] <- hVar
+                            lArgs.[1] <- sNode
+                            stmts.[sc] <- ceMakeFnCall litFi lArgs 2 ast ex sym st
+                            sc <- sc + 1
+                        else
+                            let holeN = ex.[ps + pi]
+                            let hTy = ceInferExprTy holeN src tok ast ex sym st 0
+                            let holeFi = ceResolveOp hMod CE_OP_APPEND_HOLE 0 0 1 hTy TY_UNKNOWN TY_UNKNOWN 1 src tok ast ex sym
+                            if holeFi = -2 then
+                                let ht = tcAstTok ast holeN 0
+                                recordTypeDiag (if ht >= 0 then tokStart tok ht else t0Off) (if ht >= 0 then tokLen tok ht else t0Len) DIAG_CE_AMBIG_OVERLOAD sym st
+                            elif holeFi < 0 then
+                                let ht = tcAstTok ast holeN 0
+                                recordTypeDiag (if ht >= 0 then tokStart tok ht else t0Off) (if ht >= 0 then tokLen tok ht else t0Len) DIAG_CE_NO_OVERLOAD sym st
+                            else
+                                let hArgs : int array = Array.zeroCreate 2
+                                hArgs.[0] <- hVar
+                                hArgs.[1] <- holeN
+                                stmts.[sc] <- ceMakeFnCall holeFi hArgs 2 ast ex sym st
+                                sc <- sc + 1
+                        pi <- pi + 1
+                    let rArgs : int array = Array.zeroCreate 1
+                    rArgs.[0] <- hVar
+                    stmts.[sc] <- ceMakeFnCall runFi rArgs 1 ast ex sym st
+                    sc <- sc + 1
+                    let bs = st.[ST_EX_CNT]
+                    let mutable bi = 0
+                    while bi < sc do
+                        ex.[bs + bi] <- stmts.[bi]
+                        bi <- bi + 1
+                    st.[ST_EX_CNT] <- bs + sc
+                    let blkN = allocAst ast st NK_BLOCK bs sc 0 0 0
+                    ceReplaceNodeInPlace nid blkN ast
+                    ty <- checkExpr nid expectedTy src tok ast ex sym strBuf st
+            else
+                // Plain `string` compile-time NTU interpolation (zero CLR `obj` boxing / RTTI)
+                let mutable accN = -1
+                let mutable pi = 0
+                while pi < pc do
+                    let mutable partN = -1
+                    if (pi &&& 1) = 0 then
+                        let lTok = ex.[ps + pi]
+                        let (sid, decLen) = internInterpLitTok src tok sym strBuf st lTok isTriple
+                        if decLen > 0 || pc = 1 then
+                            let sNode = allocAst ast st NK_STR (-1) 0 0 0 0
+                            ast.[sNode * 8 + 7] <- sid
+                            ast.[sNode * 8 + 6] <- TY_STR
+                            partN <- sNode
+                    else
+                        let holeN = ex.[ps + pi]
+                        let hTy = checkExpr holeN TY_UNKNOWN src tok ast ex sym strBuf st
+                        if hTy = TY_STR then
+                            partN <- holeN
+                        elif hTy = TY_INT then
+                            st.[ST_USE_FMT_INT] <- 1
+                            let aStart = st.[ST_EX_CNT]
+                            ex.[aStart] <- holeN
+                            st.[ST_EX_CNT] <- aStart + 1
+                            let cN = allocAst ast st NK_CALL (-1) aStart 1 CK_FMT_INT 0
+                            ast.[cN * 8 + 6] <- TY_STR
+                            partN <- cN
+                        elif isFloatTy hTy then
+                            st.[ST_USE_FMT_INT] <- 1
+                            st.[ST_USE_FMT_FLOAT] <- 1
+                            let aStart = st.[ST_EX_CNT]
+                            ex.[aStart] <- holeN
+                            st.[ST_EX_CNT] <- aStart + 1
+                            let cN = allocAst ast st NK_CALL (-1) aStart 1 CK_FMT_FLOAT 0
+                            ast.[cN * 8 + 6] <- TY_STR
+                            partN <- cN
+                        elif hTy = TY_BOOL then
+                            let tSid = internConstStrLit "true" sym strBuf st
+                            let fSid = internConstStrLit "false" sym strBuf st
+                            let tNode = allocAst ast st NK_STR (-1) 0 0 0 0
+                            ast.[tNode * 8 + 7] <- tSid
+                            ast.[tNode * 8 + 6] <- TY_STR
+                            let fNode = allocAst ast st NK_STR (-1) 0 0 0 0
+                            ast.[fNode * 8 + 7] <- fSid
+                            ast.[fNode * 8 + 6] <- TY_STR
+                            let ifN = allocAst ast st NK_IF holeN tNode fNode 0 0
+                            ast.[ifN * 8 + 6] <- TY_STR
+                            partN <- ifN
+                        elif hTy = TY_CHAR then
+                            let aStart = st.[ST_EX_CNT]
+                            ex.[aStart] <- holeN
+                            st.[ST_EX_CNT] <- aStart + 1
+                            let cN = allocAst ast st NK_CALL (-1) aStart 1 CK_FMT_CHAR 0
+                            ast.[cN * 8 + 6] <- TY_STR
+                            partN <- cN
+                        else
+                            let ht = tcAstTok ast holeN 0
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: interpolated string hole must have a formattable NTU type (string, int, float, bool, char) or target a [<InterpolatedHandler>]" (if ht >= 0 then tokStart tok ht else t0Off) (if ht >= 0 then tokLen tok ht else t0Len) DIAG_TYPE_MISMATCH sym st
+                            let emptySid = internConstStrLit "" sym strBuf st
+                            let eNode = allocAst ast st NK_STR (-1) 0 0 0 0
+                            ast.[eNode * 8 + 7] <- emptySid
+                            ast.[eNode * 8 + 6] <- TY_STR
+                            partN <- eNode
+                    if partN >= 0 then
+                        if accN < 0 then
+                            accN <- partN
+                        else
+                            st.[ST_USE_STR_CAT] <- 1
+                            let aStart = st.[ST_EX_CNT]
+                            ex.[aStart] <- accN
+                            ex.[aStart + 1] <- partN
+                            st.[ST_EX_CNT] <- aStart + 2
+                            let catN = allocAst ast st NK_CALL (-1) aStart 2 CK_STR_CAT2 0
+                            ast.[catN * 8 + 6] <- TY_STR
+                            accN <- catN
+                    pi <- pi + 1
+                if accN < 0 then
+                    let emptySid = internConstStrLit "" sym strBuf st
+                    let eNode = allocAst ast st NK_STR (-1) 0 0 0 0
+                    ast.[eNode * 8 + 7] <- emptySid
+                    ast.[eNode * 8 + 6] <- TY_STR
+                    accN <- eNode
+                ceReplaceNodeInPlace nid accN ast
+                ty <- TY_STR
+        | NK_TY_ANNOT ->
+            let innerN = ast.[o + 1]
+            let tyN = ast.[o + 2]
+            let annTy = resolveTypeNode tyN src tok ast ex sym st
+            let finalTy = checkExpr innerN (if annTy <> TY_UNKNOWN then annTy else expectedTy) src tok ast ex sym strBuf st
+            ceReplaceNodeInPlace nid innerN ast
+            ty <- finalTy
+        | NK_CE_SEQ_FOR ->
+            let seqIdx = ast.[o + 1]
+            let varTok = ast.[o + 2]
+            let loN = ast.[o + 3]
+            let hiN = ast.[o + 4]
+            let condN = ast.[o + 5]
+            let yieldN = ast.[o + 7]
+            let _ = checkExpr loN TY_INT src tok ast ex sym strBuf st
+            let _ = checkExpr hiN TY_INT src tok ast ex sym strBuf st
+            let savedLoc = st.[ST_LOC_CNT]
+            if varTok >= 0 then
+                pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) TY_INT 0
+            if condN >= 0 then
+                let _ = checkExpr condN TY_BOOL src tok ast ex sym strBuf st
+                ()
+            let elemTy = checkExpr yieldN TY_UNKNOWN src tok ast ex sym strBuf st
+            st.[ST_LOC_CNT] <- savedLoc
+            if seqIdx >= 0 && seqIdx < SYM_CE_SEQ_CAP then
+                sym.[SYM_CE_SEQ_BASE + seqIdx * SYM_CE_SEQ_STRIDE + 5] <- elemTy
+            ty <- TY_INT_ARR
+        | NK_CE_ASYNC_ALL ->
+            let eStart = ast.[o + 1]
+            let armCnt = ast.[o + 2]
+            let mutable t0 = TY_INT
+            let mutable t1 = TY_INT
+            let mutable t2 = TY_INT
+            let mutable t3 = TY_INT
+            let mutable i = 0
+            while i < armCnt do
+                let et = checkExpr ex.[eStart + i] TY_UNKNOWN src tok ast ex sym strBuf st
+                if i = 0 then t0 <- et
+                elif i = 1 then t1 <- et
+                elif i = 2 then t2 <- et
+                elif i = 3 then t3 <- et
+                i <- i + 1
+            ty <- internTupType sym st armCnt t0 t1 t2 t3
         | _ -> ()
         ast.[o + 6] <- ty
         ty
@@ -4241,6 +4794,10 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
     sym.[SYM_ENUM_CASE_CNT] <- 0
     sym.[SYM_RFN_CNT] <- 0
     sym.[SYM_MUTUAL_GRP_CNT] <- 0
+    sym.[SYM_CE_OP_CNT] <- 0
+    sym.[SYM_CE_SEQ_CNT] <- 0
+    sym.[SYM_CE_EXT_CNT] <- 0
+    sym.[SYM_CE_OPEN_CNT] <- 0
     sym.[SYM_TC_FLAGS] <- 0
     sym.[SYM_TC_FLAGS + 1] <- 0
     sym.[SYM_TC_FLAGS + 2] <- TY_INT
@@ -4315,6 +4872,8 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
             sym.[mo + 3] <- sigIdx
             sym.[mo + 4] <- subStart
             sym.[mo + 5] <- subCnt
+            if modId >= 0 && modId < SYM_CE_MOD_FLAGS_CAP then
+                sym.[SYM_CE_MOD_FLAGS_BASE + modId] <- ast.[dn * 8 + 6]
             ast.[dn * 8 + 5] <- modId
             registerTypeNames subStart subCnt modId src tok ast ex sym st
         mi <- mi + 1
@@ -4343,6 +4902,7 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
         let mo = SYM_MOD_BASE + m1 * 6
         let sigIdx = if sym.[mo + 2] <> 0 then sym.[mo + 3] else -1
         registerFnAndLitDecls sym.[mo + 4] sym.[mo + 5] m1 sigIdx src tok ast ex sym st
+        ceRegisterModOps m1 src tok ast sym st
         // Verify signature conformance: every `val` and `type` in signature must exist in module
         if sigIdx >= 0 then
             let seTot = st.[ST_SIG_ELEM_CNT]
@@ -4374,6 +4934,32 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
                             reportOblDiagAt "CCS8460 [SignatureConformance]: module missing required prove law from signature" ens enl DIAG_SIG_CONFORM sym st
                 ei <- ei + 1
         m1 <- m1 + 1
+    // Pass 1a-ce: register lexical `open` scopes (clamped to module/file boundaries) and apply `[<CeExtends>]` & `[<CeExtension>]`
+    ceRegisterOpenDecls dStart dCnt st.[ST_SRC_LEN] src tok ast ex sym st
+    let mutable mExt = 0
+    while mExt < modCnt do
+        let moE = SYM_MOD_BASE + mExt * 6
+        let mutable modEndOff = st.[ST_SRC_LEN]
+        let mutable mdi = 0
+        while mdi < dCnt do
+            let mdn = ex.[dStart + mdi]
+            if ast.[mdn * 8] = NK_DECL_MOD && ast.[mdn * 8 + 5] = mExt then
+                if mdi + 1 < dCnt then
+                    let nxtD = ex.[dStart + mdi + 1]
+                    let nxtTok = ast.[nxtD * 8 + 1]
+                    if nxtTok >= 0 then
+                        modEndOff <- tokStart tok nxtTok
+            mdi <- mdi + 1
+        ceRegisterOpenDecls sym.[moE + 4] sym.[moE + 5] modEndOff src tok ast ex sym st
+        mExt <- mExt + 1
+    ceApplyInheritanceAndExtensions src tok ex sym st
+    // Pass 1a-doc: register discovery/lifecycle/safety attributes (`[<Unlisted>]`, `[<Advanced>]`, `[<DocGroup>]`, `[<Experimental>]`, `[<Obsolete>]`, `[<MustUse>]`)
+    tcRegisterDocAttrDecls dStart dCnt ast ex sym st
+    let mutable mDoc = 0
+    while mDoc < modCnt do
+        let moD = SYM_MOD_BASE + mDoc * 6
+        tcRegisterDocAttrDecls sym.[moD + 4] sym.[moD + 5] ast ex sym st
+        mDoc <- mDoc + 1
     // Pass 1b: type-check refined function type `require`/`ensure` predicates under `ST_IN_CONTRACT = 1`
     let rfnTot = sym.[SYM_RFN_CNT]
     let rfnLim = if rfnTot < SYM_RFN_CAP then rfnTot else SYM_RFN_CAP
@@ -4589,6 +5175,308 @@ let checkFile (src: int array) (tok: int array) (ast: int array) (ex: int array)
             st.[ST_IN_CONTRACT] <- prevInC2
             st.[ST_LOC_CNT] <- 0
         di2 <- di2 + 1
+    // Pass 2c: interprocedural closure-escape fixed-point propagation
+    // Promotes function-valued arguments (lambdas & top-level fn refs) passed into callees
+    // whose parameter escapes (array store, record/tuple/DU ctor, return, mutable assign, or
+    // transitive escaping callee param) to heap allocation (`LAM_FLAG_ESCAPES` / `ast.[o+7] = -2`),
+    // while keeping non-escaping HOF callbacks (e.g. `applyTwice f x`) stack-allocated.
+    let fnCntEsc = st.[ST_FN_CNT]
+    if fnCntEsc > 0 then
+        let paramEscMask : int array = Array.zeroCreate fnCntEsc
+        let rec tcParamBitInSink (nid: int) (fi: int) (depth: int) : int =
+            if nid < 0 || depth > 48 then 0
+            else
+                let o = nid * 8
+                match ast.[o] with
+                | NK_VAR ->
+                    if ast.[o + 4] = 2 then
+                        let k = ast.[o + 5]
+                        let fo = SYM_FN_BASE + fi * 8
+                        let pStart = sym.[fo + 3]
+                        let pCnt = sym.[fo + 4]
+                        if k >= 0 && k < pCnt && k < 30 then
+                            let pTok = ast.[ex.[pStart + k] * 8 + 1]
+                            let vTok = ast.[o + 1]
+                            if pTok >= 0 && vTok >= 0 && bytesEq src (tokStart tok pTok) (tokLen tok pTok) src (tokStart tok vTok) (tokLen tok vTok) then
+                                1 <<< k
+                            else 0
+                        else 0
+                    else 0
+                | NK_BLOCK ->
+                    let cnt = ast.[o + 2]
+                    if cnt > 0 then tcParamBitInSink ex.[ast.[o + 1] + cnt - 1] fi (depth + 1) else 0
+                | NK_IF ->
+                    (tcParamBitInSink ast.[o + 2] fi (depth + 1)) ||| (tcParamBitInSink ast.[o + 3] fi (depth + 1))
+                | NK_MATCH ->
+                    let armStart = ast.[o + 2]
+                    let armCnt = ast.[o + 3]
+                    let mutable acc = 0
+                    let mutable ai = 0
+                    while ai < armCnt do
+                        let armN = ex.[armStart + ai]
+                        acc <- acc ||| tcParamBitInSink ast.[armN * 8 + 3] fi (depth + 1)
+                        ai <- ai + 1
+                    acc
+                | _ -> 0
+        let rec tcScanParamEscapes (nid: int) (fi: int) (inRetPos: bool) (depth: int) : int =
+            if nid < 0 || depth > 48 then 0
+            else
+                let o = nid * 8
+                let mutable acc = if inRetPos then tcParamBitInSink nid fi 0 else 0
+                match ast.[o] with
+                | NK_BLOCK ->
+                    let s = ast.[o + 1]
+                    let cnt = ast.[o + 2]
+                    let mutable i = 0
+                    while i < cnt do
+                        acc <- acc ||| tcScanParamEscapes ex.[s + i] fi (inRetPos && i = cnt - 1) (depth + 1)
+                        i <- i + 1
+                | NK_LET ->
+                    let rhsN = ast.[o + 4]
+                    if ast.[o + 2] <> 0 then
+                        acc <- acc ||| tcParamBitInSink rhsN fi 0
+                    acc <- acc ||| tcScanParamEscapes rhsN fi false (depth + 1)
+                | NK_LET_TUP ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 3] fi false (depth + 1)
+                | NK_TY_ANNOT ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi inRetPos (depth + 1)
+                | NK_ASSIGN_VAR ->
+                    acc <- acc ||| tcParamBitInSink ast.[o + 2] fi 0
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 2] fi false (depth + 1)
+                | NK_ASSIGN_FIELD ->
+                    acc <- acc ||| tcParamBitInSink ast.[o + 3] fi 0
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 3] fi false (depth + 1)
+                | NK_ASSIGN_IDX ->
+                    acc <- acc ||| tcParamBitInSink ast.[o + 3] fi 0
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 2] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 3] fi false (depth + 1)
+                | NK_ARR_LIT ->
+                    let s = ast.[o + 1]
+                    let cnt = ast.[o + 2]
+                    let mutable i = 0
+                    while i < cnt do
+                        acc <- acc ||| tcParamBitInSink ex.[s + i] fi 0
+                        acc <- acc ||| tcScanParamEscapes ex.[s + i] fi false (depth + 1)
+                        i <- i + 1
+                | NK_RECORD ->
+                    if ast.[o + 1] >= 0 then
+                        acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                    let fStart = ast.[o + 2]
+                    let fCnt = ast.[o + 3]
+                    let mutable i = 0
+                    while i < fCnt do
+                        let vn = ex.[fStart + i * 2 + 1]
+                        acc <- acc ||| tcParamBitInSink vn fi 0
+                        acc <- acc ||| tcScanParamEscapes vn fi false (depth + 1)
+                        i <- i + 1
+                | NK_TUPLE ->
+                    let s = ast.[o + 1]
+                    let cnt = ast.[o + 2]
+                    let mutable i = 0
+                    while i < cnt do
+                        acc <- acc ||| tcParamBitInSink ex.[s + i] fi 0
+                        acc <- acc ||| tcScanParamEscapes ex.[s + i] fi false (depth + 1)
+                        i <- i + 1
+                | NK_IF ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 2] fi inRetPos (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 3] fi inRetPos (depth + 1)
+                | NK_WHILE ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 2] fi false (depth + 1)
+                | NK_FOR ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 2] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 3] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 5] fi false (depth + 1)
+                | NK_MATCH ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                    let armStart = ast.[o + 2]
+                    let armCnt = ast.[o + 3]
+                    let mutable ai = 0
+                    while ai < armCnt do
+                        let armN = ex.[armStart + ai]
+                        acc <- acc ||| tcScanParamEscapes ast.[armN * 8 + 2] fi false (depth + 1)
+                        acc <- acc ||| tcScanParamEscapes ast.[armN * 8 + 3] fi inRetPos (depth + 1)
+                        ai <- ai + 1
+                | NK_CALL ->
+                    let ck = ast.[o + 4]
+                    let aStart = ast.[o + 2]
+                    let aCnt = ast.[o + 3]
+                    if ast.[o + 1] >= 0 then
+                        acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                    let mutable i = 0
+                    while i < aCnt do
+                        let an = ex.[aStart + i]
+                        let isEscSlot =
+                            if ck = CK_USER then
+                                let cfi = ast.[o + 5]
+                                i < 30 && cfi >= 0 && cfi < fnCntEsc && (paramEscMask.[cfi] &&& (1 <<< i)) <> 0
+                            elif ck = CK_FN_INDIRECT || ck = CK_ARR_CREATE || ck = CK_CTOR_DU || ck = CK_CTOR_SOME || ck = CK_CTOR_OK || ck = CK_CTOR_ERR then
+                                true
+                            else false
+                        if isEscSlot then
+                            acc <- acc ||| tcParamBitInSink an fi 0
+                        acc <- acc ||| tcScanParamEscapes an fi false (depth + 1)
+                        i <- i + 1
+                | NK_BINOP ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 2] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 3] fi false (depth + 1)
+                | NK_INDEX ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 2] fi false (depth + 1)
+                | NK_UNARY ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 2] fi false (depth + 1)
+                | NK_FIELD | NK_LENGTH ->
+                    acc <- acc ||| tcScanParamEscapes ast.[o + 1] fi false (depth + 1)
+                | NK_LAMBDA ->
+                    let lfi = ast.[o + 5]
+                    if lfi >= 0 && lfi < fnCntEsc then
+                        let lamId = sym.[SYM_FN_BASE + lfi * 8 + 7]
+                        if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                            let mo = SYM_LAM_META_BASE + lamId * 4
+                            if (sym.[mo + 2] &&& LAM_FLAG_ESCAPES) <> 0 then
+                                let capStart = sym.[mo]
+                                let capCnt = sym.[mo + 1]
+                                let fo = SYM_FN_BASE + fi * 8
+                                let pStart = sym.[fo + 3]
+                                let pCnt = sym.[fo + 4]
+                                let mutable ci = 0
+                                while ci < capCnt do
+                                    let co = SYM_CAP_BASE + (capStart + ci) * 4
+                                    let mutable pk = 0
+                                    while pk < pCnt && pk < 30 do
+                                        let pTok = ast.[ex.[pStart + pk] * 8 + 1]
+                                        if pTok >= 0 && bytesEq src (tokStart tok pTok) (tokLen tok pTok) src sym.[co] sym.[co + 1] then
+                                            acc <- acc ||| (1 <<< pk)
+                                        pk <- pk + 1
+                                    ci <- ci + 1
+                | _ -> ()
+                acc
+        let rec tcApplyInterprocEscapes (nid: int) (depth: int) : unit =
+            if nid < 0 || depth > 48 then ()
+            else
+                let o = nid * 8
+                match ast.[o] with
+                | NK_BLOCK ->
+                    let s = ast.[o + 1]
+                    let cnt = ast.[o + 2]
+                    let mutable i = 0
+                    while i < cnt do
+                        tcApplyInterprocEscapes ex.[s + i] (depth + 1)
+                        i <- i + 1
+                | NK_LET ->
+                    tcApplyInterprocEscapes ast.[o + 4] (depth + 1)
+                | NK_LET_TUP ->
+                    tcApplyInterprocEscapes ast.[o + 3] (depth + 1)
+                | NK_TY_ANNOT ->
+                    tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                | NK_ASSIGN_VAR ->
+                    tcApplyInterprocEscapes ast.[o + 2] (depth + 1)
+                | NK_ASSIGN_FIELD ->
+                    tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 3] (depth + 1)
+                | NK_ASSIGN_IDX ->
+                    tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 2] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 3] (depth + 1)
+                | NK_ARR_LIT | NK_TUPLE ->
+                    let s = ast.[o + 1]
+                    let cnt = ast.[o + 2]
+                    let mutable i = 0
+                    while i < cnt do
+                        tcApplyInterprocEscapes ex.[s + i] (depth + 1)
+                        i <- i + 1
+                | NK_RECORD ->
+                    if ast.[o + 1] >= 0 then tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                    let fStart = ast.[o + 2]
+                    let fCnt = ast.[o + 3]
+                    let mutable i = 0
+                    while i < fCnt do
+                        tcApplyInterprocEscapes ex.[fStart + i * 2 + 1] (depth + 1)
+                        i <- i + 1
+                | NK_IF ->
+                    tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 2] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 3] (depth + 1)
+                | NK_WHILE ->
+                    tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 2] (depth + 1)
+                | NK_FOR ->
+                    tcApplyInterprocEscapes ast.[o + 2] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 3] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 5] (depth + 1)
+                | NK_MATCH ->
+                    tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                    let armStart = ast.[o + 2]
+                    let armCnt = ast.[o + 3]
+                    let mutable ai = 0
+                    while ai < armCnt do
+                        let armN = ex.[armStart + ai]
+                        tcApplyInterprocEscapes ast.[armN * 8 + 2] (depth + 1)
+                        tcApplyInterprocEscapes ast.[armN * 8 + 3] (depth + 1)
+                        ai <- ai + 1
+                | NK_CALL ->
+                    let ck = ast.[o + 4]
+                    let aStart = ast.[o + 2]
+                    let aCnt = ast.[o + 3]
+                    if ast.[o + 1] >= 0 then tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                    let mutable i = 0
+                    while i < aCnt do
+                        let an = ex.[aStart + i]
+                        if an >= 0 then
+                            let aty = ast.[an * 8 + 6]
+                            if aty >= TY_FN_BASE && aty < TY_TVAR_BASE then
+                                let mustEsc =
+                                    if ck = CK_USER then
+                                        let cfi = ast.[o + 5]
+                                        i < 30 && cfi >= 0 && cfi < fnCntEsc && (paramEscMask.[cfi] &&& (1 <<< i)) <> 0
+                                    elif ck = CK_FN_INDIRECT || ck = CK_ARR_CREATE then
+                                        true
+                                    else false
+                                if mustEsc then
+                                    tcMarkEscapeExpr an ast ex sym st 0
+                        tcApplyInterprocEscapes an (depth + 1)
+                        i <- i + 1
+                | NK_BINOP ->
+                    tcApplyInterprocEscapes ast.[o + 2] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 3] (depth + 1)
+                | NK_INDEX ->
+                    tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                    tcApplyInterprocEscapes ast.[o + 2] (depth + 1)
+                | NK_UNARY ->
+                    tcApplyInterprocEscapes ast.[o + 2] (depth + 1)
+                | NK_FIELD | NK_LENGTH ->
+                    tcApplyInterprocEscapes ast.[o + 1] (depth + 1)
+                | _ -> ()
+        let mutable changed = true
+        let mutable iter = 0
+        while changed && iter < 16 do
+            changed <- false
+            let mutable efi = 0
+            while efi < fnCntEsc do
+                let efo = SYM_FN_BASE + efi * 8
+                let eFlags = sym.[efo + 6]
+                if (eFlags &&& (FN_FLAG_EXTERN ||| FN_FLAG_ERASED ||| FN_FLAG_UNREACHABLE ||| FN_FLAG_GENERIC_TMPL)) = 0 then
+                    let edn = sym.[efo + 2]
+                    if edn >= 0 then
+                        let m = tcScanParamEscapes ast.[edn * 8 + 5] efi true 0
+                        let next = paramEscMask.[efi] ||| m
+                        if next <> paramEscMask.[efi] then
+                            paramEscMask.[efi] <- next
+                            changed <- true
+                efi <- efi + 1
+            iter <- iter + 1
+        let mutable afi = 0
+        while afi < fnCntEsc do
+            let afo = SYM_FN_BASE + afi * 8
+            let aFlags = sym.[afo + 6]
+            if (aFlags &&& (FN_FLAG_EXTERN ||| FN_FLAG_ERASED ||| FN_FLAG_UNREACHABLE ||| FN_FLAG_GENERIC_TMPL)) = 0 then
+                let adn = sym.[afo + 2]
+                if adn >= 0 then
+                    tcApplyInterprocEscapes ast.[adn * 8 + 5] 0
+            afi <- afi + 1
 
 let rec formatTypeToBuf (ty: int) (src: int array) (sym: int array) (buf: int array) (pos: int array) : unit =
     match ty with

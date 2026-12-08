@@ -41,6 +41,8 @@ let classifyKeyword (src: int array) (s: int) (l: int) : int =
             else TK_IDENT
         | 118 -> if src.[s + 1] = 97 && src.[s + 2] = 108 then TK_VAL else TK_IDENT
         | 101 -> if src.[s + 1] = 110 && src.[s + 2] = 100 then TK_END else TK_IDENT
+        | 117 -> if src.[s + 1] = 115 && src.[s + 2] = 101 then TK_USE else TK_IDENT
+        | 116 -> if src.[s + 1] = 114 && src.[s + 2] = 121 then TK_TRY else TK_IDENT
         | _ -> TK_IDENT
     | 4 ->
         match src.[s] with
@@ -67,12 +69,14 @@ let classifyKeyword (src: int array) (s: int) (l: int) : int =
         | 98 -> if bytesEqLit src s l "begin" then TK_BEGIN else TK_IDENT
         | 112 -> if bytesEqLit src s l "prove" then TK_PROVE else TK_IDENT
         | 99 -> if bytesEqLit src s l "check" then TK_CHECK else TK_IDENT
+        | 121 -> if bytesEqLit src s l "yield" then TK_YIELD else TK_IDENT
         | _ -> TK_IDENT
     | 6 ->
         match src.[s] with
         | 109 -> if bytesEqLit src s l "module" then TK_MODULE else TK_IDENT
         | 101 -> if bytesEqLit src s l "ensure" then TK_ENSURE else TK_IDENT
         | 100 -> if bytesEqLit src s l "downto" then TK_DOWNTO else TK_IDENT
+        | 114 -> if bytesEqLit src s l "return" then TK_RETURN else TK_IDENT
         | _ -> TK_IDENT
     | 7 ->
         match src.[s] with
@@ -242,6 +246,9 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
     let mutable i = 0
     let mutable col = 0
     let mutable atLineStart = 1
+    let interpKind : int array = Array.zeroCreate 16
+    let interpBrace : int array = Array.zeroCreate 16
+    let mutable interpTop = 0
     while i < n do
         let c = src.[i]
         if c = 32 then
@@ -257,29 +264,54 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
             col <- 0
             atLineStart <- 1
         elif c = 47 && i + 1 < n && src.[i + 1] = 47 then
-            i <- i + 2
-            while i < n && src.[i] <> 10 do
-                i <- i + 1
-        elif c = 40 && i + 1 < n && src.[i + 1] = 42 then
-            i <- i + 2
-            col <- col + 2
-            let mutable depth = 1
-            while i < n && depth > 0 do
-                if src.[i] = 40 && i + 1 < n && src.[i + 1] = 42 then
-                    depth <- depth + 1
-                    i <- i + 2
-                    col <- col + 2
-                elif src.[i] = 42 && i + 1 < n && src.[i + 1] = 41 then
-                    depth <- depth - 1
-                    i <- i + 2
-                    col <- col + 2
-                elif src.[i] = 10 then
+            // Unified `//` comment family (`source-documentation.md §2.1`):
+            // longest-match dispatch: `///{` | `//{` (nestable block, no string tokenization) vs `////` | `///` | `//` (line)
+            let isDocBlk = i + 3 < n && src.[i + 2] = 47 && src.[i + 3] = 123
+            let isBlk = not isDocBlk && i + 2 < n && src.[i + 2] = 123
+            if isDocBlk then
+                i <- i + 4
+                col <- col + 4
+                let mutable depth = 1
+                while i < n && depth > 0 do
+                    if src.[i] = 47 && i + 3 < n && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 123 then
+                        depth <- depth + 1
+                        i <- i + 4
+                        col <- col + 4
+                    elif src.[i] = 125 && i + 3 < n && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 47 then
+                        depth <- depth - 1
+                        i <- i + 4
+                        col <- col + 4
+                    elif src.[i] = 10 then
+                        i <- i + 1
+                        col <- 0
+                        atLineStart <- 1
+                    else
+                        i <- i + 1
+                        col <- col + 1
+            elif isBlk then
+                i <- i + 3
+                col <- col + 3
+                let mutable depth = 1
+                while i < n && depth > 0 do
+                    if src.[i] = 47 && i + 2 < n && src.[i + 1] = 47 && src.[i + 2] = 123 then
+                        depth <- depth + 1
+                        i <- i + 3
+                        col <- col + 3
+                    elif src.[i] = 125 && i + 2 < n && src.[i + 1] = 47 && src.[i + 2] = 47 then
+                        depth <- depth - 1
+                        i <- i + 3
+                        col <- col + 3
+                    elif src.[i] = 10 then
+                        i <- i + 1
+                        col <- 0
+                        atLineStart <- 1
+                    else
+                        i <- i + 1
+                        col <- col + 1
+            else
+                i <- i + 2
+                while i < n && src.[i] <> 10 do
                     i <- i + 1
-                    col <- 0
-                    atLineStart <- 1
-                else
-                    i <- i + 1
-                    col <- col + 1
         elif isIdentStart c then
             let s = i
             let scol = col
@@ -287,8 +319,24 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                 i <- i + 1
                 col <- col + 1
             let l = i - s
-            let k = classifyKeyword src s l
-            pushTok tok st k s l scol atLineStart
+            let mutable k = classifyKeyword src s l
+            if i < n && src.[i] = 33 then
+                let bk =
+                    match k with
+                    | TK_LET -> TK_LET_BANG
+                    | TK_DO -> TK_DO_BANG
+                    | TK_USE -> TK_USE_BANG
+                    | TK_MATCH -> TK_MATCH_BANG
+                    | TK_RETURN -> TK_RETURN_BANG
+                    | TK_YIELD -> TK_YIELD_BANG
+                    | _ ->
+                        if l = 3 && bytesEqLit src s l "and" then TK_AND_BANG
+                        else -1
+                if bk >= 0 then
+                    i <- i + 1
+                    col <- col + 1
+                    k <- bk
+            pushTok tok st k s (i - s) scol atLineStart
             atLineStart <- 0
         elif isDigit c then
             let s = i
@@ -322,6 +370,111 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                             i <- i + 1
                             col <- col + 1
             pushTok tok st (if isFloatLit then TK_FLOAT else TK_INT) s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif c = 36 && i + 1 < n && src.[i + 1] = 34 then
+            // Interpolated string `$"..."` or triple-quoted `$"""..."""` (`lexical-analysis.md`)
+            let s = i
+            let scol = col
+            let isTriple = i + 3 < n && src.[i + 2] = 34 && src.[i + 3] = 34
+            let mode = if isTriple then 3 else 1
+            if isTriple then
+                i <- i + 4
+                col <- col + 4
+            else
+                i <- i + 2
+                col <- col + 2
+            let mutable doneChunk = false
+            let mutable hitHole = false
+            while i < n && not doneChunk do
+                let ch = src.[i]
+                if ch = 123 then
+                    if i + 1 < n && src.[i + 1] = 123 then
+                        i <- i + 2
+                        col <- col + 2
+                    else
+                        i <- i + 1
+                        col <- col + 1
+                        hitHole <- true
+                        doneChunk <- true
+                elif ch = 125 && i + 1 < n && src.[i + 1] = 125 then
+                    i <- i + 2
+                    col <- col + 2
+                elif isTriple && ch = 34 && i + 2 < n && src.[i + 1] = 34 && src.[i + 2] = 34 then
+                    i <- i + 3
+                    col <- col + 3
+                    doneChunk <- true
+                elif not isTriple && ch = 92 && i + 1 < n then
+                    i <- i + 2
+                    col <- col + 2
+                elif not isTriple && ch = 34 then
+                    i <- i + 1
+                    col <- col + 1
+                    doneChunk <- true
+                elif ch = 10 then
+                    i <- i + 1
+                    col <- 0
+                else
+                    i <- i + 1
+                    col <- col + 1
+            if hitHole then
+                pushTok tok st TK_INTERP_START s (i - s) scol atLineStart
+                if interpTop >= 0 && interpTop < 16 then
+                    interpKind.[interpTop] <- mode
+                    interpBrace.[interpTop] <- 0
+                    interpTop <- interpTop + 1
+            else
+                pushTok tok st TK_INTERP_FULL s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif c = 125 && interpTop > 0 && interpTop <= 16 && interpBrace.[interpTop - 1] = 0 then
+            // Closing `}` of an interpolated string hole: resume literal chunk (`TK_INTERP_MID` or `TK_INTERP_END`)
+            interpTop <- interpTop - 1
+            let mode = interpKind.[interpTop]
+            let isTriple = mode = 3
+            let s = i
+            let scol = col
+            i <- i + 1
+            col <- col + 1
+            let mutable doneChunk = false
+            let mutable hitHole = false
+            while i < n && not doneChunk do
+                let ch = src.[i]
+                if ch = 123 then
+                    if i + 1 < n && src.[i + 1] = 123 then
+                        i <- i + 2
+                        col <- col + 2
+                    else
+                        i <- i + 1
+                        col <- col + 1
+                        hitHole <- true
+                        doneChunk <- true
+                elif ch = 125 && i + 1 < n && src.[i + 1] = 125 then
+                    i <- i + 2
+                    col <- col + 2
+                elif isTriple && ch = 34 && i + 2 < n && src.[i + 1] = 34 && src.[i + 2] = 34 then
+                    i <- i + 3
+                    col <- col + 3
+                    doneChunk <- true
+                elif not isTriple && ch = 92 && i + 1 < n then
+                    i <- i + 2
+                    col <- col + 2
+                elif not isTriple && ch = 34 then
+                    i <- i + 1
+                    col <- col + 1
+                    doneChunk <- true
+                elif ch = 10 then
+                    i <- i + 1
+                    col <- 0
+                else
+                    i <- i + 1
+                    col <- col + 1
+            if hitHole then
+                pushTok tok st TK_INTERP_MID s (i - s) scol atLineStart
+                if interpTop >= 0 && interpTop < 16 then
+                    interpKind.[interpTop] <- mode
+                    interpBrace.[interpTop] <- 0
+                    interpTop <- interpTop + 1
+            else
+                pushTok tok st TK_INTERP_END s (i - s) scol atLineStart
             atLineStart <- 0
         elif c = 34 then
             let s = i
@@ -450,6 +603,10 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                 i <- i + 2
                 col <- col + 2
             else
+                if c = 123 && interpTop > 0 && interpTop <= 16 then
+                    interpBrace.[interpTop - 1] <- interpBrace.[interpTop - 1] + 1
+                elif c = 125 && interpTop > 0 && interpTop <= 16 && interpBrace.[interpTop - 1] > 0 then
+                    interpBrace.[interpTop - 1] <- interpBrace.[interpTop - 1] - 1
                 let scTok = singleCharTokKind c
                 if scTok >= 0 then
                     pushTok tok st scTok s 1 scol atLineStart

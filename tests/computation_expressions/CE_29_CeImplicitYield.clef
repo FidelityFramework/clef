@@ -1,0 +1,54 @@
+module CE29CeImplicitYield
+
+type HtmlBuf = { mutable Out: string }
+type Node =
+    | Text of string
+    | Num of int
+
+[<CeBuilder; CeFlatYield; CeImplicitYield>]
+module BaseHtml =
+    let Init () : HtmlBuf = { Out = "" }
+    let YieldInto (b: HtmlBuf) (s: string) : unit =
+        b.Out <- String.concat2 b.Out (String.concat2 "S(" (String.concat2 s ")"))
+    [<CeOp("YieldInto")>]
+    let YieldNodeInto (b: HtmlBuf) (n: Node) : unit =
+        match n with
+        | Text t -> b.Out <- String.concat2 b.Out (String.concat2 "T(" (String.concat2 t ")"))
+        | Num k -> b.Out <- String.concat2 b.Out (String.concat2 "N(" (String.concat2 (Format.int k) ")"))
+    [<CustomOperation("br")>]
+    let Br (b: HtmlBuf) : unit =
+        b.Out <- String.concat2 b.Out "<br>"
+    let Run (b: HtmlBuf) : string = b.Out
+
+// Inherit `[<CeImplicitYield>]` through `[<CeExtends>]`!
+[<CeBuilder; CeExtends(BaseHtml)>]
+module RichHtml =
+    [<CeOp("YieldInto")>]
+    let YieldIntInto (b: HtmlBuf) (n: int) : unit =
+        b.Out <- String.concat2 b.Out (String.concat2 "I(" (String.concat2 (Format.int n) ")"))
+
+// Monadic `[<CeImplicitYield>]` builder with wildcard `'T` overload that MUST NOT capture unmatched bool!
+[<CeBuilder; CeImplicitYield>]
+module MonadicList =
+    let Yield (x: int) : int = x
+    let Combine (a: int) (b: int) : int = a + b
+    let Zero () : int = 0
+
+[<EntryPoint>]
+let main () : int =
+    let html =
+        RichHtml {
+            "hi"
+            Text "world"
+            Num 7
+            br
+            42
+        }
+    let sum =
+        MonadicList {
+            10
+            20
+            12
+        }
+    Console.writeln (String.concat2 html (String.concat2 ";" (Format.int sum)))
+    0
