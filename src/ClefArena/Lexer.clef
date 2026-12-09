@@ -261,6 +261,72 @@ let interpStackSoaCreate () : InterpStackSoA =
       Brace = Arena.alloc a 16
       StartOff = Arena.alloc a 16 }
 
+let lexHexVal (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 65 && c <= 70 then c - 55
+    elif c >= 97 && c <= 102 then c - 87
+    else -1
+
+/// Validate string escape sequence at `src.[escPos]` (`\`).
+/// Returns the number of source bytes consumed (`>= 2`, always `escPos + ret <= n`).
+let validateStrEscape (src: int array) (n: int) (escPos: int) (tok: TokenSoA) (st: int array) : int =
+    require (escPos >= 0 && escPos + 1 < n && n <= src.Length)
+    ensure (fun r -> r >= 2 && escPos + r <= n)
+    let e = src.[escPos + 1]
+    if e = 117 then // \uXXXX
+        if escPos + 5 < n then
+            let d0 = lexHexVal src.[escPos + 2]
+            let d1 = lexHexVal src.[escPos + 3]
+            let d2 = lexHexVal src.[escPos + 4]
+            let d3 = lexHexVal src.[escPos + 5]
+            if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 then
+                let cp = (d0 <<< 12) ||| (d1 <<< 8) ||| (d2 <<< 4) ||| d3
+                if cp >= 0xD800 && cp <= 0xDFFF then
+                    emitLexErr tok escPos 6 (int DiagKind.LexInvalidEscape) st
+                6
+            else
+                emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+                2
+        else
+            emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+            2
+    elif e = 85 then // \UXXXXXXXX
+        if escPos + 9 < n then
+            let d0 = lexHexVal src.[escPos + 2]
+            let d1 = lexHexVal src.[escPos + 3]
+            let d2 = lexHexVal src.[escPos + 4]
+            let d3 = lexHexVal src.[escPos + 5]
+            let d4 = lexHexVal src.[escPos + 6]
+            let d5 = lexHexVal src.[escPos + 7]
+            let d6 = lexHexVal src.[escPos + 8]
+            let d7 = lexHexVal src.[escPos + 9]
+            if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 && d4 >= 0 && d5 >= 0 && d6 >= 0 && d7 >= 0 then
+                let hi = (d0 <<< 12) ||| (d1 <<< 8) ||| (d2 <<< 4) ||| d3
+                let lo = (d4 <<< 12) ||| (d5 <<< 8) ||| (d6 <<< 4) ||| d7
+                let cp = (hi <<< 16) ||| lo
+                if hi > 0x10 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) then
+                    emitLexErr tok escPos 10 (int DiagKind.LexInvalidEscape) st
+                10
+            else
+                emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+                2
+        else
+            emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+            2
+    elif e = 120 then // \xXX
+        if escPos + 3 < n && isHexDigit src.[escPos + 2] && isHexDigit src.[escPos + 3] then
+            4
+        else
+            emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+            2
+    elif isDigit e && escPos + 3 < n && isDigit src.[escPos + 2] && isDigit src.[escPos + 3] then
+        let v = (e - 48) * 100 + (src.[escPos + 2] - 48) * 10 + (src.[escPos + 3] - 48)
+        if v > 255 then
+            emitLexErr tok escPos 4 (int DiagKind.LexInvalidEscape) st
+        4
+    else
+        2
+
 let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st: int array) : unit =
     require (startOff >= 0 && endOff >= startOff && endOff <= src.Length)
     let n = endOff
@@ -440,9 +506,10 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                     col <- col + 3
                     closedStr <- true
                     doneChunk <- true
-                elif not isTriple && ch = 92 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
-                    i <- i + 2
-                    col <- col + 2
+                elif not isTriple && ch = 92 && i >= 0 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
+                    let adv = validateStrEscape src n i tok st
+                    i <- i + adv
+                    col <- col + adv
                 elif not isTriple && ch = 34 then
                     i <- i + 1
                     col <- col + 1
@@ -499,9 +566,10 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                     col <- col + 3
                     closedStr <- true
                     doneChunk <- true
-                elif not isTriple && ch = 92 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
-                    i <- i + 2
-                    col <- col + 2
+                elif not isTriple && ch = 92 && i >= 0 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
+                    let adv = validateStrEscape src n i tok st
+                    i <- i + adv
+                    col <- col + adv
                 elif not isTriple && ch = 34 then
                     i <- i + 1
                     col <- col + 1
@@ -552,9 +620,10 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 i <- i + 1
                 col <- col + 1
                 while i < n && src.[i] <> 34 && src.[i] <> 10 && src.[i] <> 13 do
-                    if src.[i] = 92 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
-                        i <- i + 2
-                        col <- col + 2
+                    if src.[i] = 92 && i >= 0 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
+                        let adv = validateStrEscape src n i tok st
+                        i <- i + adv
+                        col <- col + adv
                     else
                         i <- i + 1
                         col <- col + 1

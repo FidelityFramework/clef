@@ -71,8 +71,97 @@ let internConstStrLit (lit: string) (sym: SymStore) (strBuf: int array) (st: int
         i <- i + 1
     internStrBufSlice sym strBuf st rawOff len
 
+let tcHexVal (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 65 && c <= 70 then c - 55
+    elif c >= 97 && c <= 102 then c - 87
+    else -1
+
+let tcEmitUtf8 (strBuf: int array) (rawOff: int) (outLen: int) (cp: int) : int =
+    let p = rawOff + outLen
+    if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) then
+        outLen
+    elif cp <= 0x7F then
+        if p >= 0 && p < strBuf.Length then strBuf.[p] <- cp
+        outLen + 1
+    elif cp <= 0x7FF then
+        if p >= 0 && p + 1 < strBuf.Length then
+            strBuf.[p] <- 0xC0 ||| ((cp >>> 6) &&& 0x1F)
+            strBuf.[p + 1] <- 0x80 ||| (cp &&& 0x3F)
+        outLen + 2
+    elif cp <= 0xFFFF then
+        if p >= 0 && p + 2 < strBuf.Length then
+            strBuf.[p] <- 0xE0 ||| ((cp >>> 12) &&& 0x0F)
+            strBuf.[p + 1] <- 0x80 ||| ((cp >>> 6) &&& 0x3F)
+            strBuf.[p + 2] <- 0x80 ||| (cp &&& 0x3F)
+        outLen + 3
+    else
+        if p >= 0 && p + 3 < strBuf.Length then
+            strBuf.[p] <- 0xF0 ||| ((cp >>> 18) &&& 0x07)
+            strBuf.[p + 1] <- 0x80 ||| ((cp >>> 12) &&& 0x3F)
+            strBuf.[p + 2] <- 0x80 ||| ((cp >>> 6) &&& 0x3F)
+            strBuf.[p + 3] <- 0x80 ||| (cp &&& 0x3F)
+        outLen + 4
+
+/// Decode a string escape sequence at `src.[i] = '\\'` into `strBuf` (UTF-8 for `\uXXXX`, `\UXXXXXXXX`, `\ddd`;
+/// raw octet for `\xXX`; single-char standard escapes otherwise). Returns `(nextI, nextOutLen)`.
+let tcDecodeStrEscape (src: int array) (i: int) (stop: int) (strBuf: int array) (rawOff: int) (outLen: int) : int * int =
+    require (i >= 0 && i + 1 < stop && stop <= src.Length)
+    let e = src.[i + 1]
+    if e = 117 && i + 5 < stop then // \uXXXX
+        let d0 = tcHexVal src.[i + 2]
+        let d1 = tcHexVal src.[i + 3]
+        let d2 = tcHexVal src.[i + 4]
+        let d3 = tcHexVal src.[i + 5]
+        if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 then
+            let cp = (d0 <<< 12) ||| (d1 <<< 8) ||| (d2 <<< 4) ||| d3
+            let nl = tcEmitUtf8 strBuf rawOff outLen cp
+            (i + 6, nl)
+        else
+            let p = rawOff + outLen
+            if p >= 0 && p < strBuf.Length then strBuf.[p] <- (decodeEscape e) &&& 255
+            (i + 2, outLen + 1)
+    elif e = 85 && i + 9 < stop then // \UXXXXXXXX
+        let d0 = tcHexVal src.[i + 2]
+        let d1 = tcHexVal src.[i + 3]
+        let d2 = tcHexVal src.[i + 4]
+        let d3 = tcHexVal src.[i + 5]
+        let d4 = tcHexVal src.[i + 6]
+        let d5 = tcHexVal src.[i + 7]
+        let d6 = tcHexVal src.[i + 8]
+        let d7 = tcHexVal src.[i + 9]
+        if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 && d4 >= 0 && d5 >= 0 && d6 >= 0 && d7 >= 0 then
+            let hi = (d0 <<< 12) ||| (d1 <<< 8) ||| (d2 <<< 4) ||| d3
+            let lo = (d4 <<< 12) ||| (d5 <<< 8) ||| (d6 <<< 4) ||| d7
+            let cp = (hi <<< 16) ||| lo
+            let nl = if hi <= 0x10 then tcEmitUtf8 strBuf rawOff outLen cp else outLen
+            (i + 10, nl)
+        else
+            let p = rawOff + outLen
+            if p >= 0 && p < strBuf.Length then strBuf.[p] <- (decodeEscape e) &&& 255
+            (i + 2, outLen + 1)
+    elif e = 120 && i + 3 < stop then // \xXX
+        let d0 = tcHexVal src.[i + 2]
+        let d1 = tcHexVal src.[i + 3]
+        if d0 >= 0 && d1 >= 0 then
+            let p = rawOff + outLen
+            if p >= 0 && p < strBuf.Length then strBuf.[p] <- ((d0 <<< 4) ||| d1) &&& 255
+            (i + 4, outLen + 1)
+        else
+            let p = rawOff + outLen
+            if p >= 0 && p < strBuf.Length then strBuf.[p] <- (decodeEscape e) &&& 255
+            (i + 2, outLen + 1)
+    elif e >= 48 && e <= 57 && i + 3 < stop && src.[i + 2] >= 48 && src.[i + 2] <= 57 && src.[i + 3] >= 48 && src.[i + 3] <= 57 then
+        let v = (e - 48) * 100 + (src.[i + 2] - 48) * 10 + (src.[i + 3] - 48)
+        let nl = if v <= 255 then tcEmitUtf8 strBuf rawOff outLen v else outLen
+        (i + 4, nl)
+    else
+        let p = rawOff + outLen
+        if p >= 0 && p < strBuf.Length then strBuf.[p] <- (decodeEscape e) &&& 255
+        (i + 2, outLen + 1)
+
 /// Decode an interpolated string literal chunk (`TK_INTERP_FULL`/`START`/`MID`/`END`) into `strBuf` and intern it.
-/// Handles `{{` -> `{`, `}}` -> `}`, and standard `\` escapes when `not isTriple` (`$"""..."""` is verbatim).
+/// Handles `{{` -> `{`, `}}` -> `}`, and standard + Unicode/hex/trigraph `\` escapes when `not isTriple` (`$"""..."""` is verbatim).
 let internInterpLitTok (src: int array) (tok: TokenSoA) (sym: SymStore) (strBuf: int array) (st: int array) (ti: int) (isTriple: bool) : int * int =
     let tk = tokKind tok ti
     let s = tokStart tok ti
@@ -83,24 +172,25 @@ let internInterpLitTok (src: int array) (tok: TokenSoA) (sym: SymStore) (strBuf:
     let mutable outLen = 0
     let mutable i = s + startSkip
     let stop = s + l - endSkip
-    while i < stop do
-        let ch = src.[i]
-        if ch = 123 && i + 1 < stop && src.[i + 1] = 123 then
-            strBuf.[rawOff + outLen] <- 123
-            outLen <- outLen + 1
-            i <- i + 2
-        elif ch = 125 && i + 1 < stop && src.[i + 1] = 125 then
-            strBuf.[rawOff + outLen] <- 125
-            outLen <- outLen + 1
-            i <- i + 2
-        elif not isTriple && ch = 92 && i + 1 < stop then
-            strBuf.[rawOff + outLen] <- (decodeEscape src.[i + 1]) &&& 255
-            outLen <- outLen + 1
-            i <- i + 2
-        else
-            strBuf.[rawOff + outLen] <- ch
-            outLen <- outLen + 1
-            i <- i + 1
+    if i >= 0 && stop <= src.Length then
+        while i < stop do
+            let ch = src.[i]
+            if ch = 123 && i + 1 < stop && src.[i + 1] = 123 then
+                strBuf.[rawOff + outLen] <- 123
+                outLen <- outLen + 1
+                i <- i + 2
+            elif ch = 125 && i + 1 < stop && src.[i + 1] = 125 then
+                strBuf.[rawOff + outLen] <- 125
+                outLen <- outLen + 1
+                i <- i + 2
+            elif not isTriple && ch = 92 && i >= 0 && i + 1 < stop then
+                let (ni, nl) = tcDecodeStrEscape src i stop strBuf rawOff outLen
+                i <- ni
+                outLen <- nl
+            else
+                strBuf.[rawOff + outLen] <- ch
+                outLen <- outLen + 1
+                i <- i + 1
     let sid = internStrBufSlice sym strBuf st rawOff outLen
     (sid, outLen)
 
@@ -109,17 +199,22 @@ let internStringTok (src: int array) (tok: TokenSoA) (sym: SymStore) (strBuf: in
     let l = tokLen tok ti
     let rawOff = st.[(stSlotIdx StateSlot.StrBytes)]
     let mutable outLen = 0
-    let mutable i = s + 1
-    let stop = s + l - 1
-    while i < stop do
-        if src.[i] = 92 && i + 1 < stop then
-            strBuf.[rawOff + outLen] <- (decodeEscape src.[i + 1]) &&& 255
-            outLen <- outLen + 1
-            i <- i + 2
-        else
-            strBuf.[rawOff + outLen] <- src.[i]
-            outLen <- outLen + 1
-            i <- i + 1
+    let isTriple =
+        s >= 0 && l >= 6 && s + l <= src.Length
+        && src.[s] = 34 && src.[s + 1] = 34 && src.[s + 2] = 34
+        && src.[s + l - 1] = 34 && src.[s + l - 2] = 34 && src.[s + l - 3] = 34
+    let mutable i = s + (if isTriple then 3 else 1)
+    let stop = s + l - (if isTriple then 3 else 1)
+    if i >= 0 && stop <= src.Length then
+        while i < stop do
+            if not isTriple && src.[i] = 92 && i >= 0 && i + 1 < stop then
+                let (ni, nl) = tcDecodeStrEscape src i stop strBuf rawOff outLen
+                i <- ni
+                outLen <- nl
+            else
+                strBuf.[rawOff + outLen] <- src.[i]
+                outLen <- outLen + 1
+                i <- i + 1
     internStrBufSlice sym strBuf st rawOff outLen
 
 let reportOblDiag (msg: string) (st: int array) : unit =

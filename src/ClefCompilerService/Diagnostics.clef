@@ -90,7 +90,7 @@ let diagIsWarning (diagId: int) : bool =
 
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
-    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside -> "CCS0010"
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
     | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength | DiagKind.UnknownAttr | DiagKind.ForbiddenAttr -> "CCS0039"
     | DiagKind.NonUnitDiscarded -> "CCS0020"
     | DiagKind.MissingRecField -> "CCS0764"
@@ -158,7 +158,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
-    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside -> "SyntaxError"
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "SyntaxError"
     | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength -> "UndefinedIdent"
     | DiagKind.NonUnitDiscarded -> "NonUnitResultDiscarded"
     | DiagKind.UnknownAttr -> "UnknownAttribute"
@@ -353,6 +353,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.LexUntermStr -> "Unterminated string literal"
     | DiagKind.LexUntermComment -> "Unterminated block comment"
     | DiagKind.SyntaxOffside -> "Syntax error: unexpected indentation (offside rule)"
+    | DiagKind.LexInvalidEscape -> "Invalid escape sequence in string literal"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 
@@ -412,6 +413,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.ImmutBinding -> "Declare the binding with `let mutable` if mutation is intended"
     | DiagKind.NonUnitIf -> "Add an `else` branch returning a compatible type or ensure the `then` branch evaluates to `unit`"
     | DiagKind.MissingRecField -> "Supply values for all fields declared on the record type"
+    | DiagKind.LexInvalidEscape -> "Use valid \\uXXXX, \\UXXXXXXXX (non-surrogate <= 0x10FFFF), \\xXX, or \\ddd (<= 255) escapes"
     | _ -> ""
 
 // -------------------------------------------------------------------------
