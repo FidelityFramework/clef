@@ -10817,7 +10817,10 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                         if dupP then
                             recordTypeDiag pIns pInl (int DiagKind.DuplicateDecl) sym st
                     dpi <- dpi + 1
-            if dk = (int NodeKind.DeclFn) && fNl > 0 && not (bytesEqLit src fNs fNl "_") then
+            let isCeOverloadMod =
+                ownerModId >= 0 && ownerModId < SYM_CE_MOD_FLAGS_CAP &&
+                ((sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + ownerModId] &&& ((int ModFlag.CeBuilder) ||| (int ModFlag.CeExtends) ||| (int ModFlag.CeExtension) ||| (int ModFlag.InterpHandler))) <> 0)
+            if dk = (int NodeKind.DeclFn) && not isCeOverloadMod && fNl > 0 && not (bytesEqLit src fNs fNl "_") then
                 let prevFi = findFnInMod src sym st ownerModId fNs fNl
                 if prevFi >= 0 && _sFn.NameOff.[prevFi] >= segStartOff then
                     recordTypeDiag fNs fNl (int DiagKind.DuplicateDecl) sym st

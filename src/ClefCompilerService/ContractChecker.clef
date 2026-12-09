@@ -2928,6 +2928,10 @@ let rec ccHavocCalleeFieldWritesBounded (nid: int) (src: int array) (tok: TokenS
                 ccHavocCalleeFieldWritesBounded ast.F1.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
                 ccHavocCalleeFieldWritesBounded ast.F2.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
                 ccHavocCalleeFieldWritesBounded ast.F3.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
+            | NodeKind.Check ->
+                ccHavocCalleeFieldWritesBounded ast.F2.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
+                ccHavocCalleeFieldWritesBounded ast.F3.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
+                ccHavocCalleeFieldWritesBounded ast.F4.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
             | NodeKind.While ->
                 ccHavocCalleeFieldWritesBounded ast.F1.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
                 ccHavocCalleeFieldWritesBounded ast.F2.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
@@ -2943,6 +2947,8 @@ let rec ccHavocCalleeFieldWritesBounded (nid: int) (src: int array) (tok: TokenS
                     i <- i + 1
             | NodeKind.Let ->
                 ccHavocCalleeFieldWritesBounded ast.F4.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
+            | NodeKind.LetTup ->
+                ccHavocCalleeFieldWritesBounded ast.F3.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
             | NodeKind.AssignVar | NodeKind.Unary ->
                 ccHavocCalleeFieldWritesBounded ast.F2.[o].Idx src tok ast ex sym fEnv relEnv fMeta visited visCnt budget callDepth (depth + 1)
             | NodeKind.Binop ->
