@@ -123,7 +123,7 @@ let expectTypeGt (tok: TokenSoA) (st: int array) : unit =
         if remLen > 1 then
             tok.Start.[pos] <- tok.Start.[pos] + 1
             tok.Len.[pos] <- remLen - 1
-            if remLen - 1 = 1 then tok.Kind.[pos] <- (int TokenKind.Gt)
+            if remLen - 1 = 1 then tok.Kind.[pos] <- TokenKind.Gt
         else
             let _ = advance tok st
             ()

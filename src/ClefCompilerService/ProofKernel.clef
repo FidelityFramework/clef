@@ -2563,7 +2563,7 @@ prove rocq_sem_simd_popcount_match4_eq_scalar4 (acc: int) (i0: int) (i1: int) (i
     require (0 <= i0 && i0 <= 1 && 0 <= i1 && i1 <= 1 && 0 <= i2 && i2 <= 1 && 0 <= i3 && i3 <= 1)
     ensure (acc + (i0 + i1 + i2 + i3) = ((((acc + i0) + i1) + i2) + i3))
 
-let [<Literal>] FE_STRIDE = 8
+let [<Literal>] FE_STRIDE = 6
 let [<Literal>] FE_VAR_MAX = 512
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
@@ -2646,10 +2646,11 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                         invariant (0 <= fi && fi <= limCnt)
                                         decreases (limCnt - fi)
                                         let kh = fEnv.[fi]
-                                        let hLo = fEnv.[FE_VAR_MAX + fi]
+                                        let fl = fEnv.[FE_VAR_MAX + fi]
+                                        let hLo = fl &&& 3
                                         let vLo = fEnv.[2 * FE_VAR_MAX + fi]
-                                        let hHi = fEnv.[3 * FE_VAR_MAX + fi]
-                                        let vHi = fEnv.[4 * FE_VAR_MAX + fi]
+                                        let hHi = (fl >>> 2) &&& 3
+                                        let vHi = fEnv.[3 * FE_VAR_MAX + fi]
                                         if kh = dk && hLo <> 0 && vLo = 0 && hHi <> 0 && vHi = 0 then
                                             foundDiv <- true
                                         if kh = bh && hLo <> 0 && hHi <> 0 && vLo = vHi then
@@ -2944,59 +2945,85 @@ let tnumSlot (s: TnumSlot) : int =
 
 type FeVarSlot =
     | Hash = 0
-    | HasLo = 1
+    | Flags = 1
     | Lo = 2
-    | HasHi = 3
-    | Hi = 4
-    | Neq0 = 5
-    | EqBase = 6
-    | EqOff = 7
+    | Hi = 3
+    | EqBase = 4
+    | EqOff = 5
 
 let feVarSlotOff (s: FeVarSlot) : int =
-    require (int s >= 0 && int s <= 7)
-    ensure fun r -> r >= 0 && r <= 7
+    require (int s >= 0 && int s <= 5)
+    ensure fun r -> r >= 0 && r <= 5
     int s
 
 let feVarIdx (idx: int) (s: FeVarSlot) : int =
-    require (idx >= 0 && idx < FE_VAR_MAX && int s >= 0 && int s <= 7)
-    ensure fun r -> r >= 0 && r < 4096 && r = int s * FE_VAR_MAX + idx
+    require (idx >= 0 && idx < FE_VAR_MAX && int s >= 0 && int s <= 5)
+    ensure fun r -> r >= 0 && r < 3072 && r = int s * FE_VAR_MAX + idx
     int s * FE_VAR_MAX + idx
 
+/// Static proof that packed `FeVarSoA.Flags` (`HasLo` bits 0..1, `HasHi` bits 2..3, `Neq0` bits 4..5) round-trips losslessly.
+prove fe_flags_pack_roundtrip =
+    for lo in 0 .. 2 ->
+        for hi in 0 .. 2 ->
+            for nz in 0 .. 3 ->
+                (((lo ||| (hi <<< 2) ||| (nz <<< 4)) &&& 3) = lo) &&
+                ((((lo ||| (hi <<< 2) ||| (nz <<< 4)) >>> 2) &&& 3) = hi) &&
+                ((((lo ||| (hi <<< 2) ||| (nz <<< 4)) >>> 4) &&& 3) = nz)
+
 /// RFC 0007 Dogfooding (T10): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned)
-/// over the 8 columnar FactEnv variable columns (`0..4095`, `FE_VAR_MAX = 512` slots each).
+/// over the 6 packed columnar FactEnv variable columns (`0..3071`, `FE_VAR_MAX = 512` slots each).
+/// `Flags.[i]` packs `HasLo` (bits 0..1), `HasHi` (bits 2..3), and `Neq0` (bit 4).
 [<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type FeVarSoA = {
     Hash   : View<int>
-    HasLo  : View<int>
+    Flags  : View<int>
     Lo     : View<int>
-    HasHi  : View<int>
     Hi     : View<int>
-    Neq0   : View<int>
     EqBase : View<int>
     EqOff  : View<int>
 } invariant (
-    HasLo.Length = Hash.Length && Lo.Length = Hash.Length && HasHi.Length = Hash.Length &&
-    Hi.Length = Hash.Length && Neq0.Length = Hash.Length && EqBase.Length = Hash.Length && EqOff.Length = Hash.Length &&
-    View.disjoint Hash HasLo && View.disjoint Hash Lo && View.disjoint Hash HasHi && View.disjoint Hash Hi && View.disjoint Hash Neq0 && View.disjoint Hash EqBase && View.disjoint Hash EqOff &&
-    View.disjoint HasLo Lo && View.disjoint HasLo HasHi && View.disjoint HasLo Hi && View.disjoint HasLo Neq0 && View.disjoint HasLo EqBase && View.disjoint HasLo EqOff &&
-    View.disjoint Lo HasHi && View.disjoint Lo Hi && View.disjoint Lo Neq0 && View.disjoint Lo EqBase && View.disjoint Lo EqOff &&
-    View.disjoint HasHi Hi && View.disjoint HasHi Neq0 && View.disjoint HasHi EqBase && View.disjoint HasHi EqOff &&
-    View.disjoint Hi Neq0 && View.disjoint Hi EqBase && View.disjoint Hi EqOff &&
-    View.disjoint Neq0 EqBase && View.disjoint Neq0 EqOff && View.disjoint EqBase EqOff
+    Flags.Length = Hash.Length && Lo.Length = Hash.Length && Hi.Length = Hash.Length &&
+    EqBase.Length = Hash.Length && EqOff.Length = Hash.Length &&
+    View.disjoint Hash Flags && View.disjoint Hash Lo && View.disjoint Hash Hi && View.disjoint Hash EqBase && View.disjoint Hash EqOff &&
+    View.disjoint Flags Lo && View.disjoint Flags Hi && View.disjoint Flags EqBase && View.disjoint Flags EqOff &&
+    View.disjoint Lo Hi && View.disjoint Lo EqBase && View.disjoint Lo EqOff &&
+    View.disjoint Hi EqBase && View.disjoint Hi EqOff && View.disjoint EqBase EqOff
 )
 
+let feHasLo (fv: FeVarSoA) (idx: int) : int =
+    ensure fun r -> r >= 0 && r <= 3
+    if idx >= 0 && idx < fv.Flags.Length then fv.Flags.[idx] &&& 3 else 0
+
+let feHasHi (fv: FeVarSoA) (idx: int) : int =
+    ensure fun r -> r >= 0 && r <= 3
+    if idx >= 0 && idx < fv.Flags.Length then (fv.Flags.[idx] >>> 2) &&& 3 else 0
+
+let feNeq0 (fv: FeVarSoA) (idx: int) : int =
+    ensure fun r -> r >= 0 && r <= 3
+    if idx >= 0 && idx < fv.Flags.Length then (fv.Flags.[idx] >>> 4) &&& 3 else 0
+
+let feSetHasLo (fv: FeVarSoA) (idx: int) (v: int) : unit =
+    if idx >= 0 && idx < fv.Flags.Length then
+        fv.Flags.[idx] <- (fv.Flags.[idx] &&& (~~~3)) ||| (v &&& 3)
+
+let feSetHasHi (fv: FeVarSoA) (idx: int) (v: int) : unit =
+    if idx >= 0 && idx < fv.Flags.Length then
+        fv.Flags.[idx] <- (fv.Flags.[idx] &&& (~~~12)) ||| ((v &&& 3) <<< 2)
+
+let feSetNeq0 (fv: FeVarSoA) (idx: int) (v: int) : unit =
+    if idx >= 0 && idx < fv.Flags.Length then
+        fv.Flags.[idx] <- (fv.Flags.[idx] &&& (~~~48)) ||| ((v &&& 3) <<< 4)
+
 let feVarSoaOfFEnv (fEnv: int array) : FeVarSoA =
-    require (fEnv.Length >= 4096)
-    ensure fun r -> r.Hash.Length = FE_VAR_MAX
+    require (fEnv.Length >= 3072)
+    ensure fun r -> r.Hash.Length = FE_VAR_MAX && r.Flags.Length = FE_VAR_MAX
     let c0 = View.slice (0 * FE_VAR_MAX) (1 * FE_VAR_MAX - 1) fEnv
     let c1 = View.slice (1 * FE_VAR_MAX) (2 * FE_VAR_MAX - 1) fEnv
     let c2 = View.slice (2 * FE_VAR_MAX) (3 * FE_VAR_MAX - 1) fEnv
     let c3 = View.slice (3 * FE_VAR_MAX) (4 * FE_VAR_MAX - 1) fEnv
     let c4 = View.slice (4 * FE_VAR_MAX) (5 * FE_VAR_MAX - 1) fEnv
     let c5 = View.slice (5 * FE_VAR_MAX) (6 * FE_VAR_MAX - 1) fEnv
-    let c6 = View.slice (6 * FE_VAR_MAX) (7 * FE_VAR_MAX - 1) fEnv
-    let c7 = View.slice (7 * FE_VAR_MAX) (8 * FE_VAR_MAX - 1) fEnv
-    { Hash = c0; HasLo = c1; Lo = c2; HasHi = c3; Hi = c4; Neq0 = c5; EqBase = c6; EqOff = c7 }
+    { Hash = c0; Flags = c1; Lo = c2; Hi = c3; EqBase = c4; EqOff = c5 }
 
 /// RFC 0007 Dogfooding (T10): Tier-2 Inferred `StructOfArrays` for FactEnv immutable `let` definitions (`FeRegion.Def`, 2 cols x 256).
 [<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
@@ -3019,30 +3046,30 @@ let setFeOvfBit (mask: int) (bit: FeOvfBit) : int =
     mask ||| int bit
 
 type FeRegion =
-    | Def = 4096
-    | Mut = 4864
-    | FldKey = 5060
-    | FldName = 5448
-    | BmEq = 5836
-    | BmEqCnt = 5964
-    | FldCnt = 5965
-    | Ovf = 5966
-    | Fresh = 5968
-    | FreshCnt = 6100
-    | Idx = 6104
-    | IdxCnt = 7640
-    | QBnd = 7644
-    | ArrEg = 8028
-    | ArrEgCnt = 8284
-    | SatCnt = 8288
-    | SatMask = 8289
-    | EgEnabled = 8290
-    | OrCnt = 8292
-    | Or = 8293
+    | Def = 3072
+    | Mut = 3840
+    | FldKey = 4036
+    | FldName = 4424
+    | BmEq = 4812
+    | BmEqCnt = 4940
+    | FldCnt = 4941
+    | Ovf = 4942
+    | Fresh = 4944
+    | FreshCnt = 5076
+    | Idx = 5080
+    | IdxCnt = 6616
+    | QBnd = 6620
+    | ArrEg = 7004
+    | ArrEgCnt = 7260
+    | SatCnt = 7264
+    | SatMask = 7265
+    | EgEnabled = 7266
+    | OrCnt = 7268
+    | Or = 7269
 
 let feSlot (r: FeRegion) : int =
-    require (int r >= 4096 && int r < 8320)
-    ensure fun idx -> idx >= 4096 && idx < 8320 && idx = int r
+    require (int r >= 3072 && int r < 7296)
+    ensure fun idx -> idx >= 3072 && idx < 7296 && idx = int r
     int r
 
 let [<Literal>] FE_DEF_MAX = 384
@@ -3058,7 +3085,7 @@ let [<Literal>] FE_ARR_EG_MAX = 128
 let [<Literal>] FE_OR_MAX = 16
 let [<Literal>] QF_STRIDE = 16
 let [<Literal>] QF_MAX = 48
-let [<Literal>] CC_POOL_FENV_LEN = 8320
+let [<Literal>] CC_POOL_FENV_LEN = 7296
 
 let feDefSoaOfFEnv (fEnv: int array) : FeDefSoA =
     require (fEnv.Length >= CC_POOL_FENV_LEN)
@@ -3251,7 +3278,7 @@ prove (for v1 in 0 .. 1 -> (for m1 in 0 .. 1 -> (for x1 in 0 .. 1 -> (for v2 in 
 let pkTnumLookupVar (vh: int) (fEnv: FEnvStore) (fCnt: int) (outT: int array) : unit =
     outT.[tnumSlot TnumSlot.Val] <- 0
     outT.[tnumSlot TnumSlot.Mask] <- -1
-    if fEnv.Raw.Length >= 4096 then
+    if fEnv.Raw.Length >= 3072 then
         let fv = fEnv.Var
         let lim = if fCnt <= 0 then 0 elif fCnt <= FE_VAR_MAX then fCnt else FE_VAR_MAX
         let mutable i = 0
@@ -3259,8 +3286,8 @@ let pkTnumLookupVar (vh: int) (fEnv: FEnvStore) (fCnt: int) (outT: int array) : 
         while i < lim && found < 0 do
             if fv.Hash.[i] = vh then found <- i
             i <- i + 1
-        if found >= 0 then
-            pkTnumFromInterval fv.HasLo.[found] fv.Lo.[found] fv.HasHi.[found] fv.Hi.[found] outT
+        if found >= 0 && found < fv.Flags.Length then
+            pkTnumFromInterval (feHasLo fv found) fv.Lo.[found] (feHasHi fv found) fv.Hi.[found] outT
 
 let pkTnumFindDef (vh: int) (fEnv: FEnvStore) (defCnt: int) : int =
     if fEnv.Raw.Length < CC_POOL_FENV_LEN then -1
@@ -6148,14 +6175,15 @@ let rec pkBvTryConst (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             | _ -> false
         | NodeKind.Var ->
             let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
-            if kh = 0 || fEnv.Raw.Length < 4096 then false
+            if kh = 0 || fEnv.Raw.Length < 3072 then false
             else
                 let fv = fEnv.Var
                 let lim = if fCnt <= 0 then 0 elif fCnt <= FE_VAR_MAX then fCnt else FE_VAR_MAX
+                let limV = if lim <= fv.Flags.Length then lim else fv.Flags.Length
                 let mutable found = false
                 let mutable i = 0
-                while i < lim && not found do
-                    if fv.Hash.[i] = kh && fv.HasLo.[i] = 1 && fv.HasHi.[i] = 1 && fv.Lo.[i] = fv.Hi.[i] then
+                while i < limV && not found do
+                    if fv.Hash.[i] = kh && feHasLo fv i = 1 && feHasHi fv i = 1 && fv.Lo.[i] = fv.Hi.[i] then
                         outVal.[0] <- fv.Lo.[i]
                         found <- true
                     i <- i + 1
@@ -6179,7 +6207,7 @@ let pkBvLookupDef (fEnv: FEnvStore) (defCnt: int) (kh: int) : int =
 /// Follow zero-offset `FE_EQ_BASE` variable equalities (`a = b` with `off = 0`) up to 4 hops to a canonical leaf hash.
 let pkBvCanonVarHash (fEnv: FEnvStore) (fCnt: int) (h0: int) : int =
     require (fCnt >= 0)
-    if h0 = 0 || fCnt <= 0 || fEnv.Raw.Length < 4096 then h0
+    if h0 = 0 || fCnt <= 0 || fEnv.Raw.Length < 3072 then h0
     else
         let fv = fEnv.Var
         let lim = if fCnt <= FE_VAR_MAX then fCnt else FE_VAR_MAX

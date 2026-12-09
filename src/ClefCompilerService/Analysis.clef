@@ -3027,7 +3027,7 @@ let runNtuAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                     let idx = feFind fEnv fMeta ph
                     if idx >= 0 && idx < FE_VAR_MAX then
                         let fv = fEnv.Var
-                        if fv.HasLo.[idx] <> 0 && fv.HasHi.[idx] <> 0 then
+                        if idx < fv.Flags.Length && feHasLo fv idx <> 0 && feHasHi fv idx <> 0 then
                             let pLo = fv.Lo.[idx]
                             let pHi = fv.Hi.[idx]
                             if pLo <= pHi then

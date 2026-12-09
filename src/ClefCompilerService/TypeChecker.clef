@@ -17,6 +17,18 @@ let clearSymHashTables (sym: SymStore) : unit =
         while i <= (symSlot SymRegion.HashDirty) do
             sym.Raw.[i] <- 0
             i <- i + 1
+        let mutable ei = 0
+        while ei <= SYM_HASH_ENUM_MASK do
+            invariant (0 <= ei && ei <= SYM_HASH_ENUM_MASK + 1)
+            decreases (SYM_HASH_ENUM_MASK + 1 - ei)
+            sym.Raw.[(symSlot SymRegion.HashEnumBase) + ei] <- 0
+            ei <- ei + 1
+        let mutable mi = 0
+        while mi <= SYM_HASH_MOD_MASK do
+            invariant (0 <= mi && mi <= SYM_HASH_MOD_MASK + 1)
+            decreases (SYM_HASH_MOD_MASK + 1 - mi)
+            sym.Raw.[(symSlot SymRegion.HashModBase) + mi] <- 0
+            mi <- mi + 1
 
 let internStrBufSlice (sym: SymStore) (strBuf: int array) (st: int array) (rawOff: int) (outLen: int) : int =
     let _sStr = sym.Core.Str
@@ -165,27 +177,29 @@ let rec tcAstTok (ast: AstSoA) (aid: int) (depth: int) : int =
             tcAstTok ast ast.F2.[o] (depth + 1)
         | _ -> -1
 
+let noteEmptyGlobalNeed (sym: SymStore) (ty: int) : unit =
+    let cb = containerStorageBits sym ty
+    if cb = 8 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
+    elif cb = 16 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI16Global] <- 1
+    elif cb = 32 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI32Global] <- 1
+    else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
+
 let noteBoxNeed (sym: SymStore) (ty: int) (st: int array) : unit =
-    let _sRec = sym.Core.Rec
-    let mutable rty = ty
-    let mutable steps = 0
-    let mutable keep = true
-    while keep && steps < 16 do
-        invariant (0 <= steps && steps <= 16)
-        decreases (16 - steps)
-        if rty >= (int TypeRange.RecBase) && rty < (int TypeRange.DuBase) then
-            let ro = rty - (int TypeRange.RecBase)
-            if ro < _sRec.NameOff.Length && _sRec.OwnerMod.[ro] >= 2 then rty <- _sRec.OwnerMod.[ro] - 2
-            else keep <- false
-        else keep <- false
-        steps <- steps + 1
-    if isStridedI64ViewTy rty then
-        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <- 1
-    elif isOctetViewTy rty then
-        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <- 1
-    elif rty = (int PrimType.Str) || rty = (int PrimType.OctetArr) then
-        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
-    elif rty = (int PrimType.IntArr) || rty = (int PrimType.StrArr) || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase)) || isGenericArrTy rty || isBuiltinListTy rty || rty = (int PrimType.Arena) then
+    let rty = phgRepTy sym ty
+    if isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isTagOnlyDuTy sym rty then ()
+    elif isAnyViewTy rty then
+        let cb = containerStorageBits sym rty
+        if cb = 8 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <- 1
+        elif cb = 16 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView16] <- 1
+        elif cb = 32 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView32] <- 1
+        else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <- 1
+    elif isAnyArrTyPhg rty || rty = (int PrimType.Str) then
+        let cb = containerStorageBits sym rty
+        if cb = 8 then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
+        elif cb = 16 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI16Ref] <- 1
+        elif cb = 32 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI32Ref] <- 1
+        else st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+    elif (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase)) || isBuiltinListTy rty || rty = (int PrimType.Arena) then
         st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
 
 let insertConstHash (src: int array) (sym: SymStore) (ci: int) (ns: int) (nl: int) : unit =
@@ -201,15 +215,41 @@ let insertConstHash (src: int array) (sym: SymStore) (ci: int) (ns: int) (nl: in
             slot <- (slot + 1) &&& SYM_HASH_CONST_MASK
             probes <- probes + 1
 
+let insertModHash (src: int array) (sym: SymStore) (mi: int) (ns: int) (nl: int) : unit =
+    require (mi >= 0)
+    let mutable slot = (hashSlice src ns nl 19) &&& SYM_HASH_MOD_MASK
+    let mutable probes = 0
+    let mutable placed = false
+    while probes <= SYM_HASH_MOD_MASK && not placed do
+        invariant (0 <= probes && probes <= SYM_HASH_MOD_MASK + 1)
+        decreases (SYM_HASH_MOD_MASK + 1 - probes)
+        if sym.Raw.[(symSlot SymRegion.HashModBase) + slot] = 0 then
+            sym.Raw.[(symSlot SymRegion.HashModBase) + slot] <- mi + 1
+            sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
+            placed <- true
+        else
+            slot <- (slot + 1) &&& SYM_HASH_MOD_MASK
+        probes <- probes + 1
+
 let findMod (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
     let _sMod = sym.Core.Mod
-    let cnt = st.[(stSlotIdx StateSlot.ModCnt)]
-    let mutable i = 0
+    let mutable slot = (hashSlice src ns nl 19) &&& SYM_HASH_MOD_MASK
     let mutable found = -1
-    while i < cnt && found < 0 do
-        let o = i
-        if bytesEq src _sMod.NameOff.[o] _sMod.NameLen.[o] src ns nl then found <- i
-        i <- i + 1
+    let mutable probes = 0
+    let mutable doneScan = false
+    while probes <= SYM_HASH_MOD_MASK && not doneScan do
+        invariant (0 <= probes && probes <= SYM_HASH_MOD_MASK + 1)
+        decreases (SYM_HASH_MOD_MASK + 1 - probes)
+        let ent = sym.Raw.[(symSlot SymRegion.HashModBase) + slot]
+        if ent = 0 then doneScan <- true
+        else
+            let i = ent - 1
+            if i >= 0 && i < _sMod.NameOff.Length && bytesEq src _sMod.NameOff.[i] _sMod.NameLen.[i] src ns nl then
+                found <- i
+                doneScan <- true
+            else
+                slot <- (slot + 1) &&& SYM_HASH_MOD_MASK
+        probes <- probes + 1
     found
 
 let insertFnHash (src: int array) (sym: SymStore) (fi: int) (ownerTag: int) (ns: int) (nl: int) : unit =
@@ -325,16 +365,7 @@ let findRecByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMo
     else findRecByName src sym st ns nl
 
 let isMonoRecId (sym: SymStore) (recId: int) : bool =
-    let _sMonoType = sym.Ext.MonoType
-    let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
-    let mutable mi = 0
-    let mutable hit = false
-    while mi < mCnt && not hit do
-        let mo = mi
-        if (_sMonoType.KindAndTid.[mo] >>> 16) = 0 && _sMonoType.ConcreteId.[mo] = recId then
-            hit <- true
-        mi <- mi + 1
-    hit
+    hasRecFlag sym recId RecFlag.Mono
 
 let findRecByField (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
@@ -436,34 +467,69 @@ let findDuByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMod
         if dTop >= 0 then dTop else findDuByName src sym st ns nl
     else findDuByName src sym st ns nl
 
+let insertEnumHash (src: int array) (sym: SymStore) (ei: int) (ns: int) (nl: int) : unit =
+    require (ei >= 0 && ei < SYM_ENUM_CAP)
+    let mutable slot = (hashSlice src ns nl 23) &&& SYM_HASH_ENUM_MASK
+    let mutable probes = 0
+    let mutable placed = false
+    while probes <= SYM_HASH_ENUM_MASK && not placed do
+        invariant (0 <= probes && probes <= SYM_HASH_ENUM_MASK + 1)
+        decreases (SYM_HASH_ENUM_MASK + 1 - probes)
+        if sym.Raw.[(symSlot SymRegion.HashEnumBase) + slot] = 0 then
+            sym.Raw.[(symSlot SymRegion.HashEnumBase) + slot] <- ei + 1
+            sym.Raw.[(symSlot SymRegion.HashDirty)] <- 1
+            placed <- true
+        else
+            slot <- (slot + 1) &&& SYM_HASH_ENUM_MASK
+        probes <- probes + 1
+
 let findEnumByName (src: int array) (sym: SymStore) (ns: int) (nl: int) : int =
     ensure fun r -> r >= -1 && r < SYM_ENUM_CAP
     let _sEnum = sym.Ext.Enum
-    let cnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
-    let lim = if cnt > SYM_ENUM_CAP then SYM_ENUM_CAP else cnt
-    let mutable i = 0
+    let mutable slot = (hashSlice src ns nl 23) &&& SYM_HASH_ENUM_MASK
     let mutable found = -1
-    while i < lim && found < 0 do
-        invariant (i >= 0 && found >= -1 && found < SYM_ENUM_CAP)
-        let eo = i
-        if bytesEq src _sEnum.NameOff.[eo] _sEnum.NameLen.[eo] src ns nl then found <- i
-        i <- i + 1
+    let mutable probes = 0
+    let mutable doneScan = false
+    while probes <= SYM_HASH_ENUM_MASK && not doneScan do
+        invariant (0 <= probes && probes <= SYM_HASH_ENUM_MASK + 1 && found >= -1 && found < SYM_ENUM_CAP)
+        decreases (SYM_HASH_ENUM_MASK + 1 - probes)
+        let ent = sym.Raw.[(symSlot SymRegion.HashEnumBase) + slot]
+        if ent = 0 then doneScan <- true
+        else
+            let i = ent - 1
+            if i >= 0 && i < SYM_ENUM_CAP && i < _sEnum.NameOff.Length && bytesEq src _sEnum.NameOff.[i] _sEnum.NameLen.[i] src ns nl then
+                found <- i
+                doneScan <- true
+            else
+                slot <- (slot + 1) &&& SYM_HASH_ENUM_MASK
+        probes <- probes + 1
     found
 
 let findEnumInMod (src: int array) (sym: SymStore) (modId: int) (ns: int) (nl: int) : int =
     ensure fun r -> r >= -1 && r < SYM_ENUM_CAP
     let _sEnum = sym.Ext.Enum
-    let cnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
-    let lim = if cnt > SYM_ENUM_CAP then SYM_ENUM_CAP else cnt
     let wantTag = modId + 1
-    let mutable i = 0
+    let mutable slot = (hashSlice src ns nl 23) &&& SYM_HASH_ENUM_MASK
     let mutable found = -1
-    while i < lim && found < 0 do
-        invariant (i >= 0 && found >= -1 && found < SYM_ENUM_CAP)
-        let eo = i
-        let om = (_sEnum.MetaWord.[eo] >>> 17) &&& 4095
-        if om = wantTag && bytesEq src _sEnum.NameOff.[eo] _sEnum.NameLen.[eo] src ns nl then found <- i
-        i <- i + 1
+    let mutable probes = 0
+    let mutable doneScan = false
+    while probes <= SYM_HASH_ENUM_MASK && not doneScan do
+        invariant (0 <= probes && probes <= SYM_HASH_ENUM_MASK + 1 && found >= -1 && found < SYM_ENUM_CAP)
+        decreases (SYM_HASH_ENUM_MASK + 1 - probes)
+        let ent = sym.Raw.[(symSlot SymRegion.HashEnumBase) + slot]
+        if ent = 0 then doneScan <- true
+        else
+            let i = ent - 1
+            if i >= 0 && i < SYM_ENUM_CAP && i < _sEnum.NameOff.Length then
+                let om = (_sEnum.MetaWord.[i] >>> 17) &&& 4095
+                if om = wantTag && bytesEq src _sEnum.NameOff.[i] _sEnum.NameLen.[i] src ns nl then
+                    found <- i
+                    doneScan <- true
+                else
+                    slot <- (slot + 1) &&& SYM_HASH_ENUM_MASK
+            else
+                slot <- (slot + 1) &&& SYM_HASH_ENUM_MASK
+        probes <- probes + 1
     found
 
 let findEnumByNameScoped (src: int array) (sym: SymStore) (prefMod: int) (ns: int) (nl: int) : int =
@@ -895,7 +961,7 @@ let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
         (ty <> (int PrimType.Float) || r = true))
     if ty < (int PrimType.Unknown) then false
     elif ty <= (int PrimType.Str) then true
-    elif ty < (int TypeRange.DuBase) then isBitPackedTy sym ty
+    elif ty < (int TypeRange.DuBase) then isBitPackedTy sym ty || isBoundedSingleIntStructTy sym ty
     elif ty < (int TypeRange.TupBase) then isTagOnlyDuTy sym ty
     elif ty < (int TypeRange.TvarBase) then false
     elif ty <= (int TypeRangeMax.FloatDimMax) then true
@@ -1969,7 +2035,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         _sRec.FldCnt.[ro] <- 0
                         _sRec.DeclNode.[ro] <- ownerModId
                         _sRec.OwnerMod.[ro] <- 2 + (int PrimType.Int)
-                        if ri >= 0 && ri < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- 0
+                        if ri >= 0 && ri < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (int RecFlag.Mono)
                         if ri >= 0 && ri < SYM_REC_INV_CAP then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- 0
                         sym.Raw.[(symSlot SymRegion.MonoTypeKeyBase) + mCnt] <- key
                         let mo = mCnt
@@ -2006,7 +2072,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                     _sRec.DeclNode.[ro] <- ownerModId
                     _sRec.OwnerMod.[ro] <- if isAbstractGt then 1 else 0
                     if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
-                        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- if (_sGType.Kind.[go] &&& (int GTypeFlag.Struct)) <> 0 then (int RecFlag.Struct) else 0
+                        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (int RecFlag.Mono) ||| (if (_sGType.Kind.[go] &&& (int GTypeFlag.Struct)) <> 0 then (int RecFlag.Struct) else 0)
                     if ri >= 0 && ri < SYM_REC_INV_CAP then
                         let gInvR = ast.Ty.[dn]
                         sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- if gInvR >= 0 then -(gInvR + 2) else 0
@@ -6584,7 +6650,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if isFloatTy lt && isFloatTy rt && lt <> rt then
                     let bt = tcAstTok ast lhsN 0
                     reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
-                elif (tcIsNonNumericTy lt || tcIsNonNumericTy rt) && not (lt = rt && isBitPackedTy sym lt) then
+                elif (tcIsNonNumericTy lt || tcIsNonNumericTy rt) && not (lt = rt && (isBitPackedTy sym lt || isBoundedSingleIntStructTy sym lt)) then
                     let bt = tcAstTok ast lhsN 0
                     reportOblDiagAt "CCS0001 [TypeMismatch]: invalid operands to ordering operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
                 elif not (tcAreCmpOperandsCompat lt rt) then
@@ -6946,15 +7012,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         if argCnt >= 2 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]] (tokStart tok memT) (tokLen tok memT) sym st
                         let srcTy = if argCnt >= 3 then ast.Ty.[ex.[argStart + 2]] else (int PrimType.IntArr)
                         if isRoViewTy srcTy || isViewTy srcTy then
-                            if isOctetViewTy srcTy then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
-                            else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
+                            noteEmptyGlobalNeed sym srcTy
                             ty <- srcTy
                         elif srcTy = (int PrimType.OctetArr) then
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
                             ty <- (int PrimType.OctetView)
                         elif isAnyArrTy srcTy then
-                            sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                            ty <- internViewType sym (arrElemTy srcTy sym)
+                            let resV = internViewType sym (arrElemTy srcTy sym)
+                            noteEmptyGlobalNeed sym resV
+                            ty <- resV
                         else
                             reportOblDiagAt "CCS0001 [TypeMismatch]: View.slice requires a view or array argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                             ty <- internViewType sym (int PrimType.Int)
@@ -6967,8 +7033,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let et = contiguousElemTy sym srcTy
                             if et = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                             elif et <> (int PrimType.Int) && et <> (int PrimType.Unknown) then noteBoxNeed sym et st
-                            sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                            ty <- if et = (int PrimType.Str) then (int PrimType.StrArr) elif et = (int PrimType.Int) then (int PrimType.IntArr) else internArrType sym et
+                            let resA = if et = (int PrimType.Str) then (int PrimType.StrArr) elif et = (int PrimType.Int) then (int PrimType.IntArr) else internArrType sym et
+                            noteEmptyGlobalNeed sym resA
+                            ty <- resA
                         else
                             reportOblDiagAt "CCS0001 [TypeMismatch]: View.toArray requires a view or array argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                             ty <- (int PrimType.IntArr)
@@ -6995,6 +7062,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     | CallKind.ArenaCreate ->
                         if argCnt >= 1 then
                             checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart]] (tokStart tok memT) (tokLen tok memT) sym st
+                        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                         st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
                         ty <- (int PrimType.Arena)
                     | CallKind.ArenaFromArray ->
@@ -7002,6 +7070,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let a0T = ast.Ty.[ex.[argStart]]
                             if a0T <> (int PrimType.Unknown) && not (isContiguousTy a0T) then
                                 reportOblDiagAt "CCS0001 [TypeMismatch]: Arena.fromArray requires an array argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                         st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
                         ty <- (int PrimType.Arena)
                     | CallKind.ArenaArray ->
@@ -7048,8 +7117,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             reportOblDiagAt "CCS8530 [NonZeroInhabited]: Arena.alloc requires ZeroInhabited('T); use Arena.allocFill or Arena.allocInit" (tokStart tok memT) (tokLen tok memT) (int DiagKind.NonZeroInhabited) sym st
                         noteBoxNeed sym elemA st
                         if elemA = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
-                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                        ty <- if isViewTy expectedTy then expectedTy else internViewType sym elemA
+                        let resV = if isViewTy expectedTy then expectedTy else internViewType sym elemA
+                        noteEmptyGlobalNeed sym resV
+                        ty <- resV
                     | CallKind.ArenaAllocFill ->
                         if argCnt >= 1 then
                             let a0T = ast.Ty.[ex.[argStart]]
@@ -7066,8 +7136,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             else (int PrimType.Int)
                         noteBoxNeed sym valTy st
                         if valTy = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
-                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                        ty <- internViewType sym valTy
+                        let resV = internViewType sym valTy
+                        noteEmptyGlobalNeed sym resV
+                        ty <- resV
                     | CallKind.ArenaAllocInit ->
                         if argCnt >= 1 then
                             let arTy = checkExpr ex.[argStart] (int PrimType.Arena) src tok ast ex sym strBuf st
@@ -9160,15 +9231,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: slicing is forbidden on opaque abstract type outside its defining sealed module" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.OpaqueType) sym st
                 ty <- (int PrimType.Int)
             elif isRoViewTy aTy || isViewTy aTy then
-                if isOctetViewTy aTy then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
-                else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
+                noteEmptyGlobalNeed sym aTy
                 ty <- aTy
             elif aTy = (int PrimType.OctetArr) then
                 sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
                 ty <- (int PrimType.OctetView)
             elif isAnyArrTy aTy then
-                sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                ty <- internViewType sym (arrElemTy aTy sym)
+                let resV = internViewType sym (arrElemTy aTy sym)
+                noteEmptyGlobalNeed sym resV
+                ty <- resV
             else
                 let atok = tcAstTok ast arrN 0
                 recordTypeDiag (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.NotIndexable) sym st
@@ -10206,6 +10277,7 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let flagsBit = if (ast.F4.[o] &&& 2) <> 0 then ENUM_META_FLAGS_BIT else 0
                 _sEnum.MetaWord.[eo] <- (packEnumMeta 8 1 1 0 omTag) ||| flagsBit
                 _sEnum.DeclNode.[eo] <- dn
+                insertEnumHash src sym ei (tokStart tok nt) (tokLen tok nt)
                 ast.F4.[o] <- ei
                 ast.Ty.[o] <- (int TypeRange.EnumBase) + ei
         i <- i + 1
@@ -12876,14 +12948,40 @@ let rec tcSettleBitPackedRec (ri: int) (src: int array) (tok: TokenSoA) (ast: As
                         else ()
 
 let tcSettleAllBitPackedRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sRecLayout = sym.Ext.RecLayout
     let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let lim = if recCnt < 0 then 0 elif recCnt > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else recCnt
+    let bndS : int array = Array.zeroCreate 4
     let mutable ri = 0
     while ri < lim do
         invariant (0 <= ri && ri <= lim)
         decreases (lim - ri)
         if recLayoutKindOf sym ri = LayoutKind.BitPacked then
             tcSettleBitPackedRec ri src tok ast ex sym st 0
+        elif hasRecFlag sym ri RecFlag.Struct && ri < _sRec.FldCnt.Length && _sRec.FldCnt.[ri] = 1 && _sRec.OwnerMod.[ri] = 0 then
+            let invBlkS = recInvBlk sym ri
+            let foS = _sRec.FldStart.[ri]
+            if invBlkS >= 0 && foS >= 0 && foS < _sRecFld.Ty.Length && _sRecFld.Ty.[foS] = (int PrimType.Int) && not (isRecFldMutable sym foS) then
+                bndS.[0] <- 0; bndS.[1] <- 0; bndS.[2] <- 0; bndS.[3] <- 0
+                tcExtractInvFieldBounds invBlkS _sRecFld.NameOff.[foS] _sRecFld.NameLen.[foS] _sRec.DeclNode.[ri] src tok ast ex sym st bndS
+                if bndS.[0] <> 0 && bndS.[2] <> 0 && bndS.[1] <= bndS.[3] then
+                    let loV = bndS.[1]
+                    let hiV = bndS.[3]
+                    let wPack = phgSelectNtuCarrierBits loV hiV
+                    let cBits = wPack &&& 255
+                    if ri < _sRecLayout.CarrierBits.Length && ri < _sRecLayout.TotalBits.Length then
+                        _sRecLayout.CarrierBits.[ri] <- cBits
+                        _sRecLayout.TotalBits.[ri] <- if loV < 0 then 1 else 2
+                    let rTy = makeTypeId TypeRange.RecBase ri
+                    if rTy >= 0 && rTy < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (int SymRegion.ZiValBase) + SYM_ZI_WORDS <= sym.Raw.Length then
+                        let wi = ziWordIdx rTy
+                        let bm = ziBitMask rTy
+                        let zi = sym.Zi
+                        check (ziWordInRange zi wi) then
+                            tcZiBitsetMark zi wi bm (loV <= 0 && 0 <= hiV)
+                        else ()
         ri <- ri + 1
 
 let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
@@ -13091,6 +13189,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
             let mo = modId
             _sMod.NameOff.[mo] <- tokStart tok mNameTok
             _sMod.NameLen.[mo] <- tokLen tok mNameTok
+            if modId >= 0 then insertModHash src sym modId (tokStart tok mNameTok) (tokLen tok mNameTok)
             _sMod.C2.[mo] <- if sigNode >= 0 then 1 else 0
             _sMod.C3.[mo] <- sigIdx
             _sMod.C4.[mo] <- subStart

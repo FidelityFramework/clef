@@ -122,10 +122,10 @@ let singleCharTokKind (c: int) : int =
 let pushTok (tok: TokenSoA) (st: int array) (kind: int) (s: int) (l: int) (col: int) (lineStart: int) : unit =
     let idx = st.[(stSlotIdx StateSlot.TokCnt)]
     st.[(stSlotIdx StateSlot.TokCnt)] <- idx + 1
-    tok.Kind.[idx] <- kind
+    tok.Kind.[idx] <- toTokenKind kind
     tok.Start.[idx] <- s
     tok.Len.[idx] <- l
-    tok.Meta.[idx] <- (col &&& TOK_COL_MASK) ||| (lineStart <<< TOK_LINESTART_SHIFT)
+    tok.Meta.[idx] <- { LineStart = lineStart <> 0; Col = col &&& TOK_COL_MASK }
 
 // =========================================================================
 // Inlined Rocq Proofs: Parsing.PackedRows (4) & Parsing.SpanIndex (10)
@@ -255,9 +255,10 @@ let interpStackSoaCreate () : InterpStackSoA =
     { Kind = Arena.alloc a 16
       Brace = Arena.alloc a 16 }
 
-let lexAll (src: int array) (tok: TokenSoA) (st: int array) : unit =
-    let n = st.[(stSlotIdx StateSlot.SrcLen)]
-    let mutable i = 0
+let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st: int array) : unit =
+    require (startOff >= 0 && endOff >= startOff && endOff <= src.Length)
+    let n = endOff
+    let mutable i = startOff
     let mutable col = 0
     let mutable atLineStart = 1
     let interp = interpStackSoaCreate ()
@@ -664,6 +665,11 @@ let lexAll (src: int array) (tok: TokenSoA) (st: int array) : unit =
                 i <- i + 1
                 col <- col + 1
             atLineStart <- 0
+
+let lexAll (src: int array) (tok: TokenSoA) (st: int array) : unit =
+    let n = st.[(stSlotIdx StateSlot.SrcLen)]
+    if n > 0 && n <= src.Length then
+        lexRange src 0 n tok st
     pushTok tok st (int TokenKind.Eof) n 0 0 1
 
 // =========================================================================
