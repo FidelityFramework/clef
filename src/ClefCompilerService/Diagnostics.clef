@@ -35,7 +35,7 @@ prove diag_stats_tier_sum (t2: int) (t3: int) (t4: int) =
     ensure (t2 + t3 + t4 >= t2 && t2 + t3 + t4 >= t3 && t2 + t3 + t4 >= t4)
 
 prove diag_parse_err_pack_roundtrip (baseCode: int) (tk: int) =
-    require (0 <= baseCode && baseCode <= 255 && 0 <= tk && tk <= 102)
+    require (0 <= baseCode && baseCode <= 255 && 0 <= tk && tk <= 103)
     let packed = baseCode ||| (tk <<< 8)
     ensure ((packed &&& 255) = baseCode && ((packed >>> 8) &&& 255) = tk && 0 <= int DiagKind.SyntaxExpect && int DiagKind.SyntaxExpect <= 255)
 
@@ -52,6 +52,8 @@ let diagTokName (tk: int) : string =
     | TokenKind.In -> "'in'"
     | TokenKind.Of -> "'of'"
     | TokenKind.With -> "'with'"
+    | TokenKind.When -> "'when'"
+    | TokenKind.Match -> "'match'"
     | TokenKind.End -> "'end'"
     | TokenKind.Lparen -> "'('"
     | TokenKind.Rparen -> "')'"
@@ -59,6 +61,9 @@ let diagTokName (tk: int) : string =
     | TokenKind.Rbrack -> "']'"
     | TokenKind.Lattr -> "'[<'"
     | TokenKind.Rattr -> "'>]'"
+    | TokenKind.Lt -> "'<'"
+    | TokenKind.Gt -> "'>'"
+    | TokenKind.InterpEnd -> "'\"'"
     | TokenKind.Colon -> "':'"
     | TokenKind.Coloncolon -> "'::'"
     | TokenKind.Semi -> "';'"
@@ -81,12 +86,17 @@ let diagTokName (tk: int) : string =
 // -------------------------------------------------------------------------
 
 let diagIsWarning (diagId: int) : bool =
-    diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe)
+    diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe) || diagId = (int DiagKind.NonUnitDiscarded)
 
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
-    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern -> "CCS0010"
-    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength -> "CCS0039"
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
+    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength | DiagKind.UnknownAttr | DiagKind.ForbiddenAttr -> "CCS0039"
+    | DiagKind.NonUnitDiscarded -> "CCS0020"
+    | DiagKind.MissingRecField -> "CCS0764"
+    | DiagKind.DuplicateDecl -> "CCS0037"
+    | DiagKind.WrongArity | DiagKind.TypeMismatch | DiagKind.NonUnitIf -> "CCS0001"
+    | DiagKind.ImmutBinding -> "CCS8020"
     | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblShift | DiagKind.SmtCounterex -> "CCS8350"
     | DiagKind.SigConform -> "CCS8460"
     | DiagKind.OpaqueType -> "CCS8461"
@@ -148,8 +158,16 @@ let diagCodeStr (diagId: int) (aux: int) : string =
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
-    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern -> "SyntaxError"
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "SyntaxError"
     | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength -> "UndefinedIdent"
+    | DiagKind.NonUnitDiscarded -> "NonUnitResultDiscarded"
+    | DiagKind.UnknownAttr -> "UnknownAttribute"
+    | DiagKind.ForbiddenAttr -> "ForbiddenAttribute"
+    | DiagKind.WrongArity -> "ArityMismatch"
+    | DiagKind.MissingRecField -> "MissingRecordField"
+    | DiagKind.DuplicateDecl -> "DuplicateDeclaration"
+    | DiagKind.ImmutBinding -> "ImmutableBinding"
+    | DiagKind.NonUnitIf -> "NonUnitIfWithoutElse"
     | DiagKind.OblDiv0 -> "DivisorNonZero"
     | DiagKind.OblBounds -> "ArrayIndexBounds"
     | DiagKind.OblShift -> "BitwiseBounds"
@@ -324,6 +342,19 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.BitPackedInvalidTarget -> "Invalid LayoutKind.BitPacked target, sub-byte field byref, or Pack on non-Sequential layout"
     | DiagKind.ArenaAlignmentInsufficient -> "Backing array alignment in Arena.fromArray is insufficient for aligned allocation"
     | DiagKind.StructLayoutInvalidArg -> "Invalid LayoutKind, Pack, or Alignment argument on [<StructLayout(...)>]"
+    | DiagKind.NonUnitDiscarded -> "This expression should have type 'unit', but its non-unit result is discarded"
+    | DiagKind.UnknownAttr -> "Unknown attribute"
+    | DiagKind.ForbiddenAttr -> "[<AutoOpen>] is forbidden in Clef"
+    | DiagKind.WrongArity -> "Too many arguments passed to function"
+    | DiagKind.MissingRecField -> "Record expression is missing one or more required fields"
+    | DiagKind.DuplicateDecl -> "Duplicate declaration or parameter name"
+    | DiagKind.ImmutBinding -> "Cannot mutate immutable binding"
+    | DiagKind.NonUnitIf -> "'if' expression without 'else' branch must have type 'unit'"
+    | DiagKind.LexUntermStr -> "Unterminated string literal"
+    | DiagKind.LexUntermComment -> "Unterminated block comment"
+    | DiagKind.SyntaxOffside -> "Syntax error: unexpected indentation (offside rule)"
+    | DiagKind.LexInvalidEscape -> "Invalid escape sequence in string literal"
+    | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 
 let diagHintStr (diagId: int) (aux: int) : string =
@@ -377,6 +408,12 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.AmbiguousConsPat -> "Add an explicit type annotation (e.g. `xs: array<int>`, `xs: ReadOnlyView<int>`, or `xs: list<int>`)"
     | DiagKind.TypeInvInvalid -> "Attach invariants only to deeply immutable nominal records/DUs, avoid heap/mutable reads, and validate foreign values via `check`"
     | DiagKind.KernelRejected -> "Simplify the contract/helper nesting depth or split large proof obligations into smaller lemmas"
+    | DiagKind.NonUnitDiscarded -> "Bind the value with `let _ = ...` or pass it explicitly to `ignore (...)`"
+    | DiagKind.ForbiddenAttr -> "Use explicit `open ModuleName` declarations instead of `[<AutoOpen>]`"
+    | DiagKind.ImmutBinding -> "Declare the binding with `let mutable` if mutation is intended"
+    | DiagKind.NonUnitIf -> "Add an `else` branch returning a compatible type or ensure the `then` branch evaluates to `unit`"
+    | DiagKind.MissingRecField -> "Supply values for all fields declared on the record type"
+    | DiagKind.LexInvalidEscape -> "Use valid \\uXXXX, \\UXXXXXXXX (non-surrogate <= 0x10FFFF), \\xXX, or \\ddd (<= 255) escapes"
     | _ -> ""
 
 // -------------------------------------------------------------------------
@@ -486,6 +523,18 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
         let baseCode = rawCode &&& 255
         let expTok = rawCode >>> 8
         diagPushDedup st.[(stSlotIdx StateSlot.ParseErrOff)] st.[(stSlotIdx StateSlot.ParseErrLen)] baseCode expTok diags cntRef cap
+    // 1b. Multi-parse / multi-lex error recovery nodes (zero overhead when ErrCnt = 0)
+    if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
+        let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+        let aLim = if astCnt <= ast.Kind.Length then astCnt else ast.Kind.Length
+        let mutable ai = 0
+        while ai < aLim do
+            if (int ast.Kind.[ai]) = (int NodeKind.ParseErr) then
+                let rawCode = ast.F3.[ai].Idx
+                let baseCode = rawCode &&& 255
+                let expTok = rawCode >>> 8
+                diagPushDedup ast.F1.[ai].Idx ast.F2.[ai].Idx baseCode expTok diags cntRef cap
+            ai <- ai + 1
     // 2. Recorded type / obligation / access / foreign / boundary diagnostics
     let dCnt = st.[(stSlotIdx StateSlot.DiagCnt)]
     let mutable di = 0
@@ -758,7 +807,7 @@ let diagFormatRichMessage (src: int array) (off: int) (len: int) (diagId: int) (
         let baseMsg = diagMessageStr diagId aux
         let wantsName =
             match toDiagKind diagId with
-            | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefType | DiagKind.UndefField | DiagKind.UndefBuiltin | DiagKind.GradeZero | DiagKind.WidthNamedType | DiagKind.SigConform | DiagKind.OpaqueType | DiagKind.AccessImmut | DiagKind.AccessWiden | DiagKind.AccessWriteOnly -> true
+            | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefType | DiagKind.UndefField | DiagKind.UndefBuiltin | DiagKind.GradeZero | DiagKind.WidthNamedType | DiagKind.SigConform | DiagKind.OpaqueType | DiagKind.AccessImmut | DiagKind.AccessWiden | DiagKind.AccessWriteOnly | DiagKind.UnknownAttr | DiagKind.DuplicateDecl | DiagKind.ImmutBinding -> true
             | _ -> false
         if wantsName && diagIsCleanIdent src off len then
             let mbuf : int array = Array.zeroCreate 512
@@ -770,6 +819,24 @@ let diagFormatRichMessage (src: int array) (off: int) (len: int) (diagId: int) (
             bufToString mbuf mpos.[0]
         else
             baseMsg
+
+let diagFormatRichMessageEx (src: int array) (sym: SymStore) (off: int) (len: int) (diagId: int) (aux: int) : string =
+    if diagId = (int DiagKind.TypeMismatch) && aux > 0 then
+        let expTy = aux >>> 16
+        let actTy = aux &&& 65535
+        if expTy > 0 && actTy > 0 then
+            let mbuf : int array = Array.zeroCreate 512
+            let mpos : int array = Array.zeroCreate 1
+            bufEmitStr mbuf mpos "Type mismatch: expected '"
+            formatTypeToBuf expTy src sym mbuf mpos
+            bufEmitStr mbuf mpos "', got '"
+            formatTypeToBuf actTy src sym mbuf mpos
+            bufEmitStr mbuf mpos "'"
+            bufToString mbuf mpos.[0]
+        else
+            diagFormatRichMessage src off len diagId aux
+    else
+        diagFormatRichMessage src off len diagId aux
 
 /// Build a context-rich hint (including "Did you mean '...'?" typo suggestions for undefined names & fields).
 let diagFormatRichHint (src: int array) (sym: SymStore) (st: int array) (off: int) (len: int) (diagId: int) (aux: int) : string =
@@ -928,7 +995,7 @@ let diagRenderCli (src: int array) (sym: SymStore) (st: int array) (filePaths: s
         let (ls, le) = diagLineBounds src fStart fEnd off
         let codeStr = diagCodeStr cid aux
         let catStr = diagCategoryStr cid aux
-        let msgStr = diagFormatRichMessage src off len cid aux
+        let msgStr = diagFormatRichMessageEx src sym off len cid aux
         let hintStr = diagFormatRichHint src sym st off len cid aux
         lpos.[0] <- 0
         let isWarn = diagIsWarning cid
@@ -1088,7 +1155,7 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
         bufEmitStr outBuf pos ",\"length\":"
         bufEmitInt outBuf pos len
         bufEmitStr outBuf pos ",\"message\":\""
-        diagBufEmitJsonStr outBuf pos (diagFormatRichMessage src off len cid aux)
+        diagBufEmitJsonStr outBuf pos (diagFormatRichMessageEx src sym off len cid aux)
         bufEmitStr outBuf pos "\",\"hint\":\""
         diagBufEmitJsonStr outBuf pos (diagFormatRichHint src sym st off len cid aux)
         bufEmitStr outBuf pos "\",\"snippet\":\""

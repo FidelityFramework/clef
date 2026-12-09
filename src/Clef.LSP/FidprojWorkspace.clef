@@ -801,6 +801,27 @@ let lspResetDagCache (diskSpans: SegSpanSoA) (dagCacheMeta: int array) : unit =
         diskSpans.Len.[i] <- { Pos = 0 }
         i <- i + 1
 
+/// Fast byte-size estimator for a DAG file list (uses `openSlab` for open buffers and `lseek` for disk files).
+let lspMeasureDagBytes
+    (dagFiles: string array) (fileCnt: int)
+    (openKeys: string array) (openTbl: LspOpenSoA) (openMeta: int array) : int =
+    require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
+    let mutable total = 0
+    let mutable k = 0
+    while k < fileCnt && k < dagFiles.Length do
+        let fk = lspNormKey dagFiles.[k]
+        let oIdx = lspOpenFind fk openKeys openTbl openMeta
+        if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
+            total <- total + openTbl.Len.[oIdx].Pos + 1
+        else
+            let fd = c_open dagFiles.[k] (int PosixOpenFlag.RdOnly) 0
+            if fd >= 0 then
+                let sz = c_lseek fd 0 (int PosixSeekWhence.End)
+                let _ = c_close fd
+                if sz > 0 then total <- total + sz + 1
+        k <- k + 1
+    total
+
 /// Zero-syscall cached DAG + multi-document overlay composer.
 /// Copies open unsaved files from `openSlab` and closed dependency files from `diskSlab` (reading from disk only on cache miss).
 /// `diskSpans.Len.[k]`: 0 = uncached, `fl + 1` = cached byte length `fl`.
@@ -951,6 +972,48 @@ let lspCountFileStats (ast: AstSoA) (tok: TokenSoA) (phgHdr: int array) (phgObs:
             if status = (int ObligationStatus.Violated) then
                 outCounts.[1] <- outCounts.[1] + 1
         oi <- oi + 1
+
+/// Fast manifest-only workspace project indexing (< 1ms/project): registers project name, owned files, and dependency edges
+/// without synchronously compiling & proof-checking every workspace project during `initialized`.
+let lspIndexOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) : unit =
+    let normProj = lspNormalizePath fidprojPath
+    let deps : string array = Array.zeroCreate 64
+    let depCnt : int array = Array.zeroCreate 1
+    let ownSrcs : string array = Array.zeroCreate 256
+    let ownCnt : int array = Array.zeroCreate 1
+    let pkgName = lspParseFidprojManifest normProj deps depCnt ownSrcs ownCnt
+    wsProjNames.[projIdx] <- pkgName
+    wsProjPaths.[projIdx] <- normProj
+    wsProjDirs.[projIdx] <- dirOfPath normProj
+    let po = projIdx
+    let fStartPool = wsCounters.[1]
+    let dStartPool = wsCounters.[2]
+    wsProjs.FileStart.[po] <- nodeIndex fStartPool
+    wsProjs.DepStart.[po] <- nodeIndex dStartPool
+    let mutable d = 0
+    while d < depCnt.[0] && wsCounters.[2] < wsDepNames.Length do
+        wsDepNames.[wsCounters.[2]] <- lspStemWithoutExt (basenameOfPath deps.[d])
+        wsCounters.[2] <- wsCounters.[2] + 1
+        d <- d + 1
+    wsProjs.DepCnt.[po] <- nodeIndex (wsCounters.[2] - dStartPool)
+    let mutable s = 0
+    while s < ownCnt.[0] && wsCounters.[1] < wsFilePaths.Length do
+        let fp = ownSrcs.[s]
+        let fi = wsCounters.[1]
+        wsFilePaths.[fi] <- fp
+        wsFileUris.[fi] <- lspPathToUri fp
+        wsFileNames.[fi] <- basenameOfPath fp
+        wsFiles.ErrCnt.[fi] <- { Idx = 0 }
+        wsFiles.WarnCnt.[fi] <- { Idx = 0 }
+        wsFiles.ObCnt.[fi] <- { Idx = 0 }
+        wsFiles.ViolCnt.[fi] <- { Idx = 0 }
+        wsCounters.[1] <- fi + 1
+        s <- s + 1
+    wsProjs.FileCnt.[po] <- nodeIndex (wsCounters.[1] - fStartPool)
+    wsProjs.NodeCnt.[po] <- { Idx = 0 }
+    wsProjs.ObCnt.[po] <- { Idx = 0 }
+    wsProjs.ViolCnt.[po] <- { Idx = 0 }
+    wsProjs.ErrCnt.[po] <- { Idx = 0 }
 
 let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) : unit =
     // wsCounters: [0]=projCnt, [1]=filePoolTop, [2]=depPoolTop, [3]=totalNodes, [4]=totalObs, [5]=totalViol
