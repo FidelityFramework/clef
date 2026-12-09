@@ -12316,7 +12316,7 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                             let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA effSc 0
                             if toggledInv then ast.Kind.[invN] <- savedInvK
                             ccPoolPop ccPool spInv fEnv relEnv fMeta
-                            let errSiteN = if baseN >= 0 then recN elif fCnt > 0 then ex.[fStart + 1] else recN
+                            let errSiteN = if recN >= 0 then recN elif fCnt > 0 then ex.[fStart + 1] else recN
                             if outc = (int ProofOutcome.Proved) then
                                 if phgHdr.Length > 0 then
                                     let _ = phgAddContract phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
@@ -17305,6 +17305,12 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
         if rk = NodeKind.ArrLit || rk = NodeKind.ArrComp then
             let rid = feNextVProvSeq relEnv
             feSetVProv relEnv vh rid 0 0 (-1) (-1)
+            if rk = NodeKind.ArrLit then
+                let litLen = ast.F2.[rhsN]
+                if litLen >= 0 then
+                    let lh = ccHashAppendLit vh ".Length"
+                    feAddLo fEnv fMeta lh litLen
+                    feAddHi fEnv fMeta lh litLen
         elif rk = NodeKind.Call then
             let ck = toCallKind ast.F4.[rhsN]
             let aStart = ast.F2.[rhsN]
@@ -17312,6 +17318,21 @@ let ccRecordLetViewProv (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (
             if ck = CallKind.ArenaCreate || ck = CallKind.ArenaFromArray || ck = CallKind.ArrZero || ck = CallKind.ArrCreate || ck = CallKind.ArrInit || ck = CallKind.ArrCopy || ck = CallKind.ArrMap || ck = CallKind.ArrFilter || ck = CallKind.ViewToArray then
                 let rid = feNextVProvSeq relEnv
                 feSetVProv relEnv vh rid 0 0 (-1) (-1)
+                if (ck = CallKind.ArrZero || ck = CallKind.ArrCreate || ck = CallKind.ArrInit) && aCnt >= 1 then
+                    let lh = ccHashAppendLit vh ".Length"
+                    feAddLo fEnv fMeta lh 0
+                    let cntArg = ex.[aStart]
+                    let cntB : int array = Array.zeroCreate 8
+                    ccEvalArith cntArg src tok ast fEnv fMeta emptyP emptyP 0 cntB 0
+                    if cntB.[abSlot ArithBoundSlot.HasLo] <> 0 && cntB.[abSlot ArithBoundSlot.Lo] >= 0 then
+                        feAddLo fEnv fMeta lh cntB.[abSlot ArithBoundSlot.Lo]
+                    if cntB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                        let hiC = cntB.[abSlot ArithBoundSlot.Hi]
+                        feAddHi fEnv fMeta lh (if hiC > 0 then hiC else 0)
+                    if cntB.[abSlot ArithBoundSlot.BaseH] <> 0 && cntB.[abSlot ArithBoundSlot.HasLo] <> 0 && cntB.[abSlot ArithBoundSlot.Lo] >= 0 then
+                        feAddEq fEnv fMeta lh cntB.[abSlot ArithBoundSlot.BaseH] cntB.[abSlot ArithBoundSlot.BaseOff]
+                        feAddRelLe relEnv fMeta lh cntB.[abSlot ArithBoundSlot.BaseH] cntB.[abSlot ArithBoundSlot.BaseOff]
+                        feAddRelLe relEnv fMeta cntB.[abSlot ArithBoundSlot.BaseH] lh (-cntB.[abSlot ArithBoundSlot.BaseOff])
             elif (ck = CallKind.ArenaAlloc || ck = CallKind.ArenaAllocFill || ck = CallKind.ArenaAllocInit) && aCnt >= 1 then
                 let arArg = tcUnwrapArenaArg ex.[aStart] ast
                 let arH = ccKeyHash arArg src tok ast emptyP emptyP 0 0
@@ -17793,7 +17814,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if spLoc < 0 then
                     ccReportDiagAt "CCS8488 [KernelProofRejected]: proof pool capacity exhausted while verifying local erased helper" tok ast nid (int DiagKind.KernelRejected) sym st
                 else
-                    ccOwnerStackPush ccPool (ownerNid - 1)
+                    let _ = ccOwnerStackPush ccPool (ownerNid - 1)
                     feDropAllMut fEnv relEnv fMeta
                     feDropAllFlds fEnv relEnv fMeta
                     let mutable lpi = 0

@@ -595,12 +595,12 @@ let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) 
     let mutable di = 0
     while di < dLim && emitted.[0] < 64 do
         let off = diags.Off.[di]
-        if off >= fileStart && off < fileEnd then
+        if off >= fileStart && off <= fileEnd then
             let len = diags.Len.[di]
             let cid = diags.Id.[di]
             let aux = diags.Aux.[di]
             let sev = if diagIsWarning cid then 2 else 1
-            lspEmitOneDiag resp rpos workBuf fileStart off len sev (diagCodeStr cid aux) (diagFormatRichMessage workBuf off len cid aux) (diagFormatRichHint workBuf sym st off len cid aux) emitted
+            lspEmitOneDiag resp rpos workBuf fileStart off len sev (diagCodeStr cid aux) (diagFormatRichMessageEx workBuf sym off len cid aux) (diagFormatRichHint workBuf sym st off len cid aux) emitted
         di <- di + 1
     bufEmitStr resp rpos "]}}"
     if not onlyIfNonEmpty || emitted.[0] > 0 then
@@ -873,7 +873,238 @@ let lspIsBuiltinMod (buf: int array) (off: int) (len: int) : bool =
     || bytesEqLit buf off len "Signal" || bytesEqLit buf off len "Memo" || bytesEqLit buf off len "Store"
     || bytesEqLit buf off len "Effect" || bytesEqLit buf off len "Owner" || bytesEqLit buf off len "Batch"
     || bytesEqLit buf off len "Frac" || bytesEqLit buf off len "Neg" || bytesEqLit buf off len "Sys"
-    || bytesEqLit buf off len "Platform"
+    || bytesEqLit buf off len "Platform" || bytesEqLit buf off len "Simd" || bytesEqLit buf off len "Promise"
+    || bytesEqLit buf off len "NativeDefault"
+
+let lspEmitBuiltinSigDoc (buf: int array) (pos: int array) (src: int array) (mOff: int) (mLen: int) (nOff: int) (nLen: int) : bool =
+    let mutable sigStr = ""
+    let mutable docStr = ""
+    if bytesEqLit src mOff mLen "Console" then
+        if bytesEqLit src nOff nLen "writeln" then
+            sigStr <- "val Console.writeln (text: string) : unit"
+            docStr <- "Writes a string followed by a newline to stdout."
+        elif bytesEqLit src nOff nLen "write" then
+            sigStr <- "val Console.write (text: string) : unit"
+            docStr <- "Writes a string to stdout without a trailing newline."
+        elif bytesEqLit src nOff nLen "ewriteln" then
+            sigStr <- "val Console.ewriteln (text: string) : unit"
+            docStr <- "Writes a string followed by a newline to stderr."
+        elif bytesEqLit src nOff nLen "ewrite" then
+            sigStr <- "val Console.ewrite (text: string) : unit"
+            docStr <- "Writes a string to stderr without a trailing newline."
+    elif bytesEqLit src mOff mLen "Format" then
+        if bytesEqLit src nOff nLen "int" then
+            sigStr <- "val Format.int (value: int) : string"
+            docStr <- "Formats an integer as a base-10 string."
+        elif bytesEqLit src nOff nLen "float" then
+            sigStr <- "val Format.float (value: float) : string"
+            docStr <- "Formats a floating-point number as a string."
+        elif bytesEqLit src nOff nLen "char" then
+            sigStr <- "val Format.char (value: char) : string"
+            docStr <- "Formats a character as a single-character string."
+    elif bytesEqLit src mOff mLen "String" then
+        if bytesEqLit src nOff nLen "length" then
+            sigStr <- "val String.length (s: string) : int"
+            docStr <- "Returns the byte length of a UTF-8 string."
+        elif bytesEqLit src nOff nLen "toBytes" then
+            sigStr <- "val String.toBytes (s: string) : int array"
+            docStr <- "Copies UTF-8 octets of a string into a contiguous int array."
+        elif bytesEqLit src nOff nLen "fromBytes" then
+            sigStr <- "val String.fromBytes (bytes: int array) : string"
+            docStr <- "Constructs a string from a contiguous array of UTF-8 octets."
+        elif bytesEqLit src nOff nLen "concat2" then
+            sigStr <- "val String.concat2 (a: string) (b: string) : string"
+            docStr <- "Concatenates two strings into a newly allocated string."
+    elif bytesEqLit src mOff mLen "Array" then
+        if bytesEqLit src nOff nLen "zeroCreate" then
+            sigStr <- "val Array.zeroCreate<'T> (count: int) : array<'T>"
+            docStr <- "Allocates a zero-initialized contiguous array of length `count` (requires ZeroInhabited<'T>)."
+        elif bytesEqLit src nOff nLen "create" then
+            sigStr <- "val Array.create<'T> (count: int) (value: 'T) : array<'T>"
+            docStr <- "Allocates a contiguous array of length `count` filled with `value`."
+        elif bytesEqLit src nOff nLen "init" then
+            sigStr <- "val Array.init<'T> (count: int) (f: int -> 'T) : array<'T>"
+            docStr <- "Allocates a contiguous array of length `count` initialized by `f i`."
+        elif bytesEqLit src nOff nLen "blit" then
+            sigStr <- "val Array.blit<'T> (src: array<'T>) (srcIdx: int) (dst: array<'T>) (dstIdx: int) (count: int) : unit"
+            docStr <- "Copies `count` elements from `src.[srcIdx..]` into `dst.[dstIdx..]`."
+        elif bytesEqLit src nOff nLen "length" then
+            sigStr <- "val Array.length<'T> (arr: array<'T>) : int"
+            docStr <- "Returns the element count of a contiguous array."
+        elif bytesEqLit src nOff nLen "slice" then
+            sigStr <- "val Array.slice<'T> (lo: int) (hi: int) (arr: array<'T>) : array<'T>"
+            docStr <- "Copies inclusive range `arr.[lo..hi]` into a new owned array."
+        elif bytesEqLit src nOff nLen "take" then
+            sigStr <- "val Array.take<'T> (count: int) (arr: array<'T>) : array<'T>"
+            docStr <- "Returns a new array containing the first `count` elements."
+        elif bytesEqLit src nOff nLen "skip" then
+            sigStr <- "val Array.skip<'T> (count: int) (arr: array<'T>) : array<'T>"
+            docStr <- "Returns a new array skipping the first `count` elements."
+        elif bytesEqLit src nOff nLen "copy" then
+            sigStr <- "val Array.copy<'T> (arr: array<'T>) : array<'T>"
+            docStr <- "Creates a fresh shallow copy of a contiguous array."
+        elif bytesEqLit src nOff nLen "map" then
+            sigStr <- "val Array.map<'T, 'U> (f: 'T -> 'U) (arr: array<'T>) : array<'U>"
+            docStr <- "Maps each element of a contiguous array through `f`."
+        elif bytesEqLit src nOff nLen "filter" then
+            sigStr <- "val Array.filter<'T> (pred: 'T -> bool) (arr: array<'T>) : array<'T>"
+            docStr <- "Returns a new array containing elements satisfying `pred`."
+        elif bytesEqLit src nOff nLen "exists" then
+            sigStr <- "val Array.exists<'T> (pred: 'T -> bool) (arr: array<'T>) : bool"
+            docStr <- "Returns `true` if any element satisfies `pred`."
+    elif bytesEqLit src mOff mLen "View" then
+        if bytesEqLit src nOff nLen "ofArray" then
+            sigStr <- "val View.ofArray<'T> (arr: array<'T>) : View<'T>"
+            docStr <- "Creates a zero-copy writable view over a contiguous array."
+        elif bytesEqLit src nOff nLen "asReadOnly" then
+            sigStr <- "val View.asReadOnly<'T> (v: View<'T>) : ReadOnlyView<'T>"
+            docStr <- "Narrows a writable `View<'T>` to a `ReadOnlyView<'T>`."
+        elif bytesEqLit src nOff nLen "length" then
+            sigStr <- "val View.length<'T> (v: ReadOnlyView<'T>) : int"
+            docStr <- "Returns the element count of a view."
+        elif bytesEqLit src nOff nLen "slice" then
+            sigStr <- "val View.slice<'T> (lo: int) (hi: int) (v: View<'T>) : View<'T>"
+            docStr <- "Creates a zero-copy sub-view over inclusive bounds `[lo..hi]`."
+        elif bytesEqLit src nOff nLen "toArray" then
+            sigStr <- "val View.toArray<'T> (v: ReadOnlyView<'T>) : array<'T>"
+            docStr <- "Materializes a view into a freshly allocated owned array."
+        elif bytesEqLit src nOff nLen "disjoint" then
+            sigStr <- "val View.disjoint<'T, 'U> (a: ReadOnlyView<'T>) (b: ReadOnlyView<'U>) : bool"
+            docStr <- "Erased contract predicate asserting that views `a` and `b` do not alias."
+    elif bytesEqLit src mOff mLen "List" then
+        if bytesEqLit src nOff nLen "ofArray" then
+            sigStr <- "val List.ofArray<'T> (arr: array<'T>) : list<'T>"
+            docStr <- "Converts a contiguous array into an immutable singly-linked list."
+        elif bytesEqLit src nOff nLen "length" then
+            sigStr <- "val List.length<'T> (xs: list<'T>) : int"
+            docStr <- "Returns the number of elements in a list."
+        elif bytesEqLit src nOff nLen "map" then
+            sigStr <- "val List.map<'T, 'U> (f: 'T -> 'U) (xs: list<'T>) : list<'U>"
+            docStr <- "Maps each element of a list through `f`."
+        elif bytesEqLit src nOff nLen "filter" then
+            sigStr <- "val List.filter<'T> (pred: 'T -> bool) (xs: list<'T>) : list<'T>"
+            docStr <- "Filters list elements matching `pred`."
+        elif bytesEqLit src nOff nLen "exists" then
+            sigStr <- "val List.exists<'T> (pred: 'T -> bool) (xs: list<'T>) : bool"
+            docStr <- "Returns `true` if any element in the list satisfies `pred`."
+    elif bytesEqLit src mOff mLen "Arena" then
+        if bytesEqLit src nOff nLen "create" then
+            sigStr <- "val Arena.create (wordCap: int) : Arena"
+            docStr <- "Allocates a linear bump arena with capacity for `wordCap` words."
+        elif bytesEqLit src nOff nLen "fromArray" then
+            sigStr <- "val Arena.fromArray (backing: array<int>) : Arena"
+            docStr <- "Creates a bump arena backed by an existing contiguous array."
+        elif bytesEqLit src nOff nLen "alloc" then
+            sigStr <- "val Arena.alloc<'T> (arena: Arena) (count: int) : View<'T>"
+            docStr <- "Bumps a zero-initialized `View<'T>` of length `count` from `arena`."
+        elif bytesEqLit src nOff nLen "allocFill" then
+            sigStr <- "val Arena.allocFill<'T> (arena: Arena) (count: int) (value: 'T) : View<'T>"
+            docStr <- "Bumps a `View<'T>` of length `count` filled with `value` from `arena`."
+        elif bytesEqLit src nOff nLen "allocInit" then
+            sigStr <- "val Arena.allocInit<'T> (arena: Arena) (count: int) (f: int -> 'T) : View<'T>"
+            docStr <- "Bumps a `View<'T>` of length `count` initialized by `f i` from `arena`."
+        elif bytesEqLit src nOff nLen "remaining" then
+            sigStr <- "val Arena.remaining (arena: Arena) : int"
+            docStr <- "Returns the remaining free word capacity in `arena`."
+        elif bytesEqLit src nOff nLen "reset" then
+            sigStr <- "val Arena.reset (arena: Arena) : unit"
+            docStr <- "Resets the bump cursor of `arena` back to zero."
+    elif bytesEqLit src mOff mLen "Bits" then
+        if bytesEqLit src nOff nLen "ctz" then
+            sigStr <- "val Bits.ctz (x: int) : int"
+            docStr <- "Counts trailing zero bits of a 64-bit integer."
+        elif bytesEqLit src nOff nLen "popcount" then
+            sigStr <- "val Bits.popcount (x: int) : int"
+            docStr <- "Counts the number of set 1-bits in a 64-bit integer."
+        elif bytesEqLit src nOff nLen "shrU" then
+            sigStr <- "val Bits.shrU (x: int) (shift: int) : int"
+            docStr <- "Logical (unsigned) right shift by `shift` bits."
+        elif bytesEqLit src nOff nLen "select" then
+            sigStr <- "val Bits.select (cond: bool) (tVal: int) (fVal: int) : int"
+            docStr <- "Branchless constant-time select returning `tVal` if `cond` else `fVal`."
+    elif bytesEqLit src mOff mLen "Simd" then
+        if bytesEqLit src nOff nLen "matchEq4" then
+            sigStr <- "val Simd.matchEq4 (arr: array<int>) (off: int) (needle: int) : int"
+            docStr <- "Compares 4 consecutive 64-bit lanes against `needle` and returns a 4-bit match mask."
+        elif bytesEqLit src nOff nLen "matchEq16" then
+            sigStr <- "val Simd.matchEq16 (arr: array<int>) (off: int) (needle: int) : int"
+            docStr <- "Compares 16 consecutive byte lanes against `needle` and returns a 16-bit match mask."
+        elif bytesEqLit src nOff nLen "matchEq32" then
+            sigStr <- "val Simd.matchEq32 (arr: array<int>) (off: int) (needle: int) : int"
+            docStr <- "Compares 32 consecutive byte lanes against `needle` and returns a 32-bit match mask."
+        elif bytesEqLit src nOff nLen "findEq4" then
+            sigStr <- "val Simd.findEq4 (arr: array<int>) (off: int) (len: int) (needle: int) : int"
+            docStr <- "Vectorized 4-wide linear search returning matching index or `-1`."
+    elif bytesEqLit src mOff mLen "Option" then
+        if bytesEqLit src nOff nLen "defaultValue" then
+            sigStr <- "val Option.defaultValue<'T> (fallback: 'T) (opt: option<'T>) : 'T"
+            docStr <- "Unwraps `Some v` or returns `fallback` for `None`."
+        elif bytesEqLit src nOff nLen "isSome" then
+            sigStr <- "val Option.isSome<'T> (opt: option<'T>) : bool"
+            docStr <- "Returns `true` if `opt` is `Some _`."
+        elif bytesEqLit src nOff nLen "isNone" then
+            sigStr <- "val Option.isNone<'T> (opt: option<'T>) : bool"
+            docStr <- "Returns `true` if `opt` is `None`."
+    elif bytesEqLit src mOff mLen "Result" then
+        if bytesEqLit src nOff nLen "isOk" then
+            sigStr <- "val Result.isOk<'T, 'E> (res: Result<'T, 'E>) : bool"
+            docStr <- "Returns `true` if `res` is `Ok _`."
+        elif bytesEqLit src nOff nLen "isError" then
+            sigStr <- "val Result.isError<'T, 'E> (res: Result<'T, 'E>) : bool"
+            docStr <- "Returns `true` if `res` is `Error _`."
+    elif bytesEqLit src mOff mLen "NativeDefault" then
+        if bytesEqLit src nOff nLen "zeroed" then
+            sigStr <- "val NativeDefault.zeroed<'T> () : 'T"
+            docStr <- "Produces the zero-initialized value of a `ZeroInhabited<'T>` type."
+    elif bytesEqLit src mOff mLen "Contract" then
+        if bytesEqLit src nOff nLen "old" then
+            sigStr <- "val Contract.old<'T> (expr: 'T) : 'T"
+            docStr <- "Evaluates `expr` in the function's entry state inside an `ensure` clause."
+    elif bytesEqLit src mOff mLen "Proof" then
+        if bytesEqLit src nOff nLen "equals" then
+            sigStr <- "val Proof.equals<'T> (a: 'T) (b: 'T) : bool"
+            docStr <- "Erased proof predicate asserting structural equality `a = b`."
+        elif bytesEqLit src nOff nLen "atMost" then
+            sigStr <- "val Proof.atMost (a: int) (b: int) : bool"
+            docStr <- "Erased proof predicate asserting `a <= b`."
+    elif bytesEqLit src mOff mLen "Promise" then
+        if bytesEqLit src nOff nLen "await" then
+            sigStr <- "val Promise.await<'T> (p: Promise<'T>) : 'T"
+            docStr <- "Suspends an async function until `p` resolves."
+        elif bytesEqLit src nOff nLen "resolve" then
+            sigStr <- "val Promise.resolve<'T> (value: 'T) : Promise<'T>"
+            docStr <- "Creates an already-resolved JS Promise holding `value`."
+    elif bytesEqLit src mOff mLen "Js" then
+        if bytesEqLit src nOff nLen "narrowInt" then
+            sigStr <- "val Js.narrowInt (v: JsValue) : Result<int, JsValue>"
+            docStr <- "Narrows a foreign `JsValue` into a native `int`."
+        elif bytesEqLit src nOff nLen "narrowString" then
+            sigStr <- "val Js.narrowString (v: JsValue) : Result<string, JsValue>"
+            docStr <- "Narrows a foreign `JsValue` into a native `string`."
+        elif bytesEqLit src nOff nLen "narrowBool" then
+            sigStr <- "val Js.narrowBool (v: JsValue) : Result<bool, JsValue>"
+            docStr <- "Narrows a foreign `JsValue` into a native `bool`."
+        elif bytesEqLit src nOff nLen "nowMs" then
+            sigStr <- "val Js.nowMs () : float"
+            docStr <- "Returns the host JS millisecond clock."
+    if sigStr.Length > 0 then
+        bufEmitStr buf pos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
+        jsonEmitStrLit buf pos sigStr
+        bufEmitStr buf pos "\\n```"
+        if docStr.Length > 0 then
+            bufEmitStr buf pos "\\n\\n"
+            jsonEmitStrLit buf pos docStr
+        true
+    else false
+
+let lspEmitTypeAstPreview (buf: int array) (pos: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (tyN: int) : bool =
+    if tyN >= 0 && tyN < ast.Kind.Length && ast.Kind.[tyN] = (int NodeKind.TyNamed) then
+        let t = ast.F1.[tyN]
+        if t >= 0 then
+            jsonEmitEscaped buf pos src (tokStart tok t) (tokLen tok t)
+            true
+        else false
+    else false
 
 let lspIsBuiltinType (buf: int array) (off: int) (len: int) : bool =
     // Pure NTU types only (zero explicit-width types)
@@ -1237,18 +1468,23 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 let callAid = lspFindCallForCallee ast phgAstLim hitAid
                 let callTy = if callAid >= 0 then ast.Ty.[callAid] else hitTy
                 let gUse = if callAid >= 0 then callAid + 1 else hitPhgG
-                bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval "
-                jsonEmitEscaped resp rpos workBuf (tokStart tok modTok) (tokLen tok modTok)
-                bufEmitStr resp rpos "."
-                jsonEmitEscaped resp rpos workBuf ns nl
-                if callTy <> (int PrimType.Unknown) then
-                    formatTypeToBuf callTy workBuf sym tbuf tpos
-                    bufEmitStr resp rpos " -> "
-                    jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
-                bufEmitStr resp rpos " // Clef builtin\\n```"
-                lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
-                bufEmitStr resp rpos "\"}"
-                lspEmitHoverRange resp rpos workBuf activeStart ns nl
+                if lspEmitBuiltinSigDoc resp rpos workBuf (tokStart tok modTok) (tokLen tok modTok) ns nl then
+                    lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
+                    bufEmitStr resp rpos "\"}"
+                    lspEmitHoverRange resp rpos workBuf activeStart ns nl
+                else
+                    bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval "
+                    jsonEmitEscaped resp rpos workBuf (tokStart tok modTok) (tokLen tok modTok)
+                    bufEmitStr resp rpos "."
+                    jsonEmitEscaped resp rpos workBuf ns nl
+                    if callTy <> (int PrimType.Unknown) then
+                        formatTypeToBuf callTy workBuf sym tbuf tpos
+                        bufEmitStr resp rpos " -> "
+                        jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                    bufEmitStr resp rpos " // Clef builtin\\n```"
+                    lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
+                    bufEmitStr resp rpos "\"}"
+                    lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif isLocalAst && displayTy <> (int PrimType.Unknown) then
                 formatTypeToBuf displayTy workBuf sym tbuf tpos
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
@@ -1266,12 +1502,20 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 bufEmitStr resp rpos "\"}"
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif fi >= 0 then
-                let fo = fi
+                let mutable dispFi = fi
+                if hasFnFlag _sFn.Flags.[fi] FnFlag.GenericTmpl && hitAid >= 0 then
+                    let callAidG = lspFindCallForCallee ast phgAstLim hitAid
+                    if callAidG >= 0 && ast.Kind.[callAidG] = (int NodeKind.Call) && ast.F4.[callAidG] = (int CallKind.User) then
+                        let specFi = ast.F5.[callAidG]
+                        if specFi >= 0 && specFi < st.[(stSlotIdx StateSlot.FnCnt)] && not (hasFnFlag _sFn.Flags.[specFi] FnFlag.GenericTmpl) then
+                            dispFi <- specFi
+                let fo = dispFi
                 let dn = _sFn.DeclNode.[fo]
                 let pStart = _sFn.ParamStart.[fo]
                 let pCnt = _sFn.ParamCnt.[fo]
                 let retTy = _sFn.RetTy.[fo]
                 let fnFlags = _sFn.Flags.[fo]
+                let isGenDisp = hasFnFlag fnFlags FnFlag.GenericTmpl
                 let kw =
                     if hasFnFlag fnFlags FnFlag.Erased then
                         if dn >= 0 && ast.Kind.[dn] = (int NodeKind.DeclProve) then "prove "
@@ -1283,27 +1527,49 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
                 bufEmitStr resp rpos kw
                 jsonEmitEscaped resp rpos workBuf ns nl
+                if isGenDisp && _sFn.Aux.[fo] >= 0 then
+                    let tpStart = _sFn.Aux.[fo] >>> 8
+                    let tpCnt = _sFn.Aux.[fo] &&& 255
+                    if tpCnt > 0 && tpCnt <= 16 then
+                        let _sTp = sym.Ext.TParam
+                        bufEmitStr resp rpos "<"
+                        let mutable tpi = 0
+                        while tpi < tpCnt && tpStart + tpi < SYM_TPARAM_CAP do
+                            if tpi > 0 then bufEmitStr resp rpos ", "
+                            jsonEmitEscaped resp rpos workBuf _sTp.Off.[tpStart + tpi] _sTp.Len.[tpStart + tpi]
+                            tpi <- tpi + 1
+                        bufEmitStr resp rpos ">"
                 let mutable pi = 0
                 while pi < pCnt && pi < 16 do
                     let pn = ex.[pStart + pi]
                     let pnt = ast.F1.[pn]
                     let pty = ast.Ty.[pn]
                     tpos.[0] <- 0
-                    formatTypeToBuf pty workBuf sym tbuf tpos
                     if pnt >= 0 then
                         bufEmitStr resp rpos " ("
                         jsonEmitEscaped resp rpos workBuf (tokStart tok pnt) (tokLen tok pnt)
                         bufEmitStr resp rpos ": "
-                        jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                        if pty = (int PrimType.Unknown) && lspEmitTypeAstPreview resp rpos workBuf tok ast ast.F2.[pn] then
+                            ()
+                        else
+                            formatTypeToBuf pty workBuf sym tbuf tpos
+                            jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
                         bufEmitStr resp rpos ")"
                     else
                         bufEmitStr resp rpos " : "
-                        jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                        if pty = (int PrimType.Unknown) && lspEmitTypeAstPreview resp rpos workBuf tok ast ast.F2.[pn] then
+                            ()
+                        else
+                            formatTypeToBuf pty workBuf sym tbuf tpos
+                            jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
                     pi <- pi + 1
                 tpos.[0] <- 0
-                formatTypeToBuf retTy workBuf sym tbuf tpos
                 bufEmitStr resp rpos " : "
-                jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                if retTy = (int PrimType.Unknown) && dn >= 0 && lspEmitTypeAstPreview resp rpos workBuf tok ast ast.F4.[dn] then
+                    ()
+                else
+                    formatTypeToBuf retTy workBuf sym tbuf tpos
+                    jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
                 bufEmitStr resp rpos "\\n```"
                 if (fnFlags &&& (int FnFlag.GradeZero)) <> 0 then
                     bufEmitStr resp rpos "\\n\\n**Boundary:** `[<GradeZero>]` (pure Clef interior; zero JS host reachability)"
@@ -1564,96 +1830,311 @@ let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
         bufEmitStr resp rpos "}}}}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleCompletion (idRaw: string) (workBuf: int array) (sym: SymStore) (st: int array) : unit =
+let lspEmitCompItem (resp: int array) (rpos: int array) (cntRef: int array) (label: string) (kind: int) (detail: string) : unit =
+    if rpos.[0] < 62000 then
+        if cntRef.[0] > 0 then bufEmitStr resp rpos ","
+        bufEmitStr resp rpos "{\"label\":\""
+        jsonEmitStrLit resp rpos label
+        bufEmitStr resp rpos "\",\"kind\":"
+        bufEmitInt resp rpos kind
+        if detail.Length > 0 then
+            bufEmitStr resp rpos ",\"detail\":\""
+            jsonEmitStrLit resp rpos detail
+            bufEmitStr resp rpos "\""
+        bufEmitStr resp rpos "}"
+        cntRef.[0] <- cntRef.[0] + 1
+
+let lspEmitBuiltinModCompletions (resp: int array) (rpos: int array) (cntRef: int array) (workBuf: int array) (rOff: int) (rLen: int) : bool =
+    if bytesEqLit workBuf rOff rLen "Console" then
+        lspEmitCompItem resp rpos cntRef "writeln" 3 "(text: string) : unit"
+        lspEmitCompItem resp rpos cntRef "write" 3 "(text: string) : unit"
+        lspEmitCompItem resp rpos cntRef "ewriteln" 3 "(text: string) : unit"
+        lspEmitCompItem resp rpos cntRef "ewrite" 3 "(text: string) : unit"
+        true
+    elif bytesEqLit workBuf rOff rLen "Format" then
+        lspEmitCompItem resp rpos cntRef "int" 3 "(value: int) : string"
+        lspEmitCompItem resp rpos cntRef "float" 3 "(value: float) : string"
+        lspEmitCompItem resp rpos cntRef "char" 3 "(value: char) : string"
+        true
+    elif bytesEqLit workBuf rOff rLen "String" then
+        lspEmitCompItem resp rpos cntRef "length" 3 "(s: string) : int"
+        lspEmitCompItem resp rpos cntRef "toBytes" 3 "(s: string) : int array"
+        lspEmitCompItem resp rpos cntRef "fromBytes" 3 "(bytes: int array) : string"
+        lspEmitCompItem resp rpos cntRef "concat2" 3 "(a: string) (b: string) : string"
+        true
+    elif bytesEqLit workBuf rOff rLen "Array" then
+        lspEmitCompItem resp rpos cntRef "zeroCreate" 3 "(count: int) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "create" 3 "(count: int) (value: 'T) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "init" 3 "(count: int) (f: int -> 'T) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "blit" 3 "(src) (srcIdx) (dst) (dstIdx) (count) : unit"
+        lspEmitCompItem resp rpos cntRef "length" 3 "(arr: array<'T>) : int"
+        lspEmitCompItem resp rpos cntRef "slice" 3 "(lo: int) (hi: int) (arr: array<'T>) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "take" 3 "(count: int) (arr: array<'T>) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "skip" 3 "(count: int) (arr: array<'T>) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "copy" 3 "(arr: array<'T>) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "map" 3 "(f: 'T -> 'U) (arr: array<'T>) : array<'U>"
+        lspEmitCompItem resp rpos cntRef "filter" 3 "(pred: 'T -> bool) (arr: array<'T>) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "exists" 3 "(pred: 'T -> bool) (arr: array<'T>) : bool"
+        true
+    elif bytesEqLit workBuf rOff rLen "View" then
+        lspEmitCompItem resp rpos cntRef "ofArray" 3 "(arr: array<'T>) : View<'T>"
+        lspEmitCompItem resp rpos cntRef "asReadOnly" 3 "(v: View<'T>) : ReadOnlyView<'T>"
+        lspEmitCompItem resp rpos cntRef "length" 3 "(v: ReadOnlyView<'T>) : int"
+        lspEmitCompItem resp rpos cntRef "slice" 3 "(lo: int) (hi: int) (v: View<'T>) : View<'T>"
+        lspEmitCompItem resp rpos cntRef "toArray" 3 "(v: ReadOnlyView<'T>) : array<'T>"
+        lspEmitCompItem resp rpos cntRef "disjoint" 3 "(a) (b) : bool"
+        true
+    elif bytesEqLit workBuf rOff rLen "List" then
+        lspEmitCompItem resp rpos cntRef "ofArray" 3 "(arr: array<'T>) : list<'T>"
+        lspEmitCompItem resp rpos cntRef "length" 3 "(xs: list<'T>) : int"
+        lspEmitCompItem resp rpos cntRef "map" 3 "(f: 'T -> 'U) (xs: list<'T>) : list<'U>"
+        lspEmitCompItem resp rpos cntRef "filter" 3 "(pred: 'T -> bool) (xs: list<'T>) : list<'T>"
+        lspEmitCompItem resp rpos cntRef "exists" 3 "(pred: 'T -> bool) (xs: list<'T>) : bool"
+        true
+    elif bytesEqLit workBuf rOff rLen "Arena" then
+        lspEmitCompItem resp rpos cntRef "create" 3 "(wordCap: int) : Arena"
+        lspEmitCompItem resp rpos cntRef "fromArray" 3 "(backing: array<int>) : Arena"
+        lspEmitCompItem resp rpos cntRef "alloc" 3 "(arena: Arena) (count: int) : View<'T>"
+        lspEmitCompItem resp rpos cntRef "allocFill" 3 "(arena: Arena) (count: int) (value: 'T) : View<'T>"
+        lspEmitCompItem resp rpos cntRef "allocInit" 3 "(arena: Arena) (count: int) (f: int -> 'T) : View<'T>"
+        lspEmitCompItem resp rpos cntRef "remaining" 3 "(arena: Arena) : int"
+        lspEmitCompItem resp rpos cntRef "reset" 3 "(arena: Arena) : unit"
+        true
+    elif bytesEqLit workBuf rOff rLen "Bits" then
+        lspEmitCompItem resp rpos cntRef "ctz" 3 "(x: int) : int"
+        lspEmitCompItem resp rpos cntRef "popcount" 3 "(x: int) : int"
+        lspEmitCompItem resp rpos cntRef "shrU" 3 "(x: int) (shift: int) : int"
+        lspEmitCompItem resp rpos cntRef "divU" 3 "(a: int) (b: int) : int"
+        lspEmitCompItem resp rpos cntRef "remU" 3 "(a: int) (b: int) : int"
+        lspEmitCompItem resp rpos cntRef "select" 3 "(cond: bool) (tVal: int) (fVal: int) : int"
+        true
+    elif bytesEqLit workBuf rOff rLen "Simd" then
+        lspEmitCompItem resp rpos cntRef "matchEq4" 3 "(arr) (off) (needle) : int"
+        lspEmitCompItem resp rpos cntRef "matchEq16" 3 "(arr) (off) (needle) : int"
+        lspEmitCompItem resp rpos cntRef "matchEq32" 3 "(arr) (off) (needle) : int"
+        lspEmitCompItem resp rpos cntRef "anyNz4" 3 "(arr) (off) : bool"
+        lspEmitCompItem resp rpos cntRef "or4" 3 "(a) (b) (dst) (off) : unit"
+        lspEmitCompItem resp rpos cntRef "and4" 3 "(a) (b) (dst) (off) : unit"
+        lspEmitCompItem resp rpos cntRef "findEq4" 3 "(arr) (off) (len) (needle) : int"
+        true
+    elif bytesEqLit workBuf rOff rLen "Option" then
+        lspEmitCompItem resp rpos cntRef "defaultValue" 3 "(fallback: 'T) (opt: option<'T>) : 'T"
+        lspEmitCompItem resp rpos cntRef "isSome" 3 "(opt: option<'T>) : bool"
+        lspEmitCompItem resp rpos cntRef "isNone" 3 "(opt: option<'T>) : bool"
+        true
+    elif bytesEqLit workBuf rOff rLen "Result" then
+        lspEmitCompItem resp rpos cntRef "isOk" 3 "(res: Result<'T, 'E>) : bool"
+        lspEmitCompItem resp rpos cntRef "isError" 3 "(res: Result<'T, 'E>) : bool"
+        true
+    elif bytesEqLit workBuf rOff rLen "NativeDefault" then
+        lspEmitCompItem resp rpos cntRef "zeroed" 3 "() : 'T"
+        true
+    elif bytesEqLit workBuf rOff rLen "Proof" then
+        lspEmitCompItem resp rpos cntRef "equals" 3 "(a: 'T) (b: 'T) : bool"
+        lspEmitCompItem resp rpos cntRef "equalsPointwise" 3 "(a) (b) : bool"
+        lspEmitCompItem resp rpos cntRef "atMost" 3 "(a: int) (b: int) : bool"
+        true
+    elif bytesEqLit workBuf rOff rLen "Contract" then
+        lspEmitCompItem resp rpos cntRef "old" 3 "(expr: 'T) : 'T"
+        true
+    elif bytesEqLit workBuf rOff rLen "Promise" then
+        lspEmitCompItem resp rpos cntRef "await" 3 "(p: Promise<'T>) : 'T"
+        lspEmitCompItem resp rpos cntRef "awaitResult" 3 "(p: Promise<'T>) : Result<'T, JsValue>"
+        lspEmitCompItem resp rpos cntRef "resolve" 3 "(value: 'T) : Promise<'T>"
+        true
+    elif bytesEqLit workBuf rOff rLen "Js" then
+        lspEmitCompItem resp rpos cntRef "narrowInt" 3 "(v: JsValue) : Result<int, JsValue>"
+        lspEmitCompItem resp rpos cntRef "narrowString" 3 "(v: JsValue) : Result<string, JsValue>"
+        lspEmitCompItem resp rpos cntRef "narrowBool" 3 "(v: JsValue) : Result<bool, JsValue>"
+        lspEmitCompItem resp rpos cntRef "nowMs" 3 "() : float"
+        true
+    else false
+
+let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
     let _sDu = sym.Core.Du
     let _sEnum = sym.Ext.Enum
+    let _sEnumCase = sym.Ext.EnumCase
     let resp : int array = Array.zeroCreate 65536
     let rpos : int array = Array.zeroCreate 1
+    let cntRef : int array = Array.zeroCreate 1
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":["
-    let mutable cnt = 0
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    let mutable fi = 0
-    while fi < fnCnt && rpos.[0] < 60000 do
-        let fo = fi
-        let df = tcGetDocAttrFlags 1 fi sym
-        if (_sFn.Flags.[fo] &&& 8) = 0 && (df &&& (int DocFlag.Unlisted)) = 0 then
-            if cnt > 0 then bufEmitStr resp rpos ","
-            bufEmitStr resp rpos "{\"label\":\""
-            jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-            if (df &&& (int DocFlag.Advanced)) <> 0 then
-                bufEmitStr resp rpos "\",\"kind\":3,\"sortText\":\"z_"
+    let targetLine = jsonGetInt reqBuf reqLen "line"
+    let targetChar = jsonGetInt reqBuf reqLen "character"
+    let targetOff = lspOffsetInFile workBuf activeStart activeEnd targetLine targetChar
+    let mutable scan = targetOff
+    while scan > activeStart && isIdentCont workBuf.[scan - 1] do
+        scan <- scan - 1
+    let isDotAccess = scan > activeStart && workBuf.[scan - 1] = 46
+    if isDotAccess then
+        let recvEnd = scan - 1
+        let mutable recvStart = recvEnd
+        while recvStart > activeStart && isIdentCont workBuf.[recvStart - 1] do
+            recvStart <- recvStart - 1
+        let recvLen = recvEnd - recvStart
+        if recvLen > 0 then
+            if lspEmitBuiltinModCompletions resp rpos cntRef workBuf recvStart recvLen then
+                ()
+            else
+                let modId = findMod workBuf sym st recvStart recvLen
+                if modId >= 0 then
+                    let wantOwner = modId + 1
+                    let fnCntM = st.[(stSlotIdx StateSlot.FnCnt)]
+                    let mutable fiM = 0
+                    while fiM < fnCntM && rpos.[0] < 60000 do
+                        let flagsM = _sFn.Flags.[fiM]
+                        if ((flagsM >>> 16) &&& 4095) = wantOwner && (flagsM &&& ((int FnFlag.Lambda) ||| (int FnFlag.Hidden))) = 0 && _sFn.NameLen.[fiM] > 0 then
+                            if cntRef.[0] > 0 then bufEmitStr resp rpos ","
+                            bufEmitStr resp rpos "{\"label\":\""
+                            jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[fiM] _sFn.NameLen.[fiM]
+                            bufEmitStr resp rpos "\",\"kind\":3}"
+                            cntRef.[0] <- cntRef.[0] + 1
+                        fiM <- fiM + 1
+                else
+                    let enumId = findEnumByName workBuf sym recvStart recvLen
+                    if enumId >= 0 then
+                        let cStart = _sEnum.CaseStart.[enumId]
+                        let cCnt = _sEnum.CaseCnt.[enumId]
+                        let mutable ciE = 0
+                        while ciE < cCnt && cStart + ciE < SYM_ENUM_CASE_CAP && rpos.[0] < 60000 do
+                            if cntRef.[0] > 0 then bufEmitStr resp rpos ","
+                            bufEmitStr resp rpos "{\"label\":\""
+                            jsonEmitEscaped resp rpos workBuf _sEnumCase.NameOff.[cStart + ciE] _sEnumCase.NameLen.[cStart + ciE]
+                            bufEmitStr resp rpos "\",\"kind\":20}"
+                            cntRef.[0] <- cntRef.[0] + 1
+                            ciE <- ciE + 1
+                    else
+                        let astCntC = st.[(stSlotIdx StateSlot.AstCnt)]
+                        let aLimC = if astCntC <= ast.Kind.Length then astCntC else ast.Kind.Length
+                        let mutable recvTy = (int PrimType.Unknown)
+                        let mutable bestOff = -1
+                        let mutable aiC = 0
+                        while aiC < aLimC do
+                            let kC = ast.Kind.[aiC]
+                            if kC = (int NodeKind.Var) || kC = (int NodeKind.Param) || kC = (int NodeKind.Let) then
+                                let tC = ast.F1.[aiC]
+                                if tC >= 0 then
+                                    let tsC = tokStart tok tC
+                                    let tlC = tokLen tok tC
+                                    if tsC >= activeStart && tsC <= recvStart && tlC = recvLen && bytesEq workBuf tsC tlC workBuf recvStart recvLen then
+                                        let candTy =
+                                            if kC = (int NodeKind.Let) && ast.F4.[aiC] >= 0 && ast.Ty.[ast.F4.[aiC]] <> (int PrimType.Unknown) then ast.Ty.[ast.F4.[aiC]]
+                                            else ast.Ty.[aiC]
+                                        if candTy <> (int PrimType.Unknown) && tsC >= bestOff then
+                                            bestOff <- tsC
+                                            recvTy <- candTy
+                            aiC <- aiC + 1
+                        if recvTy = (int PrimType.Unknown) then
+                            let fi0 = findFn workBuf sym st recvStart recvLen
+                            if fi0 >= 0 && _sFn.ParamCnt.[fi0] = 0 then
+                                recvTy <- _sFn.RetTy.[fi0]
+                        if recvTy >= (int TypeRange.RecBase) && recvTy < (int TypeRange.DuBase) then
+                            let recId = recvTy - (int TypeRange.RecBase)
+                            if recId >= 0 && recId < _sRec.FldCnt.Length then
+                                let fStart = _sRec.FldStart.[recId]
+                                let fCnt = _sRec.FldCnt.[recId]
+                                let tbufF : int array = Array.zeroCreate 256
+                                let tposF : int array = Array.zeroCreate 1
+                                let mutable fli = 0
+                                while fli < fCnt && fStart + fli < _sRecFld.NameOff.Length && rpos.[0] < 60000 do
+                                    let foF = fStart + fli
+                                    if cntRef.[0] > 0 then bufEmitStr resp rpos ","
+                                    bufEmitStr resp rpos "{\"label\":\""
+                                    jsonEmitEscaped resp rpos workBuf _sRecFld.NameOff.[foF] _sRecFld.NameLen.[foF]
+                                    tposF.[0] <- 0
+                                    formatTypeToBuf _sRecFld.Ty.[foF] workBuf sym tbufF tposF
+                                    bufEmitStr resp rpos "\",\"kind\":5,\"detail\":\""
+                                    jsonEmitEscaped resp rpos tbufF 0 tposF.[0]
+                                    bufEmitStr resp rpos "\"}"
+                                    cntRef.[0] <- cntRef.[0] + 1
+                                    fli <- fli + 1
+                        elif isAnyArrTyPhg recvTy || isAnyViewTy recvTy || recvTy = (int PrimType.Str) then
+                            lspEmitCompItem resp rpos cntRef "Length" 10 "int"
+    else
+        let mutable cnt = 0
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let mutable fi = 0
+        while fi < fnCnt && rpos.[0] < 60000 do
+            let fo = fi
+            let df = tcGetDocAttrFlags 1 fi sym
+            if (_sFn.Flags.[fo] &&& 8) = 0 && _sFn.NameLen.[fo] > 0 && (df &&& (int DocFlag.Unlisted)) = 0 then
+                if cnt > 0 then bufEmitStr resp rpos ","
+                bufEmitStr resp rpos "{\"label\":\""
                 jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-                bufEmitStr resp rpos "\"}"
-            else
-                bufEmitStr resp rpos "\",\"kind\":3}"
-            cnt <- cnt + 1
-        fi <- fi + 1
-    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-    let mutable ri = 0
-    while ri < recCnt && rpos.[0] < 62000 do
-        let ro = ri
-        let rdf = tcGetDocAttrFlags 3 ri sym
-        if (rdf &&& (int DocFlag.Unlisted)) = 0 then
-            if cnt > 0 then bufEmitStr resp rpos ","
-            bufEmitStr resp rpos "{\"label\":\""
-            jsonEmitEscaped resp rpos workBuf _sRec.NameOff.[ro] _sRec.NameLen.[ro]
-            if (rdf &&& (int DocFlag.Advanced)) <> 0 then
-                bufEmitStr resp rpos "\",\"kind\":22,\"sortText\":\"z_"
+                if (df &&& (int DocFlag.Advanced)) <> 0 then
+                    bufEmitStr resp rpos "\",\"kind\":3,\"sortText\":\"z_"
+                    jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                    bufEmitStr resp rpos "\"}"
+                else
+                    bufEmitStr resp rpos "\",\"kind\":3}"
+                cnt <- cnt + 1
+            fi <- fi + 1
+        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let mutable ri = 0
+        while ri < recCnt && rpos.[0] < 62000 do
+            let ro = ri
+            let rdf = tcGetDocAttrFlags 3 ri sym
+            if (rdf &&& (int DocFlag.Unlisted)) = 0 then
+                if cnt > 0 then bufEmitStr resp rpos ","
+                bufEmitStr resp rpos "{\"label\":\""
                 jsonEmitEscaped resp rpos workBuf _sRec.NameOff.[ro] _sRec.NameLen.[ro]
-                bufEmitStr resp rpos "\"}"
-            else
-                bufEmitStr resp rpos "\",\"kind\":22}"
-            cnt <- cnt + 1
-        ri <- ri + 1
-    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
-    let mutable di = 0
-    while di < duCnt && rpos.[0] < 63000 do
-        let doo = di
-        let ddf = tcGetDocAttrFlags 4 di sym
-        if (ddf &&& (int DocFlag.Unlisted)) = 0 then
-            if cnt > 0 then bufEmitStr resp rpos ","
-            bufEmitStr resp rpos "{\"label\":\""
-            jsonEmitEscaped resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
-            if (ddf &&& (int DocFlag.Advanced)) <> 0 then
-                bufEmitStr resp rpos "\",\"kind\":13,\"sortText\":\"z_"
+                if (rdf &&& (int DocFlag.Advanced)) <> 0 then
+                    bufEmitStr resp rpos "\",\"kind\":22,\"sortText\":\"z_"
+                    jsonEmitEscaped resp rpos workBuf _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+                    bufEmitStr resp rpos "\"}"
+                else
+                    bufEmitStr resp rpos "\",\"kind\":22}"
+                cnt <- cnt + 1
+            ri <- ri + 1
+        let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+        let mutable di = 0
+        while di < duCnt && rpos.[0] < 63000 do
+            let doo = di
+            let ddf = tcGetDocAttrFlags 4 di sym
+            if (ddf &&& (int DocFlag.Unlisted)) = 0 then
+                if cnt > 0 then bufEmitStr resp rpos ","
+                bufEmitStr resp rpos "{\"label\":\""
                 jsonEmitEscaped resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
-                bufEmitStr resp rpos "\"}"
-            else
-                bufEmitStr resp rpos "\",\"kind\":13}"
-            cnt <- cnt + 1
-        di <- di + 1
-    let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
-    let mutable ei = 0
-    while ei < enumCnt && ei < SYM_ENUM_CAP && rpos.[0] < 64000 do
-        let eo = ei
-        let edf = tcGetDocAttrFlags 5 ei sym
-        if (edf &&& (int DocFlag.Unlisted)) = 0 then
+                if (ddf &&& (int DocFlag.Advanced)) <> 0 then
+                    bufEmitStr resp rpos "\",\"kind\":13,\"sortText\":\"z_"
+                    jsonEmitEscaped resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
+                    bufEmitStr resp rpos "\"}"
+                else
+                    bufEmitStr resp rpos "\",\"kind\":13}"
+                cnt <- cnt + 1
+            di <- di + 1
+        let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+        let mutable ei = 0
+        while ei < enumCnt && ei < SYM_ENUM_CAP && rpos.[0] < 64000 do
+            let eo = ei
+            let edf = tcGetDocAttrFlags 5 ei sym
+            if (edf &&& (int DocFlag.Unlisted)) = 0 then
+                if cnt > 0 then bufEmitStr resp rpos ","
+                bufEmitStr resp rpos "{\"label\":\""
+                jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
+                if (edf &&& (int DocFlag.Advanced)) <> 0 then
+                    bufEmitStr resp rpos "\",\"kind\":13,\"sortText\":\"z_"
+                    jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
+                    bufEmitStr resp rpos "\"}"
+                else
+                    bufEmitStr resp rpos "\",\"kind\":13}"
+                cnt <- cnt + 1
+            ei <- ei + 1
+        let builtins = [ "Console"; "Format"; "String"; "Array"; "View"; "ReadOnlyView"; "List"; "Arena"; "Observable"; "Incremental"; "Actor"; "Js"; "Proof"; "Trace"; "Distribution"; "Empty"; "abs"; "ignore"; "writeln"; "write"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" ]
+        let mutable bi = 0
+        while bi < builtins.Length do
             if cnt > 0 then bufEmitStr resp rpos ","
             bufEmitStr resp rpos "{\"label\":\""
-            jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
-            if (edf &&& (int DocFlag.Advanced)) <> 0 then
-                bufEmitStr resp rpos "\",\"kind\":13,\"sortText\":\"z_"
-                jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
-                bufEmitStr resp rpos "\"}"
-            else
-                bufEmitStr resp rpos "\",\"kind\":13}"
+            bufEmitStr resp rpos builtins.[bi]
+            bufEmitStr resp rpos "\",\"kind\":"
+            bufEmitInt resp rpos (if bi < 12 then 9 elif bi < 16 then 2 else 14)
+            bufEmitStr resp rpos "}"
             cnt <- cnt + 1
-        ei <- ei + 1
-    let builtins = [ "Console"; "Format"; "String"; "Array"; "View"; "ReadOnlyView"; "List"; "Arena"; "Observable"; "Incremental"; "Actor"; "Js"; "Proof"; "Trace"; "Distribution"; "Empty"; "abs"; "ignore"; "writeln"; "write"; "let"; "match"; "require"; "ensure"; "prove"; "check"; "invariant"; "decreases" ]
-    let mutable bi = 0
-    while bi < builtins.Length do
-        if cnt > 0 then bufEmitStr resp rpos ","
-        bufEmitStr resp rpos "{\"label\":\""
-        bufEmitStr resp rpos builtins.[bi]
-        bufEmitStr resp rpos "\",\"kind\":"
-        bufEmitInt resp rpos (if bi < 12 then 9 elif bi < 16 then 2 else 14)
-        bufEmitStr resp rpos "}"
-        cnt <- cnt + 1
-        bi <- bi + 1
+            bi <- bi + 1
     bufEmitStr resp rpos "]}"
     lspSendMessage resp rpos.[0]
 
@@ -3430,7 +3911,7 @@ let cmdLsp () : int =
                     elif meth = "textDocument/definition" then
                         lspHandleDefinition idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] dagFiles fileSpans activeMeta.[3] tok ast sym st
                     elif meth = "textDocument/completion" then
-                        lspHandleCompletion idRaw workBuf sym st
+                        lspHandleCompletion idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast sym st
                     elif meth = "textDocument/semanticTokens/full" then
                         lspHandleSemanticTokens idRaw workBuf activeMeta.[1] activeMeta.[2] tok sym st
                     elif meth = "textDocument/inlayHint" then
