@@ -307,18 +307,14 @@ let rec tcPatCoversDuCase (patN: int) (duId: int) (covered: int array) (ast: Ast
             match toPatVarKind ast.F4.[patN].Idx with
             | PatVarKind.Bind -> true
             | PatVarKind.NullaryDuOrEmpty ->
-                let ci = ast.F5.[patN]
-                if ci >= 0 && ci < _sDuCase.DuId.Length && _sDuCase.DuId.[ci] = duId then
-                    let tag = _sDuCase.Tag.[ci]
-                    if tag >= 0 && tag < covered.Length then covered.[tag] <- 1
+                let tag = ast.F5.[patN]
+                if tag >= 0 && tag < covered.Length then covered.[tag] <- 1
                 false
             | _ -> false
         | NodeKind.PatCtor ->
             if toPatCtorKind ast.F4.[patN].Idx = PatCtorKind.DuCase then
-                let ci = ast.F5.[patN]
-                if ci >= 0 && ci < _sDuCase.DuId.Length && _sDuCase.DuId.[ci] = duId then
-                    let tag = _sDuCase.Tag.[ci]
-                    if tag >= 0 && tag < covered.Length then covered.[tag] <- 1
+                let tag = ast.F5.[patN]
+                if tag >= 0 && tag < covered.Length then covered.[tag] <- 1
             false
         | NodeKind.PatOr ->
             let a = tcPatCoversDuCase ast.F1.[patN].Idx duId covered ast ex sym (depth + 1)
