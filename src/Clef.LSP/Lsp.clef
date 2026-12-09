@@ -382,6 +382,51 @@ prove rocq_lsp_editor_proof_verdict_sound (v: int) =
         let discharge = (int ContractDischarge.Unsettled)
         prove (discharge = (int ContractDischarge.Unsettled) && discharge <> (int ContractDischarge.Proved) && phaseSource <> phaseLowering)
 
+/// Fast manifest-only workspace indexing (< 10ms total): discovers `.fidproj` manifests, owned files, and dependency edges
+/// without synchronously compiling and proof-checking every project on startup or file-watcher notifications.
+let lspIndexWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: string array) (extraCnt: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array) : unit =
+    let discProjs : string array = Array.zeroCreate 128
+    let discCnt : int array = Array.zeroCreate 1
+    let mutable r = 0
+    while r < wsRootCnt do
+        lspDiscoverRootProjects wsRoots.[r] discProjs discCnt
+        r <- r + 1
+    let mutable e = 0
+    while e < extraCnt && discCnt.[0] < 128 do
+        if lspHasPathInList discProjs discCnt.[0] (lspNormKey extraProjs.[e]) < 0 then
+            discProjs.[discCnt.[0]] <- extraProjs.[e]
+            discCnt.[0] <- discCnt.[0] + 1
+        e <- e + 1
+    wsCounters.[0] <- discCnt.[0]
+    wsCounters.[1] <- 0
+    wsCounters.[2] <- 0
+    wsCounters.[3] <- 0
+    wsCounters.[4] <- 0
+    wsCounters.[5] <- 0
+    let mutable pi = 0
+    while pi < discCnt.[0] do
+        lspIndexOneProject discProjs.[pi] pi wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters
+        if pi < wsProjIfaceDigests.Length then
+            wsProjIfaceDigests.[pi] <- 0
+        pi <- pi + 1
+
+let lspUpdateProjectStatsFromAnalysis (uri: string) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsCounters: int array) (st: int array) (phgHdr: int array) : unit =
+    let ownerIdx = lspFindOwningProject uri wsCounters.[0] wsProjs wsFilePaths
+    if ownerIdx >= 0 && ownerIdx < wsProjs.NodeCnt.Length then
+        let oldNodes = wsProjs.NodeCnt.[ownerIdx]
+        let oldObs = wsProjs.ObCnt.[ownerIdx]
+        let oldViol = wsProjs.ViolCnt.[ownerIdx]
+        let newNodes = phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
+        let newObs = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+        let newViol = phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)]
+        wsProjs.NodeCnt.[ownerIdx] <- newNodes
+        wsProjs.ObCnt.[ownerIdx] <- newObs
+        wsProjs.ViolCnt.[ownerIdx] <- newViol
+        wsProjs.ErrCnt.[ownerIdx] <- st.[(stSlotIdx StateSlot.ErrCnt)]
+        wsCounters.[3] <- wsCounters.[3] - oldNodes + newNodes
+        wsCounters.[4] <- wsCounters.[4] - oldObs + newObs
+        wsCounters.[5] <- wsCounters.[5] - oldViol + newViol
+
 let lspRefreshWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: string array) (extraCnt: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array) : unit =
     let discProjs : string array = Array.zeroCreate 128
     let discCnt : int array = Array.zeroCreate 1
@@ -3502,7 +3547,9 @@ let lspRecomputeDownstreamProject
     lspCollectDagSources wsProjPaths.[projIdx] visPaths visState pFiles pMeta
     let dagCnt = pMeta.[1]
     if dagCnt > 0 then
-        let pBuf : int array = Array.zeroCreate 2097152
+        let estBytes = lspMeasureDagBytes pFiles dagCnt openKeys openTbl openMeta
+        let pBufCap = if estBytes + 65536 > 2097152 then estBytes + 65536 else 2097152
+        let pBuf : int array = Array.zeroCreate pBufCap
         let pSpans = fileSpanSoaCreate 512
         let mutable pos = 0
         let mutable fi = 0
@@ -3715,21 +3762,21 @@ prove rocq_lsp_clefx_target_change_invalidates_session (rev: int) (newTarget: in
 
 let cmdLsp () : int =
     let one : int array = Array.zeroCreate 1
-    let reqBuf : int array = Array.zeroCreate 1048576
-    let docBuf : int array = Array.zeroCreate 1048576
-    let workBuf : int array = Array.zeroCreate 2097152
-    let tok = tokenSoaCreate 262144
-    let ast = astSoaCreate 131072
-    let ex : int array = Array.zeroCreate 524288
-    let stk : int array = Array.zeroCreate 65536
+    let reqBuf : int array = Array.zeroCreate 4194304
+    let docBuf : int array = Array.zeroCreate 4194304
+    let mutable workBuf : int array = Array.zeroCreate 2097152
+    let mutable tok = tokenSoaCreate 262144
+    let mutable ast = astSoaCreate 131072
+    let mutable ex : int array = Array.zeroCreate 524288
+    let mutable stk : int array = Array.zeroCreate 65536
     let sym = symStoreCreate SYM_CAP
-    let strBuf : int array = Array.zeroCreate 524288
+    let mutable strBuf : int array = Array.zeroCreate 524288
     let st : int array = Array.zeroCreate 64
     let phgHdr : int array = Array.zeroCreate 32
-    let phgNodes = phgNodesSoaCreate 131072
-    let phgEdges = phgEdgesSoaCreate 262144
-    let phgObs = phgObsSoaCreate 32768
-    let phgCts = phgCtsSoaCreate 16384
+    let mutable phgNodes = phgNodesSoaCreate 131072
+    let mutable phgEdges = phgEdgesSoaCreate 262144
+    let mutable phgObs = phgObsSoaCreate 32768
+    let mutable phgCts = phgCtsSoaCreate 16384
     // Persistent Incremental Proof Engine buffers (allocated ONCE per LSP session — zero 40 MB/keystroke alloc!)
     let ccPool = ccPoolStoreCreate ()
     let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
@@ -3743,14 +3790,14 @@ let cmdLsp () : int =
     let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
     let fnCacheCts = incCacheCtsSoaCreate ()
     let fnCacheHdr : int array = Array.zeroCreate 8
-    // Multi-document open overlay table (up to 32 open buffers, 2 MB combined slab)
+    // Multi-document open overlay table (up to 32 open buffers, 8 MB combined slab)
     let openKeys : string array = Array.zeroCreate LSP_OPEN_CAP
     let openTbl = lspOpenSoaCreate LSP_OPEN_CAP
-    let openSlab : int array = Array.zeroCreate 2097152
+    let openSlab : int array = Array.zeroCreate 8388608
     let openMeta : int array = Array.zeroCreate 4
-    // Cached project DAG + disk file bytes (zero per-keystroke `.fidproj` / dependency disk I/O)
+    // Cached project DAG + disk file bytes (zero per-keystroke `.fidproj` / dependency disk I/O; grows on demand for multi-MB DAGs)
     let diskSpans = segSpanSoaCreate 512
-    let diskSlab : int array = Array.zeroCreate 2097152
+    let mutable diskSlab : int array = Array.zeroCreate 2097152
     let dagCacheMeta : int array = Array.zeroCreate 4
     dagCacheMeta.[0] <- -1
     // Workspace project graph tables
@@ -3781,9 +3828,57 @@ let cmdLsp () : int =
     let mutable gotShutdown = false
     let mutable running = true
     let mutable exitCode = 0
+    let ensureBufsAndAnalyze (targetUri: string) (targetDocLen: int) : unit =
+      if openTbl.Off.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openTbl.Cap.Length >= LSP_OPEN_CAP then
+        let ownerIdx = lspFindOwningProject targetUri wsCounters.[0] wsProjs wsFilePaths
+        let mutable needBytes = targetDocLen + 65536
+        if ownerIdx >= 0 then
+            if dagCacheMeta.[0] <> ownerIdx || dagCacheMeta.[1] <= 0 then
+                lspResetDagCache diskSpans dagCacheMeta
+                let visPaths : string array = Array.zeroCreate 256
+                let visState : int array = Array.zeroCreate 256
+                let dagMeta : int array = Array.zeroCreate 2
+                lspCollectDagSources wsProjPaths.[ownerIdx] visPaths visState dagFiles dagMeta
+                dagCacheMeta.[0] <- ownerIdx
+                dagCacheMeta.[1] <- dagMeta.[1]
+            let cnt = dagCacheMeta.[1]
+            if cnt > 0 then
+                let est = lspMeasureDagBytes dagFiles cnt openKeys openTbl openMeta
+                if est + 65536 > needBytes then needBytes <- est + 65536
+        if workBuf.Length < needBytes then
+            workBuf <- Array.zeroCreate (needBytes + 262144)
+        if diskSlab.Length < needBytes then
+            diskSlab <- Array.zeroCreate (needBytes + 262144)
+            let prevOwner = dagCacheMeta.[0]
+            let prevCnt = dagCacheMeta.[1]
+            lspResetDagCache diskSpans dagCacheMeta
+            dagCacheMeta.[0] <- prevOwner
+            dagCacheMeta.[1] <- prevCnt
+        lspComposeWorkBuf targetUri docBuf targetDocLen workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
+        let wl = activeMeta.[0]
+        let needTok = if wl / 3 > 262144 then wl / 3 else 262144
+        let needAst = if wl / 4 > 131072 then wl / 4 else 131072
+        let needEx = if wl * 2 > 524288 then wl * 2 else 524288
+        let needStk = if wl / 4 > 65536 then wl / 4 else 65536
+        let needStr = if wl > 524288 then wl else 524288
+        let needPhgN = if needAst + 4 > 131072 then needAst + 4 else 131072
+        let needPhgE = if needAst * 2 + 32 > 262144 then needAst * 2 + 32 else 262144
+        let needObs = if needAst / 2 > 32768 then needAst / 2 else 32768
+        let needCts = if needAst / 4 > 16384 then needAst / 4 else 16384
+        if tok.Kind.Length < needTok then tok <- tokenSoaCreate needTok
+        if ast.Kind.Length < needAst then ast <- astSoaCreate needAst
+        if ex.Length < needEx then ex <- Array.zeroCreate needEx
+        if stk.Length < needStk then stk <- Array.zeroCreate needStk
+        if strBuf.Length < needStr then strBuf <- Array.zeroCreate needStr
+        if phgNodes.Core.Kind.Length < needPhgN then phgNodes <- phgNodesSoaCreate needPhgN
+        if phgEdges.Cro.Length < needPhgE then phgEdges <- phgEdgesSoaCreate needPhgE
+        if phgObs.Site.Length < needObs then phgObs <- phgObsSoaCreate needObs
+        if phgCts.Owner.Length < needCts then phgCts <- phgCtsSoaCreate needCts
+        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+        lspUpdateProjectStatsFromAnalysis targetUri wsProjs wsFilePaths wsCounters st phgHdr
     while running && openTbl.Off.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openTbl.Cap.Length >= LSP_OPEN_CAP do
         let clen = lspReadHeaderLen one
-        if clen <= 0 || clen > 1048576 then
+        if clen <= 0 || clen > 4194304 then
             running <- false
         else
             let got = readStdinExact reqBuf clen
@@ -3802,7 +3897,7 @@ let cmdLsp () : int =
                     lspSendMessage resp rpos.[0]
                 elif meth = "initialized" then
                     if wsRootCnt.[0] > 0 && not wsLoaded then
-                        lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
+                        lspIndexWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                         wsLoaded <- true
                 elif meth = "textDocument/didOpen" then
                     docUri <- jsonGetString reqBuf clen "uri"
@@ -3813,15 +3908,14 @@ let cmdLsp () : int =
                     activeMeta.[4] <- activeMeta.[4] + 1
                     if docUri.Length > 0 then
                         lspOpenSet (lspNormKey (lspUriToPath docUri)) docBuf docLen openKeys openTbl openSlab openMeta
-                    if wsCounters.[0] = 0 && docUri.Length > 0 then
+                    if docUri.Length > 0 && lspFindOwningProject docUri wsCounters.[0] wsProjs wsFilePaths < 0 then
                         let beforeExtra = wsExtraCnt.[0]
                         lspFindEnclosingFidproj (lspUriToPath docUri) wsExtraProjs wsExtraCnt
                         if wsExtraCnt.[0] > beforeExtra then
-                            lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
+                            lspIndexWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                             wsLoaded <- true
                             lspResetDagCache diskSpans dagCacheMeta
-                    lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
-                    lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                    ensureBufsAndAnalyze docUri docLen
                     lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileSpans tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                     lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] false wsProjPaths wsProjs wsFilePaths wsFileUris wsFiles wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openTbl openSlab openMeta
                 elif meth = "textDocument/didChange" then
@@ -3838,8 +3932,7 @@ let cmdLsp () : int =
                     activeMeta.[5] <- 1
                     // Cooperative coalescing: if newer LSP messages are already queued in stdin pipe, defer check to drain burst!
                     if not (stdinHasPendingBytes ()) then
-                        lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
-                        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                        ensureBufsAndAnalyze docUri docLen
                         lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileSpans tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                         lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] true wsProjPaths wsProjs wsFilePaths wsFileUris wsFiles wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openTbl openSlab openMeta
                 elif meth = "textDocument/didSave" then
@@ -3858,18 +3951,16 @@ let cmdLsp () : int =
                         let savedIdx = lspHasPathInList dagFiles dagCacheMeta.[1] (lspNormKey (lspUriToPath docUri))
                         if savedIdx >= 0 && savedIdx < 512 then diskSpans.Len.[savedIdx] <- 0
                     activeMeta.[4] <- activeMeta.[4] + 1
-                    lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
-                    lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                    ensureBufsAndAnalyze docUri docLen
                     lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileSpans tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                     lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] true wsProjPaths wsProjs wsFilePaths wsFileUris wsFiles wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openTbl openSlab openMeta
                 elif meth = "workspace/didChangeWatchedFiles" then
-                    lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
+                    lspIndexWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                     wsLoaded <- true
                     lspResetDagCache diskSpans dagCacheMeta
                     if docUri.Length > 0 && docLen > 0 then
                         activeMeta.[4] <- activeMeta.[4] + 1
-                        lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
-                        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                        ensureBufsAndAnalyze docUri docLen
                         lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileSpans tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                 elif meth = "textDocument/didClose" then
                     let u = jsonGetString reqBuf clen "uri"
@@ -3887,8 +3978,7 @@ let cmdLsp () : int =
                 elif lspIsDocQueryMethod meth then
                     // 1. Flush any coalesced dirty edit before answering any read-only query.
                     if activeMeta.[5] <> 0 && docUri.Length > 0 then
-                        lspComposeWorkBuf docUri docBuf activeMeta.[7] workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
-                        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                        ensureBufsAndAnalyze docUri activeMeta.[7]
                         lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileSpans tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                         lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] true wsProjPaths wsProjs wsFilePaths wsFileUris wsFiles wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openTbl openSlab openMeta
                     // 2. Ensure target URI is active in `workBuf` / PHG snapshot.
@@ -3899,8 +3989,7 @@ let cmdLsp () : int =
                             docUri <- reqUri
                         elif sw = 2 then
                             docUri <- reqUri
-                            lspComposeWorkBuf docUri docBuf activeMeta.[7] workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
-                            lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                            ensureBufsAndAnalyze docUri activeMeta.[7]
                             activeMeta.[5] <- 0
                             activeMeta.[6] <- activeMeta.[4]
                     // 3. Dispatch handler (with `EditorRevision` `-32801` stale-generation guard on `clef/*` snapshot queries).
@@ -3937,11 +4026,10 @@ let cmdLsp () : int =
                             lspHandleClefDossier idRaw docUri activeMeta.[4] workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fnCacheHdr.[6] wsProjNames wsProjs wsFilePaths wsCounters
                 elif meth = "clef/workspaceStatus" || meth = "clef/workspaceGraph" then
                     if not wsLoaded && (wsRootCnt.[0] > 0 || wsExtraCnt.[0] > 0) then
-                        lspRefreshWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
+                        lspIndexWorkspace wsRoots wsRootCnt.[0] wsExtraProjs wsExtraCnt.[0] wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
                         wsLoaded <- true
                     if activeMeta.[5] <> 0 && docUri.Length > 0 then
-                        lspComposeWorkBuf docUri docBuf activeMeta.[7] workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
-                        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                        ensureBufsAndAnalyze docUri activeMeta.[7]
                         lspPublishAfterAnalyze docUri workBuf activeMeta dagFiles fileSpans tok ast sym st phgHdr phgObs phgCts fnCacheHdr
                         lspPropagateCrossProjectEdit docUri fnCacheHdr.[6] true wsProjPaths wsProjs wsFilePaths wsFileUris wsFiles wsCounters wsProjIfaceDigests wsProjCheckCounts openKeys openTbl openSlab openMeta
                     lspHandleWorkspaceStatus idRaw wsProjNames wsProjPaths wsProjDirs wsProjs wsFilePaths wsFileUris wsFileNames wsFiles wsDepNames wsCounters wsProjIfaceDigests wsProjCheckCounts
