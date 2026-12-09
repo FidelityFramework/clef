@@ -123,8 +123,8 @@ let pushTok (tok: TokenSoA) (st: int array) (kind: int) (s: int) (l: int) (col: 
     let idx = st.[(stSlotIdx StateSlot.TokCnt)]
     st.[(stSlotIdx StateSlot.TokCnt)] <- idx + 1
     tok.Kind.[idx] <- toTokenKind kind
-    tok.Start.[idx] <- s
-    tok.Len.[idx] <- l
+    tok.Start.[idx] <- sourceOffset s
+    tok.Len.[idx] <- sourceOffset l
     tok.Meta.[idx] <- { LineStart = lineStart <> 0; Col = col &&& TOK_COL_MASK }
 
 // =========================================================================
@@ -247,11 +247,11 @@ prove rocq_lx_span_rights_exact (ntVal: int) (loVal: int) (d: int) (k: int) =
 
 [<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
 type InterpStackSoA =
-    { Kind: View<int>
-      Brace: View<int> }
+    { Kind: View<SmallCount>
+      Brace: View<SmallCount> }
 
 let interpStackSoaCreate () : InterpStackSoA =
-    let a = Arena.create (16 * 2 + 16)
+    let a = Arena.create 32
     { Kind = Arena.alloc a 16
       Brace = Arena.alloc a 16 }
 
@@ -437,16 +437,16 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
             if hitHole then
                 pushTok tok st (int TokenKind.InterpStart) s (i - s) scol atLineStart
                 if interpTop >= 0 && interpTop < 16 then
-                    interp.Kind.[interpTop] <- mode
-                    interp.Brace.[interpTop] <- 0
+                    interp.Kind.[interpTop] <- smallCount mode
+                    interp.Brace.[interpTop] <- { N = 0 }
                     interpTop <- interpTop + 1
             else
                 pushTok tok st (int TokenKind.InterpFull) s (i - s) scol atLineStart
             atLineStart <- 0
-        elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1] = 0 then
+        elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1].N = 0 then
             // Closing `}` of an interpolated string hole: resume literal chunk (`TK_INTERP_MID` or `TK_INTERP_END`)
             interpTop <- interpTop - 1
-            let mode = interp.Kind.[interpTop]
+            let mode = interp.Kind.[interpTop].N
             let isTriple = mode = 3
             let s = i
             let scol = col
@@ -488,8 +488,8 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
             if hitHole then
                 pushTok tok st (int TokenKind.InterpMid) s (i - s) scol atLineStart
                 if interpTop >= 0 && interpTop < 16 then
-                    interp.Kind.[interpTop] <- mode
-                    interp.Brace.[interpTop] <- 0
+                    interp.Kind.[interpTop] <- smallCount mode
+                    interp.Brace.[interpTop] <- { N = 0 }
                     interpTop <- interpTop + 1
             else
                 pushTok tok st (int TokenKind.InterpEnd) s (i - s) scol atLineStart
@@ -654,9 +654,9 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 col <- col + 2
             else
                 if c = 123 && interpTop > 0 && interpTop <= 16 then
-                    interp.Brace.[interpTop - 1] <- interp.Brace.[interpTop - 1] + 1
-                elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1] > 0 then
-                    interp.Brace.[interpTop - 1] <- interp.Brace.[interpTop - 1] - 1
+                    interp.Brace.[interpTop - 1] <- smallCount (interp.Brace.[interpTop - 1].N + 1)
+                elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1].N > 0 then
+                    interp.Brace.[interpTop - 1] <- smallCount (interp.Brace.[interpTop - 1].N - 1)
                 let scTok = singleCharTokKind c
                 if scTok >= 0 then
                     pushTok tok st scTok s 1 scol atLineStart

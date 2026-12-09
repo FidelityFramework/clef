@@ -130,13 +130,13 @@ let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int
     let id = st.[(stSlotIdx StateSlot.AstCnt)]
     st.[(stSlotIdx StateSlot.AstCnt)] <- id + 1
     let o = id
-    ast.Kind.[o] <- kind
-    ast.F1.[o] <- a
-    ast.F2.[o] <- b
-    ast.F3.[o] <- c
-    ast.F4.[o] <- d
+    ast.Kind.[o] <- toNodeKind (kind)
+    ast.F1.[o] <- nodeIndex (a)
+    ast.F2.[o] <- nodeIndex (b)
+    ast.F3.[o] <- nodeIndex (c)
+    ast.F4.[o] <- nodeIndex (d)
     ast.F5.[o] <- e
-    ast.Ty.[o] <- (int PrimType.Unknown)
+    ast.Ty.[o] <- nodeIndex ((int PrimType.Unknown))
     ast.Aux.[o] <- 0
     id
 

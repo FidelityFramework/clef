@@ -388,7 +388,7 @@ let diagFindFileIdx (off: int) (fileSpans: FileSpanSoA) (fileCnt: int) : int =
     let mutable found = 0
     let mutable hit = false
     while i < fileCnt && not hit do
-        if off >= fileSpans.Start.[i] && off < fileSpans.End.[i] then
+        if off >= fileSpans.Start.[i].Pos && off < fileSpans.End.[i].Pos then
             found <- i
             hit <- true
         i <- i + 1
@@ -438,10 +438,10 @@ let diagAstSpan (tok: TokenSoA) (ast: AstSoA) (aid: int) : int * int =
 /// RFC 0007 Dogfooding (T08): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned) for collected diagnostics.
 [<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type DiagTableSoA = {
-    Off : View<int>
-    Len : View<int>
-    Id  : View<int>
-    Aux : View<int>
+    Off : View<SourceOffset>
+    Len : View<SourceOffset>
+    Id  : View<SmallCount>
+    Aux : View<NodeIndex>
 } invariant (
     Len.Length = Off.Length && Id.Length = Off.Length && Aux.Length = Off.Length &&
     View.disjoint Off Len && View.disjoint Off Id && View.disjoint Off Aux &&
@@ -450,11 +450,11 @@ type DiagTableSoA = {
 
 let diagTableSoaCreate (cap: int) : DiagTableSoA =
     let n = if cap > 0 then cap else 1
-    let ar = Arena.create ((n + 8) * 4 + 16)
-    let c0 : View<int> = Arena.alloc ar n
-    let c1 : View<int> = Arena.alloc ar n
-    let c2 : View<int> = Arena.alloc ar n
-    let c3 : View<int> = Arena.alloc ar n
+    let ar = Arena.create ((n + 8) * 2 + 32)
+    let c0 : View<SourceOffset> = Arena.alloc ar n
+    let c1 : View<SourceOffset> = Arena.alloc ar n
+    let c2 : View<SmallCount> = Arena.alloc ar n
+    let c3 : View<NodeIndex> = Arena.alloc ar n
     { Off = c0; Len = c1; Id = c2; Aux = c3 }
 
 let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (diags: DiagTableSoA) (cntRef: int array) (cap: int) : unit =
@@ -466,13 +466,13 @@ let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (diags: DiagTab
         let mutable dup = false
         let mutable i = 0
         while i < c && not dup do
-            if diags.Off.[i] = safeOff && diags.Id.[i] = diagId then dup <- true
+            if diags.Off.[i].Pos = safeOff && diags.Id.[i].N = diagId then dup <- true
             i <- i + 1
         if not dup then
-            diags.Off.[c] <- safeOff
-            diags.Len.[c] <- safeLen
-            diags.Id.[c] <- diagId
-            diags.Aux.[c] <- aux
+            diags.Off.[c] <- sourceOffset safeOff
+            diags.Len.[c] <- sourceOffset safeLen
+            diags.Id.[c] <- smallCount diagId
+            diags.Aux.[c] <- nodeIndex aux
             cntRef.[0] <- c + 1
 
 /// Collect all located diagnostics across Lex/Parse, TypeChecker/Analysis (`SYM_DIAG_BASE`),
@@ -500,12 +500,12 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
     while oi < obCnt do
         invariant (0 <= oi && oi <= obCnt)
         decreases (obCnt - oi)
-        if phgObs.Status.[oi] = (int ObligationStatus.Violated) then
-            let siteN = phgObs.Site.[oi]
+        if phgObs.Status.[oi] = ObligationStatus.Violated then
+            let siteN = phgObs.Site.[oi].Idx
             let (off, len) = diagAstSpan tok ast (siteN - 1)
             let ok = phgObs.Kind.[oi]
             let cid =
-                match toObligationKind ok with
+                match ok with
                 | ObligationKind.DivNonZero -> int DiagKind.OblDiv0
                 | ObligationKind.ArrBounds -> int DiagKind.OblBounds
                 | ObligationKind.BitwiseBounds -> int DiagKind.OblShift
@@ -545,7 +545,7 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: Ph
     while oi < obCnt do
         invariant (0 <= oi && oi <= obCnt)
         decreases (obCnt - oi)
-        match toObligationStatus phgObs.Status.[oi] with
+        match phgObs.Status.[oi] with
         | ObligationStatus.Static | ObligationStatus.Solver -> outStats.[1] <- outStats.[1] + 1
         | ObligationStatus.Violated -> outStats.[2] <- outStats.[2] + 1
         | _ -> outStats.[3] <- outStats.[3] + 1
@@ -916,13 +916,13 @@ let diagRenderCli (src: int array) (sym: SymStore) (st: int array) (filePaths: s
     let maxShow = if maxShow0 < diags.Off.Length then maxShow0 else diags.Off.Length
     let mutable i = 0
     while i < maxShow do
-        let off = diags.Off.[i]
-        let len = diags.Len.[i]
-        let cid = diags.Id.[i]
-        let aux = diags.Aux.[i]
+        let off = diags.Off.[i].Pos
+        let len = diags.Len.[i].Pos
+        let cid = diags.Id.[i].N
+        let aux = diags.Aux.[i].Idx
         let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
-        let fStart = if fileCnt > 0 then fileSpans.Start.[fIdx] else 0
-        let fEnd = if fileCnt > 0 then fileSpans.End.[fIdx] else src.Length
+        let fStart = if fileCnt > 0 then fileSpans.Start.[fIdx].Pos else 0
+        let fEnd = if fileCnt > 0 then fileSpans.End.[fIdx].Pos else src.Length
         let fPath = if fileCnt > 0 && filePaths.[fIdx].Length > 0 then filePaths.[fIdx] else "<input>"
         let (ln0, col0) = diagLineCol src fStart off
         let (ls, le) = diagLineBounds src fStart fEnd off
@@ -1062,13 +1062,13 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
     let dLim = if dCnt < diags.Off.Length then dCnt else diags.Off.Length
     let mutable i = 0
     while i < dLim && pos.[0] < outBuf.Length - 1024 do
-        let off = diags.Off.[i]
-        let len = diags.Len.[i]
-        let cid = diags.Id.[i]
-        let aux = diags.Aux.[i]
+        let off = diags.Off.[i].Pos
+        let len = diags.Len.[i].Pos
+        let cid = diags.Id.[i].N
+        let aux = diags.Aux.[i].Idx
         let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
-        let fStart = if fileCnt > 0 then fileSpans.Start.[fIdx] else 0
-        let fEnd = if fileCnt > 0 then fileSpans.End.[fIdx] else src.Length
+        let fStart = if fileCnt > 0 then fileSpans.Start.[fIdx].Pos else 0
+        let fEnd = if fileCnt > 0 then fileSpans.End.[fIdx].Pos else src.Length
         let fPath = if fileCnt > 0 && filePaths.[fIdx].Length > 0 then filePaths.[fIdx] else "<input>"
         let (ln0, col0) = diagLineCol src fStart off
         let (ls, le) = diagLineBounds src fStart fEnd off

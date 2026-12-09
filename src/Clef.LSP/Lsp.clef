@@ -290,23 +290,23 @@ let rec lspAstTokenRec (ast: AstSoA) (aid: int) (depth: int) : int =
     if aid < 0 || depth > 8 then -1
     else
         let o = aid
-        match toNodeKind (ast.Kind.[o]) with
+        match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.DeclFn | NodeKind.DeclLit | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum | NodeKind.DeclMod | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Check | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Var | NodeKind.Int | NodeKind.Str | NodeKind.Let | NodeKind.AssignVar | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet ->
-            ast.F1.[o]
+            ast.F1.[o].Idx
         | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
             if ast.Aux.[o] >= 0 then ast.Aux.[o] else -1
         | NodeKind.Field ->
-            ast.F2.[o]
+            ast.F2.[o].Idx
         | NodeKind.Match ->
-            if ast.F4.[o] > 0 then ast.F4.[o] else -1
+            if ast.F4.[o].Idx > 0 then ast.F4.[o].Idx else -1
         | NodeKind.While | NodeKind.PatOr ->
-            if ast.F3.[o] > 0 then ast.F3.[o] else -1
+            if ast.F3.[o].Idx > 0 then ast.F3.[o].Idx else -1
         | NodeKind.For ->
-            if ast.Aux.[o] > 0 then ast.Aux.[o] else ast.F1.[o]
+            if ast.Aux.[o] > 0 then ast.Aux.[o] else ast.F1.[o].Idx
         | NodeKind.Binop | NodeKind.Unary ->
-            if ast.F2.[o] >= 0 then lspAstTokenRec ast ast.F2.[o] (depth + 1) else -1
+            if ast.F2.[o].Idx >= 0 then lspAstTokenRec ast ast.F2.[o].Idx (depth + 1) else -1
         | NodeKind.Index | NodeKind.AssignIdx | NodeKind.Call ->
-            if ast.F1.[o] >= 0 then lspAstTokenRec ast ast.F1.[o] (depth + 1) else -1
+            if ast.F1.[o].Idx >= 0 then lspAstTokenRec ast ast.F1.[o].Idx (depth + 1) else -1
         | _ -> -1
 
 let lspAstToken (ast: AstSoA) (aid: int) : int =
@@ -420,10 +420,10 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
     let mutable pi = 0
     while pi < projCnt && rpos.[0] < 245000 do
         let po = pi
-        let fStart = wsProjs.FileStart.[po]
-        let fCnt = wsProjs.FileCnt.[po]
-        let dStart = wsProjs.DepStart.[po]
-        let dCnt = wsProjs.DepCnt.[po]
+        let fStart = wsProjs.FileStart.[po].Idx
+        let fCnt = wsProjs.FileCnt.[po].Idx
+        let dStart = wsProjs.DepStart.[po].Idx
+        let dCnt = wsProjs.DepCnt.[po].Idx
         if pi > 0 then bufEmitStr resp rpos ","
         bufEmitStr resp rpos "{\"name\":\""
         jsonEmitStrLit resp rpos wsProjNames.[pi]
@@ -444,17 +444,17 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
             bufEmitStr resp rpos "\",\"name\":\""
             jsonEmitStrLit resp rpos wsFileNames.[idx]
             bufEmitStr resp rpos "\",\"errorCount\":"
-            bufEmitInt resp rpos wsFiles.ErrCnt.[fo]
+            bufEmitInt resp rpos wsFiles.ErrCnt.[fo].Idx
             bufEmitStr resp rpos ",\"warningCount\":"
-            bufEmitInt resp rpos wsFiles.WarnCnt.[fo]
+            bufEmitInt resp rpos wsFiles.WarnCnt.[fo].Idx
             bufEmitStr resp rpos ",\"obligationCount\":"
-            bufEmitInt resp rpos wsFiles.ObCnt.[fo]
+            bufEmitInt resp rpos wsFiles.ObCnt.[fo].Idx
             bufEmitStr resp rpos ",\"violatedCount\":"
-            bufEmitInt resp rpos wsFiles.ViolCnt.[fo]
+            bufEmitInt resp rpos wsFiles.ViolCnt.[fo].Idx
             bufEmitStr resp rpos "}"
             fi <- fi + 1
         bufEmitStr resp rpos "],\"cacheStatus\":\"fresh\",\"cachePath\":\"\",\"cacheBytes\":0,\"nodeCount\":"
-        bufEmitInt resp rpos wsProjs.NodeCnt.[po]
+        bufEmitInt resp rpos wsProjs.NodeCnt.[po].Idx
         bufEmitStr resp rpos ",\"checkMs\":0,\"checkCount\":"
         bufEmitInt resp rpos (if pi < wsProjCheckCounts.Length then wsProjCheckCounts.[pi] else 0)
         bufEmitStr resp rpos ",\"interfaceDigest\":\""
@@ -594,11 +594,11 @@ let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) 
     let dLim = if dCnt < diags.Off.Length then dCnt else diags.Off.Length
     let mutable di = 0
     while di < dLim && emitted.[0] < 64 do
-        let off = diags.Off.[di]
+        let off = diags.Off.[di].Pos
         if off >= fileStart && off < fileEnd then
-            let len = diags.Len.[di]
-            let cid = diags.Id.[di]
-            let aux = diags.Aux.[di]
+            let len = diags.Len.[di].Pos
+            let cid = diags.Id.[di].N
+            let aux = diags.Aux.[di].Idx
             let sev = if diagIsWarning cid then 2 else 1
             lspEmitOneDiag resp rpos workBuf fileStart off len sev (diagCodeStr cid aux) (diagFormatRichMessage workBuf off len cid aux) (diagFormatRichHint workBuf sym st off len cid aux) emitted
         di <- di + 1
@@ -642,8 +642,8 @@ let lspComposeWorkBuf
         let fk = lspNormKey (lspUriToPath uri)
         let oIdx = lspOpenFind fk openKeys openTbl openMeta
         if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
-            let ol = openTbl.Len.[oIdx]
-            let oo = openTbl.Off.[oIdx]
+            let ol = openTbl.Len.[oIdx].Pos
+            let oo = openTbl.Off.[oIdx].Pos
             let cLen = if ol < workBuf.Length then ol else workBuf.Length
             if cLen > 0 && oo + cLen <= openSlab.Length then
                 Array.blit openSlab oo workBuf 0 cLen
@@ -660,8 +660,8 @@ let lspComposeWorkBuf
             activeMeta.[2] <- cLen
         activeMeta.[3] <- 1
         dagFiles.[0] <- lspUriToPath uri
-        fileSpans.Start.[0] <- 0
-        fileSpans.End.[0] <- activeMeta.[0]
+        fileSpans.Start.[0] <- { Pos = 0 }
+        fileSpans.End.[0] <- sourceOffset activeMeta.[0]
 
 let lspPublishAfterAnalyze
     (uri: string) (workBuf: int array) (activeMeta: int array) (dagFiles: string array) (fileSpans: FileSpanSoA)
@@ -680,7 +680,7 @@ let lspPublishAfterAnalyze
         while fk < activeMeta.[3] do
             if dagFiles.[fk].Length > 0 && lspNormKey dagFiles.[fk] <> activeNorm then
                 let depUri = lspPathToUri dagFiles.[fk]
-                let nDep = lspPublishDiagsForRange depUri fileSpans.Start.[fk] fileSpans.End.[fk] workBuf tok ast sym st phgHdr phgObs phgCts true
+                let nDep = lspPublishDiagsForRange depUri fileSpans.Start.[fk].Pos fileSpans.End.[fk].Pos workBuf tok ast sym st phgHdr phgObs phgCts true
                 totalEmitted <- totalEmitted + nDep
             fk <- fk + 1
     // Safety net only if an untracked error incremented ST_ERR_CNT with zero located diagnostics anywhere
@@ -812,24 +812,24 @@ let lspHandleDocSymbols (idRaw: string) (workBuf: int array) (activeStart: int) 
     let mutable i = 0
     while i < dCnt && rpos.[0] < 60000 do
         let dn = ex.[dStart + i]
-        let dk = ast.Kind.[dn]
+        let dk = (int ast.Kind.[dn])
         let mutable nt = -1
         let mutable symKind = 12
         match toNodeKind (dk) with
         | NodeKind.DeclFn | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             symKind <- 12
         | NodeKind.DeclLit ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             symKind <- 14
         | NodeKind.DeclRec ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             symKind <- 23
         | NodeKind.DeclDu ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             symKind <- 10
         | NodeKind.DeclMod ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             symKind <- 2
         | _ -> ()
         if nt >= 0 then
@@ -893,24 +893,24 @@ let lspFindAstForTok (ast: AstSoA) (astCnt: int) (hitTok: int) : int =
     let mutable i = 0
     while i < astCnt do
         let o = i
-        match toNodeKind (ast.Kind.[o]) with
+        match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Param | NodeKind.Let | NodeKind.Var | NodeKind.AssignVar | NodeKind.PatVar | NodeKind.PatCtor | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.DeclFn | NodeKind.DeclLit | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum | NodeKind.DeclMod | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Int | NodeKind.Str | NodeKind.Bool | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Check | NodeKind.Invariant | NodeKind.Decreases ->
-            if ast.F1.[o] = hitTok then
+            if ast.F1.[o].Idx = hitTok then
                 best <- i
         | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
             if ast.Aux.[o] = hitTok then
                 best <- i
         | NodeKind.Field | NodeKind.AssignField ->
-            if ast.F2.[o] = hitTok then
+            if ast.F2.[o].Idx = hitTok then
                 best <- i
         | NodeKind.Match ->
-            if ast.F4.[o] = hitTok then
+            if ast.F4.[o].Idx = hitTok then
                 best <- i
         | NodeKind.While | NodeKind.PatOr ->
-            if ast.F3.[o] = hitTok then
+            if ast.F3.[o].Idx = hitTok then
                 best <- i
         | NodeKind.For ->
-            if ast.F1.[o] = hitTok || ast.Aux.[o] = hitTok then
+            if ast.F1.[o].Idx = hitTok || ast.Aux.[o] = hitTok then
                 best <- i
         | _ -> ()
         i <- i + 1
@@ -922,7 +922,7 @@ let lspFindCallForCallee (ast: AstSoA) (astCnt: int) (calleeAid: int) : int =
         let mutable i = 0
         while i < astCnt && best < 0 do
             let o = i
-            if ast.Kind.[o] = (int NodeKind.Call) && ast.F1.[o] = calleeAid then
+            if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.F1.[o].Idx = calleeAid then
                 best <- i
             i <- i + 1
     best
@@ -934,19 +934,19 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
         let rch = phgNodes.Ana.Reach.[phgNodeId]
         let rval = phgNodes.Ana.RValid.[phgNodeId]
         let plcStr =
-            match toPlacementKind plc with
+            match plc with
             | PlacementKind.Arena -> "Arena"
             | PlacementKind.Heap -> "Heap"
             | _ -> "Stack"
         let escStr =
-            match toEscapeKind esc with
+            match esc with
             | EscapeKind.Global -> "Global"
             | EscapeKind.Return -> "Return"
             | _ -> "Local"
         bufEmitStr resp rpos "\\n\\n---\\n**PHG Node #"
         bufEmitInt resp rpos phgNodeId
         bufEmitStr resp rpos "**"
-        if rval <> 0 then
+        if rval then
             let sw = phgNodes.Core.Selw.[phgNodeId]
             let bits = sw &&& 255
             let isU = (sw &&& 256) <> 0
@@ -965,7 +965,7 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
         bufEmitStr resp rpos "` · Escape: `"
         bufEmitStr resp rpos escStr
         bufEmitStr resp rpos "` · Reachable: `"
-        bufEmitStr resp rpos (if rch <> 0 then "true`" else "false` (dead)")
+        bufEmitStr resp rpos (if rch then "true`" else "false` (dead)")
         let dp = phgGetDispatchPlan phgNodes phgNodeId
         if dp <> (int DispatchPlanKind.None) then
             let rsn = phgGetFallbackReason phgNodes phgNodeId
@@ -982,9 +982,9 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
     let mutable obShown = 0
     let mutable oi = 0
     while oi < obLim && obShown < 5 && rpos.[0] < resp.Length - 512 do
-        let siteN = phgObs.Site.[oi]
-        let kind = phgObs.Kind.[oi]
-        let status = phgObs.Status.[oi]
+        let siteN = phgObs.Site.[oi].Idx
+        let kind = int phgObs.Kind.[oi]
+        let status = int phgObs.Status.[oi]
         let mutable hit = siteN = phgNodeId && phgNodeId > 0
         if not hit then
             let off = lspAstOff tok ast (siteN - 1)
@@ -1191,8 +1191,8 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] - 1
             else st.[(stSlotIdx StateSlot.AstCnt)]
         let hitAid = lspFindAstForTok ast phgAstLim hitTok
-        let hitKind = if hitAid >= 0 then ast.Kind.[hitAid] else -1
-        let hitTy = if hitAid >= 0 then ast.Ty.[hitAid] else (int PrimType.Unknown)
+        let hitKind = if hitAid >= 0 then (int ast.Kind.[hitAid]) else -1
+        let hitTy = if hitAid >= 0 then ast.Ty.[hitAid].Idx else (int PrimType.Unknown)
         let hitPhgG = if hitAid >= 0 then hitAid + 1 else -1
         let tbuf : int array = Array.zeroCreate 512
         let tpos : int array = Array.zeroCreate 1
@@ -1213,17 +1213,17 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
             let displayTy =
                 if hitAid < 0 then (int PrimType.Unknown)
                 elif hitKind = (int NodeKind.Let) then
-                    let rhsN = ast.F4.[hitAid]
-                    if rhsN >= 0 && ast.Ty.[rhsN] <> (int PrimType.Unknown) then ast.Ty.[rhsN] else hitTy
+                    let rhsN = ast.F4.[hitAid].Idx
+                    if rhsN >= 0 && ast.Ty.[rhsN].Idx <> (int PrimType.Unknown) then ast.Ty.[rhsN].Idx else hitTy
                 elif hitKind = (int NodeKind.ProveLet) || hitKind = (int NodeKind.RequireLet) then
-                    let rhsN = ast.F3.[hitAid]
-                    if rhsN >= 0 && ast.Ty.[rhsN] <> (int PrimType.Unknown) then ast.Ty.[rhsN] else hitTy
+                    let rhsN = ast.F3.[hitAid].Idx
+                    if rhsN >= 0 && ast.Ty.[rhsN].Idx <> (int PrimType.Unknown) then ast.Ty.[rhsN].Idx else hitTy
                 elif hitKind = (int NodeKind.AssignVar) then
-                    let rhsN = ast.F2.[hitAid]
-                    if rhsN >= 0 && ast.Ty.[rhsN] <> (int PrimType.Unknown) then ast.Ty.[rhsN] else hitTy
+                    let rhsN = ast.F2.[hitAid].Idx
+                    if rhsN >= 0 && ast.Ty.[rhsN].Idx <> (int PrimType.Unknown) then ast.Ty.[rhsN].Idx else hitTy
                 elif hitKind = (int NodeKind.AssignField) then
-                    let rhsN = ast.F3.[hitAid]
-                    if rhsN >= 0 && ast.Ty.[rhsN] <> (int PrimType.Unknown) then ast.Ty.[rhsN] else hitTy
+                    let rhsN = ast.F3.[hitAid].Idx
+                    if rhsN >= 0 && ast.Ty.[rhsN].Idx <> (int PrimType.Unknown) then ast.Ty.[rhsN].Idx else hitTy
                 elif hitKind = (int NodeKind.For) || hitKind = (int NodeKind.Forall) then
                     (int PrimType.Int)
                 else hitTy
@@ -1235,7 +1235,7 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
             elif isBuiltinDotCall then
                 let modTok = hitTok - 2
                 let callAid = lspFindCallForCallee ast phgAstLim hitAid
-                let callTy = if callAid >= 0 then ast.Ty.[callAid] else hitTy
+                let callTy = if callAid >= 0 then ast.Ty.[callAid].Idx else hitTy
                 let gUse = if callAid >= 0 then callAid + 1 else hitPhgG
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval "
                 jsonEmitEscaped resp rpos workBuf (tokStart tok modTok) (tokLen tok modTok)
@@ -1256,7 +1256,7 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 elif hitKind = (int NodeKind.Field) || hitKind = (int NodeKind.AssignField) then bufEmitStr resp rpos "field ."
                 elif hitKind = (int NodeKind.ProveLet) then bufEmitStr resp rpos "prove let "
                 elif hitKind = (int NodeKind.RequireLet) then bufEmitStr resp rpos "require let "
-                elif (hitKind = (int NodeKind.Let) && ast.F2.[hitAid] <> 0) || hitKind = (int NodeKind.AssignVar) then bufEmitStr resp rpos "val mutable "
+                elif (hitKind = (int NodeKind.Let) && ast.F2.[hitAid].Idx <> 0) || hitKind = (int NodeKind.AssignVar) then bufEmitStr resp rpos "val mutable "
                 else bufEmitStr resp rpos "val "
                 jsonEmitEscaped resp rpos workBuf ns nl
                 bufEmitStr resp rpos " : "
@@ -1274,9 +1274,9 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 let fnFlags = _sFn.Flags.[fo]
                 let kw =
                     if hasFnFlag fnFlags FnFlag.Erased then
-                        if dn >= 0 && ast.Kind.[dn] = (int NodeKind.DeclProve) then "prove "
-                        elif dn >= 0 && ast.Kind.[dn] = (int NodeKind.DeclProveLet) then "prove let "
-                        elif dn >= 0 && ast.Kind.[dn] = (int NodeKind.DeclRequireLet) then "require let "
+                        if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclProve) then "prove "
+                        elif dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclProveLet) then "prove let "
+                        elif dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet) then "require let "
                         else "require "
                     elif hasFnFlag fnFlags FnFlag.Extern then "extern val "
                     else "val "
@@ -1286,8 +1286,8 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 let mutable pi = 0
                 while pi < pCnt && pi < 16 do
                     let pn = ex.[pStart + pi]
-                    let pnt = ast.F1.[pn]
-                    let pty = ast.Ty.[pn]
+                    let pnt = ast.F1.[pn].Idx
+                    let pty = ast.Ty.[pn].Idx
                     tpos.[0] <- 0
                     formatTypeToBuf pty workBuf sym tbuf tpos
                     if pnt >= 0 then
@@ -1544,8 +1544,8 @@ let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
         let mutable fk = 0
         let mutable foundFile = false
         while fk < dagFileCnt && not foundFile do
-            if defOff >= fileSpans.Start.[fk] && defOff <= fileSpans.End.[fk] then
-                defFileStart <- fileSpans.Start.[fk]
+            if defOff >= fileSpans.Start.[fk].Pos && defOff <= fileSpans.End.[fk].Pos then
+                defFileStart <- fileSpans.Start.[fk].Pos
                 if dagFiles.[fk].Length > 0 then defUri <- lspPathToUri dagFiles.[fk]
                 foundFile <- true
             fk <- fk + 1
@@ -1922,10 +1922,10 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
     let mutable aid = 0
     while aid < astCnt && rpos.[0] < 60000 do
         let ao = aid
-        let k = ast.Kind.[ao]
+        let k = (int ast.Kind.[ao])
         if k = (int NodeKind.DeclEnum) then
-            let nt = ast.F1.[ao]
-            let ei = ast.F4.[ao]
+            let nt = ast.F1.[ao].Idx
+            let ei = ast.F4.[ao].Idx
             if nt >= 0 && ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
@@ -1949,7 +1949,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                     bufEmitStr resp rpos "]\",\"kind\":1,\"paddingLeft\":true}"
                     emitted <- emitted + 1
         elif k = (int NodeKind.DeclRec) then
-            let nt = ast.F1.[ao]
+            let nt = ast.F1.[ao].Idx
             if nt >= 0 then
                 let ts = tokStart tok nt
                 let nl = tokLen tok nt
@@ -1978,8 +1978,8 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                         bufEmitStr resp rpos "b]\",\"kind\":1,\"paddingLeft\":true}"
                         emitted <- emitted + 1
         elif k = (int NodeKind.DeclDu) then
-            let nt = ast.F1.[ao]
-            let di = ast.F4.[ao]
+            let nt = ast.F1.[ao].Idx
+            let di = ast.F4.[ao].Idx
             if nt >= 0 && di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.TagOnly)) <> 0 then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
@@ -1994,10 +1994,10 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                     bufEmitStr resp rpos "},\"label\":\"[unboxed tag]\",\"kind\":1,\"paddingLeft\":true}"
                     emitted <- emitted + 1
         elif k = (int NodeKind.Param) || k = (int NodeKind.Let) then
-            let nt = ast.F1.[ao]
+            let nt = ast.F1.[ao].Idx
             let pnid = aid + 1
-            let varTy = if k = (int NodeKind.Let) then ast.F5.[ao] else ast.Ty.[ao]
-            if k = (int NodeKind.Let) && nt >= 0 && pnid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[pnid] = (int PlacementKind.Stack) &&
+            let varTy = if k = (int NodeKind.Let) then ast.F5.[ao] else ast.Ty.[ao].Idx
+            if k = (int NodeKind.Let) && nt >= 0 && pnid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[pnid] = PlacementKind.Stack &&
                varTy >= (int TypeRange.DuBase) && varTy < (int TypeRange.TupBase) && not (isTagOnlyDuTy sym varTy) then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
@@ -2011,7 +2011,7 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                     bufEmitInt resp rpos col
                     bufEmitStr resp rpos "},\"label\":\"[stack alloca]\",\"kind\":2,\"paddingLeft\":true}"
                     emitted <- emitted + 1
-            elif nt >= 0 && pnid < phgNodes.Core.Selw.Length && pnid < phgNodes.Ana.RValid.Length && phgNodes.Ana.RValid.[pnid] <> 0 then
+            elif nt >= 0 && pnid < phgNodes.Core.Selw.Length && pnid < phgNodes.Ana.RValid.Length && phgNodes.Ana.RValid.[pnid] then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
                     let sw = phgNodes.Core.Selw.[pnid]
@@ -2093,7 +2093,7 @@ let lspHandleCodeLens (idRaw: string) (workBuf: int array) (activeStart: int) (a
         let flags = _sFn.Flags.[fo]
         let dn = _sFn.DeclNode.[fo]
         if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 then
-            let nt = ast.F1.[dn]
+            let nt = ast.F1.[dn].Idx
             if nt >= 0 then
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
@@ -2182,7 +2182,7 @@ let lspEmitParamName (fi: int) (pIdx: int) (workBuf: int array) (tok: TokenSoA) 
         if pIdx < pCnt && pStart + pIdx < ex.Length then
             let pn = ex.[pStart + pIdx]
             if pn >= 0 && pn < ast.Kind.Length then
-                let pnt = ast.F1.[pn]
+                let pnt = ast.F1.[pn].Idx
                 if pnt >= 0 then
                     jsonEmitEscaped dst pos workBuf (tokStart tok pnt) (tokLen tok pnt)
 
@@ -2261,9 +2261,9 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     let dLim = if dCnt < diags.Off.Length then dCnt else diags.Off.Length
     let mutable di = 0
     while di < dLim && emitted < 6 && rpos.[0] < resp.Length - 1024 do
-        let off = diags.Off.[di]
-        let len = diags.Len.[di]
-        let cid = diags.Id.[di]
+        let off = diags.Off.[di].Pos
+        let len = diags.Len.[di].Pos
+        let cid = diags.Id.[di].N
         if off >= activeStart && off < activeEnd then
             let ln = lspLineInFile workBuf activeStart off
             if targetLine < 0 || ln = targetLine then
@@ -2312,9 +2312,9 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     let obLim = if obCnt < phgObs.Site.Length then obCnt else phgObs.Site.Length
     let mutable oi = 0
     while oi < obLim && emitted < 8 do
-        let siteN = phgObs.Site.[oi]
-        let kind = phgObs.Kind.[oi]
-        let status = phgObs.Status.[oi]
+        let siteN = phgObs.Site.[oi].Idx
+        let kind = int phgObs.Kind.[oi]
+        let status = int phgObs.Status.[oi]
         let off = lspAstOff tok ast (siteN - 1)
         if off >= activeStart && off < activeEnd then
             let ln = lspLineInFile workBuf activeStart off
@@ -2348,8 +2348,8 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     let obLimCa = if obLim < 0 then 0 elif obLim > COND_OB_CAP then COND_OB_CAP else obLim
                     let mutable lo = 0
                     while lo < obLimCa && not lineHit do
-                        if ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + lo] = cfi + 1 && phgObs.Status.[lo] = (int ObligationStatus.Pending) then
-                            let lOff = lspAstOff tok ast (phgObs.Site.[lo] - 1)
+                        if ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + lo] = cfi + 1 && phgObs.Status.[lo] = ObligationStatus.Pending then
+                            let lOff = lspAstOff tok ast (phgObs.Site.[lo].Idx - 1)
                             if lOff >= activeStart && lOff < activeEnd && lspLineInFile workBuf activeStart lOff = targetLine then
                                 lineHit <- true
                         lo <- lo + 1
@@ -2374,7 +2374,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     let nNodes = phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
     let mutable nid = 1
     while nid < nNodes && emitted < 10 && rpos.[0] < resp.Length - 512 do
-        if nid < phgNodes.Core.Kind.Length && phgNodes.Core.Kind.[nid] = (int NodeKind.Match) then
+        if nid < phgNodes.Core.Kind.Length && phgNodes.Core.Kind.[nid] = NodeKind.Match then
             if phgGetDispatchPlan phgNodes nid = (int DispatchPlanKind.AllocaFallback) && phgGetFallbackReason phgNodes nid = (int DispatchFallbackReason.NonExhaustiveTail) then
                 let off = lspAstOff tok ast (nid - 1)
                 if off >= activeStart && off < activeEnd then
@@ -2406,13 +2406,13 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
     let mutable fViol = 0
     let mutable c = 0
     while c < obLim do
-        let off = lspAstOff tok ast (phgObs.Site.[c] - 1)
+        let off = lspAstOff tok ast (phgObs.Site.[c].Idx - 1)
         if off >= activeStart && off < activeEnd then
             fTot <- fTot + 1
             let stv = phgObs.Status.[c]
-            if stv = (int ObligationStatus.Static) then fStat <- fStat + 1
-            elif stv = (int ObligationStatus.Solver) then fSolv <- fSolv + 1
-            elif stv = (int ObligationStatus.Violated) then fViol <- fViol + 1
+            if stv = ObligationStatus.Static then fStat <- fStat + 1
+            elif stv = ObligationStatus.Solver then fSolv <- fSolv + 1
+            elif stv = ObligationStatus.Violated then fViol <- fViol + 1
             else fPend <- fPend + 1
         c <- c + 1
     let resp : int array = Array.zeroCreate 262144
@@ -2439,9 +2439,9 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
     let mutable emitted = 0
     let mutable i = 0
     while i < obLim && rpos.[0] < 245000 do
-        let siteN = phgObs.Site.[i]
-        let kind = phgObs.Kind.[i]
-        let status = phgObs.Status.[i]
+        let siteN = phgObs.Site.[i].Idx
+        let kind = int phgObs.Kind.[i]
+        let status = int phgObs.Status.[i]
         let off = lspAstOff tok ast (siteN - 1)
         if off >= activeStart && off < activeEnd then
             let ln = lspLineInFile workBuf activeStart off
@@ -2474,7 +2474,7 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
             bufEmitStr resp rpos sName
             let loB = phgObs.Lo.[i]
             let hiB = phgObs.Hi.[i]
-            let auxB = phgObs.Aux.[i]
+            let auxB = phgObs.Aux.[i].Idx
             let hasB = loB <= hiB
             bufEmitStr resp rpos "\",\"logic\":\"QF_LIA\",\"loBound\":"
             bufEmitInt resp rpos loB
@@ -2554,9 +2554,9 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
     let mutable emitted = 0
     let mutable i = 0
     while i < obLim && rpos.[0] < 100000 do
-        let siteN = phgObs.Site.[i]
-        let kind = phgObs.Kind.[i]
-        let status = phgObs.Status.[i]
+        let siteN = phgObs.Site.[i].Idx
+        let kind = int phgObs.Kind.[i]
+        let status = int phgObs.Status.[i]
         let mutable suppressRollupLeaf = false
         if kind = (int ObligationKind.ArrBounds) && status = (int ObligationStatus.Pending) && i < COND_OB_CAP && ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + i] > 0 then
             let cfi = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + i] - 1
@@ -2724,7 +2724,7 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
     let gNodes = phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
     let mutable gn = 1
     while gn < gNodes && rpos.[0] < 128000 do
-        if gn < phgNodes.Core.Kind.Length && phgNodes.Core.Kind.[gn] = (int NodeKind.Match) then
+        if gn < phgNodes.Core.Kind.Length && phgNodes.Core.Kind.[gn] = NodeKind.Match then
             if phgGetDispatchPlan phgNodes gn = (int DispatchPlanKind.AllocaFallback) && phgIsInLoop phgNodes gn then
                 let off = lspAstOff tok ast (gn - 1)
                 if off >= activeStart && off < activeEnd then
@@ -2819,24 +2819,24 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     let mutable i = 0
     while i < dCnt && emitted < 256 && rpos.[0] < 220000 do
         let dn = ex.[dStart + i]
-        let dk = ast.Kind.[dn]
+        let dk = (int ast.Kind.[dn])
         let mutable nt = -1
         let mutable kStr = "value"
         match toNodeKind (dk) with
         | NodeKind.DeclFn ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             kStr <- "function"
         | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             kStr <- "lemma"
         | NodeKind.DeclLit ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             kStr <- "value"
         | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             kStr <- "type"
         | NodeKind.DeclMod ->
-            nt <- ast.F1.[dn]
+            nt <- ast.F1.[dn].Idx
             kStr <- "module"
         | _ -> ()
         if nt >= 0 then
@@ -2846,10 +2846,10 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
                 let ln = lspLineInFile workBuf activeStart ns
                 let col = lspColInFile workBuf activeStart ns
                 let nid = dn + 1
-                let plc = if nid >= 0 && nid < phgNodes.Ana.Plc.Length then phgNodes.Ana.Plc.[nid] else (int PlacementKind.Stack)
-                let rch = if nid >= 0 && nid < phgNodes.Ana.Reach.Length then phgNodes.Ana.Reach.[nid] else 1
+                let plc = if nid >= 0 && nid < phgNodes.Ana.Plc.Length then phgNodes.Ana.Plc.[nid] else PlacementKind.Stack
+                let rch = if nid >= 0 && nid < phgNodes.Ana.Reach.Length then phgNodes.Ana.Reach.[nid] else true
                 let plcStr =
-                    match toPlacementKind plc with
+                    match plc with
                     | PlacementKind.Arena -> "Arena"
                     | PlacementKind.Heap -> "Heap"
                     | _ -> "Stack"
@@ -2871,7 +2871,7 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
                 bufEmitStr resp rpos "\",\"escape\":\"none\",\"demand\":\"live\",\"carrier\":\""
                 bufEmitStr resp rpos plcStr
                 bufEmitStr resp rpos "\",\"reachable\":"
-                bufEmitStr resp rpos (if rch <> 0 then "true" else "false")
+                bufEmitStr resp rpos (if rch then "true" else "false")
                 bufEmitStr resp rpos ",\"status\":\"none\",\"detail\":\"\"}"
                 emitted <- emitted + 1
         i <- i + 1
@@ -2915,19 +2915,19 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (w
         let eb = phgGetExactBits phgNodes nid
         let isU = phgIsUnsigned phgNodes nid
         let esc = phgNodes.Ana.Esc.[nid]
-        let escName = if esc = (int EscapeKind.Return) then "return" elif esc = (int EscapeKind.Global) then "global" else "local"
+        let escName = if esc = EscapeKind.Return then "return" elif esc = EscapeKind.Global then "global" else "local"
         let isVec =
             dp = (int DispatchPlanKind.BitmaskO1) || dp = (int DispatchPlanKind.Simd4Eq) || dp = (int DispatchPlanKind.IndexSwitch) || dp = (int DispatchPlanKind.LutO1) || dp = (int DispatchPlanKind.BranchlessSelect) || dp = (int DispatchPlanKind.LoopSimd4)
         bufEmitStr resp rpos ",\"result\":{\"nodeId\":"
         bufEmitInt resp rpos nid
         bufEmitStr resp rpos ",\"kind\":"
-        bufEmitInt resp rpos phgNodes.Core.Kind.[nid]
+        bufEmitInt resp rpos (int phgNodes.Core.Kind.[nid])
         bufEmitStr resp rpos ",\"placement\":"
-        bufEmitInt resp rpos phgNodes.Ana.Plc.[nid]
+        bufEmitInt resp rpos (int phgNodes.Ana.Plc.[nid])
         bufEmitStr resp rpos ",\"escape\":\""
         bufEmitStr resp rpos escName
         bufEmitStr resp rpos "\",\"reachable\":"
-        bufEmitStr resp rpos (if phgNodes.Ana.Reach.[nid] <> 0 then "true" else "false")
+        bufEmitStr resp rpos (if phgNodes.Ana.Reach.[nid] then "true" else "false")
         bufEmitStr resp rpos ",\"widthBits\":"
         bufEmitInt resp rpos (sw &&& 255)
         bufEmitStr resp rpos ",\"exactBits\":"
@@ -2965,14 +2965,14 @@ let lspResolveUriSwitch
         let dagCnt = activeMeta.[3]
         let inDag = lspHasPathInList dagFiles dagCnt targetKey
         if inDag >= 0 && activeMeta.[0] > 0 then
-            activeMeta.[1] <- fileSpans.Start.[inDag]
-            activeMeta.[2] <- fileSpans.End.[inDag]
+            activeMeta.[1] <- fileSpans.Start.[inDag].Pos
+            activeMeta.[2] <- fileSpans.End.[inDag].Pos
             1
         else
             let oIdx = lspOpenFind targetKey openKeys openTbl openMeta
             if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
                 activeMeta.[4] <- activeMeta.[4] + 1
-                activeMeta.[7] <- openTbl.Len.[oIdx]
+                activeMeta.[7] <- openTbl.Len.[oIdx].Pos
                 2
             else
                 let fPath = lspUriToPath reqUri
@@ -3027,12 +3027,12 @@ let lspRecomputeDownstreamProject
         let mutable fi = 0
         let fSt : int array = Array.zeroCreate 64
         while fi < dagCnt && pos < pBuf.Length do
-            pSpans.Start.[fi] <- pos
+            pSpans.Start.[fi] <- sourceOffset pos
             let fk = lspNormKey pFiles.[fi]
             let oIdx = lspOpenFind fk openKeys openTbl openMeta
             if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
-                let ol = openTbl.Len.[oIdx]
-                let oo = openTbl.Off.[oIdx]
+                let ol = openTbl.Len.[oIdx].Pos
+                let oo = openTbl.Off.[oIdx].Pos
                 let avail = pBuf.Length - pos - 2
                 let cLen = if ol < avail then ol else avail
                 if cLen > 0 && oo + cLen <= openSlab.Length then
@@ -3050,7 +3050,7 @@ let lspRecomputeDownstreamProject
                     if cLen > 0 then
                         Array.blit bytes 0 pBuf pos cLen
                         pos <- pos + cLen
-            pSpans.End.[fi] <- pos
+            pSpans.End.[fi] <- sourceOffset pos
             if pos < pBuf.Length then
                 pBuf.[pos] <- 10
                 pos <- pos + 1
@@ -3085,23 +3085,23 @@ let lspRecomputeDownstreamProject
             buildPhgFromAst pBuf pTok pAst pEx pSym pStr pSt pHdr pNodes pEdges pObs pCts
             checkContracts pBuf pTok pAst pEx pSym pSt pHdr pObs pCts
             let po = projIdx
-            wsProjs.NodeCnt.[po] <- pHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
-            wsProjs.ObCnt.[po] <- pHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-            wsProjs.ViolCnt.[po] <- pHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)]
-            wsProjs.ErrCnt.[po] <- pSt.[(stSlotIdx StateSlot.ErrCnt)]
+            wsProjs.NodeCnt.[po] <- nodeIndex pHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
+            wsProjs.ObCnt.[po] <- nodeIndex pHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+            wsProjs.ViolCnt.[po] <- nodeIndex pHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)]
+            wsProjs.ErrCnt.[po] <- nodeIndex pSt.[(stSlotIdx StateSlot.ErrCnt)]
             if projIdx < wsProjCheckCounts.Length then
                 wsProjCheckCounts.[projIdx] <- wsProjCheckCounts.[projIdx] + 1
-            let ownStart = wsProjs.FileStart.[po]
-            let ownCnt = wsProjs.FileCnt.[po]
+            let ownStart = wsProjs.FileStart.[po].Idx
+            let ownCnt = wsProjs.FileCnt.[po].Idx
             let mutable oi = 0
             while oi < ownCnt do
                 let idx = ownStart + oi
                 let fKey = lspNormKey wsFilePaths.[idx]
                 let dIdx = lspHasPathInList pFiles dagCnt fKey
                 if dIdx >= 0 then
-                    let nErr = lspPublishDiagsForRange wsFileUris.[idx] pSpans.Start.[dIdx] pSpans.End.[dIdx] pBuf pTok pAst pSym pSt pHdr pObs pCts false
+                    let nErr = lspPublishDiagsForRange wsFileUris.[idx] pSpans.Start.[dIdx].Pos pSpans.End.[dIdx].Pos pBuf pTok pAst pSym pSt pHdr pObs pCts false
                     let fo = idx
-                    wsFiles.ErrCnt.[fo] <- nErr
+                    wsFiles.ErrCnt.[fo] <- nodeIndex nErr
                 oi <- oi + 1
 
 /// Propagate an upstream `.fidproj` edit across dependent workspace projects ONLY when `CallableInterfaceDigest` changed (`CUTOFF-SOUNDNESS-D1`).
@@ -3375,7 +3375,7 @@ let cmdLsp () : int =
                     // Invalidate cached disk bytes for this saved file (if closed later, re-read fresh from disk)
                     if docUri.Length > 0 && dagCacheMeta.[1] > 0 then
                         let savedIdx = lspHasPathInList dagFiles dagCacheMeta.[1] (lspNormKey (lspUriToPath docUri))
-                        if savedIdx >= 0 && savedIdx < 512 then diskSpans.Len.[savedIdx] <- 0
+                        if savedIdx >= 0 && savedIdx < 512 then diskSpans.Len.[savedIdx] <- { Pos = 0 }
                     activeMeta.[4] <- activeMeta.[4] + 1
                     lspComposeWorkBuf docUri docBuf docLen workBuf activeMeta dagFiles fileSpans wsProjPaths wsProjs wsFilePaths wsCounters openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
                     lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr

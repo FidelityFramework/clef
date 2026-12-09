@@ -110,7 +110,7 @@ let dossierEmitParamName (dst: int array) (pos: int array) (fi: int) (pIdx: int)
     if pIdx >= 0 && pIdx < pCnt && pStart + pIdx < ex.Length then
         let pn = ex.[pStart + pIdx]
         if pn >= 0 && pn < ast.Kind.Length then
-            let pt = ast.F1.[pn]
+            let pt = ast.F1.[pn].Idx
             if pt >= 0 then
                 dossierEmitJsonEscSlice dst pos src (tokStart tok pt) (tokLen tok pt)
             else fdEmitStr dst pos "arg"
@@ -287,12 +287,12 @@ let dossierEmitJson
     let mutable gEm = 0
     let mutable ci = 0
     while ci < ctCnt && gEm < 512 && pos.[0] + 256 < outBuf.Length do
-        let packed = phgCts.Packed.[ci]
+        let packed = phgCts.Packed.[ci].Idx
         let ck = packed &&& 255
         let ds = (packed >>> 8) &&& 255
         if ds = (int ContractDischarge.Proved) || ds = (int ContractDischarge.Kernel) || ds = (int ContractDischarge.Product) then
             if gEm > 0 then fdEmitByte outBuf pos 44
-            let ownerDn = phgCts.Owner.[ci] - 1
+            let ownerDn = phgCts.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
             let tierStr = if ds = (int ContractDischarge.Product) then "T4" elif ds = (int ContractDischarge.Kernel) then "T3" else "T2"
             fdEmitStr outBuf pos "{\"function\":\""
@@ -311,23 +311,23 @@ let dossierEmitJson
     let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
     let mutable oi = 0
     while oi < obCnt && fEm < 128 && pos.[0] + 256 < outBuf.Length do
-        if phgObs.Status.[oi] = (int ObligationStatus.Violated) then
+        if phgObs.Status.[oi] = ObligationStatus.Violated then
             if fEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"kind\":\"obligation\",\"obligationKind\":"
-            fdEmitInt outBuf pos phgObs.Kind.[oi]
+            fdEmitInt outBuf pos (int phgObs.Kind.[oi])
             fdEmitStr outBuf pos ",\"site\":"
-            fdEmitInt outBuf pos phgObs.Site.[oi]
+            fdEmitInt outBuf pos phgObs.Site.[oi].Idx
             fdEmitStr outBuf pos ",\"status\":\"violated\"}"
             fEm <- fEm + 1
         oi <- oi + 1
     ci <- 0
     while ci < ctCnt && fEm < 128 && pos.[0] + 256 < outBuf.Length do
-        let packed = phgCts.Packed.[ci]
+        let packed = phgCts.Packed.[ci].Idx
         let ck = packed &&& 255
         let ds = (packed >>> 8) &&& 255
         if ds = (int ContractDischarge.Refuted) || ds = (int ContractDischarge.Unsettled) then
             if fEm > 0 then fdEmitByte outBuf pos 44
-            let ownerDn = phgCts.Owner.[ci] - 1
+            let ownerDn = phgCts.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
             fdEmitStr outBuf pos "{\"kind\":\"contract\",\"function\":\""
             dossierEmitFnName outBuf pos ownerFi src sym st
@@ -343,12 +343,12 @@ let dossierEmitJson
     let mutable kEm = 0
     ci <- 0
     while ci < ctCnt && kEm < 256 && pos.[0] + 256 < outBuf.Length do
-        let packed = phgCts.Packed.[ci]
+        let packed = phgCts.Packed.[ci].Idx
         let ck = packed &&& 255
         let ds = (packed >>> 8) &&& 255
         if ds = (int ContractDischarge.Dynamic) then
             if kEm > 0 then fdEmitByte outBuf pos 44
-            let ownerDn = phgCts.Owner.[ci] - 1
+            let ownerDn = phgCts.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
             fdEmitStr outBuf pos "{\"function\":\""
             dossierEmitFnName outBuf pos ownerFi src sym st
