@@ -1,0 +1,10 @@
+module BAV_06a_Neg_WriteConsTailOfRo
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let xs = [ 1; 2; 3 ]
+    match xs with
+    | [] -> 0
+    | _ :: t ->
+        if View.length t > 0 then
+            t.[0] <- 9
+        0

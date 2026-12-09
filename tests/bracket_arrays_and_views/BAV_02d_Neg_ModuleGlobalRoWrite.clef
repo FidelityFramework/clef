@@ -1,0 +1,8 @@
+module BAV_02d_Neg_ModuleGlobalRoWrite
+module Config =
+    let tbl = [ 1; 2; 3 ]
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    Config.tbl.[0] <- 9
+    0

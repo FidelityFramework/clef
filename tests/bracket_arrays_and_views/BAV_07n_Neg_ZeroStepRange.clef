@@ -1,0 +1,5 @@
+module BAV_07n_Neg_ZeroStepRange
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let xs = [ 1 .. 0 .. 5 ]
+    xs.Length

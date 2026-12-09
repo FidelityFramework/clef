@@ -126,28 +126,28 @@ let stripBomAndShebang (buf: int array) (len: int) : unit =
 let isSpaceOctet (c: int) : bool =
     c = 32 || c = 9 || c = 13
 
-let allocAst (ast: int array) (st: int array) (kind: int) (a: int) (b: int) (c: int) (d: int) (e: int) : int =
-    let id = st.[ST_AST_CNT]
-    st.[ST_AST_CNT] <- id + 1
-    let o = id * 8
-    ast.[o] <- kind
-    ast.[o + 1] <- a
-    ast.[o + 2] <- b
-    ast.[o + 3] <- c
-    ast.[o + 4] <- d
-    ast.[o + 5] <- e
-    ast.[o + 6] <- TY_UNKNOWN
-    ast.[o + 7] <- 0
+let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int) (d: int) (e: int) : int =
+    let id = st.[(stSlotIdx StateSlot.AstCnt)]
+    st.[(stSlotIdx StateSlot.AstCnt)] <- id + 1
+    let o = id
+    ast.Kind.[o] <- kind
+    ast.F1.[o] <- a
+    ast.F2.[o] <- b
+    ast.F3.[o] <- c
+    ast.F4.[o] <- d
+    ast.F5.[o] <- e
+    ast.Ty.[o] <- (int PrimType.Unknown)
+    ast.Aux.[o] <- 0
     id
 
 let flushStkToEx (stk: int array) (ex: int array) (st: int array) (baseTop: int) : int =
-    let curTop = st.[ST_STK_TOP]
+    let curTop = st.[(stSlotIdx StateSlot.StkTop)]
     let cnt = curTop - baseTop
-    let exStart = st.[ST_EX_CNT]
+    let exStart = st.[(stSlotIdx StateSlot.ExCnt)]
     if cnt > 0 then
         Array.blit stk baseTop ex exStart cnt
-    st.[ST_EX_CNT] <- exStart + cnt
-    st.[ST_STK_TOP] <- baseTop
+    st.[(stSlotIdx StateSlot.ExCnt)] <- exStart + cnt
+    st.[(stSlotIdx StateSlot.StkTop)] <- baseTop
     exStart
 
 // =========================================================================
@@ -213,59 +213,54 @@ prove rocq_ar_emit_nary_preserves_wf (nNodes: int) (exLen: int) (oldStart: int) 
 prove (for cls in 0 .. 6 -> cls >= 0 && cls <= 6 && ((cls = 0 || cls = 1 || cls = 2 || cls = 3 || cls = 4 || cls = 5 || cls = 6)))
 
 // =========================================================================
-// Phase 4 JSIR Async, Default Export, Host Class & Bridge Constants
-// (Bits 29..32 of `sym.[SYM_FN_BASE + fi * 8 + 6]`; zero PhgIrContract drift)
+// Phase 4 JSIR Async, Default Export, Host Class & Bridge flags live in `PhgIrContract.FnFlag`
 // =========================================================================
-let [<Literal>] FN_FLAG_JS_ASYNC = 536870912
-let [<Literal>] FN_FLAG_JS_EXPORT_DEFAULT = 1073741824
-let [<Literal>] FN_FLAG_JS_HOST_CLASS = 2147483648
-let [<Literal>] FN_FLAG_JS_BRIDGE = 4294967296
 
-let [<Literal>] CK_PROMISE_AWAIT = 90
-let [<Literal>] CK_PROMISE_AWAIT_RESULT = 91
-let [<Literal>] CK_JS_NARROW_INT = 92
-let [<Literal>] CK_JS_NARROW_STRING = 93
-let [<Literal>] CK_JS_NARROW_BOOL = 94
-let [<Literal>] CK_JS_NOW_MS = 95
 
 prove phase4_js_flags_disjoint =
     ensure (
-        (FN_FLAG_JS_ASYNC &&& 536870911) = 0
-        && (FN_FLAG_JS_EXPORT_DEFAULT &&& 1073741823) = 0
-        && (FN_FLAG_JS_HOST_CLASS &&& 2147483647) = 0
-        && (FN_FLAG_JS_BRIDGE &&& 4294967295) = 0
-        && (FN_FLAG_JS_ASYNC &&& FN_FLAG_JS_EXPORT_DEFAULT) = 0
-        && (FN_FLAG_JS_EXPORT_DEFAULT &&& FN_FLAG_JS_HOST_CLASS) = 0
-        && (FN_FLAG_JS_HOST_CLASS &&& FN_FLAG_JS_BRIDGE) = 0
-        && CK_PROMISE_AWAIT > CK_SIMD_FIND_EQ4
-        && CK_JS_NOW_MS = 95
+        ((int FnFlag.JsAsync) &&& 536870911) = 0
+        && ((int FnFlag.JsExportDefault) &&& 1073741823) = 0
+        && ((int FnFlag.JsHostClass) &&& 2147483647) = 0
+        && ((int FnFlag.JsBridge) &&& 4294967295) = 0
+        && ((int FnFlag.JsAsync) &&& (int FnFlag.JsExportDefault)) = 0
+        && ((int FnFlag.JsExportDefault) &&& (int FnFlag.JsHostClass)) = 0
+        && ((int FnFlag.JsHostClass) &&& (int FnFlag.JsBridge)) = 0
+        && (int CallKind.PromiseAwait) > (int CallKind.SimdFindEq4)
+        && (int CallKind.JsNowMs) = 95
+        && (int CallKind.PromiseResolve) = 96
+        && (int CallKind.CeAsyncAll) = 97
+        && (int CallKind.FmtChar) = 98
+        && (int CallKind.SimdMatchEq16) = 99
+        && (int CallKind.SimdMatchEq32) = 100
     )
 
 let recordParseErr (off: int) (len: int) (codeId: int) (st: int array) : unit =
-    if st.[ST_PARSE_ERR_CODE] = 0 then
-        st.[ST_PARSE_ERR_OFF] <- if off >= 0 then off else 0
-        st.[ST_PARSE_ERR_LEN] <- if len > 0 then len else 1
-        st.[ST_PARSE_ERR_CODE] <- codeId
-    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+    if st.[(stSlotIdx StateSlot.ParseErrCode)] = 0 then
+        st.[(stSlotIdx StateSlot.ParseErrOff)] <- if off >= 0 then off else 0
+        st.[(stSlotIdx StateSlot.ParseErrLen)] <- if len > 0 then len else 1
+        st.[(stSlotIdx StateSlot.ParseErrCode)] <- codeId
+    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
 
-let recordTypeDiag (off: int) (len: int) (codeId: int) (sym: int array) (st: int array) : unit =
-    let cnt = st.[ST_DIAG_CNT]
+let recordTypeDiag (off: int) (len: int) (codeId: int) (sym: SymStore) (st: int array) : unit =
+    let _sDiag = sym.Ext.Diag
+    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
     if cnt >= 0 && cnt < SYM_DIAG_CAP then
-        let o = SYM_DIAG_BASE + cnt * 4
-        sym.[o] <- if off >= 0 then off else 0
-        sym.[o + 1] <- if len > 0 then len else 1
-        sym.[o + 2] <- codeId
-        sym.[o + 3] <- 0
-        st.[ST_DIAG_CNT] <- cnt + 1
-    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        let o = cnt
+        _sDiag.Off.[o] <- if off >= 0 then off else 0
+        _sDiag.Len.[o] <- if len > 0 then len else 1
+        _sDiag.CodeId.[o] <- codeId
+        _sDiag.Aux.[o] <- 0
+        st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
 
-let recordWarnDiag (off: int) (len: int) (codeId: int) (aux: int) (sym: int array) (st: int array) : unit =
-    let cnt = st.[ST_DIAG_CNT]
+let recordWarnDiag (off: int) (len: int) (codeId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
+    let _sDiag = sym.Ext.Diag
+    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
     if cnt >= 0 && cnt < SYM_DIAG_CAP then
-        let o = SYM_DIAG_BASE + cnt * 4
-        sym.[o] <- if off >= 0 then off else 0
-        sym.[o + 1] <- if len > 0 then len else 1
-        sym.[o + 2] <- codeId
-        sym.[o + 3] <- aux
-        st.[ST_DIAG_CNT] <- cnt + 1
-
+        let o = cnt
+        _sDiag.Off.[o] <- if off >= 0 then off else 0
+        _sDiag.Len.[o] <- if len > 0 then len else 1
+        _sDiag.CodeId.[o] <- codeId
+        _sDiag.Aux.[o] <- aux
+        st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1

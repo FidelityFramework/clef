@@ -6,123 +6,126 @@ open ClefCompiler.Core
 // =========================================================================
 
 let isIdentStart (c: int) : bool =
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95
+    (c >= int 'A' && c <= int 'Z') || (c >= int 'a' && c <= int 'z') || c = int '_'
 
 let isIdentCont (c: int) : bool =
-    isIdentStart c || (c >= 48 && c <= 57)
+    isIdentStart c || (c >= int '0' && c <= int '9')
 
 let isDigit (c: int) : bool =
-    c >= 48 && c <= 57
+    c >= int '0' && c <= int '9'
 
 let isHexDigit (c: int) : bool =
-    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+    (c >= int '0' && c <= int '9') || (c >= int 'A' && c <= int 'F') || (c >= int 'a' && c <= int 'f')
 
 let classifyKeyword (src: int array) (s: int) (l: int) : int =
     match l with
     | 2 ->
-        match src.[s] with
-        | 105 ->
-            match src.[s + 1] with
-            | 102 -> TK_IF
-            | 110 -> TK_IN
-            | _ -> TK_IDENT
-        | 100 -> if src.[s + 1] = 111 then TK_DO else TK_IDENT
-        | 111 -> if src.[s + 1] = 102 then TK_OF else TK_IDENT
-        | 116 -> if src.[s + 1] = 111 then TK_TO else TK_IDENT
-        | _ -> TK_IDENT
+        match char src.[s] with
+        | 'i' ->
+            match char src.[s + 1] with
+            | 'f' -> (int TokenKind.If)
+            | 'n' -> (int TokenKind.In)
+            | _ -> (int TokenKind.Ident)
+        | 'd' -> if src.[s + 1] = int 'o' then (int TokenKind.Do) else (int TokenKind.Ident)
+        | 'o' -> if src.[s + 1] = int 'f' then (int TokenKind.Of) else (int TokenKind.Ident)
+        | 't' -> if src.[s + 1] = int 'o' then (int TokenKind.To) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
     | 3 ->
-        match src.[s] with
-        | 108 -> if src.[s + 1] = 101 && src.[s + 2] = 116 then TK_LET else TK_IDENT
-        | 114 -> if src.[s + 1] = 101 && src.[s + 2] = 99 then TK_REC else TK_IDENT
-        | 110 -> if src.[s + 1] = 111 && src.[s + 2] = 116 then TK_NOT else TK_IDENT
-        | 102 ->
-            if src.[s + 1] = 117 && src.[s + 2] = 110 then TK_FUN
-            elif src.[s + 1] = 111 && src.[s + 2] = 114 then TK_FOR
-            else TK_IDENT
-        | 118 -> if src.[s + 1] = 97 && src.[s + 2] = 108 then TK_VAL else TK_IDENT
-        | 101 -> if src.[s + 1] = 110 && src.[s + 2] = 100 then TK_END else TK_IDENT
-        | 117 -> if src.[s + 1] = 115 && src.[s + 2] = 101 then TK_USE else TK_IDENT
-        | 116 -> if src.[s + 1] = 114 && src.[s + 2] = 121 then TK_TRY else TK_IDENT
-        | _ -> TK_IDENT
+        match char src.[s] with
+        | 'l' -> if src.[s + 1] = int 'e' && src.[s + 2] = int 't' then (int TokenKind.Let) else (int TokenKind.Ident)
+        | 'r' -> if src.[s + 1] = int 'e' && src.[s + 2] = int 'c' then (int TokenKind.Rec) else (int TokenKind.Ident)
+        | 'n' -> if src.[s + 1] = int 'o' && src.[s + 2] = int 't' then (int TokenKind.Not) else (int TokenKind.Ident)
+        | 'f' ->
+            if src.[s + 1] = int 'u' && src.[s + 2] = int 'n' then (int TokenKind.Fun)
+            elif src.[s + 1] = int 'o' && src.[s + 2] = int 'r' then (int TokenKind.For)
+            else (int TokenKind.Ident)
+        | 'v' -> if src.[s + 1] = int 'a' && src.[s + 2] = int 'l' then (int TokenKind.Val) else (int TokenKind.Ident)
+        | 'e' -> if src.[s + 1] = int 'n' && src.[s + 2] = int 'd' then (int TokenKind.End) else (int TokenKind.Ident)
+        | 'u' -> if src.[s + 1] = int 's' && src.[s + 2] = int 'e' then (int TokenKind.Use) else (int TokenKind.Ident)
+        | 't' -> if src.[s + 1] = int 'r' && src.[s + 2] = int 'y' then (int TokenKind.Try) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
     | 4 ->
-        match src.[s] with
-        | 116 ->
-            if bytesEqLit src s l "then" then TK_THEN
-            elif bytesEqLit src s l "true" then TK_TRUE
-            elif bytesEqLit src s l "type" then TK_TYPE
-            else TK_IDENT
-        | 101 ->
-            if bytesEqLit src s l "elif" then TK_ELIF
-            elif bytesEqLit src s l "else" then TK_ELSE
-            else TK_IDENT
-        | 111 -> if bytesEqLit src s l "open" then TK_OPEN else TK_IDENT
-        | 119 ->
-            if bytesEqLit src s l "with" then TK_WITH
-            elif bytesEqLit src s l "when" then TK_WHEN
-            else TK_IDENT
-        | _ -> TK_IDENT
+        match char src.[s] with
+        | 't' ->
+            if bytesEqLit src s l "then" then (int TokenKind.Then)
+            elif bytesEqLit src s l "true" then (int TokenKind.True)
+            elif bytesEqLit src s l "type" then (int TokenKind.Type)
+            else (int TokenKind.Ident)
+        | 'e' ->
+            if bytesEqLit src s l "elif" then (int TokenKind.Elif)
+            elif bytesEqLit src s l "else" then (int TokenKind.Else)
+            else (int TokenKind.Ident)
+        | 'o' -> if bytesEqLit src s l "open" then (int TokenKind.Open) else (int TokenKind.Ident)
+        | 'w' ->
+            if bytesEqLit src s l "with" then (int TokenKind.With)
+            elif bytesEqLit src s l "when" then (int TokenKind.When)
+            else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
     | 5 ->
-        match src.[s] with
-        | 119 -> if bytesEqLit src s l "while" then TK_WHILE else TK_IDENT
-        | 102 -> if bytesEqLit src s l "false" then TK_FALSE else TK_IDENT
-        | 109 -> if bytesEqLit src s l "match" then TK_MATCH else TK_IDENT
-        | 98 -> if bytesEqLit src s l "begin" then TK_BEGIN else TK_IDENT
-        | 101 -> if bytesEqLit src s l "eager" then TK_EAGER else TK_IDENT
-        | 112 -> if bytesEqLit src s l "prove" then TK_PROVE else TK_IDENT
-        | 99 -> if bytesEqLit src s l "check" then TK_CHECK else TK_IDENT
-        | 121 -> if bytesEqLit src s l "yield" then TK_YIELD else TK_IDENT
-        | _ -> TK_IDENT
+        match char src.[s] with
+        | 'w' -> if bytesEqLit src s l "while" then (int TokenKind.While) else (int TokenKind.Ident)
+        | 'f' -> if bytesEqLit src s l "false" then (int TokenKind.False) else (int TokenKind.Ident)
+        | 'm' -> if bytesEqLit src s l "match" then (int TokenKind.Match) else (int TokenKind.Ident)
+        | 'b' -> if bytesEqLit src s l "begin" then (int TokenKind.Begin) else (int TokenKind.Ident)
+        | 'e' -> if bytesEqLit src s l "eager" then (int TokenKind.Eager) else (int TokenKind.Ident)
+        | 'p' -> if bytesEqLit src s l "prove" then (int TokenKind.Prove) else (int TokenKind.Ident)
+        | 'c' -> if bytesEqLit src s l "check" then (int TokenKind.Check) else (int TokenKind.Ident)
+        | 'y' -> if bytesEqLit src s l "yield" then (int TokenKind.Yield) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
     | 6 ->
-        match src.[s] with
-        | 109 -> if bytesEqLit src s l "module" then TK_MODULE else TK_IDENT
-        | 101 -> if bytesEqLit src s l "ensure" then TK_ENSURE else TK_IDENT
-        | 100 -> if bytesEqLit src s l "downto" then TK_DOWNTO else TK_IDENT
-        | 114 -> if bytesEqLit src s l "return" then TK_RETURN else TK_IDENT
-        | _ -> TK_IDENT
+        match char src.[s] with
+        | 'm' -> if bytesEqLit src s l "module" then (int TokenKind.Module) else (int TokenKind.Ident)
+        | 'e' -> if bytesEqLit src s l "ensure" then (int TokenKind.Ensure) else (int TokenKind.Ident)
+        | 'd' -> if bytesEqLit src s l "downto" then (int TokenKind.Downto) else (int TokenKind.Ident)
+        | 'r' -> if bytesEqLit src s l "return" then (int TokenKind.Return) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
     | 7 ->
-        match src.[s] with
-        | 109 -> if bytesEqLit src s l "mutable" then TK_MUTABLE else TK_IDENT
-        | 114 -> if bytesEqLit src s l "require" then TK_REQUIRE else TK_IDENT
-        | _ -> TK_IDENT
+        match char src.[s] with
+        | 'm' -> if bytesEqLit src s l "mutable" then (int TokenKind.Mutable) else (int TokenKind.Ident)
+        | 'r' -> if bytesEqLit src s l "require" then (int TokenKind.Require) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
     | 9 ->
-        match src.[s] with
-        | 105 -> if bytesEqLit src s l "invariant" then TK_INVARIANT else TK_IDENT
-        | 100 -> if bytesEqLit src s l "decreases" then TK_DECREASES else TK_IDENT
-        | _ -> TK_IDENT
-    | _ -> TK_IDENT
+        match char src.[s] with
+        | 'i' -> if bytesEqLit src s l "invariant" then (int TokenKind.Invariant) else (int TokenKind.Ident)
+        | 'd' -> if bytesEqLit src s l "decreases" then (int TokenKind.Decreases) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
+    | _ -> (int TokenKind.Ident)
+
+let isHexDigit (c: int) : bool =
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
 
 let singleCharTokKind (c: int) : int =
     match c with
-    | 40 -> TK_LPAREN
-    | 41 -> TK_RPAREN
-    | 91 -> TK_LBRACK
-    | 93 -> TK_RBRACK
-    | 58 -> TK_COLON
-    | 59 -> TK_SEMI
-    | 44 -> TK_COMMA
-    | 46 -> TK_DOT
-    | 61 -> TK_EQ
-    | 60 -> TK_LT
-    | 62 -> TK_GT
-    | 43 -> TK_PLUS
-    | 45 -> TK_MINUS
-    | 94 -> TK_CARET
-    | 42 -> TK_STAR
-    | 47 -> TK_SLASH
-    | 37 -> TK_MOD
-    | 123 -> TK_LBRACE
-    | 125 -> TK_RBRACE
-    | 124 -> TK_BAR
+    | 40 -> (int TokenKind.Lparen)
+    | 41 -> (int TokenKind.Rparen)
+    | 91 -> (int TokenKind.Lbrack)
+    | 93 -> (int TokenKind.Rbrack)
+    | 58 -> (int TokenKind.Colon)
+    | 59 -> (int TokenKind.Semi)
+    | 44 -> (int TokenKind.Comma)
+    | 46 -> (int TokenKind.Dot)
+    | 61 -> (int TokenKind.Eq)
+    | 60 -> (int TokenKind.Lt)
+    | 62 -> (int TokenKind.Gt)
+    | 43 -> (int TokenKind.Plus)
+    | 45 -> (int TokenKind.Minus)
+    | 94 -> (int TokenKind.Caret)
+    | 42 -> (int TokenKind.Star)
+    | 47 -> (int TokenKind.Slash)
+    | 37 -> (int TokenKind.Mod)
+    | 38 -> (int TokenKind.Amp)
+    | 123 -> (int TokenKind.Lbrace)
+    | 125 -> (int TokenKind.Rbrace)
+    | 124 -> (int TokenKind.Bar)
     | _ -> -1
 
-let pushTok (tok: int array) (st: int array) (kind: int) (s: int) (l: int) (col: int) (lineStart: int) : unit =
-    let idx = st.[ST_TOK_CNT]
-    st.[ST_TOK_CNT] <- idx + 1
-    let o = idx * 4
-    tok.[o] <- kind
-    tok.[o + 1] <- s
-    tok.[o + 2] <- l
-    tok.[o + 3] <- (col &&& 65535) ||| (lineStart <<< 16)
+let pushTok (tok: TokenSoA) (st: int array) (kind: int) (s: int) (l: int) (col: int) (lineStart: int) : unit =
+    let idx = st.[(stSlotIdx StateSlot.TokCnt)]
+    st.[(stSlotIdx StateSlot.TokCnt)] <- idx + 1
+    tok.Kind.[idx] <- kind
+    tok.Start.[idx] <- s
+    tok.Len.[idx] <- l
+    tok.Meta.[idx] <- (col &&& TOK_COL_MASK) ||| (lineStart <<< TOK_LINESTART_SHIFT)
 
 // =========================================================================
 // Inlined Rocq Proofs: Parsing.PackedRows (4) & Parsing.SpanIndex (10)
@@ -242,13 +245,22 @@ prove rocq_lx_span_rights_exact (ntVal: int) (loVal: int) (d: int) (k: int) =
     else
         prove (ntVal = d && k = loVal)
 
-let lexAll (src: int array) (tok: int array) (st: int array) : unit =
-    let n = st.[ST_SRC_LEN]
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type InterpStackSoA =
+    { Kind: View<int>
+      Brace: View<int> }
+
+let interpStackSoaCreate () : InterpStackSoA =
+    let a = Arena.create (16 * 2 + 16)
+    { Kind = Arena.alloc a 16
+      Brace = Arena.alloc a 16 }
+
+let lexAll (src: int array) (tok: TokenSoA) (st: int array) : unit =
+    let n = st.[(stSlotIdx StateSlot.SrcLen)]
     let mutable i = 0
     let mutable col = 0
     let mutable atLineStart = 1
-    let interpKind : int array = Array.zeroCreate 16
-    let interpBrace : int array = Array.zeroCreate 16
+    let interp = interpStackSoaCreate ()
     let mutable interpTop = 0
     while i < n do
         let c = src.[i]
@@ -266,7 +278,7 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
             atLineStart <- 1
         elif c = 47 && i + 1 < n && src.[i + 1] = 47 then
             // Unified `//` comment family (`source-documentation.md §2.1`):
-            // longest-match dispatch: `///{` | `//{` (nestable block, no string tokenization) vs `////` | `///` | `//` (line)
+            // longest-match dispatch: `///{` | `//{` (unified cross-nestable block, no string tokenization) vs `////` | `///` | `//` (line)
             let isDocBlk = i + 3 < n && src.[i + 2] = 47 && src.[i + 3] = 123
             let isBlk = not isDocBlk && i + 2 < n && src.[i + 2] = 123
             if isDocBlk then
@@ -274,8 +286,10 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                 col <- col + 4
                 let mutable depth = 1
                 while i < n && depth > 0 do
+                    invariant (0 <= depth && depth <= 1000000000)
+                    decreases (n - i)
                     if src.[i] = 47 && i + 3 < n && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 123 then
-                        depth <- depth + 1
+                        if depth < 1000000000 then depth <- depth + 1
                         i <- i + 4
                         col <- col + 4
                     elif src.[i] = 125 && i + 3 < n && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 47 then
@@ -294,8 +308,10 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                 col <- col + 3
                 let mutable depth = 1
                 while i < n && depth > 0 do
+                    invariant (0 <= depth && depth <= 1000000000)
+                    decreases (n - i)
                     if src.[i] = 47 && i + 2 < n && src.[i + 1] = 47 && src.[i + 2] = 123 then
-                        depth <- depth + 1
+                        if depth < 1000000000 then depth <- depth + 1
                         i <- i + 3
                         col <- col + 3
                     elif src.[i] = 125 && i + 2 < n && src.[i + 1] = 47 && src.[i + 2] = 47 then
@@ -323,15 +339,15 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
             let mutable k = classifyKeyword src s l
             if i < n && src.[i] = 33 then
                 let bk =
-                    match k with
-                    | TK_LET -> TK_LET_BANG
-                    | TK_DO -> TK_DO_BANG
-                    | TK_USE -> TK_USE_BANG
-                    | TK_MATCH -> TK_MATCH_BANG
-                    | TK_RETURN -> TK_RETURN_BANG
-                    | TK_YIELD -> TK_YIELD_BANG
+                    match toTokenKind (k) with
+                    | TokenKind.Let -> (int TokenKind.LetBang)
+                    | TokenKind.Do -> (int TokenKind.DoBang)
+                    | TokenKind.Use -> (int TokenKind.UseBang)
+                    | TokenKind.Match -> (int TokenKind.MatchBang)
+                    | TokenKind.Return -> (int TokenKind.ReturnBang)
+                    | TokenKind.Yield -> (int TokenKind.YieldBang)
                     | _ ->
-                        if l = 3 && bytesEqLit src s l "and" then TK_AND_BANG
+                        if l = 3 && bytesEqLit src s l "and" then (int TokenKind.AndBang)
                         else -1
                 if bk >= 0 then
                     i <- i + 1
@@ -370,7 +386,7 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                         while i < n && (isDigit src.[i] || src.[i] = 95) do
                             i <- i + 1
                             col <- col + 1
-            pushTok tok st (if isFloatLit then TK_FLOAT else TK_INT) s (i - s) scol atLineStart
+            pushTok tok st (if isFloatLit then (int TokenKind.Float) else (int TokenKind.Int)) s (i - s) scol atLineStart
             atLineStart <- 0
         elif c = 36 && i + 1 < n && src.[i + 1] = 34 then
             // Interpolated string `$"..."` or triple-quoted `$"""..."""` (`lexical-analysis.md`)
@@ -418,18 +434,18 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                     i <- i + 1
                     col <- col + 1
             if hitHole then
-                pushTok tok st TK_INTERP_START s (i - s) scol atLineStart
+                pushTok tok st (int TokenKind.InterpStart) s (i - s) scol atLineStart
                 if interpTop >= 0 && interpTop < 16 then
-                    interpKind.[interpTop] <- mode
-                    interpBrace.[interpTop] <- 0
+                    interp.Kind.[interpTop] <- mode
+                    interp.Brace.[interpTop] <- 0
                     interpTop <- interpTop + 1
             else
-                pushTok tok st TK_INTERP_FULL s (i - s) scol atLineStart
+                pushTok tok st (int TokenKind.InterpFull) s (i - s) scol atLineStart
             atLineStart <- 0
-        elif c = 125 && interpTop > 0 && interpTop <= 16 && interpBrace.[interpTop - 1] = 0 then
+        elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1] = 0 then
             // Closing `}` of an interpolated string hole: resume literal chunk (`TK_INTERP_MID` or `TK_INTERP_END`)
             interpTop <- interpTop - 1
-            let mode = interpKind.[interpTop]
+            let mode = interp.Kind.[interpTop]
             let isTriple = mode = 3
             let s = i
             let scol = col
@@ -469,13 +485,13 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
                     i <- i + 1
                     col <- col + 1
             if hitHole then
-                pushTok tok st TK_INTERP_MID s (i - s) scol atLineStart
+                pushTok tok st (int TokenKind.InterpMid) s (i - s) scol atLineStart
                 if interpTop >= 0 && interpTop < 16 then
-                    interpKind.[interpTop] <- mode
-                    interpBrace.[interpTop] <- 0
+                    interp.Kind.[interpTop] <- mode
+                    interp.Brace.[interpTop] <- 0
                     interpTop <- interpTop + 1
             else
-                pushTok tok st TK_INTERP_END s (i - s) scol atLineStart
+                pushTok tok st (int TokenKind.InterpEnd) s (i - s) scol atLineStart
             atLineStart <- 0
         elif c = 34 then
             let s = i
@@ -492,131 +508,163 @@ let lexAll (src: int array) (tok: int array) (st: int array) : unit =
             if i < n && src.[i] = 34 then
                 i <- i + 1
                 col <- col + 1
-            pushTok tok st TK_STR s (i - s) scol atLineStart
+            pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
             atLineStart <- 0
         elif c = 39 then
             let s = i
             let scol = col
-            let isCharLit =
-                (i + 1 < n && src.[i + 1] = 92 && i + 3 < n && src.[i + 3] = 39) ||
-                (i + 2 < n && src.[i + 2] = 39)
+            let isUnicodeChar =
+                i + 7 < n && src.[i + 1] = 92 && src.[i + 2] = 117 &&
+                isHexDigit src.[i + 3] && isHexDigit src.[i + 4] && isHexDigit src.[i + 5] && isHexDigit src.[i + 6] &&
+                src.[i + 7] = 39
+            let isDecChar =
+                i + 5 < n && src.[i + 1] = 92 &&
+                isDigit src.[i + 2] && isDigit src.[i + 3] && isDigit src.[i + 4] &&
+                src.[i + 5] = 39
+            let isEscChar =
+                i + 3 < n && src.[i + 1] = 92 && src.[i + 3] = 39
+            let isSimpleChar =
+                i + 2 < n && src.[i + 2] = 39
+            let isCharLit = isUnicodeChar || isDecChar || isEscChar || isSimpleChar
             if not isCharLit && i + 1 < n && isIdentStart src.[i + 1] then
                 i <- i + 1
                 col <- col + 1
                 while i < n && isIdentCont src.[i] do
                     i <- i + 1
                     col <- col + 1
-                pushTok tok st TK_IDENT s (i - s) scol atLineStart
+                pushTok tok st (int TokenKind.Typar) s (i - s) scol atLineStart
                 atLineStart <- 0
             else
-                i <- i + 1
-                col <- col + 1
-                if i < n && src.[i] = 92 && i + 1 < n then
-                    i <- i + 2
-                    col <- col + 2
-                elif i < n then
+                if isUnicodeChar then
+                    i <- i + 8
+                    col <- col + 8
+                elif isDecChar then
+                    i <- i + 6
+                    col <- col + 6
+                elif isEscChar then
+                    i <- i + 4
+                    col <- col + 4
+                elif isSimpleChar then
+                    i <- i + 3
+                    col <- col + 3
+                else
                     i <- i + 1
                     col <- col + 1
-                if i < n && src.[i] = 39 then
-                    i <- i + 1
-                    col <- col + 1
-                pushTok tok st TK_CHAR s (i - s) scol atLineStart
+                    if i < n && src.[i] = 92 && i + 1 < n then
+                        i <- i + 2
+                        col <- col + 2
+                    elif i < n then
+                        i <- i + 1
+                        col <- col + 1
+                    if i < n && src.[i] = 39 then
+                        i <- i + 1
+                        col <- col + 1
+                pushTok tok st (int TokenKind.Char) s (i - s) scol atLineStart
                 atLineStart <- 0
         else
             let s = i
             let scol = col
             let c1 = if i + 1 < n then src.[i + 1] else 0
             let c2 = if i + 2 < n then src.[i + 2] else 0
-            if c = 38 && c1 = 38 && c2 = 38 then
-                pushTok tok st TK_BAND s 3 scol atLineStart
+            if c = 58 && c1 = 63 then
+                let opLen = if c2 = 62 then 3 else 2
+                recordParseErr s opLen (int DiagKind.CsLegacyTypeTest) st
+                i <- i + opLen
+                col <- col + opLen
+            elif c = 38 && c1 = 38 && c2 = 38 then
+                pushTok tok st (int TokenKind.Band) s 3 scol atLineStart
                 i <- i + 3
                 col <- col + 3
             elif c = 124 && c1 = 124 && c2 = 124 then
-                pushTok tok st TK_BOR s 3 scol atLineStart
+                pushTok tok st (int TokenKind.Bor) s 3 scol atLineStart
                 i <- i + 3
                 col <- col + 3
             elif c = 94 && c1 = 94 && c2 = 94 then
-                pushTok tok st TK_BXOR s 3 scol atLineStart
+                pushTok tok st (int TokenKind.Bxor) s 3 scol atLineStart
                 i <- i + 3
                 col <- col + 3
             elif c = 60 && c1 = 60 && c2 = 60 then
-                pushTok tok st TK_SHL s 3 scol atLineStart
+                pushTok tok st (int TokenKind.Shl) s 3 scol atLineStart
                 i <- i + 3
                 col <- col + 3
             elif c = 62 && c1 = 62 && c2 = 62 then
-                pushTok tok st TK_SHR s 3 scol atLineStart
+                pushTok tok st (int TokenKind.Shr) s 3 scol atLineStart
                 i <- i + 3
                 col <- col + 3
             elif c = 126 && c1 = 126 && c2 = 126 then
-                pushTok tok st TK_BNOT s 3 scol atLineStart
+                pushTok tok st (int TokenKind.Bnot) s 3 scol atLineStart
                 i <- i + 3
                 col <- col + 3
             elif c = 60 && c1 = 45 then
-                pushTok tok st TK_LARROW s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Larrow) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 45 && c1 = 62 then
-                pushTok tok st TK_RARROW s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Rarrow) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 124 && c1 = 62 then
-                pushTok tok st TK_PIPE s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Pipe) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 124 && c1 = 124 then
-                pushTok tok st TK_OR s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Or) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 38 && c1 = 38 then
-                pushTok tok st TK_AND s 2 scol atLineStart
+                pushTok tok st (int TokenKind.And) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 60 && c1 = 62 then
-                pushTok tok st TK_NEQ s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Neq) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 60 && c1 = 61 then
-                pushTok tok st TK_LE s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Le) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 62 && c1 = 61 then
-                pushTok tok st TK_GE s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Ge) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 91 && c1 = 60 then
-                pushTok tok st TK_LATTR s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Lattr) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 62 && c1 = 93 then
-                pushTok tok st TK_RATTR s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Rattr) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 91 && c1 = 124 then
-                pushTok tok st TK_LBARR s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Lbarr) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 124 && c1 = 93 then
-                pushTok tok st TK_RBARR s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Rbarr) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 46 && c1 = 46 then
-                pushTok tok st TK_DOTDOT s 2 scol atLineStart
+                pushTok tok st (int TokenKind.Dotdot) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 58 && c1 = 58 then
+                pushTok tok st (int TokenKind.Coloncolon) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             else
                 if c = 123 && interpTop > 0 && interpTop <= 16 then
-                    interpBrace.[interpTop - 1] <- interpBrace.[interpTop - 1] + 1
-                elif c = 125 && interpTop > 0 && interpTop <= 16 && interpBrace.[interpTop - 1] > 0 then
-                    interpBrace.[interpTop - 1] <- interpBrace.[interpTop - 1] - 1
+                    interp.Brace.[interpTop - 1] <- interp.Brace.[interpTop - 1] + 1
+                elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1] > 0 then
+                    interp.Brace.[interpTop - 1] <- interp.Brace.[interpTop - 1] - 1
                 let scTok = singleCharTokKind c
                 if scTok >= 0 then
                     pushTok tok st scTok s 1 scol atLineStart
                 else
-                    recordParseErr i 1 DIAG_SYNTAX_CHAR st
+                    recordParseErr i 1 (int DiagKind.SyntaxChar) st
                 i <- i + 1
                 col <- col + 1
             atLineStart <- 0
-    pushTok tok st TK_EOF n 0 0 1
+    pushTok tok st (int TokenKind.Eof) n 0 0 1
 
 // =========================================================================
 // Inlined Rocq Proofs: Parsing.SimdLanes (4) & Parsing.ScannerSound (8)
@@ -715,5 +763,4 @@ prove rocq_lx_scanner_parse_chart_iff (ops: int) =
     require (ops >= 0)
     let tokLen = 2 * ops + 1
     ensure (tokLen >= 1 && tokLen - 1 = 2 * ops)
-
 

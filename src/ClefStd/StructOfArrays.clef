@@ -1,0 +1,103 @@
+module ClefStd.StructOfArrays
+
+// =========================================================================
+// RFC 0007 §§4.4 & 4.6 Pure-Clef Standard Library Helpers
+//   - View.sameLength2..6 / View.disjointAll2..6: ordinary `require let` helpers
+//   - StructOfArrays.*: ordinary pure-Clef loops with `inline`, `[<InlineIfLambda>]`,
+//     and RFC 0006 `require` contracts (ZERO compiler intrinsics beyond `View.disjoint`!).
+// =========================================================================
+
+module View =
+    require let sameLength2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool =
+        b.Length = a.Length
+
+    require let sameLength3<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) : bool =
+        b.Length = a.Length && c.Length = a.Length
+
+    require let sameLength4<'A, 'B, 'C, 'D> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) : bool =
+        b.Length = a.Length && c.Length = a.Length && d.Length = a.Length
+
+    require let sameLength5<'A, 'B, 'C, 'D, 'E> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) : bool =
+        b.Length = a.Length && c.Length = a.Length && d.Length = a.Length && e.Length = a.Length
+
+    require let sameLength6<'A, 'B, 'C, 'D, 'E, 'F> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) (f: ReadOnlyView<'F>) : bool =
+        b.Length = a.Length && c.Length = a.Length && d.Length = a.Length && e.Length = a.Length && f.Length = a.Length
+
+    require let disjointAll2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool =
+        View.disjoint a b
+
+    require let disjointAll3<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) : bool =
+        View.disjoint a b && View.disjoint a c && View.disjoint b c
+
+    require let disjointAll4<'A, 'B, 'C, 'D> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) : bool =
+        View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint b c && View.disjoint b d && View.disjoint c d
+
+    require let disjointAll5<'A, 'B, 'C, 'D, 'E> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) : bool =
+        View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint a e && View.disjoint b c && View.disjoint b d && View.disjoint b e && View.disjoint c d && View.disjoint c e && View.disjoint d e
+
+    require let disjointAll6<'A, 'B, 'C, 'D, 'E, 'F> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) (f: ReadOnlyView<'F>) : bool =
+        View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint a e && View.disjoint a f && View.disjoint b c && View.disjoint b d && View.disjoint b e && View.disjoint b f && View.disjoint c d && View.disjoint c e && View.disjoint c f && View.disjoint d e && View.disjoint d f && View.disjoint e f
+
+module StructOfArrays =
+    let inline fillColumn<'T> (col: View<'T>) (value: 'T) : unit =
+        let n = col.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            col.[i] <- value
+            i <- i + 1
+
+    let inline mapColumnInPlace<'T> (col: View<'T>) ([<InlineIfLambda>] f: 'T -> 'T) : unit =
+        let n = col.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            col.[cur] <- f col.[cur]
+            i <- cur + 1
+
+    let inline mapColumn<'A, 'B> (src: ReadOnlyView<'A>) (dst: View<'B>) ([<InlineIfLambda>] f: 'A -> 'B) : unit =
+        require (src.Length = dst.Length && View.disjoint src dst)
+        let n = src.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            dst.[cur] <- f src.[cur]
+            i <- cur + 1
+
+    let inline zipMapColumns<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (dst: View<'C>) ([<InlineIfLambda>] f: 'A -> 'B -> 'C) : unit =
+        require (b.Length = a.Length && dst.Length = a.Length && View.disjoint a b && View.disjoint a dst && View.disjoint b dst)
+        let n = a.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            dst.[cur] <- f a.[cur] b.[cur]
+            i <- cur + 1
+
+    let inline findColumn<'T when 'T : (int | char | bool | string | float)> (col: ReadOnlyView<'T>) (needle: 'T) : int =
+        let n = col.Length
+        let mutable i = 0
+        let mutable hit = -1
+        while i < n && hit < 0 do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            if col.[i] = needle then hit <- i
+            i <- i + 1
+        hit
+
+    let inline updateWhere<'M, 'T> (maskCol: ReadOnlyView<'M>) (targetCol: View<'T>) ([<InlineIfLambda>] pred: 'M -> bool) ([<InlineIfLambda>] update: 'T -> 'T) : unit =
+        require (maskCol.Length = targetCol.Length && View.disjoint maskCol targetCol)
+        let n = maskCol.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            if pred maskCol.[cur] then targetCol.[cur] <- update targetCol.[cur]
+            i <- cur + 1

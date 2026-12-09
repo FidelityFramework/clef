@@ -21,7 +21,7 @@ if ($projTxt -notmatch 'Fidelity\.PHG') {
 Write-Host "[PASS] ALEX001: Fidelity.PHG.Mlir.fidproj depends solely on Fidelity.PHG" -ForegroundColor Green
 
 # 2. Verify zero imports of ClefCompiler.{Core,Lexer,Parser,TypeChecker} in Alex/src/*.clef
-foreach ($f in (Get-ChildItem $alexSrcDir -Filter '*.clef')) {
+foreach ($f in (Get-ChildItem $alexSrcDir -File -Filter '*.clef')) {
     $txt = [System.IO.File]::ReadAllText($f.FullName)
     if ($txt -match 'open\s+ClefCompiler\.(Core|Lexer|Parser|TypeChecker)\b') {
         Write-Host "[FAIL] ALEX002: $($f.Name) imports forbidden frontend module '$($Matches[0])'" -ForegroundColor Red

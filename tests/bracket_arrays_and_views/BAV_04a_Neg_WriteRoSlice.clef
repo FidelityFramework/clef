@@ -1,0 +1,7 @@
+module BAV_04a_Neg_WriteRoSlice
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let xs = [ 1; 2; 3; 4 ]
+    let s = xs.[1..2]
+    s.[0] <- 9
+    0

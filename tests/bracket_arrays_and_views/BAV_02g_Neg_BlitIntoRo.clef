@@ -1,0 +1,7 @@
+module BAV_02g_Neg_BlitIntoRo
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let src = [ 10; 20 ]
+    let dst = [ 1; 2 ]
+    Array.blit src 0 dst 0 2
+    0

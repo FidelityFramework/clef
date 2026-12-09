@@ -1,0 +1,7 @@
+module BAV_04b_Neg_WriteRoView
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let xs = mutable [ 1; 2; 3 ]
+    let ro = View.asReadOnly (View.ofArray xs)
+    ro.[0] <- 9
+    0

@@ -8,82 +8,89 @@ open ClefCompiler.PhgStore
 // Cleanly separated from `Fidelity.PHG` (`PHG001`-`PHG003` boundary).
 // =========================================================================
 
-let phgIsPayloadDuTy (sym: int array) (ty: int) : bool =
-    ty >= TY_DU_BASE && ty < TY_TUP_BASE && not (isTagOnlyDuTy sym ty)
+let phgIsPayloadDuTy (sym: SymStore) (ty: int) : bool =
+    ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) && not (isTagOnlyDuTy sym ty)
 
-let phgPlacementForType (sym: int array) (ty: int) : int =
-    if ty = TY_INT || ty = TY_BOOL || ty = TY_UNIT || ty = TY_CHAR || isFloatTy ty || isEnumTy ty || isTagOnlyDuTy sym ty then PLC_STACK
-    elif ty = TY_INT_ARR || ty = TY_STR_ARR || ty = TY_STR || ty >= TY_REC_BASE then PLC_ARENA
-    else PLC_STACK
+let phgPlacementForType (sym: SymStore) (ty: int) : int =
+    if ty = (int PrimType.Int) || ty = (int PrimType.Bool) || ty = (int PrimType.Unit) || ty = (int PrimType.Char) || isFloatTy ty || isEnumTy ty || isTagOnlyDuTy sym ty then (int PlacementKind.Stack)
+    elif ty = (int PrimType.IntArr) || ty = (int PrimType.StrArr) || ty = (int PrimType.Str) || ty >= (int TypeRange.RecBase) then (int PlacementKind.Arena)
+    else (int PlacementKind.Stack)
 
 /// Collect all payload-DU constructor AST nodes flowing directly into an RHS expression.
 /// Fail-closed: returns `false` on any non-ctor leaf, depth >= 16, or > 16 ctors.
-let rec phgCollectDuCtors (nid: int) (ast: int array) (ex: int array) (sym: int array) (outIds: int array) (outCnt: int array) (depth: int) : bool =
+let rec phgCollectDuCtors (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (outIds: int array) (outCnt: int array) (depth: int) : bool =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
     if nid < 0 || depth >= 16 || outIds.Length < 16 || outCnt.Length < 1 then false
     else
-        let o = nid * 8
-        let k = ast.[o]
-        if (k = NK_CALL && ast.[o + 4] = CK_CTOR_DU) || (k = NK_VAR && ast.[o + 4] = 5 && phgIsPayloadDuTy sym ast.[o + 6]) then
+        let o = nid
+        let k = ast.Kind.[o]
+        if (k = (int NodeKind.Call) && ast.F4.[o] = (int CallKind.CtorDu)) || (k = (int NodeKind.Var) && toVarKind ast.F4.[o] = VarKind.NullaryDu && phgIsPayloadDuTy sym ast.Ty.[o]) then
             let c = outCnt.[0]
             if c >= 0 && c < 16 then
                 outIds.[c] <- nid
                 outCnt.[0] <- c + 1
                 true
             else false
-        elif k = NK_IF && ast.[o + 3] >= 0 then
-            if phgCollectDuCtors ast.[o + 2] ast ex sym outIds outCnt (depth + 1) then
-                phgCollectDuCtors ast.[o + 3] ast ex sym outIds outCnt (depth + 1)
+        elif k = (int NodeKind.If) && ast.F3.[o] >= 0 then
+            if phgCollectDuCtors ast.F2.[o] ast ex sym outIds outCnt (depth + 1) then
+                phgCollectDuCtors ast.F3.[o] ast ex sym outIds outCnt (depth + 1)
             else false
-        elif k = NK_BLOCK && ast.[o + 2] = 1 then
-            phgCollectDuCtors ex.[ast.[o + 1]] ast ex sym outIds outCnt (depth + 1)
+        elif k = (int NodeKind.Check) && ast.F4.[o] >= 0 then
+            if phgCollectDuCtors ast.F3.[o] ast ex sym outIds outCnt (depth + 1) then
+                phgCollectDuCtors ast.F4.[o] ast ex sym outIds outCnt (depth + 1)
+            else false
+        elif k = (int NodeKind.Block) && ast.F2.[o] = 1 then
+            phgCollectDuCtors ex.[ast.F1.[o]] ast ex sym outIds outCnt (depth + 1)
         else false
 
 /// Fail-closed escape predicate: returns `true` if variable `varHash` appears in ANY non-scrutinee
 /// position (return, call arg, array/record/tuple/ctor store, alias, reassignment, lambda capture, or depth >= 48).
-let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (depth: int) : bool =
+let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 48)
     decreases (48 - depth)
+    let _sFn = sym.Core.Fn
+    let _sCap = sym.Ext.Cap
+    let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 then false
     elif depth >= 48 then true
     else
-        let o = nid * 8
-        match ast.[o] with
-        | NK_VAR ->
-            if (ast.[o + 4] = 0 || ast.[o + 4] = 2) && ast.[o + 1] >= 0 then
-                let nt = ast.[o + 1]
+        let o = nid
+        match toNodeKind (ast.Kind.[o]) with
+        | NodeKind.Var ->
+            if (toVarKind ast.F4.[o] = VarKind.Unresolved || toVarKind ast.F4.[o] = VarKind.Local) && ast.F1.[o] >= 0 then
+                let nt = ast.F1.[o]
                 if hashSlice src (tokStart tok nt) (tokLen tok nt) 7 = varHash then not isMatchScrut
                 else false
             else false
-        | NK_MATCH ->
-            if phgVarEscapes ast.[o + 1] varHash true src tok ast ex sym (depth + 1) then true
+        | NodeKind.Match ->
+            if phgVarEscapes ast.F1.[o] varHash true src tok ast ex sym (depth + 1) then true
             else
-                let aStart = ast.[o + 2]
-                let aCnt = ast.[o + 3]
+                let aStart = ast.F2.[o]
+                let aCnt = ast.F3.[o]
                 let mutable esc = false
                 let mutable i = 0
                 while i < aCnt && not esc do
                     let armN = ex.[aStart + i]
-                    if phgVarEscapes ast.[armN * 8 + 2] varHash false src tok ast ex sym (depth + 1) ||
-                       phgVarEscapes ast.[armN * 8 + 3] varHash false src tok ast ex sym (depth + 1) then
+                    if phgVarEscapes ast.F2.[armN] varHash false src tok ast ex sym (depth + 1) ||
+                       phgVarEscapes ast.F3.[armN] varHash false src tok ast ex sym (depth + 1) then
                         esc <- true
                     i <- i + 1
                 esc
-        | NK_BLOCK ->
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o]
+            let bCnt = ast.F2.[o]
             let mutable esc = false
             let mutable i = 0
             while i < bCnt && not esc do
                 if phgVarEscapes ex.[bStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
                 i <- i + 1
             esc
-        | NK_LET ->
-            phgVarEscapes ast.[o + 4] varHash false src tok ast ex sym (depth + 1)
-        | NK_LET_TUP ->
-            let nStart = ast.[o + 1]
-            let arity = ast.[o + 2]
+        | NodeKind.Let ->
+            phgVarEscapes ast.F4.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.LetTup ->
+            let nStart = ast.F1.[o]
+            let arity = ast.F2.[o]
             let mutable shadowed = false
             let mutable ti = 0
             while ti < arity && not shadowed do
@@ -92,231 +99,243 @@ let rec phgVarEscapes (nid: int) (varHash: int) (isMatchScrut: bool) (src: int a
                     shadowed <- true
                 ti <- ti + 1
             if shadowed then true
-            else phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_ASSIGN_VAR ->
-            let vt = ast.[o + 1]
+            else phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.AssignVar ->
+            let vt = ast.F1.[o]
             if vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
-            else phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
-        | NK_ASSIGN_FIELD ->
-            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_ASSIGN_IDX ->
-            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_IF ->
-            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_WHILE ->
-            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
-        | NK_FOR ->
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 5] varHash false src tok ast ex sym (depth + 1)
-        | NK_CALL ->
-            if phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) then true
+            else phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.AssignField ->
+            phgVarEscapes ast.F1.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.AssignIdx ->
+            phgVarEscapes ast.F1.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.If ->
+            phgVarEscapes ast.F1.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.While ->
+            phgVarEscapes ast.F1.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.For ->
+            phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F5.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.Call ->
+            if phgVarEscapes ast.F1.[o] varHash false src tok ast ex sym (depth + 1) then true
             else
-                let aStart = ast.[o + 2]
-                let aCnt = ast.[o + 3]
+                let aStart = ast.F2.[o]
+                let aCnt = ast.F3.[o]
                 let mutable esc = false
                 let mutable i = 0
                 while i < aCnt && not esc do
                     if phgVarEscapes ex.[aStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
                     i <- i + 1
                 esc
-        | NK_BINOP ->
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_UNARY ->
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
-        | NK_ENUM_CAST ->
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_FIELD | NK_LENGTH ->
-            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1)
-        | NK_INDEX ->
-            phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1)
-        | NK_RECORD ->
-            if phgVarEscapes ast.[o + 1] varHash false src tok ast ex sym (depth + 1) then true
+        | NodeKind.Binop ->
+            phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.Unary ->
+            phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.EnumCast ->
+            phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.Field | NodeKind.ArrLength ->
+            phgVarEscapes ast.F1.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.Index ->
+            phgVarEscapes ast.F1.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.Record ->
+            if phgVarEscapes ast.F1.[o] varHash false src tok ast ex sym (depth + 1) then true
             else
-                let fStart = ast.[o + 2]
-                let fCnt = ast.[o + 3]
+                let fStart = ast.F2.[o]
+                let fCnt = ast.F3.[o]
                 let mutable esc = false
                 let mutable i = 0
                 while i < fCnt && not esc do
                     if phgVarEscapes ex.[fStart + i * 2 + 1] varHash false src tok ast ex sym (depth + 1) then esc <- true
                     i <- i + 1
                 esc
-        | NK_ARR_LIT | NK_TUPLE ->
-            let eStart = ast.[o + 1]
-            let eCnt = ast.[o + 2]
+        | NodeKind.ArrLit | NodeKind.Tuple ->
+            let eStart = ast.F1.[o]
+            let eCnt = ast.F2.[o]
             let mutable esc = false
             let mutable i = 0
             while i < eCnt && not esc do
                 if phgVarEscapes ex.[eStart + i] varHash false src tok ast ex sym (depth + 1) then esc <- true
                 i <- i + 1
             esc
-        | NK_LAMBDA ->
+        | NodeKind.Lambda ->
             let mutable capEsc = false
-            let lfi = ast.[o + 5]
+            let lfi = ast.F5.[o]
             if lfi >= 0 then
-                let lid = sym.[SYM_FN_BASE + lfi * 8 + 7]
+                let lid = _sFn.Aux.[lfi]
                 if lid >= 0 && lid < SYM_LAM_META_CAP then
-                    let lmo = SYM_LAM_META_BASE + lid * 4
-                    let cStart = sym.[lmo]
-                    let cCnt = sym.[lmo + 1]
+                    let lmo = lid
+                    let cStart = _sLamMeta.CapStart.[lmo]
+                    let cCnt = _sLamMeta.CapCnt.[lmo]
                     let mutable ci = 0
                     while ci < cCnt && not capEsc do
-                        let co = SYM_CAP_BASE + (cStart + ci) * 4
-                        if hashSlice src sym.[co] sym.[co + 1] 7 = varHash then capEsc <- true
+                        let co = cStart + ci
+                        if hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7 = varHash then capEsc <- true
                         ci <- ci + 1
                 else
                     capEsc <- true
             else
                 capEsc <- true
             if capEsc then true
-            else phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_CHECK ->
-            phgVarEscapes ast.[o + 2] varHash false src tok ast ex sym (depth + 1) ||
-            phgVarEscapes ast.[o + 3] varHash false src tok ast ex sym (depth + 1)
-        | NK_INT | NK_BOOL | NK_UNIT | NK_STR | NK_FLOAT | NK_QNAME | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_INVARIANT | NK_DECREASES | NK_FORALL | NK_PROVE_LET -> false
+            else phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.Check ->
+            phgVarEscapes ast.F2.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1) ||
+            phgVarEscapes ast.F4.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.RequireLet | NodeKind.RequireLetTup ->
+            phgVarEscapes ast.F3.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.DeclRequireLet ->
+            phgVarEscapes ast.F5.[o] varHash false src tok ast ex sym (depth + 1)
+        | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Qname | NodeKind.Prove | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Forall | NodeKind.ProveLet | NodeKind.DeclProveLet | NodeKind.ProveLetTup -> false
         | _ -> true
 
 /// Scan function body for local non-escaping payload-DU bindings and direct match scrutinees; promote to `PLC_STACK`.
-let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (phgHdr: int array) (phgNodes: int array) (ctorIds: int array) (ctorCnt: int array) (depth: int) : unit =
+let rec phgScanFnStackDus (nid: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgHdr: int array) (phgNodes: PhgNodesSoA) (ctorIds: int array) (ctorCnt: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 48)
     decreases (48 - depth)
     if nid >= 0 && depth < 48 then
-        let o = nid * 8
-        match ast.[o] with
-        | NK_BLOCK ->
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
+        let o = nid
+        match toNodeKind (ast.Kind.[o]) with
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o]
+            let bCnt = ast.F2.[o]
             let mutable i = 0
             while i < bCnt do
                 phgScanFnStackDus ex.[bStart + i] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
                 i <- i + 1
-        | NK_LET ->
-            let vTok = ast.[o + 1]
-            let isMut = ast.[o + 2]
-            let rhsN = ast.[o + 4]
-            let varTy = ast.[o + 5]
+        | NodeKind.Let ->
+            let vTok = ast.F1.[o]
+            let isMut = ast.F2.[o]
+            let rhsN = ast.F4.[o]
+            let varTy = ast.F5.[o]
             if isMut = 0 && vTok >= 0 && phgIsPayloadDuTy sym varTy then
                 ctorCnt.[0] <- 0
                 if phgCollectDuCtors rhsN ast ex sym ctorIds ctorCnt 0 && ctorCnt.[0] > 0 then
                     let vh = hashSlice src (tokStart tok vTok) (tokLen tok vTok) 7
                     if vh <> 0 && not (phgVarEscapes fnBody vh false src tok ast ex sym 0) then
-                        let lno = (nid + 1) * PN_STRIDE
-                        if lno + PN_PLC < phgNodes.Length then
-                            phgNodes.[lno + PN_ESC] <- ESC_LOCAL
-                            phgNodes.[lno + PN_PLC] <- PLC_STACK
+                        let lnid = nid + 1
+                        if lnid >= 0 && lnid < phgNodes.Ana.Plc.Length then
+                            phgNodes.Ana.Esc.[lnid] <- (int EscapeKind.Local)
+                            phgNodes.Ana.Plc.[lnid] <- (int PlacementKind.Stack)
                         let mutable ci = 0
                         while ci < ctorCnt.[0] do
                             let cid = ctorIds.[ci]
-                            let cno = (cid + 1) * PN_STRIDE
-                            if cno + PN_PLC < phgNodes.Length then
-                                phgNodes.[cno + PN_ESC] <- ESC_LOCAL
-                                phgNodes.[cno + PN_PLC] <- PLC_STACK
-                                phgHdr.[PHG_STACK_DU_CNT] <- phgHdr.[PHG_STACK_DU_CNT] + 1
+                            let cnid = cid + 1
+                            if cnid >= 0 && cnid < phgNodes.Ana.Plc.Length then
+                                phgNodes.Ana.Esc.[cnid] <- (int EscapeKind.Local)
+                                phgNodes.Ana.Plc.[cnid] <- (int PlacementKind.Stack)
+                                phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] + 1
                             ci <- ci + 1
             phgScanFnStackDus rhsN fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
-        | NK_MATCH ->
-            let scrutN = ast.[o + 1]
-            if scrutN >= 0 && phgIsPayloadDuTy sym ast.[scrutN * 8 + 6] then
+        | NodeKind.Match ->
+            let scrutN = ast.F1.[o]
+            if scrutN >= 0 && phgIsPayloadDuTy sym ast.Ty.[scrutN] then
                 ctorCnt.[0] <- 0
                 if phgCollectDuCtors scrutN ast ex sym ctorIds ctorCnt 0 && ctorCnt.[0] > 0 then
                     let mutable ci = 0
                     while ci < ctorCnt.[0] do
                         let cid = ctorIds.[ci]
-                        let cno = (cid + 1) * PN_STRIDE
-                        if cno + PN_PLC < phgNodes.Length then
-                            phgNodes.[cno + PN_ESC] <- ESC_LOCAL
-                            phgNodes.[cno + PN_PLC] <- PLC_STACK
-                            phgHdr.[PHG_STACK_DU_CNT] <- phgHdr.[PHG_STACK_DU_CNT] + 1
+                        let cnid = cid + 1
+                        if cnid >= 0 && cnid < phgNodes.Ana.Plc.Length then
+                            phgNodes.Ana.Esc.[cnid] <- (int EscapeKind.Local)
+                            phgNodes.Ana.Plc.[cnid] <- (int PlacementKind.Stack)
+                            phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] + 1
                         ci <- ci + 1
-            let aStart = ast.[o + 2]
-            let aCnt = ast.[o + 3]
+            let aStart = ast.F2.[o]
+            let aCnt = ast.F3.[o]
             let mutable i = 0
             while i < aCnt do
                 let armN = ex.[aStart + i]
-                phgScanFnStackDus ast.[armN * 8 + 3] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+                phgScanFnStackDus ast.F3.[armN] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
                 i <- i + 1
-        | NK_IF ->
-            phgScanFnStackDus ast.[o + 1] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
-            phgScanFnStackDus ast.[o + 2] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
-            phgScanFnStackDus ast.[o + 3] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
-        | NK_WHILE ->
-            phgScanFnStackDus ast.[o + 2] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
-        | NK_FOR ->
-            phgScanFnStackDus ast.[o + 5] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        | NodeKind.If ->
+            phgScanFnStackDus ast.F1.[o] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+            phgScanFnStackDus ast.F2.[o] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+            phgScanFnStackDus ast.F3.[o] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        | NodeKind.Check ->
+            phgScanFnStackDus ast.F2.[o] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+            phgScanFnStackDus ast.F3.[o] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+            phgScanFnStackDus ast.F4.[o] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        | NodeKind.While ->
+            phgScanFnStackDus ast.F2.[o] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
+        | NodeKind.For ->
+            phgScanFnStackDus ast.F5.[o] fnBody src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt (depth + 1)
         | _ -> ()
 
 /// Fail-closed escape predicate for local `TY_INT_ARR` scratch buffers: returns `true` if `varHash`
 /// appears in ANY position other than `arr.[i]`, `arr.[i] <- v`, `arr.Length`, `Array.blit`, `Simd.*`,
 /// or a non-escaping `CK_USER` parameter slot (`fnEscMask`), or if shadowed / depth >= 48.
-let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (depth: int) : bool =
+let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 48 && fnCnt >= 0)
     decreases (48 - depth)
+    let _sFn = sym.Core.Fn
+    let _sCap = sym.Ext.Cap
+    let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 then false
     elif depth >= 48 then true
     else
-        let o = nid * 8
-        match ast.[o] with
-        | NK_VAR ->
-            if (ast.[o + 4] = 0 || ast.[o + 4] = 2) && ast.[o + 1] >= 0 then
-                let nt = ast.[o + 1]
+        let o = nid
+        match toNodeKind (ast.Kind.[o]) with
+        | NodeKind.Var ->
+            if (toVarKind ast.F4.[o] = VarKind.Unresolved || toVarKind ast.F4.[o] = VarKind.Local) && ast.F1.[o] >= 0 then
+                let nt = ast.F1.[o]
                 if hashSlice src (tokStart tok nt) (tokLen tok nt) 7 = varHash then not inSafePos
                 else false
             else false
-        | NK_INDEX ->
-            phgArrVarEscapes ast.[o + 1] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_ASSIGN_IDX ->
-            phgArrVarEscapes ast.[o + 1] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_LENGTH ->
-            phgArrVarEscapes ast.[o + 1] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_CALL ->
-            let ck = ast.[o + 4]
-            let aStart = ast.[o + 2]
-            let aCnt = ast.[o + 3]
-            if phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
+        | NodeKind.Index ->
+            phgArrVarEscapes ast.F1.[o] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.AssignIdx ->
+            phgArrVarEscapes ast.F1.[o] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.ArrLength ->
+            phgArrVarEscapes ast.F1.[o] defLetNid varHash true fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Call ->
+            let ck = ast.F4.[o]
+            let aStart = ast.F2.[o]
+            let aCnt = ast.F3.[o]
+            if phgArrVarEscapes ast.F1.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
             else
-                let cfi = if ck = CK_USER then ast.[o + 5] else -1
-                let cPCnt = if cfi >= 0 && cfi < fnCnt then sym.[SYM_FN_BASE + cfi * 8 + 4] else 0
+                let cfi = if ck = (int CallKind.User) then ast.F5.[o] else -1
+                let cPCnt = if cfi >= 0 && cfi < fnCnt then _sFn.ParamCnt.[cfi] else 0
                 let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
                 let mutable esc = false
                 let mutable i = 0
                 while i < aCnt && not esc do
                     let argSafe =
-                        if ck = CK_ARR_BLIT then (i = 0 || i = 2)
-                        elif ck = CK_SIMD_MATCH_EQ4 || ck = CK_SIMD_ANY_NZ4 || ck = CK_SIMD_FIND_EQ4 then i = 0
-                        elif ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then (i = 0 || i = 1)
-                        elif ck = CK_USER && cfi >= 0 && cfi < fnCnt && i < cPCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
+                        if ck = (int CallKind.ArrBlit) then (i = 0 || i = 2)
+                        elif ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) || ck = (int CallKind.SimdAnyNz4) || ck = (int CallKind.SimdFindEq4) then i = 0
+                        elif ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4) then (i = 0 || i = 1)
+                        elif ck = (int CallKind.User) && cfi >= 0 && cfi < fnCnt && i < cPCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
                         else false
                     if phgArrVarEscapes ex.[aStart + i] defLetNid varHash argSafe fnEscMask fnCnt src tok ast ex sym (depth + 1) then
                         esc <- true
                     i <- i + 1
                 esc
-        | NK_BLOCK ->
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o]
+            let bCnt = ast.F2.[o]
             let mutable esc = false
             let mutable i = 0
             while i < bCnt && not esc do
                 if phgArrVarEscapes ex.[bStart + i] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then esc <- true
                 i <- i + 1
             esc
-        | NK_LET ->
-            let vt = ast.[o + 1]
+        | NodeKind.Let ->
+            let vt = ast.F1.[o]
             if nid <> defLetNid && vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
-            else phgArrVarEscapes ast.[o + 4] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_LET_TUP ->
-            let nStart = ast.[o + 1]
-            let arity = ast.[o + 2]
+            else phgArrVarEscapes ast.F4.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.LetTup ->
+            let nStart = ast.F1.[o]
+            let arity = ast.F2.[o]
             let mutable shadowed = false
             let mutable ti = 0
             while ti < arity && not shadowed do
@@ -325,158 +344,166 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: 
                     shadowed <- true
                 ti <- ti + 1
             if shadowed then true
-            else phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_ASSIGN_VAR ->
-            let vt = ast.[o + 1]
+            else phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.AssignVar ->
+            let vt = ast.F1.[o]
             if vt >= 0 && hashSlice src (tokStart tok vt) (tokLen tok vt) 7 = varHash then true
-            else phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_ASSIGN_FIELD ->
-            phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_IF ->
-            phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_WHILE ->
-            phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_FOR ->
-            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 5] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_MATCH ->
-            if phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
+            else phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.AssignField ->
+            phgArrVarEscapes ast.F1.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.If ->
+            phgArrVarEscapes ast.F1.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.While ->
+            phgArrVarEscapes ast.F1.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.For ->
+            phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F5.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Match ->
+            if phgArrVarEscapes ast.F1.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
             else
-                let aStart = ast.[o + 2]
-                let aCnt = ast.[o + 3]
+                let aStart = ast.F2.[o]
+                let aCnt = ast.F3.[o]
                 let mutable esc = false
                 let mutable i = 0
                 while i < aCnt && not esc do
                     let armN = ex.[aStart + i]
-                    if phgArrVarEscapes ast.[armN * 8 + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-                       phgArrVarEscapes ast.[armN * 8 + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then
+                    if phgArrVarEscapes ast.F2.[armN] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+                       phgArrVarEscapes ast.F3.[armN] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then
                         esc <- true
                     i <- i + 1
                 esc
-        | NK_BINOP ->
-            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_UNARY ->
-            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_ENUM_CAST ->
-            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_FIELD ->
-            phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_RECORD ->
-            if phgArrVarEscapes ast.[o + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
+        | NodeKind.Binop ->
+            phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Unary ->
+            phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.EnumCast ->
+            phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Field ->
+            phgArrVarEscapes ast.F1.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Record ->
+            if phgArrVarEscapes ast.F1.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then true
             else
-                let fStart = ast.[o + 2]
-                let fCnt = ast.[o + 3]
+                let fStart = ast.F2.[o]
+                let fCnt = ast.F3.[o]
                 let mutable esc = false
                 let mutable i = 0
                 while i < fCnt && not esc do
                     if phgArrVarEscapes ex.[fStart + i * 2 + 1] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then esc <- true
                     i <- i + 1
                 esc
-        | NK_ARR_LIT | NK_TUPLE ->
-            let eStart = ast.[o + 1]
-            let eCnt = ast.[o + 2]
+        | NodeKind.ArrLit | NodeKind.Tuple ->
+            let eStart = ast.F1.[o]
+            let eCnt = ast.F2.[o]
             let mutable esc = false
             let mutable i = 0
             while i < eCnt && not esc do
                 if phgArrVarEscapes ex.[eStart + i] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) then esc <- true
                 i <- i + 1
             esc
-        | NK_LAMBDA ->
+        | NodeKind.Lambda ->
             let mutable capEsc = false
-            let lfi = ast.[o + 5]
+            let lfi = ast.F5.[o]
             if lfi >= 0 then
-                let lid = sym.[SYM_FN_BASE + lfi * 8 + 7]
+                let lid = _sFn.Aux.[lfi]
                 if lid >= 0 && lid < SYM_LAM_META_CAP then
-                    let lmo = SYM_LAM_META_BASE + lid * 4
-                    let cStart = sym.[lmo]
-                    let cCnt = sym.[lmo + 1]
+                    let lmo = lid
+                    let cStart = _sLamMeta.CapStart.[lmo]
+                    let cCnt = _sLamMeta.CapCnt.[lmo]
                     let mutable ci = 0
                     while ci < cCnt && not capEsc do
-                        let co = SYM_CAP_BASE + (cStart + ci) * 4
-                        if hashSlice src sym.[co] sym.[co + 1] 7 = varHash then capEsc <- true
+                        let co = cStart + ci
+                        if hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7 = varHash then capEsc <- true
                         ci <- ci + 1
                 else
                     capEsc <- true
             else
                 capEsc <- true
             if capEsc then true
-            else phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_CHECK ->
-            phgArrVarEscapes ast.[o + 2] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
-            phgArrVarEscapes ast.[o + 3] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
-        | NK_INT | NK_BOOL | NK_UNIT | NK_STR | NK_FLOAT | NK_QNAME | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_INVARIANT | NK_DECREASES | NK_FORALL | NK_PROVE_LET -> false
+            else phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Check ->
+            phgArrVarEscapes ast.F2.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1) ||
+            phgArrVarEscapes ast.F4.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.RequireLet | NodeKind.RequireLetTup ->
+            phgArrVarEscapes ast.F3.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.DeclRequireLet ->
+            phgArrVarEscapes ast.F5.[o] defLetNid varHash false fnEscMask fnCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Qname | NodeKind.Prove | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Forall | NodeKind.ProveLet | NodeKind.DeclProveLet | NodeKind.ProveLetTup -> false
         | _ -> true
 
 /// Single-pass fail-closed collector for all escaping `TY_INT_ARR` parameters of a function simultaneously.
 /// Uses AVX2 `Simd.findEq4` against `pHashes.[0..pCnt-1]` so a function with 15 array params is walked ONCE per round instead of 15x!
-let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSafePos: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (outMask: int array) (depth: int) : unit =
+let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSafePos: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outMask: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 48 && fnCnt >= 0 && pCnt >= 0 && pCnt <= 60 && outMask.Length >= 1)
     decreases (48 - depth)
+    let _sFn = sym.Core.Fn
+    let _sCap = sym.Ext.Cap
+    let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 || outMask.[0] = -1 then ()
     elif depth >= 48 then
         outMask.[0] <- -1
     else
-        let o = nid * 8
-        match ast.[o] with
-        | NK_VAR ->
-            if not inSafePos && (ast.[o + 4] = 0 || ast.[o + 4] = 2) && ast.[o + 1] >= 0 && pCnt > 0 then
-                let nt = ast.[o + 1]
+        let o = nid
+        match toNodeKind (ast.Kind.[o]) with
+        | NodeKind.Var ->
+            if not inSafePos && (toVarKind ast.F4.[o] = VarKind.Unresolved || toVarKind ast.F4.[o] = VarKind.Local) && ast.F1.[o] >= 0 && pCnt > 0 then
+                let nt = ast.F1.[o]
                 let vh = hashSlice src (tokStart tok nt) (tokLen tok nt) 7
                 if vh <> 0 then
                     let s = Simd.findEq4 pHashes 0 pCnt vh
                     if s >= 0 && s < 60 then
                         outMask.[0] <- outMask.[0] ||| (1 <<< s)
-        | NK_INDEX ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_ASSIGN_IDX ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_LENGTH ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_CALL ->
-            let ck = ast.[o + 4]
-            let aStart = ast.[o + 2]
-            let aCnt = ast.[o + 3]
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            let cfi = if ck = CK_USER then ast.[o + 5] else -1
-            let cPCnt = if cfi >= 0 && cfi < fnCnt then sym.[SYM_FN_BASE + cfi * 8 + 4] else 0
+        | NodeKind.Index ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.AssignIdx ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.ArrLength ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt true fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.Call ->
+            let ck = ast.F4.[o]
+            let aStart = ast.F2.[o]
+            let aCnt = ast.F3.[o]
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            let cfi = if ck = (int CallKind.User) then ast.F5.[o] else -1
+            let cPCnt = if cfi >= 0 && cfi < fnCnt then _sFn.ParamCnt.[cfi] else 0
             let cMask = if cfi >= 0 && cfi < fnCnt && cfi < fnEscMask.Length then fnEscMask.[cfi] else -1
             let mutable i = 0
             while i < aCnt && outMask.[0] <> -1 do
                 let argSafe =
-                    if ck = CK_ARR_BLIT then (i = 0 || i = 2)
-                    elif ck = CK_SIMD_MATCH_EQ4 || ck = CK_SIMD_ANY_NZ4 || ck = CK_SIMD_FIND_EQ4 then i = 0
-                    elif ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then (i = 0 || i = 1)
-                    elif ck = CK_USER && cfi >= 0 && cfi < fnCnt && i < cPCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
+                    if ck = (int CallKind.ArrBlit) then (i = 0 || i = 2)
+                    elif ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) || ck = (int CallKind.SimdAnyNz4) || ck = (int CallKind.SimdFindEq4) then i = 0
+                    elif ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4) then (i = 0 || i = 1)
+                    elif ck = (int CallKind.User) && cfi >= 0 && cfi < fnCnt && i < cPCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
                     else false
                 phgCollectParamEscMask ex.[aStart + i] pHashes pCnt argSafe fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
-        | NK_BLOCK ->
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o]
+            let bCnt = ast.F2.[o]
             let mutable i = 0
             while i < bCnt && outMask.[0] <> -1 do
                 phgCollectParamEscMask ex.[bStart + i] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
-        | NK_LET ->
-            let vt = ast.[o + 1]
+        | NodeKind.Let ->
+            let vt = ast.F1.[o]
             if vt >= 0 && pCnt > 0 then
                 let vh = hashSlice src (tokStart tok vt) (tokLen tok vt) 7
                 if vh <> 0 then
                     let s = Simd.findEq4 pHashes 0 pCnt vh
                     if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
-            phgCollectParamEscMask ast.[o + 4] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_LET_TUP ->
-            let nStart = ast.[o + 1]
-            let arity = ast.[o + 2]
+            phgCollectParamEscMask ast.F4.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.LetTup ->
+            let nStart = ast.F1.[o]
+            let arity = ast.F2.[o]
             if pCnt > 0 then
                 let mutable ti = 0
                 while ti < arity && outMask.[0] <> -1 do
@@ -487,76 +514,76 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSa
                             let s = Simd.findEq4 pHashes 0 pCnt vh
                             if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
                     ti <- ti + 1
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_ASSIGN_VAR ->
-            let vt = ast.[o + 1]
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.AssignVar ->
+            let vt = ast.F1.[o]
             if vt >= 0 && pCnt > 0 then
                 let vh = hashSlice src (tokStart tok vt) (tokLen tok vt) 7
                 if vh <> 0 then
                     let s = Simd.findEq4 pHashes 0 pCnt vh
                     if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_ASSIGN_FIELD ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_IF ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_WHILE ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_FOR ->
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 5] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_MATCH ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            let aStart = ast.[o + 2]
-            let aCnt = ast.[o + 3]
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.AssignField ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.If ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.While ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.For ->
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F5.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.Match ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            let aStart = ast.F2.[o]
+            let aCnt = ast.F3.[o]
             let mutable i = 0
             while i < aCnt && outMask.[0] <> -1 do
                 let armN = ex.[aStart + i]
-                phgCollectParamEscMask ast.[armN * 8 + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-                phgCollectParamEscMask ast.[armN * 8 + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                phgCollectParamEscMask ast.F2.[armN] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+                phgCollectParamEscMask ast.F3.[armN] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
-        | NK_BINOP ->
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_UNARY ->
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_ENUM_CAST ->
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_FIELD ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_RECORD ->
-            phgCollectParamEscMask ast.[o + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            let fStart = ast.[o + 2]
-            let fCnt = ast.[o + 3]
+        | NodeKind.Binop ->
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.Unary ->
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.EnumCast ->
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.Field ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.Record ->
+            phgCollectParamEscMask ast.F1.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            let fStart = ast.F2.[o]
+            let fCnt = ast.F3.[o]
             let mutable i = 0
             while i < fCnt && outMask.[0] <> -1 do
                 phgCollectParamEscMask ex.[fStart + i * 2 + 1] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
-        | NK_ARR_LIT | NK_TUPLE ->
-            let eStart = ast.[o + 1]
-            let eCnt = ast.[o + 2]
+        | NodeKind.ArrLit | NodeKind.Tuple ->
+            let eStart = ast.F1.[o]
+            let eCnt = ast.F2.[o]
             let mutable i = 0
             while i < eCnt && outMask.[0] <> -1 do
                 phgCollectParamEscMask ex.[eStart + i] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
                 i <- i + 1
-        | NK_LAMBDA ->
-            let lfi = ast.[o + 5]
+        | NodeKind.Lambda ->
+            let lfi = ast.F5.[o]
             if lfi >= 0 then
-                let lid = sym.[SYM_FN_BASE + lfi * 8 + 7]
+                let lid = _sFn.Aux.[lfi]
                 if lid >= 0 && lid < SYM_LAM_META_CAP then
                     if pCnt > 0 then
-                        let lmo = SYM_LAM_META_BASE + lid * 4
-                        let cStart = sym.[lmo]
-                        let cCnt = sym.[lmo + 1]
+                        let lmo = lid
+                        let cStart = _sLamMeta.CapStart.[lmo]
+                        let cCnt = _sLamMeta.CapCnt.[lmo]
                         let mutable ci = 0
                         while ci < cCnt do
-                            let co = SYM_CAP_BASE + (cStart + ci) * 4
-                            let ch = hashSlice src sym.[co] sym.[co + 1] 7
+                            let co = cStart + ci
+                            let ch = hashSlice src _sCap.Off.[co] _sCap.Len.[co] 7
                             if ch <> 0 then
                                 let s = Simd.findEq4 pHashes 0 pCnt ch
                                 if s >= 0 && s < 60 then outMask.[0] <- outMask.[0] ||| (1 <<< s)
@@ -565,11 +592,16 @@ let rec phgCollectParamEscMask (nid: int) (pHashes: int array) (pCnt: int) (inSa
                     outMask.[0] <- -1
             else
                 outMask.[0] <- -1
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_CHECK ->
-            phgCollectParamEscMask ast.[o + 2] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-            phgCollectParamEscMask ast.[o + 3] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
-        | NK_INT | NK_BOOL | NK_UNIT | NK_STR | NK_FLOAT | NK_QNAME | NK_PROVE | NK_REQUIRE | NK_ENSURE | NK_INVARIANT | NK_DECREASES | NK_FORALL | NK_PROVE_LET -> ()
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.Check ->
+            phgCollectParamEscMask ast.F2.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+            phgCollectParamEscMask ast.F4.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.RequireLet | NodeKind.RequireLetTup ->
+            phgCollectParamEscMask ast.F3.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.DeclRequireLet ->
+            phgCollectParamEscMask ast.F5.[o] pHashes pCnt false fnEscMask fnCnt src tok ast ex sym outMask (depth + 1)
+        | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Float | NodeKind.Qname | NodeKind.Prove | NodeKind.Require | NodeKind.Ensure | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Forall | NodeKind.ProveLet | NodeKind.DeclProveLet | NodeKind.ProveLetTup -> ()
         | _ -> outMask.[0] <- -1
 
 // Proof-first escape soundness invariant: unknown AST nodes fail closed (`esc = 1`) and `NK_CHECK` is runtime-scanned.
@@ -580,85 +612,97 @@ prove phg_escape_fail_closed_sound (isKnownLeaf: int) (isRuntimeCheck: int) =
     ensure ((isRuntimeCheck = 1 && mustScanOrFailClosed = 1) || (isKnownLeaf = 1 && mustScanOrFailClosed = 0) || (isKnownLeaf = 0 && mustScanOrFailClosed = 1))
 
 /// Promote strictly local, non-escaping, non-loop constant-size `TY_INT_ARR` scratch buffers (`1 <= K <= 32`) to `PLC_STACK`.
-let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (phgNodes: int array) (depth: int) : unit =
+let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : unit =
     require (0 <= depth && depth <= 48 && fnCnt >= 0)
     decreases (48 - depth)
     if nid >= 0 && depth < 48 && not inLoop then
-        let o = nid * 8
-        match ast.[o] with
-        | NK_BLOCK ->
-            let bStart = ast.[o + 1]
-            let bCnt = ast.[o + 2]
+        let o = nid
+        match toNodeKind (ast.Kind.[o]) with
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o]
+            let bCnt = ast.F2.[o]
             let mutable i = 0
             while i < bCnt do
                 phgScanFnStackArrs ex.[bStart + i] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
                 i <- i + 1
-        | NK_LET ->
-            let vTok = ast.[o + 1]
-            let isMut = ast.[o + 2]
-            let rhsN = ast.[o + 4]
-            let varTy = ast.[o + 5]
-            if isMut = 0 && vTok >= 0 && varTy = TY_INT_ARR && rhsN >= 0 &&
-               ast.[rhsN * 8] = NK_CALL && ast.[rhsN * 8 + 4] = CK_ARR_ZERO && ast.[rhsN * 8 + 3] = 1 then
-                let nArg = ex.[ast.[rhsN * 8 + 2]]
-                let kVal =
-                    if nArg >= 0 && ast.[nArg * 8] = NK_INT then
-                        parseIntVal src tok ast.[nArg * 8 + 1]
-                    elif nArg >= 0 && ast.[nArg * 8] = NK_VAR && ast.[nArg * 8 + 4] = 1 && ast.[nArg * 8 + 6] = TY_INT then
-                        ast.[nArg * 8 + 7]
-                    else 0
+        | NodeKind.Let ->
+            let vTok = ast.F1.[o]
+            let isMut = ast.F2.[o]
+            let rhsN = ast.F4.[o]
+            let varTy = ast.F5.[o]
+            if isMut = 0 && vTok >= 0 && varTy = (int PrimType.IntArr) && rhsN >= 0 then
+                let mutable kVal = 0
+                if ast.Kind.[rhsN] = (int NodeKind.Call) && ast.F4.[rhsN] = (int CallKind.ArrZero) && ast.F3.[rhsN] = 1 then
+                    let nArg = ex.[ast.F2.[rhsN]]
+                    kVal <-
+                        if nArg >= 0 && ast.Kind.[nArg] = (int NodeKind.Int) then
+                            parseIntVal src tok ast.F1.[nArg]
+                        elif nArg >= 0 && ast.Kind.[nArg] = (int NodeKind.Var) && ast.F4.[nArg] = 1 && ast.Ty.[nArg] = (int PrimType.Int) then
+                            ast.Aux.[nArg]
+                        else 0
+                elif ast.Kind.[rhsN] = (int NodeKind.ArrLit) && (ast.Aux.[rhsN] &&& 4) = 0 then
+                    kVal <- ast.F2.[rhsN]
                 if kVal >= 1 && kVal <= 32 then
                     let vh = hashSlice src (tokStart tok vTok) (tokLen tok vTok) 7
                     if vh <> 0 && not (phgArrVarEscapes fnBody nid vh false fnEscMask fnCnt src tok ast ex sym 0) then
-                        let lno = (nid + 1) * PN_STRIDE
-                        if lno + PN_PLC < phgNodes.Length then
-                            phgNodes.[lno + PN_ESC] <- ESC_LOCAL
-                            phgNodes.[lno + PN_PLC] <- PLC_STACK
-                        let cno = (rhsN + 1) * PN_STRIDE
-                        if cno + PN_RMAX < phgNodes.Length then
-                            phgNodes.[cno + PN_ESC] <- ESC_LOCAL
-                            phgNodes.[cno + PN_PLC] <- PLC_STACK
-                            phgNodes.[cno + PN_RVALID] <- 1
-                            phgNodes.[cno + PN_RMIN] <- kVal
-                            phgNodes.[cno + PN_RMAX] <- kVal
+                        let lnid = nid + 1
+                        if lnid >= 0 && lnid < phgNodes.Ana.Plc.Length then
+                            phgNodes.Ana.Esc.[lnid] <- (int EscapeKind.Local)
+                            phgNodes.Ana.Plc.[lnid] <- (int PlacementKind.Stack)
+                        let cnid = rhsN + 1
+                        if cnid >= 0 && cnid < phgNodes.Ana.RMax.Length then
+                            phgNodes.Ana.Esc.[cnid] <- (int EscapeKind.Local)
+                            phgNodes.Ana.Plc.[cnid] <- (int PlacementKind.Stack)
+                            phgNodes.Ana.RValid.[cnid] <- 1
+                            phgNodes.Ana.RMin.[cnid] <- kVal
+                            phgNodes.Ana.RMax.[cnid] <- kVal
             phgScanFnStackArrs rhsN fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
-        | NK_IF ->
-            phgScanFnStackArrs ast.[o + 1] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
-            phgScanFnStackArrs ast.[o + 2] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
-            phgScanFnStackArrs ast.[o + 3] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
-        | NK_MATCH ->
-            phgScanFnStackArrs ast.[o + 1] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
-            let aStart = ast.[o + 2]
-            let aCnt = ast.[o + 3]
+        | NodeKind.If ->
+            phgScanFnStackArrs ast.F1.[o] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+            phgScanFnStackArrs ast.F2.[o] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+            phgScanFnStackArrs ast.F3.[o] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+        | NodeKind.Check ->
+            phgScanFnStackArrs ast.F2.[o] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+            phgScanFnStackArrs ast.F3.[o] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+            phgScanFnStackArrs ast.F4.[o] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+        | NodeKind.Match ->
+            phgScanFnStackArrs ast.F1.[o] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+            let aStart = ast.F2.[o]
+            let aCnt = ast.F3.[o]
             let mutable i = 0
             while i < aCnt do
                 let armN = ex.[aStart + i]
-                phgScanFnStackArrs ast.[armN * 8 + 3] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
+                phgScanFnStackArrs ast.F3.[armN] fnBody false fnEscMask fnCnt src tok ast ex sym phgNodes (depth + 1)
                 i <- i + 1
         | _ -> ()
 
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
-let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) : unit =
-    let astCnt = st.[ST_AST_CNT]
+let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    let _sFn = sym.Core.Fn
+    let _sDu = sym.Core.Du
+    let _sEnum = sym.Ext.Enum
+    let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
     let n = astCnt + 1
-    phgHdr.[PHG_NODE_CNT] <- n
-    phgHdr.[PHG_EDGE_CNT] <- 0
-    phgHdr.[PHG_OB_CNT] <- 0
-    phgHdr.[PHG_CT_CNT] <- 0
-    phgHdr.[PHG_HAS_CONTRACTS] <- 0
-    phgHdr.[PHG_FP] <- phg4Fnv1a64 src 0 st.[ST_SRC_LEN]
-    phgHdr.[PHG_REV_ID] <- 1
-    phgHdr.[PHG_STR_BYTES] <- st.[ST_STR_BYTES]
-    phgHdr.[PHG_ENUM_CNT] <- sym.[SYM_ENUM_CNT]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] <- n
+    sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt] <- n
+    phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] <- 0
+    phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] <- 0
+    phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)] <- 0
+    phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] <- 0
+    phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)] <- phg4Fnv1a64 src 0 st.[(stSlotIdx StateSlot.SrcLen)]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.RevId)] <- 1
+    phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- st.[(stSlotIdx StateSlot.StrBytes)]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.EnumCnt)] <- sym.Raw.[(symSlot SymRegion.EnumCnt)]
     let mutable tagDuCnt = 0
-    let duCnt = st.[ST_DU_CNT]
+    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
     let mutable tdi = 0
     while tdi < duCnt && tdi < SYM_DU_FLAGS_CAP do
-        if (sym.[SYM_DU_FLAGS_BASE + tdi] &&& DU_FLAG_TAG_ONLY) <> 0 then
+        if (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + tdi] &&& (int DuFlag.TagOnly)) <> 0 then
             tagDuCnt <- tagDuCnt + 1
         tdi <- tdi + 1
-    phgHdr.[PHG_TAG_DU_CNT] <- tagDuCnt
-    phgHdr.[PHG_STACK_DU_CNT] <- 0
+    phgHdr.[(phgHdrSlot PhgHdrSlot.TagDuCnt)] <- tagDuCnt
+    phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] <- 0
+    phgHdr.[(phgHdrSlot PhgHdrSlot.HasClosedSets)] <- if sym.Raw.[(symSlot SymRegion.CsConstrCnt)] > 0 || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > 0 then 1 else 0
     let enumEnvB : int array = Array.zeroCreate 2
 
     // Dense 64-bit word-packed reachability bitset (padded to multiple of 4 words = 256 bits)
@@ -667,198 +711,241 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
     phgBitsetSet reachBits 0
 
     // Root module node 0
-    phgNodes.[PN_KIND] <- 1
-    phgNodes.[PN_PARENT] <- -1
-    phgNodes.[PN_SCOPE] <- 0
-    phgNodes.[PN_REFTGT] <- -1
-    phgNodes.[PN_TYPE] <- TY_UNIT
-    phgNodes.[PN_ESC] <- ESC_LOCAL
-    phgNodes.[PN_PLC] <- PLC_STACK
-    phgNodes.[PN_REACH] <- 1
-    phgNodes.[PN_RVALID] <- 0
-    phgNodes.[PN_RMIN] <- 0
-    phgNodes.[PN_RMAX] <- 0
-    phgNodes.[PN_SELW] <- 64
+    if phgNodes.Core.Kind.Length > 0 && phgNodes.Ana.Esc.Length > 0 then
+        phgNodes.Core.Kind.[0] <- 1
+        phgNodes.Core.Parent.[0] <- -1
+        phgNodes.Core.Scope.[0] <- 0
+        phgNodes.Core.RefTgt.[0] <- -1
+        phgNodes.Core.Type.[0] <- (int PrimType.Unit)
+        phgNodes.Ana.Esc.[0] <- (int EscapeKind.Local)
+        phgNodes.Ana.Plc.[0] <- (int PlacementKind.Stack)
+        phgNodes.Ana.Reach.[0] <- 1
+        phgNodes.Ana.RValid.[0] <- 0
+        phgNodes.Ana.RMin.[0] <- 0
+        phgNodes.Ana.RMax.[0] <- 0
+        phgNodes.Core.Selw.[0] <- 64
 
     // Populate per-AST-node SoA attributes, structural edges, call edges & baseline obligations
     let mutable aid = 0
     while aid < astCnt do
         invariant (aid >= 0)
         let nid = aid + 1
-        let no = nid * PN_STRIDE
-        let ao = aid * 8
-        let k = ast.[ao]
-        let ty = ast.[ao + 6]
-        phgNodes.[no + PN_KIND] <- k &&& 255
-        phgNodes.[no + PN_PARENT] <- 0
-        phgNodes.[no + PN_SCOPE] <- 0
-        phgNodes.[no + PN_REFTGT] <- -1
-        phgNodes.[no + PN_TYPE] <- ty
-        phgNodes.[no + PN_ESC] <- ESC_LOCAL
-        phgNodes.[no + PN_PLC] <- phgPlacementForType sym ty
-        phgNodes.[no + PN_REACH] <- 1
-        phgBitsetSet reachBits nid
-        phgNodes.[no + PN_RVALID] <- 0
-        let isContractNode =
-            match k with
-            | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_CHECK | NK_INVARIANT | NK_DECREASES | NK_DECL_PROVE | NK_DECL_REQUIRE | NK_PROVE_LET | NK_FORALL | NK_ENUM_CAST -> true
-            | _ -> false
-        if isContractNode then
-            phgHdr.[PHG_HAS_CONTRACTS] <- 1
-        phgNodes.[no + PN_RMIN] <- 0
-        phgNodes.[no + PN_RMAX] <- 0
-        phgNodes.[no + PN_SELW] <- 64
+        let ao = aid
+        let k = ast.Kind.[ao]
+        let ty =
+            if k = (int NodeKind.DeclRec) || k = (int NodeKind.DeclDu) || k = (int NodeKind.DeclAbbrev) || k = (int NodeKind.SigElem) then
+                (int PrimType.Unknown)
+            else ast.Ty.[ao]
+        if nid < phgNodes.Core.Kind.Length && nid < phgNodes.Ana.Esc.Length then
+            phgNodes.Core.Kind.[nid] <- k &&& 255
+            phgNodes.Core.Parent.[nid] <- 0
+            phgNodes.Core.Scope.[nid] <- 0
+            phgNodes.Core.RefTgt.[nid] <- -1
+            phgNodes.Core.Type.[nid] <- ty
+            phgNodes.Ana.Esc.[nid] <- (int EscapeKind.Local)
+            phgNodes.Ana.Plc.[nid] <- phgPlacementForType sym ty
+            phgNodes.Ana.Reach.[nid] <- 1
+            phgBitsetSet reachBits nid
+            phgNodes.Ana.RValid.[nid] <- 0
+            let isContractNode =
+                match toNodeKind (k) with
+                | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Check | NodeKind.Invariant | NodeKind.Decreases | NodeKind.DeclProve | NodeKind.DeclRequire | NodeKind.ProveLet | NodeKind.Forall | NodeKind.EnumCast | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup -> true
+                | _ -> false
+            if isContractNode then
+                phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] <- 1
+            phgNodes.Ana.RMin.[nid] <- 0
+            phgNodes.Ana.RMax.[nid] <- 0
+            phgNodes.Core.Selw.[nid] <- 64
 
-        // Constant integer point range, Enum & Tag-Only DU static width stamping
-        if k = NK_INT then
-            let v = parseIntVal src tok ast.[ao + 1]
-            phgNodes.[no + PN_RVALID] <- 1
-            phgNodes.[no + PN_RMIN] <- v
-            phgNodes.[no + PN_RMAX] <- v
-            if v >= 0 && v <= 255 then phgNodes.[no + PN_SELW] <- 8
-            elif v >= 0 && v <= 65535 then phgNodes.[no + PN_SELW] <- 16
-            elif v >= -2147483648 && v <= 2147483647 then phgNodes.[no + PN_SELW] <- 32
-        elif k = NK_BOOL then
-            phgNodes.[no + PN_RVALID] <- 1
-            phgNodes.[no + PN_RMIN] <- 0
-            phgNodes.[no + PN_RMAX] <- 1
-            phgNodes.[no + PN_SELW] <- 1
-        elif k = NK_DECL_ENUM then
-            let ei = ast.[ao + 4]
-            if ei >= 0 && ei < sym.[SYM_ENUM_CNT] && ei < SYM_ENUM_CAP then
-                let eo = SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE
-                let meta = sym.[eo + 6]
-                let cb = enumMetaCarrierBits meta
-                let isU = if enumMetaIsUnsigned meta then 256 else 0
-                let eb = enumMetaExactBits meta
-                phgNodes.[no + PN_TYPE] <- TY_ENUM_BASE + ei
-                phgNodes.[no + PN_RVALID] <- 1
-                phgNodes.[no + PN_RMIN] <- sym.[eo + 4]
-                phgNodes.[no + PN_RMAX] <- sym.[eo + 5]
-                phgNodes.[no + PN_SELW] <- cb ||| isU
-                if eb >= 0 && eb <= 64 then phgSetExactBits phgNodes nid eb
-                phgNodes.[no + PN_ESC] <- ESC_LOCAL
-                phgNodes.[no + PN_PLC] <- PLC_STACK
-        elif k = NK_DECL_DU then
-            let di = ast.[ao + 4]
-            if di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.[SYM_DU_FLAGS_BASE + di] &&& DU_FLAG_TAG_ONLY) <> 0 then
-                let cCnt = sym.[SYM_DU_BASE + di * 6 + 3]
+            // Constant integer point range, Enum & Tag-Only DU static width stamping
+            if k = (int NodeKind.Int) then
+                let v = parseIntVal src tok ast.F1.[ao]
+                phgNodes.Ana.RValid.[nid] <- 1
+                phgNodes.Ana.RMin.[nid] <- v
+                phgNodes.Ana.RMax.[nid] <- v
+                if v >= 0 && v <= 255 then phgNodes.Core.Selw.[nid] <- 8
+                elif v >= 0 && v <= 65535 then phgNodes.Core.Selw.[nid] <- 16
+                elif v >= -2147483648 && v <= 2147483647 then phgNodes.Core.Selw.[nid] <- 32
+            elif k = (int NodeKind.Bool) then
+                phgNodes.Ana.RValid.[nid] <- 1
+                phgNodes.Ana.RMin.[nid] <- 0
+                phgNodes.Ana.RMax.[nid] <- 1
+                phgNodes.Core.Selw.[nid] <- 1
+            elif k = (int NodeKind.DeclEnum) then
+                let ei = ast.F4.[ao]
+                if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP then
+                    let eo = ei
+                    let meta = _sEnum.MetaWord.[eo]
+                    let cb = enumMetaCarrierBits meta
+                    let isU = if enumMetaIsUnsigned meta then 256 else 0
+                    let eb = enumMetaExactBits meta
+                    phgNodes.Core.Type.[nid] <- (int TypeRange.EnumBase) + ei
+                    phgNodes.Ana.RValid.[nid] <- 1
+                    phgNodes.Ana.RMin.[nid] <- _sEnum.MinVal.[eo]
+                    phgNodes.Ana.RMax.[nid] <- _sEnum.MaxVal.[eo]
+                    phgNodes.Core.Selw.[nid] <- cb ||| isU
+                    if eb >= 0 && eb <= 64 then phgSetExactBits phgNodes nid eb
+                    phgNodes.Ana.Esc.[nid] <- (int EscapeKind.Local)
+                    phgNodes.Ana.Plc.[nid] <- (int PlacementKind.Stack)
+            elif k = (int NodeKind.DeclDu) then
+                let di = ast.F4.[ao]
+                if di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.TagOnly)) <> 0 then
+                    let cCnt = _sDu.CaseCnt.[di]
+                    let hiV = if cCnt > 0 then cCnt - 1 else 0
+                    let eb = phgExactBitsRange 0 hiV
+                    let cb = phgNativeCarrierBits eb
+                    phgNodes.Core.Type.[nid] <- (int TypeRange.DuBase) + di
+                    phgNodes.Ana.RValid.[nid] <- 1
+                    phgNodes.Ana.RMin.[nid] <- 0
+                    phgNodes.Ana.RMax.[nid] <- hiV
+                    phgNodes.Core.Selw.[nid] <- cb ||| 256
+                    phgSetExactBits phgNodes nid eb
+                    phgNodes.Ana.Esc.[nid] <- (int EscapeKind.Local)
+                    phgNodes.Ana.Plc.[nid] <- (int PlacementKind.Stack)
+            elif isEnumTy ty then
+                let ei = ty - (int TypeRange.EnumBase)
+                if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP then
+                    let eo = ei
+                    let meta = _sEnum.MetaWord.[eo]
+                    let cb = enumMetaCarrierBits meta
+                    let isU = if enumMetaIsUnsigned meta then 256 else 0
+                    let eb = enumMetaExactBits meta
+                    phgNodes.Ana.RValid.[nid] <- 1
+                    if k = (int NodeKind.Field) && toFieldKind ast.F4.[ao] = FieldKind.EnumMember then
+                        let cv = ast.F5.[ao]
+                        phgNodes.Ana.RMin.[nid] <- cv
+                        phgNodes.Ana.RMax.[nid] <- cv
+                    else
+                        enumCarrierEnvelope sym ei enumEnvB
+                        phgNodes.Ana.RMin.[nid] <- enumEnvB.[0]
+                        phgNodes.Ana.RMax.[nid] <- enumEnvB.[1]
+                    phgNodes.Core.Selw.[nid] <- cb ||| isU
+                    if eb >= 0 && eb <= 64 then phgSetExactBits phgNodes nid eb
+                    phgNodes.Ana.Plc.[nid] <- (int PlacementKind.Stack)
+            elif isTagOnlyDuTy sym ty then
+                let di = ty - (int TypeRange.DuBase)
+                let cCnt = _sDu.CaseCnt.[di]
                 let hiV = if cCnt > 0 then cCnt - 1 else 0
                 let eb = phgExactBitsRange 0 hiV
                 let cb = phgNativeCarrierBits eb
-                phgNodes.[no + PN_TYPE] <- TY_DU_BASE + di
-                phgNodes.[no + PN_RVALID] <- 1
-                phgNodes.[no + PN_RMIN] <- 0
-                phgNodes.[no + PN_RMAX] <- hiV
-                phgNodes.[no + PN_SELW] <- cb ||| 256
+                phgNodes.Ana.RValid.[nid] <- 1
+                phgNodes.Ana.RMin.[nid] <- 0
+                phgNodes.Ana.RMax.[nid] <- hiV
+                phgNodes.Core.Selw.[nid] <- cb ||| 256
                 phgSetExactBits phgNodes nid eb
-                phgNodes.[no + PN_ESC] <- ESC_LOCAL
-                phgNodes.[no + PN_PLC] <- PLC_STACK
-        elif isEnumTy ty then
-            let ei = ty - TY_ENUM_BASE
-            if ei >= 0 && ei < sym.[SYM_ENUM_CNT] && ei < SYM_ENUM_CAP then
-                let eo = SYM_ENUM_BASE + ei * SYM_ENUM_STRIDE
-                let meta = sym.[eo + 6]
-                let cb = enumMetaCarrierBits meta
-                let isU = if enumMetaIsUnsigned meta then 256 else 0
-                let eb = enumMetaExactBits meta
-                phgNodes.[no + PN_RVALID] <- 1
-                if k = NK_FIELD && ast.[ao + 4] = 5 then
-                    let cv = ast.[ao + 5]
-                    phgNodes.[no + PN_RMIN] <- cv
-                    phgNodes.[no + PN_RMAX] <- cv
-                else
-                    enumCarrierEnvelope sym ei enumEnvB
-                    phgNodes.[no + PN_RMIN] <- enumEnvB.[0]
-                    phgNodes.[no + PN_RMAX] <- enumEnvB.[1]
-                phgNodes.[no + PN_SELW] <- cb ||| isU
-                if eb >= 0 && eb <= 64 then phgSetExactBits phgNodes nid eb
-                phgNodes.[no + PN_PLC] <- PLC_STACK
-        elif isTagOnlyDuTy sym ty then
-            let di = ty - TY_DU_BASE
-            let cCnt = sym.[SYM_DU_BASE + di * 6 + 3]
-            let hiV = if cCnt > 0 then cCnt - 1 else 0
-            let eb = phgExactBitsRange 0 hiV
-            let cb = phgNativeCarrierBits eb
-            phgNodes.[no + PN_RVALID] <- 1
-            phgNodes.[no + PN_RMIN] <- 0
-            phgNodes.[no + PN_RMAX] <- hiV
-            phgNodes.[no + PN_SELW] <- cb ||| 256
-            phgSetExactBits phgNodes nid eb
-            phgNodes.[no + PN_PLC] <- PLC_STACK
-        elif (k = NK_CALL && ast.[ao + 4] = CK_CTOR_DU) || (k = NK_VAR && ast.[ao + 4] = 5 && phgIsPayloadDuTy sym ty) then
-            phgNodes.[no + PN_ESC] <- ESC_RETURN
-            phgNodes.[no + PN_PLC] <- PLC_HEAP
+                phgNodes.Ana.Plc.[nid] <- (int PlacementKind.Stack)
+            elif (k = (int NodeKind.Call) && ast.F4.[ao] = (int CallKind.CtorDu)) || (k = (int NodeKind.Var) && toVarKind ast.F4.[ao] = VarKind.NullaryDu && phgIsPayloadDuTy sym ty) then
+                phgNodes.Ana.Esc.[nid] <- (int EscapeKind.Return)
+                phgNodes.Ana.Plc.[nid] <- (int PlacementKind.Heap)
 
         // Structural edge from root (placeholder parent refined below for declarations)
         let _ = phgAddEdge phgHdr phgEdges ((aid &&& 65535) <<< 16) 0 nid 1
 
         // Call reference edges
-        if k = NK_CALL && ast.[ao + 4] = CK_USER then
-            let fi = ast.[ao + 5]
-            if fi >= 0 && fi < st.[ST_FN_CNT] then
-                let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+        if k = (int NodeKind.Call) && ast.F4.[ao] = (int CallKind.User) then
+            let fi = ast.F5.[ao]
+            if fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                let dn = _sFn.DeclNode.[fi]
                 if dn >= 0 && dn < astCnt then
-                    phgNodes.[no + PN_REFTGT] <- dn + 1
+                    if nid < phgNodes.Core.RefTgt.Length then
+                        phgNodes.Core.RefTgt.[nid] <- dn + 1
                     let _ = phgAddEdge phgHdr phgEdges (1 ||| (1 <<< 8)) (dn + 1) nid 1
                     ()
 
         // Division / modulo obligation (`DivisorNonZero`)
-        if k = NK_BINOP && (ast.[ao + 1] = TK_SLASH || ast.[ao + 1] = TK_MOD) then
-            let rhsN = ast.[ao + 3]
-            let mutable obSt = OB_ST_PENDING
+        if k = (int NodeKind.Binop) && (ast.F1.[ao] = (int TokenKind.Slash) || ast.F1.[ao] = (int TokenKind.Mod)) then
+            let rhsN = ast.F3.[ao]
+            let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
             let mutable hi = 0
-            if rhsN >= 0 && rhsN < astCnt && ast.[rhsN * 8] = NK_INT then
-                let rv = parseIntVal src tok ast.[rhsN * 8 + 1]
+            if rhsN >= 0 && rhsN < astCnt && ast.Kind.[rhsN] = (int NodeKind.Int) then
+                let rv = parseIntVal src tok ast.F1.[rhsN]
                 lo <- rv
                 hi <- rv
-                if rv = 0 then obSt <- OB_ST_VIOLATED
-                else obSt <- OB_ST_STATIC
-            let _ = phgAddObligation phgHdr phgObs nid OB_DIV_NONZERO obSt lo hi 0
+                if rv = 0 then obSt <- (int ObligationStatus.Violated)
+                else obSt <- (int ObligationStatus.Static)
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.DivNonZero) obSt lo hi 0
             ()
 
         // Bitwise shift obligation (`BitwiseShiftBounds`: 0 <= shift < 64)
-        if k = NK_BINOP && (ast.[ao + 1] = TK_SHL || ast.[ao + 1] = TK_SHR) then
-            let rhsN = ast.[ao + 3]
-            let mutable obSt = OB_ST_PENDING
+        if k = (int NodeKind.Binop) && (ast.F1.[ao] = (int TokenKind.Shl) || ast.F1.[ao] = (int TokenKind.Shr)) then
+            let rhsN = ast.F3.[ao]
+            let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
             let mutable hi = 0
-            if rhsN >= 0 && rhsN < astCnt && ast.[rhsN * 8] = NK_INT then
-                let rv = parseIntVal src tok ast.[rhsN * 8 + 1]
+            if rhsN >= 0 && rhsN < astCnt && ast.Kind.[rhsN] = (int NodeKind.Int) then
+                let rv = parseIntVal src tok ast.F1.[rhsN]
                 lo <- rv
                 hi <- rv
-                if rv >= 0 && rv < 64 then obSt <- OB_ST_STATIC
-                else obSt <- OB_ST_VIOLATED
-            let _ = phgAddObligation phgHdr phgObs nid OB_BITWISE_BOUNDS obSt lo hi 0
+                if rv >= 0 && rv < 64 then obSt <- (int ObligationStatus.Static)
+                else obSt <- (int ObligationStatus.Violated)
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.BitwiseBounds) obSt lo hi 0
             ()
 
-        // Array indexing obligation (`ArrayIndexBounds`)
-        if k = NK_INDEX || k = NK_ASSIGN_IDX then
-            let idxN = ast.[ao + 2]
-            let mutable obSt = OB_ST_PENDING
+        // Array indexing, slicing, and contiguous cons/match bounds obligations (`ArrayIndexBounds`)
+        if k = (int NodeKind.Index) || k = (int NodeKind.AssignIdx) then
+            let idxN = ast.F2.[ao]
+            let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
             let mutable hi = 0
-            if idxN >= 0 && idxN < astCnt && ast.[idxN * 8] = NK_INT then
-                let iv = parseIntVal src tok ast.[idxN * 8 + 1]
+            if idxN >= 0 && idxN < astCnt && ast.Kind.[idxN] = (int NodeKind.Int) then
+                let iv = parseIntVal src tok ast.F1.[idxN]
                 lo <- iv
                 hi <- iv
-                if iv < 0 then obSt <- OB_ST_VIOLATED
-            let _ = phgAddObligation phgHdr phgObs nid OB_ARR_BOUNDS obSt lo hi idxN
+                if iv < 0 then obSt <- (int ObligationStatus.Violated)
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) obSt lo hi idxN
+            ()
+        elif k = (int NodeKind.Slice) then
+            let loN = ast.F2.[ao]
+            let hiN = ast.F3.[ao]
+            let mutable obSt = (int ObligationStatus.Pending)
+            let mutable lo = 1
+            let mutable hi = 0
+            if loN >= 0 && loN < astCnt && ast.Kind.[loN] = (int NodeKind.Int) then
+                let lv = parseIntVal src tok ast.F1.[loN]
+                lo <- lv
+                if lv < 0 then obSt <- (int ObligationStatus.Violated)
+            if hiN >= 0 && hiN < astCnt && ast.Kind.[hiN] = (int NodeKind.Int) then
+                let hv = parseIntVal src tok ast.F1.[hiN]
+                hi <- hv
+                if hv < 0 then obSt <- (int ObligationStatus.Violated)
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) obSt lo hi loN
+            ()
+        elif k = (int NodeKind.PatCons) && ast.F4.[ao] >= 2 then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Static) 0 (ast.F5.[ao]) 0
+            ()
+        elif k = (int NodeKind.Match) && ast.F1.[ao] >= 0 && ast.F1.[ao] < astCnt && isContiguousTy ast.Ty.[ast.F1.[ao]] then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ast.F1.[ao])
             ()
 
-        // Region lifetime marker for arena/heap allocations (records, arrays, array-creating calls)
-        if k = NK_RECORD || k = NK_ARR_LIT then
-            phgNodes.[no + PN_PLC] <- PLC_ARENA
-            let _ = phgAddObligation phgHdr phgObs nid OB_REGION_LIFETIME OB_ST_STATIC 0 0 PLC_ARENA
+        // Comprehension stepped-range non-zero step obligation (`DivisorNonZero`)
+        if k = (int NodeKind.ArrComp) && toArrCompKind ast.F2.[ao] = ArrCompKind.RangeStep then
+            let stepN = ex.[ast.F1.[ao] + 1]
+            let mutable obSt = (int ObligationStatus.Pending)
+            let mutable lo = 1
+            let mutable hi = 0
+            if stepN >= 0 && stepN < astCnt && ast.Kind.[stepN] = (int NodeKind.Int) then
+                let sv = parseIntVal src tok ast.F1.[stepN]
+                lo <- sv
+                hi <- sv
+                if sv = 0 then obSt <- (int ObligationStatus.Violated)
+                else obSt <- (int ObligationStatus.Static)
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.DivNonZero) obSt lo hi 0
+            ()
+
+        // Region lifetime marker for arena/heap allocations (records, arrays, comprehensions)
+        if k = (int NodeKind.Record) || k = (int NodeKind.ArrLit) || k = (int NodeKind.ArrComp) then
+            if nid < phgNodes.Ana.Plc.Length then
+                phgNodes.Ana.Plc.[nid] <- (int PlacementKind.Arena)
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RegionLifetime) (int ObligationStatus.Static) 0 0 (int PlacementKind.Arena)
             ()
 
         aid <- aid + 1
 
     // Mark top-level function reachability via call graph if an [<EntryPoint>] exists (soft-delete Reachable bitset only!)
     // Uses 64-bit word-packed bitset + `phgBitsetCollectSet` (`Simd.anyNonZero4` + `Bits.ctz`) — zero full-fnCnt scalar rescans!
-    let entryFn = st.[ST_ENTRY_FN]
-    let fnCnt = st.[ST_FN_CNT]
+    let entryFn = st.[(stSlotIdx StateSlot.EntryFn)]
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     if entryFn >= 0 && fnCnt > 0 && entryFn < fnCnt then
         let fnWords = phgBitsetWords fnCnt
         let fnReachBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
@@ -878,16 +965,16 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
             let mutable ai = 0
             while ai < activeCnt do
                 let fi = activeFns.[ai]
-                let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                let dn = _sFn.DeclNode.[fi]
                 if dn >= 0 && dn < astCnt then
-                    let bodyN = ast.[dn * 8 + 5]
-                    let nextDn = if fi + 1 < fnCnt then sym.[SYM_FN_BASE + (fi + 1) * 8 + 2] else astCnt
+                    let bodyN = ast.F5.[dn]
+                    let nextDn = if fi + 1 < fnCnt then _sFn.DeclNode.[fi + 1] else astCnt
                     let hiBound = if nextDn > dn && nextDn <= astCnt then nextDn else astCnt
                     let mutable k2 = if bodyN >= 0 && bodyN < dn then bodyN else dn
                     while k2 < hiBound do
-                        let ko = k2 * 8
-                        if ast.[ko] = NK_CALL && ast.[ko + 4] = CK_USER then
-                            let callee = ast.[ko + 5]
+                        let ko = k2
+                        if ast.Kind.[ko] = (int NodeKind.Call) && ast.F4.[ko] = (int CallKind.User) then
+                            let callee = ast.F5.[ko]
                             if callee >= 0 && callee < fnCnt then
                                 if phgBitsetTest fnReachBits callee = 0 then
                                     phgBitsetSet fnReachBits callee
@@ -903,40 +990,40 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
         while fi < fnCnt do
             invariant (fi >= 0)
             if phgBitsetTest fnReachBits fi = 0 then
-                let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
-                if dn >= 0 && dn < astCnt then
-                    phgNodes.[(dn + 1) * PN_STRIDE + PN_REACH] <- 0
+                let dn = _sFn.DeclNode.[fi]
+                if dn >= 0 && dn < astCnt && dn + 1 < phgNodes.Ana.Reach.Length then
+                    phgNodes.Ana.Reach.[dn + 1] <- 0
                     phgBitsetClear reachBits (dn + 1)
             fi <- fi + 1
 
     // Payload-DU escape & placement pass (`ESC_LOCAL` -> `PLC_STACK`, `ESC_RETURN` -> `PLC_HEAP`)
-    let fnCntAll = st.[ST_FN_CNT]
+    let fnCntAll = st.[(stSlotIdx StateSlot.FnCnt)]
     if duCnt > 0 && fnCntAll > 0 then
         let ctorIds : int array = Array.zeroCreate 16
         let ctorCnt : int array = Array.zeroCreate 1
         let mutable fni = 0
         while fni < fnCntAll do
-            let fo = SYM_FN_BASE + fni * 8
-            let flags = sym.[fo + 6]
-            let dn = sym.[fo + 2]
-            if (flags &&& FN_FLAG_EXTERN) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 && dn >= 0 && dn < astCnt then
+            let fo = fni
+            let flags = _sFn.Flags.[fo]
+            let dn = _sFn.DeclNode.[fo]
+            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) && dn >= 0 && dn < astCnt then
                 let isLam = (flags >>> 3) &&& 1
-                let bN = if isLam <> 0 then ast.[dn * 8 + 3] else ast.[dn * 8 + 5]
+                let bN = if isLam <> 0 then ast.F3.[dn] else ast.F5.[dn]
                 if bN >= 0 then
                     phgScanFnStackDus bN bN src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt 0
             fni <- fni + 1
         // Reject escaping [<Struct>] payload DUs (box-free stack guarantee; tag-only [<Struct>] DUs are scalar i64 and never escape by-ref)
         let mutable si = 0
         while si < astCnt do
-            let so = si * 8
-            let sk = ast.[so]
-            let sty = ast.[so + 6]
+            let so = si
+            let sk = ast.Kind.[so]
+            let sty = ast.Ty.[so]
             if isStructDuTy sym sty && not (isTagOnlyDuTy sym sty) &&
-               ((sk = NK_CALL && ast.[so + 4] = CK_CTOR_DU) || (sk = NK_VAR && ast.[so + 4] = 5)) then
-                let sno = (si + 1) * PN_STRIDE
-                if sno + PN_PLC < phgNodes.Length && phgNodes.[sno + PN_PLC] <> PLC_STACK then
+               ((sk = (int NodeKind.Call) && ast.F4.[so] = (int CallKind.CtorDu)) || (sk = (int NodeKind.Var) && toVarKind ast.F4.[so] = VarKind.NullaryDu)) then
+                let snid = si + 1
+                if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> (int PlacementKind.Stack) then
                     let stok = tcAstTok ast si 0
-                    reportOblDiagAt "CCS8023 [StructDuEscape]: [<Struct>] payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) DIAG_STRUCT_ESCAPE sym st
+                    reportOblDiagAt "CCS8023 [StructDuEscape]: [<Struct>] payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
             si <- si + 1
 
     // Local non-escaping scratch array stack-promotion pass (`ESC_LOCAL` -> `PLC_STACK`, 1 <= K <= 32, non-loop)
@@ -944,19 +1031,19 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
         let fnEscMask : int array = Array.zeroCreate fnCntAll
         let mutable fni0 = 0
         while fni0 < fnCntAll do
-            let fo = SYM_FN_BASE + fni0 * 8
-            let flags = sym.[fo + 6]
-            let dn = sym.[fo + 2]
-            let pStart = sym.[fo + 3]
-            let pCnt = sym.[fo + 4]
-            if (flags &&& FN_FLAG_EXTERN) <> 0 || (flags &&& FN_FLAG_GENERIC_TMPL) <> 0 || ((flags >>> 3) &&& 1) <> 0 || dn < 0 || dn >= astCnt || pCnt > 60 then
+            let fo = fni0
+            let flags = _sFn.Flags.[fo]
+            let dn = _sFn.DeclNode.[fo]
+            let pStart = _sFn.ParamStart.[fo]
+            let pCnt = _sFn.ParamCnt.[fo]
+            if hasFnFlag flags FnFlag.Extern || hasFnFlag flags FnFlag.GenericTmpl || hasFnFlag flags FnFlag.Lambda || hasFnFlag flags FnFlag.LocalErased || dn < 0 || dn >= astCnt || pCnt > 60 then
                 fnEscMask.[fni0] <- -1
             else
                 let mutable m = 0
                 let mutable pi = 0
                 while pi < pCnt do
                     let pn = ex.[pStart + pi]
-                    if pn < 0 || ast.[pn * 8 + 6] <> TY_INT_ARR then
+                    if pn < 0 || ast.Ty.[pn] <> (int PrimType.IntArr) then
                         m <- m ||| (1 <<< pi)
                     pi <- pi + 1
                 fnEscMask.[fni0] <- m
@@ -969,13 +1056,13 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
             changed <- false
             let mutable fni1 = 0
             while fni1 < fnCntAll do
-                let fo = SYM_FN_BASE + fni1 * 8
-                let flags = sym.[fo + 6]
-                let dn = sym.[fo + 2]
-                let pStart = sym.[fo + 3]
-                let pCnt = sym.[fo + 4]
-                if fnEscMask.[fni1] <> -1 && (flags &&& FN_FLAG_EXTERN) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && dn < astCnt && pCnt > 0 && pCnt <= 60 then
-                    let bN = ast.[dn * 8 + 5]
+                let fo = fni1
+                let flags = _sFn.Flags.[fo]
+                let dn = _sFn.DeclNode.[fo]
+                let pStart = _sFn.ParamStart.[fo]
+                let pCnt = _sFn.ParamCnt.[fo]
+                if fnEscMask.[fni1] <> -1 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 && dn < astCnt && pCnt > 0 && pCnt <= 60 then
+                    let bN = ast.F5.[dn]
                     if bN >= 0 then
                         let oldM = fnEscMask.[fni1]
                         let mutable anyArrParam = false
@@ -984,7 +1071,7 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
                         while pi < pCnt do
                             if ((oldM >>> pi) &&& 1) = 0 then
                                 let pn = ex.[pStart + pi]
-                                let pnt = ast.[pn * 8 + 1]
+                                let pnt = ast.F1.[pn]
                                 if pnt < 0 then
                                     pHashes.[pi] <- 0
                                     initM <- initM ||| (1 <<< pi)
@@ -1012,15 +1099,15 @@ let buildPhgFromAst (src: int array) (tok: int array) (ast: int array) (ex: int 
                 fniF <- fniF + 1
         let mutable fni2 = 0
         while fni2 < fnCntAll do
-            let fo = SYM_FN_BASE + fni2 * 8
-            let flags = sym.[fo + 6]
-            let dn = sym.[fo + 2]
-            if (flags &&& FN_FLAG_EXTERN) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 && ((flags >>> 3) &&& 1) = 0 && dn >= 0 && dn < astCnt then
-                let bN = ast.[dn * 8 + 5]
+            let fo = fni2
+            let flags = _sFn.Flags.[fo]
+            let dn = _sFn.DeclNode.[fo]
+            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 && dn < astCnt then
+                let bN = ast.F5.[dn]
                 if bN >= 0 then
                     phgScanFnStackArrs bN bN false fnEscMask fnCntAll src tok ast ex sym phgNodes 0
             fni2 <- fni2 + 1
 
     // Vectorized reachability count via `phgBitsetPopcount` (`Simd.anyNonZero4` + `Bits.popcount`)
-    phgHdr.[PHG_REACH_CNT] <- phgBitsetPopcount reachBits reachWords
+    phgHdr.[(phgHdrSlot PhgHdrSlot.ReachCnt)] <- phgBitsetPopcount reachBits reachWords
     phgRecountObligations phgHdr phgObs

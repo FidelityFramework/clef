@@ -49,7 +49,7 @@ $folderCovered = @{}
 
 foreach ($root in $clefRoots) {
     if (-not (Test-Path $root)) { continue }
-    Get-ChildItem -Path $root -Recurse -Filter '*.clef' | Sort-Object FullName | ForEach-Object {
+    Get-ChildItem -Path $root -Recurse -File -Filter '*.clef' | Sort-Object FullName | ForEach-Object {
         $file = $_.FullName
         $lines = Get-Content -Path $file
         for ($i = 0; $i -lt $lines.Count; $i++) {

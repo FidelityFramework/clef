@@ -1,0 +1,41 @@
+module BAV_07_ComprehensionsAndAmbientBounds
+
+let helperDouble (x: int) : int = x * 2
+
+let makeOffset (k: int) : array<int> =
+    [ for i in 0 .. 2 -> i + k ]
+
+let filterEvens (n: int) : array<int> =
+    require (n >= 0 && n <= 16)
+    ensure fun res -> res.Length >= 0 && res.Length <= n
+    let res = [ for i in 0 .. n - 1 do if i % 2 = 0 then yield i ]
+    res
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let r1 = [ 1 .. 5 ]
+    let r2 = [ 0 .. 2 .. 8 ]
+    let r3 = [ 5 .. -1 .. 0 ]
+
+    let xs = [ 10; 20; 30 ]
+    let doubled = [ for x in xs -> helperDouble x ]
+    let v = View.ofArray xs
+    let fromView = [ for x in v -> x + 1 ]
+    let indexed = [ for i in 0 .. xs.Length - 1 -> xs.[i] + 1 ]
+    let ifBody = [ for i in 0 .. 3 -> if i % 2 = 0 then 1 else 0 ]
+    let evens = filterEvens 6
+    let condYield = [ if true then yield 42 ]
+    let letYield = [ for x in xs do let y = x * 2; yield y ]
+    let yieldBang = [ yield 1; yield! xs; yield 9 ]
+    let captured = makeOffset 100
+
+    let mutComp = mutable [ for i in 0 .. 3 -> i ]
+    mutComp.[2] <- 88
+
+    let arena = Arena.create 16
+    let explicitArena = Arena.array &arena [ for i in 0 .. 3 -> i * 3 ]
+
+    Console.writeln $"r1={r1.Length}:{r1.[4]} r2={r2.Length}:{r2.[4]} r3={r3.Length}:{r3.[5]}"
+    Console.writeln $"d={doubled.[1]} fv={fromView.[2]} idx={indexed.[0]} ifb={ifBody.[0]},{ifBody.[1]} ev={evens.Length}"
+    Console.writeln $"cy={condYield.[0]} ly={letYield.[2]} yb={yieldBang.Length}:{yieldBang.[4]} cap={captured.[2]} mc={mutComp.[2]} ea={explicitArena.[3]}"
+    0

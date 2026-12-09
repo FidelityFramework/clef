@@ -1,0 +1,6 @@
+module BAV_04e_Neg_NegativeSlice
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let xs = [ 1; 2; 3 ]
+    let bad = xs.[-1..1]
+    View.length bad

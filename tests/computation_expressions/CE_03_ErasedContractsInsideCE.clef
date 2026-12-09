@@ -10,16 +10,17 @@ module ResultCe =
 
 let sumPrefix (arr: int array) (n: int) : Result<int, int> =
     ResultCe {
-        check (n >= 0 && n <= arr.Length) else Error (-1)
-        let mutable acc = 0
-        let mutable i = 0
-        while i < n do
-            invariant (0 <= i && i <= n && n <= arr.Length)
-            decreases (n - i)
-            prove (0 <= i && i < arr.Length)
-            acc <- acc + arr.[i]
-            i <- i + 1
-        return acc
+        check (n >= 0 && n <= arr.Length) then
+            let mutable acc = 0
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n && n <= arr.Length)
+                decreases (n - i)
+                prove (0 <= i && i < arr.Length)
+                acc <- acc + arr.[i]
+                i <- i + 1
+            return acc
+        else Error (-1)
     }
 
 [<EntryPoint>]

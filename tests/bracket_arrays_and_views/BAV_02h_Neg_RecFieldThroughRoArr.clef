@@ -1,0 +1,11 @@
+module BAV_02h_Neg_RecFieldThroughRoArr
+type Cell = { mutable Val: int }
+
+let bump (c: Cell) : unit =
+    c.Val <- c.Val + 1
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let cells = [ { Val = 1 }; { Val = 2 } ]
+    bump cells.[0]
+    0

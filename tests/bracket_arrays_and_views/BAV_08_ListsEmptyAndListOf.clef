@@ -1,0 +1,52 @@
+module BAV_08_ListsEmptyAndListOf
+
+// User-defined DU with Empty constructor must coexist cleanly (CBN_02 compatibility)
+type Boxed =
+    | Empty
+    | Hold of int
+
+let rec sumList (xs: list<int>) : int =
+    decreases xs
+    match xs with
+    | Empty -> 0
+    | h :: t -> h + sumList t
+
+let lenList<'T> (xs: list<'T>) : int = List.length xs
+
+let chooseList (flag: bool) : list<string> =
+    if flag then Empty else "clef" :: Empty
+
+let fmtNum (x: int) : string =
+    if x = 1 then "one" elif x = 2 then "two" else "other"
+
+let applyToList (f: list<int> -> int) (xs: list<int>) : int = f xs
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let e : list<int> = Empty
+    let xs = 1 :: 2 :: 3 :: Empty
+    let words = "let" :: "x" :: Empty
+    let fromArr = List.of [ 10; 20; 30 ]
+    let mapped = List.map (fun x -> x + 1) fromArr
+    let strMapped = List.map (fun x -> fmtNum x) xs
+    let emptyMapped = List.map (fun (s: string) -> s.Length) Empty
+
+    let s1 = sumList xs
+    let s2 = sumList mapped
+    let isE1 = (e = Empty)
+    let isE2 = (Empty = e)
+    let isNE = (xs <> Empty)
+    let chosen = chooseList false
+    let le = lenList Empty
+
+    let biHead = applyToList (fun l -> match l with | h :: _ -> h | _ -> 0) xs
+
+    let b : Boxed = Empty
+    let bv =
+        match b with
+        | Empty -> 7
+        | Hold n -> n
+
+    Console.writeln $"s1={s1} s2={s2} len={List.length words} le={le} em={List.length emptyMapped} sm={List.length strMapped}"
+    Console.writeln $"eq={isE1},{isE2},{isNE} ch={List.length chosen} box={bv} bi={biHead}"
+    0

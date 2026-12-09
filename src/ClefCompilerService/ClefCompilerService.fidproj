@@ -16,6 +16,7 @@ Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 [build]
 output_kind = "library"
 sources = [
+    "ClosedSetEngine.clef",
     "CeElaborator.clef",
     "TypeChecker.clef",
     "PhgBuilder.clef",
