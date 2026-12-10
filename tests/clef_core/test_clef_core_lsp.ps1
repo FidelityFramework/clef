@@ -264,12 +264,23 @@ try {
         '        ensure (res >= 0)',
         '        res',
         '',
+        '    /// Only documents the divisor.',
+        '    /// @param divisor: Non-zero divisor.',
+        '    let partialDocDiv (num: int) (divisor: int) : int =',
+        '        require (divisor <> 0)',
+        '        num / divisor',
+        '',
+        '    /// Summary only, no param tags.',
+        '    let untaggedAdd (x: int) (y: int) : int = x + y',
+        '',
         'let runDocTest () : int =',
         '    let xs = Array.zeroCreate 4',
         '    let sub = Array.slice 1 2 xs',
         '    let c = DocMod.boundedCombine 10 20',
+        '    let d = DocMod.partialDocDiv 10 2',
+        '    let u = DocMod.untaggedAdd 3 4',
         '    let _ = DocMod.',
-        '    sub.Length + c'
+        '    sub.Length + c + d + u'
     )
     $docText = ($docLines -join "`n") + "`n"
     $docFile = Join-Path $env:TEMP 'clef_core_lsp_doctags.clef'
@@ -284,11 +295,17 @@ try {
     }
     $null = Wait-Diagnostics $docUri
 
+    $sliceLine = [Array]::FindIndex($docLines, [Predicate[string]]{ param($l) $l.Contains('Array.slice 1 2 xs') })
+    $bcLine    = [Array]::FindIndex($docLines, [Predicate[string]]{ param($l) $l.Contains('DocMod.boundedCombine 10 20') })
+    $partLine  = [Array]::FindIndex($docLines, [Predicate[string]]{ param($l) $l.Contains('DocMod.partialDocDiv 10 2') })
+    $untagLine = [Array]::FindIndex($docLines, [Predicate[string]]{ param($l) $l.Contains('DocMod.untaggedAdd 3 4') })
+    $dotLine   = [Array]::FindIndex($docLines, [Predicate[string]]{ param($l) $l.Contains('let _ = DocMod.') })
+
     # 1. Hover on Clef.Core Array.slice (indented @param start: + @example: + contracts)
-    $sliceCol = $docLines[28].IndexOf('slice') + 1
+    $sliceCol = $docLines[$sliceLine].IndexOf('slice') + 1
     $sliceHover = Request-Lsp ($nextId++) 'textDocument/hover' @{
         textDocument = @{ uri = $docUri }
-        position = @{ line = 28; character = $sliceCol }
+        position = @{ line = $sliceLine; character = $sliceCol }
     }
     $scd = $sliceHover.result.clefDoc
     if ($null -ne $scd -and $scd.params.Count -eq 3 -and $scd.params[0].name -eq 'start' -and $scd.params[0].isBlock -eq $true -and
@@ -302,10 +319,10 @@ try {
     }
 
     # 2. Hover on user function DocMod.boundedCombine (indented blocks, nested lists, internal blank line, targeted @safety bounds:, contracts)
-    $bcCol = $docLines[29].IndexOf('boundedCombine') + 2
+    $bcCol = $docLines[$bcLine].IndexOf('boundedCombine') + 2
     $bcHover = Request-Lsp ($nextId++) 'textDocument/hover' @{
         textDocument = @{ uri = $docUri }
-        position = @{ line = 29; character = $bcCol }
+        position = @{ line = $bcLine; character = $bcCol }
     }
     $bcd = $bcHover.result.clefDoc
     $expectedParamA = "First non-negative input.`n- Must satisfy ``a >= 0``.`n  - Nested sub-item.`n`nSecond paragraph in block."
@@ -324,18 +341,37 @@ try {
         $failed++
     }
 
+    # 2b. Only @param-tagged parameters are forwarded in clefDoc.params (partialDocDiv -> 1 param; untaggedAdd -> 0 params)
+    $partHover = Request-Lsp ($nextId++) 'textDocument/hover' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = $partLine; character = ($docLines[$partLine].IndexOf('partialDocDiv') + 2) }
+    }
+    $untagHover = Request-Lsp ($nextId++) 'textDocument/hover' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = $untagLine; character = ($docLines[$untagLine].IndexOf('untaggedAdd') + 2) }
+    }
+    $pcd = $partHover.result.clefDoc
+    $ucd = $untagHover.result.clefDoc
+    if ($null -ne $pcd -and $pcd.params.Count -eq 1 -and $pcd.params[0].name -eq 'divisor' -and $pcd.params[0].type -eq 'int' -and
+        $null -ne $ucd -and $ucd.params.Count -eq 0) {
+        Write-Host "PASS clefDoc.params forwards ONLY @param-tagged parameters (partial=1, untagged=0)"
+    } else {
+        Write-Host "FAIL tagged-only params check: partial=$($pcd | ConvertTo-Json -Depth 6 -Compress) untagged=$($ucd | ConvertTo-Json -Depth 6 -Compress)" -ForegroundColor Red
+        $failed++
+    }
+
     # 3. SignatureHelp on Array.slice 1 2 xs across arg positions 0, 1, 2
     $sh0 = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
         textDocument = @{ uri = $docUri }
-        position = @{ line = 28; character = ($docLines[28].IndexOf(' 1 ') + 2) }
+        position = @{ line = $sliceLine; character = ($docLines[$sliceLine].IndexOf(' 1 ') + 2) }
     }
     $sh1 = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
         textDocument = @{ uri = $docUri }
-        position = @{ line = 28; character = ($docLines[28].IndexOf(' 2 ') + 2) }
+        position = @{ line = $sliceLine; character = ($docLines[$sliceLine].IndexOf(' 2 ') + 2) }
     }
     $sh2 = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
         textDocument = @{ uri = $docUri }
-        position = @{ line = 28; character = ($docLines[28].IndexOf(' xs') + 2) }
+        position = @{ line = $sliceLine; character = ($docLines[$sliceLine].IndexOf(' xs') + 2) }
     }
     if ($null -ne $sh0.result -and $sh0.result.activeParameter -eq 0 -and
         $null -ne $sh1.result -and $sh1.result.activeParameter -eq 1 -and
@@ -349,31 +385,41 @@ try {
         $failed++
     }
 
-    # 4. SignatureHelp on user function DocMod.boundedCombine 10 20 (arg 1)
+    # 4. SignatureHelp on user function DocMod.boundedCombine 10 20 (arg 1) and partialDocDiv 10 2
     $shUser = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
         textDocument = @{ uri = $docUri }
-        position = @{ line = 29; character = ($docLines[29].IndexOf(' 20') + 2) }
+        position = @{ line = $bcLine; character = ($docLines[$bcLine].IndexOf(' 20') + 2) }
+    }
+    $shPart = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = $partLine; character = ($docLines[$partLine].IndexOf(' 2') + 2) }
     }
     if ($null -ne $shUser.result -and $shUser.result.activeParameter -eq 1 -and
         $shUser.result.signatures[0].parameters.Count -eq 2 -and
         $shUser.result.signatures[0].parameters[0].documentation.value -eq $expectedParamA -and
         $shUser.result.signatures[0].parameters[1].documentation.value -eq 'Second inline input.' -and
-        $null -ne $shUser.result.signatures[0].clefDoc) {
-        Write-Host "PASS user fn signatureHelp (activeParameter=1 + indented block param doc + clefDoc)"
+        $null -ne $shUser.result.signatures[0].clefDoc -and
+        $null -ne $shPart.result -and $shPart.result.signatures[0].parameters.Count -eq 2 -and
+        $null -eq $shPart.result.signatures[0].parameters[0].documentation -and
+        $shPart.result.signatures[0].parameters[1].documentation.value -eq 'Non-zero divisor.' -and
+        $shPart.result.signatures[0].clefDoc.params.Count -eq 1) {
+        Write-Host "PASS user fn signatureHelp (activeParameter=1 + indented block + partial param docs only on tagged params)"
     } else {
-        Write-Host "FAIL user fn signatureHelp: $($shUser.result | ConvertTo-Json -Depth 6 -Compress)" -ForegroundColor Red
+        Write-Host "FAIL user fn signatureHelp: user=$($shUser.result | ConvertTo-Json -Depth 6 -Compress) partial=$($shPart.result | ConvertTo-Json -Depth 6 -Compress)" -ForegroundColor Red
         $failed++
     }
 
     # 5. User module dot-completion (`DocMod.`) carries structured data.clefDoc
     $modComp = Request-Lsp ($nextId++) 'textDocument/completion' @{
         textDocument = @{ uri = $docUri }
-        position = @{ line = 30; character = $docLines[30].Length }
+        position = @{ line = $dotLine; character = $docLines[$dotLine].Length }
     }
     $bcItem = $modComp.result | Where-Object { $_.label -eq 'boundedCombine' } | Select-Object -First 1
+    $untagItem = $modComp.result | Where-Object { $_.label -eq 'untaggedAdd' } | Select-Object -First 1
     if ($null -ne $bcItem -and $null -ne $bcItem.documentation -and $null -ne $bcItem.data -and $null -ne $bcItem.data.clefDoc -and
-        $bcItem.data.clefDoc.params.Count -eq 2 -and $bcItem.data.clefDoc.params[0].isBlock -eq $true) {
-        Write-Host "PASS DocMod. user module completion carries structured data.clefDoc"
+        $bcItem.data.clefDoc.params.Count -eq 2 -and $bcItem.data.clefDoc.params[0].isBlock -eq $true -and
+        $null -ne $untagItem -and $untagItem.data.clefDoc.params.Count -eq 0) {
+        Write-Host "PASS DocMod. user module completion carries structured data.clefDoc (tagged-only params)"
     } else {
         Write-Host "FAIL DocMod. completion: $($modComp.result | ConvertTo-Json -Depth 6 -Compress)" -ForegroundColor Red
         $failed++

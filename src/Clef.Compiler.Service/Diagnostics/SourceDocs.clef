@@ -1299,18 +1299,19 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
                 matchTi <- ti
                 usedTag.[ti] <- 1
             ti <- ti + 1
-        if parEm > 0 then fdEmitByte resp rpos 44
-        fdEmitStr resp rpos "{\"name\":\""
-        bufEmitJsonEscSlice resp rpos sigBuf pNameOff.[spi] pNameLen.[spi]
-        fdEmitStr resp rpos "\",\"type\":\""
-        if pTyLen.[spi] > 0 then bufEmitJsonEscSlice resp rpos sigBuf pTyOff.[spi] pTyLen.[spi]
-        fdEmitStr resp rpos "\",\"doc\":\""
-        if matchTi >= 0 && tbl.BodyLen.[matchTi] > 0 then
-            bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[matchTi] tbl.BodyLen.[matchTi]
-        fdEmitStr resp rpos "\",\"isBlock\":"
-        fdEmitStr resp rpos (if matchTi >= 0 && tbl.IsBlock.[matchTi] <> 0 then "true" else "false")
-        fdEmitByte resp rpos 125
-        parEm <- parEm + 1
+        if matchTi >= 0 then
+            if parEm > 0 then fdEmitByte resp rpos 44
+            fdEmitStr resp rpos "{\"name\":\""
+            bufEmitJsonEscSlice resp rpos sigBuf pNameOff.[spi] pNameLen.[spi]
+            fdEmitStr resp rpos "\",\"type\":\""
+            if pTyLen.[spi] > 0 then bufEmitJsonEscSlice resp rpos sigBuf pTyOff.[spi] pTyLen.[spi]
+            fdEmitStr resp rpos "\",\"doc\":\""
+            if tbl.BodyLen.[matchTi] > 0 then
+                bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[matchTi] tbl.BodyLen.[matchTi]
+            fdEmitStr resp rpos "\",\"isBlock\":"
+            fdEmitStr resp rpos (if tbl.IsBlock.[matchTi] <> 0 then "true" else "false")
+            fdEmitByte resp rpos 125
+            parEm <- parEm + 1
         spi <- spi + 1
     let mutable ti2 = 0
     while ti2 < tbl.Count do
