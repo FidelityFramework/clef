@@ -2772,28 +2772,31 @@ let rec anScanLoopBody (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNo
         | _ -> ()
 
 /// Vectorized 4-wide PHG MatchDispatch & Loop-Vectorization saturation pass.
-let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
-    sym.Raw.[(symSlot SymRegion.MatchPlanCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.MatchLutCnt)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.DpSimd4)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.DpSwitch)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.DpLut)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.DpAlloca)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopScalar)] <- 0
+let runDispatchPlanAnalysisFrom (startAst: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
+    let isSuffix = startAst > 0
+    if not isSuffix then
+        sym.Raw.[(symSlot SymRegion.MatchPlanCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.MatchLutCnt)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.DpSimd4)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.DpSwitch)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.DpLut)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.DpAlloca)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopScalar)] <- 0
     let rawAstCnt = st.[(stSlotIdx StateSlot.AstCnt)]
     let phgNodeCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)]
     let astCnt0 = if phgNodeCnt > 0 && phgNodeCnt - 1 < rawAstCnt then phgNodeCnt - 1 else rawAstCnt
     let astCnt = if astCnt0 <= ast.Kind.Length then astCnt0 else ast.Kind.Length
-    if astCnt > 0 then
+    let a0 = if isSuffix && startAst < astCnt then startAst else 0
+    if astCnt > a0 then
         // Zero-copy 4-wide SIMD directly over CacheLine-aligned `ast.Kind` column!
         // Collect `PatOr` IDs during the mark scan so Pass 1 iterates ONLY over `patOrIds` (eliminates 450K-node rescan!).
-        let subOr : int array = Array.zeroCreate (astCnt + 4)
-        let patOrIds : int array = Array.zeroCreate 8192
+        let subOr : int array = Array.zeroCreate (astCnt - a0 + 4)
+        let patOrIds : int array = Array.zeroCreate (if isSuffix then 512 else 8192)
         let mutable patOrCnt = 0
         let mutable patOrOverflow = false
-        let mutable ki = 0
+        let mutable ki = a0
         let mutable mOrMark = 0
         while ki + 4 <= astCnt do
             mOrMark <- Simd.matchEq4 ast.Kind ki (int NodeKind.PatOr)
@@ -2803,8 +2806,8 @@ let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                 let aid = ki + lane
                 let l = ast.F1.[aid].Idx
                 let r = ast.F2.[aid].Idx
-                if l >= 0 && l < astCnt then subOr.[l] <- 1
-                if r >= 0 && r < astCnt then subOr.[r] <- 1
+                if l >= a0 && l < astCnt then subOr.[l - a0] <- 1
+                if r >= a0 && r < astCnt then subOr.[r - a0] <- 1
                 if patOrCnt < patOrIds.Length then
                     patOrIds.[patOrCnt] <- aid
                     patOrCnt <- patOrCnt + 1
@@ -2814,8 +2817,8 @@ let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             if (int ast.Kind.[ki]) = (int NodeKind.PatOr) then
                 let l = ast.F1.[ki].Idx
                 let r = ast.F2.[ki].Idx
-                if l >= 0 && l < astCnt then subOr.[l] <- 1
-                if r >= 0 && r < astCnt then subOr.[r] <- 1
+                if l >= a0 && l < astCnt then subOr.[l - a0] <- 1
+                if r >= a0 && r < astCnt then subOr.[r - a0] <- 1
                 if patOrCnt < patOrIds.Length then
                     patOrIds.[patOrCnt] <- ki
                     patOrCnt <- patOrCnt + 1
@@ -2831,10 +2834,11 @@ let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
         if not patOrOverflow then
             while i < patOrCnt do
                 let aid = patOrIds.[i]
-                if subOr.[aid] = 0 then
+                if aid >= a0 && subOr.[aid - a0] = 0 then
                     anClassifyPatOr aid src tok ast sym phgHdr phgNodes vals vcnt vdom
                 i <- i + 1
         else
+            i <- a0
             let mutable mOr = 0
             while i + 4 <= astCnt do
                 mOr <- Simd.matchEq4 ast.Kind i (int NodeKind.PatOr)
@@ -2842,16 +2846,16 @@ let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                     let lane = Bits.ctz mOr
                     mOr <- mOr &&& (mOr - 1)
                     let aid = i + lane
-                    if subOr.[aid] = 0 then
+                    if subOr.[aid - a0] = 0 then
                         anClassifyPatOr aid src tok ast sym phgHdr phgNodes vals vcnt vdom
                 i <- i + 4
             while i < astCnt do
-                if (int ast.Kind.[i]) = (int NodeKind.PatOr) && subOr.[i] = 0 then
+                if (int ast.Kind.[i]) = (int NodeKind.PatOr) && subOr.[i - a0] = 0 then
                     anClassifyPatOr i src tok ast sym phgHdr phgNodes vals vcnt vdom
                 i <- i + 1
 
         // Pass 2 (4-wide SIMD): classify NK_MATCH, NK_WHILE, and NK_FOR nodes
-        i <- 0
+        i <- a0
         let mutable mM = 0
         let mutable mW = 0
         let mutable mF = 0
@@ -2894,11 +2898,17 @@ let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                 anStampLoopPlan phgHdr phgNodes i lflags.[0]
             i <- i + 1
 
+let runDispatchPlanAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
+    runDispatchPlanAnalysisFrom 0 src tok ast ex sym st phgHdr phgNodes
+
 /// Core Pure-NTU AccessLattice, Neg/Frac linear/fractional analysis, NTU Width Inference, and MatchDispatch saturation across all functions.
 /// `promoteOctets = false` is used by `Clef.LSP` where codegen-only `TY_INT_ARR -> TY_OCTET_ARR` memref lowering is unused.
-let runNtuAnalysisCore (promoteOctets: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
+/// When `startFn > 0` (LSP prefix checkpoint), reuses `fnRetAccIn.[0..startFn-1]` and `fnParamWriteIn.[0..startFn-1]` and analyzes only suffix functions!
+let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnRetAccIn: int array) (fnParamWriteIn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
     let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let isSuffix = startFn > 0 && fnRetAccIn.Length >= fnCnt && fnParamWriteIn.Length >= fnCnt
+    let fn0 = if isSuffix then startFn else 0
     let accEnv = accEnvSoaCreate 256
     let accCnt : int array = Array.zeroCreate 2
     let linTbl = linTblSoaCreate 128
@@ -2911,10 +2921,17 @@ let runNtuAnalysisCore (promoteOctets: bool) (src: int array) (tok: TokenSoA) (a
     let resB : int array = Array.zeroCreate 8
 
     // Seed top-level [<ReadOnly>] constants/bindings & zero-arg ReadOnly module values
-    let fnRetAcc : int array = Array.create (if fnCnt > 0 then fnCnt else 1) (int AccessPerm.ReadWrite)
-    let fnParamWriteMask : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+    let useCallerBufs = fnRetAccIn.Length >= fnCnt && fnParamWriteIn.Length >= fnCnt && fnCnt > 0
+    let fnRetAcc : int array = if useCallerBufs then fnRetAccIn else Array.create (if fnCnt > 0 then fnCnt else 1) (int AccessPerm.ReadWrite)
+    let fnParamWriteMask : int array = if useCallerBufs then fnParamWriteIn else Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+    if useCallerBufs then
+        let mutable ziR = fn0
+        while ziR < fnCnt do
+            fnRetAcc.[ziR] <- (int AccessPerm.ReadWrite)
+            fnParamWriteMask.[ziR] <- 0
+            ziR <- ziR + 1
     let emptyAcc = accEnvSoaCreate 1
-    let mutable fi0 = 0
+    let mutable fi0 = fn0
     while fi0 < fnCnt do
         let fo0 = fi0
         let fl0 = _sFn.Flags.[fo0]
@@ -2935,19 +2952,20 @@ let runNtuAnalysisCore (promoteOctets: bool) (src: int array) (tok: TokenSoA) (a
     let fnCapW = if fnCnt > 0 then fnCnt else 1
     let curDirty : int array = Array.create fnCapW 1
     let prevChg : int array = Array.zeroCreate fnCapW
-    let edgeCaller : int array = Array.zeroCreate 65536
-    let edgeCallee : int array = Array.zeroCreate 65536
+    let edgeCapW = if isSuffix then 4096 else 65536
+    let edgeCaller : int array = Array.zeroCreate edgeCapW
+    let edgeCallee : int array = Array.zeroCreate edgeCapW
     let edgeMeta : int array = Array.zeroCreate 2
     let mutable pwChanged = true
     let mutable pwIter = 0
     while pwChanged && pwIter < 12 do
         pwChanged <- false
         pwIter <- pwIter + 1
-        let mutable ciZ = 0
+        let mutable ciZ = fn0
         while ciZ < fnCnt do
             prevChg.[ciZ] <- 0
             ciZ <- ciZ + 1
-        let mutable fiW = 0
+        let mutable fiW = fn0
         while fiW < fnCnt do
             if pwIter = 1 || edgeMeta.[1] <> 0 || curDirty.[fiW] <> 0 then
                 let foW = fiW
@@ -3008,7 +3026,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (src: int array) (tok: TokenSoA) (a
             accSet baseAccEnv baseAccCnt (ccHashSlice src (tokStart tok nt) (tokLen tok nt)) (int AccessPerm.ReadOnly)
         di <- di + 1
 
-    let mutable fi = 0
+    let mutable fi = fn0
     while fi < fnCnt do
         let fo = fi
         let flags = _sFn.Flags.[fo]
@@ -3126,17 +3144,24 @@ let runNtuAnalysisCore (promoteOctets: bool) (src: int array) (tok: TokenSoA) (a
     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         if promoteOctets then
             promoteOctetArrays src tok ast ex sym st phgNodes
-        markReachableFunctions ast ex sym st
+        if not isSuffix then
+            markReachableFunctions ast ex sym st
         checkBoundaryGrades ast ex sym st
-        runDispatchPlanAnalysis src tok ast ex sym st phgHdr phgNodes
+        runDispatchPlanAnalysisFrom (if isSuffix then startAst else 0) src tok ast ex sym st phgHdr phgNodes
 
 /// Run full Pure-NTU analysis including codegen octet-array promotion.
 let runNtuAnalysis (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
-    runNtuAnalysisCore true src tok ast ex sym st phgHdr phgNodes
+    let emptyBuf : int array = Array.zeroCreate 1
+    runNtuAnalysisCore true 0 0 emptyBuf emptyBuf src tok ast ex sym st phgHdr phgNodes
 
 /// Run LSP Pure-NTU analysis (skips codegen-only `promoteOctetArrays` pass).
 let runNtuAnalysisForLsp (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
-    runNtuAnalysisCore false src tok ast ex sym st phgHdr phgNodes
+    let emptyBuf : int array = Array.zeroCreate 1
+    runNtuAnalysisCore false 0 0 emptyBuf emptyBuf src tok ast ex sym st phgHdr phgNodes
+
+/// Run incremental LSP Pure-NTU analysis from `(startAst, startFn)` using caller-owned `fnRetAccBuf`/`fnParamWriteBuf`.
+let runNtuAnalysisForLspInc (startAst: int) (startFn: int) (fnRetAccBuf: int array) (fnParamWriteBuf: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
+    runNtuAnalysisCore false startAst startFn fnRetAccBuf fnParamWriteBuf src tok ast ex sym st phgHdr phgNodes
 
 // Localized Rocq proofs for MemoryRegions (`theories/Semantics/MemoryRegions.v`; zero runtime MLIR ops).
 // Rocq: Semantics.MemoryRegions.flash_write_rejected [DIRECT]

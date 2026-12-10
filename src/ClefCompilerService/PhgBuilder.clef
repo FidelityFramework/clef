@@ -1048,7 +1048,7 @@ let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: i
         | _ -> ()
 
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
-let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     let _sFn = sym.Core.Fn
     let _sDu = sym.Core.Du
     let _sEnum = sym.Ext.Enum
@@ -1056,10 +1056,14 @@ let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
     let n = astCnt + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.NodeCnt)] <- n
     sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt] <- n
-    phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)] <- 0
-    phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] <- 0
+    if not isSuffix then
+        phgHdr.[(phgHdrSlot PhgHdrSlot.EdgeCnt)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] <- 0
+        phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] <- 0
+    else
+        phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)] <- 0
     phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)] <- phg4Fnv1a64 src 0 st.[(stSlotIdx StateSlot.SrcLen)]
     phgHdr.[(phgHdrSlot PhgHdrSlot.RevId)] <- 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.StrBytes)] <- st.[(stSlotIdx StateSlot.StrBytes)]
@@ -1072,30 +1076,30 @@ let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
             tagDuCnt <- tagDuCnt + 1
         tdi <- tdi + 1
     phgHdr.[(phgHdrSlot PhgHdrSlot.TagDuCnt)] <- tagDuCnt
-    phgHdr.[(phgHdrSlot PhgHdrSlot.StackDuCnt)] <- 0
     phgHdr.[(phgHdrSlot PhgHdrSlot.HasClosedSets)] <- if sym.Raw.[(symSlot SymRegion.CsConstrCnt)] > 0 || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > 0 then 1 else 0
     let enumEnvB : int array = Array.zeroCreate 2
 
     // Dense 64-bit word-packed reachability bitset (padded to multiple of 4 words = 256 bits)
     // Bulk-set all `n` live bits in O(n/64) instead of 450K per-node `phgBitsetSet` calls!
-    let reachWords = phgBitsetWords n
+    let reachWords = if isSuffix then 4 else phgBitsetWords n
     let reachBits : int array = Array.zeroCreate (if reachWords > 0 then reachWords else 4)
-    let fullWords = n >>> 6
-    let mutable rwi = 0
-    while rwi < fullWords && rwi < reachBits.Length do
-        reachBits.[rwi] <- -1
-        rwi <- rwi + 1
-    let remBits = n &&& 63
-    if remBits > 0 && fullWords < reachBits.Length then
-        reachBits.[fullWords] <- (1 <<< remBits) - 1
+    if not isSuffix then
+        let fullWords = n >>> 6
+        let mutable rwi = 0
+        while rwi < fullWords && rwi < reachBits.Length do
+            reachBits.[rwi] <- -1
+            rwi <- rwi + 1
+        let remBits = n &&& 63
+        if remBits > 0 && fullWords < reachBits.Length then
+            reachBits.[fullWords] <- (1 <<< remBits) - 1
     // Track payload-DU constructor sites & scratch-array existence during the single AST pass!
-    let duCtorSites : int array = Array.zeroCreate 8192
+    let duCtorSites : int array = Array.zeroCreate (if isSuffix then 512 else 8192)
     let mutable duCtorCnt = 0
     let mutable duCtorOverflow = false
     let mutable hasAnyArrZero = false
 
     // Root module node 0
-    if phgNodes.Core.Kind.Length > 0 && phgNodes.Ana.Esc.Length > 0 then
+    if not isSuffix && phgNodes.Core.Kind.Length > 0 && phgNodes.Ana.Esc.Length > 0 then
         phgNodes.Core.Kind.[0] <- NodeKind.DeclLit
         phgNodes.Core.Parent.[0] <- { Idx = -1 }
         phgNodes.Core.Scope.[0] <- { Idx = 0 }
@@ -1110,7 +1114,7 @@ let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
         phgNodes.Core.Selw.[0] <- 64
 
     // Populate per-AST-node SoA attributes, structural edges, call edges & baseline obligations
-    let mutable aid = 0
+    let mutable aid = if isSuffix && startAst > 0 then startAst else 0
     while aid < astCnt do
         invariant (aid >= 0)
         let nid = aid + 1
@@ -1341,7 +1345,7 @@ let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
     // Uses 64-bit word-packed bitset + `phgBitsetCollectSet` (`Simd.anyNonZero4` + `Bits.ctz`) — zero full-fnCnt scalar rescans!
     let entryFn = st.[(stSlotIdx StateSlot.EntryFn)]
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    if entryFn >= 0 && fnCnt > 0 && entryFn < fnCnt then
+    if not isSuffix && entryFn >= 0 && fnCnt > 0 && entryFn < fnCnt then
         let fnWords = phgBitsetWords fnCnt
         let fnReachBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
         let fnWorkBits : int array = Array.zeroCreate (if fnWords > 0 then fnWords else 4)
@@ -1387,7 +1391,7 @@ let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
     if duCnt > 0 && fnCntAll > 0 && (duCtorCnt > 0 || duCtorOverflow) then
         let ctorIds : int array = Array.zeroCreate 16
         let ctorCnt : int array = Array.zeroCreate 1
-        let mutable fni = 0
+        let mutable fni = if isSuffix && startFn > 0 then startFn else 0
         while fni < fnCntAll do
             let fo = fni
             let flags = _sFn.Flags.[fo]
@@ -1425,7 +1429,7 @@ let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
                 si <- si + 1
 
     // Local non-escaping scratch array stack-promotion pass (`ESC_LOCAL` -> `PLC_STACK`, 1 <= K <= 32, non-loop)
-    if fnCntAll > 0 && hasAnyArrZero then
+    if not isSuffix && fnCntAll > 0 && hasAnyArrZero then
         let fnEscMask : int array = Array.zeroCreate fnCntAll
         let mutable fni0 = 0
         while fni0 < fnCntAll do
@@ -1565,5 +1569,14 @@ let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
             fni2 <- fni2 + 1
 
     // Vectorized reachability count via `phgBitsetPopcount` (`Simd.anyNonZero4` + `Bits.popcount`)
-    phgHdr.[(phgHdrSlot PhgHdrSlot.ReachCnt)] <- phgBitsetPopcount reachBits reachWords
+    phgHdr.[(phgHdrSlot PhgHdrSlot.ReachCnt)] <-
+        if isSuffix then n
+        elif reachWords >= 0 && reachWords <= reachBits.Length then phgBitsetPopcount reachBits reachWords
+        else n
     phgRecountObligations phgHdr phgObs
+
+let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    buildPhgCore false 0 0 src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+
+let buildPhgSuffix (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    buildPhgCore true startAst startFn src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts

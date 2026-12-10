@@ -3309,6 +3309,70 @@ let ccComputeFnWriteEffects (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                   fnEff.[cr] <- fnEff.[cr] ||| 4
               ei <- ei + 1
 
+/// Incremental single-function write-effect check against frozen `CLEFFNC3` cached summaries.
+/// Returns true iff `fi`'s freshly computed write-effect summary matches `prevCachedEff` (no named-field bit 2,
+/// every callee `< fi` has a valid cached summary) — by fixed-point uniqueness, all 3,124 summaries stay valid
+/// without running the full `ccComputeFnWriteEffects` scan! Fail-closed (`false`) triggers the full scan.
+let ccTryComputeSingleFnEff (fi: int) (prevCachedEff: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ccPool: CcPoolStore) : bool =
+    require (ccPool.Raw.Length >= CC_POOL_LEN)
+    if fi < 0 || fi >= CC_INC_FN_CAP || ccPool.FnEff.Length < CC_INC_FN_CAP || ccPool.FnEffFld.Length < CC_INC_FN_CAP * 4 then false
+    elif (prevCachedEff &&& 512) = 0 || (prevCachedEff &&& 2) <> 0 then false
+    else
+        let _sFn = sym.Core.Fn
+        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnLim = if fnCntRaw <= 0 then 0 elif fnCntRaw > CC_INC_FN_CAP then CC_INC_FN_CAP else fnCntRaw
+        if fi >= fnLim then false
+        else
+            let fnEff = ccPool.FnEff
+            let fnEffFld = ccPool.FnEffFld
+            let flags = _sFn.Flags.[fi]
+            let dn = _sFn.DeclNode.[fi]
+            let mutable eff0 = 512
+            let bodyN = ccFnBodyNode fi ast sym
+            if bodyN >= 0 then
+                let bk = (int ast.Kind.[bodyN])
+                if bk = (int NodeKind.Require) then eff0 <- eff0 ||| 256
+                elif bk = (int NodeKind.Ensure) then eff0 <- eff0 ||| 1280
+                elif bk = (int NodeKind.Block) then
+                    let bs = ast.F1.[bodyN].Idx
+                    let bc = ast.F2.[bodyN].Idx
+                    let mutable bi = 0
+                    let mutable clBits = 0
+                    while bi < bc && clBits <> 1280 do
+                        let sk = (int ast.Kind.[ex.[bs + bi]])
+                        if sk = (int NodeKind.Require) then clBits <- clBits ||| 256
+                        elif sk = (int NodeKind.Ensure) then clBits <- clBits ||| 1280
+                        bi <- bi + 1
+                    eff0 <- eff0 ||| clBits
+            if (flags &&& 1) <> 0 then eff0 <- eff0 ||| 4
+            fnEff.[fi] <- eff0
+            let eCaller : int array = Array.zeroCreate 512
+            let eCallee : int array = Array.zeroCreate 512
+            let eCnt : int array = Array.zeroCreate 1
+            if (eff0 &&& 4) = 0 && dn >= 0 && bodyN >= 0 && not (hasFnFlag flags FnFlag.GenericTmpl) then
+                ccScanLocalWriteEff bodyN fi src tok ast ex fnEff fnEffFld eCaller eCallee eCnt fnLim 0
+            if eCnt.[0] >= 512 || (fnEff.[fi] &&& 2) <> 0 then false
+            else
+                let mutable ok = true
+                let ec = if eCnt.[0] < 0 then 0 else eCnt.[0]
+                let mutable ei = 0
+                while ei < ec && ok do
+                    invariant (0 <= ei && ei <= ec)
+                    decreases (ec - ei)
+                    let ce = eCallee.[ei]
+                    if ce = fi then ()
+                    elif ce >= 0 && ce < fi && ce < fnLim then
+                        let ceEff = fnEff.[ce]
+                        if (ceEff &&& 512) = 0 || (ceEff &&& 2) <> 0 then
+                            ok <- false
+                        else
+                            if (ceEff &&& 4) <> 0 then fnEff.[fi] <- fnEff.[fi] ||| 4
+                            elif (ceEff &&& 1) <> 0 && (fnEff.[fi] &&& 4) = 0 then fnEff.[fi] <- fnEff.[fi] ||| 1
+                    else
+                        ok <- false
+                    ei <- ei + 1
+                ok && (fnEff.[fi] &&& 0x7FF) = (prevCachedEff &&& 0x7FF)
+
 /// O(1) sound interprocedural write-effect havoc using precomputed `ccPool.FnEff` / `ccPool.FnEffFld` (falls back to AST walk if summary not populated).
 let ccHavocCalleeByEff (fi: int) (fallbackBodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
@@ -24721,6 +24785,16 @@ let checkContractsIncremental
         ccCondReset ccPool fnCnt obTot (st.[(stSlotIdx StateSlot.EntryFn)] >= 0)
         ccCondScanEscapes ast sym st ccPool
         let mutable didComputeEff = false
+        let mutable allPrevEffCached = true
+        if ccPool.FnEff.Length >= CC_INC_FN_CAP then
+            let effInitLim = if fnCnt < CC_INC_FN_CAP then fnCnt else CC_INC_FN_CAP
+            let mutable eii = 0
+            while eii < effInitLim do
+                let efFl = _sFn.Flags.[eii]
+                if (efFl &&& 1) <> 0 then ccPool.FnEff.[eii] <- 516
+                elif hasFnFlag efFl FnFlag.GenericTmpl || hasFnFlag efFl FnFlag.Lambda || hasFnFlag efFl FnFlag.LocalErased then ccPool.FnEff.[eii] <- 512
+                else ccPool.FnEff.[eii] <- 0
+                eii <- eii + 1
         // Package-modular `rwChainDigest` (`digBox.[0]`): seeded at FNV offset basis; bare `prove (P)` declarations interleave in
         // strict topological declaration order (`mdn < dn`) so downstream packages NEVER poison upstream `.fnproof` certificates!
         let digBox : int array = Array.zeroCreate 2
@@ -24946,12 +25020,23 @@ let checkContractsIncremental
                             if (fnCacheMeta.ExpFlags.[hitSlot].N &&& 6) <> 0 || dkHit = (int NodeKind.DeclRequire) || dkHit = (int NodeKind.DeclRequireLet) || dkHit = (int NodeKind.DeclProveLet) then
                                 digBox.[0] <- (digBox.[0] ^^^ fnIface.[fi]) * 1099511628211
                             ccIncFoldCondPremsIntoIface fi fnIface ccPool
+                            if not didComputeEff && fi < CC_INC_FN_CAP && fi < ccPool.FnEff.Length then
+                                let cachedEff = (fnCacheMeta.ExpFlags.[hitSlot].N >>> 4) &&& 0x7FF
+                                if (cachedEff &&& 512) <> 0 && (cachedEff &&& 2) = 0 then
+                                    ccPool.FnEff.[fi] <- cachedEff
+                                else
+                                    allPrevEffCached <- false
                             incHits <- incHits + 1
                             didReplay <- true
                 if not didReplay then
                     if not didComputeEff then
-                        ccComputeFnWriteEffects src tok ast ex sym st ccPool
-                        didComputeEff <- true
+                        let prevEffHit =
+                            if allPrevEffCached && hitSlot >= 0 && hitSlot < CC_INC_FN_CAP && hitSlot < fnCacheMeta.ExpFlags.Length then
+                                (fnCacheMeta.ExpFlags.[hitSlot].N >>> 4) &&& 0x7FF
+                            else 0
+                        if not (allPrevEffCached && ccTryComputeSingleFnEff fi prevEffHit src tok ast ex sym st ccPool) then
+                            ccComputeFnWriteEffects src tok ast ex sym st ccPool
+                            didComputeEff <- true
                     incMisses <- incMisses + 1
                     let ctsBefore = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
                     let t4Before = st.[(stSlotIdx StateSlot.T4Flags)]
@@ -25202,7 +25287,11 @@ let checkContractsIncremental
                             fnCacheMeta.CtsStart.[dstSlot] <- nodeIndex ctsStart
                             fnCacheMeta.CtsCnt.[dstSlot] <- nodeIndex ctsCntFn
                             fnCacheMeta.T4Flags.[dstSlot] <- smallCount (st.[(stSlotIdx StateSlot.T4Flags)] &&& (~~~t4Before))
-                            fnCacheMeta.ExpFlags.[dstSlot] <- smallCount (1 ||| expFlags)
+                            let effPack =
+                                if fi < CC_INC_FN_CAP && fi < ccPool.FnEff.Length && (ccPool.FnEff.[fi] &&& 512) <> 0 && (ccPool.FnEff.[fi] &&& 2) = 0 then
+                                    (ccPool.FnEff.[fi] &&& 0x7FF) <<< 4
+                                else 0
+                            fnCacheMeta.ExpFlags.[dstSlot] <- smallCount (1 ||| expFlags ||| effPack)
             fi <- fi + 1
         while bpIdx < bpCnt do
             let mdnP = bareProves.[bpIdx]

@@ -3489,10 +3489,10 @@ let rec parseDeclList (minCol: int) (isNested: bool) (src: int array) (tok: Toke
     dStart
 
 /// Post-pass: parse deferred predicate token positions stored in `NK_TY_RFN` nodes into full AST predicate expressions.
-let resolveRefinedTypePreds (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+let resolveRefinedTypePredsFrom (startNi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     let origCnt = st.[(stSlotIdx StateSlot.AstCnt)]
     let savedPos = st.[(stSlotIdx StateSlot.Pos)]
-    let mutable ni = 0
+    let mutable ni = if startNi > 0 then startNi else 0
     while ni < origCnt do
         let o = ni
         if (int ast.Kind.[o]) = (int NodeKind.TyRfn) then
@@ -3507,9 +3507,36 @@ let resolveRefinedTypePreds (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
         ni <- ni + 1
     st.[(stSlotIdx StateSlot.Pos)] <- savedPos
 
+let resolveRefinedTypePreds (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+    resolveRefinedTypePredsFrom 0 src tok ast ex stk st
+
 let parseFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
         compactLexErrors tok ast st
     let dStart = parseDeclList 0 false src tok ast ex stk st
-    resolveRefinedTypePreds src tok ast ex stk st
+    resolveRefinedTypePredsFrom 0 src tok ast ex stk st
     st.[(stSlotIdx StateSlot.DeclStart)] <- dStart
+
+/// Incremental file-suffix parse for LSP prefix checkpoints:
+/// parses tokens from current `st.[Pos]` (after prefix files), merges `prefixDecls.[0 .. prefixDeclCnt-1]`
+/// with newly parsed suffix declarations into one contiguous `ex.[DeclStart ..]` slice, and resolves refined preds >= `startAst`.
+let parseFileSuffix (prefixDecls: int array) (prefixDeclCnt: int) (startAst: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+    if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
+        compactLexErrors tok ast st
+    let suffixDStart = parseDeclList 0 false src tok ast ex stk st
+    let suffixDCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let declBase = st.[(stSlotIdx StateSlot.StkTop)]
+    let pLim = if prefixDeclCnt < prefixDecls.Length then prefixDeclCnt else prefixDecls.Length
+    let mutable pi = 0
+    while pi < pLim do
+        pushStk stk st prefixDecls.[pi]
+        pi <- pi + 1
+    let mutable si = 0
+    while si < suffixDCnt do
+        pushStk stk st ex.[suffixDStart + si]
+        si <- si + 1
+    let totDeclCnt = st.[(stSlotIdx StateSlot.StkTop)] - declBase
+    let dStart = flushStkToEx stk ex st declBase
+    resolveRefinedTypePredsFrom startAst src tok ast ex stk st
+    st.[(stSlotIdx StateSlot.DeclStart)] <- dStart
+    st.[(stSlotIdx StateSlot.DeclCnt)] <- totDeclCnt

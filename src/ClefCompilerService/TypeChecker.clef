@@ -13271,7 +13271,8 @@ let tcSettleAllBitPackedRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
                         else ()
         ri <- ri + 1
 
-let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
+let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
+    require (pfx.Length >= 10)
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
@@ -13290,37 +13291,51 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     let _sCsConstr = sym.Cs.CsConstr
     let _sCsMem = sym.Cs.CsMem
     let _sFnCsMap = sym.Cs.FnCsMap
-    clearSymHashTables sym
-    sym.Raw.[(symSlot SymRegion.JsRefCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CapCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.ArrCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.ViewCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.RoViewCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.ListCnt)] <- 0
-    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <- 0
-    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 0
-    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <- 0
-    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 0
-    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 0
-    sym.Raw.[(symSlot SymRegion.GTypeCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.TParamCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.EnumCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.EnumCaseCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.RfnCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CeOpCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CeSeqCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CeExtCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CeOpenCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.AbbrevCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CsConstrCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CsMemCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CsLawCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)] <- 0
-    sym.Raw.[(symSlot SymRegion.CsAblawCnt)] <- 0
+    let rawDSkip = pfx.[0]
+    let rawMSkip = pfx.[1]
+    let dSkip = if isSuffix && rawDSkip > 0 then rawDSkip else 0
+    let mSkip = if isSuffix && rawMSkip > 0 then rawMSkip else 0
+    let fnSkip = if isSuffix && pfx.[2] > 0 then pfx.[2] else 0
+    let rfnSkip = if isSuffix && pfx.[3] > 0 then pfx.[3] else 0
+    let seSkip = if isSuffix && pfx.[4] > 0 then pfx.[4] else 0
+    let gtSkip = if isSuffix && pfx.[5] > 0 then pfx.[5] else 0
+    let recSkip = if isSuffix && pfx.[6] > 0 then pfx.[6] else 0
+    let duSkip = if isSuffix && pfx.[7] > 0 then pfx.[7] else 0
+    let abLawSkip = if isSuffix && pfx.[8] > 0 then pfx.[8] else 0
+    let abSkip = if isSuffix && pfx.[9] > 0 then pfx.[9] else 0
+    if not isSuffix then
+        clearSymHashTables sym
+        sym.Raw.[(symSlot SymRegion.JsRefCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CapCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.ArrCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.ViewCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.RoViewCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.ListCnt)] <- 0
+        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <- 0
+        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 0
+        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <- 0
+        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 0
+        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 0
+        sym.Raw.[(symSlot SymRegion.GTypeCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.TParamCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.EnumCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.EnumCaseCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.RfnCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CeOpCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CeSeqCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CeExtCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CeOpenCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.AbbrevCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CsConstrCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CsMemCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CsLawCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CsAblawCnt)] <- 0
+        st.[(stSlotIdx StateSlot.EntryFn)] <- -1
     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- 0
@@ -13328,16 +13343,18 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     sym.Raw.[tcFlagIdx TcFlagSlot.CurSynthRetTy] <- (int PrimType.Int)
     let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
-    st.[(stSlotIdx StateSlot.EntryFn)] <- -1
+    let dSufStart = dStart + dSkip
+    let dSufCnt = if dCnt > dSkip then dCnt - dSkip else 0
     st.[(stSlotIdx StateSlot.CurMod)] <- -1
     st.[(stSlotIdx StateSlot.LocFloor)] <- 0
     // Pass 0a: register all measures, ALL type abbreviations (top-level `0`, module `modId + 1`, signature `-(sigDn + 1)`), validate abbrev cycles & constraints,
     // then register nested modules, inline signatures, and type names (records, DUs, enums).
-    registerMeasureDecls dStart dCnt src tok ast ex sym st
-    registerAbbrevDecls dStart dCnt 0 src tok ast ex sym st
-    let mutable modOrdAb = 0
-    let mutable miAb = 0
-    while miAb < dCnt do
+    registerMeasureDecls dSufStart dSufCnt src tok ast ex sym st
+    registerAbbrevDecls dSufStart dSufCnt 0 src tok ast ex sym st
+    let mutable modOrdAb = mSkip
+    let mutable miAb = dSkip
+    if miAb >= 0 && modOrdAb >= 0 && modOrdAb <= miAb then
+      while miAb < dCnt do
         invariant (0 <= miAb && 0 <= modOrdAb && modOrdAb <= miAb)
         decreases (dCnt - miAb)
         let dnAb = ex.[dStart + miAb]
@@ -13367,15 +13384,16 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
                         let _ = csRegisterAbbrev abDn sigScope src tok ast ex sym st
                         ()
                 siA <- siA + 1
-    miAb <- 0
+    miAb <- dSkip
     while miAb < dCnt do
         let dnAb = ex.[dStart + miAb]
         if (int ast.Kind.[dnAb]) = (int NodeKind.DeclSig) then registerSigAbbrevs dnAb
         elif (int ast.Kind.[dnAb]) = (int NodeKind.DeclMod) && ast.F4.[dnAb].Idx >= 0 then registerSigAbbrevs ast.F4.[dnAb].Idx
         miAb <- miAb + 1
-    csValidateAbbrevCycles src tok ast ex sym st
-    csValidateAbbrevConstraints src tok ast ex sym st
-    let mutable mi = 0
+    if not isSuffix || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > abSkip then
+        csValidateAbbrevCycles src tok ast ex sym st
+        csValidateAbbrevConstraints src tok ast ex sym st
+    let mutable mi = dSkip
     while mi < dCnt do
         let dn = ex.[dStart + mi]
         let dk = (int ast.Kind.[dn])
@@ -13489,10 +13507,10 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
         mi <- mi + 1
     // Register top-level types AFTER sealed-module private abbreviations are hidden!
-    registerTypeNames dStart dCnt (-1) src tok ast ex sym st
+    registerTypeNames dSufStart dSufCnt (-1) src tok ast ex sym st
     // Also register standalone (unsealed) named `signature` declarations so their closed-set constraints
     // and contract `match 'T with` expressions are still validated at definition site!
-    let mutable smi = 0
+    let mutable smi = dSkip
     while smi < dCnt do
         let sdn = ex.[dStart + smi]
         if (int ast.Kind.[sdn]) = (int NodeKind.DeclSig) && ast.F1.[sdn].Idx >= 0 then
@@ -13516,7 +13534,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
         smi <- smi + 1
     // Pass 0b-pre: stamp concrete & generic abstract type opacity flags BEFORE resolveTypeBodies!
     let modCnt = st.[(stSlotIdx StateSlot.ModCnt)]
-    let mutable mPre = 0
+    let mutable mPre = mSkip
     while mPre < modCnt do
         let moP = mPre
         if _sMod.C2.[moP] <> 0 then
@@ -13547,8 +13565,8 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
                 giP <- giP + 1
         mPre <- mPre + 1
     // Pass 0b: resolve record field types and DU case payload types
-    resolveTypeBodies dStart dCnt src tok ast ex sym st
-    let mutable m0 = 0
+    resolveTypeBodies dSufStart dSufCnt src tok ast ex sym st
+    let mutable m0 = mSkip
     while m0 < modCnt do
         let mo = m0
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- m0 + 1
@@ -13594,8 +13612,8 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
                 eiA <- eiA + 1
         m0 <- m0 + 1
     // Pass 1: register all top-level and nested-module literals and functions
-    registerFnAndLitDecls dStart dCnt (-1) (-1) src tok ast ex sym st
-    let mutable m1 = 0
+    registerFnAndLitDecls dSufStart dSufCnt (-1) (-1) src tok ast ex sym st
+    let mutable m1 = mSkip
     while m1 < modCnt do
         let mo = m1
         let sigIdx = if _sMod.C2.[mo] <> 0 then _sMod.C3.[mo] else -1
@@ -13817,10 +13835,10 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
                 ei <- ei + 1
         m1 <- m1 + 1
     // Pass 1a-ce: register lexical `open` scopes (clamped to module/file boundaries) and apply `[<CeExtends>]` & `[<CeExtension>]`
-    ceRegisterOpenDecls dStart dCnt st.[(stSlotIdx StateSlot.SrcLen)] src tok ast ex sym st
-    if modCnt > 0 then
+    ceRegisterOpenDecls dSufStart dSufCnt st.[(stSlotIdx StateSlot.SrcLen)] src tok ast ex sym st
+    if modCnt > mSkip then
         let modEnds : int array = Array.create modCnt st.[(stSlotIdx StateSlot.SrcLen)]
-        let mutable mdi = 0
+        let mutable mdi = dSkip
         while mdi < dCnt do
             let mdn = ex.[dStart + mdi]
             if (int ast.Kind.[mdn]) = (int NodeKind.DeclMod) then
@@ -13831,15 +13849,16 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
                     if nxtTok >= 0 then
                         modEnds.[mId] <- tokStart tok nxtTok
             mdi <- mdi + 1
-        let mutable mExt = 0
+        let mutable mExt = mSkip
         while mExt < modCnt do
             let moE = mExt
             ceRegisterOpenDecls _sMod.C4.[moE] _sMod.C5.[moE] modEnds.[mExt] src tok ast ex sym st
             mExt <- mExt + 1
-    ceApplyInheritanceAndExtensions src tok ex sym st
+    if not isSuffix || modCnt > mSkip then
+        ceApplyInheritanceAndExtensions src tok ex sym st
     // Pass 1a-doc: register discovery/lifecycle/safety attributes (`[<Unlisted>]`, `[<Advanced>]`, `[<DocGroup>]`, `[<Experimental>]`, `[<Obsolete>]`, `[<MustUse>]`)
-    tcRegisterDocAttrDecls dStart dCnt ast ex sym st
-    let mutable mDoc = 0
+    tcRegisterDocAttrDecls dSufStart dSufCnt ast ex sym st
+    let mutable mDoc = mSkip
     while mDoc < modCnt do
         let moD = mDoc
         tcRegisterDocAttrDecls _sMod.C4.[moD] _sMod.C5.[moD] ast ex sym st
@@ -13847,7 +13866,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     // Pass 1b: type-check refined function type `require`/`ensure` predicates under `ST_IN_CONTRACT = 1`
     let rfnTot = sym.Raw.[(symSlot SymRegion.RfnCnt)]
     let rfnLim = if rfnTot < SYM_RFN_CAP then rfnTot else SYM_RFN_CAP
-    let mutable rfi = 0
+    let mutable rfi = rfnSkip
     while rfi < rfnLim do
         let ro = rfi
         let fnTy = _sRfn.FnTyId.[ro]
@@ -13892,7 +13911,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     let checkedP2 : int array = Array.zeroCreate (if origFnCnt > 0 then origFnCnt else 1)
     let mutable p2Sweep = 0
     while p2Sweep < 2 do
-        let mutable fi = 0
+        let mutable fi = fnSkip
         while fi < origFnCnt do
             let fo = fi
             let flags = _sFn.Flags.[fo]
@@ -14033,7 +14052,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     // (including witness-row checking for closed-set constrained `val` elements containing `match 'T with`, §5.1).
     let seTot2 = st.[(stSlotIdx StateSlot.SigElemCnt)]
     let sigWTys : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
-    let mutable sei2 = 0
+    let mutable sei2 = seSkip
     while sei2 < seTot2 do
         if sei2 < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sei2] > 0 then
             let elN = sym.Raw.[(symSlot SymRegion.SigNodeBase) + sei2] - 1
@@ -14238,7 +14257,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     // Pass 2a-bis: Zero-Bypass Parametric Witness Verification for ALL generic `prove [rec]` AND uninstantiated generic `let` templates!
     // Witness specializations of `NK_DECL_FN` are marked `FN_FLAG_UNREACHABLE` (64) so they emit 0 MLIR/JSIR code while running full TypeChecker + ContractChecker + ProofKernel!
     let wTys : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
-    let mutable pfi = 0
+    let mutable pfi = fnSkip
     while pfi < origFnCnt do
         let pfo = pfi
         let pflags = _sFn.Flags.[pfo]
@@ -14459,7 +14478,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     // Pass 2a-ter: Discharge carried `with law-list` obligations on generic record/DU templates (`ownerKind = 2`, CCS8510)
     // AND concrete/closed-member type abbreviation instantiations carrying `with law-list`!
     let gTypeTot = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
-    let mutable gti = 0
+    let mutable gti = gtSkip
     while gti < gTypeTot do
         let gOwnerMod = _sGType.OwnerMod.[gti]
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if gOwnerMod >= 0 then gOwnerMod + 1 else 0
@@ -14677,7 +14696,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
         let abCntL = sym.Raw.[(symSlot SymRegion.AbbrevCnt)]
         let abRows : int array = Array.zeroCreate (CS_MAX_ROWS * CS_MAX_TP)
         let abRowConc : int array = Array.create CS_MAX_TP (int PrimType.Int)
-        let mutable abL = 0
+        let mutable abL = abSkip
         while abL < abCntL && abL < SYM_ABBREV_CAP do
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csAbbrevLexScope sym.Raw.[(symSlot SymRegion.AbbrevOwnerBase) + abL]
             let aoL = abL
@@ -14740,9 +14759,10 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
             abL <- abL + 1
     // Discharge EVERY recorded concrete carried-law obligation on type abbreviation instantiations (`SYM_CS_ABLAW_BASE`, §3.3.1) to fixed point!
     let abLawCursor : int array = Array.zeroCreate 1
+    abLawCursor.[0] <- abLawSkip
     tcDrainAbbrevLawObligations abLawCursor wTys src tok ast ex sym strBuf st
     // Pass 2b: type-check module-level bare `prove (P)` assertions under ST_IN_CONTRACT = 1
-    let mutable di2 = 0
+    let mutable di2 = dSkip
     while di2 < dCnt do
         let dn2 = ex.[dStart + di2]
         if dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.Prove) then
@@ -14774,7 +14794,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
         let prevDuCntI = st.[(stSlotIdx StateSlot.DuCnt)]
         let prevAbLawI = abLawCursor.[0]
         let recLimI = if prevRecCntI < 0 then 0 elif prevRecCntI > SYM_REC_INV_CAP then SYM_REC_INV_CAP else prevRecCntI
-        let mutable riI = 0
+        let mutable riI = if recSkip <= recLimI then recSkip else recLimI
         while riI < recLimI do
             invariant (0 <= riI && riI <= recLimI)
             decreases (recLimI - riI)
@@ -14792,7 +14812,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
                     tcCheckTypeInvBlock invBlkR (makeTypeId TypeRange.RecBase riI) _sRec.DeclNode.[roI] src tok ast ex sym strBuf st
             riI <- riI + 1
         let duLimI = if prevDuCntI < 0 then 0 elif prevDuCntI > SYM_DU_INV_CAP then SYM_DU_INV_CAP else prevDuCntI
-        let mutable diI = 0
+        let mutable diI = if duSkip <= duLimI then duSkip else duLimI
         while diI < duLimI do
             invariant (0 <= diI && diI <= duLimI)
             decreases (duLimI - diI)
@@ -14820,7 +14840,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     // transitive escaping callee param) to heap allocation (`LAM_FLAG_ESCAPES` / `ast.[o+7] = -2`),
     // while keeping non-escaping HOF callbacks (e.g. `applyTwice f x`) stack-allocated.
     let fnCntEsc = st.[(stSlotIdx StateSlot.FnCnt)]
-    if fnCntEsc > 0 then
+    if not isSuffix && fnCntEsc > 0 then
         let paramEscMask : int array = Array.zeroCreate fnCntEsc
         let rec tcParamBitInSink (nid: int) (fi: int) (depth: int) : int =
             if nid < 0 || depth > 48 then 0
@@ -15149,6 +15169,14 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
                 if adn >= 0 then
                     tcApplyInterprocEscapes ast.F5.[adn] 0
             afi <- afi + 1
+
+let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
+    let zeroPfx : int array = Array.zeroCreate 10
+    checkFileCore false zeroPfx src tok ast ex sym strBuf st
+
+let checkFileSuffix (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
+    require (pfx.Length >= 10)
+    checkFileCore true pfx src tok ast ex sym strBuf st
 
 let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int array) (pos: int array) : unit =
     let _sRec = sym.Core.Rec
