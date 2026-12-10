@@ -83,12 +83,12 @@ val sign<'T> (x: 'T) : int
     ensure fun r -> r >= -1 && r <= 1
 
 /// Clamps `x` into the closed interval `[lo, hi]` (polymorphic over `int` and `float`).
-/// @param x: Input value to clamp.
 /// @param lo: Lower bound.
 /// @param hi: Upper bound (`lo <= hi`).
+/// @param x: Input value to clamp.
 /// @returns: Value clamped to `[lo, hi]`.
 [<ClefIntrinsic("clamp")>]
-val clamp<'T> (x: 'T) (lo: 'T) (hi: 'T) : 'T
+val clamp<'T> (lo: 'T) (hi: 'T) (x: 'T) : 'T
 
 // =========================================================================
 // IEEE-754 Floating-Point Rounding & Transcendental Math

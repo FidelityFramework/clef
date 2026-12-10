@@ -512,12 +512,19 @@ type FEnvStore =
       Idx: FeIdxSoA
       QBnd: FeQBndSoA
       ArrEg: FeArrEgSoA
-      FldTrk: FieldTrackSoA }
+      FldTrk: FieldTrackSoA
+      ArithStk: int array
+      DefH: int array
+      DefN: int array
+      FoldMask: int array }
 
 let fEnvStoreCreate (cap: int) : FEnvStore =
-    ensure fun r -> r.Raw.Length >= CC_POOL_FENV_LEN
+    ensure fun r -> r.Raw.Length >= CC_POOL_FENV_LEN && r.ArithStk.Length >= 320 && r.DefH.Length >= FE_DEF_MAX && r.DefN.Length >= FE_DEF_MAX && r.FoldMask.Length >= 2
     let n = if cap >= CC_POOL_FENV_LEN then cap else CC_POOL_FENV_LEN
     let raw : int array = Array.zeroCreate n
+    let fm : int array = Array.zeroCreate 2
+    fm.[0] <- 255
+    fm.[1] <- 0
     { Raw = raw
       Var = feVarSoaOfFEnv raw
       Def = feDefSoaOfFEnv raw
@@ -525,7 +532,11 @@ let fEnvStoreCreate (cap: int) : FEnvStore =
       Idx = feIdxSoaOfFEnv raw
       QBnd = feQBndSoaOfFEnv raw
       ArrEg = feArrEgSoaOfFEnv raw
-      FldTrk = feFieldTrackSoaOfFEnv raw }
+      FldTrk = feFieldTrackSoaOfFEnv raw
+      ArithStk = Array.zeroCreate 320
+      DefH = Array.zeroCreate FE_DEF_MAX
+      DefN = Array.zeroCreate FE_DEF_MAX
+      FoldMask = fm }
 
 let pkFillBitsBelow (x0: int) : int =
     let mutable x = x0
@@ -537,38 +548,96 @@ let pkFillBitsBelow (x0: int) : int =
     x <- x ||| (Bits.shrUnsigned x 32)
     x
 
-let pkTnumFromInterval (hasLo: int) (lo: int) (hasHi: int) (hi: int) (outT: int array) : unit =
+[<Struct>]
+type TnumVal =
+    { Val: int
+      Mask: int }
+
+let pkTnumFromIntervalVal (hasLo: int) (lo: int) (hasHi: int) (hi: int) : TnumVal =
     if hasLo <> 0 && hasHi <> 0 && lo = hi then
-        outT.[tnumSlot TnumSlot.Val] <- lo
-        outT.[tnumSlot TnumSlot.Mask] <- 0
+        { Val = lo; Mask = 0 }
     elif hasLo <> 0 && hasHi <> 0 && lo >= 0 && lo <= hi then
         let m = pkFillBitsBelow (lo ^^^ hi)
-        outT.[tnumSlot TnumSlot.Val] <- lo &&& (~~~m)
-        outT.[tnumSlot TnumSlot.Mask] <- m
+        { Val = lo &&& (~~~m); Mask = m }
     elif hasLo <> 0 && lo >= 0 then
         // Non-negative signed i64: sign bit (bit 63) is provably 0
-        outT.[tnumSlot TnumSlot.Val] <- 0
-        outT.[tnumSlot TnumSlot.Mask] <- 9223372036854775807
+        { Val = 0; Mask = 9223372036854775807 }
     else
-        outT.[tnumSlot TnumSlot.Val] <- 0
-        outT.[tnumSlot TnumSlot.Mask] <- -1
+        { Val = 0; Mask = -1 }
 
-/// CGO 2022 optimal 6-op `tnum` addition (`v1, m1` + `v2, m2` -> `outT`), preserving `v &&& m = 0`.
-let pkTnumAdd (v1: int) (m1: int) (v2: int) (m2: int) (outT: int array) : unit =
-    let sm = m1 + m2
-    let sv = v1 + v2
+let pkTnumFromInterval (hasLo: int) (lo: int) (hasHi: int) (hi: int) (outT: int array) : unit =
+    let t = pkTnumFromIntervalVal hasLo lo hasHi hi
+    outT.[tnumSlot TnumSlot.Val] <- t.Val
+    outT.[tnumSlot TnumSlot.Mask] <- t.Mask
+
+/// CGO 2022 optimal 6-op `tnum` addition (`a + b`), preserving `v &&& m = 0`.
+let pkTnumAddVal (a: TnumVal) (b: TnumVal) : TnumVal =
+    let sm = a.Mask + b.Mask
+    let sv = a.Val + b.Val
     let sigma = sm + sv
     let chi = sigma ^^^ sv
-    let mu = chi ||| m1 ||| m2
-    outT.[tnumSlot TnumSlot.Val] <- sv &&& (~~~mu)
-    outT.[tnumSlot TnumSlot.Mask] <- mu
+    let mu = chi ||| a.Mask ||| b.Mask
+    { Val = sv &&& (~~~mu); Mask = mu }
 
-// Compile-time sanity check directly beside `pkTnumAdd` (zero runtime MLIR ops).
+let pkTnumAdd (v1: int) (m1: int) (v2: int) (m2: int) (outT: int array) : unit =
+    let t = pkTnumAddVal { Val = v1; Mask = m1 } { Val = v2; Mask = m2 }
+    outT.[tnumSlot TnumSlot.Val] <- t.Val
+    outT.[tnumSlot TnumSlot.Mask] <- t.Mask
+
+/// CGO 2022 optimal 6-op `tnum` subtraction (`a - b`), preserving `v &&& m = 0`.
+let pkTnumSubVal (a: TnumVal) (b: TnumVal) : TnumVal =
+    let dv = a.Val - b.Val
+    let alpha = dv + a.Mask
+    let beta = dv - b.Mask
+    let chi = alpha ^^^ beta
+    let sigma = a.Mask ||| b.Mask ||| chi
+    { Val = dv &&& (~~~sigma); Mask = sigma }
+
+/// CGO 2022 optimal `Bits.ctz`-accelerated `tnum` multiplication (`a * b`), preserving `v &&& m = 0`.
+/// Sets sign-bit unknown when exact Z product could exceed signed 64-bit range so `EMatchAndAuto` inequalities remain sound in Z.
+let pkTnumMulVal (a: TnumVal) (b: TnumVal) : TnumVal =
+    let mutable acc = { Val = 0; Mask = 0 }
+    let mutable rem = a.Val ||| a.Mask
+    let bAll = b.Val ||| b.Mask
+    let mutable guard = 0
+    while rem <> 0 && guard < 64 do
+        invariant (0 <= guard && guard <= 64)
+        decreases (64 - guard)
+        let tz = Bits.ctz rem
+        rem <- rem &&& (rem - 1)
+        if tz >= 0 && tz < 64 then
+            if ((Bits.shrUnsigned a.Val tz) &&& 1) <> 0 then
+                acc <- pkTnumAddVal acc { Val = 0; Mask = b.Mask <<< tz }
+            else
+                acc <- pkTnumAddVal acc { Val = 0; Mask = bAll <<< tz }
+        guard <- guard + 1
+    let res = pkTnumAddVal { Val = a.Val * b.Val; Mask = 0 } acc
+    let signBit = 1 <<< 63
+    let aSafe = ((a.Val &&& signBit) = 0) && ((a.Mask &&& signBit) = 0) && ((a.Val ||| a.Mask) <= 1073741823)
+    let bSafe = ((b.Val &&& signBit) = 0) && ((b.Mask &&& signBit) = 0) && ((b.Val ||| b.Mask) <= 1073741823)
+    if aSafe && bSafe then res
+    else { Val = res.Val &&& (~~~signBit); Mask = res.Mask ||| signBit }
+
+/// Sound meet of two `tnum` abstractions on the same value.
+let pkTnumMeetVal (a: TnumVal) (b: TnumVal) : TnumVal =
+    let combKnown = (~~~a.Mask) ||| (~~~b.Mask)
+    let combVal = (a.Val &&& (~~~a.Mask)) ||| (b.Val &&& (~~~b.Mask))
+    let newM = ~~~combKnown
+    { Val = combVal &&& (~~~newM); Mask = newM }
+
+// Compile-time soundness checks directly beside `pkTnumAddVal`/`pkTnumSubVal`/`pkTnumMulVal` (zero runtime MLIR ops).
 prove (for v1 in 0 .. 7 -> (for m1 in 0 .. 7 -> ((v1 &&& m1) <> 0) || ((((v1 &&& 3) &&& (((v1 ||| m1) &&& 3) &&& (~~~(v1 &&& 3)))) = 0) && (((v1 ||| 3) &&& (m1 &&& (~~~(v1 ||| 3)))) = 0))))
 
-let pkTnumLookupVar (vh: int) (fEnv: FEnvStore) (fCnt: int) (outT: int array) : unit =
-    outT.[tnumSlot TnumSlot.Val] <- 0
-    outT.[tnumSlot TnumSlot.Mask] <- -1
+prove pk_tnum_sub_wf_sound =
+    ensure (for v1 in 0 .. 3 ->
+        (for m1 in 0 .. 3 ->
+            (for v2 in 0 .. 3 ->
+                (for m2 in 0 .. 3 ->
+                    (((v1 &&& m1) <> 0) || ((v2 &&& m2) <> 0)) ||
+                    ((((v1 - v2) &&& (~~~(m1 ||| m2 ||| (((v1 - v2) + m1) ^^^ ((v1 - v2) - m2))))) &&& (m1 ||| m2 ||| (((v1 - v2) + m1) ^^^ ((v1 - v2) - m2)))) = 0)))))
+
+let pkTnumLookupVarVal (vh: int) (fEnv: FEnvStore) (fCnt: int) : TnumVal =
+    let mutable res = { Val = 0; Mask = -1 }
     if fEnv.Raw.Length >= 3072 then
         let fv = fEnv.Var
         let lim = if fCnt <= 0 then 0 elif fCnt <= FE_VAR_MAX then fCnt else FE_VAR_MAX
@@ -578,7 +647,13 @@ let pkTnumLookupVar (vh: int) (fEnv: FEnvStore) (fCnt: int) (outT: int array) : 
             if fv.Hash.[i] = vh then found <- i
             i <- i + 1
         if found >= 0 && found < fv.Flags.Length then
-            pkTnumFromInterval (feHasLo fv found) fv.Lo.[found] (feHasHi fv found) fv.Hi.[found] outT
+            res <- pkTnumFromIntervalVal (feHasLo fv found) fv.Lo.[found] (feHasHi fv found) fv.Hi.[found]
+    res
+
+let pkTnumLookupVar (vh: int) (fEnv: FEnvStore) (fCnt: int) (outT: int array) : unit =
+    let t = pkTnumLookupVarVal vh fEnv fCnt
+    outT.[tnumSlot TnumSlot.Val] <- t.Val
+    outT.[tnumSlot TnumSlot.Mask] <- t.Mask
 
 let pkTnumFindDef (vh: int) (fEnv: FEnvStore) (defCnt: int) : int =
     if fEnv.Raw.Length < CC_POOL_FENV_LEN then -1
@@ -592,21 +667,18 @@ let pkTnumFindDef (vh: int) (fEnv: FEnvStore) (defCnt: int) : int =
             i <- i - 1
         found
 
-/// Evaluate sound `(v, m)` tristate abstraction (`v &&& m = 0`) of AST expression `nid`.
-let rec pkTnumEval (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outT: int array) (depth: int) : unit =
+/// Zero-alloc sound `(v, m)` tristate abstraction (`v &&& m = 0`) of AST expression `nid`.
+let rec pkTnumEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : TnumVal =
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     let _sRecBitFld = sym.Ext.RecBitFld
-    outT.[tnumSlot TnumSlot.Val] <- 0
-    outT.[tnumSlot TnumSlot.Mask] <- -1
-    if nid >= 0 && depth <= 16 then
+    if nid < 0 || depth > 16 then { Val = 0; Mask = -1 }
+    else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Int ->
-            let v = parseIntVal src tok ast.F1.[o].Idx
-            outT.[tnumSlot TnumSlot.Val] <- v
-            outT.[tnumSlot TnumSlot.Mask] <- 0
+            { Val = parseIntVal src tok ast.F1.[o].Idx; Mask = 0 }
         | NodeKind.Var ->
             let nt = ast.F1.[o].Idx
             let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
@@ -616,32 +688,25 @@ let rec pkTnumEval (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 if subParamH.[si] = vh then subIdx <- si
                 si <- si + 1
             if subIdx >= 0 then
-                pkTnumEval subArgNode.[subIdx] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 outT (depth + 1)
+                pkTnumEvalVal subArgNode.[subIdx] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
             else
-                pkTnumLookupVar vh fEnv fCnt outT
+                let mutable res = pkTnumLookupVarVal vh fEnv fCnt
                 let defN = pkTnumFindDef vh fEnv defCnt
                 if defN >= 0 then
-                    let dT : int array = Array.zeroCreate 2
-                    pkTnumEval defN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 dT (depth + 1)
-                    // Sound meet of known bits from interval and defining RHS
-                    let combKnown = (~~~outT.[tnumSlot TnumSlot.Mask]) ||| (~~~dT.[tnumSlot TnumSlot.Mask])
-                    let combVal = (outT.[tnumSlot TnumSlot.Val] &&& (~~~outT.[tnumSlot TnumSlot.Mask])) ||| (dT.[tnumSlot TnumSlot.Val] &&& (~~~dT.[tnumSlot TnumSlot.Mask]))
-                    let newM = ~~~combKnown
-                    outT.[tnumSlot TnumSlot.Val] <- combVal &&& (~~~newM)
-                    outT.[tnumSlot TnumSlot.Mask] <- newM
-                elif outT.[tnumSlot TnumSlot.Mask] = -1 then
+                    let dT = pkTnumEvalVal defN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
+                    res <- pkTnumMeetVal res dT
+                elif res.Mask = -1 then
                     let ci = findConst src sym st (tokStart tok nt) (tokLen tok nt)
                     if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
-                        outT.[tnumSlot TnumSlot.Val] <- _sConst.Val.[ci]
-                        outT.[tnumSlot TnumSlot.Mask] <- 0
+                        res <- { Val = _sConst.Val.[ci]; Mask = 0 }
+                res
         | NodeKind.Field ->
             if toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember then
-                outT.[tnumSlot TnumSlot.Val] <- ast.F5.[o]
-                outT.[tnumSlot TnumSlot.Mask] <- 0
+                { Val = ast.F5.[o]; Mask = 0 }
             else
                 let fh = if subCnt >= 0 then pkKeyHash nid src tok ast subParamH subArgNode subCnt 0 else 0
-                if fh <> 0 then pkTnumLookupVar fh fEnv fCnt outT
-                if outT.[tnumSlot TnumSlot.Mask] = -1 && toFieldKind ast.F4.[o].Idx = FieldKind.RecordField && ast.F1.[o].Idx >= 0 then
+                let mutable res = if fh <> 0 then pkTnumLookupVarVal fh fEnv fCnt else { Val = 0; Mask = -1 }
+                if res.Mask = -1 && toFieldKind ast.F4.[o].Idx = FieldKind.RecordField && ast.F1.[o].Idx >= 0 then
                     let rTy = ast.Ty.[ast.F1.[o].Idx].Idx
                     if classifyType rTy = TypeKind.Record then
                         let ri = rTy - (int TypeRange.RecBase)
@@ -654,68 +719,65 @@ let rec pkTnumEval (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                 let bw = _sRecBitFld.BitWidth.[bfo]
                                 let bias = _sRecBitFld.Bias.[bfo]
                                 if bias = 0 && bw >= 0 && bw <= 62 then
-                                    outT.[tnumSlot TnumSlot.Val] <- 0
-                                    outT.[tnumSlot TnumSlot.Mask] <- if bw = 0 then 0 else ((1 <<< bw) - 1)
+                                    res <- { Val = 0; Mask = if bw = 0 then 0 else ((1 <<< bw) - 1) }
+                res
         | NodeKind.EnumCast ->
-            pkTnumEval ast.F3.[o].Idx src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt outT (depth + 1)
+            pkTnumEvalVal ast.F3.[o].Idx src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
         | NodeKind.Unary ->
             if ast.F1.[o].Idx = (int TokenKind.Bnot) then
-                let sT : int array = Array.zeroCreate 2
-                pkTnumEval ast.F2.[o].Idx src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt sT (depth + 1)
-                outT.[tnumSlot TnumSlot.Val] <- (~~~sT.[tnumSlot TnumSlot.Val]) &&& (~~~sT.[tnumSlot TnumSlot.Mask])
-                outT.[tnumSlot TnumSlot.Mask] <- sT.[tnumSlot TnumSlot.Mask]
+                let sT = pkTnumEvalVal ast.F2.[o].Idx src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                { Val = (~~~sT.Val) &&& (~~~sT.Mask); Mask = sT.Mask }
+            else { Val = 0; Mask = -1 }
         | NodeKind.Binop ->
-            let lT : int array = Array.zeroCreate 2
-            let rT : int array = Array.zeroCreate 2
-            pkTnumEval ast.F2.[o].Idx src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt lT (depth + 1)
-            pkTnumEval ast.F3.[o].Idx src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT (depth + 1)
-            let v1 = lT.[tnumSlot TnumSlot.Val]
-            let m1 = lT.[tnumSlot TnumSlot.Mask]
-            let v2 = rT.[tnumSlot TnumSlot.Val]
-            let m2 = rT.[tnumSlot TnumSlot.Mask]
+            let lT = pkTnumEvalVal ast.F2.[o].Idx src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+            let rT = pkTnumEvalVal ast.F3.[o].Idx src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+            let v1 = lT.Val
+            let m1 = lT.Mask
+            let v2 = rT.Val
+            let m2 = rT.Mask
             match toTokenKind (ast.F1.[o].Idx) with
             | TokenKind.Band ->
                 let alpha = v1 ||| m1
                 let beta = v2 ||| m2
                 let rv = v1 &&& v2
-                outT.[tnumSlot TnumSlot.Val] <- rv
-                outT.[tnumSlot TnumSlot.Mask] <- (alpha &&& beta) &&& (~~~rv)
+                { Val = rv; Mask = (alpha &&& beta) &&& (~~~rv) }
             | TokenKind.Bor ->
                 let rv = v1 ||| v2
-                outT.[tnumSlot TnumSlot.Val] <- rv
-                outT.[tnumSlot TnumSlot.Mask] <- (m1 ||| m2) &&& (~~~rv)
+                { Val = rv; Mask = (m1 ||| m2) &&& (~~~rv) }
             | TokenKind.Bxor ->
                 let mu = m1 ||| m2
-                outT.[tnumSlot TnumSlot.Val] <- (v1 ^^^ v2) &&& (~~~mu)
-                outT.[tnumSlot TnumSlot.Mask] <- mu
+                { Val = (v1 ^^^ v2) &&& (~~~mu); Mask = mu }
             | TokenKind.Shl ->
                 if m2 = 0 && v2 >= 0 && v2 < 64 then
-                    outT.[tnumSlot TnumSlot.Val] <- v1 <<< v2
-                    outT.[tnumSlot TnumSlot.Mask] <- m1 <<< v2
+                    { Val = v1 <<< v2; Mask = m1 <<< v2 }
+                else { Val = 0; Mask = -1 }
             | TokenKind.Shr ->
                 if m2 = 0 && v2 >= 0 && v2 < 64 then
-                    // Sound signed arithmetic right shift: sign-extends unknown bit 63 if unknown!
                     let rm = m1 >>> v2
-                    outT.[tnumSlot TnumSlot.Val] <- (v1 >>> v2) &&& (~~~rm)
-                    outT.[tnumSlot TnumSlot.Mask] <- rm
+                    { Val = (v1 >>> v2) &&& (~~~rm); Mask = rm }
+                else { Val = 0; Mask = -1 }
             | TokenKind.Plus ->
-                pkTnumAdd v1 m1 v2 m2 outT
-            | _ -> ()
+                pkTnumAddVal lT rT
+            | TokenKind.Minus ->
+                pkTnumSubVal lT rT
+            | TokenKind.Star ->
+                pkTnumMulVal lT rT
+            | _ -> { Val = 0; Mask = -1 }
         | NodeKind.Call ->
             match toCallKind (ast.F4.[o].Idx) with
             | CallKind.CastInt ->
                 if ast.F5.[o] >= 0 then
-                    pkTnumEval ast.F5.[o] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt outT (depth + 1)
+                    pkTnumEvalVal ast.F5.[o] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                else { Val = 0; Mask = -1 }
             | CallKind.BitsShrU ->
                 if ast.F3.[o].Idx >= 2 then
                     let aStart = ast.F2.[o].Idx
-                    let lT : int array = Array.zeroCreate 2
-                    let rT : int array = Array.zeroCreate 2
-                    pkTnumEval ex.[aStart] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt lT (depth + 1)
-                    pkTnumEval ex.[aStart + 1] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt rT (depth + 1)
-                    if rT.[tnumSlot TnumSlot.Mask] = 0 && rT.[tnumSlot TnumSlot.Val] >= 0 && rT.[tnumSlot TnumSlot.Val] < 64 then
-                        outT.[tnumSlot TnumSlot.Val] <- Bits.shrUnsigned lT.[tnumSlot TnumSlot.Val] rT.[tnumSlot TnumSlot.Val]
-                        outT.[tnumSlot TnumSlot.Mask] <- Bits.shrUnsigned lT.[tnumSlot TnumSlot.Mask] rT.[tnumSlot TnumSlot.Val]
+                    let lT = pkTnumEvalVal ex.[aStart] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                    let rT = pkTnumEvalVal ex.[aStart + 1] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt (depth + 1)
+                    if rT.Mask = 0 && rT.Val >= 0 && rT.Val < 64 then
+                        { Val = Bits.shrUnsigned lT.Val rT.Val; Mask = Bits.shrUnsigned lT.Mask rT.Val }
+                    else { Val = 0; Mask = -1 }
+                else { Val = 0; Mask = -1 }
             | CallKind.User ->
                 if depth < 12 then
                     let fi = ast.F5.[o]
@@ -752,9 +814,19 @@ let rec pkTnumEval (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                                     okSub <- false
                                 pi <- pi + 1
                             if okSub then
-                                pkTnumEval retExpr src tok ast ex sym st fEnv fCnt defCnt calSubP calSubA pCnt outT (depth + 1)
-            | _ -> ()
-        | _ -> ()
+                                pkTnumEvalVal retExpr src tok ast ex sym st fEnv fCnt defCnt calSubP calSubA pCnt (depth + 1)
+                            else { Val = 0; Mask = -1 }
+                        else { Val = 0; Mask = -1 }
+                    else { Val = 0; Mask = -1 }
+                else { Val = 0; Mask = -1 }
+            | _ -> { Val = 0; Mask = -1 }
+        | _ -> { Val = 0; Mask = -1 }
+
+/// Evaluate sound `(v, m)` tristate abstraction (`v &&& m = 0`) of AST expression `nid` into `outT`.
+let pkTnumEval (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outT: int array) (depth: int) : unit =
+    let t = pkTnumEvalVal nid src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt depth
+    outT.[tnumSlot TnumSlot.Val] <- t.Val
+    outT.[tnumSlot TnumSlot.Mask] <- t.Mask
 
 /// Canonical non-zero slice key combining variable hash, effective mask, and right shift.
 let pkHashBvSlice (vh: int) (effMask: int) (shiftR: int) : int =

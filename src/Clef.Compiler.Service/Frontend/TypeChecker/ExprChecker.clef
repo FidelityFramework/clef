@@ -2610,7 +2610,18 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     if expectedTy >= (int TypeRange.ResBase) && expectedTy < (int TypeRange.FnBase) then ty <- expectedTy
                     else ty <- internResType sym st (int PrimType.Unknown) et
                 else
-                    let castKind = if hasPreFiVar then 0 else classifyCastName src tok nameTok
+                    let castKind0 = if hasPreFiVar then 0 else classifyCastName src tok nameTok
+                    let shadowedByUserFn =
+                        if castKind0 > 0 then
+                            let sfi = findFn src sym st nns nnl
+                            if sfi >= 0 && not (hasFnFlag _sFn.Flags.[sfi] FnFlag.CoreIntrinsic) then
+                                let sFlags = _sFn.Flags.[sfi]
+                                let sTag = (sFlags >>> 16) &&& 4095
+                                let sMod = if sTag > 0 then sTag - 1 else -1
+                                not (hasFnFlag sFlags FnFlag.Hidden && (st.[(stSlotIdx StateSlot.CurMod)] <> sMod || sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0))
+                            else false
+                        else false
+                    let castKind = if shadowedByUserFn then 0 else castKind0
                     if castKind > 0 then
                         ast.F4.[o] <- nodeIndex (castKind)
                         let mutable i = 0

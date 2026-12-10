@@ -21,6 +21,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.Tier12Folding
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
 open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
@@ -858,12 +859,13 @@ let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
         outSigH.[0] <- hSigAcc.[0]
         if anyInv then outSigH.[1] <- hInvAcc.[0]
 
-let checkContractsIncremental
+let checkContractsIncrementalSharded
     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
     (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
     (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
     (modFEnv: FEnvStore) (modRelEnv: RelEnvStore) (modFMeta: int array)
-    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) : unit =
+    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array)
+    (shardIdx: int) (shardCnt: int) (fnHasCheckOut: int array) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_LIA_ALLOC_LEN && fMeta.Length >= FMETA_LEN && modFEnv.Raw.Length >= CC_POOL_FENV_LEN && modRelEnv.Raw.Length >= REL_LIA_ALLOC_LEN && modFMeta.Length >= FMETA_LEN)
     require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8)
     let _sConst = sym.Core.Const
@@ -884,6 +886,9 @@ let checkContractsIncremental
         fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Hits] <- 0
         fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Misses] <- 0
     else
+        let foldMaskVal = sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask]
+        if fEnv.FoldMask.Length >= 1 then fEnv.FoldMask.[0] <- foldMaskVal
+        if modFEnv.FoldMask.Length >= 1 then modFEnv.FoldMask.[0] <- foldMaskVal
         // Reset per-revision pool stack & module rewrite/auto tables while PRESERVING sound `PhgTheoremStore`!
         ccPoolResetStack ccPool
         ccPool.Raw.[(ccPoolSlot CcPoolRegion.RwCnt)] <- 0
@@ -1413,73 +1418,98 @@ let checkContractsIncremental
                 while bpIdx < bpCnt && bareProves.[bpIdx] < dn do
                     let mdnP = bareProves.[bpIdx]
                     let predN = ast.F2.[mdnP].Idx
-                    hAcc5.[0] <- 1469598103934665603
-                    hAcc5.[1] <- 0
-                    hAcc5.[2] <- -1
-                    hAcc5.[3] <- -1
-                    hAcc5.[4] <- 0
-                    ccIncHashAst predN true fnIface fnCntSafePre tyDig src tok ast ex sym hAcc5 0
-                    let predH = if hAcc5.[0] = 0 then 1 else hAcc5.[0]
-                    let provDigest = ((digBox.[0] ^^^ predH) * 1099511628211)
-                    let effProvDigest = if provDigest = 0 then 1 else provDigest
-                    let provKeyRaw = (0x50524F5645000001 ^^^ predH) * 1099511628211
-                    let provKey = if provKeyRaw = 0 then 1 else provKeyRaw
-                    let obLoP = if hAcc5.[2] >= 0 && obTotPre > 0 then ccIncFindFirstObl (hAcc5.[2] + 1) obTotPre phgObs else obTotPre
-                    let hasObsP = hAcc5.[3] >= 0 && obLoP < obTotPre && obLoP < phgObs.Site.Length && phgObs.Site.[obLoP].Idx <= hAcc5.[3] + 1
-                    let canCacheProv = hAcc5.[1] = 0 && not hasObsP
-                    let cFnNowP = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
-                    let cFnClampedP = if cFnNowP < 0 then 0 elif cFnNowP > CC_INC_FN_CAP then CC_INC_FN_CAP else cFnNowP
-                    let pHitSlot = if canCacheProv && cFnClampedP > 0 then ccIncKeyHashFind fnKeyHash fnCacheKeys cFnClampedP provKey else -1
-                    let envSigBefore =
-                        modFMeta.[fmSlot FMetaSlot.VarCnt] + modFMeta.[fmSlot FMetaSlot.RelCnt] + modFMeta.[fmSlot FMetaSlot.LinCnt] +
-                        modFMeta.[fmSlot FMetaSlot.QFactCnt] + modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] +
-                        modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] + modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
-                    if pHitSlot >= 0 && pHitSlot < CC_INC_FN_CAP && pHitSlot < fnCacheMeta.FnKey.Length &&
-                       (fnCacheMeta.ExpFlags.[pHitSlot].N &&& 1) <> 0 && fnCacheMeta.BodyDigest.[pHitSlot] = effProvDigest && fnCacheMeta.ObCnt.[pHitSlot].Idx = 0 then
-                        let _ = phgAddContract phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                    if shardCnt > 1 && shardIdx > 0 then
                         ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
+                        bpIdx <- bpIdx + 1
                     else
-                        if not didComputeEff then
-                            ccComputeFnWriteEffects src tok ast ex sym st ccPool
-                            didComputeEff <- true
-                        let errBeforeP = st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]
-                        ccCheckDefinedness predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
-                        ccCheckExpr predN (mdnP + 1) false ensList 0 src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool phgHdr phgObs phgCts 0
-                        let outc = ccEvalPred predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
-                        if outc = (int ProofOutcome.Proved) then
+                        hAcc5.[0] <- 1469598103934665603
+                        hAcc5.[1] <- 0
+                        hAcc5.[2] <- -1
+                        hAcc5.[3] <- -1
+                        hAcc5.[4] <- 0
+                        ccIncHashAst predN true fnIface fnCntSafePre tyDig src tok ast ex sym hAcc5 0
+                        let predH = if hAcc5.[0] = 0 then 1 else hAcc5.[0]
+                        let provDigest = ((digBox.[0] ^^^ predH) * 1099511628211)
+                        let effProvDigest = if provDigest = 0 then 1 else provDigest
+                        let provKeyRaw = (0x50524F5645000001 ^^^ predH) * 1099511628211
+                        let provKey = if provKeyRaw = 0 then 1 else provKeyRaw
+                        let obLoP = if hAcc5.[2] >= 0 && obTotPre > 0 then ccIncFindFirstObl (hAcc5.[2] + 1) obTotPre phgObs else obTotPre
+                        let hasObsP = hAcc5.[3] >= 0 && obLoP < obTotPre && obLoP < phgObs.Site.Length && phgObs.Site.[obLoP].Idx <= hAcc5.[3] + 1
+                        let canCacheProv = hAcc5.[1] = 0 && not hasObsP
+                        let cFnNowP = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
+                        let cFnClampedP = if cFnNowP < 0 then 0 elif cFnNowP > CC_INC_FN_CAP then CC_INC_FN_CAP else cFnNowP
+                        let pHitSlot = if canCacheProv && cFnClampedP > 0 then ccIncKeyHashFind fnKeyHash fnCacheKeys cFnClampedP provKey else -1
+                        let envSigBefore =
+                            modFMeta.[fmSlot FMetaSlot.VarCnt] + modFMeta.[fmSlot FMetaSlot.RelCnt] + modFMeta.[fmSlot FMetaSlot.LinCnt] +
+                            modFMeta.[fmSlot FMetaSlot.QFactCnt] + modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] +
+                            modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] + modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
+                        if pHitSlot >= 0 && pHitSlot < CC_INC_FN_CAP && pHitSlot < fnCacheMeta.FnKey.Length &&
+                           (fnCacheMeta.ExpFlags.[pHitSlot].N &&& 1) <> 0 && fnCacheMeta.BodyDigest.[pHitSlot] = effProvDigest && fnCacheMeta.ObCnt.[pHitSlot].Idx = 0 then
                             let _ = phgAddContract phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
                             ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
-                            if canCacheProv && (st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]) = errBeforeP then
-                                let mutable pDst = if cFnClampedP > 0 then ccIncKeyHashFind fnKeyHash fnCacheKeys cFnClampedP provKey else -1
-                                if pDst < 0 && cFnClampedP < CC_INC_FN_CAP then
-                                    pDst <- cFnClampedP
-                                    fnCacheKeys.[pDst] <- provKey
-                                    fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- cFnClampedP + 1
-                                    ccIncKeyHashInsert fnKeyHash pDst provKey
-                                if pDst >= 0 && pDst < CC_INC_FN_CAP && pDst < fnCacheMeta.FnKey.Length then
-                                    fnCacheMeta.FnKey.[pDst] <- provKey
-                                    fnCacheMeta.BodyDigest.[pDst] <- effProvDigest
-                                    fnCacheMeta.ObsStart.[pDst] <- nodeIndex 0
-                                    fnCacheMeta.ObCnt.[pDst] <- nodeIndex 0
-                                    fnCacheMeta.CtsStart.[pDst] <- nodeIndex 0
-                                    fnCacheMeta.CtsCnt.[pDst] <- nodeIndex 0
-                                    fnCacheMeta.T4Flags.[pDst] <- smallCount 0
-                                    fnCacheMeta.ExpFlags.[pDst] <- smallCount 1
-                        elif outc = (int ProofOutcome.Refuted) then
-                            let _ = phgAddContract phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
-                            ccReportDiag "CCS8482 [ContractRefuted]: top-level prove assertion refuted" st
                         else
-                            let _ = phgAddContract phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
-                            ccReportDiag "CCS8483 [ContractUnsettled]: top-level prove assertion could not be discharged statically" st
-                    let envSigAfter =
-                        modFMeta.[fmSlot FMetaSlot.VarCnt] + modFMeta.[fmSlot FMetaSlot.RelCnt] + modFMeta.[fmSlot FMetaSlot.LinCnt] +
-                        modFMeta.[fmSlot FMetaSlot.QFactCnt] + modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] +
-                        modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] + modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
-                    if envSigAfter <> envSigBefore then
-                        digBox.[0] <- effProvDigest
-                    digBox.[1] <- (digBox.[1] ^^^ effProvDigest) * 1099511628211
-                    bpIdx <- bpIdx + 1
-            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 then
+                            if (foldMaskVal &&& FOLD_BIT_ARITH_STK) <> 0 then
+                                Arena.reset ccPool.FnScratch
+                            if not didComputeEff then
+                                ccComputeFnWriteEffects src tok ast ex sym st ccPool
+                                didComputeEff <- true
+                            let errBeforeP = st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]
+                            ccCheckDefinedness predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
+                            ccCheckExpr predN (mdnP + 1) false ensList 0 src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool phgHdr phgObs phgCts 0
+                            let outc = ccEvalPred predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
+                            if outc = (int ProofOutcome.Proved) then
+                                let _ = phgAddContract phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                                ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
+                                if canCacheProv && (st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]) = errBeforeP then
+                                    let mutable pDst = if cFnClampedP > 0 then ccIncKeyHashFind fnKeyHash fnCacheKeys cFnClampedP provKey else -1
+                                    if pDst < 0 && cFnClampedP < CC_INC_FN_CAP then
+                                        pDst <- cFnClampedP
+                                        fnCacheKeys.[pDst] <- provKey
+                                        fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- cFnClampedP + 1
+                                        ccIncKeyHashInsert fnKeyHash pDst provKey
+                                    if pDst >= 0 && pDst < CC_INC_FN_CAP && pDst < fnCacheMeta.FnKey.Length then
+                                        fnCacheMeta.FnKey.[pDst] <- provKey
+                                        fnCacheMeta.BodyDigest.[pDst] <- effProvDigest
+                                        fnCacheMeta.ObsStart.[pDst] <- nodeIndex 0
+                                        fnCacheMeta.ObCnt.[pDst] <- nodeIndex 0
+                                        fnCacheMeta.CtsStart.[pDst] <- nodeIndex 0
+                                        fnCacheMeta.CtsCnt.[pDst] <- nodeIndex 0
+                                        fnCacheMeta.T4Flags.[pDst] <- smallCount 0
+                                        fnCacheMeta.ExpFlags.[pDst] <- smallCount 1
+                            elif outc = (int ProofOutcome.Refuted) then
+                                let _ = phgAddContract phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
+                                ccReportDiag "CCS8482 [ContractRefuted]: top-level prove assertion refuted" st
+                            else
+                                let _ = phgAddContract phgHdr phgCts 0 (mdnP + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
+                                ccReportDiag "CCS8483 [ContractUnsettled]: top-level prove assertion could not be discharged statically" st
+                        let envSigAfter =
+                            modFMeta.[fmSlot FMetaSlot.VarCnt] + modFMeta.[fmSlot FMetaSlot.RelCnt] + modFMeta.[fmSlot FMetaSlot.LinCnt] +
+                            modFMeta.[fmSlot FMetaSlot.QFactCnt] + modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] +
+                            modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] + modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
+                        if envSigAfter <> envSigBefore then
+                            digBox.[0] <- effProvDigest
+                        digBox.[1] <- (digBox.[1] ^^^ effProvDigest) * 1099511628211
+                        bpIdx <- bpIdx + 1
+            let dkShard = if dn >= 0 then (int ast.Kind.[dn]) else -1
+            let isErasedShard = dkShard = (int NodeKind.DeclProve) || dkShard = (int NodeKind.DeclRequire) || dkShard = (int NodeKind.DeclRequireLet) || dkShard = (int NodeKind.DeclProveLet)
+            let shardSkipFn = shardCnt > 1 && not isErasedShard && (fi % shardCnt) <> shardIdx
+            if shardCnt > 1 && isErasedShard && shardIdx > 0 && dn >= 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) then
+                // Non-zero shard: register rewrite/auto lemmas from erased declarations so shard proofs match shard 0, without duplicating verification or phgCts!
+                let bodyNSh = ast.F5.[dn]
+                let pStartSh = _sFn.ParamStart.[fo]
+                let pCntSh = _sFn.ParamCnt.[fo]
+                ccCollectFnClauses bodyNSh ast ex reqList ensList cCnts
+                if dkShard = (int NodeKind.DeclProve) && (flags &&& (int FnFlag.LawSchema)) = 0 && cCnts.[ccntSlot ClauseCntSlot.Req] = 0 && pCntSh >= 0 && pCntSh <= 4 then
+                    if cCnts.[ccntSlot ClauseCntSlot.Ens] = 1 then
+                        let ep = ast.F2.[ensList.[0]].Idx
+                        if ep >= 0 && (int ast.Kind.[ep]) = (int NodeKind.Binop) && ast.F1.[ep].Idx = (int TokenKind.Eq) then
+                            ccTryIndexRwRule ccPool ast.F2.[ep].Idx ast.F3.[ep].Idx pStartSh pCntSh src tok ast ex
+                    elif cCnts.[ccntSlot ClauseCntSlot.Ens] = 0 && bodyNSh >= 0 && (int ast.Kind.[bodyNSh]) = (int NodeKind.Binop) && ast.F1.[bodyNSh].Idx = (int TokenKind.Eq) then
+                        ccTryIndexRwRule ccPool ast.F2.[bodyNSh].Idx ast.F3.[bodyNSh].Idx pStartSh pCntSh src tok ast ex
+                if dkShard = (int NodeKind.DeclProve) && (flags &&& (int FnFlag.LawSchema)) = 0 && cCnts.[ccntSlot ClauseCntSlot.Req] = 1 && cCnts.[ccntSlot ClauseCntSlot.Ens] = 1 && pCntSh = 1 then
+                    let _ = ccRegisterAutoLemma fi ast.F2.[reqList.[0]].Idx ast.F2.[ensList.[0]].Idx pStartSh src tok ast ex ccPool
+                    ()
+            elif not shardSkipFn && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 then
                 let bodyN = ast.F5.[dn]
                 let pStart = _sFn.ParamStart.[fo]
                 let pCnt = _sFn.ParamCnt.[fo]
@@ -1632,6 +1662,8 @@ let checkContractsIncremental
                             incHits <- incHits + 1
                             didReplay <- true
                 if not didReplay then
+                    if (foldMaskVal &&& FOLD_BIT_ARITH_STK) <> 0 then
+                        Arena.reset ccPool.FnScratch
                     if not didComputeEff then
                         let prevEffHit =
                             if allPrevEffCached && hitSlot >= 0 && hitSlot < CC_INC_FN_CAP && hitSlot < fnCacheMeta.ExpFlags.Length then
@@ -1773,12 +1805,77 @@ let checkContractsIncremental
                         let needObs = if canReuseObs then 0 else obCntFn
                         let needCts = if canReuseCts then 0 else ctsCntFn
                         let mutable didResetSlab = false
-                        // Fail-closed: if obs/cts slab would overflow, reset summary cache & hash index cleanly
+                        // Wave 5 (Opt 7c): Generational live-function slab compaction before fail-closed reset!
                         if fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] + needObs > CC_INC_OBS_CAP || fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] + needCts > CC_INC_CTS_CAP then
-                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- 0
-                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] <- 0
-                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] <- 0
-                            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- 0
+                            let tmpObs : int array = Array.zeroCreate CC_INC_OBS_CAP
+                            let tmpCtsP : PhgCtPacked array = Array.zeroCreate CC_INC_CTS_CAP
+                            let tmpCtsCl : int array = Array.zeroCreate CC_INC_CTS_CAP
+                            let tmpCtsPr : int array = Array.zeroCreate CC_INC_CTS_CAP
+                            let mutable wFn = 0
+                            let mutable wObs = 0
+                            let mutable wCts = 0
+                            let mutable cs = 0
+                            let limCs = ccClampCnt curFnCntCheck CC_INC_FN_CAP
+                            while cs < limCs && cs < fnCacheMeta.FnKey.Length do
+                                invariant (0 <= cs && cs <= limCs && 0 <= wFn && wFn <= cs && 0 <= wObs && wObs <= CC_INC_OBS_CAP && 0 <= wCts && wCts <= CC_INC_CTS_CAP)
+                                decreases (limCs - cs)
+                                let sk = fnCacheKeys.[cs]
+                                let mutable isLive = cs <> existingSlot && sk <> 0
+                                if isLive then
+                                    let mutable liK = 0
+                                    let mutable hitLive = false
+                                    while liK < curFnLim && not hitLive do
+                                        if curFnKeys.[liK] = sk then hitLive <- true
+                                        liK <- liK + 1
+                                    isLive <- hitLive
+                                if isLive then
+                                    let oS = fnCacheMeta.ObsStart.[cs].Idx
+                                    let oC = fnCacheMeta.ObCnt.[cs].Idx
+                                    let cS = fnCacheMeta.CtsStart.[cs].Idx
+                                    let cC = fnCacheMeta.CtsCnt.[cs].Idx
+                                    let nextObs = wObs + oC
+                                    let nextCts = wCts + cC
+                                    if oS >= 0 && oC >= 0 && oS + oC <= CC_INC_OBS_CAP && nextObs >= 0 && nextObs <= CC_INC_OBS_CAP &&
+                                       cS >= 0 && cC >= 0 && cS + cC <= CC_INC_CTS_CAP && nextCts >= 0 && nextCts <= CC_INC_CTS_CAP &&
+                                       cS + cC <= fnCacheCts.Packed.Length then
+                                        if oC > 0 then Array.blit fnCacheObs oS tmpObs wObs oC
+                                        let mutable ciM = 0
+                                        while ciM < cC do
+                                            invariant (0 <= ciM && ciM <= cC)
+                                            decreases (cC - ciM)
+                                            tmpCtsP.[wCts + ciM] <- fnCacheCts.Packed.[cS + ciM]
+                                            tmpCtsCl.[wCts + ciM] <- fnCacheCts.RelCl.[cS + ciM].Idx
+                                            tmpCtsPr.[wCts + ciM] <- fnCacheCts.RelPr.[cS + ciM].Idx
+                                            ciM <- ciM + 1
+                                        if wFn <> cs then
+                                            fnCacheKeys.[wFn] <- sk
+                                            fnCacheMeta.FnKey.[wFn] <- fnCacheMeta.FnKey.[cs]
+                                            fnCacheMeta.BodyDigest.[wFn] <- fnCacheMeta.BodyDigest.[cs]
+                                            fnCacheMeta.T4Flags.[wFn] <- fnCacheMeta.T4Flags.[cs]
+                                            fnCacheMeta.ExpFlags.[wFn] <- fnCacheMeta.ExpFlags.[cs]
+                                            let srcCb = (ccPoolSlot CcPoolRegion.CondCache) + cs * COND_CACHE_STRIDE
+                                            let dstCb = (ccPoolSlot CcPoolRegion.CondCache) + wFn * COND_CACHE_STRIDE
+                                            Array.blit ccPool.Raw srcCb ccPool.Raw dstCb COND_CACHE_STRIDE
+                                        fnCacheMeta.ObsStart.[wFn] <- nodeIndex wObs
+                                        fnCacheMeta.ObCnt.[wFn] <- nodeIndex oC
+                                        fnCacheMeta.CtsStart.[wFn] <- nodeIndex wCts
+                                        fnCacheMeta.CtsCnt.[wFn] <- nodeIndex cC
+                                        wObs <- nextObs
+                                        wCts <- nextCts
+                                        wFn <- wFn + 1
+                                cs <- cs + 1
+                            if wObs > 0 then Array.blit tmpObs 0 fnCacheObs 0 wObs
+                            let mutable ciB = 0
+                            while ciB < wCts && ciB < fnCacheCts.Packed.Length do
+                                invariant (0 <= ciB && ciB <= wCts)
+                                decreases (wCts - ciB)
+                                fnCacheCts.Packed.[ciB] <- tmpCtsP.[ciB]
+                                fnCacheCts.RelCl.[ciB] <- nodeIndex tmpCtsCl.[ciB]
+                                fnCacheCts.RelPr.[ciB] <- nodeIndex tmpCtsPr.[ciB]
+                                ciB <- ciB + 1
+                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- wFn
+                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] <- wObs
+                            fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] <- wCts
                             didResetSlab <- true
                             let mutable rk = 0
                             while rk < CC_INC_HASH_CAP do
@@ -1786,6 +1883,24 @@ let checkContractsIncremental
                                 decreases (CC_INC_HASH_CAP - rk)
                                 fnKeyHash.[rk] <- -1
                                 rk <- rk + 1
+                            let mutable riH = 0
+                            while riH < wFn do
+                                invariant (0 <= riH && riH <= wFn)
+                                decreases (wFn - riH)
+                                ccIncKeyHashInsert fnKeyHash riH fnCacheKeys.[riH]
+                                riH <- riH + 1
+                            // Fail-closed: if compacted live slabs STILL cannot fit this function, reset cleanly to 0
+                            if wObs + obCntFn > CC_INC_OBS_CAP || wCts + ctsCntFn > CC_INC_CTS_CAP then
+                                fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- 0
+                                fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ObsCnt] <- 0
+                                fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.CtsCnt] <- 0
+                                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- 0
+                                let mutable rk2 = 0
+                                while rk2 < CC_INC_HASH_CAP do
+                                    invariant (0 <= rk2 && rk2 <= CC_INC_HASH_CAP)
+                                    decreases (CC_INC_HASH_CAP - rk2)
+                                    fnKeyHash.[rk2] <- -1
+                                    rk2 <- rk2 + 1
                         let curFnCntRaw = fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt]
                         let curFnCnt = if curFnCntRaw < 0 then 0 elif curFnCntRaw > CC_INC_FN_CAP then CC_INC_FN_CAP else curFnCntRaw
                         let mutable dstSlot = if curFnCnt > 0 then ccIncKeyHashFind fnKeyHash fnCacheKeys curFnCnt fnKey else -1
@@ -1896,7 +2011,7 @@ let checkContractsIncremental
                                 else 0
                             fnCacheMeta.ExpFlags.[dstSlot] <- smallCount (1 ||| expFlags ||| effPack)
             fi <- fi + 1
-        while bpIdx < bpCnt do
+        while bpIdx < bpCnt && (shardCnt <= 1 || shardIdx = 0) do
             let mdnP = bareProves.[bpIdx]
             let predN = ast.F2.[mdnP].Idx
             hAcc5.[0] <- 1469598103934665603
@@ -1967,10 +2082,13 @@ let checkContractsIncremental
             bpIdx <- bpIdx + 1
         modDigest <- digBox.[1]
         ccFlushSat ccPool modFEnv modRelEnv
-        if st.[(stSlotIdx StateSlot.SigCnt)] > 0 then
+        if st.[(stSlotIdx StateSlot.SigCnt)] > 0 && (shardCnt <= 1 || shardIdx = 0) then
             ccCheckSignatureSubtyping src tok ast ex sym st fEnv relEnv fMeta ccPool
             ccFlushSat ccPool fEnv relEnv
-        ccCondCommitModeShifts st ccPool phgHdr phgObs
+        if fnCnt > 0 && fnHasCheckOut.Length >= fnCnt then
+            Array.blit fnHasCheck 0 fnHasCheckOut 0 fnCnt
+        if shardCnt <= 1 then
+            ccCondCommitModeShifts st ccPool phgHdr phgObs
         if st.[(stSlotIdx StateSlot.T4Flags)] <> 0 then
             phgSetT4Flag phgHdr st.[(stSlotIdx StateSlot.T4Flags)]
         phgHdr.[(phgHdrSlot PhgHdrSlot.ThmCnt)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)]
@@ -1980,8 +2098,31 @@ let checkContractsIncremental
         fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Hits] <- incHits
         fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Misses] <- incMisses
         fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.ModDigest] <- modDigest
-        ccRunPostContractCheckValidationAndAnf src tok ast ex sym st fEnv fMeta fnHasCheck
-        phgRecountObligations phgHdr phgObs
+        if shardCnt <= 1 then
+            ccRunPostContractCheckValidationAndAnf src tok ast ex sym st fEnv fMeta fnHasCheck
+            phgRecountObligations phgHdr phgObs
+
+/// Finalize sharded contract verification ONCE in the coordinator after merging all shards' `phgObs`/`phgCts`/`Cond*`/`fnHasCheck`.
+let ccFinalizeShardedContracts
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
+    (phgHdr: int array) (phgObs: PhgObsSoA) (ccPool: CcPoolStore) (fEnv: FEnvStore) (fMeta: int array) (fnHasCheck: int array) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN && phgHdr.Length >= 32)
+    ccCondCommitModeShifts st ccPool phgHdr phgObs
+    if st.[(stSlotIdx StateSlot.T4Flags)] <> 0 then
+        phgSetT4Flag phgHdr st.[(stSlotIdx StateSlot.T4Flags)]
+    ccRunPostContractCheckValidationAndAnf src tok ast ex sym st fEnv fMeta fnHasCheck
+    phgRecountObligations phgHdr phgObs
+
+let checkContractsIncremental
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
+    (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
+    (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
+    (modFEnv: FEnvStore) (modRelEnv: RelEnvStore) (modFMeta: int array)
+    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_LIA_ALLOC_LEN && fMeta.Length >= FMETA_LEN && modFEnv.Raw.Length >= CC_POOL_FENV_LEN && modRelEnv.Raw.Length >= REL_LIA_ALLOC_LEN && modFMeta.Length >= FMETA_LEN)
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8)
+    let emptyCheck : int array = Array.zeroCreate 1
+    checkContractsIncrementalSharded src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr 0 1 emptyCheck
 
 /// Structural-only settlement for human-authorized emergency preliminary bootstrap (`--unsafe-emergency-bootstrap-skip-proofs`).
 /// Skips ProofKernel/contract discharge strictly to break ProofKernel bootstrap deadlocks; preserves SoA layout settlement

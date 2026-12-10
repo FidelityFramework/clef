@@ -51,7 +51,7 @@ let rec ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: A
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && depth >= 0)
     if nid < 0 then true
-    elif depth > 24 then false
+    elif depth > 64 then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with

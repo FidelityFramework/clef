@@ -71,22 +71,22 @@ module Array =
     [<ClefIntrinsic("Array.exists")>]
     val exists<'T> (predicate: 'T -> bool) (arr: 'T array) : bool
 
-    /// Copies a contiguous sub-range of `count` elements starting at `start` into a new array.
+    /// Copies a contiguous inclusive sub-range `arr.[start .. finish]` into a new owned array.
     /// @param start:
     ///     Zero-based inclusive starting index in `arr`.
-    ///     Must satisfy `0 <= start` and `start + count <= arr.Length`.
-    /// @param count: Number of elements to copy.
+    ///     Must satisfy `0 <= start`, `finish >= start - 1`, and `finish < arr.Length`.
+    /// @param finish: Zero-based inclusive ending index in `arr` (matching `arr.[start .. finish]`).
     /// @param arr: Source array.
-    /// @returns: New array containing `arr.[start .. start + count - 1]`.
+    /// @returns: New owned array containing `arr.[start .. finish]` (length `finish - start + 1`, empty when `finish = start - 1`).
     /// @example:
     ///     ```clef
-    ///     let xs = [| 10; 20; 30; 40 |]
-    ///     let mid = Array.slice 1 2 xs // [| 20; 30 |]
+    ///     let xs = [ 10; 20; 30; 40 ]
+    ///     let mid = Array.slice 1 2 xs // [ 20; 30 ]
     ///     ```
     [<ClefIntrinsic("Array.slice")>]
-    val slice<'T> (start: int) (count: int) (arr: 'T array) : 'T array
-        require (start >= 0 && count >= 0 && start + count <= arr.Length)
-        ensure fun r -> r.Length = count
+    val slice<'T> (start: int) (finish: int) (arr: 'T array) : 'T array
+        require (start >= 0 && finish >= start - 1 && finish < arr.Length)
+        ensure fun r -> r.Length = finish - start + 1
 
     /// Returns a new array containing the first `count` elements of `arr`.
     /// @param count: Number of leading elements to take.

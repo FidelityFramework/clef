@@ -38,11 +38,11 @@ open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
 // =========================================================================
 
 let [<Literal>] CC_SYNTH_MAX_VARS = 16
-let [<Literal>] CC_SYNTH_MAX_CANDS = 32
-let [<Literal>] CC_SYNTH_MAX_ROUNDS = 3
+let [<Literal>] CC_SYNTH_MAX_CANDS = 64
+let [<Literal>] CC_SYNTH_MAX_ROUNDS = 12
 
 prove cc_synth_cap_sanity () =
-    ensure (CC_SYNTH_MAX_VARS = 16 && CC_SYNTH_MAX_CANDS = 32 && CC_SYNTH_MAX_ROUNDS = 3)
+    ensure (CC_SYNTH_MAX_VARS = 16 && CC_SYNTH_MAX_CANDS = 64 && CC_SYNTH_MAX_ROUNDS = 12)
 
 /// Collect up to 16 distinct scalar mutable variable hashes assigned via `NK_ASSIGN_VAR` inside `nid`.
 /// Returns `false` (fail-closed, Sin #5) if AST depth cap (20), block cap (16), nested loop/match (unsupported by `ccSynthStepBody`), or variable table cap (16) is exceeded.
@@ -519,7 +519,7 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt
         if asgnCnt = 0 then 0
         else
             let cCntBox : int array = Array.zeroCreate 1
-            // 1. Propose entry-verified monotone constant, relational, and pairwise-mutable (`acc <= i`) candidates
+            // 1. Propose entry-verified unary constant & external relational candidates first (so pairwise pairs never starve unary/guard bounds!)
             let mutable vi = 0
             while vi < asgnCnt do
                 invariant (0 <= vi && vi <= asgnCnt)
@@ -548,22 +548,31 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt
                             let off = if rEdge.Tag.[ri] = 3 then rEdge.Delta.[ri] - 1 else rEdge.Delta.[ri]
                             ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox uLhs 3 vh off
                     ri <- ri + 1
-                if asgnCnt <= 6 && fi >= 0 && (feHasHi fv (fi)) <> 0 then
-                    let vHi = fv.Hi.[fi]
-                    let mutable vj = 0
-                    while vj < asgnCnt do
-                        invariant (0 <= vj && vj <= asgnCnt)
-                        decreases (asgnCnt - vj)
-                        if vi <> vj then
-                            let fj = feFind fEnv fMeta asgnV.[vj]
-                            if fj >= 0 && (feHasLo fv (fj)) <> 0 && vHi <= fv.Lo.[fj] then
-                                ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 asgnV.[vj] 0
-                        vj <- vj + 1
                 vi <- vi + 1
             // 2. Propose guard-derived counter bounds (`while i < bound`, `while r > 0`) verified at entry
             ccSynthCollectCondCands condN asgnV asgnCnt src tok ast fEnv relEnv fMeta cVarH cKind cVal cOff cAct cCntBox 0
             // 3. Propose conditional clamp box bounds (`if v >= a && v <= b then m <- v`)
             ccSynthCollectClampCands bodyN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCntBox 0
+            // 4. Propose pairwise-mutable (`acc <= i`) candidates after unary/guard/clamp bounds
+            if asgnCnt <= 6 then
+                let mutable pvi = 0
+                while pvi < asgnCnt do
+                    invariant (0 <= pvi && pvi <= asgnCnt)
+                    decreases (asgnCnt - pvi)
+                    let vh = asgnV.[pvi]
+                    let fi = feFind fEnv fMeta vh
+                    if fi >= 0 && (feHasHi fv (fi)) <> 0 then
+                        let vHi = fv.Hi.[fi]
+                        let mutable pvj = 0
+                        while pvj < asgnCnt do
+                            invariant (0 <= pvj && pvj <= asgnCnt)
+                            decreases (asgnCnt - pvj)
+                            if pvi <> pvj then
+                                let fj = feFind fEnv fMeta asgnV.[pvj]
+                                if fj >= 0 && (feHasLo fv (fj)) <> 0 && vHi <= fv.Lo.[fj] then
+                                    ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 3 asgnV.[pvj] 0
+                            pvj <- pvj + 1
+                    pvi <- pvi + 1
             let totC = if cCntBox.[0] < 0 then 0 elif cCntBox.[0] > CC_SYNTH_MAX_CANDS then CC_SYNTH_MAX_CANDS else cCntBox.[0]
             if totC = 0 then 0
             else

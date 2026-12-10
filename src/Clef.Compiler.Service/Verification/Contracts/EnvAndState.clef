@@ -36,8 +36,8 @@ let [<Literal>] LRA_MUL_LIM = 1000000000
 // Relational pair & pooled table capacities/strides (region/slot enums + proved indexers below)
 let [<Literal>] FMETA_LEN = 8
 let [<Literal>] CC_POOL_MAX = 128
-let [<Literal>] CC_SLAB_CAP = 262144
-let [<Literal>] CC_FRAME_HDR_LEN = 24
+let [<Literal>] CC_SLAB_CAP = 131072
+let [<Literal>] CC_FRAME_HDR_LEN = 32
 let [<Literal>] CC_AUTO_CAP = 32
 let [<Literal>] CC_AUTO_STRIDE = 6
 let [<Literal>] CC_AUTO_MAX_DEPTH = 2
@@ -49,7 +49,7 @@ let [<Literal>] COND_CACHE_STRIDE = 24
 let [<Literal>] COND_EDGE_CACHE_CAP = 8192
 let [<Literal>] COND_EDGE_CACHE_STRIDE = 3
 let [<Literal>] CC_OWNER_STACK_CAP = 32
-let [<Literal>] CC_POOL_LEN = 783036
+let [<Literal>] CC_POOL_LEN = 651964
 
 type ArithBoundSlot =
     | HasLo = 0
@@ -246,6 +246,7 @@ type QFactKind =
     | Range = 0
     | Coll = 1
     | Nested2D = 2
+    | CallTrig = 5
 
 type QFactSlot =
     | Active = 0
@@ -306,32 +307,32 @@ type CcPoolRegion =
     | SlabTop = 1
     | FrameOff = 4
     | SlabBase = 132
-    | ThmHdr = 262276
-    | SatCnt = 262278
-    | SatMask = 262279
-    | ThmBase = 262280
-    | RwCnt = 295048
-    | RwBase = 295052
-    | AutoCnt = 295372
-    | AutoDepth = 295373
-    | AutoSteps = 295374
-    | AutoHeadMask = 295375
-    | AutoBase = 295376
-    | IfBase = 295568
-    | CondCurFn = 447120
-    | CondClosedWorld = 447121
-    | CondEdgeCnt = 447122
-    | CondEdgeOvf = 447123
-    | CondFnMeta = 447124
-    | CondPrems = 479892
-    | CondObLink = 561812
-    | CondEdges = 627348
-    | CondCache = 660116
-    | CondEdgeCacheCnt = 758420
-    | CondEdgeCache = 758424
-    | OwnerStackCnt = 783000
-    | SuppressInvTy = 783001
-    | OwnerStackBase = 783004
+    | ThmHdr = 131204
+    | SatCnt = 131206
+    | SatMask = 131207
+    | ThmBase = 131208
+    | RwCnt = 163976
+    | RwBase = 163980
+    | AutoCnt = 164300
+    | AutoDepth = 164301
+    | AutoSteps = 164302
+    | AutoHeadMask = 164303
+    | AutoBase = 164304
+    | IfBase = 164496
+    | CondCurFn = 316048
+    | CondClosedWorld = 316049
+    | CondEdgeCnt = 316050
+    | CondEdgeOvf = 316051
+    | CondFnMeta = 316052
+    | CondPrems = 348820
+    | CondObLink = 430740
+    | CondEdges = 496276
+    | CondCache = 529044
+    | CondEdgeCacheCnt = 627348
+    | CondEdgeCache = 627352
+    | OwnerStackCnt = 651928
+    | SuppressInvTy = 651929
+    | OwnerStackBase = 651932
 
 let ccPoolSlot (r: CcPoolRegion) : int =
     require (int r >= 0 && int r < CC_POOL_LEN)
@@ -376,14 +377,14 @@ prove cc_pool_cond_layout_slots =
         && int CcPoolRegion.OwnerStackBase + CC_OWNER_STACK_CAP <= CC_POOL_LEN
     )
 prove cc_pool_layout_slots =
-    ensure (REL_ENV_LEN = EG_TOTAL_LEN && CC_POOL_FENV_LEN = 1216 * FE_STRIDE && int FeRegion.EgEnabled < int FeRegion.OrCnt && int FeRegion.OrCnt + 1 = int FeRegion.Or && int FeRegion.Or + FE_OR_MAX <= CC_POOL_FENV_LEN && int CcPoolRegion.FrameOff + CC_POOL_MAX = int CcPoolRegion.SlabBase && int CcPoolRegion.SlabBase + CC_SLAB_CAP = int CcPoolRegion.ThmHdr && int CcPoolRegion.ThmHdr + 2 = int CcPoolRegion.SatCnt && int CcPoolRegion.ThmHdr + 3 = int CcPoolRegion.SatMask && int CcPoolRegion.ThmHdr + 4 = int CcPoolRegion.ThmBase && (int CcPoolRegion.ThmBase &&& 3) = 0 && int CcPoolRegion.ThmBase + THM_STRIDE * THM_CAP = int CcPoolRegion.RwCnt && int CcPoolRegion.RwCnt + 4 = int CcPoolRegion.RwBase && (int CcPoolRegion.RwBase &&& 3) = 0 && int CcPoolRegion.RwBase + EG_RW_CAP * EG_RW_STRIDE = int CcPoolRegion.AutoCnt && int CcPoolRegion.AutoCnt + 4 = int CcPoolRegion.AutoBase)
+    ensure (REL_ENV_LEN >= EG_TOTAL_LEN && CC_POOL_FENV_LEN = 1216 * FE_STRIDE && int FeRegion.EgEnabled < int FeRegion.OrCnt && int FeRegion.OrCnt + 1 = int FeRegion.Or && int FeRegion.Or + FE_OR_MAX <= CC_POOL_FENV_LEN && int CcPoolRegion.FrameOff + CC_POOL_MAX = int CcPoolRegion.SlabBase && int CcPoolRegion.SlabBase + CC_SLAB_CAP = int CcPoolRegion.ThmHdr && int CcPoolRegion.ThmHdr + 2 = int CcPoolRegion.SatCnt && int CcPoolRegion.ThmHdr + 3 = int CcPoolRegion.SatMask && int CcPoolRegion.ThmHdr + 4 = int CcPoolRegion.ThmBase && (int CcPoolRegion.ThmBase &&& 3) = 0 && int CcPoolRegion.ThmBase + THM_STRIDE * THM_CAP = int CcPoolRegion.RwCnt && int CcPoolRegion.RwCnt + 4 = int CcPoolRegion.RwBase && (int CcPoolRegion.RwBase &&& 3) = 0 && int CcPoolRegion.RwBase + EG_RW_CAP * EG_RW_STRIDE = int CcPoolRegion.AutoCnt && int CcPoolRegion.AutoCnt + 4 = int CcPoolRegion.AutoBase)
 // Proof-first Phase 0..Phase 3B layout + 4-wide SIMD alignment + fail-closed invariants (discharged statically; 0 runtime MLIR ops):
 prove fe_layout_slots_a =
     ensure (FE_VAR_MAX * FE_STRIDE = int FeRegion.Def && int FeRegion.Def + FE_DEF_MAX * 2 = int FeRegion.Mut && (int FeRegion.Mut &&& 3) = 0 && int FeRegion.Mut + FE_MUT_MAX + 4 = int FeRegion.FldKey && (int FeRegion.FldKey &&& 3) = 0 && int FeRegion.FldKey + FE_FLD_MAX + 4 = int FeRegion.FldName && (int FeRegion.FldName &&& 3) = 0 && int FeRegion.FldName + FE_FLD_MAX + 4 = int FeRegion.BmEq && int FeRegion.BmEq + FE_BMEQ_MAX * FE_BMEQ_STRIDE = int FeRegion.BmEqCnt && int FeRegion.BmEqCnt < int FeRegion.FldCnt && int FeRegion.FldCnt + 1 = int FeRegion.Ovf)
 prove fe_layout_slots_b =
     ensure (int FeRegion.Ovf < int FeRegion.Fresh && (int FeRegion.Fresh &&& 3) = 0 && int FeRegion.Fresh + FE_FRESH_MAX + 4 = int FeRegion.FreshCnt && int FeRegion.FreshCnt < int FeRegion.Idx && int FeRegion.Idx + FE_IDX_MAX * FE_IDX_STRIDE = int FeRegion.IdxCnt && int FeRegion.IdxCnt < int FeRegion.QBnd && int FeRegion.QBnd + QF_MAX * FE_QBND_STRIDE = int FeRegion.ArrEg && int FeRegion.ArrEg + FE_ARR_EG_MAX * 2 = int FeRegion.ArrEgCnt && int FeRegion.ArrEgCnt < int FeRegion.SatCnt && int FeRegion.SatCnt + 1 = int FeRegion.SatMask && int FeRegion.SatMask < CC_POOL_FENV_LEN)
 prove fe_ovf_bits_disjoint =
-    ensure (((int FeOvfBit.Mut) &&& (int FeOvfBit.Fld)) = 0 && ((int FeOvfBit.Mut) &&& (int FeOvfBit.Idx)) = 0 && ((int FeOvfBit.Fld) &&& (int FeOvfBit.Idx)) = 0 && REL_ENV_LEN = EG_TOTAL_LEN)
+    ensure (((int FeOvfBit.Mut) &&& (int FeOvfBit.Fld)) = 0 && ((int FeOvfBit.Mut) &&& (int FeOvfBit.Idx)) = 0 && ((int FeOvfBit.Fld) &&& (int FeOvfBit.Idx)) = 0 && REL_ENV_LEN >= EG_TOTAL_LEN)
 // Proof-first Phase 2B-1 soundness laws (QF_LRA strict open bounds, array frame disjointness, for-loop exit bound):
 prove cc_lra_open_join_strictness_sound (s1: int) (s2: int) =
     require (1 <= s1 && s1 <= 2 && 1 <= s2 && s2 <= 2)
@@ -638,10 +639,16 @@ type CcPoolStore =
       CondPrem: CondPremSoA
       CondEdge: CondEdgeSoA
       FnEff: int array
-      FnEffFld: int array }
+      FnEffFld: int array
+      CdclWork: int array
+      FnScratch: Arena
+      ThmKey: int array
+      HitFlags: int array
+      FlatC: int array
+      StkC: int array }
 
 let ccPoolStoreCreate () : CcPoolStore =
-    ensure fun r -> r.Raw.Length >= CC_POOL_LEN && r.FnEff.Length >= CC_INC_FN_CAP && r.FnEffFld.Length >= CC_INC_FN_CAP * 4
+    ensure fun r -> r.Raw.Length >= CC_POOL_LEN && r.FnEff.Length >= CC_INC_FN_CAP && r.FnEffFld.Length >= CC_INC_FN_CAP * 4 && r.CdclWork.Length >= PK_CDCL_ALLOC_LEN && r.ThmKey.Length >= 8 && r.HitFlags.Length >= 1 && r.FlatC.Length >= 64 && r.StkC.Length >= 64
     let raw : int array = Array.zeroCreate CC_POOL_LEN
     { Raw = raw
       Thm = ccThmSoaOfPool raw
@@ -651,7 +658,13 @@ let ccPoolStoreCreate () : CcPoolStore =
       CondPrem = ccCondPremSoaOfPool raw
       CondEdge = ccCondEdgeSoaOfPool raw
       FnEff = Array.zeroCreate CC_INC_FN_CAP
-      FnEffFld = Array.zeroCreate (CC_INC_FN_CAP * 4) }
+      FnEffFld = Array.zeroCreate (CC_INC_FN_CAP * 4)
+      CdclWork = Array.zeroCreate PK_CDCL_ALLOC_LEN
+      FnScratch = Arena.create 65536
+      ThmKey = Array.zeroCreate 8
+      HitFlags = Array.zeroCreate 1
+      FlatC = Array.zeroCreate 64
+      StkC = Array.zeroCreate 64 }
 
 let ccOwnerStackPush (ccPool: CcPoolStore) (ownerDn: int) : int =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
@@ -841,8 +854,8 @@ let ccBlitEgSparse (srcArr: int array) (srcBase: int) (dstArr: int array) (dstBa
     let rawOldDst = dstArr.[dstBase + (egHdrIdx EgHeaderSlot.Cnt)]
     let oldDstCnt = ccClampCnt rawOldDst EG_CAP
     let oldDirtyWords = if oldDstCnt > 0 then (oldDstCnt + 63) / 64 else 0
-    // Copy 7 live e-graph header scalars (Cnt..SatCnt) + only live `dirtyWords` of DirtyBits
-    Array.blit srcArr (srcBase + EG_BASE) dstArr (dstBase + EG_BASE) 7
+    // Copy 8 live e-graph header scalars (Cnt..Dirty) + only live `dirtyWords` of DirtyBits
+    Array.blit srcArr (srcBase + EG_BASE) dstArr (dstBase + EG_BASE) 8
     let rawCnt = srcArr.[srcBase + (egHdrIdx EgHeaderSlot.Cnt)]
     let egCnt = ccClampCnt rawCnt EG_CAP
     let dirtyWords = if egCnt > 0 then (egCnt + 63) / 64 else 0
@@ -850,9 +863,9 @@ let ccBlitEgSparse (srcArr: int array) (srcBase: int) (dstArr: int array) (dstBa
         Array.blit srcArr (srcBase + (egHdrIdx EgHeaderSlot.DirtyBits)) dstArr (dstBase + (egHdrIdx EgHeaderSlot.DirtyBits)) dirtyWords
     if oldDirtyWords > dirtyWords then
         let mutable z = dirtyWords
-        while z < oldDirtyWords && z < 16 do
-            invariant (0 <= z && z <= 16)
-            decreases (16 - z)
+        while z < oldDirtyWords && z < EG_WORDS do
+            invariant (0 <= z && z <= EG_WORDS)
+            decreases (EG_WORDS - z)
             dstArr.[dstBase + (egHdrIdx EgHeaderSlot.DirtyBits) + z] <- 0
             z <- z + 1
     if egCnt > 0 then
@@ -869,6 +882,12 @@ let ccBlitEgSparse (srcArr: int array) (srcBase: int) (dstArr: int array) (dstBa
     if wlCnt > 0 then ccBlitCols srcArr (srcBase + (egRegionIdx EgRegion.Wl)) dstArr (dstBase + (egRegionIdx EgRegion.Wl)) 2 EG_WL_CAP wlCnt
     let trCnt = ccClampCnt srcArr.[srcBase + (egHdrIdx EgHeaderSlot.TrailTop)] EG_TRAIL_CAP
     if trCnt > 0 then ccBlitCols srcArr (srcBase + (egRegionIdx EgRegion.Trail)) dstArr (dstBase + (egRegionIdx EgRegion.Trail)) 2 EG_TRAIL_CAP trCnt
+    let vgCnt = ccClampCnt srcArr.[srcBase + (egHdrIdx EgHeaderSlot.VarGenCnt)] EG_VARGEN_CAP
+    dstArr.[dstBase + (egHdrIdx EgHeaderSlot.VarGenCnt)] <- vgCnt
+    dstArr.[dstBase + (egHdrIdx EgHeaderSlot.VarGenSeq)] <- srcArr.[srcBase + (egHdrIdx EgHeaderSlot.VarGenSeq)]
+    if vgCnt > 0 then
+        Array.blit srcArr (srcBase + (egRegionIdx EgRegion.VarGenKey)) dstArr (dstBase + (egRegionIdx EgRegion.VarGenKey)) vgCnt
+        Array.blit srcArr (srcBase + (egRegionIdx EgRegion.VarGenVal)) dstArr (dstBase + (egRegionIdx EgRegion.VarGenVal)) vgCnt
 
 let ccPoolResetStack (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
@@ -886,6 +905,7 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ensure fun r -> r >= -1 && r < CC_POOL_MAX
     ccFlushSat ccPool fEnv relEnv
+    egEnsureRebuilt relEnv
     let sp = ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop]
     let cur = ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop]
     if sp >= 0 && sp < CC_POOL_MAX && cur >= 0 && cur <= CC_SLAB_CAP then
@@ -909,12 +929,40 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
         let egHypCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] EG_HYP_CAP
         let egWlCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.WlCnt)] EG_WL_CAP
         let egTrCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)] EG_TRAIL_CAP
-        let dirtyWords = if egCnt > 0 then (egCnt + 63) / 64 else 0
-        let egWords = if egCnt > 0 then 7 + dirtyWords + egCnt * 16 + egHypCnt + egWlCnt * 2 + egTrCnt * 2 else 0
+        let egVgCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] EG_VARGEN_CAP
+        let curEgMutSeq = relEnv.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)]
+        let curRelMutSeq = relEnv.Raw.[(relSlot RelRegion.RelMutSeq)]
+        let curLinMutSeq = relEnv.Raw.[(relSlot RelRegion.LinMutSeq)]
+        let curQfMutSeq = relEnv.Raw.[(relSlot RelRegion.QfMutSeq)]
+        let mutable sharedEgPos = -1
+        let mutable sharedRelPos = -1
+        let mutable sharedLinPos = -1
+        let mutable sharedQfPos = -1
+        if sp > 0 then
+            let prevCur = ccPool.Raw.[ccPoolFrameOffSlot (sp - 1)]
+            if prevCur >= 0 && prevCur + CC_FRAME_HDR_LEN <= CC_SLAB_CAP then
+                let prevHdr = (ccPoolSlot CcPoolRegion.SlabBase) + prevCur
+                if egCnt > 0 && ccPool.Raw.[prevHdr + 24] = curEgMutSeq && ccPool.Raw.[prevHdr + 20] = egCnt then
+                    let pp = ccPool.Raw.[prevHdr + 25]
+                    if pp >= 0 && pp < CC_POOL_LEN then sharedEgPos <- pp
+                if rCnt > 0 && ccPool.Raw.[prevHdr + 26] = curRelMutSeq && ccPool.Raw.[prevHdr + 1] = rCnt then
+                    let pp = ccPool.Raw.[prevHdr + 27]
+                    if pp >= 0 && pp < CC_POOL_LEN then sharedRelPos <- pp
+                if lCnt > 0 && ccPool.Raw.[prevHdr + 28] = curLinMutSeq && ccPool.Raw.[prevHdr + 4] = lCnt then
+                    let pp = ccPool.Raw.[prevHdr + 29]
+                    if pp >= 0 && pp < CC_POOL_LEN then sharedLinPos <- pp
+                if qCnt > 0 && ccPool.Raw.[prevHdr + 30] = curQfMutSeq && ccPool.Raw.[prevHdr + 5] = qCnt then
+                    let pp = ccPool.Raw.[prevHdr + 31]
+                    if pp >= 0 && pp < CC_POOL_LEN then sharedQfPos <- pp
+        let dirtyWords = if egCnt > 0 && sharedEgPos < 0 then (egCnt + 63) / 64 else 0
+        let egWords = if egCnt > 0 && sharedEgPos < 0 then 10 + dirtyWords + egCnt * 16 + egHypCnt + egWlCnt * 2 + egTrCnt * 2 + egVgCnt * 2 else 0
+        let relWords = if rCnt > 0 && sharedRelPos < 0 then rCnt * REL_STRIDE else 0
+        let linWords = if lCnt > 0 && sharedLinPos < 0 then lCnt * LIN_STRIDE else 0
+        let qfWords = if qCnt > 0 && sharedQfPos < 0 then qCnt * (QF_STRIDE + FE_QBND_STRIDE) else 0
         let needed =
             CC_FRAME_HDR_LEN
             + fCnt * FE_STRIDE + dCnt * 2 + mCnt + fldCnt * 2 + bmCnt * FE_BMEQ_STRIDE + frCnt + ixCnt * FE_IDX_STRIDE + aegCnt * 2 + orCntP
-            + rCnt * REL_STRIDE + sCnt * 2 + lCnt * LIN_STRIDE + qCnt * (QF_STRIDE + FE_QBND_STRIDE) + nCnt * NEQ_STRIDE + djCnt * 2 + vpCnt * REL_VPROV_STRIDE
+            + relWords + sCnt * 2 + linWords + qfWords + nCnt * NEQ_STRIDE + djCnt * 2 + vpCnt * REL_VPROV_STRIDE
             + egWords
         if cur + needed <= CC_SLAB_CAP then
             ccPool.Raw.[ccPoolFrameOffSlot sp] <- cur
@@ -945,6 +993,14 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
             ccPool.Raw.[hdr + 21] <- egHypCnt
             ccPool.Raw.[hdr + 22] <- egWlCnt
             ccPool.Raw.[hdr + 23] <- egTrCnt
+            ccPool.Raw.[hdr + 24] <- curEgMutSeq
+            ccPool.Raw.[hdr + 25] <- sharedEgPos
+            ccPool.Raw.[hdr + 26] <- curRelMutSeq
+            ccPool.Raw.[hdr + 27] <- sharedRelPos
+            ccPool.Raw.[hdr + 28] <- curLinMutSeq
+            ccPool.Raw.[hdr + 29] <- sharedLinPos
+            ccPool.Raw.[hdr + 30] <- curQfMutSeq
+            ccPool.Raw.[hdr + 31] <- sharedQfPos
             let mutable pos = hdr + CC_FRAME_HDR_LEN
             if fCnt > 0 && pos <= CC_POOL_LEN then pos <- ccPackCols fEnv.Raw 0 ccPool.Raw pos FE_STRIDE FE_VAR_MAX fCnt
             if dCnt > 0 && pos <= CC_POOL_LEN then pos <- ccPackCols fEnv.Raw (feSlot FeRegion.Def) ccPool.Raw pos 2 FE_DEF_MAX dCnt
@@ -965,13 +1021,17 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
             if orCntP > 0 then
                 Array.blit fEnv.Raw (feSlot FeRegion.Or) ccPool.Raw pos orCntP
                 pos <- pos + orCntP
-            if rCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw 0 ccPool.Raw pos REL_STRIDE REL_MAX rCnt
+            if rCnt > 0 && sharedRelPos < 0 && pos >= 0 && pos <= CC_POOL_LEN then
+                ccPool.Raw.[hdr + 27] <- pos
+                pos <- ccPackCols relEnv.Raw 0 ccPool.Raw pos REL_STRIDE REL_MAX rCnt
             if sCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (relSlot RelRegion.Sub) ccPool.Raw pos 2 REL_SUB_MAX sCnt
-            if lCnt > 0 then
+            if lCnt > 0 && sharedLinPos < 0 then
+                ccPool.Raw.[hdr + 29] <- pos
                 let lWords = lCnt * LIN_STRIDE
                 Array.blit relEnv.Raw (relSlot RelRegion.Lin) ccPool.Raw pos lWords
                 pos <- pos + lWords
-            if qCnt > 0 then
+            if qCnt > 0 && sharedQfPos < 0 then
+                ccPool.Raw.[hdr + 31] <- pos
                 let qWords = qCnt * QF_STRIDE
                 Array.blit relEnv.Raw (relSlot RelRegion.QFact) ccPool.Raw pos qWords
                 pos <- pos + qWords
@@ -980,9 +1040,13 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
             if nCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (relSlot RelRegion.Neq) ccPool.Raw pos NEQ_STRIDE NEQ_MAX nCnt
             if djCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (relSlot RelRegion.DisjBase) ccPool.Raw pos 2 REL_DISJ_MAX djCnt
             if vpCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (relSlot RelRegion.VProvBase) ccPool.Raw pos REL_VPROV_STRIDE REL_VPROV_MAX vpCnt
-            if egCnt > 0 then
-                Array.blit relEnv.Raw EG_BASE ccPool.Raw pos 7
-                pos <- pos + 7
+            if egCnt > 0 && sharedEgPos < 0 then
+                ccPool.Raw.[hdr + 25] <- pos
+                Array.blit relEnv.Raw EG_BASE ccPool.Raw pos 8
+                pos <- pos + 8
+                ccPool.Raw.[pos] <- egVgCnt
+                ccPool.Raw.[pos + 1] <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)]
+                pos <- pos + 2
                 Array.blit relEnv.Raw (egHdrIdx EgHeaderSlot.DirtyBits) ccPool.Raw pos dirtyWords
                 pos <- pos + dirtyWords
                 if pos >= 0 && pos <= CC_POOL_LEN then
@@ -992,6 +1056,11 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
                     pos <- pos + egHypCnt
                 if egWlCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (egRegionIdx EgRegion.Wl) ccPool.Raw pos 2 EG_WL_CAP egWlCnt
                 if egTrCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (egRegionIdx EgRegion.Trail) ccPool.Raw pos 2 EG_TRAIL_CAP egTrCnt
+                if egVgCnt > 0 then
+                    Array.blit relEnv.Raw (egRegionIdx EgRegion.VarGenKey) ccPool.Raw pos egVgCnt
+                    pos <- pos + egVgCnt
+                    Array.blit relEnv.Raw (egRegionIdx EgRegion.VarGenVal) ccPool.Raw pos egVgCnt
+                    pos <- pos + egVgCnt
             sp
         else
             ccPool.Raw.[(ccPoolSlot CcPoolRegion.SatCnt)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.SatCnt)] + 1
@@ -1016,6 +1085,7 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
             let lCnt = ccClampCnt ccPool.Raw.[hdr + 4] LIN_MAX
             let qCnt = ccClampCnt ccPool.Raw.[hdr + 5] QF_MAX
             let mCnt = ccClampCnt ccPool.Raw.[hdr + 7] FE_MUT_MAX
+            let oldRCnt = fMeta.[1]
             fMeta.[0] <- fCnt
             fMeta.[1] <- rCnt
             fMeta.[2] <- dCnt
@@ -1040,6 +1110,14 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
             let egHypCnt = ccClampCnt ccPool.Raw.[hdr + 21] EG_HYP_CAP
             let egWlCnt = ccClampCnt ccPool.Raw.[hdr + 22] EG_WL_CAP
             let egTrCnt = ccClampCnt ccPool.Raw.[hdr + 23] EG_TRAIL_CAP
+            let savedEgMutSeq = ccPool.Raw.[hdr + 24]
+            let savedEgPos = ccPool.Raw.[hdr + 25]
+            let savedRelMutSeq = ccPool.Raw.[hdr + 26]
+            let savedRelPos = ccPool.Raw.[hdr + 27]
+            let savedLinMutSeq = ccPool.Raw.[hdr + 28]
+            let savedLinPos = ccPool.Raw.[hdr + 29]
+            let savedQfMutSeq = ccPool.Raw.[hdr + 30]
+            let savedQfPos = ccPool.Raw.[hdr + 31]
             let mutable pos = hdr + CC_FRAME_HDR_LEN
             if fCnt > 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos fEnv.Raw 0 FE_STRIDE FE_VAR_MAX fCnt
             if dCnt > 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos fEnv.Raw (feSlot FeRegion.Def) 2 FE_DEF_MAX dCnt
@@ -1068,18 +1146,33 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
                 Array.blit ccPool.Raw pos fEnv.Raw (feSlot FeRegion.Or) orCntR
                 pos <- pos + orCntR
             fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- orCntR
-            if rCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw 0 REL_STRIDE REL_MAX rCnt
+            if rCnt > 0 then
+                if savedRelPos >= 0 && savedRelPos <= CC_POOL_LEN then
+                    if relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <> savedRelMutSeq then
+                        let _ = ccUnpackCols ccPool.Raw savedRelPos relEnv.Raw 0 REL_STRIDE REL_MAX rCnt
+                        relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- savedRelMutSeq
+                        relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
+                    elif oldRCnt <> rCnt then
+                        relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
+                    if savedRelPos = pos then pos <- pos + rCnt * REL_STRIDE
+            elif oldRCnt <> 0 then
+                relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
             if sCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (relSlot RelRegion.Sub) 2 REL_SUB_MAX sCnt
             if lCnt > 0 then
-                let lWords = lCnt * LIN_STRIDE
-                Array.blit ccPool.Raw pos relEnv.Raw (relSlot RelRegion.Lin) lWords
-                pos <- pos + lWords
+                if savedLinPos >= 0 && savedLinPos + lCnt * LIN_STRIDE <= CC_POOL_LEN then
+                    let lWords = lCnt * LIN_STRIDE
+                    if relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <> savedLinMutSeq then
+                        Array.blit ccPool.Raw savedLinPos relEnv.Raw (relSlot RelRegion.Lin) lWords
+                        relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- savedLinMutSeq
+                    if savedLinPos = pos then pos <- pos + lWords
             if qCnt > 0 then
-                let qWords = qCnt * QF_STRIDE
-                Array.blit ccPool.Raw pos relEnv.Raw (relSlot RelRegion.QFact) qWords
-                pos <- pos + qWords
-                if pos >= 0 && pos <= CC_POOL_LEN then
-                    pos <- ccUnpackCols ccPool.Raw pos fEnv.Raw (feSlot FeRegion.QBnd) FE_QBND_STRIDE QF_MAX qCnt
+                if savedQfPos >= 0 && savedQfPos + qCnt * (QF_STRIDE + FE_QBND_STRIDE) <= CC_POOL_LEN then
+                    let qWords = qCnt * QF_STRIDE
+                    if relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <> savedQfMutSeq then
+                        Array.blit ccPool.Raw savedQfPos relEnv.Raw (relSlot RelRegion.QFact) qWords
+                        let _ = ccUnpackCols ccPool.Raw (savedQfPos + qWords) fEnv.Raw (feSlot FeRegion.QBnd) FE_QBND_STRIDE QF_MAX qCnt
+                        relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- savedQfMutSeq
+                    if savedQfPos = pos then pos <- pos + qCnt * (QF_STRIDE + FE_QBND_STRIDE)
             if nCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (relSlot RelRegion.Neq) NEQ_STRIDE NEQ_MAX nCnt
             relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- nCnt
             if djCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (relSlot RelRegion.DisjBase) 2 REL_DISJ_MAX djCnt
@@ -1088,35 +1181,41 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
             relEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- vpCnt
             relEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- vpSeqV
             if egCnt > 0 then
-                let egUnchanged =
-                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] = ccPool.Raw.[pos] &&
-                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.TrailTop)] = ccPool.Raw.[pos + 1] &&
-                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] = ccPool.Raw.[pos + 2] &&
-                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] = ccPool.Raw.[pos + 3] &&
-                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.SkolemSeq)] = ccPool.Raw.[pos + 4] &&
-                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.WlCnt)] = ccPool.Raw.[pos + 5]
-                if not egUnchanged then
+                if relEnv.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <> savedEgMutSeq && savedEgPos >= 0 && savedEgPos + 10 <= CC_POOL_LEN then
+                    let mutable ePos = savedEgPos
+                    let egVgCnt = ccClampCnt ccPool.Raw.[ePos + 8] EG_VARGEN_CAP
+                    let egVgSeq = ccPool.Raw.[ePos + 9]
                     let oldDstCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] EG_CAP
                     let oldDirtyWords = if oldDstCnt > 0 then (oldDstCnt + 63) / 64 else 0
                     let dirtyWords = (egCnt + 63) / 64
-                    Array.blit ccPool.Raw pos relEnv.Raw EG_BASE 7
-                    pos <- pos + 7
-                    Array.blit ccPool.Raw pos relEnv.Raw (egHdrIdx EgHeaderSlot.DirtyBits) dirtyWords
-                    pos <- pos + dirtyWords
+                    Array.blit ccPool.Raw ePos relEnv.Raw EG_BASE 8
+                    ePos <- ePos + 8
+                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] <- egVgCnt
+                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)] <- egVgSeq
+                    ePos <- ePos + 2
+                    Array.blit ccPool.Raw ePos relEnv.Raw (egHdrIdx EgHeaderSlot.DirtyBits) dirtyWords
+                    ePos <- ePos + dirtyWords
                     if oldDirtyWords > dirtyWords then
                         let mutable z = dirtyWords
-                        while z < oldDirtyWords && z < 16 do
-                            invariant (0 <= z && z <= 16)
-                            decreases (16 - z)
+                        while z < oldDirtyWords && z < EG_WORDS do
+                            invariant (0 <= z && z <= EG_WORDS)
+                            decreases (EG_WORDS - z)
                             relEnv.Raw.[(egHdrIdx EgHeaderSlot.DirtyBits) + z] <- 0
                             z <- z + 1
-                    if pos >= 0 && pos <= CC_POOL_LEN then
-                        pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (egColBase EgCol.Kind) 16 EG_CAP egCnt
+                    if ePos >= 0 && ePos <= CC_POOL_LEN then
+                        ePos <- ccUnpackCols ccPool.Raw ePos relEnv.Raw (egColBase EgCol.Kind) 16 EG_CAP egCnt
                     if egHypCnt > 0 then
-                        Array.blit ccPool.Raw pos relEnv.Raw (egRegionIdx EgRegion.Hyp) egHypCnt
-                        pos <- pos + egHypCnt
-                    if egWlCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (egRegionIdx EgRegion.Wl) 2 EG_WL_CAP egWlCnt
-                    if egTrCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (egRegionIdx EgRegion.Trail) 2 EG_TRAIL_CAP egTrCnt
+                        Array.blit ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.Hyp) egHypCnt
+                        ePos <- ePos + egHypCnt
+                    if egWlCnt > 0 && ePos >= 0 && ePos <= CC_POOL_LEN then ePos <- ccUnpackCols ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.Wl) 2 EG_WL_CAP egWlCnt
+                    if egTrCnt > 0 && ePos >= 0 && ePos <= CC_POOL_LEN then ePos <- ccUnpackCols ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.Trail) 2 EG_TRAIL_CAP egTrCnt
+                    if egVgCnt > 0 then
+                        Array.blit ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.VarGenKey) egVgCnt
+                        ePos <- ePos + egVgCnt
+                        Array.blit ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.VarGenVal) egVgCnt
+                        ePos <- ePos + egVgCnt
+                    relEnv.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- savedEgMutSeq
+                    egReindex relEnv
                 relEnv.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- 0
             elif relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] <> 0 || relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] <> 0 then
                 ccResetEg fEnv relEnv
@@ -1183,10 +1282,17 @@ let ccCopyEnvSparse (srcFEnv: FEnvStore) (srcRelEnv: RelEnvStore) (srcFMeta: int
         ccBlitCols srcRelEnv.Raw (relSlot RelRegion.VProvBase) dstRelEnv.Raw (relSlot RelRegion.VProvBase) REL_VPROV_STRIDE REL_VPROV_MAX vpCnt
     dstRelEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- if vpCnt > 0 && vpCnt <= REL_VPROV_MAX then vpCnt else 0
     dstRelEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- srcRelEnv.Raw.[(relSlot RelRegion.VProvSeq)]
+    dstRelEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- dstRelEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
+    dstRelEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- dstRelEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
+    dstRelEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- dstRelEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
+    dstRelEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
+    dstRelEnv.Raw.[(relSlot RelRegion.RelContradiction)] <- 0
     dstRelEnv.Raw.[(relSlot RelRegion.SatCnt)] <- 0
     dstRelEnv.Raw.[(relSlot RelRegion.SatMask)] <- 0
     dstRelEnv.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- 0
-    if srcRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then ccBlitEgSparse srcRelEnv.Raw 0 dstRelEnv.Raw 0
+    if srcRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
+        ccBlitEgSparse srcRelEnv.Raw 0 dstRelEnv.Raw 0
+        egReindex dstRelEnv
     else ccResetEg dstFEnv dstRelEnv
 
 let feCopyMeta (srcM: int array) (dstM: int array) : unit =
@@ -1561,11 +1667,14 @@ let feAddRelLeTag (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: in
                 if delta < curDelta then
                     rEdge.Delta.[i] <- delta
                     rEdge.Tag.[i] <- int tag
+                    relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
                 elif delta = curDelta then
                     if (tag = RelEdgeKind.StrictLt || tag = RelEdgeKind.SymStrictLt) && curTag < int RelEdgeKind.StrictLt then
                         rEdge.Tag.[i] <- if curTag = int RelEdgeKind.SymLe || tag = RelEdgeKind.SymStrictLt then int RelEdgeKind.SymStrictLt else int RelEdgeKind.StrictLt
+                        relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
                     elif tag = RelEdgeKind.SymLe && curTag = int RelEdgeKind.Le then
                         rEdge.Tag.[i] <- int RelEdgeKind.SymLe
+                        relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
                 updated <- true
             i <- i + 1
         if not updated then
@@ -1575,6 +1684,7 @@ let feAddRelLeTag (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: in
                 rEdge.Delta.[cnt] <- delta
                 rEdge.Tag.[cnt] <- int tag
                 fMeta.[fmSlot FMetaSlot.RelCnt] <- cnt + 1
+                relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
             else
                 relRecordSat relEnv (int SatMaskBit.Rel)
 
@@ -1965,6 +2075,7 @@ let feAddLinLe (relEnv: RelEnvStore) (fMeta: int array) (vH: int array) (vC: int
                     relEnv.Raw.[lo + 12 + i] <- if g > 1 then vC.[i] / g else vC.[i]
                     i <- i + 1
                 fMeta.[fmSlot FMetaSlot.LinCnt] <- fMeta.[fmSlot FMetaSlot.LinCnt] + 1
+                relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
         else
             relRecordSat relEnv (int SatMaskBit.Lin)
 
@@ -2086,6 +2197,7 @@ let feAddQFactBnd (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (qK
         fQb.Arr2H.[qc] <- arr2H
         fQb.Flags.[qc] <- 0
         fMeta.[fmSlot FMetaSlot.QFactCnt] <- qc + 1
+        relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
         if arrH <> 0 then fMeta.[fmSlot FMetaSlot.ArrBitMask] <- fMeta.[fmSlot FMetaSlot.ArrBitMask] ||| feVarBit arrH
         if arr2H <> 0 then fMeta.[fmSlot FMetaSlot.ArrBitMask] <- fMeta.[fmSlot FMetaSlot.ArrBitMask] ||| feVarBit arr2H
     else
@@ -2104,6 +2216,7 @@ let feInvalidateAllQFacts (relEnv: RelEnvStore) (fMeta: int array) : unit =
         relEnv.Raw.[(relSlot RelRegion.QFact) + i * QF_STRIDE] <- 0
         i <- i + 1
     fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
+    if qc > 0 then relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
 
 /// Drop all relational edges (`relEnv`), subtraction aliases (`relSub`), linear inequalities (`linEnv`),
 /// and disequalities (`neqEnv`) referencing key `h`.
@@ -2118,6 +2231,7 @@ let feDropKeyRelations (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit 
         while i < rCnt do
             if rEdge.Tag.[i] <> 0 && (rEdge.Tag.[i] = 2 || rEdge.Tag.[i] = 4 || rEdge.Lhs.[i] = h || rEdge.Rhs.[i] = h) then
                 rEdge.Tag.[i] <- 0
+                relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
             i <- i + 1
         let sCnt = fMeta.[fmSlot FMetaSlot.SubCnt]
         let mutable s = 0
@@ -2138,7 +2252,9 @@ let feDropKeyRelations (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit 
                 while k < vc && not hit do
                     if relEnv.Raw.[lo + 4 + k] = h then hit <- true
                     k <- k + 1
-                if hit then relEnv.Raw.[lo + linSlot LinSlot.Active] <- 0
+                if hit then
+                    relEnv.Raw.[lo + linSlot LinSlot.Active] <- 0
+                    relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
             li <- li + 1
         let nCnt = relEnv.Raw.[(relSlot RelRegion.NeqCnt)]
         let mutable ni = 0
@@ -2185,16 +2301,24 @@ let feDropIndexedEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arr
     if idxOvf then
         // Fail-closed on index-table overflow: drop all linear inequalities that may reference an untracked indexed key!
         fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
+        relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
     fEnv.Raw.[(feSlot FeRegion.IdxCnt)] <- 0
     fEnv.Raw.[(feSlot FeRegion.Ovf)] <- fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (~~~(int FeOvfBit.Idx))
-    // Soundly advance every versioned array in the e-graph to a fresh Skolem on bulk havoc (only when Eg is active)!
+    // Soundly advance every live versioned array in the e-graph to a fresh Skolem on bulk havoc (only when Eg is active)!
     if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
         let aegCnt = fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)]
-        let mutable aei = 0
-        while aei < aegCnt && aei < FE_ARR_EG_MAX do
-            let sk = egFreshSkolem relEnv
-            if sk >= 0 then fAeg.EgId.[aei] <- sk
-            aei <- aei + 1
+        if aegCnt > 0 then
+            if relEnv.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] = 0 then
+                fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] <- 0
+            elif relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] + aegCnt > 1536 then
+                ccResetEg fEnv relEnv
+            else
+                let mutable aei = 0
+                while aei < aegCnt && aei < FE_ARR_EG_MAX do
+                    if fAeg.ArrH.[aei] <> 0 then
+                        let sk = egFreshSkolem relEnv
+                        if sk >= 0 then fAeg.EgId.[aei] <- sk
+                    aei <- aei + 1
     fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
 
 /// Soundly rewrite pre-update loop index `oldH -> newH` across active `FE_QBND` bounds and `FE_IDX` entries
@@ -2212,8 +2336,10 @@ let feRewriteQAndIdxVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arra
             if relEnv.Raw.[(relSlot RelRegion.QFact) + qi * QF_STRIDE] <> 0 then
                 if fQb.LoKind.[qi] = 2 && fQb.LoVal.[qi] = oldH then
                     fQb.LoVal.[qi] <- newH
+                    relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
                 if fQb.HiKind.[qi] = 2 && fQb.HiVal.[qi] = oldH then
                     fQb.HiVal.[qi] <- newH
+                    relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
             qi <- qi + 1
         let ixCnt = fEnv.Raw.[(feSlot FeRegion.IdxCnt)]
         let mutable ii = 0
@@ -2291,7 +2417,9 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
                     fv.EqOff.[eIdx] <- 0
                 fIdx.Active.[ii] <- 0
             ii <- ii + 1
-        if idxOvf then fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
+        if idxOvf then
+            fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
+            relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
         let fCnt = fMeta.[fmSlot FMetaSlot.VarCnt]
         if fCnt > 0 then
             let hIdx = Simd.findEq4 fv.Hash 0 fCnt h
@@ -2348,11 +2476,14 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
                 let lane = Bits.ctz mR
                 mR <- mR &&& (mR - 1)
                 let k = i + lane
-                if rEdge.Tag.[k] <> 0 then rEdge.Tag.[k] <- 0
+                if rEdge.Tag.[k] <> 0 then
+                    rEdge.Tag.[k] <- 0
+                    relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
             i <- i + 4
         while i < rCnt do
             if rEdge.Tag.[i] <> 0 && (rEdge.Tag.[i] = 2 || rEdge.Tag.[i] = 4 || rEdge.Lhs.[i] = h || rEdge.Rhs.[i] = h) then
                 rEdge.Tag.[i] <- 0
+                relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
             i <- i + 1
         let sCnt = fMeta.[fmSlot FMetaSlot.SubCnt]
         let mutable s = 0
@@ -2374,7 +2505,9 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
                 while k < vc && not hit do
                     if relEnv.Raw.[lo + 4 + k] = h then hit <- true
                     k <- k + 1
-                if hit then relEnv.Raw.[lo + linSlot LinSlot.Active] <- 0
+                if hit then
+                    relEnv.Raw.[lo + linSlot LinSlot.Active] <- 0
+                    relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
             li <- li + 1
         // Soundly invalidate quantified facts whose array hash OR bound variable matches `h` (fail-closed if bound unresolved!)
         if fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 then
@@ -2387,18 +2520,32 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
                     let depOnH =
                         relEnv.Raw.[qo + qfSlot QFactSlot.ArrH] = h ||
                         fQb.Arr2H.[qi] = h ||
-                        (qKind = 0 || qKind = 2) && (fQb.LoKind.[qi] = 0 || fQb.HiKind.[qi] = 0 || (fQb.LoKind.[qi] = 2 && fQb.LoVal.[qi] = h) || (fQb.HiKind.[qi] = 2 && fQb.HiVal.[qi] = h))
+                        (qKind = 5 && fQb.Arr2H.[qi] = -1) ||
+                        ((qKind = 0 || qKind = 2 || qKind = 5) && (fQb.LoKind.[qi] = 0 || fQb.HiKind.[qi] = 0 || (fQb.LoKind.[qi] = 2 && fQb.LoVal.[qi] = h) || (fQb.HiKind.[qi] = 2 && fQb.HiVal.[qi] = h)))
                     if depOnH then
                         relEnv.Raw.[qo] <- 0
+                        relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
                 qi <- qi + 1
-        // Sound mutation invalidation: drop disequalities mentioning `h` and reset e-graph unconditionally!
+        // Sound mutation invalidation: drop disequalities mentioning `h`, invalidate `ArrEg` for `h`,
+        // and advance SSA variable generation (`Opt 2a`) instead of wiping unrelated E-graph equalities!
+        // Fail closed to full `ccResetEg` on any overflow bit (`Mut|Fld|Idx`), high E-graph occupancy (`Cnt > 768`), or full `VarGen` table.
         let nCnt = relEnv.Raw.[(relSlot RelRegion.NeqCnt)]
         let mutable ni = 0
         while ni < nCnt do
             if rNeq.Active.[ni] <> 0 && (rNeq.Active.[ni] = 2 || rNeq.LhsH.[ni] = h || rNeq.RhsH.[ni] = h) then
                 rNeq.Active.[ni] <- 0
             ni <- ni + 1
-        ccResetEg fEnv relEnv
+        let aegCntD = fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)]
+        if aegCntD > 0 then
+            let fAegD = fEnv.ArrEg
+            let mutable aeiD = 0
+            while aeiD < aegCntD && aeiD < FE_ARR_EG_MAX do
+                if fAegD.ArrH.[aeiD] = h then fAegD.ArrH.[aeiD] <- 0
+                aeiD <- aeiD + 1
+        if relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
+            let ovfAny = (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& ((int FeOvfBit.Mut) ||| (int FeOvfBit.Fld) ||| (int FeOvfBit.Idx))) <> 0
+            if ovfAny || relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 768 || relEnv.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] >= 48 || not (egBumpVarGen relEnv h) then
+                ccResetEg fEnv relEnv
         fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
 
 /// Soundly drop `h` AND any derived `h.Length` array-length facts / fresh-array status whenever `h` is mutated, shadowed, or havocked!
@@ -2540,6 +2687,11 @@ let feDropAllEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) 
     fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
     fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
     fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
+    relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
+    relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
+    relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
+    relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
+    relEnv.Raw.[(relSlot RelRegion.RelContradiction)] <- 0
     relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
     relEnv.Raw.[(relSlot RelRegion.DisjCnt)] <- 0
     relEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- 0
@@ -2608,6 +2760,7 @@ let feDropAllFlds (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : u
                     feDropVar fEnv relEnv fMeta ft.Keys.[i]
                 else ()
                 i <- i + 1
+        ccResetEg fEnv relEnv
 
 /// Extract leaf record-field name hash from an `NK_FIELD` / `NK_QNAME` (or constant-shifted `+/-` binop).
 let rec ccFieldNameHashOfExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : int =
@@ -2767,7 +2920,10 @@ let ccEgIsTrivialStoreVal (valN: int) (ast: AstSoA) (ex: int array) : bool =
 /// Record `a.[idxN] <- valN` in the e-graph using `EGK_STORE` and preserve `select(store(a,i,v),k) = select(a,k)` for provably distinct indices `i <> k`.
 let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && arrH <> 0 && arrN >= 0 && idxN >= 0 && valN >= 0 && (relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 || not (ccEgIsTrivialStoreVal valN ast ex)) then
+    if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && arrH <> 0 && arrN >= 0 && idxN >= 0 && valN >= 0 && (relEnv.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <> 0 || fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] > 0 || not (ccEgIsTrivialStoreVal valN ast ex)) then
+      if relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 768 then
+          ccResetEg fEnv relEnv
+      else
         let sH : int array = Array.zeroCreate CC_EG_SUB_BUF_LEN
         let sEg : int array = Array.zeroCreate CC_EG_SUB_BUF_LEN
         sH.[0] <- -1
@@ -2817,25 +2973,30 @@ let ccEgStoreArrayWrite (arrN: int) (arrH: int) (idxN: int) (valN: int) (src: in
                                 if newSel >= 0 then egUnion relEnv newSel ci
                         ci <- ci + 1
                     let arrEgH = pkKeyHash arrN src tok ast emptyA emptyA 0 0
-                    if arrEgH <> 0 then feSetArrEgId fEnv arrEgH storeId
-                    // Sound alias havoc in e-graph for non-fresh arrays: advance any other potentially aliasing array to a fresh Skolem!
-                    if not (feIsFreshArr fEnv arrH) then
-                        let mutable aliasedUnknown = false
-                        let mutable ai2 = 0
-                        while ai2 < cntBefore && not aliasedUnknown do
-                            if egCore.Kind.[ai2] = (int EgNodeKind.Index) then
-                                let oBase = egCore.Arg0.[ai2]
-                                if egFind relEnv oBase <> oldArrRoot then
-                                    if egCore.Kind.[oBase] = (int EgNodeKind.Var) then
-                                        let oH = egCore.Sym.[oBase]
-                                        if oH <> 0 && oH <> arrEgH then
-                                            let skO = egFreshSkolem relEnv
-                                            if skO >= 0 then feSetArrEgId fEnv oH skO
-                                            else aliasedUnknown <- true
-                                    else
-                                        aliasedUnknown <- true
-                            ai2 <- ai2 + 1
-                        if aliasedUnknown then ccResetEg fEnv relEnv
+                    if (int ast.Kind.[arrN]) <> (int NodeKind.Var) || arrEgH = 0 then
+                        ccResetEg fEnv relEnv
+                    else
+                        feSetArrEgId fEnv arrEgH storeId
+                        // Sound alias havoc in e-graph for non-fresh arrays: advance any other potentially aliasing array to a fresh Skolem!
+                        if not (feIsFreshArr fEnv arrH) then
+                            let arrSymCur = egVarSym arrEgH (egGetVarGen relEnv arrEgH)
+                            let hasVarGens = relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] > 0
+                            let mutable aliasedUnknown = false
+                            let mutable ai2 = 0
+                            while ai2 < cntBefore && not aliasedUnknown do
+                                if egCore.Kind.[ai2] = (int EgNodeKind.Index) then
+                                    let oBase = egCore.Arg0.[ai2]
+                                    if egFind relEnv oBase <> oldArrRoot then
+                                        if not hasVarGens && egCore.Kind.[oBase] = (int EgNodeKind.Var) then
+                                            let oH = egCore.Sym.[oBase]
+                                            if oH <> 0 && oH <> arrSymCur then
+                                                let skO = egFreshSkolem relEnv
+                                                if skO >= 0 then feSetArrEgId fEnv oH skO
+                                                else aliasedUnknown <- true
+                                        else
+                                            aliasedUnknown <- true
+                                ai2 <- ai2 + 1
+                            if aliasedUnknown then ccResetEg fEnv relEnv
 
 let ccEgBuildSub (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outEg: int array) : bool =
     require (eg.Raw.Length >= REL_ENV_LEN)
@@ -2923,6 +3084,13 @@ let rec ccSymKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let v = parseIntVal src tok ast.F1.[o].Idx
             let h = (2166136261 ^^^ (v * 16777619))
             if h = 0 then 1 else h
+        | NodeKind.Float ->
+            let ft = ast.F1.[o].Idx
+            if ft >= 0 then
+                let fh = ccHashSlice src (tokStart tok ft) (tokLen tok ft)
+                let h = (2166136261 ^^^ (fh * 16777619)) ^^^ 195935983
+                if h = 0 then 1 else h
+            else 0
         | NodeKind.Var ->
             if toVarKind ast.F4.[o].Idx = VarKind.ConstLit && (ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char)) then
                 let v = ast.Aux.[o]
@@ -2974,6 +3142,13 @@ let ccHavocFieldNameHash (nameH: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (f
                 if fEnv.Raw.[(feSlot FeRegion.FldName) + i] = nameH then
                     feDropVar fEnv relEnv fMeta fEnv.Raw.[(feSlot FeRegion.FldKey) + i]
                 i <- i + 1
+            // Opt 2a: Alias-complete E-graph field invalidation via SSA field-name generation bump!
+            // Invalidates ALL `_.nameH` expressions (including aliased records `r1.n` when `r2.n <- ...` executes)
+            // while preserving unrelated E-graph facts; fails closed to `ccResetEg` on overflow or high occupancy.
+            if relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
+                let ovfAny = (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& ((int FeOvfBit.Mut) ||| (int FeOvfBit.Fld) ||| (int FeOvfBit.Idx))) <> 0
+                if ovfAny || relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 768 || relEnv.Raw.[(egHdrIdx EgHeaderSlot.HypCnt)] >= 48 || not (egBumpVarGen relEnv (egFieldGenKey nameH)) then
+                    ccResetEg fEnv relEnv
 
 let ccHavocFieldName (fTok: int) (src: int array) (tok: TokenSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)

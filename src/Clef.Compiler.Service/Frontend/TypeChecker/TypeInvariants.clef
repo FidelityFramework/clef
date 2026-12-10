@@ -807,7 +807,8 @@ let rec tcPolarizedInvBoundaryForbidden (ty: int) (posForeignToClef: bool) (sym:
 /// Enforce polarized untrusted boundary rejection (`CCS8489`) across all foreign imports & JS exports.
 let tcCheckForeignInvBoundaries (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = if fnCntRaw > 0 then fnCntRaw else 0
     let mutable fi = 0
     while fi < fnCnt do
         invariant (0 <= fi && fi <= fnCnt)

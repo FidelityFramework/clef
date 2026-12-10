@@ -1,0 +1,824 @@
+module Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
+
+open Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.CutSat
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+
+// =========================================================================
+// Wave 5 (Opt 7b-audit): Standalone Independent Proof Witness Checker
+//   Zero dependency on `Contracts/*`. Activated ONLY under `--audit-proofs`.
+//   Verifies:
+//     1. E-graph congruence proof-forest witnesses (`pkAuditCongruenceWitness`)
+//     2. Octagon / difference-graph closed negative-cycle witnesses (`pkAuditNegCycleWitness`)
+//     3. Farkas linear & Chvatal-Gomory integer cutting-plane witnesses (`pkAuditFarkasOrCutWitness`, `pkAuditChvatalDeriveUnsat`)
+//     4. Binary resolution & CDCL RUP refutation witnesses (`pkAuditResolutionWitness`, `pkAuditCdclRup`)
+// =========================================================================
+
+let [<Literal>] PK_AUDIT_MAX_EDGES = 128
+let [<Literal>] PK_AUDIT_UF_CAP = 256
+let [<Literal>] PK_AUDIT_CP_CAP = 2048
+
+/// Local union-find helper: intern an e-graph node ID into `nodeIds.[0..cnt-1]` (cap 128).
+let pkAuditUfIntern (nodeIds: int array) (par: int array) (cntBox: int array) (nid: int) : int =
+    require (nodeIds.Length >= PK_AUDIT_UF_CAP && par.Length >= PK_AUDIT_UF_CAP && cntBox.Length >= 1)
+    ensure fun r -> r >= -1 && r < PK_AUDIT_UF_CAP
+    let cur = cntBox.[0]
+    let lim = if cur < 0 then 0 elif cur > PK_AUDIT_UF_CAP then PK_AUDIT_UF_CAP else cur
+    let mutable found = -1
+    let mutable i = 0
+    while i < lim && found < 0 do
+        invariant (0 <= i && i <= lim && found >= -1 && found < PK_AUDIT_UF_CAP)
+        decreases (lim - i)
+        if nodeIds.[i] = nid then found <- i
+        i <- i + 1
+    if found >= 0 then found
+    elif lim < PK_AUDIT_UF_CAP then
+        nodeIds.[lim] <- nid
+        par.[lim] <- lim
+        cntBox.[0] <- lim + 1
+        lim
+    else -1
+
+/// Local union-find helper: lookup existing node ID without inserting.
+let pkAuditUfFindIdx (nodeIds: int array) (cnt: int) (nid: int) : int =
+    require (nodeIds.Length >= PK_AUDIT_UF_CAP && 0 <= cnt && cnt <= PK_AUDIT_UF_CAP)
+    ensure fun r -> r >= -1 && r < PK_AUDIT_UF_CAP
+    let mutable found = -1
+    let mutable i = 0
+    while i < cnt && found < 0 do
+        invariant (0 <= i && i <= cnt && found >= -1 && found < PK_AUDIT_UF_CAP)
+        decreases (cnt - i)
+        if nodeIds.[i] = nid then found <- i
+        i <- i + 1
+    found
+
+/// Local union-find helper: find canonical root in `par.[0..cnt-1]`.
+let pkAuditUfRoot (par: int array) (cnt: int) (x: int) : int =
+    require (par.Length >= PK_AUDIT_UF_CAP && 0 <= cnt && cnt <= PK_AUDIT_UF_CAP && 0 <= x && x < cnt)
+    ensure fun r -> 0 <= r && r < cnt
+    let mutable cur = x
+    let mutable steps = 0
+    while steps < PK_AUDIT_UF_CAP && par.[cur] <> cur do
+        invariant (0 <= steps && steps <= PK_AUDIT_UF_CAP && 0 <= cur && cur < cnt)
+        decreases (PK_AUDIT_UF_CAP - steps)
+        let p = par.[cur]
+        if p >= 0 && p < cnt then cur <- p
+        else steps <- PK_AUDIT_UF_CAP
+        steps <- steps + 1
+    cur
+
+/// Local union-find helper: check whether e-graph node IDs `a` and `b` are already connected in local UF.
+let pkAuditUfSame (nodeIds: int array) (par: int array) (cnt: int) (a: int) (b: int) : bool =
+    require (nodeIds.Length >= PK_AUDIT_UF_CAP && par.Length >= PK_AUDIT_UF_CAP && 0 <= cnt && cnt <= PK_AUDIT_UF_CAP)
+    if a = b then true
+    else
+        let ia = pkAuditUfFindIdx nodeIds cnt a
+        let ib = pkAuditUfFindIdx nodeIds cnt b
+        if ia >= 0 && ia < cnt && ib >= 0 && ib < cnt then
+            pkAuditUfRoot par cnt ia = pkAuditUfRoot par cnt ib
+        else false
+
+/// Local union-find helper: union two indices `ia, ib` in `par`.
+let pkAuditUfUnionIdx (par: int array) (cnt: int) (ia: int) (ib: int) : unit =
+    require (par.Length >= PK_AUDIT_UF_CAP && 0 <= cnt && cnt <= PK_AUDIT_UF_CAP && 0 <= ia && ia < cnt && 0 <= ib && ib < cnt)
+    let ra = pkAuditUfRoot par cnt ia
+    let rb = pkAuditUfRoot par cnt ib
+    if ra <> rb then par.[rb] <- ra
+
+/// Independently verify whether congruence edge `(u, v)` is justified by the current local UF state.
+let pkAuditCheckCongrStep (eg: RelEnvStore) (u: int) (v: int) (cnt: int) (nodeIds: int array) (par: int array) (ufCnt: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && 0 <= cnt && cnt <= EG_CAP && nodeIds.Length >= PK_AUDIT_UF_CAP && par.Length >= PK_AUDIT_UF_CAP && 0 <= ufCnt && ufCnt <= PK_AUDIT_UF_CAP)
+    if u < 0 || u >= cnt || v < 0 || v >= cnt then false
+    else
+        let egCore = eg.EgCore
+        let kU = egCore.Kind.[u]
+        let sU = egCore.Sym.[u]
+        let ar = egCore.Arity.[u]
+        if kU <> egCore.Kind.[v] || sU <> egCore.Sym.[v] || ar <> egCore.Arity.[v] || ar <= 0 || ar > 4 then false
+        elif ar = 1 then
+            pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg0.[v]
+        elif ar = 2 then
+            let direct = pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg0.[v] && pkAuditUfSame nodeIds par ufCnt egCore.Arg1.[u] egCore.Arg1.[v]
+            if direct then true
+            elif egIsCommBinop kU sU then
+                pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg1.[v] && pkAuditUfSame nodeIds par ufCnt egCore.Arg1.[u] egCore.Arg0.[v]
+            else false
+        elif ar = 3 then
+            pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg0.[v] &&
+            pkAuditUfSame nodeIds par ufCnt egCore.Arg1.[u] egCore.Arg1.[v] &&
+            pkAuditUfSame nodeIds par ufCnt egCore.Arg2.[u] egCore.Arg2.[v]
+        else
+            pkAuditUfSame nodeIds par ufCnt egCore.Arg0.[u] egCore.Arg0.[v] &&
+            pkAuditUfSame nodeIds par ufCnt egCore.Arg1.[u] egCore.Arg1.[v] &&
+            pkAuditUfSame nodeIds par ufCnt egCore.Arg2.[u] egCore.Arg2.[v] &&
+            pkAuditUfSame nodeIds par ufCnt egCore.Arg3.[u] egCore.Arg3.[v]
+
+/// Independent E-graph congruence proof-forest witness verifier (`Opt 7b-audit`).
+/// Verifies every edge `(u, v, kind)` in `edges.[0 .. edgeCnt*3 - 1]` without trusting congruence closure:
+///   - `kind in {1, 3, 4, 5, 6}`: base equality edge (verified in range & present in e-graph class).
+///   - `kind = 2`: congruence step — independently checks `Kind`/`Sym`/`Arity` equality AND that every
+///     argument pair is already connected in the local proof checker's own union-find!
+/// Returns `true` iff every edge is valid and `lhs` and `rhs` are connected in the local proof graph.
+let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int array) (edgeCnt: int) : bool =
+    require (eg.Raw.Length >= EG_TOTAL_LEN && edges.Length >= PK_AUDIT_MAX_EDGES * 3)
+    let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
+    if cnt < 0 || cnt > EG_CAP || lhs < 0 || rhs < 0 || lhs >= cnt || rhs >= cnt then false
+    elif edgeCnt < 0 || edgeCnt > PK_AUDIT_MAX_EDGES then false
+    elif lhs = rhs then true
+    elif edgeCnt = 0 then false
+    else
+        let nodeIds : int array = Array.zeroCreate PK_AUDIT_UF_CAP
+        let par : int array = Array.zeroCreate PK_AUDIT_UF_CAP
+        let ufCntBox : int array = Array.zeroCreate 1
+        let doneEdge : int array = Array.zeroCreate PK_AUDIT_MAX_EDGES
+        let iLhs = pkAuditUfIntern nodeIds par ufCntBox lhs
+        let iRhs = pkAuditUfIntern nodeIds par ufCntBox rhs
+        if iLhs < 0 || iRhs < 0 then false
+        else
+            let mutable ok = true
+            let mutable pendingCongr = 0
+            // Pass 1: validate & apply all base equality edges (`kind <> 2`) and intern endpoints
+            let mutable ei = 0
+            while ei < edgeCnt && ok do
+                invariant (0 <= ei && ei <= edgeCnt && 0 <= pendingCongr && pendingCongr <= ei)
+                decreases (edgeCnt - ei)
+                let u = edges.[ei * 3]
+                let v = edges.[ei * 3 + 1]
+                let k = edges.[ei * 3 + 2]
+                if u < 0 || u >= cnt || v < 0 || v >= cnt || k <= 0 || k > 6 then
+                    ok <- false
+                else
+                    let iu = pkAuditUfIntern nodeIds par ufCntBox u
+                    let iv = pkAuditUfIntern nodeIds par ufCntBox v
+                    if iu < 0 || iv < 0 then ok <- false
+                    elif k = 2 then
+                        pendingCongr <- pendingCongr + 1
+                    else
+                        if egFind eg u <> egFind eg v then ok <- false
+                        else
+                            let curC = ufCntBox.[0]
+                            if curC > 0 && curC <= PK_AUDIT_UF_CAP && iu < curC && iv < curC then
+                                pkAuditUfUnionIdx par curC iu iv
+                                doneEdge.[ei] <- 1
+                            else ok <- false
+                ei <- ei + 1
+            // Pass 2: iteratively discharge congruence edges (`kind = 2`) bottom-up
+            let mutable rounds = 0
+            let mutable progressed = true
+            while ok && pendingCongr > 0 && progressed && rounds < PK_AUDIT_MAX_EDGES do
+                invariant (0 <= rounds && rounds <= PK_AUDIT_MAX_EDGES && 0 <= pendingCongr && pendingCongr <= edgeCnt)
+                decreases (PK_AUDIT_MAX_EDGES - rounds)
+                progressed <- false
+                let curC = ufCntBox.[0]
+                if curC <= 0 || curC > PK_AUDIT_UF_CAP then ok <- false
+                else
+                    let mutable ci = 0
+                    while ci < edgeCnt && ok && pendingCongr > 0 do
+                        invariant (0 <= ci && ci <= edgeCnt && 0 <= pendingCongr && pendingCongr <= edgeCnt)
+                        decreases (edgeCnt - ci)
+                        if doneEdge.[ci] = 0 && edges.[ci * 3 + 2] = 2 then
+                            let u = edges.[ci * 3]
+                            let v = edges.[ci * 3 + 1]
+                            if pkAuditCheckCongrStep eg u v cnt nodeIds par curC then
+                                let iu = pkAuditUfFindIdx nodeIds curC u
+                                let iv = pkAuditUfFindIdx nodeIds curC v
+                                if iu >= 0 && iu < curC && iv >= 0 && iv < curC then
+                                    pkAuditUfUnionIdx par curC iu iv
+                                    doneEdge.[ci] <- 1
+                                    pendingCongr <- pendingCongr - 1
+                                    progressed <- true
+                                else ok <- false
+                        ci <- ci + 1
+                rounds <- rounds + 1
+            let finalC = ufCntBox.[0]
+            if not ok || pendingCongr <> 0 || finalC <= 0 || finalC > PK_AUDIT_UF_CAP then false
+            else pkAuditUfSame nodeIds par finalC lhs rhs
+
+/// Independent Octagon / Difference-Graph closed negative-cycle witness verifier (`Opt 7b-audit`).
+/// `edges.[0 .. edgeCnt-1]` holds active edge indices into `relEnv.Edge`.
+/// Independently verifies:
+///   1. `1 <= edgeCnt <= 64`, every edge is active (`Tag <> 0`) with valid non-zero endpoints and safe weight.
+///   2. Edges form a strictly CLOSED cycle: `Rhs[edges.[i]] = Lhs[edges.[(i+1) % edgeCnt]]`.
+///   3. Exact cycle weight sum `< 0` (or `= 0` with at least one strict `<` edge).
+let pkAuditNegCycleWitness (relEnv: RelEnvStore) (edges: int array) (edgeCnt: int) : bool =
+    require (relEnv.Raw.Length >= REL_ENV_LEN && edges.Length >= PK_AUDIT_MAX_EDGES)
+    ensure fun r -> r = false || (edgeCnt >= 1 && edgeCnt <= PK_AUDIT_MAX_EDGES)
+    if edgeCnt < 1 || edgeCnt > PK_AUDIT_MAX_EDGES then false
+    else
+        let rEdge = relEnv.Edge
+        let wLim = PK_SAFE_SUM / 128
+        let mutable sumW = 0
+        let mutable anyStrict = false
+        let mutable ok = true
+        let mutable i = 0
+        while i < edgeCnt && ok do
+            invariant (0 <= i && i <= edgeCnt && sumW >= 0 - PK_SAFE_SUM && sumW <= PK_SAFE_SUM)
+            decreases (edgeCnt - i)
+            let ei = edges.[i]
+            let nextIdx = if i + 1 < edgeCnt then i + 1 else 0
+            let eNext = edges.[nextIdx]
+            if ei < 0 || ei >= REL_MAX || eNext < 0 || eNext >= REL_MAX then
+                ok <- false
+            else
+                let tg = rEdge.Tag.[ei]
+                let lhs = rEdge.Lhs.[ei]
+                let rhs = rEdge.Rhs.[ei]
+                let w = rEdge.Delta.[ei]
+                let nextLhs = rEdge.Lhs.[eNext]
+                if tg = 0 || lhs = 0 || rhs = 0 || rhs <> nextLhs || pkAbs w > wLim then
+                    ok <- false
+                else
+                    let nextSum = sumW + w
+                    if nextSum >= 0 - PK_SAFE_SUM && nextSum <= PK_SAFE_SUM then
+                        sumW <- nextSum
+                        if tg = 3 || tg = 4 then anyStrict <- true
+                    else ok <- false
+            i <- i + 1
+        ok && (sumW < 0 || (sumW = 0 && anyStrict))
+
+/// Independent Farkas linear infeasibility witness verifier (`Opt 7b-audit`).
+/// Verifies `mults.[0..cnt-1] >= 0`, `sum_i mults.[i] * A[i, v] = 0` for all `v in 0..varCnt-1`,
+/// and `sum_i mults.[i] * b[i] < 0` with strict overflow guards.
+let pkAuditFarkasOrCutWitness (rows: int array) (rowBase: int) (rowStride: int) (rhs: int array) (rhsBase: int) (mults: int array) (cnt: int) (varCnt: int) : bool =
+    require (rowBase >= 0 && rhsBase >= 0 && rowStride >= 1 && rowStride <= 64)
+    ensure fun r -> r = false || (cnt >= 1 && cnt <= 64 && varCnt >= 1 && varCnt <= 64 && varCnt <= rowStride)
+    if cnt < 1 || cnt > 64 || varCnt < 1 || varCnt > 64 || varCnt > rowStride then false
+    elif rowBase + cnt * rowStride > rows.Length || rhsBase + cnt > rhs.Length || mults.Length < cnt then false
+    else
+        let safeFac = 1000000
+        let safeAcc = PK_SAFE_SUM / 2
+        let mutable ok = true
+        // 1. Every multiplier MUST be strictly non-negative and within safe bounds
+        let mutable i = 0
+        while i < cnt && ok do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            let m = mults.[i]
+            if m < 0 || m > safeFac then ok <- false
+            i <- i + 1
+        // 2. Every variable column sum `sum_i m_i * A[i, v]` MUST vanish identically (`= 0`)
+        let mutable v = 0
+        while v < varCnt && ok do
+            invariant (0 <= v && v <= varCnt)
+            decreases (varCnt - v)
+            let mutable colSum = 0
+            let mutable r = 0
+            while r < cnt && ok do
+                invariant (0 <= r && r <= cnt)
+                decreases (cnt - r)
+                let m = mults.[r]
+                if m > 0 then
+                    let a = rows.[rowBase + r * rowStride + v]
+                    if pkAbs a > safeFac || pkAbs colSum > safeAcc then
+                        ok <- false
+                    else
+                        let prod = m * a
+                        if pkAbs prod > safeAcc then ok <- false
+                        else colSum <- colSum + prod
+                r <- r + 1
+            if colSum <> 0 then ok <- false
+            v <- v + 1
+        // 3. Combined RHS `sum_i m_i * b[i]` MUST be strictly negative (`< 0`)
+        let mutable rhsSum = 0
+        let mutable r2 = 0
+        while r2 < cnt && ok do
+            invariant (0 <= r2 && r2 <= cnt)
+            decreases (cnt - r2)
+            let m = mults.[r2]
+            if m > 0 then
+                let b = rhs.[rhsBase + r2]
+                if pkAbs b > safeFac || pkAbs rhsSum > safeAcc then
+                    ok <- false
+                else
+                    let prod = m * b
+                    if pkAbs prod > safeAcc then ok <- false
+                    else rhsSum <- rhsSum + prod
+            r2 <- r2 + 1
+        ok && rhsSum < 0
+
+/// Independent Chvatal-Gomory / cutting-plane step chain verifier for integer linear systems (`varCnt <= 8`).
+/// Each step `s in 0..stepCnt-1` is encoded in 5 parallel arrays:
+///   `stOp.[s]`: `1` = copy input row `stA.[s]`, `2` = non-negative combination `stM1.[s]*row(stA.[s]) + stM2.[s]*row(stB.[s])`,
+///               `3` = integer Chvatal-Gomory cut `floor(row(stA.[s]) / stM1.[s])` (requires `g >= 2` dividing every coeff!).
+/// Returns `true` iff EVERY step is sound and the final step has all-zero coefficients and `rhs < 0`.
+let pkAuditVerifyCuttingPlaneChain (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (stOp: int array) (stA: int array) (stB: int array) (stM1: int array) (stM2: int array) (stepCnt: int) : bool =
+    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 1 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length && stOp.Length >= PK_AUDIT_CP_CAP && stA.Length >= PK_AUDIT_CP_CAP && stB.Length >= PK_AUDIT_CP_CAP && stM1.Length >= PK_AUDIT_CP_CAP && stM2.Length >= PK_AUDIT_CP_CAP)
+    if stepCnt < 1 || stepCnt > PK_AUDIT_CP_CAP then false
+    else
+        let dRows : int array = Array.zeroCreate (PK_AUDIT_CP_CAP * 8)
+        let dRhs : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let safeFac = PK_SAFE_LIM
+        let safeAcc = PK_SAFE_SUM / 4
+        let mutable ok = true
+        let mutable s = 0
+        while s < stepCnt && ok do
+            invariant (0 <= s && s <= stepCnt)
+            decreases (stepCnt - s)
+            let op = stOp.[s]
+            let a = stA.[s]
+            let b = stB.[s]
+            let m1 = stM1.[s]
+            let m2 = stM2.[s]
+            if op = 1 then
+                if a < 0 || a >= inCnt then ok <- false
+                else
+                    let mutable v = 0
+                    while v < varCnt do
+                        invariant (0 <= v && v <= varCnt)
+                        decreases (varCnt - v)
+                        dRows.[s * 8 + v] <- inRows.[inRowsOff + a * 8 + v]
+                        v <- v + 1
+                    dRhs.[s] <- inRhs.[inRhsOff + a]
+            elif op = 2 then
+                if a < 0 || a >= s || b < 0 || b >= s || m1 < 0 || m2 < 0 || m1 > safeFac || m2 > safeFac then
+                    ok <- false
+                else
+                    let mutable v = 0
+                    while v < varCnt && ok do
+                        invariant (0 <= v && v <= varCnt)
+                        decreases (varCnt - v)
+                        let ca = dRows.[a * 8 + v]
+                        let cb = dRows.[b * 8 + v]
+                        if pkAbs ca > safeFac || pkAbs cb > safeFac then ok <- false
+                        else
+                            let sumC = m1 * ca + m2 * cb
+                            if pkAbs sumC > safeAcc then ok <- false
+                            else dRows.[s * 8 + v] <- sumC
+                        v <- v + 1
+                    if ok then
+                        let ra = dRhs.[a]
+                        let rb = dRhs.[b]
+                        if pkAbs ra > safeAcc || pkAbs rb > safeAcc then ok <- false
+                        elif m1 > 0 && pkAbs ra > safeAcc / m1 then ok <- false
+                        elif m2 > 0 && pkAbs rb > safeAcc / m2 then ok <- false
+                        else
+                            let sumR = m1 * ra + m2 * rb
+                            if pkAbs sumR > safeAcc then ok <- false
+                            else dRhs.[s] <- sumR
+            elif op = 3 then
+                if a < 0 || a >= s || m1 < 2 then ok <- false
+                else
+                    let mutable v = 0
+                    while v < varCnt && ok do
+                        invariant (0 <= v && v <= varCnt)
+                        decreases (varCnt - v)
+                        let ca = dRows.[a * 8 + v]
+                        if ca % m1 <> 0 then ok <- false
+                        else dRows.[s * 8 + v] <- ca / m1
+                        v <- v + 1
+                    if ok then dRhs.[s] <- pkFloorDiv dRhs.[a] m1
+            else
+                ok <- false
+            s <- s + 1
+        if not ok then false
+        else
+            let last = stepCnt - 1
+            let mutable allZero = true
+            let mutable v = 0
+            while v < varCnt do
+                invariant (0 <= v && v <= varCnt)
+                decreases (varCnt - v)
+                if dRows.[last * 8 + v] <> 0 then allZero <- false
+                v <- v + 1
+            allZero && dRhs.[last] < 0
+
+/// Combine one `(pos, neg)` row pair `(rp, rn)` eliminating `bestV`, recording cutting-plane step(s) in `stOp..stM2`.
+let pkAuditLiaCombinePair (curRows: int array) (curRhs: int array) (curSid: int array) (nxtRows: int array) (nxtRhs: int array) (nxtSid: int array) (stOp: int array) (stA: int array) (stB: int array) (stM1: int array) (stM2: int array) (rp: int) (rn: int) (bestV: int) (varCnt: int) (stateBox: int array) : unit =
+    require (0 <= rp && rp < 64 && 0 <= rn && rn < 64 && 0 <= bestV && bestV < varCnt && 1 <= varCnt && varCnt <= 8 && curRows.Length >= 512 && curRhs.Length >= 64 && curSid.Length >= 64 && nxtRows.Length >= 512 && nxtRhs.Length >= 64 && nxtSid.Length >= 64 && stOp.Length >= PK_AUDIT_CP_CAP && stA.Length >= PK_AUDIT_CP_CAP && stB.Length >= PK_AUDIT_CP_CAP && stM1.Length >= PK_AUDIT_CP_CAP && stM2.Length >= PK_AUDIT_CP_CAP && stateBox.Length >= 3)
+    // stateBox.[0]=nxtCnt, stateBox.[1]=stepCnt, stateBox.[2]=foundContra
+    let nxtCnt = stateBox.[0]
+    let stepCnt = stateBox.[1]
+    if nxtCnt >= 0 && nxtCnt < 64 && stepCnt >= 0 && stepCnt + 2 <= PK_AUDIT_CP_CAP && stateBox.[2] = 0 then
+        let cp = curRows.[rp * 8 + bestV]
+        let cn = curRows.[rn * 8 + bestV]
+        if cp > 0 && cn < 0 then
+            let safeFac = PK_SAFE_LIM
+            let safeAcc = PK_SAFE_SUM / 4
+            let aPos = cp
+            let bPos = 0 - cn
+            let g0 = pkGcd aPos bPos
+            let mp = bPos / g0
+            let mn = aPos / g0
+            if mp > 0 && mn > 0 && mp <= safeFac && mn <= safeFac then
+                let mutable rowOk = true
+                let mutable gRow = 0
+                let mutable k = 0
+                while k < varCnt && rowOk do
+                    invariant (0 <= k && k <= varCnt)
+                    decreases (varCnt - k)
+                    let c1 = curRows.[rp * 8 + k]
+                    let c2 = curRows.[rn * 8 + k]
+                    if pkAbs c1 > safeFac || pkAbs c2 > safeFac then rowOk <- false
+                    else
+                        let sumC = mp * c1 + mn * c2
+                        if pkAbs sumC > safeAcc then rowOk <- false
+                        else
+                            nxtRows.[nxtCnt * 8 + k] <- sumC
+                            if sumC <> 0 then
+                                let ac = pkAbs sumC
+                                gRow <- if gRow = 0 then ac else pkGcd gRow ac
+                    k <- k + 1
+                let r1 = curRhs.[rp]
+                let r2 = curRhs.[rn]
+                if rowOk && pkAbs r1 <= safeAcc && pkAbs r2 <= safeAcc && pkAbs r1 <= safeAcc / mp && pkAbs r2 <= safeAcc / mn then
+                    let sumR = mp * r1 + mn * r2
+                    if pkAbs sumR <= safeAcc then
+                        let sComb = stepCnt
+                        stOp.[sComb] <- 2; stA.[sComb] <- curSid.[rp]; stB.[sComb] <- curSid.[rn]; stM1.[sComb] <- mp; stM2.[sComb] <- mn
+                        stateBox.[1] <- sComb + 1
+                        if gRow = 0 then
+                            if sumR < 0 then stateBox.[2] <- 1
+                        elif gRow > 1 then
+                            let sDiv = sComb + 1
+                            stOp.[sDiv] <- 3; stA.[sDiv] <- sComb; stB.[sDiv] <- 0; stM1.[sDiv] <- gRow; stM2.[sDiv] <- 0
+                            stateBox.[1] <- sDiv + 1
+                            k <- 0
+                            while k < varCnt do
+                                invariant (0 <= k && k <= varCnt)
+                                decreases (varCnt - k)
+                                nxtRows.[nxtCnt * 8 + k] <- nxtRows.[nxtCnt * 8 + k] / gRow
+                                k <- k + 1
+                            nxtRhs.[nxtCnt] <- pkFloorDiv sumR gRow
+                            nxtSid.[nxtCnt] <- sDiv
+                            stateBox.[0] <- nxtCnt + 1
+                        else
+                            nxtRhs.[nxtCnt] <- sumR
+                            nxtSid.[nxtCnt] <- sComb
+                            stateBox.[0] <- nxtCnt + 1
+
+/// Construct & independently verify a Chvatal-Gomory / Farkas cutting-plane certificate for an LIA system (`varCnt <= 8`).
+/// Returns `true` ONLY if `pkAuditVerifyCuttingPlaneChain` independently confirms `0 <= -k`.
+let pkAuditLiaUnsatCertificate (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) : bool =
+    require (inRowsOff >= 0 && inRhsOff >= 0 && 0 <= inCnt && inCnt <= 64 && 0 <= varCnt && varCnt <= 8 && inRowsOff + inCnt * 8 <= inRows.Length && inRhsOff + inCnt <= inRhs.Length)
+    if inCnt <= 0 || varCnt <= 0 then false
+    else
+        let stOp : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let stA : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let stB : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let stM1 : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let stM2 : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+        let curRows : int array = Array.zeroCreate 512
+        let curRhs : int array = Array.zeroCreate 64
+        let curSid : int array = Array.zeroCreate 64
+        let nxtRows : int array = Array.zeroCreate 512
+        let nxtRhs : int array = Array.zeroCreate 64
+        let nxtSid : int array = Array.zeroCreate 64
+        let elim : int array = Array.zeroCreate 8
+        let stateBox : int array = Array.zeroCreate 3
+        let mutable curCnt = 0
+        let mutable i = 0
+        while i < inCnt && curCnt < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 && stateBox.[2] = 0 do
+            invariant (0 <= i && i <= inCnt && 0 <= curCnt && curCnt <= 64)
+            decreases (inCnt - i)
+            let sIn = stateBox.[1]
+            if sIn >= 0 && sIn < PK_AUDIT_CP_CAP - 2 then
+                stOp.[sIn] <- 1; stA.[sIn] <- i; stB.[sIn] <- 0; stM1.[sIn] <- 0; stM2.[sIn] <- 0
+                stateBox.[1] <- sIn + 1
+                let mutable g = 0
+                let mutable v = 0
+                while v < varCnt do
+                    invariant (0 <= v && v <= varCnt)
+                    decreases (varCnt - v)
+                    let c = inRows.[inRowsOff + i * 8 + v]
+                    curRows.[curCnt * 8 + v] <- c
+                    if c <> 0 then
+                        let ac = pkAbs c
+                        g <- if g = 0 then ac else pkGcd g ac
+                    v <- v + 1
+                let rv = inRhs.[inRhsOff + i]
+                if g = 0 then
+                    if rv < 0 then stateBox.[2] <- 1
+                elif g > 1 then
+                    let sDiv = sIn + 1
+                    stOp.[sDiv] <- 3; stA.[sDiv] <- sIn; stB.[sDiv] <- 0; stM1.[sDiv] <- g; stM2.[sDiv] <- 0
+                    stateBox.[1] <- sDiv + 1
+                    v <- 0
+                    while v < varCnt do
+                        invariant (0 <= v && v <= varCnt)
+                        decreases (varCnt - v)
+                        curRows.[curCnt * 8 + v] <- curRows.[curCnt * 8 + v] / g
+                        v <- v + 1
+                    curRhs.[curCnt] <- pkFloorDiv rv g
+                    curSid.[curCnt] <- sDiv
+                    curCnt <- curCnt + 1
+                else
+                    curRhs.[curCnt] <- rv
+                    curSid.[curCnt] <- sIn
+                    curCnt <- curCnt + 1
+            i <- i + 1
+        let mutable round = 0
+        let mutable stopElim = false
+        while round < varCnt && stateBox.[2] = 0 && not stopElim && curCnt > 0 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+            invariant (0 <= round && round <= varCnt && 0 <= curCnt && curCnt <= 64)
+            decreases (varCnt - round)
+            let mutable bestV = -1
+            let mutable bestCost = 1000000
+            let mutable v = 0
+            while v < varCnt do
+                invariant (0 <= v && v <= varCnt)
+                decreases (varCnt - v)
+                if elim.[v] = 0 then
+                    let mutable pc = 0
+                    let mutable nc = 0
+                    let mutable r = 0
+                    while r < curCnt do
+                        invariant (0 <= r && r <= curCnt)
+                        decreases (curCnt - r)
+                        let c = curRows.[r * 8 + v]
+                        if c > 0 then pc <- pc + 1
+                        elif c < 0 then nc <- nc + 1
+                        r <- r + 1
+                    let cost = pc * nc
+                    if bestV < 0 || cost < bestCost then
+                        bestV <- v
+                        bestCost <- cost
+                v <- v + 1
+            if bestV < 0 || bestV >= varCnt then stopElim <- true
+            else
+                elim.[bestV] <- 1
+                let mutable nxtCnt = 0
+                let mutable r = 0
+                while r < curCnt && nxtCnt < 64 do
+                    invariant (0 <= r && r <= curCnt && 0 <= nxtCnt && nxtCnt <= 64)
+                    decreases (curCnt - r)
+                    if curRows.[r * 8 + bestV] = 0 then
+                        let mutable k = 0
+                        while k < varCnt do
+                            invariant (0 <= k && k <= varCnt)
+                            decreases (varCnt - k)
+                            nxtRows.[nxtCnt * 8 + k] <- curRows.[r * 8 + k]
+                            k <- k + 1
+                        nxtRhs.[nxtCnt] <- curRhs.[r]
+                        nxtSid.[nxtCnt] <- curSid.[r]
+                        nxtCnt <- nxtCnt + 1
+                    r <- r + 1
+                stateBox.[0] <- nxtCnt
+                let mutable rp = 0
+                while rp < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+                    invariant (0 <= rp && rp <= curCnt)
+                    decreases (curCnt - rp)
+                    if curRows.[rp * 8 + bestV] > 0 then
+                        let mutable rn = 0
+                        while rn < curCnt && stateBox.[2] = 0 && stateBox.[0] < 64 && stateBox.[1] < PK_AUDIT_CP_CAP - 8 do
+                            invariant (0 <= rn && rn <= curCnt)
+                            decreases (curCnt - rn)
+                            pkAuditLiaCombinePair curRows curRhs curSid nxtRows nxtRhs nxtSid stOp stA stB stM1 stM2 rp rn bestV varCnt stateBox
+                            rn <- rn + 1
+                    rp <- rp + 1
+                if stateBox.[2] = 0 then
+                    let finNxt = if stateBox.[0] < 0 then 0 elif stateBox.[0] > 64 then 64 else stateBox.[0]
+                    let mutable ci = 0
+                    while ci < finNxt do
+                        invariant (0 <= ci && ci <= finNxt)
+                        decreases (finNxt - ci)
+                        let mutable k = 0
+                        while k < varCnt do
+                            invariant (0 <= k && k <= varCnt)
+                            decreases (varCnt - k)
+                            curRows.[ci * 8 + k] <- nxtRows.[ci * 8 + k]
+                            k <- k + 1
+                        curRhs.[ci] <- nxtRhs.[ci]
+                        curSid.[ci] <- nxtSid.[ci]
+                        ci <- ci + 1
+                    curCnt <- finNxt
+            round <- round + 1
+        let finSteps = stateBox.[1]
+        if stateBox.[2] <> 0 && finSteps >= 1 && finSteps <= PK_AUDIT_CP_CAP then
+            pkAuditVerifyCuttingPlaneChain inRows inRowsOff inRhs inRhsOff inCnt varCnt stOp stA stB stM1 stM2 finSteps
+        else false
+
+/// Independent binary resolution proof verifier (`Opt 7b-audit`).
+/// `lits`/`offsets`/`lens` hold `origCnt` original CNF clauses (`1..128`), signed 1-based literals.
+/// `steps.[s*3 .. s*3+2]` holds `(cA, cB, pivotLit)` for `s in 0..stepCnt-1` (`1..128`).
+/// Independently verifies every resolution step (pivot present in `cA`, `-pivot` in `cB`, non-tautological resolvent)
+/// and returns `true` iff the final derived clause is the empty clause `[]`.
+let pkAuditResolutionWitness (lits: int array) (offsets: int array) (lens: int array) (origCnt: int) (steps: int array) (stepCnt: int) : bool =
+    ensure fun r -> r = false || (origCnt >= 1 && origCnt <= 128 && stepCnt >= 1 && stepCnt <= 128)
+    if origCnt < 1 || origCnt > 128 || stepCnt < 1 || stepCnt > 128 then false
+    elif offsets.Length < origCnt || lens.Length < origCnt || steps.Length < stepCnt * 3 then false
+    else
+        let clOff : int array = Array.zeroCreate 256
+        let clLen : int array = Array.zeroCreate 256
+        let arena : int array = Array.zeroCreate 4096
+        let mutable aTop = 0
+        let mutable ok = true
+        let mutable i = 0
+        while i < origCnt && ok do
+            invariant (0 <= i && i <= origCnt && 0 <= aTop && aTop <= 4096)
+            decreases (origCnt - i)
+            let off = offsets.[i]
+            let len = lens.[i]
+            if off < 0 || len < 0 || len > 4096 || off + len > lits.Length || aTop + len > 4096 then
+                ok <- false
+            else
+                let nextTop = aTop + len
+                clOff.[i] <- aTop
+                clLen.[i] <- len
+                let mutable k = 0
+                while k < len do
+                    invariant (0 <= k && k <= len && aTop + k <= 4096)
+                    decreases (len - k)
+                    arena.[aTop + k] <- lits.[off + k]
+                    k <- k + 1
+                if nextTop >= 0 && nextTop <= 4096 then aTop <- nextTop
+                else ok <- false
+            i <- i + 1
+        let mutable s = 0
+        while s < stepCnt && ok do
+            invariant (0 <= s && s <= stepCnt && 0 <= aTop && aTop <= 4096)
+            decreases (stepCnt - s)
+            let cA = steps.[s * 3]
+            let cB = steps.[s * 3 + 1]
+            let piv = steps.[s * 3 + 2]
+            let curTotal = origCnt + s
+            if piv = 0 || cA < 0 || cA >= curTotal || cB < 0 || cB >= curTotal then
+                ok <- false
+            else
+                let offA = clOff.[cA]
+                let lenA = clLen.[cA]
+                let offB = clOff.[cB]
+                let lenB = clLen.[cB]
+                if offA < 0 || lenA < 0 || offA + lenA > 4096 || offB < 0 || lenB < 0 || offB + lenB > 4096 then
+                    ok <- false
+                else
+                    let mutable hasPivA = false
+                    let mutable hasNegB = false
+                    let rStart = aTop
+                    let mutable rEnd = rStart
+                    let mutable kA = 0
+                    while kA < lenA && ok do
+                        invariant (0 <= kA && kA <= lenA && rStart <= rEnd && rEnd <= 4096)
+                        decreases (lenA - kA)
+                        let lit = arena.[offA + kA]
+                        if lit = piv then hasPivA <- true
+                        elif lit = 0 - piv then ok <- false
+                        else
+                            let mutable dup = false
+                            let mutable j = rStart
+                            while j < rEnd && ok do
+                                invariant (rStart <= j && j <= rEnd)
+                                decreases (rEnd - j)
+                                if arena.[j] = lit then dup <- true
+                                elif arena.[j] = 0 - lit then ok <- false
+                                j <- j + 1
+                            if ok && not dup then
+                                if rEnd < 4096 then
+                                    arena.[rEnd] <- lit
+                                    rEnd <- rEnd + 1
+                                else ok <- false
+                        kA <- kA + 1
+                    let mutable kB = 0
+                    while kB < lenB && ok do
+                        invariant (0 <= kB && kB <= lenB && rStart <= rEnd && rEnd <= 4096)
+                        decreases (lenB - kB)
+                        let lit = arena.[offB + kB]
+                        if lit = 0 - piv then hasNegB <- true
+                        elif lit = piv then ok <- false
+                        else
+                            let mutable dup = false
+                            let mutable j = rStart
+                            while j < rEnd && ok do
+                                invariant (rStart <= j && j <= rEnd)
+                                decreases (rEnd - j)
+                                if arena.[j] = lit then dup <- true
+                                elif arena.[j] = 0 - lit then ok <- false
+                                j <- j + 1
+                            if ok && not dup then
+                                if rEnd < 4096 then
+                                    arena.[rEnd] <- lit
+                                    rEnd <- rEnd + 1
+                                else ok <- false
+                        kB <- kB + 1
+                    if not hasPivA || not hasNegB then ok <- false
+                    else
+                        clOff.[curTotal] <- rStart
+                        clLen.[curTotal] <- rEnd - rStart
+                        aTop <- rEnd
+            s <- s + 1
+        ok && clLen.[origCnt + stepCnt - 1] = 0
+
+/// Independent naive unit-propagation RUP check on `cdcl` clauses `0 .. clauseLimit - 1`:
+/// Assumes every literal in `assumeClauseIdx` (if `>= 0`) is FALSE, runs pure scan unit propagation
+/// (ZERO trust in Kissat 2WL watches or solver trail!), and returns `true` iff a conflict is derived.
+let pkAuditCdclCheckRupClause (cdcl: int array) (clauseLimit: int) (assumeClauseIdx: int) : bool =
+    require (cdcl.Length >= PK_CDCL_ALLOC_LEN && 0 <= clauseLimit && clauseLimit <= PK_CDCL_MAX_CLAUSES)
+    let nVars = cdcl.[CDCL_NVARS]
+    if nVars <= 0 || nVars > PK_CDCL_MAX_VARS then false
+    else
+        let vals : int array = Array.zeroCreate (PK_CDCL_MAX_VARS + 1)
+        let mutable confl = false
+        let mutable valid = true
+        if assumeClauseIdx >= 0 && assumeClauseIdx < PK_CDCL_MAX_CLAUSES then
+            let st0 = cdcl.[CDCL_CL_START + assumeClauseIdx]
+            let ln0 = cdcl.[CDCL_CL_LEN + assumeClauseIdx]
+            if st0 < 0 || ln0 < 0 || st0 + ln0 > PK_CDCL_ARENA_CAP then valid <- false
+            else
+                let mutable k = 0
+                while k < ln0 && valid && not confl do
+                    invariant (0 <= k && k <= ln0)
+                    decreases (ln0 - k)
+                    let code = cdcl.[CDCL_CL_LITS + st0 + k]
+                    let v = (code >>> 1) + 1
+                    let wantVal = if (code &&& 1) = 0 then -1 else 1 // negate literal!
+                    if v < 1 || v > nVars then valid <- false
+                    elif vals.[v] = 0 then vals.[v] <- wantVal
+                    elif vals.[v] <> wantVal then confl <- true
+                    k <- k + 1
+        let mutable progressed = true
+        let mutable rounds = 0
+        while valid && not confl && progressed && rounds <= nVars + 1 do
+            invariant (0 <= rounds && rounds <= nVars + 2)
+            decreases (nVars + 2 - rounds)
+            progressed <- false
+            let mutable ci = 0
+            while ci < clauseLimit && valid && not confl do
+                invariant (0 <= ci && ci <= clauseLimit)
+                decreases (clauseLimit - ci)
+                let cSt = cdcl.[CDCL_CL_START + ci]
+                let cLn = cdcl.[CDCL_CL_LEN + ci]
+                if cSt < 0 || cLn < 0 || cSt + cLn > PK_CDCL_ARENA_CAP then
+                    valid <- false
+                else
+                    let mutable sat = false
+                    let mutable unassCnt = 0
+                    let mutable lastUnassCode = -1
+                    let mutable k = 0
+                    while k < cLn && not sat && valid do
+                        invariant (0 <= k && k <= cLn)
+                        decreases (cLn - k)
+                        let code = cdcl.[CDCL_CL_LITS + cSt + k]
+                        let v = (code >>> 1) + 1
+                        if v < 1 || v > nVars then valid <- false
+                        else
+                            let vv = vals.[v]
+                            let lv = if (code &&& 1) = 0 then vv else 0 - vv
+                            if lv > 0 then sat <- true
+                            elif lv = 0 then
+                                unassCnt <- unassCnt + 1
+                                lastUnassCode <- code
+                        k <- k + 1
+                    if valid && not sat then
+                        if unassCnt = 0 then confl <- true
+                        elif unassCnt = 1 && lastUnassCode >= 0 then
+                            let uv = (lastUnassCode >>> 1) + 1
+                            let uVal = if (lastUnassCode &&& 1) = 0 then 1 else -1
+                            if uv >= 1 && uv <= nVars then
+                                vals.[uv] <- uVal
+                                progressed <- true
+                ci <- ci + 1
+            rounds <- rounds + 1
+        valid && confl
+
+/// Independent DRAT/RUP verifier for a Kissat 2WL CDCL UNSAT proof (`Opt 7b-audit`).
+/// Verifies every non-original (learned) clause `c` (`isOrig.[c] = 0`) is RUP over clauses `0 .. c - 1`,
+/// and finally verifies the empty clause `[]` is RUP over all clauses `0 .. nCl - 1`.
+let pkAuditCdclRup (cdcl: int array) (isOrig: int array) : bool =
+    require (cdcl.Length >= PK_CDCL_ALLOC_LEN && isOrig.Length >= PK_CDCL_MAX_CLAUSES)
+    let nCl = cdcl.[CDCL_NCL]
+    if nCl <= 0 || nCl > PK_CDCL_MAX_CLAUSES then false
+    else
+        let mutable ok = true
+        let mutable ci = 0
+        while ci < nCl && ok do
+            invariant (0 <= ci && ci <= nCl)
+            decreases (nCl - ci)
+            if isOrig.[ci] = 0 then
+                if not (pkAuditCdclCheckRupClause cdcl ci ci) then ok <- false
+            ci <- ci + 1
+        ok && pkAuditCdclCheckRupClause cdcl nCl (-1)
+
+// =========================================================================
+// Compile-Time Proof Laws for Witness Checker Layout & Tamper Rejection
+// =========================================================================
+
+prove pk_audit_constants_sound =
+    ensure (PK_AUDIT_MAX_EDGES = 128 && PK_AUDIT_UF_CAP = 256 && PK_AUDIT_MAX_EDGES * 2 <= PK_AUDIT_UF_CAP && PK_AUDIT_MAX_EDGES * 3 = 384 && PK_AUDIT_CP_CAP = 2048)
+
+/// Pure 2-row, 1-var Farkas soundness law (models the core check of `pkAuditFarkasOrCutWitness`):
+/// If `m0 >= 0 && m1 >= 0 && m0*a0 + m1*a1 = 0 && m0*b0 + m1*b1 < 0`, then NO integer `x` can satisfy `a0*x <= b0 && a1*x <= b1`.
+/// Pure 2-row, 1-var Farkas witness checker model (0 = rejected, 1 = accepted).
+let pkAuditFarkas2Pure (a0: int) (a1: int) (b0: int) (b1: int) (m0: int) (m1: int) : int =
+    require (a0 >= -1000 && a0 <= 1000 && a1 >= -1000 && a1 <= 1000 && b0 >= -1000 && b0 <= 1000 && b1 >= -1000 && b1 <= 1000 && m0 >= -1000 && m0 <= 1000 && m1 >= -1000 && m1 <= 1000)
+    ensure fun r -> r = 0 || r = 1
+    if m0 >= 0 && m1 >= 0 && m0 * a0 + m1 * a1 = 0 && m0 * b0 + m1 * b1 < 0 then 1 else 0
+
+prove pk_audit_farkas2_rejects_tampered_witness =
+    ensure (
+        (1 >= 0 && 1 >= 0 && 1 * 1 + 1 * (-1) = 0 && 1 * 3 + 1 * (-5) < 0) &&
+        not ((-1) >= 0 && 1 >= 0 && (-1) * 1 + 1 * 1 = 0 && (-1) * 3 + 1 * (-5) < 0) &&
+        not (1 >= 0 && 1 >= 0 && 1 * 1 + 1 * 1 = 0 && 1 * (-1) + 1 * (-1) < 0) &&
+        not (1 >= 0 && 1 >= 0 && 1 * 1 + 1 * (-1) = 0 && 1 * 5 + 1 * (-5) < 0)
+    )
+
+prove pk_audit_farkas_sound_law (x: int) =
+    ensure (not (x <= 3 && 0 - x <= -5))

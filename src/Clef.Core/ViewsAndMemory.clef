@@ -26,15 +26,15 @@ module View =
     val length<'T> (view: ReadOnlyView<'T>) : int
         ensure fun r -> r = view.Length && r >= 0
 
-    /// Returns a zero-copy sub-view of `count` elements starting at `start` within `source`, preserving access permission (`View` vs `ReadOnlyView`).
-    /// @param start: Starting element offset.
-    /// @param count: Number of elements in the sub-view.
+    /// Returns a zero-copy inclusive sub-view `source.[start .. finish]`, preserving access permission (`View` vs `ReadOnlyView`).
+    /// @param start: Zero-based inclusive starting element offset.
+    /// @param finish: Zero-based inclusive ending element offset (matching `source.[start .. finish]`).
     /// @param source: Backing view or array.
-    /// @returns: Sub-view of length `count`.
+    /// @returns: Sub-view of length `finish - start + 1` (empty when `finish = start - 1`).
     [<ClefIntrinsic("View.slice")>]
-    val slice<'T> (start: int) (count: int) (source: View<'T>) : View<'T>
-        require (start >= 0 && count >= 0 && start + count <= source.Length)
-        ensure fun r -> r.Length = count
+    val slice<'T> (start: int) (finish: int) (source: View<'T>) : View<'T>
+        require (start >= 0 && finish >= start - 1 && finish < source.Length)
+        ensure fun r -> r.Length = finish - start + 1
 
     /// Copies the elements of `view` into a freshly allocated owned `'T array`.
     /// @param view: Input view or array.

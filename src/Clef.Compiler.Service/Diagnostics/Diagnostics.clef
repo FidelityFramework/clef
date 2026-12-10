@@ -959,6 +959,11 @@ let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int a
             bufEmitStr buf pos " (mask="
             bufEmitInt buf pos outStats.[27]
             bufEmitStr buf pos ")"
+    if outStats.Length >= 33 && outStats.[30] <> 0 then
+        bufEmitStr buf pos " | audited: "
+        bufEmitInt buf pos outStats.[31]
+        bufEmitStr buf pos ", failed: "
+        bufEmitInt buf pos outStats.[32]
 
 /// Render collected diagnostics in human-readable CLI format (file:line:col + source line + caret + hint) to stderr.
 let diagRenderCli (src: int array) (sym: SymStore) (st: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) (diags: DiagTableSoA) (dCnt: int) (outStats: int array) (showAnalysis: bool) (useColor: bool) : unit =

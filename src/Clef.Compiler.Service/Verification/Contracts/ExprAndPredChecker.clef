@@ -21,6 +21,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.Tier12Folding
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
 open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
@@ -363,7 +364,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let eArrP : int array = Array.zeroCreate 1
                     let rhsEgP = egInternExpr rhsN relEnv src tok ast ex sym st eArrP eArrP 0 4 0
                     if rhsEgP >= 0 then
-                        let vEgP = egInternRaw relEnv (int EgNodeKind.Var) vh 0 (-1) (-1) (-1) (-1) (-1)
+                        let vEgP = egInternVar relEnv vh (-1)
                         if vEgP >= 0 then egUnion relEnv vEgP rhsEgP
         | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
             let isReqTup = (k = (int NodeKind.RequireLetTup))
@@ -399,7 +400,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let eArrT : int array = Array.zeroCreate 1
                             let elEg = egInternExpr elN relEnv src tok ast ex sym st eArrT eArrT 0 4 0
                             if elEg >= 0 then
-                                let vEgT = egInternRaw relEnv (int EgNodeKind.Var) vh 0 (-1) (-1) (-1) (-1) (-1)
+                                let vEgT = egInternVar relEnv vh (-1)
                                 if vEgT >= 0 then egUnion relEnv vEgT elEg
                 ti <- ti + 1
         | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
@@ -581,7 +582,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             if scL >= 0 then
                                 rhsEgL <- egInternExpr rhsN relEnv src tok ast ex sym st sHL sEgL scL 4 0
                         if rhsEgL >= 0 then
-                            let vEgL = egInternRaw relEnv (int EgNodeKind.Var) vh 0 (-1) (-1) (-1) (-1) (-1)
+                            let vEgL = egInternVar relEnv vh (-1)
                             if vEgL >= 0 then egUnion relEnv vEgL rhsEgL
                 // Seed carrier envelope for enum and tag-only DU local bindings (safe intersection with any tighter RHS bounds!)
                 let varTyL = ast.F5.[o]
@@ -1368,7 +1369,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let eRelHiOff = ifBase + 672
             let eRelLoOff = ifBase + 928
             ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-            tDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta
+            tDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta || (fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta)
             if not tDead then
                 ccCheckExpr thenN ownerNid isRetPos ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 if useMutJoin then
@@ -1376,7 +1377,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             if elseN >= 0 then
                 ccPoolRestore ccPool spI fEnv relEnv fMeta
                 ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-                eDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta
+                eDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta || (fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta)
                 if not eDead then
                     ccCheckExpr elseN ownerNid isRetPos ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                     if useMutJoin then
@@ -1385,13 +1386,13 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 // Implicit `else ()` path in return position MUST also verify all `ensure` postconditions!
                 ccPoolRestore ccPool spI fEnv relEnv fMeta
                 ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-                eDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta
+                eDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta || (fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta)
                 if not eDead then
                     ccVerifyEnsuresAt (-1) ownerNid ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts
             elif useMutJoin then
                 ccPoolRestore ccPool spI fEnv relEnv fMeta
                 ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-                eDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta
+                eDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta || (fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta)
                 if not eDead then
                     ccSnapMutVarsStateAt fEnv relEnv fMeta mutVars mutCnt.[0] partners pCnt ccPool.Raw eScalOff eRelHiOff eRelLoOff
             ccPoolPop ccPool spI fEnv relEnv fMeta
@@ -1860,8 +1861,12 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 let mutable ri = 0
                                 while ri < rCnt do
                                     if rEdge.Tag.[ri] <> 0 then
-                                        if rEdge.Lhs.[ri] = vh then rEdge.Lhs.[ri] <- iPreH
-                                        if rEdge.Rhs.[ri] = vh then rEdge.Rhs.[ri] <- iPreH
+                                        if rEdge.Lhs.[ri] = vh then
+                                            rEdge.Lhs.[ri] <- iPreH
+                                            relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
+                                        if rEdge.Rhs.[ri] = vh then
+                                            rEdge.Rhs.[ri] <- iPreH
+                                            relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] + 1
                                     ri <- ri + 1
                                 let lCnt = fMeta.[fmSlot FMetaSlot.LinCnt]
                                 let mutable li = 0
@@ -1876,7 +1881,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                                 relEnv.Raw.[lo + 4 + k] <- iPreH
                                                 touched <- true
                                             k <- k + 1
-                                        if touched then relEnv.Raw.[lo + linSlot LinSlot.VarMask64] <- relEnv.Raw.[lo + linSlot LinSlot.VarMask64] ||| feVarBit iPreH
+                                        if touched then
+                                            relEnv.Raw.[lo + linSlot LinSlot.VarMask64] <- relEnv.Raw.[lo + linSlot LinSlot.VarMask64] ||| feVarBit iPreH
+                                            relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
                                     li <- li + 1
                                 feRewriteQAndIdxVar fEnv relEnv fMeta vh iPreH
                                 feDropVar fEnv relEnv fMeta vh
@@ -1997,36 +2004,48 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccEgStoreArrayWrite arrN arrH idxN valN src tok ast ex sym st fEnv relEnv fMeta
                 if rhsArithOkIdx then
                     feRecordArrayWrite arrH idxN wValB isFltVal src tok ast fEnv fMeta
-            let iB : int array = Array.zeroCreate 8
-            ccEvalArith idxN src tok ast fEnv fMeta emptyP emptyA 0 iB 0
+            let useArithPoolIdx = ccFoldEnabled sym FOLD_BIT_ARITH_STK && fEnv.ArithStk.Length >= 320
+            let iB : int array = if useArithPoolIdx then fEnv.ArithStk else Array.zeroCreate 8
+            if useArithPoolIdx && fEnv.ArithStk.Length >= 320 then
+                ccEvalArithInto idxN src tok ast fEnv fMeta emptyP emptyA 0 fEnv.ArithStk 0 0
+            elif iB.Length >= 8 then
+                ccEvalArith idxN src tok ast fEnv fMeta emptyP emptyA 0 iB 0
             ccLinkSoaColLen arrN src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
             let lenH = if arrH <> 0 then ccHashAppendLit arrH ".Length" else 0
-            let mutable ge0 = iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
+            let mutable ge0 = iB.Length >= 8 && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
             if not ge0 && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && idxN >= 0 then
                 let dcG = fmGetNonNeg fMeta FMetaSlot.DefCnt
-                let dHG : int array = Array.zeroCreate (if dcG > 0 then dcG else 1)
-                let dNG : int array = Array.zeroCreate (if dcG > 0 then dcG else 1)
-                let mutable diG = 0
-                while diG < dcG && diG < FE_DEF_MAX do
-                    dHG.[diG] <- fDef.KeyH.[diG]
-                    dNG.[diG] <- fDef.AstN.[diG]
-                    diG <- diG + 1
                 let tVHG : int array = Array.zeroCreate PK_MAX_TERMS
                 let tVCG : int array = Array.zeroCreate PK_MAX_TERMS
                 let tMetaG : int array = Array.zeroCreate 4
                 tMetaG.[ltmSlot LinTermMetaSlot.Valid] <- 1
                 tMetaG.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
                 tMetaG.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tVHG tVCG tMetaG 1 0
+                if ccFoldEnabled sym FOLD_BIT_ARITH_STK && dcG <= FE_DEF_MAX && fEnv.DefH.Length >= FE_DEF_MAX && fEnv.DefN.Length >= FE_DEF_MAX then
+                    let mutable diG = 0
+                    while diG < dcG do
+                        fEnv.DefH.[diG] <- fDef.KeyH.[diG]
+                        fEnv.DefN.[diG] <- fDef.AstN.[diG]
+                        diG <- diG + 1
+                    pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 fEnv.DefH fEnv.DefN dcG tVHG tVCG tMetaG 1 0
+                else
+                    let dHG : int array = Array.zeroCreate (if dcG > 0 then dcG else 1)
+                    let dNG : int array = Array.zeroCreate (if dcG > 0 then dcG else 1)
+                    let mutable diG = 0
+                    while diG < dcG && diG < FE_DEF_MAX do
+                        dHG.[diG] <- fDef.KeyH.[diG]
+                        dNG.[diG] <- fDef.AstN.[diG]
+                        diG <- diG + 1
+                    pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tVHG tVCG tMetaG 1 0
                 if tMetaG.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tVHG tVCG tMetaG (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
                     ge0 <- true
-            let ltLen = if ge0 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
+            let ltLen = if ge0 && iB.Length >= 8 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
             if ge0 && ltLen then
                 ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Static) phgHdr phgObs
             else
-                let negIdx = iB.[abSlot ArithBoundSlot.HasHi] <> 0 && iB.[abSlot ArithBoundSlot.Hi] < 0
+                let negIdx = iB.Length >= 8 && iB.[abSlot ArithBoundSlot.HasHi] <> 0 && iB.[abSlot ArithBoundSlot.Hi] < 0
                 let geLen =
-                    if negIdx then false
+                    if negIdx || iB.Length < 8 then false
                     else
                         let lenIdxO = if lenH <> 0 then feFind fEnv fMeta lenH else -1
                         let geLenConst = lenIdxO >= 0 && (feHasHi fv (lenIdxO)) <> 0 && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= fv.Hi.[lenIdxO]
@@ -2036,7 +2055,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccReportDiag "CCS8350 [ArrayIndexBounds]: array index is statically out of bounds" st
                 else
                     let curCondFi = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)]
-                    if curCondFi >= 0 && arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var) then
+                    if curCondFi >= 0 && arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var) && iB.Length >= 8 then
                         ccCondSynthesizeLeaf curCondFi (nid + 1) arrH idxN iB src tok ast ex sym fEnv relEnv fMeta ccPool phgHdr phgObs
             if k = (int NodeKind.Index) then
                 let idxResTy = ast.Ty.[o].Idx
@@ -2498,7 +2517,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let mutable pi = 0
                         while pi < pCnt do
                             let pnt = ast.F1.[ex.[pStart + pi]].Idx
-                            subP.[pi] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                            subP.[pi] <- if pnt >= 0 then ccHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
                             subA.[pi] <- ex.[aStart + pi]
                             pi <- pi + 1
                         let mutable callOk = true
@@ -2603,7 +2622,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let mutable pir = 0
                             while pir < pCnt do
                                 let pnt = ast.F1.[ex.[pStart + pir]].Idx
-                                subPR.[pir] <- if pnt >= 0 then pkHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
+                                subPR.[pir] <- if pnt >= 0 then ccHashSlice src (tokStart tok pnt) (tokLen tok pnt) else 0
                                 subAR.[pir] <- ex.[aStart + pir]
                                 pir <- pir + 1
                             let decTy = if decInfo.[decSlot DecInfoSlot.Expr0] >= 0 then ast.Ty.[decInfo.[decSlot DecInfoSlot.Expr0]].Idx else (int PrimType.Int)
@@ -3390,7 +3409,94 @@ let rec ccRwExprMentionsVar (nid: int) (varH: int) (src: int array) (tok: TokenS
             hit
         else false
 
+/// Compute AST node size of rewrite pattern `nid` (bounded at depth 12, capped at 10000) for Knuth-Bendix orientation (Opt 6).
+let rec ccRwTermSize (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 12)
+    ensure fun r -> 0 <= r && r <= 10000
+    decreases (12 - depth)
+    if nid < 0 || depth >= 12 then 0
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Binop) || k = (int NodeKind.Index) then
+            let c1 = if k = (int NodeKind.Binop) then ast.F2.[o].Idx else ast.F1.[o].Idx
+            let c2 = if k = (int NodeKind.Binop) then ast.F3.[o].Idx else ast.F2.[o].Idx
+            let s1 = ccRwTermSize c1 ast ex (depth + 1)
+            let s2 = ccRwTermSize c2 ast ex (depth + 1)
+            let mutable t1 = 0
+            if s1 > 0 && s1 <= 4000 then t1 <- s1 elif s1 > 4000 then t1 <- 4000
+            let mutable t2 = 0
+            if s2 > 0 && s2 <= 4000 then t2 <- s2 elif s2 > 4000 then t2 <- 4000
+            let sum = 1 + t1 + t2
+            if sum > 10000 then 10000 else sum
+        elif k = (int NodeKind.Unary) || k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) then
+            let ch = if k = (int NodeKind.Unary) then ast.F2.[o].Idx else ast.F1.[o].Idx
+            let s1 = ccRwTermSize ch ast ex (depth + 1)
+            let mutable t1 = 0
+            if s1 > 0 && s1 <= 9999 then t1 <- s1 elif s1 > 9999 then t1 <- 9999
+            let sum = 1 + t1
+            if sum > 10000 then 10000 else sum
+        elif k = (int NodeKind.Call) then
+            let aStart = ast.F2.[o].Idx
+            let lim = ccClampCnt ast.F3.[o].Idx 8
+            let mutable acc = 1
+            let mutable i = 0
+            while i < lim do
+                invariant (0 <= i && i <= lim && 1 <= acc && acc <= 10000)
+                decreases (lim - i)
+                let add = ccClampCnt (ccRwTermSize ex.[aStart + i] ast ex (depth + 1)) 1000
+                let nextAcc = acc + add
+                if nextAcc <= 10000 then acc <- nextAcc else acc <- 10000
+                i <- i + 1
+            acc
+        else 1
+
+/// Count occurrences of variable `varH` in rewrite pattern `nid` (bounded at depth 12, capped at 10000) for KBO variable condition (Opt 6).
+let rec ccRwCountVar (nid: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 12)
+    ensure fun r -> 0 <= r && r <= 10000
+    decreases (12 - depth)
+    if nid < 0 || varH = 0 || depth >= 12 then 0
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Var) then
+            let nt = ast.F1.[o].Idx
+            if nt >= 0 && ccHashSlice src (tokStart tok nt) (tokLen tok nt) = varH then 1 else 0
+        elif k = (int NodeKind.Binop) || k = (int NodeKind.Index) then
+            let c1 = if k = (int NodeKind.Binop) then ast.F2.[o].Idx else ast.F1.[o].Idx
+            let c2 = if k = (int NodeKind.Binop) then ast.F3.[o].Idx else ast.F2.[o].Idx
+            let s1 = ccRwCountVar c1 varH src tok ast ex (depth + 1)
+            let s2 = ccRwCountVar c2 varH src tok ast ex (depth + 1)
+            let mutable t1 = 0
+            if s1 > 0 && s1 <= 4000 then t1 <- s1 elif s1 > 4000 then t1 <- 4000
+            let mutable t2 = 0
+            if s2 > 0 && s2 <= 4000 then t2 <- s2 elif s2 > 4000 then t2 <- 4000
+            let sum = t1 + t2
+            if sum > 10000 then 10000 else sum
+        elif k = (int NodeKind.Unary) || k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) then
+            let ch = if k = (int NodeKind.Unary) then ast.F2.[o].Idx else ast.F1.[o].Idx
+            let s1 = ccRwCountVar ch varH src tok ast ex (depth + 1)
+            let mutable t1 = 0
+            if s1 > 0 && s1 <= 10000 then t1 <- s1 elif s1 > 10000 then t1 <- 10000
+            t1
+        elif k = (int NodeKind.Call) then
+            let aStart = ast.F2.[o].Idx
+            let lim = ccClampCnt ast.F3.[o].Idx 8
+            let mutable acc = 0
+            let mutable i = 0
+            while i < lim do
+                invariant (0 <= i && i <= lim && 0 <= acc && acc <= 10000)
+                decreases (lim - i)
+                let add = ccClampCnt (ccRwCountVar ex.[aStart + i] varH src tok ast ex (depth + 1)) 1000
+                let nextAcc = acc + add
+                if nextAcc <= 10000 then acc <- nextAcc else acc <- 10000
+                i <- i + 1
+            acc
+        else 0
+
 /// Index an unconditional, 100%-proved equality `lhsN = rhsN` into `ccPool`'s SoA `modRwTable` (cap `EG_RW_CAP = 32`).
+/// Uses KBO orientation when strictly simplifying, while preserving associative/commutative non-KBO rules under round/node caps!
 let ccTryIndexRwRule (ccPool: CcPoolStore) (lhsN: int) (rhsN: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && pCnt >= 0)
     if lhsN >= 0 && rhsN >= 0 && pCnt <= 4 then
@@ -3406,26 +3512,35 @@ let ccTryIndexRwRule (ccPool: CcPoolStore) (lhsN: int) (rhsN: int) (pStart: int)
             else pHashes.[pi] <- ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
             pi <- pi + 1
         if pOk then
-            let hd : int array = Array.zeroCreate 7
-            let mutable rLhs = lhsN
-            let mutable rRhs = rhsN
-            let mutable hasHd = egExtractPatHead rLhs src tok ast ex hd
-            if not hasHd then
-                rLhs <- rhsN
-                rRhs <- lhsN
-                hasHd <- egExtractPatHead rLhs src tok ast ex hd
-            if hasHd then
-                // Soundness & completeness gate: every formal parameter occurring in `rRhs` must occur in `rLhs`!
-                let mutable allCovered = true
+            let hdL : int array = Array.zeroCreate 7
+            let hdR : int array = Array.zeroCreate 7
+            let hasL = egExtractPatHead lhsN src tok ast ex hdL
+            let hasR = egExtractPatHead rhsN src tok ast ex hdR
+            if hasL || hasR then
+                let sizeL = ccRwTermSize lhsN ast ex 0
+                let sizeR = ccRwTermSize rhsN ast ex 0
+                let mutable covLR = hasL
+                let mutable covRL = hasR
+                let mutable kboLR = hasL && sizeL > sizeR
+                let mutable kboRL = hasR && sizeR > sizeL
                 let mutable ci = 0
-                while ci < pCnt && allCovered do
+                while ci < pCnt do
                     invariant (0 <= ci && ci <= pCnt)
                     decreases (pCnt - ci)
                     let ph = pHashes.[ci]
-                    if ccRwExprMentionsVar rRhs ph src tok ast ex 0 && not (ccRwExprMentionsVar rLhs ph src tok ast ex 0) then
-                        allCovered <- false
+                    let cL = ccRwCountVar lhsN ph src tok ast ex 0
+                    let cR = ccRwCountVar rhsN ph src tok ast ex 0
+                    if cR > 0 && cL = 0 then covLR <- false
+                    if cL > 0 && cR = 0 then covRL <- false
+                    if cR > cL then kboLR <- false
+                    if cL > cR then kboRL <- false
                     ci <- ci + 1
-                if allCovered then
+                let useRL = (not kboLR && kboRL && covRL) || (not covLR && covRL)
+                let canIndex = if useRL then covRL else covLR
+                if canIndex then
+                    let rLhs = if useRL then rhsN else lhsN
+                    let rRhs = if useRL then lhsN else rhsN
+                    let hd = if useRL then hdR else hdL
                     // Compact active parameters occurring in `rLhs` so `egApplySimpRulesBounded` requires all of them bound
                     let actH : int array = Array.zeroCreate 4
                     let mutable actCnt = 0

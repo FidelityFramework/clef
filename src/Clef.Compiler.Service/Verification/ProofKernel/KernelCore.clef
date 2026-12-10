@@ -251,6 +251,10 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                         si <- si + 1
                     if hit >= 0 then idxN <- subArgNode.[hit]
             if arrH = 0 || idxN < 0 then 0
+            elif (int ast.Kind.[idxN]) = (int NodeKind.Var) && toVarKind ast.F4.[idxN].Idx <> VarKind.ConstLit then
+                let it = ast.F1.[idxN].Idx
+                let idxH = pkHashSlice src (tokStart tok it) (tokLen tok it)
+                pkHashIdxSym arrH idxH
             else
                 let cOut : int array = Array.zeroCreate 1
                 if pkTryConstIndex idxN src tok ast subParamH subArgNode subCnt cOut 0 then
