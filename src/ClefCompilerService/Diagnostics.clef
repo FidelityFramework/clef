@@ -858,34 +858,6 @@ let diagFormatRichHint (src: int array) (sym: SymStore) (st: int array) (off: in
 // 4. Shared Buffer & CLI / JSON Renderers
 // -------------------------------------------------------------------------
 
-let diagBufEmitJsonEsc (buf: int array) (pos: int array) (src: int array) (sOff: int) (sLen: int) : unit =
-    let mutable i = 0
-    while i < sLen && pos.[0] < buf.Length - 8 do
-        let b = src.[sOff + i]
-        match char b with
-        | '"' ->
-            bufEmitOctet buf pos (int '\\')
-            bufEmitOctet buf pos (int '"')
-        | '\\' ->
-            bufEmitOctet buf pos (int '\\')
-            bufEmitOctet buf pos (int '\\')
-        | '\n' ->
-            bufEmitOctet buf pos (int '\\')
-            bufEmitOctet buf pos (int 'n')
-        | '\r' ->
-            bufEmitOctet buf pos (int '\\')
-            bufEmitOctet buf pos (int 'r')
-        | '\t' ->
-            bufEmitOctet buf pos (int '\\')
-            bufEmitOctet buf pos (int 't')
-        | _ ->
-            if b >= int ' ' && b < 127 then bufEmitOctet buf pos b
-        i <- i + 1
-
-let diagBufEmitJsonStr (buf: int array) (pos: int array) (s: string) : unit =
-    let sb = String.toBytes s
-    diagBufEmitJsonEsc buf pos sb 0 sb.Length
-
 let diagBufEmitSpaces (buf: int array) (pos: int array) (n: int) : unit =
     let mutable i = 0
     while i < n && pos.[0] < buf.Length - 2 do
@@ -1141,13 +1113,13 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
         let (ls, le) = diagLineBounds src fStart fEnd off
         if i > 0 then bufEmitOctet outBuf pos 44
         bufEmitStr outBuf pos "{\"code\":\""
-        diagBufEmitJsonStr outBuf pos (diagCodeStr cid aux)
+        bufEmitJsonEscStr outBuf pos (diagCodeStr cid aux)
         bufEmitStr outBuf pos "\",\"category\":\""
-        diagBufEmitJsonStr outBuf pos (diagCategoryStr cid aux)
+        bufEmitJsonEscStr outBuf pos (diagCategoryStr cid aux)
         bufEmitStr outBuf pos "\",\"severity\":\""
         bufEmitStr outBuf pos (if diagIsWarning cid then "warning" else "error")
         bufEmitStr outBuf pos "\",\"file\":\""
-        diagBufEmitJsonStr outBuf pos fPath
+        bufEmitJsonEscStr outBuf pos fPath
         bufEmitStr outBuf pos "\",\"line\":"
         bufEmitInt outBuf pos (ln0 + 1)
         bufEmitStr outBuf pos ",\"col\":"
@@ -1155,12 +1127,12 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
         bufEmitStr outBuf pos ",\"length\":"
         bufEmitInt outBuf pos len
         bufEmitStr outBuf pos ",\"message\":\""
-        diagBufEmitJsonStr outBuf pos (diagFormatRichMessageEx src sym off len cid aux)
+        bufEmitJsonEscStr outBuf pos (diagFormatRichMessageEx src sym off len cid aux)
         bufEmitStr outBuf pos "\",\"hint\":\""
-        diagBufEmitJsonStr outBuf pos (diagFormatRichHint src sym st off len cid aux)
+        bufEmitJsonEscStr outBuf pos (diagFormatRichHint src sym st off len cid aux)
         bufEmitStr outBuf pos "\",\"snippet\":\""
         if le > ls && le - ls < 512 then
-            diagBufEmitJsonEsc outBuf pos src ls (le - ls)
+            bufEmitJsonEscSlice outBuf pos src ls (le - ls)
         bufEmitStr outBuf pos "\"}"
         i <- i + 1
     bufEmitStr outBuf pos "]}\n"
@@ -1170,8 +1142,8 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
 let diagRenderIoErrorJson (inPath: string) (msg: string) (outBuf: int array) : int =
     let pos : int array = Array.zeroCreate 1
     bufEmitStr outBuf pos "{\"schemaVersion\":1,\"ok\":false,\"summary\":{\"errors\":1,\"functions\":{\"total\":0,\"gradeZero\":0,\"jsExtern\":0,\"cExtern\":0},\"obligations\":{\"total\":0,\"discharged\":0,\"violated\":0,\"pending\":0},\"contracts\":{\"total\":0,\"proved\":0,\"t2Proved\":0,\"t3Kernel\":0,\"t4Product\":0,\"refuted\":0,\"unsettled\":0}},\"diagnostics\":[{\"code\":\"CCS0001\",\"category\":\"IoError\",\"severity\":\"error\",\"file\":\""
-    diagBufEmitJsonStr outBuf pos inPath
+    bufEmitJsonEscStr outBuf pos inPath
     bufEmitStr outBuf pos "\",\"line\":1,\"col\":1,\"length\":1,\"message\":\""
-    diagBufEmitJsonStr outBuf pos msg
+    bufEmitJsonEscStr outBuf pos msg
     bufEmitStr outBuf pos "\",\"hint\":\"Check that the file or .fidproj path exists and is readable\",\"snippet\":\"\"}]}\n"
     pos.[0]

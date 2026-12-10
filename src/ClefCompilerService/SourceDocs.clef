@@ -108,7 +108,7 @@ let docEmitTokStr (dst: int array) (pos: int array) (src: int array) (tok: Token
         let s = tokStart tok t
         let l = tokLen tok t
         let (us, ul) = if l >= 2 then (s + 1, l - 2) else (s, l)
-        if jsonEsc then dossierEmitJsonEscSlice dst pos src us ul
+        if jsonEsc then bufEmitJsonEscSlice dst pos src us ul
         else fdEmitSlice dst pos src us ul
 
 /// Lookup `SYM_DOC_ATTR_BASE` row index for `(itemKind, itemId)`, or `-1` if none.
@@ -737,7 +737,7 @@ let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId:
                 let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
                 if dLen > 0 then
                     fdEmitStr resp rpos "\\n\\n---\\n\\n"
-                    dossierEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
+                    bufEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
             else
                 // Fallback for `///{ ... }///` block doc comments: check if line ends with `}///`
                 let mutable te = docEnd
@@ -771,7 +771,7 @@ let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId:
                         let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
                         if dLen > 0 then
                             fdEmitStr resp rpos "\\n\\n---\\n\\n"
-                            dossierEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
+                            bufEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
 
 /// Emit `clef.doc.v1` JSON document (`source-documentation.md §8`) and write lint count into `lintOut.[0]`.
 let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (showPending: bool) (lintOut: int array) (outBuf: int array) : int =
@@ -807,11 +807,11 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
         ei0 <- ei0 + 1
 
     fdEmitStr outBuf pos "{\"schema\":\"clef.doc.v1\",\"package\":{\"name\":\""
-    dossierEmitJsonEscStr outBuf pos pkgName
+    bufEmitJsonEscStr outBuf pos pkgName
     fdEmitStr outBuf pos "\",\"version\":\""
-    dossierEmitJsonEscStr outBuf pos pkgVer
+    bufEmitJsonEscStr outBuf pos pkgVer
     fdEmitStr outBuf pos "\"},\"modules\":[{\"address\":\"module:"
-    dossierEmitJsonEscStr outBuf pos pkgName
+    bufEmitJsonEscStr outBuf pos pkgName
     fdEmitStr outBuf pos "\",\"laws\":["
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let mutable lawEm = 0
@@ -822,7 +822,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
         if (_sFn.Flags.[lfo] &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda) ||| (int FnFlag.LocalErased))) = 0 && ldn >= 0 && (int ast.Kind.[ldn]) = (int NodeKind.DeclProve) then
             if lawEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"name\":\""
-            dossierEmitJsonEscSlice outBuf pos src _sFn.NameOff.[lfo] _sFn.NameLen.[lfo]
+            bufEmitJsonEscSlice outBuf pos src _sFn.NameOff.[lfo] _sFn.NameLen.[lfo]
             fdEmitStr outBuf pos "\",\"verdict\":\"proved\"}"
             lawEm <- lawEm + 1
         lfi <- lfi + 1
@@ -836,7 +836,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             let mo = bmi
             if ceBEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"module\":\""
-            dossierEmitJsonEscSlice outBuf pos src _sMod.NameOff.[mo] _sMod.NameLen.[mo]
+            bufEmitJsonEscSlice outBuf pos src _sMod.NameOff.[mo] _sMod.NameLen.[mo]
             fdEmitStr outBuf pos "\",\"flatYield\":"
             fdEmitStr outBuf pos (if (mFl &&& (int ModFlag.CeFlatYield)) <> 0 then "true" else "false")
             fdEmitStr outBuf pos ",\"async\":"
@@ -856,7 +856,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                     fdEmitStr outBuf pos "{\"opKind\":"
                     fdEmitInt outBuf pos (_sCeOp.OpKind.[oo] &&& 255)
                     fdEmitStr outBuf pos ",\"fn\":\""
-                    dossierEmitJsonEscSlice outBuf pos src _sFn.NameOff.[opFo] _sFn.NameLen.[opFo]
+                    bufEmitJsonEscSlice outBuf pos src _sFn.NameOff.[opFo] _sFn.NameLen.[opFo]
                     fdEmitStr outBuf pos "\""
                     if _sCeOp.CustomNameTok.[oo] >= 0 then
                         fdEmitStr outBuf pos ",\"customOp\":\""
@@ -893,11 +893,11 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                 else "stable"
             if itemEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"address\":\"module:"
-            dossierEmitJsonEscStr outBuf pos pkgName
+            bufEmitJsonEscStr outBuf pos pkgName
             fdEmitStr outBuf pos "/binding:"
-            dossierEmitJsonEscSlice outBuf pos src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            bufEmitJsonEscSlice outBuf pos src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
             fdEmitStr outBuf pos "\",\"name\":\""
-            dossierEmitJsonEscSlice outBuf pos src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            bufEmitJsonEscSlice outBuf pos src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
             fdEmitStr outBuf pos "\",\"kind\":\"fn\",\"visibility\":\""
             fdEmitStr outBuf pos visStr
             fdEmitStr outBuf pos "\",\"docGroup\":"
@@ -924,7 +924,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             spos.[0] <- 0
             docEmitFnSignature sigBuf spos fi src tok ast ex sym
             fdEmitStr outBuf pos ",\"signature\":\""
-            dossierEmitJsonEscSlice outBuf pos sigBuf 0 spos.[0]
+            bufEmitJsonEscSlice outBuf pos sigBuf 0 spos.[0]
             // Join parse-only `FileDocs` entry
             let docHit = docFindEntryForDecl src _sFn.NameOff.[fo] entries eCnt
             fdEmitStr outBuf pos "\",\"docs\":{"
@@ -933,9 +933,9 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                 let dLen = entries.TextLen.[docHit].Pos
                 let (sumOff, sumLen) = docSummarySlice textBuf dOff dLen
                 fdEmitStr outBuf pos "\"summary\":\""
-                dossierEmitJsonEscSlice outBuf pos textBuf sumOff sumLen
+                bufEmitJsonEscSlice outBuf pos textBuf sumOff sumLen
                 fdEmitStr outBuf pos "\",\"bodyMarkdown\":\""
-                dossierEmitJsonEscSlice outBuf pos textBuf dOff dLen
+                bufEmitJsonEscSlice outBuf pos textBuf dOff dLen
                 fdEmitStr outBuf pos "\",\"params\":["
                 // Parse `@param <name>:` and unknown `@<tag>:` lines + validate param names (`DOC0004`)
                 let pStart = _sFn.ParamStart.[fo]
@@ -981,28 +981,28 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                                 if not pMatch then
                                     if diagCnt > 0 then fdEmitByte diagBuf dpos 44
                                     fdEmitStr diagBuf dpos "{\"code\":\"DOC0004\",\"name\":\"UnknownDocParam\",\"param\":\""
-                                    dossierEmitJsonEscSlice diagBuf dpos textBuf tgtS tgtL
+                                    bufEmitJsonEscSlice diagBuf dpos textBuf tgtS tgtL
                                     fdEmitStr diagBuf dpos "\"}"
                                     diagCnt <- diagCnt + 1
                                 if parEm > 0 then fdEmitByte outBuf pos 44
                                 fdEmitStr outBuf pos "{\"name\":\""
-                                dossierEmitJsonEscSlice outBuf pos textBuf tgtS tgtL
+                                bufEmitJsonEscSlice outBuf pos textBuf tgtS tgtL
                                 fdEmitStr outBuf pos "\",\"markdown\":\""
-                                dossierEmitJsonEscSlice outBuf pos textBuf bodyS bodyL
+                                bufEmitJsonEscSlice outBuf pos textBuf bodyS bodyL
                                 fdEmitStr outBuf pos "\"}"
                                 parEm <- parEm + 1
                             else
                                 if extEm > 0 then fdEmitByte extBuf epos 44
                                 fdEmitStr extBuf epos "{\"tag\":\""
-                                dossierEmitJsonEscSlice extBuf epos textBuf tagS tagL
+                                bufEmitJsonEscSlice extBuf epos textBuf tagS tagL
                                 fdEmitStr extBuf epos "\",\"target\":"
                                 if tgtL > 0 then
                                     fdEmitByte extBuf epos 34
-                                    dossierEmitJsonEscSlice extBuf epos textBuf tgtS tgtL
+                                    bufEmitJsonEscSlice extBuf epos textBuf tgtS tgtL
                                     fdEmitByte extBuf epos 34
                                 else fdEmitStr extBuf epos "null"
                                 fdEmitStr extBuf epos ",\"markdown\":\""
-                                dossierEmitJsonEscSlice extBuf epos textBuf bodyS bodyL
+                                bufEmitJsonEscSlice extBuf epos textBuf bodyS bodyL
                                 fdEmitStr extBuf epos "\"}"
                                 extEm <- extEm + 1
                     lp <- if le < dLim then le + 1 else dLim
@@ -1023,18 +1023,18 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                             if rCode = 0 then
                                 if diagCnt > 0 then fdEmitByte diagBuf dpos 44
                                 fdEmitStr diagBuf dpos "{\"code\":\"DOC0010\",\"name\":\"UnresolvedDocLink\",\"target\":\""
-                                dossierEmitJsonEscSlice diagBuf dpos textBuf ls (le - ls)
+                                bufEmitJsonEscSlice diagBuf dpos textBuf ls (le - ls)
                                 fdEmitStr diagBuf dpos "\"}"
                                 diagCnt <- diagCnt + 1
                             elif rCode < 0 then
                                 if diagCnt > 0 then fdEmitByte diagBuf dpos 44
                                 fdEmitStr diagBuf dpos "{\"code\":\"DOC0012\",\"name\":\"PrivateDocLink\",\"target\":\""
-                                dossierEmitJsonEscSlice diagBuf dpos textBuf ls (le - ls)
+                                bufEmitJsonEscSlice diagBuf dpos textBuf ls (le - ls)
                                 fdEmitStr diagBuf dpos "\"}"
                                 diagCnt <- diagCnt + 1
                             if lkEm > 0 then fdEmitByte outBuf pos 44
                             fdEmitStr outBuf pos "{\"target\":\""
-                            dossierEmitJsonEscSlice outBuf pos textBuf ls (le - ls)
+                            bufEmitJsonEscSlice outBuf pos textBuf ls (le - ls)
                             fdEmitStr outBuf pos "\",\"resolved\":"
                             fdEmitStr outBuf pos (if rCode = 1 then "true" else "false")
                             fdEmitByte outBuf pos 125

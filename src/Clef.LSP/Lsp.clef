@@ -81,23 +81,6 @@ let lspSendMessage (body: int array) (bodyLen: int) : unit =
     writeStdoutBytes hBytes hBytes.Length
     writeStdoutBytes body bodyLen
 
-let jsonEmitEscaped (out: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
-    let mutable i = 0
-    while i < len do
-        let c = src.[off + i]
-        match char c with
-        | '"' -> bufEmitStr out pos "\\\""
-        | '\\' -> bufEmitStr out pos "\\\\"
-        | '\n' -> bufEmitStr out pos "\\n"
-        | '\r' -> bufEmitStr out pos "\\r"
-        | '\t' -> bufEmitStr out pos "\\t"
-        | _ -> bufEmitOctet out pos c
-        i <- i + 1
-
-let jsonEmitStrLit (out: int array) (pos: int array) (s: string) : unit =
-    let sb = String.toBytes s
-    jsonEmitEscaped out pos sb 0 sb.Length
-
 let jsonFindValPosFrom (buf: int array) (startPos: int) (endPos: int) (key: string) : int =
     let kl = key.Length
     let mutable i = startPos
@@ -520,11 +503,11 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
         let dCnt = wsProjs.DepCnt.[po].Idx
         if pi > 0 then bufEmitStr resp rpos ","
         bufEmitStr resp rpos "{\"name\":\""
-        jsonEmitStrLit resp rpos wsProjNames.[pi]
+        bufEmitJsonEscStr resp rpos wsProjNames.[pi]
         bufEmitStr resp rpos "\",\"fidprojPath\":\""
-        jsonEmitStrLit resp rpos (if lspIsWindows () then lspToWinPath wsProjPaths.[pi] else wsProjPaths.[pi])
+        bufEmitJsonEscStr resp rpos (if lspIsWindows () then lspToWinPath wsProjPaths.[pi] else wsProjPaths.[pi])
         bufEmitStr resp rpos "\",\"dir\":\""
-        jsonEmitStrLit resp rpos (if lspIsWindows () then lspToWinPath wsProjDirs.[pi] else wsProjDirs.[pi])
+        bufEmitJsonEscStr resp rpos (if lspIsWindows () then lspToWinPath wsProjDirs.[pi] else wsProjDirs.[pi])
         bufEmitStr resp rpos "\",\"files\":["
         let mutable fi = 0
         while fi < fCnt && rpos.[0] < 248000 do
@@ -532,11 +515,11 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
             let fo = idx
             if fi > 0 then bufEmitStr resp rpos ","
             bufEmitStr resp rpos "{\"uri\":\""
-            jsonEmitStrLit resp rpos wsFileUris.[idx]
+            bufEmitJsonEscStr resp rpos wsFileUris.[idx]
             bufEmitStr resp rpos "\",\"path\":\""
-            jsonEmitStrLit resp rpos (if lspIsWindows () then lspToWinPath wsFilePaths.[idx] else wsFilePaths.[idx])
+            bufEmitJsonEscStr resp rpos (if lspIsWindows () then lspToWinPath wsFilePaths.[idx] else wsFilePaths.[idx])
             bufEmitStr resp rpos "\",\"name\":\""
-            jsonEmitStrLit resp rpos wsFileNames.[idx]
+            bufEmitJsonEscStr resp rpos wsFileNames.[idx]
             bufEmitStr resp rpos "\",\"errorCount\":"
             bufEmitInt resp rpos wsFiles.ErrCnt.[fo].Idx
             bufEmitStr resp rpos ",\"warningCount\":"
@@ -558,7 +541,7 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
         while di < dCnt do
             if di > 0 then bufEmitStr resp rpos ","
             bufEmitStr resp rpos "\""
-            jsonEmitStrLit resp rpos wsDepNames.[dStart + di]
+            bufEmitJsonEscStr resp rpos wsDepNames.[dStart + di]
             bufEmitStr resp rpos "\""
             di <- di + 1
         bufEmitStr resp rpos "]}"
@@ -860,6 +843,7 @@ let lspDiagMsgStr (diagId: int) : string =
     diagMessageStr diagId 0
 
 let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fileStart: int) (off: int) (len: int) (severity: int) (codeStr: string) (msgStr: string) (hintStr: string) (emitted: int array) : unit =
+    require (rpos.Length >= 1)
     if rpos.[0] < resp.Length - 512 then
         let ln = lspLineInFile workBuf fileStart off
         let col = lspColInFile workBuf fileStart off
@@ -876,12 +860,12 @@ let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fil
         bufEmitStr resp rpos "}},\"severity\":"
         bufEmitInt resp rpos severity
         bufEmitStr resp rpos ",\"code\":\""
-        jsonEmitStrLit resp rpos codeStr
+        bufEmitJsonEscStr resp rpos codeStr
         bufEmitStr resp rpos "\",\"source\":\"clef-lsp\",\"message\":\""
-        jsonEmitStrLit resp rpos msgStr
+        bufEmitJsonEscStr resp rpos msgStr
         if hintStr.Length > 0 then
             bufEmitStr resp rpos " — hint: "
-            jsonEmitStrLit resp rpos hintStr
+            bufEmitJsonEscStr resp rpos hintStr
         bufEmitStr resp rpos "\"}"
         emitted.[0] <- emitted.[0] + 1
 
@@ -892,7 +876,7 @@ let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) 
     let diags = diagTableSoaCreate 256
     let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
-    jsonEmitStrLit resp rpos targetUri
+    bufEmitJsonEscStr resp rpos targetUri
     bufEmitStr resp rpos "\",\"diagnostics\":["
     let dLim = if dCnt < diags.Off.Length then dCnt else diags.Off.Length
     let mutable di = 0
@@ -991,7 +975,7 @@ let lspPublishAfterAnalyze
         let resp : int array = Array.zeroCreate 4096
         let rpos : int array = Array.zeroCreate 1
         bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
-        jsonEmitStrLit resp rpos uri
+        bufEmitJsonEscStr resp rpos uri
         bufEmitStr resp rpos "\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"code\":\""
         let dk = toLastDiagKind st.[(stSlotIdx StateSlot.LastDiagKind)]
         let codeStr =
@@ -1014,7 +998,7 @@ let lspPublishAfterAnalyze
     let wsResp : int array = Array.zeroCreate 2048
     let wsPos : int array = Array.zeroCreate 1
     bufEmitStr wsResp wsPos "{\"jsonrpc\":\"2.0\",\"method\":\"clef/workspaceUpdated\",\"params\":{\"uri\":\""
-    jsonEmitStrLit wsResp wsPos uri
+    bufEmitJsonEscStr wsResp wsPos uri
     bufEmitStr wsResp wsPos "\",\"revision\":"
     bufEmitInt wsResp wsPos activeMeta.[4]
     bufEmitStr wsResp wsPos ",\"obligations\":"
@@ -1074,6 +1058,8 @@ let lspDeclSymKind (ast: AstSoA) (dn: int) : int =
         | _ -> 12
 
 let rec lspEmitDocSymbolsRec (resp: int array) (rpos: int array) (workBuf: int array) (activeStart: int) (activeEnd: int) (parentEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (listStart: int) (listCnt: int) (depth: int) : unit =
+    require (rpos.Length >= 1 && depth >= 0 && depth <= 4)
+    decreases (4 - depth)
     let mutable emitted = 0
     let mutable i = 0
     while i < listCnt && listStart + i < ex.Length && rpos.[0] < 60000 do
@@ -1110,7 +1096,7 @@ let rec lspEmitDocSymbolsRec (resp: int array) (rpos: int array) (workBuf: int a
                 let endCol = if endLn = startLn && rawEndCol < selCol + selLen then selCol + selLen else rawEndCol
                 if emitted > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"name\":\""
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos "\",\"kind\":"
                 bufEmitInt resp rpos symKind
                 bufEmitStr resp rpos ",\"range\":{\"start\":{\"line\":"
@@ -1169,6 +1155,7 @@ let lspIsBuiltinMod (buf: int array) (off: int) (len: int) : bool =
     || bytesEqLit buf off len "NativeDefault"
 
 let lspEmitBuiltinSigDoc (buf: int array) (pos: int array) (src: int array) (mOff: int) (mLen: int) (nOff: int) (nLen: int) : bool =
+    require (pos.Length >= 1)
     let mutable sigStr = ""
     let mutable docStr = ""
     if bytesEqLit src mOff mLen "Console" then
@@ -1381,19 +1368,20 @@ let lspEmitBuiltinSigDoc (buf: int array) (pos: int array) (src: int array) (mOf
             docStr <- "Returns the host JS millisecond clock."
     if sigStr.Length > 0 then
         bufEmitStr buf pos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
-        jsonEmitStrLit buf pos sigStr
+        bufEmitJsonEscStr buf pos sigStr
         bufEmitStr buf pos "\\n```"
         if docStr.Length > 0 then
             bufEmitStr buf pos "\\n\\n"
-            jsonEmitStrLit buf pos docStr
+            bufEmitJsonEscStr buf pos docStr
         true
     else false
 
 let lspEmitTypeAstPreview (buf: int array) (pos: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (tyN: int) : bool =
+    require (pos.Length >= 1)
     if tyN >= 0 && tyN < ast.Kind.Length && (int ast.Kind.[tyN]) = (int NodeKind.TyNamed) then
         let t = ast.F1.[tyN].Idx
         if t >= 0 then
-            jsonEmitEscaped buf pos src (tokStart tok t) (tokLen tok t)
+            bufEmitJsonEscSlice buf pos src (tokStart tok t) (tokLen tok t)
             true
         else false
     else false
@@ -1665,6 +1653,7 @@ let lspFindLetTupElemTy (ast: AstSoA) (ex: int array) (sym: SymStore) (astLim: i
 
 /// RFC 0007 §4.5: O(1) design-time settled layout projection for Hover (reads settled `RecLayoutBase`/`RecBitFldBase`/`ZiValBase`, zero AST re-walk).
 let lspEmitRecLayoutHover (ri: int) (workBuf: int array) (sym: SymStore) (resp: int array) (rpos: int array) : unit =
+    require (rpos.Length >= 1)
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sRecBitFld = sym.Ext.RecBitFld
@@ -1704,7 +1693,7 @@ let lspEmitRecLayoutHover (ri: int) (workBuf: int array) (sym: SymStore) (resp: 
                     let bias = _sRecBitFld.Bias.[bfo]
                     let flg = _sRecBitFld.Flags.[bfo]
                     bufEmitStr resp rpos "\\n  "
-                    jsonEmitEscaped resp rpos workBuf _sRecFld.NameOff.[ffo] _sRecFld.NameLen.[ffo]
+                    bufEmitJsonEscSlice resp rpos workBuf _sRecFld.NameOff.[ffo] _sRecFld.NameLen.[ffo]
                     bufEmitStr resp rpos " : "
                     if bw <= 0 then
                         bufEmitStr resp rpos "0b singleton = "
@@ -1866,24 +1855,24 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                     lspEmitHoverRange resp rpos workBuf activeStart ns nl
                 else
                     bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval "
-                    jsonEmitEscaped resp rpos workBuf (tokStart tok modTok) (tokLen tok modTok)
+                    bufEmitJsonEscSlice resp rpos workBuf (tokStart tok modTok) (tokLen tok modTok)
                     bufEmitStr resp rpos "."
-                    jsonEmitEscaped resp rpos workBuf ns nl
+                    bufEmitJsonEscSlice resp rpos workBuf ns nl
                     if callTy <> (int PrimType.Unknown) then
                         formatTypeToBuf callTy workBuf sym tbuf tpos
                         bufEmitStr resp rpos " -> "
-                        jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                        bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                     bufEmitStr resp rpos " // Clef builtin\\n```"
                     lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
                     bufEmitStr resp rpos "\"}"
                     lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif qualEnumCaseIdx >= 0 && qualEnumId >= 0 then
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nenum "
-                jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[qualEnumId] _sEnum.NameLen.[qualEnumId]
+                bufEmitJsonEscSlice resp rpos workBuf _sEnum.NameOff.[qualEnumId] _sEnum.NameLen.[qualEnumId]
                 bufEmitStr resp rpos "."
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " : "
-                jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[qualEnumId] _sEnum.NameLen.[qualEnumId]
+                bufEmitJsonEscSlice resp rpos workBuf _sEnum.NameOff.[qualEnumId] _sEnum.NameLen.[qualEnumId]
                 bufEmitStr resp rpos " = "
                 bufEmitInt resp rpos _sEnumCase.ConstVal.[qualEnumCaseIdx]
                 bufEmitStr resp rpos "\\n```"
@@ -1893,9 +1882,9 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
             elif tupElemTy <> (int PrimType.Unknown) then
                 formatTypeToBuf tupElemTy workBuf sym tbuf tpos
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " : "
-                jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                 bufEmitStr resp rpos "\\n```"
                 let gTup = if tupAidRef.[0] >= 0 then tupAidRef.[0] + 1 else hitPhgG
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gTup
@@ -1910,9 +1899,9 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 elif hitKind = (int NodeKind.RequireLet) then bufEmitStr resp rpos "require let "
                 elif (hitKind = (int NodeKind.Let) && ast.F2.[hitAid].Idx <> 0) || hitKind = (int NodeKind.AssignVar) then bufEmitStr resp rpos "val mutable "
                 else bufEmitStr resp rpos "val "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " : "
-                jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                 bufEmitStr resp rpos "\\n```"
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 bufEmitStr resp rpos "\"}"
@@ -1942,7 +1931,7 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                     else "val "
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
                 bufEmitStr resp rpos kw
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 if isGenDisp && _sFn.Aux.[fo] >= 0 then
                     let tpStart = _sFn.Aux.[fo] >>> 8
                     let tpCnt = _sFn.Aux.[fo] &&& 255
@@ -1952,7 +1941,7 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                         let mutable tpi = 0
                         while tpi < tpCnt && tpStart + tpi < SYM_TPARAM_CAP do
                             if tpi > 0 then bufEmitStr resp rpos ", "
-                            jsonEmitEscaped resp rpos workBuf _sTp.Off.[tpStart + tpi] _sTp.Len.[tpStart + tpi]
+                            bufEmitJsonEscSlice resp rpos workBuf _sTp.Off.[tpStart + tpi] _sTp.Len.[tpStart + tpi]
                             tpi <- tpi + 1
                         bufEmitStr resp rpos ">"
                 let mutable pi = 0
@@ -1963,13 +1952,13 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                     tpos.[0] <- 0
                     if pnt >= 0 then
                         bufEmitStr resp rpos " ("
-                        jsonEmitEscaped resp rpos workBuf (tokStart tok pnt) (tokLen tok pnt)
+                        bufEmitJsonEscSlice resp rpos workBuf (tokStart tok pnt) (tokLen tok pnt)
                         bufEmitStr resp rpos ": "
                         if pty = (int PrimType.Unknown) && lspEmitTypeAstPreview resp rpos workBuf tok ast ast.F2.[pn].Idx then
                             ()
                         else
                             formatTypeToBuf pty workBuf sym tbuf tpos
-                            jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                            bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                         bufEmitStr resp rpos ")"
                     else
                         bufEmitStr resp rpos " : "
@@ -1977,7 +1966,7 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                             ()
                         else
                             formatTypeToBuf pty workBuf sym tbuf tpos
-                            jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                            bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                     pi <- pi + 1
                 tpos.[0] <- 0
                 bufEmitStr resp rpos " : "
@@ -1985,7 +1974,7 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                     ()
                 else
                     formatTypeToBuf retTy workBuf sym tbuf tpos
-                    jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                    bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                 bufEmitStr resp rpos "\\n```"
                 if (fnFlags &&& (int FnFlag.GradeZero)) <> 0 then
                     bufEmitStr resp rpos "\\n\\n**Boundary:** `[<GradeZero>]` (pure Clef interior; zero JS host reachability)"
@@ -2007,9 +1996,9 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 let cTy = _sConst.Ty.[co]
                 formatTypeToBuf cTy workBuf sym tbuf tpos
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval [<Literal>] "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " : "
-                jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                 bufEmitStr resp rpos " = "
                 bufEmitInt resp rpos cVal
                 bufEmitStr resp rpos "\\n```"
@@ -2022,17 +2011,17 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 let fStart = _sRec.FldStart.[ro]
                 let fCnt = _sRec.FldCnt.[ro]
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ntype "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " = { "
                 let mutable fIdx = 0
                 while fIdx < fCnt && fIdx < 12 do
                     let ffo = fStart + fIdx
                     if fIdx > 0 then bufEmitStr resp rpos "; "
-                    jsonEmitEscaped resp rpos workBuf _sRecFld.NameOff.[ffo] _sRecFld.NameLen.[ffo]
+                    bufEmitJsonEscSlice resp rpos workBuf _sRecFld.NameOff.[ffo] _sRecFld.NameLen.[ffo]
                     bufEmitStr resp rpos ": "
                     tpos.[0] <- 0
                     formatTypeToBuf _sRecFld.Ty.[ffo] workBuf sym tbuf tpos
-                    jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                    bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                     fIdx <- fIdx + 1
                 bufEmitStr resp rpos " }\\n```"
                 lspEmitRecLayoutHover ri workBuf sym resp rpos
@@ -2045,13 +2034,13 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 let cStart = _sDu.CaseStart.[doo]
                 let cCnt = _sDu.CaseCnt.[doo]
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ntype "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " ="
                 let mutable cIdx = 0
                 while cIdx < cCnt && cIdx < 12 do
                     let cco = cStart + cIdx
                     bufEmitStr resp rpos " | "
-                    jsonEmitEscaped resp rpos workBuf _sDuCase.NameOff.[cco] _sDuCase.NameLen.[cco]
+                    bufEmitJsonEscSlice resp rpos workBuf _sDuCase.NameOff.[cco] _sDuCase.NameLen.[cco]
                     cIdx <- cIdx + 1
                 bufEmitStr resp rpos "\\n```"
                 if di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.TagOnly)) <> 0 then
@@ -2073,13 +2062,13 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 let eb = enumMetaExactBits meta
                 let isU = enumMetaIsUnsigned meta
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ntype "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " ="
                 let mutable cIdx = 0
                 while cIdx < cCnt && cIdx < 12 do
                     let cco = cStart + cIdx
                     bufEmitStr resp rpos " | "
-                    jsonEmitEscaped resp rpos workBuf _sEnumCase.NameOff.[cco] _sEnumCase.NameLen.[cco]
+                    bufEmitJsonEscSlice resp rpos workBuf _sEnumCase.NameOff.[cco] _sEnumCase.NameLen.[cco]
                     bufEmitStr resp rpos " = "
                     bufEmitInt resp rpos _sEnumCase.ConstVal.[cco]
                     cIdx <- cIdx + 1
@@ -2102,9 +2091,9 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 let duIdx = _sDuCase.DuId.[cco]
                 let doo = duIdx
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ncase "
-                jsonEmitEscaped resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
+                bufEmitJsonEscSlice resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
                 bufEmitStr resp rpos "."
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 let pCntD = _sDuCase.PayCnt.[cco]
                 if pCntD > 0 then
                     bufEmitStr resp rpos " of "
@@ -2114,7 +2103,7 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                         let ptyD = phgDuCasePayloadTy sym cco dpi
                         tpos.[0] <- 0
                         formatTypeToBuf ptyD workBuf sym tbuf tpos
-                        jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                        bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                         dpi <- dpi + 1
                 bufEmitStr resp rpos "\\n```"
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
@@ -2122,32 +2111,32 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif mi >= 0 then
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nmodule "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos "\\n```\"}"
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif hitAid >= 0 && hitTy <> (int PrimType.Unknown) then
                 formatTypeToBuf hitTy workBuf sym tbuf tpos
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " : "
-                jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                bufEmitJsonEscSlice resp rpos tbuf 0 tpos.[0]
                 bufEmitStr resp rpos "\\n```"
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 bufEmitStr resp rpos "\"}"
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif lspIsBuiltinMod workBuf ns nl then
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nmodule "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " // Clef builtin module\\n```\"}"
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif lspIsBuiltinType workBuf ns nl then
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ntype "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " // Clef NTU builtin type\\n```\"}"
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif lspIsBuiltinCtor workBuf ns nl then
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\ncase "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos " // Clef builtin constructor\\n```\"}"
                 lspEmitHoverRange resp rpos workBuf activeStart ns nl
             else
@@ -2156,29 +2145,29 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
             bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
             if tk = (int TokenKind.Int) then
                 bufEmitStr resp rpos "int = "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
             elif tk = (int TokenKind.Str) then
                 bufEmitStr resp rpos "string"
             elif tk = (int TokenKind.Char) then
                 bufEmitStr resp rpos "char = "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
             else
                 bufEmitStr resp rpos "bool = "
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
             bufEmitStr resp rpos "\\n```"
             lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
             bufEmitStr resp rpos "\"}"
             lspEmitHoverRange resp rpos workBuf activeStart ns nl
         elif tk = (int TokenKind.Require) || tk = (int TokenKind.Ensure) || tk = (int TokenKind.Prove) || tk = (int TokenKind.Check) || tk = (int TokenKind.Invariant) || tk = (int TokenKind.Decreases) then
             bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
-            jsonEmitEscaped resp rpos workBuf ns nl
+            bufEmitJsonEscSlice resp rpos workBuf ns nl
             bufEmitStr resp rpos " (RFC 0004 / T3-T4 erasable contract)\\n```"
             lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
             bufEmitStr resp rpos "\"}"
             lspEmitHoverRange resp rpos workBuf activeStart ns nl
         elif tk = (int TokenKind.Match) || tk = (int TokenKind.While) || tk = (int TokenKind.For) || tk = (int TokenKind.Bar) then
             bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
-            jsonEmitEscaped resp rpos workBuf ns nl
+            bufEmitJsonEscSlice resp rpos workBuf ns nl
             bufEmitStr resp rpos " (PHG settled dispatch / loop plan)\\n```"
             lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
             bufEmitStr resp rpos "\"}"
@@ -2344,7 +2333,7 @@ let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
         let col = lspColInFile workBuf defFileStart defOff
         let u16DefLen = if defLen > 0 then lspUtf16Len workBuf defOff defLen else 1
         bufEmitStr resp rpos ",\"result\":{\"uri\":\""
-        jsonEmitStrLit resp rpos defUri
+        bufEmitJsonEscStr resp rpos defUri
         bufEmitStr resp rpos "\",\"range\":{\"start\":{\"line\":"
         bufEmitInt resp rpos ln
         bufEmitStr resp rpos ",\"character\":"
@@ -2357,20 +2346,22 @@ let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     lspSendMessage resp rpos.[0]
 
 let lspEmitCompItem (resp: int array) (rpos: int array) (cntRef: int array) (label: string) (kind: int) (detail: string) : unit =
+    require (rpos.Length >= 1)
     if rpos.[0] < 62000 then
         if cntRef.[0] > 0 then bufEmitStr resp rpos ","
         bufEmitStr resp rpos "{\"label\":\""
-        jsonEmitStrLit resp rpos label
+        bufEmitJsonEscStr resp rpos label
         bufEmitStr resp rpos "\",\"kind\":"
         bufEmitInt resp rpos kind
         if detail.Length > 0 then
             bufEmitStr resp rpos ",\"detail\":\""
-            jsonEmitStrLit resp rpos detail
+            bufEmitJsonEscStr resp rpos detail
             bufEmitStr resp rpos "\""
         bufEmitStr resp rpos "}"
         cntRef.[0] <- cntRef.[0] + 1
 
 let lspEmitBuiltinModCompletions (resp: int array) (rpos: int array) (cntRef: int array) (workBuf: int array) (rOff: int) (rLen: int) : bool =
+    require (rpos.Length >= 1)
     if bytesEqLit workBuf rOff rLen "Console" then
         lspEmitCompItem resp rpos cntRef "writeln" 3 "(text: string) : unit"
         lspEmitCompItem resp rpos cntRef "write" 3 "(text: string) : unit"
@@ -2533,7 +2524,7 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                         if ((flagsM >>> 16) &&& 4095) = wantOwner && (flagsM &&& ((int FnFlag.Lambda) ||| (int FnFlag.Hidden))) = 0 && _sFn.NameLen.[fiM] > 0 then
                             if cntRef.[0] > 0 then bufEmitStr resp rpos ","
                             bufEmitStr resp rpos "{\"label\":\""
-                            jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[fiM] _sFn.NameLen.[fiM]
+                            bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[fiM] _sFn.NameLen.[fiM]
                             bufEmitStr resp rpos "\",\"kind\":3}"
                             cntRef.[0] <- cntRef.[0] + 1
                         fiM <- fiM + 1
@@ -2546,7 +2537,7 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                         while ciE < cCnt && cStart + ciE < SYM_ENUM_CASE_CAP && rpos.[0] < 60000 do
                             if cntRef.[0] > 0 then bufEmitStr resp rpos ","
                             bufEmitStr resp rpos "{\"label\":\""
-                            jsonEmitEscaped resp rpos workBuf _sEnumCase.NameOff.[cStart + ciE] _sEnumCase.NameLen.[cStart + ciE]
+                            bufEmitJsonEscSlice resp rpos workBuf _sEnumCase.NameOff.[cStart + ciE] _sEnumCase.NameLen.[cStart + ciE]
                             bufEmitStr resp rpos "\",\"kind\":20}"
                             cntRef.[0] <- cntRef.[0] + 1
                             ciE <- ciE + 1
@@ -2619,11 +2610,11 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                                     let foF = fStart + fli
                                     if cntRef.[0] > 0 then bufEmitStr resp rpos ","
                                     bufEmitStr resp rpos "{\"label\":\""
-                                    jsonEmitEscaped resp rpos workBuf _sRecFld.NameOff.[foF] _sRecFld.NameLen.[foF]
+                                    bufEmitJsonEscSlice resp rpos workBuf _sRecFld.NameOff.[foF] _sRecFld.NameLen.[foF]
                                     tposF.[0] <- 0
                                     formatTypeToBuf _sRecFld.Ty.[foF] workBuf sym tbufF tposF
                                     bufEmitStr resp rpos "\",\"kind\":5,\"detail\":\""
-                                    jsonEmitEscaped resp rpos tbufF 0 tposF.[0]
+                                    bufEmitJsonEscSlice resp rpos tbufF 0 tposF.[0]
                                     bufEmitStr resp rpos "\"}"
                                     cntRef.[0] <- cntRef.[0] + 1
                                     fli <- fli + 1
@@ -2660,7 +2651,7 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                             locCnt <- locCnt + 1
                             if cnt > 0 then bufEmitStr resp rpos ","
                             bufEmitStr resp rpos "{\"label\":\""
-                            jsonEmitEscaped resp rpos workBuf btsL btlL
+                            bufEmitJsonEscSlice resp rpos workBuf btsL btlL
                             bufEmitStr resp rpos "\",\"kind\":6"
                             let locTy =
                                 if kL = (int NodeKind.Let) && ast.F4.[aiL].Idx >= 0 && ast.Ty.[ast.F4.[aiL].Idx].Idx <> (int PrimType.Unknown) then ast.Ty.[ast.F4.[aiL].Idx].Idx
@@ -2670,7 +2661,7 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                                 tposL.[0] <- 0
                                 formatTypeToBuf locTy workBuf sym tbufL tposL
                                 bufEmitStr resp rpos ",\"detail\":\""
-                                jsonEmitEscaped resp rpos tbufL 0 tposL.[0]
+                                bufEmitJsonEscSlice resp rpos tbufL 0 tposL.[0]
                                 bufEmitStr resp rpos "\""
                             bufEmitStr resp rpos "}"
                             cnt <- cnt + 1
@@ -2697,7 +2688,7 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                                     locCnt <- locCnt + 1
                                     if cnt > 0 then bufEmitStr resp rpos ","
                                     bufEmitStr resp rpos "{\"label\":\""
-                                    jsonEmitEscaped resp rpos workBuf btsL btlL
+                                    bufEmitJsonEscSlice resp rpos workBuf btsL btlL
                                     bufEmitStr resp rpos "\",\"kind\":6}"
                                     cnt <- cnt + 1
                         ktL <- ktL + 1
@@ -2710,10 +2701,10 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
             if (_sFn.Flags.[fo] &&& 8) = 0 && _sFn.NameLen.[fo] > 0 && (df &&& (int DocFlag.Unlisted)) = 0 then
                 if cnt > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"label\":\""
-                jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[fo] _sFn.NameLen.[fo]
                 if (df &&& (int DocFlag.Advanced)) <> 0 then
                     bufEmitStr resp rpos "\",\"kind\":3,\"sortText\":\"z_"
-                    jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                    bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[fo] _sFn.NameLen.[fo]
                     bufEmitStr resp rpos "\"}"
                 else
                     bufEmitStr resp rpos "\",\"kind\":3}"
@@ -2727,10 +2718,10 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
             if (rdf &&& (int DocFlag.Unlisted)) = 0 then
                 if cnt > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"label\":\""
-                jsonEmitEscaped resp rpos workBuf _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+                bufEmitJsonEscSlice resp rpos workBuf _sRec.NameOff.[ro] _sRec.NameLen.[ro]
                 if (rdf &&& (int DocFlag.Advanced)) <> 0 then
                     bufEmitStr resp rpos "\",\"kind\":22,\"sortText\":\"z_"
-                    jsonEmitEscaped resp rpos workBuf _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+                    bufEmitJsonEscSlice resp rpos workBuf _sRec.NameOff.[ro] _sRec.NameLen.[ro]
                     bufEmitStr resp rpos "\"}"
                 else
                     bufEmitStr resp rpos "\",\"kind\":22}"
@@ -2744,10 +2735,10 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
             if (ddf &&& (int DocFlag.Unlisted)) = 0 then
                 if cnt > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"label\":\""
-                jsonEmitEscaped resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
+                bufEmitJsonEscSlice resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
                 if (ddf &&& (int DocFlag.Advanced)) <> 0 then
                     bufEmitStr resp rpos "\",\"kind\":13,\"sortText\":\"z_"
-                    jsonEmitEscaped resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
+                    bufEmitJsonEscSlice resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
                     bufEmitStr resp rpos "\"}"
                 else
                     bufEmitStr resp rpos "\",\"kind\":13}"
@@ -2761,10 +2752,10 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
             if (edf &&& (int DocFlag.Unlisted)) = 0 then
                 if cnt > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"label\":\""
-                jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
+                bufEmitJsonEscSlice resp rpos workBuf _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
                 if (edf &&& (int DocFlag.Advanced)) <> 0 then
                     bufEmitStr resp rpos "\",\"kind\":13,\"sortText\":\"z_"
-                    jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
+                    bufEmitJsonEscSlice resp rpos workBuf _sEnum.NameOff.[eo] _sEnum.NameLen.[eo]
                     bufEmitStr resp rpos "\"}"
                 else
                     bufEmitStr resp rpos "\",\"kind\":13}"
@@ -3306,6 +3297,7 @@ let lspModeShiftName (ms: int) : string =
     | _ -> ""
 
 let lspEmitParamName (fi: int) (pIdx: int) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (dst: int array) (pos: int array) : unit =
+    require (pos.Length >= 1)
     let _sFn = sym.Core.Fn
     if fi >= 0 && pIdx >= 0 then
         let fo = fi
@@ -3316,10 +3308,10 @@ let lspEmitParamName (fi: int) (pIdx: int) (workBuf: int array) (tok: TokenSoA) 
             if pn >= 0 && pn < ast.Kind.Length then
                 let pnt = ast.F1.[pn].Idx
                 if pnt >= 0 then
-                    jsonEmitEscaped dst pos workBuf (tokStart tok pnt) (tokLen tok pnt)
+                    bufEmitJsonEscSlice dst pos workBuf (tokStart tok pnt) (tokLen tok pnt)
 
 let lspEmitCondPremiseOne (fi: int) (pIdx: int) (ccPool: CcPoolStore) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (dst: int array) (pos: int array) : unit =
-    require (ccPool.Raw.Length >= CC_POOL_LEN)
+    require (ccPool.Raw.Length >= CC_POOL_LEN && pos.Length >= 1)
     let cPrem = ccPool.CondPrem
     if pIdx >= 0 && pIdx < COND_PREM_TOT then
         let pk = cPrem.Kind.[pIdx]
@@ -3366,7 +3358,7 @@ let lspEmitCondPremiseOne (fi: int) (pIdx: int) (ccPool: CcPoolStore) (workBuf: 
             bufEmitStr dst pos ".Length"
 
 let lspEmitCondPremiseList (fi: int) (ccPool: CcPoolStore) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (dst: int array) (pos: int array) : unit =
-    require (ccPool.Raw.Length >= CC_POOL_LEN)
+    require (ccPool.Raw.Length >= CC_POOL_LEN && pos.Length >= 1)
     if fi >= 0 && fi < COND_FN_CAP then
         let cMeta = ccPool.CondFnMeta
         let pCnt = cMeta.PremCnt.[fi]
@@ -3409,9 +3401,9 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                 if (cid = (int DiagKind.UndefIdent) || cid = (int DiagKind.UndefFn) || cid = (int DiagKind.UndefType) || cid = (int DiagKind.UndefField)) && diagFindTypoMatch workBuf sym st off len cid matchSpan then
                     if emitted > 0 then bufEmitStr resp rpos ","
                     bufEmitStr resp rpos "{\"title\":\"Replace with '"
-                    jsonEmitEscaped resp rpos workBuf matchSpan.[0] matchSpan.[1]
+                    bufEmitJsonEscSlice resp rpos workBuf matchSpan.[0] matchSpan.[1]
                     bufEmitStr resp rpos "'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
-                    jsonEmitStrLit resp rpos uri
+                    bufEmitJsonEscStr resp rpos uri
                     bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
                     bufEmitInt resp rpos ln
                     bufEmitStr resp rpos ",\"character\":"
@@ -3421,7 +3413,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     bufEmitStr resp rpos ",\"character\":"
                     bufEmitInt resp rpos (col + u16Len)
                     bufEmitStr resp rpos "}},\"newText\":\""
-                    jsonEmitEscaped resp rpos workBuf matchSpan.[0] matchSpan.[1]
+                    bufEmitJsonEscSlice resp rpos workBuf matchSpan.[0] matchSpan.[1]
                     bufEmitStr resp rpos "\"}]}}}"
                     emitted <- emitted + 1
                 elif cid = (int DiagKind.WidthNamedType) then
@@ -3431,7 +3423,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     bufEmitStr resp rpos "{\"title\":\"Replace with Pure-NTU '"
                     bufEmitStr resp rpos repl
                     bufEmitStr resp rpos "'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
-                    jsonEmitStrLit resp rpos uri
+                    bufEmitJsonEscStr resp rpos uri
                     bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
                     bufEmitInt resp rpos ln
                     bufEmitStr resp rpos ",\"character\":"
@@ -3462,9 +3454,9 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                         let letCol = lspColInFile workBuf activeStart bestLetOff
                         if emitted > 0 then bufEmitStr resp rpos ","
                         bufEmitStr resp rpos "{\"title\":\"Add 'mutable' to 'let "
-                        jsonEmitEscaped resp rpos workBuf off len
+                        bufEmitJsonEscSlice resp rpos workBuf off len
                         bufEmitStr resp rpos "'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
-                        jsonEmitStrLit resp rpos uri
+                        bufEmitJsonEscStr resp rpos uri
                         bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
                         bufEmitInt resp rpos letLn
                         bufEmitStr resp rpos ",\"character\":"
@@ -3488,7 +3480,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     let eolCol = lspColInFile workBuf activeStart eol
                     if emitted > 0 then bufEmitStr resp rpos ","
                     bufEmitStr resp rpos "{\"title\":\"Discard value with '|> ignore'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
-                    jsonEmitStrLit resp rpos uri
+                    bufEmitJsonEscStr resp rpos uri
                     bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
                     bufEmitInt resp rpos ln
                     bufEmitStr resp rpos ",\"character\":"
@@ -3561,10 +3553,10 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                                     while miR < missCnt do
                                         if miR > 0 then bufEmitStr resp rpos ", "
                                         let mfo = missFlds.[miR]
-                                        jsonEmitEscaped resp rpos workBuf _sRecFld.NameOff.[mfo] _sRecFld.NameLen.[mfo]
+                                        bufEmitJsonEscSlice resp rpos workBuf _sRecFld.NameOff.[mfo] _sRecFld.NameLen.[mfo]
                                         miR <- miR + 1
                                     bufEmitStr resp rpos "\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
-                                    jsonEmitStrLit resp rpos uri
+                                    bufEmitJsonEscStr resp rpos uri
                                     bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
                                     bufEmitInt resp rpos insLn
                                     bufEmitStr resp rpos ",\"character\":"
@@ -3578,7 +3570,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                                     while niR < missCnt do
                                         if fCtR > 0 || niR > 0 then bufEmitStr resp rpos "; "
                                         let mfo = missFlds.[niR]
-                                        jsonEmitEscaped resp rpos workBuf _sRecFld.NameOff.[mfo] _sRecFld.NameLen.[mfo]
+                                        bufEmitJsonEscSlice resp rpos workBuf _sRecFld.NameOff.[mfo] _sRecFld.NameLen.[mfo]
                                         bufEmitStr resp rpos " = _"
                                         niR <- niR + 1
                                     bufEmitStr resp rpos "\"}]}}}"
@@ -3598,7 +3590,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
             if status = (int ObligationStatus.Pending) && (targetLine < 0 || ln = targetLine) && kind = (int ObligationKind.DivNonZero) then
                 if emitted > 0 then bufEmitStr resp rpos ","
                 bufEmitStr resp rpos "{\"title\":\"Insert require (d <> 0)\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
-                jsonEmitStrLit resp rpos uri
+                bufEmitJsonEscStr resp rpos uri
                 bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
                 bufEmitInt resp rpos ln
                 bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
@@ -3637,7 +3629,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     bufEmitStr resp rpos ") (discharges "
                     bufEmitInt resp rpos covCnt
                     bufEmitStr resp rpos " bounds)\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
-                    jsonEmitStrLit resp rpos uri
+                    bufEmitJsonEscStr resp rpos uri
                     bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
                     bufEmitInt resp rpos (fnLn + 1)
                     bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
@@ -3659,7 +3651,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     if targetLine < 0 || ln = targetLine then
                         if emitted > 0 then bufEmitStr resp rpos ","
                         bufEmitStr resp rpos "{\"title\":\"Add trailing '| _ -> ...' catch-all for zero-alloca dispatch\",\"kind\":\"refactor.rewrite\",\"edit\":{\"changes\":{\""
-                        jsonEmitStrLit resp rpos uri
+                        bufEmitJsonEscStr resp rpos uri
                         bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
                         bufEmitInt resp rpos (ln + 1)
                         bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
@@ -3697,7 +3689,7 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":{\"uri\":\""
-    jsonEmitStrLit resp rpos uri
+    bufEmitJsonEscStr resp rpos uri
     bufEmitStr resp rpos "\",\"generation\":"
     bufEmitInt resp rpos gen
     bufEmitStr resp rpos ",\"summary\":{\"total\":"
@@ -3732,7 +3724,7 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
             bufEmitStr resp rpos ",\"anchor\":\""
             bufEmitStr resp rpos kName
             bufEmitStr resp rpos "\",\"uri\":\""
-            jsonEmitStrLit resp rpos uri
+            bufEmitJsonEscStr resp rpos uri
             bufEmitStr resp rpos "\",\"line\":"
             bufEmitInt resp rpos ln
             bufEmitStr resp rpos ",\"character\":"
@@ -3784,19 +3776,19 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
                 let cfoD = condFiM
                 if condMsM = (int ModeShiftState.ClosedDischarged) then
                     bufEmitStr resp rpos " - mode-shift via "
-                    if _sFn.NameLen.[cfoD] > 0 then jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[cfoD] _sFn.NameLen.[cfoD]
+                    if _sFn.NameLen.[cfoD] > 0 then bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[cfoD] _sFn.NameLen.[cfoD]
                 else
                     bufEmitStr resp rpos " - needs "
                     lspEmitCondPremiseList condFiM ccPool workBuf tok ast ex sym resp rpos
                     bufEmitStr resp rpos " on "
-                    if _sFn.NameLen.[cfoD] > 0 then jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[cfoD] _sFn.NameLen.[cfoD]
+                    if _sFn.NameLen.[cfoD] > 0 then bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[cfoD] _sFn.NameLen.[cfoD]
             bufEmitStr resp rpos ")\",\"elided\":"
             bufEmitStr resp rpos (if elided then "true" else "false")
             if hasCondMeta then
                 let cfo = condFiM
                 bufEmitStr resp rpos ",\"condOwnerFn\":\""
                 if _sFn.NameLen.[cfo] > 0 then
-                    jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[cfo] _sFn.NameLen.[cfo]
+                    bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[cfo] _sFn.NameLen.[cfo]
                 bufEmitStr resp rpos "\",\"modeShift\":\""
                 bufEmitStr resp rpos (lspModeShiftName condMsM)
                 bufEmitStr resp rpos "\",\"missingPremises\":["
@@ -3819,7 +3811,7 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":{\"uri\":\""
-    jsonEmitStrLit resp rpos uri
+    bufEmitJsonEscStr resp rpos uri
     bufEmitStr resp rpos "\",\"generation\":"
     bufEmitInt resp rpos gen
     bufEmitStr resp rpos ",\"markers\":["
@@ -3933,13 +3925,13 @@ let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int a
                         bufEmitStr resp rpos ",{\"line\":"
                         bufEmitInt resp rpos bLn
                         bufEmitStr resp rpos ",\"kind\":\"pending\",\"tooltip\":\"Call site blocks bounds elision for "
-                        if _sFn.NameLen.[gfo] > 0 then jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[gfo] _sFn.NameLen.[gfo]
+                        if _sFn.NameLen.[gfo] > 0 then bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[gfo] _sFn.NameLen.[gfo]
                         bufEmitStr resp rpos " ("
                         bufEmitInt resp rpos covG
                         bufEmitStr resp rpos " sites): establish "
                         lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
                         bufEmitStr resp rpos "\",\"inlineHint\":\"blocks "
-                        if _sFn.NameLen.[gfo] > 0 then jsonEmitEscaped resp rpos workBuf _sFn.NameOff.[gfo] _sFn.NameLen.[gfo]
+                        if _sFn.NameLen.[gfo] > 0 then bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[gfo] _sFn.NameLen.[gfo]
                         bufEmitStr resp rpos ": needs "
                         lspEmitCondPremiseList gfi ccPool workBuf tok ast ex sym resp rpos
                         bufEmitStr resp rpos "\",\"nodeId\":"
@@ -4032,7 +4024,7 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":{\"uri\":\""
-    jsonEmitStrLit resp rpos uri
+    bufEmitJsonEscStr resp rpos uri
     bufEmitStr resp rpos "\",\"generation\":"
     bufEmitInt resp rpos gen
     bufEmitStr resp rpos ",\"stats\":{\"syntaxNodes\":"
@@ -4134,11 +4126,11 @@ let lspHandleClefHypergraph (idRaw: string) (uri: string) (gen: int) (workBuf: i
                 bufEmitStr resp rpos "{\"id\":"
                 bufEmitInt resp rpos nid
                 bufEmitStr resp rpos ",\"name\":\""
-                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitJsonEscSlice resp rpos workBuf ns nl
                 bufEmitStr resp rpos "\",\"kind\":\""
                 bufEmitStr resp rpos kStr
                 bufEmitStr resp rpos "\",\"uri\":\""
-                jsonEmitStrLit resp rpos uri
+                bufEmitJsonEscStr resp rpos uri
                 bufEmitStr resp rpos "\",\"line\":"
                 bufEmitInt resp rpos ln
                 bufEmitStr resp rpos ",\"character\":"
@@ -4973,7 +4965,7 @@ let cmdLsp () : int =
                     let resp : int array = Array.zeroCreate 1024
                     let rpos : int array = Array.zeroCreate 1
                     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
-                    jsonEmitStrLit resp rpos u
+                    bufEmitJsonEscStr resp rpos u
                     bufEmitStr resp rpos "\",\"diagnostics\":[]}}"
                     lspSendMessage resp rpos.[0]
                 elif lspIsDocQueryMethod meth then

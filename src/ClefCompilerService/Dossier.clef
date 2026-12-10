@@ -42,25 +42,6 @@ prove dossier_verdict_fail_closed (errCnt: int) (obViol: int) (satCnt: int) (ctR
             (ctRefuted = 0 || v = int DossierVerdict.Rejected) &&
             (ctUnsettled = 0 || v = int DossierVerdict.Rejected))
 
-let dossierEmitJsonEscSlice (dst: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
-    require (pos.Length >= 1)
-    let mutable i = 0
-    while i < len && off >= 0 && off + i < src.Length && pos.[0] + 6 < dst.Length do
-        let b = src.[off + i] &&& 255
-        if b = 34 then fdEmitStr dst pos "\\\""
-        elif b = 92 then fdEmitStr dst pos "\\\\"
-        elif b = 10 then fdEmitStr dst pos "\\n"
-        elif b = 13 then fdEmitStr dst pos "\\r"
-        elif b = 9 then fdEmitStr dst pos "\\t"
-        elif b >= 32 && b < 127 then fdEmitByte dst pos b
-        else fdEmitByte dst pos 32
-        i <- i + 1
-
-let dossierEmitJsonEscStr (dst: int array) (pos: int array) (s: string) : unit =
-    require (pos.Length >= 1)
-    let b = String.toBytes s
-    dossierEmitJsonEscSlice dst pos b 0 b.Length
-
 let dossierEmitFnName (dst: int array) (pos: int array) (fi: int) (src: int array) (sym: SymStore) (st: int array) : unit =
     require (pos.Length >= 1)
     let _sFn = sym.Core.Fn
@@ -69,7 +50,7 @@ let dossierEmitFnName (dst: int array) (pos: int array) (fi: int) (src: int arra
         let no = _sFn.NameOff.[fo]
         let nl = _sFn.NameLen.[fo]
         if no >= 0 && nl > 0 && no + nl <= src.Length then
-            dossierEmitJsonEscSlice dst pos src no nl
+            bufEmitJsonEscSlice dst pos src no nl
         else
             fdEmitStr dst pos "<anon>"
     else
@@ -112,7 +93,7 @@ let dossierEmitParamName (dst: int array) (pos: int array) (fi: int) (pIdx: int)
         if pn >= 0 && pn < ast.Kind.Length then
             let pt = ast.F1.[pn].Idx
             if pt >= 0 then
-                dossierEmitJsonEscSlice dst pos src (tokStart tok pt) (tokLen tok pt)
+                bufEmitJsonEscSlice dst pos src (tokStart tok pt) (tokLen tok pt)
             else fdEmitStr dst pos "arg"
         else fdEmitStr dst pos "arg"
     else fdEmitStr dst pos "arg"
@@ -184,7 +165,7 @@ let dossierEmitLayoutsJson (src: int array) (sym: SymStore) (st: int array) (out
             let ak = recLayoutAlignKind sym ri
             if lEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"name\":\""
-            dossierEmitJsonEscSlice outBuf pos src _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+            bufEmitJsonEscSlice outBuf pos src _sRec.NameOff.[ro] _sRec.NameLen.[ro]
             fdEmitStr outBuf pos "\",\"settledLayout\":\""
             if isBp then fdEmitStr outBuf pos "BitPacked"
             elif isSoa then
@@ -237,9 +218,9 @@ let dossierEmitJson
             | _ -> "rejected"
 
     fdEmitStr outBuf pos "{\"schema\":\"clef.dossier.v1\",\"package\":{\"name\":\""
-    dossierEmitJsonEscStr outBuf pos pkgName
+    bufEmitJsonEscStr outBuf pos pkgName
     fdEmitStr outBuf pos "\",\"version\":\""
-    dossierEmitJsonEscStr outBuf pos pkgVersion
+    bufEmitJsonEscStr outBuf pos pkgVersion
     fdEmitStr outBuf pos "\",\"callableInterfaceDigest\":\""
     fdEmitStr outBuf pos (phgHex64 ifaceDigest)
     fdEmitStr outBuf pos "\",\"fnCount\":"

@@ -1058,17 +1058,8 @@ let internResType (sym: SymStore) (st: int array) (okTy: int) (errTy: int) : int
 let isForeignTy (ty: int) : bool =
     ty = (int PrimType.JsValue) || (ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax))
 
-let isGenericArrTy (ty: int) : bool =
-    ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax)
-
 let isAnyArrTy (ty: int) : bool =
     ty = (int PrimType.IntArr) || ty = (int PrimType.StrArr) || ty = (int PrimType.OctetArr) || isGenericArrTy ty
-
-let arrElemTy (ty: int) (sym: SymStore) : int =
-    if ty = (int PrimType.IntArr) || ty = (int PrimType.OctetArr) then (int PrimType.Int)
-    elif ty = (int PrimType.StrArr) then (int PrimType.Str)
-    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))]
-    else (int PrimType.Unknown)
 
 // Proof-first Phase A invariant: 4-wide SIMD probing of SYM_JSREF_BASE & SYM_ARR_BASE never overruns adjacent regions.
 prove tc_simd4_intern_padding_safe =
