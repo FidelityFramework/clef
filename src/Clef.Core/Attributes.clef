@@ -55,7 +55,7 @@ val Struct () : unit
 val Flags () : unit
 
 /// Configures physical memory layout (`LayoutKind`), byte packing (`Pack = 1`), and alignment (`Alignment = AlignmentKind.*`) on a `[<Struct>]` record.
-/// @param layout Layout strategy (`LayoutKind.Sequential`, `LayoutKind.Explicit`, or `LayoutKind.BitPacked`).
+/// @param layout: Layout strategy (`LayoutKind.Sequential`, `LayoutKind.Explicit`, or `LayoutKind.BitPacked`).
 [<ClefAttribute("StructLayout")>]
 val StructLayout (layout: LayoutKind) : unit
 
@@ -88,7 +88,7 @@ val ByRef () : unit
 val NullTerminated () : unit
 
 /// Specifies the exact foreign C ABI scalar width (`Sint8`, `Uint8`, `Sint16`, `Uint16`, `Sint32`, `Uint32`, `Sint64`, `Uint64`) for a parameter on an extern binding.
-/// @param abi The C ABI scalar representation for this parameter.
+/// @param abi: The C ABI scalar representation for this parameter.
 [<ClefAttribute("Abi")>]
 val Abi (abi: AbiKind) : unit
 
@@ -109,8 +109,8 @@ val Out () : unit
 // =========================================================================
 
 /// Binds a bodyless `val` declaration to a native C ABI symbol emitted by Farscape or linked directly via LLD.
-/// @param library Native library or header group identifier.
-/// @param symbol Exact exported C symbol name.
+/// @param library: Native library or header group identifier.
+/// @param symbol: Exact exported C symbol name.
 [<ClefAttribute("FidelityExtern")>]
 val FidelityExtern (library: string) (symbol: string) : unit
 
@@ -119,7 +119,7 @@ val FidelityExtern (library: string) (symbol: string) : unit
 val Extern () : unit
 
 /// Binds a bodyless `val` declaration to a JavaScript host or module function on the JSIR backend (supports `Tier = 0` and `Async = true`).
-/// @param symbol JavaScript module export or expression target.
+/// @param symbol: JavaScript module export or expression target.
 [<ClefAttribute("JsExtern")>]
 val JsExtern (symbol: string) : unit
 
@@ -132,12 +132,12 @@ val JsAsync () : unit
 val JsExportDefault () : unit
 
 /// Declares a JSIR host class binding corresponding to a JavaScript runtime class or Durable Object base class.
-/// @param className JavaScript host class name.
+/// @param className: JavaScript host class name.
 [<ClefAttribute("JsHostClass")>]
 val JsHostClass (className: string) : unit
 
 /// Binds a zero-overhead JSIR bridge helper connecting Clef code to JavaScript runtime primitives.
-/// @param bridgeName JSIR bridge operation identifier.
+/// @param bridgeName: JSIR bridge operation identifier.
 [<ClefAttribute("JsBridge")>]
 val JsBridge (bridgeName: string) : unit
 
@@ -178,12 +178,12 @@ val CeExtends () : unit
 val CeExtension () : unit
 
 /// Maps a function inside a `[<CeBuilder>]` module to a standard CE operation (`Bind`, `Return`, `ReturnFrom`, `Yield`, `YieldFrom`, `Zero`, `Combine`, `Delay`, `Run`, `For`, `While`, `Using`, `Source`).
-/// @param opName Canonical computation-expression operation name.
+/// @param opName: Canonical computation-expression operation name.
 [<ClefAttribute("CeOp")>]
 val CeOp (opName: string) : unit
 
 /// Declares a custom keyword operation inside a `[<CeBuilder>]` module.
-/// @param keyword The custom operation keyword recognized inside the CE block.
+/// @param keyword: The custom operation keyword recognized inside the CE block.
 [<ClefAttribute("CustomOperation")>]
 val CustomOperation (keyword: string) : unit
 
@@ -192,22 +192,22 @@ val CustomOperation (keyword: string) : unit
 // =========================================================================
 
 /// Assigns a declaration to a named documentation group in `clef doc` output.
-/// @param group Display group name for generated documentation.
+/// @param group: Display group name for generated documentation.
 [<ClefAttribute("DocGroup")>]
 val DocGroup (group: string) : unit
 
 /// Marks an API as experimental and emits warning `CCS8901` when referenced.
-/// @param message Explanation of experimental status or stabilization plan.
+/// @param message: Explanation of experimental status or stabilization plan.
 [<ClefAttribute("Experimental")>]
 val Experimental (message: string) : unit
 
 /// Marks an API as deprecated and emits warning `CCS8902` with migration guidance when referenced.
-/// @param message Replacement API and deprecation guidance.
+/// @param message: Replacement API and deprecation guidance.
 [<ClefAttribute("Obsolete")>]
 val Obsolete (message: string) : unit
 
 /// Emits warning `CCS8900` if a call's return value is implicitly discarded instead of bound or passed to `ignore`.
-/// @param reason Why the return value must be inspected or consumed.
+/// @param reason: Why the return value must be inspected or consumed.
 [<ClefAttribute("MustUse")>]
 val MustUse (reason: string) : unit
 
@@ -236,7 +236,7 @@ val InlineIfLambda () : unit
 val RequireQualifiedAccess () : unit
 
 /// Specifies an alternate compiled symbol name for interop or code generation.
-/// @param name Alternate compiled symbol name.
+/// @param name: Alternate compiled symbol name.
 [<ClefAttribute("CompiledName")>]
 val CompiledName (name: string) : unit
 
@@ -285,11 +285,11 @@ val Abstract () : unit
 val ClefCorePrelude () : unit
 
 /// Compiler-reserved marker binding a `Clef.Core` `val` signature to a native compiler intrinsic (`CallKind`). Forbidden in user code (`CCS0039`).
-/// @param target Canonical compiler intrinsic identifier (e.g. `"Array.zeroCreate"` or `"abs"`).
+/// @param target: Canonical compiler intrinsic identifier (e.g. `"Array.zeroCreate"` or `"abs"`).
 [<ClefAttribute("ClefIntrinsic")>]
 val ClefIntrinsic (target: string) : unit
 
 /// Compiler-reserved marker documenting a native compiler `[<Attribute>]` inside `Clef.Core`. Forbidden in user code (`CCS0039`).
-/// @param name Canonical attribute name recognized by the Clef parser.
+/// @param name: Canonical attribute name recognized by the Clef parser.
 [<ClefAttribute("ClefAttribute")>]
 val ClefAttribute (name: string) : unit

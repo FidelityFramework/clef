@@ -6,8 +6,8 @@ module Clef.Core.Verification
 [<ClefCorePrelude>]
 module Contract =
     /// Captures the pre-call value of `expr` inside an `ensure` postcondition (`CCS8484` if used outside `ensure`).
-    /// @param expr Expression evaluated in the function pre-state.
-    /// @returns Value of `expr` prior to function execution.
+    /// @param expr: Expression evaluated in the function pre-state.
+    /// @returns: Value of `expr` prior to function execution.
     [<ClefIntrinsic("Contract.old")>]
     val old<'T> (expr: 'T) : 'T
 
@@ -15,24 +15,24 @@ module Contract =
 [<ClefCorePrelude>]
 module Proof =
     /// Proves and witnesses `lhs = rhs` in a calculational proof chain, returning `rhs`.
-    /// @param lhs Left-hand side expression.
-    /// @param rhs Right-hand side expression equal to `lhs`.
-    /// @returns Witnessed value `rhs`.
+    /// @param lhs: Left-hand side expression.
+    /// @param rhs: Right-hand side expression equal to `lhs`.
+    /// @returns: Witnessed value `rhs`.
     [<ClefIntrinsic("Proof.equals")>]
     val equals<'T> (lhs: 'T) (rhs: 'T) : 'T
 
     /// Proves and witnesses `lhs <= rhs` in an inequality proof chain, returning `rhs`.
-    /// @param lhs Left-hand side numeric value.
-    /// @param rhs Upper bound numeric value (`lhs <= rhs`).
-    /// @returns Witnessed value `rhs`.
+    /// @param lhs: Left-hand side numeric value.
+    /// @param rhs: Upper bound numeric value (`lhs <= rhs`).
+    /// @returns: Witnessed value `rhs`.
     [<ClefIntrinsic("Proof.atMost")>]
     val atMost<'T> (lhs: 'T) (rhs: 'T) : 'T
 
     /// Proves functional extensionality (`g = f`) by supplying a pointwise witness proof `witness`.
-    /// @param g First function value.
-    /// @param witness Pointwise proof that `g x = f x` for arbitrary `x`.
-    /// @param f Second function value.
-    /// @returns Witnessed function value `g`.
+    /// @param g: First function value.
+    /// @param witness: Pointwise proof that `g x = f x` for arbitrary `x`.
+    /// @param f: Second function value.
+    /// @returns: Witnessed function value `g`.
     [<ClefIntrinsic("Proof.equalsPointwise")>]
     val equalsPointwise<'F, 'W> (g: 'F) (witness: 'W) (f: 'F) : 'F
 
@@ -40,34 +40,34 @@ module Proof =
 [<ClefCorePrelude>]
 module Trace =
     /// Captures the symbolic execution trace (branches, memory addresses, and result) of `expr`.
-    /// @param expr Expression whose execution trace is captured.
-    /// @returns Erased execution trace handle.
+    /// @param expr: Expression whose execution trace is captured.
+    /// @returns: Erased execution trace handle.
     [<ClefIntrinsic("Trace.of")>]
     val of<'T> (expr: 'T) : 'T
 
     /// Asserts that traces `t1` and `t2` take identical control-flow branches (secret-independent branching).
-    /// @param t1 First execution trace.
-    /// @param t2 Second execution trace.
+    /// @param t1: First execution trace.
+    /// @param t2: Second execution trace.
     [<ClefIntrinsic("Trace.ensureSameBranches")>]
     val ensureSameBranches<'T> (t1: 'T) (t2: 'T) : unit
 
     /// Asserts that traces `t1` and `t2` access identical memory address sequences (cache-timing independence).
-    /// @param t1 First execution trace.
-    /// @param t2 Second execution trace.
+    /// @param t1: First execution trace.
+    /// @param t2: Second execution trace.
     [<ClefIntrinsic("Trace.ensureSameMemoryAddresses")>]
     val ensureSameMemoryAddresses<'T> (t1: 'T) (t2: 'T) : unit
 
     /// Asserts that traces `t1` and `t2` produce observationally equal return values.
-    /// @param t1 First execution trace.
-    /// @param t2 Second execution trace.
+    /// @param t1: First execution trace.
+    /// @param t2: Second execution trace.
     [<ClefIntrinsic("Trace.ensureSameResult")>]
     val ensureSameResult<'T> (t1: 'T) (t2: 'T) : unit
 
     /// Supplies a relational loop-alignment witness connecting two traced loop executions `t1` and `t2`.
-    /// @param t1 First traced loop execution.
-    /// @param t2 Second traced loop execution.
-    /// @param witness Loop-coupling witness expression.
-    /// @returns Coupled trace witness.
+    /// @param t1: First traced loop execution.
+    /// @param t2: Second traced loop execution.
+    /// @param witness: Loop-coupling witness expression.
+    /// @returns: Coupled trace witness.
     [<ClefIntrinsic("Trace.alignLoops")>]
     val alignLoops<'T, 'W> (t1: 'T) (t2: 'T) (witness: 'W) : 'W
 
@@ -75,38 +75,38 @@ module Trace =
 [<ClefCorePrelude>]
 module Distribution =
     /// Lifts a randomized computation `expr` into its erased output probability distribution.
-    /// @param expr Randomized computation.
-    /// @returns Erased output distribution.
+    /// @param expr: Randomized computation.
+    /// @returns: Erased output distribution.
     [<ClefIntrinsic("Distribution.of")>]
     val of<'T> (expr: 'T) : 'T
 
     /// Asserts `(epsilon, delta)`-differential privacy divergence bound between neighboring output distributions `d1` and `d2`.
-    /// @param d1 Distribution on first dataset.
-    /// @param d2 Distribution on neighboring dataset.
-    /// @param epsilon Privacy loss budget `epsilon >= 0.0`.
-    /// @param delta Failure probability bound `delta >= 0.0`.
+    /// @param d1: Distribution on first dataset.
+    /// @param d2: Distribution on neighboring dataset.
+    /// @param epsilon: Privacy loss budget `epsilon >= 0.0`.
+    /// @param delta: Failure probability bound `delta >= 0.0`.
     [<ClefIntrinsic("Distribution.ensureDivergenceAtMost")>]
     val ensureDivergenceAtMost<'T> (d1: 'T) (d2: 'T) (epsilon: float) (delta: float) : unit
 
     /// Sequentially composes two erased mechanism distributions `d1` and `d2` while accumulating privacy budgets.
-    /// @param d1 First mechanism distribution.
-    /// @param d2 Second mechanism distribution.
-    /// @returns Composed distribution.
+    /// @param d1: First mechanism distribution.
+    /// @param d2: Second mechanism distribution.
+    /// @returns: Composed distribution.
     [<ClefIntrinsic("Distribution.compose")>]
     val compose<'A, 'B> (d1: 'A) (d2: 'B) : 'A
 
     /// Represents an additive Gaussian noise mechanism with mean `mean` and standard deviation `sigma`.
-    /// @param mean Distribution mean.
-    /// @param sigma Positive standard deviation.
-    /// @returns Erased Gaussian sample distribution.
+    /// @param mean: Distribution mean.
+    /// @param sigma: Positive standard deviation.
+    /// @returns: Erased Gaussian sample distribution.
     [<ClefIntrinsic("Distribution.gaussian")>]
     val gaussian (mean: float) (sigma: float) : float
 
     /// Asserts Renyi differential privacy divergence of order `alpha` bounded by `epsilon` between `d1` and `d2`.
-    /// @param d1 Distribution on first dataset.
-    /// @param d2 Distribution on neighboring dataset.
-    /// @param alpha Renyi order (`alpha > 1.0`).
-    /// @param epsilon Renyi divergence bound (`epsilon >= 0.0`).
+    /// @param d1: Distribution on first dataset.
+    /// @param d2: Distribution on neighboring dataset.
+    /// @param alpha: Renyi order (`alpha > 1.0`).
+    /// @param epsilon: Renyi divergence bound (`epsilon >= 0.0`).
     [<ClefIntrinsic("Distribution.ensureRenyiDivergenceAtMost")>]
     val ensureRenyiDivergenceAtMost<'T> (d1: 'T) (d2: 'T) (alpha: float) (epsilon: float) : unit
 
@@ -114,12 +114,12 @@ module Distribution =
 [<ClefCorePrelude>]
 module Platform =
     /// Target machine pointer/word width in bits (`32` or `64`), settled at compile time for `match 'T with` guards and constant folding.
-    /// @returns Target word size in bits (`32` or `64`).
+    /// @returns: Target word size in bits (`32` or `64`).
     [<ClefIntrinsic("Platform.wordSize")>]
     val wordSize : int
         ensure fun r -> r = 32 || r = 64
 
     /// Compile-time boolean indicating whether the compilation target is 64-bit (`Platform.wordSize = 64`).
-    /// @returns `true` on 64-bit targets, `false` on 32-bit targets.
+    /// @returns: `true` on 64-bit targets, `false` on 32-bit targets.
     [<ClefIntrinsic("Platform.is64Bit")>]
     val is64Bit : bool

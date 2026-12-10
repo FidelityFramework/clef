@@ -4,100 +4,100 @@ module Clef.Core.StructOfArrays
 /// Erased length-equality and pairwise-disjointness contract predicates over 2 to 6 contiguous views.
 module View =
     /// Erased contract predicate asserting that `a` and `b` have equal length.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @returns `true` iff `b.Length = a.Length`.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @returns: `true` iff `b.Length = a.Length`.
     require let sameLength2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool =
         b.Length = a.Length
 
     /// Erased contract predicate asserting that 3 views all share equal length.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @param c Third read-only view.
-    /// @returns `true` iff all 3 views have identical length.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @param c: Third read-only view.
+    /// @returns: `true` iff all 3 views have identical length.
     require let sameLength3<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) : bool =
         b.Length = a.Length && c.Length = a.Length
 
     /// Erased contract predicate asserting that 4 views all share equal length.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @param c Third read-only view.
-    /// @param d Fourth read-only view.
-    /// @returns `true` iff all 4 views have identical length.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @param c: Third read-only view.
+    /// @param d: Fourth read-only view.
+    /// @returns: `true` iff all 4 views have identical length.
     require let sameLength4<'A, 'B, 'C, 'D> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) : bool =
         b.Length = a.Length && c.Length = a.Length && d.Length = a.Length
 
     /// Erased contract predicate asserting that 5 views all share equal length.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @param c Third read-only view.
-    /// @param d Fourth read-only view.
-    /// @param e Fifth read-only view.
-    /// @returns `true` iff all 5 views have identical length.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @param c: Third read-only view.
+    /// @param d: Fourth read-only view.
+    /// @param e: Fifth read-only view.
+    /// @returns: `true` iff all 5 views have identical length.
     require let sameLength5<'A, 'B, 'C, 'D, 'E> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) : bool =
         b.Length = a.Length && c.Length = a.Length && d.Length = a.Length && e.Length = a.Length
 
     /// Erased contract predicate asserting that 6 views all share equal length.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @param c Third read-only view.
-    /// @param d Fourth read-only view.
-    /// @param e Fifth read-only view.
-    /// @param f Sixth read-only view.
-    /// @returns `true` iff all 6 views have identical length.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @param c: Third read-only view.
+    /// @param d: Fourth read-only view.
+    /// @param e: Fifth read-only view.
+    /// @param f: Sixth read-only view.
+    /// @returns: `true` iff all 6 views have identical length.
     require let sameLength6<'A, 'B, 'C, 'D, 'E, 'F> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) (f: ReadOnlyView<'F>) : bool =
         b.Length = a.Length && c.Length = a.Length && d.Length = a.Length && e.Length = a.Length && f.Length = a.Length
 
     /// Erased contract predicate asserting that `a` and `b` occupy disjoint backing memory ranges.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @returns `true` iff `a` and `b` do not alias.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @returns: `true` iff `a` and `b` do not alias.
     require let disjointAll2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool =
         View.disjoint a b
 
     /// Erased contract predicate asserting pairwise non-aliasing across 3 views.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @param c Third read-only view.
-    /// @returns `true` iff all 3 pairs are disjoint.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @param c: Third read-only view.
+    /// @returns: `true` iff all 3 pairs are disjoint.
     require let disjointAll3<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) : bool =
         View.disjoint a b && View.disjoint a c && View.disjoint b c
 
     /// Erased contract predicate asserting pairwise non-aliasing across 4 views.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @param c Third read-only view.
-    /// @param d Fourth read-only view.
-    /// @returns `true` iff all 6 pairs are disjoint.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @param c: Third read-only view.
+    /// @param d: Fourth read-only view.
+    /// @returns: `true` iff all 6 pairs are disjoint.
     require let disjointAll4<'A, 'B, 'C, 'D> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) : bool =
         View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint b c && View.disjoint b d && View.disjoint c d
 
     /// Erased contract predicate asserting pairwise non-aliasing across 5 views.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @param c Third read-only view.
-    /// @param d Fourth read-only view.
-    /// @param e Fifth read-only view.
-    /// @returns `true` iff all 10 pairs are disjoint.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @param c: Third read-only view.
+    /// @param d: Fourth read-only view.
+    /// @param e: Fifth read-only view.
+    /// @returns: `true` iff all 10 pairs are disjoint.
     require let disjointAll5<'A, 'B, 'C, 'D, 'E> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) : bool =
         View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint a e && View.disjoint b c && View.disjoint b d && View.disjoint b e && View.disjoint c d && View.disjoint c e && View.disjoint d e
 
     /// Erased contract predicate asserting pairwise non-aliasing across 6 views.
-    /// @param a First read-only view.
-    /// @param b Second read-only view.
-    /// @param c Third read-only view.
-    /// @param d Fourth read-only view.
-    /// @param e Fifth read-only view.
-    /// @param f Sixth read-only view.
-    /// @returns `true` iff all 15 pairs are disjoint.
+    /// @param a: First read-only view.
+    /// @param b: Second read-only view.
+    /// @param c: Third read-only view.
+    /// @param d: Fourth read-only view.
+    /// @param e: Fifth read-only view.
+    /// @param f: Sixth read-only view.
+    /// @returns: `true` iff all 15 pairs are disjoint.
     require let disjointAll6<'A, 'B, 'C, 'D, 'E, 'F> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) (f: ReadOnlyView<'F>) : bool =
         View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint a e && View.disjoint a f && View.disjoint b c && View.disjoint b d && View.disjoint b e && View.disjoint b f && View.disjoint c d && View.disjoint c e && View.disjoint c f && View.disjoint d e && View.disjoint d f && View.disjoint e f
 
 /// Zero-allocation inlined columnar loops over disjoint Structure-of-Arrays `View<'T>` columns.
 module StructOfArrays =
     /// Writes `value` into every element of `col`.
-    /// @param col Mutable target column view.
-    /// @param value Fill value.
+    /// @param col: Mutable target column view.
+    /// @param value: Fill value.
     let inline fillColumn<'T> (col: View<'T>) (value: 'T) : unit =
         let n = col.Length
         let mutable i = 0
@@ -108,8 +108,8 @@ module StructOfArrays =
             i <- i + 1
 
     /// Applies `f` in place to every element of `col`.
-    /// @param col Mutable target column view.
-    /// @param f Inlined element transformation.
+    /// @param col: Mutable target column view.
+    /// @param f: Inlined element transformation.
     let inline mapColumnInPlace<'T> (col: View<'T>) ([<InlineIfLambda>] f: 'T -> 'T) : unit =
         let n = col.Length
         let mutable i = 0
@@ -121,9 +121,9 @@ module StructOfArrays =
             i <- cur + 1
 
     /// Maps each element of `src` through `f` into the disjoint equal-length column `dst`.
-    /// @param src Read-only source column.
-    /// @param dst Disjoint mutable destination column.
-    /// @param f Inlined element transformation.
+    /// @param src: Read-only source column.
+    /// @param dst: Disjoint mutable destination column.
+    /// @param f: Inlined element transformation.
     let inline mapColumn<'A, 'B> (src: ReadOnlyView<'A>) (dst: View<'B>) ([<InlineIfLambda>] f: 'A -> 'B) : unit =
         require (src.Length = dst.Length && View.disjoint src dst)
         let n = src.Length
@@ -136,10 +136,10 @@ module StructOfArrays =
             i <- cur + 1
 
     /// Combines two equal-length read-only columns `a` and `b` element-wise via `f` into disjoint column `dst`.
-    /// @param a First read-only source column.
-    /// @param b Second read-only source column.
-    /// @param dst Disjoint mutable destination column.
-    /// @param f Inlined binary element combiner.
+    /// @param a: First read-only source column.
+    /// @param b: Second read-only source column.
+    /// @param dst: Disjoint mutable destination column.
+    /// @param f: Inlined binary element combiner.
     let inline zipMapColumns<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (dst: View<'C>) ([<InlineIfLambda>] f: 'A -> 'B -> 'C) : unit =
         require (b.Length = a.Length && dst.Length = a.Length && View.disjoint a b && View.disjoint a dst && View.disjoint b dst)
         let n = a.Length
@@ -152,9 +152,9 @@ module StructOfArrays =
             i <- cur + 1
 
     /// Returns the first index in `col` equal to `needle`, or `-1` if absent.
-    /// @param col Read-only column to search.
-    /// @param needle Scalar value to locate.
-    /// @returns First matching index or `-1`.
+    /// @param col: Read-only column to search.
+    /// @param needle: Scalar value to locate.
+    /// @returns: First matching index or `-1`.
     let inline findColumn<'T when 'T : (int | char | bool | string | float)> (col: ReadOnlyView<'T>) (needle: 'T) : int =
         let n = col.Length
         let mutable i = 0
@@ -167,10 +167,10 @@ module StructOfArrays =
         hit
 
     /// Conditionally updates elements of `targetCol` at indices where `pred maskCol.[i]` is `true`.
-    /// @param maskCol Read-only predicate/mask column.
-    /// @param targetCol Disjoint mutable target column of equal length.
-    /// @param pred Inlined mask predicate.
-    /// @param update Inlined element updater applied where `pred` holds.
+    /// @param maskCol: Read-only predicate/mask column.
+    /// @param targetCol: Disjoint mutable target column of equal length.
+    /// @param pred: Inlined mask predicate.
+    /// @param update: Inlined element updater applied where `pred` holds.
     let inline updateWhere<'M, 'T> (maskCol: ReadOnlyView<'M>) (targetCol: View<'T>) ([<InlineIfLambda>] pred: 'M -> bool) ([<InlineIfLambda>] update: 'T -> 'T) : unit =
         require (maskCol.Length = targetCol.Length && View.disjoint maskCol targetCol)
         let n = maskCol.Length

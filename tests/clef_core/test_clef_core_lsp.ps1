@@ -113,6 +113,12 @@ $nextId = 1
 
 try {
     $initResp = Request-Lsp ($nextId++) 'initialize' @{ processId = $PID; rootUri = $null; capabilities = @{} }
+    if ($null -eq $initResp.result.capabilities.signatureHelpProvider) {
+        Write-Host "FAIL initialize: signatureHelpProvider not advertised" -ForegroundColor Red
+        $failed++
+    } else {
+        Write-Host "PASS initialize advertises signatureHelpProvider"
+    }
     Send-LspMessage @{ jsonrpc = '2.0'; method = 'initialized'; params = @{} }
     Send-LspMessage @{
         jsonrpc = '2.0'
@@ -221,10 +227,155 @@ try {
         position = @{ line = 1; character = $compLines[1].Length }
     }
     $bitsLabels = @($bitsComp.result | ForEach-Object { $_.label })
-    if (($bitsLabels -contains 'shrUnsigned') -and ($bitsLabels -contains 'divUnsigned') -and -not ($bitsLabels -contains 'shrU')) {
-        Write-Host "PASS Bits. completion ($($bitsLabels.Count) items, shrUnsigned present, stale shrU gone)"
+    $shrItem = $bitsComp.result | Where-Object { $_.label -eq 'shrUnsigned' } | Select-Object -First 1
+    if (($bitsLabels -contains 'shrUnsigned') -and ($bitsLabels -contains 'divUnsigned') -and -not ($bitsLabels -contains 'shrU') -and
+        $null -ne $shrItem.documentation -and $null -ne $shrItem.data -and $null -ne $shrItem.data.clefDoc -and $shrItem.data.clefDoc.params.Count -eq 2) {
+        Write-Host "PASS Bits. completion ($($bitsLabels.Count) items, structured data.clefDoc + docs present, stale shrU gone)"
     } else {
-        Write-Host "FAIL Bits. completion: labels=$($bitsLabels -join ',')" -ForegroundColor Red
+        Write-Host "FAIL Bits. completion: labels=$($bitsLabels -join ',') shrItem=$($shrItem | ConvertTo-Json -Depth 6 -Compress)" -ForegroundColor Red
+        $failed++
+    }
+
+    # Test structured clefDoc with indented block tags, user & Clef.Core Hover, SignatureHelp, and Module Completion
+    $docLines = @(
+        'module DocTagTest',
+        '',
+        'module DocMod =',
+        '    /// Combines two bounded integers.',
+        '    ///',
+        '    /// @param a:',
+        '    ///     First non-negative input.',
+        '    ///     - Must satisfy `a >= 0`.',
+        '    ///       - Nested sub-item.',
+        '    ///',
+        '    ///     Second paragraph in block.',
+        '    /// @param b: Second inline input.',
+        '    /// @returns:',
+        '    ///     Sum `a + b` guaranteed non-negative.',
+        '    /// @safety bounds:',
+        '    ///     Checked statically by ProofKernel.',
+        '    /// @example:',
+        '    ///     ```clef',
+        '    ///     let r = DocMod.boundedCombine 1 2',
+        '    ///     ```',
+        '    let boundedCombine (a: int) (b: int) : int =',
+        '        require (a >= 0 && b >= 0)',
+        '        let res = a + b',
+        '        ensure (res >= 0)',
+        '        res',
+        '',
+        'let runDocTest () : int =',
+        '    let xs = Array.zeroCreate 4',
+        '    let sub = Array.slice 1 2 xs',
+        '    let c = DocMod.boundedCombine 10 20',
+        '    let _ = DocMod.',
+        '    sub.Length + c'
+    )
+    $docText = ($docLines -join "`n") + "`n"
+    $docFile = Join-Path $env:TEMP 'clef_core_lsp_doctags.clef'
+    [System.IO.File]::WriteAllText($docFile, $docText, [System.Text.UTF8Encoding]::new($false))
+    $docUri = 'file:///' + ($docFile -replace '\\', '/')
+    Send-LspMessage @{
+        jsonrpc = '2.0'
+        method = 'textDocument/didOpen'
+        params = @{
+            textDocument = @{ uri = $docUri; languageId = 'clef'; version = 1; text = $docText }
+        }
+    }
+    $null = Wait-Diagnostics $docUri
+
+    # 1. Hover on Clef.Core Array.slice (indented @param start: + @example: + contracts)
+    $sliceCol = $docLines[28].IndexOf('slice') + 1
+    $sliceHover = Request-Lsp ($nextId++) 'textDocument/hover' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = 28; character = $sliceCol }
+    }
+    $scd = $sliceHover.result.clefDoc
+    if ($null -ne $scd -and $scd.params.Count -eq 3 -and $scd.params[0].name -eq 'start' -and $scd.params[0].isBlock -eq $true -and
+        $scd.params[0].doc.Contains("`n") -and $scd.params[1].isBlock -eq $false -and
+        ($scd.tags | Where-Object { $_.tag -eq 'example' -and $_.isBlock -eq $true -and $_.markdown.Contains('```clef') }).Count -ge 1 -and
+        $scd.contracts.requires.Count -ge 1 -and $scd.contracts.ensures.Count -ge 1) {
+        Write-Host "PASS Array.slice structured hover (indented @param + @example block + contracts)"
+    } else {
+        Write-Host "FAIL Array.slice structured hover: $($sliceHover.result | ConvertTo-Json -Depth 8 -Compress)" -ForegroundColor Red
+        $failed++
+    }
+
+    # 2. Hover on user function DocMod.boundedCombine (indented blocks, nested lists, internal blank line, targeted @safety bounds:, contracts)
+    $bcCol = $docLines[29].IndexOf('boundedCombine') + 2
+    $bcHover = Request-Lsp ($nextId++) 'textDocument/hover' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = 29; character = $bcCol }
+    }
+    $bcd = $bcHover.result.clefDoc
+    $expectedParamA = "First non-negative input.`n- Must satisfy ``a >= 0``.`n  - Nested sub-item.`n`nSecond paragraph in block."
+    $safetyTag = $bcd.tags | Where-Object { $_.tag -eq 'safety' } | Select-Object -First 1
+    $exTag = $bcd.tags | Where-Object { $_.tag -eq 'example' } | Select-Object -First 1
+    if ($null -ne $bcd -and $bcd.params.Count -eq 2 -and
+        $bcd.params[0].name -eq 'a' -and $bcd.params[0].isBlock -eq $true -and $bcd.params[0].doc -eq $expectedParamA -and
+        $bcd.params[1].name -eq 'b' -and $bcd.params[1].isBlock -eq $false -and $bcd.params[1].doc -eq 'Second inline input.' -and
+        $bcd.returnsIsBlock -eq $true -and $bcd.returns -eq 'Sum `a + b` guaranteed non-negative.' -and
+        $null -ne $safetyTag -and $safetyTag.target -eq 'bounds' -and $safetyTag.isBlock -eq $true -and
+        $null -ne $exTag -and $exTag.isBlock -eq $true -and $exTag.markdown.Contains('```clef') -and
+        $bcd.contracts.requires.Count -ge 1 -and $bcd.contracts.ensures.Count -ge 1) {
+        Write-Host "PASS user fn structured hover (exact dedented block + nested indent + blank line + targeted tag + contracts)"
+    } else {
+        Write-Host "FAIL user fn structured hover: $($bcHover.result | ConvertTo-Json -Depth 8 -Compress)" -ForegroundColor Red
+        $failed++
+    }
+
+    # 3. SignatureHelp on Array.slice 1 2 xs across arg positions 0, 1, 2
+    $sh0 = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = 28; character = ($docLines[28].IndexOf(' 1 ') + 2) }
+    }
+    $sh1 = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = 28; character = ($docLines[28].IndexOf(' 2 ') + 2) }
+    }
+    $sh2 = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = 28; character = ($docLines[28].IndexOf(' xs') + 2) }
+    }
+    if ($null -ne $sh0.result -and $sh0.result.activeParameter -eq 0 -and
+        $null -ne $sh1.result -and $sh1.result.activeParameter -eq 1 -and
+        $null -ne $sh2.result -and $sh2.result.activeParameter -eq 2 -and
+        $sh0.result.signatures[0].parameters.Count -eq 3 -and
+        $sh0.result.signatures[0].parameters[0].documentation.value.Contains('Zero-based') -and
+        $null -ne $sh0.result.signatures[0].clefDoc) {
+        Write-Host "PASS Array.slice signatureHelp (activeParameter 0/1/2 + param docs + clefDoc)"
+    } else {
+        Write-Host "FAIL Array.slice signatureHelp: sh0=$($sh0.result | ConvertTo-Json -Depth 6 -Compress) sh1=$($sh1.result.activeParameter) sh2=$($sh2.result.activeParameter)" -ForegroundColor Red
+        $failed++
+    }
+
+    # 4. SignatureHelp on user function DocMod.boundedCombine 10 20 (arg 1)
+    $shUser = Request-Lsp ($nextId++) 'textDocument/signatureHelp' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = 29; character = ($docLines[29].IndexOf(' 20') + 2) }
+    }
+    if ($null -ne $shUser.result -and $shUser.result.activeParameter -eq 1 -and
+        $shUser.result.signatures[0].parameters.Count -eq 2 -and
+        $shUser.result.signatures[0].parameters[0].documentation.value -eq $expectedParamA -and
+        $shUser.result.signatures[0].parameters[1].documentation.value -eq 'Second inline input.' -and
+        $null -ne $shUser.result.signatures[0].clefDoc) {
+        Write-Host "PASS user fn signatureHelp (activeParameter=1 + indented block param doc + clefDoc)"
+    } else {
+        Write-Host "FAIL user fn signatureHelp: $($shUser.result | ConvertTo-Json -Depth 6 -Compress)" -ForegroundColor Red
+        $failed++
+    }
+
+    # 5. User module dot-completion (`DocMod.`) carries structured data.clefDoc
+    $modComp = Request-Lsp ($nextId++) 'textDocument/completion' @{
+        textDocument = @{ uri = $docUri }
+        position = @{ line = 30; character = $docLines[30].Length }
+    }
+    $bcItem = $modComp.result | Where-Object { $_.label -eq 'boundedCombine' } | Select-Object -First 1
+    if ($null -ne $bcItem -and $null -ne $bcItem.documentation -and $null -ne $bcItem.data -and $null -ne $bcItem.data.clefDoc -and
+        $bcItem.data.clefDoc.params.Count -eq 2 -and $bcItem.data.clefDoc.params[0].isBlock -eq $true) {
+        Write-Host "PASS DocMod. user module completion carries structured data.clefDoc"
+    } else {
+        Write-Host "FAIL DocMod. completion: $($modComp.result | ConvertTo-Json -Depth 6 -Compress)" -ForegroundColor Red
         $failed++
     }
 
@@ -270,6 +421,7 @@ try {
     if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
     Remove-Item $tmpFile -ErrorAction SilentlyContinue
     if ($compFile) { Remove-Item $compFile -ErrorAction SilentlyContinue }
+    if ($docFile) { Remove-Item $docFile -ErrorAction SilentlyContinue }
 }
 
 if ($failed -gt 0) {

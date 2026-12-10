@@ -7,20 +7,20 @@ module Clef.Core.Primitives
 // =========================================================================
 
 /// Converts a scalar value (`int`, `float`, `char`, `bool`, or enumeration) to a Pure-NTU signed machine `int`.
-/// @param value Scalar or enum value to convert.
-/// @returns The integer representation of `value`.
+/// @param value: Scalar or enum value to convert.
+/// @returns: The integer representation of `value`.
 [<ClefIntrinsic("int")>]
 val int<'T> (value: 'T) : int
 
 /// Converts a Unicode code point integer to a `char`.
-/// @param code Non-negative integer code point.
-/// @returns The corresponding `char` value.
+/// @param code: Non-negative integer code point.
+/// @returns: The corresponding `char` value.
 [<ClefIntrinsic("char")>]
 val char (code: int) : char
 
 /// Converts a Pure-NTU signed `int` to an IEEE-754 `float`.
-/// @param value Integer value to convert.
-/// @returns Floating-point representation of `value`.
+/// @param value: Integer value to convert.
+/// @returns: Floating-point representation of `value`.
 [<ClefIntrinsic("float")>]
 val float (value: int) : float
 
@@ -29,58 +29,64 @@ val float (value: int) : float
 // =========================================================================
 
 /// Returns the first component of a 2-tuple.
-/// @param pair Input pair `(a, b)`.
-/// @returns The first element `a`.
+/// @param pair: Input pair `(a, b)`.
+/// @returns: The first element `a`.
 [<ClefIntrinsic("fst")>]
 val fst<'A, 'B> (pair: 'A * 'B) : 'A
 
 /// Returns the second component of a 2-tuple.
-/// @param pair Input pair `(a, b)`.
-/// @returns The second element `b`.
+/// @param pair: Input pair `(a, b)`.
+/// @returns: The second element `b`.
 [<ClefIntrinsic("snd")>]
 val snd<'A, 'B> (pair: 'A * 'B) : 'B
 
 /// Explicitly discards any non-unit value and returns `unit`, suppressing `CCS0020` / `CCS8900`.
-/// @param value Value to discard.
+/// @param value: Value to discard.
 [<ClefIntrinsic("ignore")>]
 val ignore<'T> (value: 'T) : unit
+
+/// Polymorphic identity function: returns its argument unchanged.
+/// @param value: Input value.
+/// @returns: `value` unchanged.
+[<ClefIntrinsic("id")>]
+val id<'T> (value: 'T) : 'T
 
 // =========================================================================
 // Polymorphic Numeric & Ordering Operations
 // =========================================================================
 
 /// Returns the absolute value of `x` (polymorphic over `int` and `float`).
-/// @param x Input numeric value.
-/// @returns Non-negative magnitude of `x`.
+/// @param x: Input numeric value.
+/// @returns: Non-negative magnitude of `x`.
 [<ClefIntrinsic("abs")>]
 val abs<'T> (x: 'T) : 'T
 
 /// Returns the smaller of `a` and `b` (polymorphic over `int` and `float`).
-/// @param a First operand.
-/// @param b Second operand.
-/// @returns Minimum of `a` and `b`.
+/// @param a: First operand.
+/// @param b: Second operand.
+/// @returns: Minimum of `a` and `b`.
 [<ClefIntrinsic("min")>]
 val min<'T> (a: 'T) (b: 'T) : 'T
 
 /// Returns the larger of `a` and `b` (polymorphic over `int` and `float`).
-/// @param a First operand.
-/// @param b Second operand.
-/// @returns Maximum of `a` and `b`.
+/// @param a: First operand.
+/// @param b: Second operand.
+/// @returns: Maximum of `a` and `b`.
 [<ClefIntrinsic("max")>]
 val max<'T> (a: 'T) (b: 'T) : 'T
 
 /// Returns the sign of `x`: `-1` if negative, `0` if zero, or `1` if positive (polymorphic over `int` and `float`).
-/// @param x Input numeric value.
-/// @returns Integer sign in `{-1, 0, 1}`.
+/// @param x: Input numeric value.
+/// @returns: Integer sign in `{-1, 0, 1}`.
 [<ClefIntrinsic("sign")>]
 val sign<'T> (x: 'T) : int
     ensure fun r -> r >= -1 && r <= 1
 
 /// Clamps `x` into the closed interval `[lo, hi]` (polymorphic over `int` and `float`).
-/// @param x Input value to clamp.
-/// @param lo Lower bound.
-/// @param hi Upper bound (`lo <= hi`).
-/// @returns Value clamped to `[lo, hi]`.
+/// @param x: Input value to clamp.
+/// @param lo: Lower bound.
+/// @param hi: Upper bound (`lo <= hi`).
+/// @returns: Value clamped to `[lo, hi]`.
 [<ClefIntrinsic("clamp")>]
 val clamp<'T> (x: 'T) (lo: 'T) (hi: 'T) : 'T
 
@@ -89,56 +95,56 @@ val clamp<'T> (x: 'T) (lo: 'T) (hi: 'T) : 'T
 // =========================================================================
 
 /// Rounds `x` downward to the nearest integral floating-point value (`<= x`).
-/// @param x Floating-point input.
-/// @returns Largest integral `float` not greater than `x`.
+/// @param x: Floating-point input.
+/// @returns: Largest integral `float` not greater than `x`.
 [<ClefIntrinsic("floor")>]
 val floor (x: float) : float
 
 /// Rounds `x` upward to the nearest integral floating-point value (`>= x`).
-/// @param x Floating-point input.
-/// @returns Smallest integral `float` not less than `x`.
+/// @param x: Floating-point input.
+/// @returns: Smallest integral `float` not less than `x`.
 [<ClefIntrinsic("ceiling")>]
 val ceiling (x: float) : float
 
 /// Rounds `x` to the nearest integral floating-point value.
-/// @param x Floating-point input.
-/// @returns Nearest integral `float` value.
+/// @param x: Floating-point input.
+/// @returns: Nearest integral `float` value.
 [<ClefIntrinsic("round")>]
 val round (x: float) : float
 
 /// Truncates the fractional part of `x` toward zero.
-/// @param x Floating-point input.
-/// @returns Integral part of `x` truncated toward zero.
+/// @param x: Floating-point input.
+/// @returns: Integral part of `x` truncated toward zero.
 [<ClefIntrinsic("truncate")>]
 val truncate (x: float) : float
 
 /// Computes the sine of `x` in radians.
-/// @param x Angle in radians.
-/// @returns `sin(x)`.
+/// @param x: Angle in radians.
+/// @returns: `sin(x)`.
 [<ClefIntrinsic("sin")>]
 val sin (x: float) : float
 
 /// Computes the cosine of `x` in radians.
-/// @param x Angle in radians.
-/// @returns `cos(x)`.
+/// @param x: Angle in radians.
+/// @returns: `cos(x)`.
 [<ClefIntrinsic("cos")>]
 val cos (x: float) : float
 
 /// Computes the base-`e` exponential `e^x`.
-/// @param x Exponent.
-/// @returns `exp(x)`.
+/// @param x: Exponent.
+/// @returns: `exp(x)`.
 [<ClefIntrinsic("exp")>]
 val exp (x: float) : float
 
 /// Computes the natural logarithm `ln(x)`.
-/// @param x Positive floating-point input.
-/// @returns `ln(x)`.
+/// @param x: Positive floating-point input.
+/// @returns: `ln(x)`.
 [<ClefIntrinsic("log")>]
 val log (x: float) : float
 
 /// Computes the non-negative square root of `x`.
-/// @param x Non-negative floating-point input.
-/// @returns Square root of `x`.
+/// @param x: Non-negative floating-point input.
+/// @returns: Square root of `x`.
 [<ClefIntrinsic("sqrt")>]
 val sqrt (x: float) : float
 
@@ -147,29 +153,29 @@ val sqrt (x: float) : float
 // =========================================================================
 
 /// Constructs a present `Option<'T>` carrying `value`.
-/// @param value Payload value.
-/// @returns `Option<'T>` containing `value`.
+/// @param value: Payload value.
+/// @returns: `Option<'T>` containing `value`.
 [<ClefIntrinsic("Some")>]
 val Some<'T> (value: 'T) : Option<'T>
 
 /// Constructs an absent `Option<'T>` with no payload.
-/// @returns Empty `Option<'T>`.
+/// @returns: Empty `Option<'T>`.
 [<ClefIntrinsic("None")>]
 val None<'T> () : Option<'T>
 
 /// Constructs a successful `Result<'T, 'E>` carrying `value`.
-/// @param value Success payload.
-/// @returns `Result<'T, 'E>` in the success state.
+/// @param value: Success payload.
+/// @returns: `Result<'T, 'E>` in the success state.
 [<ClefIntrinsic("Ok")>]
 val Ok<'T, 'E> (value: 'T) : Result<'T, 'E>
 
 /// Constructs a failed `Result<'T, 'E>` carrying `error`.
-/// @param error Failure payload.
-/// @returns `Result<'T, 'E>` in the error state.
+/// @param error: Failure payload.
+/// @returns: `Result<'T, 'E>` in the error state.
 [<ClefIntrinsic("Error")>]
 val Error<'T, 'E> (error: 'E) : Result<'T, 'E>
 
 /// Constructs an empty immutable singly-linked `list<'T>` (equivalent to `[]`).
-/// @returns Empty `list<'T>`.
+/// @returns: Empty `list<'T>`.
 [<ClefIntrinsic("Empty")>]
 val Empty<'T> () : list<'T>

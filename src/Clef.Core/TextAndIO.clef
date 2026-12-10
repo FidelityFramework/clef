@@ -6,22 +6,22 @@ module Clef.Core.TextAndIO
 [<ClefCorePrelude>]
 module Console =
     /// Writes `text` followed by a newline (`\n`) to standard output (`stdout`).
-    /// @param text UTF-8 string to write.
+    /// @param text: UTF-8 string to write.
     [<ClefIntrinsic("Console.writeln")>]
     val writeln (text: string) : unit
 
     /// Writes `text` without a trailing newline to standard output (`stdout`).
-    /// @param text UTF-8 string to write.
+    /// @param text: UTF-8 string to write.
     [<ClefIntrinsic("Console.write")>]
     val write (text: string) : unit
 
     /// Writes `text` followed by a newline (`\n`) to standard error (`stderr`).
-    /// @param text UTF-8 string to write.
+    /// @param text: UTF-8 string to write.
     [<ClefIntrinsic("Console.ewriteln")>]
     val ewriteln (text: string) : unit
 
     /// Writes `text` without a trailing newline to standard error (`stderr`).
-    /// @param text UTF-8 string to write.
+    /// @param text: UTF-8 string to write.
     [<ClefIntrinsic("Console.ewrite")>]
     val ewrite (text: string) : unit
 
@@ -29,20 +29,20 @@ module Console =
 [<ClefCorePrelude>]
 module Format =
     /// Formats a signed Pure-NTU `int` as a base-10 ASCII string.
-    /// @param value Integer value to format.
-    /// @returns Base-10 decimal string representation.
+    /// @param value: Integer value to format.
+    /// @returns: Base-10 decimal string representation.
     [<ClefIntrinsic("Format.int")>]
     val int (value: int) : string
 
     /// Formats an IEEE-754 `float` as a decimal string.
-    /// @param value Floating-point value to format.
-    /// @returns Decimal string representation.
+    /// @param value: Floating-point value to format.
+    /// @returns: Decimal string representation.
     [<ClefIntrinsic("Format.float")>]
     val float (value: float) : string
 
     /// Formats a single `char` value as a 1-character UTF-8 string.
-    /// @param value Character to format.
-    /// @returns Single-character string representation.
+    /// @param value: Character to format.
+    /// @returns: Single-character string representation.
     [<ClefIntrinsic("Format.char")>]
     val char (value: char) : string
 
@@ -50,28 +50,28 @@ module Format =
 [<ClefCorePrelude>]
 module String =
     /// Converts a UTF-8 `string` into an owned array of unsigned byte values (`0..255`).
-    /// @param text Input string.
-    /// @returns Array of UTF-8 byte values.
+    /// @param text: Input string.
+    /// @returns: Array of UTF-8 byte values.
     [<ClefIntrinsic("String.toBytes")>]
     val toBytes (text: string) : int array
         ensure fun r -> r.Length >= 0
 
     /// Constructs a `string` from an array of UTF-8 byte values (`0..255`).
-    /// @param bytes Array of UTF-8 byte values.
-    /// @returns Newly constructed `string`.
+    /// @param bytes: Array of UTF-8 byte values.
+    /// @returns: Newly constructed `string`.
     [<ClefIntrinsic("String.fromBytes")>]
     val fromBytes (bytes: int array) : string
 
     /// Returns the byte length of `text`.
-    /// @param text Input string.
-    /// @returns Non-negative byte length of `text`.
+    /// @param text: Input string.
+    /// @returns: Non-negative byte length of `text`.
     [<ClefIntrinsic("String.length")>]
     val length (text: string) : int
         ensure fun r -> r >= 0
 
     /// Concatenates two strings `a` and `b` into a newly allocated string.
-    /// @param a Prefix string.
-    /// @param b Suffix string.
-    /// @returns Concatenated string `a + b`.
+    /// @param a: Prefix string.
+    /// @param b: Suffix string.
+    /// @returns: Concatenated string `a + b`.
     [<ClefIntrinsic("String.concat2")>]
     val concat2 (a: string) (b: string) : string

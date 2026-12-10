@@ -719,7 +719,7 @@ let lspPropagateCrossProjectEdit
 
 let lspIsDocQueryMethod (meth: string) : bool =
     meth = "textDocument/documentSymbol" || meth = "textDocument/hover" || meth = "textDocument/definition" ||
-    meth = "textDocument/completion" || meth = "textDocument/semanticTokens/full" || meth = "textDocument/inlayHint" ||
+    meth = "textDocument/completion" || meth = "textDocument/signatureHelp" || meth = "textDocument/semanticTokens/full" || meth = "textDocument/inlayHint" ||
     meth = "textDocument/codeLens" || meth = "textDocument/codeAction" ||
     meth = "clef/obligations" || meth = "clef/gutter" || meth = "clef/hypergraph" || meth = "clef/nodeDetail" || meth = "clef/dossier"
 
@@ -1163,7 +1163,7 @@ let cmdLsp () : int =
                     let rpos : int array = Array.zeroCreate 1
                     bufEmitStr resp rpos "{\"jsonrpc\":\"2.0\",\"id\":"
                     bufEmitStr resp rpos idRaw
-                    bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp-selfhost\",\"version\":\"0.6.0\"}}}"
+                    bufEmitStr resp rpos ",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\" \",\"(\"],\"retriggerCharacters\":[\" \",\",\",\")\"]},\"codeActionProvider\":true,\"inlayHintProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"interface\",\"module\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"clefContract\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"mutable\",\"defaultLibrary\",\"erased\",\"dead\"]}}},\"serverInfo\":{\"name\":\"clef-lsp-selfhost\",\"version\":\"0.6.0\"}}}"
                     lspSendMessage resp rpos.[0]
                 elif meth = "initialized" then
                     if wsRootCnt.[0] > 0 && not wsLoaded then
@@ -1295,6 +1295,8 @@ let cmdLsp () : int =
                         lspHandleDefinition coreIdx idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] dagFiles fileSpans activeMeta.[3] tok ast ex sym st
                     elif meth = "textDocument/completion" then
                         lspHandleCompletion coreIdx idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st
+                    elif meth = "textDocument/signatureHelp" then
+                        lspHandleSignatureHelp coreIdx idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st
                     elif meth = "textDocument/semanticTokens/full" then
                         lspHandleSemanticTokens idRaw workBuf activeMeta.[1] activeMeta.[2] tok sym st
                     elif meth = "textDocument/inlayHint" then

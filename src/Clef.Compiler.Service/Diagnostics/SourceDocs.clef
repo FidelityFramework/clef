@@ -651,7 +651,741 @@ let docExtractDoctests (entries: DocEntrySoA) (eCnt: int) (textBuf: int array) (
         ei <- ei + 1
     dtCnt
 
-/// Emit live Markdown hover snippet (doc summary + `[<Experimental>]`/`[<Obsolete>]`/`[<MustUse>]` banners)
+let [<Literal>] DOC_TAG_CAP = 32
+
+type DocTagTable =
+    { ProseBuf : int array
+      ProseLen : int
+      TagBuf   : int array
+      TagOff   : int array
+      TagLen   : int array
+      TgtOff   : int array
+      TgtLen   : int array
+      BodyOff  : int array
+      BodyLen  : int array
+      IsBlock  : int array
+      Count    : int }
+
+let docMeasureIndent (buf: int array) (ls: int) (le: int) : int =
+    let mutable i = ls
+    let mutable cols = 0
+    while i < le && (buf.[i] = 32 || buf.[i] = 9) do
+        cols <- cols + (if buf.[i] = 9 then 4 else 1)
+        i <- i + 1
+    cols
+
+let docLineIsBlank (buf: int array) (ls: int) (le: int) : bool =
+    let mutable i = ls
+    while i < le && (buf.[i] = 32 || buf.[i] = 9 || buf.[i] = 13) do
+        i <- i + 1
+    i >= le
+
+let docStripIndentCols (buf: int array) (ls: int) (le: int) (stripCols: int) : int =
+    let mutable i = ls
+    let mutable cols = 0
+    while i < le && cols < stripCols && (buf.[i] = 32 || buf.[i] = 9) do
+        cols <- cols + (if buf.[i] = 9 then 4 else 1)
+        i <- i + 1
+    i
+
+let docIsFenceAt (buf: int array) (ls: int) (le: int) : bool =
+    let p = docSkipHorizWs buf ls le
+    p + 2 < le && buf.[p] = 96 && buf.[p + 1] = 96 && buf.[p + 2] = 96
+
+let docPeekNextNonBlankIndent (buf: int array) (startP: int) (lim: int) : int =
+    let mutable p = startP
+    let mutable res = -1
+    while p < lim && res < 0 do
+        let ls = p
+        let mutable le = p
+        while le < lim && buf.[le] <> 10 do le <- le + 1
+        if not (docLineIsBlank buf ls le) then
+            res <- docMeasureIndent buf ls le
+        p <- if le < lim then le + 1 else lim
+    res
+
+let docIsTagNameStart (c: int) : bool =
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+let docIsTagNameCont (c: int) : bool =
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 45
+
+/// Try to parse a top-level `@tag [target]:` header on `[ls .. le)`.
+/// Writes `[tagS, tagL, tgtS, tgtL, colPos]` into `out5` and returns `true` on match.
+let docTryParseTagHeader (buf: int array) (ls: int) (le: int) (out5: int array) : bool =
+    require (out5.Length >= 5)
+    if ls >= le || buf.[ls] <> 64 then false
+    elif ls + 1 >= le || not (docIsTagNameStart buf.[ls + 1]) then false
+    else
+        let tagS = ls + 1
+        let mutable q = tagS + 1
+        while q < le && docIsTagNameCont buf.[q] do
+            q <- q + 1
+        let tagL = q - tagS
+        let p0 = docSkipHorizWs buf q le
+        if p0 < le && buf.[p0] = 58 then
+            out5.[0] <- tagS
+            out5.[1] <- tagL
+            out5.[2] <- 0
+            out5.[3] <- 0
+            out5.[4] <- p0
+            true
+        elif p0 > q && p0 < le then
+            let tgtS = p0
+            let mutable tq = tgtS
+            while tq < le && buf.[tq] <> 58 && buf.[tq] <> 32 && buf.[tq] <> 9 && buf.[tq] <> 13 do
+                tq <- tq + 1
+            let tgtL = tq - tgtS
+            let p1 = docSkipHorizWs buf tq le
+            if tgtL > 0 && p1 < le && buf.[p1] = 58 then
+                out5.[0] <- tagS
+                out5.[1] <- tagL
+                out5.[2] <- tgtS
+                out5.[3] <- tgtL
+                out5.[4] <- p1
+                true
+            else false
+        else false
+
+/// Parse normalized doc text into top-level prose and structured `@tag [target]:` entries.
+/// Tags followed by a newline and indentation (`:\n    ...`) form dedented Markdown blocks at that indent (`IsBlock = 1`),
+/// preserving nested relative indentation, lists, fenced code blocks, and internal blank lines until dedent.
+let docParseTags (textBuf: int array) (dOff: int) (dLen: int) : DocTagTable =
+    let cap = if dLen > 64 then dLen + 64 else 64
+    let proseBuf : int array = Array.zeroCreate cap
+    let ppos : int array = Array.zeroCreate 1
+    let tagBuf : int array = Array.zeroCreate (cap + 256)
+    let tpos : int array = Array.zeroCreate 1
+    let tagOff : int array = Array.zeroCreate DOC_TAG_CAP
+    let tagLen : int array = Array.zeroCreate DOC_TAG_CAP
+    let tgtOff : int array = Array.zeroCreate DOC_TAG_CAP
+    let tgtLen : int array = Array.zeroCreate DOC_TAG_CAP
+    let bodyOff : int array = Array.zeroCreate DOC_TAG_CAP
+    let bodyLen : int array = Array.zeroCreate DOC_TAG_CAP
+    let isBlock : int array = Array.zeroCreate DOC_TAG_CAP
+    let hdr5 : int array = Array.zeroCreate 5
+    let mutable cnt = 0
+    let mutable inTopFence = false
+    let dLim = if dOff + dLen <= textBuf.Length then dOff + dLen else textBuf.Length
+    let mutable p = if dOff >= 0 then dOff else 0
+    while p < dLim do
+        let ls = p
+        let mutable le = p
+        while le < dLim && textBuf.[le] <> 10 do le <- le + 1
+        let mutable leTrim = le
+        while leTrim > ls && (textBuf.[leTrim - 1] = 13 || textBuf.[leTrim - 1] = 32 || textBuf.[leTrim - 1] = 9) do
+            leTrim <- leTrim - 1
+        if not inTopFence && docTryParseTagHeader textBuf ls leTrim hdr5 && cnt < DOC_TAG_CAP then
+            let tagS = hdr5.[0]
+            let tagL = hdr5.[1]
+            let tgtS = hdr5.[2]
+            let tgtL = hdr5.[3]
+            let colPos = hdr5.[4]
+            let tNameOff = tpos.[0]
+            fdEmitSlice tagBuf tpos textBuf tagS tagL
+            let tNameLen = tpos.[0] - tNameOff
+            let tTgtOff = tpos.[0]
+            if tgtL > 0 then fdEmitSlice tagBuf tpos textBuf tgtS tgtL
+            let tTgtLen = tpos.[0] - tTgtOff
+            let inlineS = docSkipHorizWs textBuf (colPos + 1) leTrim
+            let inlineL = if leTrim > inlineS then leTrim - inlineS else 0
+            p <- if le < dLim then le + 1 else dLim
+            let bOff = tpos.[0]
+            let mutable isBlk = 0
+            if inlineL = 0 then
+                let blkInd = docPeekNextNonBlankIndent textBuf p dLim
+                if blkInd > 0 then
+                    isBlk <- 1
+                    let mutable skipLead = true
+                    while p < dLim && skipLead do
+                        let bls0 = p
+                        let mutable ble0 = p
+                        while ble0 < dLim && textBuf.[ble0] <> 10 do ble0 <- ble0 + 1
+                        if docLineIsBlank textBuf bls0 ble0 then
+                            p <- if ble0 < dLim then ble0 + 1 else dLim
+                        else
+                            skipLead <- false
+                    let mutable emittedLines = 0
+                    let mutable keepBlk = true
+                    while p < dLim && keepBlk do
+                        let bls = p
+                        let mutable ble = p
+                        while ble < dLim && textBuf.[ble] <> 10 do ble <- ble + 1
+                        if docLineIsBlank textBuf bls ble then
+                            let nxtInd = docPeekNextNonBlankIndent textBuf (if ble < dLim then ble + 1 else dLim) dLim
+                            if nxtInd >= blkInd then
+                                if emittedLines > 0 then fdEmitByte tagBuf tpos 10
+                                p <- if ble < dLim then ble + 1 else dLim
+                            else
+                                keepBlk <- false
+                        else
+                            let ind = docMeasureIndent textBuf bls ble
+                            if ind >= blkInd then
+                                if emittedLines > 0 then fdEmitByte tagBuf tpos 10
+                                let stripped = docStripIndentCols textBuf bls ble blkInd
+                                let bleClean = if ble > stripped && textBuf.[ble - 1] = 13 then ble - 1 else ble
+                                fdEmitSlice tagBuf tpos textBuf stripped (bleClean - stripped)
+                                emittedLines <- emittedLines + 1
+                                p <- if ble < dLim then ble + 1 else dLim
+                            else
+                                keepBlk <- false
+            else
+                fdEmitSlice tagBuf tpos textBuf inlineS inlineL
+                let mutable contInd = -1
+                let mutable inContFence = false
+                let mutable keepCont = true
+                while p < dLim && keepCont do
+                    let cls = p
+                    let mutable cle = p
+                    while cle < dLim && textBuf.[cle] <> 10 do cle <- cle + 1
+                    if docLineIsBlank textBuf cls cle then
+                        let nxtInd = docPeekNextNonBlankIndent textBuf (if cle < dLim then cle + 1 else dLim) dLim
+                        if inContFence || (contInd > 0 && nxtInd >= contInd) then
+                            fdEmitByte tagBuf tpos 10
+                            p <- if cle < dLim then cle + 1 else dLim
+                        else
+                            keepCont <- false
+                    else
+                        let ind = docMeasureIndent textBuf cls cle
+                        if ind > 0 && (contInd < 0 || ind >= contInd || inContFence) then
+                            if contInd < 0 then contInd <- ind
+                            let stripC = if ind < contInd then ind else contInd
+                            let stripped = docStripIndentCols textBuf cls cle stripC
+                            let cleClean = if cle > stripped && textBuf.[cle - 1] = 13 then cle - 1 else cle
+                            fdEmitByte tagBuf tpos 10
+                            fdEmitSlice tagBuf tpos textBuf stripped (cleClean - stripped)
+                            if docIsFenceAt textBuf stripped cleClean then inContFence <- not inContFence
+                            p <- if cle < dLim then cle + 1 else dLim
+                        else
+                            keepCont <- false
+            let bLen = tpos.[0] - bOff
+            tagOff.[cnt] <- tNameOff
+            tagLen.[cnt] <- tNameLen
+            tgtOff.[cnt] <- tTgtOff
+            tgtLen.[cnt] <- tTgtLen
+            bodyOff.[cnt] <- bOff
+            bodyLen.[cnt] <- bLen
+            isBlock.[cnt] <- isBlk
+            cnt <- cnt + 1
+        else
+            let leClean = if le > ls && textBuf.[le - 1] = 13 then le - 1 else le
+            if docIsFenceAt textBuf ls leClean then inTopFence <- not inTopFence
+            if ppos.[0] > 0 then fdEmitByte proseBuf ppos 10
+            let emitS = if not inTopFence && ls + 1 < leClean && textBuf.[ls] = 92 && textBuf.[ls + 1] = 64 then ls + 1 else ls
+            fdEmitSlice proseBuf ppos textBuf emitS (leClean - emitS)
+            p <- if le < dLim then le + 1 else dLim
+    let mutable pLen = ppos.[0]
+    while pLen > 0 && (proseBuf.[pLen - 1] = 10 || proseBuf.[pLen - 1] = 13 || proseBuf.[pLen - 1] = 32 || proseBuf.[pLen - 1] = 9) do
+        pLen <- pLen - 1
+    { ProseBuf = proseBuf
+      ProseLen = pLen
+      TagBuf = tagBuf
+      TagOff = tagOff
+      TagLen = tagLen
+      TgtOff = tgtOff
+      TgtLen = tgtLen
+      BodyOff = bodyOff
+      BodyLen = bodyLen
+      IsBlock = isBlock
+      Count = cnt }
+
+let docSliceHasNewline (buf: int array) (off: int) (len: int) : bool =
+    let mutable i = 0
+    let mutable hit = false
+    while i < len && off + i < buf.Length && not hit do
+        if buf.[off + i] = 10 then hit <- true
+        i <- i + 1
+    hit
+
+/// Emit a multi-line slice with 2-space Markdown list-continuation indentation, JSON-escaped.
+let docEmitIndentedMdJsonEsc (resp: int array) (rpos: int array) (buf: int array) (off: int) (len: int) : unit =
+    require (rpos.Length >= 1)
+    let lim = if off + len <= buf.Length then off + len else buf.Length
+    let mutable p = off
+    let mutable first = true
+    while p < lim do
+        let ls = p
+        let mutable le = p
+        while le < lim && buf.[le] <> 10 do le <- le + 1
+        if not first then fdEmitStr resp rpos "\\n"
+        first <- false
+        if le > ls then
+            fdEmitStr resp rpos "  "
+            bufEmitJsonEscSlice resp rpos buf ls (le - ls)
+        p <- if le < lim then le + 1 else lim
+
+/// Emit a tag name with capitalized first letter (e.g. `example` -> `Example`), JSON-escaped.
+let docEmitTagTitleJsonEsc (resp: int array) (rpos: int array) (buf: int array) (off: int) (len: int) : unit =
+    require (rpos.Length >= 1)
+    if len > 0 && off >= 0 && off < buf.Length then
+        let c0 = buf.[off]
+        let up0 = if c0 >= 97 && c0 <= 122 then c0 - 32 else c0
+        let one : int array = Array.zeroCreate 1
+        one.[0] <- up0
+        bufEmitJsonEscSlice resp rpos one 0 1
+        if len > 1 then bufEmitJsonEscSlice resp rpos buf (off + 1) (len - 1)
+
+/// Format a parsed `DocTagTable` into clean JSON-escaped Markdown (prose + Parameters + Type Parameters + Returns + Tags).
+let docEmitFormattedMarkdown (resp: int array) (rpos: int array) (tbl: DocTagTable) : unit =
+    require (rpos.Length >= 1)
+    let mutable hasOutput = false
+    if tbl.ProseLen > 0 then
+        bufEmitJsonEscSlice resp rpos tbl.ProseBuf 0 (if tbl.ProseLen > 2400 then 2400 else tbl.ProseLen)
+        hasOutput <- true
+    let mutable paramCnt = 0
+    let mutable i = 0
+    while i < tbl.Count do
+        if bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "param" && tbl.TgtLen.[i] > 0 then
+            if paramCnt = 0 then
+                if hasOutput then fdEmitStr resp rpos "\\n\\n"
+                fdEmitStr resp rpos "**Parameters:**"
+                hasOutput <- true
+            fdEmitStr resp rpos "\\n- `"
+            bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.TgtOff.[i] tbl.TgtLen.[i]
+            fdEmitStr resp rpos "`"
+            if tbl.BodyLen.[i] > 0 then
+                if tbl.IsBlock.[i] <> 0 || docSliceHasNewline tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i] then
+                    fdEmitStr resp rpos ":\\n"
+                    docEmitIndentedMdJsonEsc resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
+                else
+                    fdEmitStr resp rpos ": "
+                    bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
+            paramCnt <- paramCnt + 1
+        i <- i + 1
+    let mutable tpCnt = 0
+    i <- 0
+    while i < tbl.Count do
+        if (bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeparam") && tbl.TgtLen.[i] > 0 then
+            if tpCnt = 0 then
+                if hasOutput then fdEmitStr resp rpos "\\n\\n"
+                fdEmitStr resp rpos "**Type Parameters:**"
+                hasOutput <- true
+            fdEmitStr resp rpos "\\n- `"
+            bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.TgtOff.[i] tbl.TgtLen.[i]
+            fdEmitStr resp rpos "`"
+            if tbl.BodyLen.[i] > 0 then
+                if tbl.IsBlock.[i] <> 0 || docSliceHasNewline tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i] then
+                    fdEmitStr resp rpos ":\\n"
+                    docEmitIndentedMdJsonEsc resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
+                else
+                    fdEmitStr resp rpos ": "
+                    bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
+            tpCnt <- tpCnt + 1
+        i <- i + 1
+    i <- 0
+    while i < tbl.Count do
+        if bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "return" then
+            if hasOutput then fdEmitStr resp rpos "\\n\\n"
+            fdEmitStr resp rpos "**Returns:**"
+            hasOutput <- true
+            if tbl.BodyLen.[i] > 0 then
+                if tbl.IsBlock.[i] <> 0 || docSliceHasNewline tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i] then
+                    fdEmitStr resp rpos "\\n\\n"
+                    bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
+                else
+                    fdEmitStr resp rpos " "
+                    bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
+        i <- i + 1
+    i <- 0
+    while i < tbl.Count do
+        let isParam = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "param"
+        let isTp = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeparam"
+        let isRet = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "return"
+        if not isParam && not isTp && not isRet then
+            if hasOutput then fdEmitStr resp rpos "\\n\\n"
+            fdEmitStr resp rpos "**"
+            docEmitTagTitleJsonEsc resp rpos tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i]
+            if tbl.TgtLen.[i] > 0 then
+                fdEmitStr resp rpos " `"
+                bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.TgtOff.[i] tbl.TgtLen.[i]
+                fdEmitStr resp rpos "`"
+            fdEmitStr resp rpos ":**"
+            hasOutput <- true
+            if tbl.BodyLen.[i] > 0 then
+                if tbl.IsBlock.[i] <> 0 || docSliceHasNewline tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i] then
+                    fdEmitStr resp rpos "\\n\\n"
+                    bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
+                else
+                    fdEmitStr resp rpos " "
+                    bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[i] tbl.BodyLen.[i]
+        i <- i + 1
+
+/// Extract raw dedented doc text immediately above `declNameOff` (`///` or `///{ ... }///`, skipping `[<...>]` lines).
+let docExtractRawAboveDecl (src: int array) (srcLen: int) (declNameOff: int) (outBuf: int array) (outPos: int array) : bool =
+    require (outPos.Length >= 1)
+    if declNameOff < 0 || declNameOff >= srcLen || srcLen > src.Length then false
+    else
+        let mutable ls = declNameOff
+        while ls > 0 && src.[ls - 1] <> 10 do ls <- ls - 1
+        let mutable curLineStart = ls
+        let mutable skipAttrs = true
+        let mutable attrGuard = 0
+        while skipAttrs && curLineStart > 0 && attrGuard < 16 do
+            let mutable prevEnd = curLineStart - 1
+            if prevEnd > 0 && src.[prevEnd - 1] = 13 then prevEnd <- prevEnd - 1
+            let mutable prevStart = prevEnd
+            while prevStart > 0 && src.[prevStart - 1] <> 10 do prevStart <- prevStart - 1
+            let p0 = docSkipHorizWs src prevStart prevEnd
+            if p0 + 1 < prevEnd && src.[p0] = 91 && src.[p0 + 1] = 60 then
+                curLineStart <- prevStart
+                attrGuard <- attrGuard + 1
+            else
+                skipAttrs <- false
+        if curLineStart <= 0 then false
+        else
+            let mutable docEnd = curLineStart - 1
+            if docEnd > 0 && src.[docEnd - 1] = 13 then docEnd <- docEnd - 1
+            let mutable prevStart = docEnd
+            while prevStart > 0 && src.[prevStart - 1] <> 10 do prevStart <- prevStart - 1
+            let p0 = docSkipHorizWs src prevStart docEnd
+            let isTripleSlash =
+                p0 + 2 < docEnd && src.[p0] = 47 && src.[p0 + 1] = 47 && src.[p0 + 2] = 47 &&
+                (p0 + 3 >= docEnd || (src.[p0 + 3] <> 47 && src.[p0 + 3] <> 123))
+            if isTripleSlash then
+                let mutable docStart = prevStart
+                let mutable walkBack = true
+                let mutable lineGuard = 0
+                while walkBack && docStart > 0 && lineGuard < 128 do
+                    let mutable pe = docStart - 1
+                    if pe > 0 && src.[pe - 1] = 13 then pe <- pe - 1
+                    let mutable ps = pe
+                    while ps > 0 && src.[ps - 1] <> 10 do ps <- ps - 1
+                    let q0 = docSkipHorizWs src ps pe
+                    if q0 + 2 < pe && src.[q0] = 47 && src.[q0 + 1] = 47 && src.[q0 + 2] = 47 &&
+                       (q0 + 3 >= pe || (src.[q0 + 3] <> 47 && src.[q0 + 3] <> 123)) then
+                        docStart <- ps
+                        lineGuard <- lineGuard + 1
+                    else
+                        walkBack <- false
+                let tmpBuf : int array = Array.zeroCreate 8192
+                let tpos : int array = Array.zeroCreate 1
+                let mutable i = docStart
+                let mutable firstLine = true
+                while i < curLineStart && tpos.[0] < tmpBuf.Length - 2 do
+                    let q0 = docSkipHorizWs src i curLineStart
+                    if q0 + 2 < curLineStart && src.[q0] = 47 && src.[q0 + 1] = 47 && src.[q0 + 2] = 47 then
+                        if not firstLine then fdEmitByte tmpBuf tpos 10
+                        firstLine <- false
+                        let mutable q = q0 + 3
+                        while q < curLineStart && src.[q] <> 10 && src.[q] <> 13 do
+                            if tpos.[0] < tmpBuf.Length - 2 then fdEmitByte tmpBuf tpos src.[q]
+                            q <- q + 1
+                        if q < curLineStart && src.[q] = 13 then q <- q + 1
+                        if q < curLineStart && src.[q] = 10 then q <- q + 1
+                        i <- q
+                    else
+                        i <- curLineStart
+                let (_, dLen) = docDedentEmit tmpBuf tpos.[0] outBuf outPos
+                dLen > 0
+            else
+                let mutable te = docEnd
+                while te > prevStart && (src.[te - 1] = 32 || src.[te - 1] = 9) do te <- te - 1
+                if te >= 4 && src.[te - 4] = 125 && src.[te - 3] = 47 && src.[te - 2] = 47 && src.[te - 1] = 47 then
+                    let winStart = if curLineStart > 8192 then curLineStart - 8192 else 0
+                    let mutable s = te - 4
+                    let mutable foundOpen = -1
+                    while s >= winStart && foundOpen < 0 do
+                        if s + 3 < te && src.[s] = 47 && src.[s + 1] = 47 && src.[s + 2] = 47 && src.[s + 3] = 123 then
+                            foundOpen <- s + 4
+                        s <- s - 1
+                    if foundOpen >= 0 then
+                        let mutable bs = foundOpen
+                        let mutable be = te - 4
+                        if bs < be && src.[bs] = 13 then bs <- bs + 1
+                        if bs < be && src.[bs] = 10 then bs <- bs + 1
+                        let mutable beT = be
+                        while beT > bs && (src.[beT - 1] = 32 || src.[beT - 1] = 9) do beT <- beT - 1
+                        if beT > bs && src.[beT - 1] = 10 then
+                            be <- beT - 1
+                            if be > bs && src.[be - 1] = 13 then be <- be - 1
+                        let tmpBuf : int array = Array.zeroCreate 8192
+                        let tpos : int array = Array.zeroCreate 1
+                        let mutable k = bs
+                        while k < be && tpos.[0] < tmpBuf.Length - 2 do
+                            if src.[k] <> 13 then fdEmitByte tmpBuf tpos src.[k]
+                            k <- k + 1
+                        let (_, dLen) = docDedentEmit tmpBuf tpos.[0] outBuf outPos
+                        dLen > 0
+                    else false
+                else false
+
+/// Extract `(name: type)` parameter spans from a Clef signature line (`val foo<'T> (x: int) (y: 'T array) : 'T`).
+/// Returns parameter count and fills `pNameOff/Len`, `pTyOff/Len`, and `pSpanOff/Len` (the exact `(name: type)` slice in `sigBuf`).
+let docExtractSigParams (sigBuf: int array) (sigOff: int) (sigLen: int) (pNameOff: int array) (pNameLen: int array) (pTyOff: int array) (pTyLen: int array) (pSpanOff: int array) (pSpanLen: int array) : int =
+    let lim = if sigOff + sigLen <= sigBuf.Length then sigOff + sigLen else sigBuf.Length
+    let mutable p = if sigOff >= 0 then sigOff else 0
+    let mutable angleDepth = 0
+    let mutable foundParen = false
+    let mutable stopHdr = false
+    while p < lim && not foundParen && not stopHdr do
+        let c = sigBuf.[p]
+        if c = 60 then angleDepth <- angleDepth + 1; p <- p + 1
+        elif c = 62 && angleDepth > 0 then angleDepth <- angleDepth - 1; p <- p + 1
+        elif angleDepth = 0 && c = 40 then foundParen <- true
+        elif angleDepth = 0 && (c = 61 || c = 58) then stopHdr <- true
+        else p <- p + 1
+    let mutable cnt = 0
+    while p < lim && cnt < pNameOff.Length && cnt < 16 do
+        let c = sigBuf.[p]
+        if c = 32 || c = 9 then p <- p + 1
+        elif c = 40 then
+            let spanS = p
+            let mutable depth = 1
+            let mutable q = p + 1
+            while q < lim && depth > 0 do
+                if sigBuf.[q] = 40 then depth <- depth + 1
+                elif sigBuf.[q] = 41 then depth <- depth - 1
+                q <- q + 1
+            let spanE = q
+            let innerS = docSkipHorizWs sigBuf (spanS + 1) (if spanE > spanS + 1 then spanE - 1 else spanS + 1)
+            let mutable innerE = if spanE > spanS + 1 then spanE - 1 else spanS + 1
+            while innerE > innerS && (sigBuf.[innerE - 1] = 32 || sigBuf.[innerE - 1] = 9) do innerE <- innerE - 1
+            if innerE > innerS then
+                let mutable colAt = -1
+                let mutable d2 = 0
+                let mutable k = innerS
+                while k < innerE && colAt < 0 do
+                    if sigBuf.[k] = 40 || sigBuf.[k] = 60 then d2 <- d2 + 1
+                    elif (sigBuf.[k] = 41 || sigBuf.[k] = 62) && d2 > 0 then d2 <- d2 - 1
+                    elif d2 = 0 && sigBuf.[k] = 58 then colAt <- k
+                    k <- k + 1
+                if colAt > innerS then
+                    let mutable nS = innerS
+                    let mutable nE = colAt
+                    while nE > nS && (sigBuf.[nE - 1] = 32 || sigBuf.[nE - 1] = 9) do nE <- nE - 1
+                    let tS = docSkipHorizWs sigBuf (colAt + 1) innerE
+                    let tE = innerE
+                    pNameOff.[cnt] <- nS
+                    pNameLen.[cnt] <- nE - nS
+                    pTyOff.[cnt] <- tS
+                    pTyLen.[cnt] <- if tE > tS then tE - tS else 0
+                    pSpanOff.[cnt] <- spanS
+                    pSpanLen.[cnt] <- spanE - spanS
+                    cnt <- cnt + 1
+                else
+                    pNameOff.[cnt] <- innerS
+                    pNameLen.[cnt] <- innerE - innerS
+                    pTyOff.[cnt] <- 0
+                    pTyLen.[cnt] <- 0
+                    pSpanOff.[cnt] <- spanS
+                    pSpanLen.[cnt] <- spanE - spanS
+                    cnt <- cnt + 1
+            p <- spanE
+        else
+            p <- lim
+    cnt
+
+/// Extract indented `require` / `ensure` lines belonging to the declaration at `declNameOff` as JSON object `{"requires":[...],"ensures":[...]}`.
+let docEmitContractsJson (resp: int array) (rpos: int array) (src: int array) (srcLen: int) (declNameOff: int) : unit =
+    require (rpos.Length >= 1)
+    let reqBuf : int array = Array.zeroCreate 2048
+    let reqPos : int array = Array.zeroCreate 1
+    let ensBuf : int array = Array.zeroCreate 2048
+    let ensPos : int array = Array.zeroCreate 1
+    let mutable reqCnt = 0
+    let mutable ensCnt = 0
+    if declNameOff >= 0 && declNameOff < srcLen && srcLen <= src.Length then
+        let mutable ls = declNameOff
+        while ls > 0 && src.[ls - 1] <> 10 do ls <- ls - 1
+        let mutable le = declNameOff
+        while le < srcLen && src.[le] <> 10 do le <- le + 1
+        let declInd = docMeasureIndent src ls le
+        let mutable p = if le < srcLen then le + 1 else srcLen
+        let mutable linesScanned = 0
+        let mutable keep = true
+        while p < srcLen && linesScanned < 40 && keep do
+            let cls = p
+            let mutable cle = p
+            while cle < srcLen && src.[cle] <> 10 do cle <- cle + 1
+            if not (docLineIsBlank src cls cle) then
+                let ind = docMeasureIndent src cls cle
+                if ind <= declInd then
+                    keep <- false
+                else
+                    let s0 = docSkipHorizWs src cls cle
+                    let mutable e0 = cle
+                    while e0 > s0 && (src.[e0 - 1] = 13 || src.[e0 - 1] = 32 || src.[e0 - 1] = 9) do e0 <- e0 - 1
+                    let rem = e0 - s0
+                    if (docSliceStartsWith src s0 rem "require " || docSliceStartsWith src s0 rem "require(") && reqPos.[0] < 1800 then
+                        if reqCnt > 0 then fdEmitByte reqBuf reqPos 44
+                        fdEmitByte reqBuf reqPos 34
+                        bufEmitJsonEscSlice reqBuf reqPos src s0 rem
+                        fdEmitByte reqBuf reqPos 34
+                        reqCnt <- reqCnt + 1
+                    elif (docSliceStartsWith src s0 rem "ensure " || docSliceStartsWith src s0 rem "ensure(") && ensPos.[0] < 1800 then
+                        if ensCnt > 0 then fdEmitByte ensBuf ensPos 44
+                        fdEmitByte ensBuf ensPos 34
+                        bufEmitJsonEscSlice ensBuf ensPos src s0 rem
+                        fdEmitByte ensBuf ensPos 34
+                        ensCnt <- ensCnt + 1
+            p <- if cle < srcLen then cle + 1 else srcLen
+            linesScanned <- linesScanned + 1
+    fdEmitStr resp rpos "{\"requires\":["
+    fdEmitSlice resp rpos reqBuf 0 reqPos.[0]
+    fdEmitStr resp rpos "],\"ensures\":["
+    fdEmitSlice resp rpos ensBuf 0 ensPos.[0]
+    fdEmitStr resp rpos "]}"
+
+/// Emit structured `,"clefDoc":{...}` JSON payload for LSP Hover / Completion / SignatureHelp.
+let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int array) (sigOff: int) (sigLen: int) (docText: int array) (dOff: int) (dLen: int) (itemKind: int) (itemId: int) (declNameOff: int) (src: int array) (srcLen: int) (tok: TokenSoA) (sym: SymStore) : unit =
+    require (rpos.Length >= 1)
+    let tbl = docParseTags docText dOff dLen
+    let (sumOff, sumLen) =
+        if tbl.ProseLen > 0 then docSummarySlice tbl.ProseBuf 0 tbl.ProseLen
+        else (0, 0)
+    let _sDocAttr = sym.Ext.DocAttr
+    let aRow = if itemKind > 0 && itemId >= 0 then docFindAttrRow itemKind itemId sym else -1
+    let df = if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0
+    let grpTok = if aRow >= 0 then _sDocAttr.DocGroupTok.[aRow] else -1
+    let lifeTok = if aRow >= 0 then _sDocAttr.LifeMsgTok.[aRow] else -1
+    let mustTok = if aRow >= 0 then _sDocAttr.MustUseMsgTok.[aRow] else -1
+    let visStr =
+        if (df &&& (int DocFlag.Unlisted)) <> 0 then "unlisted"
+        elif (df &&& (int DocFlag.Advanced)) <> 0 then "advanced"
+        else "public"
+    let lifeStr =
+        if (df &&& (int DocFlag.Obsolete)) <> 0 then "obsolete"
+        elif (df &&& (int DocFlag.Experimental)) <> 0 then "experimental"
+        else "stable"
+    fdEmitStr resp rpos ",\"clefDoc\":{\"signature\":\""
+    if sigLen > 0 then bufEmitJsonEscSlice resp rpos sigBuf sigOff sigLen
+    fdEmitStr resp rpos "\",\"summary\":\""
+    if sumLen > 0 then bufEmitJsonEscSlice resp rpos tbl.ProseBuf sumOff sumLen
+    fdEmitStr resp rpos "\",\"description\":\""
+    if tbl.ProseLen > 0 then bufEmitJsonEscSlice resp rpos tbl.ProseBuf 0 (if tbl.ProseLen > 2400 then 2400 else tbl.ProseLen)
+    fdEmitStr resp rpos "\",\"visibility\":\""
+    fdEmitStr resp rpos visStr
+    fdEmitStr resp rpos "\",\"docGroup\":"
+    if grpTok >= 0 then
+        fdEmitByte resp rpos 34
+        docEmitTokStr resp rpos src tok grpTok true
+        fdEmitByte resp rpos 34
+    else fdEmitStr resp rpos "null"
+    fdEmitStr resp rpos ",\"lifecycle\":{\"status\":\""
+    fdEmitStr resp rpos lifeStr
+    fdEmitStr resp rpos "\",\"message\":"
+    if lifeTok >= 0 then
+        fdEmitByte resp rpos 34
+        docEmitTokStr resp rpos src tok lifeTok true
+        fdEmitByte resp rpos 34
+    else fdEmitStr resp rpos "null"
+    fdEmitStr resp rpos "},\"mustUse\":"
+    if (df &&& (int DocFlag.MustUse)) <> 0 then
+        fdEmitByte resp rpos 34
+        if mustTok >= 0 then docEmitTokStr resp rpos src tok mustTok true
+        else fdEmitStr resp rpos "Return value must be bound or explicitly passed to `ignore`."
+        fdEmitByte resp rpos 34
+    else fdEmitStr resp rpos "null"
+    let pNameOff : int array = Array.zeroCreate 16
+    let pNameLen : int array = Array.zeroCreate 16
+    let pTyOff : int array = Array.zeroCreate 16
+    let pTyLen : int array = Array.zeroCreate 16
+    let pSpanOff : int array = Array.zeroCreate 16
+    let pSpanLen : int array = Array.zeroCreate 16
+    let sigPCnt =
+        if sigLen > 0 then docExtractSigParams sigBuf sigOff sigLen pNameOff pNameLen pTyOff pTyLen pSpanOff pSpanLen
+        else 0
+    let usedTag : int array = Array.zeroCreate DOC_TAG_CAP
+    fdEmitStr resp rpos ",\"params\":["
+    let mutable parEm = 0
+    let mutable spi = 0
+    while spi < sigPCnt do
+        let mutable matchTi = -1
+        let mutable ti = 0
+        while ti < tbl.Count && matchTi < 0 do
+            if bytesEqLit tbl.TagBuf tbl.TagOff.[ti] tbl.TagLen.[ti] "param" &&
+               tbl.TgtLen.[ti] > 0 &&
+               bytesEq sigBuf pNameOff.[spi] pNameLen.[spi] tbl.TagBuf tbl.TgtOff.[ti] tbl.TgtLen.[ti] then
+                matchTi <- ti
+                usedTag.[ti] <- 1
+            ti <- ti + 1
+        if parEm > 0 then fdEmitByte resp rpos 44
+        fdEmitStr resp rpos "{\"name\":\""
+        bufEmitJsonEscSlice resp rpos sigBuf pNameOff.[spi] pNameLen.[spi]
+        fdEmitStr resp rpos "\",\"type\":\""
+        if pTyLen.[spi] > 0 then bufEmitJsonEscSlice resp rpos sigBuf pTyOff.[spi] pTyLen.[spi]
+        fdEmitStr resp rpos "\",\"doc\":\""
+        if matchTi >= 0 && tbl.BodyLen.[matchTi] > 0 then
+            bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[matchTi] tbl.BodyLen.[matchTi]
+        fdEmitStr resp rpos "\",\"isBlock\":"
+        fdEmitStr resp rpos (if matchTi >= 0 && tbl.IsBlock.[matchTi] <> 0 then "true" else "false")
+        fdEmitByte resp rpos 125
+        parEm <- parEm + 1
+        spi <- spi + 1
+    let mutable ti2 = 0
+    while ti2 < tbl.Count do
+        if usedTag.[ti2] = 0 && bytesEqLit tbl.TagBuf tbl.TagOff.[ti2] tbl.TagLen.[ti2] "param" && tbl.TgtLen.[ti2] > 0 then
+            if parEm > 0 then fdEmitByte resp rpos 44
+            fdEmitStr resp rpos "{\"name\":\""
+            bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.TgtOff.[ti2] tbl.TgtLen.[ti2]
+            fdEmitStr resp rpos "\",\"type\":\"\",\"doc\":\""
+            if tbl.BodyLen.[ti2] > 0 then
+                bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[ti2] tbl.BodyLen.[ti2]
+            fdEmitStr resp rpos "\",\"isBlock\":"
+            fdEmitStr resp rpos (if tbl.IsBlock.[ti2] <> 0 then "true" else "false")
+            fdEmitByte resp rpos 125
+            parEm <- parEm + 1
+        ti2 <- ti2 + 1
+    fdEmitStr resp rpos "],\"typeParams\":["
+    let mutable tpEm = 0
+    let mutable tpi = 0
+    while tpi < tbl.Count do
+        if (bytesEqLit tbl.TagBuf tbl.TagOff.[tpi] tbl.TagLen.[tpi] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[tpi] tbl.TagLen.[tpi] "typeparam") && tbl.TgtLen.[tpi] > 0 then
+            if tpEm > 0 then fdEmitByte resp rpos 44
+            fdEmitStr resp rpos "{\"name\":\""
+            bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.TgtOff.[tpi] tbl.TgtLen.[tpi]
+            fdEmitStr resp rpos "\",\"doc\":\""
+            if tbl.BodyLen.[tpi] > 0 then
+                bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[tpi] tbl.BodyLen.[tpi]
+            fdEmitStr resp rpos "\",\"isBlock\":"
+            fdEmitStr resp rpos (if tbl.IsBlock.[tpi] <> 0 then "true" else "false")
+            fdEmitByte resp rpos 125
+            tpEm <- tpEm + 1
+        tpi <- tpi + 1
+    let mutable retTi = -1
+    let mutable ri = 0
+    while ri < tbl.Count && retTi < 0 do
+        if bytesEqLit tbl.TagBuf tbl.TagOff.[ri] tbl.TagLen.[ri] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[ri] tbl.TagLen.[ri] "return" then
+            retTi <- ri
+        ri <- ri + 1
+    fdEmitStr resp rpos "],\"returns\":"
+    if retTi >= 0 && tbl.BodyLen.[retTi] > 0 then
+        fdEmitByte resp rpos 34
+        bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[retTi] tbl.BodyLen.[retTi]
+        fdEmitByte resp rpos 34
+    else fdEmitStr resp rpos "null"
+    fdEmitStr resp rpos ",\"returnsIsBlock\":"
+    fdEmitStr resp rpos (if retTi >= 0 && tbl.IsBlock.[retTi] <> 0 then "true" else "false")
+    fdEmitStr resp rpos ",\"tags\":["
+    let mutable tagEm = 0
+    let mutable xi = 0
+    while xi < tbl.Count do
+        let isParam = bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "param"
+        let isTp = bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "typeparam"
+        let isRet = bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi] "return"
+        if not isParam && not isTp && not isRet then
+            if tagEm > 0 then fdEmitByte resp rpos 44
+            fdEmitStr resp rpos "{\"tag\":\""
+            bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.TagOff.[xi] tbl.TagLen.[xi]
+            fdEmitStr resp rpos "\",\"target\":"
+            if tbl.TgtLen.[xi] > 0 then
+                fdEmitByte resp rpos 34
+                bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.TgtOff.[xi] tbl.TgtLen.[xi]
+                fdEmitByte resp rpos 34
+            else fdEmitStr resp rpos "null"
+            fdEmitStr resp rpos ",\"markdown\":\""
+            if tbl.BodyLen.[xi] > 0 then
+                bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[xi] tbl.BodyLen.[xi]
+            fdEmitStr resp rpos "\",\"isBlock\":"
+            fdEmitStr resp rpos (if tbl.IsBlock.[xi] <> 0 then "true" else "false")
+            fdEmitByte resp rpos 125
+            tagEm <- tagEm + 1
+        xi <- xi + 1
+    fdEmitStr resp rpos "],\"contracts\":"
+    docEmitContractsJson resp rpos src srcLen declNameOff
+    fdEmitByte resp rpos 125
+
+/// Emit live Markdown hover snippet (doc summary + formatted tags + `[<Experimental>]`/`[<Obsolete>]`/`[<MustUse>]` banners)
 /// JSON-escaped directly into `resp`/`rpos` for `clef-lsp`.
 let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId: int) (declNameOff: int) (src: int array) (srcLen: int) (tok: TokenSoA) (sym: SymStore) : unit =
     require (rpos.Length >= 1)
@@ -678,111 +1412,13 @@ let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId:
             fdEmitStr resp rpos "\\n\\n*Visibility: Advanced*"
         elif (df &&& (int DocFlag.Unlisted)) <> 0 then
             fdEmitStr resp rpos "\\n\\n*Visibility: Unlisted*"
-    if declNameOff >= 0 && declNameOff < srcLen && srcLen <= src.Length then
-        // O(doc length) local backward scan immediately above `declNameOff` (avoids scanning entire 2 MB DAG on every hover!)
-        let mutable ls = declNameOff
-        while ls > 0 && src.[ls - 1] <> 10 do ls <- ls - 1
-        // Walk backward over zero or more `[<...>]` attribute lines immediately preceding `ls`
-        let mutable curLineStart = ls
-        let mutable skipAttrs = true
-        let mutable attrGuard = 0
-        while skipAttrs && curLineStart > 0 && attrGuard < 16 do
-            let mutable prevEnd = curLineStart - 1
-            if prevEnd > 0 && src.[prevEnd - 1] = 13 then prevEnd <- prevEnd - 1
-            let mutable prevStart = prevEnd
-            while prevStart > 0 && src.[prevStart - 1] <> 10 do prevStart <- prevStart - 1
-            let p0 = docSkipHorizWs src prevStart prevEnd
-            if p0 + 1 < prevEnd && src.[p0] = 91 && src.[p0 + 1] = 60 then
-                curLineStart <- prevStart
-                attrGuard <- attrGuard + 1
-            else
-                skipAttrs <- false
-        // Check if the line immediately above `curLineStart` is a `///` doc line (contiguous block) or ends with `}///`
-        if curLineStart > 0 then
-            let mutable docEnd = curLineStart - 1
-            if docEnd > 0 && src.[docEnd - 1] = 13 then docEnd <- docEnd - 1
-            let mutable prevStart = docEnd
-            while prevStart > 0 && src.[prevStart - 1] <> 10 do prevStart <- prevStart - 1
-            let p0 = docSkipHorizWs src prevStart docEnd
-            let isTripleSlash =
-                p0 + 2 < docEnd && src.[p0] = 47 && src.[p0 + 1] = 47 && src.[p0 + 2] = 47 &&
-                (p0 + 3 >= docEnd || (src.[p0 + 3] <> 47 && src.[p0 + 3] <> 123))
-            if isTripleSlash then
-                // Walk backward to the first contiguous `///` line
-                let mutable docStart = prevStart
-                let mutable walkBack = true
-                let mutable lineGuard = 0
-                while walkBack && docStart > 0 && lineGuard < 64 do
-                    let mutable pe = docStart - 1
-                    if pe > 0 && src.[pe - 1] = 13 then pe <- pe - 1
-                    let mutable ps = pe
-                    while ps > 0 && src.[ps - 1] <> 10 do ps <- ps - 1
-                    let q0 = docSkipHorizWs src ps pe
-                    if q0 + 2 < pe && src.[q0] = 47 && src.[q0 + 1] = 47 && src.[q0 + 2] = 47 &&
-                       (q0 + 3 >= pe || (src.[q0 + 3] <> 47 && src.[q0 + 3] <> 123)) then
-                        docStart <- ps
-                        lineGuard <- lineGuard + 1
-                    else
-                        walkBack <- false
-                // Collect & dedent only `[docStart .. curLineStart)` into tiny 4 KB scratch buffers!
-                let tmpBuf : int array = Array.zeroCreate 4096
-                let tpos : int array = Array.zeroCreate 1
-                let mutable i = docStart
-                let mutable firstLine = true
-                while i < curLineStart && tpos.[0] < tmpBuf.Length - 2 do
-                    let q0 = docSkipHorizWs src i curLineStart
-                    if q0 + 2 < curLineStart && src.[q0] = 47 && src.[q0 + 1] = 47 && src.[q0 + 2] = 47 then
-                        if not firstLine then fdEmitByte tmpBuf tpos 10
-                        firstLine <- false
-                        let mutable q = q0 + 3
-                        while q < curLineStart && src.[q] <> 10 && src.[q] <> 13 do
-                            if tpos.[0] < tmpBuf.Length - 2 then fdEmitByte tmpBuf tpos src.[q]
-                            q <- q + 1
-                        if q < curLineStart && src.[q] = 13 then q <- q + 1
-                        if q < curLineStart && src.[q] = 10 then q <- q + 1
-                        i <- q
-                    else
-                        i <- curLineStart
-                let textBuf : int array = Array.zeroCreate 4096
-                let textPos : int array = Array.zeroCreate 1
-                let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
-                if dLen > 0 then
-                    fdEmitStr resp rpos "\\n\\n---\\n\\n"
-                    bufEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
-            else
-                // Fallback for `///{ ... }///` block doc comments: check if line ends with `}///`
-                let mutable te = docEnd
-                while te > prevStart && (src.[te - 1] = 32 || src.[te - 1] = 9) do te <- te - 1
-                if te >= 4 && src.[te - 4] = 125 && src.[te - 3] = 47 && src.[te - 2] = 47 && src.[te - 1] = 47 then
-                    let winStart = if curLineStart > 8192 then curLineStart - 8192 else 0
-                    let mutable s = te - 4
-                    let mutable foundOpen = -1
-                    while s >= winStart && foundOpen < 0 do
-                        if s + 3 < te && src.[s] = 47 && src.[s + 1] = 47 && src.[s + 2] = 47 && src.[s + 3] = 123 then
-                            foundOpen <- s + 4
-                        s <- s - 1
-                    if foundOpen >= 0 then
-                        let mutable bs = foundOpen
-                        let mutable be = te - 4
-                        if bs < be && src.[bs] = 13 then bs <- bs + 1
-                        if bs < be && src.[bs] = 10 then bs <- bs + 1
-                        let mutable beT = be
-                        while beT > bs && (src.[beT - 1] = 32 || src.[beT - 1] = 9) do beT <- beT - 1
-                        if beT > bs && src.[beT - 1] = 10 then
-                            be <- beT - 1
-                            if be > bs && src.[be - 1] = 13 then be <- be - 1
-                        let tmpBuf : int array = Array.zeroCreate 4096
-                        let tpos : int array = Array.zeroCreate 1
-                        let mutable k = bs
-                        while k < be && tpos.[0] < tmpBuf.Length - 2 do
-                            if src.[k] <> 13 then fdEmitByte tmpBuf tpos src.[k]
-                            k <- k + 1
-                        let textBuf : int array = Array.zeroCreate 4096
-                        let textPos : int array = Array.zeroCreate 1
-                        let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
-                        if dLen > 0 then
-                            fdEmitStr resp rpos "\\n\\n---\\n\\n"
-                            bufEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
+    let textBuf : int array = Array.zeroCreate 8192
+    let textPos : int array = Array.zeroCreate 1
+    if docExtractRawAboveDecl src srcLen declNameOff textBuf textPos && textPos.[0] > 0 then
+        let tbl = docParseTags textBuf 0 textPos.[0]
+        if tbl.ProseLen > 0 || tbl.Count > 0 then
+            fdEmitStr resp rpos "\\n\\n---\\n\\n"
+            docEmitFormattedMarkdown resp rpos tbl
 
 /// Emit `clef.doc.v1` JSON document (`source-documentation.md §8`) and write lint count into `lintOut.[0]`.
 let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (showPending: bool) (lintOut: int array) (outBuf: int array) : int =
@@ -948,75 +1584,65 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                 fdEmitStr outBuf pos "\",\"bodyMarkdown\":\""
                 bufEmitJsonEscSlice outBuf pos textBuf dOff dLen
                 fdEmitStr outBuf pos "\",\"params\":["
-                // Parse `@param <name>:` and unknown `@<tag>:` lines + validate param names (`DOC0004`)
+                // Parse `@param <name>:` and `@<tag> [target]:` (including indented block tags) + validate param names (`DOC0004`)
                 let pStart = _sFn.ParamStart.[fo]
                 let pCnt = _sFn.ParamCnt.[fo]
                 let mutable parEm = 0
-                let extBuf : int array = Array.zeroCreate 8192
+                let extBuf : int array = Array.zeroCreate 16384
                 let epos : int array = Array.zeroCreate 1
                 let mutable extEm = 0
-                let mutable lp = dOff
                 let dLim = dOff + dLen
-                while lp < dLim do
-                    let ls = lp
-                    let mutable le = lp
-                    while le < dLim && textBuf.[le] <> 10 do le <- le + 1
-                    if le > ls && textBuf.[ls] = 64 then
-                        // Find `:` delimiter
-                        let mutable colPos = -1
-                        let mutable ci = ls + 1
-                        while ci < le && colPos < 0 do
-                            if textBuf.[ci] = 58 then colPos <- ci
-                            ci <- ci + 1
-                        if colPos > ls + 1 then
-                            let mutable spPos = -1
-                            let mutable si = ls + 1
-                            while si < colPos && spPos < 0 do
-                                if textBuf.[si] = 32 then spPos <- si
-                                si <- si + 1
-                            let tagS = ls + 1
-                            let tagL = (if spPos > 0 then spPos else colPos) - tagS
-                            let tgtS = if spPos > 0 then docSkipHorizWs textBuf (spPos + 1) colPos else 0
-                            let tgtL = if spPos > 0 && colPos > tgtS then colPos - tgtS else 0
-                            let bodyS = docSkipHorizWs textBuf (colPos + 1) le
-                            let bodyL = if le > bodyS then le - bodyS else 0
-                            if bytesEqLit textBuf tagS tagL "param" && tgtL > 0 then
-                                // Validate parameter exists (`DOC0004`)
-                                let mutable pMatch = false
-                                let mutable pi2 = 0
-                                while pi2 < pCnt && not pMatch do
-                                    let pnt = ast.F1.[ex.[pStart + pi2]].Idx
-                                    if pnt >= 0 && bytesEq src (tokStart tok pnt) (tokLen tok pnt) textBuf tgtS tgtL then
-                                        pMatch <- true
-                                    pi2 <- pi2 + 1
-                                if not pMatch then
-                                    if diagCnt > 0 then fdEmitByte diagBuf dpos 44
-                                    fdEmitStr diagBuf dpos "{\"code\":\"DOC0004\",\"name\":\"UnknownDocParam\",\"param\":\""
-                                    bufEmitJsonEscSlice diagBuf dpos textBuf tgtS tgtL
-                                    fdEmitStr diagBuf dpos "\"}"
-                                    diagCnt <- diagCnt + 1
-                                if parEm > 0 then fdEmitByte outBuf pos 44
-                                fdEmitStr outBuf pos "{\"name\":\""
-                                bufEmitJsonEscSlice outBuf pos textBuf tgtS tgtL
-                                fdEmitStr outBuf pos "\",\"markdown\":\""
-                                bufEmitJsonEscSlice outBuf pos textBuf bodyS bodyL
-                                fdEmitStr outBuf pos "\"}"
-                                parEm <- parEm + 1
-                            else
-                                if extEm > 0 then fdEmitByte extBuf epos 44
-                                fdEmitStr extBuf epos "{\"tag\":\""
-                                bufEmitJsonEscSlice extBuf epos textBuf tagS tagL
-                                fdEmitStr extBuf epos "\",\"target\":"
-                                if tgtL > 0 then
-                                    fdEmitByte extBuf epos 34
-                                    bufEmitJsonEscSlice extBuf epos textBuf tgtS tgtL
-                                    fdEmitByte extBuf epos 34
-                                else fdEmitStr extBuf epos "null"
-                                fdEmitStr extBuf epos ",\"markdown\":\""
-                                bufEmitJsonEscSlice extBuf epos textBuf bodyS bodyL
-                                fdEmitStr extBuf epos "\"}"
-                                extEm <- extEm + 1
-                    lp <- if le < dLim then le + 1 else dLim
+                let tbl = docParseTags textBuf dOff dLen
+                let mutable ti = 0
+                while ti < tbl.Count do
+                    let tagS = tbl.TagOff.[ti]
+                    let tagL = tbl.TagLen.[ti]
+                    let tgtS = tbl.TgtOff.[ti]
+                    let tgtL = tbl.TgtLen.[ti]
+                    let bodyS = tbl.BodyOff.[ti]
+                    let bodyL = tbl.BodyLen.[ti]
+                    let blkStr = if tbl.IsBlock.[ti] <> 0 then "true" else "false"
+                    if bytesEqLit tbl.TagBuf tagS tagL "param" && tgtL > 0 then
+                        // Validate parameter exists (`DOC0004`)
+                        let mutable pMatch = false
+                        let mutable pi2 = 0
+                        while pi2 < pCnt && not pMatch do
+                            let pnt = ast.F1.[ex.[pStart + pi2]].Idx
+                            if pnt >= 0 && bytesEq src (tokStart tok pnt) (tokLen tok pnt) tbl.TagBuf tgtS tgtL then
+                                pMatch <- true
+                            pi2 <- pi2 + 1
+                        if not pMatch then
+                            if diagCnt > 0 then fdEmitByte diagBuf dpos 44
+                            fdEmitStr diagBuf dpos "{\"code\":\"DOC0004\",\"name\":\"UnknownDocParam\",\"param\":\""
+                            bufEmitJsonEscSlice diagBuf dpos tbl.TagBuf tgtS tgtL
+                            fdEmitStr diagBuf dpos "\"}"
+                            diagCnt <- diagCnt + 1
+                        if parEm > 0 then fdEmitByte outBuf pos 44
+                        fdEmitStr outBuf pos "{\"name\":\""
+                        bufEmitJsonEscSlice outBuf pos tbl.TagBuf tgtS tgtL
+                        fdEmitStr outBuf pos "\",\"markdown\":\""
+                        if bodyL > 0 then bufEmitJsonEscSlice outBuf pos tbl.TagBuf bodyS bodyL
+                        fdEmitStr outBuf pos "\",\"isBlock\":"
+                        fdEmitStr outBuf pos blkStr
+                        fdEmitByte outBuf pos 125
+                        parEm <- parEm + 1
+                    else
+                        if extEm > 0 then fdEmitByte extBuf epos 44
+                        fdEmitStr extBuf epos "{\"tag\":\""
+                        bufEmitJsonEscSlice extBuf epos tbl.TagBuf tagS tagL
+                        fdEmitStr extBuf epos "\",\"target\":"
+                        if tgtL > 0 then
+                            fdEmitByte extBuf epos 34
+                            bufEmitJsonEscSlice extBuf epos tbl.TagBuf tgtS tgtL
+                            fdEmitByte extBuf epos 34
+                        else fdEmitStr extBuf epos "null"
+                        fdEmitStr extBuf epos ",\"markdown\":\""
+                        if bodyL > 0 then bufEmitJsonEscSlice extBuf epos tbl.TagBuf bodyS bodyL
+                        fdEmitStr extBuf epos "\",\"isBlock\":"
+                        fdEmitStr extBuf epos blkStr
+                        fdEmitByte extBuf epos 125
+                        extEm <- extEm + 1
+                    ti <- ti + 1
                 fdEmitStr outBuf pos "],\"extensions\":["
                 fdEmitSlice outBuf pos extBuf 0 epos.[0]
                 fdEmitStr outBuf pos "],\"links\":["
