@@ -326,6 +326,36 @@ let rec tcPatCoversDuCase (patN: int) (duId: int) (covered: int array) (ast: Ast
             a || b
         | _ -> false
 
+let rec tcPatCoversEnumCase (patN: int) (enumId: int) (covered: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
+    if patN < 0 || depth > 16 then false
+    else
+        let _sEnum = sym.Ext.Enum
+        let _sEnumCase = sym.Ext.EnumCase
+        match toNodeKind ast.Kind.[patN] with
+        | NodeKind.PatWild -> true
+        | NodeKind.PatVar ->
+            toPatVarKind ast.F4.[patN].Idx = PatVarKind.Bind
+        | NodeKind.PatQual ->
+            if ast.F4.[patN].Idx = 1 && ast.Aux.[patN] = enumId && enumId >= 0 && enumId < SYM_ENUM_CAP then
+                let cVal = ast.F5.[patN]
+                let cStart = _sEnum.CaseStart.[enumId]
+                let cCnt = _sEnum.CaseCnt.[enumId]
+                let mutable k = 0
+                while k < cCnt && k < covered.Length && cStart + k < SYM_ENUM_CASE_CAP do
+                    if _sEnumCase.ConstVal.[cStart + k] = cVal then
+                        covered.[k] <- 1
+                    k <- k + 1
+            false
+        | NodeKind.PatOr ->
+            let a = tcPatCoversEnumCase ast.F1.[patN].Idx enumId covered ast ex sym (depth + 1)
+            let b = tcPatCoversEnumCase ast.F2.[patN].Idx enumId covered ast ex sym (depth + 1)
+            a || b
+        | NodeKind.PatAnd ->
+            let a = tcPatCoversEnumCase ast.F1.[patN].Idx enumId covered ast ex sym (depth + 1)
+            let b = tcPatCoversEnumCase ast.F2.[patN].Idx enumId covered ast ex sym (depth + 1)
+            a || b
+        | _ -> false
+
 let noteEmptyGlobalNeed (sym: SymStore) (ty: int) : unit =
     let cb = containerStorageBits sym ty
     if cb = 8 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
@@ -6820,7 +6850,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in equality comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
                     elif not (tcAreCmpOperandsCompat lt rt) then
                         let bt = tcAstTok ast lhsN 0
-                        reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible operand types in equality comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                        let tmAux = ((lt &&& 65535) <<< 16) ||| (rt &&& 65535)
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible operand types in equality comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                     elif st.[(stSlotIdx StateSlot.InContract)] = 0 && (not (tcSupportsRuntimeEq lt sym) || not (tcSupportsRuntimeEq rt sym)) then
                         let bt = tcAstTok ast lhsN 0
                         reportOblDiagAt "CCS0001 [TypeMismatch]: runtime equality comparison is not supported on aggregate, function, or opaque types" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
@@ -6831,16 +6862,22 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
                 elif (tcIsNonNumericTy lt || tcIsNonNumericTy rt) && not (lt = rt && (isBitPackedTy sym lt || isBoundedSingleIntStructTy sym lt)) then
                     let bt = tcAstTok ast lhsN 0
-                    reportOblDiagAt "CCS0001 [TypeMismatch]: invalid operands to ordering operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                    let expB = if tcIsNonNumericTy lt && not (tcIsNonNumericTy rt) then rt elif not (tcIsNonNumericTy lt) then lt else (int PrimType.Int)
+                    let actB = if tcIsNonNumericTy lt then lt else rt
+                    let tmAux = ((expB &&& 65535) <<< 16) ||| (actB &&& 65535)
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: invalid operands to ordering operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                 elif not (tcAreCmpOperandsCompat lt rt) then
                     let bt = tcAstTok ast lhsN 0
-                    reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible operand types in ordering comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                    let tmAux = ((lt &&& 65535) <<< 16) ||| (rt &&& 65535)
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible operand types in ordering comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                 ty <- (int PrimType.Bool)
             elif op = (int TokenKind.And) || op = (int TokenKind.Or) then
                 if (lt <> (int PrimType.Unknown) && lt <> (int PrimType.Bool) && not (isTyVarTy lt)) ||
                    (rt <> (int PrimType.Unknown) && rt <> (int PrimType.Bool) && not (isTyVarTy rt)) then
                     let bt = tcAstTok ast lhsN 0
-                    reportOblDiagAt "CCS0001 [TypeMismatch]: logical `&&`/`||` requires bool operands" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                    let actL = if lt <> (int PrimType.Unknown) && lt <> (int PrimType.Bool) && not (isTyVarTy lt) then lt else rt
+                    let tmAux = (((int PrimType.Bool) &&& 65535) <<< 16) ||| (actL &&& 65535)
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: logical `&&`/`||` requires bool operands" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                 ty <- (int PrimType.Bool)
             elif op = (int TokenKind.Plus) && lt = (int PrimType.Str) && rt = (int PrimType.Str) then
                 st.[(stSlotIdx StateSlot.UseStrCat)] <- 1
@@ -6848,7 +6885,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             elif (op = (int TokenKind.Band) || op = (int TokenKind.Bor) || op = (int TokenKind.Bxor) || op = (int TokenKind.Shl) || op = (int TokenKind.Shr) || op = (int TokenKind.Mod)) &&
                  (tcIsNonNumericTy lt || tcIsNonNumericTy rt || isFloatTy lt || isFloatTy rt) then
                 let bt = tcAstTok ast lhsN 0
-                reportOblDiagAt "CCS0001 [TypeMismatch]: bitwise/modulo operator requires integer operands" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                let actBw = if tcIsNonNumericTy lt || isFloatTy lt then lt else rt
+                let tmAux = (((int PrimType.Int) &&& 65535) <<< 16) ||| (actBw &&& 65535)
+                reportOblDiagAtAux "CCS0001 [TypeMismatch]: bitwise/modulo operator requires integer operands" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                 ty <- lt
             elif (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash) || op = (int TokenKind.Mod)) &&
                  (tcIsNonNumericTy lt || tcIsNonNumericTy rt ||
@@ -6857,7 +6896,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                    not (isTyVarTy rt) &&
                    ((isFloatTy lt <> isFloatTy rt) || (not (isFloatTy lt) && not (tcAreCmpOperandsCompat lt rt))))) then
                 let bt = tcAstTok ast lhsN 0
-                reportOblDiagAt "CCS0001 [TypeMismatch]: invalid operands to arithmetic operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                let expAr = if tcIsNonNumericTy lt && not (tcIsNonNumericTy rt) then rt elif tcIsNonNumericTy lt then (int PrimType.Int) else lt
+                let actAr = if tcIsNonNumericTy lt && not (tcIsNonNumericTy rt) then lt else rt
+                let tmAux = ((expAr &&& 65535) <<< 16) ||| (actAr &&& 65535)
+                reportOblDiagAtAux "CCS0001 [TypeMismatch]: invalid operands to arithmetic operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                 ty <- lt
             elif (op = (int TokenKind.Plus) || op = (int TokenKind.Minus)) && isFloatTy lt && isFloatTy rt then
                 if lt <> rt then
@@ -8145,9 +8187,13 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                             i <- i + 1
                         let rawModRet = _sFn.RetTy.[fo]
+                        if modFi = st.[(stSlotIdx StateSlot.CurFn)] && not (hasFnFlag _sFn.Flags.[fo] FnFlag.Rec) then
+                            reportOblDiagAt "CCS0039 [UndefinedIdent]: recursive function must be declared with 'let rec'" (tokStart tok memT) (tokLen tok memT) (int DiagKind.UndefFn) sym st
                         if argCnt > pCnt && pCnt > 0 && rawModRet <> (int PrimType.Unknown) && not (rawModRet >= (int TypeRange.FnBase) && rawModRet < (int TypeRange.FloatDimBase)) then
                             let exTok = tcAstTok ast ex.[argStart + pCnt] 0
                             recordTypeDiag (if exTok >= 0 then tokStart tok exTok else tokStart tok memT) (if exTok >= 0 then tokLen tok exTok else tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        elif argCnt < pCnt && pCnt > 0 then
+                            recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
                         let extRetNG =
                             if sigElNG >= 0 && sigRetAstNG >= 0 then
                                 let savedScNR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
@@ -8961,9 +9007,13 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                             polyFloatTy <- actArgTy
                                         i <- i + 1
                                     let rawUserRet = _sFn.RetTy.[fo]
+                                    if fi = st.[(stSlotIdx StateSlot.CurFn)] && not (hasFnFlag _sFn.Flags.[fo] FnFlag.Rec) then
+                                        reportOblDiagAt "CCS0039 [UndefinedIdent]: recursive function must be declared with 'let rec'" nns nnl (int DiagKind.UndefFn) sym st
                                     if argCnt > pCnt && pCnt > 0 && rawUserRet <> (int PrimType.Unknown) && not (rawUserRet >= (int TypeRange.FnBase) && rawUserRet < (int TypeRange.FloatDimBase)) then
                                         let exTokU = tcAstTok ast ex.[argStart + pCnt] 0
                                         recordTypeDiag (if exTokU >= 0 then tokStart tok exTokU else nns) (if exTokU >= 0 then tokLen tok exTokU else nnl) (int DiagKind.WrongArity) sym st
+                                    elif argCnt < pCnt && pCnt > 0 then
+                                        recordTypeDiag nns nnl (int DiagKind.WrongArity) sym st
                                     if isPolyBinopFn then
                                         let bop = ast.F1.[ast.F5.[fnDnU]].Idx
                                         if isFloatTy polyArg0Ty && isFloatTy polyArg1Ty then
@@ -9277,6 +9327,31 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 let errOffM = if mKwTok >= 0 then tokStart tok mKwTok else 0
                                 let errLenM = if mKwTok >= 0 then tokLen tok mKwTok else 1
                                 recordTypeDiag errOffM errLenM (int DiagKind.NonExhaustiveMatch) sym st
+            elif isEnumTy scrutTy && armCnt > 0 then
+                let mEnumId = scrutTy - (int TypeRange.EnumBase)
+                if mEnumId >= 0 && mEnumId < SYM_ENUM_CAP then
+                    let mECaseCnt = _sEnum.CaseCnt.[mEnumId]
+                    if mECaseCnt > 0 && mECaseCnt <= 256 then
+                        let covE : int array = Array.zeroCreate mECaseCnt
+                        let mutable hasCatchAllE = false
+                        let mutable ciCovE = 0
+                        while ciCovE < armCnt && not hasCatchAllE do
+                            let cArmE = ex.[armStart + ciCovE]
+                            if cArmE >= 0 && ast.F2.[cArmE].Idx < 0 then
+                                if tcPatCoversEnumCase ast.F1.[cArmE].Idx mEnumId covE ast ex sym 0 then
+                                    hasCatchAllE <- true
+                            ciCovE <- ciCovE + 1
+                        if not hasCatchAllE then
+                            let mutable missingECase = false
+                            let mutable miCovE = 0
+                            while miCovE < mECaseCnt && not missingECase do
+                                if covE.[miCovE] = 0 then missingECase <- true
+                                miCovE <- miCovE + 1
+                            if missingECase then
+                                let mKwTokE = ast.F4.[o].Idx
+                                let errOffME = if mKwTokE >= 0 then tokStart tok mKwTokE else 0
+                                let errLenME = if mKwTokE >= 0 then tokLen tok mKwTokE else 1
+                                recordTypeDiag errOffME errLenME (int DiagKind.NonExhaustiveMatch) sym st
             ty <- if resTy = (int PrimType.Unknown) then (int PrimType.Unit) else resTy
         | NodeKind.While ->
             if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then

@@ -1057,13 +1057,13 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
         match toTokenKind (k) with
         | TokenKind.Let ->
             let letCol = curCol tok st
-            let _ = advance tok st
+            let letTok = advance tok st
             if curKind tok st = (int TokenKind.Lparen) then
                 // Tuple destructuring: let (a, b, ...) = rhs
                 let _ = advance tok st
                 let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
                 let mutable moreNames = true
-                while moreNames && curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) do
+                while moreNames && curKind tok st <> (int TokenKind.Rparen) && not (isCol0DeclStart tok st) do
                     let nt = advance tok st
                     let fn = if tokEqLit src tok nt "_" then -1 else nt
                     pushStk stk st fn
@@ -1076,13 +1076,17 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                 if curKind tok st = (int TokenKind.Colon) then
                     let _ = advance tok st
                     tyNode <- parseType src tok ast ex stk st
-                let _ = expect tok st (int TokenKind.Eq)
-                let rhs =
-                    if curIsLineStart tok st then parseRec ParserMode.Block (letCol + 1) 0 src tok ast ex stk st
-                    else parseRec ParserMode.Stmt (letCol + 1) 0 src tok ast ex stk st
-                let arity = st.[(stSlotIdx StateSlot.StkTop)] - baseTop
-                let nStart = flushStkToEx stk ex st baseTop
-                allocAst ast st (int NodeKind.LetTup) nStart arity rhs tyNode 0
+                if curKind tok st <> (int TokenKind.Eq) && isCol0DeclStart tok st then
+                    st.[(stSlotIdx StateSlot.StkTop)] <- baseTop
+                    recordParseErrAst ast (tokStart tok letTok) (tokLen tok letTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Eq) <<< 8)) st
+                else
+                    let _ = expect tok st (int TokenKind.Eq)
+                    let rhs =
+                        if curIsLineStart tok st then parseRec ParserMode.Block (letCol + 1) 0 src tok ast ex stk st
+                        else parseRec ParserMode.Stmt (letCol + 1) 0 src tok ast ex stk st
+                    let arity = st.[(stSlotIdx StateSlot.StkTop)] - baseTop
+                    let nStart = flushStkToEx stk ex st baseTop
+                    allocAst ast st (int NodeKind.LetTup) nStart arity rhs tyNode 0
             else
                 let mutable isMut = 0
                 let mutable isRec = 0
@@ -1092,75 +1096,107 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                 elif curKind tok st = (int TokenKind.Rec) then
                     isRec <- 1
                     let _ = advance tok st
-                let nameTok = advance tok st
-                let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
-                let pBase = st.[(stSlotIdx StateSlot.StkTop)]
-                while curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident) do
-                    let pNode = parseParam src tok ast ex stk st
-                    pushStk stk st pNode
-                let pCnt = st.[(stSlotIdx StateSlot.StkTop)] - pBase
-                let mutable tyNode = -1
-                if curKind tok st = (int TokenKind.Colon) then
-                    let _ = advance tok st
-                    tyNode <- parseType src tok ast ex stk st
-                let _ = expect tok st (int TokenKind.Eq)
-                let rhs =
-                    if curIsLineStart tok st then parseRec ParserMode.Block (letCol + 1) 0 src tok ast ex stk st
-                    else parseRec ParserMode.Stmt (letCol + 1) 0 src tok ast ex stk st
-                if pCnt > 0 then
-                    let pStart = flushStkToEx stk ex st pBase
-                    let lamN = allocAst ast st (int NodeKind.Lambda) pStart pCnt rhs tyNode 0
-                    ast.Aux.[lamN] <- (if isRec <> 0 then 1 else 0) ||| 2
-                    allocAst ast st (int NodeKind.Let) finalName isMut (-1) lamN 0
+                if isCol0DeclStart tok st then
+                    recordParseErrAst ast (tokStart tok letTok) (tokLen tok letTok) (int DiagKind.SyntaxExpr) st
                 else
-                    allocAst ast st (int NodeKind.Let) finalName isMut tyNode rhs 0
+                    let nameTok = advance tok st
+                    let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
+                    let pBase = st.[(stSlotIdx StateSlot.StkTop)]
+                    while (curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident)) && not (isCol0DeclStart tok st) do
+                        let pNode = parseParam src tok ast ex stk st
+                        pushStk stk st pNode
+                    let pCnt = st.[(stSlotIdx StateSlot.StkTop)] - pBase
+                    let mutable tyNode = -1
+                    if curKind tok st = (int TokenKind.Colon) then
+                        let _ = advance tok st
+                        tyNode <- parseType src tok ast ex stk st
+                    if curKind tok st <> (int TokenKind.Eq) && isCol0DeclStart tok st then
+                        st.[(stSlotIdx StateSlot.StkTop)] <- pBase
+                        recordParseErrAst ast (tokStart tok nameTok) (tokLen tok nameTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Eq) <<< 8)) st
+                    else
+                        let _ = expect tok st (int TokenKind.Eq)
+                        let rhs =
+                            if curIsLineStart tok st then parseRec ParserMode.Block (letCol + 1) 0 src tok ast ex stk st
+                            else parseRec ParserMode.Stmt (letCol + 1) 0 src tok ast ex stk st
+                        if pCnt > 0 then
+                            let pStart = flushStkToEx stk ex st pBase
+                            let lamN = allocAst ast st (int NodeKind.Lambda) pStart pCnt rhs tyNode 0
+                            ast.Aux.[lamN] <- (if isRec <> 0 then 1 else 0) ||| 2
+                            allocAst ast st (int NodeKind.Let) finalName isMut (-1) lamN 0
+                        else
+                            allocAst ast st (int NodeKind.Let) finalName isMut tyNode rhs 0
         | TokenKind.If ->
             let ifCol = curCol tok st
             let brMinCol = if ifCol > 0 then ifCol else 1
-            let _ = advance tok st
-            let cond = parseRec ParserMode.Infix (ifCol + 1) 1 src tok ast ex stk st
-            let _ = expect tok st (int TokenKind.Then)
-            let thenBr = parseRec ParserMode.Block brMinCol 0 src tok ast ex stk st
-            let mutable elseBr = -1
-            if curKind tok st = (int TokenKind.Elif) && (not (curIsLineStart tok st) || curCol tok st >= ifCol) then
-                let elifStackBase = st.[(stSlotIdx StateSlot.StkTop)]
-                let mutable hasMore = true
-                while hasMore do
-                    if curKind tok st = (int TokenKind.Elif) && (not (curIsLineStart tok st) || curCol tok st >= ifCol) then
-                        let eCol = curCol tok st
-                        let eBrMinCol = if eCol > 0 then eCol else 1
+            let ifTok = advance tok st
+            let cond =
+                if isCol0DeclStart tok st then
+                    recordParseErrAst ast (tokStart tok ifTok) (tokLen tok ifTok) (int DiagKind.SyntaxExpr) st
+                else
+                    parseRec ParserMode.Infix (ifCol + 1) 1 src tok ast ex stk st
+            if curKind tok st <> (int TokenKind.Then) && isCol0DeclStart tok st then
+                let errBr = recordParseErrAst ast (tokStart tok ifTok) (tokLen tok ifTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Then) <<< 8)) st
+                allocAst ast st (int NodeKind.If) cond errBr (-1) 0 0
+            else
+                let _ = expect tok st (int TokenKind.Then)
+                let thenBr = parseRec ParserMode.Block brMinCol 0 src tok ast ex stk st
+                let mutable elseBr = -1
+                if curKind tok st = (int TokenKind.Elif) && (not (curIsLineStart tok st) || curCol tok st >= ifCol) then
+                    let elifStackBase = st.[(stSlotIdx StateSlot.StkTop)]
+                    let mutable hasMore = true
+                    while hasMore do
+                        if curKind tok st = (int TokenKind.Elif) && (not (curIsLineStart tok st) || curCol tok st >= ifCol) then
+                            let eCol = curCol tok st
+                            let eBrMinCol = if eCol > 0 then eCol else 1
+                            let elifTok = advance tok st
+                            let ec =
+                                if isCol0DeclStart tok st then
+                                    recordParseErrAst ast (tokStart tok elifTok) (tokLen tok elifTok) (int DiagKind.SyntaxExpr) st
+                                else
+                                    parseRec ParserMode.Infix (eCol + 1) 1 src tok ast ex stk st
+                            if curKind tok st <> (int TokenKind.Then) && isCol0DeclStart tok st then
+                                let et = recordParseErrAst ast (tokStart tok elifTok) (tokLen tok elifTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Then) <<< 8)) st
+                                pushStk stk st ec
+                                pushStk stk st et
+                                hasMore <- false
+                            else
+                                let _ = expect tok st (int TokenKind.Then)
+                                let et = parseRec ParserMode.Block eBrMinCol 0 src tok ast ex stk st
+                                pushStk stk st ec
+                                pushStk stk st et
+                        else
+                            hasMore <- false
+                    let mutable tailElse = -1
+                    if curKind tok st = (int TokenKind.Else) && (not (curIsLineStart tok st) || curCol tok st >= ifCol) then
                         let _ = advance tok st
-                        let ec = parseRec ParserMode.Infix (eCol + 1) 1 src tok ast ex stk st
-                        let _ = expect tok st (int TokenKind.Then)
-                        let et = parseRec ParserMode.Block eBrMinCol 0 src tok ast ex stk st
-                        pushStk stk st ec
-                        pushStk stk st et
-                    else
-                        hasMore <- false
-                let mutable tailElse = -1
-                if curKind tok st = (int TokenKind.Else) && (not (curIsLineStart tok st) || curCol tok st >= ifCol) then
+                        tailElse <- parseRec ParserMode.Block brMinCol 0 src tok ast ex stk st
+                    let mutable curTail = tailElse
+                    let mutable idx = st.[(stSlotIdx StateSlot.StkTop)] - 2
+                    while idx >= elifStackBase do
+                        let ec = stk.[idx]
+                        let et = stk.[idx + 1]
+                        curTail <- allocAst ast st (int NodeKind.If) ec et curTail 0 0
+                        idx <- idx - 2
+                    st.[(stSlotIdx StateSlot.StkTop)] <- elifStackBase
+                    elseBr <- curTail
+                elif curKind tok st = (int TokenKind.Else) && (not (curIsLineStart tok st) || curCol tok st >= ifCol) then
                     let _ = advance tok st
-                    tailElse <- parseRec ParserMode.Block brMinCol 0 src tok ast ex stk st
-                let mutable curTail = tailElse
-                let mutable idx = st.[(stSlotIdx StateSlot.StkTop)] - 2
-                while idx >= elifStackBase do
-                    let ec = stk.[idx]
-                    let et = stk.[idx + 1]
-                    curTail <- allocAst ast st (int NodeKind.If) ec et curTail 0 0
-                    idx <- idx - 2
-                st.[(stSlotIdx StateSlot.StkTop)] <- elifStackBase
-                elseBr <- curTail
-            elif curKind tok st = (int TokenKind.Else) && (not (curIsLineStart tok st) || curCol tok st >= ifCol) then
-                let _ = advance tok st
-                elseBr <- parseRec ParserMode.Block brMinCol 0 src tok ast ex stk st
-            allocAst ast st (int NodeKind.If) cond thenBr elseBr 0 0
+                    elseBr <- parseRec ParserMode.Block brMinCol 0 src tok ast ex stk st
+                allocAst ast st (int NodeKind.If) cond thenBr elseBr 0 0
         | TokenKind.While ->
             let wCol = curCol tok st
             let wTok = advance tok st
-            let cond = parseRec ParserMode.Infix (wCol + 1) 1 src tok ast ex stk st
-            let _ = expect tok st (int TokenKind.Do)
-            let body = parseRec ParserMode.Block (wCol + 1) 0 src tok ast ex stk st
-            allocAst ast st (int NodeKind.While) cond body wTok 0 0
+            let cond =
+                if isCol0DeclStart tok st then
+                    recordParseErrAst ast (tokStart tok wTok) (tokLen tok wTok) (int DiagKind.SyntaxExpr) st
+                else
+                    parseRec ParserMode.Infix (wCol + 1) 1 src tok ast ex stk st
+            if curKind tok st <> (int TokenKind.Do) && isCol0DeclStart tok st then
+                recordParseErrAst ast (tokStart tok wTok) (tokLen tok wTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Do) <<< 8)) st
+            else
+                let _ = expect tok st (int TokenKind.Do)
+                let body = parseRec ParserMode.Block (wCol + 1) 0 src tok ast ex stk st
+                allocAst ast st (int NodeKind.While) cond body wTok 0 0
         | TokenKind.Require | TokenKind.Prove | TokenKind.Invariant | TokenKind.Decreases ->
             let cCol = curCol tok st
             let kwTok = advance tok st
@@ -1319,44 +1355,71 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
         | TokenKind.For ->
             let fCol = curCol tok st
             let fTok = advance tok st
-            let vTok = advance tok st
-            let finalVar = if tokEqLit src tok vTok "_" then -1 else vTok
-            if curKind tok st = (int TokenKind.In) then
-                // Comprehension-style universal `for <v> in <lo> .. <hi> -> <pred>` OR imperative/CE `for <v> in <lo> .. <hi> do <body>` / `for <v> in <xs> do <body>`
-                let _ = advance tok st
-                let domExpr = parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
-                let mutable hiExpr = -1
-                if curKind tok st = (int TokenKind.Dotdot) then
-                    let _ = advance tok st
-                    hiExpr <- parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
-                if curKind tok st = (int TokenKind.Do) then
-                    let _ = advance tok st
-                    let body = parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
-                    let modeFlag = if hiExpr >= 0 then int ForLoopMode.RangeUp else int ForLoopMode.ContigIn
-                    let fnid = allocAst ast st (int NodeKind.For) finalVar domExpr hiExpr modeFlag body
-                    ast.Aux.[fnid] <- fTok
-                    fnid
-                else
-                    let _ = expect tok st (int TokenKind.Rarrow)
-                    let predExpr =
-                        if curKind tok st = (int TokenKind.For) then parseRec ParserMode.Stmt (fCol + 1) 0 src tok ast ex stk st
-                        else parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
-                    allocAst ast st (int NodeKind.Forall) finalVar domExpr hiExpr predExpr 0
+            if isCol0DeclStart tok st then
+                recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SyntaxExpr) st
             else
-                let _ = expect tok st (int TokenKind.Eq)
-                let loExpr = parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
-                let mutable forMode = ForLoopMode.RangeUp
-                if curKind tok st = (int TokenKind.Downto) then
-                    forMode <- ForLoopMode.RangeDown
-                    let _ = advance tok st
+                let vTok = advance tok st
+                let finalVar = if tokEqLit src tok vTok "_" then -1 else vTok
+                if curKind tok st = (int TokenKind.In) then
+                    // Comprehension-style universal `for <v> in <lo> .. <hi> -> <pred>` OR imperative/CE `for <v> in <lo> .. <hi> do <body>` / `for <v> in <xs> do <body>`
+                    let inTok = advance tok st
+                    if isCol0DeclStart tok st then
+                        recordParseErrAst ast (tokStart tok inTok) (tokLen tok inTok) (int DiagKind.SyntaxExpr) st
+                    else
+                        let domExpr = parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
+                        let mutable hiExpr = -1
+                        let mutable forAborted = false
+                        let mutable abortTok = fTok
+                        if curKind tok st = (int TokenKind.Dotdot) then
+                            let ddTok = advance tok st
+                            if isCol0DeclStart tok st then
+                                forAborted <- true
+                                abortTok <- ddTok
+                            else
+                                hiExpr <- parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
+                        if forAborted then
+                            recordParseErrAst ast (tokStart tok abortTok) (tokLen tok abortTok) (int DiagKind.SyntaxExpr) st
+                        elif curKind tok st = (int TokenKind.Do) then
+                            let _ = advance tok st
+                            let body = parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
+                            let modeFlag = if hiExpr >= 0 then int ForLoopMode.RangeUp else int ForLoopMode.ContigIn
+                            let fnid = allocAst ast st (int NodeKind.For) finalVar domExpr hiExpr modeFlag body
+                            ast.Aux.[fnid] <- fTok
+                            fnid
+                        elif curKind tok st <> (int TokenKind.Rarrow) && isCol0DeclStart tok st then
+                            recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Do) <<< 8)) st
+                        else
+                            let _ = expect tok st (int TokenKind.Rarrow)
+                            let predExpr =
+                                if curKind tok st = (int TokenKind.For) then parseRec ParserMode.Stmt (fCol + 1) 0 src tok ast ex stk st
+                                else parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
+                            allocAst ast st (int NodeKind.Forall) finalVar domExpr hiExpr predExpr 0
+                elif curKind tok st <> (int TokenKind.Eq) && isCol0DeclStart tok st then
+                    recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Eq) <<< 8)) st
                 else
-                    let _ = expect tok st (int TokenKind.To)
-                let hiExpr = parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
-                let _ = expect tok st (int TokenKind.Do)
-                let body = parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
-                let fnid = allocAst ast st (int NodeKind.For) finalVar loExpr hiExpr (int forMode) body
-                ast.Aux.[fnid] <- fTok
-                fnid
+                    let _ = expect tok st (int TokenKind.Eq)
+                    let loExpr = parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
+                    let mutable forMode = ForLoopMode.RangeUp
+                    if curKind tok st = (int TokenKind.Downto) then
+                        forMode <- ForLoopMode.RangeDown
+                        let _ = advance tok st
+                    elif curKind tok st <> (int TokenKind.To) && isCol0DeclStart tok st then
+                        let _ = recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.To) <<< 8)) st
+                        ()
+                    else
+                        let _ = expect tok st (int TokenKind.To)
+                    if isCol0DeclStart tok st then
+                        recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SyntaxExpr) st
+                    else
+                        let hiExpr = parseRec ParserMode.Infix (fCol + 1) 1 src tok ast ex stk st
+                        if curKind tok st <> (int TokenKind.Do) && isCol0DeclStart tok st then
+                            recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Do) <<< 8)) st
+                        else
+                            let _ = expect tok st (int TokenKind.Do)
+                            let body = parseRec ParserMode.Block (fCol + 1) 0 src tok ast ex stk st
+                            let fnid = allocAst ast st (int NodeKind.For) finalVar loExpr hiExpr (int forMode) body
+                            ast.Aux.[fnid] <- fTok
+                            fnid
         | TokenKind.Match ->
             let mCol = curCol tok st
             let mTok = advance tok st
@@ -1445,28 +1508,59 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         let ak = curKind tok st
                         if ak = (int TokenKind.Bar) && (not (curIsLineStart tok st) || curCol tok st >= mCol) then
                             let armCol = curCol tok st
-                            let _ = advance tok st
+                            let barTok = advance tok st
                             let pat = parsePatRec PatParseMode.Or src tok ast ex stk st
                             let mutable guard = -1
+                            let mutable armAborted = false
                             if curKind tok st = (int TokenKind.When) then
-                                let _ = advance tok st
-                                guard <- parseRec ParserMode.Infix (armCol + 1) 1 src tok ast ex stk st
-                            let _ = expectAst tok ast st (int TokenKind.Rarrow)
-                            let body = parseRec ParserMode.Block (armCol + 1) 0 src tok ast ex stk st
-                            let armNode = allocAst ast st (int NodeKind.MatchArm) pat guard body 0 0
-                            pushStk stk st armNode
+                                let whenTok = advance tok st
+                                if isCol0DeclStart tok st then
+                                    guard <- recordParseErrAst ast (tokStart tok whenTok) (tokLen tok whenTok) (int DiagKind.SyntaxExpr) st
+                                    armAborted <- true
+                                else
+                                    guard <- parseRec ParserMode.Infix (armCol + 1) 1 src tok ast ex stk st
+                            if armAborted then
+                                let armNode = allocAst ast st (int NodeKind.MatchArm) pat guard guard 0 0
+                                pushStk stk st armNode
+                                moreArms <- false
+                            elif curKind tok st <> (int TokenKind.Rarrow) && isCol0DeclStart tok st then
+                                let errB = recordParseErrAst ast (tokStart tok barTok) (tokLen tok barTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rarrow) <<< 8)) st
+                                let armNode = allocAst ast st (int NodeKind.MatchArm) pat guard errB 0 0
+                                pushStk stk st armNode
+                                moreArms <- false
+                            else
+                                let _ = expectAst tok ast st (int TokenKind.Rarrow)
+                                let body = parseRec ParserMode.Block (armCol + 1) 0 src tok ast ex stk st
+                                let armNode = allocAst ast st (int NodeKind.MatchArm) pat guard body 0 0
+                                pushStk stk st armNode
                             firstArm <- false
                         elif firstArm && not (isCol0DeclStart tok st) then
                             let armCol = curCol tok st
+                            let armTok = curTok st
                             let pat = parsePatRec PatParseMode.Or src tok ast ex stk st
                             let mutable guard = -1
+                            let mutable armAborted = false
                             if curKind tok st = (int TokenKind.When) then
-                                let _ = advance tok st
-                                guard <- parseRec ParserMode.Infix (armCol + 1) 1 src tok ast ex stk st
-                            let _ = expectAst tok ast st (int TokenKind.Rarrow)
-                            let body = parseRec ParserMode.Block (armCol + 1) 0 src tok ast ex stk st
-                            let armNode = allocAst ast st (int NodeKind.MatchArm) pat guard body 0 0
-                            pushStk stk st armNode
+                                let whenTok = advance tok st
+                                if isCol0DeclStart tok st then
+                                    guard <- recordParseErrAst ast (tokStart tok whenTok) (tokLen tok whenTok) (int DiagKind.SyntaxExpr) st
+                                    armAborted <- true
+                                else
+                                    guard <- parseRec ParserMode.Infix (armCol + 1) 1 src tok ast ex stk st
+                            if armAborted then
+                                let armNode = allocAst ast st (int NodeKind.MatchArm) pat guard guard 0 0
+                                pushStk stk st armNode
+                                moreArms <- false
+                            elif curKind tok st <> (int TokenKind.Rarrow) && isCol0DeclStart tok st then
+                                let errB = recordParseErrAst ast (tokStart tok armTok) (tokLen tok armTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rarrow) <<< 8)) st
+                                let armNode = allocAst ast st (int NodeKind.MatchArm) pat guard errB 0 0
+                                pushStk stk st armNode
+                                moreArms <- false
+                            else
+                                let _ = expectAst tok ast st (int TokenKind.Rarrow)
+                                let body = parseRec ParserMode.Block (armCol + 1) 0 src tok ast ex stk st
+                                let armNode = allocAst ast st (int NodeKind.MatchArm) pat guard body 0 0
+                                pushStk stk st armNode
                             firstArm <- false
                         else
                             moreArms <- false
@@ -1475,23 +1569,26 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     allocAst ast st (int NodeKind.Match) scrut armStart armCnt mTok 0
         | TokenKind.Fun ->
             let fCol = curCol tok st
-            let _ = advance tok st
+            let funTok = advance tok st
             let pBase = st.[(stSlotIdx StateSlot.StkTop)]
-            while curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident) do
+            while (curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident)) && not (isCol0DeclStart tok st) do
                 let pNode = parseParam src tok ast ex stk st
                 pushStk stk st pNode
             let pCnt = st.[(stSlotIdx StateSlot.StkTop)] - pBase
             let pStart = flushStkToEx stk ex st pBase
-            let _ = expect tok st (int TokenKind.Rarrow)
-            let bodyMin =
-                if curIsLineStart tok st then
-                    let bCol = curCol tok st
-                    if bCol > minCol then bCol else minCol + 1
-                else fCol + 1
-            let body =
-                if curIsLineStart tok st then parseRec ParserMode.Block bodyMin 0 src tok ast ex stk st
-                else parseRec ParserMode.Stmt bodyMin 0 src tok ast ex stk st
-            allocAst ast st (int NodeKind.Lambda) pStart pCnt body (-1) 0
+            if curKind tok st <> (int TokenKind.Rarrow) && isCol0DeclStart tok st then
+                recordParseErrAst ast (tokStart tok funTok) (tokLen tok funTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rarrow) <<< 8)) st
+            else
+                let _ = expect tok st (int TokenKind.Rarrow)
+                let bodyMin =
+                    if curIsLineStart tok st then
+                        let bCol = curCol tok st
+                        if bCol > minCol then bCol else minCol + 1
+                    else fCol + 1
+                let body =
+                    if curIsLineStart tok st then parseRec ParserMode.Block bodyMin 0 src tok ast ex stk st
+                    else parseRec ParserMode.Stmt bodyMin 0 src tok ast ex stk st
+                allocAst ast st (int NodeKind.Lambda) pStart pCnt body (-1) 0
         | TokenKind.LetBang ->
             let letCol = curCol tok st
             let kwTok = advance tok st
@@ -2014,28 +2111,49 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                 if nk = (int TokenKind.Lbrack) then
                     let _ = advance tok st
                     let openTok = advance tok st
-                    if curKind tok st = (int TokenKind.Star) && tokKind tok (curTok st + 1) = (int TokenKind.Rbrack) then
+                    if isCol0DeclStart tok st then
+                        node <- recordParseErrAst ast (tokStart tok openTok) (tokLen tok openTok) (int DiagKind.SyntaxExpr) st
+                        keepPost <- false
+                    elif curKind tok st = (int TokenKind.Star) && tokKind tok (curTok st + 1) = (int TokenKind.Rbrack) then
                         let _ = advance tok st
                         let _ = expect tok st (int TokenKind.Rbrack)
                         node <- allocAst ast st (int NodeKind.Slice) node (-1) (-1) 1 openTok
                     elif curKind tok st = (int TokenKind.Dotdot) then
-                        let _ = advance tok st
+                        let ddTok = advance tok st
                         if curKind tok st = (int TokenKind.Rbrack) then
                             let _ = advance tok st
                             node <- allocAst ast st (int NodeKind.Slice) node (-1) (-1) 1 openTok
+                        elif isCol0DeclStart tok st then
+                            node <- recordParseErrAst ast (tokStart tok ddTok) (tokLen tok ddTok) (int DiagKind.SyntaxExpr) st
+                            keepPost <- false
                         else
                             let hiExpr = parseRec ParserMode.Infix 0 1 src tok ast ex stk st
-                            let _ = expect tok st (int TokenKind.Rbrack)
-                            node <- allocAst ast st (int NodeKind.Slice) node (-1) hiExpr 0 openTok
+                            if curKind tok st <> (int TokenKind.Rbrack) && isCol0DeclStart tok st then
+                                node <- recordParseErrAst ast (tokStart tok openTok) (tokLen tok openTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rbrack) <<< 8)) st
+                                keepPost <- false
+                            else
+                                let _ = expect tok st (int TokenKind.Rbrack)
+                                node <- allocAst ast st (int NodeKind.Slice) node (-1) hiExpr 0 openTok
                     else
                         let firstExpr = parseRec ParserMode.Infix 0 1 src tok ast ex stk st
                         if curKind tok st = (int TokenKind.Dotdot) then
-                            let _ = advance tok st
-                            let mutable hiExpr = -1
-                            if curKind tok st <> (int TokenKind.Rbrack) then
-                                hiExpr <- parseRec ParserMode.Infix 0 1 src tok ast ex stk st
-                            let _ = expect tok st (int TokenKind.Rbrack)
-                            node <- allocAst ast st (int NodeKind.Slice) node firstExpr hiExpr 0 openTok
+                            let ddTok = advance tok st
+                            if isCol0DeclStart tok st then
+                                node <- recordParseErrAst ast (tokStart tok ddTok) (tokLen tok ddTok) (int DiagKind.SyntaxExpr) st
+                                keepPost <- false
+                            else
+                                let mutable hiExpr = -1
+                                if curKind tok st <> (int TokenKind.Rbrack) then
+                                    hiExpr <- parseRec ParserMode.Infix 0 1 src tok ast ex stk st
+                                if curKind tok st <> (int TokenKind.Rbrack) && isCol0DeclStart tok st then
+                                    node <- recordParseErrAst ast (tokStart tok openTok) (tokLen tok openTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rbrack) <<< 8)) st
+                                    keepPost <- false
+                                else
+                                    let _ = expect tok st (int TokenKind.Rbrack)
+                                    node <- allocAst ast st (int NodeKind.Slice) node firstExpr hiExpr 0 openTok
+                        elif curKind tok st <> (int TokenKind.Rbrack) && isCol0DeclStart tok st then
+                            node <- recordParseErrAst ast (tokStart tok openTok) (tokLen tok openTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rbrack) <<< 8)) st
+                            keepPost <- false
                         else
                             let _ = expect tok st (int TokenKind.Rbrack)
                             node <- allocAst ast st (int NodeKind.Index) node firstExpr 0 0 0

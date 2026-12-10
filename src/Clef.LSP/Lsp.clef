@@ -303,20 +303,60 @@ let lspLineInFile (src: int array) (fileStart: int) (off: int) : int =
         i <- i + 1
     line
 
+let lspUtf16Len (src: int array) (startOff: int) (byteLen: int) : int =
+    let mutable u16 = 0
+    let mutable i = if startOff < 0 then 0 else startOff
+    let rawEnd = i + (if byteLen > 0 then byteLen else 0)
+    let lim = if rawEnd > src.Length then src.Length else rawEnd
+    while i < lim do
+        let b = src.[i]
+        if b < 128 then u16 <- u16 + 1
+        elif b >= 240 then u16 <- u16 + 2
+        elif b >= 192 then u16 <- u16 + 1
+        i <- i + 1
+    u16
+
 let lspColInFile (src: int array) (fileStart: int) (off: int) : int =
-    let mutable i = off
-    while i > fileStart && src.[i - 1] <> 10 do
+    let fsSafe = if fileStart < 0 then 0 elif fileStart > src.Length then src.Length else fileStart
+    let limOff = if off < fsSafe then fsSafe elif off > src.Length then src.Length else off
+    let mutable i = limOff
+    while i > fsSafe && src.[i - 1] <> 10 do
         i <- i - 1
-    off - i
+    lspUtf16Len src i (limOff - i)
 
 let lspOffsetInFile (src: int array) (fileStart: int) (fileEnd: int) (targetLine: int) (targetChar: int) : int =
+    let fsSafe = if fileStart < 0 then 0 elif fileStart > src.Length then src.Length else fileStart
+    let limEnd = if fileEnd < fsSafe then fsSafe elif fileEnd > src.Length then src.Length else fileEnd
     let mutable curLine = 0
-    let mutable off = fileStart
-    while off < fileEnd && curLine < targetLine do
+    let mutable off = fsSafe
+    while off < limEnd && curLine < targetLine do
         if src.[off] = 10 then curLine <- curLine + 1
         off <- off + 1
-    let res = off + (if targetChar > 0 then targetChar else 0)
-    if res > fileEnd then fileEnd else res
+    let mutable u16 = 0
+    let mutable stopCol = false
+    while off < limEnd && src.[off] <> 10 && src.[off] <> 13 && u16 < targetChar && not stopCol do
+        let b = src.[off]
+        if b < 128 then
+            off <- off + 1
+            u16 <- u16 + 1
+        elif b >= 240 then
+            if u16 + 2 <= targetChar then
+                let step = if off + 4 <= limEnd then 4 else limEnd - off
+                off <- off + step
+                u16 <- u16 + 2
+            else
+                stopCol <- true
+        elif b >= 224 then
+            let step = if off + 3 <= limEnd then 3 else limEnd - off
+            off <- off + step
+            u16 <- u16 + 1
+        elif b >= 192 then
+            let step = if off + 2 <= limEnd then 2 else limEnd - off
+            off <- off + step
+            u16 <- u16 + 1
+        else
+            off <- off + 1
+    if off > limEnd then limEnd else off
 
 let rec lspAstTokenRec (ast: AstSoA) (aid: int) (depth: int) : int =
     if aid < 0 || depth > 8 then -1
@@ -637,7 +677,7 @@ let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fil
     if rpos.[0] < resp.Length - 512 then
         let ln = lspLineInFile workBuf fileStart off
         let col = lspColInFile workBuf fileStart off
-        let spanLen = if len > 0 then len else 1
+        let spanLen = if len > 0 then lspUtf16Len workBuf off len else 1
         if emitted.[0] > 0 then bufEmitStr resp rpos ","
         bufEmitStr resp rpos "{\"range\":{\"start\":{\"line\":"
         bufEmitInt resp rpos ln
@@ -877,6 +917,90 @@ prove rocq_lsp_edit_invalidates_old_and_new_queries (gen: int) =
     let newQueryReply = 1
     ensure (gen <> nextGen && hasSnap = 0 && oldQueryReply = -32801 && newQueryReply = 1)
 
+let lspDeclNameTok (ast: AstSoA) (dn: int) : int =
+    if dn < 0 || dn >= ast.Kind.Length then -1
+    else
+        match toNodeKind ((int ast.Kind.[dn])) with
+        | NodeKind.DeclFn | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.DeclLit | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum | NodeKind.DeclMod ->
+            ast.F1.[dn].Idx
+        | _ -> -1
+
+let lspDeclSymKind (ast: AstSoA) (dn: int) : int =
+    if dn < 0 || dn >= ast.Kind.Length then 12
+    else
+        match toNodeKind ((int ast.Kind.[dn])) with
+        | NodeKind.DeclLit -> 14
+        | NodeKind.DeclRec -> 23
+        | NodeKind.DeclDu | NodeKind.DeclEnum -> 10
+        | NodeKind.DeclMod -> 2
+        | _ -> 12
+
+let rec lspEmitDocSymbolsRec (resp: int array) (rpos: int array) (workBuf: int array) (activeStart: int) (activeEnd: int) (parentEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (listStart: int) (listCnt: int) (depth: int) : unit =
+    let mutable emitted = 0
+    let mutable i = 0
+    while i < listCnt && listStart + i < ex.Length && rpos.[0] < 60000 do
+        let dn = ex.[listStart + i]
+        let nt = lspDeclNameTok ast dn
+        if nt >= 0 then
+            let ns = tokStart tok nt
+            let nl = tokLen tok nt
+            if ns >= activeStart && ns < activeEnd then
+                let symKind = lspDeclSymKind ast dn
+                let startLn = lspLineInFile workBuf activeStart ns
+                let selCol = lspColInFile workBuf activeStart ns
+                let selLen = if nl > 0 then lspUtf16Len workBuf ns nl else 1
+                let mutable declEnd = parentEnd
+                let mutable j = i + 1
+                let mutable foundNext = false
+                while j < listCnt && listStart + j < ex.Length && not foundNext do
+                    let ndn = ex.[listStart + j]
+                    let nnt = lspDeclNameTok ast ndn
+                    if nnt >= 0 then
+                        let nns = tokStart tok nnt
+                        if nns > ns && nns <= parentEnd then
+                            let mutable lineSt = nns
+                            while lineSt > activeStart && workBuf.[lineSt - 1] <> 10 do
+                                lineSt <- lineSt - 1
+                            declEnd <- lineSt
+                            foundNext <- true
+                    j <- j + 1
+                let minEnd = if ns + nl > activeEnd then activeEnd else ns + nl
+                while declEnd > minEnd && (workBuf.[declEnd - 1] = 10 || workBuf.[declEnd - 1] = 13 || workBuf.[declEnd - 1] = 32 || workBuf.[declEnd - 1] = 9) do
+                    declEnd <- declEnd - 1
+                let endLn = lspLineInFile workBuf activeStart declEnd
+                let rawEndCol = lspColInFile workBuf activeStart declEnd
+                let endCol = if endLn = startLn && rawEndCol < selCol + selLen then selCol + selLen else rawEndCol
+                if emitted > 0 then bufEmitStr resp rpos ","
+                bufEmitStr resp rpos "{\"name\":\""
+                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitStr resp rpos "\",\"kind\":"
+                bufEmitInt resp rpos symKind
+                bufEmitStr resp rpos ",\"range\":{\"start\":{\"line\":"
+                bufEmitInt resp rpos startLn
+                bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
+                bufEmitInt resp rpos endLn
+                bufEmitStr resp rpos ",\"character\":"
+                bufEmitInt resp rpos endCol
+                bufEmitStr resp rpos "}},\"selectionRange\":{\"start\":{\"line\":"
+                bufEmitInt resp rpos startLn
+                bufEmitStr resp rpos ",\"character\":"
+                bufEmitInt resp rpos selCol
+                bufEmitStr resp rpos "},\"end\":{\"line\":"
+                bufEmitInt resp rpos startLn
+                bufEmitStr resp rpos ",\"character\":"
+                bufEmitInt resp rpos (selCol + selLen)
+                bufEmitStr resp rpos "}}"
+                if (int ast.Kind.[dn]) = (int NodeKind.DeclMod) && depth < 4 then
+                    let subStart = ast.F2.[dn].Idx
+                    let subCnt = ast.F3.[dn].Idx
+                    if subCnt > 0 && subStart >= 0 && subStart + subCnt <= ex.Length then
+                        bufEmitStr resp rpos ",\"children\":["
+                        lspEmitDocSymbolsRec resp rpos workBuf activeStart activeEnd declEnd tok ast ex subStart subCnt (depth + 1)
+                        bufEmitStr resp rpos "]"
+                bufEmitStr resp rpos "}"
+                emitted <- emitted + 1
+        i <- i + 1
+
 let lspHandleDocSymbols (idRaw: string) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) : unit =
     let resp : int array = Array.zeroCreate 65536
     let rpos : int array = Array.zeroCreate 1
@@ -885,55 +1009,8 @@ let lspHandleDocSymbols (idRaw: string) (workBuf: int array) (activeStart: int) 
     bufEmitStr resp rpos ",\"result\":["
     let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
-    let mutable emitted = 0
-    let mutable i = 0
-    while i < dCnt && rpos.[0] < 60000 do
-        let dn = ex.[dStart + i]
-        let dk = (int ast.Kind.[dn])
-        let mutable nt = -1
-        let mutable symKind = 12
-        match toNodeKind (dk) with
-        | NodeKind.DeclFn | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
-            nt <- ast.F1.[dn].Idx
-            symKind <- 12
-        | NodeKind.DeclLit ->
-            nt <- ast.F1.[dn].Idx
-            symKind <- 14
-        | NodeKind.DeclRec ->
-            nt <- ast.F1.[dn].Idx
-            symKind <- 23
-        | NodeKind.DeclDu ->
-            nt <- ast.F1.[dn].Idx
-            symKind <- 10
-        | NodeKind.DeclMod ->
-            nt <- ast.F1.[dn].Idx
-            symKind <- 2
-        | _ -> ()
-        if nt >= 0 then
-            let ns = tokStart tok nt
-            let nl = tokLen tok nt
-            if ns >= activeStart && ns < activeEnd then
-                let ln = lspLineInFile workBuf activeStart ns
-                if emitted > 0 then bufEmitStr resp rpos ","
-                bufEmitStr resp rpos "{\"name\":\""
-                jsonEmitEscaped resp rpos workBuf ns nl
-                bufEmitStr resp rpos "\",\"kind\":"
-                bufEmitInt resp rpos symKind
-                bufEmitStr resp rpos ",\"range\":{\"start\":{\"line\":"
-                bufEmitInt resp rpos ln
-                bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
-                bufEmitInt resp rpos ln
-                bufEmitStr resp rpos ",\"character\":"
-                bufEmitInt resp rpos nl
-                bufEmitStr resp rpos "}},\"selectionRange\":{\"start\":{\"line\":"
-                bufEmitInt resp rpos ln
-                bufEmitStr resp rpos ",\"character\":0},\"end\":{\"line\":"
-                bufEmitInt resp rpos ln
-                bufEmitStr resp rpos ",\"character\":"
-                bufEmitInt resp rpos nl
-                bufEmitStr resp rpos "}}}"
-                emitted <- emitted + 1
-        i <- i + 1
+    if dCnt > 0 && dStart >= 0 && dStart + dCnt <= ex.Length then
+        lspEmitDocSymbolsRec resp rpos workBuf activeStart activeEnd activeEnd tok ast ex dStart dCnt 0
     bufEmitStr resp rpos "]}"
     lspSendMessage resp rpos.[0]
 
@@ -1416,6 +1493,7 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
 let lspEmitHoverRange (resp: int array) (rpos: int array) (workBuf: int array) (activeStart: int) (ts: int) (tl: int) : unit =
     let ln = lspLineInFile workBuf activeStart ts
     let col = lspColInFile workBuf activeStart ts
+    let u16Len = if tl > 0 then lspUtf16Len workBuf ts tl else 1
     bufEmitStr resp rpos ",\"range\":{\"start\":{\"line\":"
     bufEmitInt resp rpos ln
     bufEmitStr resp rpos ",\"character\":"
@@ -1423,8 +1501,29 @@ let lspEmitHoverRange (resp: int array) (rpos: int array) (workBuf: int array) (
     bufEmitStr resp rpos "},\"end\":{\"line\":"
     bufEmitInt resp rpos ln
     bufEmitStr resp rpos ",\"character\":"
-    bufEmitInt resp rpos (col + tl)
+    bufEmitInt resp rpos (col + u16Len)
     bufEmitStr resp rpos "}}}}"
+
+let lspFindLetTupElemTy (ast: AstSoA) (ex: int array) (sym: SymStore) (astLim: int) (hitTok: int) (outAid: int array) : int =
+    let mutable resTy = (int PrimType.Unknown)
+    let mutable i = astLim - 1
+    while i >= 0 && resTy = (int PrimType.Unknown) do
+        if i < ast.Kind.Length && (int ast.Kind.[i]) = (int NodeKind.LetTup) then
+            let nStart = ast.F1.[i].Idx
+            let arity = ast.F2.[i].Idx
+            let rhs = ast.F3.[i].Idx
+            if nStart >= 0 && arity > 0 && nStart + arity <= ex.Length then
+                let mutable k = 0
+                while k < arity && resTy = (int PrimType.Unknown) do
+                    if ex.[nStart + k] = hitTok then
+                        outAid.[0] <- i
+                        let rhsTy = if rhs >= 0 && rhs < ast.Ty.Length then ast.Ty.[rhs].Idx else (int PrimType.Unknown)
+                        if rhsTy >= (int TypeRange.TupBase) && rhsTy < (int TypeRange.OptBase) then
+                            let tid = rhsTy - (int TypeRange.TupBase)
+                            resTy <- phgTupElemTy sym tid k
+                    k <- k + 1
+        i <- i - 1
+    resTy
 
 /// RFC 0007 §4.5: O(1) design-time settled layout projection for Hover (reads settled `RecLayoutBase`/`RecBitFldBase`/`ZiValBase`, zero AST re-walk).
 let lspEmitRecLayoutHover (ri: int) (workBuf: int array) (sym: SymStore) (resp: int array) (rpos: int array) : unit =
@@ -1555,15 +1654,43 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
         let tbuf : int array = Array.zeroCreate 512
         let tpos : int array = Array.zeroCreate 1
         if tk = (int TokenKind.Ident) then
-            let fi = findFn workBuf sym st ns nl
+            let mutable fi = findFn workBuf sym st ns nl
             let ci = findConst workBuf sym st ns nl
             let ri = findRecByName workBuf sym st ns nl
             let di = findDuByName workBuf sym st ns nl
             let ei = findEnumByName workBuf sym ns nl
             let dci = findDuCase workBuf sym st ns nl
             let mi = findMod workBuf sym st ns nl
+            let mutable qualModId = -1
+            let mutable qualEnumId = -1
+            let mutable qualEnumCaseIdx = -1
+            if hitTok > 1 && tokKind tok (hitTok - 1) = (int TokenKind.Dot) && tokKind tok (hitTok - 2) = (int TokenKind.Ident) then
+                let prevS = tokStart tok (hitTok - 2)
+                let prevL = tokLen tok (hitTok - 2)
+                let qmi = findMod workBuf sym st prevS prevL
+                if qmi >= 0 then
+                    let qfi = findFnInMod workBuf sym st qmi ns nl
+                    if qfi >= 0 then
+                        fi <- qfi
+                        qualModId <- qmi
+                if qualModId < 0 then
+                    let qei = findEnumByName workBuf sym prevS prevL
+                    if qei >= 0 && qei < SYM_ENUM_CAP then
+                        let cStartE = _sEnum.CaseStart.[qei]
+                        let cCntE = _sEnum.CaseCnt.[qei]
+                        let mutable eci = 0
+                        while eci < cCntE && cStartE + eci < SYM_ENUM_CASE_CAP && qualEnumCaseIdx < 0 do
+                            if bytesEq workBuf _sEnumCase.NameOff.[cStartE + eci] _sEnumCase.NameLen.[cStartE + eci] workBuf ns nl then
+                                qualEnumId <- qei
+                                qualEnumCaseIdx <- cStartE + eci
+                            eci <- eci + 1
+            let tupAidRef : int array = Array.zeroCreate 1
+            tupAidRef.[0] <- -1
+            let tupElemTy =
+                if hitAid < 0 then lspFindLetTupElemTy ast ex sym phgAstLim hitTok tupAidRef
+                else (int PrimType.Unknown)
             let isLocalAst =
-                hitAid >= 0 && (hitKind = (int NodeKind.Param) || hitKind = (int NodeKind.Let) || hitKind = (int NodeKind.ProveLet) || hitKind = (int NodeKind.RequireLet) || hitKind = (int NodeKind.AssignVar) || hitKind = (int NodeKind.For) || hitKind = (int NodeKind.Forall) || hitKind = (int NodeKind.PatVar) || hitKind = (int NodeKind.Field) || hitKind = (int NodeKind.AssignField) || (hitKind = (int NodeKind.Var) && fi < 0 && ci < 0 && ri < 0 && di < 0 && ei < 0 && dci < 0))
+                qualModId < 0 && qualEnumCaseIdx < 0 && hitAid >= 0 && (hitKind = (int NodeKind.Param) || hitKind = (int NodeKind.Let) || hitKind = (int NodeKind.ProveLet) || hitKind = (int NodeKind.RequireLet) || hitKind = (int NodeKind.AssignVar) || hitKind = (int NodeKind.For) || hitKind = (int NodeKind.Forall) || hitKind = (int NodeKind.PatVar) || hitKind = (int NodeKind.Field) || hitKind = (int NodeKind.AssignField) || (hitKind = (int NodeKind.Var) && fi < 0 && ci < 0 && ri < 0 && di < 0 && ei < 0 && dci < 0))
             let isDotLength =
                 hitTok > 0 && tokKind tok (hitTok - 1) = (int TokenKind.Dot) && bytesEqLit workBuf ns nl "Length"
             let isBuiltinDotCall =
@@ -1612,6 +1739,30 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                     lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
                     bufEmitStr resp rpos "\"}"
                     lspEmitHoverRange resp rpos workBuf activeStart ns nl
+            elif qualEnumCaseIdx >= 0 && qualEnumId >= 0 then
+                bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nenum "
+                jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[qualEnumId] _sEnum.NameLen.[qualEnumId]
+                bufEmitStr resp rpos "."
+                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitStr resp rpos " : "
+                jsonEmitEscaped resp rpos workBuf _sEnum.NameOff.[qualEnumId] _sEnum.NameLen.[qualEnumId]
+                bufEmitStr resp rpos " = "
+                bufEmitInt resp rpos _sEnumCase.ConstVal.[qualEnumCaseIdx]
+                bufEmitStr resp rpos "\\n```"
+                lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
+                bufEmitStr resp rpos "\"}"
+                lspEmitHoverRange resp rpos workBuf activeStart ns nl
+            elif tupElemTy <> (int PrimType.Unknown) then
+                formatTypeToBuf tupElemTy workBuf sym tbuf tpos
+                bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\nval "
+                jsonEmitEscaped resp rpos workBuf ns nl
+                bufEmitStr resp rpos " : "
+                jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                bufEmitStr resp rpos "\\n```"
+                let gTup = if tupAidRef.[0] >= 0 then tupAidRef.[0] + 1 else hitPhgG
+                lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gTup
+                bufEmitStr resp rpos "\"}"
+                lspEmitHoverRange resp rpos workBuf activeStart ns nl
             elif isLocalAst && displayTy <> (int PrimType.Unknown) then
                 formatTypeToBuf displayTy workBuf sym tbuf tpos
                 bufEmitStr resp rpos ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```clef\\n"
@@ -1816,6 +1967,17 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
                 jsonEmitEscaped resp rpos workBuf _sDu.NameOff.[doo] _sDu.NameLen.[doo]
                 bufEmitStr resp rpos "."
                 jsonEmitEscaped resp rpos workBuf ns nl
+                let pCntD = _sDuCase.PayCnt.[cco]
+                if pCntD > 0 then
+                    bufEmitStr resp rpos " of "
+                    let mutable dpi = 0
+                    while dpi < pCntD && dpi < 8 do
+                        if dpi > 0 then bufEmitStr resp rpos " * "
+                        let ptyD = phgDuCasePayloadTy sym cco dpi
+                        tpos.[0] <- 0
+                        formatTypeToBuf ptyD workBuf sym tbuf tpos
+                        jsonEmitEscaped resp rpos tbuf 0 tpos.[0]
+                        dpi <- dpi + 1
                 bufEmitStr resp rpos "\\n```"
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 bufEmitStr resp rpos "\"}"
@@ -1887,11 +2049,30 @@ let lspHandleHover (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: i
             bufEmitStr resp rpos ",\"result\":null}"
     lspSendMessage resp rpos.[0]
 
-let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (dagFiles: string array) (fileSpans: FileSpanSoA) (dagFileCnt: int) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+let lspFindEnclDeclFnOff (tok: TokenSoA) (ast: AstSoA) (astLim: int) (activeStart: int) (targetOff: int) : int =
+    let mutable best = activeStart
+    let mutable i = 0
+    while i < astLim && i < ast.Kind.Length do
+        let k = (int ast.Kind.[i])
+        if k = (int NodeKind.DeclFn) || k = (int NodeKind.DeclRequire) || k = (int NodeKind.DeclProve) || k = (int NodeKind.DeclRequireLet) || k = (int NodeKind.DeclProveLet) then
+            let nt = ast.F1.[i].Idx
+            if nt >= 0 then
+                let ts = tokStart tok nt
+                if ts >= activeStart && ts <= targetOff && ts > best then
+                    best <- ts
+        i <- i + 1
+    best
+
+let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (dagFiles: string array) (fileSpans: FileSpanSoA) (dagFileCnt: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
     let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
+    let _sEnum = sym.Ext.Enum
+    let _sEnumCase = sym.Ext.EnumCase
+    let _sMod = sym.Core.Mod
     let targetLine = jsonGetInt reqBuf reqLen "line"
     let targetChar = jsonGetInt reqBuf reqLen "character"
     let targetOff = lspOffsetInFile workBuf activeStart activeEnd targetLine targetChar
@@ -1907,22 +2088,107 @@ let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     if hitTok >= 0 then
         let ns = tokStart tok hitTok
         let nl = tokLen tok hitTok
-        let fi = findFn workBuf sym st ns nl
-        let ci = findConst workBuf sym st ns nl
-        let ri = findRecByName workBuf sym st ns nl
-        let di = findDuByName workBuf sym st ns nl
-        if fi >= 0 then
-            defOff <- _sFn.NameOff.[fi]
-            defLen <- _sFn.NameLen.[fi]
-        elif ci >= 0 then
-            defOff <- _sConst.NameOff.[ci]
-            defLen <- _sConst.NameLen.[ci]
-        elif ri >= 0 then
-            defOff <- _sRec.NameOff.[ri]
-            defLen <- _sRec.NameLen.[ri]
-        elif di >= 0 then
-            defOff <- _sDu.NameOff.[di]
-            defLen <- _sDu.NameLen.[di]
+        let astCntD = st.[(stSlotIdx StateSlot.AstCnt)]
+        let astLimD = if astCntD <= ast.Kind.Length then astCntD else ast.Kind.Length
+        let isDotMember = hitTok > 0 && tokKind tok (hitTok - 1) = (int TokenKind.Dot)
+        if isDotMember then
+            if hitTok > 1 && tokKind tok (hitTok - 2) = (int TokenKind.Ident) then
+                let prevS = tokStart tok (hitTok - 2)
+                let prevL = tokLen tok (hitTok - 2)
+                let qmi = findMod workBuf sym st prevS prevL
+                if qmi >= 0 then
+                    let qfi = findFnInMod workBuf sym st qmi ns nl
+                    if qfi >= 0 then
+                        defOff <- _sFn.NameOff.[qfi]
+                        defLen <- _sFn.NameLen.[qfi]
+                if defOff < 0 then
+                    let qei = findEnumByName workBuf sym prevS prevL
+                    if qei >= 0 && qei < SYM_ENUM_CAP then
+                        let cStartE = _sEnum.CaseStart.[qei]
+                        let cCntE = _sEnum.CaseCnt.[qei]
+                        let mutable eci = 0
+                        while eci < cCntE && cStartE + eci < SYM_ENUM_CASE_CAP && defOff < 0 do
+                            if bytesEq workBuf _sEnumCase.NameOff.[cStartE + eci] _sEnumCase.NameLen.[cStartE + eci] workBuf ns nl then
+                                defOff <- _sEnumCase.NameOff.[cStartE + eci]
+                                defLen <- _sEnumCase.NameLen.[cStartE + eci]
+                            eci <- eci + 1
+            if defOff < 0 then
+                let hitAidD = lspFindAstForTok ast astLimD hitTok
+                if hitAidD >= 0 && ((int ast.Kind.[hitAidD]) = (int NodeKind.Field) || (int ast.Kind.[hitAidD]) = (int NodeKind.AssignField)) then
+                    let recvAid = ast.F1.[hitAidD].Idx
+                    let recvTy = if recvAid >= 0 && recvAid < ast.Ty.Length then ast.Ty.[recvAid].Idx else (int PrimType.Unknown)
+                    if recvTy >= (int TypeRange.RecBase) && recvTy < (int TypeRange.DuBase) then
+                        let recId = recvTy - (int TypeRange.RecBase)
+                        let fIdx = findRecField workBuf sym recId ns nl
+                        if fIdx >= 0 && recId < _sRec.FldStart.Length then
+                            let ffo = _sRec.FldStart.[recId] + fIdx
+                            if ffo >= 0 && ffo < _sRecFld.NameOff.Length then
+                                defOff <- _sRecFld.NameOff.[ffo]
+                                defLen <- _sRecFld.NameLen.[ffo]
+        if defOff < 0 && not isDotMember then
+            let dciCheck = findDuCase workBuf sym st ns nl
+            if dciCheck < 0 then
+                let enclOff = lspFindEnclDeclFnOff tok ast astLimD activeStart ns
+                let mutable bestLocOff = -1
+                let mutable bestLocLen = 1
+                let mutable ai = 0
+                while ai < astLimD do
+                    let k = (int ast.Kind.[ai])
+                    if k = (int NodeKind.Param) || k = (int NodeKind.Let) || k = (int NodeKind.ProveLet) || k = (int NodeKind.RequireLet) || k = (int NodeKind.For) || k = (int NodeKind.Forall) || k = (int NodeKind.PatVar) then
+                        let bt = ast.F1.[ai].Idx
+                        if bt >= 0 then
+                            let bts = tokStart tok bt
+                            let btl = tokLen tok bt
+                            if bts >= enclOff && bts <= ns && btl = nl && bytesEq workBuf bts btl workBuf ns nl && bts > bestLocOff then
+                                bestLocOff <- bts
+                                bestLocLen <- btl
+                    elif k = (int NodeKind.LetTup) then
+                        let nStart = ast.F1.[ai].Idx
+                        let arity = ast.F2.[ai].Idx
+                        if nStart >= 0 && arity > 0 && nStart + arity <= ex.Length then
+                            let mutable tiT = 0
+                            while tiT < arity do
+                                let bt = ex.[nStart + tiT]
+                                if bt >= 0 then
+                                    let bts = tokStart tok bt
+                                    let btl = tokLen tok bt
+                                    if bts >= enclOff && bts <= ns && btl = nl && bytesEq workBuf bts btl workBuf ns nl && bts > bestLocOff then
+                                        bestLocOff <- bts
+                                        bestLocLen <- btl
+                                tiT <- tiT + 1
+                    ai <- ai + 1
+                if bestLocOff >= 0 then
+                    defOff <- bestLocOff
+                    defLen <- bestLocLen
+        if defOff < 0 && not isDotMember then
+            let fi = findFn workBuf sym st ns nl
+            let ci = findConst workBuf sym st ns nl
+            let ri = findRecByName workBuf sym st ns nl
+            let di = findDuByName workBuf sym st ns nl
+            let ei = findEnumByName workBuf sym ns nl
+            let dci = findDuCase workBuf sym st ns nl
+            let mi = findMod workBuf sym st ns nl
+            if fi >= 0 then
+                defOff <- _sFn.NameOff.[fi]
+                defLen <- _sFn.NameLen.[fi]
+            elif ci >= 0 then
+                defOff <- _sConst.NameOff.[ci]
+                defLen <- _sConst.NameLen.[ci]
+            elif ri >= 0 then
+                defOff <- _sRec.NameOff.[ri]
+                defLen <- _sRec.NameLen.[ri]
+            elif di >= 0 then
+                defOff <- _sDu.NameOff.[di]
+                defLen <- _sDu.NameLen.[di]
+            elif ei >= 0 && ei < SYM_ENUM_CAP then
+                defOff <- _sEnum.NameOff.[ei]
+                defLen <- _sEnum.NameLen.[ei]
+            elif dci >= 0 && dci < _sDuCase.NameOff.Length then
+                defOff <- _sDuCase.NameOff.[dci]
+                defLen <- _sDuCase.NameLen.[dci]
+            elif mi >= 0 && mi < _sMod.NameOff.Length then
+                defOff <- _sMod.NameOff.[mi]
+                defLen <- _sMod.NameLen.[mi]
     if defOff < 0 then
         bufEmitStr resp rpos ",\"result\":null}"
     else
@@ -1938,6 +2204,7 @@ let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
             fk <- fk + 1
         let ln = lspLineInFile workBuf defFileStart defOff
         let col = lspColInFile workBuf defFileStart defOff
+        let u16DefLen = if defLen > 0 then lspUtf16Len workBuf defOff defLen else 1
         bufEmitStr resp rpos ",\"result\":{\"uri\":\""
         jsonEmitStrLit resp rpos defUri
         bufEmitStr resp rpos "\",\"range\":{\"start\":{\"line\":"
@@ -1947,7 +2214,7 @@ let lspHandleDefinition (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
         bufEmitStr resp rpos "},\"end\":{\"line\":"
         bufEmitInt resp rpos ln
         bufEmitStr resp rpos ",\"character\":"
-        bufEmitInt resp rpos (col + defLen)
+        bufEmitInt resp rpos (col + u16DefLen)
         bufEmitStr resp rpos "}}}}"
     lspSendMessage resp rpos.[0]
 
@@ -2071,7 +2338,7 @@ let lspEmitBuiltinModCompletions (resp: int array) (rpos: int array) (cntRef: in
         true
     else false
 
-let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -2092,16 +2359,33 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
         scan <- scan - 1
     let isDotAccess = scan > activeStart && workBuf.[scan - 1] = 46
     if isDotAccess then
-        let recvEnd = scan - 1
-        let mutable recvStart = recvEnd
-        while recvStart > activeStart && isIdentCont workBuf.[recvStart - 1] do
-            recvStart <- recvStart - 1
-        let recvLen = recvEnd - recvStart
-        if recvLen > 0 then
-            if lspEmitBuiltinModCompletions resp rpos cntRef workBuf recvStart recvLen then
+        let segStarts : int array = Array.zeroCreate 8
+        let segLens : int array = Array.zeroCreate 8
+        let mutable segCnt = 0
+        let mutable curEnd = scan - 1
+        let mutable keepChain = true
+        while keepChain && segCnt < 8 do
+            let mutable segStart = curEnd
+            while segStart > activeStart && isIdentCont workBuf.[segStart - 1] do
+                segStart <- segStart - 1
+            let segLen = curEnd - segStart
+            if segLen > 0 then
+                segStarts.[segCnt] <- segStart
+                segLens.[segCnt] <- segLen
+                segCnt <- segCnt + 1
+                if segStart > activeStart && workBuf.[segStart - 1] = 46 then
+                    curEnd <- segStart - 1
+                else
+                    keepChain <- false
+            else
+                keepChain <- false
+        if segCnt > 0 then
+            let rootStart = segStarts.[segCnt - 1]
+            let rootLen = segLens.[segCnt - 1]
+            if segCnt = 1 && lspEmitBuiltinModCompletions resp rpos cntRef workBuf rootStart rootLen then
                 ()
             else
-                let modId = findMod workBuf sym st recvStart recvLen
+                let modId = if segCnt = 1 then findMod workBuf sym st rootStart rootLen else -1
                 if modId >= 0 then
                     let wantOwner = modId + 1
                     let fnCntM = st.[(stSlotIdx StateSlot.FnCnt)]
@@ -2116,7 +2400,7 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                             cntRef.[0] <- cntRef.[0] + 1
                         fiM <- fiM + 1
                 else
-                    let enumId = findEnumByName workBuf sym recvStart recvLen
+                    let enumId = if segCnt = 1 then findEnumByName workBuf sym rootStart rootLen else -1
                     if enumId >= 0 then
                         let cStart = _sEnum.CaseStart.[enumId]
                         let cCnt = _sEnum.CaseCnt.[enumId]
@@ -2141,18 +2425,50 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                                 if tC >= 0 then
                                     let tsC = tokStart tok tC
                                     let tlC = tokLen tok tC
-                                    if tsC >= activeStart && tsC <= recvStart && tlC = recvLen && bytesEq workBuf tsC tlC workBuf recvStart recvLen then
+                                    if tsC >= activeStart && tsC <= rootStart && tlC = rootLen && bytesEq workBuf tsC tlC workBuf rootStart rootLen then
                                         let candTy =
                                             if kC = (int NodeKind.Let) && ast.F4.[aiC].Idx >= 0 && ast.Ty.[ast.F4.[aiC].Idx].Idx <> (int PrimType.Unknown) then ast.Ty.[ast.F4.[aiC].Idx].Idx
                                             else ast.Ty.[aiC].Idx
                                         if candTy <> (int PrimType.Unknown) && tsC >= bestOff then
                                             bestOff <- tsC
                                             recvTy <- candTy
+                            elif kC = (int NodeKind.LetTup) then
+                                let nStartT = ast.F1.[aiC].Idx
+                                let arityT = ast.F2.[aiC].Idx
+                                let rhsT = ast.F3.[aiC].Idx
+                                if nStartT >= 0 && arityT > 0 && nStartT + arityT <= ex.Length && rhsT >= 0 && rhsT < ast.Ty.Length then
+                                    let rhsTyT = ast.Ty.[rhsT].Idx
+                                    if rhsTyT >= (int TypeRange.TupBase) && rhsTyT < (int TypeRange.OptBase) then
+                                        let tidT = rhsTyT - (int TypeRange.TupBase)
+                                        let mutable kt = 0
+                                        while kt < arityT do
+                                            let tC = ex.[nStartT + kt]
+                                            if tC >= 0 then
+                                                let tsC = tokStart tok tC
+                                                let tlC = tokLen tok tC
+                                                if tsC >= activeStart && tsC <= rootStart && tlC = rootLen && bytesEq workBuf tsC tlC workBuf rootStart rootLen && tsC >= bestOff then
+                                                    let elemTy = phgTupElemTy sym tidT kt
+                                                    if elemTy <> (int PrimType.Unknown) then
+                                                        bestOff <- tsC
+                                                        recvTy <- elemTy
+                                            kt <- kt + 1
                             aiC <- aiC + 1
                         if recvTy = (int PrimType.Unknown) then
-                            let fi0 = findFn workBuf sym st recvStart recvLen
+                            let fi0 = findFn workBuf sym st rootStart rootLen
                             if fi0 >= 0 && _sFn.ParamCnt.[fi0] = 0 then
                                 recvTy <- _sFn.RetTy.[fi0]
+                        let mutable stepIdx = segCnt - 2
+                        while stepIdx >= 0 && recvTy <> (int PrimType.Unknown) do
+                            if recvTy >= (int TypeRange.RecBase) && recvTy < (int TypeRange.DuBase) then
+                                let recIdS = recvTy - (int TypeRange.RecBase)
+                                let fIdxS = findRecField workBuf sym recIdS segStarts.[stepIdx] segLens.[stepIdx]
+                                if fIdxS >= 0 && recIdS < _sRec.FldStart.Length && _sRec.FldStart.[recIdS] + fIdxS < _sRecFld.Ty.Length then
+                                    recvTy <- _sRecFld.Ty.[_sRec.FldStart.[recIdS] + fIdxS]
+                                else
+                                    recvTy <- (int PrimType.Unknown)
+                            else
+                                recvTy <- (int PrimType.Unknown)
+                            stepIdx <- stepIdx - 1
                         if recvTy >= (int TypeRange.RecBase) && recvTy < (int TypeRange.DuBase) then
                             let recId = recvTy - (int TypeRange.RecBase)
                             if recId >= 0 && recId < _sRec.FldCnt.Length then
@@ -2177,6 +2493,77 @@ let lspHandleCompletion (idRaw: string) (reqBuf: int array) (reqLen: int) (workB
                             lspEmitCompItem resp rpos cntRef "Length" 10 "int"
     else
         let mutable cnt = 0
+        let astCntL = st.[(stSlotIdx StateSlot.AstCnt)]
+        let aLimL = if astCntL <= ast.Kind.Length then astCntL else ast.Kind.Length
+        let enclOffL = lspFindEnclDeclFnOff tok ast aLimL activeStart targetOff
+        let locOffs : int array = Array.zeroCreate 64
+        let locLens : int array = Array.zeroCreate 64
+        let mutable locCnt = 0
+        let tbufL : int array = Array.zeroCreate 256
+        let tposL : int array = Array.zeroCreate 1
+        let mutable aiL = 0
+        while aiL < aLimL && locCnt < 64 && rpos.[0] < 58000 do
+            let kL = (int ast.Kind.[aiL])
+            if kL = (int NodeKind.Param) || kL = (int NodeKind.Let) || kL = (int NodeKind.ProveLet) || kL = (int NodeKind.RequireLet) || kL = (int NodeKind.For) || kL = (int NodeKind.Forall) || kL = (int NodeKind.PatVar) then
+                let btL = ast.F1.[aiL].Idx
+                if btL >= 0 then
+                    let btsL = tokStart tok btL
+                    let btlL = tokLen tok btL
+                    if btsL >= enclOffL && btsL < scan && btlL > 0 && not (bytesEqLit workBuf btsL btlL "_") then
+                        let mutable dup = false
+                        let mutable li = 0
+                        while li < locCnt && not dup do
+                            if locLens.[li] = btlL && bytesEq workBuf locOffs.[li] locLens.[li] workBuf btsL btlL then
+                                dup <- true
+                            li <- li + 1
+                        if not dup then
+                            locOffs.[locCnt] <- btsL
+                            locLens.[locCnt] <- btlL
+                            locCnt <- locCnt + 1
+                            if cnt > 0 then bufEmitStr resp rpos ","
+                            bufEmitStr resp rpos "{\"label\":\""
+                            jsonEmitEscaped resp rpos workBuf btsL btlL
+                            bufEmitStr resp rpos "\",\"kind\":6"
+                            let locTy =
+                                if kL = (int NodeKind.Let) && ast.F4.[aiL].Idx >= 0 && ast.Ty.[ast.F4.[aiL].Idx].Idx <> (int PrimType.Unknown) then ast.Ty.[ast.F4.[aiL].Idx].Idx
+                                elif kL = (int NodeKind.For) || kL = (int NodeKind.Forall) then (int PrimType.Int)
+                                else ast.Ty.[aiL].Idx
+                            if locTy <> (int PrimType.Unknown) then
+                                tposL.[0] <- 0
+                                formatTypeToBuf locTy workBuf sym tbufL tposL
+                                bufEmitStr resp rpos ",\"detail\":\""
+                                jsonEmitEscaped resp rpos tbufL 0 tposL.[0]
+                                bufEmitStr resp rpos "\""
+                            bufEmitStr resp rpos "}"
+                            cnt <- cnt + 1
+            elif kL = (int NodeKind.LetTup) then
+                let nStartL = ast.F1.[aiL].Idx
+                let arityL = ast.F2.[aiL].Idx
+                if nStartL >= 0 && arityL > 0 && nStartL + arityL <= ex.Length then
+                    let mutable ktL = 0
+                    while ktL < arityL && locCnt < 64 do
+                        let btL = ex.[nStartL + ktL]
+                        if btL >= 0 then
+                            let btsL = tokStart tok btL
+                            let btlL = tokLen tok btL
+                            if btsL >= enclOffL && btsL < scan && btlL > 0 && not (bytesEqLit workBuf btsL btlL "_") then
+                                let mutable dup = false
+                                let mutable li = 0
+                                while li < locCnt && not dup do
+                                    if locLens.[li] = btlL && bytesEq workBuf locOffs.[li] locLens.[li] workBuf btsL btlL then
+                                        dup <- true
+                                    li <- li + 1
+                                if not dup then
+                                    locOffs.[locCnt] <- btsL
+                                    locLens.[locCnt] <- btlL
+                                    locCnt <- locCnt + 1
+                                    if cnt > 0 then bufEmitStr resp rpos ","
+                                    bufEmitStr resp rpos "{\"label\":\""
+                                    jsonEmitEscaped resp rpos workBuf btsL btlL
+                                    bufEmitStr resp rpos "\",\"kind\":6}"
+                                    cnt <- cnt + 1
+                        ktL <- ktL + 1
+            aiL <- aiL + 1
         let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let mutable fi = 0
         while fi < fnCnt && rpos.[0] < 60000 do
@@ -2263,11 +2650,17 @@ let lspSemAdvanceCursor (buf: int array) (targetOff: int) (cur: int array) : uni
     let mutable o = cur.[0]
     let mutable ln = cur.[1]
     let mutable col = cur.[2]
-    while o < targetOff do
-        if buf.[o] = 10 then
+    let lim = if targetOff > buf.Length then buf.Length else targetOff
+    while o < lim do
+        let b = buf.[o]
+        if b = 10 then
             ln <- ln + 1
             col <- 0
-        else
+        elif b < 128 then
+            col <- col + 1
+        elif b >= 240 then
+            col <- col + 2
+        elif b >= 192 then
             col <- col + 1
         o <- o + 1
     cur.[0] <- o
@@ -2305,7 +2698,8 @@ let lspSemEmitSpan (buf: int array) (spanStart: int) (spanEnd: int) (semType: in
             e <- e + 1
         if e > p then
             lspSemAdvanceCursor buf p cur
-            lspSemEmitTuple resp rpos enc cur.[1] cur.[2] (e - p) semType semMod
+            let u16Len = lspUtf16Len buf p (e - p)
+            lspSemEmitTuple resp rpos enc cur.[1] cur.[2] u16Len semType semMod
         if e < spanEnd && buf.[e] = 13 then e <- e + 1
         if e < spanEnd && buf.[e] = 10 then e <- e + 1
         p <- e
@@ -2847,6 +3241,8 @@ let lspEmitCondPremiseList (fi: int) (ccPool: CcPoolStore) (workBuf: int array) 
 let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
     let targetLine = jsonGetInt reqBuf reqLen "line"
     let resp : int array = Array.zeroCreate 16384
     let rpos : int array = Array.zeroCreate 1
@@ -2854,10 +3250,13 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     bufEmitStr resp rpos idRaw
     bufEmitStr resp rpos ",\"result\":["
     let mutable emitted = 0
-    // 1. Unified diagnostic quick-fixes (typo replacements & Pure-NTU width-type replacements)
+    // 1. Unified diagnostic quick-fixes (typo, Pure-NTU width, ImmutBinding, NonUnitDiscarded, MissingRecField)
     let diags = diagTableSoaCreate 128
     let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 128
     let matchSpan : int array = Array.zeroCreate 2
+    let astCntCa = st.[(stSlotIdx StateSlot.AstCnt)]
+    let astLimCa = if astCntCa <= ast.Kind.Length then astCntCa else ast.Kind.Length
+    let tokCntCa = st.[(stSlotIdx StateSlot.TokCnt)]
     let dLim = if dCnt < diags.Off.Length then dCnt else diags.Off.Length
     let mutable di = 0
     while di < dLim && emitted < 6 && rpos.[0] < resp.Length - 1024 do
@@ -2868,6 +3267,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
             let ln = lspLineInFile workBuf activeStart off
             if targetLine < 0 || ln = targetLine then
                 let col = lspColInFile workBuf activeStart off
+                let u16Len = if len > 0 then lspUtf16Len workBuf off len else 1
                 if (cid = (int DiagKind.UndefIdent) || cid = (int DiagKind.UndefFn) || cid = (int DiagKind.UndefType) || cid = (int DiagKind.UndefField)) && diagFindTypoMatch workBuf sym st off len cid matchSpan then
                     if emitted > 0 then bufEmitStr resp rpos ","
                     bufEmitStr resp rpos "{\"title\":\"Replace with '"
@@ -2881,7 +3281,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     bufEmitStr resp rpos "},\"end\":{\"line\":"
                     bufEmitInt resp rpos ln
                     bufEmitStr resp rpos ",\"character\":"
-                    bufEmitInt resp rpos (col + len)
+                    bufEmitInt resp rpos (col + u16Len)
                     bufEmitStr resp rpos "}},\"newText\":\""
                     jsonEmitEscaped resp rpos workBuf matchSpan.[0] matchSpan.[1]
                     bufEmitStr resp rpos "\"}]}}}"
@@ -2901,11 +3301,150 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
                     bufEmitStr resp rpos "},\"end\":{\"line\":"
                     bufEmitInt resp rpos ln
                     bufEmitStr resp rpos ",\"character\":"
-                    bufEmitInt resp rpos (col + len)
+                    bufEmitInt resp rpos (col + u16Len)
                     bufEmitStr resp rpos "}},\"newText\":\""
                     bufEmitStr resp rpos repl
                     bufEmitStr resp rpos "\"}]}}}"
                     emitted <- emitted + 1
+                elif cid = (int DiagKind.ImmutBinding) && len > 0 then
+                    let enclOffCa = lspFindEnclDeclFnOff tok ast astLimCa activeStart off
+                    let mutable bestLetOff = -1
+                    let mutable aiM = 0
+                    while aiM < astLimCa do
+                        if (int ast.Kind.[aiM]) = (int NodeKind.Let) && ast.F2.[aiM].Idx = 0 then
+                            let lt = ast.F1.[aiM].Idx
+                            if lt >= 0 then
+                                let lts = tokStart tok lt
+                                let ltl = tokLen tok lt
+                                if lts >= enclOffCa && lts < off && ltl = len && bytesEq workBuf lts ltl workBuf off len && lts > bestLetOff then
+                                    bestLetOff <- lts
+                        aiM <- aiM + 1
+                    if bestLetOff >= 0 then
+                        let letLn = lspLineInFile workBuf activeStart bestLetOff
+                        let letCol = lspColInFile workBuf activeStart bestLetOff
+                        if emitted > 0 then bufEmitStr resp rpos ","
+                        bufEmitStr resp rpos "{\"title\":\"Add 'mutable' to 'let "
+                        jsonEmitEscaped resp rpos workBuf off len
+                        bufEmitStr resp rpos "'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
+                        jsonEmitStrLit resp rpos uri
+                        bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
+                        bufEmitInt resp rpos letLn
+                        bufEmitStr resp rpos ",\"character\":"
+                        bufEmitInt resp rpos letCol
+                        bufEmitStr resp rpos "},\"end\":{\"line\":"
+                        bufEmitInt resp rpos letLn
+                        bufEmitStr resp rpos ",\"character\":"
+                        bufEmitInt resp rpos letCol
+                        bufEmitStr resp rpos "}},\"newText\":\"mutable \"}]}}}"
+                        emitted <- emitted + 1
+                elif cid = (int DiagKind.NonUnitDiscarded) then
+                    let mutable eol = off
+                    let mutable stopEol = false
+                    while eol < activeEnd && workBuf.[eol] <> 10 && workBuf.[eol] <> 13 && not stopEol do
+                        if workBuf.[eol] = 47 && eol + 1 < activeEnd && workBuf.[eol + 1] = 47 then
+                            stopEol <- true
+                        else
+                            eol <- eol + 1
+                    while eol > off && (workBuf.[eol - 1] = 32 || workBuf.[eol - 1] = 9) do
+                        eol <- eol - 1
+                    let eolCol = lspColInFile workBuf activeStart eol
+                    if emitted > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"title\":\"Discard value with '|> ignore'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
+                    jsonEmitStrLit resp rpos uri
+                    bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos eolCol
+                    bufEmitStr resp rpos "},\"end\":{\"line\":"
+                    bufEmitInt resp rpos ln
+                    bufEmitStr resp rpos ",\"character\":"
+                    bufEmitInt resp rpos eolCol
+                    bufEmitStr resp rpos "}},\"newText\":\" |> ignore\"}]}}}"
+                    emitted <- emitted + 1
+                elif cid = (int DiagKind.MissingRecField) then
+                    let mutable recAid = -1
+                    let mutable aiR = 0
+                    while aiR < astLimCa && recAid < 0 do
+                        if (int ast.Kind.[aiR]) = (int NodeKind.Record) then
+                            let lbT = ast.F5.[aiR]
+                            let fStR = ast.F2.[aiR].Idx
+                            let fCtR = ast.F3.[aiR].Idx
+                            let matchesLb = lbT >= 0 && tokStart tok lbT = off
+                            let matchesF0 = fCtR > 0 && fStR >= 0 && fStR < ex.Length && ex.[fStR] >= 0 && tokStart tok ex.[fStR] = off
+                            if matchesLb || matchesF0 then
+                                recAid <- aiR
+                        aiR <- aiR + 1
+                    if recAid >= 0 then
+                        let recTyR = ast.Ty.[recAid].Idx
+                        if recTyR >= (int TypeRange.RecBase) && recTyR < (int TypeRange.DuBase) then
+                            let recIdR = recTyR - (int TypeRange.RecBase)
+                            if recIdR >= 0 && recIdR < _sRec.FldCnt.Length then
+                                let rfStartR = _sRec.FldStart.[recIdR]
+                                let totFldsR = _sRec.FldCnt.[recIdR]
+                                let fStR = ast.F2.[recAid].Idx
+                                let fCtR = ast.F3.[recAid].Idx
+                                let missFlds : int array = Array.zeroCreate 16
+                                let mutable missCnt = 0
+                                let mutable dfiR = 0
+                                while dfiR < totFldsR && rfStartR + dfiR < _sRecFld.NameOff.Length && missCnt < 16 do
+                                    let dfoR = rfStartR + dfiR
+                                    let mutable presentR = false
+                                    let mutable sfiR = 0
+                                    while sfiR < fCtR && fStR + sfiR * 2 < ex.Length && not presentR do
+                                        let sTokR = ex.[fStR + sfiR * 2]
+                                        if sTokR >= 0 && bytesEq workBuf (tokStart tok sTokR) (tokLen tok sTokR) workBuf _sRecFld.NameOff.[dfoR] _sRecFld.NameLen.[dfoR] then
+                                            presentR <- true
+                                        sfiR <- sfiR + 1
+                                    if not presentR then
+                                        missFlds.[missCnt] <- dfoR
+                                        missCnt <- missCnt + 1
+                                    dfiR <- dfiR + 1
+                                let lbTokR = ast.F5.[recAid]
+                                let mutable rbOff = -1
+                                if lbTokR >= 0 && lbTokR < tokCntCa then
+                                    let mutable bDepth = 0
+                                    let mutable tiB = lbTokR
+                                    while tiB < tokCntCa && tokStart tok tiB < activeEnd && rbOff < 0 do
+                                        let tkB = tokKind tok tiB
+                                        if tkB = (int TokenKind.Lbrace) then bDepth <- bDepth + 1
+                                        elif tkB = (int TokenKind.Rbrace) then
+                                            bDepth <- bDepth - 1
+                                            if bDepth <= 0 then rbOff <- tokStart tok tiB
+                                        tiB <- tiB + 1
+                                if missCnt > 0 && rbOff >= activeStart && rbOff <= activeEnd then
+                                    let mutable insOff = rbOff
+                                    if insOff > off + 1 && workBuf.[insOff - 1] = 32 then
+                                        insOff <- insOff - 1
+                                    let insLn = lspLineInFile workBuf activeStart insOff
+                                    let insCol = lspColInFile workBuf activeStart insOff
+                                    if emitted > 0 then bufEmitStr resp rpos ","
+                                    bufEmitStr resp rpos "{\"title\":\"Add missing field(s): "
+                                    let mutable miR = 0
+                                    while miR < missCnt do
+                                        if miR > 0 then bufEmitStr resp rpos ", "
+                                        let mfo = missFlds.[miR]
+                                        jsonEmitEscaped resp rpos workBuf _sRecFld.NameOff.[mfo] _sRecFld.NameLen.[mfo]
+                                        miR <- miR + 1
+                                    bufEmitStr resp rpos "\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\""
+                                    jsonEmitStrLit resp rpos uri
+                                    bufEmitStr resp rpos "\":[{\"range\":{\"start\":{\"line\":"
+                                    bufEmitInt resp rpos insLn
+                                    bufEmitStr resp rpos ",\"character\":"
+                                    bufEmitInt resp rpos insCol
+                                    bufEmitStr resp rpos "},\"end\":{\"line\":"
+                                    bufEmitInt resp rpos insLn
+                                    bufEmitStr resp rpos ",\"character\":"
+                                    bufEmitInt resp rpos insCol
+                                    bufEmitStr resp rpos "}},\"newText\":\""
+                                    let mutable niR = 0
+                                    while niR < missCnt do
+                                        if fCtR > 0 || niR > 0 then bufEmitStr resp rpos "; "
+                                        let mfo = missFlds.[niR]
+                                        jsonEmitEscaped resp rpos workBuf _sRecFld.NameOff.[mfo] _sRecFld.NameLen.[mfo]
+                                        bufEmitStr resp rpos " = _"
+                                        niR <- niR + 1
+                                    bufEmitStr resp rpos "\"}]}}}"
+                                    emitted <- emitted + 1
         di <- di + 1
     // 2. Obligation quick-fixes (insert require guard)
     let obCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
@@ -4380,9 +4919,9 @@ let cmdLsp () : int =
                     elif meth = "textDocument/hover" then
                         lspHandleHover idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts
                     elif meth = "textDocument/definition" then
-                        lspHandleDefinition idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] dagFiles fileSpans activeMeta.[3] tok ast sym st
+                        lspHandleDefinition idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] dagFiles fileSpans activeMeta.[3] tok ast ex sym st
                     elif meth = "textDocument/completion" then
-                        lspHandleCompletion idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast sym st
+                        lspHandleCompletion idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st
                     elif meth = "textDocument/semanticTokens/full" then
                         lspHandleSemanticTokens idRaw workBuf activeMeta.[1] activeMeta.[2] tok sym st
                     elif meth = "textDocument/inlayHint" then
