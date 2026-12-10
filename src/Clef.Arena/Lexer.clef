@@ -1,5 +1,5 @@
-module ClefCompiler.Lexer
-open ClefCompiler.Core
+module Clef.Arena.Lexer
+open Clef.Arena.Core
 
 // =========================================================================
 // 4. Phase 1: UTF-8 Lexer

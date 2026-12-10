@@ -1,8 +1,8 @@
-module ClefCompiler.CeElaborator
+module Clef.Compiler.Service.CeElaborator
 
-open ClefCompiler.PhgIrContract
-open ClefCompiler.Core
-open ClefCompiler.ClosedSetEngine
+open Fidelity.PHG.PhgIrContract
+open Clef.Arena.Core
+open Clef.Compiler.Service.ClosedSetEngine
 
 // =========================================================================
 // Pure-NTU User-Defined Computation Expression Elaborator Helpers

@@ -1,7 +1,7 @@
-module ClefCompiler.Parser
-open ClefCompiler.PhgIrContract
-open ClefCompiler.Core
-open ClefCompiler.Lexer
+module Clef.Arena.Parser
+open Fidelity.PHG.PhgIrContract
+open Clef.Arena.Core
+open Clef.Arena.Lexer
 
 // =========================================================================
 // 5. Phase 2: Indentation-Aware Recursive Descent + Pratt Parser

@@ -11,7 +11,8 @@ Compact UTF-8 indexed arena parser (Clef.Arena) and native semantic elaboration,
 ## Build & Verify
 
 ```powershell
-dotnet build src/Compiler/Clef.Compiler.Service.fsproj
+clef compile src/Clef.Arena/Clef.Arena.fidproj --check-only
+clef compile src/Clef.Compiler.Service/Clef.Compiler.Service.fidproj --check-only
 & ..\clef-lang-spec\build.ps1 runners run --name extraction-drift-gate
-& ..\clef-lang-spec\build.ps1 runners run --name clef-arena-diff-fuzzer
+& ..\clef-lang-spec\build.ps1 runners run --name clef-t2-t3-t4-r2g-scorecard
 ```

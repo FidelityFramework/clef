@@ -1,10 +1,10 @@
-module ClefCompiler.Diagnostics
+module Clef.Compiler.Service.Diagnostics
 
-open ClefCompiler.PhgIrContract
-open ClefCompiler.Core
-open ClefCompiler.PhgStore
-open ClefCompiler.PhgBuilder
-open ClefCompiler.TypeChecker
+open Fidelity.PHG.PhgIrContract
+open Clef.Arena.Core
+open Fidelity.PHG.PhgStore
+open Clef.Compiler.Service.PhgBuilder
+open Clef.Compiler.Service.TypeChecker
 
 // =========================================================================
 // Unified Diagnostic & Analysis Feedback Schema (CLI, JSON, clefx, clef-lsp)

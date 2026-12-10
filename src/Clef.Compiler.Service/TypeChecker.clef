@@ -1,11 +1,11 @@
-module ClefCompiler.TypeChecker
-open ClefCompiler.PhgIrContract
-open ClefCompiler.PhgStore
-open ClefCompiler.Core
-open ClefCompiler.Lexer
-open ClefCompiler.Parser
-open ClefCompiler.ClosedSetEngine
-open ClefCompiler.CeElaborator
+module Clef.Compiler.Service.TypeChecker
+open Fidelity.PHG.PhgIrContract
+open Fidelity.PHG.PhgStore
+open Clef.Arena.Core
+open Clef.Arena.Lexer
+open Clef.Arena.Parser
+open Clef.Compiler.Service.ClosedSetEngine
+open Clef.Compiler.Service.CeElaborator
 
 // =========================================================================
 // 6. Phase 3: Literal Decoding, Symbol Tables & Type Checking

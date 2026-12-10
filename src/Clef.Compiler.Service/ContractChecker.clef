@@ -1,8 +1,8 @@
-module ClefCompiler.ContractChecker
-open ClefCompiler.Core
-open ClefCompiler.TypeChecker
-open ClefCompiler.PhgStore
-open ClefCompiler.ProofKernel
+module Clef.Compiler.Service.ContractChecker
+open Clef.Arena.Core
+open Clef.Compiler.Service.TypeChecker
+open Fidelity.PHG.PhgStore
+open Clef.Compiler.Service.ProofKernel
 
 // =========================================================================
 // RFC 0004 Pure-NTU Erasable Contracts Checker & Obligation Discharge Engine

@@ -1,8 +1,8 @@
-module ClefCompiler.ClosedSetEngine
+module Clef.Compiler.Service.ClosedSetEngine
 
-open ClefCompiler.PhgIrContract
-open ClefCompiler.PhgStore
-open ClefCompiler.Core
+open Fidelity.PHG.PhgIrContract
+open Fidelity.PHG.PhgStore
+open Clef.Arena.Core
 
 // =========================================================================
 // Closed-Set Type Constraints & Static Type-Match Engine (Spec v14)

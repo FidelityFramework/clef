@@ -1,10 +1,10 @@
-module ClefCompiler.PhgBuilder
-open ClefCompiler.Core
-open ClefCompiler.TypeChecker
-open ClefCompiler.PhgStore
+module Clef.Compiler.Service.PhgBuilder
+open Clef.Arena.Core
+open Clef.Compiler.Service.TypeChecker
+open Fidelity.PHG.PhgStore
 
 // =========================================================================
-// Zone A AST -> Immutable SoA PHG Revision Builder (ClefCompilerService)
+// Zone A AST -> Immutable SoA PHG Revision Builder (Clef.Compiler.Service)
 // Cleanly separated from `Fidelity.PHG` (`PHG001`-`PHG003` boundary).
 // =========================================================================
 

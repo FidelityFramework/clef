@@ -1,8 +1,8 @@
-module ClefCompiler.Analysis
-open ClefCompiler.Core
-open ClefCompiler.TypeChecker
-open ClefCompiler.PhgStore
-open ClefCompiler.ContractChecker
+module Clef.Compiler.Service.Analysis
+open Clef.Arena.Core
+open Clef.Compiler.Service.TypeChecker
+open Fidelity.PHG.PhgStore
+open Clef.Compiler.Service.ContractChecker
 
 // =========================================================================
 // Pure-NTU AccessLattice (Option 3 2-bit QF_BV), Neg/Frac Obligations &

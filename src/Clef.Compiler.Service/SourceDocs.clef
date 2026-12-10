@@ -1,11 +1,11 @@
-module ClefCompiler.SourceDocs
+module Clef.Compiler.Service.SourceDocs
 
-open ClefCompiler.PhgIrContract
-open ClefCompiler.Core
-open ClefCompiler.PhgStore
-open ClefCompiler.TypeChecker
-open ClefCompiler.Diagnostics
-open ClefCompiler.Dossier
+open Fidelity.PHG.PhgIrContract
+open Clef.Arena.Core
+open Fidelity.PHG.PhgStore
+open Clef.Compiler.Service.TypeChecker
+open Clef.Compiler.Service.Diagnostics
+open Clef.Compiler.Service.Dossier
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Json
 

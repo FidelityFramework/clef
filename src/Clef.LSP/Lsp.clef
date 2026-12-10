@@ -1,18 +1,18 @@
-module ClefCompiler.Lsp
-open ClefCompiler.Core
-open ClefCompiler.Lexer
-open ClefCompiler.Parser
-open ClefCompiler.TypeChecker
-open ClefCompiler.PhgStore
-open ClefCompiler.PhgBuilder
-open ClefCompiler.ContractChecker
-open ClefCompiler.Analysis
-open ClefCompiler.Diagnostics
-open ClefCompiler.Dossier
-open ClefCompiler.SourceDocs
+module Clef.LSP.Lsp
+open Clef.Arena.Core
+open Clef.Arena.Lexer
+open Clef.Arena.Parser
+open Clef.Compiler.Service.TypeChecker
+open Fidelity.PHG.PhgStore
+open Clef.Compiler.Service.PhgBuilder
+open Clef.Compiler.Service.ContractChecker
+open Clef.Compiler.Service.Analysis
+open Clef.Compiler.Service.Diagnostics
+open Clef.Compiler.Service.Dossier
+open Clef.Compiler.Service.SourceDocs
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
-open ClefCompiler.FidprojWorkspace
+open Clef.LSP.FidprojWorkspace
 
 // =========================================================================
 // 14. Pure-Clef Stdio JSON-RPC 2.0 LSP Server (`clef lsp` / `clef-lsp`)
@@ -23,11 +23,6 @@ open ClefCompiler.FidprojWorkspace
 //     inlayHint, codeLens, codeAction, clef/workspaceStatus, clef/workspaceGraph,
 //     clef/rebuildDag, clef/obligations, clef/gutter, clef/hypergraph, clef/nodeDetail
 // =========================================================================
-
-let readStdinByte (one: int array) : int =
-    let n = c_read 0 one 1
-    if n <= 0 then -1
-    else one.[0] &&& 255
 
 let readStdinExact (dst: int array) (count: int) : int =
     let chunk : int array = Array.zeroCreate 4096

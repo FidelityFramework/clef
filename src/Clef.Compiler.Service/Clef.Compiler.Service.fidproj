@@ -1,5 +1,5 @@
 [package]
-name = "ClefCompilerService"
+name = "Clef.Compiler.Service"
 version = "0.5.0"
 
 [compilation]
@@ -9,8 +9,8 @@ target = "library"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
-ClefArena = { path = "../ClefArena/ClefArena.fidproj" }
+Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }
+Clef.Arena = { path = "../Clef.Arena/Clef.Arena.fidproj" }
 Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 
 [build]

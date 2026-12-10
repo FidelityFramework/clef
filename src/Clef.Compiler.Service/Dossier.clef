@@ -1,10 +1,10 @@
-module ClefCompiler.Dossier
+module Clef.Compiler.Service.Dossier
 
-open ClefCompiler.PhgIrContract
-open ClefCompiler.Core
-open ClefCompiler.PhgStore
-open ClefCompiler.ContractChecker
-open ClefCompiler.Diagnostics
+open Fidelity.PHG.PhgIrContract
+open Clef.Arena.Core
+open Fidelity.PHG.PhgStore
+open Clef.Compiler.Service.ContractChecker
+open Clef.Compiler.Service.Diagnostics
 open Fidelity.Data.SpanScanner
 
 // =========================================================================

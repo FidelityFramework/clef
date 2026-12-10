@@ -1,5 +1,5 @@
 [package]
-name = "ClefArena"
+name = "Clef.Arena"
 version = "0.5.0"
 
 [compilation]
@@ -9,7 +9,7 @@ target = "library"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
+Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }
 
 [build]
 output_kind = "library"
