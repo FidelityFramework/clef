@@ -1,0 +1,196 @@
+/// Contiguous arrays, immutable singly-linked lists, `Option`, `Result`, and `NativeDefault` zero-initialization intrinsics.
+[<ClefCorePrelude>]
+module Clef.Core.Collections
+
+/// Operations on contiguous, bounds-checked native arrays (`'T array`).
+[<ClefCorePrelude>]
+module Array =
+    /// Allocates a zero-initialized contiguous array of `count` elements. Requires `ZeroInhabited<'T>` (`CCS8530`).
+    /// @param count: Non-negative number of elements to allocate.
+    /// @returns: Newly allocated zero-initialized array of length `count`.
+    [<ClefIntrinsic("Array.zeroCreate")>]
+    val zeroCreate<'T> (count: int) : 'T array
+        require (count >= 0)
+        ensure fun r -> r.Length = count
+
+    /// Allocates a contiguous array of `count` elements filled with `value`.
+    /// @param count: Non-negative number of elements to allocate.
+    /// @param value: Initial value copied into every element.
+    /// @returns: Newly allocated array of length `count`.
+    [<ClefIntrinsic("Array.create")>]
+    val create<'T> (count: int) (value: 'T) : 'T array
+        require (count >= 0)
+        ensure fun r -> r.Length = count
+
+    /// Allocates a contiguous array of `count` elements initialized by calling `initializer i` for each index `0 <= i < count`.
+    /// @param count: Non-negative number of elements to allocate.
+    /// @param initializer: Index-to-element callback (inlined when annotated `[<InlineIfLambda>]`).
+    /// @returns: Newly allocated initialized array of length `count`.
+    [<ClefIntrinsic("Array.init")>]
+    val init<'T> (count: int) (initializer: int -> 'T) : 'T array
+        require (count >= 0)
+        ensure fun r -> r.Length = count
+
+    /// Copies `count` elements from `src.[srcOffset ..]` into `dst.[dstOffset ..]`.
+    /// @param src: Source array.
+    /// @param srcOffset: Starting element index in `src`.
+    /// @param dst: Destination array.
+    /// @param dstOffset: Starting element index in `dst`.
+    /// @param count: Non-negative number of elements to copy.
+    [<ClefIntrinsic("Array.blit")>]
+    val blit<'T> (src: 'T array) (srcOffset: int) (dst: 'T array) (dstOffset: int) (count: int) : unit
+        require (count >= 0 && srcOffset >= 0 && dstOffset >= 0 && srcOffset + count <= src.Length && dstOffset + count <= dst.Length)
+
+    /// Returns the number of elements in `arr`.
+    /// @param arr: Input array or view.
+    /// @returns: Non-negative element count.
+    [<ClefIntrinsic("Array.length")>]
+    val length<'T> (arr: 'T array) : int
+        ensure fun r -> r = arr.Length && r >= 0
+
+    /// Applies `mapping` to every element of `arr` and returns a new array of results with identical length.
+    /// @param mapping: Element transformation function.
+    /// @param arr: Source array.
+    /// @returns: Mapped array of length `arr.Length`.
+    [<ClefIntrinsic("Array.map")>]
+    val map<'T, 'U> (mapping: 'T -> 'U) (arr: 'T array) : 'U array
+        ensure fun r -> r.Length = arr.Length
+
+    /// Returns a new array containing only elements of `arr` for which `predicate` returns `true`.
+    /// @param predicate: Boolean filter predicate.
+    /// @param arr: Source array.
+    /// @returns: Filtered array with `0 <= r.Length <= arr.Length`.
+    [<ClefIntrinsic("Array.filter")>]
+    val filter<'T> (predicate: 'T -> bool) (arr: 'T array) : 'T array
+        ensure fun r -> r.Length >= 0 && r.Length <= arr.Length
+
+    /// Returns `true` if `predicate` holds for at least one element of `arr`.
+    /// @param predicate: Boolean test predicate.
+    /// @param arr: Source array.
+    /// @returns: `true` if any element satisfies `predicate`, otherwise `false`.
+    [<ClefIntrinsic("Array.exists")>]
+    val exists<'T> (predicate: 'T -> bool) (arr: 'T array) : bool
+
+    /// Copies a contiguous sub-range of `count` elements starting at `start` into a new array.
+    /// @param start:
+    ///     Zero-based inclusive starting index in `arr`.
+    ///     Must satisfy `0 <= start` and `start + count <= arr.Length`.
+    /// @param count: Number of elements to copy.
+    /// @param arr: Source array.
+    /// @returns: New array containing `arr.[start .. start + count - 1]`.
+    /// @example:
+    ///     ```clef
+    ///     let xs = [| 10; 20; 30; 40 |]
+    ///     let mid = Array.slice 1 2 xs // [| 20; 30 |]
+    ///     ```
+    [<ClefIntrinsic("Array.slice")>]
+    val slice<'T> (start: int) (count: int) (arr: 'T array) : 'T array
+        require (start >= 0 && count >= 0 && start + count <= arr.Length)
+        ensure fun r -> r.Length = count
+
+    /// Returns a new array containing the first `count` elements of `arr`.
+    /// @param count: Number of leading elements to take.
+    /// @param arr: Source array.
+    /// @returns: New prefix array of length `count`.
+    [<ClefIntrinsic("Array.take")>]
+    val take<'T> (count: int) (arr: 'T array) : 'T array
+        require (count >= 0 && count <= arr.Length)
+        ensure fun r -> r.Length = count
+
+    /// Returns a new array omitting the first `count` elements of `arr`.
+    /// @param count: Number of leading elements to skip.
+    /// @param arr: Source array.
+    /// @returns: New suffix array of length `arr.Length - count`.
+    [<ClefIntrinsic("Array.skip")>]
+    val skip<'T> (count: int) (arr: 'T array) : 'T array
+        require (count >= 0 && count <= arr.Length)
+        ensure fun r -> r.Length = arr.Length - count
+
+    /// Allocates a shallow element-wise copy of `arr`.
+    /// @param arr: Source array.
+    /// @returns: Newly allocated copy with identical length and elements.
+    [<ClefIntrinsic("Array.copy")>]
+    val copy<'T> (arr: 'T array) : 'T array
+        ensure fun r -> r.Length = arr.Length
+
+/// Operations on immutable singly-linked lists (`list<'T>`).
+[<ClefCorePrelude>]
+module List =
+    /// Materializes an immutable `list<'T>` from a contiguous array or view.
+    /// @param source: Source array or view.
+    /// @returns: Immutable list with identical elements in order.
+    [<ClefIntrinsic("List.of")>]
+    val of<'T> (source: 'T array) : list<'T>
+
+    /// Returns the number of elements in `xs`.
+    /// @param xs: Input immutable list.
+    /// @returns: Non-negative element count.
+    [<ClefIntrinsic("List.length")>]
+    val length<'T> (xs: list<'T>) : int
+        ensure fun r -> r >= 0
+
+    /// Applies `mapping` to every element of `xs` and returns a new immutable list.
+    /// @param mapping: Element transformation function.
+    /// @param xs: Input list.
+    /// @returns: Mapped list.
+    [<ClefIntrinsic("List.map")>]
+    val map<'T, 'U> (mapping: 'T -> 'U) (xs: list<'T>) : list<'U>
+
+    /// Returns a new list retaining only elements of `xs` satisfying `predicate`.
+    /// @param predicate: Boolean filter predicate.
+    /// @param xs: Input list.
+    /// @returns: Filtered list.
+    [<ClefIntrinsic("List.filter")>]
+    val filter<'T> (predicate: 'T -> bool) (xs: list<'T>) : list<'T>
+
+    /// Returns `true` if `predicate` holds for at least one element of `xs`.
+    /// @param predicate: Boolean test predicate.
+    /// @param xs: Input list.
+    /// @returns: `true` if any element satisfies `predicate`, otherwise `false`.
+    [<ClefIntrinsic("List.exists")>]
+    val exists<'T> (predicate: 'T -> bool) (xs: list<'T>) : bool
+
+/// Operations on non-nullable value-type `Option<'T>`.
+[<ClefCorePrelude>]
+module Option =
+    /// Extracts the value from `opt` if `Some v`, or returns `fallback` if `None`.
+    /// @param fallback: Default value returned when `opt` is `None`.
+    /// @param opt: Option value to unwrap.
+    /// @returns: Contained value or `fallback`.
+    [<ClefIntrinsic("Option.defaultValue")>]
+    val defaultValue<'T> (fallback: 'T) (opt: Option<'T>) : 'T
+
+    /// Returns `true` if `opt` is `Some _`.
+    /// @param opt: Option value to test.
+    /// @returns: `true` for `Some`, `false` for `None`.
+    [<ClefIntrinsic("Option.isSome")>]
+    val isSome<'T> (opt: Option<'T>) : bool
+
+    /// Returns `true` if `opt` is `None`.
+    /// @param opt: Option value to test.
+    /// @returns: `true` for `None`, `false` for `Some`.
+    [<ClefIntrinsic("Option.isNone")>]
+    val isNone<'T> (opt: Option<'T>) : bool
+
+/// Operations on explicit typed error values (`Result<'T, 'E>`).
+[<ClefCorePrelude>]
+module Result =
+    /// Returns `true` if `res` is `Ok _`.
+    /// @param res: Result value to test.
+    /// @returns: `true` for `Ok`, `false` for `Error`.
+    [<ClefIntrinsic("Result.isOk")>]
+    val isOk<'T, 'E> (res: Result<'T, 'E>) : bool
+
+    /// Returns `true` if `res` is `Error _`.
+    /// @param res: Result value to test.
+    /// @returns: `true` for `Error`, `false` for `Ok`.
+    [<ClefIntrinsic("Result.isError")>]
+    val isError<'T, 'E> (res: Result<'T, 'E>) : bool
+
+/// Zero-initialized native value construction checked by `ZeroInhabited<'T>`.
+[<ClefCorePrelude>]
+module NativeDefault =
+    /// Produces the logical zero value of expected type `'T`. Requires an explicit expected type and `ZeroInhabited<'T>`.
+    /// @returns: Zero-initialized value of type `'T`.
+    [<ClefIntrinsic("NativeDefault.zeroed")>]
+    val zeroed<'T> () : 'T

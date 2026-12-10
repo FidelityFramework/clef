@@ -1,0 +1,265 @@
+module Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+
+// =========================================================================
+// 3. Pure Octet Text Buffers, Path & Arena Helpers (Zone A)
+//    Settled PHG SoA constants & emitters live in `Fidelity.PHG`.
+// =========================================================================
+
+let bufEmitOctet (buf: int array) (pos: int array) (b: int) : unit =
+    let p = pos.[0]
+    if p < buf.Length then
+        buf.[p] <- b &&& 255
+        pos.[0] <- p + 1
+
+let bufEmitStr (buf: int array) (pos: int array) (s: string) : unit =
+    let n = s.Length
+    let p = pos.[0]
+    let mutable i = 0
+    while i < n && p + i < buf.Length do
+        buf.[p + i] <- int s.[i]
+        i <- i + 1
+    pos.[0] <- p + i
+
+let bufEmitSlice (buf: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
+    let p = pos.[0]
+    if len > 0 && p + len <= buf.Length then
+        Array.blit src off buf p len
+        pos.[0] <- p + len
+
+/// Emit RFC 8259 JSON-escaped slice interior (no surrounding quotes) into octet buffer `buf` at `pos.[0]`.
+let bufEmitJsonEscSlice (buf: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
+    require (pos.Length >= 1)
+    if off >= 0 && len > 0 && off + len <= src.Length then
+        let mutable i = 0
+        while i < len && pos.[0] >= 0 && pos.[0] + 6 < buf.Length do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            let b = src.[off + i] &&& 255
+            let p = pos.[0]
+            if p >= 0 && p + 6 < buf.Length then
+                if b = 34 then
+                    buf.[p] <- 92; buf.[p + 1] <- 34; pos.[0] <- p + 2
+                elif b = 92 then
+                    buf.[p] <- 92; buf.[p + 1] <- 92; pos.[0] <- p + 2
+                elif b = 8 then
+                    buf.[p] <- 92; buf.[p + 1] <- 98; pos.[0] <- p + 2
+                elif b = 12 then
+                    buf.[p] <- 92; buf.[p + 1] <- 102; pos.[0] <- p + 2
+                elif b = 10 then
+                    buf.[p] <- 92; buf.[p + 1] <- 110; pos.[0] <- p + 2
+                elif b = 13 then
+                    buf.[p] <- 92; buf.[p + 1] <- 114; pos.[0] <- p + 2
+                elif b = 9 then
+                    buf.[p] <- 92; buf.[p + 1] <- 116; pos.[0] <- p + 2
+                elif b < 32 then
+                    let hi = (b >>> 4) &&& 15
+                    let lo = b &&& 15
+                    buf.[p] <- 92; buf.[p + 1] <- 117; buf.[p + 2] <- 48; buf.[p + 3] <- 48
+                    buf.[p + 4] <- if hi < 10 then 48 + hi else 87 + hi
+                    buf.[p + 5] <- if lo < 10 then 48 + lo else 87 + lo
+                    pos.[0] <- p + 6
+                else
+                    buf.[p] <- b
+                    pos.[0] <- p + 1
+            i <- i + 1
+
+/// Emit RFC 8259 JSON-escaped UTF-8 string interior (no surrounding quotes) into octet buffer `buf` at `pos.[0]`.
+let bufEmitJsonEscStr (buf: int array) (pos: int array) (s: string) : unit =
+    require (pos.Length >= 1)
+    let sb = String.toBytes s
+    bufEmitJsonEscSlice buf pos sb 0 sb.Length
+
+let bufEmitInt (buf: int array) (pos: int array) (v: int) : unit =
+    let s = Format.int v
+    bufEmitStr buf pos s
+
+let bufToString (buf: int array) (len: int) : string =
+    if len <= 0 then ""
+    else
+        let exact : int array = Array.zeroCreate len
+        Array.blit buf 0 exact 0 len
+        String.fromBytes exact
+
+let sliceStr (buf: int array) (off: int) (len: int) : string =
+    if len <= 0 then ""
+    else
+        let exact : int array = Array.zeroCreate len
+        Array.blit buf off exact 0 len
+        String.fromBytes exact
+
+let strEndsWith (s: string) (suf: string) : bool =
+    let sl = s.Length
+    let fl = suf.Length
+    if fl > sl then false
+    else
+        let off = sl - fl
+        let mutable i = 0
+        let mutable ok = true
+        while i < fl && ok do
+            if int s.[off + i] <> int suf.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let strStartsWith (s: string) (pre: string) : bool =
+    let sl = s.Length
+    let pl = pre.Length
+    if pl > sl then false
+    else
+        let mutable i = 0
+        let mutable ok = true
+        while i < pl && ok do
+            if int s.[i] <> int pre.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let strContains (s: string) (sub: string) : bool =
+    let sl = s.Length
+    let bl = sub.Length
+    if bl = 0 then true
+    elif bl > sl then false
+    else
+        let mutable i = 0
+        let mutable found = false
+        while i <= sl - bl && not found do
+            let mutable j = 0
+            let mutable m = true
+            while j < bl && m do
+                if int s.[i + j] <> int sub.[j] then m <- false
+                j <- j + 1
+            if m then found <- true
+            i <- i + 1
+        found
+
+let dirOfPath (path: string) : string =
+    let n = path.Length
+    let mutable lastSep = -1
+    let mutable i = 0
+    while i < n do
+        let c = int path.[i]
+        if c = 47 || c = 92 then lastSep <- i
+        i <- i + 1
+    if lastSep < 0 then ""
+    else
+        let bs = String.toBytes path
+        sliceStr bs 0 (lastSep + 1)
+
+let basenameOfPath (path: string) : string =
+    let n = path.Length
+    let mutable lastSep = -1
+    let mutable i = 0
+    while i < n do
+        let c = int path.[i]
+        if c = 47 || c = 92 then lastSep <- i
+        i <- i + 1
+    let bs = String.toBytes path
+    sliceStr bs (lastSep + 1) (n - lastSep - 1)
+
+let stripBomAndShebang (buf: int array) (len: int) : unit =
+    let mutable start = 0
+    if len >= 3 && buf.[0] = 239 && buf.[1] = 187 && buf.[2] = 191 then
+        buf.[0] <- 32
+        buf.[1] <- 32
+        buf.[2] <- 32
+        start <- 3
+    if len >= start + 2 && buf.[start] = 35 && buf.[start + 1] = 33 then
+        buf.[start] <- 47
+        buf.[start + 1] <- 47
+
+let isSpaceOctet (c: int) : bool =
+    c = 32 || c = 9 || c = 13
+
+let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int) (d: int) (e: int) : int =
+    let id = st.[(stSlotIdx StateSlot.AstCnt)]
+    if id >= 0 && id < ast.Kind.Length then
+        st.[(stSlotIdx StateSlot.AstCnt)] <- id + 1
+        let o = id
+        ast.Kind.[o] <- toNodeKind (kind)
+        ast.F1.[o] <- nodeIndex (a)
+        ast.F2.[o] <- nodeIndex (b)
+        ast.F3.[o] <- nodeIndex (c)
+        ast.F4.[o] <- nodeIndex (d)
+        ast.F5.[o] <- e
+        ast.Ty.[o] <- nodeIndex ((int PrimType.Unknown))
+        ast.Aux.[o] <- 0
+        id
+    else
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+        if ast.Kind.Length > 0 then ast.Kind.Length - 1 else 0
+
+let flushStkToEx (stk: int array) (ex: int array) (st: int array) (baseTop: int) : int =
+    let curTop = st.[(stSlotIdx StateSlot.StkTop)]
+    let cnt = curTop - baseTop
+    let exStart = st.[(stSlotIdx StateSlot.ExCnt)]
+    if cnt > 0 then
+        Array.blit stk baseTop ex exStart cnt
+    st.[(stSlotIdx StateSlot.ExCnt)] <- exStart + cnt
+    st.[(stSlotIdx StateSlot.StkTop)] <- baseTop
+    exStart
+
+// =========================================================================
+// Phase 4 JSIR Async, Default Export, Host Class & Bridge flags live in `PhgTypes.FnFlag`
+// =========================================================================
+
+
+prove phase4_js_flags_disjoint =
+    ensure (
+        ((int FnFlag.JsAsync) &&& 536870911) = 0
+        && ((int FnFlag.JsExportDefault) &&& 1073741823) = 0
+        && ((int FnFlag.JsHostClass) &&& 2147483647) = 0
+        && ((int FnFlag.JsBridge) &&& 4294967295) = 0
+        && ((int FnFlag.JsAsync) &&& (int FnFlag.JsExportDefault)) = 0
+        && ((int FnFlag.JsExportDefault) &&& (int FnFlag.JsHostClass)) = 0
+        && ((int FnFlag.JsHostClass) &&& (int FnFlag.JsBridge)) = 0
+        && (int CallKind.PromiseAwait) > (int CallKind.SimdFindEq4)
+        && (int CallKind.JsNowMs) = 95
+        && (int CallKind.PromiseResolve) = 96
+        && (int CallKind.CeAsyncAll) = 97
+        && (int CallKind.FmtChar) = 98
+        && (int CallKind.SimdMatchEq16) = 99
+        && (int CallKind.SimdMatchEq32) = 100
+    )
+
+let recordParseErr (off: int) (len: int) (codeId: int) (st: int array) : unit =
+    if st.[(stSlotIdx StateSlot.ParseErrCode)] = 0 then
+        st.[(stSlotIdx StateSlot.ParseErrOff)] <- if off >= 0 then off else 0
+        st.[(stSlotIdx StateSlot.ParseErrLen)] <- if len > 0 then len else 1
+        st.[(stSlotIdx StateSlot.ParseErrCode)] <- codeId
+    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+
+let recordParseErrAst (ast: AstSoA) (off: int) (len: int) (codeId: int) (st: int array) : int =
+    recordParseErr off len codeId st
+    let safeOff = if off >= 0 then off else 0
+    let safeLen = if len > 0 then len else 1
+    let id = st.[(stSlotIdx StateSlot.AstCnt)]
+    if id >= 0 && id < ast.Kind.Length then
+        allocAst ast st (int NodeKind.ParseErr) safeOff safeLen codeId 0 0
+    else -1
+
+let recordTypeDiagAux (off: int) (len: int) (codeId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
+    let _sDiag = sym.Ext.Diag
+    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
+    if cnt >= 0 && cnt < SYM_DIAG_CAP then
+        let o = cnt
+        _sDiag.Off.[o] <- if off >= 0 then off else 0
+        _sDiag.Len.[o] <- if len > 0 then len else 1
+        _sDiag.CodeId.[o] <- codeId
+        _sDiag.Aux.[o] <- aux
+        st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+
+let recordTypeDiag (off: int) (len: int) (codeId: int) (sym: SymStore) (st: int array) : unit =
+    recordTypeDiagAux off len codeId 0 sym st
+
+let recordWarnDiag (off: int) (len: int) (codeId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
+    let _sDiag = sym.Ext.Diag
+    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
+    if cnt >= 0 && cnt < SYM_DIAG_CAP then
+        let o = cnt
+        _sDiag.Off.[o] <- if off >= 0 then off else 0
+        _sDiag.Len.[o] <- if len > 0 then len else 1
+        _sDiag.CodeId.[o] <- codeId
+        _sDiag.Aux.[o] <- aux
+        st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1

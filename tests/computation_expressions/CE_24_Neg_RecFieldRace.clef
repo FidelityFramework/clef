@@ -1,0 +1,29 @@
+module CE_24_Neg_RecFieldRace
+
+type Box = { mutable x: int }
+
+[<CeBuilder>]
+module ParCe =
+    let MergeSources (a: Result<int, int>) (b: Result<int, int>) : Result<int * int, int> =
+        match a with
+        | Ok u ->
+            match b with
+            | Ok v -> Ok (u, v)
+            | Error e -> Error e
+        | Error e -> Error e
+    let BindReturn (m: Result<int * int, int>) (f: int * int -> int) : Result<int, int> =
+        match m with
+        | Ok p -> Ok (f p)
+        | Error e -> Error e
+
+let raceField (b: Box) : Result<int, int> =
+    ParCe {
+        let! u =
+            b.x <- 99
+            Ok b.x
+        and! v = Ok b.x
+        return u + v
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

@@ -1,0 +1,59 @@
+module CE_15_CeExtendsDerivedBuilder
+
+[<CeBuilder>]
+module BaseResCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+[<CeBuilder; CeExtends(BaseResCe)>]
+module ResOptCe =
+    [<CeOp("Source")>]
+    let sourceOpt (o: Option<int>) : Result<int, int> =
+        match o with
+        | Some v -> Ok v
+        | None -> Error (-1)
+
+type Acc = { mutable sum: int }
+
+[<CeBuilder; CeFlatYield>]
+module BaseAccCe =
+    let Init (a: Acc) : Acc = a
+    let YieldInto (a: Acc) (v: int) : unit = a.sum <- a.sum + v
+    let Run (a: Acc) : int = a.sum
+
+[<CeBuilder>]
+module ScaleMixinCe =
+    [<CustomOperation("scale")>]
+    let Scale (a: Acc) (k: int) : unit = a.sum <- a.sum * k
+
+[<CeBuilder; CeExtends(BaseAccCe, ScaleMixinCe)>]
+module ComposedAccCe =
+    [<CustomOperation("bonus")>]
+    let Bonus (a: Acc) (b: int) : unit = a.sum <- a.sum + b
+
+let runResOpt () : int =
+    let r =
+        ResOptCe {
+            let! a = Ok 20
+            let! b = Some 22
+            return a + b
+        }
+    match r with
+    | Ok v -> v
+    | Error _ -> -1
+
+let runComposed () : int =
+    let a = { sum = 0 }
+    ComposedAccCe a {
+        yield 10
+        scale 3
+        bonus 5
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln ("EXT=" + Format.int (runResOpt ()) + ";COMP=" + Format.int (runComposed ()))
+    0

@@ -1,0 +1,12 @@
+module Interp02TripleQuotedAndNested
+
+type Box = { Val: int }
+
+[<EntryPoint>]
+let main () : int =
+    let x = 7
+    let nestedRec = $"box={({ Val = x + 3 }).Val}"
+    let nestedStr = $"outer-[{$"inner-{x * 2}"}]"
+    let triple = $"""say "hi" {{x}}={x}"""
+    Console.writeln $"{nestedRec};{nestedStr};{triple}"
+    0

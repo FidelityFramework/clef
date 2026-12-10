@@ -1,0 +1,20 @@
+type DecodeRes =
+    | DecNone
+    | DecSome of int * int
+
+let encodeFrame (tag: int) (payload: int) : int =
+    (tag &&& 255) ||| ((payload &&& 255) <<< 8)
+
+let decodeFrame (word: int) : DecodeRes =
+    DecSome (word &&& 255, (word >>> 8) &&& 255)
+
+prove bareWireFrameRoundtrip (tag: int) (payload: int) =
+    require (0 <= tag && tag <= 255)
+    require (0 <= payload && payload <= 255)
+    ensure (decodeFrame (encodeFrame tag payload) = DecSome (tag, payload))
+    decodeFrame (encodeFrame tag payload)
+    |> Proof.equals (DecSome ((encodeFrame tag payload) &&& 255, ((encodeFrame tag payload) >>> 8) &&& 255))
+    |> Proof.equals (DecSome (tag, payload))
+    |> ignore
+
+let main () : int = 0

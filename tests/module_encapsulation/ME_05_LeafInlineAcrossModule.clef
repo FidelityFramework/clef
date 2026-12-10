@@ -1,0 +1,14 @@
+module ME_05_LeafInlineAcrossModule
+
+module FastLeaf =
+    let inc (x: int) : int = x + 1
+
+open FastLeaf
+
+let computeBoth (n: int) : int =
+    let a = FastLeaf.inc n
+    inc a
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if computeBoth 40 = 42 then 0 else 1

@@ -1,0 +1,8 @@
+module BAV_09_LegacyPipeDeprecation
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let legacy = [| 1; 2; 3 |]
+    legacy.[1] <- 20
+    Console.writeln $"legacy={legacy.[0] + legacy.[1] + legacy.[2]}"
+    0

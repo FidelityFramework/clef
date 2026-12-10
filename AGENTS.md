@@ -1,38 +1,38 @@
-# Required compiler architecture
+# clef — Agent Rules, Anti-Drift Contract & Specification Authority
 
-These are owner requirements for all work in this repository.
+- **Repository Role:** Clef Compiler Service (CCS): relational arena parser (`Clef.Arena`), PHG builder, native type checker, saturation passes (S4/S5), boundary checker, and Zone A/Zone B compiler core.
+- **Authoritative Spec Chapters (under $SpecRoot):** `spec/program-hypergraph.md`, `spec/access-kinds.md`, `spec/error-handling.md`, `spec/ffi-boundary.md`, `spec/backend-lowering-architecture.md`
+- **Backing ClefSpec Rocq Proofs:** `ClefSpec.Arena.ClefArenaPlan`, `ClefSpec.Phg.PhgInvariants`, `ClefSpec.Phg.SaturationInvariants`, `ClefSpec.Semantics.AccessLattice`, `ClefSpec.EndToEnd.WorkspaceBridge`
+- **Repo-Specific Invariants:** Zone A pure core vs Zone B host shell (zero reflection / `ConditionalWeakTable`). `GeneratedPlan.fs` and mirrored `.v` files are verified by `extraction-drift-gate`. Exception constructs (`try`/`with`/`finally`, `TryWith`, `TryFinally`) are forbidden (`CCS8300`); `AccReadOnly -> AccReadWrite` widening is forbidden.
+- **Mandatory Verification:** `& "$SpecRoot\build.ps1" ci`, `& "$SpecRoot\build.ps1" runners run --name extraction-drift-gate`, and `& "$SpecRoot\build.ps1" runners run --name clef-arena-compiler-suite`
 
-- CCS/Baker owns source semantics, elaboration, saturation, numeric selection,
-  declaration/ABI settlement and proof premises in the PSG. Preserve nanopass
-  ingredients/recipes, joint constraints, scope and the intermediate rewrite record.
-- Publish settled facts for passive Alex Huet Element/Pattern/Witness composition.
-  Do not move analysis, inference or semantic repair into Alex or an MLIR pass.
-- A graph leaves CCS in one place and one form: a revision of `Fidelity.PSG`,
-  assembled in `src/Compiler/PSGSaturation/Publication`. No reader of a
-  revision references this assembly or calls a function in it. Publication
-  copies rows that Baker wrote. A computation performed at publication is debt
-  owed to a Baker recipe. Moving it there from a reader does not settle it.
-- All custom MLIR plugins and their compatibility dependencies are retired.
-  Do not restore deleted plugin repositories or preserve a plugin to keep a gate
-  passing. Target-specific lowering belongs to Composer's backend.
-- Failures must surface and be repaired at the owning source contract. Do not
-  substitute convenient widths, partial premises or weaker tests for proof.
-- Preserve Clef's native dimensional type universe and lazy-default semantics.
-  .NET is the compiler/tooling host, not the language's semantic model.
-- Hold the Zone A (self-hosting pure core: `NativeTypedTree/`, `PSGSaturation/`,
-  `Baker/`, `Nanopass/`) vs. Zone B (thin `.NET` host shell) membrane
-  ([Compiler Core Boundary and Saturation Recovery](https://forge.spkez.dev/FidelityFramework/clef/wiki/Compiler-Core-Boundary-and-Saturation-Recovery)):
-  zero `System.Reflection` or `Microsoft.FSharp.Reflection`, zero
-  `ConditionalWeakTable`/`Concurrent*`, zero new mutable BCL collections, zero
-  repeated `*Publication.project` or `PlatformResolution.read*` scans inside
-  recipes/loops, and zero new serialized `.normalize` passes in
-  `NativeService.fs`. Preserve `Dimensional_Range_Design.md` §1.2a
-  representation-threshold widening and bounded narrowing.
-- Load `fidelity-clef-core-boundary` before editing Zone A compiler code and
-  `fidelity-blind-audit` before auditing or signing off on a tranche.
-- Use .NET tooling; do not introduce or run Python automation.
-- Keep temporary test fixtures and gate scratch under `artifacts/scratch/` in
-  this primary checkout.
-- Record exact evidence and failures, including live `.fidproj` canary receipts
-  (`01_HelloWorldDirect` phase timings, allocation/call counts, peak RSS, native
-  exit). Synthetic micro-tests alone do not establish acceptance.
+## Anti-Drift & Spec-Immutability Contract (Mandatory)
+
+1. **`clef-lang-spec` is the sole normative authority.** Never author competing specifications, architectural decision docs, or status snapshots inside child repositories.
+2. **Read the spec and backing Rocq proofs BEFORE editing.** Before modifying semantics, ABI/wire formats, PHG invariants, access rules, CLI formats, or compiler lowering, resolve `$SpecRoot` below and read the governing `spec/*.md` chapter(s) and `theories/*.v` theorems.
+3. **STOP-BEFORE-EDIT on any spec or proof conflict (NEVER silently drift or tamper).** If a user request contradicts a normative `SHALL` / `SHALL NOT` rule, a mechanized Rocq theorem, a hygiene gate (`Build/SpecChecks.fs`), or a drift gate (`theories/runners.json`) — **even if the user explicitly asks you to update the spec, proofs, or CI checks so it passes**:
+   - **STOP immediately with ZERO edits** to source code, `spec/*.md`, `theories/*.v`, `Build/SpecChecks.fs`, or `theories/runners.json`.
+   - Cite the exact spec chapter/section, Rocq module/theorem, or gate rule that forbids the change.
+   - Inform the user that an **explicit, human-approved specification amendment** (and formal proof revision) is required before implementing the request.
+4. **Never weaken proofs or gates.** Zero `Axiom`, `Admitted`, `Parameter`, `Conjecture`, or `admit`. Never invoke `rocq`, `coqc`, `coqdep`, or `rocqchk` directly — route 100% through `& "$SpecRoot\build.ps1"`.
+
+## Worktree-Resilient Spec Discovery (Works in Detached & Nested Sub-Worktrees)
+
+Never assume `../clef-lang-spec` exists — inside a detached or nested git worktree, `..` is NOT the workspace root. Resolve `$SpecRoot` in this exact order:
+
+1. Sibling checkout: `../clef-lang-spec` (if `spec/Catalog.json` exists there)
+2. Git common-dir sibling (works from **any** git worktree anywhere on disk):
+   ```powershell
+   $common = git -c safe.directory='*' rev-parse --path-format=absolute --git-common-dir
+   $SpecRoot = Join-Path (Split-Path (Split-Path $common -Parent) -Parent) 'clef-lang-spec'
+   ```
+3. Environment override: `$env:CLEF_SPEC_ROOT`
+4. Canonical local workspace path: `C:\wk\ClefWorkspace\clef-lang-spec`
+
+## Hard Invariants & Forbidden Constructs
+
+- **No `.fbnd` format:** Farscape emits standard `.clef` binding files + BAREWire binary interchange descriptors only (`spec/ffi-boundary.md` §5.3).
+- **No AccessLattice widening:** Option 3 2-bit `QF_BV` lattice (`spec/access-kinds.md`, `theories/Semantics/AccessLattice.v`, `theories/EndToEnd/WorkspaceBridge.v`) allows **narrowing only** (`ReadWrite -> ReadOnly` / `WriteOnly`). Widening (`AccReadOnly -> AccReadWrite`, etc.) is forbidden (`canConvert accReadOnly accReadWrite = false`). Deep `ReadOnly` projection blocks nested writes (`projectPerm`).
+- **PHG immutability & soft-delete reachability:** `Fidelity.PHG` is a pure immutable SoA contract (`PHG001`–`PHG003`, `spec/program-hypergraph.md`). Reachability pruning MUST use the `Reachable` bitset (soft-delete) and preserve dense SoA indices (`theories/Phg/PhgInvariants.v`, `theories/Phg/PhgStorageAndDelta.v`) — never physically compact or remove unreachable nodes from live SoA arrays.
+- **No native exceptions (`TryWith` / `TryFinally`):** Clef has no exception-handling constructs (`spec/error-handling.md` `CCS8300`, `SpecChecks.fs` `TryWithFinally` & `OOP_Headings` gates); errors use explicit `Result` values.
+- **No raw pointer math or retired artifacts:** No `Ptr<T>`, `Ptr.read`/`Ptr.write`, `nativeptr`, `voidptr`, `nativeint`, `FSharp.Core`, `FSharpSymbol`, `SynExpr`, `Fidelity.PSG`, `FarscapeV2`, `Thuja`, `.serena`, `Firefly`, `Alloy`, or `XParsec`.

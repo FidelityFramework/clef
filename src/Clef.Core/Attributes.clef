@@ -1,0 +1,295 @@
+/// Standard compiler-recognized attributes and layout enumerations opened by default in every Clef module.
+[<ClefCorePrelude>]
+module Clef.Core.Attributes
+
+/// Memory layout strategy for `[<StructLayout(...)>]` value-type records.
+type LayoutKind =
+    | Sequential = 0
+    | Explicit = 1
+    | BitPacked = 2
+
+/// Alignment guarantee for `[<StructLayout(Alignment = ...)>]` value-type records and arena allocations.
+type AlignmentKind =
+    | Natural = 0
+    | CacheLine = 1
+    | Page = 2
+
+/// Foreign C ABI integer or void scalar representation used in `[<Abi(...)>]` and `[<FidelityExtern(..., Ret = ...)>]`.
+type AbiKind =
+    | Void = 0
+    | Sint8 = 1
+    | Uint8 = 2
+    | Sint16 = 3
+    | Uint16 = 4
+    | Sint32 = 5
+    | Uint32 = 6
+    | Sint64 = 7
+    | Uint64 = 8
+
+// =========================================================================
+// Entry Point, Compile-Time Constants, & Purity
+// =========================================================================
+
+/// Marks the native executable entry point function (`string array -> int` or `unit -> int`).
+[<ClefAttribute("EntryPoint")>]
+val EntryPoint () : unit
+
+/// Marks a compile-time constant `let [<Literal>] NAME = expr` usable in pattern matching, closed-set guards, and constant folding.
+[<ClefAttribute("Literal")>]
+val Literal () : unit
+
+/// Enforces Grade-0 purity: forbids foreign JS/FFI calls, foreign handles, and side-effecting host interactions within the annotated function.
+[<ClefAttribute("GradeZero")>]
+val GradeZero () : unit
+
+// =========================================================================
+// Memory, Layout, Access Permissions, & ABI
+// =========================================================================
+
+/// Declares a value-type record or discriminated union allocated inline without heap boxing.
+[<ClefAttribute("Struct")>]
+val Struct () : unit
+
+/// Marks an enumeration as a bitwise flags enum supporting `|||`, `&&&`, and `~~~` combinations.
+[<ClefAttribute("Flags")>]
+val Flags () : unit
+
+/// Configures physical memory layout (`LayoutKind`), byte packing (`Pack = 1`), and alignment (`Alignment = AlignmentKind.*`) on a `[<Struct>]` record.
+/// @param layout: Layout strategy (`LayoutKind.Sequential`, `LayoutKind.Explicit`, or `LayoutKind.BitPacked`).
+[<ClefAttribute("StructLayout")>]
+val StructLayout (layout: LayoutKind) : unit
+
+/// Marks a record type for Structure-of-Arrays (SoA) columnar storage transformation and disjoint column invariants.
+[<ClefAttribute("StructOfArrays")>]
+val StructOfArrays () : unit
+
+/// Marks a field or binding as zero-initialized using `ZeroInhabited<'T>` semantics.
+[<ClefAttribute("DefaultValue")>]
+val DefaultValue () : unit
+
+/// Marks a hardware or memory-mapped binding as volatile so reads and writes are never elided or reordered.
+[<ClefAttribute("Volatile")>]
+val Volatile () : unit
+
+/// Restricts a binding, module member, or parameter to read-only access under Clef's 2-bit AccessLattice (narrowing only).
+[<ClefAttribute("ReadOnly")>]
+val ReadOnly () : unit
+
+/// Restricts a parameter to write-only access under Clef's 2-bit AccessLattice (narrowing only).
+[<ClefAttribute("WriteOnly")>]
+val WriteOnly () : unit
+
+/// Passes a parameter by reference without copying; optionally narrowed via `[<ByRef(ReadOnly)>]` or `[<ByRef(WriteOnly)>]`.
+[<ClefAttribute("ByRef")>]
+val ByRef () : unit
+
+/// Marks an FFI string parameter as NUL-terminated for C ABI marshalling at `[<FidelityExtern>]` boundaries.
+[<ClefAttribute("NullTerminated")>]
+val NullTerminated () : unit
+
+/// Specifies the exact foreign C ABI scalar width (`Sint8`, `Uint8`, `Sint16`, `Uint16`, `Sint32`, `Uint32`, `Sint64`, `Uint64`) for a parameter on an extern binding.
+/// @param abi: The C ABI scalar representation for this parameter.
+[<ClefAttribute("Abi")>]
+val Abi (abi: AbiKind) : unit
+
+/// Prevents implicit value copying of a parameter at call sites.
+[<ClefAttribute("NoCopy")>]
+val NoCopy () : unit
+
+/// Marks an input by-reference parameter at FFI boundaries.
+[<ClefAttribute("In")>]
+val In () : unit
+
+/// Marks an output by-reference parameter written by a foreign C function.
+[<ClefAttribute("Out")>]
+val Out () : unit
+
+// =========================================================================
+// Native FFI & JavaScript / JSIR Boundary
+// =========================================================================
+
+/// Binds a bodyless `val` declaration to a native C ABI symbol emitted by Farscape or linked directly via LLD.
+/// @param library: Native library or header group identifier.
+/// @param symbol: Exact exported C symbol name.
+[<ClefAttribute("FidelityExtern")>]
+val FidelityExtern (library: string) (symbol: string) : unit
+
+/// Marks a declaration as externally linked.
+[<ClefAttribute("Extern")>]
+val Extern () : unit
+
+/// Binds a bodyless `val` declaration to a JavaScript host or module function on the JSIR backend (supports `Tier = 0` and `Async = true`).
+/// @param symbol: JavaScript module export or expression target.
+[<ClefAttribute("JsExtern")>]
+val JsExtern (symbol: string) : unit
+
+/// Marks a JSIR function or binding as asynchronous (`async function` returning a `Promise<'T>`).
+[<ClefAttribute("JsAsync")>]
+val JsAsync () : unit
+
+/// Exports a Clef function or handler object as the JavaScript ESM `export default` entry on the JSIR target.
+[<ClefAttribute("JsExportDefault")>]
+val JsExportDefault () : unit
+
+/// Declares a JSIR host class binding corresponding to a JavaScript runtime class or Durable Object base class.
+/// @param className: JavaScript host class name.
+[<ClefAttribute("JsHostClass")>]
+val JsHostClass (className: string) : unit
+
+/// Binds a zero-overhead JSIR bridge helper connecting Clef code to JavaScript runtime primitives.
+/// @param bridgeName: JSIR bridge operation identifier.
+[<ClefAttribute("JsBridge")>]
+val JsBridge (bridgeName: string) : unit
+
+// =========================================================================
+// Computation Expressions & Interpolated Strings
+// =========================================================================
+
+/// Marks a module as a Computation Expression (CE) builder defining `[<CeOp(...)>]` operations.
+[<ClefAttribute("CeBuilder")>]
+val CeBuilder () : unit
+
+/// Opts a CE builder into flat `yield` elaboration without intermediate container wrapping.
+[<ClefAttribute("CeFlatYield")>]
+val CeFlatYield () : unit
+
+/// Allows expression statements inside a CE block to implicitly elaborate as `yield`.
+[<ClefAttribute("CeImplicitYield")>]
+val CeImplicitYield () : unit
+
+/// Marks a module as a structured interpolated string handler (`$"..."`).
+[<ClefAttribute("InterpolatedHandler")>]
+val InterpolatedHandler () : unit
+
+/// Marks a CE builder as asynchronous (`async { ... }`) for JSIR `Promise` elaboration.
+[<ClefAttribute("CeAsync")>]
+val CeAsync () : unit
+
+/// Marks a CE builder as a sequence/stream builder (`seq { ... }`).
+[<ClefAttribute("CeSeq")>]
+val CeSeq () : unit
+
+/// Inherits CE builder operations from one or more base builder modules.
+[<ClefAttribute("CeExtends")>]
+val CeExtends () : unit
+
+/// Attaches extension CE operations or custom operations to an existing target builder module.
+[<ClefAttribute("CeExtension")>]
+val CeExtension () : unit
+
+/// Maps a function inside a `[<CeBuilder>]` module to a standard CE operation (`Bind`, `Return`, `ReturnFrom`, `Yield`, `YieldFrom`, `Zero`, `Combine`, `Delay`, `Run`, `For`, `While`, `Using`, `Source`).
+/// @param opName: Canonical computation-expression operation name.
+[<ClefAttribute("CeOp")>]
+val CeOp (opName: string) : unit
+
+/// Declares a custom keyword operation inside a `[<CeBuilder>]` module.
+/// @param keyword: The custom operation keyword recognized inside the CE block.
+[<ClefAttribute("CustomOperation")>]
+val CustomOperation (keyword: string) : unit
+
+// =========================================================================
+// Source Documentation & API Lifecycle
+// =========================================================================
+
+/// Assigns a declaration to a named documentation group in `clef doc` output.
+/// @param group: Display group name for generated documentation.
+[<ClefAttribute("DocGroup")>]
+val DocGroup (group: string) : unit
+
+/// Marks an API as experimental and emits warning `CCS8901` when referenced.
+/// @param message: Explanation of experimental status or stabilization plan.
+[<ClefAttribute("Experimental")>]
+val Experimental (message: string) : unit
+
+/// Marks an API as deprecated and emits warning `CCS8902` with migration guidance when referenced.
+/// @param message: Replacement API and deprecation guidance.
+[<ClefAttribute("Obsolete")>]
+val Obsolete (message: string) : unit
+
+/// Emits warning `CCS8900` if a call's return value is implicitly discarded instead of bound or passed to `ignore`.
+/// @param reason: Why the return value must be inspected or consumed.
+[<ClefAttribute("MustUse")>]
+val MustUse (reason: string) : unit
+
+/// Hides a public declaration from default `clef doc` indices while keeping it accessible to callers.
+[<ClefAttribute("Unlisted")>]
+val Unlisted () : unit
+
+/// Flags an expert-level API in `clef doc` output so introductory views stay uncluttered.
+[<ClefAttribute("Advanced")>]
+val Advanced () : unit
+
+// =========================================================================
+// Type System, Units of Measure, Inlining, & Equality Semantics
+// =========================================================================
+
+/// Declares a dimensional unit-of-measure type (`[<Measure>] type m`) erased at runtime with zero overhead.
+[<ClefAttribute("Measure")>]
+val Measure () : unit
+
+/// Directs the compiler to inline lambda arguments at call sites so higher-order loops compile to zero-allocation scalar/SIMD code.
+[<ClefAttribute("InlineIfLambda")>]
+val InlineIfLambda () : unit
+
+/// Requires callers to qualify member references with the enclosing module or type name.
+[<ClefAttribute("RequireQualifiedAccess")>]
+val RequireQualifiedAccess () : unit
+
+/// Specifies an alternate compiled symbol name for interop or code generation.
+/// @param name: Alternate compiled symbol name.
+[<ClefAttribute("CompiledName")>]
+val CompiledName (name: string) : unit
+
+/// Disables structural equality generation on the annotated type.
+[<ClefAttribute("NoEquality")>]
+val NoEquality () : unit
+
+/// Disables structural comparison generation on the annotated type.
+[<ClefAttribute("NoComparison")>]
+val NoComparison () : unit
+
+/// Explicitly requests structural equality semantics on the annotated type.
+[<ClefAttribute("StructuralEquality")>]
+val StructuralEquality () : unit
+
+/// Explicitly requests structural comparison semantics on the annotated type.
+[<ClefAttribute("StructuralComparison")>]
+val StructuralComparison () : unit
+
+/// Declares that the annotated type supplies custom equality semantics.
+[<ClefAttribute("CustomEquality")>]
+val CustomEquality () : unit
+
+/// Declares that the annotated type supplies custom comparison semantics.
+[<ClefAttribute("CustomComparison")>]
+val CustomComparison () : unit
+
+/// Requests identity-based equality semantics on the annotated type.
+[<ClefAttribute("ReferenceEquality")>]
+val ReferenceEquality () : unit
+
+/// Marks a type or module boundary as sealed.
+[<ClefAttribute("Sealed")>]
+val Sealed () : unit
+
+/// Marks an abstract type or contract boundary declaration.
+[<ClefAttribute("Abstract")>]
+val Abstract () : unit
+
+// =========================================================================
+// Compiler-Reserved Clef.Core Prelude Markers (Forbidden in User Code)
+// =========================================================================
+
+/// Compiler-reserved marker declaring that a `Clef.Core` module is opened by default in every Clef compilation unit. Forbidden in user code (`CCS0039`).
+[<ClefAttribute("ClefCorePrelude")>]
+val ClefCorePrelude () : unit
+
+/// Compiler-reserved marker binding a `Clef.Core` `val` signature to a native compiler intrinsic (`CallKind`). Forbidden in user code (`CCS0039`).
+/// @param target: Canonical compiler intrinsic identifier (e.g. `"Array.zeroCreate"` or `"abs"`).
+[<ClefAttribute("ClefIntrinsic")>]
+val ClefIntrinsic (target: string) : unit
+
+/// Compiler-reserved marker documenting a native compiler `[<Attribute>]` inside `Clef.Core`. Forbidden in user code (`CCS0039`).
+/// @param name: Canonical attribute name recognized by the Clef parser.
+[<ClefAttribute("ClefAttribute")>]
+val ClefAttribute (name: string) : unit

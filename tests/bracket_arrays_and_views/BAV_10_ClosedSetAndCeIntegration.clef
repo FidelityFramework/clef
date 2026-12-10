@@ -1,0 +1,90 @@
+module BAV_10_ClosedSetAndCeIntegration
+
+type Contiguous<'T, 'C when 'C : (array<'T> | View<'T> | ReadOnlyView<'T>)> = 'C
+type SeqLike<'T, 'C when 'C : (array<'T> | View<'T> | ReadOnlyView<'T> | list<'T>)> = 'C
+
+let headAndTailLen<'T, 'C> (xs: Contiguous<'T, 'C>) : Option<'T * int> =
+    match xs with
+    | [] -> None
+    | h :: t -> Some (h, View.length t)
+
+let lengthOf<'T, 'C> (xs: SeqLike<'T, 'C>) : int =
+    match 'C with
+    | array<'T> -> Array.length xs
+    | View<'T> -> View.length xs
+    | ReadOnlyView<'T> -> View.length xs
+    | list<'T> -> List.length xs
+
+type Ctx = { Name: string }
+
+type AttrVal<'Inst, 'V when 'V : (string | array<'Inst -> string>)> = 'V
+
+let mkAttr<'Inst, 'V> (v: AttrVal<'Inst, 'V>) (ctx: 'Inst) : string =
+    match 'V with
+    | string -> v
+    | array<'Inst -> string> -> if v.Length > 0 then (v.[0]) ctx else ""
+
+type MultiArr<'V when 'V : (string | array<int> | array<string>)> = 'V
+
+let describeMulti<'V> (v: MultiArr<'V>) : int =
+    match 'V with
+    | string -> v.Length
+    | array<int> -> v.Length * 10
+    | array<string> -> v.Length * 100
+
+module MultiMod =
+    let describe<'V> (v: MultiArr<'V>) : int =
+        match 'V with
+        | string -> v.Length
+        | array<int> -> v.Length * 10
+        | array<string> -> v.Length * 100
+
+// Non-generic [<CeImplicitYield>] builder accepting arrays, views, and lists
+type Item = { Id: int }
+
+[<CeBuilder; CeImplicitYield>]
+module BagBuilder =
+    let Zero () : int = 0
+    let Combine (a: int) (b: int) : int = a + b
+    [<CeOp("Yield")>]
+    let YieldItems (xs: array<Item>) : int = xs.Length
+    [<CeOp("Yield")>]
+    let YieldInts (xs: array<int>) : int = xs.Length * 10
+    [<CeOp("Yield")>]
+    let YieldView (v: View<int>) : int = View.length v * 100
+    [<CeOp("Yield")>]
+    let YieldList (xs: list<int>) : int = List.length xs * 1000
+    let Run (x: int) : int = x
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let arr = [ 10; 20; 30 ]
+    let h1 = match headAndTailLen arr with | Some (h, tl) -> h + tl | None -> -1
+    let h2 = match headAndTailLen [ "a"; "b" ] with | Some (h, tl) -> h.Length + tl | None -> -1
+    let h3 = match headAndTailLen arr.[0..1] with | Some (h, tl) -> h + tl | None -> -1
+    let bs = String.toBytes "abc"
+    let h4 = match headAndTailLen bs.[0..1] with | Some (h, tl) -> h + tl | None -> -1
+
+    let l1 = lengthOf [ 1; 2; 3 ]
+    let l2 = lengthOf [ "a"; "b" ]
+    let l3 = lengthOf (List.of [ "a"; "b"; "c" ])
+    let l4 = lengthOf bs
+    let l5 = lengthOf [ fun x -> x + 1 ]
+
+    let ctx = { Name = "ok" }
+    let a1 = mkAttr [ fun c -> c.Name ] ctx
+    let a2 = mkAttr [] ctx
+    let m1 = describeMulti [ 1; 2; 3 ]
+    let m2 = MultiMod.describe [ "x"; "y" ]
+
+    let bagScore =
+        BagBuilder {
+            [ { Id = 1 }; { Id = 2 } ]
+            [ for i in 0 .. 2 -> i ]
+            arr.[0..1]
+            1 :: 2 :: Empty
+        }
+
+    Console.writeln $"h={h1},{h2},{h3},{h4} l={l1},{l2},{l3},{l4},{l5}"
+    Console.writeln $"a={a1},{a2.Length} m={m1},{m2} bag={bagScore}"
+    0

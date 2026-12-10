@@ -1,0 +1,25 @@
+let countKindSimd (kinds: int array) (needle: int) : int =
+    let mutable i = 0
+    let mutable acc = 0
+    while i < kinds.Length do
+        let m = Simd.matchEq4 kinds i needle
+        acc <- acc + Bits.popcount m
+        i <- i + 4
+    acc
+
+let countKindScalar (kinds: int array) (needle: int) : int =
+    let mutable j = 0
+    let mutable acc = 0
+    while j < kinds.Length do
+        let hit = if kinds.[j] = needle then 1 else 0
+        acc <- acc + hit
+        j <- j + 1
+    acc
+
+prove simdCollectMatchesScalar (kinds: int array) (needle: int) =
+    require (kinds.Length % 4 = 0)
+    (Trace.of (countKindSimd kinds needle), Trace.of (countKindScalar kinds needle))
+    |> Trace.alignLoops (1, 4) (fun iA iB -> iA * 4 = iB)
+    |> Trace.ensureSameResult
+
+let main () : int = 0

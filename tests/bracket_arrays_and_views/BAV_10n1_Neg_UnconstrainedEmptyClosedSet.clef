@@ -1,0 +1,13 @@
+module BAV_10n1_Neg_UnconstrainedEmptyClosedSet
+type SeqLike<'T, 'C when 'C : (array<'T> | View<'T> | ReadOnlyView<'T> | list<'T>)> = 'C
+
+let lengthOf<'T, 'C> (xs: SeqLike<'T, 'C>) : int =
+    match 'C with
+    | array<'T> -> Array.length xs
+    | View<'T> -> View.length xs
+    | ReadOnlyView<'T> -> View.length xs
+    | list<'T> -> List.length xs
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    lengthOf []

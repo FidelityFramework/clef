@@ -1,0 +1,23 @@
+module CE_13_SeqStateMachineNative
+
+[<CeBuilder; CeSeq>]
+module SeqCe =
+    let Yield (x: int) : int = x
+
+let sumEvenSquares (n: int) : int =
+    let s =
+        SeqCe {
+            for i in 0 .. n - 1 do
+                if i % 2 = 0 then
+                    yield i * i
+        }
+    let mutable acc = 0
+    for v in s do
+        acc <- acc + v
+    acc
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    // n = 10 -> evens 0,2,4,6,8 -> squares 0+4+16+36+64 = 120
+    Console.writeln ("SEQ=" + Format.int (sumEvenSquares 10))
+    0

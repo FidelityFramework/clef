@@ -1,0 +1,29 @@
+module CE_16_Neg_DiamondAmbiguity
+
+[<CeBuilder>]
+module BaseA =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+[<CeBuilder>]
+module BaseB =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+
+[<CeBuilder; CeExtends(BaseA, BaseB)>]
+module DiamondCe =
+    let Zero () : Result<int, int> = Ok 0
+
+let bad () : Result<int, int> =
+    DiamondCe {
+        let! x = Ok 1
+        return x
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

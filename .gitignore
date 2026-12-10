@@ -42,3 +42,7 @@ deps/
 *~
 *.bak
 tools/Clef.Analyzers/receipts/
+
+# Clef compiler cache
+.clef/
+**/.clef/

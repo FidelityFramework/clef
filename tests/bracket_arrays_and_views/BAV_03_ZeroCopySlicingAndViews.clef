@@ -1,0 +1,63 @@
+module BAV_03_ZeroCopySlicingAndViews
+
+let makeMut<'T> (x: 'T) : array<'T> =
+    let a = mutable [ x ]
+    a.[0] <- x
+    a
+
+let wrapView (flag: bool) (v: View<int>) : Option<View<int>> =
+    if flag then Some v else None
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let buf = mutable [ 10; 20; 30; 40; 50 ]
+
+    // Zero-copy borrowed slices
+    let s1 = buf.[1..3]
+    let s2 = buf.[2..]
+    let s3 = buf.[..2]
+    let sAll = buf.[*]
+    let sEmpty = buf.[3..1]
+    let chained = s1.[1..2]
+
+    // Mutate through backing buffer -> observed by borrowed views!
+    buf.[2] <- 300
+    let obsChained = chained.[0]
+
+    // Owned copies are independent of subsequent mutation
+    let ownedSlice = Array.slice 1 3 buf
+    let ownedTake = Array.take 2 buf
+    let ownedSkip = Array.skip 3 buf
+    let ownedCopy = Array.copy buf
+    let ownedFromView = View.toArray s1
+    buf.[2] <- 333
+
+    // Boxed View in Option
+    let boxedLen =
+        match wrapView true s1 with
+        | Some v -> View.length v
+        | None -> -1
+
+    // View<string>, View<float>, and for-in over views
+    let strs = mutable [ "aa"; "bb"; "cc" ]
+    let sv = View.ofArray strs
+    sv.[1] <- "BB"
+    let mutable strSum = 0
+    for s in sv do
+        strSum <- strSum + s.Length
+
+    let flts = [ 1.0; 2.0; 3.0 ]
+    let fv = View.asReadOnly (View.ofArray flts)
+
+    // Octet array & octet view slicing
+    let bytes = String.toBytes "abcdef"
+    let bslice = bytes.[1..3]
+    let bview = View.ofArray bytes
+
+    // Generic mutable literal cloning check
+    let gm = makeMut 77
+
+    Console.writeln $"s1={View.length s1} s2={s2.Length} s3={s3.Length} sAll={sAll.Length} sEmpty={sEmpty.Length} ch={obsChained}"
+    Console.writeln $"owned={ownedSlice.[1]},{ownedTake.[0]},{ownedSkip.[0]},{ownedCopy.[2]},{ownedFromView.[1]} live={buf.[2]}"
+    Console.writeln $"boxed={boxedLen} sv1={sv.[1]} strSum={strSum} fvLen={View.length fv} b1={bslice.[0]} bv={bview.[0]} gm={gm.[0]}"
+    0

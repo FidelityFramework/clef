@@ -1,0 +1,46 @@
+module ReactiveLedger.WireCodec
+
+// Pure-Clef BAREWire varint + fixed u32 framing + Farscape zlib CRC32 verification
+[<FidelityExtern("z", "crc32", Ret = Uint64)>]
+val c_crc32 ([<Abi(Uint64)>] crc: int) (buf: int array) ([<Abi(Uint32)>] len: int) : int
+
+let writeVarUInt (buf: int array) (offset: int) (value: int) : int =
+    let mutable v = value
+    let mutable pos = offset
+    let mutable more = true
+    while more do
+        let lo = v &&& 127
+        v <- v >>> 7
+        if v <> 0 then
+            buf.[pos] <- lo ||| 128
+            pos <- pos + 1
+        else
+            buf.[pos] <- lo
+            pos <- pos + 1
+            more <- false
+    pos
+
+let readVarUInt (buf: int array) (offset: int) : struct (int * int) =
+    let mutable acc = 0
+    let mutable shift = 0
+    let mutable pos = offset
+    let mutable more = true
+    while more do
+        let b = buf.[pos]
+        pos <- pos + 1
+        acc <- acc ||| ((b &&& 127) <<< shift)
+        if (b &&& 128) = 0 then more <- false
+        else shift <- shift + 7
+    struct (acc, pos)
+
+let encodeTx (buf: int array) (txId: int) (amount: int) : int =
+    let p1 = writeVarUInt buf 0 txId
+    writeVarUInt buf p1 amount
+
+let decodeTxSum (buf: int array) : int =
+    let struct (txId, p1) = readVarUInt buf 0
+    let struct (amount, _) = readVarUInt buf p1
+    txId * 1000 + amount
+
+let computeChecksum (buf: int array) (len: int) : int =
+    c_crc32 0 buf len

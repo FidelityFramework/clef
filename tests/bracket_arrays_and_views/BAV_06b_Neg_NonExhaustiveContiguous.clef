@@ -1,0 +1,10 @@
+module BAV_06b_Neg_NonExhaustiveContiguous
+// Contract-free module: verifies O(1) ContractChecker fast-path does NOT skip CCS8521!
+let badMatch (arr: array<int>) : int =
+    match arr with
+    | [] -> 0
+    | a :: b :: _ -> a + b
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    badMatch [ 1; 2; 3 ]

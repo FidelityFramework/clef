@@ -1,0 +1,6 @@
+prove niaMonotonicity (a: int) (b: int) (c: int) (d: int) =
+    require (0 <= a && a <= b && 0 <= c && c <= d)
+    ensure (a * c <= b * d)
+    ()
+
+let main () : int = 0

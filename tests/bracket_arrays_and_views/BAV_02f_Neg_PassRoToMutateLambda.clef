@@ -1,0 +1,7 @@
+module BAV_02f_Neg_PassRoToMutateLambda
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let mutate = fun (a: array<int>) -> a.[0] <- 9
+    let xs = [ 1; 2; 3 ]
+    mutate xs
+    0

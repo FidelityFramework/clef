@@ -1,0 +1,13 @@
+[package]
+name = "CE20_Good"
+version = "0.1.0"
+
+[compilation]
+target = "cpu"
+
+[build]
+output_kind = "exe"
+sources = [
+    "File1_Base.clef",
+    "File2_Opened.clef"
+]

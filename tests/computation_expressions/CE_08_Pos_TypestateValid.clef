@@ -1,0 +1,34 @@
+module CE_08_Pos_TypestateValid
+
+[<CeBuilder>]
+module ProtoCe =
+    let Init () : int =
+        ensure (fun r -> r = 0)
+        0
+
+    [<CustomOperation("header")>]
+    let Header (st: int) (v: int) : int =
+        require (st = 0)
+        ensure (fun r -> r = 1)
+        1
+
+    [<CustomOperation("body")>]
+    let Body (st: int) (v: int) : int =
+        require (st = 1)
+        ensure (fun r -> r = 2)
+        2
+
+    let Run (st: int) : int =
+        require (st = 2)
+        st
+
+let validPacket () : int =
+    ProtoCe {
+        header 10
+        body 20
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln (Format.int (validPacket ()))
+    0

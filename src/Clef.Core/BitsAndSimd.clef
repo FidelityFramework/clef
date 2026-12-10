@@ -1,0 +1,150 @@
+/// Unsigned bit-manipulation, branchless selection, and vectorized multi-lane SIMD intrinsics.
+[<ClefCorePrelude>]
+module Clef.Core.BitsAndSimd
+
+/// Unsigned integer bit operations, bit-counting, and constant-time branchless selection.
+[<ClefCorePrelude>]
+module Bits =
+    /// Performs a logical (unsigned, zero-filling) right shift of `value` by `shift` bits (`0 <= shift < 64`).
+    /// @param value: 64-bit integer bit pattern.
+    /// @param shift: Shift count in `0 .. 63`.
+    /// @returns: Zero-extended right-shifted bit pattern.
+    [<ClefIntrinsic("Bits.shrUnsigned")>]
+    val shrUnsigned (value: int) (shift: int) : int
+        require (shift >= 0 && shift < 64)
+
+    /// Performs unsigned 64-bit integer division (`a /u b`). Requires `b <> 0` (`CCS8350`).
+    /// @param a: Unsigned dividend bit pattern.
+    /// @param b: Non-zero unsigned divisor bit pattern.
+    /// @returns: Unsigned quotient.
+    [<ClefIntrinsic("Bits.divUnsigned")>]
+    val divUnsigned (a: int) (b: int) : int
+        require (b <> 0)
+
+    /// Performs unsigned 64-bit integer remainder (`a %u b`). Requires `b <> 0` (`CCS8350`).
+    /// @param a: Unsigned dividend bit pattern.
+    /// @param b: Non-zero unsigned divisor bit pattern.
+    /// @returns: Unsigned remainder.
+    [<ClefIntrinsic("Bits.remUnsigned")>]
+    val remUnsigned (a: int) (b: int) : int
+        require (b <> 0)
+
+    /// Unsigned less-than comparison (`a <u b`).
+    /// @param a: First operand bit pattern.
+    /// @param b: Second operand bit pattern.
+    /// @returns: `true` iff `a <u b`.
+    [<ClefIntrinsic("Bits.ltUnsigned")>]
+    val ltUnsigned (a: int) (b: int) : bool
+
+    /// Unsigned less-than-or-equal comparison (`a <=u b`).
+    /// @param a: First operand bit pattern.
+    /// @param b: Second operand bit pattern.
+    /// @returns: `true` iff `a <=u b`.
+    [<ClefIntrinsic("Bits.leUnsigned")>]
+    val leUnsigned (a: int) (b: int) : bool
+
+    /// Unsigned greater-than comparison (`a >u b`).
+    /// @param a: First operand bit pattern.
+    /// @param b: Second operand bit pattern.
+    /// @returns: `true` iff `a >u b`.
+    [<ClefIntrinsic("Bits.gtUnsigned")>]
+    val gtUnsigned (a: int) (b: int) : bool
+
+    /// Unsigned greater-than-or-equal comparison (`a >=u b`).
+    /// @param a: First operand bit pattern.
+    /// @param b: Second operand bit pattern.
+    /// @returns: `true` iff `a >=u b`.
+    [<ClefIntrinsic("Bits.geUnsigned")>]
+    val geUnsigned (a: int) (b: int) : bool
+
+    /// Counts trailing zero bits in `value` (`0..64`).
+    /// @param value: 64-bit integer bit pattern.
+    /// @returns: Number of trailing zero bits (`64` when `value = 0`).
+    [<ClefIntrinsic("Bits.ctz")>]
+    val ctz (value: int) : int
+        ensure fun r -> r >= 0 && r <= 64
+
+    /// Counts the number of set (`1`) bits (Hamming weight) in `value` (`0..64`).
+    /// @param value: 64-bit integer bit pattern.
+    /// @returns: Number of set bits in `0 .. 64`.
+    [<ClefIntrinsic("Bits.popcount")>]
+    val popcount (value: int) : int
+        ensure fun r -> r >= 0 && r <= 64
+
+    /// Constant-time branchless select: returns `ifTrue` when `cond` is `true` (or non-zero), else `ifFalse`, with no secret-dependent control flow.
+    /// @param cond: Boolean selection condition.
+    /// @param ifTrue: Value selected when `cond` holds.
+    /// @param ifFalse: Value selected when `cond` is false.
+    /// @returns: Selected integer value without branching.
+    [<ClefIntrinsic("Bits.select")>]
+    val select (cond: bool) (ifTrue: int) (ifFalse: int) : int
+
+/// Portable 4-lane (64-bit word), 16-lane, and 32-lane vectorized SIMD array intrinsics.
+[<ClefCorePrelude>]
+module Simd =
+    /// Compares 4 consecutive elements `arr.[offset .. offset + 3]` against `needle` and returns a 4-bit match mask (`0..15`).
+    /// @param arr: Source integer array.
+    /// @param offset: Starting element offset (`0 <= offset && offset + 4 <= arr.Length`).
+    /// @param needle: Target value to match across all 4 lanes.
+    /// @returns: 4-bit lane match bitmask.
+    [<ClefIntrinsic("Simd.matchEq4")>]
+    val matchEq4 (arr: int array) (offset: int) (needle: int) : int
+        require (offset >= 0 && offset + 4 <= arr.Length)
+        ensure fun r -> r >= 0 && r < 16
+
+    /// Compares 16 consecutive elements `arr.[offset .. offset + 15]` against `needle` and returns a 16-bit match mask (`0..65535`).
+    /// @param arr: Source integer array.
+    /// @param offset: Starting element offset (`0 <= offset && offset + 16 <= arr.Length`).
+    /// @param needle: Target value to match across all 16 lanes.
+    /// @returns: 16-bit lane match bitmask.
+    [<ClefIntrinsic("Simd.matchEq16")>]
+    val matchEq16 (arr: int array) (offset: int) (needle: int) : int
+        require (offset >= 0 && offset + 16 <= arr.Length)
+        ensure fun r -> r >= 0 && r < 65536
+
+    /// Compares 32 consecutive elements `arr.[offset .. offset + 31]` against `needle` and returns a 32-bit match mask.
+    /// @param arr: Source integer array.
+    /// @param offset: Starting element offset (`0 <= offset && offset + 32 <= arr.Length`).
+    /// @param needle: Target value to match across all 32 lanes.
+    /// @returns: 32-bit lane match bitmask.
+    [<ClefIntrinsic("Simd.matchEq32")>]
+    val matchEq32 (arr: int array) (offset: int) (needle: int) : int
+        require (offset >= 0 && offset + 32 <= arr.Length)
+
+    /// Returns a 4-bit mask indicating which lanes in `arr.[offset .. offset + 3]` are non-zero (`0..15`).
+    /// @param arr: Source integer array.
+    /// @param offset: Starting element offset (`0 <= offset && offset + 4 <= arr.Length`).
+    /// @returns: 4-bit non-zero lane mask.
+    [<ClefIntrinsic("Simd.anyNonZero4")>]
+    val anyNonZero4 (arr: int array) (offset: int) : int
+        require (offset >= 0 && offset + 4 <= arr.Length)
+        ensure fun r -> r >= 0 && r < 16
+
+    /// Computes in-place 4-lane bitwise OR: `dst.[dstOffset + k] <- dst.[dstOffset + k] ||| src.[srcOffset + k]` for `k in 0..3`.
+    /// @param dst: Destination array updated in place.
+    /// @param dstOffset: Starting offset in `dst`.
+    /// @param src: Source array.
+    /// @param srcOffset: Starting offset in `src`.
+    [<ClefIntrinsic("Simd.or4")>]
+    val or4 (dst: int array) (dstOffset: int) (src: int array) (srcOffset: int) : unit
+        require (dstOffset >= 0 && dstOffset + 4 <= dst.Length && srcOffset >= 0 && srcOffset + 4 <= src.Length)
+
+    /// Computes in-place 4-lane bitwise AND: `dst.[dstOffset + k] <- dst.[dstOffset + k] &&& src.[srcOffset + k]` for `k in 0..3`.
+    /// @param dst: Destination array updated in place.
+    /// @param dstOffset: Starting offset in `dst`.
+    /// @param src: Source array.
+    /// @param srcOffset: Starting offset in `src`.
+    [<ClefIntrinsic("Simd.and4")>]
+    val and4 (dst: int array) (dstOffset: int) (src: int array) (srcOffset: int) : unit
+        require (dstOffset >= 0 && dstOffset + 4 <= dst.Length && srcOffset >= 0 && srcOffset + 4 <= src.Length)
+
+    /// Searches `arr.[start .. start + count - 1]` 4 lanes at a time for `needle`, returning the first matching index or `-1`.
+    /// @param arr: Source integer array.
+    /// @param start: Starting element offset.
+    /// @param count: Non-negative number of elements to search.
+    /// @param needle: Target value to find.
+    /// @returns: First matching index in `[start, start + count - 1]` or `-1`.
+    [<ClefIntrinsic("Simd.findEq4")>]
+    val findEq4 (arr: int array) (start: int) (count: int) (needle: int) : int
+        require (start >= 0 && count >= 0 && start + count <= arr.Length)
+        ensure fun r -> r >= -1 && r < start + count

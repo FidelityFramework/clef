@@ -1,0 +1,1162 @@
+module Clef.Compiler.Service.Diagnostics.Diagnostics
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+// =========================================================================
+// Unified Diagnostic & Analysis Feedback Schema (CLI, JSON, clefx, clef-lsp)
+// Single source of truth over flat SoA tables (`SYM_DIAG_BASE`, `phgObs`,
+// `phgCts`, `phgNodes`). Zero heap/object bloat; preserves vectorized PHG SoA.
+// =========================================================================
+
+// Live Clef proof guards (zero runtime MLIR ops).
+prove diag_line_col_1based_positive (ln0: int) (col0: int) =
+    require (ln0 >= 0 && col0 >= 0)
+    ensure (ln0 + 1 >= 1 && col0 + 1 >= 1)
+
+prove diag_span_len_positive (rawLen: int) =
+    let spanLen = if rawLen > 0 then rawLen else 1
+    ensure (spanLen >= 1)
+
+prove diag_dedup_cap_safe (cnt: int) (cap: int) =
+    require (cnt >= 0 && cap > 0 && cnt < cap)
+    ensure (cnt + 1 <= cap)
+
+prove diag_edit_dist_bounded (la: int) (lb: int) =
+    require (la >= 1 && lb >= 1 && la <= 64 && lb <= 64)
+    let diff = if la >= lb then la - lb else lb - la
+    ensure (diff >= 0 && diff <= 63)
+
+prove diag_stats_tier_sum (t2: int) (t3: int) (t4: int) =
+    require (t2 >= 0 && t3 >= 0 && t4 >= 0)
+    ensure (t2 + t3 + t4 >= t2 && t2 + t3 + t4 >= t3 && t2 + t3 + t4 >= t4)
+
+prove diag_parse_err_pack_roundtrip (baseCode: int) (tk: int) =
+    require (0 <= baseCode && baseCode <= 255 && 0 <= tk && tk <= 103)
+    let packed = baseCode ||| (tk <<< 8)
+    ensure ((packed &&& 255) = baseCode && ((packed >>> 8) &&& 255) = tk && 0 <= int DiagKind.SyntaxExpect && int DiagKind.SyntaxExpect <= 255)
+
+let diagTokName (tk: int) : string =
+    match toTokenKind (tk) with
+    | TokenKind.Eof -> "end of file"
+    | TokenKind.Ident -> "identifier"
+    | TokenKind.Typar -> "type parameter"
+    | TokenKind.Int -> "integer literal"
+    | TokenKind.Str -> "string literal"
+    | TokenKind.Then -> "'then'"
+    | TokenKind.Else -> "'else'"
+    | TokenKind.Do -> "'do'"
+    | TokenKind.In -> "'in'"
+    | TokenKind.Of -> "'of'"
+    | TokenKind.With -> "'with'"
+    | TokenKind.When -> "'when'"
+    | TokenKind.Match -> "'match'"
+    | TokenKind.End -> "'end'"
+    | TokenKind.Lparen -> "'('"
+    | TokenKind.Rparen -> "')'"
+    | TokenKind.Lbrack -> "'['"
+    | TokenKind.Rbrack -> "']'"
+    | TokenKind.Lattr -> "'[<'"
+    | TokenKind.Rattr -> "'>]'"
+    | TokenKind.Lt -> "'<'"
+    | TokenKind.Gt -> "'>'"
+    | TokenKind.InterpEnd -> "'\"'"
+    | TokenKind.Colon -> "':'"
+    | TokenKind.Coloncolon -> "'::'"
+    | TokenKind.Semi -> "';'"
+    | TokenKind.Comma -> "','"
+    | TokenKind.Dot -> "'.'"
+    | TokenKind.Lbrace -> "'{'"
+    | TokenKind.Rbrace -> "'}'"
+    | TokenKind.Bar -> "'|'"
+    | TokenKind.Amp -> "'&'"
+    | TokenKind.Rarrow -> "'->'"
+    | TokenKind.Larrow -> "'<-'"
+    | TokenKind.Eq -> "'='"
+    | TokenKind.Lbarr -> "'[|'"
+    | TokenKind.Rbarr -> "'|]'"
+    | TokenKind.To -> "'to'"
+    | _ -> "token"
+
+// -------------------------------------------------------------------------
+// 1. Canonical Diagnostic Code / Category / Message / Actionable Hint
+// -------------------------------------------------------------------------
+
+let diagIsWarning (diagId: int) : bool =
+    diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe) || diagId = (int DiagKind.NonUnitDiscarded)
+
+let diagCodeStr (diagId: int) (aux: int) : string =
+    match toDiagKind diagId with
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
+    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength | DiagKind.UnknownAttr | DiagKind.ForbiddenAttr | DiagKind.CoreRestrictedAttr -> "CCS0039"
+    | DiagKind.NonUnitDiscarded -> "CCS0020"
+    | DiagKind.MissingRecField -> "CCS0764"
+    | DiagKind.DuplicateDecl -> "CCS0037"
+    | DiagKind.WrongArity | DiagKind.TypeMismatch | DiagKind.NonUnitIf -> "CCS0001"
+    | DiagKind.ImmutBinding -> "CCS8020"
+    | DiagKind.OblDiv0 | DiagKind.OblBounds | DiagKind.OblShift | DiagKind.SmtCounterex -> "CCS8350"
+    | DiagKind.SigConform -> "CCS8460"
+    | DiagKind.OpaqueType -> "CCS8461"
+    | DiagKind.ContractPure -> "CCS8484"
+    | DiagKind.ContractRuntime -> "CCS8485"
+    | DiagKind.WidthNamedType -> "CCS8706"
+    | DiagKind.UnitMismatch -> "CCS8710"
+    | DiagKind.ForeignOp -> "CCS8091"
+    | DiagKind.ForeignSubsumption -> "CCS8092"
+    | DiagKind.AccessImmut -> "CCS8020"
+    | DiagKind.AccessWriteOnly -> "CCS8021"
+    | DiagKind.AccessWiden -> "CCS8022"
+    | DiagKind.GradeZero -> "CCS8090"
+    | DiagKind.LinearLeak -> "CCS8470"
+    | DiagKind.FracLeak -> "CCS8471"
+    | DiagKind.ProofRefuted -> "CCS8482"
+    | DiagKind.ProofUnsettled -> "CCS8483"
+    | DiagKind.LemmaTotal -> "CCS8486"
+    | DiagKind.DecreasesWf -> "CCS8487"
+    | DiagKind.ContractImpure -> "CCS8480"
+    | DiagKind.ContractUndef -> "CCS8481"
+    | DiagKind.RangeOverflow -> "CCS8012"
+    | DiagKind.StructEscape -> "CCS8023"
+    | DiagKind.CeNoOverload -> "CCS8490"
+    | DiagKind.CeCustomOpCtx -> "CCS8491"
+    | DiagKind.CeBadBuilder -> "CCS8492"
+    | DiagKind.CeAmbigOverload -> "CCS8493"
+    | DiagKind.NoExceptions -> "CCS8300"
+    | DiagKind.MustUse -> "CCS8900"
+    | DiagKind.ExperimentalApi -> "CCS8901"
+    | DiagKind.ObsoleteApi -> "CCS8902"
+    | DiagKind.CsLegacyTypeTest -> "CCS8500"
+    | DiagKind.CsNotAType -> "CCS8501"
+    | DiagKind.CsEmptyMeet -> "CCS8502"
+    | DiagKind.CsCoeffectGuard -> "CCS8503"
+    | DiagKind.CsRelMustDeclare -> "CCS8504"
+    | DiagKind.CsUntouchableVar -> "CCS8505"
+    | DiagKind.CsNeedsExpected -> "CCS8506"
+    | DiagKind.CsNonExhaustive -> "CCS8507"
+    | DiagKind.CsUnreachableArm -> "CCS8508"
+    | DiagKind.CsAmbigOverlap -> "CCS8509"
+    | DiagKind.CsLawFailed -> "CCS8510"
+    | DiagKind.CsInvalidMember -> "CCS8511"
+    | DiagKind.CsBadScrutinee -> "CCS8512"
+    | DiagKind.CsPolyRec -> "CCS8513"
+    | DiagKind.CsResourceBudget -> "CCS8514"
+    | DiagKind.DeprecatedArrayPipe -> "CCS8520"
+    | DiagKind.NonExhaustiveMatch -> "CCS8521"
+    | DiagKind.AmbiguousConsPat -> "CCS8522"
+    | DiagKind.TypeInvInvalid -> "CCS8489"
+    | DiagKind.KernelRejected -> "CCS8488"
+    | DiagKind.NonZeroInhabited -> "CCS8530"
+    | DiagKind.BitPackedFieldUnbounded -> "CCS8531"
+    | DiagKind.BitPackedWidthOverflow -> "CCS8532"
+    | DiagKind.BitPackedInvalidTarget -> "CCS8533"
+    | DiagKind.ArenaAlignmentInsufficient -> "CCS8534"
+    | DiagKind.StructLayoutInvalidArg -> "CCS8535"
+    | _ -> "CCS0001"
+
+let diagCategoryStr (diagId: int) (aux: int) : string =
+    match toDiagKind diagId with
+    | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "SyntaxError"
+    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength -> "UndefinedIdent"
+    | DiagKind.NonUnitDiscarded -> "NonUnitResultDiscarded"
+    | DiagKind.UnknownAttr -> "UnknownAttribute"
+    | DiagKind.ForbiddenAttr -> "ForbiddenAttribute"
+    | DiagKind.CoreRestrictedAttr -> "CoreRestrictedAttribute"
+    | DiagKind.WrongArity -> "ArityMismatch"
+    | DiagKind.MissingRecField -> "MissingRecordField"
+    | DiagKind.DuplicateDecl -> "DuplicateDeclaration"
+    | DiagKind.ImmutBinding -> "ImmutableBinding"
+    | DiagKind.NonUnitIf -> "NonUnitIfWithoutElse"
+    | DiagKind.OblDiv0 -> "DivisorNonZero"
+    | DiagKind.OblBounds -> "ArrayIndexBounds"
+    | DiagKind.OblShift -> "BitwiseBounds"
+    | DiagKind.SmtCounterex -> "SmtObligationCounterexample"
+    | DiagKind.SigConform -> "SignatureConformance"
+    | DiagKind.OpaqueType -> "AbstractTypeOpacity"
+    | DiagKind.ContractPure -> "ContractPlacementInvalid"
+    | DiagKind.ContractRuntime -> "ErasedContractAtRuntime"
+    | DiagKind.ContractImpure -> "ContractImpureExpression"
+    | DiagKind.ContractUndef -> "ContractUndefinedOperation"
+    | DiagKind.WidthNamedType -> "WidthNamedTypeForbidden"
+    | DiagKind.UnitMismatch -> "UnitMismatch"
+    | DiagKind.ForeignOp -> "ForeignOpForbidden"
+    | DiagKind.ForeignSubsumption -> "ForeignSubsumptionForbidden"
+    | DiagKind.AccessImmut -> "ImmutableMutation"
+    | DiagKind.AccessWiden -> "AccessKindWidening"
+    | DiagKind.AccessWriteOnly -> "WriteOnlyRead"
+    | DiagKind.GradeZero -> "BoundaryGradeViolation"
+    | DiagKind.LinearLeak -> "LinearInverseMultiplicityError"
+    | DiagKind.FracLeak -> "FractionalShareLeakOrImbalance"
+    | DiagKind.ProofRefuted ->
+        match toContractKind aux with
+        | ContractKind.Require -> "PreconditionRefuted"
+        | ContractKind.Ensure -> "PostconditionRefuted"
+        | ContractKind.Invariant -> "InvariantRefuted"
+        | ContractKind.Decreases -> "DecreasesRefuted"
+        | ContractKind.TypeInvariant -> "TypeInvariantRefuted"
+        | _ -> "ContractRefuted"
+    | DiagKind.ProofUnsettled ->
+        match toContractKind aux with
+        | ContractKind.Require -> "PreconditionUnsettled"
+        | ContractKind.Ensure -> "PostconditionUnsettled"
+        | ContractKind.Invariant -> "InvariantUnsettled"
+        | ContractKind.Decreases -> "DecreasesUnsettled"
+        | ContractKind.TypeInvariant -> "TypeInvariantUnsettled"
+        | _ -> "ContractUnsettled"
+    | DiagKind.LemmaTotal -> "LemmaNotTotal"
+    | DiagKind.DecreasesWf -> "DecreasesNotWellFounded"
+    | DiagKind.RangeOverflow -> "RangeOverflow"
+    | DiagKind.StructEscape -> "StructDuEscape"
+    | DiagKind.CeNoOverload -> "CeNoMatchingOverload"
+    | DiagKind.CeCustomOpCtx -> "CeCustomOpInvalidContext"
+    | DiagKind.CeBadBuilder -> "CeBuilderNotResolved"
+    | DiagKind.CeAmbigOverload -> "CeAmbiguousOverload"
+    | DiagKind.NoExceptions -> "NoExceptionsInClef"
+    | DiagKind.MustUse -> "MustUseDiscarded"
+    | DiagKind.ExperimentalApi -> "ExperimentalApiUsed"
+    | DiagKind.ObsoleteApi -> "ObsoleteApiUsed"
+    | DiagKind.CsLegacyTypeTest -> "LegacyRuntimeTypeTestForbidden"
+    | DiagKind.CsNotAType -> "ClosedSetNotAType"
+    | DiagKind.CsEmptyMeet -> "EmptyClosedSetIntersection"
+    | DiagKind.CsCoeffectGuard -> "CoeffectNotObservableInTypeMatch"
+    | DiagKind.CsRelMustDeclare -> "RelationalConstraintMustBeDeclared"
+    | DiagKind.CsUntouchableVar -> "UntouchableInferenceVarInTypeMatch"
+    | DiagKind.CsNeedsExpected -> "TypeMatchRequiresExpectedType"
+    | DiagKind.CsNonExhaustive -> "NonExhaustiveTypeMatch"
+    | DiagKind.CsUnreachableArm -> "UnreachableTypeMatchArm"
+    | DiagKind.CsAmbigOverlap -> "AmbiguousOrMisorderedTypeMatchOverlap"
+    | DiagKind.CsLawFailed -> "ClosedSetLawObligationFailed"
+    | DiagKind.CsInvalidMember -> "InvalidClosedSetMember"
+    | DiagKind.CsBadScrutinee -> "TypeMatchScrutineeNotConstrainedTypar"
+    | DiagKind.CsPolyRec -> "UnboundedPolymorphicRecursion"
+    | DiagKind.CsResourceBudget -> "ClosedSetResourceBudgetExceeded"
+    | DiagKind.DeprecatedArrayPipe -> "DeprecatedArrayPipeSyntax"
+    | DiagKind.NonExhaustiveMatch -> "NonExhaustiveContiguousMatch"
+    | DiagKind.AmbiguousConsPat -> "AmbiguousConsPattern"
+    | DiagKind.TypeInvInvalid -> "TypeInvariantInvalidTarget"
+    | DiagKind.KernelRejected -> "KernelProofRejected"
+    | DiagKind.NonZeroInhabited -> "NonZeroInhabited"
+    | DiagKind.BitPackedFieldUnbounded -> "BitPackedFieldUnbounded"
+    | DiagKind.BitPackedWidthOverflow -> "BitPackedWidthOverflow"
+    | DiagKind.BitPackedInvalidTarget -> "BitPackedInvalidTarget"
+    | DiagKind.ArenaAlignmentInsufficient -> "ArenaAlignmentInsufficient"
+    | DiagKind.StructLayoutInvalidArg -> "StructLayoutInvalidArg"
+    | _ -> "TypeMismatch"
+
+let diagMessageStr (diagId: int) (aux: int) : string =
+    match toDiagKind diagId with
+    | DiagKind.SyntaxChar -> "Unexpected character in Clef source"
+    | DiagKind.SyntaxExpect -> "Syntax error: unexpected token"
+    | DiagKind.SyntaxAssign -> "Invalid assignment target (left-hand side must be a mutable binding, array element, or field)"
+    | DiagKind.SyntaxExpr -> "Syntax error: unexpected token in expression or declaration"
+    | DiagKind.SyntaxPat -> "Syntax error: invalid pattern"
+    | DiagKind.SyntaxExtern -> "Invalid [<Extern>] declaration (must be bodyless val)"
+    | DiagKind.UndefType -> "Undefined type name"
+    | DiagKind.UndefIdent -> "Undefined value or identifier"
+    | DiagKind.UndefFn -> "Undefined function or constructor"
+    | DiagKind.UndefField -> "Record type does not define this field"
+    | DiagKind.NotRecord -> "Dot-access or record expression target is not a known record type"
+    | DiagKind.NotIndexable -> "Indexing target is not an array or string"
+    | DiagKind.BadPattern -> "Pattern does not match scrutinee type"
+    | DiagKind.BadTuple -> "Tuple destructuring requires a tuple value"
+    | DiagKind.NotCallable -> "Expression is not callable as a function"
+    | DiagKind.UndefBuiltin -> "Unknown builtin module member"
+    | DiagKind.OblDiv0 -> "Static obligation violated: divisor can be zero"
+    | DiagKind.OblBounds -> "Static obligation violated: array or string index out of bounds"
+    | DiagKind.OblShift -> "Static obligation violated: shift amount must be in 0..63"
+    | DiagKind.SmtCounterex -> "cvc5 found a counterexample violating this safety obligation"
+    | DiagKind.SigConform -> "Signature conformance violation: module does not satisfy declared signature"
+    | DiagKind.OpaqueType -> "Abstract type opacity violation outside defining module"
+    | DiagKind.ContractPure -> "Invalid contract clause placement (must appear in preamble, Contract.old only in ensure, check...else needs continuation)"
+    | DiagKind.ContractRuntime -> "Erased contract construct cannot be referenced in runtime code"
+    | DiagKind.ContractImpure -> "Impure expression (mutation, loop, mutable binding, or FFI call) is forbidden inside erased contracts"
+    | DiagKind.ContractUndef -> "Unguarded partial operation (division, modulo, or indexing) inside contract predicate"
+    | DiagKind.BadLength -> ".Length is only defined on array or string types"
+    | DiagKind.WidthNamedType -> "Width-named primitive types are forbidden in Pure-NTU Clef; use int or float"
+    | DiagKind.UnitMismatch -> "Incompatible units of measure in arithmetic or comparison"
+    | DiagKind.ForeignOp -> "Direct operation (property access, arithmetic, indexing, invocation) is forbidden on foreign JsValue/JsRef<'T>"
+    | DiagKind.ForeignSubsumption -> "JsValue and JsRef<'T> admit no implicit subsumption or cross-handle coercion"
+    | DiagKind.AccessImmut -> "Cannot mutate binding, field, or array element through a ReadOnly projection"
+    | DiagKind.AccessWiden -> "Cannot widen ReadOnly/WriteOnly access permission at call boundary"
+    | DiagKind.AccessWriteOnly -> "Cannot read from a WriteOnly parameter"
+    | DiagKind.GradeZero -> "[<GradeZero>] function transitively reaches the foreign JS host boundary"
+    | DiagKind.LinearLeak -> "Linear Neg<'T> inverse leaked, duplicated, or cancelled inside a loop"
+    | DiagKind.FracLeak -> "Fractional Frac<'T> shares leaked or unbalanced without Frac.join"
+    | DiagKind.ProofRefuted ->
+        match toContractKind aux with
+        | ContractKind.Require -> "Precondition (require) refuted statically"
+        | ContractKind.Ensure -> "Postcondition (ensure) refuted statically"
+        | ContractKind.Invariant -> "Loop invariant refuted statically"
+        | ContractKind.Decreases -> "Termination measure (decreases) refuted statically"
+        | ContractKind.TypeInvariant -> "Type invariant refuted statically"
+        | _ -> "Contract / prove predicate refuted statically"
+    | DiagKind.ProofUnsettled ->
+        match toContractKind aux with
+        | ContractKind.Require -> "Precondition (require) could not be discharged statically"
+        | ContractKind.Ensure -> "Postcondition (ensure) could not be discharged statically"
+        | ContractKind.Invariant -> "Loop invariant could not be discharged statically"
+        | ContractKind.Decreases -> "Termination measure (decreases) could not be discharged statically"
+        | ContractKind.TypeInvariant -> "Type invariant could not be discharged statically"
+        | _ -> "Contract / prove predicate could not be discharged statically"
+    | DiagKind.LemmaTotal -> "Recursive or forward prove lemma is not total (requires prove rec with decreases, and acyclic order)"
+    | DiagKind.DecreasesWf ->
+        match toDecreasesErrKind aux with
+        | DecreasesErrKind.LoopNonNeg -> "Loop decreases measure must be provably >= 0"
+        | DecreasesErrKind.LoopStep -> "Loop body does not strictly decrease loop termination measure"
+        | DecreasesErrKind.RecNonNeg -> "Recursive decreases measure must be provably >= 0"
+        | _ -> "Recursive prove lemma call does not strictly decrease its termination measure"
+    | DiagKind.RangeOverflow -> "Value is provably outside the statically-derived carrier range"
+    | DiagKind.StructEscape -> "[<Struct>] payload DU cannot escape its stack frame (box-free guarantee)"
+    | DiagKind.CeNoOverload -> "Computation expression builder has no matching operation overload for this operand type"
+    | DiagKind.CeCustomOpCtx -> "Computation expression custom operation is not valid in this builder or context"
+    | DiagKind.CeBadBuilder -> "Computation expression builder expression could not be resolved to a module or record builder"
+    | DiagKind.CeAmbigOverload -> "Ambiguous computation expression operation overload (multiple equally specific candidates)"
+    | DiagKind.NoExceptions -> "Clef has no exception-handling constructs (try...with/finally are forbidden); use Result<'T,'E> and use/use!"
+    | DiagKind.MustUse -> "Return value of [<MustUse>] function or type was discarded without binding or explicit `ignore`"
+    | DiagKind.ExperimentalApi -> "Calling or referencing an API marked [<Experimental>]"
+    | DiagKind.ObsoleteApi -> "Calling or referencing an API marked [<Obsolete>]"
+    | DiagKind.CsLegacyTypeTest -> "Legacy dynamic type test (:? / :?>) is forbidden in native Clef"
+    | DiagKind.CsNotAType -> "Closed-set disjunction (T1 | T2) is a constraint form, not a value type"
+    | DiagKind.CsEmptyMeet -> "Type does not satisfy closed-set constraint or intersection is empty"
+    | DiagKind.CsCoeffectGuard -> "Static type-match guard (when) cannot observe runtime values or impure coeffects"
+    | DiagKind.CsRelMustDeclare -> "Relational closed-set constraint must be explicitly declared and cannot be synthesized for inference variables"
+    | DiagKind.CsUntouchableVar -> "Cannot unify outer inference variable inside a static `match 'T with` arm"
+    | DiagKind.CsNeedsExpected -> "Static `match 'T with` or closed-set expression requires an explicit expected type annotation"
+    | DiagKind.CsNonExhaustive -> "Static `match 'T with` does not cover all reachable instantiations"
+    | DiagKind.CsUnreachableArm -> "Static `match 'T with` arm is unreachable given prior arms and active guards"
+    | DiagKind.CsAmbigOverlap -> "Overlapping static `match 'T with` arms are misordered or fail priority-kept gluing agreement"
+    | DiagKind.CsLawFailed -> "Carried closed-set law obligation failed or remained unsettled for one or more members"
+    | DiagKind.CsInvalidMember -> "Invalid closed-set constraint member, cyclic dependency, rigid-outer collision, or pattern arity mismatch"
+    | DiagKind.CsBadScrutinee -> "Static `match 'T with` scrutinee must be an in-scope closed-set- or relational-constrained type parameter"
+    | DiagKind.CsPolyRec -> "Unbounded type-growing polymorphic recursion across closed-set specializations is forbidden"
+    | DiagKind.CsResourceBudget -> "Closed-set instantiation space, specialization table, or solver resource budget exceeded"
+    | DiagKind.DeprecatedArrayPipe -> "Legacy `[| ... |]` array syntax is deprecated; use `[ ... ]` or `mutable [ ... ]`"
+    | DiagKind.NonExhaustiveMatch -> "Contiguous array/view pattern match is not provably exhaustive"
+    | DiagKind.AmbiguousConsPat -> "Ambiguous `::` pattern on unannotated scrutinee (could match array<'T>, View<'T>, or list<'T>)"
+    | DiagKind.TypeInvInvalid -> "Invalid type invariant target, mutable/heap-dependent type, or untrusted foreign boundary crossing"
+    | DiagKind.KernelRejected -> "ProofKernel rejected verification due to depth, capacity, arity, or soundness budget exhaustion"
+    | DiagKind.NonZeroInhabited -> "Zero-initialization (Array.zeroCreate / Arena.alloc / [<DefaultValue>]) requires ZeroInhabited('T); use Array.create, Arena.allocFill, or Arena.allocInit"
+    | DiagKind.BitPackedFieldUnbounded -> "Field of LayoutKind.BitPacked struct lacks declaration-local finite integer bounds [a_i, b_i]"
+    | DiagKind.BitPackedWidthOverflow -> "Settled LayoutKind.BitPacked bit width exceeds platform register width on this target"
+    | DiagKind.BitPackedInvalidTarget -> "Invalid LayoutKind.BitPacked target, sub-byte field byref, or Pack on non-Sequential layout"
+    | DiagKind.ArenaAlignmentInsufficient -> "Backing array alignment in Arena.fromArray is insufficient for aligned allocation"
+    | DiagKind.StructLayoutInvalidArg -> "Invalid LayoutKind, Pack, or Alignment argument on [<StructLayout(...)>]"
+    | DiagKind.NonUnitDiscarded -> "This expression should have type 'unit', but its non-unit result is discarded"
+    | DiagKind.UnknownAttr -> "Unknown attribute"
+    | DiagKind.ForbiddenAttr -> "[<AutoOpen>] is forbidden in Clef"
+    | DiagKind.CoreRestrictedAttr -> "Compiler-reserved Clef.Core attribute is forbidden in user code"
+    | DiagKind.WrongArity -> "Too many arguments passed to function"
+    | DiagKind.MissingRecField -> "Record expression is missing one or more required fields"
+    | DiagKind.DuplicateDecl -> "Duplicate declaration or parameter name"
+    | DiagKind.ImmutBinding -> "Cannot mutate immutable binding"
+    | DiagKind.NonUnitIf -> "'if' expression without 'else' branch must have type 'unit'"
+    | DiagKind.LexUntermStr -> "Unterminated string literal"
+    | DiagKind.LexUntermComment -> "Unterminated block comment"
+    | DiagKind.SyntaxOffside -> "Syntax error: unexpected indentation (offside rule)"
+    | DiagKind.LexInvalidEscape -> "Invalid escape sequence in string literal"
+    | DiagKind.TypeMismatch -> "Type mismatch"
+    | _ -> "Type error in Clef source"
+
+let diagHintStr (diagId: int) (aux: int) : string =
+    match toDiagKind diagId with
+    | DiagKind.WidthNamedType -> "Use Pure-NTU `int` or `float` with `require` range bounds instead of fixed-width names"
+    | DiagKind.ForeignOp -> "Pass JsRef<'T> handles only to Farscape [<JsExtern>] boundary functions; eliminate JsValue via narrowing"
+    | DiagKind.ForeignSubsumption -> "Use an explicit Farscape boundary conversion or schema narrower returning Result<'T, JsValue>"
+    | DiagKind.GradeZero -> "Move foreign JS calls/handles out of [<GradeZero>] functions or remove [<GradeZero>]"
+    | DiagKind.AccessImmut | DiagKind.AccessWiden -> "AccessLattice permits narrowing only (ReadWrite -> ReadOnly/WriteOnly); remove [<ReadOnly>] or copy first"
+    | DiagKind.AccessWriteOnly -> "WriteOnly parameters can only be written before leaving scope"
+    | DiagKind.OblDiv0 -> "Guard the divisor with `if d <> 0` or add `require (d <> 0)`"
+    | DiagKind.OblBounds -> "Guard index `0 <= i && i < arr.Length` or add a `require` bound"
+    | DiagKind.OblShift -> "Ensure shift amount is statically within 0 .. 63"
+    | DiagKind.ProofRefuted -> "Check the predicate logic and function preconditions; the solver proved a contradiction"
+    | DiagKind.ProofUnsettled ->
+        match toContractKind aux with
+        | ContractKind.Invariant -> "Strengthen the loop invariant so it is both established on entry and preserved by the body"
+        | ContractKind.TypeInvariant -> "Ensure all fields or constructor arguments satisfy the nominal type's attached invariant"
+        | ContractKind.Decreases -> "Supply a non-negative measure that strictly decreases on every iteration or recursive call"
+        | _ -> "Add explicit `require` bounds, split intermediate `prove` steps, or annotate range constraints"
+    | DiagKind.LinearLeak -> "Cancel each linear Neg<'T> token exactly once with `Neg.eps` outside loops"
+    | DiagKind.FracLeak -> "Recombine split Frac<'T> shares via `Frac.join` before scope exit"
+    | DiagKind.LemmaTotal -> "Use `prove rec` with a `decreases` measure, and define helper lemmas before their callers"
+    | DiagKind.DecreasesWf -> "Ensure each recursive call passes a strictly smaller non-negative measure (or strict ADT subterm)"
+    | DiagKind.ContractImpure -> "Remove mutation, loops, mutable locals, and FFI calls from erased contract expressions"
+    | DiagKind.ContractUndef -> "Guard `/`, `%`, and array indexing left-to-right with `d <> 0 && ...` or `0 <= i && i < arr.Length && ...`"
+    | DiagKind.SyntaxExtern -> "Extern bindings use bodyless `val name (p: T) : R` without `= expr`"
+    | DiagKind.CeNoOverload -> "Define a matching `[<CeOp(\"...\")>]` or `[<CeOp(\"Source\")>]` lift on the builder"
+    | DiagKind.CeAmbigOverload -> "Disambiguate the operand type or remove overlapping equally specific builder overloads"
+    | DiagKind.NoExceptions -> "Replace `try...with` with explicit `Result<'T, 'E>` bindings (`let!`) and deterministic `use`/`use!` cleanup"
+    | DiagKind.MustUse -> "Bind the returned value with `let res = ...` or pass it explicitly to `ignore (...)`"
+    | DiagKind.ExperimentalApi -> "API is experimental and may change before stabilization"
+    | DiagKind.ObsoleteApi -> "Migrate to the recommended replacement API noted in [<Obsolete(...)>]"
+    | DiagKind.CsLegacyTypeTest -> "Use static `match 'T with` over closed-set type constraints or a discriminated union for runtime heterogeneity"
+    | DiagKind.CsNotAType -> "Declare a constrained type parameter `'T when 'T : (T1 | T2)` or a standard constrained type abbreviation"
+    | DiagKind.CsEmptyMeet -> "Ensure the argument type belongs to the declared closed set and conjoined constraints have a non-empty intersection"
+    | DiagKind.CsCoeffectGuard -> "Restrict `when` guards on `match 'T with` to specialization-invariant static predicates (`Platform.*`, `[<Literal>]`, or nested `match 'U with`)"
+    | DiagKind.CsRelMustDeclare -> "Declare the relational constraint `'T : ('A | 'B)` explicitly in the `<... when ...>` signature"
+    | DiagKind.CsUntouchableVar -> "Annotate the outer binding's type before entering `match 'T with`"
+    | DiagKind.CsNeedsExpected -> "Provide an explicit return or expected type annotation"
+    | DiagKind.CsNonExhaustive -> "Add arms covering all remaining members (or a complement `_` arm)"
+    | DiagKind.CsUnreachableArm -> "Remove the redundant arm or reorder more specific guarded arms before general arms"
+    | DiagKind.CsAmbigOverlap -> "Place strictly more specific arms first, guard/disambiguate the overlap, or ensure overlapping arms agree on the uncovered intersection"
+    | DiagKind.CsLawFailed -> "Ensure the carried `prove` law holds for every instantiated member in the closed set"
+    | DiagKind.CsInvalidMember -> "Ensure closed-set dependencies form a DAG, outer parameters are non-colliding, and pattern atoms obey outer-parametric invariance"
+    | DiagKind.CsBadScrutinee -> "Add a `'T : (T1 | ... | Tn)` constraint to the scrutinee type parameter"
+    | DiagKind.CsPolyRec -> "Bound recursion over finite closed-set members instead of growing an unconstrained outer type parameter"
+    | DiagKind.CsResourceBudget -> "Factor independent parameters or reduce coupled relational set cardinality within the compiler budget"
+    | DiagKind.DeprecatedArrayPipe -> "Replace `[| ... |]` with `[ ... ]` for read-only arrays or `mutable [ ... ]` for writable arrays"
+    | DiagKind.NonExhaustiveMatch -> "Cover all remaining lengths (e.g. `| [] ->`, `| [ a ] ->`, `| a :: b :: rest ->`) or add a `_` catch-all arm"
+    | DiagKind.AmbiguousConsPat -> "Add an explicit type annotation (e.g. `xs: array<int>`, `xs: ReadOnlyView<int>`, or `xs: list<int>`)"
+    | DiagKind.TypeInvInvalid -> "Attach invariants only to deeply immutable nominal records/DUs, avoid heap/mutable reads, and validate foreign values via `check`"
+    | DiagKind.KernelRejected -> "Simplify the contract/helper nesting depth or split large proof obligations into smaller lemmas"
+    | DiagKind.NonUnitDiscarded -> "Bind the value with `let _ = ...` or pass it explicitly to `ignore (...)`"
+    | DiagKind.ForbiddenAttr -> "Use explicit `open ModuleName` declarations instead of `[<AutoOpen>]`"
+    | DiagKind.CoreRestrictedAttr -> "ClefCorePrelude, ClefIntrinsic, and ClefAttribute are reserved exclusively for the Clef.Core standard prelude"
+    | DiagKind.ImmutBinding -> "Declare the binding with `let mutable` if mutation is intended"
+    | DiagKind.NonUnitIf -> "Add an `else` branch returning a compatible type or ensure the `then` branch evaluates to `unit`"
+    | DiagKind.MissingRecField -> "Supply values for all fields declared on the record type"
+    | DiagKind.LexInvalidEscape -> "Use valid \\uXXXX, \\UXXXXXXXX (non-surrogate <= 0x10FFFF), \\xXX, or \\ddd (<= 255) escapes"
+    | _ -> ""
+
+// -------------------------------------------------------------------------
+// 2. Span Resolution & Multi-File Source Mapping
+// -------------------------------------------------------------------------
+
+let diagFindFileIdx (off: int) (fileSpans: FileSpanSoA) (fileCnt: int) : int =
+    let mutable i = 0
+    let mutable found = 0
+    let mutable hit = false
+    while i < fileCnt && not hit do
+        if off >= fileSpans.Start.[i].Pos && off < fileSpans.End.[i].Pos then
+            found <- i
+            hit <- true
+        i <- i + 1
+    found
+
+let diagLineCol (src: int array) (fileStart: int) (off: int) : int * int =
+    let mutable ln = 0
+    let mutable lineStart = fileStart
+    let mutable i = fileStart
+    let lim = if off < src.Length then off else src.Length
+    while i < lim do
+        if src.[i] = 10 then
+            ln <- ln + 1
+            lineStart <- i + 1
+        i <- i + 1
+    let col = if off >= lineStart then off - lineStart else 0
+    (ln, col)
+
+let diagLineBounds (src: int array) (fileStart: int) (fileEnd: int) (off: int) : int * int =
+    let safeEnd = if fileEnd <= src.Length then fileEnd else src.Length
+    let clamped =
+        if off < fileStart then fileStart
+        elif off >= safeEnd then (if safeEnd > fileStart then safeEnd - 1 else fileStart)
+        else off
+    let mutable ls = clamped
+    while ls > fileStart && src.[ls - 1] <> 10 do
+        ls <- ls - 1
+    let mutable le = clamped
+    while le < safeEnd && src.[le] <> 10 && src.[le] <> 13 do
+        le <- le + 1
+    (ls, le)
+
+let diagAstSpan (tok: TokenSoA) (ast: AstSoA) (aid: int) : int * int =
+    if aid < 0 then (0, 1)
+    else
+        let ti = tcAstTok ast aid 0
+        if ti >= 0 then
+            let off = tokStart tok ti
+            let len = tokLen tok ti
+            (off, (if len > 0 then len else 1))
+        else (0, 1)
+
+// -------------------------------------------------------------------------
+// 3. Flat SoA Diagnostic Collector & Analysis Summary Extractor
+// -------------------------------------------------------------------------
+
+/// RFC 0007 Dogfooding (T08): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned) for collected diagnostics.
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
+type DiagTableSoA = {
+    Off : View<SourceOffset>
+    Len : View<SourceOffset>
+    Id  : View<SmallCount>
+    Aux : View<NodeIndex>
+} invariant (
+    Len.Length = Off.Length && Id.Length = Off.Length && Aux.Length = Off.Length &&
+    View.disjoint Off Len && View.disjoint Off Id && View.disjoint Off Aux &&
+    View.disjoint Len Id && View.disjoint Len Aux && View.disjoint Id Aux
+)
+
+let diagTableSoaCreate (cap: int) : DiagTableSoA =
+    let n = if cap > 0 then cap else 1
+    let ar = Arena.create ((n + 8) * 2 + 32)
+    let c0 : View<SourceOffset> = Arena.alloc ar n
+    let c1 : View<SourceOffset> = Arena.alloc ar n
+    let c2 : View<SmallCount> = Arena.alloc ar n
+    let c3 : View<NodeIndex> = Arena.alloc ar n
+    { Off = c0; Len = c1; Id = c2; Aux = c3 }
+
+let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (diags: DiagTableSoA) (cntRef: int array) (cap: int) : unit =
+    let c = cntRef.[0]
+    let lim = if cap < diags.Off.Length then cap else diags.Off.Length
+    if c >= 0 && c < lim then
+        let safeOff = if off >= 0 then off else 0
+        let safeLen = if len > 0 then len else 1
+        let mutable dup = false
+        let mutable i = 0
+        while i < c && not dup do
+            if diags.Off.[i].Pos = safeOff && diags.Id.[i].N = diagId then dup <- true
+            i <- i + 1
+        if not dup then
+            diags.Off.[c] <- sourceOffset safeOff
+            diags.Len.[c] <- sourceOffset safeLen
+            diags.Id.[c] <- smallCount diagId
+            diags.Aux.[c] <- nodeIndex aux
+            cntRef.[0] <- c + 1
+
+/// Collect all located diagnostics across Lex/Parse, TypeChecker/Analysis (`SYM_DIAG_BASE`),
+/// vectorized PHG obligations (`phgObs`), and PHG contracts (`phgCts`) into `DiagTableSoA`.
+let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (diags: DiagTableSoA) (cap: int) : int =
+    let _sDiag = sym.Ext.Diag
+    let cntRef : int array = Array.zeroCreate 1
+    // 1. Lex / parse error (upper bits of ST_PARSE_ERR_CODE carry expected TK_* when DIAG_SYNTAX_EXPECT)
+    if st.[(stSlotIdx StateSlot.ParseErrCode)] <> 0 then
+        let rawCode = st.[(stSlotIdx StateSlot.ParseErrCode)]
+        let baseCode = rawCode &&& 255
+        let expTok = rawCode >>> 8
+        diagPushDedup st.[(stSlotIdx StateSlot.ParseErrOff)] st.[(stSlotIdx StateSlot.ParseErrLen)] baseCode expTok diags cntRef cap
+    // 1b. Multi-parse / multi-lex error recovery nodes (zero overhead when ErrCnt = 0)
+    if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
+        let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+        let aLim = if astCnt <= ast.Kind.Length then astCnt else ast.Kind.Length
+        let mutable ai = 0
+        while ai < aLim do
+            if (int ast.Kind.[ai]) = (int NodeKind.ParseErr) then
+                let rawCode = ast.F3.[ai].Idx
+                let baseCode = rawCode &&& 255
+                let expTok = rawCode >>> 8
+                diagPushDedup ast.F1.[ai].Idx ast.F2.[ai].Idx baseCode expTok diags cntRef cap
+            ai <- ai + 1
+    // 2. Recorded type / obligation / access / foreign / boundary diagnostics
+    let dCnt = st.[(stSlotIdx StateSlot.DiagCnt)]
+    let mutable di = 0
+    while di < dCnt && di < SYM_DIAG_CAP do
+        let o = di
+        diagPushDedup _sDiag.Off.[o] _sDiag.Len.[o] _sDiag.CodeId.[o] _sDiag.Aux.[o] diags cntRef cap
+        di <- di + 1
+    // 3. Vectorized PHG violated obligations (`OB_ST_VIOLATED`)
+    let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+    let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
+    let mutable oi = 0
+    while oi < obCnt do
+        invariant (0 <= oi && oi <= obCnt)
+        decreases (obCnt - oi)
+        if phgObs.Status.[oi] = ObligationStatus.Violated then
+            let siteN = phgObs.Site.[oi].Idx
+            let (off, len) = diagAstSpan tok ast (siteN - 1)
+            let ok = phgObs.Kind.[oi]
+            let cid =
+                match ok with
+                | ObligationKind.DivNonZero -> int DiagKind.OblDiv0
+                | ObligationKind.ArrBounds -> int DiagKind.OblBounds
+                | ObligationKind.BitwiseBounds -> int DiagKind.OblShift
+                | _ -> int DiagKind.OblBounds
+            diagPushDedup off len cid ok diags cntRef cap
+        oi <- oi + 1
+    // 4. Vectorized PHG refuted / unsettled contracts & proofs
+    let ctCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
+    let mutable ci = 0
+    while ci < ctCnt do
+        let cDs = phgContractDischarge phgCts ci
+        if cDs = (int ContractDischarge.Refuted) || cDs = (int ContractDischarge.Unsettled) then
+            let siteN = phgContractSite phgCts ci
+            let (off, len) = diagAstSpan tok ast (siteN - 1)
+            let cKind = phgContractKind phgCts ci
+            let cid = if cDs = (int ContractDischarge.Refuted) then (int DiagKind.ProofRefuted) else (int DiagKind.ProofUnsettled)
+            diagPushDedup off len cid cKind diags cntRef cap
+        ci <- ci + 1
+    cntRef.[0]
+
+/// Compute flat PHG analysis & proof feedback counters in one linear pass.
+/// `outStats` (length >= 16):
+///   [0]=obTotal [1]=obDischarged [2]=obViolated [3]=obPending
+///   [4]=ctTotal [5]=ctProved     [6]=ctRefuted  [7]=ctUnsettled
+///   [8]=fnTotal [9]=fnGradeZero  [10]=fnJsExt   [11]=fnNativeExt
+///   [12]=ctT2Proved [13]=ctT3Kernel [14]=ctT4Product [15]=fnReadOnly
+let diagComputeAnalysisStats (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (sym: SymStore) (st: int array) (outStats: int array) : unit =
+    let _sFn = sym.Core.Fn
+    let mutable k = 0
+    while k < 16 do
+        outStats.[k] <- 0
+        k <- k + 1
+    let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+    let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Status.Length then rawObCnt else phgObs.Status.Length
+    outStats.[0] <- obCnt
+    let mutable oi = 0
+    while oi < obCnt do
+        invariant (0 <= oi && oi <= obCnt)
+        decreases (obCnt - oi)
+        match phgObs.Status.[oi] with
+        | ObligationStatus.Static | ObligationStatus.Solver -> outStats.[1] <- outStats.[1] + 1
+        | ObligationStatus.Violated -> outStats.[2] <- outStats.[2] + 1
+        | _ -> outStats.[3] <- outStats.[3] + 1
+        oi <- oi + 1
+    let ctCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
+    outStats.[4] <- ctCnt
+    let mutable ci = 0
+    while ci < ctCnt do
+        match toContractDischarge (phgContractDischarge phgCts ci) with
+        | ContractDischarge.Proved ->
+            outStats.[5] <- outStats.[5] + 1
+            outStats.[12] <- outStats.[12] + 1
+        | ContractDischarge.Kernel ->
+            outStats.[5] <- outStats.[5] + 1
+            outStats.[13] <- outStats.[13] + 1
+        | ContractDischarge.Product ->
+            outStats.[5] <- outStats.[5] + 1
+            outStats.[14] <- outStats.[14] + 1
+        | ContractDischarge.Refuted -> outStats.[6] <- outStats.[6] + 1
+        | ContractDischarge.Unsettled -> outStats.[7] <- outStats.[7] + 1
+        | _ -> ()
+        ci <- ci + 1
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    outStats.[8] <- fnCnt
+    let mutable fi = 0
+    while fi < fnCnt do
+        let flags = _sFn.Flags.[fi]
+        if (flags &&& (int FnFlag.GradeZero)) <> 0 then outStats.[9] <- outStats.[9] + 1
+        if (flags &&& (int FnFlag.JsExtern)) <> 0 then outStats.[10] <- outStats.[10] + 1
+        elif (flags &&& (int FnFlag.Extern)) <> 0 then outStats.[11] <- outStats.[11] + 1
+        if (flags &&& (int FnFlag.ReadOnly)) <> 0 then outStats.[15] <- outStats.[15] + 1
+        fi <- fi + 1
+    if outStats.Length >= 24 then
+        outStats.[16] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpBitmask)]
+        outStats.[17] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpSimd4)]
+        outStats.[18] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpSwitch)]
+        outStats.[19] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpLut)]
+        outStats.[20] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpAlloca)]
+        outStats.[21] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopSimd4)]
+        outStats.[22] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpLoopScalar)]
+        outStats.[23] <- 1
+    if outStats.Length >= 26 then
+        outStats.[24] <- phgHdr.[(phgHdrSlot PhgHdrSlot.T3CacheHits)]
+        outStats.[25] <- phgHdr.[(phgHdrSlot PhgHdrSlot.ThmCnt)]
+    if outStats.Length >= 28 then
+        outStats.[26] <- phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)]
+        outStats.[27] <- phgHdr.[(phgHdrSlot PhgHdrSlot.SatMask)]
+
+// -------------------------------------------------------------------------
+// 3b. Zero-Allocation Context Token Quoting & Fuzzy "Did You Mean?" Search
+// -------------------------------------------------------------------------
+
+let diagIsCleanIdent (src: int array) (off: int) (len: int) : bool =
+    if off < 0 || len <= 0 || len > 64 || off + len > src.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let c = src.[off + i]
+            let isAlnum = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 39
+            if not isAlnum then ok <- false
+            i <- i + 1
+        ok
+
+/// Bounded Levenshtein edit distance (returns 0..3; 3 means > 2). Zero heap pressure; error-path only.
+let diagEditDist2 (src: int array) (aOff: int) (aLen: int) (bOff: int) (bLen: int) (prevRow: int array) (curRow: int array) : int =
+    if aLen <= 0 || bLen <= 0 || aLen > 64 || bLen > 64 then 3
+    else
+        let diff = if aLen >= bLen then aLen - bLen else bLen - aLen
+        if diff > 2 then 3
+        else
+            let mutable j = 0
+            while j <= bLen do
+                prevRow.[j] <- j
+                j <- j + 1
+            let mutable i = 1
+            let mutable aborted = false
+            while i <= aLen && not aborted do
+                curRow.[0] <- i
+                let mutable rowMin = i
+                let ac = src.[aOff + i - 1]
+                let mutable jj = 1
+                while jj <= bLen do
+                    let bc = src.[bOff + jj - 1]
+                    let cost = if ac = bc then 0 else 1
+                    let dDel = prevRow.[jj] + 1
+                    let dIns = curRow.[jj - 1] + 1
+                    let dSub = prevRow.[jj - 1] + cost
+                    let m0 = if dDel < dIns then dDel else dIns
+                    let m1 = if m0 < dSub then m0 else dSub
+                    curRow.[jj] <- m1
+                    if m1 < rowMin then rowMin <- m1
+                    jj <- jj + 1
+                if rowMin > 2 then aborted <- true
+                else
+                    let mutable k = 0
+                    while k <= bLen do
+                        prevRow.[k] <- curRow.[k]
+                        k <- k + 1
+                i <- i + 1
+            if aborted then 3
+            elif prevRow.[bLen] > 2 then 3
+            else prevRow.[bLen]
+
+/// Scan flat symbol tables for closest typo match (distance 1..2). Writes `[bestOff, bestLen]` to `outSpan`.
+let diagFindTypoMatch (src: int array) (sym: SymStore) (st: int array) (off: int) (len: int) (diagId: int) (outSpan: int array) : bool =
+    let _sConst = sym.Core.Const
+    let _sFn = sym.Core.Fn
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sDu = sym.Core.Du
+    outSpan.[0] <- -1
+    outSpan.[1] <- 0
+    if not (diagIsCleanIdent src off len) || len < 2 then false
+    else
+        let prevRow : int array = Array.zeroCreate 66
+        let curRow : int array = Array.zeroCreate 66
+        let mutable bestDist = 3
+        let mutable bestOff = -1
+        let mutable bestLen = 0
+        if diagId = (int DiagKind.UndefIdent) || diagId = (int DiagKind.UndefFn) then
+            let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+            let mutable fi = 0
+            while fi < fnCnt do
+                let fo = fi
+                let flags = _sFn.Flags.[fo]
+                if (flags &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda) ||| (int FnFlag.LocalErased))) = 0 then
+                    let cOff = _sFn.NameOff.[fo]
+                    let cLen = _sFn.NameLen.[fo]
+                    if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                        let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                        if d > 0 && d < bestDist then
+                            bestDist <- d
+                            bestOff <- cOff
+                            bestLen <- cLen
+                fi <- fi + 1
+            let cCnt = st.[(stSlotIdx StateSlot.ConstCnt)]
+            let mutable ci = 0
+            while ci < cCnt do
+                let co = ci
+                let cOff = _sConst.NameOff.[co]
+                let cLen = _sConst.NameLen.[co]
+                if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                    let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                    if d > 0 && d < bestDist then
+                        bestDist <- d
+                        bestOff <- cOff
+                        bestLen <- cLen
+                ci <- ci + 1
+        elif diagId = (int DiagKind.UndefType) then
+            let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+            let mutable ri = 0
+            while ri < recCnt do
+                let ro = ri
+                let cOff = _sRec.NameOff.[ro]
+                let cLen = _sRec.NameLen.[ro]
+                if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                    let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                    if d > 0 && d < bestDist then
+                        bestDist <- d
+                        bestOff <- cOff
+                        bestLen <- cLen
+                ri <- ri + 1
+            let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+            let mutable di = 0
+            while di < duCnt do
+                let duO = di
+                let cOff = _sDu.NameOff.[duO]
+                let cLen = _sDu.NameLen.[duO]
+                if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                    let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                    if d > 0 && d < bestDist then
+                        bestDist <- d
+                        bestOff <- cOff
+                        bestLen <- cLen
+                di <- di + 1
+        elif diagId = (int DiagKind.UndefField) then
+            let fldCnt = st.[(stSlotIdx StateSlot.RecFldCnt)]
+            let mutable fi = 0
+            while fi < fldCnt do
+                let fo = fi
+                let cOff = _sRecFld.NameOff.[fo]
+                let cLen = _sRecFld.NameLen.[fo]
+                if cOff >= 0 && cLen >= 2 && cOff + cLen <= src.Length then
+                    let d = diagEditDist2 src off len cOff cLen prevRow curRow
+                    if d > 0 && d < bestDist then
+                        bestDist <- d
+                        bestOff <- cOff
+                        bestLen <- cLen
+                fi <- fi + 1
+        if bestOff >= 0 then
+            outSpan.[0] <- bestOff
+            outSpan.[1] <- bestLen
+            true
+        else false
+
+/// Build a context-rich message (expected token for parse errors, or offending token from `src`).
+let diagFormatRichMessage (src: int array) (off: int) (len: int) (diagId: int) (aux: int) : string =
+    if diagId = (int DiagKind.SyntaxExpect) && aux > 0 then
+        let mbuf : int array = Array.zeroCreate 512
+        let mpos : int array = Array.zeroCreate 1
+        bufEmitStr mbuf mpos "Syntax error: expected "
+        bufEmitStr mbuf mpos (diagTokName aux)
+        if off >= 0 && len > 0 && len <= 32 && off + len <= src.Length && src.[off] >= 33 && src.[off] < 127 then
+            bufEmitStr mbuf mpos ", found '"
+            bufEmitSlice mbuf mpos src off len
+            bufEmitStr mbuf mpos "'"
+        bufToString mbuf mpos.[0]
+    else
+        let baseMsg = diagMessageStr diagId aux
+        let wantsName =
+            match toDiagKind diagId with
+            | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefType | DiagKind.UndefField | DiagKind.UndefBuiltin | DiagKind.GradeZero | DiagKind.WidthNamedType | DiagKind.SigConform | DiagKind.OpaqueType | DiagKind.AccessImmut | DiagKind.AccessWiden | DiagKind.AccessWriteOnly | DiagKind.UnknownAttr | DiagKind.DuplicateDecl | DiagKind.ImmutBinding -> true
+            | _ -> false
+        if wantsName && diagIsCleanIdent src off len then
+            let mbuf : int array = Array.zeroCreate 512
+            let mpos : int array = Array.zeroCreate 1
+            bufEmitStr mbuf mpos baseMsg
+            bufEmitStr mbuf mpos " ('"
+            bufEmitSlice mbuf mpos src off len
+            bufEmitStr mbuf mpos "')"
+            bufToString mbuf mpos.[0]
+        else
+            baseMsg
+
+let diagFormatRichMessageEx (src: int array) (sym: SymStore) (off: int) (len: int) (diagId: int) (aux: int) : string =
+    if diagId = (int DiagKind.TypeMismatch) && aux > 0 then
+        let expTy = aux >>> 16
+        let actTy = aux &&& 65535
+        if expTy > 0 && actTy > 0 then
+            let mbuf : int array = Array.zeroCreate 512
+            let mpos : int array = Array.zeroCreate 1
+            bufEmitStr mbuf mpos "Type mismatch: expected '"
+            formatTypeToBuf expTy src sym mbuf mpos
+            bufEmitStr mbuf mpos "', got '"
+            formatTypeToBuf actTy src sym mbuf mpos
+            bufEmitStr mbuf mpos "'"
+            bufToString mbuf mpos.[0]
+        else
+            diagFormatRichMessage src off len diagId aux
+    else
+        diagFormatRichMessage src off len diagId aux
+
+/// Build a context-rich hint (including "Did you mean '...'?" typo suggestions for undefined names & fields).
+let diagFormatRichHint (src: int array) (sym: SymStore) (st: int array) (off: int) (len: int) (diagId: int) (aux: int) : string =
+    let baseHint = diagHintStr diagId aux
+    if baseHint.Length > 0 then baseHint
+    elif diagId = (int DiagKind.UndefIdent) || diagId = (int DiagKind.UndefFn) || diagId = (int DiagKind.UndefType) || diagId = (int DiagKind.UndefField) then
+        let matchSpan : int array = Array.zeroCreate 2
+        if diagFindTypoMatch src sym st off len diagId matchSpan then
+            let hbuf : int array = Array.zeroCreate 256
+            let hpos : int array = Array.zeroCreate 1
+            bufEmitStr hbuf hpos (if diagId = (int DiagKind.UndefField) then "Did you mean '." else "Did you mean '")
+            bufEmitSlice hbuf hpos src matchSpan.[0] matchSpan.[1]
+            bufEmitStr hbuf hpos "'?"
+            bufToString hbuf hpos.[0]
+        else ""
+    else ""
+
+// -------------------------------------------------------------------------
+// 4. Shared Buffer & CLI / JSON Renderers
+// -------------------------------------------------------------------------
+
+let diagBufEmitSpaces (buf: int array) (pos: int array) (n: int) : unit =
+    let mutable i = 0
+    while i < n && pos.[0] < buf.Length - 2 do
+        bufEmitOctet buf pos 32
+        i <- i + 1
+
+let diagBufEmitCarets (buf: int array) (pos: int array) (n: int) : unit =
+    let cnt = if n > 0 then (if n > 80 then 80 else n) else 1
+    let mutable i = 0
+    while i < cnt && pos.[0] < buf.Length - 2 do
+        bufEmitOctet buf pos 94
+        i <- i + 1
+
+let diagBufEmitAnsi (buf: int array) (pos: int array) (useColor: bool) (code: string) : unit =
+    if useColor then
+        bufEmitOctet buf pos 27
+        bufEmitStr buf pos code
+
+/// Render concise PHG analysis & proof summary line into `buf`.
+let diagFormatAnalysisSummary (outStats: int array) (buf: int array) (pos: int array) : unit =
+    bufEmitStr buf pos "analysis: "
+    bufEmitInt buf pos outStats.[8]
+    bufEmitStr buf pos " fn ("
+    bufEmitInt buf pos outStats.[9]
+    bufEmitStr buf pos " grade0, "
+    bufEmitInt buf pos outStats.[10]
+    bufEmitStr buf pos " jsExtern, "
+    bufEmitInt buf pos outStats.[11]
+    bufEmitStr buf pos " cExtern) | obligations: "
+    bufEmitInt buf pos outStats.[1]
+    bufEmitStr buf pos "/"
+    bufEmitInt buf pos outStats.[0]
+    bufEmitStr buf pos " discharged"
+    if outStats.[2] > 0 || outStats.[3] > 0 then
+        bufEmitStr buf pos " ("
+        bufEmitInt buf pos outStats.[2]
+        bufEmitStr buf pos " violated, "
+        bufEmitInt buf pos outStats.[3]
+        bufEmitStr buf pos " pending)"
+    bufEmitStr buf pos " | contracts: "
+    bufEmitInt buf pos outStats.[5]
+    bufEmitStr buf pos "/"
+    bufEmitInt buf pos outStats.[4]
+    bufEmitStr buf pos " proved"
+    if outStats.[5] > 0 then
+        bufEmitStr buf pos " ("
+        bufEmitInt buf pos outStats.[12]
+        bufEmitStr buf pos " T2, "
+        bufEmitInt buf pos outStats.[13]
+        bufEmitStr buf pos " T3, "
+        bufEmitInt buf pos outStats.[14]
+        bufEmitStr buf pos " T4)"
+    if outStats.[6] > 0 || outStats.[7] > 0 then
+        bufEmitStr buf pos " ("
+        bufEmitInt buf pos outStats.[6]
+        bufEmitStr buf pos " refuted, "
+        bufEmitInt buf pos outStats.[7]
+        bufEmitStr buf pos " unsettled)"
+    if outStats.Length >= 24 && outStats.[23] <> 0 then
+        let dpTot = outStats.[16] + outStats.[17] + outStats.[18] + outStats.[19] + outStats.[20]
+        let lpTot = outStats.[21] + outStats.[22]
+        if dpTot > 0 || lpTot > 0 then
+            bufEmitStr buf pos " | dispatch: "
+            bufEmitInt buf pos outStats.[16]
+            bufEmitStr buf pos " bitmask, "
+            bufEmitInt buf pos outStats.[17]
+            bufEmitStr buf pos " simd4, "
+            bufEmitInt buf pos outStats.[18]
+            bufEmitStr buf pos " switch, "
+            bufEmitInt buf pos outStats.[19]
+            bufEmitStr buf pos " lut, "
+            bufEmitInt buf pos outStats.[20]
+            bufEmitStr buf pos " fallback | loops: "
+            bufEmitInt buf pos outStats.[21]
+            bufEmitStr buf pos " simd4, "
+            bufEmitInt buf pos outStats.[22]
+            bufEmitStr buf pos " scalar"
+    if outStats.Length >= 26 && (outStats.[24] > 0 || outStats.[25] > 0) then
+        bufEmitStr buf pos " | cache: "
+        bufEmitInt buf pos outStats.[24]
+        bufEmitStr buf pos " hits"
+    if outStats.Length >= 28 then
+        bufEmitStr buf pos " | sat: "
+        bufEmitInt buf pos outStats.[26]
+        if outStats.[27] <> 0 then
+            bufEmitStr buf pos " (mask="
+            bufEmitInt buf pos outStats.[27]
+            bufEmitStr buf pos ")"
+
+/// Render collected diagnostics in human-readable CLI format (file:line:col + source line + caret + hint) to stderr.
+let diagRenderCli (src: int array) (sym: SymStore) (st: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) (diags: DiagTableSoA) (dCnt: int) (outStats: int array) (showAnalysis: bool) (useColor: bool) : unit =
+    let lineBuf : int array = Array.zeroCreate 2048
+    let lpos : int array = Array.zeroCreate 1
+    let maxShow0 = if dCnt > 32 then 32 else dCnt
+    let maxShow = if maxShow0 < diags.Off.Length then maxShow0 else diags.Off.Length
+    let mutable i = 0
+    while i < maxShow do
+        let off = diags.Off.[i].Pos
+        let len = diags.Len.[i].Pos
+        let cid = diags.Id.[i].N
+        let aux = diags.Aux.[i].Idx
+        let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
+        let fStart = if fileCnt > 0 then fileSpans.Start.[fIdx].Pos else 0
+        let fEnd = if fileCnt > 0 then fileSpans.End.[fIdx].Pos else src.Length
+        let fPath = if fileCnt > 0 && filePaths.[fIdx].Length > 0 then filePaths.[fIdx] else "<input>"
+        let (ln0, col0) = diagLineCol src fStart off
+        let (ls, le) = diagLineBounds src fStart fEnd off
+        let codeStr = diagCodeStr cid aux
+        let catStr = diagCategoryStr cid aux
+        let msgStr = diagFormatRichMessageEx src sym off len cid aux
+        let hintStr = diagFormatRichHint src sym st off len cid aux
+        lpos.[0] <- 0
+        let isWarn = diagIsWarning cid
+        diagBufEmitAnsi lineBuf lpos useColor (if isWarn then "[1;33m" else "[1;31m")
+        bufEmitStr lineBuf lpos (if isWarn then "warning[" else "error[")
+        bufEmitStr lineBuf lpos codeStr
+        bufEmitStr lineBuf lpos "] ["
+        bufEmitStr lineBuf lpos catStr
+        bufEmitStr lineBuf lpos "]"
+        diagBufEmitAnsi lineBuf lpos useColor "[0m"
+        bufEmitStr lineBuf lpos ": "
+        bufEmitStr lineBuf lpos msgStr
+        Console.ewriteln (bufToString lineBuf lpos.[0])
+
+        lpos.[0] <- 0
+        diagBufEmitAnsi lineBuf lpos useColor "[36m"
+        bufEmitStr lineBuf lpos "  --> "
+        diagBufEmitAnsi lineBuf lpos useColor "[0m"
+        bufEmitStr lineBuf lpos fPath
+        bufEmitStr lineBuf lpos ":"
+        bufEmitInt lineBuf lpos (ln0 + 1)
+        bufEmitStr lineBuf lpos ":"
+        bufEmitInt lineBuf lpos (col0 + 1)
+        Console.ewriteln (bufToString lineBuf lpos.[0])
+
+        if le > ls && le - ls < 512 then
+            let lnStr = Format.int (ln0 + 1)
+            let pad = lnStr.Length
+            lpos.[0] <- 0
+            diagBufEmitAnsi lineBuf lpos useColor "[36m"
+            diagBufEmitSpaces lineBuf lpos pad
+            bufEmitStr lineBuf lpos " | "
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
+            Console.ewriteln (bufToString lineBuf lpos.[0])
+
+            if ln0 > 0 && ls > fStart then
+                let (pls, ple) = diagLineBounds src fStart fEnd (ls - 1)
+                if ple > pls && ple - pls < 512 then
+                    let plnStr = Format.int ln0
+                    lpos.[0] <- 0
+                    diagBufEmitAnsi lineBuf lpos useColor "[2m"
+                    diagBufEmitSpaces lineBuf lpos (if pad > plnStr.Length then pad - plnStr.Length else 0)
+                    bufEmitStr lineBuf lpos plnStr
+                    bufEmitStr lineBuf lpos " | "
+                    bufEmitSlice lineBuf lpos src pls (ple - pls)
+                    diagBufEmitAnsi lineBuf lpos useColor "[0m"
+                    Console.ewriteln (bufToString lineBuf lpos.[0])
+
+            lpos.[0] <- 0
+            diagBufEmitAnsi lineBuf lpos useColor "[36m"
+            bufEmitStr lineBuf lpos lnStr
+            bufEmitStr lineBuf lpos " | "
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
+            bufEmitSlice lineBuf lpos src ls (le - ls)
+            Console.ewriteln (bufToString lineBuf lpos.[0])
+
+            lpos.[0] <- 0
+            diagBufEmitAnsi lineBuf lpos useColor "[36m"
+            diagBufEmitSpaces lineBuf lpos pad
+            bufEmitStr lineBuf lpos " | "
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
+            diagBufEmitSpaces lineBuf lpos col0
+            diagBufEmitAnsi lineBuf lpos useColor "[1;31m"
+            diagBufEmitCarets lineBuf lpos len
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
+            Console.ewriteln (bufToString lineBuf lpos.[0])
+
+        if hintStr.Length > 0 then
+            lpos.[0] <- 0
+            diagBufEmitAnsi lineBuf lpos useColor "[32m"
+            bufEmitStr lineBuf lpos "  = hint: "
+            diagBufEmitAnsi lineBuf lpos useColor "[0m"
+            bufEmitStr lineBuf lpos hintStr
+            Console.ewriteln (bufToString lineBuf lpos.[0])
+        i <- i + 1
+
+    if dCnt > maxShow then
+        Console.ewriteln (String.concat2 "... and " (String.concat2 (Format.int (dCnt - maxShow)) " more diagnostic(s)"))
+    if showAnalysis then
+        lpos.[0] <- 0
+        diagFormatAnalysisSummary outStats lineBuf lpos
+        Console.ewriteln (bufToString lineBuf lpos.[0])
+
+/// Render machine-readable JSON diagnostics + analysis summary into `outBuf` (returns byte length).
+let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) (diags: DiagTableSoA) (dCnt: int) (errCnt: int) (outStats: int array) (outBuf: int array) : int =
+    let pos : int array = Array.zeroCreate 1
+    bufEmitStr outBuf pos "{\"schemaVersion\":1,\"ok\":"
+    bufEmitStr outBuf pos (if ok then "true" else "false")
+    bufEmitStr outBuf pos ",\"summary\":{\"errors\":"
+    bufEmitInt outBuf pos errCnt
+    bufEmitStr outBuf pos ",\"functions\":{\"total\":"
+    bufEmitInt outBuf pos outStats.[8]
+    bufEmitStr outBuf pos ",\"gradeZero\":"
+    bufEmitInt outBuf pos outStats.[9]
+    bufEmitStr outBuf pos ",\"jsExtern\":"
+    bufEmitInt outBuf pos outStats.[10]
+    bufEmitStr outBuf pos ",\"cExtern\":"
+    bufEmitInt outBuf pos outStats.[11]
+    bufEmitStr outBuf pos "},\"obligations\":{\"total\":"
+    bufEmitInt outBuf pos outStats.[0]
+    bufEmitStr outBuf pos ",\"discharged\":"
+    bufEmitInt outBuf pos outStats.[1]
+    bufEmitStr outBuf pos ",\"violated\":"
+    bufEmitInt outBuf pos outStats.[2]
+    bufEmitStr outBuf pos ",\"pending\":"
+    bufEmitInt outBuf pos outStats.[3]
+    bufEmitStr outBuf pos "},\"contracts\":{\"total\":"
+    bufEmitInt outBuf pos outStats.[4]
+    bufEmitStr outBuf pos ",\"proved\":"
+    bufEmitInt outBuf pos outStats.[5]
+    bufEmitStr outBuf pos ",\"t2Proved\":"
+    bufEmitInt outBuf pos outStats.[12]
+    bufEmitStr outBuf pos ",\"t3Kernel\":"
+    bufEmitInt outBuf pos outStats.[13]
+    bufEmitStr outBuf pos ",\"t4Product\":"
+    bufEmitInt outBuf pos outStats.[14]
+    bufEmitStr outBuf pos ",\"refuted\":"
+    bufEmitInt outBuf pos outStats.[6]
+    bufEmitStr outBuf pos ",\"unsettled\":"
+    bufEmitInt outBuf pos outStats.[7]
+    if outStats.Length >= 28 then
+        bufEmitStr outBuf pos "},\"proofTables\":{\"cacheHits\":"
+        bufEmitInt outBuf pos outStats.[24]
+        bufEmitStr outBuf pos ",\"theorems\":"
+        bufEmitInt outBuf pos outStats.[25]
+        bufEmitStr outBuf pos ",\"satCount\":"
+        bufEmitInt outBuf pos outStats.[26]
+        bufEmitStr outBuf pos ",\"satMask\":"
+        bufEmitInt outBuf pos outStats.[27]
+    bufEmitStr outBuf pos "}},\"diagnostics\":["
+    let dLim = if dCnt < diags.Off.Length then dCnt else diags.Off.Length
+    let mutable i = 0
+    while i < dLim && pos.[0] < outBuf.Length - 1024 do
+        let off = diags.Off.[i].Pos
+        let len = diags.Len.[i].Pos
+        let cid = diags.Id.[i].N
+        let aux = diags.Aux.[i].Idx
+        let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
+        let fStart = if fileCnt > 0 then fileSpans.Start.[fIdx].Pos else 0
+        let fEnd = if fileCnt > 0 then fileSpans.End.[fIdx].Pos else src.Length
+        let fPath = if fileCnt > 0 && filePaths.[fIdx].Length > 0 then filePaths.[fIdx] else "<input>"
+        let (ln0, col0) = diagLineCol src fStart off
+        let (ls, le) = diagLineBounds src fStart fEnd off
+        if i > 0 then bufEmitOctet outBuf pos 44
+        bufEmitStr outBuf pos "{\"code\":\""
+        bufEmitJsonEscStr outBuf pos (diagCodeStr cid aux)
+        bufEmitStr outBuf pos "\",\"category\":\""
+        bufEmitJsonEscStr outBuf pos (diagCategoryStr cid aux)
+        bufEmitStr outBuf pos "\",\"severity\":\""
+        bufEmitStr outBuf pos (if diagIsWarning cid then "warning" else "error")
+        bufEmitStr outBuf pos "\",\"file\":\""
+        bufEmitJsonEscStr outBuf pos fPath
+        bufEmitStr outBuf pos "\",\"line\":"
+        bufEmitInt outBuf pos (ln0 + 1)
+        bufEmitStr outBuf pos ",\"col\":"
+        bufEmitInt outBuf pos (col0 + 1)
+        bufEmitStr outBuf pos ",\"length\":"
+        bufEmitInt outBuf pos len
+        bufEmitStr outBuf pos ",\"message\":\""
+        bufEmitJsonEscStr outBuf pos (diagFormatRichMessageEx src sym off len cid aux)
+        bufEmitStr outBuf pos "\",\"hint\":\""
+        bufEmitJsonEscStr outBuf pos (diagFormatRichHint src sym st off len cid aux)
+        bufEmitStr outBuf pos "\",\"snippet\":\""
+        if le > ls && le - ls < 512 then
+            bufEmitJsonEscSlice outBuf pos src ls (le - ls)
+        bufEmitStr outBuf pos "\"}"
+        i <- i + 1
+    bufEmitStr outBuf pos "]}\n"
+    pos.[0]
+
+/// Emit a minimal valid schemaVersion=1 JSON error object when input cannot be opened.
+let diagRenderIoErrorJson (inPath: string) (msg: string) (outBuf: int array) : int =
+    let pos : int array = Array.zeroCreate 1
+    bufEmitStr outBuf pos "{\"schemaVersion\":1,\"ok\":false,\"summary\":{\"errors\":1,\"functions\":{\"total\":0,\"gradeZero\":0,\"jsExtern\":0,\"cExtern\":0},\"obligations\":{\"total\":0,\"discharged\":0,\"violated\":0,\"pending\":0},\"contracts\":{\"total\":0,\"proved\":0,\"t2Proved\":0,\"t3Kernel\":0,\"t4Product\":0,\"refuted\":0,\"unsettled\":0}},\"diagnostics\":[{\"code\":\"CCS0001\",\"category\":\"IoError\",\"severity\":\"error\",\"file\":\""
+    bufEmitJsonEscStr outBuf pos inPath
+    bufEmitStr outBuf pos "\",\"line\":1,\"col\":1,\"length\":1,\"message\":\""
+    bufEmitJsonEscStr outBuf pos msg
+    bufEmitStr outBuf pos "\",\"hint\":\"Check that the file or .fidproj path exists and is readable\",\"snippet\":\"\"}]}\n"
+    pos.[0]

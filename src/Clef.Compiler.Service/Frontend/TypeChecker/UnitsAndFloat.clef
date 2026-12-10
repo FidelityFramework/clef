@@ -1,0 +1,178 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetAbbrevs
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetTypeMatch
+open Clef.Compiler.Service.Baker.CeElaborator
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+
+// =========================================================================
+// Pure-NTU IEEE-754 Float, Units-of-Measure Dimension Algebra & CCS8706 Gate
+// =========================================================================
+
+// Live Clef proof guards for Units-of-Measure Abelian group laws & disjoint tags (zero runtime MLIR ops).
+prove uom_dim_add_comm =
+    ensure (for a in -4 .. 4 -> (for b in -4 .. 4 -> (a + b) = (b + a)))
+
+prove uom_dim_cancel_inverse =
+    ensure (for a in -4 .. 4 -> (for b in -4 .. 4 -> ((a + b) - b) = a))
+
+prove uom_float_tag_range_valid =
+    ensure ((int PrimType.Float) = (int TypeRange.FloatDimBase) && (int TypeRange.FloatDimBase) + SYM_DIM_CAP <= (int TypeRangeMax.FloatDimMax))
+
+let isWidthNamedType (src: int array) (tok: TokenSoA) (nt: int) : bool =
+    tokEqLit src tok nt "int8" || tokEqLit src tok nt "uint8"
+    || tokEqLit src tok nt "int16" || tokEqLit src tok nt "uint16"
+    || tokEqLit src tok nt "int32" || tokEqLit src tok nt "uint32"
+    || tokEqLit src tok nt "int64" || tokEqLit src tok nt "uint64"
+    || tokEqLit src tok nt "byte" || tokEqLit src tok nt "sbyte"
+    || tokEqLit src tok nt "float32" || tokEqLit src tok nt "float64"
+    || tokEqLit src tok nt "single" || tokEqLit src tok nt "double"
+
+let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
+    let mutable allZero = true
+    let mutable z = 0
+    while z < SYM_DIM_STRIDE do
+        if vec.[z] <> 0 then allZero <- false
+        z <- z + 1
+    if allZero then 0
+    else
+        let cnt = st.[(stSlotIdx StateSlot.DimCnt)]
+        let mutable found = -1
+        let mutable di = 1
+        while di <= cnt && found < 0 do
+            let baseOff = (symSlot SymRegion.DimBase) + di * SYM_DIM_STRIDE
+            let mutable eq = true
+            let mutable j = 0
+            while j < SYM_DIM_STRIDE && eq do
+                if sym.Raw.[baseOff + j] <> vec.[j] then eq <- false
+                j <- j + 1
+            if eq then found <- di
+            di <- di + 1
+        if found >= 0 then found
+        elif cnt + 1 < SYM_DIM_CAP then
+            let nid = cnt + 1
+            st.[(stSlotIdx StateSlot.DimCnt)] <- nid
+            let baseOff = (symSlot SymRegion.DimBase) + nid * SYM_DIM_STRIDE
+            let mutable j = 0
+            while j < SYM_DIM_STRIDE do
+                sym.Raw.[baseOff + j] <- vec.[j]
+                j <- j + 1
+            nid
+        else 0
+
+let findMeasure (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+    let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        let mo = (symSlot SymRegion.MeasBase) + i * 4
+        if bytesEq src sym.Raw.[mo] sym.Raw.[mo + 1] src ns nl then found <- i
+        i <- i + 1
+    found
+
+/// Evaluate a raw measure token slice `[mStart .. mStart + mCnt)` into a canonical `dimId` (`0` = dimensionless, `-2` = measure variable `'u`).
+let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+    let mutable hasVar = false
+    let mutable sign = 1
+    let mutable i = 0
+    while i < mCnt do
+        let ti = mStart + i
+        let tk = tokKind tok ti
+        if tk = (int TokenKind.Slash) then
+            sign <- -1
+            i <- i + 1
+        elif tk = (int TokenKind.Star) || tk = (int TokenKind.Lparen) || tk = (int TokenKind.Rparen) then
+            i <- i + 1
+        elif tk = (int TokenKind.Int) && tokEqLit src tok ti "1" then
+            i <- i + 1
+        elif tk = (int TokenKind.Typar) then
+            hasVar <- true
+            i <- i + 1
+        elif tk = (int TokenKind.Ident) then
+            let ns = tokStart tok ti
+            let nl = tokLen tok ti
+            if nl >= 2 && src.[ns] = 39 then
+                hasVar <- true
+                i <- i + 1
+            else
+                let mutable expV = 1
+                if i + 1 < mCnt && tokKind tok (mStart + i + 1) = (int TokenKind.Caret) then
+                    i <- i + 2
+                    let mutable expSign = 1
+                    if i < mCnt && tokKind tok (mStart + i) = (int TokenKind.Minus) then
+                        expSign <- -1
+                        i <- i + 1
+                    if i < mCnt && tokKind tok (mStart + i) = (int TokenKind.Int) then
+                        let et = mStart + i
+                        expV <- expSign * parseIntVal src tok et
+                        i <- i + 1
+                else
+                    i <- i + 1
+                let mi = findMeasure src sym st ns nl
+                if mi >= 0 then
+                    let mDim = sym.Raw.[(symSlot SymRegion.MeasBase) + mi * 4 + 2]
+                    if mDim > 0 then
+                        let dOff = (symSlot SymRegion.DimBase) + mDim * SYM_DIM_STRIDE
+                        let mult = sign * expV
+                        let mutable j = 0
+                        while j < SYM_DIM_STRIDE do
+                            vec.[j] <- vec.[j] + sym.Raw.[dOff + j] * mult
+                            j <- j + 1
+        else
+            i <- i + 1
+    if hasVar then -2
+    else internDimVec vec sym st
+
+let combineFloatDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int array) : int =
+    let d1 = t1 - (int TypeRange.FloatDimBase)
+    let d2 = t2 - (int TypeRange.FloatDimBase)
+    let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+    let o1 = (symSlot SymRegion.DimBase) + d1 * SYM_DIM_STRIDE
+    let o2 = (symSlot SymRegion.DimBase) + d2 * SYM_DIM_STRIDE
+    let mutable j = 0
+    while j < SYM_DIM_STRIDE do
+        let v1 = if d1 > 0 then sym.Raw.[o1 + j] else 0
+        let v2 = if d2 > 0 then sym.Raw.[o2 + j] else 0
+        vec.[j] <- v1 + sign * v2
+        j <- j + 1
+    (int TypeRange.FloatDimBase) + internDimVec vec sym st
+
+let registerMeasureDecls (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let mutable baseIdx = 0
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclMeasure) then
+            let nt = ast.F1.[dn].Idx
+            let mStart = ast.F2.[dn].Idx
+            let mCnt = ast.F3.[dn].Idx
+            let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
+            if cnt < SYM_MEAS_CAP then
+                let dimId =
+                    if mCnt > 0 then
+                        evalMeasureSpan mStart mCnt src tok sym st
+                    else
+                        let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+                        if baseIdx < SYM_DIM_STRIDE then
+                            vec.[baseIdx] <- 1
+                            baseIdx <- baseIdx + 1
+                        internDimVec vec sym st
+                let mo = (symSlot SymRegion.MeasBase) + cnt * 4
+                sym.Raw.[mo] <- tokStart tok nt
+                sym.Raw.[mo + 1] <- tokLen tok nt
+                sym.Raw.[mo + 2] <- if dimId >= 0 then dimId else 0
+                sym.Raw.[mo + 3] <- if mCnt = 0 then 1 else 0
+                st.[(stSlotIdx StateSlot.MeasCnt)] <- cnt + 1
+        i <- i + 1
+

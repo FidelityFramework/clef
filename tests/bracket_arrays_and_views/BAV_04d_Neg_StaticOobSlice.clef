@@ -1,0 +1,6 @@
+module BAV_04d_Neg_StaticOobSlice
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let xs = [ 1; 2; 3 ]
+    let bad = xs.[0..5]
+    View.length bad

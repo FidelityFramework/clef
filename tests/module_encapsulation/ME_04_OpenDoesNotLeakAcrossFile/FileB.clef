@@ -1,0 +1,5 @@
+module FileB
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if helperFn 1 = 2 then 0 else 1

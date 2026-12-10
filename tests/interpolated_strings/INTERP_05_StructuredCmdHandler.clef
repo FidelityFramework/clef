@@ -1,0 +1,36 @@
+module Interp05StructuredCmdHandler
+
+type SafeBuf = { mutable Log: string; mutable Holes: int }
+type SafeCmd = { Log: string; Holes: int }
+
+[<InterpolatedHandler>]
+module SafeCmdHandler =
+    let Init (litCnt: int) (holeCnt: int) : SafeBuf =
+        require (litCnt >= 1 && holeCnt >= 0 && litCnt + holeCnt <= 64)
+        { Log = String.concat2 (Format.int litCnt) (String.concat2 "/" (String.concat2 (Format.int holeCnt) ":")); Holes = holeCnt }
+    let AppendLiteral (b: SafeBuf) (lit: string) : unit =
+        if lit.Length > 0 then
+            b.Log <- String.concat2 b.Log (String.concat2 "L<" (String.concat2 lit ">"))
+    let AppendHole (b: SafeBuf) (s: string) : unit =
+        b.Log <- String.concat2 b.Log (String.concat2 "S<" (String.concat2 s ">"))
+    [<CeOp("AppendHole")>]
+    let AppendHoleInt (b: SafeBuf) (n: int) : unit =
+        b.Log <- String.concat2 b.Log (String.concat2 "I<" (String.concat2 (Format.int n) ">"))
+    [<CeOp("AppendHole")>]
+    let AppendHoleArr (b: SafeBuf) (xs: string array) : unit =
+        let mutable i = 0
+        while i < xs.Length do
+            b.Log <- String.concat2 b.Log (String.concat2 "A<" (String.concat2 xs.[i] ">"))
+            i <- i + 1
+    let Run (b: SafeBuf) : SafeCmd = { Log = b.Log; Holes = b.Holes }
+
+let execCmd (c: SafeCmd) : string = c.Log
+
+[<EntryPoint>]
+let main () : int =
+    let proj = "my app; rm -rf /"
+    let retries = 3
+    let flags = [| "-c"; "Release" |]
+    let res = execCmd $"dotnet build {proj} -r {retries} {flags}"
+    Console.writeln res
+    0

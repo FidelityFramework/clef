@@ -1,0 +1,8 @@
+module BAV_04c_Neg_WidenRoViewToView
+let takeMut (v: View<int>) : int = View.length v
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let xs = mutable [ 1; 2; 3 ]
+    let ro = View.asReadOnly (View.ofArray xs)
+    takeMut ro

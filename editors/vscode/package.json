@@ -1,0 +1,82 @@
+{
+  "name": "clef-language",
+  "displayName": "Clef Language & Tooling (clef-lsp)",
+  "description": "Clef language syntax, NativeAOT clef-lsp (diagnostics, hover, go-to-definition, document symbols, completion), and integrated clef / clefx tooling commands.",
+  "version": "0.1.0",
+  "publisher": "fidelity-framework",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:clef",
+    "onCommand:clef.compileProject",
+    "onCommand:clef.runScript",
+    "onCommand:clef.openRepl",
+    "onCommand:clef.doctor",
+    "onCommand:clef.restartLsp"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "clef",
+        "aliases": ["Clef", "clef"],
+        "extensions": [".clef", ".clefi", ".clefx"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "clef",
+        "scopeName": "source.clef",
+        "path": "./syntaxes/clef.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "clef.compileProject",
+        "title": "Clef: Compile Project"
+      },
+      {
+        "command": "clef.runScript",
+        "title": "Clef: Run Current Script (clefx)"
+      },
+      {
+        "command": "clef.openRepl",
+        "title": "Clef: Open Interactive REPL (clefx)"
+      },
+      {
+        "command": "clef.doctor",
+        "title": "Clef: Run Toolchain Doctor"
+      },
+      {
+        "command": "clef.restartLsp",
+        "title": "Clef: Restart clef-lsp"
+      }
+    ],
+    "configuration": {
+      "title": "Clef",
+      "properties": {
+        "clef.lsp.path": {
+          "type": "string",
+          "default": "clef-lsp",
+          "description": "Path to the clef-lsp executable (defaults to PATH lookup)."
+        },
+        "clef.cli.path": {
+          "type": "string",
+          "default": "clef",
+          "description": "Path to the clef CLI executable (defaults to PATH lookup)."
+        },
+        "clef.clefx.path": {
+          "type": "string",
+          "default": "clefx",
+          "description": "Path to the clefx interactive/script runner executable (defaults to PATH lookup)."
+        }
+      }
+    }
+  }
+}

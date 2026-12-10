@@ -1,0 +1,41 @@
+module CE28MixedMonadicCustomOpAndYield
+
+type Step = { Trace: string; Val: int }
+
+[<CeBuilder>]
+module CommandBuilder =
+    let Init (name: string) : Step = { Trace = String.concat2 "cmd:" name; Val = 0 }
+    let Return (x: int) : Step = { Trace = "ret"; Val = x }
+    let Yield (s: string) : Step = { Trace = String.concat2 "y:" s; Val = 1 }
+    let Combine (a: Step) (b: Step) : Step =
+        { Trace = String.concat2 a.Trace (String.concat2 "|" b.Trace); Val = a.Val + b.Val }
+    let Bind (m: Step) (f: int -> Step) : Step =
+        let next = f m.Val
+        { Trace = String.concat2 m.Trace (String.concat2 ">" next.Trace); Val = next.Val }
+    let MergeSources (a: Step) (b: Step) : Step =
+        { Trace = String.concat2 a.Trace (String.concat2 "&" b.Trace); Val = a.Val + b.Val }
+    let Bind2Return (a: Step) (b: Step) (f: int -> int -> int) : Step =
+        { Trace = String.concat2 a.Trace (String.concat2 "&" b.Trace); Val = f a.Val b.Val }
+    [<CustomOperation("description")>]
+    let Description (text: string) : Step =
+        { Trace = String.concat2 "desc:" text; Val = 0 }
+    [<CustomOperation("tag")>]
+    let Tag (cont: Step) (label: string) : Step =
+        { Trace = String.concat2 (String.concat2 "[" (String.concat2 label "]")) cont.Trace; Val = cont.Val }
+    let Run (s: Step) : Step = s
+
+let argStep (k: string) (v: int) : Step = { Trace = k; Val = v }
+
+[<EntryPoint>]
+let main () : int =
+    let res =
+        CommandBuilder "check" {
+            description "verify"
+            tag "ci"
+            yield "prep"
+            let! a = argStep "a" 10
+            and! b = argStep "b" 32
+            return (a + b)
+        }
+    Console.writeln (String.concat2 res.Trace (String.concat2 "=" (Format.int res.Val)))
+    0

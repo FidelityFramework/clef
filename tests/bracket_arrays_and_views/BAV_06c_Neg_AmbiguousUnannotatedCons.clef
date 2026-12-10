@@ -1,0 +1,9 @@
+module BAV_06c_Neg_AmbiguousUnannotatedCons
+let f xs =
+    match xs with
+    | h :: _ -> h
+    | _ -> 0
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    f 0

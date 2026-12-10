@@ -1,0 +1,9 @@
+module BAV_06d_Neg_EmptyBracketOnList
+let bad (xs: list<int>) : int =
+    match xs with
+    | [] -> 0
+    | h :: _ -> h
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    bad Empty

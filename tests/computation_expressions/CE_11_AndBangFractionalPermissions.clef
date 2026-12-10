@@ -1,0 +1,33 @@
+module CE_11_AndBangFractionalPermissions
+
+[<CeBuilder>]
+module ParCe =
+    let MergeSources (a: Result<int, int>) (b: Result<int, int>) : Result<int * int, int> =
+        match a with
+        | Ok x ->
+            match b with
+            | Ok y -> Ok (x, y)
+            | Error e -> Error e
+        | Error e -> Error e
+    let BindReturn (m: Result<int * int, int>) (f: int * int -> int) : Result<int, int> =
+        match m with
+        | Ok p -> Ok (f p)
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+let sumBoth (buf: int array) : Result<int, int> =
+    require (buf.Length >= 2)
+    ParCe {
+        let! a = Ok buf.[0]
+        and! b = Ok buf.[1]
+        return a + b
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let b = [| 20; 22 |]
+    match sumBoth b with
+    | Ok v ->
+        Console.writeln (Format.int v)
+        0
+    | Error _ -> 1

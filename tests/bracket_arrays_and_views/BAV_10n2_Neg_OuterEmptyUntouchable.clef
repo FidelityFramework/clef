@@ -1,0 +1,14 @@
+module BAV_10n2_Neg_OuterEmptyUntouchable
+let bad<'T when 'T : (int | string)> (x: 'T) : int =
+    let xs = []
+    match 'T with
+    | int ->
+        let _ : array<int> = xs
+        1
+    | string ->
+        let _ : array<string> = xs
+        2
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    bad 1

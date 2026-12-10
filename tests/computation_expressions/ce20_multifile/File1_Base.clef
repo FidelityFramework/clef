@@ -1,0 +1,15 @@
+module CE20.Base
+
+type Widget = { mutable score: int }
+
+[<CeBuilder; CeFlatYield>]
+module ViewCe =
+    let Init (w: Widget) : Widget = w
+    let YieldInto (w: Widget) (n: int) : unit = w.score <- w.score + n
+    let Run (w: Widget) : int = w.score
+
+[<CeExtension(ViewCe)>]
+module ViewCssExt =
+    [<CustomOperation("css")>]
+    let applyCss (w: Widget) (cls: string) : unit =
+        w.score <- w.score + cls.Length * 100

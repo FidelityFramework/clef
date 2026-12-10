@@ -1,0 +1,21 @@
+module CE29NegMustUsePreserved
+
+type Acc = { mutable V: int }
+
+[<MustUse("check return value")>]
+let importantCheck () : bool = true
+
+[<CeBuilder; CeFlatYield; CeImplicitYield>]
+module IntOnlyHtml =
+    let Init () : Acc = { V = 0 }
+    let YieldInto (a: Acc) (x: int) : unit = a.V <- a.V + x
+    let Run (a: Acc) : int = a.V
+
+[<EntryPoint>]
+let main () : int =
+    let _ =
+        IntOnlyHtml {
+            importantCheck ()
+            10
+        }
+    0

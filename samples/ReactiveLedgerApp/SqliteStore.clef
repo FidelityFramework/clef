@@ -1,0 +1,39 @@
+module ReactiveLedger.SqliteStore
+
+// Live Farscape SQLite3 FFI bindings (sqlite3_open_v2, sqlite3_exec, sqlite3_close)
+type sqlite3 = struct end
+
+[<FidelityExtern("sqlite3", "sqlite3_open_v2", Ret = Sint32)>]
+val sqlite3_open_v2 (filename: string) ([<ByRef(WriteOnly)>] ppDb: option<CHandle<sqlite3>> array) ([<Abi(Sint32)>] flags: int) (zVfs: option<CHandle<unit>>) : int
+
+[<FidelityExtern("sqlite3", "sqlite3_exec", Ret = Sint32)>]
+val sqlite3_exec
+    (db: CHandle<sqlite3>)
+    (sql: string)
+    ([<Callback(OpaqueHandle, Sint32, OpaqueHandle, OpaqueHandle, Ret = Sint32)>] cb: option<FnPtr<CHandle<unit> -> int -> CHandle<unit> -> CHandle<unit> -> int>>)
+    (ctx: option<CHandle<unit>>)
+    (errMsg: option<CHandle<unit>>) : int
+
+[<FidelityExtern("sqlite3", "sqlite3_close", Ret = Sint32)>]
+val sqlite3_close (db: CHandle<sqlite3>) : int
+
+let mutable persistedRows = 0
+
+let onRow (ctx: CHandle<unit>) (ncols: int) (vals: CHandle<unit>) (names: CHandle<unit>) : int =
+    persistedRows <- persistedRows + ncols
+    0
+
+let persistAndCount () : int =
+    persistedRows <- 0
+    let dbOut : option<CHandle<sqlite3>> array = [| None |]
+    let rcOpen = sqlite3_open_v2 ":memory:" dbOut 6 None
+    if rcOpen <> 0 then -1
+    else
+        match dbOut.[0] with
+        | None -> -2
+        | Some db ->
+            let rc1 = sqlite3_exec db "CREATE TABLE ledger(id INT, amt INT); INSERT INTO ledger VALUES (1, 100), (2, 250), (3, 400);" None None None
+            let rc2 = sqlite3_exec db "SELECT id, amt FROM ledger;" (Some (FnPtr.ofFunction onRow)) None None
+            let rc3 = sqlite3_close db
+            if rc1 <> 0 || rc2 <> 0 || rc3 <> 0 then -3
+            else persistedRows

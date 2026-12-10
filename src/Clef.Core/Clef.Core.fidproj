@@ -1,0 +1,23 @@
+[package]
+name = "Clef.Core"
+version = "0.5.0"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[build]
+output_kind = "library"
+sources = [
+    "Attributes.clef",
+    "Primitives.clef",
+    "Collections.clef",
+    "StructOfArrays.clef",
+    "ViewsAndMemory.clef",
+    "TextAndIO.clef",
+    "BitsAndSimd.clef",
+    "Verification.clef",
+    "JsInterop.clef"
+]

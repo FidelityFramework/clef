@@ -1,0 +1,6 @@
+module BAV_08n1_Neg_BracketAsList
+let takeList (xs: list<int>) : int = List.length xs
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    takeList [ 1; 2 ]

@@ -1,0 +1,31 @@
+module CE_25_Neg_NestedOpenLeak
+
+type Acc = { mutable total: int }
+
+[<CeBuilder; CeFlatYield>]
+module BaseCe =
+    let Init (a: Acc) : Acc = a
+    let YieldInto (a: Acc) (x: int) : unit = a.total <- a.total + x
+    let Run (a: Acc) : int = a.total
+
+[<CeExtension(BaseCe)>]
+module SecretExt =
+    [<CustomOperation("boost")>]
+    let Boost (a: Acc) (n: int) : unit = a.total <- a.total + n * 10
+
+module InnerScoped =
+    open SecretExt
+    let okInside () : int =
+        let a = { total = 0 }
+        BaseCe a {
+            boost 3
+            yield 1
+        }
+
+// MUST FAIL: `open SecretExt` inside `InnerScoped` MUST NOT leak to top-level code after `InnerScoped`!
+let leakedOutside () : int =
+    let a = { total = 0 }
+    BaseCe a {
+        boost 3
+        yield 1
+    }

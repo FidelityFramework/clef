@@ -1,0 +1,9 @@
+module FileA
+
+module LocalMod =
+    let helperFn (x: int) : int = x + 1
+
+open LocalMod
+
+let useLocal (x: int) : int =
+    helperFn x

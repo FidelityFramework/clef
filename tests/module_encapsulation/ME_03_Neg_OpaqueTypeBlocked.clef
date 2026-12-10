@@ -1,0 +1,15 @@
+module ME_03_Neg_OpaqueTypeBlocked
+
+module HandleMod : signature
+    type Handle
+    val mk : int -> Handle
+end =
+    type Handle = { rawId: int }
+    let mk (x: int) : Handle = { rawId = x }
+
+open HandleMod
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let h = mk 7
+    h.rawId

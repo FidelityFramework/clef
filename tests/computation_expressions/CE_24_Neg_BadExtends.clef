@@ -1,0 +1,8 @@
+module CE_24_Neg_BadExtends
+
+[<CeBuilder; CeExtends(DoesNotExist)>]
+module BadDerived =
+    let Return (x: int) : int = x
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

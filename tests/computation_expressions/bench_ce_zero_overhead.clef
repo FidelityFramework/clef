@@ -1,0 +1,106 @@
+module BenchCeZeroOverhead
+
+// Zero-overhead changeover benchmark:
+// 1. Hand-written nested `match` vs User-Defined `ResultCe` (with `Source` lift)
+// 2. Imperative accumulator vs `[<CeFlatYield>]` `AccCe` DSL
+
+[<CeBuilder>]
+module ResultCe =
+    [<CeOp("Source")>]
+    let sourceOpt (o: Option<int>) : Result<int, int> =
+        match o with
+        | Some v -> Ok v
+        | None -> Error (-1)
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+let stepManual (x: int) : Result<int, int> =
+    let m1 = if x >= 0 then Ok (x + 1) else Error (-1)
+    match m1 with
+    | Ok a ->
+        let m2 = if a % 2 = 0 then Some (a * 3) else Some (a * 2)
+        match m2 with
+        | Some b -> Ok (a + b)
+        | None -> Error (-1)
+    | Error e -> Error e
+
+let stepCe (x: int) : Result<int, int> =
+    ResultCe {
+        let! a = if x >= 0 then Ok (x + 1) else Error (-1)
+        let! b = if a % 2 = 0 then Some (a * 3) else Some (a * 2)
+        return a + b
+    }
+
+type Acc = { mutable sum: int }
+
+[<CeBuilder; CeFlatYield>]
+module AccCe =
+    let Init (a: Acc) : Acc = a
+    let YieldInto (a: Acc) (v: int) : unit = a.sum <- a.sum + v
+    [<CustomOperation("scale")>]
+    let Scale (a: Acc) (k: int) : unit = a.sum <- a.sum * k
+    let Run (a: Acc) : int = a.sum
+
+let flatManual (n: int) : int =
+    let a = { sum = 0 }
+    a.sum <- a.sum + 10
+    a.sum <- a.sum * 2
+    for i = 0 to n - 1 do
+        if i % 2 = 0 then a.sum <- a.sum + i
+    a.sum
+
+let flatCe (n: int) : int =
+    let a = { sum = 0 }
+    AccCe a {
+        yield 10
+        scale 2
+        for i in 0 .. n - 1 do
+            if i % 2 = 0 then yield i
+    }
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let mode = if argv.Length >= 1 then argv.[0] else "all"
+    let iters = 2000000
+    let mutable total = 0
+    if mode = "manual_res" then
+        let mutable i = 0
+        while i < iters do
+            match stepManual (i &&& 255) with
+            | Ok v -> total <- total + v
+            | Error _ -> ()
+            i <- i + 1
+    elif mode = "ce_res" then
+        let mutable i = 0
+        while i < iters do
+            match stepCe (i &&& 255) with
+            | Ok v -> total <- total + v
+            | Error _ -> ()
+            i <- i + 1
+    elif mode = "manual_flat" then
+        let mutable i = 0
+        while i < 500000 do
+            total <- total + flatManual 64
+            i <- i + 1
+    elif mode = "ce_flat" then
+        let mutable i = 0
+        while i < 500000 do
+            total <- total + flatCe 64
+            i <- i + 1
+    else
+        let r1 =
+            match stepManual 10 with
+            | Ok v -> v
+            | Error _ -> -1
+        let r2 =
+            match stepCe 10 with
+            | Ok v -> v
+            | Error _ -> -1
+        let f1 = flatManual 64
+        let f2 = flatCe 64
+        total <- if r1 = r2 && f1 = f2 then r1 + f1 else -1
+    Console.writeln (Format.int total)
+    0

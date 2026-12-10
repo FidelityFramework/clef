@@ -1,0 +1,693 @@
+module Clef.Arena.Utf8Lexer
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Clef.Arena.SyntaxKinds
+
+// =========================================================================
+// 4. Phase 1: UTF-8 Lexer
+// =========================================================================
+
+let isIdentStart (c: int) : bool =
+    (c >= int 'A' && c <= int 'Z') || (c >= int 'a' && c <= int 'z') || c = int '_'
+
+let isIdentCont (c: int) : bool =
+    isIdentStart c || (c >= int '0' && c <= int '9')
+
+let isDigit (c: int) : bool =
+    c >= int '0' && c <= int '9'
+
+let isHexDigit (c: int) : bool =
+    (c >= int '0' && c <= int '9') || (c >= int 'A' && c <= int 'F') || (c >= int 'a' && c <= int 'f')
+
+let classifyKeyword (src: int array) (s: int) (l: int) : int =
+    match l with
+    | 2 ->
+        match char src.[s] with
+        | 'i' ->
+            match char src.[s + 1] with
+            | 'f' -> (int TokenKind.If)
+            | 'n' -> (int TokenKind.In)
+            | _ -> (int TokenKind.Ident)
+        | 'd' -> if src.[s + 1] = int 'o' then (int TokenKind.Do) else (int TokenKind.Ident)
+        | 'o' -> if src.[s + 1] = int 'f' then (int TokenKind.Of) else (int TokenKind.Ident)
+        | 't' -> if src.[s + 1] = int 'o' then (int TokenKind.To) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
+    | 3 ->
+        match char src.[s] with
+        | 'l' -> if src.[s + 1] = int 'e' && src.[s + 2] = int 't' then (int TokenKind.Let) else (int TokenKind.Ident)
+        | 'r' -> if src.[s + 1] = int 'e' && src.[s + 2] = int 'c' then (int TokenKind.Rec) else (int TokenKind.Ident)
+        | 'n' -> if src.[s + 1] = int 'o' && src.[s + 2] = int 't' then (int TokenKind.Not) else (int TokenKind.Ident)
+        | 'f' ->
+            if src.[s + 1] = int 'u' && src.[s + 2] = int 'n' then (int TokenKind.Fun)
+            elif src.[s + 1] = int 'o' && src.[s + 2] = int 'r' then (int TokenKind.For)
+            else (int TokenKind.Ident)
+        | 'v' -> if src.[s + 1] = int 'a' && src.[s + 2] = int 'l' then (int TokenKind.Val) else (int TokenKind.Ident)
+        | 'e' -> if src.[s + 1] = int 'n' && src.[s + 2] = int 'd' then (int TokenKind.End) else (int TokenKind.Ident)
+        | 'u' -> if src.[s + 1] = int 's' && src.[s + 2] = int 'e' then (int TokenKind.Use) else (int TokenKind.Ident)
+        | 't' -> if src.[s + 1] = int 'r' && src.[s + 2] = int 'y' then (int TokenKind.Try) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
+    | 4 ->
+        match char src.[s] with
+        | 't' ->
+            if bytesEqLit src s l "then" then (int TokenKind.Then)
+            elif bytesEqLit src s l "true" then (int TokenKind.True)
+            elif bytesEqLit src s l "type" then (int TokenKind.Type)
+            else (int TokenKind.Ident)
+        | 'e' ->
+            if bytesEqLit src s l "elif" then (int TokenKind.Elif)
+            elif bytesEqLit src s l "else" then (int TokenKind.Else)
+            else (int TokenKind.Ident)
+        | 'o' -> if bytesEqLit src s l "open" then (int TokenKind.Open) else (int TokenKind.Ident)
+        | 'w' ->
+            if bytesEqLit src s l "with" then (int TokenKind.With)
+            elif bytesEqLit src s l "when" then (int TokenKind.When)
+            else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
+    | 5 ->
+        match char src.[s] with
+        | 'w' -> if bytesEqLit src s l "while" then (int TokenKind.While) else (int TokenKind.Ident)
+        | 'f' -> if bytesEqLit src s l "false" then (int TokenKind.False) else (int TokenKind.Ident)
+        | 'm' -> if bytesEqLit src s l "match" then (int TokenKind.Match) else (int TokenKind.Ident)
+        | 'b' -> if bytesEqLit src s l "begin" then (int TokenKind.Begin) else (int TokenKind.Ident)
+        | 'e' -> if bytesEqLit src s l "eager" then (int TokenKind.Eager) else (int TokenKind.Ident)
+        | 'p' -> if bytesEqLit src s l "prove" then (int TokenKind.Prove) else (int TokenKind.Ident)
+        | 'c' -> if bytesEqLit src s l "check" then (int TokenKind.Check) else (int TokenKind.Ident)
+        | 'y' -> if bytesEqLit src s l "yield" then (int TokenKind.Yield) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
+    | 6 ->
+        match char src.[s] with
+        | 'm' -> if bytesEqLit src s l "module" then (int TokenKind.Module) else (int TokenKind.Ident)
+        | 'e' -> if bytesEqLit src s l "ensure" then (int TokenKind.Ensure) else (int TokenKind.Ident)
+        | 'd' -> if bytesEqLit src s l "downto" then (int TokenKind.Downto) else (int TokenKind.Ident)
+        | 'r' -> if bytesEqLit src s l "return" then (int TokenKind.Return) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
+    | 7 ->
+        match char src.[s] with
+        | 'm' -> if bytesEqLit src s l "mutable" then (int TokenKind.Mutable) else (int TokenKind.Ident)
+        | 'r' -> if bytesEqLit src s l "require" then (int TokenKind.Require) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
+    | 9 ->
+        match char src.[s] with
+        | 'i' -> if bytesEqLit src s l "invariant" then (int TokenKind.Invariant) else (int TokenKind.Ident)
+        | 'd' -> if bytesEqLit src s l "decreases" then (int TokenKind.Decreases) else (int TokenKind.Ident)
+        | _ -> (int TokenKind.Ident)
+    | _ -> (int TokenKind.Ident)
+
+let singleCharTokKind (c: int) : int =
+    match c with
+    | 40 -> (int TokenKind.Lparen)
+    | 41 -> (int TokenKind.Rparen)
+    | 91 -> (int TokenKind.Lbrack)
+    | 93 -> (int TokenKind.Rbrack)
+    | 58 -> (int TokenKind.Colon)
+    | 59 -> (int TokenKind.Semi)
+    | 44 -> (int TokenKind.Comma)
+    | 46 -> (int TokenKind.Dot)
+    | 61 -> (int TokenKind.Eq)
+    | 60 -> (int TokenKind.Lt)
+    | 62 -> (int TokenKind.Gt)
+    | 43 -> (int TokenKind.Plus)
+    | 45 -> (int TokenKind.Minus)
+    | 94 -> (int TokenKind.Caret)
+    | 42 -> (int TokenKind.Star)
+    | 47 -> (int TokenKind.Slash)
+    | 37 -> (int TokenKind.Mod)
+    | 38 -> (int TokenKind.Amp)
+    | 123 -> (int TokenKind.Lbrace)
+    | 125 -> (int TokenKind.Rbrace)
+    | 124 -> (int TokenKind.Bar)
+    | _ -> -1
+
+let pushTok (tok: TokenSoA) (st: int array) (kind: int) (s: int) (l: int) (col: int) (lineStart: int) : unit =
+    let idx = st.[(stSlotIdx StateSlot.TokCnt)]
+    if idx >= 0 && idx < tok.Kind.Length then
+        st.[(stSlotIdx StateSlot.TokCnt)] <- idx + 1
+        tok.Kind.[idx] <- toTokenKind kind
+        tok.Start.[idx] <- sourceOffset s
+        tok.Len.[idx] <- sourceOffset l
+        tok.Meta.[idx] <- { LineStart = lineStart <> 0; Col = col &&& TOK_COL_MASK }
+
+let emitLexErr (tok: TokenSoA) (off: int) (len: int) (codeId: int) (st: int array) : unit =
+    let safeOff = if off >= 0 then off else 0
+    let safeLen = if len > 0 then len else 1
+    recordParseErr safeOff safeLen codeId st
+    pushTok tok st (int TokenKind.LexErr) safeOff safeLen codeId 0
+
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
+type InterpStackSoA =
+    { Kind: View<SmallCount>
+      Brace: View<SmallCount>
+      StartOff: View<SourceOffset> }
+    invariant (Brace.Length = Kind.Length && StartOff.Length = Kind.Length && View.disjoint Kind Brace && View.disjoint Kind StartOff && View.disjoint Brace StartOff)
+
+let interpStackSoaCreate () : InterpStackSoA =
+    let a = Arena.create 48
+    let c0 : View<SmallCount> = Arena.alloc a 16
+    let c1 : View<SmallCount> = Arena.alloc a 16
+    let c2 : View<SourceOffset> = Arena.alloc a 16
+    { Kind = c0; Brace = c1; StartOff = c2 }
+
+let lexHexVal (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 65 && c <= 70 then c - 55
+    elif c >= 97 && c <= 102 then c - 87
+    else -1
+
+/// Validate string escape sequence at `src.[escPos]` (`\`).
+/// Returns the number of source bytes consumed (`>= 2`, always `escPos + ret <= n`).
+let validateStrEscape (src: int array) (n: int) (escPos: int) (tok: TokenSoA) (st: int array) : int =
+    require (escPos >= 0 && escPos + 1 < n && n <= src.Length)
+    ensure (fun r -> r >= 2 && escPos + r <= n)
+    let e = src.[escPos + 1]
+    if e = 117 then // \uXXXX
+        if escPos + 5 < n then
+            let d0 = lexHexVal src.[escPos + 2]
+            let d1 = lexHexVal src.[escPos + 3]
+            let d2 = lexHexVal src.[escPos + 4]
+            let d3 = lexHexVal src.[escPos + 5]
+            if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 then
+                let cp = (d0 <<< 12) ||| (d1 <<< 8) ||| (d2 <<< 4) ||| d3
+                if cp >= 0xD800 && cp <= 0xDFFF then
+                    emitLexErr tok escPos 6 (int DiagKind.LexInvalidEscape) st
+                6
+            else
+                emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+                2
+        else
+            emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+            2
+    elif e = 85 then // \UXXXXXXXX
+        if escPos + 9 < n then
+            let d0 = lexHexVal src.[escPos + 2]
+            let d1 = lexHexVal src.[escPos + 3]
+            let d2 = lexHexVal src.[escPos + 4]
+            let d3 = lexHexVal src.[escPos + 5]
+            let d4 = lexHexVal src.[escPos + 6]
+            let d5 = lexHexVal src.[escPos + 7]
+            let d6 = lexHexVal src.[escPos + 8]
+            let d7 = lexHexVal src.[escPos + 9]
+            if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 && d4 >= 0 && d5 >= 0 && d6 >= 0 && d7 >= 0 then
+                let hi = (d0 <<< 12) ||| (d1 <<< 8) ||| (d2 <<< 4) ||| d3
+                let lo = (d4 <<< 12) ||| (d5 <<< 8) ||| (d6 <<< 4) ||| d7
+                let cp = (hi <<< 16) ||| lo
+                if hi > 0x10 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) then
+                    emitLexErr tok escPos 10 (int DiagKind.LexInvalidEscape) st
+                10
+            else
+                emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+                2
+        else
+            emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+            2
+    elif e = 120 then // \xXX
+        if escPos + 3 < n && isHexDigit src.[escPos + 2] && isHexDigit src.[escPos + 3] then
+            4
+        else
+            emitLexErr tok escPos 2 (int DiagKind.LexInvalidEscape) st
+            2
+    elif isDigit e && escPos + 3 < n && isDigit src.[escPos + 2] && isDigit src.[escPos + 3] then
+        let v = (e - 48) * 100 + (src.[escPos + 2] - 48) * 10 + (src.[escPos + 3] - 48)
+        if v > 255 then
+            emitLexErr tok escPos 4 (int DiagKind.LexInvalidEscape) st
+        4
+    else
+        2
+
+let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st: int array) : unit =
+    require (startOff >= 0 && endOff >= startOff && endOff <= src.Length)
+    let n = endOff
+    let mutable i = startOff
+    let mutable col = 0
+    let mutable atLineStart = 1
+    let interp = interpStackSoaCreate ()
+    let mutable interpTop = 0
+    while i < n do
+        let c = src.[i]
+        if c = 32 then
+            i <- i + 1
+            col <- col + 1
+        elif c = 9 then
+            i <- i + 1
+            col <- col + 4
+        elif c = 13 then
+            i <- i + 1
+        elif c = 10 then
+            while interpTop > 0 && interpTop <= 16 && interp.Kind.[interpTop - 1].N = 1 do
+                interpTop <- interpTop - 1
+                let errOff = interp.StartOff.[interpTop].Pos
+                emitLexErr tok errOff 1 (int DiagKind.LexUntermStr) st
+                pushTok tok st (int TokenKind.InterpEnd) i 0 col 0
+            i <- i + 1
+            col <- 0
+            atLineStart <- 1
+        elif c = 47 && i + 1 < n && src.[i + 1] = 47 then
+            // Unified `//` comment family (`source-documentation.md §2.1`):
+            // longest-match dispatch: `///{` | `//{` (unified cross-nestable block, no string tokenization) vs `////` | `///` | `//` (line)
+            let isDocBlk = i + 3 < n && src.[i + 2] = 47 && src.[i + 3] = 123
+            let isBlk = not isDocBlk && i + 2 < n && src.[i + 2] = 123
+            if isDocBlk then
+                let blkStart = i
+                i <- i + 4
+                col <- col + 4
+                let mutable depth = 1
+                while i < n && depth > 0 do
+                    invariant (0 <= depth && depth <= 1000000000)
+                    decreases (n - i)
+                    if src.[i] = 47 && i + 3 < n && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 123 then
+                        if depth < 1000000000 then depth <- depth + 1
+                        i <- i + 4
+                        col <- col + 4
+                    elif src.[i] = 125 && i + 3 < n && src.[i + 1] = 47 && src.[i + 2] = 47 && src.[i + 3] = 47 then
+                        depth <- depth - 1
+                        i <- i + 4
+                        col <- col + 4
+                    elif src.[i] = 10 then
+                        i <- i + 1
+                        col <- 0
+                        atLineStart <- 1
+                    else
+                        i <- i + 1
+                        col <- col + 1
+                if depth > 0 then
+                    emitLexErr tok blkStart 4 (int DiagKind.LexUntermComment) st
+            elif isBlk then
+                let blkStart = i
+                i <- i + 3
+                col <- col + 3
+                let mutable depth = 1
+                while i < n && depth > 0 do
+                    invariant (0 <= depth && depth <= 1000000000)
+                    decreases (n - i)
+                    if src.[i] = 47 && i + 2 < n && src.[i + 1] = 47 && src.[i + 2] = 123 then
+                        if depth < 1000000000 then depth <- depth + 1
+                        i <- i + 3
+                        col <- col + 3
+                    elif src.[i] = 125 && i + 2 < n && src.[i + 1] = 47 && src.[i + 2] = 47 then
+                        depth <- depth - 1
+                        i <- i + 3
+                        col <- col + 3
+                    elif src.[i] = 10 then
+                        i <- i + 1
+                        col <- 0
+                        atLineStart <- 1
+                    else
+                        i <- i + 1
+                        col <- col + 1
+                if depth > 0 then
+                    emitLexErr tok blkStart 3 (int DiagKind.LexUntermComment) st
+            else
+                i <- i + 2
+                while i < n && src.[i] <> 10 do
+                    i <- i + 1
+        elif isIdentStart c then
+            let s = i
+            let scol = col
+            while i < n && isIdentCont src.[i] do
+                i <- i + 1
+                col <- col + 1
+            let l = i - s
+            let mutable k = classifyKeyword src s l
+            if i < n && src.[i] = 33 then
+                let bk =
+                    match toTokenKind (k) with
+                    | TokenKind.Let -> (int TokenKind.LetBang)
+                    | TokenKind.Do -> (int TokenKind.DoBang)
+                    | TokenKind.Use -> (int TokenKind.UseBang)
+                    | TokenKind.Match -> (int TokenKind.MatchBang)
+                    | TokenKind.Return -> (int TokenKind.ReturnBang)
+                    | TokenKind.Yield -> (int TokenKind.YieldBang)
+                    | _ ->
+                        if l = 3 && bytesEqLit src s l "and" then (int TokenKind.AndBang)
+                        else -1
+                if bk >= 0 then
+                    i <- i + 1
+                    col <- col + 1
+                    k <- bk
+            pushTok tok st k s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif isDigit c then
+            let s = i
+            let scol = col
+            let mutable isFloatLit = false
+            if c = 48 && i + 1 < n && (src.[i + 1] = 120 || src.[i + 1] = 88) then
+                i <- i + 2
+                col <- col + 2
+                while i < n && (isHexDigit src.[i] || src.[i] = 95) do
+                    i <- i + 1
+                    col <- col + 1
+            else
+                while i < n && (isDigit src.[i] || src.[i] = 95) do
+                    i <- i + 1
+                    col <- col + 1
+                if i + 1 < n && src.[i] = 46 && isDigit src.[i + 1] then
+                    isFloatLit <- true
+                    i <- i + 1
+                    col <- col + 1
+                    while i < n && (isDigit src.[i] || src.[i] = 95) do
+                        i <- i + 1
+                        col <- col + 1
+                if i < n && (src.[i] = 101 || src.[i] = 69) then
+                    let expHasSign = i + 1 < n && (src.[i + 1] = 43 || src.[i + 1] = 45)
+                    let digPos = if expHasSign then i + 2 else i + 1
+                    if digPos < n && isDigit src.[digPos] then
+                        isFloatLit <- true
+                        col <- col + (digPos - i)
+                        i <- digPos
+                        while i < n && (isDigit src.[i] || src.[i] = 95) do
+                            i <- i + 1
+                            col <- col + 1
+            pushTok tok st (if isFloatLit then (int TokenKind.Float) else (int TokenKind.Int)) s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif c = 36 && i + 1 < n && src.[i + 1] = 34 then
+            // Interpolated string `$"..."` or triple-quoted `$"""..."""` (`lexical-analysis.md`)
+            let s = i
+            let scol = col
+            let isTriple = i + 3 < n && src.[i + 2] = 34 && src.[i + 3] = 34
+            let mode = if isTriple then 3 else 1
+            if isTriple then
+                i <- i + 4
+                col <- col + 4
+            else
+                i <- i + 2
+                col <- col + 2
+            let mutable doneChunk = false
+            let mutable hitHole = false
+            let mutable closedStr = false
+            while i < n && not doneChunk do
+                let ch = src.[i]
+                if ch = 123 then
+                    if i + 1 < n && src.[i + 1] = 123 then
+                        i <- i + 2
+                        col <- col + 2
+                    else
+                        i <- i + 1
+                        col <- col + 1
+                        hitHole <- true
+                        doneChunk <- true
+                elif ch = 125 && i + 1 < n && src.[i + 1] = 125 then
+                    i <- i + 2
+                    col <- col + 2
+                elif isTriple && ch = 34 && i + 2 < n && src.[i + 1] = 34 && src.[i + 2] = 34 then
+                    i <- i + 3
+                    col <- col + 3
+                    closedStr <- true
+                    doneChunk <- true
+                elif not isTriple && ch = 92 && i >= 0 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
+                    let adv = validateStrEscape src n i tok st
+                    i <- i + adv
+                    col <- col + adv
+                elif not isTriple && ch = 34 then
+                    i <- i + 1
+                    col <- col + 1
+                    closedStr <- true
+                    doneChunk <- true
+                elif not isTriple && (ch = 10 || ch = 13) then
+                    doneChunk <- true
+                elif ch = 10 then
+                    i <- i + 1
+                    col <- 0
+                else
+                    i <- i + 1
+                    col <- col + 1
+            if hitHole then
+                pushTok tok st (int TokenKind.InterpStart) s (i - s) scol atLineStart
+                if interpTop >= 0 && interpTop < 16 then
+                    interp.Kind.[interpTop] <- smallCount mode
+                    interp.Brace.[interpTop] <- { N = 0 }
+                    interp.StartOff.[interpTop] <- sourceOffset s
+                    interpTop <- interpTop + 1
+            else
+                if not closedStr then
+                    emitLexErr tok s (i - s) (int DiagKind.LexUntermStr) st
+                pushTok tok st (int TokenKind.InterpFull) s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1].N = 0 then
+            // Closing `}` of an interpolated string hole: resume literal chunk (`TK_INTERP_MID` or `TK_INTERP_END`)
+            interpTop <- interpTop - 1
+            let mode = interp.Kind.[interpTop].N
+            let isTriple = mode = 3
+            let s = i
+            let scol = col
+            i <- i + 1
+            col <- col + 1
+            let mutable doneChunk = false
+            let mutable hitHole = false
+            let mutable closedStr = false
+            while i < n && not doneChunk do
+                let ch = src.[i]
+                if ch = 123 then
+                    if i + 1 < n && src.[i + 1] = 123 then
+                        i <- i + 2
+                        col <- col + 2
+                    else
+                        i <- i + 1
+                        col <- col + 1
+                        hitHole <- true
+                        doneChunk <- true
+                elif ch = 125 && i + 1 < n && src.[i + 1] = 125 then
+                    i <- i + 2
+                    col <- col + 2
+                elif isTriple && ch = 34 && i + 2 < n && src.[i + 1] = 34 && src.[i + 2] = 34 then
+                    i <- i + 3
+                    col <- col + 3
+                    closedStr <- true
+                    doneChunk <- true
+                elif not isTriple && ch = 92 && i >= 0 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
+                    let adv = validateStrEscape src n i tok st
+                    i <- i + adv
+                    col <- col + adv
+                elif not isTriple && ch = 34 then
+                    i <- i + 1
+                    col <- col + 1
+                    closedStr <- true
+                    doneChunk <- true
+                elif not isTriple && (ch = 10 || ch = 13) then
+                    doneChunk <- true
+                elif ch = 10 then
+                    i <- i + 1
+                    col <- 0
+                else
+                    i <- i + 1
+                    col <- col + 1
+            if hitHole then
+                pushTok tok st (int TokenKind.InterpMid) s (i - s) scol atLineStart
+                if interpTop >= 0 && interpTop < 16 then
+                    interp.Kind.[interpTop] <- smallCount mode
+                    interp.Brace.[interpTop] <- { N = 0 }
+                    interp.StartOff.[interpTop] <- sourceOffset s
+                    interpTop <- interpTop + 1
+            else
+                if not closedStr then
+                    emitLexErr tok s (i - s) (int DiagKind.LexUntermStr) st
+                pushTok tok st (int TokenKind.InterpEnd) s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif c = 34 then
+            let s = i
+            let scol = col
+            if i + 2 < n && src.[i + 1] = 34 && src.[i + 2] = 34 then
+                i <- i + 3
+                col <- col + 3
+                let mutable closedT = false
+                while i < n && not closedT do
+                    if src.[i] = 34 && i + 2 < n && src.[i + 1] = 34 && src.[i + 2] = 34 then
+                        i <- i + 3
+                        col <- col + 3
+                        closedT <- true
+                    elif src.[i] = 10 then
+                        i <- i + 1
+                        col <- 0
+                    else
+                        i <- i + 1
+                        col <- col + 1
+                if not closedT then
+                    emitLexErr tok s 3 (int DiagKind.LexUntermStr) st
+                pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
+            else
+                i <- i + 1
+                col <- col + 1
+                while i < n && src.[i] <> 34 && src.[i] <> 10 && src.[i] <> 13 do
+                    if src.[i] = 92 && i >= 0 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
+                        let adv = validateStrEscape src n i tok st
+                        i <- i + adv
+                        col <- col + adv
+                    else
+                        i <- i + 1
+                        col <- col + 1
+                if i < n && src.[i] = 34 then
+                    i <- i + 1
+                    col <- col + 1
+                    pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
+                elif interpTop > 0 && interpTop <= 16 && interp.Kind.[interpTop - 1].N = 1 then
+                    interpTop <- interpTop - 1
+                    emitLexErr tok s (if i > s then i - s else 1) (int DiagKind.LexUntermStr) st
+                    pushTok tok st (int TokenKind.InterpEnd) s 1 scol atLineStart
+                else
+                    emitLexErr tok s (if i > s then i - s else 1) (int DiagKind.LexUntermStr) st
+                    pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
+            atLineStart <- 0
+        elif c = 39 then
+            let s = i
+            let scol = col
+            let isUnicodeChar =
+                i + 7 < n && src.[i + 1] = 92 && src.[i + 2] = 117 &&
+                isHexDigit src.[i + 3] && isHexDigit src.[i + 4] && isHexDigit src.[i + 5] && isHexDigit src.[i + 6] &&
+                src.[i + 7] = 39
+            let isDecChar =
+                i + 5 < n && src.[i + 1] = 92 &&
+                isDigit src.[i + 2] && isDigit src.[i + 3] && isDigit src.[i + 4] &&
+                src.[i + 5] = 39
+            let isEscChar =
+                i + 3 < n && src.[i + 1] = 92 && src.[i + 3] = 39
+            let isSimpleChar =
+                i + 2 < n && src.[i + 2] = 39
+            let isCharLit = isUnicodeChar || isDecChar || isEscChar || isSimpleChar
+            if not isCharLit && i + 1 < n && isIdentStart src.[i + 1] then
+                i <- i + 1
+                col <- col + 1
+                while i < n && isIdentCont src.[i] do
+                    i <- i + 1
+                    col <- col + 1
+                pushTok tok st (int TokenKind.Typar) s (i - s) scol atLineStart
+                atLineStart <- 0
+            else
+                if isUnicodeChar then
+                    i <- i + 8
+                    col <- col + 8
+                elif isDecChar then
+                    i <- i + 6
+                    col <- col + 6
+                elif isEscChar then
+                    i <- i + 4
+                    col <- col + 4
+                elif isSimpleChar then
+                    i <- i + 3
+                    col <- col + 3
+                else
+                    i <- i + 1
+                    col <- col + 1
+                    if i < n && src.[i] = 92 && i + 1 < n then
+                        i <- i + 2
+                        col <- col + 2
+                    elif i < n then
+                        i <- i + 1
+                        col <- col + 1
+                    if i < n && src.[i] = 39 then
+                        i <- i + 1
+                        col <- col + 1
+                pushTok tok st (int TokenKind.Char) s (i - s) scol atLineStart
+                atLineStart <- 0
+        else
+            let s = i
+            let scol = col
+            let c1 = if i + 1 < n then src.[i + 1] else 0
+            let c2 = if i + 2 < n then src.[i + 2] else 0
+            if c = 58 && c1 = 63 then
+                let opLen = if c2 = 62 then 3 else 2
+                emitLexErr tok s opLen (int DiagKind.CsLegacyTypeTest) st
+                i <- i + opLen
+                col <- col + opLen
+            elif c = 38 && c1 = 38 && c2 = 38 then
+                pushTok tok st (int TokenKind.Band) s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 124 && c1 = 124 && c2 = 124 then
+                pushTok tok st (int TokenKind.Bor) s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 94 && c1 = 94 && c2 = 94 then
+                pushTok tok st (int TokenKind.Bxor) s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 60 && c1 = 60 && c2 = 60 then
+                pushTok tok st (int TokenKind.Shl) s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 62 && c1 = 62 && c2 = 62 then
+                pushTok tok st (int TokenKind.Shr) s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 126 && c1 = 126 && c2 = 126 then
+                pushTok tok st (int TokenKind.Bnot) s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 60 && c1 = 45 then
+                pushTok tok st (int TokenKind.Larrow) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 45 && c1 = 62 then
+                pushTok tok st (int TokenKind.Rarrow) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 124 && c1 = 62 then
+                pushTok tok st (int TokenKind.Pipe) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 124 && c1 = 124 then
+                pushTok tok st (int TokenKind.Or) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 38 && c1 = 38 then
+                pushTok tok st (int TokenKind.And) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 60 && c1 = 62 then
+                pushTok tok st (int TokenKind.Neq) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 60 && c1 = 61 then
+                pushTok tok st (int TokenKind.Le) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 62 && c1 = 61 then
+                pushTok tok st (int TokenKind.Ge) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 91 && c1 = 60 then
+                pushTok tok st (int TokenKind.Lattr) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 62 && c1 = 93 then
+                pushTok tok st (int TokenKind.Rattr) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 91 && c1 = 124 then
+                pushTok tok st (int TokenKind.Lbarr) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 124 && c1 = 93 then
+                pushTok tok st (int TokenKind.Rbarr) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 46 && c1 = 46 then
+                pushTok tok st (int TokenKind.Dotdot) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 58 && c1 = 58 then
+                pushTok tok st (int TokenKind.Coloncolon) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            else
+                if c = 123 && interpTop > 0 && interpTop <= 16 then
+                    interp.Brace.[interpTop - 1] <- smallCount (interp.Brace.[interpTop - 1].N + 1)
+                elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1].N > 0 then
+                    interp.Brace.[interpTop - 1] <- smallCount (interp.Brace.[interpTop - 1].N - 1)
+                let scTok = singleCharTokKind c
+                if scTok >= 0 then
+                    pushTok tok st scTok s 1 scol atLineStart
+                else
+                    emitLexErr tok i 1 (int DiagKind.SyntaxChar) st
+                i <- i + 1
+                col <- col + 1
+            atLineStart <- 0
+    while interpTop > 0 && interpTop <= 16 do
+        interpTop <- interpTop - 1
+        let errOff = interp.StartOff.[interpTop].Pos
+        emitLexErr tok errOff 1 (int DiagKind.LexUntermStr) st
+        pushTok tok st (int TokenKind.InterpEnd) n 0 col 0
+
+let lexAll (src: int array) (tok: TokenSoA) (st: int array) : unit =
+    let n = st.[(stSlotIdx StateSlot.SrcLen)]
+    if n > 0 && n <= src.Length then
+        lexRange src 0 n tok st
+    pushTok tok st (int TokenKind.Eof) n 0 0 1

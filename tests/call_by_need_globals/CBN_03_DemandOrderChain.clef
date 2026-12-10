@@ -1,0 +1,18 @@
+module CBN_03_DemandOrderChain
+
+let firstVal : int =
+    Console.writeln "INIT_FIRST"
+    10
+
+let secondVal : int =
+    Console.writeln "INIT_SECOND"
+    firstVal + 5
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln "START"
+    let a = secondVal
+    let b = firstVal
+    let c = secondVal
+    Console.writeln "END"
+    if a = 15 && b = 10 && c = 15 then 0 else 1

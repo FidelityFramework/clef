@@ -1,0 +1,70 @@
+module CE_21_ControlFlowInMonadicCE
+
+[<CeBuilder>]
+module ResultCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+    let ReturnFrom (m: Result<int, int>) : Result<int, int> = m
+    let Zero () : Result<int, int> = Ok 0
+    let Combine (a: Result<int, int>) (b: unit -> Result<int, int>) : Result<int, int> =
+        match a with
+        | Ok _ -> b ()
+        | Error e -> Error e
+    let Delay (f: unit -> Result<int, int>) : unit -> Result<int, int> = f
+    let Run (f: unit -> Result<int, int>) : Result<int, int> = f ()
+
+let checkPos (x: int) : Result<int, int> =
+    if x > 0 then Ok (x * 2) else Error (-1)
+
+let testIfElse (x: int) : Result<int, int> =
+    ResultCe {
+        let! a = Ok x
+        if a > 0 then
+            let! b = checkPos a
+            return a + b
+        elif a = 0 then
+            return 100
+        else
+            return (-5)
+    }
+
+let testOneArmIf (x: int) : Result<int, int> =
+    ResultCe {
+        if x < 0 then
+            do! Error (-9)
+        return x + 10
+    }
+
+let testMatchCe (k: int) : Result<int, int> =
+    ResultCe {
+        match k with
+        | 1 ->
+            let! v = checkPos 7
+            return v + 1
+        | 2 ->
+            let! v = checkPos (-1)
+            return v
+        | _ ->
+            return 42
+    }
+
+let unwrap (r: Result<int, int>) : int =
+    match r with
+    | Ok v -> v
+    | Error e -> e
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let a = unwrap (testIfElse 5)      // 5 + 10 = 15
+    let b = unwrap (testIfElse 0)      // 100
+    let c = unwrap (testIfElse (-3))   // -5
+    let d = unwrap (testOneArmIf 5)    // 15
+    let e = unwrap (testOneArmIf (-2)) // -9
+    let f = unwrap (testMatchCe 1)     // 15
+    let g = unwrap (testMatchCe 2)     // -1
+    let h = unwrap (testMatchCe 9)     // 42
+    Console.writeln ("CF=" + Format.int a + "," + Format.int b + "," + Format.int c + "," + Format.int d + "," + Format.int e + "," + Format.int f + "," + Format.int g + "," + Format.int h)
+    0

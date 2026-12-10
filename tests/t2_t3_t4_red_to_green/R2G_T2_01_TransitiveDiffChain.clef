@@ -1,0 +1,6 @@
+prove transitiveDiffChain (a: int) (b: int) (c: int) (d: int) =
+    require (a <= b && b <= c && c <= d)
+    ensure (a <= d)
+    ()
+
+let main () : int = 0

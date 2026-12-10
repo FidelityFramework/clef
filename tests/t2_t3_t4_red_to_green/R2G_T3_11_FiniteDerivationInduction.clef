@@ -1,0 +1,43 @@
+type Expr =
+    | Lit of int
+    | Add of Expr * Expr
+
+type EvalDeriv =
+    | DLit of int
+    | DAdd of EvalDeriv * EvalDeriv * int * int
+
+let rec validDeriv (d: EvalDeriv) (e: Expr) (v: int) : bool =
+    decreases d
+    match d with
+    | DLit n ->
+        match e with
+        | Lit m -> n = m && v = n
+        | Add (_, _) -> false
+    | DAdd (d1, d2, v1, v2) ->
+        match e with
+        | Lit _ -> false
+        | Add (e1, e2) ->
+            validDeriv d1 e1 v1 && validDeriv d2 e2 v2 && v = v1 + v2
+
+prove rec evalDeterministic (d1: EvalDeriv) (d2: EvalDeriv) (e: Expr) (v1: int) (v2: int) =
+    decreases d1
+    require (validDeriv d1 e v1)
+    require (validDeriv d2 e v2)
+    ensure (v1 = v2)
+    match d1 with
+    | DLit n1 ->
+        match d2 with
+        | DLit n2 -> ()
+        | DAdd (_, _, _, _) -> ()
+    | DAdd (a1, b1, x1, y1) ->
+        match d2 with
+        | DLit _ -> ()
+        | DAdd (a2, b2, x2, y2) ->
+            match e with
+            | Lit _ -> ()
+            | Add (e1, e2) ->
+                prove (evalDeterministic a1 a2 e1 x1 x2)
+                prove (evalDeterministic b1 b2 e2 y1 y2)
+                ()
+
+let main () : int = 0

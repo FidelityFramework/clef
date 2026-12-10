@@ -1,0 +1,25 @@
+type IntList =
+    | Nil
+    | Cons of int * IntList
+
+let rec append (xs: IntList) (ys: IntList) : IntList =
+    decreases xs
+    match xs with
+    | Nil -> ys
+    | Cons (h, t) -> Cons (h, append t ys)
+
+prove rec appendAssociativeMono (xs: IntList) (ys: IntList) (zs: IntList) =
+    decreases xs
+    ensure (append xs (append ys zs) = append (append xs ys) zs)
+    match xs with
+    | Nil -> ()
+    | Cons (head, tail) ->
+        prove (appendAssociativeMono tail ys zs)
+        append (Cons (head, tail)) (append ys zs)
+        |> Proof.equals (Cons (head, append tail (append ys zs)))
+        |> Proof.equals (Cons (head, append (append tail ys) zs))
+        |> Proof.equals (append (Cons (head, append tail ys)) zs)
+        |> Proof.equals (append (append (Cons (head, tail)) ys) zs)
+        |> ignore
+
+let main () : int = 0

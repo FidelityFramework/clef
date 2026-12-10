@@ -1,0 +1,85 @@
+module CE_RedTeam
+
+// Adversarial Red-Team Battery for User-Defined Computation Expressions:
+// 1. Nested CEs (`Outer { let! a = Inner { ... }; return ... }`)
+// 2. Hygiene / variable-capture defense (outer `let v = 100` vs `ResultCe.Bind`'s `| Ok v -> f v`!)
+// 3. `return` expression referencing `Return`'s param name `x` (JS TDZ defense!)
+// 4. `use!` + downstream `let!` short-circuit still releases resource deterministically!
+// 5. `if/elif/else` inside `[<CeFlatYield>]`!
+
+[<CeBuilder>]
+module ResultCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+    let Using (h: int) (body: int -> Result<int, int>) : Result<int, int> =
+        let res = body h
+        res
+
+type Trace = { mutable v: int }
+
+[<CeBuilder>]
+module TraceResCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+    let Using (t: Trace) (body: Trace -> Result<int, int>) : Result<int, int> =
+        let out = body t
+        t.v <- t.v + 1000
+        out
+
+let testHygieneAndNested () : Result<int, int> =
+    let v = 100
+    ResultCe {
+        let! a =
+            ResultCe {
+                let! x = Ok 10
+                return x + 5
+            }
+        let! x = Ok 20
+        return x + a + v
+    }
+
+let testUseShortCircuit (tr: Trace) : Result<int, int> =
+    TraceResCe {
+        use h = tr
+        h.v <- h.v + 7
+        let! bad = Error (-1)
+        return bad + 99
+    }
+
+type Bag = { mutable acc: int }
+
+[<CeBuilder; CeFlatYield>]
+module BagCe =
+    let Init (b: Bag) : Bag = b
+    let YieldInto (b: Bag) (v: int) : unit = b.acc <- b.acc + v
+    let Run (b: Bag) : int = b.acc
+
+let testFlatElif (k: int) : int =
+    let b = { acc = 0 }
+    BagCe b {
+        if k = 1 then yield 10
+        elif k = 2 then yield 20
+        else yield 30
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let r1 =
+        match testHygieneAndNested () with
+        | Ok n -> n
+        | Error _ -> -1
+    let tr = { v = 0 }
+    let r2 =
+        match testUseShortCircuit tr with
+        | Ok n -> n
+        | Error e -> e
+    let r3 = testFlatElif 1 + testFlatElif 2 + testFlatElif 9
+    // Expected: r1 = 20 + 15 + 100 = 135; tr.v = 1007; r2 = -1; r3 = 10 + 20 + 30 = 60
+    Console.writeln ("HYG=" + Format.int r1 + ";USE=" + Format.int tr.v + "," + Format.int r2 + ";ELIF=" + Format.int r3)
+    0

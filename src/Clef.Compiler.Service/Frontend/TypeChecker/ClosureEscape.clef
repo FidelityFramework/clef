@@ -1,0 +1,1558 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetAbbrevs
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetTypeMatch
+open Clef.Compiler.Service.Baker.CeElaborator
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+
+// =========================================================================
+// Flat Closure Capture & Escape Analysis (`spec/closure-representation.md`)
+// =========================================================================
+
+let tcStampCapCells (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    let _sCap = sym.Ext.Cap
+    let _sLamMeta = sym.Ext.LamMeta
+    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+        let mo = lamId
+        let cStart = _sLamMeta.CapStart.[mo]
+        let cCnt = _sLamMeta.CapCnt.[mo]
+        let mutable ci = 0
+        while ci < cCnt do
+            let co = cStart + ci
+            let cTy = _sCap.Ty.[co]
+            let cFl = _sCap.Flags.[co]
+            if (cFl &&& 1) <> 0 then
+                st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                let letN = (cFl >>> 1) - 1
+                if letN >= 0 then
+                    let bits = if markEscaping then 3 else 1
+                    ast.Aux.[letN] <- ast.Aux.[letN] ||| bits
+            else
+                noteBoxNeed sym cTy st
+            ci <- ci + 1
+
+let tcDemoteLocalFn (fi: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    let _sFn = sym.Core.Fn
+    let _sFnSig = sym.Core.FnSig
+    let _sLamMeta = sym.Ext.LamMeta
+    if fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
+        let fo = fi
+        let fFlags = _sFn.Flags.[fo]
+        if (fFlags &&& (int FnFlag.Lambda)) <> 0 then
+            let lamId = _sFn.Aux.[fo]
+            if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+                let mo = lamId
+                let prevFl = _sLamMeta.Flags.[mo]
+                let cleared = prevFl &&& (~~~(int LamFlag.Direct))
+                let nextFl = if markEscaping then (cleared ||| (int LamFlag.Escapes)) else cleared
+                _sLamMeta.Flags.[mo] <- nextFl
+                tcStampCapCells lamId ((nextFl &&& (int LamFlag.Escapes)) <> 0) ast sym st
+        // Ensure indirect apply dispatcher is emitted for this function's signature
+        let dn = _sFn.DeclNode.[fo]
+        if dn >= 0 then
+            let fnTy = ast.Ty.[dn].Idx
+            if fnTy >= (int TypeRange.FnBase) && fnTy < (int TypeRange.TvarBase) then
+                _sFnSig.Flags.[fnTy - (int TypeRange.FnBase)] <- 1
+
+let rec tcMarkEscapeExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
+    let _sFnSig = sym.Core.FnSig
+    if nid < 0 || depth > 48 || st.[(stSlotIdx StateSlot.InContract)] <> (int ContractTier.Runtime) then ()
+    else
+        let o = nid
+        let ty = ast.Ty.[o].Idx
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Lambda ->
+            tcDemoteLocalFn ast.F5.[o] true ast sym st
+        | NodeKind.Var ->
+            let fi1 = ast.Aux.[o]
+            if fi1 > 0 then
+                tcDemoteLocalFn (fi1 - 1) true ast sym st
+            elif toVarKind ast.F4.[o].Idx = VarKind.FnRef then
+                // Top-level function value escaping — mark its signature used and flag heap descriptor
+                ast.Aux.[o] <- -2
+                if ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
+                    _sFnSig.Flags.[ty - (int TypeRange.FnBase)] <- 1
+        | NodeKind.Field ->
+            if toFieldKind ast.F4.[o].Idx = FieldKind.ModFnRef then
+                // Module-qualified function value escaping — mark its signature used and flag heap descriptor
+                ast.Aux.[o] <- -2
+                if ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
+                    _sFnSig.Flags.[ty - (int TypeRange.FnBase)] <- 1
+        | NodeKind.Record ->
+            if ast.F1.[o].Idx >= 0 then
+                tcMarkEscapeExpr ast.F1.[o].Idx ast ex sym st (depth + 1)
+            let fStart = ast.F2.[o].Idx
+            let fCnt = ast.F3.[o].Idx
+            let mutable fi = 0
+            while fi < fCnt do
+                tcMarkEscapeExpr ex.[fStart + fi * 2 + 1] ast ex sym st (depth + 1)
+                fi <- fi + 1
+        | NodeKind.Tuple | NodeKind.ArrLit ->
+            let eStart = ast.F1.[o].Idx
+            let eCnt = ast.F2.[o].Idx
+            let mutable ei = 0
+            while ei < eCnt do
+                tcMarkEscapeExpr ex.[eStart + ei] ast ex sym st (depth + 1)
+                ei <- ei + 1
+        | NodeKind.Slice ->
+            tcMarkEscapeExpr ast.F1.[o].Idx ast ex sym st (depth + 1)
+        | NodeKind.ArrComp ->
+            let eStart = ast.F1.[o].Idx
+            let eCnt = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
+            let mutable ei = 0
+            while ei < eCnt do
+                tcMarkEscapeExpr ex.[eStart + ei] ast ex sym st (depth + 1)
+                ei <- ei + 1
+        | NodeKind.Binop ->
+            if ast.F1.[o].Idx = (int TokenKind.Coloncolon) then
+                tcMarkEscapeExpr ast.F2.[o].Idx ast ex sym st (depth + 1)
+                tcMarkEscapeExpr ast.F3.[o].Idx ast ex sym st (depth + 1)
+        | NodeKind.Block ->
+            let cnt = ast.F2.[o].Idx
+            if cnt > 0 then
+                tcMarkEscapeExpr ex.[ast.F1.[o].Idx + cnt - 1] ast ex sym st (depth + 1)
+        | NodeKind.If ->
+            tcMarkEscapeExpr ast.F2.[o].Idx ast ex sym st (depth + 1)
+            tcMarkEscapeExpr ast.F3.[o].Idx ast ex sym st (depth + 1)
+        | NodeKind.Check ->
+            tcMarkEscapeExpr ast.F3.[o].Idx ast ex sym st (depth + 1)
+            tcMarkEscapeExpr ast.F4.[o].Idx ast ex sym st (depth + 1)
+        | NodeKind.Match ->
+            let armStart = ast.F2.[o].Idx
+            let armCnt = ast.F3.[o].Idx
+            let mutable ai = 0
+            while ai < armCnt do
+                let armN = ex.[armStart + ai]
+                tcMarkEscapeExpr ast.F3.[armN].Idx ast ex sym st (depth + 1)
+                ai <- ai + 1
+        | _ -> ()
+
+let tcFindOuterLocByName (src: int array) (sym: SymStore) (outerLocLim: int) (ns: int) (nl: int) : int =
+    let _sLoc = sym.Core.Loc
+    let mutable i = outerLocLim - 1
+    let mutable found = -1
+    while i >= 0 && found < 0 do
+        let lo = i
+        if bytesEq src _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] src ns nl then found <- i
+        i <- i - 1
+    found
+
+let tcAddCapDedup (src: int array) (sym: SymStore) (capStart: int) (capCntRef: int array) (off: int) (len: int) (ty: int) (capFlags: int) : unit =
+    let _sCap = sym.Ext.Cap
+    let curCnt = capCntRef.[0]
+    let mutable dup = false
+    let mutable i = 0
+    while i < curCnt && not dup do
+        let co = capStart + i
+        if bytesEq src _sCap.Off.[co] _sCap.Len.[co] src off len then dup <- true
+        i <- i + 1
+    if not dup && (capStart + curCnt) < SYM_CAP_CAP then
+        let co = capStart + curCnt
+        _sCap.Off.[co] <- off
+        _sCap.Len.[co] <- len
+        _sCap.Ty.[co] <- ty
+        _sCap.Flags.[co] <- capFlags
+        capCntRef.[0] <- curCnt + 1
+
+let tcAddOuterLocCap (li: int) (src: int array) (sym: SymStore) (capStart: int) (capCntRef: int array) : unit =
+    let _sLoc = sym.Core.Loc
+    if li >= 0 then
+        let lo = li
+        // Skip erased `prove let` (bit 29) & `require let` (bit 30) bindings from direct closure packing
+        if not (isErasedLocSlot _sLoc.SlotInfo.[lo]) then
+            let isMut = _sLoc.SlotInfo.[lo] &&& 1
+            let letN = if isMut <> 0 && toLocKind _sLoc.Kind.[lo] = LocKind.MutLocal then _sLoc.AuxVal.[lo] else -1
+            let capFlags = (if isMut <> 0 then 1 else 0) ||| (if letN >= 0 then ((letN + 1) <<< 1) else 0)
+            tcAddCapDedup src sym capStart capCntRef _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] _sLoc.Ty.[lo] capFlags
+
+let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (capStart: int) (capCntRef: int array) (depth: int) : unit =
+    let _sFn = sym.Core.Fn
+    let _sLoc = sym.Core.Loc
+    let _sCap = sym.Ext.Cap
+    let _sLamMeta = sym.Ext.LamMeta
+    if nid < 0 || depth > 96 then ()
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.ProveLetTup | NodeKind.DeclProveLet -> ()
+        | NodeKind.RequireLet | NodeKind.RequireLetTup ->
+            tcCollectCapturesRec ast.F3.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.DeclRequireLet ->
+            tcCollectCapturesRec ast.F5.[o] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.Var ->
+            if toVarKind ast.F4.[o].Idx = VarKind.Local then
+                let li = ast.F5.[o]
+                if li >= 0 && li < outerLocLim then
+                    let lo = li
+                    if hasLocSlotBit _sLoc.SlotInfo.[lo] LocSlotBit.RequireLet then
+                        let cVal = _sLoc.AuxVal.[lo]
+                        let mutable lim = li
+                        if toLocKind _sLoc.Kind.[lo] = LocKind.LocalErased then
+                            if cVal >= 0 && cVal < st.[(stSlotIdx StateSlot.FnCnt)] then
+                                let eDn = _sFn.DeclNode.[cVal]
+                                if eDn >= 0 then
+                                    tcCollectCapturesRec ast.F5.[eDn] lim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                        elif cVal >= 0 then
+                            while lim > 0 && hasLocSlotBit _sLoc.SlotInfo.[lim - 1] LocSlotBit.RequireLet && _sLoc.AuxVal.[lim - 1] = cVal do
+                                lim <- lim - 1
+                            tcCollectCapturesRec cVal lim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                    else
+                        tcAddOuterLocCap li src sym capStart capCntRef
+        | NodeKind.AssignVar ->
+            let li = ast.F5.[o]
+            if li >= 0 && li < outerLocLim then
+                tcAddOuterLocCap li src sym capStart capCntRef
+            tcCollectCapturesRec ast.F2.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.Lambda ->
+            let innerFi = ast.F5.[o]
+            if innerFi >= 0 && innerFi < st.[(stSlotIdx StateSlot.FnCnt)] && innerFi <> selfFi then
+                let ilam = _sFn.Aux.[innerFi]
+                if ilam >= 0 && ilam < SYM_LAM_META_CAP then
+                    let imo = ilam
+                    let icStart = _sLamMeta.CapStart.[imo]
+                    let icCnt = _sLamMeta.CapCnt.[imo]
+                    let mutable ci = 0
+                    while ci < icCnt do
+                        let ico = icStart + ci
+                        let outerLi = tcFindOuterLocByName src sym outerLocLim _sCap.Off.[ico] _sCap.Len.[ico]
+                        if outerLi >= 0 then
+                            tcAddOuterLocCap outerLi src sym capStart capCntRef
+                        ci <- ci + 1
+        | NodeKind.Call ->
+            let ck = ast.F4.[o].Idx
+            let calleeN = ast.F1.[o].Idx
+            if ck = (int CallKind.FnLambda) then
+                let cFi = ast.F5.[o]
+                if cFi >= 0 && cFi < st.[(stSlotIdx StateSlot.FnCnt)] && cFi <> selfFi then
+                    let clam = _sFn.Aux.[cFi]
+                    if clam >= 0 && clam < SYM_LAM_META_CAP then
+                        let cmo = clam
+                        if (_sLamMeta.Flags.[cmo] &&& (int LamFlag.Direct)) <> 0 then
+                            let ccStart = _sLamMeta.CapStart.[cmo]
+                            let ccCnt = _sLamMeta.CapCnt.[cmo]
+                            let mutable ci = 0
+                            while ci < ccCnt do
+                                let cco = ccStart + ci
+                                let outerLi = tcFindOuterLocByName src sym outerLocLim _sCap.Off.[cco] _sCap.Len.[cco]
+                                if outerLi >= 0 then
+                                    tcAddOuterLocCap outerLi src sym capStart capCntRef
+                                ci <- ci + 1
+                        else
+                            tcCollectCapturesRec calleeN outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            elif ck = (int CallKind.FnIndirect) then
+                if calleeN >= 0 then
+                    tcCollectCapturesRec calleeN outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            elif ck = (int CallKind.User) then
+                if calleeN >= 0 && (int ast.Kind.[calleeN]) = (int NodeKind.Var) && toVarKind ast.F4.[calleeN].Idx = VarKind.Local then
+                    tcCollectCapturesRec calleeN outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable ai = 0
+            while ai < aCnt do
+                tcCollectCapturesRec ex.[aStart + ai] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                ai <- ai + 1
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+            let sStart = ast.F1.[o].Idx
+            let sCnt = ast.F2.[o].Idx
+            let mutable si = 0
+            while si < sCnt do
+                tcCollectCapturesRec ex.[sStart + si] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                si <- si + 1
+        | NodeKind.Let ->
+            tcCollectCapturesRec ast.F4.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.LetTup | NodeKind.EnumCast ->
+            tcCollectCapturesRec ast.F3.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.If | NodeKind.AssignIdx | NodeKind.Slice ->
+            tcCollectCapturesRec ast.F1.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F2.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F3.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.ArrComp ->
+            if ast.F5.[o] >= 0 then
+                tcCollectCapturesRec ast.F5.[o] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            let sStart = ast.F1.[o].Idx
+            let sCnt = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
+            let mutable si = 0
+            while si < sCnt do
+                tcCollectCapturesRec ex.[sStart + si] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                si <- si + 1
+        | NodeKind.While | NodeKind.Index ->
+            tcCollectCapturesRec ast.F1.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F2.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.For ->
+            tcCollectCapturesRec ast.F2.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F3.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F5.[o] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.Match ->
+            tcCollectCapturesRec ast.F1.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            let armStart = ast.F2.[o].Idx
+            let armCnt = ast.F3.[o].Idx
+            let mutable ai = 0
+            while ai < armCnt do
+                let armN = ex.[armStart + ai]
+                tcCollectCapturesRec ast.F2.[armN].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                tcCollectCapturesRec ast.F3.[armN].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                ai <- ai + 1
+        | NodeKind.Binop ->
+            tcCollectCapturesRec ast.F2.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F3.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.Check ->
+            tcCollectCapturesRec ast.F2.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F3.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F4.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.Unary ->
+            tcCollectCapturesRec ast.F2.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.Eager | NodeKind.TyAnnot ->
+            tcCollectCapturesRec ast.F1.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.AssignField ->
+            tcCollectCapturesRec ast.F1.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            tcCollectCapturesRec ast.F3.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+        | NodeKind.Record ->
+            if ast.F1.[o].Idx >= 0 then
+                tcCollectCapturesRec ast.F1.[o].Idx outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+            let fStart = ast.F2.[o].Idx
+            let fCnt = ast.F3.[o].Idx
+            let mutable fi = 0
+            while fi < fCnt do
+                tcCollectCapturesRec ex.[fStart + fi * 2 + 1] outerLocLim selfFi src tok ast ex sym st capStart capCntRef (depth + 1)
+                fi <- fi + 1
+        | _ -> ()
+
+/// Pack 64-bit monomorphized function key `[tmplFi:11 | ac:3 | a0:15 | a1:15 | a2:15]` (injective by `phg_mono_key_bitfields_disjoint`).
+let packMonoFnKey (tmplFi: int) (ac: int) (a0: int) (a1: int) (a2: int) : int =
+    ((tmplFi &&& 2047) <<< 48) ||| ((ac &&& 7) <<< 45) ||| ((a0 &&& 32767) <<< 30) ||| ((a1 &&& 32767) <<< 15) ||| (a2 &&& 32767)
+
+/// Collect distinct `'T` type-parameter names from a type AST node into `SYM_TPARAM_BASE` (skips float measure spans `o+4 = 1`).
+let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : unit =
+    require (0 <= depth && depth <= 11 && tpCntRef.Length >= 1)
+    decreases (11 - depth)
+    let _sTParam = sym.Ext.TParam
+    if tyNode >= 0 && depth <= 10 then
+        let o = tyNode
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.TyNamed ->
+            if ast.F4.[o].Idx <> 1 then
+                let nt = ast.F1.[o].Idx
+                let aStart = ast.F2.[o].Idx
+                let aCnt = ast.F3.[o].Idx
+                if tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
+                    let ns = tokStart tok nt
+                    let nl = tokLen tok nt
+                    let cur = tpCntRef.[0]
+                    let mutable dup = false
+                    let mutable i = 0
+                    while i < cur && not dup do
+                        invariant (0 <= i)
+                        decreases (cur - i)
+                        let tpo = tpStart + i
+                        if bytesEq src _sTParam.Off.[tpo] _sTParam.Len.[tpo] src ns nl then dup <- true
+                        i <- i + 1
+                    if not dup && (tpStart + cur) < SYM_TPARAM_CAP && cur < 8 then
+                        let tpo = tpStart + cur
+                        _sTParam.Off.[tpo] <- ns
+                        _sTParam.Len.[tpo] <- nl
+                        tpCntRef.[0] <- cur + 1
+                else
+                    let mutable ai = 0
+                    while ai < aCnt do
+                        invariant (0 <= ai)
+                        decreases (aCnt - ai)
+                        tcCollectTypeVarsInNode ex.[aStart + ai] tpStart tpCntRef src tok ast ex sym (depth + 1)
+                        ai <- ai + 1
+        | NodeKind.TyArr | NodeKind.TyOpt ->
+            tcCollectTypeVarsInNode ast.F1.[o].Idx tpStart tpCntRef src tok ast ex sym (depth + 1)
+        | NodeKind.TyTup ->
+            let eStart = ast.F1.[o].Idx
+            let cnt = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < cnt do
+                invariant (0 <= i)
+                decreases (cnt - i)
+                tcCollectTypeVarsInNode ex.[eStart + i] tpStart tpCntRef src tok ast ex sym (depth + 1)
+                i <- i + 1
+        | NodeKind.TyFn ->
+            let pStart = ast.F1.[o].Idx
+            let pCnt = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < pCnt do
+                invariant (0 <= i)
+                decreases (pCnt - i)
+                tcCollectTypeVarsInNode ex.[pStart + i] tpStart tpCntRef src tok ast ex sym (depth + 1)
+                i <- i + 1
+            tcCollectTypeVarsInNode ast.F3.[o].Idx tpStart tpCntRef src tok ast ex sym (depth + 1)
+        | NodeKind.TyRfn ->
+            tcCollectTypeVarsInNode ast.F1.[o].Idx tpStart tpCntRef src tok ast ex sym (depth + 1)
+        | _ -> ()
+
+/// Deep-clone an AST subtree into fresh `ast` & `ex` arena slots for monomorphized generic function specialization.
+let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int array) (depth: int) : int =
+    if nid < 0 || depth > 64 then nid
+    elif (st.[(stSlotIdx StateSlot.AstCnt)] + 2) > ast.Kind.Length then nid
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        let nn = st.[(stSlotIdx StateSlot.AstCnt)]
+        st.[(stSlotIdx StateSlot.AstCnt)] <- nn + 1
+        let no = nn
+        ast.Kind.[no] <- toNodeKind (k)
+        ast.F1.[no] <- nodeIndex (ast.F1.[o].Idx)
+        ast.F2.[no] <- nodeIndex (ast.F2.[o].Idx)
+        ast.F3.[no] <- nodeIndex (ast.F3.[o].Idx)
+        ast.F4.[no] <- nodeIndex (0)
+        ast.F5.[no] <- 0
+        ast.Ty.[no] <- nodeIndex (0)
+        ast.Aux.[no] <- 0
+        match toNodeKind (k) with
+        | NodeKind.Unary | NodeKind.AssignVar | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Decreases ->
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+        | NodeKind.Invariant ->
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            if ast.F3.[o].Idx >= 0 then
+                ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+        | NodeKind.PatCtor ->
+            let oldPS = ast.F2.[o].Idx
+            let pCntP = ast.F3.[o].Idx
+            if pCntP > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + pCntP <= ex.Length then
+                let newPS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newPS + pCntP
+                let mutable piP = 0
+                while piP < pCntP do
+                    ex.[newPS + piP] <- tcCloneAstSubtree ex.[oldPS + piP] ast ex st (depth + 1)
+                    piP <- piP + 1
+                ast.F2.[no] <- nodeIndex (newPS)
+        | NodeKind.PatTup ->
+            let oldPS = ast.F1.[o].Idx
+            let pCntP = ast.F2.[o].Idx
+            if pCntP > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + pCntP <= ex.Length then
+                let newPS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newPS + pCntP
+                let mutable piP = 0
+                while piP < pCntP do
+                    ex.[newPS + piP] <- tcCloneAstSubtree ex.[oldPS + piP] ast ex st (depth + 1)
+                    piP <- piP + 1
+                ast.F1.[no] <- nodeIndex (newPS)
+        | NodeKind.Binop ->
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+        | NodeKind.Check ->
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (tcCloneAstSubtree ast.F4.[o].Idx ast ex st (depth + 1))
+        | NodeKind.Index | NodeKind.While | NodeKind.PatOr | NodeKind.PatAnd | NodeKind.PatCons | NodeKind.TyPatOr | NodeKind.TyPatAnd ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+        | NodeKind.ArrLength | NodeKind.Eager | NodeKind.TyAnnot ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+        | NodeKind.Field ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.AssignIdx | NodeKind.If | NodeKind.MatchArm ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+        | NodeKind.TypeMatchArm ->
+            ast.F1.[no] <- nodeIndex (ast.F1.[o].Idx)
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+        | NodeKind.TypeMatch ->
+            let oldSS = ast.F1.[o].Idx
+            let sCnt = ast.F2.[o].Idx
+            if sCnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + sCnt <= ex.Length then
+                let newSS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newSS + sCnt
+                let mutable si = 0
+                while si < sCnt do
+                    ex.[newSS + si] <- ex.[oldSS + si]
+                    si <- si + 1
+                ast.F1.[no] <- nodeIndex (newSS)
+            let oldAS = ast.F3.[o].Idx
+            let aCnt = ast.F4.[o].Idx
+            if aCnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + aCnt <= ex.Length then
+                let newAS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newAS + aCnt
+                let mutable ai = 0
+                while ai < aCnt do
+                    ex.[newAS + ai] <- tcCloneAstSubtree ex.[oldAS + ai] ast ex st (depth + 1)
+                    ai <- ai + 1
+                ast.F3.[no] <- nodeIndex (newAS)
+            ast.F4.[no] <- nodeIndex (aCnt)
+            ast.F5.[no] <- ast.F5.[o]
+            ast.Aux.[no] <- nid + 1
+        | NodeKind.TyPatTup ->
+            let oldS = ast.F1.[o].Idx
+            let cnt = ast.F2.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F1.[no] <- nodeIndex (newS)
+        | NodeKind.AssignField ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+        | NodeKind.Let ->
+            ast.F4.[no] <- nodeIndex (tcCloneAstSubtree ast.F4.[o].Idx ast ex st (depth + 1))
+        | NodeKind.LetTup ->
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+        | NodeKind.ProveLet | NodeKind.RequireLet ->
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
+            let oldPS = ast.F2.[o].Idx
+            let pCntC = ast.F3.[o].Idx
+            if pCntC > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + pCntC <= ex.Length then
+                let newPS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newPS + pCntC
+                let mutable piC = 0
+                while piC < pCntC do
+                    ex.[newPS + piC] <- tcCloneAstSubtree ex.[oldPS + piC] ast ex st (depth + 1)
+                    piC <- piC + 1
+                ast.F2.[no] <- nodeIndex (newPS)
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.F5.[no] <- tcCloneAstSubtree ast.F5.[o] ast ex st (depth + 1)
+            ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.EnumCast ->
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+        | NodeKind.For ->
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.F5.[no] <- tcCloneAstSubtree ast.F5.[o] ast ex st (depth + 1)
+            ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.CeSeqFor ->
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (tcCloneAstSubtree ast.F4.[o].Idx ast ex st (depth + 1))
+            ast.F5.[no] <- tcCloneAstSubtree ast.F5.[o] ast ex st (depth + 1)
+            ast.Aux.[no] <- tcCloneAstSubtree ast.Aux.[o] ast ex st (depth + 1)
+        | NodeKind.CeExpr ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.F5.[no] <- ast.F5.[o]
+        | NodeKind.CeLetBang ->
+            let oldS = ast.F3.[o].Idx
+            let armCnt = ast.F4.[o].Idx
+            if armCnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + armCnt * 2 <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + armCnt * 2
+                let mutable i = 0
+                while i < armCnt do
+                    // Slot `i * 2` is binder token index (`>= 0`), `-1` for `_`, or `-(tupPatNode + 100)` — copy verbatim (NEVER clone as AST node)!
+                    ex.[newS + i * 2] <- ex.[oldS + i * 2]
+                    ex.[newS + i * 2 + 1] <- tcCloneAstSubtree ex.[oldS + i * 2 + 1] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F1.[no] <- nodeIndex (ex.[newS])
+                ast.F2.[no] <- nodeIndex (ex.[newS + 1])
+                ast.F3.[no] <- nodeIndex (newS)
+            else
+                ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (armCnt)
+            ast.F5.[no] <- ast.F5.[o]
+        | NodeKind.CeDoBang | NodeKind.CeReturn | NodeKind.CeYield ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+        | NodeKind.CeUse ->
+            // Slot `+1` is binder token index (`>= 0` or `-1`), already copied verbatim above; clone only RHS expression `+2`!
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+        | NodeKind.CeMatchBang ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            let oldS = ast.F2.[o].Idx
+            let cnt = ast.F3.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F2.[no] <- nodeIndex (newS)
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+        | NodeKind.Forall ->
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (tcCloneAstSubtree ast.F4.[o].Idx ast ex st (depth + 1))
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.PatTup | NodeKind.PatArr | NodeKind.CeAsyncAll ->
+            let oldS = ast.F1.[o].Idx
+            let cnt = ast.F2.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F1.[no] <- nodeIndex (newS)
+            if k = (int NodeKind.ArrLit) then ast.Aux.[no] <- ast.Aux.[o] &&& 3
+            elif k = (int NodeKind.PatArr) then ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.Slice ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.F5.[no] <- ast.F5.[o]
+        | NodeKind.ArrComp ->
+            let oldS = ast.F1.[o].Idx
+            let cnt = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F1.[no] <- nodeIndex (newS)
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.F5.[no] <- tcCloneAstSubtree ast.F5.[o] ast ex st (depth + 1)
+            ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.Call | NodeKind.Match ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            let oldS = ast.F2.[o].Idx
+            let cnt = ast.F3.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F2.[no] <- nodeIndex (newS)
+            if k = (int NodeKind.Call) then ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.Record ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            let oldS = ast.F2.[o].Idx
+            let fCnt = ast.F3.[o].Idx
+            if fCnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + fCnt * 2 <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + fCnt * 2
+                let mutable i = 0
+                while i < fCnt do
+                    ex.[newS + i * 2] <- ex.[oldS + i * 2]
+                    ex.[newS + i * 2 + 1] <- tcCloneAstSubtree ex.[oldS + i * 2 + 1] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F2.[no] <- nodeIndex (newS)
+        | NodeKind.PatCtor ->
+            let oldS = ast.F2.[o].Idx
+            let cnt = ast.F3.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F2.[no] <- nodeIndex (newS)
+        | NodeKind.Lambda ->
+            let oldS = ast.F1.[o].Idx
+            let pCnt = ast.F2.[o].Idx
+            if pCnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + pCnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + pCnt
+                let mutable i = 0
+                while i < pCnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F1.[no] <- nodeIndex (newS)
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.InterpStr ->
+            let oldS = ast.F1.[o].Idx
+            let cnt = ast.F2.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    if (i &&& 1) = 1 then ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    else ex.[newS + i] <- ex.[oldS + i]
+                    i <- i + 1
+                ast.F1.[no] <- nodeIndex (newS)
+        | _ -> ()
+        nn
+
+/// Lookup discovery/lifecycle/safety attribute bitmask (`DOC_FLAG_*`) for `(itemKind, itemId)`.
+let tcGetDocAttrFlags (itemKind: int) (itemId: int) (sym: SymStore) : int =
+    let _sDocAttr = sym.Ext.DocAttr
+    let cnt = sym.Raw.[(symSlot SymRegion.DocAttrCnt)]
+    let lim = if cnt < 0 then 0 elif cnt < SYM_DOC_ATTR_CAP then cnt else SYM_DOC_ATTR_CAP
+    let mutable i = 0
+    let mutable res = 0
+    while i < lim && res = 0 do
+        invariant (0 <= i && i <= lim)
+        decreases (lim - i)
+        let ao = i
+        if _sDocAttr.ItemKind.[ao] = itemKind && _sDocAttr.ItemId.[ao] = itemId then
+            res <- _sDocAttr.DocFlags.[ao]
+        i <- i + 1
+    res
+
+/// Propagate discovery/lifecycle/safety attributes (`[<MustUse>]`, `[<Obsolete>]`, etc.) from generic template `(srcKind, srcId)` to monomorphized `(dstKind, dstId)`.
+let tcCopyDocAttrs (srcKind: int) (srcId: int) (dstKind: int) (dstId: int) (sym: SymStore) : unit =
+    let _sDocAttr = sym.Ext.DocAttr
+    let cnt = sym.Raw.[(symSlot SymRegion.DocAttrCnt)]
+    let lim = if cnt < 0 then 0 elif cnt < SYM_DOC_ATTR_CAP then cnt else SYM_DOC_ATTR_CAP
+    let mutable hit = -1
+    let mutable i = 0
+    while i < lim && hit < 0 do
+        invariant (0 <= i && i <= lim && hit >= -1 && hit < lim)
+        decreases (lim - i)
+        let ao = i
+        if _sDocAttr.ItemKind.[ao] = srcKind && _sDocAttr.ItemId.[ao] = srcId then hit <- i
+        i <- i + 1
+    if hit >= 0 && cnt >= 0 && cnt < SYM_DOC_ATTR_CAP then
+        let srcO = hit
+        let dstO = cnt
+        _sDocAttr.ItemKind.[dstO] <- dstKind
+        _sDocAttr.ItemId.[dstO] <- dstId
+        _sDocAttr.DocFlags.[dstO] <- _sDocAttr.DocFlags.[srcO]
+        _sDocAttr.DocGroupTok.[dstO] <- _sDocAttr.DocGroupTok.[srcO]
+        _sDocAttr.LifeMsgTok.[dstO] <- _sDocAttr.LifeMsgTok.[srcO]
+        _sDocAttr.MustUseMsgTok.[dstO] <- _sDocAttr.MustUseMsgTok.[srcO]
+        sym.Raw.[(symSlot SymRegion.DocAttrCnt)] <- cnt + 1
+
+let tcCopyFnDocAttrs (srcFi: int) (dstFi: int) (sym: SymStore) : unit =
+    tcCopyDocAttrs 1 srcFi 1 dstFi sym
+
+/// True iff `pdn` (`NK_DECL_PROVE`) declares at least one leading function-typed witness parameter (direct `NK_TY_FN` or function-type abbrev, e.g. `op: BinOp<'T>`).
+let tcHasLeadingFnParam (pdn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    if pdn < 0 || (int ast.Kind.[pdn]) <> (int NodeKind.DeclProve) then false
+    else
+        let lpStart = ast.F2.[pdn].Idx
+        let lpCnt = ast.F3.[pdn].Idx
+        if lpCnt <= 0 then false
+        else
+            let pn0 = ex.[lpStart]
+            pn0 >= 0 && ast.F2.[pn0].Idx >= 0 && csIsFnTypeAst ast.F2.[pn0].Idx src tok ast ex sym 0
+
+/// Find the matching sealed-signature `val` element index (`>= 0`, else `-1`) when calling function `fi` from outside its sealed module (§6.4).
+let tcFindSealedSigValElem (fi: int) (src: int array) (sym: SymStore) (st: int array) : int =
+    let _sFn = sym.Core.Fn
+    let _sMod = sym.Core.Mod
+    let _sSigElem = sym.Core.SigElem
+    if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then -1
+    else
+        let fo = fi
+        let ownerTag = (_sFn.Flags.[fo] >>> 16) &&& 4095
+        let callModId = if ownerTag > 0 then ownerTag - 1 else -1
+        if callModId >= 0 && st.[(stSlotIdx StateSlot.CurMod)] <> callModId && _sMod.C2.[callModId] <> 0 then
+            let mSigIdx = _sMod.C3.[callModId]
+            let seTotC = st.[(stSlotIdx StateSlot.SigElemCnt)]
+            let mutable sigEi = -1
+            let mutable seiC = 0
+            while seiC < seTotC && sigEi < 0 do
+                invariant (0 <= seiC && sigEi >= -1)
+                decreases (seTotC - seiC)
+                let seo = seiC
+                if _sSigElem.SigIdx.[seo] = mSigIdx && toSigElemKind _sSigElem.C1.[seo] = SigElemKind.Val &&
+                   bytesEq src _sSigElem.C2.[seo] _sSigElem.C3.[seo] src _sFn.NameOff.[fo] _sFn.NameLen.[fo] then
+                    sigEi <- seiC
+                seiC <- seiC + 1
+            sigEi
+        else -1
+
+/// Find the matching sealed-signature `prove` element index (`>= 0`, else `-1`) when referencing law `fi` from outside its sealed module (§6.4).
+let tcFindSealedSigProveElem (fi: int) (src: int array) (sym: SymStore) (st: int array) : int =
+    let _sFn = sym.Core.Fn
+    let _sMod = sym.Core.Mod
+    let _sSigElem = sym.Core.SigElem
+    if fi < 0 || fi >= st.[(stSlotIdx StateSlot.FnCnt)] then -1
+    else
+        let fo = fi
+        let ownerTag = (_sFn.Flags.[fo] >>> 16) &&& 4095
+        let callModId = if ownerTag > 0 then ownerTag - 1 else -1
+        if callModId >= 0 && st.[(stSlotIdx StateSlot.CurMod)] <> callModId && _sMod.C2.[callModId] <> 0 then
+            let mSigIdx = _sMod.C3.[callModId]
+            let seTotC = st.[(stSlotIdx StateSlot.SigElemCnt)]
+            let mutable sigEi = -1
+            let mutable seiC = 0
+            while seiC < seTotC && sigEi < 0 do
+                invariant (0 <= seiC && sigEi >= -1)
+                decreases (seTotC - seiC)
+                let seo = seiC
+                if _sSigElem.SigIdx.[seo] = mSigIdx && toSigElemKind _sSigElem.C1.[seo] = SigElemKind.ProveLaw &&
+                   bytesEq src _sSigElem.C2.[seo] _sSigElem.C3.[seo] src _sFn.NameOff.[fo] _sFn.NameLen.[fo] then
+                    sigEi <- seiC
+                seiC <- seiC + 1
+            sigEi
+        else -1
+
+/// Unwrap sealed-module `ownerMod`-owned abstract-abbrev types (`sym.[ro + 5] >= 2`) to their internal underlying representation
+/// (including nested inside generic records/DUs like `Box<Secret>`, tuples, options, results, arrays, and fn types)
+/// when specializing an implementation inside `ownerMod` (§6.4).
+let rec tcUnwrapModAbsAbbrevTy (ty: int) (ownerMod: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 8)
+    decreases (8 - depth)
+    let _sRec = sym.Core.Rec
+    let _sTup = sym.Core.Tup
+    let _sRes = sym.Core.Res
+    let _sFnSig = sym.Core.FnSig
+    let _sGType = sym.Ext.GType
+    let _sMonoType = sym.Ext.MonoType
+    if ownerMod < 0 || depth >= 8 || ty = (int PrimType.Unknown) then ty
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.TupBase) then
+        let isRec = ty < (int TypeRange.DuBase)
+        let cid = if isRec then ty - (int TypeRange.RecBase) else ty - (int TypeRange.DuBase)
+        if isRec && cid < _sRec.NameOff.Length &&
+           _sRec.DeclNode.[cid] = ownerMod && _sRec.OwnerMod.[cid] >= 2 then
+            let inner = _sRec.OwnerMod.[cid] - 2
+            tcUnwrapModAbsAbbrevTy inner ownerMod src tok ast ex sym st (depth + 1)
+        else
+            let wantKind = if isRec then 0 else 1
+            let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
+            let mutable mi = 0
+            let mutable hitIdx = -1
+            while mi < mCnt && hitIdx < 0 do
+                invariant (0 <= mi && hitIdx >= -1)
+                decreases (mCnt - mi)
+                let mmo = mi
+                if (_sMonoType.KindAndTid.[mmo] >>> 16) = wantKind && _sMonoType.ConcreteId.[mmo] = cid then hitIdx <- mi
+                mi <- mi + 1
+            if hitIdx >= 0 then
+                let mmo = hitIdx
+                let gtId = _sMonoType.KindAndTid.[mmo] &&& 65535
+                let mac = _sMonoType.ArgCnt.[mmo]
+                let extraOff = if mac > 3 then _sMonoType.A2.[mmo] else -1
+                let uArgs : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                let mutable changed = false
+                let mutable ai = 0
+                while ai < mac && ai < CS_MAX_TP do
+                    invariant (0 <= ai && ai <= CS_MAX_TP)
+                    decreases (CS_MAX_TP - ai)
+                    let origA =
+                        if mac <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mmo ai
+                        elif extraOff >= 0 && extraOff + ai < SYM_CS_MONO_ARG_CAP then sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + extraOff + ai]
+                        else (int PrimType.Unknown)
+                    let unA = tcUnwrapModAbsAbbrevTy origA ownerMod src tok ast ex sym st (depth + 1)
+                    uArgs.[ai] <- unA
+                    if unA <> origA then changed <- true
+                    ai <- ai + 1
+                if changed then
+                    let go = gtId
+                    instantiateGenericTypeArr gtId mac uArgs _sGType.NameOff.[go] _sGType.NameLen.[go] src tok ast ex sym st
+                else ty
+            else ty
+    elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+        let inner = sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))]
+        let u = tcUnwrapModAbsAbbrevTy inner ownerMod src tok ast ex sym st (depth + 1)
+        if u <> inner then internOptType sym st u else ty
+    elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
+        let ro = ty - (int TypeRange.ResBase)
+        let u0 = tcUnwrapModAbsAbbrevTy _sRes.OkTy.[ro] ownerMod src tok ast ex sym st (depth + 1)
+        let u1 = tcUnwrapModAbsAbbrevTy _sRes.ErrTy.[ro] ownerMod src tok ast ex sym st (depth + 1)
+        if u0 <> _sRes.OkTy.[ro] || u1 <> _sRes.ErrTy.[ro] then internResType sym st u0 u1 else ty
+    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
+        let inner = sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))]
+        let u = tcUnwrapModAbsAbbrevTy inner ownerMod src tok ast ex sym st (depth + 1)
+        if u <> inner then internArrType sym u else ty
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let toff = ty - (int TypeRange.TupBase)
+        let ar = _sTup.Arity.[toff]
+        let arSafe = if ar > 0 then ar else 0
+        let tsU : int array = Array.create (if arSafe > 0 then arSafe else 1) (int PrimType.Int)
+        let mutable chgT = false
+        let mutable tiU = 0
+        while tiU < arSafe do
+            let origT = tcTupElemTy sym toff tiU
+            let newT = tcUnwrapModAbsAbbrevTy origT ownerMod src tok ast ex sym st (depth + 1)
+            tsU.[tiU] <- newT
+            if newT <> origT then chgT <- true
+            tiU <- tiU + 1
+        if chgT then internTupTypeArr sym st arSafe tsU (toTupleKind _sTup.Kind.[toff])
+        else ty
+    elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
+        let s = ty - (int TypeRange.FnBase)
+        let pc = _sFnSig.ParamCnt.[s]
+        let ur = tcUnwrapModAbsAbbrevTy _sFnSig.RetTy.[s] ownerMod src tok ast ex sym st (depth + 1)
+        let pcSafe = if pc > 0 then pc else 0
+        let psU : int array = Array.create (if pcSafe > 0 then pcSafe else 1) (int PrimType.Int)
+        let mutable chgF = ur <> _sFnSig.RetTy.[s]
+        let mutable piU = 0
+        while piU < pcSafe do
+            let origP = tcFnParamTy sym s piU
+            let newP = tcUnwrapModAbsAbbrevTy origP ownerMod src tok ast ex sym st (depth + 1)
+            psU.[piU] <- newP
+            if newP <> origP then chgF <- true
+            piU <- piU + 1
+        if chgF then internFnSigArr sym st pcSafe ur psU
+        else ty
+    else ty
+
+/// Extract external parameter type AST nodes (into `outParams.[0..arity-1]`) and return type AST node
+/// from a signature `val` element `sigEl`, handling both named-parameter syntax (`val f (x: A) : B`)
+/// and ML arrow-type syntax (`val f : A -> B -> C`, including through transparent type abbreviations).
+let tcSigValExtractParamAndRetAst (sigEl: int) (arity: int) (outParams: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (sigEl >= 0 && arity >= 0)
+    let cap = if arity <= outParams.Length then arity else outParams.Length
+    let sePS = ast.F3.[sigEl].Idx
+    let sePC = ast.F4.[sigEl].Idx
+    let mutable filled = 0
+    while filled < sePC && filled < cap do
+        invariant (0 <= filled && filled <= cap && cap <= outParams.Length)
+        decreases (cap - filled)
+        let pn = ex.[sePS + filled]
+        if pn >= 0 then outParams.[filled] <- ast.F2.[pn].Idx
+        filled <- filled + 1
+    let mutable curN = ast.Aux.[sigEl]
+    let mutable steps = 0
+    while filled < cap && curN >= 0 && steps < 32 do
+        invariant (0 <= filled && filled <= cap && cap <= outParams.Length && 0 <= steps && steps <= 32)
+        decreases (32 - steps)
+        let expN = csExpandAbbrevTypeNode curN src tok ast ex sym st 0
+        if expN >= 0 && (int ast.Kind.[expN]) = (int NodeKind.TyFn) then
+            let fPS = ast.F1.[expN].Idx
+            let fPC = ast.F2.[expN].Idx
+            let fRet = ast.F3.[expN].Idx
+            let mutable fi2 = 0
+            while fi2 < fPC && filled < cap do
+                invariant (0 <= fi2 && 0 <= filled && filled <= cap && cap <= outParams.Length)
+                decreases (cap - filled)
+                outParams.[filled] <- ex.[fPS + fi2]
+                filled <- filled + 1
+                fi2 <- fi2 + 1
+            if fi2 = fPC then
+                curN <- fRet
+            else
+                let remCnt = fPC - fi2
+                curN <- allocAst ast st (int NodeKind.TyFn) (fPS + fi2) remCnt fRet 0 0
+        else
+            curN <- -1
+        steps <- steps + 1
+    if filled = arity && sePC <= arity then curN else -1
+
+/// Resolve the external type of a sealed module's 0-arg `val` (`isZeroArg = true`) or first-class function value (`isZeroArg = false`)
+/// using its signature `NK_SIG_ELEM` under signature scope, preserving abstract-type opacity (`CCS8461`).
+let tcExternalSigValType (fi: int) (isZeroArg: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (fi >= 0)
+    let _sFn = sym.Core.Fn
+    let fo = fi
+    let sigEi = tcFindSealedSigValElem fi src sym st
+    let sigEl = if sigEi >= 0 && sigEi < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEi] - 1 else -1
+    if sigEl < 0 then
+        if isZeroArg then _sFn.RetTy.[fo]
+        else getFnTypeTag fi ast ex sym st
+    else
+        let sigSc = if ast.Ty.[sigEl].Idx >= 0 then -(ast.Ty.[sigEl].Idx + 1) else 0
+        let fnModTagE = (_sFn.Flags.[fo] >>> 16) &&& 4095
+        let savedSc = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+        let savedSigMod = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigSc
+        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- fnModTagE
+        let resTy =
+            if isZeroArg then
+                let retN = if ast.F4.[sigEl].Idx = 0 then ast.Aux.[sigEl] else -1
+                if retN >= 0 then
+                    let rt = resolveTypeNode retN src tok ast ex sym st
+                    if rt <> (int PrimType.Unknown) && not (tcTypeContainsTvar rt sym 0) then rt
+                    else _sFn.RetTy.[fo]
+                else _sFn.RetTy.[fo]
+            else
+                let pStart = _sFn.ParamStart.[fo]
+                let pCnt = _sFn.ParamCnt.[fo]
+                let ar = if pCnt > 0 then pCnt else 0
+                let pNodes : int array = Array.create (if ar > 0 then ar else 1) (-1)
+                let retAst = tcSigValExtractParamAndRetAst sigEl ar pNodes src tok ast ex sym st
+                let rTy =
+                    if retAst >= 0 then
+                        let rt = resolveTypeNode retAst src tok ast ex sym st
+                        if rt <> (int PrimType.Unknown) && not (tcTypeContainsTvar rt sym 0) then rt else _sFn.RetTy.[fo]
+                    else _sFn.RetTy.[fo]
+                let psE : int array = Array.create (if ar > 0 then ar else 1) (int PrimType.Int)
+                let mutable piE = 0
+                while piE < ar do
+                    let rtE = if pNodes.[piE] >= 0 then resolveTypeNode pNodes.[piE] src tok ast ex sym st else (int PrimType.Unknown)
+                    psE.[piE] <- if rtE <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtE sym 0) then rtE else ast.Ty.[ex.[pStart + piE]].Idx
+                    piE <- piE + 1
+                internFnSigArr sym st ar rTy psE
+        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedSc
+        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSigMod
+        resTy
+
+/// True iff type `ty` (record, DU, or enum) is annotated with `[<MustUse>]`.
+let tcTypeHasMustUse (ty: int) (sym: SymStore) : bool =
+    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        (tcGetDocAttrFlags 3 (ty - (int TypeRange.RecBase)) sym &&& (int DocFlag.MustUse)) <> 0
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
+        (tcGetDocAttrFlags 4 (ty - (int TypeRange.DuBase)) sym &&& (int DocFlag.MustUse)) <> 0
+    elif ty >= (int TypeRange.EnumBase) && ty <= (int TypeRangeMax.EnumMax) then
+        (tcGetDocAttrFlags 5 (ty - (int TypeRange.EnumBase)) sym &&& (int DocFlag.MustUse)) <> 0
+    else false
+
+/// Emit non-fatal `CCS8901` / `CCS8902` lifecycle warning when calling a function marked `[<Experimental>]` or `[<Obsolete>]`.
+let tcWarnFnLifecycle (fi: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
+    if fi >= 0 && fi <> st.[(stSlotIdx StateSlot.CurFn)] && sym.Raw.[(symSlot SymRegion.DocAttrCnt)] > 0 then
+        let df = tcGetDocAttrFlags 1 fi sym
+        if (df &&& (int DocFlag.Obsolete)) <> 0 then
+            recordWarnDiag off len (int DiagKind.ObsoleteApi) fi sym st
+        elif (df &&& (int DocFlag.Experimental)) <> 0 then
+            recordWarnDiag off len (int DiagKind.ExperimentalApi) fi sym st
+
+/// Register `NK_DECL_DOC_ATTR` companion nodes into `SYM_DOC_ATTR_BASE` for functions, modules, records, DUs, and enums.
+let tcRegisterDocAttrDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let _sFn = sym.Core.Fn
+    let _sGType = sym.Ext.GType
+    let _sDocAttr = sym.Ext.DocAttr
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable i = 0
+    while i < dCnt do
+        let dn = ex.[dStart + i]
+        if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclDocAttr) then
+            let tgtDn = ast.F1.[dn].Idx
+            let dFlags = ast.F2.[dn].Idx
+            let dGrp = ast.F3.[dn].Idx
+            let dLife = ast.F4.[dn].Idx
+            let dMust = ast.F5.[dn]
+            if tgtDn >= 0 then
+                let tk = (int ast.Kind.[tgtDn])
+                let mutable itemKind = 0
+                let mutable itemId = -1
+                if tk = (int NodeKind.DeclFn) || tk = (int NodeKind.DeclProve) || tk = (int NodeKind.DeclRequire) || tk = (int NodeKind.DeclRequireLet) || tk = (int NodeKind.DeclProveLet) then
+                    itemKind <- 1
+                    let mutable fi = 0
+                    while fi < fnCnt && itemId < 0 do
+                        if _sFn.DeclNode.[fi] = tgtDn then itemId <- fi
+                        fi <- fi + 1
+                elif tk = (int NodeKind.DeclMod) then
+                    itemKind <- int DocItemKind.Mod
+                    itemId <- ast.F5.[tgtDn]
+                elif tk = (int NodeKind.DeclRec) || tk = (int NodeKind.DeclDu) then
+                    if ast.Aux.[tgtDn] > 0 then
+                        itemKind <- int DocItemKind.GenericType
+                        let gTot = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+                        let mutable gi = 0
+                        while gi < gTot && itemId < 0 do
+                            invariant (0 <= gi && itemId >= -1)
+                            decreases (gTot - gi)
+                            if _sGType.DeclNode.[gi] = tgtDn then itemId <- gi
+                            gi <- gi + 1
+                    else
+                        itemKind <- if tk = (int NodeKind.DeclRec) then int DocItemKind.Rec else int DocItemKind.Du
+                        itemId <- ast.F4.[tgtDn].Idx
+                elif tk = (int NodeKind.DeclEnum) then
+                    itemKind <- int DocItemKind.Enum
+                    itemId <- ast.F4.[tgtDn].Idx
+                elif tk = (int NodeKind.DeclModHdr) then
+                    itemKind <- int DocItemKind.ModHdr
+                    itemId <- tgtDn
+                if itemKind > 0 && itemId >= 0 then
+                    let cnt = sym.Raw.[(symSlot SymRegion.DocAttrCnt)]
+                    if cnt >= 0 && cnt < SYM_DOC_ATTR_CAP then
+                        let ao = cnt
+                        _sDocAttr.ItemKind.[ao] <- itemKind
+                        _sDocAttr.ItemId.[ao] <- itemId
+                        _sDocAttr.DocFlags.[ao] <- dFlags
+                        _sDocAttr.DocGroupTok.[ao] <- dGrp
+                        _sDocAttr.LifeMsgTok.[ao] <- dLife
+                        _sDocAttr.MustUseMsgTok.[ao] <- dMust
+                        sym.Raw.[(symSlot SymRegion.DocAttrCnt)] <- cnt + 1
+        i <- i + 1
+
+/// Match a `match 'T with` arm's type pattern against concrete instantiated scrutinee types under active `SYM_TSUB_*`.
+let rec tcMatchConcreteTypePat (patN: int) (scrutStart: int) (scrutCnt: int) (scrutIdx: int) (scrutConcreteTys: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 24)
+    decreases (24 - depth)
+    if patN < 0 || depth >= 24 then false
+    else
+        let o = patN
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.TyPatWild -> true
+        | NodeKind.TyPatOr ->
+            // Evaluate BOTH sides without short-circuiting so invalid constrained abbreviations on RHS still trigger CCS8502 (§3.3.1)!
+            let lOk = tcMatchConcreteTypePat ast.F1.[o].Idx scrutStart scrutCnt scrutIdx scrutConcreteTys src tok ast ex sym st (depth + 1)
+            let rOk = tcMatchConcreteTypePat ast.F2.[o].Idx scrutStart scrutCnt scrutIdx scrutConcreteTys src tok ast ex sym st (depth + 1)
+            lOk || rOk
+        | NodeKind.TyPatAnd ->
+            let lOk = tcMatchConcreteTypePat ast.F1.[o].Idx scrutStart scrutCnt scrutIdx scrutConcreteTys src tok ast ex sym st (depth + 1)
+            let rOk = tcMatchConcreteTypePat ast.F2.[o].Idx scrutStart scrutCnt scrutIdx scrutConcreteTys src tok ast ex sym st (depth + 1)
+            lOk && rOk
+        | NodeKind.TyPatTup ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            if c <> scrutCnt || c < 0 then false
+            else
+                let mutable ok = true
+                let mutable i = 0
+                while i < c && ok do
+                    invariant (0 <= i && i <= c)
+                    decreases (c - i)
+                    if not (tcMatchConcreteTypePat ex.[s + i] scrutStart scrutCnt i scrutConcreteTys src tok ast ex sym st (depth + 1)) then
+                        ok <- false
+                    i <- i + 1
+                ok
+        | _ ->
+            if scrutIdx >= 0 && scrutIdx < scrutCnt then
+                let pTy = resolveTypeNode patN src tok ast ex sym st
+                pTy = scrutConcreteTys.[scrutIdx] || tcNormOctetForClosedSet pTy sym = tcNormOctetForClosedSet scrutConcreteTys.[scrutIdx] sym
+            else false
+
+/// Unified concrete static evaluator under active `SYM_TSUB_*` (`CsEvalKind.Guard` -> exact `CsGuardVerdict`; `CsEvalKind.IntVal` -> writes `valOut.[0]` and returns `CsGuardVerdict.True` or `Unknown`).
+/// Supports arbitrarily nested `NK_TYPE_MATCH` inside guards of both int-returning and bool-returning `NK_TYPE_MATCH` (§5.3)!
+let rec tcEvalConcreteAt (evalKind: CsEvalKind) (en: int) (platMode: CsPlatMode) (valOut: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : CsGuardVerdict =
+    require (valOut.Length >= 1 && 0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if en < 0 || depth >= 32 then CsGuardVerdict.Unknown
+    else
+        let o = en
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.TypeMatch ->
+            let sStart = ast.F1.[o].Idx
+            let sCnt = ast.F2.[o].Idx
+            let aStart = ast.F3.[o].Idx
+            let aCnt = ast.F4.[o].Idx
+            let sTys : int array = Array.create (if sCnt > 0 then sCnt else 1) (int PrimType.Unknown)
+            let mutable okS = sCnt > 0
+            let mutable si = 0
+            while si < sCnt do
+                invariant (0 <= si)
+                decreases (sCnt - si)
+                let stTy = lookupTypeSub src sym (tokStart tok ex.[sStart + si]) (tokLen tok ex.[sStart + si])
+                sTys.[si] <- stTy
+                if stTy = (int PrimType.Unknown) then okS <- false
+                si <- si + 1
+            if not okS then CsGuardVerdict.Unknown
+            else
+                let mutable res = CsGuardVerdict.Unknown
+                let mutable found = false
+                let mutable ai = 0
+                while ai < aCnt && not found do
+                    invariant (0 <= ai)
+                    decreases (aCnt - ai)
+                    let armN = ex.[aStart + ai]
+                    if armN >= 0 && tcMatchConcreteTypePat ast.F1.[armN].Idx sStart sCnt 0 sTys src tok ast ex sym st 0 then
+                        let ag = ast.F2.[armN].Idx
+                        let gv = if ag < 0 then CsGuardVerdict.True else tcEvalConcreteAt CsEvalKind.Guard ag platMode valOut src tok ast ex sym st (depth + 1)
+                        if gv = CsGuardVerdict.True then
+                            found <- true
+                            res <- tcEvalConcreteAt evalKind ast.F3.[armN].Idx platMode valOut src tok ast ex sym st (depth + 1)
+                        elif gv = CsGuardVerdict.Unknown then
+                            found <- true
+                            res <- CsGuardVerdict.Unknown
+                    ai <- ai + 1
+                res
+        | NodeKind.Unary ->
+            if evalKind = CsEvalKind.IntVal then
+                if ast.F1.[o].Idx = (int TokenKind.Minus) then
+                    if tcEvalConcreteAt CsEvalKind.IntVal ast.F2.[o].Idx platMode valOut src tok ast ex sym st (depth + 1) = CsGuardVerdict.True then
+                        valOut.[0] <- 0 - valOut.[0]
+                        CsGuardVerdict.True
+                    else CsGuardVerdict.Unknown
+                else CsGuardVerdict.Unknown
+            else
+                if ast.F1.[o].Idx = (int TokenKind.Not) then
+                    csGuardNot (tcEvalConcreteAt CsEvalKind.Guard ast.F2.[o].Idx platMode valOut src tok ast ex sym st (depth + 1))
+                else CsGuardVerdict.Unknown
+        | NodeKind.Binop ->
+            let op = ast.F1.[o].Idx
+            if evalKind = CsEvalKind.IntVal then
+                if tcEvalConcreteAt CsEvalKind.IntVal ast.F2.[o].Idx platMode valOut src tok ast ex sym st (depth + 1) <> CsGuardVerdict.True then
+                    CsGuardVerdict.Unknown
+                else
+                    let lv = valOut.[0]
+                    if tcEvalConcreteAt CsEvalKind.IntVal ast.F3.[o].Idx platMode valOut src tok ast ex sym st (depth + 1) <> CsGuardVerdict.True then
+                        CsGuardVerdict.Unknown
+                    else
+                        let rv = valOut.[0]
+                        if op = (int TokenKind.Plus) then
+                            valOut.[0] <- lv + rv
+                            CsGuardVerdict.True
+                        elif op = (int TokenKind.Minus) then
+                            valOut.[0] <- lv - rv
+                            CsGuardVerdict.True
+                        elif op = (int TokenKind.Star) then
+                            valOut.[0] <- lv * rv
+                            CsGuardVerdict.True
+                        else CsGuardVerdict.Unknown
+            else
+                if op = (int TokenKind.And) then
+                    let lv = tcEvalConcreteAt CsEvalKind.Guard ast.F2.[o].Idx platMode valOut src tok ast ex sym st (depth + 1)
+                    let rv = tcEvalConcreteAt CsEvalKind.Guard ast.F3.[o].Idx platMode valOut src tok ast ex sym st (depth + 1)
+                    csGuardAnd lv rv
+                elif op = (int TokenKind.Or) then
+                    let lv = tcEvalConcreteAt CsEvalKind.Guard ast.F2.[o].Idx platMode valOut src tok ast ex sym st (depth + 1)
+                    let rv = tcEvalConcreteAt CsEvalKind.Guard ast.F3.[o].Idx platMode valOut src tok ast ex sym st (depth + 1)
+                    csGuardOr lv rv
+                elif op = (int TokenKind.Eq) || op = (int TokenKind.Neq) || op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then
+                    if tcEvalConcreteAt CsEvalKind.IntVal ast.F2.[o].Idx platMode valOut src tok ast ex sym st (depth + 1) <> CsGuardVerdict.True then
+                        if op = (int TokenKind.Eq) || op = (int TokenKind.Neq) then
+                            let lb = tcEvalConcreteAt CsEvalKind.Guard ast.F2.[o].Idx platMode valOut src tok ast ex sym st (depth + 1)
+                            let rb = tcEvalConcreteAt CsEvalKind.Guard ast.F3.[o].Idx platMode valOut src tok ast ex sym st (depth + 1)
+                            if lb <> CsGuardVerdict.Unknown && rb <> CsGuardVerdict.Unknown then
+                                let beq = if op = (int TokenKind.Eq) then lb = rb else lb <> rb
+                                if beq then CsGuardVerdict.True else CsGuardVerdict.False
+                            else CsGuardVerdict.Unknown
+                        else CsGuardVerdict.Unknown
+                    else
+                        let lv = valOut.[0]
+                        if tcEvalConcreteAt CsEvalKind.IntVal ast.F3.[o].Idx platMode valOut src tok ast ex sym st (depth + 1) <> CsGuardVerdict.True then
+                            CsGuardVerdict.Unknown
+                        else
+                            csGuardCmpInt op lv valOut.[0]
+                else csEvalStaticGuard en platMode src tok ast ex sym st depth
+        | _ ->
+            if evalKind = CsEvalKind.IntVal then csEvalStaticInt en platMode valOut src tok ast ex sym st depth
+            else csEvalStaticGuard en platMode src tok ast ex sym st depth
+
+/// Evaluate a static integer expression under active concrete `SYM_TSUB_*` (supports nested guarded `NK_TYPE_MATCH`, §5.3).
+let tcEvalConcreteInt (en: int) (platMode: CsPlatMode) (valOut: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : CsGuardVerdict =
+    require (valOut.Length >= 1 && 0 <= depth && depth <= 32)
+    tcEvalConcreteAt CsEvalKind.IntVal en platMode valOut src tok ast ex sym st depth
+
+/// Evaluate a static boolean `when` guard under active concrete `SYM_TSUB_*` (supports nested guarded `NK_TYPE_MATCH`, §5.3).
+let tcEvalConcreteGuard (gn: int) (platMode: CsPlatMode) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : CsGuardVerdict =
+    require (0 <= depth && depth <= 32)
+    let valOut : int array = Array.zeroCreate 1
+    tcEvalConcreteAt CsEvalKind.Guard gn platMode valOut src tok ast ex sym st depth
+
+/// Infer unbound outer type parameters (e.g. `'T` in `Contiguous<'T, 'C>`) from already-settled
+/// constrained type parameters (e.g. `'C = array<int>`) via unique matching closed-set member AST.
+let tcInferRigidOuterClosedSetTypars (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCntG: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (inferred.Length >= CS_MAX_TP)
+    let _sSigElem = sym.Core.SigElem
+    let _sCsConstr = sym.Cs.CsConstr
+    let _sCsMem = sym.Cs.CsMem
+    if csHasAnyConstr ownerKind ownerId sym && tpCntG > 0 && tpCntG <= CS_MAX_TP then
+        let cCnt = sym.Raw.[(symSlot SymRegion.CsConstrCnt)]
+        let savedScR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+        let savedSigModR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csOwnerScope ownerKind ownerId ast sym st
+        if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < st.[(stSlotIdx StateSlot.SigElemCnt)] then
+            let sIdxR = _sSigElem.SigIdx.[ownerId]
+            let omR = if sIdxR >= 0 then tcFindSigOwnerMod sIdxR sym st else -1
+            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if omR >= 0 then omR + 1 else 0
+        let mutable ci = 0
+        while ci < cCnt do
+            invariant (0 <= ci)
+            decreases (cCnt - ci)
+            let co = ci
+            if toCsOwnerKind _sCsConstr.C0.[co] = ownerKind && _sCsConstr.C1.[co] = ownerId then
+                let tIdx = _sCsConstr.C2.[co]
+                if tIdx >= 0 && tIdx < tpCntG then
+                    let concTy = inferred.[tIdx]
+                    if concTy <> (int PrimType.Unknown) && not (isUnresolvedEmptyContainer concTy sym) then
+                        let ms = _sCsConstr.C4.[co]
+                        let mc = _sCsConstr.C5.[co]
+                        let mutable matchCnt = 0
+                        let mutable hitExpM = -1
+                        let mutable mi = 0
+                        while mi < mc do
+                            invariant (0 <= mi)
+                            decreases (mc - mi)
+                            let rawM = _sCsMem.C0.[ms + mi]
+                            let expM = csExpandAbbrevTypeNode rawM src tok ast ex sym st 0
+                            if csConcreteTyMatchesMemberAst concTy expM src tok ast ex sym then
+                                matchCnt <- matchCnt + 1
+                                hitExpM <- expM
+                            mi <- mi + 1
+                        if matchCnt = 1 && hitExpM >= 0 then
+                            tcUnifyTypePattern hitExpM concTy tpStart tpCntG inferred src tok ast ex sym 0
+            ci <- ci + 1
+        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScR
+        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSigModR
+
+/// Direct O(cCnt * mc) call-site closed-set & relational verification on `(ownerKind, ownerId)` (zero Cartesian blowup!),
+/// PLUS outer-typar inference from matched constructed members (e.g. `Pair<'U, 'U>` inferring `'U = bool` from `Pair<bool, bool>`).
+let tcVerifyCallSiteClosedSetFor (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCntG: int) (inferred: int array) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (inferred.Length >= CS_MAX_TP)
+    let _sSigElem = sym.Core.SigElem
+    let _sTParam = sym.Ext.TParam
+    let _sTSub = sym.Ext.TSub
+    let _sCsConstr = sym.Cs.CsConstr
+    let _sCsMem = sym.Cs.CsMem
+    if not (csHasAnyConstr ownerKind ownerId sym) then true
+    elif tpCntG <= 0 || tpCntG > CS_MAX_TP then
+        csRecordDiag errOff errLen (int DiagKind.CsResourceBudget) sym st
+        false
+    else
+        let mutable missing = false
+        let mutable ti = 0
+        while ti < tpCntG do
+            invariant (0 <= ti && ti <= tpCntG)
+            decreases (tpCntG - ti)
+            if (inferred.[ti] = (int PrimType.Unknown) || isUnresolvedEmptyContainer inferred.[ti] sym) && csTpHasConstr ownerKind ownerId ti sym then
+                csRecordDiag errOff errLen (int DiagKind.CsNeedsExpected) sym st
+                missing <- true
+            ti <- ti + 1
+        if missing then false
+        else
+            let cCnt = sym.Raw.[(symSlot SymRegion.CsConstrCnt)]
+            let mutable hasUnboundOuter = false
+            let mutable ou = 0
+            while ou < tpCntG do
+                invariant (0 <= ou && ou <= tpCntG)
+                decreases (tpCntG - ou)
+                if inferred.[ou] = (int PrimType.Unknown) && not (csTpHasConstr ownerKind ownerId ou sym) then hasUnboundOuter <- true
+                ou <- ou + 1
+            let savedScV = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+            let savedSigModV = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- csOwnerScope ownerKind ownerId ast sym st
+            if ownerKind = CsOwnerKind.SigElem && ownerId >= 0 && ownerId < st.[(stSlotIdx StateSlot.SigElemCnt)] then
+                let sIdxV = _sSigElem.SigIdx.[ownerId]
+                let omV = if sIdxV >= 0 then tcFindSigOwnerMod sIdxV sym st else -1
+                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if omV >= 0 then omV + 1 else 0
+            let mutable subBudgetOk = true
+            if hasUnboundOuter then
+                let tmpInf : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                let mutable ci0 = 0
+                while ci0 < cCnt && subBudgetOk do
+                    invariant (0 <= ci0)
+                    decreases (cCnt - ci0)
+                    let co0 = ci0
+                    if toCsOwnerKind _sCsConstr.C0.[co0] = ownerKind && _sCsConstr.C1.[co0] = ownerId then
+                        let tIdx = _sCsConstr.C2.[co0]
+                        if tIdx >= 0 && tIdx < tpCntG && inferred.[tIdx] <> (int PrimType.Unknown) && not (isUnresolvedEmptyContainer inferred.[tIdx] sym) then
+                            let ms = _sCsConstr.C4.[co0]
+                            let mc = _sCsConstr.C5.[co0]
+                            let mutable mi = 0
+                            let mutable resolvedOuter = false
+                            while mi < mc && not resolvedOuter && subBudgetOk do
+                                invariant (0 <= mi)
+                                decreases (mc - mi)
+                                let rawM = _sCsMem.C0.[ms + mi]
+                                let expM = csExpandAbbrevTypeNode rawM src tok ast ex sym st 0
+                                let mutable k = 0
+                                while k < tpCntG do
+                                    invariant (0 <= k && k <= tpCntG)
+                                    decreases (tpCntG - k)
+                                    tmpInf.[k] <- inferred.[k]
+                                    k <- k + 1
+                                tcUnifyTypePattern expM inferred.[tIdx] tpStart tpCntG tmpInf src tok ast ex sym 0
+                                let savedSubT = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                if savedSubT + tpCntG > SYM_TSUB_CAP then
+                                    csRecordDiag errOff errLen (int DiagKind.CsResourceBudget) sym st
+                                    subBudgetOk <- false
+                                else
+                                    let mutable ut = 0
+                                    while ut < tpCntG && sym.Raw.[(symSlot SymRegion.TSubCnt)] < SYM_TSUB_CAP do
+                                        invariant (0 <= ut && ut <= tpCntG)
+                                        decreases (tpCntG - ut)
+                                        if tmpInf.[ut] <> (int PrimType.Unknown) then
+                                            let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                            let tpo = tpStart + ut
+                                            _sTSub.Off.[so] <- _sTParam.Off.[tpo]
+                                            _sTSub.Len.[so] <- _sTParam.Len.[tpo]
+                                            _sTSub.ConcreteTy.[so] <- tmpInf.[ut]
+                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                        ut <- ut + 1
+                                    let candTy = resolveTypeNode expM src tok ast ex sym st
+                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubT
+                                    if candTy = inferred.[tIdx] || tcNormOctetForClosedSet candTy sym = tcNormOctetForClosedSet inferred.[tIdx] sym then
+                                        k <- 0
+                                        while k < tpCntG do
+                                            invariant (0 <= k && k <= tpCntG)
+                                            decreases (tpCntG - k)
+                                            if inferred.[k] = (int PrimType.Unknown) && tmpInf.[k] <> (int PrimType.Unknown) then
+                                                inferred.[k] <- tmpInf.[k]
+                                            k <- k + 1
+                                        resolvedOuter <- true
+                                mi <- mi + 1
+                    ci0 <- ci0 + 1
+            if not subBudgetOk then
+                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScV
+                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSigModV
+                false
+            else
+            let savedSub = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            if savedSub + tpCntG > SYM_TSUB_CAP then
+                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScV
+                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSigModV
+                csRecordDiag errOff errLen (int DiagKind.CsResourceBudget) sym st
+                false
+            else
+            let mutable ui = 0
+            while ui < tpCntG && sym.Raw.[(symSlot SymRegion.TSubCnt)] < SYM_TSUB_CAP do
+                invariant (0 <= ui && ui <= tpCntG)
+                decreases (tpCntG - ui)
+                if inferred.[ui] <> (int PrimType.Unknown) then
+                    let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                    let tpo = tpStart + ui
+                    _sTSub.Off.[so] <- _sTParam.Off.[tpo]
+                    _sTSub.Len.[so] <- _sTParam.Len.[tpo]
+                    _sTSub.ConcreteTy.[so] <- inferred.[ui]
+                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                ui <- ui + 1
+            let mutable allOk = true
+            let mutable ci = 0
+            while ci < cCnt && allOk do
+                invariant (0 <= ci)
+                decreases (cCnt - ci)
+                let co = ci
+                if toCsOwnerKind _sCsConstr.C0.[co] = ownerKind && _sCsConstr.C1.[co] = ownerId then
+                    let tIdx = _sCsConstr.C2.[co]
+                    if tIdx < 0 || tIdx >= tpCntG then allOk <- false
+                    else
+                        let ms = _sCsConstr.C4.[co]
+                        let mc = _sCsConstr.C5.[co]
+                        let mutable hit = false
+                        let mutable mi = 0
+                        while mi < mc && not hit do
+                            invariant (0 <= mi)
+                            decreases (mc - mi)
+                            let rawM = _sCsMem.C0.[ms + mi]
+                            let expM = csExpandAbbrevTypeNode rawM src tok ast ex sym st 0
+                            let mTy = resolveTypeNode expM src tok ast ex sym st
+                            if mTy = inferred.[tIdx] || tcNormOctetForClosedSet mTy sym = tcNormOctetForClosedSet inferred.[tIdx] sym then hit <- true
+                            mi <- mi + 1
+                        if not hit then allOk <- false
+                ci <- ci + 1
+            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScV
+            sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSigModV
+            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+            if not allOk then
+                csRecordDiag errOff errLen (int DiagKind.CsEmptyMeet) sym st
+            allOk
+
+/// True iff expression `nid` requires a bidirectional expected type or head-directed filtering before eager checking (§3.4.2):
+/// unannotated lambdas, `None`, empty arrays `[]`, `Some`/`Ok`/`Error` wrapping such an expression, or tuples containing one.
+let rec tcExprNeedsExpectedHead (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if nid < 0 || depth >= 16 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Lambda -> true
+        | NodeKind.Var -> ast.F1.[o].Idx >= 0 && (tokEqLit src tok ast.F1.[o].Idx "None" || tokEqLit src tok ast.F1.[o].Idx "Empty")
+        | NodeKind.ArrLit ->
+            let c = ast.F2.[o].Idx
+            if c = 0 then true
+            else
+                let s = ast.F1.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < c && not hit do
+                    invariant (0 <= i)
+                    decreases (c - i)
+                    if tcExprNeedsExpectedHead ex.[s + i] src tok ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.ArrComp ->
+            let s = ast.F1.[o].Idx
+            let c = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                invariant (0 <= i)
+                decreases (c - i)
+                if tcExprNeedsExpectedHead ex.[s + i] src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Binop ->
+            ast.F1.[o].Idx = (int TokenKind.Coloncolon) && (
+                tcExprNeedsExpectedHead ast.F2.[o].Idx src tok ast ex (depth + 1) ||
+                tcExprNeedsExpectedHead ast.F3.[o].Idx src tok ast ex (depth + 1)
+            )
+        | NodeKind.Call ->
+            let calleeN = ast.F1.[o].Idx
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            if calleeN >= 0 && (int ast.Kind.[calleeN]) = (int NodeKind.Var) && ast.F1.[calleeN].Idx >= 0 && aC >= 1 then
+                let ct = ast.F1.[calleeN].Idx
+                if tokEqLit src tok ct "Ok" || tokEqLit src tok ct "Error" then
+                    true
+                elif tokEqLit src tok ct "Some" then
+                    tcExprNeedsExpectedHead ex.[aS] src tok ast ex (depth + 1)
+                else false
+            else false
+        | NodeKind.Tuple ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                invariant (0 <= i)
+                decreases (c - i)
+                if tcExprNeedsExpectedHead ex.[s + i] src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | _ -> false
+
+let rec tcPatContainsCons (pid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if pid < 0 || depth >= 32 then false
+    else
+        let o = pid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.PatCons -> true
+        | NodeKind.PatAnd ->
+            tcPatContainsCons ast.F1.[o].Idx ast ex (depth + 1) ||
+            tcPatContainsCons ast.F2.[o].Idx ast ex (depth + 1)
+        | NodeKind.PatTup | NodeKind.PatArr ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < pc && not hit do
+                invariant (0 <= i)
+                decreases (pc - i)
+                if tcPatContainsCons ex.[ps + i] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.PatCtor ->
+            let ps = ast.F2.[o].Idx
+            let pc = ast.F3.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < pc && not hit do
+                invariant (0 <= i)
+                decreases (pc - i)
+                if tcPatContainsCons ex.[ps + i] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | _ -> false
+
+let rec tcExprIsPureConstInt (nid: int) (ast: AstSoA) (depth: int) : bool =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if nid < 0 || depth >= 16 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Int -> ast.Ty.[o].Idx = (int PrimType.Int)
+        | NodeKind.Var -> ast.F4.[o].Idx = 1 && ast.Ty.[o].Idx = (int PrimType.Int)
+        | NodeKind.Unary -> ast.F1.[o].Idx = (int TokenKind.Minus) && tcExprIsPureConstInt ast.F2.[o].Idx ast (depth + 1)
+        | _ -> false
+
+let tcKnownStaticContigLen (arrN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1
+    let _sLoc = sym.Core.Loc
+    if arrN < 0 then -1
+    else
+        let ao = arrN
+        if (int ast.Kind.[ao]) = (int NodeKind.ArrLit) then
+            let c = ast.F2.[ao].Idx
+            if c >= 0 then c else -1
+        elif (int ast.Kind.[ao]) = (int NodeKind.Var) then
+            let ti = ast.F1.[ao].Idx
+            if ti >= 0 then
+                let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
+                if li >= 0 && toLocKind _sLoc.Kind.[li] = LocKind.StaticArrLen then
+                    let lv = _sLoc.AuxVal.[li]
+                    if lv >= 0 then lv else -1
+                else -1
+            else -1
+        else -1
+
+let tcVerifyCallSiteClosedSet (fi: int) (tpStart: int) (tpCntG: int) (inferred: int array) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (inferred.Length >= CS_MAX_TP)
+    tcVerifyCallSiteClosedSetFor CsOwnerKind.Fn fi tpStart tpCntG inferred errOff errLen src tok ast ex sym st
+

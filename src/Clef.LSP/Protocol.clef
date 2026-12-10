@@ -1,0 +1,439 @@
+module Clef.LSP.Protocol
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgScopeDelta
+open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
+open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
+open Clef.Compiler.Service.Verification.Contracts.FloatGappa
+open Clef.Compiler.Service.Verification.Contracts.PolyRingAndGroebner
+open Clef.Compiler.Service.Verification.Contracts.EMatchAndAuto
+open Clef.Compiler.Service.Verification.Contracts.TypeInvariants
+open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
+open Clef.Compiler.Service.Verification.Contracts.HoudiniLoops
+open Clef.Compiler.Service.Verification.Contracts.BoundsModeShift
+open Clef.Compiler.Service.Verification.Contracts.ExprAndPredChecker
+open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
+open Clef.Compiler.Service.Verification.Contracts.IncrementalCache
+open Clef.Compiler.Service.Diagnostics.Analysis
+open Clef.Compiler.Service.Diagnostics.Diagnostics
+open Clef.Compiler.Service.Diagnostics.Dossier
+open Clef.Compiler.Service.Diagnostics.SourceDocs
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
+open FidprojHost
+open Clef.LSP.Workspace
+
+// =========================================================================
+// 14. Pure-Clef Stdio JSON-RPC 2.0 LSP Server (`clef lsp` / `clef-lsp`)
+// Full `clef-vscode` Drop-In Parity (zero .NET, pure NTU Clef):
+//   - Multi-root & single-root recursive `*.fidproj` discovery + `[dependencies]` DAG
+//   - Multi-file project checking with live unsaved editor buffer overlay
+//   - Cross-file hover, Go-to-Definition, completions, documentSymbol, semanticTokens,
+//     inlayHint, codeLens, codeAction, clef/workspaceStatus, clef/workspaceGraph,
+//     clef/rebuildDag, clef/obligations, clef/gutter, clef/hypergraph, clef/nodeDetail
+// =========================================================================
+
+let readStdinExact (dst: int array) (count: int) : int =
+    let chunk : int array = Array.zeroCreate 4096
+    let mutable got = 0
+    let mutable ok = true
+    while got < count && ok do
+        let rem = count - got
+        let want = if rem < 4096 then rem else 4096
+        let n = c_read 0 chunk want
+        if n <= 0 then ok <- false
+        else
+            Array.blit chunk 0 dst got n
+            got <- got + n
+    if ok && got = count then count else -1
+
+let lspReadHeaderLen (one: int array) : int =
+    let hdr : int array = Array.zeroCreate 4096
+    let mutable hlen = 0
+    let mutable doneHdr = false
+    let mutable eof = false
+    while not doneHdr && not eof && hlen < 4090 do
+        let b = readStdinByte one
+        if b < 0 then eof <- true
+        else
+            hdr.[hlen] <- b
+            hlen <- hlen + 1
+            if hlen >= 4 && hdr.[hlen - 4] = 13 && hdr.[hlen - 3] = 10 && hdr.[hlen - 2] = 13 && hdr.[hlen - 1] = 10 then
+                doneHdr <- true
+            elif hlen >= 2 && hdr.[hlen - 2] = 10 && hdr.[hlen - 1] = 10 then
+                doneHdr <- true
+    if eof || not doneHdr then -1
+    else
+        let mutable clen = -1
+        let mutable i = 0
+        while i < hlen && clen < 0 do
+            if i + 15 <= hlen && bytesEqLit hdr i 15 "Content-Length:" then
+                let mutable j = i + 15
+                while j < hlen && (hdr.[j] = 32 || hdr.[j] = 9) do j <- j + 1
+                let mutable v = 0
+                let mutable any = false
+                while j < hlen && hdr.[j] >= 48 && hdr.[j] <= 57 do
+                    v <- v * 10 + (hdr.[j] - 48)
+                    any <- true
+                    j <- j + 1
+                if any then clen <- v
+            i <- i + 1
+        clen
+
+let lspSendMessage (body: int array) (bodyLen: int) : unit =
+    let hdrStr = String.concat2 "Content-Length: " (String.concat2 (Format.int bodyLen) "\r\n\r\n")
+    let hBytes = String.toBytes hdrStr
+    writeStdoutBytes hBytes hBytes.Length
+    writeStdoutBytes body bodyLen
+
+let jsonFindValPosFrom (buf: int array) (startPos: int) (endPos: int) (key: string) : int =
+    let kl = key.Length
+    let mutable i = startPos
+    let mutable found = -1
+    while i < endPos && found < 0 do
+        if buf.[i] = 34 then
+            let ks = i + 1
+            let mutable j = ks
+            while j < endPos && buf.[j] <> 34 do
+                if buf.[j] = 92 && j + 1 < endPos then j <- j + 2
+                else j <- j + 1
+            let klen = j - ks
+            if j < endPos then j <- j + 1
+            let mutable p = j
+            while p < endPos && (buf.[p] = 32 || buf.[p] = 9 || buf.[p] = 10 || buf.[p] = 13) do p <- p + 1
+            if p < endPos && buf.[p] = 58 then
+                if klen = kl && bytesEqLit buf ks klen key then
+                    p <- p + 1
+                    while p < endPos && (buf.[p] = 32 || buf.[p] = 9 || buf.[p] = 10 || buf.[p] = 13) do p <- p + 1
+                    found <- p
+                else
+                    i <- p + 1
+            else
+                i <- j
+        else
+            i <- i + 1
+    found
+
+let jsonFindValPos (buf: int array) (len: int) (key: string) : int =
+    jsonFindValPosFrom buf 0 len key
+
+let jsonDecodeStringAt (buf: int array) (len: int) (valPos: int) (dst: int array) : int =
+    if valPos < 0 || valPos >= len || buf.[valPos] <> 34 then -1
+    else
+        let maxOut = dst.Length - 1
+        let mutable i = valPos + 1
+        let mutable outLen = 0
+        let mutable fin = false
+        while i < len && not fin do
+            let c = buf.[i]
+            if c = 34 then
+                fin <- true
+            elif c = 92 && i + 1 < len then
+                let e = buf.[i + 1]
+                if outLen < maxOut then
+                    dst.[outLen] <-
+                        match char e with
+                        | 'n' -> int '\n'
+                        | 'r' -> int '\r'
+                        | 't' -> int '\t'
+                        | '"' | '\\' | '/' -> e
+                        | _ -> e
+                    outLen <- outLen + 1
+                i <- i + 2
+            else
+                if outLen < maxOut then
+                    dst.[outLen] <- c
+                    outLen <- outLen + 1
+                i <- i + 1
+        outLen
+
+let jsonGetString (buf: int array) (len: int) (key: string) : string =
+    let vp = jsonFindValPos buf len key
+    if vp < 0 then ""
+    else
+        let tmp : int array = Array.zeroCreate 4096
+        let slen = jsonDecodeStringAt buf len vp tmp
+        if slen <= 0 then ""
+        else sliceStr tmp 0 slen
+
+let jsonExtractWorkspaceRoots (buf: int array) (len: int) (rootsOut: string array) (cntRef: int array) : unit =
+    cntRef.[0] <- 0
+    let tmp : int array = Array.zeroCreate 4096
+    // 1. Parse all `uri` entries inside `workspaceFolders: [ ... ]`
+    let wfPos = jsonFindValPos buf len "workspaceFolders"
+    if wfPos >= 0 && wfPos < len && buf.[wfPos] = 91 then
+        let mutable depth = 0
+        let mutable i = wfPos
+        let mutable arrEnd = wfPos
+        let mutable inStr = false
+        let mutable stop = false
+        while i < len && not stop do
+            let c = buf.[i]
+            if inStr then
+                if c = 92 && i + 1 < len then i <- i + 2
+                elif c = 34 then
+                    inStr <- false
+                    i <- i + 1
+                else i <- i + 1
+            else
+                if c = 34 then
+                    inStr <- true
+                    i <- i + 1
+                elif c = 91 then
+                    depth <- depth + 1
+                    i <- i + 1
+                elif c = 93 then
+                    depth <- depth - 1
+                    arrEnd <- i
+                    if depth = 0 then stop <- true
+                    i <- i + 1
+                else i <- i + 1
+        let mutable scan = wfPos + 1
+        while scan < arrEnd && cntRef.[0] < rootsOut.Length do
+            let up = jsonFindValPosFrom buf scan arrEnd "uri"
+            if up < 0 then
+                scan <- arrEnd
+            else
+                let slen = jsonDecodeStringAt buf arrEnd up tmp
+                if slen > 0 then
+                    let uStr = sliceStr tmp 0 slen
+                    let pStr = lspUriToPath uStr
+                    if pStr.Length > 0 && hostFindNormKeyIdx rootsOut cntRef.[0] (hostNormKey pStr) < 0 then
+                        rootsOut.[cntRef.[0]] <- pStr
+                        cntRef.[0] <- cntRef.[0] + 1
+                scan <- up + (if slen > 0 then slen + 2 else 1)
+    // 2. Fallback to `rootUri` or `rootPath`
+    if cntRef.[0] = 0 then
+        let ru = jsonGetString buf len "rootUri"
+        if ru.Length > 0 then
+            let pStr = lspUriToPath ru
+            if pStr.Length > 0 then
+                rootsOut.[0] <- pStr
+                cntRef.[0] <- 1
+        else
+            let rp = jsonGetString buf len "rootPath"
+            if rp.Length > 0 then
+                rootsOut.[0] <- hostNormalizePathPreserve rp
+                cntRef.[0] <- 1
+
+let jsonGetIntFrom (buf: int array) (startPos: int) (endPos: int) (key: string) : int =
+    let vp = jsonFindValPosFrom buf startPos endPos key
+    if vp < 0 || vp >= endPos then -1
+    else
+        let mutable i = vp
+        let mutable neg = false
+        if buf.[i] = 45 then
+            neg <- true
+            i <- i + 1
+        let mutable v = 0
+        let mutable any = false
+        while i < endPos && buf.[i] >= 48 && buf.[i] <= 57 do
+            v <- v * 10 + (buf.[i] - 48)
+            any <- true
+            i <- i + 1
+        if not any then -1
+        elif neg then -v
+        else v
+
+let jsonGetInt (buf: int array) (len: int) (key: string) : int =
+    jsonGetIntFrom buf 0 len key
+
+let jsonFindMatchingBrace (buf: int array) (startPos: int) (endPos: int) (openCh: int) (closeCh: int) : int =
+    if startPos < 0 || startPos >= endPos || endPos > buf.Length || buf.[startPos] <> openCh then -1
+    else
+        let mutable depth = 0
+        let mutable inStr = false
+        let mutable i = startPos
+        let mutable found = -1
+        while i < endPos && found < 0 do
+            let c = buf.[i]
+            if inStr then
+                if c = 92 && i + 1 < endPos then i <- i + 2
+                elif c = 34 then
+                    inStr <- false
+                    i <- i + 1
+                else i <- i + 1
+            else
+                if c = 34 then
+                    inStr <- true
+                    i <- i + 1
+                elif c = openCh then
+                    depth <- depth + 1
+                    i <- i + 1
+                elif c = closeCh then
+                    depth <- depth - 1
+                    if depth = 0 then found <- i
+                    i <- i + 1
+                else i <- i + 1
+        found
+
+let jsonGetRawId (buf: int array) (len: int) : string =
+    let vp = jsonFindValPos buf len "id"
+    if vp < 0 || vp >= len then "null"
+    elif buf.[vp] = 34 then
+        let mutable j = vp + 1
+        while j < len && buf.[j] <> 34 do
+            if buf.[j] = 92 && j + 1 < len then j <- j + 2
+            else j <- j + 1
+        if j < len then j <- j + 1
+        sliceStr buf vp (j - vp)
+    else
+        let mutable j = vp
+        while j < len && buf.[j] <> 44 && buf.[j] <> 125 && buf.[j] <> 32 && buf.[j] <> 10 && buf.[j] <> 13 do
+            j <- j + 1
+        sliceStr buf vp (j - vp)
+
+let lspLineInFile (src: int array) (fileStart: int) (off: int) : int =
+    let mutable line = 0
+    let mutable i = fileStart
+    while i < off do
+        if src.[i] = 10 then line <- line + 1
+        i <- i + 1
+    line
+
+let lspUtf16Len (src: int array) (startOff: int) (byteLen: int) : int =
+    let mutable u16 = 0
+    let mutable i = if startOff < 0 then 0 else startOff
+    let rawEnd = i + (if byteLen > 0 then byteLen else 0)
+    let lim = if rawEnd > src.Length then src.Length else rawEnd
+    while i < lim do
+        let b = src.[i]
+        if b < 128 then u16 <- u16 + 1
+        elif b >= 240 then u16 <- u16 + 2
+        elif b >= 192 then u16 <- u16 + 1
+        i <- i + 1
+    u16
+
+let lspColInFile (src: int array) (fileStart: int) (off: int) : int =
+    let fsSafe = if fileStart < 0 then 0 elif fileStart > src.Length then src.Length else fileStart
+    let limOff = if off < fsSafe then fsSafe elif off > src.Length then src.Length else off
+    let mutable i = limOff
+    while i > fsSafe && src.[i - 1] <> 10 do
+        i <- i - 1
+    lspUtf16Len src i (limOff - i)
+
+let lspOffsetInFile (src: int array) (fileStart: int) (fileEnd: int) (targetLine: int) (targetChar: int) : int =
+    let fsSafe = if fileStart < 0 then 0 elif fileStart > src.Length then src.Length else fileStart
+    let limEnd = if fileEnd < fsSafe then fsSafe elif fileEnd > src.Length then src.Length else fileEnd
+    let mutable curLine = 0
+    let mutable off = fsSafe
+    while off < limEnd && curLine < targetLine do
+        if src.[off] = 10 then curLine <- curLine + 1
+        off <- off + 1
+    let mutable u16 = 0
+    let mutable stopCol = false
+    while off < limEnd && src.[off] <> 10 && src.[off] <> 13 && u16 < targetChar && not stopCol do
+        let b = src.[off]
+        if b < 128 then
+            off <- off + 1
+            u16 <- u16 + 1
+        elif b >= 240 then
+            if u16 + 2 <= targetChar then
+                let step = if off + 4 <= limEnd then 4 else limEnd - off
+                off <- off + step
+                u16 <- u16 + 2
+            else
+                stopCol <- true
+        elif b >= 224 then
+            let step = if off + 3 <= limEnd then 3 else limEnd - off
+            off <- off + step
+            u16 <- u16 + 1
+        elif b >= 192 then
+            let step = if off + 2 <= limEnd then 2 else limEnd - off
+            off <- off + step
+            u16 <- u16 + 1
+        else
+            off <- off + 1
+    if off > limEnd then limEnd else off
+
+let rec lspAstTokenRec (ast: AstSoA) (aid: int) (depth: int) : int =
+    if aid < 0 || depth > 8 then -1
+    else
+        let o = aid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.DeclFn | NodeKind.DeclLit | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum | NodeKind.DeclMod | NodeKind.DeclRequire | NodeKind.DeclProve | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Check | NodeKind.Invariant | NodeKind.Decreases | NodeKind.Var | NodeKind.Int | NodeKind.Str | NodeKind.Let | NodeKind.AssignVar | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet ->
+            ast.F1.[o].Idx
+        | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
+            if ast.Aux.[o] >= 0 then ast.Aux.[o] else -1
+        | NodeKind.Field ->
+            ast.F2.[o].Idx
+        | NodeKind.Match ->
+            if ast.F4.[o].Idx > 0 then ast.F4.[o].Idx else -1
+        | NodeKind.While | NodeKind.PatOr ->
+            if ast.F3.[o].Idx > 0 then ast.F3.[o].Idx else -1
+        | NodeKind.For ->
+            if ast.Aux.[o] > 0 then ast.Aux.[o] else ast.F1.[o].Idx
+        | NodeKind.Binop | NodeKind.Unary ->
+            if ast.F2.[o].Idx >= 0 then lspAstTokenRec ast ast.F2.[o].Idx (depth + 1) else -1
+        | NodeKind.Index | NodeKind.AssignIdx | NodeKind.Call ->
+            if ast.F1.[o].Idx >= 0 then lspAstTokenRec ast ast.F1.[o].Idx (depth + 1) else -1
+        | _ -> -1
+
+let lspAstToken (ast: AstSoA) (aid: int) : int =
+    lspAstTokenRec ast aid 0
+
+let lspAstOff (tok: TokenSoA) (ast: AstSoA) (aid: int) : int =
+    let tIdx = lspAstToken ast aid
+    if tIdx >= 0 then tokStart tok tIdx else -1
+
+let lspObKindName (k: int) : string =
+    match toObligationKind k with
+    | ObligationKind.DivNonZero -> "DivisorNonZero"
+    | ObligationKind.ArrBounds -> "ArrayIndexBounds"
+    | ObligationKind.RangeBounds -> "RangeBounds"
+    | ObligationKind.MatchExhaustive -> "MatchExhaustive"
+    | ObligationKind.RegionLifetime -> "RegionLifetime"
+    | ObligationKind.BitwiseBounds -> "BitwiseBounds"
+    | ObligationKind.RealRange -> "RealRangeBounds"
+    | ObligationKind.ContractCheck -> "ContractCheck"
+    | _ -> "Obligation"
+
+let lspObStatusName (st: int) : string =
+    match toObligationStatus st with
+    | ObligationStatus.Static -> "static"
+    | ObligationStatus.Solver -> "solver"
+    | ObligationStatus.Violated -> "violated"
+    | _ -> "pending"
+
+let lspGutterKind (k: int) (status: int) : string =
+    if toObligationKind k = ObligationKind.RegionLifetime then "region"
+    else
+        match toObligationStatus status with
+        | ObligationStatus.Static -> "proved"
+        | ObligationStatus.Solver -> "solver"
+        | ObligationStatus.Violated -> "violated"
+        | _ -> "pending"
+
+let lspInlineHintText (k: int) (status: int) : string =
+    if toObligationKind k = ObligationKind.RegionLifetime then "arena"
+    else
+        match toObligationStatus status with
+        | ObligationStatus.Static -> "proved (elided)"
+        | ObligationStatus.Solver -> "solver (elided)"
+        | ObligationStatus.Violated -> "VIOLATED"
+        | _ ->
+            match toObligationKind k with
+            | ObligationKind.ArrBounds -> "bounds?"
+            | ObligationKind.DivNonZero -> "div!=0?"
+            | ObligationKind.RangeBounds -> "range?"
+            | ObligationKind.ContractCheck -> "check"
+            | _ -> "pending"
+

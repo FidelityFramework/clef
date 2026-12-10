@@ -1,0 +1,50 @@
+/// JavaScript / JSIR async `Promise` and foreign `JsValue` narrowing boundary intrinsics.
+[<ClefCorePrelude>]
+module Clef.Core.JsInterop
+
+/// Asynchronous JavaScript `Promise<'T>` boundary operations for the JSIR backend (forbidden inside erased contracts).
+[<ClefCorePrelude>]
+module Promise =
+    /// Suspends an `[<JsAsync>]` / `async { ... }` function until `promise` settles and returns its resolved value.
+    /// @param promise: Pending JavaScript `Promise<'T>`.
+    /// @returns: Resolved value of type `'T`.
+    [<ClefIntrinsic("Promise.await")>]
+    val await<'T> (promise: Promise<'T>) : 'T
+
+    /// Awaits `promise` and captures JavaScript rejection explicitly as `Result<JsValue, JsValue>` without throwing exceptions.
+    /// @param promise: Pending JavaScript `Promise<'T>`.
+    /// @returns: `Ok` with the resolved `JsValue`, or `Error` with the rejected `JsValue`.
+    [<ClefIntrinsic("Promise.awaitResult")>]
+    val awaitResult<'T> (promise: Promise<'T>) : Result<JsValue, JsValue>
+
+    /// Wraps `value` in an immediately resolved `Promise<'T>`.
+    /// @param value: Value to wrap.
+    /// @returns: Resolved `Promise<'T>`.
+    [<ClefIntrinsic("Promise.resolve")>]
+    val resolve<'T> (value: 'T) : Promise<'T>
+
+/// Foreign JavaScript `JsValue` schema narrowing and host clock operations (JSIR backend).
+[<ClefCorePrelude>]
+module Js =
+    /// Safely narrows an opaque foreign `JsValue` to a Pure-NTU `int`, returning `Error value` if the JS value is not an integer.
+    /// @param value: Opaque foreign JavaScript value.
+    /// @returns: `Ok n` if `value` is a finite integer, otherwise `Error value`.
+    [<ClefIntrinsic("Js.narrowInt")>]
+    val narrowInt (value: JsValue) : Result<int, JsValue>
+
+    /// Safely narrows an opaque foreign `JsValue` to a `string`, returning `Error value` if the JS value is not a string.
+    /// @param value: Opaque foreign JavaScript value.
+    /// @returns: `Ok s` if `value` is a JavaScript string, otherwise `Error value`.
+    [<ClefIntrinsic("Js.narrowString")>]
+    val narrowString (value: JsValue) : Result<string, JsValue>
+
+    /// Safely narrows an opaque foreign `JsValue` to a `bool`, returning `Error value` if the JS value is not a boolean.
+    /// @param value: Opaque foreign JavaScript value.
+    /// @returns: `Ok b` if `value` is a JavaScript boolean, otherwise `Error value`.
+    [<ClefIntrinsic("Js.narrowBool")>]
+    val narrowBool (value: JsValue) : Result<bool, JsValue>
+
+    /// Returns the JavaScript host monotonic/epoch timestamp in milliseconds (`Date.now()`). Non-deterministic; forbidden inside erased contracts (`CCS8480`).
+    /// @returns: Current host timestamp in milliseconds.
+    [<ClefIntrinsic("Js.nowMs")>]
+    val nowMs () : int

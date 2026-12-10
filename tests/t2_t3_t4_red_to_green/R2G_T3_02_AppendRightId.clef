@@ -1,0 +1,23 @@
+type IntList =
+    | Nil
+    | Cons of int * IntList
+
+let rec append (xs: IntList) (ys: IntList) : IntList =
+    decreases xs
+    match xs with
+    | Nil -> ys
+    | Cons (h, t) -> Cons (h, append t ys)
+
+prove rec appendRightId (xs: IntList) =
+    decreases xs
+    ensure (append xs Nil = xs)
+    match xs with
+    | Nil -> ()
+    | Cons (h, t) ->
+        prove (appendRightId t)
+        append (Cons (h, t)) Nil
+        |> Proof.equals (Cons (h, append t Nil))
+        |> Proof.equals (Cons (h, t))
+        |> ignore
+
+let main () : int = 0

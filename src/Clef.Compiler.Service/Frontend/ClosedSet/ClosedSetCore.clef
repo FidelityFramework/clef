@@ -1,0 +1,485 @@
+module Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Arena.SyntaxKinds
+
+// =========================================================================
+// Closed-Set Type Constraints & Static Type-Match Engine (Spec v14)
+// Normative authority: `spec/closed-set-type-constraints.md`
+//
+// Pure-NTU, zero runtime tags, zero scalar enumeration in the PHG:
+// - 4-wide vectorized `PhgBitset` operations (`phgBitsetCopy`, `phgBitsetOr4`,
+//   `phgBitsetAnd4`, `phgBitsetAndNot4`, `phgBitsetPopcount`, `phgBitsetAnyNonZero4`,
+//   `Simd.anyNonZero4`, `Bits.ctz`).
+// - Direct `require`/`ensure` contracts on runtime compiler helpers.
+// - Fail-closed on capacity (`CCS8514`), DAG cycles / outer-parametric collisions
+//   (`CCS8511`), empty meet (`CCS8502`), and unsettled Tier 2/4 verdicts.
+// =========================================================================
+
+let [<Literal>] CS_MAX_ROWS = 256
+let [<Literal>] CS_MAX_TP = 8
+let [<Literal>] CS_MAX_ARMS = 64
+
+prove cs_engine_budget_bounds =
+    ensure (CS_MAX_ROWS = CS_UNIV_CAP && CS_MAX_ROWS = CS_UNIV_WORDS * 64 && CS_MAX_TP = 8)
+
+/// Report a closed-set diagnostic into `SYM_DIAG_*` (mirroring `TypeChecker.recordTypeDiag`).
+let csRecordDiag (off: int) (len: int) (diagId: int) (sym: SymStore) (st: int array) : unit =
+    let _sDiag = sym.Ext.Diag
+    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+    let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]
+    st.[(stSlotIdx StateSlot.DiagCnt)] <- cnt + 1
+    if cnt >= 0 && cnt < SYM_DIAG_CAP then
+        let o = cnt
+        _sDiag.Off.[o] <- off
+        _sDiag.Len.[o] <- len
+        _sDiag.CodeId.[o] <- diagId
+        _sDiag.Aux.[o] <- 0
+
+// =========================================================================
+// Shared Container Interners & RFC 0005 Pure Helpers
+// Single source of truth consumed by ClosedSetEngine, CeElaborator, TypeChecker.
+// =========================================================================
+
+/// Intern a homogeneous array type `array<elemTy>` (`TY_INT_ARR` for `TY_INT`, `TY_STR_ARR` for `TY_STR`,
+/// else `TY_ARR_BASE + i`). `elemTy = TY_UNKNOWN` interns a distinct wildcard slot for empty `[]` refinement.
+let internArrType (sym: SymStore) (elemTy: int) : int =
+    ensure (fun r -> r >= 0)
+    if elemTy = (int PrimType.Int) then (int PrimType.IntArr)
+    elif elemTy = (int PrimType.Str) then (int PrimType.StrArr)
+    else
+        let cnt = sym.Raw.[(symSlot SymRegion.ArrCnt)]
+        let lim = if cnt < 0 then 0 elif cnt > SYM_ARR_CAP then SYM_ARR_CAP else cnt
+        let mutable i = 0
+        let mutable found = -1
+        while i + 4 <= lim && found < 0 do
+            invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+            decreases (lim - i)
+            let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.ArrBase) + i) elemTy
+            if m <> 0 then
+                let idx = i + Bits.ctz m
+                if idx >= 0 && idx < lim then found <- idx
+            i <- i + 4
+        while i < lim && found < 0 do
+            invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+            decreases (lim - i)
+            if sym.Raw.[(symSlot SymRegion.ArrBase) + i] = elemTy then found <- i
+            i <- i + 1
+        if found >= 0 && found < SYM_ARR_CAP then (int TypeRange.ArrBase) + found
+        elif cnt >= 0 && cnt < SYM_ARR_CAP then
+            sym.Raw.[(symSlot SymRegion.ArrBase) + cnt] <- elemTy
+            sym.Raw.[(symSlot SymRegion.ArrCnt)] <- cnt + 1
+            (int TypeRange.ArrBase) + cnt
+        else (int PrimType.IntArr)
+
+/// Intern a mutable zero-copy view type `View<elemTy>` (`TY_VIEW_BASE + i`) and flag `@__clef_empty_i64`.
+let internViewType (sym: SymStore) (elemTy: int) : int =
+    ensure (fun r -> r >= 0)
+    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
+    let cnt = sym.Raw.[(symSlot SymRegion.ViewCnt)]
+    let lim = if cnt < 0 then 0 elif cnt > SYM_VIEW_CAP then SYM_VIEW_CAP else cnt
+    let mutable i = 0
+    let mutable found = -1
+    while i < lim && found < 0 do
+        invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+        decreases (lim - i)
+        if sym.Raw.[(symSlot SymRegion.ViewBase) + i] = elemTy then found <- i
+        i <- i + 1
+    if found >= 0 && found < SYM_VIEW_CAP then (int TypeRange.ViewBase) + found
+    elif cnt >= 0 && cnt < SYM_VIEW_CAP then
+        sym.Raw.[(symSlot SymRegion.ViewBase) + cnt] <- elemTy
+        sym.Raw.[(symSlot SymRegion.ViewCnt)] <- cnt + 1
+        (int TypeRange.ViewBase) + cnt
+    else (int TypeRange.ViewBase)
+
+/// Intern a read-only zero-copy view type `ReadOnlyView<elemTy>` (`TY_ROVIEW_BASE + i`) and flag `@__clef_empty_i64`.
+let internRoViewType (sym: SymStore) (elemTy: int) : int =
+    ensure (fun r -> r >= 0)
+    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
+    let cnt = sym.Raw.[(symSlot SymRegion.RoViewCnt)]
+    let lim = if cnt < 0 then 0 elif cnt > SYM_ROVIEW_CAP then SYM_ROVIEW_CAP else cnt
+    let mutable i = 0
+    let mutable found = -1
+    while i < lim && found < 0 do
+        invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+        decreases (lim - i)
+        if sym.Raw.[(symSlot SymRegion.RoViewBase) + i] = elemTy then found <- i
+        i <- i + 1
+    if found >= 0 && found < SYM_ROVIEW_CAP then (int TypeRange.RoViewBase) + found
+    elif cnt >= 0 && cnt < SYM_ROVIEW_CAP then
+        sym.Raw.[(symSlot SymRegion.RoViewBase) + cnt] <- elemTy
+        sym.Raw.[(symSlot SymRegion.RoViewCnt)] <- cnt + 1
+        (int TypeRange.RoViewBase) + cnt
+    else (int TypeRange.RoViewBase)
+
+/// Intern a built-in singly-linked list type `list<elemTy>` (`TY_LIST_BASE + i`) and flag `@__clef_empty_list`.
+let internListType (sym: SymStore) (elemTy: int) : int =
+    ensure (fun r -> r >= 0)
+    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 1
+    let cnt = sym.Raw.[(symSlot SymRegion.ListCnt)]
+    let lim = if cnt < 0 then 0 elif cnt > SYM_LIST_CAP then SYM_LIST_CAP else cnt
+    let mutable i = 0
+    let mutable found = -1
+    while i < lim && found < 0 do
+        invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+        decreases (lim - i)
+        if sym.Raw.[(symSlot SymRegion.ListBase) + i] = elemTy then found <- i
+        i <- i + 1
+    if found >= 0 && found < SYM_LIST_CAP then (int TypeRange.ListBase) + found
+    elif cnt >= 0 && cnt < SYM_LIST_CAP then
+        sym.Raw.[(symSlot SymRegion.ListBase) + cnt] <- elemTy
+        sym.Raw.[(symSlot SymRegion.ListCnt)] <- cnt + 1
+        (int TypeRange.ListBase) + cnt
+    else (int TypeRange.ListBase)
+
+/// True iff `ty` is an unresolved empty array `array<TY_UNKNOWN>` or empty list `list<TY_UNKNOWN>`.
+let isUnresolvedEmptyContainer (ty: int) (sym: SymStore) : bool =
+    if ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
+        sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] = (int PrimType.Unknown)
+    elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
+        sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] = (int PrimType.Unknown)
+    else false
+
+/// Normalize octet containers to their canonical `int` container equivalents strictly for closed-set equality checks.
+let tcNormOctetForClosedSet (ty: int) (sym: SymStore) : int =
+    if ty = (int PrimType.OctetArr) then (int PrimType.IntArr)
+    elif ty = (int PrimType.OctetView) then internViewType sym (int PrimType.Int)
+    elif ty = (int PrimType.OctetRoView) then internRoViewType sym (int PrimType.Int)
+    else ty
+
+/// Number of expression slots stored in `ex.[exStart .. exStart + r - 1]` for an `NK_ARR_COMP` node.
+let csArrCompExCount (compKind: int) (varTokOrCnt: int) : int =
+    ensure (fun r -> r >= 0)
+    arrCompExCount (toArrCompKind compKind) varTokOrCnt
+
+/// Check if an AST expression subtree contains any `NK_TYPE_MATCH` node (for CE beta-inlining quarantine, §7.1.3).
+/// Fail-closed: returns `true` on depth exhaustion (`depth >= 48`) so quarantine/def-site checks are never bypassed!
+let rec csAstHasTypeMatch (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 48)
+    decreases (48 - depth)
+    ensure (fun r -> nid < 0 || depth < 48 || r = true)
+    if nid < 0 then false
+    elif depth >= 48 then true
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.TypeMatch) then true
+        else
+            match toNodeKind (k) with
+            | NodeKind.Unary | NodeKind.AssignVar | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases ->
+                csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+            | NodeKind.Binop ->
+                csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1) || csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.Check ->
+                csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F4.[o].Idx ast ex (depth + 1)
+            | NodeKind.Index | NodeKind.While ->
+                csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1) || csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+            | NodeKind.ArrLength | NodeKind.Field | NodeKind.Eager | NodeKind.TyAnnot ->
+                csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1)
+            | NodeKind.AssignIdx | NodeKind.If | NodeKind.MatchArm | NodeKind.Slice ->
+                csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.ArrComp ->
+                if csAstHasTypeMatch ast.F5.[o] ast ex (depth + 1) then true
+                else
+                    let s = ast.F1.[o].Idx
+                    let c = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.AssignField ->
+                csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1) || csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.Let ->
+                csAstHasTypeMatch ast.F4.[o].Idx ast ex (depth + 1)
+            | NodeKind.LetTup | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.EnumCast ->
+                csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
+                csAstHasTypeMatch ast.F5.[o] ast ex (depth + 1)
+            | NodeKind.For ->
+                csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F5.[o] ast ex (depth + 1)
+            | NodeKind.Forall ->
+                csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F4.[o].Idx ast ex (depth + 1)
+            | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+                let s = ast.F1.[o].Idx
+                let c = ast.F2.[o].Idx
+                let mutable i = 0
+                let mutable found = false
+                while i < c && not found do
+                    invariant (0 <= i)
+                    decreases (c - i)
+                    if csAstHasTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                    i <- i + 1
+                found
+            | NodeKind.Call | NodeKind.Match ->
+                if csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1) then true
+                else
+                    let s = ast.F2.[o].Idx
+                    let c = ast.F3.[o].Idx
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.Lambda ->
+                csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.Record ->
+                if csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1) then true
+                else
+                    let s = ast.F2.[o].Idx
+                    let c = ast.F3.[o].Idx
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasTypeMatch ex.[s + i * 2 + 1] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.InterpStr ->
+                let s = ast.F1.[o].Idx
+                let holes = ast.F2.[o].Idx / 2
+                let mutable hi = 0
+                let mutable found = false
+                while hi < holes && not found do
+                    invariant (0 <= hi)
+                    decreases (holes - hi)
+                    if csAstHasTypeMatch ex.[s + hi * 2 + 1] ast ex (depth + 1) then found <- true
+                    hi <- hi + 1
+                found
+            | NodeKind.CeExpr ->
+                csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1) || csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+            | NodeKind.CeUse ->
+                csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+            | NodeKind.CeDoBang | NodeKind.CeReturn | NodeKind.CeYield ->
+                csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1)
+            | NodeKind.CeLetBang ->
+                let s = ast.F3.[o].Idx
+                let c = ast.F4.[o].Idx
+                if c <= 0 then csAstHasTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+                else
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasTypeMatch ex.[s + i * 2 + 1] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.CeMatchBang ->
+                if csAstHasTypeMatch ast.F1.[o].Idx ast ex (depth + 1) then true
+                else
+                    let s = ast.F2.[o].Idx
+                    let c = ast.F3.[o].Idx
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.CeSeqFor ->
+                csAstHasTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F4.[o].Idx ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.F5.[o] ast ex (depth + 1) ||
+                csAstHasTypeMatch ast.Aux.[o] ast ex (depth + 1)
+            | NodeKind.CeAsyncAll ->
+                let s = ast.F1.[o].Idx
+                let c = ast.F2.[o].Idx
+                let mutable i = 0
+                let mutable found = false
+                while i < c && not found do
+                    invariant (0 <= i)
+                    decreases (c - i)
+                    if csAstHasTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                    i <- i + 1
+                found
+            | _ -> false
+
+/// Check if an AST expression subtree contains any `NK_TYPE_MATCH` with a `when` guard (for dual 64/32-bit world verification, §4.2.3).
+let rec csAstHasGuardedTypeMatch (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 48)
+    decreases (48 - depth)
+    ensure (fun r -> nid < 0 || depth < 48 || r = true)
+    if nid < 0 then false
+    elif depth >= 48 then true
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.TypeMatch) then
+            let aStart = ast.F3.[o].Idx
+            let aCnt = ast.F4.[o].Idx
+            let mutable i = 0
+            let mutable hit = false
+            while i < aCnt && not hit do
+                invariant (0 <= i)
+                decreases (aCnt - i)
+                let armN = ex.[aStart + i]
+                if armN >= 0 then
+                    if ast.F2.[armN].Idx >= 0 then hit <- true
+                    elif csAstHasGuardedTypeMatch ast.F3.[armN].Idx ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        else
+            match toNodeKind (k) with
+            | NodeKind.Unary | NodeKind.AssignVar | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases ->
+                csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+            | NodeKind.Binop ->
+                csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1) || csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.Check ->
+                csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F4.[o].Idx ast ex (depth + 1)
+            | NodeKind.Index | NodeKind.While ->
+                csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1) || csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+            | NodeKind.ArrLength | NodeKind.Field | NodeKind.Eager | NodeKind.TyAnnot ->
+                csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1)
+            | NodeKind.AssignIdx | NodeKind.If | NodeKind.MatchArm | NodeKind.Slice ->
+                csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.ArrComp ->
+                if csAstHasGuardedTypeMatch ast.F5.[o] ast ex (depth + 1) then true
+                else
+                    let s = ast.F1.[o].Idx
+                    let c = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasGuardedTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.AssignField ->
+                csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1) || csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.Let -> csAstHasGuardedTypeMatch ast.F4.[o].Idx ast ex (depth + 1)
+            | NodeKind.LetTup | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.EnumCast -> csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.DeclRequireLet | NodeKind.DeclProveLet -> csAstHasGuardedTypeMatch ast.F5.[o] ast ex (depth + 1)
+            | NodeKind.For ->
+                csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F5.[o] ast ex (depth + 1)
+            | NodeKind.Forall ->
+                csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F4.[o].Idx ast ex (depth + 1)
+            | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+                let s = ast.F1.[o].Idx
+                let c = ast.F2.[o].Idx
+                let mutable i = 0
+                let mutable found = false
+                while i < c && not found do
+                    invariant (0 <= i)
+                    decreases (c - i)
+                    if csAstHasGuardedTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                    i <- i + 1
+                found
+            | NodeKind.Call | NodeKind.Match ->
+                if csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1) then true
+                else
+                    let s = ast.F2.[o].Idx
+                    let c = ast.F3.[o].Idx
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasGuardedTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.Lambda -> csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1)
+            | NodeKind.Record ->
+                if csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1) then true
+                else
+                    let s = ast.F2.[o].Idx
+                    let c = ast.F3.[o].Idx
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasGuardedTypeMatch ex.[s + i * 2 + 1] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.InterpStr ->
+                let s = ast.F1.[o].Idx
+                let holes = ast.F2.[o].Idx / 2
+                let mutable hi = 0
+                let mutable found = false
+                while hi < holes && not found do
+                    invariant (0 <= hi)
+                    decreases (holes - hi)
+                    if csAstHasGuardedTypeMatch ex.[s + hi * 2 + 1] ast ex (depth + 1) then found <- true
+                    hi <- hi + 1
+                found
+            | NodeKind.CeExpr ->
+                csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1) || csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+            | NodeKind.CeUse ->
+                csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+            | NodeKind.CeDoBang | NodeKind.CeReturn | NodeKind.CeYield ->
+                csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1)
+            | NodeKind.CeLetBang ->
+                let s = ast.F3.[o].Idx
+                let c = ast.F4.[o].Idx
+                if c <= 0 then csAstHasGuardedTypeMatch ast.F2.[o].Idx ast ex (depth + 1)
+                else
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasGuardedTypeMatch ex.[s + i * 2 + 1] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.CeMatchBang ->
+                if csAstHasGuardedTypeMatch ast.F1.[o].Idx ast ex (depth + 1) then true
+                else
+                    let s = ast.F2.[o].Idx
+                    let c = ast.F3.[o].Idx
+                    let mutable i = 0
+                    let mutable found = false
+                    while i < c && not found do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        if csAstHasGuardedTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                        i <- i + 1
+                    found
+            | NodeKind.CeSeqFor ->
+                csAstHasGuardedTypeMatch ast.F3.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F4.[o].Idx ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.F5.[o] ast ex (depth + 1) ||
+                csAstHasGuardedTypeMatch ast.Aux.[o] ast ex (depth + 1)
+            | NodeKind.CeAsyncAll ->
+                let s = ast.F1.[o].Idx
+                let c = ast.F2.[o].Idx
+                let mutable i = 0
+                let mutable found = false
+                while i < c && not found do
+                    invariant (0 <= i)
+                    decreases (c - i)
+                    if csAstHasGuardedTypeMatch ex.[s + i] ast ex (depth + 1) then found <- true
+                    i <- i + 1
+                found
+            | _ -> false
+

@@ -1,0 +1,5 @@
+module BAV_08n2_Neg_ConsOnArray
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let bad = 1 :: [ 2; 3 ]
+    0

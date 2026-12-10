@@ -1,0 +1,28 @@
+module CE_16_CeExtendsOverride
+
+[<CeBuilder>]
+module BaseCe =
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+[<CeBuilder; CeExtends(BaseCe)>]
+module PlusTenCe =
+    let Return (x: int) : Result<int, int> = Ok (x + 10)
+
+let run () : int =
+    let r =
+        PlusTenCe {
+            let! a = Ok 32
+            return a
+        }
+    match r with
+    | Ok v -> v
+    | Error _ -> -1
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln ("OVR=" + Format.int (run ()))
+    0

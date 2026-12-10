@@ -1,0 +1,50 @@
+module CE_22_TupleLetBangAndMultiArgCustomOp
+
+[<CeBuilder>]
+module PairResCe =
+    let Bind (m: Result<int * int, int>) (f: int * int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok p -> f p
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok x
+
+let getPair () : Result<int * int, int> = Ok (19, 23)
+
+let runTuple () : int =
+    let r =
+        PairResCe {
+            let! (a, b) = getPair ()
+            return a + b
+        }
+    match r with
+    | Ok v -> v
+    | Error _ -> -1
+
+type Dom = { mutable hash: int }
+
+[<CeBuilder; CeFlatYield>]
+module DomCe =
+    let Init (d: Dom) : Dom = d
+    [<CustomOperation("attr")>]
+    let Attr (d: Dom) (k: string) (v: string) : unit =
+        d.hash <- d.hash + k.Length * 100 + v.Length * 10
+    [<CustomOperation("disabled")>]
+    let Disabled (d: Dom) : unit =
+        d.hash <- d.hash + 1
+    let YieldInto (d: Dom) (n: int) : unit =
+        d.hash <- d.hash + n
+    let Run (d: Dom) : int = d.hash
+
+let runDom () : int =
+    let d = { hash = 0 }
+    DomCe d {
+        attr "id" "main"
+        disabled
+        yield 5
+    }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    // runTuple = 42; runDom = 2*100 + 4*10 + 1 + 5 = 246
+    Console.writeln ("TUP=" + Format.int (runTuple ()) + ";DOM=" + Format.int (runDom ()))
+    0

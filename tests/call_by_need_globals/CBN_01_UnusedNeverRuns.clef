@@ -1,0 +1,15 @@
+module CBN_01_UnusedNeverRuns
+
+let unusedTop : int =
+    Console.writeln "FAIL_UNUSED_TOP"
+    99
+
+module Sub =
+    let unusedSub : int =
+        Console.writeln "FAIL_UNUSED_SUB"
+        77
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln "OK_MAIN"
+    0

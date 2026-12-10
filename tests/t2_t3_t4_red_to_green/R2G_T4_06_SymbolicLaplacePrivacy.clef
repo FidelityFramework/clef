@@ -1,0 +1,8 @@
+let laplaceMech (x: int) (scale: int) : int = x
+
+prove symbolicLaplacePrivacy (x: int) (y: int) (eps: int) (scale: int) =
+    require (scale > 0 && eps >= 0 && abs (x - y) <= eps * scale)
+    (Distribution.of (laplaceMech x scale), Distribution.of (laplaceMech y scale))
+    |> Distribution.ensureDivergenceAtMost eps
+
+let main () : int = 0

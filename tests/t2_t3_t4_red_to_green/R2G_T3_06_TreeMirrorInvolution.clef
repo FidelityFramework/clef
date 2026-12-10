@@ -1,0 +1,25 @@
+type IntTree =
+    | Leaf of int
+    | Node of IntTree * IntTree
+
+let rec mirror (t: IntTree) : IntTree =
+    decreases t
+    match t with
+    | Leaf x -> Leaf x
+    | Node (l, r) -> Node (mirror r, mirror l)
+
+prove rec mirrorInvolution (t: IntTree) =
+    decreases t
+    ensure (mirror (mirror t) = t)
+    match t with
+    | Leaf x -> ()
+    | Node (l, r) ->
+        prove (mirrorInvolution l)
+        prove (mirrorInvolution r)
+        mirror (mirror (Node (l, r)))
+        |> Proof.equals (mirror (Node (mirror r, mirror l)))
+        |> Proof.equals (Node (mirror (mirror l), mirror (mirror r)))
+        |> Proof.equals (Node (l, r))
+        |> ignore
+
+let main () : int = 0

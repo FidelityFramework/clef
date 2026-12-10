@@ -1,0 +1,80 @@
+type IntList =
+    | Nil
+    | Cons of int * IntList
+
+let rec append (xs: IntList) (ys: IntList) : IntList =
+    decreases xs
+    match xs with
+    | Nil -> ys
+    | Cons (h, t) -> Cons (h, append t ys)
+
+let rec rev (xs: IntList) : IntList =
+    decreases xs
+    match xs with
+    | Nil -> Nil
+    | Cons (h, t) -> append (rev t) (Cons (h, Nil))
+
+prove rec appendRightId (xs: IntList) =
+    decreases xs
+    ensure (append xs Nil = xs)
+    match xs with
+    | Nil -> ()
+    | Cons (h, t) ->
+        prove (appendRightId t)
+        append (Cons (h, t)) Nil
+        |> Proof.equals (Cons (h, append t Nil))
+        |> Proof.equals (Cons (h, t))
+        |> ignore
+
+prove rec appendAssoc (xs: IntList) (ys: IntList) (zs: IntList) =
+    decreases xs
+    ensure (append xs (append ys zs) = append (append xs ys) zs)
+    match xs with
+    | Nil -> ()
+    | Cons (h, t) ->
+        prove (appendAssoc t ys zs)
+        append (Cons (h, t)) (append ys zs)
+        |> Proof.equals (Cons (h, append t (append ys zs)))
+        |> Proof.equals (Cons (h, append (append t ys) zs))
+        |> Proof.equals (append (Cons (h, append t ys)) zs)
+        |> Proof.equals (append (append (Cons (h, t)) ys) zs)
+        |> ignore
+
+prove rec revAppend (xs: IntList) (ys: IntList) =
+    decreases xs
+    ensure (rev (append xs ys) = append (rev ys) (rev xs))
+    match xs with
+    | Nil ->
+        prove (appendRightId (rev ys))
+        rev (append Nil ys)
+        |> Proof.equals (rev ys)
+        |> Proof.equals (append (rev ys) Nil)
+        |> Proof.equals (append (rev ys) (rev Nil))
+        |> ignore
+    | Cons (h, t) ->
+        prove (revAppend t ys)
+        prove (appendAssoc (rev ys) (rev t) (Cons (h, Nil)))
+        rev (append (Cons (h, t)) ys)
+        |> Proof.equals (rev (Cons (h, append t ys)))
+        |> Proof.equals (append (rev (append t ys)) (Cons (h, Nil)))
+        |> Proof.equals (append (append (rev ys) (rev t)) (Cons (h, Nil)))
+        |> Proof.equals (append (rev ys) (append (rev t) (Cons (h, Nil))))
+        |> Proof.equals (append (rev ys) (rev (Cons (h, t))))
+        |> ignore
+
+prove rec revInvolution (xs: IntList) =
+    decreases xs
+    ensure (rev (rev xs) = xs)
+    match xs with
+    | Nil -> ()
+    | Cons (h, t) ->
+        prove (revInvolution t)
+        prove (revAppend (rev t) (Cons (h, Nil)))
+        rev (rev (Cons (h, t)))
+        |> Proof.equals (rev (append (rev t) (Cons (h, Nil))))
+        |> Proof.equals (append (rev (Cons (h, Nil))) (rev (rev t)))
+        |> Proof.equals (append (Cons (h, Nil)) t)
+        |> Proof.equals (Cons (h, t))
+        |> ignore
+
+let main () : int = 0

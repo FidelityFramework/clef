@@ -1,0 +1,6 @@
+module BAV_02b_Neg_ImmutRebind
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let xs = mutable [ 1; 2 ]
+    xs <- mutable [ 3; 4 ]
+    0

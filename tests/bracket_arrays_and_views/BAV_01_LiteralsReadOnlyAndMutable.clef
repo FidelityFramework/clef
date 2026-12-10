@@ -1,0 +1,51 @@
+module BAV_01_LiteralsReadOnlyAndMutable
+
+// Constant scalar ReadOnly array -> Flash memref.global constant, zero __clef_memo_
+let constTable = [ 10; 20; 30 ]
+let constEmpty : array<int> = []
+
+// Module-level non-scalar arrays -> call-by-need memoized cleanly
+let names = [ "alpha"; "beta" ]
+let weights = [ 1.5; 2.5 ]
+
+// Ordinary generic function over constructed array<'T>
+let lenArr<'T> (xs: array<'T>) : int = xs.Length
+
+let chooseIntArr (flag: bool) : array<int> =
+    if flag then [] else [ 1; 2; 3 ]
+
+let chooseStrArr (flag: bool) : array<string> =
+    if flag then [] else [ "hi"; "clef" ]
+
+let chooseOctetArr (flag: bool) : array<int> =
+    if flag then String.toBytes "A" else [ 66; 67 ]
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    // ReadOnly literal & empty refinement
+    let ro = [ 1; 2; 3 ]
+    let a1 = chooseIntArr false
+    let a2 = chooseStrArr false
+    let a3 = chooseOctetArr false
+    let mappedEmpty = Array.map (fun (s: string) -> s.Length) []
+
+    // Mutable binding vs mutable elements orthogonality
+    let mutable rebindRo = [ 4; 5 ]
+    rebindRo <- [ 6; 7; 8 ]
+
+    let mutElems = mutable [ 10; 20; 30 ]
+    mutElems.[1] <- 99
+
+    let mutable bothMut = mutable [ 1; 2 ]
+    bothMut.[0] <- 5
+    bothMut <- mutable [ 8; 9 ]
+    bothMut.[1] <- 12
+
+    // Generic calls over empty and lambda-containing arrays
+    let nEmpty = lenArr []
+    let nFns = lenArr [ fun x -> x + 1; fun x -> x + 2 ]
+
+    Console.writeln $"const={constTable.[0] + constTable.[2]} empty={constEmpty.Length} names={names.[1]} w={weights.Length}"
+    Console.writeln $"ro={ro.[1]} a1={a1.[2]} a2={a2.[0]} a3={a3.[0]} mapE={mappedEmpty.Length}"
+    Console.writeln $"rebind={rebindRo.[2]} mutE={mutElems.[1]} both={bothMut.[1]} nE={nEmpty} nF={nFns}"
+    0

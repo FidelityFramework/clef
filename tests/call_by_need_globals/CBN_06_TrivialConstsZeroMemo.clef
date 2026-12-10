@@ -1,0 +1,16 @@
+module CBN_06_TrivialConstsZeroMemo
+
+let kInt : int = 42
+let kNeg : int = -7
+let kExpr : int = 1 + 2 * 3
+let kStr : string = "hello"
+let kBool : bool = true
+let kFloat : float = 3.5
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if kInt + kNeg + kExpr = 42 && kStr = "hello" && kBool && kFloat > 3.0 then
+        Console.writeln "CONST_OK"
+        0
+    else
+        1

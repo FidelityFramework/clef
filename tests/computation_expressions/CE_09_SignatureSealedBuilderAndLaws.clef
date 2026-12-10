@@ -1,0 +1,31 @@
+module CE_09_SignatureSealedBuilderAndLaws
+
+module SealedCe : signature
+    val Bind : Result<int, int> -> (int -> Result<int, int>) -> Result<int, int>
+    val Return : int -> Result<int, int>
+end =
+    let secretScale (x: int) : int = x + 5
+    let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
+        match m with
+        | Ok v -> f v
+        | Error e -> Error e
+    let Return (x: int) : Result<int, int> = Ok (secretScale x)
+
+    prove returnAddsFive (x: int) =
+        ensure (x + 5 = secretScale x)
+
+let runSealed () : int =
+    let r =
+        SealedCe {
+            let! a = Ok 20
+            let! b = Ok 30
+            return a + b
+        }
+    match r with
+    | Ok v -> v
+    | Error _ -> -1
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln ("SEALED=" + Format.int (runSealed ()))
+    0
