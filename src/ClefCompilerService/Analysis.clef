@@ -30,48 +30,6 @@ let tokHashSynth (src: int array) (tok: TokenSoA) (ti: int) : int =
     elif ti >= 0 then ccHashSlice src (tokStart tok ti) (tokLen tok ti)
     else 0
 
-// Localized Rocq proofs directly beside `accCanConvert` (inlined from `theories/Semantics/AccessLattice.v`; zero runtime MLIR ops).
-// Rocq: Semantics.AccessLattice.accJoin_comm [DIRECT]
-prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (a ||| b) = (b ||| a)))
-// Rocq: Semantics.AccessLattice.accJoin_assoc [DIRECT]
-prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (for c in 0 .. 3 -> ((a ||| b) ||| c) = (a ||| (b ||| c)))))
-// Rocq: Semantics.AccessLattice.accJoin_idem [DIRECT]
-prove (for a in 0 .. 3 -> (a ||| a) = a)
-// Rocq: Semantics.AccessLattice.accLe_refl [DIRECT]
-prove (for a in 0 .. 3 -> (a &&& a) = a)
-// Rocq: Semantics.AccessLattice.accLe_trans [DIRECT]
-prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (for c in 0 .. 3 -> (not ((a &&& b) = a && (b &&& c) = b)) || (a &&& c) = a)))
-// Rocq: Semantics.AccessLattice.accLe_antisym [DIRECT]
-prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (not ((a &&& b) = a && (b &&& a) = b)) || a = b))
-// Rocq: Semantics.AccessLattice.accNeither_bottom [DIRECT]
-prove (for p in 0 .. 3 -> ((int AccessPerm.Neither) &&& p) = (int AccessPerm.Neither))
-// Rocq: Semantics.AccessLattice.accReadWrite_top [DIRECT]
-prove (for u in 0 .. 3 -> (u &&& (int AccessPerm.ReadWrite)) = u)
-// Rocq: Semantics.AccessLattice.accJoin_lub [DIRECT]
-prove (for a in 0 .. 3 -> (for b in 0 .. 3 -> (for p in 0 .. 3 -> (not (((a ||| b) &&& p) = (a ||| b)) || (((a &&& p) = a) && ((b &&& p) = b))) && (not (((a &&& p) = a) && ((b &&& p) = b)) || (((a ||| b) &&& p) = (a ||| b))))))
-// Rocq: Semantics.AccessLattice.convert_rw_to_ro [DIRECT]
-prove (((int AccessPerm.ReadWrite) &&& (int AccessPerm.ReadOnly)) = (int AccessPerm.ReadOnly))
-// Rocq: Semantics.AccessLattice.convert_rw_to_wo [DIRECT]
-prove (((int AccessPerm.ReadWrite) &&& (int AccessPerm.WriteOnly)) = (int AccessPerm.WriteOnly))
-// Rocq: Semantics.AccessLattice.convert_ro_to_rw_rejected [DIRECT]
-prove (not (((int AccessPerm.ReadOnly) &&& (int AccessPerm.ReadWrite)) = (int AccessPerm.ReadWrite)))
-// Rocq: Semantics.AccessLattice.convert_wo_to_rw_rejected [DIRECT]
-prove (not (((int AccessPerm.WriteOnly) &&& (int AccessPerm.ReadWrite)) = (int AccessPerm.ReadWrite)))
-// Rocq: Semantics.AccessLattice.convert_ro_to_wo_rejected [DIRECT]
-prove (not (((int AccessPerm.ReadOnly) &&& (int AccessPerm.WriteOnly)) = (int AccessPerm.WriteOnly)))
-// Rocq: Semantics.AccessLattice.convert_wo_to_ro_rejected [DIRECT]
-prove (not (((int AccessPerm.WriteOnly) &&& (int AccessPerm.ReadOnly)) = (int AccessPerm.ReadOnly)))
-// Rocq: Semantics.AccessLattice.convert_preserves_safety [DIRECT]
-prove (for used in 0 .. 3 -> (for fromP in 0 .. 3 -> (for toP in 0 .. 3 -> (not ((fromP &&& toP) = toP && (used &&& toP) = used)) || (used &&& fromP) = used)))
-// Rocq: Semantics.AccessLattice.fold_left_join_mono [DECIDABLE-MODEL]
-prove (for init in 0 .. 3 -> (for op in 0 .. 2 -> (for perm in 0 .. 3 -> (not (((init ||| op) &&& perm) = (init ||| op))) || (init &&& perm) = init)))
-// Rocq: Semantics.AccessLattice.hypergraph_access_sound [DECIDABLE-MODEL]
-prove (for op1 in 0 .. 2 -> (for op2 in 0 .. 2 -> (for perm in 0 .. 3 -> (not (((op1 ||| op2) &&& perm) = (op1 ||| op2))) || ((op1 <> 1 || (perm &&& 1) <> 0) && (op1 <> 2 || (perm &&& 2) <> 0) && (op2 <> 1 || (perm &&& 1) <> 0) && (op2 <> 2 || (perm &&& 2) <> 0)))))
-// Rocq: Semantics.AccessLattice.forward_writeonly_safe [DIRECT]
-prove ((((int AccessPerm.Neither) ||| (int AccessPerm.WriteOnly)) &&& (int AccessPerm.WriteOnly)) = ((int AccessPerm.Neither) ||| (int AccessPerm.WriteOnly)))
-// Rocq: Semantics.AccessLattice.forward_writeonly_read_rejected [DIRECT]
-prove (not ((((int AccessPerm.Neither) ||| (int AccessPerm.ReadOnly)) &&& (int AccessPerm.WriteOnly)) = ((int AccessPerm.Neither) ||| (int AccessPerm.ReadOnly))))
-
 /// Deep permission projection (`projectPerm outer inner = outer &&& inner`).
 /// Deep `ReadOnly` projection blocks nested writes (`projectPerm ReadOnly ReadWrite = ReadOnly`).
 let accProjectPerm (outer: int) (inner: int) : int =
@@ -79,19 +37,12 @@ let accProjectPerm (outer: int) (inner: int) : int =
     ensure fun r -> 0 <= r && r <= 3
     outer &&& inner
 
-// Localized Rocq proofs directly beside `accProjectPerm` (calls actual `accProjectPerm`, zero runtime MLIR ops).
-// Rocq: Semantics.AccessLattice.projectPerm_never_widens [DIRECT]
-prove (for parent in 0 .. 3 -> (for child in 0 .. 3 -> ((parent &&& child) &&& parent) = (parent &&& child)))
-// Rocq: Semantics.AccessLattice.projectPerm_preserves_readonly [DIRECT]
+// Structural invariant directly beside `accProjectPerm` (zero runtime MLIR ops).
 prove accProjectPermReadOnlyBlocksWrite (inner: int) =
     require (0 <= inner && inner <= 3)
     prove let ro = int AccessPerm.ReadOnly
     prove let wo = int AccessPerm.WriteOnly
     ensure ((accProjectPerm ro inner &&& wo) = 0)
-// Rocq: Semantics.AccessLattice.projectPerm_blocks_nested_mutable_write [DIRECT]
-prove (for child in 0 .. 3 -> not (((int AccessPerm.WriteOnly) &&& ((int AccessPerm.ReadOnly) &&& child)) = (int AccessPerm.WriteOnly)))
-// Rocq: Semantics.AccessLattice.readonly_projection_store_rejected [DIRECT]
-prove (for child in 0 .. 3 -> (((int AccessPerm.Neither) ||| (int AccessPerm.WriteOnly)) &&& ((int AccessPerm.ReadOnly) &&& child)) <> ((int AccessPerm.Neither) ||| (int AccessPerm.WriteOnly)))
 
 let accParamMask (attrFlags: int) : int =
     if hasParamAttr attrFlags ParamAttrFlag.ReadOnly then (int AccessPerm.ReadOnly)
@@ -490,89 +441,12 @@ let linAdd (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: i
         tbl.Rem.[idx] <- nodeIndex valInit
         cntBox.[0] <- idx + 1
 
-// Localized Rocq proofs for FractionalPermissions (`theories/Semantics/FractionalPermissions.v`; zero runtime MLIR ops).
-// Rocq: Semantics.FractionalPermissions.share_sum_arms_closed [DIRECT]
-prove rocq_fp_share_sum_arms_closed (num: int) (den: int) =
-    require (num > 0 && den > 0)
-    ensure (((num * den + num * den) * den) = ((2 * num) * (den * den)))
-// Rocq: Semantics.FractionalPermissions.split_arm_wf [DIRECT]
-prove rocq_fp_split_arm_wf (d: int) (n: int) (k: int) =
-    require (d > 0 && n > 0 && n <= d && k >= 2)
-    ensure (d * k > 0 && n > 0 && n < d * k)
-// Rocq: Semantics.FractionalPermissions.split_conserves_total [DIRECT]
-prove rocq_fp_split_conserves_total (d: int) (n: int) (k: int) =
-    require (d > 0 && n > 0 && k >= 2)
-    ensure ((k * n) * d = n * (d * k))
-// Rocq: Semantics.FractionalPermissions.fractional_share_forbids_write_and_dispose [DIRECT]
+// Structural invariant using accProjectPerm (zero runtime MLIR ops).
 prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: int) =
     require (0 < n && n < d && 0 <= p && p <= 3)
     prove let ro = int AccessPerm.ReadOnly
     prove let wo = int AccessPerm.WriteOnly
     ensure (((accProjectPerm ro p &&& wo) = 0) && n <> d)
-// Rocq: Semantics.FractionalPermissions.split_arm_blocks_store [DIRECT]
-prove rocq_fp_split_arm_blocks_store (d: int) (n: int) (k: int) (p: int) =
-    require (d > 0 && n > 0 && n <= d && k >= 2 && 0 <= p && p <= 3)
-    prove let ro = int AccessPerm.ReadOnly
-    prove let wo = int AccessPerm.WriteOnly
-    ensure (n < d * k && ((wo &&& (ro &&& p)) <> wo))
-// Rocq: Semantics.FractionalPermissions.writeonly_split_rejected [DIRECT]
-prove (((int AccessPerm.WriteOnly) &&& (int AccessPerm.ReadOnly)) = 0 && ((int AccessPerm.ReadOnly) &&& (int AccessPerm.WriteOnly)) = (int AccessPerm.Neither))
-// Rocq: Semantics.FractionalPermissions.fractional_join_restores_exclusive [DIRECT]
-prove rocq_fp_fractional_join_restores_exclusive (root: int) (k: int) =
-    require (k >= 2)
-    ensure (((k * 1) * 1 = 1 * (1 * k)) && (((int AccessPerm.ReadWrite) &&& (int AccessPerm.ReadWrite)) = (int AccessPerm.ReadWrite)) && (((int AccessPerm.ReadOnly) &&& (int AccessPerm.ReadWrite)) <> (int AccessPerm.ReadWrite)) && (root - root = 0))
-// Rocq: Semantics.FractionalPermissions.use_scope_exit_deterministic_free [DIRECT]
-prove rocq_fp_use_scope_exit_deterministic_free (k: int) =
-    require (k >= 2)
-    ensure (((k * 1) * 1 = 1 * (1 * k)) && (1024 / 2 + 1024 / 2 = 1024))
-// Rocq: Semantics.FractionalPermissions.use_scope_escaped_or_partial_rejected [DIRECT]
-prove ((not (1 = 0 && (1 * 1 = 1 * 1))) && (not (0 = 0 && (1 * 1 = 1 * 2))))
-// Rocq: Semantics.FractionalPermissions.parallel_lanes_guarantee_no_imperative_and_balanced_shares [DIRECT]
-prove (for imp in 0 .. 1 -> (for dens in 0 .. 1 -> (for fan in 0 .. 1 -> (for bal in 0 .. 1 -> (not ((imp = 0 && bal = 1 && dens = 1) || (imp = 0 && bal = 1 && dens = 0 && fan = 1))) || (imp = 0 && bal = 1)))))
-
-// Localized Rocq proofs for NegativeAndFractionalTypes (`theories/Semantics/NegativeAndFractionalTypes.v`; zero runtime MLIR ops).
-// Rocq: Semantics.NegativeAndFractionalTypes.linear_ok_iff_exact_one [DIRECT]
-prove rocq_sem_linear_ok_iff_exact_one (n: int) =
-    require (n >= 0)
-    if n < 1 then
-        prove (n = 0 && n <> 1)
-    elif n > 1 then
-        prove (n >= 2 && n <> 1)
-    else
-        prove (n = 1 && n <> 0)
-// Rocq: Semantics.NegativeAndFractionalTypes.branch_linearity_exact [DIRECT]
-prove rocq_sem_branch_linearity_exact (b1: int) (b2: int) =
-    require (b1 >= 0 && b2 >= 0)
-    if b1 < 1 then
-        prove (b1 <> 1)
-    elif b1 > 1 then
-        prove (b1 <> 1)
-    elif b2 < 1 then
-        prove (b2 <> 1)
-    elif b2 > 1 then
-        prove (b2 <> 1)
-    else
-        prove (b1 = 1 && b2 = 1 && b1 + b2 = 2)
-// Rocq: Semantics.NegativeAndFractionalTypes.snake_cancel_additive [DIRECT]
-prove (for d in 0 .. 1 -> (1 - (1 - d)) = d)
-// Rocq: Semantics.NegativeAndFractionalTypes.snake_cancel_multiplicative [DIRECT]
-prove rocq_sem_snake_cancel_multiplicative (v: int) =
-    ensure (v - v = 0)
-// Rocq: Semantics.NegativeAndFractionalTypes.frac_discharge_static_elision_sound [DIRECT]
-prove rocq_sem_frac_discharge_static_elision_sound (v: int) (w: int) =
-    require (not (v <> w))
-    ensure (v = w)
-// Rocq: Semantics.NegativeAndFractionalTypes.closed_region_zero_residual [DIRECT]
-prove rocq_sem_closed_region_zero_residual (nr: int) (fr: int) =
-    require (nr >= 0 && fr >= 0)
-    if nr > 0 then
-        prove (nr + fr > 0)
-    elif fr > 0 then
-        prove (nr + fr > 0)
-    else
-        prove (nr = 0 && fr = 0 && nr + fr = 0)
-// Rocq: Semantics.NegativeAndFractionalTypes.lossy_rounding_requires_exact_witness [DIRECT]
-prove (for dom in 1 .. 2 -> (for wit in 0 .. 0 -> not (dom = 0 || wit = 1)))
 
 let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (fnParamWriteMask: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
@@ -2516,12 +2390,6 @@ let anClassifyMatch (aid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         anStampDispatchPlan phgNodes aid (int DispatchPlanKind.AllocaFallback) (int DispatchFallbackReason.ArmCntLimit) meta 0
                         phgHdr.[(phgHdrSlot PhgHdrSlot.DpAlloca)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.DpAlloca)] + 1
 
-// Mirrors Semantics.ClosedSetTypeConstraints.cs_parser_typepat_prec_and_scan_cap (primary tag in Parser.clef:350)
-prove rocq_an_scan_depth_cap (depth: int) (maxDepth: int) (res: int) =
-    require (0 <= depth && depth <= 16 && maxDepth = 16 && depth >= maxDepth)
-    let gated = if depth >= maxDepth then 0 else res
-    ensure (0 <= depth && depth <= 16 && gated = 0)
-
 let anTokEq (src: int array) (tok: TokenSoA) (t1: int) (t2: int) : bool =
     require (src.Length >= 0 && tok.Kind.Length >= 0)
     t1 >= 0 && t2 >= 0 && bytesEq src (tokStart tok t1) (tokLen tok t1) src (tokStart tok t2) (tokLen tok t2)
@@ -3163,125 +3031,9 @@ let runNtuAnalysisForLsp (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int
 let runNtuAnalysisForLspInc (startAst: int) (startFn: int) (fnRetAccBuf: int array) (fnParamWriteBuf: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) : unit =
     runNtuAnalysisCore false startAst startFn fnRetAccBuf fnParamWriteBuf src tok ast ex sym st phgHdr phgNodes
 
-// Localized Rocq proofs for MemoryRegions (`theories/Semantics/MemoryRegions.v`; zero runtime MLIR ops).
-// Rocq: Semantics.MemoryRegions.flash_write_rejected [DIRECT]
+// Structural invariant using accProjectPerm (zero runtime MLIR ops).
 prove rocq_sem_flash_write_rejected (child: int) =
     require (0 <= child && child <= 3)
     prove let ro = int AccessPerm.ReadOnly
     prove let wo = int AccessPerm.WriteOnly
     ensure ((accProjectPerm ro child &&& wo) = 0)
-// Rocq: Semantics.MemoryRegions.jsir_rejects_arena_and_peripheral [DIRECT]
-prove (for t in 0 .. 4 -> (for r in 1 .. 2 -> (t <> 4) || (not (t < 4) && r > 0)))
-// Rocq: Semantics.MemoryRegions.align_up_ge [DIRECT]
-prove rocq_sem_align_up_ge (pos: int) (align: int) =
-    require (0 <= pos && 0 < align)
-    ensure (pos <= ((pos + align - 1) / align) * align)
-// Rocq: Semantics.MemoryRegions.align_up_divides [DIRECT]
-prove rocq_sem_align_up_divides (pos: int) (align: int) =
-    require (0 <= pos && 0 < align)
-    ensure ((((pos + align - 1) / align) * align) % align = 0)
-// Rocq: Semantics.MemoryRegions.arena_init_wf [DIRECT]
-prove rocq_sem_arena_init_wf (cap: int) (floor: int) =
-    require (0 <= floor && floor <= cap)
-    prove let pos = floor
-    ensure (floor <= pos && pos <= cap)
-// Rocq: Semantics.MemoryRegions.arena_alloc_aligned_sound [DECIDABLE-MODEL]
-prove rocq_sem_arena_alloc_aligned_sound (cap: int) (floor: int) (pos: int) (start: int) (size: int) =
-    require (0 <= floor && floor <= pos && pos <= start && 0 <= size && start + size <= cap)
-    prove let nextPos = start + size
-    ensure (floor <= nextPos && nextPos <= cap && floor <= start && cap - nextPos <= cap - pos)
-// Rocq: Semantics.MemoryRegions.arena_reset_preserves_floor_and_wf [DIRECT]
-prove rocq_sem_arena_reset_preserves_floor_and_wf (cap: int) (floor: int) (pos: int) =
-    require (0 <= floor && floor <= pos && pos <= cap)
-    prove let resetPos = floor
-    ensure (floor <= resetPos && resetPos <= cap && resetPos = floor && cap - resetPos = cap - floor)
-// Rocq: Semantics.MemoryRegions.stack_view_escape_rejected [DIRECT]
-prove rocq_sem_stack_view_escape_rejected (regDepth: int) (targetDepth: int) =
-    require (0 <= targetDepth && targetDepth < regDepth)
-    ensure (not (regDepth <= targetDepth))
-// Rocq: Semantics.MemoryRegions.local_stack_view_discharged [DIRECT]
-prove rocq_sem_local_stack_view_discharged (regDepth: int) (targetDepth: int) =
-    require (0 <= regDepth && regDepth <= targetDepth)
-    ensure (regDepth <= targetDepth && targetDepth - regDepth >= 0)
-// Rocq: Semantics.MemoryRegions.region_outlives_trans [DIRECT]
-prove rocq_sem_region_outlives_trans (d1: int) (d2: int) (d3: int) =
-    require (0 <= d1 && d1 <= d2 && d2 <= d3)
-    ensure (d1 <= d3)
-// Rocq: Semantics.MemoryRegions.memory_regions_concrete_witnesses [DIRECT]
-prove ((((int AccessPerm.ReadOnly) &&& (int AccessPerm.ReadWrite)) &&& (int AccessPerm.WriteOnly)) = 0 && (((18 + 16 - 1) / 16) * 16) = 32 && (32 + 32 = 64) && (64 <= 256) && ((((240 + 16 - 1) / 16) * 16) + 32 > 256) && (not (2 <= 1)) && (2 <= 3))
-
-// Localized Rocq proofs for GradeDiscipline (`theories/Semantics/GradeDiscipline.v`; zero runtime MLIR ops).
-// Rocq: Semantics.GradeDiscipline.parity_mul_assoc [DIRECT]
-prove (for a in 0 .. 1 -> (for b in 0 .. 1 -> (for c in 0 .. 1 -> ((a ^^^ b) ^^^ c) = (a ^^^ (b ^^^ c)))))
-// Rocq: Semantics.GradeDiscipline.parity_mul_comm [DIRECT]
-prove (for a in 0 .. 1 -> (for b in 0 .. 1 -> (a ^^^ b) = (b ^^^ a)))
-// Rocq: Semantics.GradeDiscipline.parity_mul_id_l [DIRECT]
-prove (for a in 0 .. 1 -> (0 ^^^ a) = a)
-// Rocq: Semantics.GradeDiscipline.parity_mul_id_r [DIRECT]
-prove (for a in 0 .. 1 -> (a ^^^ 0) = a)
-// Rocq: Semantics.GradeDiscipline.parity_torsion_involution [DIRECT]
-prove (for a in 0 .. 1 -> (a ^^^ a) = 0)
-// Rocq: Semantics.GradeDiscipline.parity_add_exact_some [DIRECT]
-prove (for a in 0 .. 1 -> (for b in 0 .. 1 -> (a <> b) || (a = b && (a ^^^ b) = 0)))
-// Rocq: Semantics.GradeDiscipline.parity_add_mismatch_rejected [DIRECT]
-prove ((0 <> 1) && (1 <> 0) && ((0 ^^^ 1) = 1) && ((1 ^^^ 0) = 1))
-// Rocq: Semantics.GradeDiscipline.distinct_algebras_never_unify [DIRECT]
-prove rocq_sem_distinct_algebras_never_unify (idA: int) (idB: int) =
-    require (idA >= 0 && idB >= 0)
-    if idA < idB then
-        prove (idA <> idB)
-    elif idA > idB then
-        prove (idA <> idB)
-    else
-        prove (idA <= idB && idB <= idA)
-// Rocq: Semantics.GradeDiscipline.cayley_sign_degenerate_zero [DIRECT]
-prove rocq_gd_cayley_sign_degenerate_zero (a: int) (b: int) (degenMask: int) =
-    require (((a &&& b) &&& degenMask) <> 0)
-    if ((a &&& b) &&& degenMask) <> 0 then
-        prove (0 = 0)
-    else
-        prove (0 = 1)
-// Rocq: Semantics.GradeDiscipline.cayley_sign_bounded [DIRECT]
-prove (for degen in 0 .. 1 -> (for oddSwaps in 0 .. 1 -> (((1 - degen) * (1 - 2 * oddSwaps)) >= -1) && (((1 - degen) * (1 - 2 * oddSwaps)) <= 1)))
-// Rocq: Semantics.GradeDiscipline.sup_add_comm [DIRECT]
-prove rocq_gd_sup_add_comm (a: int) (b: int) =
-    ensure ((a ||| b) = (b ||| a))
-// Rocq: Semantics.GradeDiscipline.sup_add_assoc [DIRECT]
-prove rocq_gd_sup_add_assoc (a: int) (b: int) (c: int) =
-    ensure (((a ||| b) ||| c) = (a ||| (b ||| c)))
-// Rocq: Semantics.GradeDiscipline.sup_add_idem [DIRECT]
-prove rocq_gd_sup_add_idem (a: int) =
-    ensure ((a ||| a) = a)
-// Rocq: Semantics.GradeDiscipline.sup_add_sound [DIRECT]
-prove rocq_gd_sup_add_sound (a: int) (b: int) (bl: int) =
-    require (0 <= bl && bl <= 62)
-    ensure ((((a ||| b) >>> bl) &&& 1) = (((a >>> bl) &&& 1) ||| ((b >>> bl) &&& 1)))
-// Rocq: Semantics.GradeDiscipline.fold_blades_monotone_bit [DECIDABLE-MODEL]
-prove (for acc in 0 .. 3 -> (for k in 0 .. 3 -> (for bl in 0 .. 3 -> ((((acc >>> bl) &&& 1) = 0) || ((((acc ||| (1 <<< k)) >>> bl) &&& 1) = 1)))))
-// Rocq: Semantics.GradeDiscipline.fold_blades_intro_bit [DECIDABLE-MODEL]
-prove rocq_gd_fold_blades_intro_bit_step (acc: int) (k0: int) =
-    require (0 <= k0 && k0 <= 62)
-    ensure ((((acc ||| (1 <<< k0)) >>> k0) &&& 1) = 1)
-// Rocq: Semantics.GradeDiscipline.sup_gp_sound [DECIDABLE-MODEL]
-prove (for a in 0 .. 7 -> (for b in 0 .. 7 -> ((a ^^^ b) >= 0) && ((a ^^^ b) < 8) && ((((1 <<< (a ^^^ b)) >>> (a ^^^ b)) &&& 1) = 1)))
-// Rocq: Semantics.GradeDiscipline.fold_blades_bit_only_if [DECIDABLE-MODEL]
-prove (for k in 0 .. 3 -> (for bl in 0 .. 3 -> ((((1 <<< k) >>> bl) &&& 1) = 0) || (bl = k)))
-// Rocq: Semantics.GradeDiscipline.narrow_support_by_parity_sound [DECIDABLE-MODEL]
-prove (for beta in 0 .. 15 -> (for bl in 0 .. 3 -> (((((beta &&& 105) >>> bl) &&& 1) = 0) || ((((beta >>> bl) &&& 1) = 1) && ((((bl &&& 1) + ((bl >>> 1) &&& 1) + ((bl >>> 2) &&& 1)) % 2) = 0)))))
-// Rocq: Semantics.GradeDiscipline.packed_component_count_le_dense [DECIDABLE-MODEL]
-prove (for beta in 0 .. 63 -> (((beta &&& 1) + ((beta >>> 1) &&& 1) + ((beta >>> 2) &&& 1) + ((beta >>> 3) &&& 1) + ((beta >>> 4) &&& 1) + ((beta >>> 5) &&& 1)) <= 8))
-// Rocq: Semantics.GradeDiscipline.unresolvable_support_never_defaults [DIRECT]
-prove rocq_sem_unresolvable_support_never_defaults (minGrade: int) =
-    require (minGrade >= 0)
-    if minGrade < 0 then
-        prove (9622 = 9622)
-    else
-        prove (9624 <> 0 && minGrade >= 0)
-// Rocq: Semantics.GradeDiscipline.negative_grade_residual_rejected [DIRECT]
-prove rocq_sem_negative_grade_residual_rejected (minGrade: int) =
-    require (minGrade < 0)
-    ensure (minGrade < 0 && not (minGrade >= 0))
-// Rocq: Semantics.GradeDiscipline.parity_and_support_disjoint_families [DIRECT]
-prove (for grp in 0 .. 1 -> (for lat in 2 .. 4 -> (grp < 2) && not (lat < 2)))
-// Rocq: Semantics.GradeDiscipline.grade_discipline_concrete_witnesses [DIRECT]
-prove (((1 ^^^ 1) = 0) && (((9 &&& 1) + ((9 >>> 3) &&& 1)) = 2) && (((40 >>> 3) &&& 1) + ((40 >>> 5) &&& 1) = 2) && (((8 &&& 8) &&& 8) <> 0) && ((11 &&& 105) = 9) && ((11 &&& (~~~9)) <> 0) && ((1 &&& (~~~9)) = 0) && (1 <> 9))

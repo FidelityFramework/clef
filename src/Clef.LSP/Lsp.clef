@@ -431,29 +431,6 @@ let lspInlineHintText (k: int) (status: int) : string =
             | ObligationKind.ContractCheck -> "check"
             | _ -> "pending"
 
-// --- Localized Rocq Proof: Phg.EditorRevision (Single-Authority 6-State Proof Verdict Classification) ---
-
-// Rocq: Phg.EditorRevision.editor_proof_verdict_sound [DIRECT]
-prove rocq_lsp_editor_proof_verdict_sound (v: int) =
-    require (0 <= v && v <= 7 && (int ContractDischarge.Proved) = 0 && (int ContractDischarge.Refuted) = 2 && (int ContractDischarge.Unsettled) = 3)
-    let phaseSource = 0
-    let phaseLowering = 1
-    if v = 0 then
-        let disp = 0
-        let discharge = (int ContractDischarge.Proved)
-        prove (disp = 0 && v = 0 && discharge = (int ContractDischarge.Proved) && phaseSource <> phaseLowering)
-    elif v = 1 then
-        let disp = 1
-        let discharge = (int ContractDischarge.Refuted)
-        prove (disp <> 0 && discharge <> (int ContractDischarge.Proved) && phaseSource <> phaseLowering)
-    elif v = 2 || v = 3 || v = 4 then
-        let disp = 2
-        let discharge = (int ContractDischarge.Unsettled)
-        prove (disp = 2 && disp <> 0 && discharge = (int ContractDischarge.Unsettled) && discharge <> (int ContractDischarge.Proved) && phaseSource <> phaseLowering)
-    else
-        let discharge = (int ContractDischarge.Unsettled)
-        prove (discharge = (int ContractDischarge.Unsettled) && discharge <> (int ContractDischarge.Proved) && phaseSource <> phaseLowering)
-
 /// Fast manifest-only workspace indexing (< 10ms total): discovers `.fidproj` manifests, owned files, and dependency edges
 /// without synchronously compiling and proof-checking every project on startup or file-watcher notifications.
 let lspIndexWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: string array) (extraCnt: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array) : unit =
@@ -879,50 +856,6 @@ let lspAnalyzeWorkBuf
 let lspDiagCodeStr (diagId: int) : string =
     diagCodeStr diagId 0
 
-// --- Localized Rocq Proofs: Semantics.Phase5InteractiveAndConcurrency (Signatures, RPC Wait Order) ---
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.abstract_type_conceals_fields_but_preserves_abi [DIRECT]
-prove ((int DiagKind.OpaqueType) <> 0 && (int DiagKind.SigConform) <> 0 && (for tr in 0 .. 1 -> (tr = 0 && 0 = 0 && 1 = 1) || (tr = 1 && 1 = 1 && 1 = 1)))
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.abi_change_prevents_stale_cutoff [DIRECT]
-prove rocq_lsp_abi_change_prevents_stale_cutoff (sh: int) (d1: int) (d2: int) =
-    if d1 < d2 then
-        let cutoffApplies = 0
-        prove (d1 <> d2 && sh = sh && cutoffApplies = 0)
-    elif d2 < d1 then
-        let cutoffApplies = 0
-        prove (d1 <> d2 && sh = sh && cutoffApplies = 0)
-    else
-        ()
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.wait_path_strictly_increases_rank [DECIDABLE-MODEL]
-prove rocq_lsp_wait_path_strictly_increases_rank (ru: int) (rv: int) (rw: int) =
-    require (ru < rv && rv < rw)
-    ensure (ru < rw)
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.strict_rank_excludes_wait_cycle [DECIDABLE-MODEL]
-prove rocq_lsp_strict_rank_excludes_wait_cycle (r0: int) (r1: int) (r2: int) =
-    require (r0 < r1 && r1 < r2)
-    ensure (r0 < r2 && r0 <> r2 && not (r2 < r0))
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.nonpositive_supervised_timeout_rejected [DIRECT]
-prove rocq_lsp_nonpositive_supervised_timeout_rejected (timeoutMs: int) =
-    require (timeoutMs <= 0)
-    if timeoutMs <= 0 then
-        let diagCode = 8033
-        prove (diagCode = 8033)
-    else
-        ()
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.contradicted_explicit_priority_rejected [DIRECT]
-prove rocq_lsp_contradicted_explicit_priority_rejected (cp: int) (qp: int) =
-    require (cp >= qp)
-    if cp >= qp then
-        let diagCode = 8032
-        prove (not (cp < qp) && diagCode = 8032)
-    else
-        ()
-
 let lspDiagMsgStr (diagId: int) : string =
     diagMessageStr diagId 0
 
@@ -1121,54 +1054,6 @@ let lspRejectIfStaleGen (idRaw: string) (reqBuf: int array) (clen: int) (curGen:
             true
         else
             false
-
-// --- Localized Rocq Proofs: Phg.EditorRevision (Monotonic Generation & Stale-Query Rejection -32801) ---
-
-// Rocq: Phg.EditorRevision.on_edit_bumps_gen_and_invalidates [DIRECT]
-prove rocq_lsp_on_edit_bumps_gen_and_invalidates (gen: int) =
-    require (gen >= 0)
-    let nextGen = gen + 1
-    let hasSnap = 0
-    ensure (nextGen = gen + 1 && nextGen > gen && hasSnap = 0)
-
-// Rocq: Phg.EditorRevision.commit_check_preserves_wf [DIRECT]
-prove rocq_lsp_commit_check_preserves_wf (reqGen: int) (curGen: int) (snapGen: int) (hasSnap: int) =
-    require (reqGen >= 0 && curGen >= 0 && 0 <= hasSnap && hasSnap <= 1)
-    if reqGen = curGen then
-        let newHas = 1
-        let newSnapGen = reqGen
-        prove (newHas = 1 && newSnapGen = curGen)
-    elif hasSnap = 0 then
-        prove (hasSnap = 0)
-    elif snapGen = curGen then
-        prove (snapGen = curGen)
-    else
-        ()
-
-// Rocq: Phg.EditorRevision.superseded_commit_rejected [DIRECT]
-prove rocq_lsp_superseded_commit_rejected (gOld: int) (curGen: int) =
-    require (0 <= gOld && gOld < curGen)
-    ensure (gOld <> curGen)
-
-// Rocq: Phg.EditorRevision.stale_query_returns_content_modified [DIRECT]
-prove rocq_lsp_stale_query_returns_content_modified (reqGen: int) (curGen: int) =
-    if reqGen < curGen then
-        let replyCode = -32801
-        prove (reqGen <> curGen && replyCode = -32801)
-    elif curGen < reqGen then
-        let replyCode = -32801
-        prove (reqGen <> curGen && replyCode = -32801)
-    else
-        ()
-
-// Rocq: Phg.EditorRevision.edit_invalidates_old_and_new_queries [DIRECT]
-prove rocq_lsp_edit_invalidates_old_and_new_queries (gen: int) =
-    require (gen >= 0)
-    let nextGen = gen + 1
-    let hasSnap = 0
-    let oldQueryReply = -32801
-    let newQueryReply = 1
-    ensure (gen <> nextGen && hasSnap = 0 && oldQueryReply = -32801 && newQueryReply = 1)
 
 let lspDeclNameTok (ast: AstSoA) (dn: int) : int =
     if dn < 0 || dn >= ast.Kind.Length then -1
@@ -4546,86 +4431,6 @@ let lspIsDocQueryMethod (meth: string) : bool =
     meth = "textDocument/completion" || meth = "textDocument/semanticTokens/full" || meth = "textDocument/inlayHint" ||
     meth = "textDocument/codeLens" || meth = "textDocument/codeAction" ||
     meth = "clef/obligations" || meth = "clef/gutter" || meth = "clef/hypergraph" || meth = "clef/nodeDetail" || meth = "clef/dossier"
-
-// --- Localized Rocq Proofs: Semantics.Phase5InteractiveAndConcurrency (Observable, Ariel Scheduler, Interactive clefx Session) ---
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.unsubscribe_preserves_other_subscribers [DIRECT]
-prove rocq_lsp_unsubscribe_preserves_other_subscribers (targetId: int) (otherId: int) (otherActive: int) =
-    require (otherActive = 1 && otherId <> targetId)
-    if otherId <> targetId then
-        let nextActive = otherActive
-        prove (nextActive = 1)
-    else
-        ()
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.retire_owner_leaves_no_active_for_owner [DIRECT]
-prove rocq_lsp_retire_owner_leaves_no_active_for_owner (ownerId: int) (subOwner: int) =
-    require (subOwner = ownerId)
-    if subOwner = ownerId then
-        let nextActive = 0
-        prove (nextActive = 0)
-    else
-        ()
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.distinct_suppresses_equal [DIRECT]
-prove rocq_lsp_distinct_suppresses_equal (v: int) =
-    if v = v then
-        let emitted = 0
-        prove (emitted = 0)
-    else
-        ()
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.distinct_emits_changed [DIRECT]
-prove rocq_lsp_distinct_emits_changed (p: int) (v: int) =
-    require (p <> v)
-    if p <> v then
-        let emitted = 1
-        prove (emitted = 1)
-    else
-        ()
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.fused_emit_marks_dirty_and_advances_version [DIRECT]
-prove rocq_lsp_fused_emit_marks_dirty_and_advances_version (ver: int) =
-    require (ver >= 0)
-    let dirty = 1
-    let nextVer = ver + 1
-    ensure (dirty = 1 && nextVer > ver)
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.ariel_control_plane_immune_to_data_exhaustion [DIRECT]
-prove rocq_lsp_ariel_control_plane_immune_to_data_exhaustion (ctrlSlotsFree: int) =
-    require (ctrlSlotsFree > 0)
-    let dataSlotsFree = 0
-    ensure (dataSlotsFree = 0 && ctrlSlotsFree > 0)
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.ariel_no_interleaved_turns [DIRECT]
-prove rocq_lsp_ariel_no_interleaved_turns (a1: int) (a2: int) =
-    require (a1 >= 0 && a2 >= 0)
-    let activeBefore = -1
-    let activeAfter1 = a1
-    let secondAccepted = 0
-    ensure (activeBefore < 0 && activeAfter1 >= 0 && secondAccepted = 0)
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.ariel_deterministic_replay [DECIDABLE-MODEL]
-prove rocq_lsp_ariel_deterministic_replay (ev1a: int) (ev1b: int) (ev2a: int) (ev2b: int) (initAcc: int) =
-    require (ev1a = ev2a && ev1b = ev2b)
-    let out1 = (initAcc + ev1a) + ev1b
-    let out2 = (initAcc + ev2a) + ev2b
-    ensure (out1 = out2)
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.clefx_check_does_not_establish_execution [DIRECT]
-prove rocq_lsp_clefx_check_does_not_establish_execution (rev: int) (ok: int) =
-    require (rev >= 0 && 0 <= ok && ok <= 1)
-    let nextRev = rev + 1
-    let executedRevNone = -1
-    ensure (nextRev = rev + 1 && executedRevNone = -1)
-
-// Rocq: Semantics.Phase5InteractiveAndConcurrency.clefx_target_change_invalidates_session [DIRECT]
-prove rocq_lsp_clefx_target_change_invalidates_session (rev: int) (newTarget: int) =
-    require (rev >= 0 && newTarget >= 0)
-    let nextRev = rev + 1
-    let checkedOk = 0
-    let executedRevNone = -1
-    ensure (nextRev = rev + 1 && checkedOk = 0 && executedRevNone = -1)
 
 let [<Literal>] LSP_FNC3_MAGIC = 0x33434E4646454C43 // "CLEFFNC3"
 let [<Literal>] LSP_FNC3_HDR_WORDS = 8

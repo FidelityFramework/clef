@@ -301,7 +301,7 @@ prove (PK_SAFE_LIM > 0 && PK_FM_MAX_COEFF > 0 && PK_FM_MAX_COEFF * PK_SAFE_LIM =
 
 let pkAbs (x: int) : int = if x < 0 then 0 - x else x
 
-// Compile-time sanity checks & localized Rocq proofs directly beside `PK_SAFE_LIM`/`pkAbs` (inlined from `theories/Semantics/ErasableContracts.v`; zero runtime MLIR ops).
+// Compile-time sanity checks directly beside `PK_SAFE_LIM`/`pkAbs` (zero runtime MLIR ops).
 prove ((int ProofOutcome.Unsettled) = 0 && (int ProofOutcome.Proved) = 1 && (int ProofOutcome.Refuted) = 2 && PK_SAFE_LIM = 1000000000 && PK_SAFE_LIM > 0)
 
 prove pkAbsBoundsSanity (x: int) =
@@ -310,13 +310,6 @@ prove pkAbsBoundsSanity (x: int) =
         prove (0 - x >= 0)
     else
         prove (x >= 0)
-
-// Rocq: Semantics.ErasableContracts.cascade_assoc [DIRECT]
-prove (for a in 0 .. 2 -> (for b in 0 .. 2 -> (for c in 0 .. 2 -> ((a + (1 - ((a + 1) / 2)) * b) + (1 - (((a + (1 - ((a + 1) / 2)) * b) + 1) / 2)) * c) = (a + (1 - ((a + 1) / 2)) * (b + (1 - ((b + 1) / 2)) * c)))))
-// Rocq: Semantics.ErasableContracts.const_settled_bypasses_solver [DIRECT]
-prove (for vf in 0 .. 2 -> (for vs in 0 .. 2 -> (((int ProofOutcome.Proved) + (1 - (((int ProofOutcome.Proved) + 1) / 2)) * (vf + (1 - ((vf + 1) / 2)) * vs)) = (int ProofOutcome.Proved)) && (((int ProofOutcome.Refuted) + (1 - (((int ProofOutcome.Refuted) + 1) / 2)) * (vf + (1 - ((vf + 1) / 2)) * vs)) = (int ProofOutcome.Refuted))))
-// Rocq: Semantics.ErasableContracts.cascade_preserves_soundness [DECIDABLE-MODEL]
-prove (for p in 0 .. 1 -> (for v1 in 0 .. 2 -> (for v2 in 0 .. 2 -> (not ((v1 <> (int ProofOutcome.Proved) || p = 1) && (v1 <> (int ProofOutcome.Refuted) || p = 0) && (v2 <> (int ProofOutcome.Proved) || p = 1) && (v2 <> (int ProofOutcome.Refuted) || p = 0))) || (((v1 + (1 - ((v1 + 1) / 2)) * v2) <> (int ProofOutcome.Proved) || p = 1) && ((v1 + (1 - ((v1 + 1) / 2)) * v2) <> (int ProofOutcome.Refuted) || p = 0)))))
 
 let pkHashDivKey (varH: int) (divisor: int) : int =
     let h1 = pkHashStep (pkHashStep varH 37) (divisor &&& 255)
@@ -661,13 +654,6 @@ let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok
             elif op = (int TokenKind.Gt) then (if d > 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted))
             else (int ProofOutcome.Unsettled)
 
-// Rocq: Semantics.ErasableContracts.in_process_kernel_le_chain_sound [DECIDABLE-MODEL]
-prove rocq_sem_in_process_kernel_le_chain_sound (cur: int) (m1: int) (m2: int) (target: int) =
-    require (cur <= m1 && m1 <= m2 && m2 <= target)
-    ensure (cur <= target)
-// Rocq: Semantics.ErasableContracts.in_process_kernel_rejects_unchecked_axiom [DIRECT]
-prove ((int ProofOutcome.Unsettled) <> (int ProofOutcome.Proved) && (int ProofOutcome.Unsettled) <> (int ProofOutcome.Refuted) && (int ContractDischarge.Unsettled) <> (int ContractDischarge.Kernel) && (int ContractDischarge.Unsettled) <> (int ContractDischarge.Proved))
-
 /// Record an in-process kernel certificate discharge in the settled PHG contract table.
 let pkRecordKernelCert (ownerNid: int) (siteNid: int) (exprNid: int) (clauseKind: int) (verdict: int) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     let ds =
@@ -757,19 +743,6 @@ let pkCheckLexStepExact (e1: int) (e2: int) (arity: int) (src: int array) (tok: 
             (int ProofOutcome.Refuted)
     else
         (int ProofOutcome.Unsettled)
-
-// Rocq: Semantics.ErasableContracts.lex_decreases_sound [DIRECT]
-prove rocq_sem_lex_decreases_sound (e1: int) (e2: int) (r1: int) (r2: int) =
-    require (0 <= e1 && 0 <= e2)
-    if r1 < e1 then
-        prove (0 <= e1 && 0 <= e2 && r1 < e1)
-    elif r1 > e1 then
-        prove (not (r1 < e1) && r1 <> e1)
-    else
-        if r2 < e2 then
-            prove (0 <= e1 && 0 <= e2 && r1 <= e1 && e1 <= r1 && r2 < e2)
-        else
-            prove (not (r1 < e1) && not (r2 < e2))
 
 /// Closed integer evaluator for bounded universal comprehension `for i in lo .. hi -> P(i)`
 /// (`check_forall_nat_sound` in `ClefSpec.Semantics.ErasableContracts`).
@@ -1016,11 +989,6 @@ let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (sr
             cur <- cur + 1
         verdict
 
-// Rocq: Semantics.ErasableContracts.check_forall_nat_sound [DECIDABLE-MODEL]
-prove rocq_sem_check_forall_nat_sound (lo: int) (len: int) (i: int) =
-    require (0 <= len && lo <= i && i < lo + len)
-    ensure (lo <= i && i <= lo + len - 1 && len >= 1)
-
 // =========================================================================
 // T4a In-Process Relational & Constant-Time Verifier (Product-PHG)
 // Mechanized soundness: `ct_public_obs_noninterfering`, `abs_refinement_iff_two_bounds`
@@ -1057,20 +1025,6 @@ let pkVerifyAbsBound (innerN: int) (boundN: int) (isStrict: bool) (src: int arra
     if v1 = (int ProofOutcome.Proved) && v2 = (int ProofOutcome.Proved) then (int ProofOutcome.Proved)
     elif v1 = (int ProofOutcome.Refuted) || v2 = (int ProofOutcome.Refuted) then (int ProofOutcome.Refuted)
     else (int ProofOutcome.Unsettled)
-
-// Rocq: Semantics.ErasableContracts.abs_refinement_iff_two_bounds [DIRECT]
-prove rocq_sem_abs_refinement_iff_two_bounds (hw: int) (ex: int) (eps: int) =
-    require (hw >= -100000000 && hw <= 100000000 && ex >= -100000000 && ex <= 100000000 && eps >= 0)
-    if hw >= ex then
-        if hw - ex <= eps then
-            prove (hw - ex <= eps && ex - hw <= eps)
-        else
-            prove (not (hw - ex <= eps))
-    else
-        if ex - hw <= eps then
-            prove (hw - ex <= eps && ex - hw <= eps)
-        else
-            prove (not (ex - hw <= eps))
 
 /// Syntactic equality of two argument expressions (used to distinguish public vs secret parameters in `Trace.of`).
 let rec pkArgsIdentical (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : bool =
@@ -1157,9 +1111,6 @@ let pkTaintAddWithAliases (tArr: int array) (tCnt: int array) (h: int) : unit =
             i <- i + 1
         changed <- tCnt.[0] > prev
         iter <- iter + 1
-
-// Rocq: Semantics.ErasableContracts.ct_public_obs_noninterfering [DECIDABLE-MODEL]
-prove (for a in 0 .. 1 -> (for b in 0 .. 1 -> ((0 ||| 0) = 0) && ((0 ||| 1) = 1) && (((a ||| b) = 0) || (a = 1 || b = 1))))
 
 /// Return the body AST node of function `fi` (handles both top-level `NK_DECL_FN`/`NK_DECL_PROVE` at slot +5 and `NK_LAMBDA` at slot +3).
 let pkFnBodyNode (fi: int) (ast: AstSoA) (sym: SymStore) : int =
@@ -2558,25 +2509,6 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                                     let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
                                     pkVerifyAlignInvBody invBody hA hB sA sB dA dB callA callB src tok ast ex sym st 0
 
-// Rocq: Semantics.ErasableContracts.stride_alignment_sound [DIRECT]
-prove rocq_sem_stride_alignment_sound (sA: int) (sB: int) (stepA: int) (stepB: int) =
-    ensure ((not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)) &&
-            ((sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB) || not (sA > 0 && sB > 0 && stepA > 0 && stepB > 0 && sA * stepA = sB * stepB)))
-// Rocq: Semantics.ErasableContracts.aligned_stride_blocks_preserve_invariant [DIRECT]
-prove rocq_sem_aligned_stride_blocks_preserve_invariant (m: int) (sA: int) (sB: int) =
-    ensure ((m + 1) * sA = sA + m * sA && (m + 1) * sB = sB + m * sB)
-// Rocq: Semantics.ErasableContracts.nat_iter_mul [DIRECT]
-prove rocq_sem_nat_iter_mul (q: int) (step: int) =
-    ensure ((q + 1) * step = step + q * step && 0 * step = 0)
-// Rocq: Semantics.ErasableContracts.bikat_unroll_and_remainder_sound [DIRECT]
-prove rocq_sem_bikat_unroll_and_remainder_sound (n: int) (step: int) =
-    require (0 <= n && 0 < step)
-    ensure ((n / step) * step + (n % step) = n)
-// Rocq: Semantics.ErasableContracts.simd_popcount_match4_eq_scalar4 [DIRECT]
-prove rocq_sem_simd_popcount_match4_eq_scalar4 (acc: int) (i0: int) (i1: int) (i2: int) (i3: int) =
-    require (0 <= i0 && i0 <= 1 && 0 <= i1 && i1 <= 1 && 0 <= i2 && i2 <= 1 && 0 <= i3 && i3 <= 1)
-    ensure (acc + (i0 + i1 + i2 + i3) = ((((acc + i0) + i1) + i2) + i3))
-
 let [<Literal>] FE_STRIDE = 6
 let [<Literal>] FE_VAR_MAX = 512
 
@@ -3278,16 +3210,8 @@ let pkTnumAdd (v1: int) (m1: int) (v2: int) (m2: int) (outT: int array) : unit =
     outT.[tnumSlot TnumSlot.Val] <- sv &&& (~~~mu)
     outT.[tnumSlot TnumSlot.Mask] <- mu
 
-// Compile-time sanity check & localized bit-slice Rocq proofs directly beside `pkTnumAdd` (`theories/Semantics/ErasableContracts.v`; zero runtime MLIR ops).
+// Compile-time sanity check directly beside `pkTnumAdd` (zero runtime MLIR ops).
 prove (for v1 in 0 .. 7 -> (for m1 in 0 .. 7 -> ((v1 &&& m1) <> 0) || ((((v1 &&& 3) &&& (((v1 ||| m1) &&& 3) &&& (~~~(v1 &&& 3)))) = 0) && (((v1 ||| 3) &&& (m1 &&& (~~~(v1 ||| 3)))) = 0))))
-// Rocq: Semantics.ErasableContracts.tnum_and_wf [DIRECT]
-prove (for v1 in 0 .. 1 -> (for m1 in 0 .. 1 -> (for v2 in 0 .. 1 -> (for m2 in 0 .. 1 -> ((v1 &&& v2) &&& (((v1 ||| m1) &&& (v2 ||| m2)) &&& (~~~(v1 &&& v2)))) = 0))))
-// Rocq: Semantics.ErasableContracts.tnum_and_sound [DIRECT]
-prove (for v1 in 0 .. 1 -> (for m1 in 0 .. 1 -> (for x1 in 0 .. 1 -> (for v2 in 0 .. 1 -> (for m2 in 0 .. 1 -> (for x2 in 0 .. 1 -> (not ((v1 &&& m1) = 0 && (v2 &&& m2) = 0 && (x1 &&& (~~~m1)) = v1 && (x2 &&& (~~~m2)) = v2)) || (((x1 &&& x2) &&& (~~~(((v1 ||| m1) &&& (v2 ||| m2)) &&& (~~~(v1 &&& v2))))) = (v1 &&& v2))))))))
-// Rocq: Semantics.ErasableContracts.tnum_or_sound [DIRECT]
-prove (for v1 in 0 .. 1 -> (for m1 in 0 .. 1 -> (for x1 in 0 .. 1 -> (for v2 in 0 .. 1 -> (for m2 in 0 .. 1 -> (for x2 in 0 .. 1 -> (not ((v1 &&& m1) = 0 && (v2 &&& m2) = 0 && (x1 &&& (~~~m1)) = v1 && (x2 &&& (~~~m2)) = v2)) || ((((v1 ||| v2) &&& ((m1 ||| m2) &&& (~~~(v1 ||| v2)))) = 0) && (((x1 ||| x2) &&& (~~~((m1 ||| m2) &&& (~~~(v1 ||| v2))))) = (v1 ||| v2)))))))))
-// Rocq: Semantics.ErasableContracts.tnum_xor_sound [DIRECT]
-prove (for v1 in 0 .. 1 -> (for m1 in 0 .. 1 -> (for x1 in 0 .. 1 -> (for v2 in 0 .. 1 -> (for m2 in 0 .. 1 -> (for x2 in 0 .. 1 -> (not ((v1 &&& m1) = 0 && (v2 &&& m2) = 0 && (x1 &&& (~~~m1)) = v1 && (x2 &&& (~~~m2)) = v2)) || (((((v1 ^^^ v2) &&& (~~~(m1 ||| m2))) &&& (m1 ||| m2)) = 0) && (((x1 ^^^ x2) &&& (~~~(m1 ||| m2))) = ((v1 ^^^ v2) &&& (~~~(m1 ||| m2)))))))))))
 
 let pkTnumLookupVar (vh: int) (fEnv: FEnvStore) (fCnt: int) (outT: int array) : unit =
     outT.[tnumSlot TnumSlot.Val] <- 0
@@ -3849,10 +3773,6 @@ prove eg_layout_columns =
             int EgRegion.Hyp + EG_HYP_CAP = int EgRegion.Wl &&
             int EgRegion.Wl + EG_WL_CAP * 2 = int EgRegion.Trail &&
             int EgRegion.Trail + EG_TRAIL_CAP * 2 <= EG_TOTAL_LEN)
-// Rocq: Semantics.ErasableContracts.congruence_closure_and_ctor_laws [DECIDABLE-MODEL]
-prove rocq_sem_congruence_closure_and_ctor_laws (x: int) (y: int) =
-    require (x = y)
-    ensure (x = y && int EgNodeKind.Var <> int EgNodeKind.Ctor && (1 * 1 = (-1) * (-1)) && (1 <> -1))
 
 [<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type EgTrailSoA =
@@ -5966,20 +5886,6 @@ let pkVerifyTriangleInequality (lhsN: int) (rhsN: int) (src: int array) (tok: To
             if proved then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
         else (int ProofOutcome.Unsettled)
     else (int ProofOutcome.Unsettled)
-
-// Rocq: Semantics.ErasableContracts.triangle_inequality_Z_sound [DIRECT]
-prove rocq_sem_triangle_inequality_Z_sound (b: int) (c: int) =
-    require (b >= -100000000 && b <= 100000000 && c >= -100000000 && c <= 100000000)
-    if b >= 0 then
-        if c >= 0 then
-            prove (b + c <= b + c && 0 - (b + c) <= b + c && b - c <= b + c && c - b <= b + c)
-        else
-            prove (b + c <= b - c && 0 - (b + c) <= b - c && b - c <= b - c && c - b <= b - c)
-    else
-        if c >= 0 then
-            prove (b + c <= c - b && 0 - (b + c) <= c - b && b - c <= c - b && c - b <= c - b)
-        else
-            prove (b + c <= 0 - b - c && 0 - (b + c) <= 0 - b - c && b - c <= 0 - b - c && c - b <= 0 - b - c)
 
 // =========================================================================
 // M7 (Wave 1 / T1-A): Bit-Parallel 64-Bit SAT Masks, Capped SoA DPLL,

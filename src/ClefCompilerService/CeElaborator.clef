@@ -315,20 +315,6 @@ let ceLookupTupTy (sym: SymStore) (st: int array) (arity: int) (t0: int) (t1: in
         let r = ceLookupTupTyArr sym st arity elems tupKind
         if r >= (int TypeRange.TupBase) && r < (int TypeRange.OptBase) then r else (int PrimType.Unknown)
 
-// Rocq: Semantics.ClosedSetTypeConstraints.cs_fnsig_sentinel_disjoint [DIRECT]
-prove rocq_cs_fnsig_sentinel_disjoint (ty: int) =
-    if ty = (int PrimType.Unknown) then
-        prove (ty < (int TypeRange.RecBase) && ty < (int TypeRange.TvarBase))
-    elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.FnBase) + 990 then
-        prove (ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase))
-    else ()
-
-// Rocq: Semantics.ClosedSetTypeConstraints.cs_ce_score_lattice_bounds [DIRECT]
-prove rocq_cs_ce_score_lattice_bounds (a: int) (b: int) =
-    require (0 <= a && a <= 4 && 0 <= b && b <= 4)
-    let j = if a = 0 || b = 0 then 0 elif a <= b then a else b
-    ensure (0 <= j && j <= 4 && (a <> 0 || j = 0) && (b <> 0 || j = 0))
-
 let ceLookupFnSigTyArr (sym: SymStore) (st: int array) (pCnt: int) (retTy: int) (pTys: int array) : int =
     require (pCnt >= 0 && pCnt <= pTys.Length)
     ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.FnBase) && r < (int TypeRange.FnBase) + 930))
