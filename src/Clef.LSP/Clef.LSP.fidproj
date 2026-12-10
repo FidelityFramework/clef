@@ -20,6 +20,7 @@ output_kind = "library"
 sources = [
     "Workspace.clef",
     "Protocol.clef",
+    "CoreIndex.clef",
     "Handlers.clef",
     "Server.clef"
 ]

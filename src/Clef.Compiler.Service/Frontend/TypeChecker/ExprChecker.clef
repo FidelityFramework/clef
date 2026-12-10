@@ -1661,6 +1661,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         if argCnt >= 1 then
                             checkForeignCompat (int PrimType.Float) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         st.[(stSlotIdx StateSlot.UseFmtInt)] <- 1
+                        st.[(stSlotIdx StateSlot.UseFmtFloat)] <- 1
+                        ty <- (int PrimType.Str)
+                    | CallKind.FmtChar ->
+                        if argCnt >= 1 then
+                            checkForeignCompat (int PrimType.Char) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.Str)
                     | CallKind.StrTobytes ->
                         if argCnt >= 1 then

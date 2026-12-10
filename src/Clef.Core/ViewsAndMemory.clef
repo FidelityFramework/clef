@@ -1,0 +1,115 @@
+/// Contiguous non-owning `View<'T>` / `ReadOnlyView<'T>` slices and deterministic bump-allocated `Arena` intrinsics.
+[<ClefCorePrelude>]
+module Clef.Core.ViewsAndMemory
+
+/// Non-owning contiguous slice operations (`View<'T>` and `ReadOnlyView<'T>`).
+[<ClefCorePrelude>]
+module View =
+    /// Creates a mutable `View<'T>` over the full backing range of `arr`. Narrowing only: fails with `CCS8022` on a `ReadOnlyView`.
+    /// @param arr Backing mutable array.
+    /// @returns Mutable view referencing `arr`.
+    [<ClefIntrinsic("View.ofArray")>]
+    val ofArray<'T> (arr: 'T array) : View<'T>
+        ensure fun r -> r.Length = arr.Length
+
+    /// Narrows a mutable `View<'T>` or array into an immutable `ReadOnlyView<'T>` (AccessLattice narrowing).
+    /// @param source Backing view or array.
+    /// @returns Read-only view referencing `source`.
+    [<ClefIntrinsic("View.asReadOnly")>]
+    val asReadOnly<'T> (source: View<'T>) : ReadOnlyView<'T>
+        ensure fun r -> r.Length = source.Length
+
+    /// Returns the number of elements in `view`.
+    /// @param view Input view or array.
+    /// @returns Non-negative element count.
+    [<ClefIntrinsic("View.length")>]
+    val length<'T> (view: ReadOnlyView<'T>) : int
+        ensure fun r -> r = view.Length && r >= 0
+
+    /// Returns a zero-copy sub-view of `count` elements starting at `start` within `source`, preserving access permission (`View` vs `ReadOnlyView`).
+    /// @param start Starting element offset.
+    /// @param count Number of elements in the sub-view.
+    /// @param source Backing view or array.
+    /// @returns Sub-view of length `count`.
+    [<ClefIntrinsic("View.slice")>]
+    val slice<'T> (start: int) (count: int) (source: View<'T>) : View<'T>
+        require (start >= 0 && count >= 0 && start + count <= source.Length)
+        ensure fun r -> r.Length = count
+
+    /// Copies the elements of `view` into a freshly allocated owned `'T array`.
+    /// @param view Input view or array.
+    /// @returns Newly allocated owned array of length `view.Length`.
+    [<ClefIntrinsic("View.toArray")>]
+    val toArray<'T> (view: ReadOnlyView<'T>) : 'T array
+        ensure fun r -> r.Length = view.Length
+
+    /// Erased ghost contract predicate asserting that `a` and `b` occupy non-overlapping backing memory ranges. Forbidden in runtime code (`CCS8485`).
+    /// @param a First contiguous view or array.
+    /// @param b Second contiguous view or array.
+    /// @returns `true` iff `a` and `b` are disjoint in memory.
+    [<ClefIntrinsic("View.disjoint")>]
+    val disjoint<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool
+
+/// Deterministic bump-allocated memory arena operations (`Arena`).
+[<ClefCorePrelude>]
+module Arena =
+    /// Allocates a new linear bump `Arena` with capacity for `capacityWords` machine words.
+    /// @param capacityWords Non-negative capacity in machine words.
+    /// @returns Newly initialized `Arena`.
+    [<ClefIntrinsic("Arena.create")>]
+    val create (capacityWords: int) : Arena
+        require (capacityWords >= 0)
+
+    /// Wraps an existing backing array as a linear bump `Arena`. Fails with `CCS8534` if backing alignment is insufficient for aligned allocations.
+    /// @param backing Backing array providing arena storage.
+    /// @returns `Arena` backed by `backing`.
+    [<ClefIntrinsic("Arena.fromArray")>]
+    val fromArray<'T> (backing: 'T array) : Arena
+
+    /// Materializes an array comprehension directly into `arena` without heap allocation.
+    /// @param arena Target bump arena.
+    /// @param comprehension Array comprehension expression to materialize into `arena`.
+    /// @returns Arena-backed contiguous array.
+    [<ClefIntrinsic("Arena.array")>]
+    val array<'T> (arena: Arena) (comprehension: 'T array) : 'T array
+
+    /// Bump-allocates a zero-initialized `View<'T>` of `count` elements inside `arena`. Requires `ZeroInhabited<'T>` (`CCS8530`).
+    /// @param arena Target bump arena.
+    /// @param count Non-negative number of elements to allocate.
+    /// @returns Disjoint mutable `View<'T>` backed by `arena`.
+    [<ClefIntrinsic("Arena.alloc")>]
+    val alloc<'T> (arena: Arena) (count: int) : View<'T>
+        require (count >= 0)
+        ensure fun r -> r.Length = count
+
+    /// Bump-allocates a `View<'T>` of `count` elements inside `arena` and fills every slot with `value`.
+    /// @param arena Target bump arena.
+    /// @param count Non-negative number of elements to allocate.
+    /// @param value Fill value copied into every element.
+    /// @returns Disjoint mutable `View<'T>` backed by `arena`.
+    [<ClefIntrinsic("Arena.allocFill")>]
+    val allocFill<'T> (arena: Arena) (count: int) (value: 'T) : View<'T>
+        require (count >= 0)
+        ensure fun r -> r.Length = count
+
+    /// Bump-allocates a `View<'T>` of `count` elements inside `arena` initialized by `initializer i` for each index `0 <= i < count`.
+    /// @param arena Target bump arena.
+    /// @param count Non-negative number of elements to allocate.
+    /// @param initializer Index-to-element initializer function.
+    /// @returns Disjoint mutable `View<'T>` backed by `arena`.
+    [<ClefIntrinsic("Arena.allocInit")>]
+    val allocInit<'T> (arena: Arena) (count: int) (initializer: int -> 'T) : View<'T>
+        require (count >= 0)
+        ensure fun r -> r.Length = count
+
+    /// Returns the remaining unallocated capacity (in machine words) of `arena`.
+    /// @param arena Bump arena to inspect.
+    /// @returns Non-negative remaining capacity.
+    [<ClefIntrinsic("Arena.remaining")>]
+    val remaining (arena: Arena) : int
+        ensure fun r -> r >= 0
+
+    /// Resets the bump cursor of `arena` back to offset zero for O(1) deterministic reuse.
+    /// @param arena Bump arena to reset.
+    [<ClefIntrinsic("Arena.reset")>]
+    val reset (arena: Arena) : unit

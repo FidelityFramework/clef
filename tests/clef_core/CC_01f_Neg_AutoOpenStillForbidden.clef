@@ -1,0 +1,5 @@
+[<AutoOpen>]
+module UserForbiddenAutoOpen
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

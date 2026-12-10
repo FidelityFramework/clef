@@ -475,7 +475,7 @@ let docEmitFnSignature (dst: int array) (pos: int array) (fi: int) (src: int arr
     let pCnt = _sFn.ParamCnt.[fo]
     let retTy = _sFn.RetTy.[fo]
     let flags = _sFn.Flags.[fo]
-    if hasFnFlag flags FnFlag.Erased then
+    if hasFnFlag flags FnFlag.Erased && not (hasFnFlag flags FnFlag.CoreIntrinsic) && not (hasFnFlag flags FnFlag.CoreAttribute) then
         let kwS =
             if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclProve) then "prove "
             elif dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclProveLet) then "prove let "

@@ -1,0 +1,13 @@
+module FormatCharIntrinsicTest
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let s1 = Format.char 'A'
+    let s2 = Format.char 'z'
+    let s3 = Format.char '!'
+    if s1 = "A" && s2 = "z" && s3 = "!" && String.length s1 = 1 then
+        Console.writeln "FORMAT_CHAR_OK"
+        0
+    else
+        Console.ewriteln "FORMAT_CHAR_FAIL"
+        1

@@ -1,0 +1,7 @@
+module UserBadCoreAttr
+
+[<ClefAttribute("EntryPoint")>]
+val fakeAttr () : unit
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0

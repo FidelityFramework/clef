@@ -1,0 +1,4 @@
+[<ClefCorePrelude>]
+module UserBadPrelude
+
+let main () : int = 0

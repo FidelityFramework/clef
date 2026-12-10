@@ -1,0 +1,9 @@
+module UserRetiredAllowNullLiteral
+
+[<AllowNullLiteral>]
+type LegacyRef = { Y: int }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let r = { Y = 2 }
+    r.Y - 2

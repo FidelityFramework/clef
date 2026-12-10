@@ -1657,6 +1657,7 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
     elif tokEqLit src tok modT "Format" then
         if tokEqLit src tok memT "int" then (int CallKind.FmtInt)
         elif tokEqLit src tok memT "float" then (int CallKind.FmtFloat)
+        elif tokEqLit src tok memT "char" then (int CallKind.FmtChar)
         else -1
     elif tokEqLit src tok modT "String" then
         if tokEqLit src tok memT "toBytes" then (int CallKind.StrTobytes)

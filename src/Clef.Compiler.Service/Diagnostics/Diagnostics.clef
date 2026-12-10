@@ -101,7 +101,7 @@ let diagIsWarning (diagId: int) : bool =
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
-    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength | DiagKind.UnknownAttr | DiagKind.ForbiddenAttr -> "CCS0039"
+    | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength | DiagKind.UnknownAttr | DiagKind.ForbiddenAttr | DiagKind.CoreRestrictedAttr -> "CCS0039"
     | DiagKind.NonUnitDiscarded -> "CCS0020"
     | DiagKind.MissingRecField -> "CCS0764"
     | DiagKind.DuplicateDecl -> "CCS0037"
@@ -173,6 +173,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.NonUnitDiscarded -> "NonUnitResultDiscarded"
     | DiagKind.UnknownAttr -> "UnknownAttribute"
     | DiagKind.ForbiddenAttr -> "ForbiddenAttribute"
+    | DiagKind.CoreRestrictedAttr -> "CoreRestrictedAttribute"
     | DiagKind.WrongArity -> "ArityMismatch"
     | DiagKind.MissingRecField -> "MissingRecordField"
     | DiagKind.DuplicateDecl -> "DuplicateDeclaration"
@@ -355,6 +356,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.NonUnitDiscarded -> "This expression should have type 'unit', but its non-unit result is discarded"
     | DiagKind.UnknownAttr -> "Unknown attribute"
     | DiagKind.ForbiddenAttr -> "[<AutoOpen>] is forbidden in Clef"
+    | DiagKind.CoreRestrictedAttr -> "Compiler-reserved Clef.Core attribute is forbidden in user code"
     | DiagKind.WrongArity -> "Too many arguments passed to function"
     | DiagKind.MissingRecField -> "Record expression is missing one or more required fields"
     | DiagKind.DuplicateDecl -> "Duplicate declaration or parameter name"
@@ -420,6 +422,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.KernelRejected -> "Simplify the contract/helper nesting depth or split large proof obligations into smaller lemmas"
     | DiagKind.NonUnitDiscarded -> "Bind the value with `let _ = ...` or pass it explicitly to `ignore (...)`"
     | DiagKind.ForbiddenAttr -> "Use explicit `open ModuleName` declarations instead of `[<AutoOpen>]`"
+    | DiagKind.CoreRestrictedAttr -> "ClefCorePrelude, ClefIntrinsic, and ClefAttribute are reserved exclusively for the Clef.Core standard prelude"
     | DiagKind.ImmutBinding -> "Declare the binding with `let mutable` if mutation is intended"
     | DiagKind.NonUnitIf -> "Add an `else` branch returning a compatible type or ensure the `then` branch evaluates to `unit`"
     | DiagKind.MissingRecField -> "Supply values for all fields declared on the record type"

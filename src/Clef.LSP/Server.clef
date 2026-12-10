@@ -41,6 +41,7 @@ open Composer.Hosting.FidprojLoader
 open FidprojHost
 open Clef.LSP.Workspace
 open Clef.LSP.Protocol
+open Clef.LSP.CoreIndex
 open Clef.LSP.Handlers
 
 /// Fast manifest-only workspace indexing (< 10ms total): discovers `.fidproj` manifests, owned files, and dependency edges
@@ -252,6 +253,7 @@ let lspCopyIntArr4 (dst: int array) (src: int array) (n: int) : unit =
         i <- i + 1
 
 let lspAnalyzeWorkBuf
+    (isCoreDoc: bool)
     (workBuf: int array) (workLen: int) (fileSpans: FileSpanSoA)
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
     (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA)
@@ -266,7 +268,7 @@ let lspAnalyzeWorkBuf
     let fileCnt = tokCacheMeta.[3]
     let activeStart = tokCacheMeta.[4]
     let mutable splitFi = -1
-    if ownerIdx >= 0 && fileCnt > 1 && fileCnt <= 512 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length && workLen >= 0 && workLen <= workBuf.Length then
+    if not isCoreDoc && ownerIdx >= 0 && fileCnt > 1 && fileCnt <= 512 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length && workLen >= 0 && workLen <= workBuf.Length then
         let mutable si = 1
         while si < fileCnt && splitFi < 0 do
             if fileSpans.Start.[si].Pos = activeStart then
@@ -387,7 +389,7 @@ let lspAnalyzeWorkBuf
         st.[(stSlotIdx StateSlot.SrcLen)] <- workLen
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
         lspLexIncremental workBuf workLen fileSpans tok st tokCache tokCacheMeta
-        parseFile workBuf tok ast ex stk st
+        parseFileEx isCoreDoc workBuf tok ast ex stk st
         checkFile workBuf tok ast ex sym strBuf st
         buildPhgFromAst workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
         checkContractsIncremental workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
@@ -641,7 +643,7 @@ let lspRecomputeDownstreamProject
             pSt.[(stSlotIdx StateSlot.SrcLen)] <- pos
             pSt.[(stSlotIdx StateSlot.SilentDiags)] <- 1
             lexAll pBuf pTok pSt
-            parseFile pBuf pTok pAst pEx pStk pSt
+            parseFileEx (hostIsClefCorePath wsProjPaths.[projIdx]) pBuf pTok pAst pEx pStk pSt
             checkFile pBuf pTok pAst pEx pSym pStr pSt
             let phgN = pSt.[(stSlotIdx StateSlot.AstCnt)] + 1
             let obsCap = if phgN > 2048 then phgN else 2048
@@ -1058,6 +1060,7 @@ let cmdLsp () : int =
     let wsProjCheckCounts : int array = Array.zeroCreate 128
     let mutable wsLoaded = false
     let lspCompilerHash = computeCompilerSelfHashShared ()
+    let coreIdx = lspCoreIndexLoad ()
     let mutable fnCacheLoadedProj = -1
     // Active document & multi-file span state:
     // [0]=workLen, [1]=activeStart, [2]=activeEnd, [3]=dagFileCnt, [4]=generation, [5]=docDirty, [6]=analyzedGen, [7]=docLen
@@ -1140,7 +1143,8 @@ let cmdLsp () : int =
         tokCacheMeta.[2] <- ownerIdx
         tokCacheMeta.[3] <- activeMeta.[3]
         tokCacheMeta.[4] <- activeMeta.[1]
-        lspAnalyzeWorkBuf workBuf activeMeta.[0] fileSpans tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr tokCache tokCacheMeta prefixSnap
+        let isCoreDoc = hostIsClefCorePath (lspUriToPath targetUri)
+        lspAnalyzeWorkBuf isCoreDoc workBuf activeMeta.[0] fileSpans tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr tokCache tokCacheMeta prefixSnap
         lspUpdateProjectStatsFromAnalysis targetUri wsProjs wsFilePaths wsCounters st phgHdr
     while running && openTbl.Off.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openTbl.Cap.Length >= LSP_OPEN_CAP do
         let clen = lspReadHeaderLen one
@@ -1286,11 +1290,11 @@ let cmdLsp () : int =
                     if meth = "textDocument/documentSymbol" then
                         lspHandleDocSymbols idRaw workBuf activeMeta.[1] activeMeta.[2] tok ast ex st
                     elif meth = "textDocument/hover" then
-                        lspHandleHover idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts
+                        lspHandleHover coreIdx idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st phgHdr phgNodes phgObs phgCts
                     elif meth = "textDocument/definition" then
-                        lspHandleDefinition idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] dagFiles fileSpans activeMeta.[3] tok ast ex sym st
+                        lspHandleDefinition coreIdx idRaw docUri reqBuf clen workBuf activeMeta.[1] activeMeta.[2] dagFiles fileSpans activeMeta.[3] tok ast ex sym st
                     elif meth = "textDocument/completion" then
-                        lspHandleCompletion idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st
+                        lspHandleCompletion coreIdx idRaw reqBuf clen workBuf activeMeta.[1] activeMeta.[2] tok ast ex sym st
                     elif meth = "textDocument/semanticTokens/full" then
                         lspHandleSemanticTokens idRaw workBuf activeMeta.[1] activeMeta.[2] tok sym st
                     elif meth = "textDocument/inlayHint" then

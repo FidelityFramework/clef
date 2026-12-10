@@ -1,0 +1,9 @@
+module UserRetiredCliMutable
+
+[<CLIMutable>]
+type LegacyRec = { X: int }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let r = { X = 1 }
+    r.X - 1

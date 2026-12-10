@@ -1,0 +1,7 @@
+module UserBadIntrinsic
+
+[<ClefIntrinsic("Array.length")>]
+val fakeLen (x: int array) : int
+
+[<EntryPoint>]
+let main (_argv: string array) : int = 0
