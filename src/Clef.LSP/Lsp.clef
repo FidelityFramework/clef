@@ -10,7 +10,8 @@ open ClefCompiler.Analysis
 open ClefCompiler.Diagnostics
 open ClefCompiler.Dossier
 open ClefCompiler.SourceDocs
-open ClefCompiler.Platform
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
 open ClefCompiler.FidprojWorkspace
 
 // =========================================================================
@@ -193,7 +194,7 @@ let jsonExtractWorkspaceRoots (buf: int array) (len: int) (rootsOut: string arra
                 if slen > 0 then
                     let uStr = sliceStr tmp 0 slen
                     let pStr = lspUriToPath uStr
-                    if pStr.Length > 0 && lspHasPathInList rootsOut cntRef.[0] (lspNormKey pStr) < 0 then
+                    if pStr.Length > 0 && hostFindNormKeyIdx rootsOut cntRef.[0] (hostNormKey pStr) < 0 then
                         rootsOut.[cntRef.[0]] <- pStr
                         cntRef.[0] <- cntRef.[0] + 1
                 scan <- up + (if slen > 0 then slen + 2 else 1)
@@ -208,7 +209,7 @@ let jsonExtractWorkspaceRoots (buf: int array) (len: int) (rootsOut: string arra
         else
             let rp = jsonGetString buf len "rootPath"
             if rp.Length > 0 then
-                rootsOut.[0] <- lspNormalizePath rp
+                rootsOut.[0] <- hostNormalizePathPreserve rp
                 cntRef.[0] <- 1
 
 let jsonGetIntFrom (buf: int array) (startPos: int) (endPos: int) (key: string) : int =
@@ -417,6 +418,7 @@ let lspInlineHintText (k: int) (status: int) : string =
 /// Fast manifest-only workspace indexing (< 10ms total): discovers `.fidproj` manifests, owned files, and dependency edges
 /// without synchronously compiling and proof-checking every project on startup or file-watcher notifications.
 let lspIndexWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: string array) (extraCnt: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array) : unit =
+    require (wsCounters.Length >= 8)
     let discProjs : string array = Array.zeroCreate 128
     let discCnt : int array = Array.zeroCreate 1
     let mutable r = 0
@@ -425,7 +427,7 @@ let lspIndexWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: stri
         r <- r + 1
     let mutable e = 0
     while e < extraCnt && discCnt.[0] < 128 do
-        if lspHasPathInList discProjs discCnt.[0] (lspNormKey extraProjs.[e]) < 0 then
+        if hostFindNormKeyIdx discProjs discCnt.[0] (hostNormKey extraProjs.[e]) < 0 then
             discProjs.[discCnt.[0]] <- extraProjs.[e]
             discCnt.[0] <- discCnt.[0] + 1
         e <- e + 1
@@ -460,6 +462,7 @@ let lspUpdateProjectStatsFromAnalysis (uri: string) (wsProjs: WsProjSoA) (wsFile
         wsCounters.[5] <- wsCounters.[5] - oldViol + newViol
 
 let lspRefreshWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: string array) (extraCnt: int) (wsProjNames: string array) (wsProjPaths: string array) (wsProjDirs: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsFileUris: string array) (wsFileNames: string array) (wsFiles: WsFileSoA) (wsDepNames: string array) (wsCounters: int array) (wsProjIfaceDigests: int array) (wsProjCheckCounts: int array) : unit =
+    require (wsCounters.Length >= 8)
     let discProjs : string array = Array.zeroCreate 128
     let discCnt : int array = Array.zeroCreate 1
     let mutable r = 0
@@ -468,7 +471,7 @@ let lspRefreshWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: st
         r <- r + 1
     let mutable e = 0
     while e < extraCnt && discCnt.[0] < 128 do
-        if lspHasPathInList discProjs discCnt.[0] (lspNormKey extraProjs.[e]) < 0 then
+        if hostFindNormKeyIdx discProjs discCnt.[0] (hostNormKey extraProjs.[e]) < 0 then
             discProjs.[discCnt.[0]] <- extraProjs.[e]
             discCnt.[0] <- discCnt.[0] + 1
         e <- e + 1
@@ -505,9 +508,9 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
         bufEmitStr resp rpos "{\"name\":\""
         bufEmitJsonEscStr resp rpos wsProjNames.[pi]
         bufEmitStr resp rpos "\",\"fidprojPath\":\""
-        bufEmitJsonEscStr resp rpos (if lspIsWindows () then lspToWinPath wsProjPaths.[pi] else wsProjPaths.[pi])
+        bufEmitJsonEscStr resp rpos (if isWindowsHost () then hostToWinPath wsProjPaths.[pi] else wsProjPaths.[pi])
         bufEmitStr resp rpos "\",\"dir\":\""
-        bufEmitJsonEscStr resp rpos (if lspIsWindows () then lspToWinPath wsProjDirs.[pi] else wsProjDirs.[pi])
+        bufEmitJsonEscStr resp rpos (if isWindowsHost () then hostToWinPath wsProjDirs.[pi] else wsProjDirs.[pi])
         bufEmitStr resp rpos "\",\"files\":["
         let mutable fi = 0
         while fi < fCnt && rpos.[0] < 248000 do
@@ -517,7 +520,7 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
             bufEmitStr resp rpos "{\"uri\":\""
             bufEmitJsonEscStr resp rpos wsFileUris.[idx]
             bufEmitStr resp rpos "\",\"path\":\""
-            bufEmitJsonEscStr resp rpos (if lspIsWindows () then lspToWinPath wsFilePaths.[idx] else wsFilePaths.[idx])
+            bufEmitJsonEscStr resp rpos (if isWindowsHost () then hostToWinPath wsFilePaths.[idx] else wsFilePaths.[idx])
             bufEmitStr resp rpos "\",\"name\":\""
             bufEmitJsonEscStr resp rpos wsFileNames.[idx]
             bufEmitStr resp rpos "\",\"errorCount\":"
@@ -918,7 +921,7 @@ let lspComposeWorkBuf
             let fPath = lspUriToPath uri
             let activeSpan : int array = Array.zeroCreate 4
             let combLen =
-                lspComposeCachedDag dagFiles cnt (lspNormKey fPath) workBuf fileSpans activeSpan openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
+                lspComposeCachedDag dagFiles cnt (hostNormKey fPath) workBuf fileSpans activeSpan openKeys openTbl openSlab openMeta diskSpans diskSlab dagCacheMeta
             if combLen > 0 && combLen <= workBuf.Length && activeSpan.[2] >= 0 then
                 activeMeta.[0] <- combLen
                 activeMeta.[1] <- activeSpan.[0]
@@ -926,7 +929,7 @@ let lspComposeWorkBuf
                 activeMeta.[3] <- cnt
                 useProject <- true
     if not useProject then
-        let fk = lspNormKey (lspUriToPath uri)
+        let fk = hostNormKey (lspUriToPath uri)
         let oIdx = lspOpenFind fk openKeys openTbl openMeta
         if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
             let ol = openTbl.Len.[oIdx].Pos
@@ -962,10 +965,10 @@ let lspPublishAfterAnalyze
     // If errors occurred in other DAG files, publish them directly to their owning file URIs
     let mutable totalEmitted = activeEmitted
     if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 && activeMeta.[3] > 1 then
-        let activeNorm = lspNormKey (lspUriToPath uri)
+        let activeNorm = hostNormKey (lspUriToPath uri)
         let mutable fk = 0
         while fk < activeMeta.[3] do
-            if dagFiles.[fk].Length > 0 && lspNormKey dagFiles.[fk] <> activeNorm then
+            if dagFiles.[fk].Length > 0 && hostNormKey dagFiles.[fk] <> activeNorm then
                 let depUri = lspPathToUri dagFiles.[fk]
                 let nDep = lspPublishDiagsForRange depUri fileSpans.Start.[fk].Pos fileSpans.End.[fk].Pos workBuf tok ast sym st phgHdr phgObs phgCts true
                 totalEmitted <- totalEmitted + nDep
@@ -4228,11 +4231,11 @@ let lspResolveUriSwitch
     (openKeys: string array) (openTbl: LspOpenSoA) (openMeta: int array) : int =
     require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openMeta.Length >= 4 && activeMeta.Length >= 8)
     if reqUri.Length = 0 then 0
-    elif curUri.Length > 0 && lspNormKey (lspUriToPath reqUri) = lspNormKey (lspUriToPath curUri) && activeMeta.[0] > 0 then 0
+    elif curUri.Length > 0 && hostNormKey (lspUriToPath reqUri) = hostNormKey (lspUriToPath curUri) && activeMeta.[0] > 0 then 0
     else
-        let targetKey = lspNormKey (lspUriToPath reqUri)
+        let targetKey = hostNormKey (lspUriToPath reqUri)
         let dagCnt = activeMeta.[3]
-        let inDag = lspHasPathInList dagFiles dagCnt targetKey
+        let inDag = hostFindNormKeyIdx dagFiles dagCnt targetKey
         if inDag >= 0 && activeMeta.[0] > 0 then
             activeMeta.[1] <- fileSpans.Start.[inDag].Pos
             activeMeta.[2] <- fileSpans.End.[inDag].Pos
@@ -4259,7 +4262,7 @@ let lspResolveUriSwitch
 let lspHandleClefDossier (idRaw: string) (docUri: string) (gen: int) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (ifaceDigest: int) (wsProjNames: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsCounters: int array) : unit =
     require (phgHdr.Length >= 32 && ccPool.Raw.Length >= CC_POOL_LEN)
     let ownerIdx = lspFindOwningProject docUri wsCounters.[0] wsProjs wsFilePaths
-    let pkgName = if ownerIdx >= 0 && ownerIdx < wsProjNames.Length then wsProjNames.[ownerIdx] else lspStemWithoutExt (basenameOfPath (lspUriToPath docUri))
+    let pkgName = if ownerIdx >= 0 && ownerIdx < wsProjNames.Length then wsProjNames.[ownerIdx] else hostStemNoExt (basenameOfPath (lspUriToPath docUri))
     let stats : int array = Array.zeroCreate 28
     diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
     let dBuf : int array = Array.zeroCreate 131072
@@ -4300,7 +4303,7 @@ let lspRecomputeDownstreamProject
         let fSt : int array = Array.zeroCreate 64
         while fi < dagCnt && pos < pBuf.Length do
             pSpans.Start.[fi] <- sourceOffset pos
-            let fk = lspNormKey pFiles.[fi]
+            let fk = hostNormKey pFiles.[fi]
             let oIdx = lspOpenFind fk openKeys openTbl openMeta
             if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
                 let ol = openTbl.Len.[oIdx].Pos
@@ -4368,8 +4371,8 @@ let lspRecomputeDownstreamProject
             let mutable oi = 0
             while oi < ownCnt do
                 let idx = ownStart + oi
-                let fKey = lspNormKey wsFilePaths.[idx]
-                let dIdx = lspHasPathInList pFiles dagCnt fKey
+                let fKey = hostNormKey wsFilePaths.[idx]
+                let dIdx = hostFindNormKeyIdx pFiles dagCnt fKey
                 if dIdx >= 0 then
                     let nErr = lspPublishDiagsForRange wsFileUris.[idx] pSpans.Start.[dIdx].Pos pSpans.End.[dIdx].Pos pBuf pTok pAst pSym pSt pHdr pObs pCts false
                     let fo = idx
@@ -4399,7 +4402,7 @@ let lspPropagateCrossProjectEdit
         else
             wsProjIfaceDigests.[ownerIdx] <- newIfaceDigest
             if isEditEvent then
-                let targetKey = lspNormKey wsProjPaths.[ownerIdx]
+                let targetKey = hostNormKey wsProjPaths.[ownerIdx]
                 let projCnt = wsCounters.[0]
                 let mutable dsCnt = 0
                 let visPaths : string array = Array.zeroCreate 256
@@ -4412,7 +4415,7 @@ let lspPropagateCrossProjectEdit
                         tmpMeta.[0] <- 0
                         tmpMeta.[1] <- 0
                         lspCollectDagSources wsProjPaths.[pi] visPaths visState tmpFiles tmpMeta
-                        if lspHasPathInList visPaths tmpMeta.[0] targetKey >= 0 then
+                        if hostFindNormKeyIdx visPaths tmpMeta.[0] targetKey >= 0 then
                             lspRecomputeDownstreamProject pi wsProjPaths wsProjs wsFilePaths wsFileUris wsFiles wsProjCheckCounts openKeys openTbl openSlab openMeta
                             dsCnt <- dsCnt + 1
                     pi <- pi + 1
@@ -4597,19 +4600,19 @@ let lspTryWarmFnProofCache (projPath: string) (compilerHash: int) (wsProjPaths: 
     let tryProj (pRaw: string) (isOwn: bool) : bool =
         if pRaw.Length = 0 then false
         else
-            let normP = lspNormalizePath pRaw
+            let normP = hostNormalizePathPreserve pRaw
             let baseDir = dirOfPath normP
-            let cacheDir = lspJoinPath baseDir ".clef/cache/v1"
-            let baseKeyStr = lspNormKey (basenameOfPath normP)
+            let cacheDir = hostJoinPathPreserve baseDir ".clef/cache/v1"
+            let baseKeyStr = hostNormKey (basenameOfPath normP)
             let bb = String.toBytes baseKeyStr
             let baseKey = phgHex64 (phg4Fnv1a64 bb 0 bb.Length)
-            let p0 = String.concat2 (lspJoinPath cacheDir baseKey) ".fnproof"
+            let p0 = String.concat2 (hostJoinPathPreserve cacheDir baseKey) ".fnproof"
             if lspTryLoadFnProofFile p0 compilerHash (fnCacheHdr.[0] > 0) isOwn fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool > 0 then true
             else
-                let fullKeyStr = lspNormKey normP
+                let fullKeyStr = hostNormKey normP
                 let fb = String.toBytes fullKeyStr
                 let fullKey = phgHex64 (phg4Fnv1a64 fb 0 fb.Length)
-                let p1 = String.concat2 (lspJoinPath cacheDir fullKey) ".fnproof"
+                let p1 = String.concat2 (hostJoinPathPreserve cacheDir fullKey) ".fnproof"
                 lspTryLoadFnProofFile p1 compilerHash (fnCacheHdr.[0] > 0) isOwn fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool > 0
     let hitOwn = tryProj projPath true
     let mutable anyHit = hitOwn
@@ -4876,7 +4879,7 @@ let cmdLsp () : int =
                     activeMeta.[7] <- docLen
                     activeMeta.[4] <- activeMeta.[4] + 1
                     if docUri.Length > 0 then
-                        lspOpenSet (lspNormKey (lspUriToPath docUri)) docBuf docLen openKeys openTbl openSlab openMeta
+                        lspOpenSet (hostNormKey (lspUriToPath docUri)) docBuf docLen openKeys openTbl openSlab openMeta
                     if docUri.Length > 0 && lspFindOwningProject docUri wsCounters.[0] wsProjs wsFilePaths < 0 then
                         let beforeExtra = wsExtraCnt.[0]
                         lspFindEnclosingFidproj (lspUriToPath docUri) wsExtraProjs wsExtraCnt
@@ -4887,8 +4890,8 @@ let cmdLsp () : int =
                     let openOwner = lspFindOwningProject docUri wsCounters.[0] wsProjs wsFilePaths
                     let mutable reusedSnap = false
                     if activeMeta.[0] > 0 && activeMeta.[5] = 0 && openOwner >= 0 && openOwner = dagCacheMeta.[0] && activeMeta.[3] > 0 then
-                        let openKey = lspNormKey (lspUriToPath docUri)
-                        let dIdxOpen = lspHasPathInList dagFiles activeMeta.[3] openKey
+                        let openKey = hostNormKey (lspUriToPath docUri)
+                        let dIdxOpen = hostFindNormKeyIdx dagFiles activeMeta.[3] openKey
                         if dIdxOpen >= 0 && dIdxOpen < fileSpans.Start.Length && dIdxOpen < fileSpans.End.Length then
                             let fsO = fileSpans.Start.[dIdxOpen].Pos
                             let feO = fileSpans.End.[dIdxOpen].Pos
@@ -4905,8 +4908,8 @@ let cmdLsp () : int =
                 elif meth = "textDocument/didChange" then
                     let u = jsonGetString reqBuf clen "uri"
                     if u.Length > 0 then
-                        let uKey = lspNormKey (lspUriToPath u)
-                        if docUri.Length = 0 || uKey <> lspNormKey (lspUriToPath docUri) then
+                        let uKey = hostNormKey (lspUriToPath u)
+                        if docUri.Length = 0 || uKey <> hostNormKey (lspUriToPath docUri) then
                             let oIdx = lspOpenFind uKey openKeys openTbl openMeta
                             if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
                                 let oOff = openTbl.Off.[oIdx].Pos
@@ -4920,7 +4923,7 @@ let cmdLsp () : int =
                         docLen <- dl
                         activeMeta.[7] <- docLen
                         if docUri.Length > 0 then
-                            lspOpenSet (lspNormKey (lspUriToPath docUri)) docBuf docLen openKeys openTbl openSlab openMeta
+                            lspOpenSet (hostNormKey (lspUriToPath docUri)) docBuf docLen openKeys openTbl openSlab openMeta
                     activeMeta.[4] <- activeMeta.[4] + 1
                     activeMeta.[5] <- 1
                     // Cooperative coalescing: if newer LSP messages are already queued in stdin pipe, defer check to drain burst!
@@ -4938,10 +4941,10 @@ let cmdLsp () : int =
                             docLen <- dl
                             activeMeta.[7] <- docLen
                             if docUri.Length > 0 then
-                                lspOpenSet (lspNormKey (lspUriToPath docUri)) docBuf docLen openKeys openTbl openSlab openMeta
+                                lspOpenSet (hostNormKey (lspUriToPath docUri)) docBuf docLen openKeys openTbl openSlab openMeta
                     // Invalidate cached disk bytes for this saved file (if closed later, re-read fresh from disk)
                     if docUri.Length > 0 && dagCacheMeta.[1] > 0 then
-                        let savedIdx = lspHasPathInList dagFiles dagCacheMeta.[1] (lspNormKey (lspUriToPath docUri))
+                        let savedIdx = hostFindNormKeyIdx dagFiles dagCacheMeta.[1] (hostNormKey (lspUriToPath docUri))
                         if savedIdx >= 0 && savedIdx < 512 then diskSpans.Len.[savedIdx] <- { Pos = 0 }
                     activeMeta.[4] <- activeMeta.[4] + 1
                     ensureBufsAndAnalyze docUri docLen
@@ -4958,8 +4961,8 @@ let cmdLsp () : int =
                 elif meth = "textDocument/didClose" then
                     let u = jsonGetString reqBuf clen "uri"
                     if u.Length > 0 then
-                        lspOpenClose (lspNormKey (lspUriToPath u)) openKeys openTbl openMeta
-                    if docUri.Length > 0 && lspNormKey (lspUriToPath u) = lspNormKey (lspUriToPath docUri) then
+                        lspOpenClose (hostNormKey (lspUriToPath u)) openKeys openTbl openMeta
+                    if docUri.Length > 0 && hostNormKey (lspUriToPath u) = hostNormKey (lspUriToPath docUri) then
                         docLen <- 0
                         activeMeta.[7] <- 0
                     let resp : int array = Array.zeroCreate 1024

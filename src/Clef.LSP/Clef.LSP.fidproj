@@ -13,7 +13,7 @@ Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
 ClefArena = { path = "../ClefArena/ClefArena.fidproj" }
 Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 ClefCompilerService = { path = "../ClefCompilerService/ClefCompilerService.fidproj" }
-Composer.Platform = { path = "../../../Composer/src/Composer.Platform.fidproj" }
+Composer.Hosting = { path = "../../../Composer/src/Composer.Hosting/Composer.Hosting.fidproj" }
 
 [build]
 output_kind = "library"
