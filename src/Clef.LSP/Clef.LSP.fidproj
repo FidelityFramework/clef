@@ -18,6 +18,8 @@ Composer.Hosting = { path = "../../../Composer/src/Composer.Hosting/Composer.Hos
 [build]
 output_kind = "library"
 sources = [
-    "FidprojWorkspace.clef",
-    "Lsp.clef"
+    "Workspace.clef",
+    "Protocol.clef",
+    "Handlers.clef",
+    "Server.clef"
 ]

@@ -1,4 +1,4 @@
-module Clef.LSP.FidprojWorkspace
+module Clef.LSP.Workspace
 open Clef.Arena.SyntaxKinds
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser

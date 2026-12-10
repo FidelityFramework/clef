@@ -33,7 +33,7 @@ open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
 open Clef.Compiler.Service.Verification.Contracts.IncrementalCache
 open Clef.Compiler.Service.Diagnostics.Analysis
 open Clef.Compiler.Service.Diagnostics.Diagnostics
-open Alex.MlirEmitter
+open Alex.MlirCguEmitter
 open Composer.Hosting.HostPlatform
 
 // =========================================================================
