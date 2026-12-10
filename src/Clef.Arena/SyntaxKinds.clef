@@ -1,9 +1,11 @@
-module Clef.Arena.Core
-open Fidelity.PHG.PhgIrContract
+module Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
 
 // =========================================================================
 // 3. Pure Octet Text Buffers, Path & Arena Helpers (Zone A)
-//    Settled PHG SoA constants & emitters live in `Fidelity.PHG/src/Fidelity.PHG/PhgIrContract.clef`.
+//    Settled PHG SoA constants & emitters live in `Fidelity.PHG`.
 // =========================================================================
 
 let bufEmitOctet (buf: int array) (pos: int array) (b: int) : unit =
@@ -194,7 +196,7 @@ let flushStkToEx (stk: int array) (ex: int array) (st: int array) (baseTop: int)
     exStart
 
 // =========================================================================
-// Phase 4 JSIR Async, Default Export, Host Class & Bridge flags live in `PhgIrContract.FnFlag`
+// Phase 4 JSIR Async, Default Export, Host Class & Bridge flags live in `PhgTypes.FnFlag`
 // =========================================================================
 
 

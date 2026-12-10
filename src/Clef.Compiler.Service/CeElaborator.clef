@@ -1,7 +1,11 @@
 module Clef.Compiler.Service.CeElaborator
 
-open Fidelity.PHG.PhgIrContract
-open Clef.Arena.Core
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.ClosedSetEngine
 
 // =========================================================================

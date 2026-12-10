@@ -1,5 +1,8 @@
-module Clef.Arena.Lexer
-open Clef.Arena.Core
+module Clef.Arena.Utf8Lexer
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Clef.Arena.SyntaxKinds
 
 // =========================================================================
 // 4. Phase 1: UTF-8 Lexer

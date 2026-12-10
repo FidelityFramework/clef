@@ -1,8 +1,12 @@
 module Clef.Compiler.Service.ClosedSetEngine
 
-open Fidelity.PHG.PhgIrContract
-open Fidelity.PHG.PhgStore
-open Clef.Arena.Core
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Arena.SyntaxKinds
 
 // =========================================================================
 // Closed-Set Type Constraints & Static Type-Match Engine (Spec v14)

@@ -1,9 +1,13 @@
 module Clef.Compiler.Service.TypeChecker
-open Fidelity.PHG.PhgIrContract
-open Fidelity.PHG.PhgStore
-open Clef.Arena.Core
-open Clef.Arena.Lexer
-open Clef.Arena.Parser
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
 open Clef.Compiler.Service.ClosedSetEngine
 open Clef.Compiler.Service.CeElaborator
 

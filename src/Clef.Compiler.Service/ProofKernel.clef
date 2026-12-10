@@ -1,7 +1,12 @@
 module Clef.Compiler.Service.ProofKernel
-open Clef.Arena.Core
+open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.TypeChecker
-open Fidelity.PHG.PhgStore
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
 
 // =========================================================================
 // Post-Bootstrap T3/T4 In-Process Zero-Axiom Proof Kernel
