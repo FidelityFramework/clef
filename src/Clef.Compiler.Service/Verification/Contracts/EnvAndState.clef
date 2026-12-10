@@ -783,7 +783,7 @@ let incCacheMetaSoaCreate () : IncCacheMetaSoA =
 
 [<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type IncCacheCtsSoA = {
-    Packed : View<NodeIndex>
+    Packed : View<PhgCtPacked>
     RelCl  : View<NodeIndex>
     RelPr  : View<NodeIndex>
 } invariant (
@@ -793,7 +793,7 @@ type IncCacheCtsSoA = {
 
 let incCacheCtsSoaCreate () : IncCacheCtsSoA =
     let ar = Arena.create ((CC_INC_CTS_CAP + 8) * 2 + 32)
-    let c0 : View<NodeIndex> = Arena.alloc ar CC_INC_CTS_CAP
+    let c0 : View<PhgCtPacked> = Arena.alloc ar CC_INC_CTS_CAP
     let c1 : View<NodeIndex> = Arena.alloc ar CC_INC_CTS_CAP
     let c2 : View<NodeIndex> = Arena.alloc ar CC_INC_CTS_CAP
     { Packed = c0; RelCl = c1; RelPr = c2 }

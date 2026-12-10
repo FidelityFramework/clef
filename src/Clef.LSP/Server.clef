@@ -778,7 +778,7 @@ let lspTryLoadFnProofFile (fnProofPath: string) (compilerHash: int) (appendMode:
                             while i < ctsCnt do
                                 let c0 = words.[w]; w <- w + 1
                                 let c1 = words.[w]; w <- w + 1
-                                fnCacheCts.Packed.[i] <- nodeIndex ((c0 <<< 32) >>> 32)
+                                fnCacheCts.Packed.[i] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
                                 fnCacheCts.RelCl.[i] <- nodeIndex (c0 >>> 32)
                                 fnCacheCts.RelPr.[i] <- nodeIndex c1
                                 i <- i + 1
@@ -865,7 +865,7 @@ let lspTryLoadFnProofFile (fnProofPath: string) (compilerHash: int) (appendMode:
                                             let cw = ctsBase + (sCtsStart + ci) * 2
                                             let c0 = words.[cw]
                                             let c1 = words.[cw + 1]
-                                            fnCacheCts.Packed.[tgtCts + ci] <- nodeIndex ((c0 <<< 32) >>> 32)
+                                            fnCacheCts.Packed.[tgtCts + ci] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
                                             fnCacheCts.RelCl.[tgtCts + ci] <- nodeIndex (c0 >>> 32)
                                             fnCacheCts.RelPr.[tgtCts + ci] <- nodeIndex c1
                                             ci <- ci + 1

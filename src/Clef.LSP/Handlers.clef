@@ -401,8 +401,8 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
         bufEmitStr resp rpos "**"
         if rval then
             let sw = phgNodes.Core.Selw.[phgNodeId]
-            let bits = sw &&& 255
-            let isU = (sw &&& 256) <> 0
+            let bits = sw.WidthBits
+            let isU = sw.IsUnsigned
             if bits > 0 then
                 bufEmitStr resp rpos " · Settled Width: `"
                 bufEmitStr resp rpos (if isU then "u" else "i")
@@ -2367,8 +2367,8 @@ let lspHandleInlayHints (idRaw: string) (workBuf: int array) (activeStart: int) 
                 let ts = tokStart tok nt
                 if ts >= activeStart && ts < activeEnd then
                     let sw = phgNodes.Core.Selw.[pnid]
-                    let bits = sw &&& 255
-                    let isU = (sw &&& 256) <> 0
+                    let bits = sw.WidthBits
+                    let isU = sw.IsUnsigned
                     let lo = phgNodes.Ana.RMin.[pnid]
                     let hi = phgNodes.Ana.RMax.[pnid]
                     let endOff = ts + tokLen tok nt
@@ -3427,7 +3427,7 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (w
         bufEmitStr resp rpos "\",\"reachable\":"
         bufEmitStr resp rpos (if phgNodes.Ana.Reach.[nid] then "true" else "false")
         bufEmitStr resp rpos ",\"widthBits\":"
-        bufEmitInt resp rpos (sw &&& 255)
+        bufEmitInt resp rpos sw.WidthBits
         bufEmitStr resp rpos ",\"exactBits\":"
         bufEmitInt resp rpos eb
         bufEmitStr resp rpos ",\"isUnsigned\":"

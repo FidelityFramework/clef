@@ -285,9 +285,9 @@ let dossierEmitJson
     let mutable gEm = 0
     let mutable ci = 0
     while ci < ctCnt && gEm < 512 && pos.[0] + 256 < outBuf.Length do
-        let packed = phgCts.Packed.[ci].Idx
-        let ck = packed &&& 255
-        let ds = (packed >>> 8) &&& 255
+        let packed = phgCts.Packed.[ci]
+        let ck = packed.Kind
+        let ds = packed.Discharge
         if ds = (int ContractDischarge.Proved) || ds = (int ContractDischarge.Kernel) || ds = (int ContractDischarge.Product) then
             if gEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Owner.[ci].Idx - 1
@@ -320,9 +320,9 @@ let dossierEmitJson
         oi <- oi + 1
     ci <- 0
     while ci < ctCnt && fEm < 128 && pos.[0] + 256 < outBuf.Length do
-        let packed = phgCts.Packed.[ci].Idx
-        let ck = packed &&& 255
-        let ds = (packed >>> 8) &&& 255
+        let packed = phgCts.Packed.[ci]
+        let ck = packed.Kind
+        let ds = packed.Discharge
         if ds = (int ContractDischarge.Refuted) || ds = (int ContractDischarge.Unsettled) then
             if fEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Owner.[ci].Idx - 1
@@ -341,9 +341,9 @@ let dossierEmitJson
     let mutable kEm = 0
     ci <- 0
     while ci < ctCnt && kEm < 256 && pos.[0] + 256 < outBuf.Length do
-        let packed = phgCts.Packed.[ci].Idx
-        let ck = packed &&& 255
-        let ds = (packed >>> 8) &&& 255
+        let packed = phgCts.Packed.[ci]
+        let ck = packed.Kind
+        let ds = packed.Discharge
         if ds = (int ContractDischarge.Dynamic) then
             if kEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Owner.[ci].Idx - 1

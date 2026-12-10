@@ -134,19 +134,27 @@ let emitLexErr (tok: TokenSoA) (off: int) (len: int) (codeId: int) (st: int arra
     recordParseErr safeOff safeLen codeId st
     pushTok tok st (int TokenKind.LexErr) safeOff safeLen codeId 0
 
+[<Struct; StructLayout(LayoutKind.BitPacked)>]
+type InterpEntryPacked = {
+    StartOff : int
+    Brace    : int
+    Kind     : int
+} invariant (0 <= Kind && Kind <= 3 && 0 <= Brace && Brace <= 1023 && 0 <= StartOff && StartOff <= 1073741823)
+
+let interpEntryPacked (mode: int) (brace: int) (startOff: int) : InterpEntryPacked =
+    let k = if mode >= 0 && mode <= 3 then mode else 0
+    let b = if brace >= 0 && brace <= 1023 then brace else 0
+    let s = if startOff >= 0 && startOff <= 1073741823 then startOff else 0
+    { StartOff = s; Brace = b; Kind = k }
+
 [<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type InterpStackSoA =
-    { Kind: View<SmallCount>
-      Brace: View<SmallCount>
-      StartOff: View<SourceOffset> }
-    invariant (Brace.Length = Kind.Length && StartOff.Length = Kind.Length && View.disjoint Kind Brace && View.disjoint Kind StartOff && View.disjoint Brace StartOff)
+    { Entries: View<InterpEntryPacked> }
 
 let interpStackSoaCreate () : InterpStackSoA =
-    let a = Arena.create 48
-    let c0 : View<SmallCount> = Arena.alloc a 16
-    let c1 : View<SmallCount> = Arena.alloc a 16
-    let c2 : View<SourceOffset> = Arena.alloc a 16
-    { Kind = c0; Brace = c1; StartOff = c2 }
+    let a = Arena.create 32
+    let c0 : View<InterpEntryPacked> = Arena.alloc a 16
+    { Entries = c0 }
 
 let lexHexVal (c: int) : int =
     if c >= 48 && c <= 57 then c - 48
@@ -233,9 +241,9 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
         elif c = 13 then
             i <- i + 1
         elif c = 10 then
-            while interpTop > 0 && interpTop <= 16 && interp.Kind.[interpTop - 1].N = 1 do
+            while interpTop > 0 && interpTop <= 16 && interp.Entries.[interpTop - 1].Kind = 1 do
                 interpTop <- interpTop - 1
-                let errOff = interp.StartOff.[interpTop].Pos
+                let errOff = interp.Entries.[interpTop].StartOff
                 emitLexErr tok errOff 1 (int DiagKind.LexUntermStr) st
                 pushTok tok st (int TokenKind.InterpEnd) i 0 col 0
             i <- i + 1
@@ -413,19 +421,17 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
             if hitHole then
                 pushTok tok st (int TokenKind.InterpStart) s (i - s) scol atLineStart
                 if interpTop >= 0 && interpTop < 16 then
-                    interp.Kind.[interpTop] <- smallCount mode
-                    interp.Brace.[interpTop] <- { N = 0 }
-                    interp.StartOff.[interpTop] <- sourceOffset s
+                    interp.Entries.[interpTop] <- interpEntryPacked mode 0 s
                     interpTop <- interpTop + 1
             else
                 if not closedStr then
                     emitLexErr tok s (i - s) (int DiagKind.LexUntermStr) st
                 pushTok tok st (int TokenKind.InterpFull) s (i - s) scol atLineStart
             atLineStart <- 0
-        elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1].N = 0 then
+        elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Entries.[interpTop - 1].Brace = 0 then
             // Closing `}` of an interpolated string hole: resume literal chunk (`TK_INTERP_MID` or `TK_INTERP_END`)
             interpTop <- interpTop - 1
-            let mode = interp.Kind.[interpTop].N
+            let mode = interp.Entries.[interpTop].Kind
             let isTriple = mode = 3
             let s = i
             let scol = col
@@ -473,9 +479,7 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
             if hitHole then
                 pushTok tok st (int TokenKind.InterpMid) s (i - s) scol atLineStart
                 if interpTop >= 0 && interpTop < 16 then
-                    interp.Kind.[interpTop] <- smallCount mode
-                    interp.Brace.[interpTop] <- { N = 0 }
-                    interp.StartOff.[interpTop] <- sourceOffset s
+                    interp.Entries.[interpTop] <- interpEntryPacked mode 0 s
                     interpTop <- interpTop + 1
             else
                 if not closedStr then
@@ -518,7 +522,7 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                     i <- i + 1
                     col <- col + 1
                     pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
-                elif interpTop > 0 && interpTop <= 16 && interp.Kind.[interpTop - 1].N = 1 then
+                elif interpTop > 0 && interpTop <= 16 && interp.Entries.[interpTop - 1].Kind = 1 then
                     interpTop <- interpTop - 1
                     emitLexErr tok s (if i > s then i - s else 1) (int DiagKind.LexUntermStr) st
                     pushTok tok st (int TokenKind.InterpEnd) s 1 scol atLineStart
@@ -669,9 +673,12 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 col <- col + 2
             else
                 if c = 123 && interpTop > 0 && interpTop <= 16 then
-                    interp.Brace.[interpTop - 1] <- smallCount (interp.Brace.[interpTop - 1].N + 1)
-                elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Brace.[interpTop - 1].N > 0 then
-                    interp.Brace.[interpTop - 1] <- smallCount (interp.Brace.[interpTop - 1].N - 1)
+                    let curE = interp.Entries.[interpTop - 1]
+                    let nb = if curE.Brace < 1023 then curE.Brace + 1 else 1023
+                    interp.Entries.[interpTop - 1] <- { curE with Brace = nb }
+                elif c = 125 && interpTop > 0 && interpTop <= 16 && interp.Entries.[interpTop - 1].Brace > 0 then
+                    let curE = interp.Entries.[interpTop - 1]
+                    interp.Entries.[interpTop - 1] <- { curE with Brace = curE.Brace - 1 }
                 let scTok = singleCharTokKind c
                 if scTok >= 0 then
                     pushTok tok st scTok s 1 scol atLineStart
@@ -682,7 +689,7 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
             atLineStart <- 0
     while interpTop > 0 && interpTop <= 16 do
         interpTop <- interpTop - 1
-        let errOff = interp.StartOff.[interpTop].Pos
+        let errOff = interp.Entries.[interpTop].StartOff
         emitLexErr tok errOff 1 (int DiagKind.LexUntermStr) st
         pushTok tok st (int TokenKind.InterpEnd) n 0 col 0
 

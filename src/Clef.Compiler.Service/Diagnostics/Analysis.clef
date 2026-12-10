@@ -2266,10 +2266,12 @@ let anStampDispatchPlan (phgNodes: PhgNodesSoA) (aid: int) (dp: int) (rsn: int) 
     let nid = aid + 1
     if nid >= 0 && nid < phgNodes.Core.Selw.Length then
         let prev = phgNodes.Core.Selw.[nid]
-        let wWord = prev &&& 511
-        let inLoopBit = prev &&& 1024
-        let exactBitsField = prev &&& (127 <<< 44)
-        phgNodes.Core.Selw.[nid] <- (phgPackSelwDispatch wWord dp rsn meta planIdx1) ||| inLoopBit ||| exactBitsField
+        phgNodes.Core.Selw.[nid] <-
+            { prev with
+                Plan = dp &&& SELW_NIBBLE_MAX
+                Reason = rsn &&& SELW_NIBBLE_MAX
+                Meta = meta &&& SELW_META_MAX
+                PlanIdx1 = planIdx1 &&& SELW_PLAN_IDX_MAX }
 
 let anIsUnconditionalPat (pid: int) (ast: AstSoA) : bool =
     if pid < 0 then false
@@ -3310,8 +3312,9 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                                         phgNodes.Ana.RValid.[snid] <- true
                                         phgNodes.Ana.RMin.[snid] <- resB.[1]
                                         phgNodes.Ana.RMax.[snid] <- resB.[3]
-                                        phgNodes.Core.Selw.[snid] <- selectNtuWidth resB.[1] resB.[3]
-                                        phgSetExactBits phgNodes snid (phgExactBitsRange resB.[1] resB.[3])
+                                        let swS = selectNtuWidth resB.[1] resB.[3]
+                                        let ebS = phgExactBitsRange resB.[1] resB.[3]
+                                        phgNodes.Core.Selw.[snid] <- { phgSelwOfWidth (swS &&& 255) ((swS &&& 256) <> 0) with ExactBits = ebS }
                                 let vTok = ast.F1.[sn].Idx
                                 if vTok <> -1 then
                                     let vh = tokHashSynth src tok vTok
@@ -3338,8 +3341,9 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                                             phgNodes.Ana.RValid.[pnid] <- true
                                             phgNodes.Ana.RMin.[pnid] <- pLo
                                             phgNodes.Ana.RMax.[pnid] <- pHi
-                                            phgNodes.Core.Selw.[pnid] <- selectNtuWidth pLo pHi
-                                            phgSetExactBits phgNodes pnid (phgExactBitsRange pLo pHi)
+                                            let swP = selectNtuWidth pLo pHi
+                                            let ebP = phgExactBitsRange pLo pHi
+                                            phgNodes.Core.Selw.[pnid] <- { phgSelwOfWidth (swP &&& 255) ((swP &&& 256) <> 0) with ExactBits = ebP }
                         pi2 <- pi2 + 1
         fi <- fi + 1
     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then

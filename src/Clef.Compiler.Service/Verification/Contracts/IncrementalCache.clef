@@ -1591,14 +1591,14 @@ let checkContractsIncremental
                             let mutable ci = 0
                             while ci < ctsCntFn && ctsStart + ci < CC_INC_CTS_CAP && ctsStart + ci < fnCacheCts.Packed.Length do
                                 let cIdx = ctsStart + ci
-                                let packed = fnCacheCts.Packed.[cIdx].Idx
+                                let packed = fnCacheCts.Packed.[cIdx]
                                 let relCl = fnCacheCts.RelCl.[cIdx].Idx
                                 let relPr = fnCacheCts.RelPr.[cIdx].Idx
                                 let clId = if relCl >= 0 then baseNid + relCl else dn + 1
                                 let prId = if relPr >= 0 then baseNid + relPr else bodyN + 1
-                                let cKind = packed &&& 255
-                                let cDisch = (packed >>> 8) &&& 255
-                                let _ = phgAddContract phgHdr phgCts (dn + 1) clId prId (-1) cKind cDisch ((packed >>> 16) &&& 255) (-1)
+                                let cKind = packed.Kind
+                                let cDisch = packed.Discharge
+                                let _ = phgAddContract phgHdr phgCts (dn + 1) clId prId (-1) cKind cDisch packed.Flags (-1)
                                 if cKind = (int ContractKind.Check) && cDisch = (int ContractDischarge.Proved) && relCl >= 0 then
                                     let clNid = clId - 1
                                     if clNid >= 0 && clNid < st.[(stSlotIdx StateSlot.AstCnt)] && (int ast.Kind.[clNid]) = (int NodeKind.Check) then

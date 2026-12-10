@@ -2152,8 +2152,8 @@ prove cc_contract_discharge_update_preserves_kind (clauseKind: int) (oldDs: int)
 let ccUpdateContractDischarge (phgCts: PhgCtsSoA) (ctIdx: int) (newDs: int) : unit =
     require (0 <= newDs && newDs <= 255)
     check (phgCtsSlotValid phgCts ctIdx) then
-        let cur = phgCts.Packed.[ctIdx].Idx
-        phgCts.Packed.[ctIdx] <- nodeIndex ((cur &&& (~~~(255 <<< 8))) ||| ((newDs &&& 255) <<< 8))
+        let cur = phgCts.Packed.[ctIdx]
+        phgCts.Packed.[ctIdx] <- { cur with Discharge = newDs }
     else ()
 
 /// O(log N) binary search obligation discharge over strictly non-decreasing `siteNid` entries in `phgObs`.

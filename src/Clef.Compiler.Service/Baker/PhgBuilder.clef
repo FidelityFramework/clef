@@ -1123,7 +1123,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         phgNodes.Ana.RValid.[0] <- false
         phgNodes.Ana.RMin.[0] <- 0
         phgNodes.Ana.RMax.[0] <- 0
-        phgNodes.Core.Selw.[0] <- 64
+        phgNodes.Core.Selw.[0] <- phgSelwOfWidth 64 false
 
     // Populate per-AST-node SoA attributes, structural edges, call edges & baseline obligations
     let mutable aid = if isSuffix && startAst > 0 then startAst else 0
@@ -1159,7 +1159,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] <- 1
             phgNodes.Ana.RMin.[nid] <- 0
             phgNodes.Ana.RMax.[nid] <- 0
-            phgNodes.Core.Selw.[nid] <- 64
+            phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 64 false
 
             // Constant integer point range, Enum & Tag-Only DU static width stamping
             if k = (int NodeKind.Int) then
@@ -1167,28 +1167,28 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 phgNodes.Ana.RValid.[nid] <- true
                 phgNodes.Ana.RMin.[nid] <- v
                 phgNodes.Ana.RMax.[nid] <- v
-                if v >= 0 && v <= 255 then phgNodes.Core.Selw.[nid] <- 8
-                elif v >= 0 && v <= 65535 then phgNodes.Core.Selw.[nid] <- 16
-                elif v >= -2147483648 && v <= 2147483647 then phgNodes.Core.Selw.[nid] <- 32
+                if v >= 0 && v <= 255 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 8 false
+                elif v >= 0 && v <= 65535 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 16 false
+                elif v >= -2147483648 && v <= 2147483647 then phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 32 false
             elif k = (int NodeKind.Bool) then
                 phgNodes.Ana.RValid.[nid] <- true
                 phgNodes.Ana.RMin.[nid] <- 0
                 phgNodes.Ana.RMax.[nid] <- 1
-                phgNodes.Core.Selw.[nid] <- 1
+                phgNodes.Core.Selw.[nid] <- phgSelwOfWidth 1 false
             elif k = (int NodeKind.DeclEnum) then
                 let ei = ast.F4.[ao].Idx
                 if ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP then
                     let eo = ei
                     let meta = _sEnum.MetaWord.[eo]
                     let cb = enumMetaCarrierBits meta
-                    let isU = if enumMetaIsUnsigned meta then 256 else 0
+                    let isU = enumMetaIsUnsigned meta
                     let eb = enumMetaExactBits meta
                     phgNodes.Core.Type.[nid] <- nodeIndex ((int TypeRange.EnumBase) + ei)
                     phgNodes.Ana.RValid.[nid] <- true
                     phgNodes.Ana.RMin.[nid] <- _sEnum.MinVal.[eo]
                     phgNodes.Ana.RMax.[nid] <- _sEnum.MaxVal.[eo]
-                    phgNodes.Core.Selw.[nid] <- cb ||| isU
-                    if eb >= 0 && eb <= 64 then phgSetExactBits phgNodes nid eb
+                    let ebSafe = if eb >= 0 && eb <= 64 then eb else 0
+                    phgNodes.Core.Selw.[nid] <- { phgSelwOfWidth cb isU with ExactBits = ebSafe }
                     phgNodes.Ana.Esc.[nid] <- EscapeKind.Local
                     phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
             elif k = (int NodeKind.DeclDu) then
@@ -1202,8 +1202,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                     phgNodes.Ana.RValid.[nid] <- true
                     phgNodes.Ana.RMin.[nid] <- 0
                     phgNodes.Ana.RMax.[nid] <- hiV
-                    phgNodes.Core.Selw.[nid] <- cb ||| 256
-                    phgSetExactBits phgNodes nid eb
+                    phgNodes.Core.Selw.[nid] <- { phgSelwOfWidth cb true with ExactBits = eb }
                     phgNodes.Ana.Esc.[nid] <- EscapeKind.Local
                     phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
             elif isEnumTy ty then
@@ -1212,7 +1211,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                     let eo = ei
                     let meta = _sEnum.MetaWord.[eo]
                     let cb = enumMetaCarrierBits meta
-                    let isU = if enumMetaIsUnsigned meta then 256 else 0
+                    let isU = enumMetaIsUnsigned meta
                     let eb = enumMetaExactBits meta
                     phgNodes.Ana.RValid.[nid] <- true
                     if k = (int NodeKind.Field) && toFieldKind ast.F4.[ao].Idx = FieldKind.EnumMember then
@@ -1223,8 +1222,8 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                         enumCarrierEnvelope sym ei enumEnvB
                         phgNodes.Ana.RMin.[nid] <- enumEnvB.[0]
                         phgNodes.Ana.RMax.[nid] <- enumEnvB.[1]
-                    phgNodes.Core.Selw.[nid] <- cb ||| isU
-                    if eb >= 0 && eb <= 64 then phgSetExactBits phgNodes nid eb
+                    let ebSafe = if eb >= 0 && eb <= 64 then eb else 0
+                    phgNodes.Core.Selw.[nid] <- { phgSelwOfWidth cb isU with ExactBits = ebSafe }
                     phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
             elif isTagOnlyDuTy sym ty then
                 let di = ty - (int TypeRange.DuBase)
@@ -1235,8 +1234,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 phgNodes.Ana.RValid.[nid] <- true
                 phgNodes.Ana.RMin.[nid] <- 0
                 phgNodes.Ana.RMax.[nid] <- hiV
-                phgNodes.Core.Selw.[nid] <- cb ||| 256
-                phgSetExactBits phgNodes nid eb
+                phgNodes.Core.Selw.[nid] <- { phgSelwOfWidth cb true with ExactBits = eb }
                 phgNodes.Ana.Plc.[nid] <- PlacementKind.Stack
             elif (k = (int NodeKind.Call) && ast.F4.[ao].Idx = (int CallKind.CtorDu)) || (k = (int NodeKind.Var) && toVarKind ast.F4.[ao].Idx = VarKind.NullaryDu && phgIsPayloadDuTy sym ty) then
                 phgNodes.Ana.Esc.[nid] <- EscapeKind.Return
