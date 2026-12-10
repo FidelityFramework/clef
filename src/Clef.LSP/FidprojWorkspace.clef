@@ -24,7 +24,7 @@ open Fidelity.Data.Toml
 let [<Literal>] WS_PROJ_STRIDE = 8
 let [<Literal>] WS_FILE_STRIDE = 4
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type WsProjSoA =
     { FileStart: View<NodeIndex>
       FileCnt: View<NodeIndex>
@@ -34,35 +34,41 @@ type WsProjSoA =
       ObCnt: View<NodeIndex>
       ViolCnt: View<NodeIndex>
       ErrCnt: View<NodeIndex> }
+    invariant (FileCnt.Length = FileStart.Length && DepStart.Length = FileStart.Length && DepCnt.Length = FileStart.Length && NodeCnt.Length = FileStart.Length && ObCnt.Length = FileStart.Length && ViolCnt.Length = FileStart.Length && ErrCnt.Length = FileStart.Length)
 
 let wsProjSoaCreate (cap: int) : WsProjSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * 4 + 32)
-    { FileStart = Arena.alloc a n; FileCnt = Arena.alloc a n; DepStart = Arena.alloc a n; DepCnt = Arena.alloc a n
-      NodeCnt = Arena.alloc a n; ObCnt = Arena.alloc a n; ViolCnt = Arena.alloc a n; ErrCnt = Arena.alloc a n }
+    let c0 : View<NodeIndex> = Arena.alloc a n; let c1 : View<NodeIndex> = Arena.alloc a n; let c2 : View<NodeIndex> = Arena.alloc a n; let c3 : View<NodeIndex> = Arena.alloc a n
+    let c4 : View<NodeIndex> = Arena.alloc a n; let c5 : View<NodeIndex> = Arena.alloc a n; let c6 : View<NodeIndex> = Arena.alloc a n; let c7 : View<NodeIndex> = Arena.alloc a n
+    { FileStart = c0; FileCnt = c1; DepStart = c2; DepCnt = c3; NodeCnt = c4; ObCnt = c5; ViolCnt = c6; ErrCnt = c7 }
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type WsFileSoA =
     { ErrCnt: View<NodeIndex>
       WarnCnt: View<NodeIndex>
       ObCnt: View<NodeIndex>
       ViolCnt: View<NodeIndex> }
+    invariant (WarnCnt.Length = ErrCnt.Length && ObCnt.Length = ErrCnt.Length && ViolCnt.Length = ErrCnt.Length && View.disjoint ErrCnt WarnCnt && View.disjoint ErrCnt ObCnt && View.disjoint ErrCnt ViolCnt && View.disjoint WarnCnt ObCnt && View.disjoint WarnCnt ViolCnt && View.disjoint ObCnt ViolCnt)
 
 let wsFileSoaCreate (cap: int) : WsFileSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * 2 + 32)
-    { ErrCnt = Arena.alloc a n; WarnCnt = Arena.alloc a n; ObCnt = Arena.alloc a n; ViolCnt = Arena.alloc a n }
+    let c0 : View<NodeIndex> = Arena.alloc a n; let c1 : View<NodeIndex> = Arena.alloc a n; let c2 : View<NodeIndex> = Arena.alloc a n; let c3 : View<NodeIndex> = Arena.alloc a n
+    { ErrCnt = c0; WarnCnt = c1; ObCnt = c2; ViolCnt = c3 }
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type LspOpenSoA =
     { Off: View<SourceOffset>
       Len: View<SourceOffset>
       Cap: View<SourceOffset> }
+    invariant (Len.Length = Off.Length && Cap.Length = Off.Length && View.disjoint Off Len && View.disjoint Off Cap && View.disjoint Len Cap)
 
 let lspOpenSoaCreate (cap: int) : LspOpenSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * 2 + 24)
-    { Off = Arena.alloc a n; Len = Arena.alloc a n; Cap = Arena.alloc a n }
+    let c0 : View<SourceOffset> = Arena.alloc a n; let c1 : View<SourceOffset> = Arena.alloc a n; let c2 : View<SourceOffset> = Arena.alloc a n
+    { Off = c0; Len = c1; Cap = c2 }
 
 // --- Localized Rocq Proofs: Semantics.RanvierReactivePlan (Push-Phase Marking & Saturated-Write Fixed Points) ---
 

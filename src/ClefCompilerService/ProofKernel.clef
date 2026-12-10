@@ -31,8 +31,15 @@ let pkHashSlice (src: int array) (off: int) (len: int) : int =
     ensure fun r -> r <> 0
     let mutable h = -3750763034362895579
     let mutable i = 0
+    while i + 4 <= len do
+        let p = off + i
+        h <- (h ^^^ (src.[p] &&& 255)) * 1099511628211
+        h <- (h ^^^ (src.[p + 1] &&& 255)) * 1099511628211
+        h <- (h ^^^ (src.[p + 2] &&& 255)) * 1099511628211
+        h <- (h ^^^ (src.[p + 3] &&& 255)) * 1099511628211
+        i <- i + 4
     while i < len do
-        h <- pkHashStep h src.[off + i]
+        h <- (h ^^^ (src.[off + i] &&& 255)) * 1099511628211
         i <- i + 1
     if h = 0 then 1 else h
 
@@ -1098,26 +1105,33 @@ let pkTaintAdd (tArr: int array) (tCnt: int array) (h: int) : unit =
         tArr.[tCnt.[0]] <- h
         tCnt.[0] <- tCnt.[0] + 1
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type PkPairSoA =
     { A: View<int>
       B: View<int> }
+    invariant (B.Length = A.Length && View.disjoint A B)
 
 let pkAliasSoaOfTaint (tArr: int array) : PkPairSoA =
     if tArr.Length >= 128 then
-        { A = View.slice 64 95 tArr
-          B = View.slice 96 127 tArr }
+        let c0 = View.slice 64 95 tArr
+        let c1 = View.slice 96 127 tArr
+        { A = c0; B = c1 }
     else
         let a = Arena.create 24
-        { A = Arena.alloc a 1; B = Arena.alloc a 1 }
+        let c0 = Arena.alloc a 1
+        let c1 = Arena.alloc a 1
+        { A = c0; B = c1 }
 
 let pkFnBindSoaOfTaint (tArr: int array) : PkPairSoA =
     if tArr.Length >= 160 then
-        { A = View.slice 128 143 tArr
-          B = View.slice 144 159 tArr }
+        let c0 = View.slice 128 143 tArr
+        let c1 = View.slice 144 159 tArr
+        { A = c0; B = c1 }
     else
         let a = Arena.create 24
-        { A = Arena.alloc a 1; B = Arena.alloc a 1 }
+        let c0 = Arena.alloc a 1
+        let c1 = Arena.alloc a 1
+        { A = c0; B = c1 }
 
 let pkAliasAdd (tArr: int array) (tCnt: int array) (h1: int) (h2: int) : unit =
     if h1 <> 0 && h2 <> 0 && h1 <> h2 && tCnt.[1] < 32 then
@@ -3840,27 +3854,31 @@ prove rocq_sem_congruence_closure_and_ctor_laws (x: int) (y: int) =
     require (x = y)
     ensure (x = y && int EgNodeKind.Var <> int EgNodeKind.Ctor && (1 * 1 = (-1) * (-1)) && (1 <> -1))
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type EgTrailSoA =
     { Slot: View<int>
       OldVal: View<int> }
+    invariant (OldVal.Length = Slot.Length && View.disjoint Slot OldVal)
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type EgWlSoA =
     { U: View<int>
       V: View<int> }
+    invariant (V.Length = U.Length && View.disjoint U V)
 
 let egTrailSoaOfRelEnv (eg: int array) : EgTrailSoA =
     require (eg.Length >= EG_TOTAL_LEN)
     let b = egRegionIdx EgRegion.Trail
-    { Slot = View.slice b (b + EG_TRAIL_CAP - 1) eg
-      OldVal = View.slice (b + EG_TRAIL_CAP) (b + EG_TRAIL_CAP * 2 - 1) eg }
+    let c0 = View.slice b (b + EG_TRAIL_CAP - 1) eg
+    let c1 = View.slice (b + EG_TRAIL_CAP) (b + EG_TRAIL_CAP * 2 - 1) eg
+    { Slot = c0; OldVal = c1 }
 
 let egWlSoaOfRelEnv (eg: int array) : EgWlSoA =
     require (eg.Length >= EG_TOTAL_LEN)
     let b = egRegionIdx EgRegion.Wl
-    { U = View.slice b (b + EG_WL_CAP - 1) eg
-      V = View.slice (b + EG_WL_CAP) (b + EG_WL_CAP * 2 - 1) eg }
+    let c0 = View.slice b (b + EG_WL_CAP - 1) eg
+    let c1 = View.slice (b + EG_WL_CAP) (b + EG_WL_CAP * 2 - 1) eg
+    { U = c0; V = c1 }
 
 let [<Literal>] REL_STRIDE = 4
 let [<Literal>] REL_MAX = 384

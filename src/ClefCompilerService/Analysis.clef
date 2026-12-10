@@ -99,16 +99,18 @@ let accParamMask (attrFlags: int) : int =
     else (int AccessPerm.ReadWrite)
 
 // Access variable map: Arena-backed CacheLine StructOfArrays (Hash, Val = (accessPerm &&& 3) ||| (if isRebindableMut then 4 else 0))
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type AccEnvSoA =
     { Hash: View<int>
       Val: View<int> }
+    invariant (Val.Length = Hash.Length && View.disjoint Hash Val)
 
 let accEnvSoaCreate (cap: int) : AccEnvSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create (n * 2 + 16)
-    { Hash = Arena.alloc a n
-      Val = Arena.alloc a n }
+    let c0 = Arena.alloc a n
+    let c1 = Arena.alloc a n
+    { Hash = c0; Val = c1 }
 
 let accFind (env: AccEnvSoA) (cnt: int) (h: int) : int =
     require (cnt >= 0 && cnt <= env.Hash.Length)
@@ -457,18 +459,20 @@ let isQNamePair (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (mLit:
         else false
 
 // Neg/Frac tracking table: Arena-backed CacheLine StructOfArrays (Hash, Kind: 1=Neg 2=Frac, Rem: Neg=1, Frac=1024)
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type LinTblSoA =
     { Hash: View<int>
       Kind: View<SmallCount>
       Rem: View<NodeIndex> }
+    invariant (Kind.Length = Hash.Length && Rem.Length = Hash.Length && View.disjoint Hash Kind && View.disjoint Hash Rem && View.disjoint Kind Rem)
 
 let linTblSoaCreate (cap: int) : LinTblSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create (n * 2 + 24)
-    { Hash = Arena.alloc a n
-      Kind = Arena.alloc a n
-      Rem = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<SmallCount> = Arena.alloc a n
+    let c2 : View<NodeIndex> = Arena.alloc a n
+    { Hash = c0; Kind = c1; Rem = c2 }
 
 let linFind (tbl: LinTblSoA) (cnt: int) (h: int) : int =
     let mutable i = 0
@@ -869,41 +873,47 @@ let [<Literal>] OCT_MAX_FN = 4096
 let [<Literal>] OCT_MAX_PARAMS = 32
 let [<Literal>] OCT_MAX_SC = 1024
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type OctEdgeSoA =
     { Src: View<NodeIndex>
       Dst: View<NodeIndex> }
+    invariant (Dst.Length = Src.Length && View.disjoint Src Dst)
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type OctRwSoA =
     { Node: View<NodeIndex>
       Slot: View<SmallCount>
       Id: View<NodeIndex> }
+    invariant (Slot.Length = Node.Length && Id.Length = Node.Length && View.disjoint Node Slot && View.disjoint Node Id && View.disjoint Slot Id)
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type OctScopeSoA =
     { Hash: View<int>
       Arr: View<NodeIndex>
       VK: View<SmallCount>
       VS: View<NodeIndex> }
+    invariant (Arr.Length = Hash.Length && VK.Length = Hash.Length && VS.Length = Hash.Length && View.disjoint Hash Arr && View.disjoint Hash VK && View.disjoint Hash VS && View.disjoint Arr VK && View.disjoint Arr VS && View.disjoint VK VS)
 
 let octEdgeSoaCreate () : OctEdgeSoA =
     let a = Arena.create (OCT_MAX_EDGES + 24)
-    { Src = Arena.alloc a OCT_MAX_EDGES
-      Dst = Arena.alloc a OCT_MAX_EDGES }
+    let c0 : View<NodeIndex> = Arena.alloc a OCT_MAX_EDGES
+    let c1 : View<NodeIndex> = Arena.alloc a OCT_MAX_EDGES
+    { Src = c0; Dst = c1 }
 
 let octRwSoaCreate () : OctRwSoA =
     let a = Arena.create (OCT_MAX_RW * 2 + 24)
-    { Node = Arena.alloc a OCT_MAX_RW
-      Slot = Arena.alloc a OCT_MAX_RW
-      Id = Arena.alloc a OCT_MAX_RW }
+    let c0 : View<NodeIndex> = Arena.alloc a OCT_MAX_RW
+    let c1 : View<SmallCount> = Arena.alloc a OCT_MAX_RW
+    let c2 : View<NodeIndex> = Arena.alloc a OCT_MAX_RW
+    { Node = c0; Slot = c1; Id = c2 }
 
 let octScopeSoaCreate () : OctScopeSoA =
     let a = Arena.create (OCT_MAX_SC * 3 + 32)
-    { Hash = Arena.alloc a OCT_MAX_SC
-      Arr = Arena.alloc a OCT_MAX_SC
-      VK = Arena.alloc a OCT_MAX_SC
-      VS = Arena.alloc a OCT_MAX_SC }
+    let c0 : View<int> = Arena.alloc a OCT_MAX_SC
+    let c1 : View<NodeIndex> = Arena.alloc a OCT_MAX_SC
+    let c2 : View<SmallCount> = Arena.alloc a OCT_MAX_SC
+    let c3 : View<NodeIndex> = Arena.alloc a OCT_MAX_SC
+    { Hash = c0; Arr = c1; VK = c2; VS = c3 }
 
 let octAddEdge (octE: OctEdgeSoA) (meta: int array) (s: int) (d: int) : unit =
     if s >= 0 && d >= 0 && s <> d then
@@ -2952,18 +2962,24 @@ let runNtuAnalysisCore (promoteOctets: bool) (src: int array) (tok: TokenSoA) (a
                         while piW < pCntW && piW < 60 do
                             let pnW = ex.[pStartW + piW]
                             let pntW = ast.F1.[pnW].Idx
-                            if pntW >= 0 then
+                            let pTyW = ast.Ty.[pnW].Idx
+                            let isScalarW =
+                                pTyW = (int PrimType.Int) || pTyW = (int PrimType.Bool) || pTyW = (int PrimType.Unit) ||
+                                pTyW = (int PrimType.Char) || pTyW = (int PrimType.Str) || pTyW = (int PrimType.Float) ||
+                                isEnumTy pTyW || isTagOnlyDuTy sym pTyW
+                            if pntW >= 0 && not isScalarW then
                                 accPush aliasEnv aliasCnt (ccHashSlice src (tokStart tok pntW) (tokLen tok pntW)) (1 <<< piW)
                             piW <- piW + 1
-                        let isLamW = hasFnFlag flW FnFlag.Lambda
-                        let bodyNW = if isLamW then ast.F3.[dnW].Idx else ast.F5.[dnW]
-                        maskOut.[0] <- fnParamWriteMask.[fiW]
-                        let recCaller = if pwIter = 1 then fiW else -1
-                        accScanParamWrites bodyNW recCaller src tok ast ex fnParamWriteMask aliasEnv aliasCnt maskOut edgeCaller edgeCallee edgeMeta 0
-                        if maskOut.[0] <> fnParamWriteMask.[fiW] then
-                            fnParamWriteMask.[fiW] <- maskOut.[0]
-                            prevChg.[fiW] <- 1
-                            pwChanged <- true
+                        if aliasCnt.[0] > 0 then
+                            let isLamW = hasFnFlag flW FnFlag.Lambda
+                            let bodyNW = if isLamW then ast.F3.[dnW].Idx else ast.F5.[dnW]
+                            maskOut.[0] <- fnParamWriteMask.[fiW]
+                            let recCaller = if pwIter = 1 then fiW else -1
+                            accScanParamWrites bodyNW recCaller src tok ast ex fnParamWriteMask aliasEnv aliasCnt maskOut edgeCaller edgeCallee edgeMeta 0
+                            if maskOut.[0] <> fnParamWriteMask.[fiW] then
+                                fnParamWriteMask.[fiW] <- maskOut.[0]
+                                prevChg.[fiW] <- 1
+                                pwChanged <- true
             fiW <- fiW + 1
         if pwChanged && edgeMeta.[1] = 0 then
             let mutable diZ = 0

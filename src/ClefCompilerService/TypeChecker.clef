@@ -10323,6 +10323,12 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
     let _sGType = sym.Ext.GType
     let _sTParam = sym.Ext.TParam
     let _sEnum = sym.Ext.Enum
+    let mutable hasTyConstrT = false
+    let mutable tciT = 0
+    while tciT < dCnt && not hasTyConstrT do
+        let dnT = ex.[dStart + tciT]
+        if dnT >= 0 && (int ast.Kind.[dnT]) = (int NodeKind.TyConstr) then hasTyConstrT <- true
+        tciT <- tciT + 1
     let _sRecLayout = sym.Ext.RecLayout
     let mutable i = 0
     while i < dCnt do
@@ -10364,7 +10370,7 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     sym.Raw.[(symSlot SymRegion.GTypeKeyBase) + gCnt] <- nh
                     sym.Raw.[(symSlot SymRegion.GTypeCnt)] <- gCnt + 1
                     ast.F4.[o] <- nodeIndex (-1)
-                    let cmG = csFindDeclConstrMeta dStart dCnt dn ast ex
+                    let cmG = if hasTyConstrT then csFindDeclConstrMeta dStart dCnt dn ast ex else -1
                     if cmG >= 0 then
                         csRegisterDeclConstrMeta CsOwnerKind.GenericType gCnt cmG tpStart ti src tok ast ex sym st
                     // §3.3.1: Two-phase header promotion & validation for constrained type abbreviations in generic record fields & DU case payloads!
@@ -10658,6 +10664,12 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sTParam = sym.Ext.TParam
+    let mutable hasTyConstrF = false
+    let mutable tciF = 0
+    while tciF < dCnt && not hasTyConstrF do
+        let dnF = ex.[dStart + tciF]
+        if dnF >= 0 && (int ast.Kind.[dnF]) = (int NodeKind.TyConstr) then hasTyConstrF <- true
+        tciF <- tciF + 1
     let mutable curMutualGrp = 0
     let mutable segStartOff = 0
     let mutable i = 0
@@ -10738,7 +10750,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 reportOblDiagAt "CCS8484 [ContractPlacementInvalid]: recursive prove let rec declaration requires an explicit return type annotation" (tokStart tok nt) (tokLen tok nt) (int DiagKind.ContractPure) sym st
             // 1. Register explicit `<'T, 'U, ...>` type parameters from companion `NK_TY_CONSTR` first (preserving declared order & phantoms!),
             //    then scan parameter & return type AST nodes for any implicit `'T` type variables -> auto-mark as `FN_FLAG_GENERIC_TMPL`!
-            let cmFn = if isExt = 0 then csFindDeclConstrMeta dStart dCnt dn ast ex else -1
+            let cmFn = if isExt = 0 && hasTyConstrF then csFindDeclConstrMeta dStart dCnt dn ast ex else -1
             let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
             let tpCntRef : int array = Array.zeroCreate 1
             if isExt = 0 then

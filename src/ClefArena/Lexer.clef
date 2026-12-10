@@ -249,17 +249,19 @@ prove rocq_lx_span_rights_exact (ntVal: int) (loVal: int) (d: int) (k: int) =
     else
         prove (ntVal = d && k = loVal)
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type InterpStackSoA =
     { Kind: View<SmallCount>
       Brace: View<SmallCount>
       StartOff: View<SourceOffset> }
+    invariant (Brace.Length = Kind.Length && StartOff.Length = Kind.Length && View.disjoint Kind Brace && View.disjoint Kind StartOff && View.disjoint Brace StartOff)
 
 let interpStackSoaCreate () : InterpStackSoA =
     let a = Arena.create 48
-    { Kind = Arena.alloc a 16
-      Brace = Arena.alloc a 16
-      StartOff = Arena.alloc a 16 }
+    let c0 : View<SmallCount> = Arena.alloc a 16
+    let c1 : View<SmallCount> = Arena.alloc a 16
+    let c2 : View<SourceOffset> = Arena.alloc a 16
+    { Kind = c0; Brace = c1; StartOff = c2 }
 
 let lexHexVal (c: int) : int =
     if c >= 48 && c <= 57 then c - 48

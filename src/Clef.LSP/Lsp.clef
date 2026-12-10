@@ -561,22 +561,124 @@ let lspHandleWorkspaceStatus (idRaw: string) (wsProjNames: string array) (wsProj
     bufEmitStr resp rpos "}}"
     lspSendMessage resp rpos.[0]
 
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
+type LspTokCacheSoA =
+    { Hash: View<int>
+      EndOff: View<SourceOffset>
+      TokEnd: View<NodeIndex> }
+    invariant (EndOff.Length = Hash.Length && TokEnd.Length = Hash.Length && View.disjoint Hash EndOff && View.disjoint Hash TokEnd && View.disjoint EndOff TokEnd)
+
+let lspTokCacheSoaCreate (cap: int) : LspTokCacheSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * 3 + 24)
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<SourceOffset> = Arena.alloc a n
+    let c2 : View<NodeIndex> = Arena.alloc a n
+    { Hash = c0; EndOff = c1; TokEnd = c2 }
+
+/// Fast 4x-unrolled 64-bit FNV-1a slice hash for LSP incremental prefix-token reuse.
+let lspHashRange64 (buf: int array) (off: int) (len: int) : int =
+    let mutable h = -3750763034362895579
+    let mutable i = 0
+    while i + 4 <= len do
+        let p = off + i
+        h <- (h ^^^ (buf.[p] &&& 255)) * 1099511628211
+        h <- (h ^^^ (buf.[p + 1] &&& 255)) * 1099511628211
+        h <- (h ^^^ (buf.[p + 2] &&& 255)) * 1099511628211
+        h <- (h ^^^ (buf.[p + 3] &&& 255)) * 1099511628211
+        i <- i + 4
+    while i < len do
+        h <- (h ^^^ (buf.[off + i] &&& 255)) * 1099511628211
+        i <- i + 1
+    if h = 0 then 1 else h
+
+/// Incremental prefix-preserving lexer for LSP multi-file DAGs:
+/// reuses `tok.[0 .. tokCache.TokEnd.[k-1]-1]` across edits when prefix files `0 .. k-1` have identical spans & hashes.
+/// `tokCacheMeta`: [0]=prevOwner, [1]=prevFileCnt, [2]=curOwner, [3]=curFileCnt.
+let lspLexIncremental
+    (workBuf: int array) (workLen: int) (fileSpans: FileSpanSoA)
+    (tok: TokenSoA) (st: int array)
+    (tokCache: LspTokCacheSoA) (tokCacheMeta: int array) : unit =
+    require (tokCacheMeta.Length >= 4)
+    let ownerIdx = tokCacheMeta.[2]
+    let fileCnt = tokCacheMeta.[3]
+    if fileCnt <= 1 || fileCnt > 512 || fileCnt > fileSpans.Start.Length || fileCnt > fileSpans.End.Length || fileCnt > tokCache.Hash.Length || workLen < 0 || workLen > workBuf.Length then
+        lexAll workBuf tok st
+        tokCacheMeta.[0] <- -1
+    else
+        let canReuse = ownerIdx >= 0 && tokCacheMeta.[0] = ownerIdx && tokCacheMeta.[1] = fileCnt
+        let mutable keepCnt = 0
+        if canReuse then
+            let mutable fi = 0
+            let mutable eq = true
+            while fi < fileCnt && eq do
+                let fs = fileSpans.Start.[fi].Pos
+                let fe = fileSpans.End.[fi].Pos
+                let pe = tokCache.EndOff.[fi].Pos
+                let pt = tokCache.TokEnd.[fi].Idx
+                if fs >= 0 && fe >= fs && fe <= workLen && fe = pe && pt >= 0 && pt < tok.Kind.Length then
+                    let h = lspHashRange64 workBuf fs (fe - fs)
+                    if h = tokCache.Hash.[fi] then
+                        keepCnt <- fi + 1
+                    else
+                        eq <- false
+                else
+                    eq <- false
+                fi <- fi + 1
+        let c0 = if keepCnt > 0 && keepCnt <= fileCnt then tokCache.EndOff.[keepCnt - 1].Pos else 0
+        let t0 = if keepCnt > 0 && keepCnt <= fileCnt then tokCache.TokEnd.[keepCnt - 1].Idx else 0
+        let usePrefix = keepCnt > 0 && c0 >= 0 && c0 <= workLen && t0 >= 0 && t0 < tok.Kind.Length
+        let mutable cursor = if usePrefix then c0 else 0
+        st.[(stSlotIdx StateSlot.TokCnt)] <- if usePrefix then t0 else 0
+        let errBefore = st.[(stSlotIdx StateSlot.ErrCnt)]
+        let mutable fi2 = if usePrefix then keepCnt else 0
+        if cursor < 0 || cursor > workLen then
+            cursor <- 0
+            fi2 <- 0
+            st.[(stSlotIdx StateSlot.TokCnt)] <- 0
+        if cursor >= 0 && cursor <= workLen then
+            while fi2 < fileCnt do
+                invariant (cursor >= 0 && cursor <= workLen)
+                let fs = fileSpans.Start.[fi2].Pos
+                let fe = fileSpans.End.[fi2].Pos
+                if fs >= cursor && fe >= fs && fe <= workLen then
+                    if fs > cursor then
+                        lexRange workBuf cursor fs tok st
+                    let h = lspHashRange64 workBuf fs (fe - fs)
+                    lexRange workBuf fs fe tok st
+                    tokCache.Hash.[fi2] <- h
+                    tokCache.EndOff.[fi2] <- sourceOffset fe
+                    tokCache.TokEnd.[fi2] <- nodeIndex st.[(stSlotIdx StateSlot.TokCnt)]
+                if fs >= cursor && fe >= fs && fe <= workLen then
+                    cursor <- fe
+                fi2 <- fi2 + 1
+            if cursor < workLen then
+                lexRange workBuf cursor workLen tok st
+        pushTok tok st (int TokenKind.Eof) workLen 0 0 1
+        if st.[(stSlotIdx StateSlot.ErrCnt)] = errBefore then
+            tokCacheMeta.[0] <- ownerIdx
+            tokCacheMeta.[1] <- fileCnt
+        else
+            tokCacheMeta.[0] <- -1
+
 let lspAnalyzeWorkBuf
-    (workBuf: int array) (workLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
+    (workBuf: int array) (workLen: int) (fileSpans: FileSpanSoA)
+    (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
     (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA)
     (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)
     (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array)
     (modFEnv: FEnvStore) (modRelEnv: RelEnvStore) (modFMeta: int array)
-    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) : unit =
+    (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array)
+    (tokCache: LspTokCacheSoA) (tokCacheMeta: int array) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_LIA_ALLOC_LEN && fMeta.Length >= FMETA_LEN && modFEnv.Raw.Length >= CC_POOL_FENV_LEN && modRelEnv.Raw.Length >= REL_LIA_ALLOC_LEN && modFMeta.Length >= FMETA_LEN)
-    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8)
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && tokCacheMeta.Length >= 4)
     let mutable zi = 0
     while zi < 64 do
         st.[zi] <- 0
         zi <- zi + 1
     st.[(stSlotIdx StateSlot.SrcLen)] <- workLen
     st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
-    lexAll workBuf tok st
+    lspLexIncremental workBuf workLen fileSpans tok st tokCache tokCacheMeta
     parseFile workBuf tok ast ex stk st
     checkFile workBuf tok ast ex sym strBuf st
     buildPhgFromAst workBuf tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
@@ -4178,6 +4280,9 @@ let cmdLsp () : int =
     let activeMeta : int array = Array.zeroCreate 8
     let dagFiles : string array = Array.zeroCreate 512
     let fileSpans = fileSpanSoaCreate 512
+    let tokCache = lspTokCacheSoaCreate 512
+    let tokCacheMeta : int array = Array.zeroCreate 4
+    tokCacheMeta.[0] <- -1
     let mutable docLen = 0
     let mutable docUri = ""
     let mutable gotShutdown = false
@@ -4223,7 +4328,9 @@ let cmdLsp () : int =
         let needPhgE = if needAst * 2 + 32 > 262144 then needAst * 2 + 32 else 262144
         let needObs = if needAst / 2 > 32768 then needAst / 2 else 32768
         let needCts = if needAst / 4 > 16384 then needAst / 4 else 16384
-        if tok.Kind.Length < needTok then tok <- tokenSoaCreate needTok
+        if tok.Kind.Length < needTok then
+            tok <- tokenSoaCreate needTok
+            tokCacheMeta.[0] <- -1
         if ast.Kind.Length < needAst then ast <- astSoaCreate needAst
         if ex.Length < needEx then ex <- Array.zeroCreate needEx
         if stk.Length < needStk then stk <- Array.zeroCreate needStk
@@ -4232,7 +4339,9 @@ let cmdLsp () : int =
         if phgEdges.Cro.Length < needPhgE then phgEdges <- phgEdgesSoaCreate needPhgE
         if phgObs.Site.Length < needObs then phgObs <- phgObsSoaCreate needObs
         if phgCts.Owner.Length < needCts then phgCts <- phgCtsSoaCreate needCts
-        lspAnalyzeWorkBuf workBuf activeMeta.[0] tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+        tokCacheMeta.[2] <- ownerIdx
+        tokCacheMeta.[3] <- activeMeta.[3]
+        lspAnalyzeWorkBuf workBuf activeMeta.[0] fileSpans tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr tokCache tokCacheMeta
         lspUpdateProjectStatsFromAnalysis targetUri wsProjs wsFilePaths wsCounters st phgHdr
     while running && openTbl.Off.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openTbl.Cap.Length >= LSP_OPEN_CAP do
         let clen = lspReadHeaderLen one

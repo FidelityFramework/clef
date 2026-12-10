@@ -1480,7 +1480,7 @@ let buildPhgFromAst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int arra
                                 if ((oldM >>> pi) &&& 1) = 0 then
                                     let pn = ex.[pStart + pi]
                                     let pnt = ast.F1.[pn].Idx
-                                    if pnt < 0 then
+                                    if pnt < 0 || ast.Ty.[pn].Idx <> (int PrimType.IntArr) then
                                         pHashes.[pi] <- 0
                                         initM <- initM ||| (1 <<< pi)
                                     else

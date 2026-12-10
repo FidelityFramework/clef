@@ -2056,17 +2056,19 @@ let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: 
             allArgs.[valCnt] <- lamN
         ceMakeFnCall fi allArgs totalArgs ast ex sym st
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type CeWriteSoA =
     { Start: View<SourceOffset>
       Len: View<SourceOffset>
       Tok: View<NodeIndex> }
+    invariant (Len.Length = Start.Length && Tok.Length = Start.Length && View.disjoint Start Len && View.disjoint Start Tok && View.disjoint Len Tok)
 
 let ceWriteSoaCreate () : CeWriteSoA =
     let a = Arena.create (32 * 2 + 24)
-    { Start = Arena.alloc a 32
-      Len = Arena.alloc a 32
-      Tok = Arena.alloc a 32 }
+    let c0 : View<SourceOffset> = Arena.alloc a 32
+    let c1 : View<SourceOffset> = Arena.alloc a 32
+    let c2 : View<NodeIndex> = Arena.alloc a 32
+    { Start = c0; Len = c1; Tok = c2 }
 
 /// Collect identifiers written (`NK_ASSIGN_VAR`, `NK_ASSIGN_IDX`, `NK_ASSIGN_FIELD`) in `nid` into `(outW, cntRef)` for `and!` fractional-permission conflict checking (`CCS8470`).
 let rec ceCollectWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (outW: CeWriteSoA) (cntRef: int array) (depth: int) : unit =
