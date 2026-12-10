@@ -542,7 +542,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
             elif tokEqLit src tok nt "list" && aCnt >= 1 then
                 let et = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internListType sym et
-            elif tokEqLit src tok nt "List" && aCnt >= 1 && findGenericTypeScoped src sym (tcScopePreferredMod ast sym st) (tokStart tok nt) (tokLen tok nt) < 0 then
+            elif tokEqLit src tok nt "List" && aCnt >= 1 && findGenericTypeScoped src sym st (tcScopePreferredMod ast sym st) (tokStart tok nt) (tokLen tok nt) < 0 then
                 let et = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internListType sym et
             elif tokEqLit src tok nt "Arena" && aCnt = 0 then
@@ -736,7 +736,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         if cOwnerTagN > 0 || qModN >= 0 then findGenericTypeInMod src sym qModN nOffN nLenN else -1
                     elif prefGtId >= 0 then prefGtId
                     elif prefRecId >= 0 || prefDuId >= 0 || prefEnumId >= 0 then -1
-                    else findGenericTypeScoped src sym prefModN nOffN nLenN
+                    else findGenericTypeScoped src sym st prefModN nOffN nLenN
                 if gtId >= 0 then
                     let gOwnerM = _sGType.OwnerMod.[gtId]
                     if tcTypeIsHiddenOutside gOwnerM _sGType.NameOff.[gtId] _sGType.NameLen.[gtId] src sym st then
@@ -808,7 +808,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                 if hasExactModN then
                                     if cOwnerTagN > 0 || qModN >= 0 then findEnumInMod src sym qModN nOffN nLenN else -1
                                 elif prefEnumId >= 0 then prefEnumId
-                                else findEnumByNameScoped src sym prefModN nOffN nLenN
+                                else findEnumByNameScoped src sym st prefModN nOffN nLenN
                             if ei >= 0 then
                                 let eoN = ei
                                 if tcTypeIsHiddenOutside (tcEnumOwnerMod sym ei) _sEnum.NameOff.[eoN] _sEnum.NameLen.[eoN] src sym st then
@@ -1078,7 +1078,9 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                 let gtId =
                     if hasExactModU then
                         if cOwnerTagU > 0 || qModU >= 0 then findGenericTypeInMod src sym qModU (tokStart tok nt) (tokLen tok nt) else -1
-                    else findGenericTypeScoped src sym prefModU (tokStart tok nt) (tokLen tok nt)
+                    else
+                        let emptyStU : int array = Array.zeroCreate 0
+                        findGenericTypeScoped src sym emptyStU prefModU (tokStart tok nt) (tokLen tok nt)
                 if gtId >= 0 then
                     let wantKind = toGenericTypeKind _sGType.Kind.[gtId]
                     let cid = if wantKind = GenericTypeKind.Record then actTy - (int TypeRange.RecBase) else actTy - (int TypeRange.DuBase)
@@ -2231,7 +2233,7 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                 let mId = findMod src sym st (tokStart tok modT) (tokLen tok modT)
                 if mId >= 0 then ei <- findEnumInMod src sym mId (tokStart tok qualT) (tokLen tok qualT)
             if ei < 0 then
-                ei <- findEnumByName src sym (tokStart tok qualT) (tokLen tok qualT)
+                ei <- findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qualT) (tokLen tok qualT)
             if ei >= 0 && (scrutTy = (int PrimType.Unknown) || scrutTy = (int TypeRange.EnumBase) + ei) then
                 let eoQ = ei
                 if tcTypeIsHiddenOutside (tcEnumOwnerMod sym ei) _sEnum.NameOff.[eoQ] _sEnum.NameLen.[eoQ] src sym st then

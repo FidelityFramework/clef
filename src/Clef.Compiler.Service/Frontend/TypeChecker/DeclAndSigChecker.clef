@@ -1760,7 +1760,16 @@ let tcCheckSigValConformance (sigIdx: int) (modId: int) (sigEi: int) (fi: int) (
                     decreases (ar - pi)
                     let spN = sigPNodes.[pi]
                     let ipN = ast.F2.[ex.[implPStart + pi]].Idx
-                    if spN < 0 then
+                    if spN = -2 then
+                        if ipN <> -2 then
+                            if ipN < 0 then
+                                bad <- true
+                            else
+                                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- implSc
+                                let iNormU = csExpandAbbrevTypeNode ipN src tok ast ex sym st 0
+                                if iNormU < 0 || (int ast.Kind.[iNormU]) <> (int NodeKind.TyNamed) || ast.F3.[iNormU].Idx <> 0 || ast.F1.[iNormU].Idx < 0 || not (tokEqLit src tok ast.F1.[iNormU].Idx "unit") then
+                                    bad <- true
+                    elif spN < 0 then
                         bad <- true
                     else
                         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigSc

@@ -419,7 +419,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ty <- tcExternalSigValType fi false src tok ast ex sym st
                             handled <- true
                     if not handled then
-                        let ei = findEnumByName src sym mns mnl
+                        let ei = findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl
                         if ei >= 0 then
                             let eoU = ei
                             if tcTypeIsHiddenOutside (tcEnumOwnerMod sym ei) _sEnum.NameOff.[eoU] _sEnum.NameLen.[eoU] src sym st then

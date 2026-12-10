@@ -909,9 +909,21 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     sRowConc.[tiS] <- rM
                                     sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                 tiS <- tiS + 1
+                            let mutable effRetNode1 = sRetNode
+                            if ek = SigElemKind.Val && spCnt = 0 && effRetNode1 >= 0 then
+                                let mutable ps1 = 0
+                                while effRetNode1 >= 0 && ps1 < 32 do
+                                    invariant (0 <= ps1 && ps1 <= 32)
+                                    decreases (32 - ps1)
+                                    let expR1 = csExpandAbbrevTypeNode effRetNode1 src tok ast ex sym st 0
+                                    if expR1 >= 0 && (int ast.Kind.[expR1]) = (int NodeKind.TyFn) then
+                                        effRetNode1 <- ast.F3.[expR1].Idx
+                                        ps1 <- ps1 + 1
+                                    else
+                                        ps1 <- 32
                             let sRetTy =
                                 if ek = SigElemKind.RequirePred then (int PrimType.Bool)
-                                elif sRetNode >= 0 then resolveTypeNode sRetNode src tok ast ex sym st
+                                elif effRetNode1 >= 0 then resolveTypeNode effRetNode1 src tok ast ex sym st
                                 else (int PrimType.Int)
                             if hasCheckBody then
                                 st.[(stSlotIdx StateSlot.LocCnt)] <- 0
@@ -964,9 +976,21 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                                 tiS2 <- tiS2 + 1
                             pushedSigW <- true
+                    let mutable effRetNode2 = sRetNode
+                    if ek = SigElemKind.Val && spCnt = 0 && effRetNode2 >= 0 then
+                        let mutable ps2 = 0
+                        while effRetNode2 >= 0 && ps2 < 32 do
+                            invariant (0 <= ps2 && ps2 <= 32)
+                            decreases (32 - ps2)
+                            let expR2 = csExpandAbbrevTypeNode effRetNode2 src tok ast ex sym st 0
+                            if expR2 >= 0 && (int ast.Kind.[expR2]) = (int NodeKind.TyFn) then
+                                effRetNode2 <- ast.F3.[expR2].Idx
+                                ps2 <- ps2 + 1
+                            else
+                                ps2 <- 32
                     let rawRetTy =
                         if ek = SigElemKind.RequirePred then (int PrimType.Bool)
-                        elif sRetNode >= 0 then resolveTypeNode sRetNode src tok ast ex sym st
+                        elif effRetNode2 >= 0 then resolveTypeNode effRetNode2 src tok ast ex sym st
                         else (int PrimType.Int)
                     let sRetTy =
                         if implFi2 >= 0 && (rawRetTy = (int PrimType.Unknown) || isTyVarTy rawRetTy) then
@@ -1259,6 +1283,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     while gti < gTypeTot do
         let gOwnerMod = _sGType.OwnerMod.[gti]
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if gOwnerMod >= 0 then gOwnerMod + 1 else 0
+        if gOwnerMod >= 0 then openModLoadMod gOwnerMod sym else openModReset sym
         let gto0 = gti
         let gDn0 = _sGType.DeclNode.[gto0]
         let gInv0 = if gDn0 >= 0 && gDn0 < ast.Kind.Length then ast.Ty.[gDn0].Idx else -1
@@ -1389,6 +1414,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             tci <- tci + 1
                     sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubGU
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
+        openModReset sym
         gti <- gti + 1
     // Record concrete carried-law obligations on (a) raw `closed-member` ASTs that ACTUALLY mention an abbreviation
     // (using factorized subset instantiation space so unrelated independent phantoms NEVER blow up, §5.5.4)

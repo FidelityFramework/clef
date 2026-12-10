@@ -1,0 +1,30 @@
+module ME07SigUnitValAndEnsure
+
+type CounterBox = { Counts: int array }
+
+module UnitSigMod : signature
+    val mkUnit () : CounterBox
+        ensure fun r -> r.Counts.Length >= 4
+    val mkArrow : unit -> CounterBox
+        ensure fun r -> r.Counts.Length >= 4
+end =
+    let mkUnit () : CounterBox =
+        ensure fun r -> r.Counts.Length >= 4
+        let arr : int array = Array.zeroCreate 4
+        arr.[0] <- 21
+        { Counts = arr }
+
+    let mkArrow () : CounterBox =
+        ensure fun r -> r.Counts.Length >= 4
+        let arr : int array = Array.zeroCreate 4
+        arr.[0] <- 21
+        { Counts = arr }
+
+open UnitSigMod
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let a = mkUnit ()
+    let b = mkArrow ()
+    let sum = a.Counts.[0] + b.Counts.[0]
+    if sum = 42 then 0 else 1

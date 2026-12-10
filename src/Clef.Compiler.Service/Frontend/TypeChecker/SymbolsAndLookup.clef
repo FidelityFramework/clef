@@ -980,7 +980,9 @@ let findEnumInMod (src: int array) (sym: SymStore) (modId: int) (ns: int) (nl: i
         probes <- probes + 1
     found
 
-let findEnumByNameScoped (src: int array) (sym: SymStore) (prefMod: int) (ns: int) (nl: int) : int =
+let findEnumByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMod: int) (ns: int) (nl: int) : int =
+    ensure fun r -> r >= -1 && r < SYM_ENUM_CAP
+    let _sEnum = sym.Ext.Enum
     let e0 = findEnumInMod src sym prefMod ns nl
     if e0 >= 0 then e0
     else
@@ -989,23 +991,30 @@ let findEnumByNameScoped (src: int array) (sym: SymStore) (prefMod: int) (ns: in
             let eTop = findEnumInMod src sym (-1) ns nl
             if eTop >= 0 then eTop else findEnumByName src sym ns nl
         else
-            let mutable foundOpen = -1
+            let mutable foundVis = -1
+            let mutable foundHid = -1
             if rawOpenCnt > 0 then
                 let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
                 let mutable k = 0
-                while k < openCnt && foundOpen < 0 do
-                    invariant (0 <= k && k <= openCnt)
+                while k < openCnt && foundVis < 0 do
+                    invariant (0 <= k && k <= openCnt && foundVis >= -1 && foundVis < SYM_ENUM_CAP && foundHid >= -1 && foundHid < SYM_ENUM_CAP)
                     decreases (openCnt - k)
                     let oi = openCnt - 1 - k
                     let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
                     if om >= 0 && om <> prefMod then
                         let eo = findEnumInMod src sym om ns nl
-                        if eo >= 0 then foundOpen <- eo
+                        if eo >= 0 then
+                            if tcTypeIsHiddenOutside om _sEnum.NameOff.[eo] _sEnum.NameLen.[eo] src sym st then
+                                if foundHid < 0 then foundHid <- eo
+                            else
+                                foundVis <- eo
                     k <- k + 1
-            if foundOpen >= 0 then foundOpen
+            if foundVis >= 0 then foundVis
             else
                 let eTop = findEnumInMod src sym (-1) ns nl
-                if eTop >= 0 then eTop else findEnumByName src sym ns nl
+                if eTop >= 0 then eTop
+                elif foundHid >= 0 then foundHid
+                else findEnumByName src sym ns nl
 
 let findEnumCase (src: int array) (sym: SymStore) (enumId: int) (ns: int) (nl: int) : int =
     require (enumId >= 0 && enumId < SYM_ENUM_CAP)
@@ -1140,7 +1149,10 @@ let findGenericTypeInMod (src: int array) (sym: SymStore) (modId: int) (ns: int)
         i <- i + 1
     found
 
-let findGenericTypeScoped (src: int array) (sym: SymStore) (prefMod: int) (ns: int) (nl: int) : int =
+let findGenericTypeScoped (src: int array) (sym: SymStore) (st: int array) (prefMod: int) (ns: int) (nl: int) : int =
+    let _sGType = sym.Ext.GType
+    let _sMod = sym.Core.Mod
+    let _sSigElem = sym.Core.SigElem
     let g0 = findGenericTypeInMod src sym prefMod ns nl
     if g0 >= 0 then g0
     else
@@ -1149,23 +1161,48 @@ let findGenericTypeScoped (src: int array) (sym: SymStore) (prefMod: int) (ns: i
             let gTop = findGenericTypeInMod src sym (-1) ns nl
             if gTop >= 0 then gTop else findGenericType src sym ns nl
         else
-            let mutable foundOpen = -1
+            let mutable foundVis = -1
+            let mutable foundHid = -1
             if rawOpenCnt > 0 then
                 let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
                 let mutable k = 0
-                while k < openCnt && foundOpen < 0 do
+                while k < openCnt && foundVis < 0 do
                     invariant (0 <= k && k <= openCnt)
                     decreases (openCnt - k)
                     let oi = openCnt - 1 - k
                     let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
                     if om >= 0 && om <> prefMod then
                         let go = findGenericTypeInMod src sym om ns nl
-                        if go >= 0 then foundOpen <- go
+                        if go >= 0 then
+                            let isHid =
+                                if st.Length >= 64 then
+                                    tcTypeIsHiddenOutside om _sGType.NameOff.[go] _sGType.NameLen.[go] src sym st
+                                elif om < SYM_MOD_CAP && _sMod.C2.[om] <> 0 then
+                                    let sigIdxU = _sMod.C3.[om]
+                                    let mutable expU = false
+                                    let mutable eiU = 0
+                                    while eiU < 2048 && not expU do
+                                        invariant (0 <= eiU && eiU <= 2048)
+                                        decreases (2048 - eiU)
+                                        if _sSigElem.SigIdx.[eiU] = sigIdxU && sym.Raw.[(symSlot SymRegion.SigNodeBase) + eiU] > 0 then
+                                            let ekU = toSigElemKind _sSigElem.C1.[eiU]
+                                            if (ekU = SigElemKind.TypeDef || ekU = SigElemKind.AbstractType) &&
+                                               bytesEq src _sSigElem.C2.[eiU] _sSigElem.C3.[eiU] src _sGType.NameOff.[go] _sGType.NameLen.[go] then
+                                                expU <- true
+                                        eiU <- eiU + 1
+                                    not expU
+                                else false
+                            if isHid then
+                                if foundHid < 0 then foundHid <- go
+                            else
+                                foundVis <- go
                     k <- k + 1
-            if foundOpen >= 0 then foundOpen
+            if foundVis >= 0 then foundVis
             else
                 let gTop = findGenericTypeInMod src sym (-1) ns nl
-                if gTop >= 0 then gTop else findGenericType src sym ns nl
+                if gTop >= 0 then gTop
+                elif foundHid >= 0 then foundHid
+                else findGenericType src sym ns nl
 
 /// Resolve the preferred owning module ID (`-1` for top-level, `>= 0` for module) for active `SYM_CS_CUR_SCOPE`
 /// (honoring explicit active signature-owner module `SYM_CS_CUR_SCOPE + 1` for multi-module shared named signatures!).

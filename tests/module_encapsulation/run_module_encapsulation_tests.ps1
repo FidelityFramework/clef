@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
 try {
     Write-Host "========================================================================"
-    Write-Host "  Module Encapsulation & DeclOpen R2G Suite (ME_01 .. ME_05)"
+    Write-Host "  Module Encapsulation & DeclOpen R2G Suite (ME_01 .. ME_07)"
     Write-Host "  Compiler: $ClefExe"
     Write-Host "========================================================================"
 
@@ -89,6 +89,38 @@ try {
         }
     } else {
         Fail 'ME_05' "Compile --emit-ir failed (rc=$me5Rc): $($me5Ir.Trim())"
+    }
+
+    # ME_06: hidden enum and hidden generic record in opened sealed module must not shadow public types
+    $me6Exe = Join-Path $tmpDir 'me06.exe'
+    $me6Src = Join-Path $suiteDir 'ME_06_HiddenEnumAndGenericNoShadow.clef'
+    $me6Out = (& $ClefExe compile $me6Src --no-cache -o $me6Exe 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $me6Exe)) {
+        & $me6Exe
+        if ($LASTEXITCODE -eq 0) {
+            Pass 'ME_06' 'hidden enum and generic record in opened sealed module do not shadow public types'
+        } else {
+            Fail 'ME_06' "Binary exited with code $LASTEXITCODE"
+        }
+    } else {
+        Fail 'ME_06' "Compile failed (rc=$LASTEXITCODE): $($me6Out.Trim())"
+    }
+
+    # ME_07: signature unit val (`val f () : R` and `val f : unit -> R`) with `ensure`
+    $me7Exe = Join-Path $tmpDir 'me07.exe'
+    $me7Src = Join-Path $suiteDir 'ME_07_SigUnitValAndEnsure.clef'
+    $me7Out = (& $ClefExe compile $me7Src --check-only --analysis --no-cache 2>&1 | Out-String)
+    $me7ChkRc = $LASTEXITCODE
+    $me7BinOut = (& $ClefExe compile $me7Src --no-cache -o $me7Exe 2>&1 | Out-String)
+    if ($me7ChkRc -eq 0 -and $LASTEXITCODE -eq 0 -and (Test-Path $me7Exe)) {
+        & $me7Exe
+        if ($LASTEXITCODE -eq 0) {
+            Pass 'ME_07' 'val f () : R and val f : unit -> R with ensure both compile, verify, and exit 0'
+        } else {
+            Fail 'ME_07' "Binary exited with code $LASTEXITCODE"
+        }
+    } else {
+        Fail 'ME_07' "chkRc=$me7ChkRc binRc=$LASTEXITCODE chk=$($me7Out.Trim()) bin=$($me7BinOut.Trim())"
     }
 }
 finally {

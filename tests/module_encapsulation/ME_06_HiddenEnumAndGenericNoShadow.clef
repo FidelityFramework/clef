@@ -1,0 +1,27 @@
+module ME06HiddenEnumAndGenericNoShadow
+
+type Mode =
+    | Alpha = 1
+    | Beta = 2
+
+type Box<'T> = { Val: 'T }
+
+module SealedShadow : signature
+    val bump (x: int) : int
+end =
+    type Mode =
+        | SecretMode = 99
+
+    type Box<'T> = { SecretVal: 'T }
+
+    let bump (x: int) : int = x + 1
+
+open SealedShadow
+
+let usePublic (m: Mode) (b: Box<int>) : int =
+    (int m) + b.Val + bump 10
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let r = usePublic Mode.Beta { Val = 30 }
+    if r = 43 then 0 else 1
