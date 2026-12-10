@@ -5677,6 +5677,41 @@ let rec egMatchPat (patN: int) (eNode: int) (eg: RelEnvStore) (src: int array) (
                     let endI = if depth = 0 then (if eNode + 1 < lim then eNode + 1 else lim) else lim
                     let mutable matched = false
                     let mutable ni = startI
+                    while depth > 0 && ni + 4 <= endI && not matched do
+                        let mutable m = Simd.matchEq4 egCore.Sym ni wantS &&& Simd.matchEq4 egCore.Kind ni wantK &&& Simd.matchEq4 egCore.Arity ni wantA
+                        while m <> 0 && not matched do
+                            let lane = Bits.ctz m
+                            m <- m &&& (m - 1)
+                            let k = ni + lane
+                            if egFind eg k = eRoot then
+                                let b0 = bindEg.[0]
+                                let b1 = bindEg.[1]
+                                let b2 = bindEg.[2]
+                                let b3 = bindEg.[3]
+                                let okDirect =
+                                    (wantA < 1 || egMatchPat hd.[3] egCore.Arg0.[k] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
+                                    (wantA < 2 || egMatchPat hd.[4] egCore.Arg1.[k] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
+                                    (wantA < 3 || egMatchPat hd.[5] egCore.Arg2.[k] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)) &&
+                                    (wantA < 4 || egMatchPat hd.[6] egCore.Arg3.[k] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1))
+                                if okDirect then
+                                    matched <- true
+                                else
+                                    bindEg.[0] <- b0
+                                    bindEg.[1] <- b1
+                                    bindEg.[2] <- b2
+                                    bindEg.[3] <- b3
+                                    if isComm then
+                                        let okSwap =
+                                            egMatchPat hd.[3] egCore.Arg1.[k] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1) &&
+                                            egMatchPat hd.[4] egCore.Arg0.[k] eg src tok ast ex sym pHashes pCnt bindEg (depth + 1)
+                                        if okSwap then
+                                            matched <- true
+                                        else
+                                            bindEg.[0] <- b0
+                                            bindEg.[1] <- b1
+                                            bindEg.[2] <- b2
+                                            bindEg.[3] <- b3
+                        ni <- ni + 4
                     while ni < endI && not matched do
                         if egCore.Kind.[ni] = wantK &&
                            egCore.Sym.[ni] = wantS &&

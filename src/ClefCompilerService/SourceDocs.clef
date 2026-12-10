@@ -667,18 +667,111 @@ let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId:
             fdEmitStr resp rpos "\\n\\n*Visibility: Advanced*"
         elif (df &&& (int DocFlag.Unlisted)) <> 0 then
             fdEmitStr resp rpos "\\n\\n*Visibility: Unlisted*"
-    if declNameOff >= 0 && srcLen > 0 then
-        let entries = docEntrySoaCreate ()
-        let textBuf : int array = Array.zeroCreate 131072
-        let tpos : int array = Array.zeroCreate 1
-        let eCnt = docScanFileDocs src srcLen entries textBuf tpos
-        let hit = docFindEntryForDecl src declNameOff entries eCnt
-        if hit >= 0 && hit < entries.TextOff.Length then
-            let dOff = entries.TextOff.[hit].Pos
-            let dLen = entries.TextLen.[hit].Pos
-            if dLen > 0 then
-                fdEmitStr resp rpos "\\n\\n---\\n\\n"
-                dossierEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
+    if declNameOff >= 0 && declNameOff < srcLen && srcLen <= src.Length then
+        // O(doc length) local backward scan immediately above `declNameOff` (avoids scanning entire 2 MB DAG on every hover!)
+        let mutable ls = declNameOff
+        while ls > 0 && src.[ls - 1] <> 10 do ls <- ls - 1
+        // Walk backward over zero or more `[<...>]` attribute lines immediately preceding `ls`
+        let mutable curLineStart = ls
+        let mutable skipAttrs = true
+        let mutable attrGuard = 0
+        while skipAttrs && curLineStart > 0 && attrGuard < 16 do
+            let mutable prevEnd = curLineStart - 1
+            if prevEnd > 0 && src.[prevEnd - 1] = 13 then prevEnd <- prevEnd - 1
+            let mutable prevStart = prevEnd
+            while prevStart > 0 && src.[prevStart - 1] <> 10 do prevStart <- prevStart - 1
+            let p0 = docSkipHorizWs src prevStart prevEnd
+            if p0 + 1 < prevEnd && src.[p0] = 91 && src.[p0 + 1] = 60 then
+                curLineStart <- prevStart
+                attrGuard <- attrGuard + 1
+            else
+                skipAttrs <- false
+        // Check if the line immediately above `curLineStart` is a `///` doc line (contiguous block) or ends with `}///`
+        if curLineStart > 0 then
+            let mutable docEnd = curLineStart - 1
+            if docEnd > 0 && src.[docEnd - 1] = 13 then docEnd <- docEnd - 1
+            let mutable prevStart = docEnd
+            while prevStart > 0 && src.[prevStart - 1] <> 10 do prevStart <- prevStart - 1
+            let p0 = docSkipHorizWs src prevStart docEnd
+            let isTripleSlash =
+                p0 + 2 < docEnd && src.[p0] = 47 && src.[p0 + 1] = 47 && src.[p0 + 2] = 47 &&
+                (p0 + 3 >= docEnd || (src.[p0 + 3] <> 47 && src.[p0 + 3] <> 123))
+            if isTripleSlash then
+                // Walk backward to the first contiguous `///` line
+                let mutable docStart = prevStart
+                let mutable walkBack = true
+                let mutable lineGuard = 0
+                while walkBack && docStart > 0 && lineGuard < 64 do
+                    let mutable pe = docStart - 1
+                    if pe > 0 && src.[pe - 1] = 13 then pe <- pe - 1
+                    let mutable ps = pe
+                    while ps > 0 && src.[ps - 1] <> 10 do ps <- ps - 1
+                    let q0 = docSkipHorizWs src ps pe
+                    if q0 + 2 < pe && src.[q0] = 47 && src.[q0 + 1] = 47 && src.[q0 + 2] = 47 &&
+                       (q0 + 3 >= pe || (src.[q0 + 3] <> 47 && src.[q0 + 3] <> 123)) then
+                        docStart <- ps
+                        lineGuard <- lineGuard + 1
+                    else
+                        walkBack <- false
+                // Collect & dedent only `[docStart .. curLineStart)` into tiny 4 KB scratch buffers!
+                let tmpBuf : int array = Array.zeroCreate 4096
+                let tpos : int array = Array.zeroCreate 1
+                let mutable i = docStart
+                let mutable firstLine = true
+                while i < curLineStart && tpos.[0] < tmpBuf.Length - 2 do
+                    let q0 = docSkipHorizWs src i curLineStart
+                    if q0 + 2 < curLineStart && src.[q0] = 47 && src.[q0 + 1] = 47 && src.[q0 + 2] = 47 then
+                        if not firstLine then fdEmitByte tmpBuf tpos 10
+                        firstLine <- false
+                        let mutable q = q0 + 3
+                        while q < curLineStart && src.[q] <> 10 && src.[q] <> 13 do
+                            if tpos.[0] < tmpBuf.Length - 2 then fdEmitByte tmpBuf tpos src.[q]
+                            q <- q + 1
+                        if q < curLineStart && src.[q] = 13 then q <- q + 1
+                        if q < curLineStart && src.[q] = 10 then q <- q + 1
+                        i <- q
+                    else
+                        i <- curLineStart
+                let textBuf : int array = Array.zeroCreate 4096
+                let textPos : int array = Array.zeroCreate 1
+                let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
+                if dLen > 0 then
+                    fdEmitStr resp rpos "\\n\\n---\\n\\n"
+                    dossierEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
+            else
+                // Fallback for `///{ ... }///` block doc comments: check if line ends with `}///`
+                let mutable te = docEnd
+                while te > prevStart && (src.[te - 1] = 32 || src.[te - 1] = 9) do te <- te - 1
+                if te >= 4 && src.[te - 4] = 125 && src.[te - 3] = 47 && src.[te - 2] = 47 && src.[te - 1] = 47 then
+                    let winStart = if curLineStart > 8192 then curLineStart - 8192 else 0
+                    let mutable s = te - 4
+                    let mutable foundOpen = -1
+                    while s >= winStart && foundOpen < 0 do
+                        if s + 3 < te && src.[s] = 47 && src.[s + 1] = 47 && src.[s + 2] = 47 && src.[s + 3] = 123 then
+                            foundOpen <- s + 4
+                        s <- s - 1
+                    if foundOpen >= 0 then
+                        let mutable bs = foundOpen
+                        let mutable be = te - 4
+                        if bs < be && src.[bs] = 13 then bs <- bs + 1
+                        if bs < be && src.[bs] = 10 then bs <- bs + 1
+                        let mutable beT = be
+                        while beT > bs && (src.[beT - 1] = 32 || src.[beT - 1] = 9) do beT <- beT - 1
+                        if beT > bs && src.[beT - 1] = 10 then
+                            be <- beT - 1
+                            if be > bs && src.[be - 1] = 13 then be <- be - 1
+                        let tmpBuf : int array = Array.zeroCreate 4096
+                        let tpos : int array = Array.zeroCreate 1
+                        let mutable k = bs
+                        while k < be && tpos.[0] < tmpBuf.Length - 2 do
+                            if src.[k] <> 13 then fdEmitByte tmpBuf tpos src.[k]
+                            k <- k + 1
+                        let textBuf : int array = Array.zeroCreate 4096
+                        let textPos : int array = Array.zeroCreate 1
+                        let (dOff, dLen) = docDedentEmit tmpBuf tpos.[0] textBuf textPos
+                        if dLen > 0 then
+                            fdEmitStr resp rpos "\\n\\n---\\n\\n"
+                            dossierEmitJsonEscSlice resp rpos textBuf dOff (if dLen > 1200 then 1200 else dLen)
 
 /// Emit `clef.doc.v1` JSON document (`source-documentation.md §8`) and write lint count into `lintOut.[0]`.
 let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (showPending: bool) (lintOut: int array) (outBuf: int array) : int =

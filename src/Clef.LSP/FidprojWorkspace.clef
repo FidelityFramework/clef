@@ -804,7 +804,8 @@ let lspResetDagCache (diskSpans: SegSpanSoA) (dagCacheMeta: int array) : unit =
 /// Fast byte-size estimator for a DAG file list (uses `openSlab` for open buffers and `lseek` for disk files).
 let lspMeasureDagBytes
     (dagFiles: string array) (fileCnt: int)
-    (openKeys: string array) (openTbl: LspOpenSoA) (openMeta: int array) : int =
+    (openKeys: string array) (openTbl: LspOpenSoA) (openMeta: int array)
+    (diskSpans: SegSpanSoA) : int =
     require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)
     let mutable total = 0
     let mutable k = 0
@@ -813,6 +814,8 @@ let lspMeasureDagBytes
         let oIdx = lspOpenFind fk openKeys openTbl openMeta
         if oIdx >= 0 && oIdx < LSP_OPEN_CAP then
             total <- total + openTbl.Len.[oIdx].Pos + 1
+        elif k < diskSpans.Len.Length && diskSpans.Len.[k].Pos > 0 then
+            total <- total + (diskSpans.Len.[k].Pos - 1) + 1
         else
             let fd = c_open dagFiles.[k] (int PosixOpenFlag.RdOnly) 0
             if fd >= 0 then

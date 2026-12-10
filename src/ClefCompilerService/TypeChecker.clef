@@ -13806,22 +13806,24 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
         m1 <- m1 + 1
     // Pass 1a-ce: register lexical `open` scopes (clamped to module/file boundaries) and apply `[<CeExtends>]` & `[<CeExtension>]`
     ceRegisterOpenDecls dStart dCnt st.[(stSlotIdx StateSlot.SrcLen)] src tok ast ex sym st
-    let mutable mExt = 0
-    while mExt < modCnt do
-        let moE = mExt
-        let mutable modEndOff = st.[(stSlotIdx StateSlot.SrcLen)]
+    if modCnt > 0 then
+        let modEnds : int array = Array.create modCnt st.[(stSlotIdx StateSlot.SrcLen)]
         let mutable mdi = 0
         while mdi < dCnt do
             let mdn = ex.[dStart + mdi]
-            if (int ast.Kind.[mdn]) = (int NodeKind.DeclMod) && ast.F5.[mdn] = mExt then
-                if mdi + 1 < dCnt then
+            if (int ast.Kind.[mdn]) = (int NodeKind.DeclMod) then
+                let mId = ast.F5.[mdn]
+                if mId >= 0 && mId < modCnt && mdi + 1 < dCnt then
                     let nxtD = ex.[dStart + mdi + 1]
                     let nxtTok = ast.F1.[nxtD].Idx
                     if nxtTok >= 0 then
-                        modEndOff <- tokStart tok nxtTok
+                        modEnds.[mId] <- tokStart tok nxtTok
             mdi <- mdi + 1
-        ceRegisterOpenDecls _sMod.C4.[moE] _sMod.C5.[moE] modEndOff src tok ast ex sym st
-        mExt <- mExt + 1
+        let mutable mExt = 0
+        while mExt < modCnt do
+            let moE = mExt
+            ceRegisterOpenDecls _sMod.C4.[moE] _sMod.C5.[moE] modEnds.[mExt] src tok ast ex sym st
+            mExt <- mExt + 1
     ceApplyInheritanceAndExtensions src tok ex sym st
     // Pass 1a-doc: register discovery/lifecycle/safety attributes (`[<Unlisted>]`, `[<Advanced>]`, `[<DocGroup>]`, `[<Experimental>]`, `[<Obsolete>]`, `[<MustUse>]`)
     tcRegisterDocAttrDecls dStart dCnt ast ex sym st
@@ -15144,22 +15146,24 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
     let _sFnSig = sym.Core.FnSig
     let _sMonoType = sym.Ext.MonoType
     let _sEnum = sym.Ext.Enum
-    match toPrimType (ty) with
-    | PrimType.Unknown -> bufEmitStr buf pos "_"
-    | PrimType.Int -> bufEmitStr buf pos "int"
-    | PrimType.Bool -> bufEmitStr buf pos "bool"
-    | PrimType.Unit -> bufEmitStr buf pos "unit"
-    | PrimType.Char -> bufEmitStr buf pos "char"
-    | PrimType.Str -> bufEmitStr buf pos "string"
-    | PrimType.Float -> bufEmitStr buf pos "float"
-    | PrimType.IntArr -> bufEmitStr buf pos "int array"
-    | PrimType.StrArr -> bufEmitStr buf pos "string array"
-    | PrimType.OctetArr -> bufEmitStr buf pos "byte array"
-    | PrimType.OctetView -> bufEmitStr buf pos "View<byte>"
-    | PrimType.OctetRoView -> bufEmitStr buf pos "ReadOnlyView<byte>"
-    | PrimType.Arena -> bufEmitStr buf pos "Arena"
-    | PrimType.JsValue -> bufEmitStr buf pos "JsValue"
-    | _ ->
+    if ty = (int PrimType.Unknown) then bufEmitStr buf pos "_"
+    elif (ty >= 1 && ty <= 12) || ty = (int PrimType.Float) then
+        match toPrimType (ty) with
+        | PrimType.Int -> bufEmitStr buf pos "int"
+        | PrimType.Bool -> bufEmitStr buf pos "bool"
+        | PrimType.Unit -> bufEmitStr buf pos "unit"
+        | PrimType.Char -> bufEmitStr buf pos "char"
+        | PrimType.Str -> bufEmitStr buf pos "string"
+        | PrimType.Float -> bufEmitStr buf pos "float"
+        | PrimType.IntArr -> bufEmitStr buf pos "int array"
+        | PrimType.StrArr -> bufEmitStr buf pos "string array"
+        | PrimType.OctetArr -> bufEmitStr buf pos "byte array"
+        | PrimType.OctetView -> bufEmitStr buf pos "View<byte>"
+        | PrimType.OctetRoView -> bufEmitStr buf pos "ReadOnlyView<byte>"
+        | PrimType.Arena -> bufEmitStr buf pos "Arena"
+        | PrimType.JsValue -> bufEmitStr buf pos "JsValue"
+        | _ -> bufEmitStr buf pos "_"
+    else
         if ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax) then
             bufEmitStr buf pos "JsRef<"
             formatTypeToBuf sym.Raw.[(symSlot SymRegion.JsRefBase) + (ty - (int TypeRange.JsRefBase))] src sym buf pos
