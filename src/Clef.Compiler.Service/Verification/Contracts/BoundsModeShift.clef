@@ -641,6 +641,131 @@ let rec ccCollectIfLeafVars (curN: int) (src: int array) (tok: TokenSoA) (ast: A
                     outH.[c0] <- h
                     outCnt.[0] <- c0 + 1
 
+/// Compute sound branch-joined relational lower bound `u <= exprN + d` across all reachable branches of `exprN` (`outPair.[0]=1, outPair.[1]=d`).
+let rec ccExprRelLowerDeltaInBranches (exprN: int) (u: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outPair: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 8 && outPair.Length >= 2 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    decreases (8 - depth)
+    let fv = fEnv.Var
+    outPair.[0] <- 0
+    outPair.[1] <- 0
+    if exprN >= 0 && u <> 0 && depth < 8 then
+        if (int ast.Kind.[exprN]) = (int NodeKind.If) && ast.F3.[exprN].Idx >= 0 then
+            let cN = ast.F1.[exprN].Idx
+            let tN = ast.F2.[exprN].Idx
+            let eN = ast.F3.[exprN].Idx
+            let spB = ccPoolPush ccPool fEnv relEnv fMeta
+            if spB >= 0 then
+                let emptyP = ccPool.Raw
+                let tP : int array = Array.zeroCreate 2
+                let eP : int array = Array.zeroCreate 2
+                ccAssumePred cN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 0
+                let tDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+                if not tDead then
+                    ccExprRelLowerDeltaInBranches tN u src tok ast ex sym st fEnv relEnv fMeta ccPool tP (depth + 1)
+                ccPoolRestore ccPool spB fEnv relEnv fMeta
+                ccAssumePred cN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 0
+                let eDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta
+                if not eDead then
+                    ccExprRelLowerDeltaInBranches eN u src tok ast ex sym st fEnv relEnv fMeta ccPool eP (depth + 1)
+                ccPoolPop ccPool spB fEnv relEnv fMeta
+                if tDead && not eDead then
+                    outPair.[0] <- eP.[0]
+                    outPair.[1] <- eP.[1]
+                elif eDead && not tDead then
+                    outPair.[0] <- tP.[0]
+                    outPair.[1] <- tP.[1]
+                elif not tDead && not eDead && tP.[0] <> 0 && eP.[0] <> 0 then
+                    outPair.[0] <- 1
+                    outPair.[1] <- if tP.[1] > eP.[1] then tP.[1] else eP.[1]
+        else
+            let emptyP = fMeta
+            let eB : int array = Array.zeroCreate 8
+            ccEvalArith exprN src tok ast fEnv fMeta emptyP emptyP 0 eB 0
+            if eB.[abSlot ArithBoundSlot.BaseH] <> 0 then
+                if eB.[abSlot ArithBoundSlot.BaseH] = u && pkAbs eB.[abSlot ArithBoundSlot.BaseOff] <= PK_SAFE_SUM then
+                    outPair.[0] <- 1
+                    outPair.[1] <- 0 - eB.[abSlot ArithBoundSlot.BaseOff]
+                else
+                    let relP : int array = Array.zeroCreate 2
+                    ccMinRelDelta relEnv fMeta u eB.[abSlot ArithBoundSlot.BaseH] relP
+                    if relP.[0] <> 0 && pkAbs relP.[1] <= PK_SAFE_SUM && pkAbs eB.[abSlot ArithBoundSlot.BaseOff] <= PK_SAFE_SUM then
+                        outPair.[0] <- 1
+                        outPair.[1] <- relP.[1] - eB.[abSlot ArithBoundSlot.BaseOff]
+            let uIdx = feFind fEnv fMeta u
+            if uIdx >= 0 then
+                if eB.[abSlot ArithBoundSlot.HasLo] <> 0 && (feHasHi fv (uIdx)) <> 0 && pkAbs eB.[abSlot ArithBoundSlot.Lo] <= PK_SAFE_SUM && pkAbs fv.Hi.[uIdx] <= PK_SAFE_SUM then
+                    let dSc = fv.Hi.[uIdx] - eB.[abSlot ArithBoundSlot.Lo]
+                    if outPair.[0] = 0 || dSc < outPair.[1] then
+                        outPair.[0] <- 1
+                        outPair.[1] <- dSc
+
+/// Collect sound branch-joined relational lower bounds `u <= rhsN + d` for `vh` against `relEnv` partners (symmetric to `ccCollectIfRhsRelBounds`).
+let ccCollectIfRhsRelLowerBounds (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outU: int array) (outD: int array) : int =
+    require (outU.Length >= 8 && outD.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    ensure fun r -> 0 <= r && r <= 8
+    let rEdge = relEnv.Edge
+    if rhsN < 0 || (int ast.Kind.[rhsN]) <> (int NodeKind.If) || ast.F3.[rhsN].Idx < 0 then 0
+    else
+        let seeds : int array = Array.zeroCreate 8
+        let sCntA : int array = Array.zeroCreate 1
+        if vh <> 0 then
+            seeds.[0] <- vh
+            sCntA.[0] <- 1
+        ccCollectIfLeafVars rhsN src tok ast fEnv fMeta seeds sCntA 0
+        let sLim = if sCntA.[0] < 0 then 0 elif sCntA.[0] > 8 then 8 else sCntA.[0]
+        let cands : int array = Array.zeroCreate 8
+        let mutable cCnt = 0
+        let mutable si = 0
+        while si < sLim && cCnt < 8 do
+            invariant (0 <= si && si <= sLim && 0 <= cCnt && cCnt <= 8)
+            decreases (sLim - si)
+            let sh = seeds.[si]
+            if sh <> 0 && sh <> vh then
+                let mutable dup0 = false
+                let mutable k0 = 0
+                while k0 < cCnt && not dup0 do
+                    invariant (0 <= k0 && k0 <= cCnt)
+                    decreases (cCnt - k0)
+                    if cands.[k0] = sh then dup0 <- true
+                    k0 <- k0 + 1
+                if not dup0 && cCnt < 8 then
+                    cands.[cCnt] <- sh
+                    cCnt <- cCnt + 1
+            let rCntRaw = fMeta.[fmSlot FMetaSlot.RelCnt]
+            let rLim = if rCntRaw < 0 then 0 elif rCntRaw > REL_MAX then REL_MAX else rCntRaw
+            let mutable ri = 0
+            while ri < rLim && cCnt < 8 do
+                invariant (0 <= ri && ri <= rLim && 0 <= cCnt && cCnt <= 8)
+                decreases (rLim - ri)
+                if rEdge.Tag.[ri] <> 0 && rEdge.Rhs.[ri] = sh then
+                    let u = rEdge.Lhs.[ri]
+                    if u <> 0 && u <> vh then
+                        let mutable dup = false
+                        let mutable k = 0
+                        while k < cCnt && not dup do
+                            invariant (0 <= k && k <= cCnt)
+                            decreases (cCnt - k)
+                            if cands.[k] = u then dup <- true
+                            k <- k + 1
+                        if not dup && cCnt < 8 then
+                            cands.[cCnt] <- u
+                            cCnt <- cCnt + 1
+                ri <- ri + 1
+            si <- si + 1
+        let mutable resCnt = 0
+        let pair : int array = Array.zeroCreate 2
+        let mutable ci = 0
+        while ci < cCnt && resCnt < 8 do
+            invariant (0 <= ci && ci <= cCnt && 0 <= resCnt && resCnt <= 8)
+            decreases (cCnt - ci)
+            ccExprRelLowerDeltaInBranches rhsN cands.[ci] src tok ast ex sym st fEnv relEnv fMeta ccPool pair 0
+            if pair.[0] <> 0 then
+                outU.[resCnt] <- cands.[ci]
+                outD.[resCnt] <- pair.[1]
+                resCnt <- resCnt + 1
+            ci <- ci + 1
+        resCnt
+
 /// Collect sound branch-joined relational upper bounds `rhsN <= u + d` for `vh` against `relEnv` partners BEFORE `feDropVar` (PK-03).
 let ccCollectIfRhsRelBounds (vh: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outU: int array) (outD: int array) : int =
     require (outU.Length >= 8 && outD.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)

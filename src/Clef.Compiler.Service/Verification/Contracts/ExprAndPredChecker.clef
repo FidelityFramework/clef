@@ -489,6 +489,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             feAddRelLeTag relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] vh (-rB.[abSlot ArithBoundSlot.BaseOff]) RelEdgeKind.Le
                     else
                         if rB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh rB.[abSlot ArithBoundSlot.Lo]
+                        elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && (ast.F1.[rhsN].Idx = (int TokenKind.Plus) || ast.F1.[rhsN].Idx = (int TokenKind.Minus)) then
+                            if ccCheckGe0Helper rhsN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 then
+                                feAddLo fEnv fMeta vh 1
+                            elif ccCheckGe0Helper rhsN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 then
+                                feAddLo fEnv fMeta vh 0
                         if rB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta vh rB.[abSlot ArithBoundSlot.Hi]
                         if rB.[abSlot ArithBoundSlot.Neq0] <> 0 then feAddNeq0 fEnv fMeta vh
                         if rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseH] <> vh then
@@ -508,6 +513,15 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 decreases (letIfCnt - liu)
                                 feAddRelLe relEnv fMeta vh letIfU.[liu] letIfD.[liu]
                                 liu <- liu + 1
+                            let letIfLoU : int array = Array.zeroCreate 8
+                            let letIfLoD : int array = Array.zeroCreate 8
+                            let letIfLoCnt = ccCollectIfRhsRelLowerBounds vh rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool letIfLoU letIfLoD
+                            let mutable lil = 0
+                            while lil < letIfLoCnt do
+                                invariant (0 <= lil && lil <= letIfLoCnt)
+                                decreases (letIfLoCnt - lil)
+                                feAddRelLe relEnv fMeta letIfLoU.[lil] vh letIfLoD.[lil]
+                                lil <- lil + 1
                         // Sound Euclidean division law: for `vh = num / k` or `num >>> s` (2 <= k <= 64, num >= 0):
                         // `0 <= vh`, `k * vh <= num`, and when `num >= 1`, `vh <= num - 1` (proves binary search termination!).
                         if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && (ast.F1.[rhsN].Idx = (int TokenKind.Slash) || ast.F1.[rhsN].Idx = (int TokenKind.Shr)) then
@@ -1152,6 +1166,12 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if needAsgIf && asgIfU.Length >= 8 && asgIfD.Length >= 8 then
                     ccCollectIfRhsRelBounds vh rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool asgIfU asgIfD
                 else 0
+            let asgIfLoU : int array = if needAsgIf then Array.zeroCreate 8 else emptyP
+            let asgIfLoD : int array = if needAsgIf then Array.zeroCreate 8 else emptyP
+            let asgIfLoCnt =
+                if needAsgIf && asgIfLoU.Length >= 8 && asgIfLoD.Length >= 8 then
+                    ccCollectIfRhsRelLowerBounds vh rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool asgIfLoU asgIfLoD
+                else 0
             // Before dropping `vh`, soundly preserve loop-pre quantifier bounds & indexed facts under `preH`!
             if not isFltAsg && hasPre && (rB.[abSlot ArithBoundSlot.BaseH] = vh || rB.[abSlot ArithBoundSlot.BaseH] = preH) then
                 feRewriteQAndIdxVar fEnv relEnv fMeta vh preH
@@ -1187,6 +1207,13 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             decreases (asgIfCnt - aiu)
                             feAddRelLe relEnv fMeta vh asgIfU.[aiu] asgIfD.[aiu]
                             aiu <- aiu + 1
+                    if asgIfLoCnt > 0 then
+                        let mutable ail = 0
+                        while ail < asgIfLoCnt do
+                            invariant (0 <= ail && ail <= asgIfLoCnt)
+                            decreases (asgIfLoCnt - ail)
+                            feAddRelLe relEnv fMeta asgIfLoU.[ail] vh asgIfLoD.[ail]
+                            ail <- ail + 1
                     if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Var) then
                         let rhsVarH = ccHashSlice src (tokStart tok ast.F1.[rhsN].Idx) (tokLen tok ast.F1.[rhsN].Idx)
                         if rhsVarH <> 0 && rhsVarH <> vh && rhsVarH <> rB.[abSlot ArithBoundSlot.BaseH] then
@@ -2016,9 +2043,14 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if tyDirectInvBlk sym idxResTy >= 0 then
                     ccAssumeTypeInvForNode nid idxResTy src tok ast ex sym st fEnv relEnv fMeta ccPool
         | NodeKind.Call ->
+            let calleeN = ast.F1.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let ck = ast.F4.[o].Idx
+            if calleeN >= 0 then
+                let calleeK = (int ast.Kind.[calleeN])
+                if calleeK <> (int NodeKind.Var) && calleeK <> (int NodeKind.Field) then
+                    ccCheckExpr calleeN ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
             let skipArgIdx =
                 if ck = (int CallKind.ArrInit) then 1
                 elif ck = (int CallKind.ArrFilter) || ck = (int CallKind.ArrMap) || ck = (int CallKind.ArrExists) || ck = (int CallKind.ListFilter) || ck = (int CallKind.ListMap) || ck = (int CallKind.ListExists) then 0

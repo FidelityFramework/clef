@@ -170,6 +170,8 @@ let rec accExprMask (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 accProjectPerm outer (int AccessPerm.ReadWrite)
             elif ck = (int CallKind.ArrSlice) || ck = (int CallKind.ArrTake) || ck = (int CallKind.ArrSkip) || ck = (int CallKind.ArrCopy) || ck = (int CallKind.ViewToArray) || ck = (int CallKind.ArrZero) || ck = (int CallKind.ArrCreate) then
                 (int AccessPerm.ReadWrite)
+            elif (ck = (int CallKind.User) || ck = (int CallKind.FnLambda)) && ast.F5.[o] >= 0 && ast.F5.[o] < fnRetAcc.Length then
+                fnRetAcc.[ast.F5.[o]] &&& 3
             else (int AccessPerm.ReadWrite)
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Amp) then
             accExprMask ast.F2.[o].Idx src tok ast ex sym fnRetAcc accEnv accCnt (depth + 1)
@@ -185,6 +187,57 @@ let rec accExprMask (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             else (int AccessPerm.ReadWrite)
         else (int AccessPerm.ReadWrite)
 
+let rec accBodyRetMask (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnRetAcc: int array) (accEnv: AccEnvSoA) (accCnt: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 16 && accCnt.Length >= 1 && accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length)
+    decreases (16 - depth)
+    ensure fun r -> 0 <= r && r <= 3
+    if nid < 0 || depth >= 16 then (int AccessPerm.ReadWrite)
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Block) then
+            let bs = ast.F1.[o].Idx
+            let bc = ast.F2.[o].Idx
+            if bc <= 0 then (int AccessPerm.ReadWrite)
+            else
+                let saved = accCnt.[0]
+                let mutable i = 0
+                while i < bc - 1 do
+                    let sn = ex.[bs + i]
+                    if sn >= 0 && (int ast.Kind.[sn]) = (int NodeKind.Let) then
+                        let vt = ast.F1.[sn].Idx
+                        let rhsN = ast.F4.[sn].Idx
+                        if vt <> -1 && accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then
+                            let rm = accBodyRetMask rhsN src tok ast ex sym fnRetAcc accEnv accCnt (depth + 1)
+                            accPush accEnv accCnt (tokHashSynth src tok vt) rm
+                    i <- i + 1
+                let res =
+                    if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then
+                        accBodyRetMask ex.[bs + bc - 1] src tok ast ex sym fnRetAcc accEnv accCnt (depth + 1)
+                    else (int AccessPerm.ReadWrite)
+                accCnt.[0] <- saved
+                res &&& 3
+        elif k = (int NodeKind.If) then
+            let mT = accBodyRetMask ast.F2.[o].Idx src tok ast ex sym fnRetAcc accEnv accCnt (depth + 1)
+            if ast.F3.[o].Idx >= 0 && accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then
+                let mE = accBodyRetMask ast.F3.[o].Idx src tok ast ex sym fnRetAcc accEnv accCnt (depth + 1)
+                (mT &&& mE) &&& 3
+            else mT
+        elif k = (int NodeKind.Match) then
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            let mutable mAll = (int AccessPerm.ReadWrite)
+            let mutable ai = 0
+            while ai < aC do
+                invariant (0 <= mAll && mAll <= 3)
+                let armN = ex.[aS + ai]
+                if armN >= 0 && accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then
+                    let armM = accBodyRetMask ast.F3.[armN].Idx src tok ast ex sym fnRetAcc accEnv accCnt (depth + 1)
+                    mAll <- (mAll &&& armM) &&& 3
+                ai <- ai + 1
+            mAll
+        else
+            accExprMask nid src tok ast ex sym fnRetAcc accEnv accCnt.[0] depth
 let rec accBindPat (pid: int) (scrutMask: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (accEnv: AccEnvSoA) (accCnt: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
@@ -423,6 +476,190 @@ let rec accScanParamWrites (nid: int) (callerFi: int) (src: int array) (tok: Tok
             accScanParamWrites ast.F2.[o].Idx callerFi src tok ast ex fnParamWriteMask aliasEnv aliasCnt outMask edgeCaller edgeCallee edgeMeta (depth + 1)
         | _ -> ()
 
+let rec accExprRecFldSlot (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fldAlias: AccEnvSoA) (aliasCnt: int) (depth: int) : int =
+    require (0 <= depth && depth <= 16 && aliasCnt >= 0 && aliasCnt <= fldAlias.Hash.Length)
+    decreases (16 - depth)
+    if nid < 0 || depth >= 16 then -1
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Field ->
+            if toFieldKind ast.F4.[o].Idx = FieldKind.RecordField then
+                let baseN = ast.F1.[o].Idx
+                let fTok = ast.F2.[o].Idx
+                if baseN >= 0 && fTok >= 0 then
+                    let bTy = ast.Ty.[baseN].Idx
+                    if bTy >= (int TypeRange.RecBase) && bTy < (int TypeRange.DuBase) then
+                        let recId = bTy - (int TypeRange.RecBase)
+                        let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                        if fIdx >= 0 && recId >= 0 && recId < sym.Core.Rec.FldStart.Length then
+                            sym.Core.Rec.FldStart.[recId] + fIdx
+                        else -1
+                    else -1
+                else -1
+            else -1
+        | NodeKind.Var ->
+            let nt = ast.F1.[o].Idx
+            if nt <> -1 && aliasCnt > 0 then
+                let idx = accFind fldAlias aliasCnt (tokHashSynth src tok nt)
+                if idx >= 0 then fldAlias.Val.[idx] else -1
+            else -1
+        | NodeKind.Slice ->
+            accExprRecFldSlot ast.F1.[o].Idx src tok ast ex sym fldAlias aliasCnt (depth + 1)
+        | NodeKind.Unary ->
+            if ast.F1.[o].Idx = (int TokenKind.Amp) then accExprRecFldSlot ast.F2.[o].Idx src tok ast ex sym fldAlias aliasCnt (depth + 1) else -1
+        | NodeKind.Call ->
+            let ck = ast.F4.[o].Idx
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            if ck = (int CallKind.ViewOfArray) && aC >= 1 then accExprRecFldSlot ex.[aS] src tok ast ex sym fldAlias aliasCnt (depth + 1)
+            elif ck = (int CallKind.ViewSlice) && aC >= 3 then accExprRecFldSlot ex.[aS + 2] src tok ast ex sym fldAlias aliasCnt (depth + 1)
+            else -1
+        | _ -> -1
+
+let rec accScanRecFldWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnParamWriteMask: int array) (fldAlias: AccEnvSoA) (aliasCnt: int array) (recFldWritten: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 48 && aliasCnt.Length >= 1)
+    decreases (48 - depth)
+    if nid < 0 || depth >= 48 || aliasCnt.[0] < 0 || aliasCnt.[0] > fldAlias.Hash.Length then ()
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Block ->
+            let saved = aliasCnt.[0]
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < c do
+                accScanRecFldWrites ex.[s + i] src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+                i <- i + 1
+            aliasCnt.[0] <- saved
+        | NodeKind.Let ->
+            let rhsN = ast.F4.[o].Idx
+            accScanRecFldWrites rhsN src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            let vTok = ast.F1.[o].Idx
+            if vTok <> -1 && aliasCnt.[0] >= 0 && aliasCnt.[0] <= fldAlias.Hash.Length then
+                let slot = accExprRecFldSlot rhsN src tok ast ex sym fldAlias aliasCnt.[0] 0
+                if slot >= 0 then
+                    accPush fldAlias aliasCnt (tokHashSynth src tok vTok) slot
+        | NodeKind.LetTup ->
+            accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.AssignIdx ->
+            let arrN = ast.F1.[o].Idx
+            let slot = accExprRecFldSlot arrN src tok ast ex sym fldAlias aliasCnt.[0] 0
+            if slot >= 0 && slot < recFldWritten.Length then
+                recFldWritten.[slot] <- 1
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.AssignField ->
+            accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.AssignVar ->
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.If ->
+            accScanRecFldWrites ast.F1.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            let saved = aliasCnt.[0]
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            aliasCnt.[0] <- saved
+            if ast.F3.[o].Idx >= 0 then
+                accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+                aliasCnt.[0] <- saved
+        | NodeKind.Match ->
+            accScanRecFldWrites ast.F1.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            let mutable ai = 0
+            while ai < aC do
+                let armN = ex.[aS + ai]
+                let saved = aliasCnt.[0]
+                if armN >= 0 then
+                    if ast.F2.[armN].Idx >= 0 then
+                        accScanRecFldWrites ast.F2.[armN].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+                    accScanRecFldWrites ast.F3.[armN].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+                aliasCnt.[0] <- saved
+                ai <- ai + 1
+        | NodeKind.While ->
+            accScanRecFldWrites ast.F1.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            let saved = aliasCnt.[0]
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            aliasCnt.[0] <- saved
+        | NodeKind.For ->
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            let saved = aliasCnt.[0]
+            accScanRecFldWrites ast.F5.[o] src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            aliasCnt.[0] <- saved
+        | NodeKind.Lambda ->
+            let saved = aliasCnt.[0]
+            accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            aliasCnt.[0] <- saved
+        | NodeKind.Call ->
+            let ck = ast.F4.[o].Idx
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            if ck = (int CallKind.ArrBlit) && aC >= 5 then
+                let slot = accExprRecFldSlot ex.[aS + 2] src tok ast ex sym fldAlias aliasCnt.[0] 0
+                if slot >= 0 && slot < recFldWritten.Length then recFldWritten.[slot] <- 1
+            elif ck = (int CallKind.User) || ck = (int CallKind.FnLambda) then
+                let cfi = ast.F5.[o]
+                if cfi >= 0 && cfi < fnParamWriteMask.Length then
+                    let cwm = fnParamWriteMask.[cfi]
+                    if cwm <> 0 then
+                        let acR = aliasCnt.[0]
+                        if acR >= 0 && acR <= fldAlias.Hash.Length then
+                            let mutable ai = 0
+                            while ai < aC && ai < 60 do
+                                if (cwm &&& (1 <<< ai)) <> 0 then
+                                    let slot = accExprRecFldSlot ex.[aS + ai] src tok ast ex sym fldAlias acR 0
+                                    if slot >= 0 && slot < recFldWritten.Length then recFldWritten.[slot] <- 1
+                                ai <- ai + 1
+            let mutable ai = 0
+            while ai < aC do
+                accScanRecFldWrites ex.[aS + ai] src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+                ai <- ai + 1
+        | NodeKind.Record ->
+            if ast.F1.[o].Idx >= 0 then
+                accScanRecFldWrites ast.F1.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            let fS = ast.F2.[o].Idx
+            let fC = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < fC do
+                accScanRecFldWrites ex.[fS + i * 2 + 1] src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+                i <- i + 1
+        | NodeKind.Binop ->
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.Check ->
+            let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+            accScanRecFldWrites effPred src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            accScanRecFldWrites ast.F4.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.Unary ->
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.Slice ->
+            accScanRecFldWrites ast.F1.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            accScanRecFldWrites ast.F3.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.ArrComp ->
+            accScanRecFldWrites ast.F5.[o] src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            let s = ast.F1.[o].Idx
+            let c = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
+            let mutable i = 0
+            while i < c do
+                accScanRecFldWrites ex.[s + i] src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+                i <- i + 1
+        | NodeKind.ArrLit | NodeKind.Tuple ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < c do
+                accScanRecFldWrites ex.[s + i] src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+                i <- i + 1
+        | NodeKind.CeYield | NodeKind.ArrLength | NodeKind.Field ->
+            accScanRecFldWrites ast.F1.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | NodeKind.Index ->
+            accScanRecFldWrites ast.F1.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+            accScanRecFldWrites ast.F2.[o].Idx src tok ast ex sym fnParamWriteMask fldAlias aliasCnt recFldWritten (depth + 1)
+        | _ -> ()
+
 let isQNamePair (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (mLit: string) (fLit: string) : bool =
     if nid < 0 then false
     else
@@ -472,7 +709,7 @@ prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: 
     prove let wo = int AccessPerm.WriteOnly
     ensure (((accProjectPerm ro p &&& wo) = 0) && n <> d)
 
-let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (fnParamWriteMask: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
+let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (fnParamWriteMask: int array) (recFldWritten: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
     if nid < 0 || depth > 48 || accCnt.[0] < 0 || accCnt.[0] > accEnv.Hash.Length then ()
     else
@@ -484,14 +721,14 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let bCnt = ast.F2.[o].Idx
             let mutable i = 0
             while i < bCnt do
-                checkAccessAndLinearExpr ex.[bStart + i] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                checkAccessAndLinearExpr ex.[bStart + i] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 i <- i + 1
             accCnt.[0] <- savedAcc
         | NodeKind.Let ->
             let vTok = ast.F1.[o].Idx
             let isMut = ast.F2.[o].Idx
             let rhsN = ast.F4.[o].Idx
-            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             if vTok <> -1 then
                 let vh = tokHashSynth src tok vTok
                 let rhsMask = if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask rhsN src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0 else (int AccessPerm.ReadWrite)
@@ -507,7 +744,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                             linAdd linTbl linCnt vh 2 512
         | NodeKind.LetTup ->
             let rhsN = ast.F3.[o].Idx
-            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
                 let cN = ast.F1.[rhsN].Idx
                 let vStart = ast.F1.[o].Idx
@@ -533,7 +770,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let recN = ast.F1.[o].Idx
             let fTok = ast.F2.[o].Idx
             let rhsN = ast.F3.[o].Idx
-            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let recMask =
                 if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask recN src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0
                 else (int AccessPerm.ReadWrite)
@@ -544,8 +781,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let arrN = ast.F1.[o].Idx
             let idxN = ast.F2.[o].Idx
             let valN = ast.F3.[o].Idx
-            checkAccessAndLinearExpr idxN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
-            checkAccessAndLinearExpr valN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr idxN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr valN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let arrMask =
                 if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask arrN src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0
                 else (int AccessPerm.ReadWrite)
@@ -556,7 +793,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
         | NodeKind.AssignVar ->
             let vTok = ast.F1.[o].Idx
             let rhsN = ast.F2.[o].Idx
-            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             if vTok <> -1 && accCnt.[0] > 0 && accCnt.[0] <= accEnv.Hash.Length then
                 let vh = tokHashSynth src tok vTok
                 let idx = accFind accEnv accCnt.[0] vh
@@ -568,16 +805,16 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     elif not (accCanConvert (curRaw &&& 3) (int AccessPerm.WriteOnly)) then
                         reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate ReadOnly binding" (if vTok >= 0 then tokStart tok vTok else 0) (if vTok >= 0 then tokLen tok vTok else 1) (int DiagKind.AccessImmut) sym st
         | NodeKind.If ->
-            checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let savedAcc = accCnt.[0]
-            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             accCnt.[0] <- savedAcc
             if ast.F3.[o].Idx >= 0 then
-                checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 accCnt.[0] <- savedAcc
         | NodeKind.Match ->
             let scrutN = ast.F1.[o].Idx
-            checkAccessAndLinearExpr scrutN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr scrutN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let scrutMask = if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask scrutN src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0 else (int AccessPerm.ReadWrite)
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
@@ -588,31 +825,31 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                 if armN >= 0 then
                     accBindPat ast.F1.[armN].Idx scrutMask src tok ast ex accEnv accCnt 0
                     if ast.F2.[armN].Idx >= 0 then
-                        checkAccessAndLinearExpr ast.F2.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
-                    checkAccessAndLinearExpr ast.F3.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                        checkAccessAndLinearExpr ast.F2.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    checkAccessAndLinearExpr ast.F3.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 accCnt.[0] <- savedAcc
                 ai <- ai + 1
         | NodeKind.Check ->
             let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
-            checkAccessAndLinearExpr effPred inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr effPred inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             if ast.F3.[o].Idx >= 0 then
                 let savedAccT = accCnt.[0]
-                checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 accCnt.[0] <- savedAccT
             if ast.F4.[o].Idx >= 0 then
                 let savedAccE = accCnt.[0]
-                checkAccessAndLinearExpr ast.F4.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                checkAccessAndLinearExpr ast.F4.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 accCnt.[0] <- savedAccE
         | NodeKind.While ->
-            checkAccessAndLinearExpr ast.F1.[o].Idx true src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F1.[o].Idx true src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let savedAcc = accCnt.[0]
-            checkAccessAndLinearExpr ast.F2.[o].Idx true src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F2.[o].Idx true src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             accCnt.[0] <- savedAcc
         | NodeKind.For ->
-            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
-            checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let savedAcc = accCnt.[0]
-            checkAccessAndLinearExpr ast.F5.[o] true src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F5.[o] true src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             accCnt.[0] <- savedAcc
         | NodeKind.Lambda ->
             let savedAcc = accCnt.[0]
@@ -626,47 +863,58 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
                     accPush accEnv accCnt ph (accParamMask ast.F3.[pn].Idx)
                 pi <- pi + 1
-            checkAccessAndLinearExpr ast.F3.[o].Idx false src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F3.[o].Idx false src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             accCnt.[0] <- savedAcc
         | NodeKind.Binop ->
-            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
-            checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.Unary ->
-            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.Field | NodeKind.ArrLength | NodeKind.CeYield ->
-            checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.Index ->
-            checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
-            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.Slice ->
-            checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
-            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
-            checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.ArrLit | NodeKind.Tuple ->
             let eS = ast.F1.[o].Idx
             let eC = ast.F2.[o].Idx
             let mutable i = 0
             while i < eC do
-                checkAccessAndLinearExpr ex.[eS + i] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                checkAccessAndLinearExpr ex.[eS + i] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 i <- i + 1
         | NodeKind.ArrComp ->
-            checkAccessAndLinearExpr ast.F5.[o] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+            checkAccessAndLinearExpr ast.F5.[o] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let savedAcc = accCnt.[0]
             let eS = ast.F1.[o].Idx
             let eC = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
             let mutable i = 0
             while i < eC do
-                checkAccessAndLinearExpr ex.[eS + i] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                checkAccessAndLinearExpr ex.[eS + i] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 i <- i + 1
             accCnt.[0] <- savedAcc
         | NodeKind.Record ->
             if ast.F1.[o].Idx >= 0 then
-                checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            let recId = ast.F4.[o].Idx
+            let rfStart = if recId >= 0 && recId < sym.Core.Rec.FldStart.Length then sym.Core.Rec.FldStart.[recId] else -1
             let fS = ast.F2.[o].Idx
             let fC = ast.F3.[o].Idx
             let mutable i = 0
             while i < fC do
-                checkAccessAndLinearExpr ex.[fS + i * 2 + 1] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                let fTok = ex.[fS + i * 2]
+                let vExpr = ex.[fS + i * 2 + 1]
+                checkAccessAndLinearExpr vExpr inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                if rfStart >= 0 && fTok >= 0 then
+                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    if fIdx >= 0 && rfStart + fIdx < recFldWritten.Length && recFldWritten.[rfStart + fIdx] <> 0 then
+                        let srcMask = if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask vExpr src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0 else (int AccessPerm.ReadWrite)
+                        if not (accCanConvert srcMask (int AccessPerm.WriteOnly)) then
+                            let atok = tcAstTok ast vExpr 0
+                            reportOblDiagAt "CCS8022 [AccessKindWidening]: cannot store ReadOnly array/value into mutated record field" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.AccessWiden) sym st
                 i <- i + 1
         | NodeKind.Call ->
             let cN = ast.F1.[o].Idx
@@ -674,7 +922,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let aCnt = ast.F3.[o].Idx
             let mutable ai = 0
             while ai < aCnt do
-                checkAccessAndLinearExpr ex.[aStart + ai] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt (depth + 1)
+                checkAccessAndLinearExpr ex.[aStart + ai] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 ai <- ai + 1
             if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Neg" "eps" && aCnt >= 2 then
                 let nArg = ex.[aStart + 1]
@@ -989,6 +1237,16 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             if vk = VarKind.FnRef then
                 octPoisonFnParams ast.F5.[o] sym fnParamArr fnRetArr eligible
                 if tailRet >= 0 then eligible.[tailRet] <- 0
+            elif vk = VarKind.ZeroArgFn then
+                let zfi = ast.F5.[o]
+                let zRetId = if zfi >= 0 && zfi < OCT_MAX_FN then fnRetArr.[zfi] else -1
+                if zRetId >= 0 then
+                    if not safePos then eligible.[zRetId] <- 0
+                    if tailRet >= 0 then
+                        octAddEdge octE meta zRetId tailRet
+                        octAddEdge octE meta tailRet zRetId
+                elif tailRet >= 0 then
+                    eligible.[tailRet] <- 0
             else
                 let nt = ast.F1.[o].Idx
                 let mutable matchedArr = -1
@@ -1005,10 +1263,22 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                     else
                         eligible.[tailRet] <- 0
         | NodeKind.Field ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
-            if toFieldKind ast.F4.[o].Idx = FieldKind.ModFnRef then
+            let fkO = toFieldKind ast.F4.[o].Idx
+            if fkO = FieldKind.ModFnRef then
+                if tailRet >= 0 then eligible.[tailRet] <- 0
                 octPoisonFnParams ast.F5.[o] sym fnParamArr fnRetArr eligible
+            elif fkO = FieldKind.ModZeroArgFn then
+                let zfi = ast.F5.[o]
+                let zRetId = if zfi >= 0 && zfi < OCT_MAX_FN then fnRetArr.[zfi] else -1
+                if zRetId >= 0 then
+                    if not safePos then eligible.[zRetId] <- 0
+                    if tailRet >= 0 then
+                        octAddEdge octE meta zRetId tailRet
+                        octAddEdge octE meta tailRet zRetId
+                elif tailRet >= 0 then
+                    eligible.[tailRet] <- 0
             else
+                if tailRet >= 0 then eligible.[tailRet] <- 0
                 octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Lambda ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
@@ -1102,13 +1372,28 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                             eligible.[aid] <- 0
                     elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Var) then
                         octScanExpr rhsN 1 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                        let rnt = ast.F1.[rhsN].Idx
-                        let ridx = if rnt <> -1 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok rnt) else -1
-                        if ridx >= 0 && octSc.Arr.[ridx].Idx >= 0 then
-                            octAddEdge octE meta octSc.Arr.[ridx].Idx aid
-                            octAddEdge octE meta aid octSc.Arr.[ridx].Idx
+                        if toVarKind ast.F4.[rhsN].Idx = VarKind.ZeroArgFn then
+                            let zfiL = ast.F5.[rhsN]
+                            let zRetL = if zfiL >= 0 && zfiL < OCT_MAX_FN then fnRetArr.[zfiL] else -1
+                            if zRetL >= 0 then
+                                octAddEdge octE meta zRetL aid
+                                octAddEdge octE meta aid zRetL
+                            else eligible.[aid] <- 0
                         else
-                            eligible.[aid] <- 0
+                            let rnt = ast.F1.[rhsN].Idx
+                            let ridx = if rnt <> -1 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok rnt) else -1
+                            if ridx >= 0 && octSc.Arr.[ridx].Idx >= 0 then
+                                octAddEdge octE meta octSc.Arr.[ridx].Idx aid
+                                octAddEdge octE meta aid octSc.Arr.[ridx].Idx
+                            else
+                                eligible.[aid] <- 0
+                    elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Field) && toFieldKind ast.F4.[rhsN].Idx = FieldKind.ModZeroArgFn then
+                        let zfiM = ast.F5.[rhsN]
+                        let zRetM = if zfiM >= 0 && zfiM < OCT_MAX_FN then fnRetArr.[zfiM] else -1
+                        if zRetM >= 0 then
+                            octAddEdge octE meta zRetM aid
+                            octAddEdge octE meta aid zRetM
+                        else eligible.[aid] <- 0
                     else
                         octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
                         eligible.[aid] <- 0
@@ -2822,19 +3107,30 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
             fnRetAcc.[ziR] <- (int AccessPerm.ReadWrite)
             fnParamWriteMask.[ziR] <- 0
             ziR <- ziR + 1
-    let emptyAcc = accEnvSoaCreate 1
-    let mutable fi0 = fn0
-    while fi0 < fnCnt do
-        let fo0 = fi0
-        let fl0 = _sFn.Flags.[fo0]
-        let dn0 = _sFn.DeclNode.[fo0]
-        if (fl0 &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 && not (hasFnFlag fl0 FnFlag.Lambda) && _sFn.ParamCnt.[fo0] = 0 && dn0 >= 0 then
-            if (ast.Aux.[dn0] &&& (int DeclAttrFlag.ReadOnly)) <> 0 then
-                fnRetAcc.[fi0] <- (int AccessPerm.ReadOnly)
-            else
-                let bN0 = ast.F5.[dn0]
-                fnRetAcc.[fi0] <- accExprMask bN0 src tok ast ex sym fnRetAcc emptyAcc 0 0
-        fi0 <- fi0 + 1
+    let retAccEnv = accEnvSoaCreate 128
+    let retAccCnt : int array = Array.zeroCreate 1
+    let mutable retChanged = true
+    let mutable retIter = 0
+    while retChanged && retIter < 4 do
+        retChanged <- false
+        retIter <- retIter + 1
+        let mutable fi0 = fn0
+        while fi0 < fnCnt do
+            let fo0 = fi0
+            let fl0 = _sFn.Flags.[fo0]
+            let dn0 = _sFn.DeclNode.[fo0]
+            if (fl0 &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 && not (hasFnFlag fl0 FnFlag.Lambda) && dn0 >= 0 then
+                let newM =
+                    if (ast.Aux.[dn0] &&& (int DeclAttrFlag.ReadOnly)) <> 0 then
+                        (int AccessPerm.ReadOnly)
+                    else
+                        retAccCnt.[0] <- 0
+                        let bN0 = ast.F5.[dn0]
+                        accBodyRetMask bN0 src tok ast ex sym fnRetAcc retAccEnv retAccCnt 0
+                if newM <> fnRetAcc.[fi0] then
+                    fnRetAcc.[fi0] <- newM
+                    retChanged <- true
+            fi0 <- fi0 + 1
 
     // Interprocedural fixpoint: compute `fnParamWriteMask.[fi]` (bit pi = 1 iff param pi is mutated or forwarded to a mutating callee)
     // Round 1 records direct (caller, callee) edges; rounds 2..12 only revisit callers of functions whose mask changed (fail-closed on edge overflow).
@@ -2905,6 +3201,19 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                     curDirty.[cer] <- 1
                 ei <- ei + 1
 
+    let recFldCntW = st.[(stSlotIdx StateSlot.RecFldCnt)]
+    let recFldWritten : int array = Array.zeroCreate (if recFldCntW > 0 then recFldCntW else 1)
+    let mutable fiRF = fn0
+    while fiRF < fnCnt do
+        let flRF = _sFn.Flags.[fiRF]
+        let dnRF = _sFn.DeclNode.[fiRF]
+        if (flRF &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 && dnRF >= 0 then
+            let isLamRF = hasFnFlag flRF FnFlag.Lambda
+            let bodyRF = if isLamRF then ast.F3.[dnRF].Idx else ast.F5.[dnRF]
+            aliasCnt.[0] <- 0
+            accScanRecFldWrites bodyRF src tok ast ex sym fnParamWriteMask aliasEnv aliasCnt recFldWritten 0
+        fiRF <- fiRF + 1
+
     let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
     let baseAccCnt = Array.zeroCreate 2
@@ -2946,7 +3255,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                     if pm <> (int AccessPerm.ReadWrite) then accPush accEnv accCnt ph pm
                 pi <- pi + 1
             let bodyN = ast.F5.[dn]
-            checkAccessAndLinearExpr bodyN false src tok ast ex sym st fnRetAcc fnParamWriteMask accEnv accCnt linTbl linCnt 0
+            checkAccessAndLinearExpr bodyN false src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt 0
             // Check uncancelled Neg<T> or unbalanced Frac<T> leaks on scope exit
             let mutable li = 0
             while li < linCnt.[0] do

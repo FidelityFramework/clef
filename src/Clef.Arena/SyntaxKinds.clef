@@ -173,17 +173,21 @@ let isSpaceOctet (c: int) : bool =
 
 let allocAst (ast: AstSoA) (st: int array) (kind: int) (a: int) (b: int) (c: int) (d: int) (e: int) : int =
     let id = st.[(stSlotIdx StateSlot.AstCnt)]
-    st.[(stSlotIdx StateSlot.AstCnt)] <- id + 1
-    let o = id
-    ast.Kind.[o] <- toNodeKind (kind)
-    ast.F1.[o] <- nodeIndex (a)
-    ast.F2.[o] <- nodeIndex (b)
-    ast.F3.[o] <- nodeIndex (c)
-    ast.F4.[o] <- nodeIndex (d)
-    ast.F5.[o] <- e
-    ast.Ty.[o] <- nodeIndex ((int PrimType.Unknown))
-    ast.Aux.[o] <- 0
-    id
+    if id >= 0 && id < ast.Kind.Length then
+        st.[(stSlotIdx StateSlot.AstCnt)] <- id + 1
+        let o = id
+        ast.Kind.[o] <- toNodeKind (kind)
+        ast.F1.[o] <- nodeIndex (a)
+        ast.F2.[o] <- nodeIndex (b)
+        ast.F3.[o] <- nodeIndex (c)
+        ast.F4.[o] <- nodeIndex (d)
+        ast.F5.[o] <- e
+        ast.Ty.[o] <- nodeIndex ((int PrimType.Unknown))
+        ast.Aux.[o] <- 0
+        id
+    else
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+        if ast.Kind.Length > 0 then ast.Kind.Length - 1 else 0
 
 let flushStkToEx (stk: int array) (ex: int array) (st: int array) (baseTop: int) : int =
     let curTop = st.[(stSlotIdx StateSlot.StkTop)]

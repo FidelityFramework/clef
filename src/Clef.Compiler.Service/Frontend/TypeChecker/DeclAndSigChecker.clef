@@ -381,7 +381,7 @@ let sigHasElem (sigIdx: int) (wantKind: SigElemKind) (src: int array) (sym: SymS
         i <- i + 1
     found
 
-let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sTParam = sym.Ext.TParam
@@ -448,6 +448,23 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 | NodeKind.Bool ->
                     iv <- if ast.F1.[valNode].Idx <> 0 then 1 else 0
                     cty <- (int PrimType.Bool)
+                | NodeKind.Float ->
+                    iv <- ast.F1.[valNode].Idx
+                    cty <- (int PrimType.Float)
+                | NodeKind.Str ->
+                    iv <- internStringTok src tok sym strBuf st ast.F1.[valNode].Idx
+                    cty <- (int PrimType.Str)
+                | NodeKind.Unary ->
+                    let uop = ast.F1.[valNode].Idx
+                    let subN = ast.F2.[valNode].Idx
+                    if uop = (int TokenKind.Minus) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Float) then
+                        iv <- -(ast.F1.[subN].Idx + 1)
+                        cty <- (int PrimType.Float)
+                    else
+                        let cv = evalConstIntScoped valNode src tok ast ex sym st
+                        if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                            iv <- cv
+                            cty <- (int PrimType.Int)
                 | _ ->
                     let cv = evalConstIntScoped valNode src tok ast ex sym st
                     if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then

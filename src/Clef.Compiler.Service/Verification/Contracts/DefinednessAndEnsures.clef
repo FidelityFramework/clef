@@ -216,6 +216,9 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
         | NodeKind.Call ->
             let ck = ast.F4.[o].Idx
             if ck <> (int CallKind.TraceOf) && ck <> (int CallKind.DistOf) then
+                let calleeD = ast.F1.[o].Idx
+                if calleeD >= 0 && (int ast.Kind.[calleeD]) <> (int NodeKind.Var) && (int ast.Kind.[calleeD]) <> (int NodeKind.Field) then
+                    ccCheckDefinedness calleeD src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
                 let mutable i = 0
@@ -347,6 +350,9 @@ let rec ccCollectOldTargets (nid: int) (ast: AstSoA) (ex: int array) (outNodes: 
                 outNodes.[cntBox.[0]] <- ast.F5.[o]
                 cntBox.[0] <- cntBox.[0] + 1
             else
+                let calleeOld = ast.F1.[o].Idx
+                if calleeOld >= 0 && (int ast.Kind.[calleeOld]) <> (int NodeKind.Var) && (int ast.Kind.[calleeOld]) <> (int NodeKind.Field) then
+                    ccCollectOldTargets calleeOld ast ex outNodes cntBox (depth + 1)
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
                 let mutable i = 0
@@ -552,8 +558,28 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                     lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 1 && lB.[abSlot ArithBoundSlot.BaseH] <> 0 && lB.[abSlot ArithBoundSlot.BaseOff] = 0 &&
                     rNonNeg && rHiFast &&
                     ccKeyHash ast.F3.[rN].Idx src tok ast fMeta fMeta 0 0 = lB.[abSlot ArithBoundSlot.BaseH]
+                // Symmetric overflow theorem: `(a - b) + r` and `r + (a - b)` never overflow `i64` when `a >= 0 && 0 <= r <= b`
+                // (since `-b <= (a - b) + r <= a` and both `a, b` are valid non-negative i64 values).
+                let mutable lSubPlusSafe = false
+                if rNonNeg && rB.[abSlot ArithBoundSlot.HasHi] <> 0 && lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Binop) && ast.F1.[lN].Idx = (int TokenKind.Minus) then
+                    let aB : int array = Array.zeroCreate 8
+                    let bB : int array = Array.zeroCreate 8
+                    ccEvalArith ast.F2.[lN].Idx src tok ast fEnv fMeta fMeta fMeta 0 aB 0
+                    ccEvalArith ast.F3.[lN].Idx src tok ast fEnv fMeta fMeta fMeta 0 bB 0
+                    if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] >= 0 &&
+                       bB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.Lo] >= rB.[abSlot ArithBoundSlot.Hi] then
+                        lSubPlusSafe <- true
+                let mutable rSubPlusSafe = false
+                if lNonNeg && lB.[abSlot ArithBoundSlot.HasHi] <> 0 && rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Binop) && ast.F1.[rN].Idx = (int TokenKind.Minus) then
+                    let aB : int array = Array.zeroCreate 8
+                    let bB : int array = Array.zeroCreate 8
+                    ccEvalArith ast.F2.[rN].Idx src tok ast fEnv fMeta fMeta fMeta 0 aB 0
+                    ccEvalArith ast.F3.[rN].Idx src tok ast fEnv fMeta fMeta fMeta 0 bB 0
+                    if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] >= 0 &&
+                       bB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.Lo] >= lB.[abSlot ArithBoundSlot.Hi] then
+                        rSubPlusSafe <- true
                 if lLoFast && lHiFast && rLoFast && rHiFast then true
-                elif lDivSelf || rDivSelf then true
+                elif lDivSelf || rDivSelf || lSubPlusSafe || rSubPlusSafe then true
                 elif (lNonNeg && rNonPos) || (rNonNeg && lNonPos) then true
                 elif rNonNeg && rHiFast && (lHiFast || (lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelUpperGap relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] (rB.[abSlot ArithBoundSlot.Hi] + lB.[abSlot ArithBoundSlot.BaseOff]))) then true
                 elif lNonNeg && lHiFast && (rHiFast || (rB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelUpperGap relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] (lB.[abSlot ArithBoundSlot.Hi] + rB.[abSlot ArithBoundSlot.BaseOff]))) then true
@@ -2647,9 +2673,14 @@ let rec ccExprHasContractNode (nid: int) (ast: AstSoA) (ex: int array) (depth: i
                (ck >= (int CallKind.TraceOf) && ck <= (int CallKind.DistDivergence)) || ck = (int CallKind.DistCompose) || ck = (int CallKind.DistGaussian) || ck = (int CallKind.DistRenyi) then
                 true
             else
+                let calleeC = ast.F1.[o].Idx
+                let mutable hit =
+                    if calleeC >= 0 && (int ast.Kind.[calleeC]) <> (int NodeKind.Var) && (int ast.Kind.[calleeC]) <> (int NodeKind.Field) then
+                        ccExprHasContractNode calleeC ast ex (depth + 1)
+                    else
+                        false
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
-                let mutable hit = false
                 let mutable i = 0
                 while i < aCnt && not hit do
                     if ccExprHasContractNode ex.[aStart + i] ast ex (depth + 1) then hit <- true
@@ -2839,10 +2870,15 @@ let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: TokenSoA) (
         | NodeKind.Field | NodeKind.ArrLength ->
             ccScanWhileMutMonotonicity ast.F1.[o].Idx src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
         | NodeKind.Call ->
+            let calleeM = ast.F1.[o].Idx
+            let mutable ok =
+                if calleeM >= 0 && (int ast.Kind.[calleeM]) <> (int NodeKind.Var) && (int ast.Kind.[calleeM]) <> (int NodeKind.Field) then
+                    ccScanWhileMutMonotonicity calleeM src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
+                else
+                    true
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let mutable ai = 0
-            let mutable ok = true
             while ai < aCnt && ok do
                 ok <- ccScanWhileMutMonotonicity ex.[aStart + ai] src tok ast ex varH varDir varMaxStep varCnt (depth + 1)
                 ai <- ai + 1

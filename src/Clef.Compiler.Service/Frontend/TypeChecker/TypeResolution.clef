@@ -2131,6 +2131,7 @@ let classifyCastName (src: int array) (tok: TokenSoA) (t: int) : int =
     elif tokEqLit src tok t "fst" then (int CallKind.Fst)
     elif tokEqLit src tok t "snd" then (int CallKind.Snd)
     elif tokEqLit src tok t "ignore" then (int CallKind.Ignore)
+    elif tokEqLit src tok t "id" then (int CallKind.Id)
     elif tokEqLit src tok t "abs" then (int CallKind.Abs)
     elif tokEqLit src tok t "min" then (int CallKind.Min)
     elif tokEqLit src tok t "max" then (int CallKind.Max)

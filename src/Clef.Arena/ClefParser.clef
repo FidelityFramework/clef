@@ -1559,6 +1559,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     if curIsLineStart tok st then
                         let bCol = curCol tok st
                         if bCol > minCol then bCol else minCol + 1
+                    elif fCol > minCol then minCol + 1
                     else fCol + 1
                 let body =
                     if curIsLineStart tok st then parseRec ParserMode.Block bodyMin 0 src tok ast ex stk st
@@ -1769,7 +1770,11 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         keepGoing <- false
                     else
                         let nextPrec = if k = (int TokenKind.Coloncolon) then p else p + 1
-                        let rhs = parseRec ParserMode.Infix minCol nextPrec src tok ast ex stk st
+                        let rhs =
+                            if k = (int TokenKind.Pipe) && curKind tok st = (int TokenKind.Fun) then
+                                parseRec ParserMode.Stmt minCol 0 src tok ast ex stk st
+                            else
+                                parseRec ParserMode.Infix minCol nextPrec src tok ast ex stk st
                         if k = (int TokenKind.Pipe) then
                             // Desugar `lhs |> rhs` directly into NK_CALL!
                             let rk = (int ast.Kind.[rhs])
@@ -3614,7 +3619,9 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                     let cp = st.[(stSlotIdx StateSlot.Pos)]
                     let _ = recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExpr) st
                     let _ = advance tok st
-                    ()
+                    while curKind tok st <> (int TokenKind.Eof) && not (curIsLineStart tok st) do
+                        let _ = advance tok st
+                        ()
                 if (docFlags <> 0 || docGroupTok >= 0) && st.[(stSlotIdx StateSlot.StkTop)] > declBase then
                     let topDn = stk.[st.[(stSlotIdx StateSlot.StkTop)] - 1]
                     let targetDn = if topDn >= 0 && (int ast.Kind.[topDn]) = (int NodeKind.TyConstr) && ast.F1.[topDn].Idx >= 0 then ast.F1.[topDn].Idx else topDn

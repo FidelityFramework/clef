@@ -708,6 +708,13 @@ let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast:
                         else
                             st.[(stSlotIdx StateSlot.ExCnt)] <- ns
                             tyN
+                    elif needStamp && aCnt = 0 && sealFlag <> 0 && ast.Aux.[o] = 0 && canonOwner >= 0 &&
+                         sym.Raw.Length > (symSlot SymRegion.CsCurScope) + 1 &&
+                         sym.Raw.[(symSlot SymRegion.CsCurScope)] >= 0 &&
+                         sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] = 0 then
+                        ast.F5.[o] <- sealFlag
+                        if canonOwner <> 0 then ast.Aux.[o] <- canonOwner
+                        tyN
                     elif needStamp && (st.[(stSlotIdx StateSlot.AstCnt)] + 1) <= ast.Kind.Length then
                         let nn = allocAst ast st (int NodeKind.TyNamed) nt aStart aCnt 0 (if sealFlag <> 0 then sealFlag else ast.F5.[o])
                         ast.Ty.[nn] <- nodeIndex (ast.Ty.[o].Idx)
@@ -2400,23 +2407,44 @@ let csAppendConstr (ownerKind: CsOwnerKind) (ownerId: int) (tpIdx: int) (isRel: 
     let _sCsMem = sym.Cs.CsMem
     let _sCsLaw = sym.Cs.CsLaw
     let cIdx = sym.Raw.[(symSlot SymRegion.CsConstrCnt)]
-    let mStart = sym.Raw.[(symSlot SymRegion.CsMemCnt)]
+    let mStartCur = sym.Raw.[(symSlot SymRegion.CsMemCnt)]
     let lStart = sym.Raw.[(symSlot SymRegion.CsLawCnt)]
-    if cIdx < 0 || cIdx >= SYM_CS_CONSTR_CAP || mStart + memCnt > SYM_CS_MEM_CAP || lStart + lawCnt > SYM_CS_LAW_CAP then
+    // Reuse existing identical CsMem slice from an already-registered Abbrev constraint (avoids O(F*M) duplication)
+    let mutable reuseMStart = -1
+    if isRel = 0 && memCnt > 0 && cIdx > 0 then
+        let mutable ri = 0
+        while ri < cIdx && reuseMStart < 0 do
+            invariant (0 <= ri)
+            decreases (cIdx - ri)
+            if _sCsConstr.C3.[ri] = 0 && _sCsConstr.C5.[ri] = memCnt then
+                let candS = _sCsConstr.C4.[ri]
+                let mutable sameM = true
+                let mutable mj = 0
+                while mj < memCnt && sameM do
+                    invariant (0 <= mj)
+                    decreases (memCnt - mj)
+                    if _sCsMem.C0.[candS + mj] <> ex.[memStartAst + mj] then sameM <- false
+                    mj <- mj + 1
+                if sameM then reuseMStart <- candS
+            ri <- ri + 1
+    let needMem = if reuseMStart >= 0 then 0 else memCnt
+    if cIdx < 0 || cIdx >= SYM_CS_CONSTR_CAP || mStartCur + needMem > SYM_CS_MEM_CAP || lStart + lawCnt > SYM_CS_LAW_CAP then
         csRecordDiag errOff errLen (int DiagKind.CsResourceBudget) sym st
         -1
     else
-        let mutable mi = 0
-        while mi < memCnt do
-            invariant (0 <= mi)
-            decreases (memCnt - mi)
-            let mo = mStart + mi
-            _sCsMem.C0.[mo] <- ex.[memStartAst + mi]
-            _sCsMem.C1.[mo] <- (int PrimType.Unknown)
-            _sCsMem.C2.[mo] <- 0
-            _sCsMem.C3.[mo] <- -1
-            mi <- mi + 1
-        sym.Raw.[(symSlot SymRegion.CsMemCnt)] <- mStart + memCnt
+        let mStart = if reuseMStart >= 0 then reuseMStart else mStartCur
+        if reuseMStart < 0 then
+            let mutable mi = 0
+            while mi < memCnt do
+                invariant (0 <= mi)
+                decreases (memCnt - mi)
+                let mo = mStart + mi
+                _sCsMem.C0.[mo] <- ex.[memStartAst + mi]
+                _sCsMem.C1.[mo] <- (int PrimType.Unknown)
+                _sCsMem.C2.[mo] <- 0
+                _sCsMem.C3.[mo] <- -1
+                mi <- mi + 1
+            sym.Raw.[(symSlot SymRegion.CsMemCnt)] <- mStart + memCnt
         let mutable li = 0
         while li < lawCnt do
             invariant (0 <= li)

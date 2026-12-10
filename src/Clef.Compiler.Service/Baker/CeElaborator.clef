@@ -98,7 +98,8 @@ let ceStrTokSlice (tok: TokenSoA) (t: int) : int * int =
         if l >= 2 then (s + 1, l - 2) else (s, l)
 
 /// Append one CE operation entry `[modId, opKind, fi, customTok]` into `SYM_CE_OP_BASE`.
-let ceAddOp (modId: int) (opKind: int) (fi: int) (customTok: int) (sym: SymStore) : unit =
+/// Fails closed (`CCS8514`) if `SYM_CE_OP_CAP` is exceeded instead of silently truncating.
+let ceAddOp (modId: int) (opKind: int) (fi: int) (customTok: int) (sym: SymStore) (st: int array) : unit =
     let _sCeOp = sym.Ext.CeOp
     let cnt = sym.Raw.[(symSlot SymRegion.CeOpCnt)]
     if cnt >= 0 && cnt < SYM_CE_OP_CAP then
@@ -108,6 +109,8 @@ let ceAddOp (modId: int) (opKind: int) (fi: int) (customTok: int) (sym: SymStore
         _sCeOp.FnId.[o] <- fi
         _sCeOp.CustomNameTok.[o] <- customTok
         sym.Raw.[(symSlot SymRegion.CeOpCnt)] <- cnt + 1
+    else
+        csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
 
 /// Register all public CE builder operations (canonical names, `[<CeOp("...")>]`, and `[<CustomOperation("...")>]`)
 /// belonging to module `modId`.
@@ -125,46 +128,85 @@ let ceRegisterModOps (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             if (flags &&& (int FnFlag.CeCustomOp)) <> 0 then
                 let metaTok = if dn >= 0 then ast.Ty.[dn].Idx - 1 else -1
                 if metaTok >= 0 then
-                    ceAddOp modId (int CeOpKind.Custom) fi metaTok sym
+                    ceAddOp modId (int CeOpKind.Custom) fi metaTok sym st
             elif (flags &&& (int FnFlag.CeOp)) <> 0 then
                 let metaTok = if dn >= 0 then ast.Ty.[dn].Idx - 1 else -1
                 if metaTok >= 0 then
                     let (os, ol) = ceStrTokSlice tok metaTok
                     let ok = ceClassifyOpName src os ol
                     if ok <> (int CeOpKind.None) then
-                        ceAddOp modId ok fi (-1) sym
+                        ceAddOp modId ok fi (-1) sym st
             else
                 let ok = ceClassifyOpName src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
                 if ok <> (int CeOpKind.None) then
-                    ceAddOp modId ok fi (-1) sym
+                    ceAddOp modId ok fi (-1) sym st
         fi <- fi + 1
 
-/// True iff CE operation row owned by `ownerMod` is visible on builder `targetMod` at source byte offset `siteOff`:
-/// either directly on `targetMod`, or via an active `[<CeExtension(targetMod)>]` module opened before `siteOff`.
-let ceIsOwnerActiveFor (ownerMod: int) (targetMod: int) (sym: SymStore) : bool =
+/// True iff `ownerMod` is a lexically opened `[<CeExtension(targetMod)>]` active at `siteOff`.
+let ceIsOpenedExtFor (ownerMod: int) (targetMod: int) (sym: SymStore) : bool =
     let _sCeExt = sym.Ext.CeExt
     let _sCeOpen = sym.Ext.CeOpen
-    if ownerMod = targetMod then true
+    let siteOff = sym.Raw.[tcFlagIdx TcFlagSlot.CeSiteOff]
+    let extCnt = sym.Raw.[(symSlot SymRegion.CeExtCnt)]
+    let mutable isExt = false
+    let mutable ei = 0
+    while ei < extCnt && not isExt do
+        let eo = ei
+        if _sCeExt.ExtModId.[eo] = ownerMod && _sCeExt.TargetModId.[eo] = targetMod then isExt <- true
+        ei <- ei + 1
+    if not isExt then false
     else
-        let siteOff = sym.Raw.[tcFlagIdx TcFlagSlot.CeSiteOff]
-        let extCnt = sym.Raw.[(symSlot SymRegion.CeExtCnt)]
-        let mutable isExt = false
-        let mutable ei = 0
-        while ei < extCnt && not isExt do
-            let eo = ei
-            if _sCeExt.ExtModId.[eo] = ownerMod && _sCeExt.TargetModId.[eo] = targetMod then isExt <- true
-            ei <- ei + 1
-        if not isExt then false
+        let openCnt = sym.Raw.[(symSlot SymRegion.CeOpenCnt)]
+        let mutable isOpen = false
+        let mutable oi = 0
+        while oi < openCnt && not isOpen do
+            let oo = oi
+            if _sCeOpen.ModId.[oo] = ownerMod && _sCeOpen.OpenOff.[oo] < siteOff && siteOff <= _sCeOpen.ScopeEndOff.[oo] then
+                isOpen <- true
+            oi <- oi + 1
+        isOpen
+
+/// Visibility relation between op owner `ownerMod` and builder `targetMod` at `siteOff`:
+/// `0` = not visible, `1` = direct or opened `[<CeExtension(targetMod)>]`, `2` = inherited via `[<CeExtends>]` ancestry.
+let ceOwnerRelation (ownerMod: int) (targetMod: int) (sym: SymStore) : int =
+    if ownerMod = targetMod then 1
+    elif ceIsOpenedExtFor ownerMod targetMod sym then 1
+    else
+        let extCnt = sym.Raw.[(symSlot SymRegion.CeExtendsCnt)]
+        if extCnt <= 0 then 0
         else
-            let openCnt = sym.Raw.[(symSlot SymRegion.CeOpenCnt)]
-            let mutable isOpen = false
-            let mutable oi = 0
-            while oi < openCnt && not isOpen do
-                let oo = oi
-                if _sCeOpen.ModId.[oo] = ownerMod && _sCeOpen.OpenOff.[oo] < siteOff && siteOff <= _sCeOpen.ScopeEndOff.[oo] then
-                    isOpen <- true
-                oi <- oi + 1
-            isOpen
+            let extBase = symSlot SymRegion.CeExtendsBase
+            let anc : int array = Array.zeroCreate 32
+            anc.[0] <- targetMod
+            let mutable ancCnt = 1
+            let mutable qHead = 0
+            let mutable found = false
+            while qHead < ancCnt && not found do
+                let cur = anc.[qHead]
+                qHead <- qHead + 1
+                let mutable ei = 0
+                while ei < extCnt && ei < SYM_CE_EXTENDS_CAP && not found do
+                    let cMod = sym.Raw.[extBase + ei * 2]
+                    if cMod = cur then
+                        let bMod = sym.Raw.[extBase + ei * 2 + 1]
+                        if bMod = ownerMod || ceIsOpenedExtFor ownerMod bMod sym then
+                            found <- true
+                        elif ancCnt < 32 then
+                            let mutable seen = false
+                            let mutable si = 0
+                            while si < ancCnt && not seen do
+                                if anc.[si] = bMod then seen <- true
+                                si <- si + 1
+                            if not seen then
+                                anc.[ancCnt] <- bMod
+                                ancCnt <- ancCnt + 1
+                    ei <- ei + 1
+            if found then 2 else 0
+
+/// True iff CE operation row owned by `ownerMod` is visible on builder `targetMod` at source byte offset `siteOff`:
+/// directly on `targetMod`, via an active `[<CeExtension(targetMod)>]` module, or inherited via `[<CeExtends>]`.
+let ceIsOwnerActiveFor (ownerMod: int) (targetMod: int) (sym: SymStore) : bool =
+    ceOwnerRelation ownerMod targetMod sym <> 0
 
 /// True iff module `modId` (or an active opened `[<CeExtension(modId)>]`) has at least one registered CE op of kind `opKind`.
 let ceModHasOp (modId: int) (opKind: int) (sym: SymStore) : bool =
@@ -866,6 +908,34 @@ let rec ceInferTyNode (tyNode: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                 if et <> (int PrimType.Unknown) then internListType sym et else (int PrimType.Unknown)
             elif tokEqLit src tok nt "Arena" && aCnt = 0 then
                 (int PrimType.Arena)
+            elif aCnt = 0 then
+                let ns = tokStart tok nt
+                let nl = tokLen tok nt
+                let _sRec = sym.Core.Rec
+                let _sDu = sym.Core.Du
+                let _sEnum = sym.Ext.Enum
+                let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+                let mutable foundTy = (int PrimType.Unknown)
+                let mutable ri = 0
+                while ri < recCnt && foundTy = (int PrimType.Unknown) do
+                    if bytesEq src _sRec.NameOff.[ri] _sRec.NameLen.[ri] src ns nl then
+                        foundTy <- (int TypeRange.RecBase) + ri
+                    ri <- ri + 1
+                if foundTy = (int PrimType.Unknown) then
+                    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+                    let mutable di = 0
+                    while di < duCnt && foundTy = (int PrimType.Unknown) do
+                        if bytesEq src _sDu.NameOff.[di] _sDu.NameLen.[di] src ns nl then
+                            foundTy <- (int TypeRange.DuBase) + di
+                        di <- di + 1
+                if foundTy = (int PrimType.Unknown) then
+                    let enCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+                    let mutable ei = 0
+                    while ei < enCnt && foundTy = (int PrimType.Unknown) do
+                        if bytesEq src _sEnum.NameOff.[ei] _sEnum.NameLen.[ei] src ns nl then
+                            foundTy <- (int TypeRange.EnumBase) + ei
+                        ei <- ei + 1
+                foundTy
             else (int PrimType.Unknown)
         | NodeKind.TyOpt ->
             let et = ceInferTyNode ast.F1.[o].Idx src tok ast ex sym st (depth + 1)
@@ -964,7 +1034,9 @@ let ceResolveOpEx (modId: int) (opKind: int) (cOff: int) (cLen: int) (pSkip: int
         decreases (cnt - i)
         let o = i
         let rawOp = _sCeOp.OpKind.[o]
-        if (rawOp &&& 255) = opKind && ceIsOwnerActiveFor _sCeOp.OwnerModId.[o] modId sym then
+        let ownerRel = if (rawOp &&& 255) = opKind then ceOwnerRelation _sCeOp.OwnerModId.[o] modId sym else 0
+        if ownerRel <> 0 then
+            let effRawOp = if ownerRel = 2 then rawOp ||| (int ModFlag.CeOpInheritedBit) else rawOp
             let nameOk =
                 if opKind <> (int CeOpKind.Custom) then true
                 else
@@ -972,7 +1044,7 @@ let ceResolveOpEx (modId: int) (opKind: int) (cOff: int) (cLen: int) (pSkip: int
                     bytesEq src cs cl src cOff cLen
             let fi = _sCeOp.FnId.[o]
             if nameOk && fi >= 0 then
-                let totalScore = ceScoreCandidateOp fi rawOp pSkip arg0Ty arg1Ty arg2Ty matchCnt exactArity minParamScore src tok ast ex sym
+                let totalScore = ceScoreCandidateOp fi effRawOp pSkip arg0Ty arg1Ty arg2Ty matchCnt exactArity minParamScore src tok ast ex sym
                 if totalScore > 0 then
                     if totalScore > bestScore then
                         bestScore <- totalScore
@@ -1002,7 +1074,8 @@ let ceFindSourceLift (modId: int) (argTy: int) (targetOpKind: int) (pSkip: int) 
     while i < cnt do
         let o = i
         let rawOp = _sCeOp.OpKind.[o]
-        if (rawOp &&& 255) = (int CeOpKind.Source) && ceIsOwnerActiveFor _sCeOp.OwnerModId.[o] modId sym then
+        let ownerRelS = if (rawOp &&& 255) = (int CeOpKind.Source) then ceOwnerRelation _sCeOp.OwnerModId.[o] modId sym else 0
+        if ownerRelS <> 0 then
             let sfi = _sCeOp.FnId.[o]
             let sfo = sfi
             let spStart = _sFn.ParamStart.[sfo]
@@ -1020,7 +1093,7 @@ let ceFindSourceLift (modId: int) (argTy: int) (targetOpKind: int) (pSkip: int) 
                         else sRetRaw
                     let tfi = ceResolveOp modId targetOpKind 0 0 pSkip sRet (int PrimType.Unknown) (int PrimType.Unknown) 1 src tok ast ex sym
                     if tfi >= 0 then
-                        let isInh = (rawOp &&& (int ModFlag.CeOpInheritedBit)) <> 0
+                        let isInh = ownerRelS = 2 || (rawOp &&& (int ModFlag.CeOpInheritedBit)) <> 0
                         let fullSc = (int sc) * 5 + (if isInh then 0 else 1)
                         if fullSc > bestScore then
                             bestScore <- fullSc
@@ -1053,8 +1126,108 @@ let rec ceAstHasContract (nid: int) (ast: AstSoA) (ex: int array) (depth: int) :
         | NodeKind.Check -> true
         | _ -> false
 
+/// True iff AST `nid` forwards explicit `<...>` type arguments or carries type annotations depending on the enclosing generic template's type-parameter scope.
+let rec ceAstUsesExplicitTyArgs (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    if nid < 0 || depth > 24 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.TyAnnot | NodeKind.TypeMatch -> true
+        | NodeKind.Call ->
+            let cN = ast.F1.[o].Idx
+            let hasExpTa =
+                if cN >= 0 then
+                    let ck = (int ast.Kind.[cN])
+                    (ck = (int NodeKind.Var) && ast.F3.[cN].Idx > 0) ||
+                    (ck = (int NodeKind.Field) && ast.Aux.[cN] > 0)
+                else false
+            if hasExpTa then true
+            else
+                let aStart = ast.F2.[o].Idx
+                let aCnt = ast.F3.[o].Idx
+                let mutable hit = cN >= 0 && ceAstUsesExplicitTyArgs cN ast ex (depth + 1)
+                let mutable i = 0
+                while i < aCnt && not hit do
+                    if ceAstUsesExplicitTyArgs ex.[aStart + i] ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Block ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                if ceAstUsesExplicitTyArgs ex.[s + i] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Let ->
+            ast.F3.[o].Idx >= 0 || ceAstUsesExplicitTyArgs ast.F4.[o].Idx ast ex (depth + 1)
+        | NodeKind.If ->
+            ceAstUsesExplicitTyArgs ast.F1.[o].Idx ast ex (depth + 1) ||
+            ceAstUsesExplicitTyArgs ast.F2.[o].Idx ast ex (depth + 1) ||
+            ceAstUsesExplicitTyArgs ast.F3.[o].Idx ast ex (depth + 1)
+        | NodeKind.Match ->
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable hit = ceAstUsesExplicitTyArgs ast.F1.[o].Idx ast ex (depth + 1)
+            let mutable i = 0
+            while i < aCnt && not hit do
+                let armN = ex.[aStart + i]
+                if armN >= 0 && ceAstUsesExplicitTyArgs ast.F3.[armN].Idx ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Lambda ->
+            ceAstUsesExplicitTyArgs ast.F3.[o].Idx ast ex (depth + 1)
+        | NodeKind.Unary -> ceAstUsesExplicitTyArgs ast.F2.[o].Idx ast ex (depth + 1)
+        | NodeKind.Binop ->
+            ceAstUsesExplicitTyArgs ast.F2.[o].Idx ast ex (depth + 1) || ceAstUsesExplicitTyArgs ast.F3.[o].Idx ast ex (depth + 1)
+        | NodeKind.Field -> ceAstUsesExplicitTyArgs ast.F1.[o].Idx ast ex (depth + 1)
+        | NodeKind.AssignField ->
+            ceAstUsesExplicitTyArgs ast.F1.[o].Idx ast ex (depth + 1) || ceAstUsesExplicitTyArgs ast.F3.[o].Idx ast ex (depth + 1)
+        | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                if ceAstUsesExplicitTyArgs ex.[s + i] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Record ->
+            let s = ast.F2.[o].Idx
+            let c = ast.F3.[o].Idx
+            let mutable hit = ast.F1.[o].Idx >= 0 && ceAstUsesExplicitTyArgs ast.F1.[o].Idx ast ex (depth + 1)
+            let mutable i = 0
+            while i < c && not hit do
+                if ceAstUsesExplicitTyArgs ex.[s + i * 2 + 1] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | _ -> false
+
+/// True iff generic return annotation `tnid` fixes at least one concrete type argument alongside a type variable (e.g. `Result<'T, string>`).
+let ceTyNodeFixesConcreteArg (tnid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    if tnid < 0 || (int ast.Kind.[tnid]) <> (int NodeKind.TyNamed) then false
+    else
+        let aStart = ast.F2.[tnid].Idx
+        let aCnt = ast.F3.[tnid].Idx
+        if aCnt < 2 then false
+        else
+            let mutable hasTypar = false
+            let mutable hasConcrete = false
+            let mutable i = 0
+            while i < aCnt do
+                let an = ex.[aStart + i]
+                if an >= 0 && (int ast.Kind.[an]) = (int NodeKind.TyNamed) then
+                    let nt = ast.F1.[an].Idx
+                    if nt >= 0 && tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then hasTypar <- true
+                    else hasConcrete <- true
+                elif an >= 0 then
+                    hasConcrete <- true
+                i <- i + 1
+            hasTypar && hasConcrete
+
 /// True iff module function `fi` is transparent, non-recursive, and contract-free so direct beta-inlining is 100% sound.
-/// Generic template builder ops (`FN_FLAG_GENERIC_TMPL`) beta-inline cleanly at the AST level before `TypeChecker` checks each instantiation.
+/// Generic template builder ops (`FN_FLAG_GENERIC_TMPL`) that forward explicit type args (`applyPart<'Tag, 'V>`) are quarantined to direct calls.
 let ceCanBetaInline (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
@@ -1074,7 +1247,11 @@ let ceCanBetaInline (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bo
                 if dn < 0 then false
                 else
                     let bodyN = ast.F5.[dn]
-                    bodyN >= 0 && not (ceAstHasContract bodyN ast ex 0) && not (csAstHasTypeMatch bodyN ast ex 0)
+                    let isGen = (flags &&& (int FnFlag.GenericTmpl)) <> 0
+                    bodyN >= 0
+                    && not (ceAstHasContract bodyN ast ex 0)
+                    && not (csAstHasTypeMatch bodyN ast ex 0)
+                    && (not isGen || not (ceAstUsesExplicitTyArgs bodyN ast ex 0))
 
 /// True iff pattern AST `patN` binds identifier bytes `src.[ns .. ns+nl-1]`.
 let rec cePatBindsIdent (patN: int) (ns: int) (nl: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
@@ -1974,10 +2151,20 @@ let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: 
     let bodyN = if dn >= 0 then ast.F5.[dn] else -1
     let contTok =
         if hasCont && valCnt < pCnt then ast.F1.[ex.[pStart + valCnt]].Idx else -1
+    let isIdIdentity =
+        not hasCont && valCnt = 1 && pCnt >= 1 && bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Var) &&
+        ast.F1.[bodyN].Idx >= 0 && ast.F1.[ex.[pStart]].Idx >= 0 &&
+        bytesEq src (tokStart tok ast.F1.[bodyN].Idx) (tokLen tok ast.F1.[bodyN].Idx) src (tokStart tok ast.F1.[ex.[pStart]].Idx) (tokLen tok ast.F1.[ex.[pStart]].Idx)
+    let isGenRetFixed =
+        not hasCont && not isIdIdentity && dn >= 0 && (_sFn.Flags.[fo] &&& (int FnFlag.GenericTmpl)) <> 0 &&
+        ast.F4.[dn].Idx >= 0 && ceTyNodeFixesConcreteArg ast.F4.[dn].Idx src tok ast ex
     let canInline =
         ceCanBetaInline fi ast ex sym
+        && not isGenRetFixed
         && (not hasCont || (contTok >= 0 && not (ceBodyHasHygieneClash bodyN contTok contPats contPatCnt contBodyN src tok ast ex 0)))
     if canInline then
+        if isIdIdentity then valArgs.[0]
+        else
         let fused =
             if hasCont && valCnt = 1 && pCnt >= 2 then
                 ceTryFuseSourceMatch valArgs.[0] bodyN ast.F1.[ex.[pStart]].Idx contTok contPats contPatCnt contBodyN src tok ast ex st
@@ -2025,7 +2212,12 @@ let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: 
                     j <- j + 1
                 ex.[bs + bCnt] <- cloned
                 st.[(stSlotIdx StateSlot.ExCnt)] <- bs + bCnt + 1
-                allocAst ast st (int NodeKind.Block) bs (bCnt + 1) 0 0 0
+                let spanTok =
+                    if valCnt > 0 && valArgs.[0] >= 0 && (int ast.Kind.[valArgs.[0]]) = (int NodeKind.Var) then ast.F1.[valArgs.[0]].Idx
+                    elif hasCont && contPatCnt > 0 && contPats.[0] >= 0 then contPats.[0]
+                    elif dn >= 0 then ast.F1.[dn].Idx
+                    else -1
+                allocAst ast st (int NodeKind.Block) bs (bCnt + 1) 0 0 (if spanTok >= 0 then spanTok + 1 else 0)
     else
         // Fall back to direct `NK_CALL` (preserving contracts / typestate / recursion / hygiene)
         let totalArgs = valCnt + (if hasCont then 1 else 0)
@@ -2302,6 +2494,17 @@ let rec ceFindFirstYieldNode (nid: int) (ast: AstSoA) (ex: int array) (depth: in
         | _ -> -1
 
 /// Fast type-directed operand peeker used BEFORE picking overloaded CE ops (`Bind`, `Source`, `YieldInto`, `CustomOperation`).
+/// Resolve effective return type of function `fi`, falling back to concrete return annotation AST on `FnFlag.GenericTmpl` (e.g. `Run<'Tag> : ViewNode`).
+let ceFnEffectiveRetTy (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if fi < 0 then (int PrimType.Unknown)
+    else
+        let _sFn = sym.Core.Fn
+        let rt = _sFn.RetTy.[fi]
+        if rt <> (int PrimType.Unknown) then rt
+        elif (_sFn.Flags.[fi] &&& (int FnFlag.GenericTmpl)) <> 0 && _sFn.DeclNode.[fi] >= 0 && ast.F4.[_sFn.DeclNode.[fi]].Idx >= 0 then
+            ceInferTyNode ast.F4.[_sFn.DeclNode.[fi]].Idx src tok ast ex sym st 0
+        else (int PrimType.Unknown)
+
 let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     require (0 <= depth && depth <= 21)
     decreases (21 - depth)
@@ -2428,10 +2631,10 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                     bMod <- ceFindModByBytes src sym st (tokStart tok bt) (tokLen tok bt)
                 if bMod >= 0 then
                     let rFi = ceResolveOp bMod (int CeOpKind.Run) 0 0 0 (int PrimType.Unknown) (int PrimType.Unknown) (int PrimType.Unknown) 0 src tok ast ex sym
-                    if rFi >= 0 then _sFn.RetTy.[rFi]
+                    if rFi >= 0 then ceFnEffectiveRetTy rFi src tok ast ex sym st
                     else
                         let retFi = ceResolveOp bMod (int CeOpKind.Return) 0 0 0 (int PrimType.Unknown) (int PrimType.Unknown) (int PrimType.Unknown) 0 src tok ast ex sym
-                        if retFi >= 0 then _sFn.RetTy.[retFi]
+                        if retFi >= 0 then ceFnEffectiveRetTy retFi src tok ast ex sym st
                         else (int PrimType.Unknown)
                 else (int PrimType.Unknown)
             | NodeKind.Var ->
@@ -2621,7 +2824,7 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                             ceLookupOptTy sym st vt
                         else
                             let fi = ceFindFnByBytes src sym st (-1) (tokStart tok ct) (tokLen tok ct)
-                            if fi >= 0 then _sFn.RetTy.[fi]
+                            if fi >= 0 then ceFnEffectiveRetTy fi src tok ast ex sym st
                             else
                                 let duTy = ceFindDuByCaseBytes src sym st (tokStart tok ct) (tokLen tok ct)
                                 if duTy >= 0 then duTy else (int PrimType.Unknown)
@@ -2634,7 +2837,7 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                         let mId = ceFindModByBytes src sym st (tokStart tok mTok) (tokLen tok mTok)
                         if mId >= 0 then
                             let fi = ceFindFnByBytes src sym st mId (tokStart tok mt) (tokLen tok mt)
-                            if fi >= 0 then _sFn.RetTy.[fi]
+                            if fi >= 0 then ceFnEffectiveRetTy fi src tok ast ex sym st
                             else (int PrimType.Unknown)
                         else (int PrimType.Unknown)
                     else (int PrimType.Unknown)
@@ -2836,6 +3039,8 @@ let ceTryImplicitYieldFlat (nid: int) (modId: int) (accExprN: int) (src: int arr
             if eTy = (int PrimType.Unknown) || eTy = (int PrimType.Unit) then (false, nid)
             else
                 let mutable fi = ceResolveOpEx modId (int CeOpKind.YieldInto) 0 0 1 eTy (int PrimType.Unknown) (int PrimType.Unknown) 1 false CeScore.ClosedSet src tok ast ex sym
+                if fi = -1 then
+                    fi <- ceResolveOpEx modId (int CeOpKind.Yield) 0 0 1 eTy (int PrimType.Unknown) (int PrimType.Unknown) 1 true CeScore.ClosedSet src tok ast ex sym
                 if fi = -1 && k = (int NodeKind.InterpStr) then
                     fi <- ceResolveInterpYieldOp modId (int CeOpKind.YieldInto) 1 src tok ast ex sym st
                 if fi = -2 then
@@ -4107,27 +4312,23 @@ let ceApplyInheritanceAndExtensions (src: int array) (tok: TokenSoA) (ex: int ar
                             if (packed &&& bFlags) <> bFlags then
                                 sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + mi] <- packed ||| bFlags
                                 changed <- true
-                            // Copy base CE ops not yet inherited for `mi`
-                            let opTot = sym.Raw.[(symSlot SymRegion.CeOpCnt)]
-                            let mutable oi = 0
-                            while oi < opTot do
-                                let oo = oi
-                                if _sCeOp.OwnerModId.[oo] = baseId then
-                                    let opK = (_sCeOp.OpKind.[oo] &&& 255) ||| (int ModFlag.CeOpInheritedBit)
-                                    let fi = _sCeOp.FnId.[oo]
-                                    let cTok = _sCeOp.CustomNameTok.[oo]
-                                    let mutable already = false
-                                    let curTot = sym.Raw.[(symSlot SymRegion.CeOpCnt)]
-                                    let mutable ci = 0
-                                    while ci < curTot && not already do
-                                        let co = ci
-                                        if _sCeOp.OwnerModId.[co] = mi && _sCeOp.FnId.[co] = fi && (_sCeOp.OpKind.[co] &&& 255) = (opK &&& 255) then
-                                            already <- true
-                                        ci <- ci + 1
-                                    if not already then
-                                        ceAddOp mi opK fi cTok sym
-                                        changed <- true
-                                oi <- oi + 1
+                            // Record direct `[<CeExtends>]` parent edge once (walked at lookup time; zero O(M*Ops) row duplication!)
+                            if pass = 0 then
+                                let extBase = symSlot SymRegion.CeExtendsBase
+                                let curExtCnt = sym.Raw.[(symSlot SymRegion.CeExtendsCnt)]
+                                let mutable dupEdge = false
+                                let mutable ei = 0
+                                while ei < curExtCnt && ei < SYM_CE_EXTENDS_CAP && not dupEdge do
+                                    if sym.Raw.[extBase + ei * 2] = mi && sym.Raw.[extBase + ei * 2 + 1] = baseId then
+                                        dupEdge <- true
+                                    ei <- ei + 1
+                                if not dupEdge then
+                                    if curExtCnt >= 0 && curExtCnt < SYM_CE_EXTENDS_CAP then
+                                        sym.Raw.[extBase + curExtCnt * 2] <- mi
+                                        sym.Raw.[extBase + curExtCnt * 2 + 1] <- baseId
+                                        sym.Raw.[(symSlot SymRegion.CeExtendsCnt)] <- curExtCnt + 1
+                                    else
+                                        csRecordDiag (tokStart tok bTok) (tokLen tok bTok) (int DiagKind.CsResourceBudget) sym st
                     bi <- bi + 1
             mi <- mi + 1
         pass <- pass + 1

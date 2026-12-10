@@ -21,6 +21,54 @@ open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 
+let rec tcAstSimpleWitnessOk (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    if nid < 0 || depth > 20 then false
+    else
+        match toNodeKind ((int ast.Kind.[nid])) with
+        | NodeKind.Int | NodeKind.Float | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Var -> true
+        | NodeKind.Unary -> tcAstSimpleWitnessOk ast.F2.[nid].Idx ast ex (depth + 1)
+        | NodeKind.Binop ->
+            let op = ast.F1.[nid].Idx
+            op <> (int TokenKind.Slash) && op <> (int TokenKind.Mod) &&
+            tcAstSimpleWitnessOk ast.F2.[nid].Idx ast ex (depth + 1) &&
+            tcAstSimpleWitnessOk ast.F3.[nid].Idx ast ex (depth + 1)
+        | NodeKind.If ->
+            tcAstSimpleWitnessOk ast.F1.[nid].Idx ast ex (depth + 1) &&
+            tcAstSimpleWitnessOk ast.F2.[nid].Idx ast ex (depth + 1) &&
+            (ast.F3.[nid].Idx < 0 || tcAstSimpleWitnessOk ast.F3.[nid].Idx ast ex (depth + 1))
+        | NodeKind.Block ->
+            let s = ast.F1.[nid].Idx
+            let c = ast.F2.[nid].Idx
+            let mutable ok = true
+            let mutable i = 0
+            while i < c && ok do
+                ok <- tcAstSimpleWitnessOk ex.[s + i] ast ex (depth + 1)
+                i <- i + 1
+            ok
+        | NodeKind.Let ->
+            ast.F2.[nid].Idx = 0 && tcAstSimpleWitnessOk ast.F4.[nid].Idx ast ex (depth + 1)
+        | NodeKind.Tuple ->
+            let s = ast.F1.[nid].Idx
+            let c = ast.F2.[nid].Idx
+            let mutable ok = true
+            let mutable i = 0
+            while i < c && ok do
+                ok <- tcAstSimpleWitnessOk ex.[s + i] ast ex (depth + 1)
+                i <- i + 1
+            ok
+        | NodeKind.Record ->
+            if ast.F1.[nid].Idx >= 0 then false
+            else
+                let s = ast.F2.[nid].Idx
+                let c = ast.F3.[nid].Idx
+                let mutable ok = true
+                let mutable i = 0
+                while i < c && ok do
+                    ok <- tcAstSimpleWitnessOk ex.[s + i * 2 + 1] ast ex (depth + 1)
+                    i <- i + 1
+                ok
+        | _ -> false
+
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
     let _sConst = sym.Core.Const
@@ -378,7 +426,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         m0 <- m0 + 1
     // Pass 1: register all top-level and nested-module literals and functions
     openModReset sym
-    registerFnAndLitDecls dSufStart dSufCnt (-1) (-1) src tok ast ex sym st
+    registerFnAndLitDecls dSufStart dSufCnt (-1) (-1) src tok ast ex sym strBuf st
     openModReset sym
     let mutable m1 = mSkip
     while m1 < modCnt do
@@ -386,7 +434,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         let sigIdx = if _sMod.C2.[mo] <> 0 then _sMod.C3.[mo] else -1
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- m1 + 1
         openModLoadMod m1 sym
-        registerFnAndLitDecls _sMod.C4.[mo] _sMod.C5.[mo] m1 sigIdx src tok ast ex sym st
+        registerFnAndLitDecls _sMod.C4.[mo] _sMod.C5.[mo] m1 sigIdx src tok ast ex sym strBuf st
         openModReset sym
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
         ceRegisterModOps m1 src tok ast sym st
@@ -1098,6 +1146,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let mutable firstRowRet = (int PrimType.Unknown)
                 let mutable depRetMismatch = false
                 let hasRetAnnot = ast.F4.[pdn].Idx >= 0 || (int ast.Kind.[pdn]) = (int NodeKind.DeclProve) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequire)
+                let canReclaimWitness = not pHasTm && not isLawSchema && (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) && tcAstSimpleWitnessOk pBodyN ast ex 0
                 let mutable rw = 0
                 while rw < rowCntW do
                     let savedSubW = sym.Raw.[(symSlot SymRegion.TSubCnt)]
@@ -1143,16 +1192,27 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
                             tiP <- tiP + 1
                         let prevFnCntW = st.[(stSlotIdx StateSlot.FnCnt)]
+                        let prevMonoCntW = sym.Raw.[(symSlot SymRegion.MonoFnCnt)]
+                        let prevAstCntW = st.[(stSlotIdx StateSlot.AstCnt)]
+                        let prevExCntW = st.[(stSlotIdx StateSlot.ExCnt)]
+                        let mutable witnessHasTypeInv = false
                         if isLawSchema then
                             tcCheckLawSchemaWitness pfi pdn pflags src tok ast ex sym strBuf st
                         else
                             let wCfi = checkExpr (-1000 - pfi) tiP src tok ast ex sym strBuf st
-                            if not hasRetAnnot && wCfi >= 0 && wCfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                            if wCfi >= 0 && wCfi < st.[(stSlotIdx StateSlot.FnCnt)] then
                                 let rTy = _sFn.RetTy.[wCfi]
-                                if firstRowRet = (int PrimType.Unknown) then firstRowRet <- rTy
-                                elif rTy <> (int PrimType.Unknown) && rTy <> firstRowRet then depRetMismatch <- true
-                                tcCheckSealedGenericRetConformance pfi wCfi tpCntW rowConcrete src tok ast ex sym st
-                        if (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) then
+                                if tyDirectInvBlk sym rTy >= 0 then witnessHasTypeInv <- true
+                                if not hasRetAnnot then
+                                    if firstRowRet = (int PrimType.Unknown) then firstRowRet <- rTy
+                                    elif rTy <> (int PrimType.Unknown) && rTy <> firstRowRet then depRetMismatch <- true
+                                    tcCheckSealedGenericRetConformance pfi wCfi tpCntW rowConcrete src tok ast ex sym st
+                        if canReclaimWitness && not witnessHasTypeInv && rw > 0 then
+                            sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- prevMonoCntW
+                            st.[(stSlotIdx StateSlot.FnCnt)] <- prevFnCntW
+                            st.[(stSlotIdx StateSlot.AstCnt)] <- prevAstCntW
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- prevExCntW
+                        elif (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) then
                             let mutable kfi = prevFnCntW
                             while kfi < st.[(stSlotIdx StateSlot.FnCnt)] do
                                 if (_sFn.Flags.[kfi] &&& 32) = 0 then

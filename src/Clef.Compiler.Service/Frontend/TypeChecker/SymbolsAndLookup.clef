@@ -264,7 +264,7 @@ let rec tcAstTok (ast: AstSoA) (aid: int) (depth: int) : int =
         let o = aid
         let k = (int ast.Kind.[o])
         match toNodeKind (k) with
-        | NodeKind.Var | NodeKind.Int | NodeKind.Bool | NodeKind.Str | NodeKind.Let | NodeKind.Param | NodeKind.AssignVar | NodeKind.For | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.PatVar | NodeKind.PatCtor | NodeKind.PatQual | NodeKind.TyNamed | NodeKind.DeclFn | NodeKind.DeclDo | NodeKind.DeclLit | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum | NodeKind.EnumCast | NodeKind.DeclMod | NodeKind.DeclProve | NodeKind.DeclRequire | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Check | NodeKind.Invariant | NodeKind.Decreases ->
+        | NodeKind.Var | NodeKind.Int | NodeKind.Float | NodeKind.Bool | NodeKind.Str | NodeKind.Let | NodeKind.Param | NodeKind.AssignVar | NodeKind.For | NodeKind.Forall | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.PatVar | NodeKind.PatCtor | NodeKind.PatQual | NodeKind.TyNamed | NodeKind.DeclFn | NodeKind.DeclDo | NodeKind.DeclLit | NodeKind.DeclRec | NodeKind.DeclDu | NodeKind.DeclEnum | NodeKind.EnumCast | NodeKind.DeclMod | NodeKind.DeclProve | NodeKind.DeclRequire | NodeKind.DeclRequireLet | NodeKind.DeclProveLet | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Check | NodeKind.Invariant | NodeKind.Decreases ->
             ast.F1.[o].Idx
         | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
             if ast.Aux.[o] >= 0 then ast.Aux.[o] else -1
@@ -274,9 +274,11 @@ let rec tcAstTok (ast: AstSoA) (aid: int) (depth: int) : int =
             ast.F3.[o].Idx
         | NodeKind.Slice | NodeKind.Record ->
             ast.F5.[o]
+        | NodeKind.Block ->
+            if ast.F5.[o] > 0 then ast.F5.[o] - 1 else -1
         | NodeKind.ArrComp ->
             ast.Aux.[o]
-        | NodeKind.Index | NodeKind.AssignIdx | NodeKind.Call | NodeKind.ArrLength | NodeKind.Eager ->
+        | NodeKind.Index | NodeKind.AssignIdx | NodeKind.Call | NodeKind.ArrLength | NodeKind.Eager | NodeKind.If | NodeKind.Match | NodeKind.TyAnnot ->
             tcAstTok ast ast.F1.[o].Idx (depth + 1)
         | NodeKind.Binop | NodeKind.Unary ->
             tcAstTok ast ast.F2.[o].Idx (depth + 1)
