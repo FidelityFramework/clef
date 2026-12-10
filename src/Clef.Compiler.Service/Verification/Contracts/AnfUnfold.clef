@@ -1,0 +1,1991 @@
+module Clef.Compiler.Service.Verification.Contracts.AnfUnfold
+
+open Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
+open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
+open Clef.Compiler.Service.Verification.Contracts.FloatGappa
+open Clef.Compiler.Service.Verification.Contracts.PolyRingAndGroebner
+open Clef.Compiler.Service.Verification.Contracts.EMatchAndAuto
+open Clef.Compiler.Service.Verification.Contracts.TypeInvariants
+open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
+open Clef.Compiler.Service.Verification.Contracts.HoudiniLoops
+open Clef.Compiler.Service.Verification.Contracts.BoundsModeShift
+open Clef.Compiler.Service.Verification.Contracts.ExprAndPredChecker
+
+// =========================================================================
+// RFC 0006 Phase 2: Anti-Divergence / Anti-Shadowing Validator (`CCS8484`)
+// & Centralized Non-Destructive Post-`checkContracts` ANF Unfolding Pass
+// (`ast.[chkN * 8 + 5] <- unfoldedPredN + 1`, synthetic locals `ti <= -2`)
+// =========================================================================
+
+type ReqLetTrackSlot =
+    | NameH = 0
+    | RhsN = 1
+    | DeclN = 2
+    | Kind = 3
+    | Tainted = 4
+    | ReadsMut = 5
+    | FromOuter = 6
+    | TupIdx = 7
+    | Fi = 8
+    | Active = 9
+
+let [<Literal>] RL_TRACK_CAP = 64
+let [<Literal>] RL_TRACK_STRIDE = 10
+let [<Literal>] CHK_UNFOLD_NODE_BUDGET = 2048
+
+let rlTrackIdx (entry: int) (slot: ReqLetTrackSlot) : int =
+    require (entry >= 0 && entry < RL_TRACK_CAP && (int slot) >= 0 && (int slot) < RL_TRACK_STRIDE)
+    ensure fun r -> r >= 0 && r < RL_TRACK_CAP * RL_TRACK_STRIDE
+    entry * RL_TRACK_STRIDE + (int slot)
+
+prove phg_rfc0006_rl_track_layout =
+    ensure (RL_TRACK_CAP * RL_TRACK_STRIDE = 640 && (int ReqLetTrackSlot.Active) + 1 = RL_TRACK_STRIDE)
+    ()
+
+let rec ccExprUsesMutHash (nid: int) (mutH: int array) (mutCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
+    require (0 <= depth && depth <= 32 && mutCnt >= 0 && mutCnt <= mutH.Length)
+    decreases (32 - depth)
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    if nid < 0 || depth >= 32 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Var ->
+            if ast.F4.[o].Idx = 2 && ast.F1.[o].Idx >= 0 then
+                let vh = ccHashSlice src (tokStart tok ast.F1.[o].Idx) (tokLen tok ast.F1.[o].Idx)
+                let mutable hit = false
+                let mutable i = 0
+                while i < mutCnt && not hit do
+                    invariant (0 <= i && i <= mutCnt)
+                    decreases (mutCnt - i)
+                    if mutH.[i] = vh then hit <- true
+                    i <- i + 1
+                hit
+            else false
+        | NodeKind.Index | NodeKind.Slice -> true
+        | NodeKind.Field ->
+            let objN = ast.F1.[o].Idx
+            let objTy = if objN >= 0 then ast.Ty.[objN].Idx else 0
+            if objTy >= (int TypeRange.RecBase) && objTy < (int TypeRange.DuBase) then
+                let ri = objTy - (int TypeRange.RecBase)
+                let fi = ast.F5.[o]
+                let fStart = _sRec.FldStart.[ri]
+                let fCnt = _sRec.FldCnt.[ri]
+                if fi >= 0 && fi < fCnt && ((_sRecFld.Flags.[fStart + fi] >>> 30) &&& 1) <> 0 then true
+                else ccExprUsesMutHash objN mutH mutCnt src tok ast ex sym (depth + 1)
+            else ccExprUsesMutHash objN mutH mutCnt src tok ast ex sym (depth + 1)
+        | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield ->
+            ccExprUsesMutHash ast.F1.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Unary ->
+            ccExprUsesMutHash ast.F2.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Binop ->
+            ccExprUsesMutHash ast.F2.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1) ||
+            ccExprUsesMutHash ast.F3.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1)
+        | NodeKind.If ->
+            ccExprUsesMutHash ast.F1.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1) ||
+            ccExprUsesMutHash ast.F2.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1) ||
+            ccExprUsesMutHash ast.F3.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Call ->
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < aCnt && not hit do
+                invariant (0 <= i)
+                decreases (aCnt - i)
+                if ccExprUsesMutHash ex.[aStart + i] mutH mutCnt src tok ast ex sym (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                invariant (0 <= i)
+                decreases (c - i)
+                if ccExprUsesMutHash ex.[s + i] mutH mutCnt src tok ast ex sym (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Let ->
+            ccExprUsesMutHash ast.F4.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1)
+        | NodeKind.LetTup | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.EnumCast | NodeKind.Lambda ->
+            ccExprUsesMutHash ast.F3.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Record ->
+            if ast.F1.[o].Idx >= 0 && ccExprUsesMutHash ast.F1.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1) then true
+            else
+                let fS = ast.F2.[o].Idx
+                let fC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < fC && not hit do
+                    invariant (0 <= i)
+                    decreases (fC - i)
+                    if ccExprUsesMutHash ex.[fS + i * 2 + 1] mutH mutCnt src tok ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Match ->
+            if ccExprUsesMutHash ast.F1.[o].Idx mutH mutCnt src tok ast ex sym (depth + 1) then true
+            else
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aC && not hit do
+                    invariant (0 <= i)
+                    decreases (aC - i)
+                    let armN = ex.[aS + i]
+                    if armN >= 0 then
+                        if ast.F2.[armN].Idx >= 0 && ccExprUsesMutHash ast.F2.[armN].Idx mutH mutCnt src tok ast ex sym (depth + 1) then hit <- true
+                        elif ccExprUsesMutHash ast.F3.[armN].Idx mutH mutCnt src tok ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | _ -> false
+
+let rec ccExprHasFieldRead (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid < 0 || depth >= 32 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Field -> ast.F4.[o].Idx = 0
+        | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield -> ccExprHasFieldRead ast.F1.[o].Idx ast ex (depth + 1)
+        | NodeKind.Unary -> ccExprHasFieldRead ast.F2.[o].Idx ast ex (depth + 1)
+        | NodeKind.Binop -> ccExprHasFieldRead ast.F2.[o].Idx ast ex (depth + 1) || ccExprHasFieldRead ast.F3.[o].Idx ast ex (depth + 1)
+        | NodeKind.Index -> ccExprHasFieldRead ast.F1.[o].Idx ast ex (depth + 1) || ccExprHasFieldRead ast.F2.[o].Idx ast ex (depth + 1)
+        | NodeKind.If -> ccExprHasFieldRead ast.F1.[o].Idx ast ex (depth + 1) || ccExprHasFieldRead ast.F2.[o].Idx ast ex (depth + 1) || ccExprHasFieldRead ast.F3.[o].Idx ast ex (depth + 1)
+        | NodeKind.Call ->
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < aC && not hit do
+                invariant (0 <= i)
+                decreases (aC - i)
+                if ccExprHasFieldRead ex.[aS + i] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                invariant (0 <= i)
+                decreases (c - i)
+                if ccExprHasFieldRead ex.[s + i] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Let -> ccExprHasFieldRead ast.F4.[o].Idx ast ex (depth + 1)
+        | NodeKind.LetTup | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.EnumCast | NodeKind.Lambda ->
+            ccExprHasFieldRead ast.F3.[o].Idx ast ex (depth + 1)
+        | _ -> false
+
+let rec ccExprCallsFi (nid: int) (targetFi: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid < 0 || targetFi < 0 || depth >= 32 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Call ->
+            if ast.F4.[o].Idx = (int CallKind.User) && ast.F5.[o] = targetFi then true
+            else
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aC && not hit do
+                    invariant (0 <= i)
+                    decreases (aC - i)
+                    if ccExprCallsFi ex.[aS + i] targetFi ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Var -> (ast.F4.[o].Idx = 3 || ast.F4.[o].Idx = 6) && ast.F5.[o] = targetFi
+        | NodeKind.Field -> ((ast.F4.[o].Idx = 2 || ast.F4.[o].Idx = 3) && ast.F5.[o] = targetFi) || ccExprCallsFi ast.F1.[o].Idx targetFi ast ex (depth + 1)
+        | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield -> ccExprCallsFi ast.F1.[o].Idx targetFi ast ex (depth + 1)
+        | NodeKind.Unary -> ccExprCallsFi ast.F2.[o].Idx targetFi ast ex (depth + 1)
+        | NodeKind.Binop -> ccExprCallsFi ast.F2.[o].Idx targetFi ast ex (depth + 1) || ccExprCallsFi ast.F3.[o].Idx targetFi ast ex (depth + 1)
+        | NodeKind.Index -> ccExprCallsFi ast.F1.[o].Idx targetFi ast ex (depth + 1) || ccExprCallsFi ast.F2.[o].Idx targetFi ast ex (depth + 1)
+        | NodeKind.If -> ccExprCallsFi ast.F1.[o].Idx targetFi ast ex (depth + 1) || ccExprCallsFi ast.F2.[o].Idx targetFi ast ex (depth + 1) || ccExprCallsFi ast.F3.[o].Idx targetFi ast ex (depth + 1)
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                invariant (0 <= i)
+                decreases (c - i)
+                if ccExprCallsFi ex.[s + i] targetFi ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Let -> ccExprCallsFi ast.F4.[o].Idx targetFi ast ex (depth + 1)
+        | NodeKind.LetTup | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.EnumCast | NodeKind.Lambda ->
+            ccExprCallsFi ast.F3.[o].Idx targetFi ast ex (depth + 1)
+        | NodeKind.Match ->
+            if ccExprCallsFi ast.F1.[o].Idx targetFi ast ex (depth + 1) then true
+            else
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aC && not hit do
+                    invariant (0 <= i)
+                    decreases (aC - i)
+                    let armN = ex.[aS + i]
+                    if armN >= 0 && (ccExprCallsFi ast.F2.[armN].Idx targetFi ast ex (depth + 1) || ccExprCallsFi ast.F3.[armN].Idx targetFi ast ex (depth + 1)) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Record ->
+            if ast.F1.[o].Idx >= 0 && ccExprCallsFi ast.F1.[o].Idx targetFi ast ex (depth + 1) then true
+            else
+                let fS = ast.F2.[o].Idx
+                let fC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < fC && not hit do
+                    invariant (0 <= i)
+                    decreases (fC - i)
+                    if ccExprCallsFi ex.[fS + i * 2 + 1] targetFi ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | _ -> false
+
+let ccDeclHasParamHash (dn: int) (targetH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    if dn < 0 || targetH = 0 then false
+    else
+        let pS = ast.F2.[dn].Idx
+        let pC = ast.F3.[dn].Idx
+        let mutable hit = false
+        let mutable i = 0
+        while i < pC && not hit do
+            invariant (0 <= i)
+            decreases (pC - i)
+            let pn = ex.[pS + i]
+            if pn >= 0 && ast.F1.[pn].Idx >= 0 then
+                let ph = ccHashSlice src (tokStart tok ast.F1.[pn].Idx) (tokLen tok ast.F1.[pn].Idx)
+                if ph = targetH then hit <- true
+            i <- i + 1
+        hit
+
+let ccTaintByVarHash (vh: int) (isShadow: bool) (rlTbl: ReqLetTrackSoA) (rlCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (rlCnt >= 0 && rlCnt <= RL_TRACK_CAP && fMeta.Length >= FMETA_LEN)
+    if vh <> 0 then
+        let mutable j = 0
+        while j < rlCnt do
+            invariant (0 <= j && j <= rlCnt)
+            decreases (rlCnt - j)
+            if rlTbl.Meta.Active.[j] <> 0 then
+                if isShadow && rlTbl.Head.NameH.[j] = vh then
+                    rlTbl.Meta.Active.[j] <- 0
+                else
+                    let rhsJ = rlTbl.Head.RhsN.[j]
+                    let isOwnParam =
+                        rlTbl.Head.Kind.[j] = (int NodeKind.DeclRequireLet) &&
+                        ccDeclHasParamHash rlTbl.Head.DeclN.[j] vh src tok ast ex
+                    if not isOwnParam && ccExprRefsVarHash rhsJ vh src tok ast ex fEnv fMeta 0 then
+                        rlTbl.Head.Tainted.[j] <- 1
+            j <- j + 1
+
+let rec ccPreTaintLoopMuts (nid: int) (rlTbl: ReqLetTrackSoA) (rlCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (depth: int) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (0 <= depth && depth <= 32 && rlCnt >= 0 && rlCnt <= RL_TRACK_CAP && fMeta.Length >= FMETA_LEN)
+    decreases (32 - depth)
+    if nid >= 0 && depth < 32 then
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.AssignVar ->
+            if ast.F1.[o].Idx >= 0 then
+                let vh = ccHashSlice src (tokStart tok ast.F1.[o].Idx) (tokLen tok ast.F1.[o].Idx)
+                ccTaintByVarHash vh false rlTbl rlCnt src tok ast ex fEnv fMeta
+            ccPreTaintLoopMuts ast.F2.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+        | NodeKind.AssignField ->
+            let mutable j = 0
+            while j < rlCnt do
+                invariant (0 <= j && j <= rlCnt)
+                decreases (rlCnt - j)
+                if rlTbl.Meta.Active.[j] <> 0 && ccExprHasFieldRead rlTbl.Head.RhsN.[j] ast ex 0 then
+                    rlTbl.Head.Tainted.[j] <- 1
+                j <- j + 1
+            ccPreTaintLoopMuts ast.F1.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+            ccPreTaintLoopMuts ast.F3.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+        | NodeKind.AssignIdx ->
+            let mutable j = 0
+            while j < rlCnt do
+                invariant (0 <= j && j <= rlCnt)
+                decreases (rlCnt - j)
+                if rlTbl.Meta.Active.[j] <> 0 && ccFindFirstIndexNode rlTbl.Head.RhsN.[j] ast ex 0 >= 0 then
+                    rlTbl.Head.Tainted.[j] <- 1
+                j <- j + 1
+            ccPreTaintLoopMuts ast.F3.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+        | NodeKind.Block ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < c do
+                invariant (0 <= i)
+                decreases (c - i)
+                ccPreTaintLoopMuts ex.[s + i] rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+                i <- i + 1
+        | NodeKind.If ->
+            ccPreTaintLoopMuts ast.F1.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+            ccPreTaintLoopMuts ast.F2.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+            ccPreTaintLoopMuts ast.F3.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+        | NodeKind.Check ->
+            ccPreTaintLoopMuts ast.F3.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+            ccPreTaintLoopMuts ast.F4.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+        | NodeKind.While ->
+            ccPreTaintLoopMuts ast.F2.[o].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+        | NodeKind.For ->
+            ccPreTaintLoopMuts ast.F5.[o] rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+        | NodeKind.Match ->
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < aC do
+                invariant (0 <= i)
+                decreases (aC - i)
+                let armN = ex.[aS + i]
+                if armN >= 0 then ccPreTaintLoopMuts ast.F3.[armN].Idx rlTbl rlCnt src tok ast ex fEnv fMeta (depth + 1)
+                i <- i + 1
+        | _ -> ()
+
+let rec ccValidateCheckReqLetHygiene
+    (nid: int) (rlTbl: ReqLetTrackSoA) (rlCntBox: int array) (mutH: int array) (mutCntBox: int array) (inLambda: bool)
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
+    (fEnv: FEnvStore) (fMeta: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 32 && rlCntBox.Length >= 1 && mutH.Length >= 64 && mutCntBox.Length >= 1 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    decreases (32 - depth)
+    if nid >= 0 && depth < 32 then
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Block ->
+            let savedRl = rlCntBox.[0]
+            let savedMut = mutCntBox.[0]
+            let bS = ast.F1.[o].Idx
+            let bC = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < bC do
+                invariant (0 <= i)
+                decreases (bC - i)
+                ccValidateCheckReqLetHygiene ex.[bS + i] rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                i <- i + 1
+            rlCntBox.[0] <- savedRl
+            mutCntBox.[0] <- savedMut
+        | NodeKind.RequireLet ->
+            let vTok = ast.F1.[o].Idx
+            let rhsN = ast.F3.[o].Idx
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let curMut = if mutCntBox.[0] >= 0 && mutCntBox.[0] <= 64 then mutCntBox.[0] else 64
+            let mutable inherTaint = 0
+            let mutable inherMut = if ccExprUsesMutHash rhsN mutH curMut src tok ast ex sym 0 then 1 else 0
+            let mutable j = 0
+            while j < curRl do
+                invariant (0 <= j && j <= curRl)
+                decreases (curRl - j)
+                if rlTbl.Meta.Active.[j] <> 0 then
+                    let jH = rlTbl.Head.NameH.[j]
+                    let jFi = rlTbl.Meta.Fi.[j]
+                    if (jH <> 0 && ccExprRefsVarHash rhsN jH src tok ast ex fEnv fMeta 0) || (jFi >= 0 && ccExprCallsFi rhsN jFi ast ex 0) then
+                        if rlTbl.Head.Tainted.[j] <> 0 then inherTaint <- 1
+                        if rlTbl.Head.ReadsMut.[j] <> 0 then inherMut <- 1
+                j <- j + 1
+            if vTok >= 0 then
+                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                ccTaintByVarHash vh true rlTbl curRl src tok ast ex fEnv fMeta
+                if curRl < RL_TRACK_CAP then
+                    rlTbl.Head.NameH.[curRl] <- vh
+                    rlTbl.Head.RhsN.[curRl] <- rhsN
+                    rlTbl.Head.DeclN.[curRl] <- nid
+                    rlTbl.Head.Kind.[curRl] <- (int NodeKind.RequireLet)
+                    rlTbl.Head.Tainted.[curRl] <- inherTaint
+                    rlTbl.Head.ReadsMut.[curRl] <- inherMut
+                    rlTbl.Meta.FromOuter.[curRl] <- 0
+                    rlTbl.Meta.TupIdx.[curRl] <- -1
+                    rlTbl.Meta.Fi.[curRl] <- -1
+                    rlTbl.Meta.Active.[curRl] <- 1
+                    rlCntBox.[0] <- curRl + 1
+        | NodeKind.RequireLetTup ->
+            let nStart = ast.F1.[o].Idx
+            let arity = ast.F2.[o].Idx
+            let rhsN = ast.F3.[o].Idx
+            let curRl0 = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let curMut = if mutCntBox.[0] >= 0 && mutCntBox.[0] <= 64 then mutCntBox.[0] else 64
+            let mutable inherTaint = 0
+            let mutable inherMut = if ccExprUsesMutHash rhsN mutH curMut src tok ast ex sym 0 then 1 else 0
+            let mutable j = 0
+            while j < curRl0 do
+                invariant (0 <= j && j <= curRl0)
+                decreases (curRl0 - j)
+                if rlTbl.Meta.Active.[j] <> 0 then
+                    let jH = rlTbl.Head.NameH.[j]
+                    let jFi = rlTbl.Meta.Fi.[j]
+                    if (jH <> 0 && ccExprRefsVarHash rhsN jH src tok ast ex fEnv fMeta 0) || (jFi >= 0 && ccExprCallsFi rhsN jFi ast ex 0) then
+                        if rlTbl.Head.Tainted.[j] <> 0 then inherTaint <- 1
+                        if rlTbl.Head.ReadsMut.[j] <> 0 then inherMut <- 1
+                j <- j + 1
+            let mutable ti = 0
+            while ti < arity do
+                invariant (0 <= ti)
+                decreases (arity - ti)
+                let vt = ex.[nStart + ti]
+                if vt >= 0 then
+                    let vh = ccHashSlice src (tokStart tok vt) (tokLen tok vt)
+                    let curRlT = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+                    ccTaintByVarHash vh true rlTbl curRlT src tok ast ex fEnv fMeta
+                    if curRlT < RL_TRACK_CAP then
+                        rlTbl.Head.NameH.[curRlT] <- vh
+                        rlTbl.Head.RhsN.[curRlT] <- rhsN
+                        rlTbl.Head.DeclN.[curRlT] <- nid
+                        rlTbl.Head.Kind.[curRlT] <- (int NodeKind.RequireLetTup)
+                        rlTbl.Head.Tainted.[curRlT] <- inherTaint
+                        rlTbl.Head.ReadsMut.[curRlT] <- inherMut
+                        rlTbl.Meta.FromOuter.[curRlT] <- 0
+                        rlTbl.Meta.TupIdx.[curRlT] <- ti
+                        rlTbl.Meta.Fi.[curRlT] <- -1
+                        rlTbl.Meta.Active.[curRlT] <- 1
+                        rlCntBox.[0] <- curRlT + 1
+                ti <- ti + 1
+        | NodeKind.DeclRequireLet ->
+            let nTok = ast.F1.[o].Idx
+            let bodyN = ast.F5.[o]
+            let lfi = ccFindFnByDeclNode nid sym st
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let curMut = if mutCntBox.[0] >= 0 && mutCntBox.[0] <= 64 then mutCntBox.[0] else 64
+            let mutable inherTaint = 0
+            let mutable inherMut = if ccExprUsesMutHash bodyN mutH curMut src tok ast ex sym 0 then 1 else 0
+            let mutable j = 0
+            while j < curRl do
+                invariant (0 <= j && j <= curRl)
+                decreases (curRl - j)
+                if rlTbl.Meta.Active.[j] <> 0 then
+                    let jH = rlTbl.Head.NameH.[j]
+                    let jFi = rlTbl.Meta.Fi.[j]
+                    if (jH <> 0 && not (ccDeclHasParamHash nid jH src tok ast ex) && ccExprRefsVarHash bodyN jH src tok ast ex fEnv fMeta 0) || (jFi >= 0 && ccExprCallsFi bodyN jFi ast ex 0) then
+                        if rlTbl.Head.Tainted.[j] <> 0 then inherTaint <- 1
+                        if rlTbl.Head.ReadsMut.[j] <> 0 then inherMut <- 1
+                j <- j + 1
+            if nTok >= 0 then
+                let nh = ccHashSlice src (tokStart tok nTok) (tokLen tok nTok)
+                ccTaintByVarHash nh true rlTbl curRl src tok ast ex fEnv fMeta
+                if curRl < RL_TRACK_CAP then
+                    rlTbl.Head.NameH.[curRl] <- nh
+                    rlTbl.Head.RhsN.[curRl] <- bodyN
+                    rlTbl.Head.DeclN.[curRl] <- nid
+                    rlTbl.Head.Kind.[curRl] <- (int NodeKind.DeclRequireLet)
+                    rlTbl.Head.Tainted.[curRl] <- inherTaint
+                    rlTbl.Head.ReadsMut.[curRl] <- inherMut
+                    rlTbl.Meta.FromOuter.[curRl] <- 0
+                    rlTbl.Meta.TupIdx.[curRl] <- -1
+                    rlTbl.Meta.Fi.[curRl] <- lfi
+                    rlTbl.Meta.Active.[curRl] <- 1
+                    rlCntBox.[0] <- curRl + 1
+        | NodeKind.Let ->
+            ccValidateCheckReqLetHygiene ast.F4.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let vTok = ast.F1.[o].Idx
+            if vTok >= 0 then
+                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+                ccTaintByVarHash vh true rlTbl curRl src tok ast ex fEnv fMeta
+                if ast.F2.[o].Idx <> 0 && mutCntBox.[0] >= 0 && mutCntBox.[0] < 64 then
+                    mutH.[mutCntBox.[0]] <- vh
+                    mutCntBox.[0] <- mutCntBox.[0] + 1
+        | NodeKind.LetTup ->
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let nStart = ast.F1.[o].Idx
+            let arity = ast.F2.[o].Idx
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let mutable ti = 0
+            while ti < arity do
+                invariant (0 <= ti)
+                decreases (arity - ti)
+                let vt = ex.[nStart + ti]
+                if vt >= 0 then
+                    let vh = ccHashSlice src (tokStart tok vt) (tokLen tok vt)
+                    ccTaintByVarHash vh true rlTbl curRl src tok ast ex fEnv fMeta
+                ti <- ti + 1
+        | NodeKind.AssignVar ->
+            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let vTok = ast.F1.[o].Idx
+            if vTok >= 0 then
+                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+                ccTaintByVarHash vh false rlTbl curRl src tok ast ex fEnv fMeta
+        | NodeKind.AssignField ->
+            ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let mutable j = 0
+            while j < curRl do
+                invariant (0 <= j && j <= curRl)
+                decreases (curRl - j)
+                if rlTbl.Meta.Active.[j] <> 0 && ccExprHasFieldRead rlTbl.Head.RhsN.[j] ast ex 0 then
+                    rlTbl.Head.Tainted.[j] <- 1
+                j <- j + 1
+        | NodeKind.AssignIdx ->
+            ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let mutable j = 0
+            while j < curRl do
+                invariant (0 <= j && j <= curRl)
+                decreases (curRl - j)
+                if rlTbl.Meta.Active.[j] <> 0 && ccFindFirstIndexNode rlTbl.Head.RhsN.[j] ast ex 0 >= 0 then
+                    rlTbl.Head.Tainted.[j] <- 1
+                j <- j + 1
+        | NodeKind.Check ->
+            let predN = ast.F2.[o].Idx
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let mutable j = 0
+            while j < curRl do
+                invariant (0 <= j && j <= curRl)
+                decreases (curRl - j)
+                if rlTbl.Meta.Active.[j] <> 0 then
+                    let jH = rlTbl.Head.NameH.[j]
+                    let jFi = rlTbl.Meta.Fi.[j]
+                    let isRef = (jH <> 0 && ccExprRefsVarHash predN jH src tok ast ex fEnv fMeta 0) || (jFi >= 0 && ccExprCallsFi predN jFi ast ex 0)
+                    if isRef then
+                        if rlTbl.Head.Tainted.[j] <> 0 then
+                            ccReportDiagAt "CCS8484 [CheckRequireLetDivergence]: require let binding referenced by check depends on variable or state mutated or shadowed before check" tok ast nid (int DiagKind.ContractPure) sym st
+                        elif inLambda && rlTbl.Meta.FromOuter.[j] <> 0 && rlTbl.Head.ReadsMut.[j] <> 0 then
+                            ccReportDiagAt "CCS8484 [CheckRequireLetClosureDivergence]: check inside closure cannot reference outer require let reading mutable state" tok ast nid (int DiagKind.ContractPure) sym st
+                j <- j + 1
+            // Branch-join taint across thenBr and elseBr
+            let snapT : int array = Array.zeroCreate RL_TRACK_CAP
+            let mutable si = 0
+            while si < curRl do
+                invariant (0 <= si && si <= curRl)
+                decreases (curRl - si)
+                snapT.[si] <- rlTbl.Head.Tainted.[si]
+                si <- si + 1
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let thenT : int array = Array.zeroCreate RL_TRACK_CAP
+            si <- 0
+            while si < curRl do
+                invariant (0 <= si && si <= curRl)
+                decreases (curRl - si)
+                thenT.[si] <- rlTbl.Head.Tainted.[si]
+                rlTbl.Head.Tainted.[si] <- snapT.[si]
+                si <- si + 1
+            ccValidateCheckReqLetHygiene ast.F4.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            si <- 0
+            while si < curRl do
+                invariant (0 <= si && si <= curRl)
+                decreases (curRl - si)
+                if thenT.[si] <> 0 then rlTbl.Head.Tainted.[si] <- 1
+                si <- si + 1
+        | NodeKind.If ->
+            ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let snapT : int array = Array.zeroCreate RL_TRACK_CAP
+            let mutable si = 0
+            while si < curRl do
+                invariant (0 <= si && si <= curRl)
+                decreases (curRl - si)
+                snapT.[si] <- rlTbl.Head.Tainted.[si]
+                si <- si + 1
+            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let thenT : int array = Array.zeroCreate RL_TRACK_CAP
+            si <- 0
+            while si < curRl do
+                invariant (0 <= si && si <= curRl)
+                decreases (curRl - si)
+                thenT.[si] <- rlTbl.Head.Tainted.[si]
+                rlTbl.Head.Tainted.[si] <- snapT.[si]
+                si <- si + 1
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            si <- 0
+            while si < curRl do
+                invariant (0 <= si && si <= curRl)
+                decreases (curRl - si)
+                if thenT.[si] <> 0 then rlTbl.Head.Tainted.[si] <- 1
+                si <- si + 1
+        | NodeKind.While ->
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            ccPreTaintLoopMuts ast.F2.[o].Idx rlTbl curRl src tok ast ex fEnv fMeta 0
+            ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let savedRl = rlCntBox.[0]
+            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            rlCntBox.[0] <- savedRl
+        | NodeKind.For ->
+            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            ccPreTaintLoopMuts ast.F5.[o] rlTbl curRl src tok ast ex fEnv fMeta 0
+            let savedRl = rlCntBox.[0]
+            ccValidateCheckReqLetHygiene ast.F5.[o] rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            rlCntBox.[0] <- savedRl
+        | NodeKind.Lambda ->
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let savedOuter : int array = Array.zeroCreate RL_TRACK_CAP
+            let mutable oi = 0
+            while oi < curRl do
+                invariant (0 <= oi && oi <= curRl)
+                decreases (curRl - oi)
+                savedOuter.[oi] <- rlTbl.Meta.FromOuter.[oi]
+                rlTbl.Meta.FromOuter.[oi] <- 1
+                oi <- oi + 1
+            let savedRl = rlCntBox.[0]
+            let savedMut = mutCntBox.[0]
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox true src tok ast ex sym st fEnv fMeta (depth + 1)
+            rlCntBox.[0] <- savedRl
+            mutCntBox.[0] <- savedMut
+            oi <- 0
+            while oi < curRl do
+                invariant (0 <= oi && oi <= curRl)
+                decreases (curRl - oi)
+                rlTbl.Meta.FromOuter.[oi] <- savedOuter.[oi]
+                oi <- oi + 1
+        | NodeKind.Match ->
+            ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            let snapT : int array = Array.zeroCreate RL_TRACK_CAP
+            let joinT : int array = Array.zeroCreate RL_TRACK_CAP
+            let mutable si = 0
+            while si < curRl do
+                invariant (0 <= si && si <= curRl)
+                decreases (curRl - si)
+                snapT.[si] <- rlTbl.Head.Tainted.[si]
+                joinT.[si] <- snapT.[si]
+                si <- si + 1
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            let mutable ai = 0
+            while ai < aC do
+                invariant (0 <= ai)
+                decreases (aC - ai)
+                let armN = ex.[aS + ai]
+                if armN >= 0 then
+                    si <- 0
+                    while si < curRl do
+                        invariant (0 <= si && si <= curRl)
+                        decreases (curRl - si)
+                        rlTbl.Head.Tainted.[si] <- snapT.[si]
+                        si <- si + 1
+                    let savedRl = rlCntBox.[0]
+                    ccValidateCheckReqLetHygiene ast.F2.[armN].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                    ccValidateCheckReqLetHygiene ast.F3.[armN].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                    rlCntBox.[0] <- savedRl
+                    si <- 0
+                    while si < curRl do
+                        invariant (0 <= si && si <= curRl)
+                        decreases (curRl - si)
+                        if rlTbl.Head.Tainted.[si] <> 0 then joinT.[si] <- 1
+                        si <- si + 1
+                ai <- ai + 1
+            si <- 0
+            while si < curRl do
+                invariant (0 <= si && si <= curRl)
+                decreases (curRl - si)
+                rlTbl.Head.Tainted.[si] <- joinT.[si]
+                si <- si + 1
+        | NodeKind.Call ->
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < aC do
+                invariant (0 <= i)
+                decreases (aC - i)
+                ccValidateCheckReqLetHygiene ex.[aS + i] rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                i <- i + 1
+        | NodeKind.Binop ->
+            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+        | NodeKind.Unary ->
+            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+        | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < c do
+                invariant (0 <= i)
+                decreases (c - i)
+                ccValidateCheckReqLetHygiene ex.[s + i] rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                i <- i + 1
+        | NodeKind.Record ->
+            ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            let fS = ast.F2.[o].Idx
+            let fC = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < fC do
+                invariant (0 <= i)
+                decreases (fC - i)
+                ccValidateCheckReqLetHygiene ex.[fS + i * 2 + 1] rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+                i <- i + 1
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield ->
+            ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+        | NodeKind.Index ->
+            ccValidateCheckReqLetHygiene ast.F1.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+            ccValidateCheckReqLetHygiene ast.F2.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+        | NodeKind.EnumCast ->
+            ccValidateCheckReqLetHygiene ast.F3.[o].Idx rlTbl rlCntBox mutH mutCntBox inLambda src tok ast ex sym st fEnv fMeta (depth + 1)
+        | _ -> ()
+
+let ccAnfAllocAst (k: int) (a1: int) (a2: int) (a3: int) (a4: int) (a5: int) (ty: int) (aux: int) (ast: AstSoA) (st: int array) (budget: int array) : int =
+    require (budget.Length >= 1)
+    let curN = st.[(stSlotIdx StateSlot.AstCnt)]
+    if budget.[0] <= 0 || curN < 0 || (curN + 1) > ast.Kind.Length then
+        budget.[0] <- -1
+        -1
+    else
+        budget.[0] <- budget.[0] - 1
+        st.[(stSlotIdx StateSlot.AstCnt)] <- curN + 1
+        let o = curN
+        ast.Kind.[o] <- toNodeKind (k)
+        ast.F1.[o] <- nodeIndex (a1)
+        ast.F2.[o] <- nodeIndex (a2)
+        ast.F3.[o] <- nodeIndex (a3)
+        ast.F4.[o] <- nodeIndex (a4)
+        ast.F5.[o] <- a5
+        ast.Ty.[o] <- nodeIndex (ty)
+        ast.Aux.[o] <- aux
+        curN
+
+let ccAnfAllocEx (cnt: int) (ex: int array) (st: int array) (budget: int array) : int =
+    require (budget.Length >= 1 && cnt >= 0)
+    let curE = st.[(stSlotIdx StateSlot.ExCnt)]
+    if budget.[0] < 0 || curE < 0 || curE + cnt > ex.Length then
+        budget.[0] <- -1
+        -1
+    else
+        st.[(stSlotIdx StateSlot.ExCnt)] <- curE + cnt
+        curE
+
+let rec ccExprNeedsAnf (nid: int) (rlTbl: ReqLetTrackSoA) (rlCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
+    require (0 <= depth && depth <= 32 && rlCnt >= 0 && rlCnt <= RL_TRACK_CAP)
+    decreases (32 - depth)
+    let _sFn = sym.Core.Fn
+    if nid < 0 || depth >= 32 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Var ->
+            let vMode = ast.F4.[o].Idx
+            if vMode = 6 then
+                let cfi = ast.F5.[o]
+                let dn = if cfi >= 0 then _sFn.DeclNode.[cfi] else -1
+                dn >= 0 && ((int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet))
+            elif vMode = 2 && ast.F1.[o].Idx >= 0 then
+                let vh = ccHashSlice src (tokStart tok ast.F1.[o].Idx) (tokLen tok ast.F1.[o].Idx)
+                let mutable hit = false
+                let mutable j = rlCnt - 1
+                while j >= 0 && not hit do
+                    invariant (j >= -1 && j < rlCnt)
+                    decreases (j + 1)
+                    if rlTbl.Meta.Active.[j] <> 0 && rlTbl.Head.NameH.[j] = vh then
+                        hit <- true
+                    j <- j - 1
+                hit
+            else false
+        | NodeKind.Field ->
+            if ast.F4.[o].Idx = 3 then
+                let cfi = ast.F5.[o]
+                let dn = if cfi >= 0 then _sFn.DeclNode.[cfi] else -1
+                dn >= 0 && ((int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet))
+            else ccExprNeedsAnf ast.F1.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Call ->
+            let isReqCall =
+                if ast.F4.[o].Idx = (int CallKind.User) then
+                    let cfi = ast.F5.[o]
+                    let dn = if cfi >= 0 then _sFn.DeclNode.[cfi] else -1
+                    dn >= 0 && ((int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet))
+                else false
+            if isReqCall then true
+            else
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aC && not hit do
+                    invariant (0 <= i)
+                    decreases (aC - i)
+                    if ccExprNeedsAnf ex.[aS + i] rlTbl rlCnt src tok ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield -> ccExprNeedsAnf ast.F1.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Unary -> ccExprNeedsAnf ast.F2.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Binop -> ccExprNeedsAnf ast.F2.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) || ccExprNeedsAnf ast.F3.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Index -> ccExprNeedsAnf ast.F1.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) || ccExprNeedsAnf ast.F2.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Slice -> ccExprNeedsAnf ast.F1.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) || ccExprNeedsAnf ast.F2.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) || ccExprNeedsAnf ast.F3.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.If -> ccExprNeedsAnf ast.F1.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) || ccExprNeedsAnf ast.F2.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) || ccExprNeedsAnf ast.F3.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                invariant (0 <= i)
+                decreases (c - i)
+                if ccExprNeedsAnf ex.[s + i] rlTbl rlCnt src tok ast ex sym (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Let -> ccExprNeedsAnf ast.F4.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.LetTup | NodeKind.EnumCast -> ccExprNeedsAnf ast.F3.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)
+        | NodeKind.Record ->
+            if ast.F1.[o].Idx >= 0 && ccExprNeedsAnf ast.F1.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) then true
+            else
+                let fS = ast.F2.[o].Idx
+                let fC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < fC && not hit do
+                    invariant (0 <= i)
+                    decreases (fC - i)
+                    if ccExprNeedsAnf ex.[fS + i * 2 + 1] rlTbl rlCnt src tok ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Match ->
+            if ccExprNeedsAnf ast.F1.[o].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) then true
+            else
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aC && not hit do
+                    invariant (0 <= i)
+                    decreases (aC - i)
+                    let armN = ex.[aS + i]
+                    if armN >= 0 && (ccExprNeedsAnf ast.F2.[armN].Idx rlTbl rlCnt src tok ast ex sym (depth + 1) || ccExprNeedsAnf ast.F3.[armN].Idx rlTbl rlCnt src tok ast ex sym (depth + 1)) then hit <- true
+                    i <- i + 1
+                hit
+        | _ -> false
+
+let rec ccAnfUnfoldExpr
+    (nid: int) (envH: int array) (envSynth: int array) (envCnt: int)
+    (rlTbl: ReqLetTrackSoA) (rlCnt: int)
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
+    (synthCtr: int array) (budget: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 32 && envCnt >= 0 && envCnt <= envH.Length && envH.Length <= envSynth.Length && rlCnt >= 0 && rlCnt <= RL_TRACK_CAP && synthCtr.Length >= 1 && budget.Length >= 1)
+    decreases (32 - depth)
+    let _sFn = sym.Core.Fn
+    if nid < 0 then -1
+    elif depth >= 32 || budget.[0] <= 0 then
+        budget.[0] <- -1
+        -1
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        let ty = ast.Ty.[o].Idx
+        match toNodeKind (k) with
+        | NodeKind.Var ->
+            let vMode = ast.F4.[o].Idx
+            if vMode = 6 then
+                let cfi = ast.F5.[o]
+                let dn = if cfi >= 0 then _sFn.DeclNode.[cfi] else -1
+                if dn >= 0 && ((int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet)) then
+                    let isLocH = hasFnFlag _sFn.Flags.[cfi] FnFlag.LocalErased
+                    let cEnvCnt = if isLocH then envCnt else 0
+                    let cRlCnt = if isLocH then rlCnt else 0
+                    ccAnfUnfoldExpr ast.F5.[dn] envH envSynth cEnvCnt rlTbl cRlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                else
+                    ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+            elif vMode = 2 && ast.F1.[o].Idx >= 0 then
+                let vh = ccHashSlice src (tokStart tok ast.F1.[o].Idx) (tokLen tok ast.F1.[o].Idx)
+                let mutable foundSynth = 0
+                let mutable ei = envCnt - 1
+                while ei >= 0 && foundSynth = 0 do
+                    invariant (ei >= -1 && ei < envCnt)
+                    decreases (ei + 1)
+                    if envH.[ei] = vh then foundSynth <- envSynth.[ei]
+                    ei <- ei - 1
+                if foundSynth <= -2 then
+                    ccAnfAllocAst (int NodeKind.Var) foundSynth ast.F2.[o].Idx ast.F3.[o].Idx 2 (-1) ty 0 ast st budget
+                else
+                    let mutable rlHit = -1
+                    let mutable j = rlCnt - 1
+                    while j >= 0 && rlHit < 0 do
+                        invariant (j >= -1 && j < rlCnt)
+                        decreases (j + 1)
+                        if rlTbl.Meta.Active.[j] <> 0 && rlTbl.Head.NameH.[j] = vh then
+                            rlHit <- j
+                        j <- j - 1
+                    if rlHit >= 0 && rlHit < rlCnt then
+                        let rKind = rlTbl.Head.Kind.[rlHit]
+                        let rhsN = rlTbl.Head.RhsN.[rlHit]
+                        if rKind = (int NodeKind.RequireLet) then
+                            ccAnfUnfoldExpr rhsN envH envSynth envCnt rlTbl rlHit src tok ast ex sym st synthCtr budget (depth + 1)
+                        elif rKind = (int NodeKind.RequireLetTup) then
+                            let tIdx = rlTbl.Meta.TupIdx.[rlHit]
+                            if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Tuple) && tIdx >= 0 && tIdx < ast.F2.[rhsN].Idx then
+                                let elN = ex.[ast.F1.[rhsN].Idx + tIdx]
+                                ccAnfUnfoldExpr elN envH envSynth envCnt rlTbl rlHit src tok ast ex sym st synthCtr budget (depth + 1)
+                            else
+                                let declN = rlTbl.Head.DeclN.[rlHit]
+                                let arity = ast.F2.[declN].Idx
+                                if arity > 0 && tIdx >= 0 && tIdx < arity then
+                                    let uRhs = ccAnfUnfoldExpr rhsN envH envSynth envCnt rlTbl rlHit src tok ast ex sym st synthCtr budget (depth + 1)
+                                    let sStart = ccAnfAllocEx arity ex st budget
+                                    let blkStart = ccAnfAllocEx 2 ex st budget
+                                    if sStart < 0 || blkStart < 0 || uRhs < 0 then -1
+                                    else
+                                        let mutable si = 0
+                                        while si < arity do
+                                            invariant (0 <= si && si <= arity)
+                                            decreases (arity - si)
+                                            let sTok = -2 - synthCtr.[0]
+                                            synthCtr.[0] <- synthCtr.[0] + 1
+                                            ex.[sStart + si] <- sTok
+                                            si <- si + 1
+                                        let ltN = ccAnfAllocAst (int NodeKind.LetTup) sStart arity uRhs (-1) ast.F5.[declN] (int PrimType.Unit) 0 ast st budget
+                                        let vN = ccAnfAllocAst (int NodeKind.Var) ex.[sStart + tIdx] 0 0 2 (-1) ty 0 ast st budget
+                                        ex.[blkStart] <- ltN
+                                        ex.[blkStart + 1] <- vN
+                                        ccAnfAllocAst (int NodeKind.Block) blkStart 2 0 0 0 ty 0 ast st budget
+                                else
+                                    ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+                        else
+                            ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+                    else
+                        ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+            else
+                ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.Field ->
+            if ast.F4.[o].Idx = 3 then
+                let cfi = ast.F5.[o]
+                let dn = if cfi >= 0 then _sFn.DeclNode.[cfi] else -1
+                if dn >= 0 && ((int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet)) then
+                    ccAnfUnfoldExpr ast.F5.[dn] envH envSynth 0 rlTbl 0 src tok ast ex sym st synthCtr budget (depth + 1)
+                else
+                    ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+            else
+                let uObj = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                ccAnfAllocAst k uObj ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.Call ->
+            let ck = ast.F4.[o].Idx
+            let cfi = ast.F5.[o]
+            let aStart = ast.F2.[o].Idx
+            let aCnt = if ast.F3.[o].Idx > 0 then ast.F3.[o].Idx else 0
+            let dn = if ck = (int CallKind.User) && cfi >= 0 then _sFn.DeclNode.[cfi] else -1
+            if dn >= 0 && ((int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet)) then
+                let fo = cfi
+                let pStart = _sFn.ParamStart.[fo]
+                let pCnt = _sFn.ParamCnt.[fo]
+                let isLocH = hasFnFlag _sFn.Flags.[fo] FnFlag.LocalErased
+                let cEnvH : int array = Array.zeroCreate 64
+                let cEnvS : int array = Array.zeroCreate 64
+                let mutable cEnvCnt = 0
+                let mutable cRlCnt = 0
+                if isLocH then
+                    let mutable ei = 0
+                    while ei < envCnt && cEnvCnt < 64 do
+                        invariant (0 <= ei && ei <= envCnt && 0 <= cEnvCnt && cEnvCnt <= 64)
+                        decreases (envCnt - ei)
+                        cEnvH.[cEnvCnt] <- envH.[ei]
+                        cEnvS.[cEnvCnt] <- envSynth.[ei]
+                        cEnvCnt <- cEnvCnt + 1
+                        ei <- ei + 1
+                    cRlCnt <- rlCnt
+                    let mutable rj = rlCnt - 1
+                    while rj >= 0 do
+                        invariant (rj >= -1 && rj < rlCnt && 0 <= cRlCnt && cRlCnt <= rlCnt)
+                        decreases (rj + 1)
+                        if rlTbl.Meta.Fi.[rj] = cfi then cRlCnt <- rj
+                        rj <- rj - 1
+                let letNodes : int array = Array.zeroCreate (if aCnt > 0 then aCnt else 1)
+                let mutable ai = 0
+                let mutable ok = true
+                while ai < aCnt && ok do
+                    invariant (0 <= ai && ai <= aCnt && 0 <= cEnvCnt && cEnvCnt <= 64)
+                    decreases (aCnt - ai)
+                    let argN = ex.[aStart + ai]
+                    let uArg = ccAnfUnfoldExpr argN envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                    if uArg < 0 then ok <- false
+                    else
+                        let sTok = -2 - synthCtr.[0]
+                        synthCtr.[0] <- synthCtr.[0] + 1
+                        let argTy = ast.Ty.[uArg].Idx
+                        let letN = ccAnfAllocAst (int NodeKind.Let) sTok 0 (-1) uArg argTy (int PrimType.Unit) 0 ast st budget
+                        if letN < 0 then ok <- false
+                        else
+                            letNodes.[ai] <- letN
+                            if ai < pCnt && cEnvCnt < 64 then
+                                let pn = ex.[pStart + ai]
+                                let pTok = ast.F1.[pn].Idx
+                                if pTok >= 0 then
+                                    cEnvH.[cEnvCnt] <- ccHashSlice src (tokStart tok pTok) (tokLen tok pTok)
+                                    cEnvS.[cEnvCnt] <- sTok
+                                    cEnvCnt <- cEnvCnt + 1
+                    ai <- ai + 1
+                if not ok then -1
+                else
+                    let uBody = ccAnfUnfoldExpr ast.F5.[dn] cEnvH cEnvS cEnvCnt rlTbl cRlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                    if uBody < 0 then -1
+                    elif aCnt = 0 then uBody
+                    else
+                        let blkS = ccAnfAllocEx (aCnt + 1) ex st budget
+                        if blkS < 0 then -1
+                        else
+                            let mutable bi = 0
+                            while bi < aCnt do
+                                invariant (0 <= bi && bi <= aCnt)
+                                decreases (aCnt - bi)
+                                ex.[blkS + bi] <- letNodes.[bi]
+                                bi <- bi + 1
+                            ex.[blkS + aCnt] <- uBody
+                            ccAnfAllocAst (int NodeKind.Block) blkS (aCnt + 1) 0 0 0 ty 0 ast st budget
+            else
+                let uCallee = if ck = (int CallKind.User) then ast.F1.[o].Idx else ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                let newAS = if aCnt > 0 then ccAnfAllocEx aCnt ex st budget else 0
+                if aCnt > 0 && newAS < 0 then -1
+                else
+                    let mutable ai = 0
+                    while ai < aCnt do
+                        invariant (0 <= ai && ai <= aCnt)
+                        decreases (aCnt - ai)
+                        ex.[newAS + ai] <- ccAnfUnfoldExpr ex.[aStart + ai] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                        ai <- ai + 1
+                    ccAnfAllocAst k uCallee newAS aCnt ck cfi ty ast.Aux.[o] ast st budget
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o].Idx
+            let bCnt = if ast.F2.[o].Idx > 0 then ast.F2.[o].Idx else 0
+            let bEnvH : int array = Array.zeroCreate 64
+            let bEnvS : int array = Array.zeroCreate 64
+            let mutable bEnvCnt = 0
+            let mutable ei = 0
+            while ei < envCnt && bEnvCnt < 64 do
+                invariant (0 <= ei && ei <= envCnt && 0 <= bEnvCnt && bEnvCnt <= 64)
+                decreases (envCnt - ei)
+                bEnvH.[bEnvCnt] <- envH.[ei]
+                bEnvS.[bEnvCnt] <- envSynth.[ei]
+                bEnvCnt <- bEnvCnt + 1
+                ei <- ei + 1
+            let outStmts : int array = Array.zeroCreate (if bCnt > 0 then bCnt else 1)
+            let mutable outCnt = 0
+            let mutable bi = 0
+            while bi < bCnt && budget.[0] > 0 do
+                invariant (0 <= bi && bi <= bCnt && 0 <= bEnvCnt && bEnvCnt <= 64 && 0 <= outCnt)
+                decreases (bCnt - bi)
+                let sn = ex.[bStart + bi]
+                let sk = if sn >= 0 then (int ast.Kind.[sn]) else -1
+                if sk = (int NodeKind.Require) || sk = (int NodeKind.Ensure) || sk = (int NodeKind.Prove) || sk = (int NodeKind.Invariant) || sk = (int NodeKind.Decreases) || sk = (int NodeKind.ProveLet) || sk = (int NodeKind.ProveLetTup) || sk = (int NodeKind.DeclRequireLet) || sk = (int NodeKind.DeclProveLet) then
+                    ()
+                elif sk = (int NodeKind.Let) || sk = (int NodeKind.RequireLet) then
+                    let vTok = ast.F1.[sn].Idx
+                    let rhsN = if sk = (int NodeKind.Let) then ast.F4.[sn].Idx else ast.F3.[sn].Idx
+                    let uRhs = ccAnfUnfoldExpr rhsN bEnvH bEnvS bEnvCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                    if uRhs >= 0 then
+                        let sTok = -2 - synthCtr.[0]
+                        synthCtr.[0] <- synthCtr.[0] + 1
+                        let letN = ccAnfAllocAst (int NodeKind.Let) sTok 0 (-1) uRhs ast.Ty.[uRhs].Idx (int PrimType.Unit) 0 ast st budget
+                        if letN >= 0 && outCnt < outStmts.Length then
+                            outStmts.[outCnt] <- letN
+                            outCnt <- outCnt + 1
+                        if vTok >= 0 && bEnvCnt < 64 then
+                            bEnvH.[bEnvCnt] <- ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                            bEnvS.[bEnvCnt] <- sTok
+                            bEnvCnt <- bEnvCnt + 1
+                elif sk = (int NodeKind.LetTup) || sk = (int NodeKind.RequireLetTup) then
+                    let nStart = ast.F1.[sn].Idx
+                    let arity = ast.F2.[sn].Idx
+                    let uRhs = ccAnfUnfoldExpr ast.F3.[sn].Idx bEnvH bEnvS bEnvCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                    if uRhs >= 0 && arity > 0 then
+                        let sStart = ccAnfAllocEx arity ex st budget
+                        if sStart >= 0 then
+                            let mutable ti = 0
+                            while ti < arity do
+                                invariant (0 <= ti && ti <= arity && 0 <= bEnvCnt && bEnvCnt <= 64)
+                                decreases (arity - ti)
+                                let sTok = -2 - synthCtr.[0]
+                                synthCtr.[0] <- synthCtr.[0] + 1
+                                ex.[sStart + ti] <- sTok
+                                let vt = ex.[nStart + ti]
+                                if vt >= 0 && bEnvCnt < 64 then
+                                    bEnvH.[bEnvCnt] <- ccHashSlice src (tokStart tok vt) (tokLen tok vt)
+                                    bEnvS.[bEnvCnt] <- sTok
+                                    bEnvCnt <- bEnvCnt + 1
+                                ti <- ti + 1
+                            let ltN = ccAnfAllocAst (int NodeKind.LetTup) sStart arity uRhs (-1) ast.F5.[sn] (int PrimType.Unit) 0 ast st budget
+                            if ltN >= 0 && outCnt < outStmts.Length then
+                                outStmts.[outCnt] <- ltN
+                                outCnt <- outCnt + 1
+                else
+                    let uS = ccAnfUnfoldExpr sn bEnvH bEnvS bEnvCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                    if uS >= 0 && outCnt < outStmts.Length then
+                        outStmts.[outCnt] <- uS
+                        outCnt <- outCnt + 1
+                bi <- bi + 1
+            if budget.[0] < 0 then -1
+            elif outCnt = 1 then outStmts.[0]
+            elif outCnt = 0 then ccAnfAllocAst (int NodeKind.Unit) 0 0 0 0 0 (int PrimType.Unit) 0 ast st budget
+            else
+                let outS = ccAnfAllocEx outCnt ex st budget
+                if outS < 0 then -1
+                else
+                    let mutable oi = 0
+                    while oi < outCnt do
+                        invariant (0 <= oi && oi <= outCnt)
+                        decreases (outCnt - oi)
+                        ex.[outS + oi] <- outStmts.[oi]
+                        oi <- oi + 1
+                    ccAnfAllocAst (int NodeKind.Block) outS outCnt 0 0 0 ty 0 ast st budget
+        | NodeKind.Binop ->
+            let uL = ccAnfUnfoldExpr ast.F2.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            let uR = ccAnfUnfoldExpr ast.F3.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            ccAnfAllocAst k ast.F1.[o].Idx uL uR ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.Unary ->
+            let uE = ccAnfUnfoldExpr ast.F2.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            ccAnfAllocAst k ast.F1.[o].Idx uE ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.If ->
+            let uC = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            let uT = ccAnfUnfoldExpr ast.F2.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            let uE = ccAnfUnfoldExpr ast.F3.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            ccAnfAllocAst k uC uT uE ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.Index ->
+            let uA = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            let uI = ccAnfUnfoldExpr ast.F2.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            ccAnfAllocAst k uA uI ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.Slice ->
+            let uA = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            let uL = ccAnfUnfoldExpr ast.F2.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            let uH = ccAnfUnfoldExpr ast.F3.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            ccAnfAllocAst k uA uL uH ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.ArrLength | NodeKind.TyAnnot ->
+            let uE = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            ccAnfAllocAst k uE ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.EnumCast ->
+            let uE = ccAnfUnfoldExpr ast.F3.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx uE ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.Tuple | NodeKind.ArrLit ->
+            let eS = ast.F1.[o].Idx
+            let eC = if ast.F2.[o].Idx > 0 then ast.F2.[o].Idx else 0
+            let newS = if eC > 0 then ccAnfAllocEx eC ex st budget else 0
+            if eC > 0 && newS < 0 then -1
+            else
+                let mutable i = 0
+                while i < eC do
+                    invariant (0 <= i && i <= eC)
+                    decreases (eC - i)
+                    ex.[newS + i] <- ccAnfUnfoldExpr ex.[eS + i] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                    i <- i + 1
+                ccAnfAllocAst k newS eC ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.Record ->
+            let uBase = if ast.F1.[o].Idx >= 0 then ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1) else -1
+            let fS = ast.F2.[o].Idx
+            let fC = if ast.F3.[o].Idx > 0 then ast.F3.[o].Idx else 0
+            let newFS = if fC > 0 then ccAnfAllocEx (fC * 2) ex st budget else 0
+            if fC > 0 && newFS < 0 then -1
+            else
+                let mutable i = 0
+                while i < fC do
+                    invariant (0 <= i && i <= fC)
+                    decreases (fC - i)
+                    ex.[newFS + i * 2] <- ex.[fS + i * 2]
+                    ex.[newFS + i * 2 + 1] <- ccAnfUnfoldExpr ex.[fS + i * 2 + 1] envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                    i <- i + 1
+                ccAnfAllocAst k uBase newFS fC ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | NodeKind.Match ->
+            let uScr = ccAnfUnfoldExpr ast.F1.[o].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+            let aS = ast.F2.[o].Idx
+            let aC = if ast.F3.[o].Idx > 0 then ast.F3.[o].Idx else 0
+            let newAS = if aC > 0 then ccAnfAllocEx aC ex st budget else 0
+            if aC > 0 && newAS < 0 then -1
+            else
+                let mutable i = 0
+                while i < aC do
+                    invariant (0 <= i && i <= aC)
+                    decreases (aC - i)
+                    let armN = ex.[aS + i]
+                    let uG = if ast.F2.[armN].Idx >= 0 then ccAnfUnfoldExpr ast.F2.[armN].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1) else -1
+                    let uB = ccAnfUnfoldExpr ast.F3.[armN].Idx envH envSynth envCnt rlTbl rlCnt src tok ast ex sym st synthCtr budget (depth + 1)
+                    ex.[newAS + i] <- ccAnfAllocAst (int NodeKind.MatchArm) ast.F1.[armN].Idx uG uB ast.F4.[armN].Idx ast.F5.[armN] ast.Ty.[armN].Idx ast.Aux.[armN] ast st budget
+                    i <- i + 1
+                ccAnfAllocAst k uScr newAS aC ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+        | _ ->
+            ccAnfAllocAst k ast.F1.[o].Idx ast.F2.[o].Idx ast.F3.[o].Idx ast.F4.[o].Idx ast.F5.[o] ty ast.Aux.[o] ast st budget
+
+let rec ccAnfWalkFn
+    (nid: int) (rlTbl: ReqLetTrackSoA) (rlCntBox: int array) (synthCtr: int array)
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 32 && rlCntBox.Length >= 1 && synthCtr.Length >= 1)
+    decreases (32 - depth)
+    if nid >= 0 && depth < 32 then
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Block ->
+            let savedRl = rlCntBox.[0]
+            let bS = ast.F1.[o].Idx
+            let bC = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < bC do
+                invariant (0 <= i)
+                decreases (bC - i)
+                ccAnfWalkFn ex.[bS + i] rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+                i <- i + 1
+            rlCntBox.[0] <- savedRl
+        | NodeKind.RequireLet ->
+            let vTok = ast.F1.[o].Idx
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            if vTok >= 0 && curRl < RL_TRACK_CAP then
+                rlTbl.Head.NameH.[curRl] <- ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                rlTbl.Head.RhsN.[curRl] <- ast.F3.[o].Idx
+                rlTbl.Head.DeclN.[curRl] <- nid
+                rlTbl.Head.Kind.[curRl] <- (int NodeKind.RequireLet)
+                rlTbl.Meta.TupIdx.[curRl] <- -1
+                rlTbl.Meta.Fi.[curRl] <- -1
+                rlTbl.Meta.Active.[curRl] <- 1
+                rlCntBox.[0] <- curRl + 1
+        | NodeKind.RequireLetTup ->
+            let nStart = ast.F1.[o].Idx
+            let arity = ast.F2.[o].Idx
+            let mutable ti = 0
+            while ti < arity do
+                invariant (0 <= ti)
+                decreases (arity - ti)
+                let vt = ex.[nStart + ti]
+                let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+                if vt >= 0 && curRl < RL_TRACK_CAP then
+                    rlTbl.Head.NameH.[curRl] <- ccHashSlice src (tokStart tok vt) (tokLen tok vt)
+                    rlTbl.Head.RhsN.[curRl] <- ast.F3.[o].Idx
+                    rlTbl.Head.DeclN.[curRl] <- nid
+                    rlTbl.Head.Kind.[curRl] <- (int NodeKind.RequireLetTup)
+                    rlTbl.Meta.TupIdx.[curRl] <- ti
+                    rlTbl.Meta.Fi.[curRl] <- -1
+                    rlTbl.Meta.Active.[curRl] <- 1
+                    rlCntBox.[0] <- curRl + 1
+                ti <- ti + 1
+        | NodeKind.DeclRequireLet ->
+            let nTok = ast.F1.[o].Idx
+            let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+            if nTok >= 0 && curRl < RL_TRACK_CAP then
+                rlTbl.Head.NameH.[curRl] <- ccHashSlice src (tokStart tok nTok) (tokLen tok nTok)
+                rlTbl.Head.RhsN.[curRl] <- ast.F5.[o]
+                rlTbl.Head.DeclN.[curRl] <- nid
+                rlTbl.Head.Kind.[curRl] <- (int NodeKind.DeclRequireLet)
+                rlTbl.Meta.TupIdx.[curRl] <- -1
+                rlTbl.Meta.Fi.[curRl] <- ccFindFnByDeclNode nid sym st
+                rlTbl.Meta.Active.[curRl] <- 1
+                rlCntBox.[0] <- curRl + 1
+        | NodeKind.Let ->
+            ccAnfWalkFn ast.F4.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            let vTok = ast.F1.[o].Idx
+            if vTok >= 0 then
+                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+                let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+                let mutable j = 0
+                while j < curRl do
+                    invariant (0 <= j && j <= curRl)
+                    decreases (curRl - j)
+                    if rlTbl.Head.NameH.[j] = vh then rlTbl.Meta.Active.[j] <- 0
+                    j <- j + 1
+        | NodeKind.LetTup ->
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.Check ->
+            if ast.Aux.[o] = 0 then
+                let predN = ast.F2.[o].Idx
+                let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
+                if ccExprNeedsAnf predN rlTbl curRl src tok ast ex sym 0 then
+                    let budget : int array = Array.zeroCreate 1
+                    budget.[0] <- CHK_UNFOLD_NODE_BUDGET
+                    let emptyH : int array = Array.zeroCreate 1
+                    let unfoldedN = ccAnfUnfoldExpr predN emptyH emptyH 0 rlTbl curRl src tok ast ex sym st synthCtr budget 0
+                    if budget.[0] < 0 || unfoldedN < 0 then
+                        ccReportDiagAt "CCS8488 [KernelProofRejected]: dynamic check ANF unfolding exceeded node budget" tok ast nid (int DiagKind.KernelRejected) sym st
+                    else
+                        ast.F5.[o] <- unfoldedN + 1
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F4.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.If ->
+            ccAnfWalkFn ast.F1.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F2.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.While ->
+            ccAnfWalkFn ast.F1.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            let savedRl = rlCntBox.[0]
+            ccAnfWalkFn ast.F2.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            rlCntBox.[0] <- savedRl
+        | NodeKind.For ->
+            ccAnfWalkFn ast.F2.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            let savedRl = rlCntBox.[0]
+            ccAnfWalkFn ast.F5.[o] rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            rlCntBox.[0] <- savedRl
+        | NodeKind.Lambda ->
+            let savedRl = rlCntBox.[0]
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            rlCntBox.[0] <- savedRl
+        | NodeKind.Match ->
+            ccAnfWalkFn ast.F1.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            let mutable ai = 0
+            while ai < aC do
+                invariant (0 <= ai)
+                decreases (aC - ai)
+                let armN = ex.[aS + ai]
+                if armN >= 0 then
+                    let savedRl = rlCntBox.[0]
+                    ccAnfWalkFn ast.F2.[armN].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+                    ccAnfWalkFn ast.F3.[armN].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+                    rlCntBox.[0] <- savedRl
+                ai <- ai + 1
+        | NodeKind.Call ->
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < aC do
+                invariant (0 <= i)
+                decreases (aC - i)
+                ccAnfWalkFn ex.[aS + i] rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | NodeKind.Binop ->
+            ccAnfWalkFn ast.F2.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.Unary ->
+            ccAnfWalkFn ast.F2.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.AssignVar ->
+            ccAnfWalkFn ast.F2.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.AssignField ->
+            ccAnfWalkFn ast.F1.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.AssignIdx ->
+            ccAnfWalkFn ast.F1.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F2.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < c do
+                invariant (0 <= i)
+                decreases (c - i)
+                ccAnfWalkFn ex.[s + i] rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | NodeKind.Record ->
+            ccAnfWalkFn ast.F1.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            let fS = ast.F2.[o].Idx
+            let fC = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < fC do
+                invariant (0 <= i)
+                decreases (fC - i)
+                ccAnfWalkFn ex.[fS + i * 2 + 1] rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.CeYield ->
+            ccAnfWalkFn ast.F1.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.Index ->
+            ccAnfWalkFn ast.F1.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+            ccAnfWalkFn ast.F2.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | NodeKind.EnumCast ->
+            ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
+        | _ -> ()
+
+let ccRunPostContractCheckValidationAndAnf
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
+    (fEnv: FEnvStore) (fMeta: int array) (fnHasCheck: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let _sFn = sym.Core.Fn
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let useMask = fnHasCheck.Length >= fnCnt && fnCnt > 0
+    let rlTbl = rlTrackSoaCreate ()
+    let rlCntBox : int array = Array.zeroCreate 1
+    let mutH : int array = Array.zeroCreate 64
+    let mutCntBox : int array = Array.zeroCreate 1
+    // 1. Universal anti-divergence & anti-shadowing validation (`CCS8484`) across runtime functions containing Check/RequireLet
+    let mutable fi = 0
+    while fi < fnCnt do
+        if not useMask || fnHasCheck.[fi] <> 0 then
+            let fo = fi
+            let flags = _sFn.Flags.[fo]
+            let dn = _sFn.DeclNode.[fo]
+            if dn >= 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) then
+                rlCntBox.[0] <- 0
+                mutCntBox.[0] <- 0
+                ccValidateCheckReqLetHygiene ast.F5.[dn] rlTbl rlCntBox mutH mutCntBox false src tok ast ex sym st fEnv fMeta 0
+        fi <- fi + 1
+    // 2. Non-destructive ANF unfolding for dynamic `NodeKind.Check` (skipped if any error occurred!)
+    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && st.[(stSlotIdx StateSlot.ContractErr)] = 0 then
+        let synthCtr : int array = Array.zeroCreate 1
+        fi <- 0
+        while fi < fnCnt do
+            if not useMask || fnHasCheck.[fi] <> 0 then
+                let fo = fi
+                let flags = _sFn.Flags.[fo]
+                let dn = _sFn.DeclNode.[fo]
+                if dn >= 0 && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) then
+                    rlCntBox.[0] <- 0
+                    ccAnfWalkFn ast.F5.[dn] rlTbl rlCntBox synthCtr src tok ast ex sym st 0
+            fi <- fi + 1
+
+/// Verify every concrete record and DU type-attached `invariant`:
+/// transitive declaration-order stratification (`CCS8486`), guarded definedness (`CCS8481`),
+/// and body obligation/contract checking with self-assumption of `T` suppressed (`CcPoolRegion.SuppressInvTy`).
+let ccVerifyAllTypeInvariants (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let _sRec = sym.Core.Rec
+    let _sDu = sym.Core.Du
+    let ensDummy : int array = Array.zeroCreate 2
+    let emptyP = ccPool.Raw
+    let emptyA = ccPool.Raw
+    let verifyOneInvBlk (invBlk: int) (targetTy: int) (declPos: int) =
+        if invBlk >= 0 && invBlk < ast.Kind.Length then
+            ccCheckInvStratification invBlk targetTy declPos src tok ast ex sym st 0
+            let prevSup = ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
+            ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- targetTy
+            let checkClause (invN: int) =
+                if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
+                    let predN = ast.F2.[invN].Idx
+                    fMeta.[fmSlot FMetaSlot.VarCnt] <- 0
+                    fMeta.[fmSlot FMetaSlot.RelCnt] <- 0
+                    fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
+                    fMeta.[fmSlot FMetaSlot.SubCnt] <- 0
+                    fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
+                    fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
+                    fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
+                    fMeta.[fmSlot FMetaSlot.MutCnt] <- 0
+                    fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
+                    fEnv.Raw.[(feSlot FeRegion.FldCnt)] <- 0
+                    fEnv.Raw.[(feSlot FeRegion.Ovf)] <- 0
+                    fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <- 1
+                    relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
+                    relEnv.Raw.[(relSlot RelRegion.DisjCnt)] <- 0
+                    relEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- 0
+                    relEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- 0
+                    ccResetEg fEnv relEnv
+                    ccCheckDefinedness predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                    ccCheckExpr predN (invN + 1) false ensDummy 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts 0
+            if (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
+                let s = ast.F1.[invBlk].Idx
+                let rawCnt = ast.F2.[invBlk].Idx
+                let cnt = if rawCnt > 0 then rawCnt else 0
+                let mutable i = 0
+                while i < cnt do
+                    invariant (0 <= i && i <= cnt)
+                    decreases (cnt - i)
+                    checkClause ex.[s + i]
+                    i <- i + 1
+            else
+                checkClause invBlk
+            ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- prevSup
+    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let recLim = if recCnt < 0 then 0 elif recCnt > SYM_REC_INV_CAP then SYM_REC_INV_CAP else recCnt
+    let mutable ri = 0
+    while ri < recLim do
+        invariant (0 <= ri && ri <= recLim)
+        decreases (recLim - ri)
+        let invBlkR = recInvBlk sym ri
+        if invBlkR >= 0 then
+            let ro = ri
+            let declPosR = if ro < _sRec.NameOff.Length then _sRec.NameOff.[ro] else 0
+            verifyOneInvBlk invBlkR (makeTypeId TypeRange.RecBase ri) declPosR
+        ri <- ri + 1
+    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+    let duLim = if duCnt < 0 then 0 elif duCnt > SYM_DU_INV_CAP then SYM_DU_INV_CAP else duCnt
+    let mutable di = 0
+    while di < duLim do
+        invariant (0 <= di && di <= duLim)
+        decreases (duLim - di)
+        let invBlkD = duInvBlk sym di
+        if invBlkD >= 0 then
+            let doo = di
+            let declPosD = if doo < _sDu.NameOff.Length then _sDu.NameOff.[doo] else 0
+            verifyOneInvBlk invBlkD (makeTypeId TypeRange.DuBase di) declPosD
+        di <- di + 1
+
+/// Fast AST check: does expression `nid` touch any type carrying a direct or transitive type `invariant`?
+let rec ccExprTouchesInvType (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid < 0 || depth >= 32 || nid >= ast.Kind.Length then false
+    else
+        let o = nid
+        let ty = ast.Ty.[o].Idx
+        if ccTyContainsInvariant ty sym 0 then true
+        else
+            match toNodeKind (int ast.Kind.[o]) with
+            | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+                let s = ast.F1.[o].Idx
+                let rawC = ast.F2.[o].Idx
+                let c = if rawC > 0 then rawC else 0
+                let mutable hit = false
+                let mutable i = 0
+                while i < c && not hit do
+                    invariant (0 <= i && i <= c)
+                    decreases (c - i)
+                    if ccExprTouchesInvType ex.[s + i] ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+            | NodeKind.Let ->
+                ccExprTouchesInvType ast.F4.[o].Idx ast ex sym (depth + 1)
+            | NodeKind.If ->
+                ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1) ||
+                ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1) ||
+                ccExprTouchesInvType ast.F3.[o].Idx ast ex sym (depth + 1)
+            | NodeKind.While ->
+                ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1) ||
+                ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1)
+            | NodeKind.For ->
+                ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1) ||
+                ccExprTouchesInvType ast.F3.[o].Idx ast ex sym (depth + 1) ||
+                ccExprTouchesInvType ast.F4.[o].Idx ast ex sym (depth + 1)
+            | NodeKind.Call ->
+                let aS = ast.F2.[o].Idx
+                let rawA = ast.F3.[o].Idx
+                let aC = if rawA > 0 then rawA else 0
+                let mutable hit = ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1)
+                let mutable i = 0
+                while i < aC && not hit do
+                    invariant (0 <= i && i <= aC)
+                    decreases (aC - i)
+                    if ccExprTouchesInvType ex.[aS + i] ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+            | NodeKind.Record ->
+                let fS = ast.F2.[o].Idx
+                let rawF = ast.F3.[o].Idx
+                let fC = if rawF > 0 then rawF else 0
+                let mutable hit = ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1)
+                let mutable i = 0
+                while i < fC && not hit do
+                    invariant (0 <= i && i <= fC)
+                    decreases (fC - i)
+                    if ccExprTouchesInvType ex.[fS + i * 2 + 1] ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+            | NodeKind.Match ->
+                let aS = ast.F2.[o].Idx
+                let rawA = ast.F3.[o].Idx
+                let aC = if rawA > 0 then rawA else 0
+                let mutable hit = ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1)
+                let mutable i = 0
+                while i < aC && not hit do
+                    invariant (0 <= i && i <= aC)
+                    decreases (aC - i)
+                    let armN = ex.[aS + i]
+                    if ccExprTouchesInvType ast.F2.[armN].Idx ast ex sym (depth + 1) || ccExprTouchesInvType ast.F3.[armN].Idx ast ex sym (depth + 1) then
+                        hit <- true
+                    i <- i + 1
+                hit
+            | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager ->
+                ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1)
+            | NodeKind.Index | NodeKind.AssignVar ->
+                ccExprTouchesInvType ast.F1.[o].Idx ast ex sym (depth + 1) || ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1)
+            | NodeKind.Binop ->
+                ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1) || ccExprTouchesInvType ast.F3.[o].Idx ast ex sym (depth + 1)
+            | NodeKind.Unary ->
+                ccExprTouchesInvType ast.F2.[o].Idx ast ex sym (depth + 1)
+            | _ -> false
+
+/// Narrow e-graph gate for type invariants: only enable `Eg` when the function constructs, mutates, or directly
+/// accepts a value carrying a type invariant (not merely passing an SoA wrapper containing `View<NodeIndex>`).
+let rec ccExprNeedsInvEg (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid < 0 || depth >= 32 || nid >= ast.Kind.Length then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Record ->
+            if tyDirectInvBlk sym ast.Ty.[o].Idx >= 0 then true
+            else
+                let fS = ast.F2.[o].Idx
+                let rawF = ast.F3.[o].Idx
+                let fC = if rawF > 0 then rawF else 0
+                let mutable hit = ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1)
+                let mutable i = 0
+                while i < fC && not hit do
+                    invariant (0 <= i && i <= fC)
+                    decreases (fC - i)
+                    if ccExprNeedsInvEg ex.[fS + i * 2 + 1] ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.AssignField ->
+            let recvN = ast.F1.[o].Idx
+            let isDirectInv = recvN >= 0 && recvN < ast.Kind.Length && tyDirectInvBlk sym ast.Ty.[recvN].Idx >= 0
+            isDirectInv || ccExprNeedsInvEg recvN ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F3.[o].Idx ast ex sym (depth + 1)
+        | NodeKind.Call ->
+            let ck = ast.F4.[o].Idx
+            let isInvCtor =
+                (ck = (int CallKind.CtorDu) && tyDirectInvBlk sym ast.Ty.[o].Idx >= 0) ||
+                ((ck = (int CallKind.ArrZero) || ck = (int CallKind.ArenaAlloc) || ck = (int CallKind.NativeZeroed)) && ccTyContainsInvariant ast.Ty.[o].Idx sym 0)
+            if isInvCtor then true
+            else
+                let aS = ast.F2.[o].Idx
+                let rawA = ast.F3.[o].Idx
+                let aC = if rawA > 0 then rawA else 0
+                let mutable hit = ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1)
+                let mutable i = 0
+                while i < aC && not hit do
+                    invariant (0 <= i && i <= aC)
+                    decreases (aC - i)
+                    if ccExprNeedsInvEg ex.[aS + i] ast ex sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let rawC = ast.F2.[o].Idx
+            let c = if rawC > 0 then rawC else 0
+            let mutable hit = false
+            let mutable i = 0
+            while i < c && not hit do
+                invariant (0 <= i && i <= c)
+                decreases (c - i)
+                if ccExprNeedsInvEg ex.[s + i] ast ex sym (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Let ->
+            ccExprNeedsInvEg ast.F4.[o].Idx ast ex sym (depth + 1)
+        | NodeKind.If ->
+            ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1) ||
+            ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1) ||
+            ccExprNeedsInvEg ast.F3.[o].Idx ast ex sym (depth + 1)
+        | NodeKind.While ->
+            ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1) ||
+            ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1)
+        | NodeKind.For ->
+            ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1) ||
+            ccExprNeedsInvEg ast.F3.[o].Idx ast ex sym (depth + 1) ||
+            ccExprNeedsInvEg ast.F5.[o] ast ex sym (depth + 1)
+        | NodeKind.Match ->
+            let aS = ast.F2.[o].Idx
+            let rawA = ast.F3.[o].Idx
+            let aC = if rawA > 0 then rawA else 0
+            let mutable hit = ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1)
+            let mutable i = 0
+            while i < aC && not hit do
+                invariant (0 <= i && i <= aC)
+                decreases (aC - i)
+                let armN = ex.[aS + i]
+                if ccExprNeedsInvEg ast.F2.[armN].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F3.[armN].Idx ast ex sym (depth + 1) then
+                    hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot | NodeKind.Eager ->
+            ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1)
+        | NodeKind.Index | NodeKind.AssignVar ->
+            ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1)
+        | NodeKind.AssignIdx ->
+            ccExprNeedsInvEg ast.F1.[o].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F3.[o].Idx ast ex sym (depth + 1)
+        | NodeKind.Binop ->
+            ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1) || ccExprNeedsInvEg ast.F3.[o].Idx ast ex sym (depth + 1)
+        | NodeKind.Unary ->
+            ccExprNeedsInvEg ast.F2.[o].Idx ast ex sym (depth + 1)
+        | _ -> false
+
+let ccFnNeedsInvEg (fo: int) (bodyN: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    let _sFn = sym.Core.Fn
+    let retTy = _sFn.RetTy.[fo]
+    if tyDirectInvBlk sym retTy >= 0 && not (isSoaTy sym retTy) then true
+    else
+        let pStart = _sFn.ParamStart.[fo]
+        let rawP = _sFn.ParamCnt.[fo]
+        let pCnt = if rawP > 0 then rawP else 0
+        let mutable hit = false
+        let mutable i = 0
+        while i < pCnt && not hit do
+            invariant (0 <= i && i <= pCnt)
+            decreases (pCnt - i)
+            let pn = ex.[pStart + i]
+            if pn >= 0 && pn < ast.Kind.Length then
+                let pTy = ast.Ty.[pn].Idx
+                if tyDirectInvBlk sym pTy >= 0 && not (isSoaTy sym pTy) then
+                    hit <- true
+            i <- i + 1
+        if hit then true
+        else ccExprNeedsInvEg bodyN ast ex sym 0
+
+let ccFnTouchesInvType (fo: int) (bodyN: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    let _sFn = sym.Core.Fn
+    if ccTyContainsInvariant _sFn.RetTy.[fo] sym 0 then true
+    else
+        let pStart = _sFn.ParamStart.[fo]
+        let rawP = _sFn.ParamCnt.[fo]
+        let pCnt = if rawP > 0 then rawP else 0
+        let mutable hit = false
+        let mutable i = 0
+        while i < pCnt && not hit do
+            invariant (0 <= i && i <= pCnt)
+            decreases (pCnt - i)
+            let pn = ex.[pStart + i]
+            if pn >= 0 && pn < ast.Kind.Length && ccTyContainsInvariant ast.Ty.[pn].Idx sym 0 then
+                hit <- true
+            i <- i + 1
+        if hit then true
+        else ccExprTouchesInvType bodyN ast ex sym 0
+
+/// Register a proved 1-param conditional lemma `P(x) => Q(f(x))` into `ccPool.Auto`,
+/// setting its O(1) `AutoHeadMask` bloom bit, deduplicating identical lemmas, and performing
+/// machine-proof-assistant **cut-elimination / transitive lemma folding**:
+/// if prior lemma `L1: P1(x) => P2(x)` matches `L2: P2(x) => Q2(f(x))` under parameter renaming,
+/// fold them directly into `L12: P1(x) => Q2(f(x))` so depth-2 chaining discharges in 1 step!
+let ccRegisterAutoLemma (fi: int) (rp: int) (ep: int) (pStart: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (ccPool: CcPoolStore) : bool =
+    require (ccPool.Raw.Length >= CC_POOL_LEN)
+    let aLem = ccPool.Auto
+    let aCnt0 = ccPool.Raw.[(ccPoolSlot CcPoolRegion.AutoCnt)]
+    if aCnt0 < 0 || aCnt0 >= CC_AUTO_CAP || rp < 0 || ep < 0 then false
+    else
+        let p0Tok = ast.F1.[ex.[pStart]].Idx
+        if p0Tok < 0 || (int ast.Kind.[ep]) <> (int NodeKind.Binop) then false
+        else
+            let p0H = ccHashSlice src (tokStart tok p0Tok) (tokLen tok p0Tok)
+            let elN = ast.F2.[ep].Idx
+            let erN = ast.F3.[ep].Idx
+            let mutable headFn = -1
+            if elN >= 0 && (int ast.Kind.[elN]) = (int NodeKind.Call) && ast.F4.[elN].Idx = (int CallKind.User) && ast.F3.[elN].Idx = 1 then
+                let arg0 = ex.[ast.F2.[elN].Idx]
+                if arg0 >= 0 && (int ast.Kind.[arg0]) = (int NodeKind.Var) && ast.F1.[arg0].Idx >= 0 &&
+                   ccHashSlice src (tokStart tok ast.F1.[arg0].Idx) (tokLen tok ast.F1.[arg0].Idx) = p0H then
+                    headFn <- ast.F5.[elN]
+            elif erN >= 0 && (int ast.Kind.[erN]) = (int NodeKind.Call) && ast.F4.[erN].Idx = (int CallKind.User) && ast.F3.[erN].Idx = 1 then
+                let arg0 = ex.[ast.F2.[erN].Idx]
+                if arg0 >= 0 && (int ast.Kind.[arg0]) = (int NodeKind.Var) && ast.F1.[arg0].Idx >= 0 &&
+                   ccHashSlice src (tokStart tok ast.F1.[arg0].Idx) (tokLen tok ast.F1.[arg0].Idx) = p0H then
+                    headFn <- ast.F5.[erN]
+            if headFn < 0 || p0H = 0 then false
+            else
+                // Deduplicate identical `(HeadFn, ReqN, EnsN)` entries
+                let mutable isDup = false
+                let mutable di = 0
+                while di < aCnt0 && not isDup do
+                    if aLem.HeadFn.[di] = headFn && aLem.ParamH.[di] = p0H &&
+                       ccExprSame aLem.ReqN.[di] rp src tok ast ex ccPool.Raw ccPool.Raw 0 &&
+                       ccExprSame aLem.EnsN.[di] ep src tok ast ex ccPool.Raw ccPool.Raw 0 then
+                        isDup <- true
+                    di <- di + 1
+                if isDup then false
+                else
+                    aLem.FnIdx.[aCnt0] <- fi
+                    aLem.HeadFn.[aCnt0] <- headFn
+                    aLem.ReqN.[aCnt0] <- rp
+                    aLem.EnsN.[aCnt0] <- ep
+                    aLem.ParamH.[aCnt0] <- p0H
+                    aLem.Flags.[aCnt0] <- 0
+                    let mutable nextCnt = aCnt0 + 1
+                    ccPool.Raw.[(ccPoolSlot CcPoolRegion.AutoCnt)] <- nextCnt
+                    ccPool.Raw.[(ccPoolSlot CcPoolRegion.AutoHeadMask)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.AutoHeadMask)] ||| (1 <<< (headFn &&& 63))
+                    // Cut-elimination / transitive lemma folding: if existing `L1: P1(x) => Q1(x)` has `Q1 == rp` (same param hash), fold `L12: P1(x) => ep`!
+                    let mutable fiL = 0
+                    while fiL < aCnt0 && nextCnt < CC_AUTO_CAP do
+                        if aLem.ParamH.[fiL] = p0H && aLem.HeadFn.[fiL] <> headFn &&
+                           ccExprSame aLem.EnsN.[fiL] rp src tok ast ex ccPool.Raw ccPool.Raw 0 then
+                            aLem.FnIdx.[nextCnt] <- fi
+                            aLem.HeadFn.[nextCnt] <- headFn
+                            aLem.ReqN.[nextCnt] <- aLem.ReqN.[fiL]
+                            aLem.EnsN.[nextCnt] <- ep
+                            aLem.ParamH.[nextCnt] <- p0H
+                            aLem.Flags.[nextCnt] <- 1
+                            nextCnt <- nextCnt + 1
+                            ccPool.Raw.[(ccPoolSlot CcPoolRegion.AutoCnt)] <- nextCnt
+                        fiL <- fiL + 1
+                    true
+
+let checkContractsSlow (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    let _sFn = sym.Core.Fn
+    let _sDu = sym.Core.Du
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let relEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let fMeta : int array = Array.zeroCreate FMETA_LEN
+    let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+    let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let modFMeta : int array = Array.zeroCreate FMETA_LEN
+    let ccPool = ccPoolStoreCreate ()
+    let aLem = ccPool.Auto
+    let reqList : int array = Array.zeroCreate 32
+    let ensList : int array = Array.zeroCreate 32
+    let cCnts : int array = Array.zeroCreate 2
+    let emptyP = ccPool.Raw
+    let emptyA = ccPool.Raw
+    modFEnv.Raw.[(feSlot FeRegion.EgEnabled)] <- 1
+    egReset modRelEnv
+    modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
+    modRelEnv.Raw.[(relSlot RelRegion.DisjCnt)] <- 0
+    modRelEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- 0
+    modRelEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- 0
+    // Verify module-level bare `prove (P)` assertions in source order and retain proved facts onward!
+    let mdStart = st.[(stSlotIdx StateSlot.DeclStart)]
+    let mdCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let mutable mdi = 0
+    while mdi < mdCnt do
+        let mdn = ex.[mdStart + mdi]
+        if mdn >= 0 && (int ast.Kind.[mdn]) = (int NodeKind.Prove) then
+            let predN = ast.F2.[mdn].Idx
+            ccCheckDefinedness predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
+            ccCheckExpr predN (mdn + 1) false ensList 0 src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool phgHdr phgObs phgCts 0
+            let outc = ccEvalPred predN src tok ast ex sym st modFEnv modRelEnv modFMeta ccPool emptyP emptyA 0 0
+            if outc = (int ProofOutcome.Proved) then
+                let _ = phgAddContract phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                ccAssumePred predN true src tok ast ex sym st modFEnv modRelEnv modFMeta emptyP emptyA 0 0
+            elif outc = (int ProofOutcome.Refuted) then
+                let _ = phgAddContract phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
+                ccReportDiag "CCS8482 [ContractRefuted]: top-level prove assertion refuted" st
+            else
+                let _ = phgAddContract phgHdr phgCts 0 (mdn + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
+                ccReportDiag "CCS8483 [ContractUnsettled]: top-level prove assertion could not be discharged statically" st
+        mdi <- mdi + 1
+    ccFlushSat ccPool modFEnv modRelEnv
+    let hasAnyTypeInv = ccHasAnyTypeInvariant sym st
+    if hasAnyTypeInv then
+        ccVerifyAllTypeInvariants src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts
+        ccFlushSat ccPool fEnv relEnv
+    ccCondReset ccPool fnCnt phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] (st.[(stSlotIdx StateSlot.EntryFn)] >= 0)
+    ccCondScanEscapes ast sym st ccPool
+    ccComputeFnWriteEffects src tok ast ex sym st ccPool
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = fi
+        let flags = _sFn.Flags.[fo]
+        let dn = _sFn.DeclNode.[fo]
+        // Check all non-extern, non-lambda, non-template functions AND `prove` lemmas (generic `prove` templates are checked via parametric witness specialization!)
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.GenericTmpl) && not (hasFnFlag flags FnFlag.LocalErased) && dn >= 0 then
+            let bodyN = ast.F5.[dn]
+            let isErasedTop = (int ast.Kind.[dn]) = (int NodeKind.DeclProve) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dn]) = (int NodeKind.DeclRequireLet) || (int ast.Kind.[dn]) = (int NodeKind.DeclProveLet)
+            let fnNeedsEg = isErasedTop || ccExprHasContractNode bodyN ast ex 0 || (hasAnyTypeInv && ccFnNeedsInvEg fo bodyN ast ex sym)
+            if modFMeta.[fmSlot FMetaSlot.VarCnt] > 0 || modFMeta.[fmSlot FMetaSlot.RelCnt] > 0 || modFMeta.[fmSlot FMetaSlot.LinCnt] > 0 || modFMeta.[fmSlot FMetaSlot.QFactCnt] > 0 || modRelEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 || modRelEnv.Raw.[(relSlot RelRegion.NeqCnt)] > 0 || modFEnv.Raw.[(feSlot FeRegion.BmEqCnt)] > 0 then
+                ccCopyEnvSparse modFEnv modRelEnv modFMeta fEnv relEnv fMeta
+                if not fnNeedsEg then ccResetEg fEnv relEnv
+            else
+                fMeta.[fmSlot FMetaSlot.VarCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.RelCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.SubCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.LinCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.QFactCnt] <- 0
+                fMeta.[fmSlot FMetaSlot.ArrBitMask] <- 0
+                fMeta.[fmSlot FMetaSlot.MutCnt] <- 0
+                fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.FldCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.Ovf)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.FreshCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.IdxCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.SatCnt)] <- 0
+                fEnv.Raw.[(feSlot FeRegion.SatMask)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.DisjCnt)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.SatCnt)] <- 0
+                relEnv.Raw.[(relSlot RelRegion.SatMask)] <- 0
+                relEnv.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- 0
+                egReset relEnv
+            fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <- if fnNeedsEg then 1 else 0
+            // Pre-register formal parameter names in `fEnv` (and seed enum / tag-only DU carrier envelopes!)
+            let pStart = _sFn.ParamStart.[fo]
+            let pCnt = _sFn.ParamCnt.[fo]
+            let pEnvB : int array = Array.zeroCreate 2
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.F1.[pn].Idx
+                if pnt >= 0 then
+                    let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                    let _ = feFindOrAdd fEnv fMeta ph
+                    let pTy = ast.Ty.[pn].Idx
+                    if isContiguousTy pTy then
+                        let pLenH = ccHashAppendLit ph ".Length"
+                        feAddLo fEnv fMeta pLenH 0
+                    elif isEnumTy pTy then
+                        let pei = pTy - (int TypeRange.EnumBase)
+                        if pei >= 0 && pei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && pei < SYM_ENUM_CAP then
+                            enumCarrierEnvelope sym pei pEnvB
+                            feAddLo fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Lo]
+                            feAddHi fEnv fMeta ph pEnvB.[ivSlot IntervalSlot.Hi]
+                    elif isTagOnlyDuTy sym pTy then
+                        let pdi = pTy - (int TypeRange.DuBase)
+                        let pcCnt = _sDu.CaseCnt.[pdi]
+                        if pcCnt > 0 then
+                            feAddLo fEnv fMeta ph 0
+                            feAddHi fEnv fMeta ph (pcCnt - 1)
+                    if tyDirectInvBlk sym pTy >= 0 then
+                        let savedPK = (int ast.Kind.[pn])
+                        ast.Kind.[pn] <- toNodeKind (int NodeKind.Var)
+                        ccAssumeTypeInvForNode pn pTy src tok ast ex sym st fEnv relEnv fMeta ccPool
+                        ast.Kind.[pn] <- toNodeKind (savedPK)
+                pi <- pi + 1
+            // T3 Lemma/Helper Totality Gate (`CCS8486`): every `prove rec` / `prove let rec` MUST declare a `decreases` measure!
+            if ((int ast.Kind.[dn]) = (int NodeKind.DeclProve) || (int ast.Kind.[dn]) = (int NodeKind.DeclProveLet)) && hasFnFlag flags FnFlag.Rec then
+                let decInfo : int array = Array.zeroCreate 4
+                pkExtractDecreases bodyN ast ex decInfo
+                if decInfo.[decSlot DecInfoSlot.Count] = 0 then
+                    ccReportDiagAt "CCS8486 [LemmaNotTotal]: recursive prove rec lemma requires a decreases measure" tok ast dn (int DiagKind.LemmaTotal) sym st
+            let errBeforeFn = st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]
+            ccCollectFnClauses bodyN ast ex reqList ensList cCnts
+            if (int ast.Kind.[dn]) = (int NodeKind.DeclFn) && ast.F1.[dn].Idx >= 0 && tokEqLit src tok ast.F1.[dn].Idx "main" && cCnts.[ccntSlot ClauseCntSlot.Req] > 0 then
+                ccReportDiagAt "CCS8484 [EntryPointRequire]: main entry point cannot declare unchecked require preconditions" tok ast reqList.[0] (int DiagKind.ContractPure) sym st
+            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)] <- fi
+            ccCheckExpr bodyN (dn + 1) (cCnts.[ccntSlot ClauseCntSlot.Ens] > 0) ensList cCnts.[ccntSlot ClauseCntSlot.Ens] src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts 0
+            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCurFn)] <- -1
+            // Verify bare boolean / `NK_FORALL` named `prove name = P` theorem declarations (closes silent skip when `cCnts.[1] = 0`)!
+            if (int ast.Kind.[dn]) = (int NodeKind.DeclProve) && cCnts.[ccntSlot ClauseCntSlot.Ens] = 0 && bodyN >= 0 && ((int ast.Kind.[bodyN]) = (int NodeKind.Forall) || ast.Ty.[bodyN].Idx = (int PrimType.Bool)) then
+                ccCheckDefinedness bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                let pov = ccEvalPred bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                if pov = (int ProofOutcome.Proved) then
+                    let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+                    ()
+                elif pov = (int ProofOutcome.Refuted) then
+                    let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
+                    if (flags &&& (int FnFlag.CsLaw)) <> 0 then
+                        ccReportDiagAt "CCS8510 [CarriedLawFailed]: carried closed-set prove law was refuted for a member type" tok ast dn (int DiagKind.CsLawFailed) sym st
+                    else
+                        ccReportDiagAt "CCS8482 [ContractRefuted]: prove declaration body is statically false" tok ast dn (int DiagKind.ProofRefuted) sym st
+                else
+                    if not (ccIsDeferredLawSchemaPred bodyN (dn + 1) src tok ast ex sym fEnv fMeta) then
+                        let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
+                        if (flags &&& (int FnFlag.CsLaw)) <> 0 then
+                            ccReportDiagAt "CCS8510 [CarriedLawFailed]: carried closed-set prove law could not be discharged statically for a member type" tok ast dn (int DiagKind.CsLawFailed) sym st
+                        else
+                            ccReportDiagAt "CCS8483 [ContractUnsettled]: prove declaration body could not be discharged statically" tok ast dn (int DiagKind.ProofUnsettled) sym st
+            // Wave 3 (T1-C): Index 100%-proved unconditional equality `prove` lemmas into `ccPool`'s `modRwTable`!
+            if (int ast.Kind.[dn]) = (int NodeKind.DeclProve) && (flags &&& (int FnFlag.LawSchema)) = 0 && cCnts.[ccntSlot ClauseCntSlot.Req] = 0 && pCnt >= 0 && pCnt <= 4 && (st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]) = errBeforeFn then
+                if cCnts.[ccntSlot ClauseCntSlot.Ens] = 1 then
+                    let ep = ast.F2.[ensList.[0]].Idx
+                    if ep >= 0 && (int ast.Kind.[ep]) = (int NodeKind.Binop) && ast.F1.[ep].Idx = (int TokenKind.Eq) then
+                        ccTryIndexRwRule ccPool ast.F2.[ep].Idx ast.F3.[ep].Idx pStart pCnt src tok ast ex
+                elif cCnts.[ccntSlot ClauseCntSlot.Ens] = 0 && bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Binop) && ast.F1.[bodyN].Idx = (int TokenKind.Eq) then
+                    ccTryIndexRwRule ccPool ast.F2.[bodyN].Idx ast.F3.[bodyN].Idx pStart pCnt src tok ast ex
+            // Wave 5 (M11): Index 100%-proved 1-param conditional `prove` lemmas into `ccPool`'s `modAutoTable` with lemma folding!
+            if (int ast.Kind.[dn]) = (int NodeKind.DeclProve) && (flags &&& (int FnFlag.LawSchema)) = 0 && cCnts.[ccntSlot ClauseCntSlot.Req] = 1 && cCnts.[ccntSlot ClauseCntSlot.Ens] = 1 && pCnt = 1 &&
+               (st.[(stSlotIdx StateSlot.ErrCnt)] + st.[(stSlotIdx StateSlot.ContractErr)]) = errBeforeFn then
+                let _ = ccRegisterAutoLemma fi ast.F2.[reqList.[0]].Idx ast.F2.[ensList.[0]].Idx pStart src tok ast ex ccPool
+                ()
+            ccFlushSat ccPool fEnv relEnv
+        fi <- fi + 1
+    if st.[(stSlotIdx StateSlot.SigCnt)] > 0 then
+        ccCheckSignatureSubtyping src tok ast ex sym st fEnv relEnv fMeta ccPool
+        ccFlushSat ccPool fEnv relEnv
+    ccCondCommitModeShifts st ccPool phgHdr phgObs
+    if st.[(stSlotIdx StateSlot.T4Flags)] <> 0 then
+        phgSetT4Flag phgHdr st.[(stSlotIdx StateSlot.T4Flags)]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.ThmCnt)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr)]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.T3CacheHits)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.ThmHdr) + 1]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.SatCnt)]
+    phgHdr.[(phgHdrSlot PhgHdrSlot.SatMask)] <- ccPool.Raw.[(ccPoolSlot CcPoolRegion.SatMask)]
+    let emptyMask : int array = Array.zeroCreate 0
+    ccRunPostContractCheckValidationAndAnf src tok ast ex sym st fEnv fMeta emptyMask
+    phgRecountObligations phgHdr phgObs
+
+/// Run full RFC 0004 contract verification & symbolic obligation discharge over all functions in the module.
+/// Zero-allocation O(1) fast-path skip on contract-free & obligation-free modules (Sin #6)!
+let checkContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    if phgHdr.[(phgHdrSlot PhgHdrSlot.HasContracts)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)] = 0 && st.[(stSlotIdx StateSlot.SigCnt)] = 0 && sym.Raw.[(symSlot SymRegion.RfnCnt)] = 0 && not (ccHasAnyTypeInvariant sym st) then
+        ()
+    else
+        checkContractsSlow src tok ast ex sym st phgHdr phgObs phgCts
+

@@ -1,0 +1,962 @@
+module Clef.Compiler.Service.Verification.Contracts.TypeInvariants
+
+open Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
+open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
+open Clef.Compiler.Service.Verification.Contracts.FloatGappa
+open Clef.Compiler.Service.Verification.Contracts.PolyRingAndGroebner
+open Clef.Compiler.Service.Verification.Contracts.EMatchAndAuto
+
+// =========================================================================
+// RFC 0006 Phase 3: Type-Attached `invariant` Verification & Discharge
+// =========================================================================
+
+/// Return `true` iff any concrete record or DU in the current compilation unit carries a type `invariant`.
+let ccHasAnyTypeInvariant (sym: SymStore) (st: int array) : bool =
+    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let recLim = if recCnt < 0 then 0 elif recCnt > SYM_REC_INV_CAP then SYM_REC_INV_CAP else recCnt
+    let mutable found = false
+    let mutable ri = 0
+    while ri < recLim && not found do
+        invariant (0 <= ri && ri <= recLim)
+        decreases (recLim - ri)
+        if recInvBlk sym ri >= 0 then found <- true
+        ri <- ri + 1
+    let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+    let duLim = if duCnt < 0 then 0 elif duCnt > SYM_DU_INV_CAP then SYM_DU_INV_CAP else duCnt
+    let mutable di = 0
+    while di < duLim && not found do
+        invariant (0 <= di && di <= duLim)
+        decreases (duLim - di)
+        if duInvBlk sym di >= 0 then found <- true
+        di <- di + 1
+    found
+
+/// Return `true` iff `ty` directly has or transitively contains an invariant-bearing nominal type.
+let rec ccTyContainsInvariant (ty: int) (sym: SymStore) (depth: int) : bool =
+    require (depth >= 0)
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
+    let _sTup = sym.Core.Tup
+    let _sRes = sym.Core.Res
+    if depth > 24 then true
+    elif tyDirectInvBlk sym ty >= 0 then true
+    else
+        match classifyType ty with
+        | TypeKind.Array | TypeKind.View | TypeKind.RoView ->
+            let et = contiguousElemTy sym ty
+            et <> (int PrimType.Unknown) && ccTyContainsInvariant et sym (depth + 1)
+        | TypeKind.List ->
+            let et = builtinListElemTy sym ty
+            et <> (int PrimType.Unknown) && ccTyContainsInvariant et sym (depth + 1)
+        | TypeKind.Option ->
+            let oi = ty - (int TypeRange.OptBase)
+            oi >= 0 && (symSlot SymRegion.OptBase) + oi < sym.Raw.Length &&
+            ccTyContainsInvariant sym.Raw.[(symSlot SymRegion.OptBase) + oi] sym (depth + 1)
+        | TypeKind.Result ->
+            let ri = ty - (int TypeRange.ResBase)
+            let ro = ri
+            ri >= 0 && ro < _sRes.OkTy.Length &&
+            (ccTyContainsInvariant _sRes.OkTy.[ro] sym (depth + 1) || ccTyContainsInvariant _sRes.ErrTy.[ro] sym (depth + 1))
+        | TypeKind.Tuple ->
+            let ti = ty - (int TypeRange.TupBase)
+            let toff = ti
+            if ti >= 0 && toff < _sTup.Arity.Length then
+                let cnt = _sTup.Arity.[toff]
+                let lim = if cnt > 6 then 6 elif cnt < 0 then 0 else cnt
+                let mutable hit = false
+                let mutable i = 0
+                while i < lim && not hit do
+                    invariant (0 <= i && i <= lim)
+                    decreases (lim - i)
+                    if ccTyContainsInvariant (phgTupElemTy sym toff i) sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+            else false
+        | TypeKind.Record ->
+            let ri = ty - (int TypeRange.RecBase)
+            let ro = ri
+            if ri >= 0 && ro < _sRec.NameOff.Length then
+                if _sRec.OwnerMod.[ro] >= 2 then ccTyContainsInvariant (_sRec.OwnerMod.[ro] - 2) sym (depth + 1)
+                else
+                    let fStart = _sRec.FldStart.[ro]
+                    let fCntRaw = _sRec.FldCnt.[ro]
+                    let fCnt = if fCntRaw > 0 then fCntRaw else 0
+                    let mutable hit = false
+                    let mutable i = 0
+                    while i < fCnt && not hit do
+                        invariant (0 <= i && i <= fCnt)
+                        decreases (fCnt - i)
+                        let fo = fStart + i
+                        if fo < _sRecFld.NameOff.Length && _sRecFld.Ty.[fo] <> ty && ccTyContainsInvariant _sRecFld.Ty.[fo] sym (depth + 1) then hit <- true
+                        i <- i + 1
+                    hit
+            else false
+        | TypeKind.Union ->
+            let di = ty - (int TypeRange.DuBase)
+            let doo = di
+            if di >= 0 && doo < _sDu.NameOff.Length then
+                let cStart = _sDu.CaseStart.[doo]
+                let cCntRaw = _sDu.CaseCnt.[doo]
+                let cCnt = if cCntRaw > 0 then cCntRaw else 0
+                let mutable hit = false
+                let mutable ci = 0
+                while ci < cCnt && not hit do
+                    invariant (0 <= ci && ci <= cCnt)
+                    decreases (cCnt - ci)
+                    let co = cStart + ci
+                    if co < _sDuCase.NameOff.Length then
+                        let pCnt = _sDuCase.PayCnt.[co]
+                        let pLim = if pCnt > 3 then 3 elif pCnt < 0 then 0 else pCnt
+                        let mutable pi = 0
+                        while pi < pLim && not hit do
+                            invariant (0 <= pi && pi <= pLim)
+                            decreases (pLim - pi)
+                            let pTy = phgDuCasePayloadTy sym co pi
+                            if pTy <> ty && ccTyContainsInvariant pTy sym (depth + 1) then hit <- true
+                            pi <- pi + 1
+                    ci <- ci + 1
+                hit
+            else false
+        | _ -> false
+
+/// Return `true` iff `ty` has a well-defined null-free all-zero bit pattern (RFC 0006 §3.2 #2).
+let rec ccTyIsZeroable (ty: int) (sym: SymStore) (depth: int) : bool =
+    require (depth >= 0)
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
+    let _sTup = sym.Core.Tup
+    if depth > 24 then false
+    else
+        match classifyType ty with
+        | TypeKind.Prim ->
+            let pt = toPrimType ty
+            pt = PrimType.Int || pt = PrimType.Bool || pt = PrimType.Unit || pt = PrimType.Char || pt = PrimType.Float
+        | TypeKind.Float | TypeKind.Enum -> true
+        | TypeKind.Record ->
+            let ri = ty - (int TypeRange.RecBase)
+            let ro = ri
+            if ri >= 0 && ro < _sRec.NameOff.Length && hasRecFlag sym ri RecFlag.Struct then
+                let fStart = _sRec.FldStart.[ro]
+                let fCntRaw = _sRec.FldCnt.[ro]
+                let fCnt = if fCntRaw > 0 then fCntRaw else 0
+                let mutable ok = true
+                let mutable i = 0
+                while i < fCnt && ok do
+                    invariant (0 <= i && i <= fCnt)
+                    decreases (fCnt - i)
+                    let fo = fStart + i
+                    if fo >= _sRecFld.NameOff.Length || not (ccTyIsZeroable _sRecFld.Ty.[fo] sym (depth + 1)) then ok <- false
+                    i <- i + 1
+                ok
+            else false
+        | TypeKind.Tuple ->
+            let ti = ty - (int TypeRange.TupBase)
+            let toff = ti
+            if ti >= 0 && toff < _sTup.Arity.Length && toTupleKind _sTup.Kind.[toff] = TupleKind.Struct then
+                let cnt = _sTup.Arity.[toff]
+                let lim = if cnt > 6 then 6 elif cnt < 0 then 0 else cnt
+                let mutable ok = true
+                let mutable i = 0
+                while i < lim && ok do
+                    invariant (0 <= i && i <= lim)
+                    decreases (lim - i)
+                    if not (ccTyIsZeroable (phgTupElemTy sym toff i) sym (depth + 1)) then ok <- false
+                    i <- i + 1
+                ok
+            else false
+        | TypeKind.Union ->
+            let di = ty - (int TypeRange.DuBase)
+            let doo = di
+            if di >= 0 && doo < _sDu.NameOff.Length && (isTagOnlyDuTy sym ty || isStructDuTy sym ty) && _sDu.CaseCnt.[doo] > 0 then
+                let cStart = _sDu.CaseStart.[doo]
+                let co = cStart
+                if co < _sDuCase.NameOff.Length then
+                    let pCnt = _sDuCase.PayCnt.[co]
+                    let pLim = if pCnt > 3 then 3 elif pCnt < 0 then 0 else pCnt
+                    let mutable ok = true
+                    let mutable pi = 0
+                    while pi < pLim && ok do
+                        invariant (0 <= pi && pi <= pLim)
+                        decreases (pLim - pi)
+                        let pTy = phgDuCasePayloadTy sym co pi
+                        if pTy = ty || not (ccTyIsZeroable pTy sym (depth + 1)) then ok <- false
+                        pi <- pi + 1
+                    ok
+                else false
+            else false
+        | _ -> false
+
+/// Return `true` iff `ty` directly equals or transitively mentions `targetTy` (for stratification §3.2 #3).
+let rec ccTyMentionsTarget (ty: int) (targetTy: int) (sym: SymStore) (depth: int) : bool =
+    require (depth >= 0)
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
+    let _sTup = sym.Core.Tup
+    let _sRes = sym.Core.Res
+    if ty = targetTy then true
+    elif depth > 16 then false
+    else
+        match classifyType ty with
+        | TypeKind.Array | TypeKind.View | TypeKind.RoView ->
+            let et = contiguousElemTy sym ty
+            et <> (int PrimType.Unknown) && ccTyMentionsTarget et targetTy sym (depth + 1)
+        | TypeKind.List ->
+            let et = builtinListElemTy sym ty
+            et <> (int PrimType.Unknown) && ccTyMentionsTarget et targetTy sym (depth + 1)
+        | TypeKind.Option ->
+            let oi = ty - (int TypeRange.OptBase)
+            oi >= 0 && (symSlot SymRegion.OptBase) + oi < sym.Raw.Length &&
+            ccTyMentionsTarget sym.Raw.[(symSlot SymRegion.OptBase) + oi] targetTy sym (depth + 1)
+        | TypeKind.Result ->
+            let ri = ty - (int TypeRange.ResBase)
+            let ro = ri
+            ri >= 0 && ro < _sRes.OkTy.Length &&
+            (ccTyMentionsTarget _sRes.OkTy.[ro] targetTy sym (depth + 1) || ccTyMentionsTarget _sRes.ErrTy.[ro] targetTy sym (depth + 1))
+        | TypeKind.Tuple ->
+            let ti = ty - (int TypeRange.TupBase)
+            let toff = ti
+            if ti >= 0 && toff < _sTup.Arity.Length then
+                let cnt = _sTup.Arity.[toff]
+                let lim = if cnt > 6 then 6 elif cnt < 0 then 0 else cnt
+                let mutable hit = false
+                let mutable i = 0
+                while i < lim && not hit do
+                    invariant (0 <= i && i <= lim)
+                    decreases (lim - i)
+                    if ccTyMentionsTarget (phgTupElemTy sym toff i) targetTy sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+            else false
+        | TypeKind.Record ->
+            let ri = ty - (int TypeRange.RecBase)
+            let ro = ri
+            if ri >= 0 && ro < _sRec.NameOff.Length then
+                let fStart = _sRec.FldStart.[ro]
+                let fCntRaw = _sRec.FldCnt.[ro]
+                let fCnt = if fCntRaw > 0 then fCntRaw else 0
+                let mutable hit = false
+                let mutable i = 0
+                while i < fCnt && not hit do
+                    invariant (0 <= i && i <= fCnt)
+                    decreases (fCnt - i)
+                    let fo = fStart + i
+                    if fo < _sRecFld.NameOff.Length && _sRecFld.Ty.[fo] <> ty && ccTyMentionsTarget _sRecFld.Ty.[fo] targetTy sym (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+            else false
+        | TypeKind.Union ->
+            let di = ty - (int TypeRange.DuBase)
+            let doo = di
+            if di >= 0 && doo < _sDu.NameOff.Length then
+                let cStart = _sDu.CaseStart.[doo]
+                let cCntRaw = _sDu.CaseCnt.[doo]
+                let cCnt = if cCntRaw > 0 then cCntRaw else 0
+                let mutable hit = false
+                let mutable ci = 0
+                while ci < cCnt && not hit do
+                    invariant (0 <= ci && ci <= cCnt)
+                    decreases (cCnt - ci)
+                    let co = cStart + ci
+                    if co < _sDuCase.NameOff.Length then
+                        let pCnt = _sDuCase.PayCnt.[co]
+                        let pLim = if pCnt > 3 then 3 elif pCnt < 0 then 0 else pCnt
+                        let mutable pi = 0
+                        while pi < pLim && not hit do
+                            invariant (0 <= pi && pi <= pLim)
+                            decreases (pLim - pi)
+                            let pTy = phgDuCasePayloadTy sym co pi
+                            if pTy <> ty && ccTyMentionsTarget pTy targetTy sym (depth + 1) then hit <- true
+                            pi <- pi + 1
+                    ci <- ci + 1
+                hit
+            else false
+        | _ -> false
+
+/// Assume `inv_T` for a variable/expression AST node `targetN` of type `ty` (unless suppressed).
+let ccAssumeTypeInvForNode (targetN: int) (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let invBlk = tyDirectInvBlk sym ty
+    if targetN >= 0 && invBlk >= 0 && ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <> ty then
+      let sRiFast = ty - (int TypeRange.RecBase)
+      let isPureSoa = isSoaTy sym ty && sRiFast >= 0 && sRiFast < sym.Ext.RecLayout.AlignAndMeta.Length && (sym.Ext.RecLayout.AlignAndMeta.[sRiFast] &&& 16777216) <> 0
+      if isPureSoa then
+        // Settled pure RFC 0007 `StructOfArrays`: column `.Length` equalities are linked lazily on demand
+        // via `ccLinkSoaColLen` (zero `fEnv`/`relEnv` saturation!). For Tier-2 `DisjointColumns`, seed
+        // `relEnv.Disj` on non-Field bindings (`Param`/`Let`) so frame preservation (`feAreAssumedDisjoint`) holds.
+        let sRi = sRiFast
+        if recLayoutSoaTier sym sRi = SoaTier.DisjointColumns && (int ast.Kind.[targetN]) <> (int NodeKind.Field) then
+            let sFStart = sym.Core.Rec.FldStart.[sRi]
+            let sFCnt = sym.Core.Rec.FldCnt.[sRi]
+            let baseH = ccKeyHash targetN src tok ast ccPool.Raw ccPool.Raw 0 0
+            if baseH <> 0 && sFCnt >= 2 && sFCnt <= 8 && sFStart >= 0 && sFStart + sFCnt <= sym.Core.RecFld.NameOff.Length then
+                let colHs : int array = Array.zeroCreate 8
+                let mutable ci = 0
+                while ci < sFCnt do
+                    invariant (0 <= ci && ci <= sFCnt)
+                    decreases (sFCnt - ci)
+                    let fo = sFStart + ci
+                    colHs.[ci] <- ccHashAppendSlice baseH src sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo]
+                    ci <- ci + 1
+                let mutable a = 0
+                while a < sFCnt do
+                    invariant (0 <= a && a <= sFCnt)
+                    decreases (sFCnt - a)
+                    let mutable b = a + 1
+                    while b < sFCnt do
+                        invariant (a + 1 <= b && b <= sFCnt)
+                        decreases (sFCnt - b)
+                        feAddDisjointPair relEnv colHs.[a] colHs.[b]
+                        b <- b + 1
+                    a <- a + 1
+      else
+        let subP : int array = Array.zeroCreate 2
+        let subA : int array = Array.zeroCreate 2
+        let assumeOne (invN: int) =
+            if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
+                let predN = ast.F2.[invN].Idx
+                let patN = ast.F3.[invN].Idx
+                if patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatVar) && ast.F1.[patN].Idx >= 0 then
+                    let pTok = ast.F1.[patN].Idx
+                    subP.[0] <- ccHashSlice src (tokStart tok pTok) (tokLen tok pTok)
+                    subA.[0] <- targetN
+                    ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta subP subA 1 0
+                elif patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatWild) then
+                    ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta subP subA 0 0
+        if (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
+            let s = ast.F1.[invBlk].Idx
+            let rawCnt = ast.F2.[invBlk].Idx
+            let cnt = if rawCnt > 0 then rawCnt else 0
+            let mutable i = 0
+            while i < cnt do
+                invariant (0 <= i && i <= cnt)
+                decreases (cnt - i)
+                assumeOne ex.[s + i]
+                i <- i + 1
+        else
+            assumeOne invBlk
+
+/// Assume elimination-site facts for a `NodeKind.Field` read: attached result-type invariant (`m.Owner : ModId`),
+/// `.Length >= 0`, enum carrier envelope, tag-only DU tag bounds, and settled `LayoutKind.BitPacked` field bounds.
+let ccAssumeFieldElimFacts (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let _sRec = sym.Core.Rec
+    let _sDu = sym.Core.Du
+    let _sRecBitFld = sym.Ext.RecBitFld
+    if nid >= 0 && nid < ast.Kind.Length then
+        let o = nid
+        let fk = toFieldKind ast.F4.[o].Idx
+        let resTy = ast.Ty.[o].Idx
+        if tyDirectInvBlk sym resTy >= 0 then
+            ccAssumeTypeInvForNode nid resTy src tok ast ex sym st fEnv relEnv fMeta ccPool
+        let fKh = ccKeyHash nid src tok ast ccPool.Raw ccPool.Raw 0 0
+        if fKh <> 0 then
+            if isContiguousTy resTy then
+                let fLenH = ccHashAppendLit fKh ".Length"
+                feAddLo fEnv fMeta fLenH 0
+            elif isEnumTy resTy then
+                let fei = resTy - (int TypeRange.EnumBase)
+                if fei >= 0 && fei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && fei < SYM_ENUM_CAP then
+                    let fEnvB : int array = Array.zeroCreate 2
+                    enumCarrierEnvelope sym fei fEnvB
+                    feAddLo fEnv fMeta fKh fEnvB.[ivSlot IntervalSlot.Lo]
+                    feAddHi fEnv fMeta fKh fEnvB.[ivSlot IntervalSlot.Hi]
+            elif isTagOnlyDuTy sym resTy then
+                let fdi = resTy - (int TypeRange.DuBase)
+                let fcCnt = _sDu.CaseCnt.[fdi]
+                if fcCnt > 0 then
+                    feAddLo fEnv fMeta fKh 0
+                    feAddHi fEnv fMeta fKh (fcCnt - 1)
+            let recvN = ast.F1.[o].Idx
+            if fk = FieldKind.RecordField && recvN >= 0 && recvN < ast.Kind.Length then
+                let rTy = ast.Ty.[recvN].Idx
+                let rIdx = rTy - (int TypeRange.RecBase)
+                let fIdx = ast.F5.[o]
+                if rIdx >= 0 && rIdx < SYM_REC_FLAGS_CAP && recLayoutKindOf sym rIdx = LayoutKind.BitPacked then
+                    let ro = rIdx
+                    let fStart = _sRec.FldStart.[ro]
+                    let gFldIdx = fStart + fIdx
+                    if fIdx >= 0 && gFldIdx >= 0 && gFldIdx < SYM_REC_BITFLD_CAP then
+                        let bfo = gFldIdx
+                        let bw = _sRecBitFld.BitWidth.[bfo]
+                        let bias = _sRecBitFld.Bias.[bfo]
+                        if bw >= 0 && bw <= 61 && (resTy = (int PrimType.Int) || resTy = (int PrimType.Char)) then
+                            let span = if bw = 0 then 0 else ((1 <<< bw) - 1)
+                            if bias >= -1000000000000 && bias <= 1000000000000 && span <= 1000000000000 then
+                                feAddLo fEnv fMeta fKh bias
+                                feAddHi fEnv fMeta fKh (bias + span)
+
+/// Assume `inv_T` for a match arm pattern `armPatN` destructuring `scrutN` (handles single-case DU `PatCtor` invariants).
+let ccAssumeTypeInvForMatchArm (scrutN: int) (armPatN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if scrutN >= 0 && armPatN >= 0 && scrutN < ast.Kind.Length then
+        let sTy = ast.Ty.[scrutN].Idx
+        let invBlk = tyDirectInvBlk sym sTy
+        if invBlk >= 0 && ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <> sTy then
+            let subP : int array = Array.zeroCreate 8
+            let subA : int array = Array.zeroCreate 8
+            let savedK : int array = Array.zeroCreate 8
+            let assumeOneArm (invN: int) =
+                if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
+                    let predN = ast.F2.[invN].Idx
+                    let invPat = ast.F3.[invN].Idx
+                    if invPat >= 0 && (int ast.Kind.[invPat]) = (int NodeKind.PatCtor) && (int ast.Kind.[armPatN]) = (int NodeKind.PatCtor) && ast.F5.[invPat] = ast.F5.[armPatN] then
+                        let ipS = ast.F2.[invPat].Idx
+                        let ipC = ast.F3.[invPat].Idx
+                        let apS = ast.F2.[armPatN].Idx
+                        let apC = ast.F3.[armPatN].Idx
+                        let limRaw = if ipC < apC then ipC else apC
+                        let lim = if limRaw > 6 then 6 elif limRaw < 0 then 0 else limRaw
+                        let mutable sc = 0
+                        let mutable ti = 0
+                        while ti < lim do
+                            invariant (0 <= ti && ti <= lim && sc >= 0 && sc <= ti)
+                            decreases (lim - ti)
+                            let ipE = ex.[ipS + ti]
+                            let apE = ex.[apS + ti]
+                            if ipE >= 0 && apE >= 0 && (int ast.Kind.[ipE]) = (int NodeKind.PatVar) && ast.F1.[ipE].Idx >= 0 && (int ast.Kind.[apE]) = (int NodeKind.PatVar) && ast.F1.[apE].Idx >= 0 then
+                                subP.[sc] <- ccHashSlice src (tokStart tok ast.F1.[ipE].Idx) (tokLen tok ast.F1.[ipE].Idx)
+                                subA.[sc] <- apE
+                                savedK.[sc] <- (int ast.Kind.[apE])
+                                ast.Kind.[apE] <- toNodeKind (int NodeKind.Var)
+                                sc <- sc + 1
+                            ti <- ti + 1
+                        if sc > 0 then
+                            ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta subP subA sc 0
+                            let mutable ri = 0
+                            while ri < sc do
+                                invariant (0 <= ri && ri <= sc)
+                                decreases (sc - ri)
+                                ast.Kind.[subA.[ri]] <- toNodeKind (savedK.[ri])
+                                ri <- ri + 1
+            if (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
+                let s = ast.F1.[invBlk].Idx
+                let rawCnt = ast.F2.[invBlk].Idx
+                let cnt = if rawCnt > 0 then rawCnt else 0
+                let mutable i = 0
+                while i < cnt do
+                    invariant (0 <= i && i <= cnt)
+                    decreases (cnt - i)
+                    assumeOneArm ex.[s + i]
+                    i <- i + 1
+            else
+                assumeOneArm invBlk
+
+/// Discharge type-attached `invariant` at a record literal or copy-and-update `{ baseN with ... }` site (`CT_TYPE_INVARIANT`).
+/// Uses collision-free `pkSkolemHash` on `invN` (toggled to `NodeKind.Param`) so outer variables with the same name never collide!
+let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let fv = fEnv.Var
+    if recN >= 0 && recN < ast.Kind.Length then
+        let rTy = ast.Ty.[recN].Idx
+        let invBlk = tyDirectInvBlk sym rTy
+        if invBlk >= 0 && rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) then
+            let ri = rTy - (int TypeRange.RecBase)
+            let ro = ri
+            if ro < _sRec.NameOff.Length then
+                let recFldStart = _sRec.FldStart.[ro]
+                let recFldCntRaw = _sRec.FldCnt.[ro]
+                let recFldCnt = if recFldCntRaw > 0 then recFldCntRaw else 0
+                let baseN = ast.F1.[recN].Idx
+                let fStart = ast.F2.[recN].Idx
+                let fCntRaw = ast.F3.[recN].Idx
+                let fCnt = if fCntRaw > 0 then fCntRaw else 0
+                let emptyP = ccPool.Raw
+                let emptyA = ccPool.Raw
+                let baseH = if baseN >= 0 then ccKeyHash baseN src tok ast emptyP emptyA 0 0 else 0
+                let subP : int array = Array.zeroCreate 2
+                let subA : int array = Array.zeroCreate 2
+                let fldB : int array = Array.zeroCreate 8
+                let dischargeClause (invN: int) =
+                    if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
+                        let predN = ast.F2.[invN].Idx
+                        let patN = ast.F3.[invN].Idx
+                        let spInv = ccPoolPush ccPool fEnv relEnv fMeta
+                        if spInv >= 0 && spInv < CC_POOL_MAX then
+                            let mutable sc = 0
+                            let savedInvK = (int ast.Kind.[invN])
+                            let mutable toggledInv = false
+                            if patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatVar) && ast.F1.[patN].Idx >= 0 then
+                                let pTok = ast.F1.[patN].Idx
+                                let pH = ccHashSlice src (tokStart tok pTok) (tokLen tok pTok)
+                                let skH = pkSkolemHash invN ast.F1.[invN].Idx src tok
+                                // Seed every field `skH.<fname>` from overridden literal RHS or unchanged `baseH.<fname>`!
+                                let mutable fi = 0
+                                while fi < recFldCnt do
+                                    invariant (0 <= fi && fi <= recFldCnt)
+                                    decreases (recFldCnt - fi)
+                                    let fOff = recFldStart + fi
+                                    if fOff < _sRecFld.NameOff.Length then
+                                        let fnOff = _sRecFld.NameOff.[fOff]
+                                        let fnLen = _sRecFld.NameLen.[fOff]
+                                        let skFldH = ccHashAppendSlice skH src fnOff fnLen
+                                        let mutable rhsN = -1
+                                        let mutable li = 0
+                                        while li < fCnt && rhsN < 0 do
+                                            invariant (0 <= li && li <= fCnt)
+                                            decreases (fCnt - li)
+                                            let lt = ex.[fStart + li * 2]
+                                            if lt >= 0 && bytesEq src (tokStart tok lt) (tokLen tok lt) src fnOff fnLen then
+                                                rhsN <- ex.[fStart + li * 2 + 1]
+                                            li <- li + 1
+                                        if rhsN >= 0 then
+                                            ccEvalArithJoined rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool fldB 0
+                                            if fldB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta skFldH fldB.[abSlot ArithBoundSlot.Lo]
+                                            if fldB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta skFldH fldB.[abSlot ArithBoundSlot.Hi]
+                                            if fldB.[abSlot ArithBoundSlot.Neq0] <> 0 then feAddNeq0 fEnv fMeta skFldH
+                                            if fldB.[abSlot ArithBoundSlot.BaseH] <> 0 && fldB.[abSlot ArithBoundSlot.BaseH] <> skFldH then
+                                                feAddEq fEnv fMeta skFldH fldB.[abSlot ArithBoundSlot.BaseH] fldB.[abSlot ArithBoundSlot.BaseOff]
+                                                feAddRelLe relEnv fMeta skFldH fldB.[abSlot ArithBoundSlot.BaseH] fldB.[abSlot ArithBoundSlot.BaseOff]
+                                                feAddRelLe relEnv fMeta fldB.[abSlot ArithBoundSlot.BaseH] skFldH (-fldB.[abSlot ArithBoundSlot.BaseOff])
+                                            if isContiguousTy _sRecFld.Ty.[fOff] then
+                                                ccLinkSoaColLen rhsN src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 rTy
+                                                let rhsKH = ccKeyHash rhsN src tok ast emptyP emptyA 0 0
+                                                let skLenH = ccHashAppendLit skFldH ".Length"
+                                                feAddLo fEnv fMeta skLenH 0
+                                                if rhsKH <> 0 then
+                                                    let rLenH = ccHashAppendLit rhsKH ".Length"
+                                                    let rlIdx = feFind fEnv fMeta rLenH
+                                                    if rlIdx >= 0 then
+                                                        if (feHasLo fv (rlIdx)) <> 0 then feAddLo fEnv fMeta skLenH fv.Lo.[rlIdx]
+                                                        if (feHasHi fv (rlIdx)) <> 0 then feAddHi fEnv fMeta skLenH fv.Hi.[rlIdx]
+                                                    feAddEq fEnv fMeta skLenH rLenH 0
+                                                    feAddRelLe relEnv fMeta skLenH rLenH 0
+                                                    feAddRelLe relEnv fMeta rLenH skLenH 0
+                                                    feCopyVProv relEnv skFldH rhsKH
+                                                else
+                                                    ccRecordLetViewProv skFldH rhsN src tok ast ex sym fEnv relEnv fMeta
+                                        elif baseH <> 0 then
+                                            let bFldH = ccHashAppendSlice baseH src fnOff fnLen
+                                            let bIdx = feFind fEnv fMeta bFldH
+                                            if bIdx >= 0 then
+                                                if (feHasLo fv (bIdx)) <> 0 then feAddLo fEnv fMeta skFldH fv.Lo.[bIdx]
+                                                if (feHasHi fv (bIdx)) <> 0 then feAddHi fEnv fMeta skFldH fv.Hi.[bIdx]
+                                                if (feNeq0 fv (bIdx)) <> 0 then feAddNeq0 fEnv fMeta skFldH
+                                            feAddEq fEnv fMeta skFldH bFldH 0
+                                            feAddRelLe relEnv fMeta skFldH bFldH 0
+                                            feAddRelLe relEnv fMeta bFldH skFldH 0
+                                            if isContiguousTy _sRecFld.Ty.[fOff] then
+                                                let skLenH = ccHashAppendLit skFldH ".Length"
+                                                let bLenH = ccHashAppendLit bFldH ".Length"
+                                                feAddLo fEnv fMeta skLenH 0
+                                                feAddEq fEnv fMeta skLenH bLenH 0
+                                                feAddRelLe relEnv fMeta skLenH bLenH 0
+                                                feAddRelLe relEnv fMeta bLenH skLenH 0
+                                                feCopyVProv relEnv skFldH bFldH
+                                    fi <- fi + 1
+                                ast.Kind.[invN] <- toNodeKind (int NodeKind.Param)
+                                toggledInv <- true
+                                subP.[0] <- pH
+                                subA.[0] <- invN
+                                sc <- 1
+                            let effSc = if sc >= 0 && sc <= 1 then sc else 0
+                            let prevSupRec = ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
+                            ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- rTy
+                            let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA effSc 0
+                            ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy] <- prevSupRec
+                            if toggledInv then ast.Kind.[invN] <- toNodeKind (savedInvK)
+                            ccPoolPop ccPool spInv fEnv relEnv fMeta
+                            let errSiteN = if recN >= 0 then recN elif fCnt > 0 then ex.[fStart + 1] else recN
+                            if outc = (int ProofOutcome.Proved) then
+                                if phgHdr.Length > 0 then
+                                    let _ = phgAddContract phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                                    ()
+                            elif outc = (int ProofOutcome.Refuted) then
+                                if phgHdr.Length > 0 then
+                                    let _ = phgAddContract phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
+                                    ()
+                                ccReportDiagAtAux "CCS8482 [ContractRefuted]: record construction statically violates type invariant" tok ast errSiteN (int DiagKind.ProofRefuted) (int ContractKind.TypeInvariant) sym st
+                            else
+                                if phgHdr.Length > 0 then
+                                    let _ = phgAddContract phgHdr phgCts ownerNid (recN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
+                                    ()
+                                ccReportDiagAtAux "CCS8483 [ContractUnsettled]: record construction does not statically satisfy type invariant" tok ast errSiteN (int DiagKind.ProofUnsettled) (int ContractKind.TypeInvariant) sym st
+                        else
+                            ccReportDiagAt "CCS8488 [KernelProofRejected]: ProofKernel pool capacity exceeded during record invariant discharge" tok ast recN (int DiagKind.KernelRejected) sym st
+                if (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
+                    let s = ast.F1.[invBlk].Idx
+                    let rawCnt = ast.F2.[invBlk].Idx
+                    let cnt = if rawCnt > 0 then rawCnt else 0
+                    let mutable i = 0
+                    while i < cnt do
+                        invariant (0 <= i && i <= cnt)
+                        decreases (cnt - i)
+                        dischargeClause ex.[s + i]
+                        i <- i + 1
+                else
+                    dischargeClause invBlk
+
+/// Discharge type-attached `invariant` at a payload DU constructor (`CallKind.CtorDu`) or nullary DU (`VarKind.NullaryDu`) site.
+let ccDischargeDuCtorIntroInv (siteN: int) (isPayloadCall: bool) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if siteN >= 0 && siteN < ast.Kind.Length then
+        let dTy = ast.Ty.[siteN].Idx
+        let invBlk = tyDirectInvBlk sym dTy
+        if invBlk >= 0 then
+            let subP : int array = Array.zeroCreate 8
+            let subA : int array = Array.zeroCreate 8
+            let dischargeDuClause (invN: int) =
+                if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
+                    let predN = ast.F2.[invN].Idx
+                    let patN = ast.F3.[invN].Idx
+                    let mutable sc = 0
+                    if patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatVar) && ast.F1.[patN].Idx >= 0 then
+                        let pTok = ast.F1.[patN].Idx
+                        subP.[0] <- ccHashSlice src (tokStart tok pTok) (tokLen tok pTok)
+                        subA.[0] <- siteN
+                        sc <- 1
+                    elif isPayloadCall && patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatCtor) then
+                        let aStart = ast.F2.[siteN].Idx
+                        let aCnt = ast.F3.[siteN].Idx
+                        let pS = ast.F2.[patN].Idx
+                        let pC = ast.F3.[patN].Idx
+                        let lim = if pC < aCnt then pC else aCnt
+                        let limC = if lim > 6 then 6 elif lim < 0 then 0 else lim
+                        let mutable pi = 0
+                        while pi < limC do
+                            invariant (0 <= pi && pi <= limC && sc >= 0 && sc <= pi)
+                            decreases (limC - pi)
+                            let pp = ex.[pS + pi]
+                            if pp >= 0 && (int ast.Kind.[pp]) = (int NodeKind.PatVar) && ast.F1.[pp].Idx >= 0 then
+                                subP.[sc] <- ccHashSlice src (tokStart tok ast.F1.[pp].Idx) (tokLen tok ast.F1.[pp].Idx)
+                                subA.[sc] <- ex.[aStart + pi]
+                                sc <- sc + 1
+                            pi <- pi + 1
+                    let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+                    if outc = (int ProofOutcome.Proved) then
+                        if phgHdr.Length > 0 then
+                            let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                            ()
+                    elif outc = (int ProofOutcome.Refuted) then
+                        if phgHdr.Length > 0 then
+                            let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
+                            ()
+                        ccReportDiagAt "CCS8482 [ContractRefuted]: discriminated union construction statically violates type invariant" tok ast siteN (int DiagKind.ProofRefuted) sym st
+                    else
+                        if phgHdr.Length > 0 then
+                            let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
+                            ()
+                        ccReportDiagAt "CCS8483 [ContractUnsettled]: discriminated union construction does not statically satisfy type invariant" tok ast siteN (int DiagKind.ProofUnsettled) sym st
+            if (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
+                let s = ast.F1.[invBlk].Idx
+                let cntRaw = ast.F2.[invBlk].Idx
+                let cnt = if cntRaw > 0 then cntRaw else 0
+                let mutable i = 0
+                while i < cnt do
+                    invariant (0 <= i && i <= cnt)
+                    decreases (cnt - i)
+                    dischargeDuClause ex.[s + i]
+                    i <- i + 1
+            else
+                dischargeDuClause invBlk
+
+/// Transitive zero-initialization invariant verification for `Array.zeroCreate<U>` and `NativeDefault.zeroed<U>` (RFC 0006 §3.2 #2).
+let rec ccDischargeZeroInitInv (ty: int) (siteN: int) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) (depth: int) : unit =
+    require (depth >= 0 && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
+    let _sTup = sym.Core.Tup
+    if not (ccTyContainsInvariant ty sym 0) then ()
+    elif depth > 16 || not (ccTyIsZeroable ty sym 0) then
+        ccReportDiagAt "CCS8483 [ContractUnsettled]: zero-initialization is not permitted for non-zeroable invariant-bearing type" tok ast siteN (int DiagKind.ProofUnsettled) sym st
+    else
+        let invBlk = tyDirectInvBlk sym ty
+        if invBlk >= 0 then
+            let subP : int array = Array.zeroCreate 8
+            let subA : int array = Array.zeroCreate 8
+            let dischargeZeroClause (invN: int) =
+                if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
+                    let predN = ast.F2.[invN].Idx
+                    let patN = ast.F3.[invN].Idx
+                    let spZ = ccPoolPush ccPool fEnv relEnv fMeta
+                    if spZ >= 0 && spZ < CC_POOL_MAX then
+                        let mutable sc = 0
+                        let savedInvK = (int ast.Kind.[invN])
+                        let mutable toggledInv = false
+                        if patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatVar) && ast.F1.[patN].Idx >= 0 then
+                            let pTok = ast.F1.[patN].Idx
+                            let pH = ccHashSlice src (tokStart tok pTok) (tokLen tok pTok)
+                            let skH = pkSkolemHash invN ast.F1.[invN].Idx src tok
+                            if classifyType ty = TypeKind.Record then
+                                let ri = ty - (int TypeRange.RecBase)
+                                let ro = ri
+                                if ri >= 0 && ro < _sRec.NameOff.Length then
+                                    let fS = _sRec.FldStart.[ro]
+                                    let fCRaw = _sRec.FldCnt.[ro]
+                                    let fC = if fCRaw > 0 then fCRaw else 0
+                                    let mutable fi = 0
+                                    while fi < fC do
+                                        invariant (0 <= fi && fi <= fC)
+                                        decreases (fC - fi)
+                                        let fOff = fS + fi
+                                        if fOff < _sRecFld.NameOff.Length then
+                                            let skFldH = ccHashAppendSlice skH src _sRecFld.NameOff.[fOff] _sRecFld.NameLen.[fOff]
+                                            feAddLo fEnv fMeta skFldH 0
+                                            feAddHi fEnv fMeta skFldH 0
+                                        fi <- fi + 1
+                            elif isTagOnlyDuTy sym ty then
+                                feAddLo fEnv fMeta skH 0
+                                feAddHi fEnv fMeta skH 0
+                            ast.Kind.[invN] <- toNodeKind (int NodeKind.Param)
+                            toggledInv <- true
+                            subP.[0] <- pH
+                            subA.[0] <- invN
+                            sc <- 1
+                        elif patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatCtor) && ast.F3.[patN].Idx >= 1 then
+                            let payPat = ex.[ast.F2.[patN].Idx]
+                            if payPat >= 0 && (int ast.Kind.[payPat]) = (int NodeKind.PatVar) && ast.F1.[payPat].Idx >= 0 then
+                                let pH = ccHashSlice src (tokStart tok ast.F1.[payPat].Idx) (tokLen tok ast.F1.[payPat].Idx)
+                                let skH = pkSkolemHash invN ast.F1.[invN].Idx src tok
+                                feAddLo fEnv fMeta skH 0
+                                feAddHi fEnv fMeta skH 0
+                                ast.Kind.[invN] <- toNodeKind (int NodeKind.Param)
+                                toggledInv <- true
+                                subP.[0] <- pH
+                                subA.[0] <- invN
+                                sc <- 1
+                        let outc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+                        if toggledInv then ast.Kind.[invN] <- toNodeKind (savedInvK)
+                        ccPoolPop ccPool spZ fEnv relEnv fMeta
+                        if outc = (int ProofOutcome.Proved) then
+                            if phgHdr.Length > 0 then
+                                let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+                                ()
+                        elif outc = (int ProofOutcome.Refuted) then
+                            if phgHdr.Length > 0 then
+                                let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Refuted) 0 (-1)
+                                ()
+                            ccReportDiagAt "CCS8482 [ContractRefuted]: zero-initialization statically violates type invariant" tok ast siteN (int DiagKind.ProofRefuted) sym st
+                        else
+                            if phgHdr.Length > 0 then
+                                let _ = phgAddContract phgHdr phgCts ownerNid (siteN + 1) (predN + 1) (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Unsettled) 0 (-1)
+                                ()
+                            ccReportDiagAt "CCS8483 [ContractUnsettled]: zero-initialization does not statically satisfy type invariant" tok ast siteN (int DiagKind.ProofUnsettled) sym st
+                    else
+                        ccReportDiagAt "CCS8488 [KernelProofRejected]: ProofKernel pool capacity exceeded during zero-init invariant discharge" tok ast siteN (int DiagKind.KernelRejected) sym st
+            if (int ast.Kind.[invBlk]) = (int NodeKind.Block) then
+                let s = ast.F1.[invBlk].Idx
+                let rawCnt = ast.F2.[invBlk].Idx
+                let cnt = if rawCnt > 0 then rawCnt else 0
+                let mutable i = 0
+                while i < cnt do
+                    invariant (0 <= i && i <= cnt)
+                    decreases (cnt - i)
+                    dischargeZeroClause ex.[s + i]
+                    i <- i + 1
+            else
+                dischargeZeroClause invBlk
+        // Recurse into nested fields of struct records / tuples / tag-0 struct DU payloads
+        match classifyType ty with
+        | TypeKind.Record ->
+            let ri = ty - (int TypeRange.RecBase)
+            let ro = ri
+            if ri >= 0 && ro < _sRec.NameOff.Length then
+                let fS = _sRec.FldStart.[ro]
+                let fCRaw = _sRec.FldCnt.[ro]
+                let fC = if fCRaw > 0 then fCRaw else 0
+                let mutable fi = 0
+                while fi < fC do
+                    invariant (0 <= fi && fi <= fC)
+                    decreases (fC - fi)
+                    let fOff = fS + fi
+                    if fOff < _sRecFld.NameOff.Length && _sRecFld.Ty.[fOff] <> ty then
+                        ccDischargeZeroInitInv _sRecFld.Ty.[fOff] siteN ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts (depth + 1)
+                    fi <- fi + 1
+        | TypeKind.Tuple ->
+            let ti = ty - (int TypeRange.TupBase)
+            let toff = ti
+            if ti >= 0 && toff < _sTup.Arity.Length then
+                let cnt = _sTup.Arity.[toff]
+                let lim = if cnt > 6 then 6 elif cnt < 0 then 0 else cnt
+                let mutable i = 0
+                while i < lim do
+                    invariant (0 <= i && i <= lim)
+                    decreases (lim - i)
+                    ccDischargeZeroInitInv (phgTupElemTy sym toff i) siteN ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts (depth + 1)
+                    i <- i + 1
+        | TypeKind.Union ->
+            let di = ty - (int TypeRange.DuBase)
+            let doo = di
+            if di >= 0 && doo < _sDu.NameOff.Length && _sDu.CaseCnt.[doo] > 0 then
+                let co = _sDu.CaseStart.[doo]
+                if co < _sDuCase.NameOff.Length then
+                    let pCnt = _sDuCase.PayCnt.[co]
+                    let pLim = if pCnt > 3 then 3 elif pCnt < 0 then 0 else pCnt
+                    let mutable pi = 0
+                    while pi < pLim do
+                        invariant (0 <= pi && pi <= pLim)
+                        decreases (pLim - pi)
+                        if phgDuCasePayloadTy sym co pi <> ty then
+                            ccDischargeZeroInitInv (phgDuCasePayloadTy sym co pi) siteN ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts (depth + 1)
+                        pi <- pi + 1
+        | _ -> ()
+
+/// Transitive declaration-order stratification check for type invariants (RFC 0006 §3.2 #3, CCS8486 / CCS8488).
+let rec ccCheckInvStratification (nid: int) (targetTy: int) (typeDeclPos: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
+    require (depth >= 0)
+    let _sFn = sym.Core.Fn
+    if nid < 0 then ()
+    elif depth > 32 then
+        ccReportDiagAt "CCS8488 [KernelProofRejected]: type invariant stratification depth budget exceeded" tok ast nid (int DiagKind.KernelRejected) sym st
+    else
+        let o = nid
+        if o < ast.Kind.Length then
+            let checkCalleeFn (cfi: int) (callSiteN: int) =
+                if cfi >= 0 && cfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                    let cfo = cfi
+                    let cflags = _sFn.Flags.[cfo]
+                    let cSrcPos = _sFn.NameOff.[cfo]
+                    let callTok = ast.F1.[callSiteN].Idx
+                    let callPos = if callTok >= 0 && callTok < tok.Kind.Length then tokStart tok callTok else typeDeclPos
+                    let isLocalPrior = hasFnFlag cflags FnFlag.LocalErased && cSrcPos < callPos
+                    if not isLocalPrior && cSrcPos >= typeDeclPos then
+                        ccReportDiagAt "CCS8486 [LemmaNotTotal]: type invariant cannot reference declaration declared at or after the type" tok ast callSiteN (int DiagKind.LemmaTotal) sym st
+                    else
+                        let mutable mentionsT = ccTyMentionsTarget _sFn.RetTy.[cfo] targetTy sym 0
+                        let cpStart = _sFn.ParamStart.[cfo]
+                        let cpCntRaw = _sFn.ParamCnt.[cfo]
+                        let cpCnt = if cpCntRaw > 0 then cpCntRaw else 0
+                        let mutable pi = 0
+                        while pi < cpCnt && not mentionsT do
+                            invariant (0 <= pi && pi <= cpCnt)
+                            decreases (cpCnt - pi)
+                            let pn = ex.[cpStart + pi]
+                            if pn >= 0 && pn < ast.Kind.Length && ccTyMentionsTarget ast.Ty.[pn].Idx targetTy sym 0 then
+                                mentionsT <- true
+                            pi <- pi + 1
+                        if mentionsT then
+                            ccReportDiagAt "CCS8486 [LemmaNotTotal]: type invariant helper cannot transitively mention the invariant type" tok ast callSiteN (int DiagKind.LemmaTotal) sym st
+                        else
+                            let cdn = _sFn.DeclNode.[cfo]
+                            if cdn >= 0 && cdn < ast.Kind.Length then
+                                let cb = if (int ast.Kind.[cdn]) = (int NodeKind.Lambda) then ast.F3.[cdn].Idx else ast.F5.[cdn]
+                                ccCheckInvStratification cb targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            match toNodeKind (int ast.Kind.[o]) with
+            | NodeKind.Call ->
+                let aStart = ast.F2.[o].Idx
+                let aCntRaw = ast.F3.[o].Idx
+                let aCnt = if aCntRaw > 0 then aCntRaw else 0
+                let mutable ai = 0
+                while ai < aCnt do
+                    invariant (0 <= ai && ai <= aCnt)
+                    decreases (aCnt - ai)
+                    ccCheckInvStratification ex.[aStart + ai] targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                    ai <- ai + 1
+                let ck = toCallKind ast.F4.[o].Idx
+                if ck = CallKind.User || ck = CallKind.FnLambda then
+                    checkCalleeFn ast.F5.[o] nid
+            | NodeKind.Var ->
+                let vk = toVarKind ast.F4.[o].Idx
+                if vk = VarKind.ZeroArgFn || vk = VarKind.FnRef then
+                    checkCalleeFn ast.F5.[o] nid
+            | NodeKind.Field ->
+                let fk = toFieldKind ast.F4.[o].Idx
+                if fk = FieldKind.ModZeroArgFn || fk = FieldKind.ModFnRef then
+                    checkCalleeFn ast.F5.[o] nid
+                else
+                    ccCheckInvStratification ast.F1.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.Binop ->
+                let bOp = ast.F1.[o].Idx
+                if bOp = (int TokenKind.And) || bOp = (int TokenKind.Or) then
+                    let mutable cur = nid
+                    let mutable steps = 0
+                    while cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Binop) && (ast.F1.[cur].Idx = (int TokenKind.And) || ast.F1.[cur].Idx = (int TokenKind.Or)) && steps < 256 do
+                        invariant (0 <= steps && steps <= 256)
+                        decreases (256 - steps)
+                        ccCheckInvStratification ast.F3.[cur].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                        cur <- ast.F2.[cur].Idx
+                        steps <- steps + 1
+                    ccCheckInvStratification cur targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                else
+                    ccCheckInvStratification ast.F2.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                    ccCheckInvStratification ast.F3.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.Unary ->
+                ccCheckInvStratification ast.F2.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.If ->
+                ccCheckInvStratification ast.F1.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                ccCheckInvStratification ast.F2.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                ccCheckInvStratification ast.F3.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+                let s = ast.F1.[o].Idx
+                let cntRaw = ast.F2.[o].Idx
+                let cnt = if cntRaw > 0 then cntRaw else 0
+                let mutable i = 0
+                while i < cnt do
+                    invariant (0 <= i && i <= cnt)
+                    decreases (cnt - i)
+                    ccCheckInvStratification ex.[s + i] targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                    i <- i + 1
+            | NodeKind.Let ->
+                ccCheckInvStratification ast.F4.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.LetTup | NodeKind.RequireLet | NodeKind.ProveLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup ->
+                ccCheckInvStratification ast.F3.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
+                ccCheckInvStratification ast.F5.[o] targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.Invariant | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Decreases ->
+                ccCheckInvStratification ast.F2.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.TyAnnot | NodeKind.Eager | NodeKind.ArrLength ->
+                ccCheckInvStratification ast.F1.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.Index ->
+                ccCheckInvStratification ast.F1.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                ccCheckInvStratification ast.F2.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.Forall ->
+                ccCheckInvStratification ast.F2.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                ccCheckInvStratification ast.F3.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                ccCheckInvStratification ast.F4.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+            | NodeKind.Record ->
+                ccCheckInvStratification ast.F1.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                let fS = ast.F2.[o].Idx
+                let fCRaw = ast.F3.[o].Idx
+                let fC = if fCRaw > 0 then fCRaw else 0
+                let mutable fi = 0
+                while fi < fC do
+                    invariant (0 <= fi && fi <= fC)
+                    decreases (fC - fi)
+                    ccCheckInvStratification ex.[fS + fi * 2 + 1] targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                    fi <- fi + 1
+            | NodeKind.Match ->
+                ccCheckInvStratification ast.F1.[o].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                let aS = ast.F2.[o].Idx
+                let aCRaw = ast.F3.[o].Idx
+                let aC = if aCRaw > 0 then aCRaw else 0
+                let mutable ai = 0
+                while ai < aC do
+                    invariant (0 <= ai && ai <= aC)
+                    decreases (aC - ai)
+                    let armN = ex.[aS + ai]
+                    ccCheckInvStratification ast.F2.[armN].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                    ccCheckInvStratification ast.F3.[armN].Idx targetTy typeDeclPos src tok ast ex sym st (depth + 1)
+                    ai <- ai + 1
+            | _ -> ()
+

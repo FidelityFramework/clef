@@ -1,4 +1,4 @@
-module Clef.Compiler.Service.SourceDocs
+module Clef.Compiler.Service.Diagnostics.SourceDocs
 
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgCompilerSlots
@@ -7,9 +7,16 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
-open Clef.Compiler.Service.TypeChecker
-open Clef.Compiler.Service.Diagnostics
-open Clef.Compiler.Service.Dossier
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Clef.Compiler.Service.Diagnostics.Diagnostics
+open Clef.Compiler.Service.Diagnostics.Dossier
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Json
 

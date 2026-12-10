@@ -1,4 +1,4 @@
-module Clef.Compiler.Service.CeElaborator
+module Clef.Compiler.Service.Baker.CeElaborator
 
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgCompilerSlots
@@ -6,8 +6,9 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Clef.Arena.SyntaxKinds
-open Clef.Compiler.Service.ClosedSetEngine
-
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetAbbrevs
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetTypeMatch
 // =========================================================================
 // Pure-NTU User-Defined Computation Expression Elaborator Helpers
 // Spec: `spec/expressions.md` (§T(e,V,C,q)), `spec/native-type-mappings.md`

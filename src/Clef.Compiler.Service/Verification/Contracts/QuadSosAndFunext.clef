@@ -1,0 +1,435 @@
+module Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
+
+open Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
+
+// =========================================================================
+// Wave 2 (T1-B): Closed-Form Quadratic & Sum-of-Squares NIA (`ccCheckQuadSos`)
+// Exact overflow-free discriminant & SOS discharge for degree-<=2 polynomials.
+// =========================================================================
+
+let [<Literal>] CC_QUAD_COEFF_LIM = 1000000
+let [<Literal>] CC_QUAD_SCHUR_LIM = 1000
+
+// Live soundness lemmas (zero runtime MLIR)
+prove cc_quad_coeff_envelope (a: int) (b: int) (c: int) =
+    require (a > 0 && a <= CC_QUAD_COEFF_LIM && b >= -CC_QUAD_COEFF_LIM && b <= CC_QUAD_COEFF_LIM && c >= -CC_QUAD_COEFF_LIM && c <= CC_QUAD_COEFF_LIM)
+    let ab = if b < 0 then 0 - b else b
+    let ac = if c < 0 then 0 - c else c
+    prove (ab >= 0 && ab <= CC_QUAD_COEFF_LIM && ac >= 0 && ac <= CC_QUAD_COEFF_LIM)
+    prove (ab * ab >= 0 && ab * ab <= 1000000000000 && 4 * a * ac >= 0 && 4 * a * ac <= 4000000000000)
+
+prove cc_quad_skolem_nonempty_bounds (lo: int) (hi: int) (sk: int) =
+    require (lo <= sk && sk <= hi)
+    ensure (lo <= hi)
+
+let rec ccExprHasMul (nid: int) (ast: AstSoA) (depth: int) : bool =
+    require (0 <= depth && depth <= 14)
+    decreases (14 - depth)
+    if nid < 0 || depth = 14 then false
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Binop) then
+            if ast.F1.[o].Idx = (int TokenKind.Star) then true
+            else ccExprHasMul ast.F2.[o].Idx ast (depth + 1) || ccExprHasMul ast.F3.[o].Idx ast (depth + 1)
+        elif k = (int NodeKind.Unary) then
+            ccExprHasMul ast.F2.[o].Idx ast (depth + 1)
+        else false
+
+/// Check if masked polynomial variable hash `polyH` is provably non-zero in `fEnv`.
+let ccPolyVarIsNeq0 (polyH: int) (fEnv: FEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    let fv = fEnv.Var
+    if polyH = 0 then false
+    else
+        let cnt = fMeta.[fmSlot FMetaSlot.VarCnt]
+        let lim = if cnt < 0 then 0 elif cnt > FE_VAR_MAX then FE_VAR_MAX else cnt
+        let mutable i = 0
+        let mutable nz = false
+        while i < lim && not nz do
+            invariant (0 <= i && i <= lim)
+            decreases (lim - i)
+            let hPos = fv.Hash.[i] &&& 4611686018427387903
+            let mh = if hPos = 0 then 1 else hPos
+            if mh = polyH then
+                if (feNeq0 fv (i)) <> 0 ||
+                   ((feHasLo fv (i)) <> 0 && fv.Lo.[i] > 0) ||
+                   ((feHasHi fv (i)) <> 0 && fv.Hi.[i] < 0) then
+                    nz <- true
+            i <- i + 1
+        nz
+
+/// Closed-form quadratic & sum-of-squares NIA checker for `lN <op> rN` (`>=`, `>`, `<=`, `<`).
+/// Handles all 4 comparison orientations identically (Cardinal Sin #9) and fails closed on degree >= 3 or coeff overflow.
+let ccCheckQuadSos (lN: int) (rN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
+    if (op <> (int TokenKind.Ge) && op <> (int TokenKind.Gt) && op <> (int TokenKind.Le) && op <> (int TokenKind.Lt)) ||
+       (not (ccExprHasMul lN ast 0) && not (ccExprHasMul rN ast 0)) then
+        (int ProofOutcome.Unsettled)
+    else
+        let isStrict = op = (int TokenKind.Gt) || op = (int TokenKind.Lt)
+        let posN = if op = (int TokenKind.Ge) || op = (int TokenKind.Gt) then lN else rN
+        let negN = if op = (int TokenKind.Ge) || op = (int TokenKind.Gt) then rN else lN
+        let pT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let pC : int array = Array.zeroCreate 1
+        let nT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+        let nC : int array = Array.zeroCreate 1
+        if not (ccPolyBuild posN src tok ast ex fEnv fMeta subParamH subArgNode subCnt pT pC 0) then (int ProofOutcome.Unsettled)
+        elif not (ccPolyBuild negN src tok ast ex fEnv fMeta subParamH subArgNode subCnt nT nC 0) then (int ProofOutcome.Unsettled)
+        else
+            let mutable ok = true
+            let mutable j = 0
+            while j < nC.[0] && ok do
+                let ro = j * 4
+                ok <- ccPolyAddTerm pT pC (0 - nT.[ro]) nT.[ro + 1] nT.[ro + 2] nT.[ro + 3]
+                j <- j + 1
+            if not ok then (int ProofOutcome.Unsettled)
+            else
+                let cnt = pC.[0]
+                let mutable safe = true
+                let mutable c0 = 0
+                let mutable allPureSqNonNeg = true
+                let mutable hasPosNzSq = false
+                let mutable v0 = 0
+                let mutable v1 = 0
+                let mutable nVars = 0
+                let mutable i = 0
+                while i < cnt && safe do
+                    let o = i * 4
+                    let c = pT.[o]
+                    let h1 = pT.[o + 1]
+                    let h2 = pT.[o + 2]
+                    let h3 = pT.[o + 3]
+                    if c <> 0 then
+                        if h1 <> 0 || pkAbs c > CC_QUAD_COEFF_LIM then
+                            safe <- false
+                        elif h2 = 0 && h3 = 0 then
+                            c0 <- c
+                        else
+                            if not (h2 <> 0 && h2 = h3 && c > 0) then
+                                allPureSqNonNeg <- false
+                            elif ccPolyVarIsNeq0 h2 fEnv fMeta then
+                                hasPosNzSq <- true
+                            if h2 <> 0 then
+                                if nVars = 0 then
+                                    v0 <- h2
+                                    nVars <- 1
+                                elif h2 <> v0 then
+                                    if nVars = 1 then
+                                        v1 <- h2
+                                        nVars <- 2
+                                    elif h2 <> v1 then
+                                        nVars <- 3
+                            if h3 <> 0 then
+                                if nVars = 0 then
+                                    v0 <- h3
+                                    nVars <- 1
+                                elif h3 <> v0 then
+                                    if nVars = 1 then
+                                        v1 <- h3
+                                        nVars <- 2
+                                    elif h3 <> v1 then
+                                        nVars <- 3
+                    i <- i + 1
+                if not safe then (int ProofOutcome.Unsettled)
+                elif allPureSqNonNeg && c0 >= 0 then
+                    if not isStrict || c0 > 0 || hasPosNzSq then (int ProofOutcome.Proved)
+                    else (int ProofOutcome.Unsettled)
+                elif nVars = 1 then
+                    // Univariate quadratic `a*x^2 + b*x + c0`
+                    let mutable a = 0
+                    let mutable b = 0
+                    let mutable k = 0
+                    while k < cnt do
+                        let o = k * 4
+                        let c = pT.[o]
+                        let h2 = pT.[o + 2]
+                        let h3 = pT.[o + 3]
+                        if c <> 0 then
+                            if h2 = v0 && h3 = v0 then a <- c
+                            elif h2 = 0 && h3 = v0 then b <- c
+                        k <- k + 1
+                    if a > 0 && pkAbs a <= CC_QUAD_COEFF_LIM && pkAbs b <= CC_QUAD_COEFF_LIM && pkAbs c0 <= CC_QUAD_COEFF_LIM then
+                        let disc = b * b - 4 * a * c0
+                        if disc < 0 then (int ProofOutcome.Proved)
+                        elif disc <= 0 && not isStrict then (int ProofOutcome.Proved)
+                        else (int ProofOutcome.Unsettled)
+                    else (int ProofOutcome.Unsettled)
+                elif nVars = 2 then
+                    // Bivariate quadratic `a*x^2 + b*x*y + c*y^2 + d*x + e*y + c0`
+                    let mutable a = 0
+                    let mutable b = 0
+                    let mutable c = 0
+                    let mutable d = 0
+                    let mutable e = 0
+                    let mutable k = 0
+                    while k < cnt do
+                        let o = k * 4
+                        let cf = pT.[o]
+                        let h2 = pT.[o + 2]
+                        let h3 = pT.[o + 3]
+                        if cf <> 0 then
+                            if h2 = v0 && h3 = v0 then a <- cf
+                            elif h2 = v1 && h3 = v1 then c <- cf
+                            elif (h2 = v0 && h3 = v1) || (h2 = v1 && h3 = v0) then b <- cf
+                            elif h2 = 0 && h3 = v0 then d <- cf
+                            elif h2 = 0 && h3 = v1 then e <- cf
+                        k <- k + 1
+                    if d = 0 && e = 0 then
+                        // Homogeneous quadratic + constant: `a*x^2 + b*x*y + c*y^2 + c0`
+                        if a > 0 && c > 0 && c0 >= 0 && pkAbs a <= CC_QUAD_COEFF_LIM && pkAbs b <= CC_QUAD_COEFF_LIM && pkAbs c <= CC_QUAD_COEFF_LIM then
+                            let disc = b * b - 4 * a * c
+                            if disc <= 0 then
+                                if not isStrict || c0 > 0 then (int ProofOutcome.Proved)
+                                elif disc < 0 && (ccPolyVarIsNeq0 v0 fEnv fMeta || ccPolyVarIsNeq0 v1 fEnv fMeta) then (int ProofOutcome.Proved)
+                                else (int ProofOutcome.Unsettled)
+                            else (int ProofOutcome.Unsettled)
+                        else (int ProofOutcome.Unsettled)
+                    elif a > 0 && pkAbs a <= CC_QUAD_SCHUR_LIM && pkAbs b <= CC_QUAD_SCHUR_LIM && pkAbs c <= CC_QUAD_SCHUR_LIM &&
+                         pkAbs d <= CC_QUAD_SCHUR_LIM && pkAbs e <= CC_QUAD_SCHUR_LIM && pkAbs c0 <= CC_QUAD_SCHUR_LIM then
+                        // Completing the square (Schur complement): `4*a*P = (2*a*x + b*y + d)^2 + A2*y^2 + B2*y + C2`
+                        let a2 = 4 * a * c - b * b
+                        let b2 = 4 * a * e - 2 * b * d
+                        let c2 = 4 * a * c0 - d * d
+                        if a2 = 0 && b2 = 0 then
+                            if c2 > 0 then (int ProofOutcome.Proved)
+                            elif c2 >= 0 && not isStrict then (int ProofOutcome.Proved)
+                            else (int ProofOutcome.Unsettled)
+                        elif a2 > 0 && pkAbs a2 <= CC_QUAD_COEFF_LIM && pkAbs b2 <= CC_QUAD_COEFF_LIM && pkAbs c2 <= CC_QUAD_COEFF_LIM then
+                            let disc2 = b2 * b2 - 4 * a2 * c2
+                            if disc2 < 0 then (int ProofOutcome.Proved)
+                            elif disc2 <= 0 && not isStrict then (int ProofOutcome.Proved)
+                            else (int ProofOutcome.Unsettled)
+                        else (int ProofOutcome.Unsettled)
+                    else (int ProofOutcome.Unsettled)
+                else (int ProofOutcome.Unsettled)
+
+// =========================================================================
+// Wave 2 (T1-B): Pure Functional Extensionality (`funext`)
+// Supports implicit `Proof.equals` / `=` on pure closures & named functions
+// and explicit `Proof.equalsPointwise` with downstream e-graph congruence.
+// =========================================================================
+
+let ccIsFnTy (t: int) : bool =
+    t >= (int TypeRange.FnBase) && t < (int TypeRange.TvarBase)
+
+/// Resolve a pure callable AST node (`NK_LAMBDA`, top-level `CK_USER` fn ref, or local fn var) into `outInfo`:
+///   outInfo.[0] = bodyExprN, outInfo.[1] = pStart, outInfo.[2] = pCnt, outInfo.[3] = fi (-1 for anonymous lambda)
+/// Fails closed (returns `false`) for externs, impure bodies, or closures capturing active mutable locals.
+let ccResolvePureCallable (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (fMeta: int array) (outInfo: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN && outInfo.Length >= 4)
+    let _sFn = sym.Core.Fn
+    outInfo.[0] <- -1
+    outInfo.[1] <- 0
+    outInfo.[2] <- 0
+    outInfo.[3] <- -1
+    if nid < 0 then false
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        let mutable bodyN = -1
+        let mutable pStart = 0
+        let mutable pCnt = 0
+        let mutable fnIdx = -1
+        let mutable checkMutCapture = false
+        if k = (int NodeKind.Lambda) then
+            pStart <- ast.F1.[o].Idx
+            pCnt <- ast.F2.[o].Idx
+            bodyN <- pkBodyExprNode ast.F3.[o].Idx ast ex
+            checkMutCapture <- true
+        elif k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.FnRef then
+            let fi = ast.F5.[o]
+            let fo = fi
+            if not (hasFnFlag _sFn.Flags.[fo] FnFlag.Extern) then
+                let dn = _sFn.DeclNode.[fo]
+                if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
+                    pStart <- _sFn.ParamStart.[fo]
+                    pCnt <- _sFn.ParamCnt.[fo]
+                    bodyN <- pkBodyExprNode ast.F5.[dn] ast ex
+                    fnIdx <- fi
+        elif k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.Local && ast.Aux.[o] > 0 then
+            let lfi = ast.Aux.[o] - 1
+            let fo = lfi
+            if not (hasFnFlag _sFn.Flags.[fo] FnFlag.Extern) then
+                pStart <- _sFn.ParamStart.[fo]
+                pCnt <- _sFn.ParamCnt.[fo]
+                bodyN <- pkBodyExprNode (ccFnBodyNode lfi ast sym) ast ex
+                fnIdx <- lfi
+                checkMutCapture <- true
+        if bodyN < 0 || pCnt < 1 || pCnt > 4 || not (pkIsPureExpr bodyN ast ex sym 0) then
+            false
+        else
+            let mutable impureCapture = false
+            if checkMutCapture then
+                if (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Mut)) <> 0 then
+                    impureCapture <- true
+                else
+                    let mCnt = fMeta.[fmSlot FMetaSlot.MutCnt]
+                    if mCnt > 0 then
+                        let lim = if mCnt > FE_MUT_MAX then FE_MUT_MAX else mCnt
+                        let mutBuf : int array = Array.zeroCreate (if lim > 0 then lim else 1)
+                        let mutable fc = 0
+                        let mutable mi = 0
+                        while mi < lim do
+                            invariant (0 <= mi && mi <= lim && 0 <= fc && fc <= mi)
+                            decreases (lim - mi)
+                            let mh = fEnv.Raw.[(feSlot FeRegion.Mut) + mi]
+                            let mutable shadowed = false
+                            let mutable pi = 0
+                            while pi < pCnt && not shadowed do
+                                let pTok = ast.F1.[ex.[pStart + pi]].Idx
+                                if pTok >= 0 && ccHashSlice src (tokStart tok pTok) (tokLen tok pTok) = mh then
+                                    shadowed <- true
+                                pi <- pi + 1
+                            if not shadowed then
+                                mutBuf.[fc] <- mh
+                                fc <- fc + 1
+                            mi <- mi + 1
+                        if fc > 0 && ccExprMentionsAny bodyN src tok ast ex mutBuf fc 0 then
+                            impureCapture <- true
+            if impureCapture then false
+            else
+                outInfo.[0] <- bodyN
+                outInfo.[1] <- pStart
+                outInfo.[2] <- pCnt
+                outInfo.[3] <- fnIdx
+                true
+
+/// Degree-<=3 polynomial equality between `lN` (under `lSubP`/`lSubA`) and `rN` (under `rSubP`/`rSubA`).
+let ccPolyEqualSubst2 (lN: int) (lSubP: int array) (lSubA: int array) (lSubCnt: int) (rN: int) (rSubP: int array) (rSubA: int array) (rSubCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (lSubCnt >= 0 && rSubCnt >= 0)
+    let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let lC : int array = Array.zeroCreate 1
+    let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let rC : int array = Array.zeroCreate 1
+    if not (ccPolyBuild lN src tok ast ex fEnv fMeta lSubP lSubA lSubCnt lT lC 0) then false
+    elif not (ccPolyBuild rN src tok ast ex fEnv fMeta rSubP rSubA rSubCnt rT rC 0) then false
+    else
+        let mutable ok = true
+        let mutable j = 0
+        while j < rC.[0] && ok do
+            let ro = j * 4
+            ok <- ccPolyAddTerm lT lC (0 - rT.[ro]) rT.[ro + 1] rT.[ro + 2] rT.[ro + 3]
+            j <- j + 1
+        if not ok then false
+        else
+            let mutable allZero = true
+            let mutable i = 0
+            while i < lC.[0] && allZero do
+                if lT.[i * 4] <> 0 then allZero <- false
+                i <- i + 1
+            allZero
+
+
+/// Implicit 1-shot functional extensionality: verifies `forall ext#0..ext#{k-1}, f(ext#) = g(ext#)`
+/// over alpha-equivalent linear, degree-<=3 polynomial, and e-graph domains. On `PK_PROVED`, unions `f` and `g` in `relEnv`.
+let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved) || r = (int ProofOutcome.Refuted)
+    let fDef = fEnv.Def
+    let fInfo : int array = Array.zeroCreate 4
+    let gInfo : int array = Array.zeroCreate 4
+    if not (ccResolvePureCallable fN src tok ast ex sym fEnv fMeta fInfo) ||
+       not (ccResolvePureCallable gN src tok ast ex sym fEnv fMeta gInfo) then
+        (int ProofOutcome.Unsettled)
+    elif fInfo.[2] <> gInfo.[2] || fInfo.[2] < 1 || fInfo.[2] > 4 then
+        (int ProofOutcome.Unsettled)
+    else
+        let pCnt = fInfo.[2]
+        let fBody = fInfo.[0]
+        let gBody = gInfo.[0]
+        let fSubP : int array = Array.zeroCreate 4
+        let gSubP : int array = Array.zeroCreate 4
+        let sharedA : int array = Array.zeroCreate 4
+        let mutable pi = 0
+        let mutable paramsOk = true
+        while pi < pCnt && paramsOk do
+            invariant (0 <= pi && pi <= pCnt)
+            decreases (pCnt - pi)
+            let fpn = ex.[fInfo.[1] + pi]
+            let gpn = ex.[gInfo.[1] + pi]
+            let fpt = if fpn >= 0 then ast.F1.[fpn].Idx else -1
+            let gpt = if gpn >= 0 then ast.F1.[gpn].Idx else -1
+            if fpn < 0 || fpt < 0 || gpn < 0 || gpt < 0 then
+                paramsOk <- false
+            else
+                fSubP.[pi] <- ccHashSlice src (tokStart tok fpt) (tokLen tok fpt)
+                gSubP.[pi] <- ccHashSlice src (tokStart tok gpt) (tokLen tok gpt)
+                sharedA.[pi] <- fpn
+            pi <- pi + 1
+        if not paramsOk then
+            (int ProofOutcome.Unsettled)
+        else
+            let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let mutable di = 0
+            while di < dc && di < FE_DEF_MAX do
+                invariant (0 <= di && di <= dc)
+                decreases (dc - di)
+                dH.[di] <- fDef.KeyH.[di]
+                dN.[di] <- fDef.AstN.[di]
+                di <- di + 1
+            let mutable res = pkCompareLinearSubst2 fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex sym st dH dN di
+            if res = (int ProofOutcome.Unsettled) && ccPolyEqualSubst2 fBody fSubP sharedA pCnt gBody gSubP sharedA pCnt src tok ast ex fEnv fMeta then
+                res <- (int ProofOutcome.Proved)
+            if res = (int ProofOutcome.Unsettled) then
+                let mk : int array = Array.zeroCreate 4
+                egMark relEnv mk
+                let skEg : int array = Array.zeroCreate 4
+                let mutable egOk = true
+                let mutable ei = 0
+                while ei < pCnt && egOk do
+                    invariant (0 <= ei && ei <= pCnt)
+                    decreases (pCnt - ei)
+                    let sn = sharedA.[ei]
+                    if sn < 0 then
+                        egOk <- false
+                    else
+                        let skH = pkSkolemHash sn ast.F1.[sn].Idx src tok
+                        let id = egInternRaw relEnv (int EgNodeKind.Var) skH 0 (-1) (-1) (-1) (-1) (-1)
+                        if id < 0 then egOk <- false
+                        else skEg.[ei] <- id
+                    ei <- ei + 1
+                if egOk then
+                    let fEgB = egInternExpr fBody relEnv src tok ast ex sym st fSubP skEg pCnt 4 0
+                    let gEgB = egInternExpr gBody relEnv src tok ast ex sym st gSubP skEg pCnt 4 0
+                    if fEgB >= 0 && gEgB >= 0 then
+                        let eqV = egCheckEqual fEgB gEgB relEnv src tok ast ex sym st fEnv fMeta.[fmSlot FMetaSlot.VarCnt] fMeta.[fmSlot FMetaSlot.DefCnt] 0
+                        if eqV = (int ProofOutcome.Proved) then res <- (int ProofOutcome.Proved)
+                        elif eqV = (int ProofOutcome.Refuted) then res <- (int ProofOutcome.Refuted)
+                egRollback relEnv mk
+            if res = (int ProofOutcome.Proved) then
+                let eArr : int array = Array.zeroCreate 1
+                let fEg = egInternExpr fN relEnv src tok ast ex sym st eArr eArr 0 4 0
+                let gEg = egInternExpr gN relEnv src tok ast ex sym st eArr eArr 0 4 0
+                if fEg >= 0 && gEg >= 0 then
+                    egUnion relEnv fEg gEg
+            if res = (int ProofOutcome.Proved) then (int ProofOutcome.Proved)
+            elif res = (int ProofOutcome.Refuted) then (int ProofOutcome.Refuted)
+            else (int ProofOutcome.Unsettled)
+

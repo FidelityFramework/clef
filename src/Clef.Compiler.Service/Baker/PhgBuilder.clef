@@ -1,6 +1,13 @@
-module Clef.Compiler.Service.PhgBuilder
+module Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Arena.SyntaxKinds
-open Clef.Compiler.Service.TypeChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgCompilerSlots
 open Fidelity.PHG.PhgSoaLayout

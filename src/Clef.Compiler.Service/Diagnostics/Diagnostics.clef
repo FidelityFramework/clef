@@ -1,4 +1,4 @@
-module Clef.Compiler.Service.Diagnostics
+module Clef.Compiler.Service.Diagnostics.Diagnostics
 
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgCompilerSlots
@@ -7,9 +7,15 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
-open Clef.Compiler.Service.PhgBuilder
-open Clef.Compiler.Service.TypeChecker
-
+open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 // =========================================================================
 // Unified Diagnostic & Analysis Feedback Schema (CLI, JSON, clefx, clef-lsp)
 // Single source of truth over flat SoA tables (`SYM_DIAG_BASE`, `phgObs`,

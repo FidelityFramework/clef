@@ -1,0 +1,499 @@
+module Clef.Compiler.Service.Verification.Contracts.FloatGappa
+
+open Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
+open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
+
+// =========================================================================
+// Wave 3 (T1-C): Directed-Rounding IEEE-754 Error Envelopes (Gappa-Lite)
+// Pure integer arithmetic in 10^-18 atto-units over LRA_SCALE (10^6) value bounds.
+// Scoped to `abs(a - b) <= eps` / `Proof.atMost` error budgets; stamps PHG_T4_NO_FASTMATH.
+// =========================================================================
+
+let [<Literal>] CC_ATTO_CAP = 1000000000000000
+let [<Literal>] CC_ATTO_SCALE_PER_LRA = 1000000000000
+let [<Literal>] CC_FLOAT_ERR_MAG_CAP = 1000000000000
+
+prove cc_ieee754_half_ulp_envelope () =
+    ensure (CC_ATTO_CAP = 1000000000000000 && CC_ATTO_SCALE_PER_LRA = 1000000000000 && CC_FLOAT_ERR_MAG_CAP = 1000000000000 && 112 * 1048576 < CC_ATTO_CAP)
+
+/// Parse a float literal token `t` (decimal OR scientific notation `1e-15`, `2.5e-14`) into `outA.[0..3]`:
+///   outA.[0] = ok (1/0)
+///   outA.[1] = unsigned magnitude in 10^-18 atto-units (if |v| <= 1.0, else -1)
+///   outA.[2] = isExactDyadic (1 iff exact IEEE-754 binary64 with 0 representation error, 0 otherwise)
+///   outA.[3] = signed LRA_SCALE (10^6) value (when exact within LRA_SCALE, else 0)
+let ccParseFloatAtto (src: int array) (tok: TokenSoA) (t: int) (outA: int array) : bool =
+    require (outA.Length >= 4)
+    outA.[0] <- 0
+    outA.[1] <- -1
+    outA.[2] <- 0
+    outA.[3] <- 0
+    if t < 0 then false
+    else
+        let s = tokStart tok t
+        let len = tokLen tok t
+        if len <= 0 then false
+        else
+            let mutable i = 0
+            let mutable neg = false
+            if i < len && src.[s + i] = 45 then
+                neg <- true
+                i <- i + 1
+            elif i < len && src.[s + i] = 43 then
+                i <- i + 1
+            let mutable mant = 0
+            let mutable mantDigits = 0
+            let mutable fracDigits = 0
+            let mutable sawDot = false
+            let mutable sawDigit = false
+            let mutable overflow = false
+            let mutable extraNonZero = false
+            while i < len && ((src.[s + i] >= 48 && src.[s + i] <= 57) || (src.[s + i] = 46 && not sawDot)) do
+                let ch = src.[s + i]
+                if ch = 46 then
+                    sawDot <- true
+                else
+                    sawDigit <- true
+                    let d = ch - 48
+                    if mantDigits < 15 then
+                        if mant > 0 || d > 0 then mantDigits <- mantDigits + 1
+                        mant <- mant * 10 + d
+                        if sawDot then fracDigits <- fracDigits + 1
+                    else
+                        if d <> 0 then extraNonZero <- true
+                        if not sawDot then overflow <- true
+                i <- i + 1
+            let mutable expVal = 0
+            let mutable hasExp = false
+            if i < len && (src.[s + i] = 101 || src.[s + i] = 69) then
+                hasExp <- true
+                i <- i + 1
+                let mutable expNeg = false
+                if i < len && src.[s + i] = 45 then
+                    expNeg <- true
+                    i <- i + 1
+                elif i < len && src.[s + i] = 43 then
+                    i <- i + 1
+                let mutable expDigs = false
+                while i < len && src.[s + i] >= 48 && src.[s + i] <= 57 do
+                    expDigs <- true
+                    let d = src.[s + i] - 48
+                    if expVal < 100 then expVal <- expVal * 10 + d
+                    i <- i + 1
+                if not expDigs then overflow <- true
+                if expNeg then expVal <- 0 - expVal
+            if not sawDigit || overflow || i < len then false
+            else
+                // Value is `mant * 10^(expVal - fracDigits)`.
+                // Compute unsigned atto-units: `mant * 10^(18 + expVal - fracDigits)`.
+                let netExp18 = 18 + expVal - fracDigits
+                let mutable attoV = -1
+                if mant = 0 && not extraNonZero then
+                    attoV <- 0
+                elif not extraNonZero && netExp18 >= 0 && netExp18 <= 18 then
+                    let mutable v = mant
+                    let mutable okA = true
+                    let mutable s1 = 0
+                    while s1 < netExp18 && okA do
+                        if v > 100000000000000000 then okA <- false
+                        else v <- v * 10
+                        s1 <- s1 + 1
+                    if okA && v <= 1000000000000000000 then attoV <- v
+                elif not extraNonZero && netExp18 < 0 && netExp18 >= -18 then
+                    let sh = 0 - netExp18
+                    let mutable div10 = 1
+                    let mutable s2 = 0
+                    while s2 < sh && div10 <= 100000000000000000 do
+                        div10 <- div10 * 10
+                        s2 <- s2 + 1
+                    if s2 = sh && div10 > 0 then
+                        attoV <- mant / div10
+                // Compute signed LRA_SCALE (10^6) value when exact
+                let netExp6 = 6 + expVal - fracDigits
+                let mutable lraV = 0
+                let mutable lraOk = false
+                if mant = 0 && not extraNonZero then
+                    lraV <- 0
+                    lraOk <- true
+                elif not extraNonZero && netExp6 >= 0 && netExp6 <= 12 then
+                    let mutable v = mant
+                    let mutable okL = true
+                    let mutable s3 = 0
+                    while s3 < netExp6 && okL do
+                        if v > 90000000000000 then okL <- false
+                        else v <- v * 10
+                        s3 <- s3 + 1
+                    if okL && v <= LRA_SAFE_VAL then
+                        lraV <- if neg then 0 - v else v
+                        lraOk <- true
+                // Exact binary64 dyadic test: `mant / 10^d` is exact binary64 iff `0 <= d <= 6 && (mant % 5^d) = 0`!
+                let mutable isDyadic = 0
+                if mant = 0 && not extraNonZero then
+                    isDyadic <- 1
+                elif not hasExp && not extraNonZero && fracDigits >= 0 && fracDigits <= 6 && mant <= 900000000000000 then
+                    let mutable p5 = 1
+                    let mutable k5 = 0
+                    while k5 < fracDigits do
+                        invariant (0 <= k5 && k5 <= fracDigits && 1 <= p5 && p5 <= 15625)
+                        decreases (fracDigits - k5)
+                        if p5 <= 3125 then p5 <- p5 * 5
+                        k5 <- k5 + 1
+                    if (mant % p5) = 0 then isDyadic <- 1
+                if not lraOk && attoV < 0 then false
+                else
+                    outA.[0] <- 1
+                    outA.[1] <- attoV
+                    outA.[2] <- isDyadic
+                    outA.[3] <- lraV
+                    true
+
+/// Sound upper bound on ½ ulp(v) in 10^-18 atto-units for |v| <= maxMagLra / 10^6.
+/// Returns -1 (fail-closed) if magnitude exceeds normal binary64 scaling cap (`2^20`).
+let ccFloatHalfUlpAtto (maxMagLra: int) : int =
+    ensure fun r -> r >= -1
+    if maxMagLra < 0 then -1
+    elif maxMagLra = 0 then 0
+    elif maxMagLra <= 125000 then 14
+    elif maxMagLra <= 250000 then 28
+    elif maxMagLra <= 500000 then 56
+    elif maxMagLra <= 1000000 then 112
+    else
+        let mutable p2 = 2
+        let mutable lim = 2000000
+        let mutable steps = 0
+        while lim < maxMagLra && steps < 20 do
+            invariant (0 <= steps && steps <= 20 && 2 <= p2 && p2 <= 2097152)
+            decreases (20 - steps)
+            if p2 <= 1048576 then p2 <- p2 * 2
+            if lim <= 100000000000000 then lim <- lim * 2
+            steps <- steps + 1
+        if lim >= maxMagLra && p2 <= 1048576 then 112 * p2
+        else -1
+
+/// Build exact-real degree-<=2 float polynomial over `LRA_SCALE` (`10^6`) into `(terms, cntBox)` to check algebraic real equality `a_R = b_R`.
+let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (terms: int array) (cntBox: int array) (depth: int) : bool =
+    require (subCnt >= 0 && depth >= 0 && depth <= 12)
+    decreases (12 - depth)
+    if nid < 0 || depth = 12 then false
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Float) then
+            let fa : int array = Array.zeroCreate 4
+            if ccParseFloatAtto src tok ast.F1.[o].Idx fa && pkAbs fa.[3] <= 1000000000 then
+                ccPolyAddTerm terms cntBox fa.[3] 0 0 0
+            else false
+        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
+            let subT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let subC : int array = Array.zeroCreate 1
+            if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt subT subC (depth + 1)) then false
+            else
+                let mutable ok = true
+                let mutable i = 0
+                while i < subC.[0] && ok do
+                    let so = i * 4
+                    ok <- ccPolyAddTerm terms cntBox (0 - subT.[so]) subT.[so + 1] subT.[so + 2] subT.[so + 3]
+                    i <- i + 1
+                ok
+        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
+            let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
+            if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt terms cntBox (depth + 1)) then false
+            else
+                let rhsT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+                let rhsC : int array = Array.zeroCreate 1
+                if not (ccFloatPolyBuild ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt rhsT rhsC (depth + 1)) then false
+                else
+                    let mutable ok = true
+                    let mutable i = 0
+                    while i < rhsC.[0] && ok do
+                        let ro = i * 4
+                        let c = if isSub then 0 - rhsT.[ro] else rhsT.[ro]
+                        ok <- ccPolyAddTerm terms cntBox c rhsT.[ro + 1] rhsT.[ro + 2] rhsT.[ro + 3]
+                        i <- i + 1
+                    ok
+        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
+            let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let lC : int array = Array.zeroCreate 1
+            let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+            let rC : int array = Array.zeroCreate 1
+            if not (ccFloatPolyBuild ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt lT lC (depth + 1)) then false
+            elif not (ccFloatPolyBuild ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt rT rC (depth + 1)) then false
+            else
+                let mutable ok = true
+                let mutable i = 0
+                while i < lC.[0] && ok do
+                    let lo = i * 4
+                    let lc = lT.[lo]
+                    let lh1 = lT.[lo + 1]
+                    let lh2 = lT.[lo + 2]
+                    let lh3 = lT.[lo + 3]
+                    let mutable j = 0
+                    while j < rC.[0] && ok do
+                        let ro = j * 4
+                        let rc = rT.[ro]
+                        let rh1 = rT.[ro + 1]
+                        let rh2 = rT.[ro + 2]
+                        let rh3 = rT.[ro + 3]
+                        if lc <> 0 && rc <> 0 then
+                            if pkAbs lc > LRA_MUL_LIM || pkAbs rc > LRA_MUL_LIM then ok <- false
+                            else
+                                let prod = lc * rc
+                                if (prod % LRA_SCALE) <> 0 then ok <- false
+                                else
+                                    let sc = prod / LRA_SCALE
+                                    let degL = (if lh1 <> 0 then 1 else 0) + (if lh2 <> 0 then 1 else 0) + (if lh3 <> 0 then 1 else 0)
+                                    let degR = (if rh1 <> 0 then 1 else 0) + (if rh2 <> 0 then 1 else 0) + (if rh3 <> 0 then 1 else 0)
+                                    if degL + degR > 3 then ok <- false
+                                    else
+                                        let fBuf : int array = Array.zeroCreate 4
+                                        let mutable fc = 0
+                                        if lh1 <> 0 then
+                                            fBuf.[fc] <- lh1
+                                            fc <- fc + 1
+                                        if lh2 <> 0 then
+                                            fBuf.[fc] <- lh2
+                                            fc <- fc + 1
+                                        if lh3 <> 0 then
+                                            fBuf.[fc] <- lh3
+                                            fc <- fc + 1
+                                        if rh1 <> 0 then
+                                            fBuf.[fc] <- rh1
+                                            fc <- fc + 1
+                                        if rh2 <> 0 then
+                                            fBuf.[fc] <- rh2
+                                            fc <- fc + 1
+                                        if rh3 <> 0 then
+                                            fBuf.[fc] <- rh3
+                                            fc <- fc + 1
+                                        ok <- ccPolyAddTerm terms cntBox sc fBuf.[0] fBuf.[1] fBuf.[2]
+                        j <- j + 1
+                    i <- i + 1
+                ok
+        else
+            let hRaw = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
+            if hRaw <> 0 then
+                let hPos = hRaw &&& 4611686018427387903
+                let h = if hPos = 0 then 1 else hPos
+                ccPolyAddTerm terms cntBox LRA_SCALE 0 0 h
+            else false
+
+let ccFloatPolyEqual (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
+    require (subCnt >= 0)
+    let lT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let lC : int array = Array.zeroCreate 1
+    let rT : int array = Array.zeroCreate (CC_POLY_MAX * 4)
+    let rC : int array = Array.zeroCreate 1
+    if not (ccFloatPolyBuild aN src tok ast ex subParamH subArgNode subCnt lT lC 0) then false
+    elif not (ccFloatPolyBuild bN src tok ast ex subParamH subArgNode subCnt rT rC 0) then false
+    else
+        let mutable ok = true
+        let mutable j = 0
+        while j < rC.[0] && ok do
+            let ro = j * 4
+            ok <- ccPolyAddTerm lT lC (0 - rT.[ro]) rT.[ro + 1] rT.[ro + 2] rT.[ro + 3]
+            j <- j + 1
+        if not ok then false
+        else
+            let mutable allZero = true
+            let mutable i = 0
+            while i < lC.[0] && allZero do
+                if lT.[i * 4] <> 0 then allZero <- false
+                i <- i + 1
+            allZero
+
+
+/// Directed-rounding IEEE-754 affine error-envelope evaluator (pure integer arithmetic).
+/// Output `outE.[0..4]`: `[0]=ok(1/0), [1]=loLra, [2]=hiLra, [3]=errAtto(>=0), [4]=isExactConstDyadic(1/0)`.
+/// Fails closed (`ok = 0`) on unbounded variables, division, or magnitude overflow.
+let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outE: int array) (depth: int) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (subCnt >= 0 && depth >= 0 && depth <= 12 && outE.Length >= 5)
+    decreases (12 - depth)
+    outE.[feErrSlot FloatErrSlot.Ok] <- 0
+    outE.[feErrSlot FloatErrSlot.LoLra] <- 0
+    outE.[feErrSlot FloatErrSlot.HiLra] <- 0
+    outE.[feErrSlot FloatErrSlot.ErrAtto] <- 0
+    outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
+    if nid < 0 || depth = 12 then false
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Float) then
+            let fa : int array = Array.zeroCreate 4
+            if not (ccParseFloatAtto src tok ast.F1.[o].Idx fa) then false
+            else
+                let v = fa.[3]
+                if pkAbs v > CC_FLOAT_ERR_MAG_CAP then false
+                elif fa.[2] <> 0 then
+                    outE.[feErrSlot FloatErrSlot.Ok] <- 1
+                    outE.[feErrSlot FloatErrSlot.LoLra] <- v
+                    outE.[feErrSlot FloatErrSlot.HiLra] <- v
+                    outE.[feErrSlot FloatErrSlot.ErrAtto] <- 0
+                    outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 1
+                    true
+                else
+                    let hu = ccFloatHalfUlpAtto (pkAbs v)
+                    if hu < 0 then false
+                    else
+                        let err = if hu > 0 then hu else 1
+                        outE.[feErrSlot FloatErrSlot.Ok] <- 1
+                        outE.[feErrSlot FloatErrSlot.LoLra] <- v
+                        outE.[feErrSlot FloatErrSlot.HiLra] <- v
+                        outE.[feErrSlot FloatErrSlot.ErrAtto] <- err
+                        outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
+                        true
+        elif k = (int NodeKind.Var) || k = (int NodeKind.Field) || k = (int NodeKind.Index) then
+            let bnd : int array = Array.zeroCreate 8
+            ccEvalFloat nid src tok ast ex fEnv fMeta subParamH subArgNode subCnt bnd 0
+            if bnd.[0] = 0 || bnd.[2] = 0 then false
+            elif pkAbs bnd.[1] > CC_FLOAT_ERR_MAG_CAP || pkAbs bnd.[3] > CC_FLOAT_ERR_MAG_CAP || bnd.[1] > bnd.[3] then false
+            else
+                outE.[feErrSlot FloatErrSlot.Ok] <- 1
+                outE.[feErrSlot FloatErrSlot.LoLra] <- bnd.[1]
+                outE.[feErrSlot FloatErrSlot.HiLra] <- bnd.[3]
+                outE.[feErrSlot FloatErrSlot.ErrAtto] <- 0
+                outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
+                true
+        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
+            let subE : int array = Array.zeroCreate 5
+            if not (ccEvalFloatErrNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt subE (depth + 1)) then false
+            else
+                outE.[feErrSlot FloatErrSlot.Ok] <- 1
+                outE.[feErrSlot FloatErrSlot.LoLra] <- 0 - subE.[2]
+                outE.[feErrSlot FloatErrSlot.HiLra] <- 0 - subE.[1]
+                outE.[feErrSlot FloatErrSlot.ErrAtto] <- subE.[3]
+                outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- subE.[4]
+                true
+        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus)) then
+            let isSub = ast.F1.[o].Idx = (int TokenKind.Minus)
+            let lE : int array = Array.zeroCreate 5
+            let rE : int array = Array.zeroCreate 5
+            if not (ccEvalFloatErrNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lE (depth + 1)) then false
+            elif not (ccEvalFloatErrNode ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rE (depth + 1)) then false
+            else
+                let loR = if isSub then lE.[feErrSlot FloatErrSlot.LoLra] - rE.[feErrSlot FloatErrSlot.HiLra] else lE.[feErrSlot FloatErrSlot.LoLra] + rE.[feErrSlot FloatErrSlot.LoLra]
+                let hiR = if isSub then lE.[feErrSlot FloatErrSlot.HiLra] - rE.[feErrSlot FloatErrSlot.LoLra] else lE.[feErrSlot FloatErrSlot.HiLra] + rE.[feErrSlot FloatErrSlot.HiLra]
+                let absLo = pkAbs loR
+                let absHi = pkAbs hiR
+                let maxMag = if absLo > absHi then absLo else absHi
+                if maxMag > CC_FLOAT_ERR_MAG_CAP then false
+                elif lE.[feErrSlot FloatErrSlot.IsExactDyadic] <> 0 && rE.[feErrSlot FloatErrSlot.IsExactDyadic] <> 0 && loR = hiR && (pkAbs loR % 15625) = 0 then
+                    outE.[feErrSlot FloatErrSlot.Ok] <- 1
+                    outE.[feErrSlot FloatErrSlot.LoLra] <- loR
+                    outE.[feErrSlot FloatErrSlot.HiLra] <- hiR
+                    outE.[feErrSlot FloatErrSlot.ErrAtto] <- 0
+                    outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 1
+                    true
+                else
+                    let hu = ccFloatHalfUlpAtto maxMag
+                    if hu < 0 then false
+                    else
+                        let tot = lE.[feErrSlot FloatErrSlot.ErrAtto] + rE.[feErrSlot FloatErrSlot.ErrAtto] + hu
+                        if tot > CC_ATTO_CAP then false
+                        else
+                            outE.[feErrSlot FloatErrSlot.Ok] <- 1
+                            outE.[feErrSlot FloatErrSlot.LoLra] <- loR
+                            outE.[feErrSlot FloatErrSlot.HiLra] <- hiR
+                            outE.[feErrSlot FloatErrSlot.ErrAtto] <- tot
+                            outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
+                            true
+        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Star) then
+            let lE : int array = Array.zeroCreate 5
+            let rE : int array = Array.zeroCreate 5
+            if not (ccEvalFloatErrNode ast.F2.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt lE (depth + 1)) then false
+            elif not (ccEvalFloatErrNode ast.F3.[o].Idx src tok ast ex fEnv fMeta subParamH subArgNode subCnt rE (depth + 1)) then false
+            else
+                let maxL = if pkAbs lE.[feErrSlot FloatErrSlot.LoLra] > pkAbs lE.[feErrSlot FloatErrSlot.HiLra] then pkAbs lE.[feErrSlot FloatErrSlot.LoLra] else pkAbs lE.[feErrSlot FloatErrSlot.HiLra]
+                let maxR = if pkAbs rE.[feErrSlot FloatErrSlot.LoLra] > pkAbs rE.[feErrSlot FloatErrSlot.HiLra] then pkAbs rE.[feErrSlot FloatErrSlot.LoLra] else pkAbs rE.[feErrSlot FloatErrSlot.HiLra]
+                if maxL > 100000000 || maxR > 100000000 || lE.[feErrSlot FloatErrSlot.ErrAtto] > 1000000000 || rE.[feErrSlot FloatErrSlot.ErrAtto] > 1000000000 then false
+                else
+                    let p1 = (lE.[feErrSlot FloatErrSlot.LoLra] * rE.[feErrSlot FloatErrSlot.LoLra]) / LRA_SCALE
+                    let p2 = (lE.[feErrSlot FloatErrSlot.LoLra] * rE.[feErrSlot FloatErrSlot.HiLra]) / LRA_SCALE
+                    let p3 = (lE.[feErrSlot FloatErrSlot.HiLra] * rE.[feErrSlot FloatErrSlot.LoLra]) / LRA_SCALE
+                    let p4 = (lE.[feErrSlot FloatErrSlot.HiLra] * rE.[feErrSlot FloatErrSlot.HiLra]) / LRA_SCALE
+                    let mutable loR = p1
+                    let mutable hiR = p1
+                    if p2 < loR then loR <- p2
+                    if p2 > hiR then hiR <- p2
+                    if p3 < loR then loR <- p3
+                    if p3 > hiR then hiR <- p3
+                    if p4 < loR then loR <- p4
+                    if p4 > hiR then hiR <- p4
+                    // Conservative 1-tick widening for integer division truncation
+                    loR <- loR - 1
+                    hiR <- hiR + 1
+                    let maxMag = if pkAbs loR > pkAbs hiR then pkAbs loR else pkAbs hiR
+                    if maxMag > 100000000 then false
+                    else
+                        let hu = ccFloatHalfUlpAtto maxMag
+                        if hu < 0 then false
+                        else
+                            let t1 = (maxL * rE.[feErrSlot FloatErrSlot.ErrAtto] + 999999) / LRA_SCALE
+                            let t2 = (maxR * lE.[feErrSlot FloatErrSlot.ErrAtto] + 999999) / LRA_SCALE
+                            let t3 = if lE.[feErrSlot FloatErrSlot.ErrAtto] > 0 && rE.[feErrSlot FloatErrSlot.ErrAtto] > 0 then 1 else 0
+                            let tot = t1 + t2 + t3 + hu
+                            if tot > CC_ATTO_CAP then false
+                            else
+                                outE.[feErrSlot FloatErrSlot.Ok] <- 1
+                                outE.[feErrSlot FloatErrSlot.LoLra] <- loR
+                                outE.[feErrSlot FloatErrSlot.HiLra] <- hiR
+                                outE.[feErrSlot FloatErrSlot.ErrAtto] <- tot
+                                outE.[feErrSlot FloatErrSlot.IsExactDyadic] <- 0
+                                true
+        else false
+
+/// Check IEEE-754 directed-rounding error-envelope bound `abs(aN - bN) <= epsN` (or `<` when `isStrict`).
+/// Returns `CC_PROVED` iff sound rounding envelope + exact real gap is within `epsN`, else fails closed (`CC_UNSETTLED`).
+let ccEvalFloatErrorBound (aN: int) (bN: int) (epsN: int) (isStrict: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    require (subCnt >= 0)
+    ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved)
+    if aN < 0 || bN < 0 || epsN < 0 || (int ast.Kind.[epsN]) <> (int NodeKind.Float) then (int ProofOutcome.Unsettled)
+    else
+        let epsA : int array = Array.zeroCreate 4
+        if not (ccParseFloatAtto src tok ast.F1.[epsN].Idx epsA) || epsA.[1] < 0 then (int ProofOutcome.Unsettled)
+        else
+            let epsAtto = epsA.[1]
+            let aE : int array = Array.zeroCreate 5
+            let bE : int array = Array.zeroCreate 5
+            if not (ccEvalFloatErrNode aN src tok ast ex fEnv fMeta subParamH subArgNode subCnt aE 0) then (int ProofOutcome.Unsettled)
+            elif not (ccEvalFloatErrNode bN src tok ast ex fEnv fMeta subParamH subArgNode subCnt bE 0) then (int ProofOutcome.Unsettled)
+            else
+                let realEq = ccFloatPolyEqual aN bN src tok ast ex subParamH subArgNode subCnt
+                let mutable realGapAtto = 0
+                let mutable gapOk = true
+                if not realEq then
+                    let d1 = pkAbs (aE.[1] - bE.[2])
+                    let d2 = pkAbs (aE.[2] - bE.[1])
+                    let gapLra = if d1 > d2 then d1 else d2
+                    if gapLra > 1000 then gapOk <- false
+                    else realGapAtto <- gapLra * CC_ATTO_SCALE_PER_LRA
+                if not gapOk then (int ProofOutcome.Unsettled)
+                else
+                    let totErr = realGapAtto + aE.[3] + bE.[3]
+                    if isStrict then
+                        if totErr < epsAtto then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
+                    else
+                        if totErr <= epsAtto then (int ProofOutcome.Proved) else (int ProofOutcome.Unsettled)
+
