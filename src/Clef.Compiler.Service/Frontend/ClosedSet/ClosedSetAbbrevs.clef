@@ -332,6 +332,26 @@ let csFindAbbrev (src: int array) (sym: SymStore) (ns: int) (nl: int) : int =
             let o = i0
             if csAbbrevLexScope sym.Raw.[(symSlot SymRegion.AbbrevOwnerBase) + i0] = curScope && bytesEq src _sAbbrev.C0.[o] _sAbbrev.C1.[o] src ns nl then found <- i0
             i0 <- i0 - 1
+    let rawOpenCnt = sym.Raw.[(symSlot SymRegion.OpenModCnt)]
+    if found < 0 && rawOpenCnt > 0 then
+        let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
+        let mutable k = 0
+        while k < openCnt && found < 0 do
+            invariant (0 <= k && k <= openCnt && found >= -1)
+            decreases (openCnt - k)
+            let oi = openCnt - 1 - k
+            let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
+            if om >= 0 && (om + 1) <> curScope then
+                let wantSc = om + 1
+                let mutable iO = lim - 1
+                while iO >= 0 && found < 0 do
+                    invariant (-1 <= iO && iO <= lim - 1 && found >= -1)
+                    decreases (iO + 1)
+                    let oO = iO
+                    if sym.Raw.[(symSlot SymRegion.AbbrevOwnerBase) + iO] = wantSc && bytesEq src _sAbbrev.C0.[oO] _sAbbrev.C1.[oO] src ns nl then
+                        found <- iO
+                    iO <- iO - 1
+            k <- k + 1
     if found < 0 then
         let mutable i1 = lim - 1
         while i1 >= 0 && found < 0 do
@@ -1666,15 +1686,13 @@ let csConstIsHiddenBySealedMod (ci: int) (curMod: int) (src: int array) (tok: To
         mi <- mi + 1
     hidden
 
-/// Resolve `[<Literal>]` constant `(ns, nl)` respecting module-local shadowing in `SYM_CS_CUR_SCOPE` and sealed-module privacy (§5.3, §6.4).
-let csFindScopedConst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+let csFindConstInMod (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+    ensure (fun r -> r >= -1)
     let _sConst = sym.Core.Const
     let _sMod = sym.Core.Mod
-    let curSc = csAbbrevLexScope sym.Raw.[(symSlot SymRegion.CsCurScope)]
-    let curMod = if curSc > 0 then curSc - 1 else -1
     let mutable foundCi = -1
-    if curMod >= 0 && curMod < st.[(stSlotIdx StateSlot.ModCnt)] then
-        let mo = curMod
+    if modId >= 0 && modId < st.[(stSlotIdx StateSlot.ModCnt)] && modId < SYM_MOD_CAP then
+        let mo = modId
         let subS = _sMod.C4.[mo]
         let subC = _sMod.C5.[mo]
         let mutable di = 0
@@ -1696,6 +1714,30 @@ let csFindScopedConst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int ar
                         if _sConst.NameOff.[co] = lOff && _sConst.NameLen.[co] = lLen then foundCi <- ci
                         ci <- ci + 1
             di <- di + 1
+    foundCi
+
+/// Resolve `[<Literal>]` constant `(ns, nl)` respecting module-local shadowing in `SYM_CS_CUR_SCOPE`, active `DeclOpen` modules, and sealed-module privacy (§5.3, §6.4).
+let csFindScopedConst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+    let _sConst = sym.Core.Const
+    let curSc = csAbbrevLexScope sym.Raw.[(symSlot SymRegion.CsCurScope)]
+    let curMod = if curSc > 0 then curSc - 1 else -1
+    let mutable foundCi = -1
+    if curMod >= 0 then foundCi <- csFindConstInMod curMod src tok ast ex sym st ns nl
+    if foundCi < 0 then
+        let rawOpenCnt = sym.Raw.[(symSlot SymRegion.OpenModCnt)]
+        if rawOpenCnt > 0 then
+            let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
+            let mutable k = 0
+            while k < openCnt && foundCi < 0 do
+                invariant (0 <= k && k <= openCnt)
+                decreases (openCnt - k)
+                let oi = openCnt - 1 - k
+                let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
+                if om >= 0 && om <> curMod then
+                    let candO = csFindConstInMod om src tok ast ex sym st ns nl
+                    if candO >= 0 && not (csConstIsHiddenBySealedMod candO curMod src tok ast ex sym st) then
+                        foundCi <- candO
+                k <- k + 1
     if foundCi >= 0 then foundCi
     else
         let c0 = findConst src sym st ns nl

@@ -112,8 +112,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let tFlags = _sFn.Flags.[tfo]
                     let cFlags = tFlags &&& (~~~(int FnFlag.GenericTmpl))
                     let savedScope = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                    let savedOpenSnap = openModCaptureSnap sym
                     let ownerTag = (cFlags >>> 16) &&& 4095
                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- ownerTag
+                    openModLoadFn tmplFi sym
                     // Clone formal parameters & body AST subtree for this concrete specialization
                     let cPStart = st.[(stSlotIdx StateSlot.ExCnt)]
                     if tpCntP > 0 && cPStart + tpCntP <= ex.Length then
@@ -171,6 +173,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     _sMonoFn.Flags.[mo] <- cFlags ||| (1 <<< 30)
                     sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- mCnt + 1
                     tcCopyFnDocAttrs tmplFi cfi sym
+                    if tmplFi >= 0 && tmplFi < SYM_FN_CAP then
+                        openModBindFn cfi sym.Raw.[(symSlot SymRegion.FnOpenSnapBase) + tmplFi] sym
                     // Save caller lexical & contract state, push cloned params above caller locals, type-check body!
                     let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
                     let savedFloor = st.[(stSlotIdx StateSlot.LocFloor)]
@@ -208,6 +212,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     st.[(stSlotIdx StateSlot.CurMod)] <- savedCurMod
                     st.[(stSlotIdx StateSlot.CurFn)] <- savedCurFn
                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScope
+                    openModLoadSnap sym savedOpenSnap
                     cfi
     elif nid < 0 then (int PrimType.Unit)
     else
@@ -339,6 +344,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let flagsV = _sFn.Flags.[foV]
                             let dnV = _sFn.DeclNode.[foV]
                             let pCntV = _sFn.ParamCnt.[foV]
+                            let uTagV = (flagsV >>> 16) &&& 4095
+                            let uModV = if uTagV > 0 then uTagV - 1 else -1
+                            if hasFnFlag flagsV FnFlag.Hidden && (st.[(stSlotIdx StateSlot.CurMod)] <> uModV || sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0) then
+                                reportOblDiagAt "CCS8460 [SignatureConformance]: cannot access private member of sealed module" ns nl (int DiagKind.SigConform) sym st
                             if hasFnFlag flagsV FnFlag.Erased then
                                 let isReqTierV = dnV >= 0 && ((int ast.Kind.[dnV]) = (int NodeKind.DeclRequire) || (int ast.Kind.[dnV]) = (int NodeKind.DeclRequireLet))
                                 let tierV0 = st.[(stSlotIdx StateSlot.InContract)]
@@ -2607,6 +2616,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 let fo = fi
                                 let fnFlags = _sFn.Flags.[fo]
                                 let fnDn = _sFn.DeclNode.[fo]
+                                let uTagC = (fnFlags >>> 16) &&& 4095
+                                let uModC = if uTagC > 0 then uTagC - 1 else -1
+                                if hasFnFlag fnFlags FnFlag.Hidden && (st.[(stSlotIdx StateSlot.CurMod)] <> uModC || sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0) then
+                                    reportOblDiagAt "CCS8460 [SignatureConformance]: cannot access private member of sealed module" nns nnl (int DiagKind.SigConform) sym st
                                 if hasFnFlag fnFlags FnFlag.Erased then
                                     let isReqTierD = fnDn >= 0 && ((int ast.Kind.[fnDn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[fnDn]) = (int NodeKind.DeclRequireLet))
                                     let curTierD = st.[(stSlotIdx StateSlot.InContract)]

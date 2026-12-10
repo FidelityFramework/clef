@@ -1,0 +1,10 @@
+module ME_01_OpenNestedModule
+
+module MathOps =
+    let add1 (x: int) : int = x + 1
+
+open MathOps
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if add1 41 = 42 then 0 else 1

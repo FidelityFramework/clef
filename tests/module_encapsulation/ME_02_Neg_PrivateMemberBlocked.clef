@@ -1,0 +1,13 @@
+module ME_02_Neg_PrivateMemberBlocked
+
+module Secret : signature
+    val pubFn : int -> int
+end =
+    let secretHelper (x: int) : int = x + 10
+    let pubFn (x: int) : int = secretHelper x
+
+open Secret
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    secretHelper 5

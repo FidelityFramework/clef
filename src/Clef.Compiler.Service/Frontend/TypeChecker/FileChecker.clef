@@ -55,6 +55,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     let abSkip = if isSuffix && pfx.[9] > 0 then pfx.[9] else 0
     if not isSuffix then
         clearSymHashTables sym
+        openModInitAll sym
         sym.Raw.[(symSlot SymRegion.JsRefCnt)] <- 0
         sym.Raw.[(symSlot SymRegion.CapCnt)] <- 0
         sym.Raw.[(symSlot SymRegion.ArrCnt)] <- 0
@@ -88,6 +89,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         st.[(stSlotIdx StateSlot.EntryFn)] <- -1
     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- 0
+    openModReset sym
     sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.CurSynthRetTy] <- (int PrimType.Int)
@@ -143,11 +145,18 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     if not isSuffix || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] > abSkip then
         csValidateAbbrevCycles src tok ast ex sym st
         csValidateAbbrevConstraints src tok ast ex sym st
+    openModReset sym
+    let mutable pass0aSnap = 0
     let mutable mi = dSkip
     while mi < dCnt do
         let dn = ex.[dStart + mi]
         let dk = (int ast.Kind.[dn])
-        if dk = (int NodeKind.DeclSig) then
+        if dk = (int NodeKind.DeclModHdr) then
+            openModReset sym
+            pass0aSnap <- 0
+        elif dk = (int NodeKind.DeclOpen) then
+            pass0aSnap <- openModApplyAndCapture dn pass0aSnap src tok ast sym st
+        elif dk = (int NodeKind.DeclSig) then
             if ast.F1.[dn].Idx < 0 then
                 let st0 = if ast.F3.[dn].Idx > 0 then ast.F2.[ex.[ast.F2.[dn].Idx]].Idx else -1
                 reportOblDiagAt "CCS8460 [SignatureConformance]: inline signature must immediately precede a module declaration" (if st0 >= 0 then tokStart tok st0 else 0) (if st0 >= 0 then tokLen tok st0 else 1) (int DiagKind.SigConform) sym st
@@ -179,6 +188,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         sigNode <- prevDn
             let modId = st.[(stSlotIdx StateSlot.ModCnt)]
             st.[(stSlotIdx StateSlot.ModCnt)] <- modId + 1
+            openModBindMod modId pass0aSnap sym
             let mutable sigIdx = -1
             if sigNode >= 0 then
                 sigIdx <- st.[(stSlotIdx StateSlot.SigCnt)]
@@ -256,6 +266,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             registerTypeNames subStart subCnt modId src tok ast ex sym st
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
         mi <- mi + 1
+    openModReset sym
     // Register top-level types AFTER sealed-module private abbreviations are hidden!
     registerTypeNames dSufStart dSufCnt (-1) src tok ast ex sym st
     // Also register standalone (unsealed) named `signature` declarations so their closed-set constraints
@@ -315,11 +326,14 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 giP <- giP + 1
         mPre <- mPre + 1
     // Pass 0b: resolve record field types and DU case payload types
+    openModReset sym
     resolveTypeBodies dSufStart dSufCnt src tok ast ex sym st
+    openModReset sym
     let mutable m0 = mSkip
     while m0 < modCnt do
         let mo = m0
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- m0 + 1
+        openModLoadMod m0 sym
         resolveTypeBodies _sMod.C4.[mo] _sMod.C5.[mo] src tok ast ex sym st
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
         // Apply abstract type flags from signature to records owned by this module (and resolve underlying representation for abstract-abbrev types!)
@@ -360,15 +374,20 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 if tcEnumOwnerMod sym eiA = m0 && sigHasElem sigIdx SigElemKind.AbstractType src sym st _sEnum.NameOff.[eoA] _sEnum.NameLen.[eoA] then
                     _sEnum.MetaWord.[eoA] <- _sEnum.MetaWord.[eoA] ||| 536870912
                 eiA <- eiA + 1
+        openModReset sym
         m0 <- m0 + 1
     // Pass 1: register all top-level and nested-module literals and functions
+    openModReset sym
     registerFnAndLitDecls dSufStart dSufCnt (-1) (-1) src tok ast ex sym st
+    openModReset sym
     let mutable m1 = mSkip
     while m1 < modCnt do
         let mo = m1
         let sigIdx = if _sMod.C2.[mo] <> 0 then _sMod.C3.[mo] else -1
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- m1 + 1
+        openModLoadMod m1 sym
         registerFnAndLitDecls _sMod.C4.[mo] _sMod.C5.[mo] m1 sigIdx src tok ast ex sym st
+        openModReset sym
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
         ceRegisterModOps m1 src tok ast sym st
         // Verify signature conformance: every `val` and `type` in signature must exist in module
@@ -676,6 +695,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let ownerTag = (flags >>> 16) &&& 4095
                 st.[(stSlotIdx StateSlot.CurMod)] <- if ownerTag > 0 then ownerTag - 1 else -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- ownerTag
+                openModLoadFn fi sym
                 st.[(stSlotIdx StateSlot.LocCnt)] <- 0
                 st.[(stSlotIdx StateSlot.LocFloor)] <- 0
                 st.[(stSlotIdx StateSlot.CurFn)] <- fi
@@ -772,8 +792,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 st.[(stSlotIdx StateSlot.LocCnt)] <- 0
                 st.[(stSlotIdx StateSlot.CurMod)] <- -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
+                openModReset sym
             elif p2Sweep = 1 && hasFnFlag flags FnFlag.Extern && fi < 4096 && sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] > 0 then
                 // Type-check declared `require`/`ensure` boundary contracts on `[<FidelityExtern>] val` (`erasable-contracts.md` §2.2)
+                openModLoadFn fi sym
                 let pStart = _sFn.ParamStart.[fo]
                 let pCnt = _sFn.ParamCnt.[fo]
                 st.[(stSlotIdx StateSlot.LocCnt)] <- 0
@@ -796,6 +818,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let _ = checkExpr ctBlk (int PrimType.Unit) src tok ast ex sym strBuf st
                 st.[(stSlotIdx StateSlot.InContract)] <- prevInC
                 st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+                openModReset sym
             fi <- fi + 1
         p2Sweep <- p2Sweep + 1
     // Pass 2a-sig: type-check `require`/`ensure` contract blocks on `signature ... end` `val` and `prove` elements
@@ -814,6 +837,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let sigIdx2 = _sSigElem.SigIdx.[eo2]
                 let ownerMod = if sigIdx2 >= 0 then tcFindSigOwnerMod sigIdx2 sym st else -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- if ownerMod >= 0 then ownerMod + 1 else 0
+                if ownerMod >= 0 then openModLoadMod ownerMod sym else openModReset sym
                 let implFi2 =
                     if ownerMod >= 0 then findFnInMod src sym st ownerMod _sSigElem.C2.[eo2] _sSigElem.C3.[eo2]
                     else -1
@@ -1003,6 +1027,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: signature type invariant target must be a nominal record or discriminated union" _sSigElem.C2.[eo2] _sSigElem.C3.[eo2] (int DiagKind.TypeInvInvalid) sym st
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
             sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- 0
+            openModReset sym
         sei2 <- sei2 + 1
     // Pass 2a-bis: Zero-Bypass Parametric Witness Verification for ALL generic `prove [rec]` AND uninstantiated generic `let` templates!
     // Witness specializations of `NK_DECL_FN` are marked `FN_FLAG_UNREACHABLE` (64) so they emit 0 MLIR/JSIR code while running full TypeChecker + ContractChecker + ProofKernel!
@@ -1014,6 +1039,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         let pdn = _sFn.DeclNode.[pfo]
         if (pflags &&& (int FnFlag.GenericTmpl)) <> 0 && pdn >= 0 && ((int ast.Kind.[pdn]) = (int NodeKind.DeclProve) || (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequireLet) || (int ast.Kind.[pdn]) = (int NodeKind.DeclProveLet)) then
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- (pflags >>> 16) &&& 4095
+            openModLoadFn pfi sym
             tcEnsureOpaqueWitnesses wTys sym st
             let tpStartW = _sFn.Aux.[pfo] >>> 8
             let tpCntW = _sFn.Aux.[pfo] &&& 255
@@ -1224,6 +1250,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             kfi <- kfi + 1
                     sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubW
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
+            openModReset sym
         pfi <- pfi + 1
     // Pass 2a-ter: Discharge carried `with law-list` obligations on generic record/DU templates (`ownerKind = 2`, CCS8510)
     // AND concrete/closed-member type abbreviation instantiations carrying `with law-list`!
@@ -1512,10 +1539,16 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     abLawCursor.[0] <- abLawSkip
     tcDrainAbbrevLawObligations abLawCursor wTys src tok ast ex sym strBuf st
     // Pass 2b: type-check module-level bare `prove (P)` assertions under ST_IN_CONTRACT = 1
+    openModReset sym
     let mutable di2 = dSkip
     while di2 < dCnt do
         let dn2 = ex.[dStart + di2]
-        if dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.Prove) then
+        if dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.DeclModHdr) then
+            openModReset sym
+        elif dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.DeclOpen) then
+            let _ = openModApplyDecl dn2 src tok ast sym st
+            ()
+        elif dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.Prove) then
             st.[(stSlotIdx StateSlot.LocCnt)] <- 0
             st.[(stSlotIdx StateSlot.LocFloor)] <- 0
             st.[(stSlotIdx StateSlot.CurMod)] <- -1
@@ -1527,6 +1560,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC2
             st.[(stSlotIdx StateSlot.LocCnt)] <- 0
         di2 <- di2 + 1
+    openModReset sym
     // Drain any new carried-law abbreviation obligations recorded during Pass 2b bare `prove` assertions!
     tcDrainAbbrevLawObligations abLawCursor wTys src tok ast ex sym strBuf st
     // Pass 2b-inv: RFC 0006 Phase 3 concrete type-invariant cloning & verification fixpoint

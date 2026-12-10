@@ -240,7 +240,12 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
         let dn = ex.[dStart + i]
         let o = dn
         let dk = (int ast.Kind.[o])
-        if dk = (int NodeKind.DeclRec) && ast.F4.[o].Idx >= 0 then
+        if dk = (int NodeKind.DeclModHdr) then
+            openModReset sym
+        elif dk = (int NodeKind.DeclOpen) then
+            let _ = openModApplyDecl dn src tok ast sym st
+            ()
+        elif dk = (int NodeKind.DeclRec) && ast.F4.[o].Idx >= 0 then
             let fExStart = ast.F2.[o].Idx
             let fCnt = ast.F3.[o].Idx
             let ri = ast.F4.[o].Idx
@@ -388,6 +393,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
         tciF <- tciF + 1
     let mutable curMutualGrp = 0
     let mutable segStartOff = 0
+    let mutable curOpenSnap = openModCaptureSnap sym
     let mutable i = 0
     while i < dCnt do
         let dn = ex.[dStart + i]
@@ -397,6 +403,13 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
         | NodeKind.DeclModHdr ->
             let mtH = ast.F1.[o].Idx
             if mtH >= 0 then segStartOff <- tokStart tok mtH
+            openModReset sym
+            curOpenSnap <- 0
+        | NodeKind.DeclOpen ->
+            curOpenSnap <- openModApplyAndCapture dn curOpenSnap src tok ast sym st
+        | NodeKind.DeclMod ->
+            if ownerModId < 0 && ast.F5.[o] >= 0 then
+                openModBindMod ast.F5.[o] curOpenSnap sym
         | NodeKind.DeclDo ->
             let doTok = ast.F1.[o].Idx
             let doFlags = ast.Aux.[o]
@@ -404,6 +417,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             let fi = st.[(stSlotIdx StateSlot.FnCnt)]
             if fi < 4096 then
                 st.[(stSlotIdx StateSlot.FnCnt)] <- fi + 1
+                openModBindFn fi curOpenSnap sym
                 _sFn.NameOff.[fi] <- if doTok >= 0 then tokStart tok doTok else 0
                 _sFn.NameLen.[fi] <- 0
                 _sFn.DeclNode.[fi] <- dn
@@ -525,6 +539,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             let flags = cleanBaseFlags ||| isHidden ||| (ownerTag <<< 16) ||| (if gTpCnt > 0 then (int FnFlag.GenericTmpl) else 0)
             let fi = st.[(stSlotIdx StateSlot.FnCnt)]
             st.[(stSlotIdx StateSlot.FnCnt)] <- fi + 1
+            openModBindFn fi curOpenSnap sym
             let fo = fi
             let fNs = tokStart tok nt
             let fNl = tokLen tok nt

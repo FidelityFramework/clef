@@ -1,0 +1,7 @@
+[package]
+name = "ME_04"
+version = "0.1.0"
+
+[build]
+output_kind = "executable"
+sources = ["FileA.clef", "FileB.clef"]
