@@ -2419,6 +2419,37 @@ let ceFindFnByBytes (src: int array) (sym: SymStore) (st: int array) (modId: int
         i <- i + 1
     found
 
+/// Resolve an unqualified function name in the current lexical scope (matching `SymbolsAndLookup.findFn`):
+/// enclosing `CurMod` -> `open`ed modules in reverse lexical order (skipping hidden sealed helpers) -> top-level (`-1`).
+let ceFindFnInScope (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+    let _sFn = sym.Core.Fn
+    let curMod = st.[(stSlotIdx StateSlot.CurMod)]
+    let rawOpenCnt = sym.Raw.[(symSlot SymRegion.OpenModCnt)]
+    if curMod < 0 && rawOpenCnt <= 0 then
+        ceFindFnByBytes src sym st (-1) ns nl
+    else
+        let mutable foundVis = -1
+        if curMod >= 0 then
+            let mFi = ceFindFnByBytes src sym st curMod ns nl
+            if mFi >= 0 then
+                if not (sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0 && hasFnFlag _sFn.Flags.[mFi] FnFlag.Hidden) then
+                    foundVis <- mFi
+        if foundVis < 0 && rawOpenCnt > 0 then
+            let openCnt = if rawOpenCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawOpenCnt
+            let mutable k = 0
+            while k < openCnt && foundVis < 0 do
+                invariant (0 <= k && k <= openCnt)
+                decreases (openCnt - k)
+                let oi = openCnt - 1 - k
+                let om = sym.Raw.[(symSlot SymRegion.OpenModBase) + oi]
+                if om >= 0 && om <> curMod then
+                    let oFi = ceFindFnByBytes src sym st om ns nl
+                    if oFi >= 0 && not (hasFnFlag _sFn.Flags.[oFi] FnFlag.Hidden) then
+                        foundVis <- oFi
+                k <- k + 1
+        if foundVis >= 0 then foundVis
+        else ceFindFnByBytes src sym st (-1) ns nl
+
 let ceFindDuByCaseBytes (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
     let _sDuCase = sym.Core.DuCase
     let cnt = st.[(stSlotIdx StateSlot.DuCaseCnt)]
@@ -2647,7 +2678,7 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                     if lTy <> (int PrimType.Unknown) then lTy
                     elif tokEqLit src tok t "None" then ceLookupOptTy sym st (int PrimType.Int)
                     else
-                        let fi = ceFindFnByBytes src sym st (-1) ns nl
+                        let fi = ceFindFnInScope src sym st ns nl
                         if fi >= 0 then
                             let fo = fi
                             let pCnt = _sFn.ParamCnt.[fo]
@@ -2698,6 +2729,14 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                             resTy <- _sRecFld.Ty.[fo]
                         j <- j + 1
                     resTy
+                elif lhs >= 0 && (int ast.Kind.[lhs]) = (int NodeKind.Var) && fTok >= 0 then
+                    let mTok = ast.F1.[lhs].Idx
+                    let mId = if mTok >= 0 then ceFindModByBytes src sym st (tokStart tok mTok) (tokLen tok mTok) else -1
+                    if mId >= 0 then
+                        let fi = ceFindFnByBytes src sym st mId (tokStart tok fTok) (tokLen tok fTok)
+                        if fi >= 0 && _sFn.ParamCnt.[fi] = 0 then ceFnEffectiveRetTy fi src tok ast ex sym st
+                        else (int PrimType.Unknown)
+                    else (int PrimType.Unknown)
                 else (int PrimType.Unknown)
             | NodeKind.Binop ->
                 let op = ast.F1.[o].Idx
@@ -2804,6 +2843,14 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 else (int PrimType.Unit)
             | NodeKind.If ->
                 ceInferExprTy ast.F2.[o].Idx src tok ast ex sym st (depth + 1)
+            | NodeKind.Match ->
+                let aStartM = ast.F2.[o].Idx
+                let aCntM = ast.F3.[o].Idx
+                if aCntM > 0 && aStartM >= 0 then
+                    let arm0 = ex.[aStartM]
+                    if arm0 >= 0 then ceInferExprTy ast.F3.[arm0].Idx src tok ast ex sym st (depth + 1)
+                    else (int PrimType.Unknown)
+                else (int PrimType.Unknown)
             | NodeKind.Check ->
                 ceInferExprTy ast.F3.[o].Idx src tok ast ex sym st (depth + 1)
             | NodeKind.Call ->
@@ -2823,7 +2870,7 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                             let vt = ceInferExprTy ex.[aStart] src tok ast ex sym st (depth + 1)
                             ceLookupOptTy sym st vt
                         else
-                            let fi = ceFindFnByBytes src sym st (-1) (tokStart tok ct) (tokLen tok ct)
+                            let fi = ceFindFnInScope src sym st (tokStart tok ct) (tokLen tok ct)
                             if fi >= 0 then ceFnEffectiveRetTy fi src tok ast ex sym st
                             else
                                 let duTy = ceFindDuByCaseBytes src sym st (tokStart tok ct) (tokLen tok ct)
@@ -2957,7 +3004,7 @@ let ceResolveRecLitOp (recLitN: int) (opName: string) (src: int array) (tok: Tok
             if fTok >= 0 && tokEqLit src tok fTok opName && vNode >= 0 && (int ast.Kind.[vNode]) = (int NodeKind.Var) then
                 let vt = ast.F1.[vNode].Idx
                 if vt >= 0 then
-                    foundFi <- ceFindFnByBytes src sym st (-1) (tokStart tok vt) (tokLen tok vt)
+                    foundFi <- ceFindFnInScope src sym st (tokStart tok vt) (tokLen tok vt)
             i <- i + 1
         foundFi
 
