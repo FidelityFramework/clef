@@ -1344,4 +1344,9 @@ let cmdLsp () : int =
                 elif meth = "exit" then
                     exitCode <- if gotShutdown then 0 else 1
                     running <- false
+    relEnvStoreRelease relEnv
+    relEnvStoreRelease modRelEnv
+    fEnvStoreRelease fEnv
+    fEnvStoreRelease modFEnv
+    ccPoolStoreRelease ccPool
     exitCode

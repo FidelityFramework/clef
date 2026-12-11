@@ -1346,10 +1346,11 @@ let rec pkBvTryConst (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             | _ -> false
         | NodeKind.Var ->
             let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
-            if kh = 0 || fEnv.Raw.Length < 3072 then false
+            if kh = 0 || fEnv.Raw.Length < CC_POOL_FENV_LEN then false
             else
                 let fv = fEnv.Var
-                let lim = if fCnt <= 0 then 0 elif fCnt <= FE_VAR_MAX then fCnt else FE_VAR_MAX
+                let vCap = feTblCap fEnv.VarTbl
+                let lim = if fCnt <= 0 then 0 elif fCnt <= vCap then fCnt else vCap
                 let limV = if lim <= fv.Flags.Length then lim else fv.Flags.Length
                 let mutable found = false
                 let mutable i = 0
@@ -1367,7 +1368,8 @@ let pkBvLookupDef (fEnv: FEnvStore) (defCnt: int) (kh: int) : int =
     if kh = 0 || defCnt <= 0 || fEnv.Raw.Length < CC_POOL_FENV_LEN then -1
     else
         let fd = fEnv.Def
-        let lim = if defCnt <= FE_DEF_MAX then defCnt else FE_DEF_MAX
+        let dCap = feTblCap fEnv.DefTbl
+        let lim = if defCnt <= dCap then defCnt else dCap
         let mutable di = lim - 1
         let mutable found = -1
         while di >= 0 && found < 0 do
@@ -1378,10 +1380,11 @@ let pkBvLookupDef (fEnv: FEnvStore) (defCnt: int) (kh: int) : int =
 /// Follow zero-offset `FE_EQ_BASE` variable equalities (`a = b` with `off = 0`) up to 4 hops to a canonical leaf hash.
 let pkBvCanonVarHash (fEnv: FEnvStore) (fCnt: int) (h0: int) : int =
     require (fCnt >= 0)
-    if h0 = 0 || fCnt <= 0 || fEnv.Raw.Length < 3072 then h0
+    if h0 = 0 || fCnt <= 0 || fEnv.Raw.Length < CC_POOL_FENV_LEN then h0
     else
         let fv = fEnv.Var
-        let lim = if fCnt <= FE_VAR_MAX then fCnt else FE_VAR_MAX
+        let vCap = feTblCap fEnv.VarTbl
+        let lim = if fCnt <= vCap then fCnt else vCap
         let mutable cur = h0
         let mutable hops = 0
         let mutable moved = true

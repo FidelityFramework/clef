@@ -574,8 +574,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         if fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] = 0 then
                             rhsEgL <- egInternExpr rhsN relEnv src tok ast ex sym st fMeta fMeta 0 4 0
                         else
-                            let sHL : int array = Array.zeroCreate CC_EG_SUB_BUF_LEN
-                            let sEgL : int array = Array.zeroCreate CC_EG_SUB_BUF_LEN
+                            let sHL : int array = Array.zeroCreate (ccEgSubBufLen fEnv 0)
+                            let sEgL : int array = Array.zeroCreate (ccEgSubBufLen fEnv 0)
                             sHL.[0] <- -1
                             sEgL.[0] <- -1
                             let scL = ccEgBuildSubWithArr fEnv relEnv src tok ast ex sym st emptyP emptyA 0 sHL sEgL
@@ -896,7 +896,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             let ih = ccHashSlice src (tokStart tok itok) (tokLen tok itok)
                             let qiInit = fMeta.[fmSlot FMetaSlot.QFactCnt]
                             feAddQFact fEnv relEnv fMeta 3 ih vh (-1) (-1) lBody emptyP emptyA 0
-                            if qiInit < fMeta.[fmSlot FMetaSlot.QFactCnt] && qiInit < QF_MAX then
+                            if qiInit < fMeta.[fmSlot FMetaSlot.QFactCnt] && qiInit < feTblCap fEnv.QBndTbl then
                                 fQb.LoKind.[qiInit] <- 1
                                 fQb.LoVal.[qiInit] <- 0
                                 fQb.LoOff.[qiInit] <- 0
@@ -931,20 +931,19 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         let prevQC = fMeta.[fmSlot FMetaSlot.QFactCnt]
                         let mutable qiF = 0
                         while qiF < prevQC do
-                            let qoF = (relSlot RelRegion.QFact) + qiF * QF_STRIDE
-                            if relEnv.Raw.[qoF] <> 0 && relEnv.Raw.[qoF + qfSlot QFactSlot.ArrH] = xsH && (relEnv.Raw.[qoF + qfSlot QFactSlot.Kind] = 1 || relEnv.Raw.[qoF + qfSlot QFactSlot.Kind] = 4) then
+                            let qoF = qiF * QF_STRIDE
+                            if relEnv.QFact.[qoF] <> 0 && relEnv.QFact.[qoF + qfSlot QFactSlot.ArrH] = xsH && (relEnv.QFact.[qoF + qfSlot QFactSlot.Kind] = 1 || relEnv.QFact.[qoF + qfSlot QFactSlot.Kind] = 4) then
                                 let newIdx = fMeta.[fmSlot FMetaSlot.QFactCnt]
-                                if newIdx < QF_MAX then
-                                    feAddQFact fEnv relEnv fMeta relEnv.Raw.[qoF + qfSlot QFactSlot.Kind] relEnv.Raw.[qoF + qfSlot QFactSlot.VarH] vh (-1) (-1) relEnv.Raw.[qoF + qfSlot QFactSlot.PredN] emptyP emptyA 0
-                                    if relEnv.Raw.[qoF + qfSlot QFactSlot.Kind] = 4 && newIdx < fMeta.[fmSlot FMetaSlot.QFactCnt] then
-                                        fQb.LoKind.[newIdx] <- fQb.LoKind.[qiF]
-                                        fQb.LoVal.[newIdx] <- fQb.LoVal.[qiF]
-                                        fQb.LoOff.[newIdx] <- fQb.LoOff.[qiF]
-                                        fQb.HiKind.[newIdx] <- fQb.HiKind.[qiF]
-                                        fQb.HiVal.[newIdx] <- fQb.HiVal.[qiF]
-                                        fQb.HiOff.[newIdx] <- fQb.HiOff.[qiF]
-                                        fQb.Arr2H.[newIdx] <- fQb.Arr2H.[qiF]
-                                        fQb.Flags.[newIdx] <- fQb.Flags.[qiF]
+                                feAddQFact fEnv relEnv fMeta relEnv.QFact.[qoF + qfSlot QFactSlot.Kind] relEnv.QFact.[qoF + qfSlot QFactSlot.VarH] vh (-1) (-1) relEnv.QFact.[qoF + qfSlot QFactSlot.PredN] emptyP emptyA 0
+                                if relEnv.QFact.[qoF + qfSlot QFactSlot.Kind] = 4 && newIdx < fMeta.[fmSlot FMetaSlot.QFactCnt] then
+                                    fQb.LoKind.[newIdx] <- fQb.LoKind.[qiF]
+                                    fQb.LoVal.[newIdx] <- fQb.LoVal.[qiF]
+                                    fQb.LoOff.[newIdx] <- fQb.LoOff.[qiF]
+                                    fQb.HiKind.[newIdx] <- fQb.HiKind.[qiF]
+                                    fQb.HiVal.[newIdx] <- fQb.HiVal.[qiF]
+                                    fQb.HiOff.[newIdx] <- fQb.HiOff.[qiF]
+                                    fQb.Arr2H.[newIdx] <- fQb.Arr2H.[qiF]
+                                    fQb.Flags.[newIdx] <- fQb.Flags.[qiF]
                             qiF <- qiF + 1
                     // Record filter predicate `for x in vh -> p(x)` as collection qFact `qKind = 1`!
                     if pArg >= 0 && (int ast.Kind.[pArg]) = (int NodeKind.Lambda) && ast.F2.[pArg].Idx >= 1 then
@@ -991,7 +990,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             if outMB.[abSlot ArithBoundSlot.HasLo] <> 0 || outMB.[abSlot ArithBoundSlot.HasHi] <> 0 || outMB.[abSlot ArithBoundSlot.Neq0] <> 0 then
                                 let qiM = fMeta.[fmSlot FMetaSlot.QFactCnt]
                                 feAddQFact fEnv relEnv fMeta 4 xh vh (-1) (-1) (-1) emptyP emptyA 0
-                                if qiM < fMeta.[fmSlot FMetaSlot.QFactCnt] && qiM < QF_MAX then
+                                if qiM < fMeta.[fmSlot FMetaSlot.QFactCnt] && qiM < feTblCap fEnv.QBndTbl then
                                     fQb.LoKind.[qiM] <- outMB.[abSlot ArithBoundSlot.HasLo]
                                     fQb.LoVal.[qiM] <- outMB.[abSlot ArithBoundSlot.Lo]
                                     fQb.LoOff.[qiM] <- 0
@@ -1875,18 +1874,18 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 let lCnt = fMeta.[fmSlot FMetaSlot.LinCnt]
                                 let mutable li = 0
                                 while li < lCnt do
-                                    let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-                                    if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 then
-                                        let lvc = relEnv.Raw.[lo]
+                                    let lo = li * LIN_STRIDE
+                                    if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 then
+                                        let lvc = relEnv.Lin.[lo]
                                         let mutable k = 0
                                         let mutable touched = false
                                         while k < lvc do
-                                            if relEnv.Raw.[lo + 4 + k] = vh then
-                                                relEnv.Raw.[lo + 4 + k] <- iPreH
+                                            if relEnv.Lin.[lo + 4 + k] = vh then
+                                                relEnv.Lin.[lo + 4 + k] <- iPreH
                                                 touched <- true
                                             k <- k + 1
                                         if touched then
-                                            relEnv.Raw.[lo + linSlot LinSlot.VarMask64] <- relEnv.Raw.[lo + linSlot LinSlot.VarMask64] ||| feVarBit iPreH
+                                            relEnv.Lin.[lo + linSlot LinSlot.VarMask64] <- relEnv.Lin.[lo + linSlot LinSlot.VarMask64] ||| feVarBit iPreH
                                             relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] + 1
                                     li <- li + 1
                                 feRewriteQAndIdxVar fEnv relEnv fMeta vh iPreH
@@ -2025,7 +2024,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 tMetaG.[ltmSlot LinTermMetaSlot.Valid] <- 1
                 tMetaG.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
                 tMetaG.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-                if ccFoldEnabled sym FOLD_BIT_ARITH_STK && dcG <= FE_DEF_MAX && fEnv.DefH.Length >= FE_DEF_MAX && fEnv.DefN.Length >= FE_DEF_MAX then
+                if ccFoldEnabled sym FOLD_BIT_ARITH_STK && dcG <= fEnv.DefH.Length && dcG <= fEnv.DefN.Length then
                     let mutable diG = 0
                     while diG < dcG do
                         fEnv.DefH.[diG] <- fDef.KeyH.[diG]
@@ -2036,7 +2035,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     let dHG : int array = Array.zeroCreate (if dcG > 0 then dcG else 1)
                     let dNG : int array = Array.zeroCreate (if dcG > 0 then dcG else 1)
                     let mutable diG = 0
-                    while diG < dcG && diG < FE_DEF_MAX do
+                    while diG < dcG do
                         dHG.[diG] <- fDef.KeyH.[diG]
                         dNG.[diG] <- fDef.AstN.[diG]
                         diG <- diG + 1

@@ -97,8 +97,8 @@ let pkAuditUfUnionIdx (par: int array) (cnt: int) (ia: int) (ib: int) : unit =
 
 /// Independently verify whether congruence edge `(u, v)` is justified by the current local UF state.
 let pkAuditCheckCongrStep (eg: RelEnvStore) (u: int) (v: int) (cnt: int) (nodeIds: int array) (par: int array) (ufCnt: int) : bool =
-    require (eg.Raw.Length >= EG_TOTAL_LEN && 0 <= cnt && cnt <= EG_CAP && nodeIds.Length >= PK_AUDIT_UF_CAP && par.Length >= PK_AUDIT_UF_CAP && 0 <= ufCnt && ufCnt <= PK_AUDIT_UF_CAP)
-    if u < 0 || u >= cnt || v < 0 || v >= cnt then false
+    require (eg.Raw.Length >= EG_TOTAL_LEN && 0 <= cnt && nodeIds.Length >= PK_AUDIT_UF_CAP && par.Length >= PK_AUDIT_UF_CAP && 0 <= ufCnt && ufCnt <= PK_AUDIT_UF_CAP)
+    if u < 0 || u >= cnt || v < 0 || v >= cnt || cnt > feTblCap eg.EgCoreTbl then false
     else
         let egCore = eg.EgCore
         let kU = egCore.Kind.[u]
@@ -132,7 +132,7 @@ let pkAuditCheckCongrStep (eg: RelEnvStore) (u: int) (v: int) (cnt: int) (nodeId
 let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int array) (edgeCnt: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN && edges.Length >= PK_AUDIT_MAX_EDGES * 3)
     let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
-    if cnt < 0 || cnt > EG_CAP || lhs < 0 || rhs < 0 || lhs >= cnt || rhs >= cnt then false
+    if cnt < 0 || cnt > (feTblCap eg.EgCoreTbl) || lhs < 0 || rhs < 0 || lhs >= cnt || rhs >= cnt then false
     elif edgeCnt < 0 || edgeCnt > PK_AUDIT_MAX_EDGES then false
     elif lhs = rhs then true
     elif edgeCnt = 0 then false
@@ -210,10 +210,10 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
 ///   1. `1 <= edgeCnt <= 64`, every edge is active (`Tag <> 0`) with valid non-zero endpoints and safe weight.
 ///   2. Edges form a strictly CLOSED cycle: `Rhs[edges.[i]] = Lhs[edges.[(i+1) % edgeCnt]]`.
 ///   3. Exact cycle weight sum `< 0` (or `= 0` with at least one strict `<` edge).
-let pkAuditNegCycleWitness (relEnv: RelEnvStore) (edges: int array) (edgeCnt: int) : bool =
-    require (relEnv.Raw.Length >= REL_ENV_LEN && edges.Length >= PK_AUDIT_MAX_EDGES)
-    ensure fun r -> r = false || (edgeCnt >= 1 && edgeCnt <= PK_AUDIT_MAX_EDGES)
-    if edgeCnt < 1 || edgeCnt > PK_AUDIT_MAX_EDGES then false
+let pkAuditNegCycleWitness (relEnv: RelEnvStore) (liveEdges: int) (edges: int array) (edgeCnt: int) : bool =
+    require (relEnv.Raw.Length >= REL_ENV_LEN)
+    ensure fun r -> r = false || (edgeCnt >= 1 && edgeCnt <= edges.Length)
+    if liveEdges < 1 || liveEdges > feTblCap relEnv.EdgeTbl || edgeCnt < 1 || edgeCnt > edges.Length then false
     else
         let rEdge = relEnv.Edge
         let wLim = PK_SAFE_SUM / 128
@@ -227,7 +227,7 @@ let pkAuditNegCycleWitness (relEnv: RelEnvStore) (edges: int array) (edgeCnt: in
             let ei = edges.[i]
             let nextIdx = if i + 1 < edgeCnt then i + 1 else 0
             let eNext = edges.[nextIdx]
-            if ei < 0 || ei >= REL_MAX || eNext < 0 || eNext >= REL_MAX then
+            if ei < 0 || ei >= liveEdges || eNext < 0 || eNext >= liveEdges then
                 ok <- false
             else
                 let tg = rEdge.Tag.[ei]

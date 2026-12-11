@@ -65,7 +65,8 @@ let ccPolyVarIsNeq0 (polyH: int) (fEnv: FEnvStore) (fMeta: int array) : bool =
     if polyH = 0 then false
     else
         let cnt = fMeta.[fmSlot FMetaSlot.VarCnt]
-        let lim = if cnt < 0 then 0 elif cnt > FE_VAR_MAX then FE_VAR_MAX else cnt
+        let vCapQ = feTblCap fEnv.VarTbl
+        let lim = if cnt < 0 then 0 elif cnt > vCapQ then vCapQ else cnt
         let mutable i = 0
         let mutable nz = false
         while i < lim && not nz do
@@ -289,14 +290,16 @@ let ccResolvePureCallable (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 else
                     let mCnt = fMeta.[fmSlot FMetaSlot.MutCnt]
                     if mCnt > 0 then
-                        let lim = if mCnt > FE_MUT_MAX then FE_MUT_MAX else mCnt
+                        let mCap = feTblCap fEnv.MutTbl
+                        let lim = if mCnt > mCap then mCap else mCnt
+                        let mutCol = fEnv.Mut
                         let mutBuf : int array = Array.zeroCreate (if lim > 0 then lim else 1)
                         let mutable fc = 0
                         let mutable mi = 0
                         while mi < lim do
                             invariant (0 <= mi && mi <= lim && 0 <= fc && fc <= mi)
                             decreases (lim - mi)
-                            let mh = fEnv.Raw.[(feSlot FeRegion.Mut) + mi]
+                            let mh = mutCol.[mi]
                             let mutable shadowed = false
                             let mutable pi = 0
                             while pi < pCnt && not shadowed do
@@ -388,7 +391,8 @@ let ccVerifyFunExtImplicit (fN: int) (gN: int) (src: int array) (tok: TokenSoA) 
             let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
             let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
             let mutable di = 0
-            while di < dc && di < FE_DEF_MAX do
+            let dCapQ = feTblCap fEnv.DefTbl
+            while di < dc && di < dCapQ do
                 invariant (0 <= di && di <= dc)
                 decreases (dc - di)
                 dH.[di] <- fDef.KeyH.[di]

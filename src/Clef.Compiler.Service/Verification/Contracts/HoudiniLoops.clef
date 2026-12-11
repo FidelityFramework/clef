@@ -319,7 +319,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (src: int a
                 if rhsSafe && rB.[abSlot ArithBoundSlot.BaseH] = vh && pkAbs rB.[abSlot ArithBoundSlot.BaseOff] <= 1000000 then
                     let step = rB.[abSlot ArithBoundSlot.BaseOff]
                     let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
-                    let rLim = if rCnt < 0 then 0 elif rCnt > REL_MAX then REL_MAX else rCnt
+                    let rLim = ccClampCnt rCnt (feTblCap relEnv.EdgeTbl)
                     let mutable ri = 0
                     while ri < rLim do
                         invariant (0 <= ri && ri <= rLim && 0 <= svCnt && svCnt <= 8 && 0 <= inCnt && inCnt <= 8)
@@ -529,7 +529,7 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt
                     if (feHasHi fv (fi)) <> 0 then
                         ccSynthAddCand cVarH cKind cVal cOff cAct cCntBox vh 2 fv.Hi.[fi] 0
                 let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
-                let rLim = if rCnt < 0 then 0 elif rCnt > REL_MAX then REL_MAX else rCnt
+                let rLim = ccClampCnt rCnt (feTblCap relEnv.EdgeTbl)
                 let mutable ri = 0
                 while ri < rLim do
                     invariant (0 <= ri && ri <= rLim)

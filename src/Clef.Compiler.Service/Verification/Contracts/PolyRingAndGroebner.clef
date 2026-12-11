@@ -492,7 +492,8 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int 
             else
                 let i0 = feFind fEnv fMeta vRaw.[0]
                 let i1 = if nv = 2 then feFind fEnv fMeta vRaw.[1] else -1
-                if i0 < 0 || i0 >= FE_VAR_MAX || (nv = 2 && (i1 < 0 || i1 >= FE_VAR_MAX)) then (int ProofOutcome.Unsettled)
+                let vCapP = feTblCap fEnv.VarTbl
+                if i0 < 0 || i0 >= vCapP || (nv = 2 && (i1 < 0 || i1 >= vCapP)) then (int ProofOutcome.Unsettled)
                 else
                     let lo0 = fv.Lo.[i0]
                     let hi0 = fv.Hi.[i0]
@@ -500,7 +501,7 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int 
                     let mutable lo1 = 0
                     let mutable hi1 = 0
                     let mutable mutOk1 = true
-                    if nv = 2 && i1 >= 0 && i1 < FE_VAR_MAX then
+                    if nv = 2 && i1 >= 0 && i1 < vCapP then
                         lo1 <- fv.Lo.[i1]
                         hi1 <- fv.Hi.[i1]
                         mutOk1 <- (feHasLo fv (i1)) <> 0 && (feHasHi fv (i1)) <> 0 && lo1 <= hi1
@@ -849,7 +850,7 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                 let gbC : int array = Array.zeroCreate (CC_GB_MAX_RULES * CC_GB_MAX_VARS)
                 let gbPivot : int array = Array.zeroCreate CC_GB_MAX_RULES
                 let mutable ruleCnt = 0
-                let relLim = fmGetClamped fMeta FMetaSlot.RelCnt REL_MAX
+                let relLim = fmGetClamped fMeta FMetaSlot.RelCnt (feTblCap relEnv.EdgeTbl)
                 let mutable ri = 0
                 while ri < relLim && ruleCnt < CC_GB_MAX_RULES do
                     invariant (0 <= ri && ri <= relLim && 0 <= ruleCnt && ruleCnt <= CC_GB_MAX_RULES)
@@ -881,11 +882,11 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                                 if gbPivot.[rIdx] > 0 then addRule <- true
                     if addRule then ruleCnt <- ruleCnt + 1
                     ri <- ri + 1
-                // O(LIN_MAX) canonical hash-bucket linear equality extraction (`L <= rhs` paired with `-L <= -rhs`)
-                let linLim = fmGetClamped fMeta FMetaSlot.LinCnt LIN_MAX
+                // Linear-time canonical hash-bucket linear equality extraction (`L <= rhs` paired with `-L <= -rhs`)
+                let linLim = fmGetClamped fMeta FMetaSlot.LinCnt (feTblCap relEnv.LinTbl / LIN_STRIDE)
                 let linBkHead : int array = Array.zeroCreate 128
-                let linBkNext : int array = Array.zeroCreate LIN_MAX
-                let linRowHash : int array = Array.zeroCreate LIN_MAX
+                let linBkNext : int array = Array.zeroCreate linLim
+                let linRowHash : int array = Array.zeroCreate linLim
                 let mutable bhI = 0
                 while bhI < 128 do
                     invariant (0 <= bhI && bhI <= 128)
@@ -896,43 +897,43 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                 while li < linLim && ruleCnt < CC_GB_MAX_RULES do
                     invariant (0 <= li && li <= linLim && 0 <= ruleCnt && ruleCnt <= CC_GB_MAX_RULES)
                     decreases (linLim - li)
-                    let lo1 = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-                    let vc1 = relEnv.Raw.[lo1]
+                    let lo1 = li * LIN_STRIDE
+                    let vc1 = relEnv.Lin.[lo1]
                     let mutable addRule2 = false
-                    if relEnv.Raw.[lo1 + linSlot LinSlot.Active] <> 0 && vc1 >= 2 && vc1 <= CC_GB_MAX_VARS && pkAbs relEnv.Raw.[lo1 + linSlot LinSlot.Rhs] <= PK_SAFE_LIM then
+                    if relEnv.Lin.[lo1 + linSlot LinSlot.Active] <> 0 && vc1 >= 2 && vc1 <= CC_GB_MAX_VARS && pkAbs relEnv.Lin.[lo1 + linSlot LinSlot.Rhs] <= PK_SAFE_LIM then
                         // Order-independent sign-invariant signature over `(varH, |coeff|)` + `|rhs|` + `vc1`
-                        let mutable sigH = vc1 * 2654435761 + pkAbs relEnv.Raw.[lo1 + linSlot LinSlot.Rhs] * 40503
+                        let mutable sigH = vc1 * 2654435761 + pkAbs relEnv.Lin.[lo1 + linSlot LinSlot.Rhs] * 40503
                         let mutable tk = 0
                         while tk < vc1 do
                             invariant (0 <= tk && tk <= vc1)
                             decreases (vc1 - tk)
-                            let vhK = relEnv.Raw.[lo1 + 4 + tk]
-                            let acK = pkAbs relEnv.Raw.[lo1 + 12 + tk]
+                            let vhK = relEnv.Lin.[lo1 + 4 + tk]
+                            let acK = pkAbs relEnv.Lin.[lo1 + 12 + tk]
                             sigH <- sigH ^^^ ((vhK * 1099511628211) + (acK * 16777619))
                             tk <- tk + 1
                         let bk = (sigH &&& 127)
                         let mutable cand = linBkHead.[bk]
                         let mutable matched = false
                         let mutable probeSteps = 0
-                        while cand >= 0 && cand < li && not matched && probeSteps < LIN_MAX do
-                            invariant (0 <= probeSteps && probeSteps <= LIN_MAX)
-                            decreases (LIN_MAX - probeSteps)
+                        while cand >= 0 && cand < li && not matched && probeSteps < linLim do
+                            invariant (0 <= probeSteps && probeSteps <= linLim)
+                            decreases (linLim - probeSteps)
                             if linRowHash.[cand] = sigH then
-                                let lo2 = (relSlot RelRegion.Lin) + cand * LIN_STRIDE
-                                if relEnv.Raw.[lo2 + linSlot LinSlot.Active] <> 0 && relEnv.Raw.[lo2] = vc1 && relEnv.Raw.[lo1 + linSlot LinSlot.Rhs] + relEnv.Raw.[lo2 + linSlot LinSlot.Rhs] = 0 then
+                                let lo2 = cand * LIN_STRIDE
+                                if relEnv.Lin.[lo2 + linSlot LinSlot.Active] <> 0 && relEnv.Lin.[lo2] = vc1 && relEnv.Lin.[lo1 + linSlot LinSlot.Rhs] + relEnv.Lin.[lo2 + linSlot LinSlot.Rhs] = 0 then
                                     let mutable allOpp = true
                                     let mutable t1 = 0
                                     while t1 < vc1 && allOpp do
                                         invariant (0 <= t1 && t1 <= vc1)
                                         decreases (vc1 - t1)
-                                        let h1 = relEnv.Raw.[lo1 + 4 + t1]
-                                        let c1 = relEnv.Raw.[lo1 + 12 + t1]
+                                        let h1 = relEnv.Lin.[lo1 + 4 + t1]
+                                        let c1 = relEnv.Lin.[lo1 + 12 + t1]
                                         let mutable foundOpp = false
                                         let mutable t2 = 0
                                         while t2 < vc1 && not foundOpp do
                                             invariant (0 <= t2 && t2 <= vc1)
                                             decreases (vc1 - t2)
-                                            if relEnv.Raw.[lo2 + 4 + t2] = h1 && relEnv.Raw.[lo2 + 12 + t2] + c1 = 0 then foundOpp <- true
+                                            if relEnv.Lin.[lo2 + 4 + t2] = h1 && relEnv.Lin.[lo2 + 12 + t2] + c1 = 0 then foundOpp <- true
                                             t2 <- t2 + 1
                                         if not foundOpp then allOpp <- false
                                         t1 <- t1 + 1
@@ -945,14 +946,14 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                         if matched then
                             let rIdx = ruleCnt
                             gbVCnt.[rIdx] <- 0
-                            gbRhs.[rIdx] <- relEnv.Raw.[lo1 + linSlot LinSlot.Rhs]
+                            gbRhs.[rIdx] <- relEnv.Lin.[lo1 + linSlot LinSlot.Rhs]
                             let mutable okR = true
                             let mutable ti = 0
                             while ti < vc1 && okR do
                                 invariant (0 <= ti && ti <= vc1)
                                 decreases (vc1 - ti)
-                                let hp = ccMaskPolyHash relEnv.Raw.[lo1 + 4 + ti]
-                                if hp <= 0 || not (ccGbAddRuleTerm rIdx hp relEnv.Raw.[lo1 + 12 + ti] gbVCnt gbH gbC) then
+                                let hp = ccMaskPolyHash relEnv.Lin.[lo1 + 4 + ti]
+                                if hp <= 0 || not (ccGbAddRuleTerm rIdx hp relEnv.Lin.[lo1 + 12 + ti] gbVCnt gbH gbC) then
                                     okR <- false
                                 ti <- ti + 1
                             if okR then
@@ -1367,7 +1368,7 @@ let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: int array) (pC: int
     require (relEnv.Raw.Length >= REL_ENV_LEN && pT.Length >= CC_POLY_MAX * 4 && pC.Length >= 1 && 0 <= depth && depth <= 10)
     decreases (10 - depth)
     let egCore = relEnv.EgCore
-    let egCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] EG_CAP
+    let egCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] (feTblCap relEnv.EgCoreTbl)
     if nid < 0 || nid >= egCnt || depth = 10 then false
     else
         let k = egCore.Kind.[nid]
@@ -1377,13 +1378,13 @@ let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: int array) (pC: int
             else ccPolyAddTerm pT pC s 0 0 0
         elif k = (int EgNodeKind.Var) then
             // Fail closed if `s` belongs to a variable whose SSA generation was bumped by mutation!
-            let vgCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] EG_VARGEN_CAP
+            let vgCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] (feTblCap relEnv.EgVarGenTbl)
             let mutable isMut = false
             let mutable vi = 0
             while vi < vgCnt && not isMut do
                 invariant (0 <= vi && vi <= vgCnt)
                 decreases (vgCnt - vi)
-                if relEnv.Raw.[(egRegionIdx EgRegion.VarGenKey) + vi] = s then isMut <- true
+                if relEnv.EgVarGen.Key.[vi] = s then isMut <- true
                 vi <- vi + 1
             if isMut then false
             else
@@ -1433,7 +1434,7 @@ let rec ccEgNodeToPoly (nid: int) (relEnv: RelEnvStore) (pT: int array) (pC: int
 /// Pre-filtered in O(1): exits immediately if zero `BinOp(*)` nodes exist in `relEnv`'s E-graph.
 let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && subCnt >= 0)
-    let egCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] EG_CAP
+    let egCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] (feTblCap relEnv.EgCoreTbl)
     if egCnt <= 1 then false
     else
         let egCore = relEnv.EgCore
@@ -1469,7 +1470,7 @@ let ccCheckGroebnerNonlinear (lN: int) (rN: int) (src: int array) (tok: TokenSoA
                     let gbLen : int array = Array.zeroCreate CC_NLGB_MAX_BASIS
                     let gbLt : int array = Array.zeroCreate (CC_NLGB_MAX_BASIS * 4)
                     let mutable basisCnt = 0
-                    let classRep : int array = Array.zeroCreate EG_CAP
+                    let classRep : int array = Array.zeroCreate egCnt
                     let mutable ci0 = 0
                     while ci0 < egCnt do
                         invariant (0 <= ci0 && ci0 <= egCnt)
@@ -2314,7 +2315,7 @@ let feHasIntervalContradiction (fEnv: FEnvStore) (fMeta: int array) : bool =
         i <- i + 1
     if not bad && fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] > 0 then
         let fBm = fEnv.BmEq
-        let bmCnt = ccClampCnt fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] FE_BMEQ_MAX
+        let bmCnt = ccClampCnt fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] (feTblCap fEnv.BmEqTbl)
         let mutable bi = 0
         while bi < bmCnt && not bad do
             invariant (0 <= bi && bi <= bmCnt)
@@ -2332,7 +2333,7 @@ let feHasIntervalContradiction (fEnv: FEnvStore) (fMeta: int array) : bool =
 let feHasOctagonNegCycle (relEnv: RelEnvStore) (fMeta: int array) : bool =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
-    if rCnt <= 1 then false
+    if rCnt <= 0 then false
     else
         feEnsureRelGraph relEnv fMeta
         relEnv.Raw.[(relSlot RelRegion.RelContradiction)] <> 0
@@ -2387,12 +2388,12 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
         let mutable vMask = 0
         let mutable li = 0
         while li < lCnt && vCnt < 8 do
-            let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-            if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 then
-                let lvc = relEnv.Raw.[lo]
+            let lo = li * LIN_STRIDE
+            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 then
+                let lvc = relEnv.Lin.[lo]
                 let mutable k = 0
                 while k < lvc && vCnt < 8 do
-                    let vh = relEnv.Raw.[lo + 4 + k]
+                    let vh = relEnv.Lin.[lo + 4 + k]
                     if Simd.findEq4 vars 0 vCnt vh < 0 then
                         vars.[vCnt] <- vh
                         vMask <- vMask ||| feVarBit vh
@@ -2446,13 +2447,13 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
                 ri <- ri + 1
             li <- 0
             while li < lCnt && bCnt < 46 do
-                let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-                if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Raw.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0 && pkAbs relEnv.Raw.[lo + linSlot LinSlot.Rhs] <= PK_SAFE_SUM then
-                    let lvc = relEnv.Raw.[lo]
+                let lo = li * LIN_STRIDE
+                if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0 && pkAbs relEnv.Lin.[lo + linSlot LinSlot.Rhs] <= PK_SAFE_SUM then
+                    let lvc = relEnv.Lin.[lo]
                     let mutable allMapped = true
                     let mutable k = 0
                     while k < lvc && allMapped do
-                        if Simd.findEq4 vars 0 vCnt relEnv.Raw.[lo + 4 + k] < 0 then allMapped <- false
+                        if Simd.findEq4 vars 0 vCnt relEnv.Lin.[lo + 4 + k] < 0 then allMapped <- false
                         k <- k + 1
                     if allMapped then
                         let rowBase = bRowsOff + bCnt * 8
@@ -2462,11 +2463,11 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
                             z <- z + 1
                         k <- 0
                         while k < lvc do
-                            let mIdx = Simd.findEq4 vars 0 vCnt relEnv.Raw.[lo + 4 + k]
+                            let mIdx = Simd.findEq4 vars 0 vCnt relEnv.Lin.[lo + 4 + k]
                             if mIdx >= 0 && mIdx < 8 then
-                                relEnv.Raw.[rowBase + mIdx] <- relEnv.Raw.[rowBase + mIdx] + relEnv.Raw.[lo + 12 + k]
+                                relEnv.Raw.[rowBase + mIdx] <- relEnv.Raw.[rowBase + mIdx] + relEnv.Lin.[lo + 12 + k]
                             k <- k + 1
-                        relEnv.Raw.[bRhsOff + bCnt] <- relEnv.Raw.[lo + linSlot LinSlot.Rhs]
+                        relEnv.Raw.[bRhsOff + bCnt] <- relEnv.Lin.[lo + linSlot LinSlot.Rhs]
                         bCnt <- bCnt + 1
                 li <- li + 1
             let fmUnsat =
@@ -2500,7 +2501,7 @@ let ccThmCollectRelComponent (goalKeys: int array) (goalCnt: int) (fEnv: FEnvSto
         i <- i + 1
     let mutable overflowed = false
     let rCntRaw = fMeta.[fmSlot FMetaSlot.RelCnt]
-    let rCnt = if rCntRaw < 0 then 0 elif rCntRaw > REL_MAX then REL_MAX else rCntRaw
+    let rCnt = ccClampCnt rCntRaw (feTblCap relEnv.EdgeTbl)
     let mutable grew = true
     let mutable round = 0
     while grew && not overflowed && round < 32 do
@@ -2627,12 +2628,14 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 let dCnt = fMeta.[fmSlot FMetaSlot.DefCnt]
                 let mutable hasKeyDef = false
                 let mutable di = 0
-                while di < dCnt && di < FE_DEF_MAX && not hasKeyDef do
+                let dCapK = feTblCap fEnv.DefTbl
+                while di < dCnt && di < dCapK && not hasKeyDef do
                     if cCnt > 0 && Simd.findEq4 comp 0 cCnt fDef.KeyH.[di] >= 0 then hasKeyDef <- true
                     di <- di + 1
                 let bmCnt = fEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
                 let mutable bmi = 0
-                while bmi < bmCnt && bmi < FE_BMEQ_MAX && not hasKeyDef do
+                let bmCapK = feTblCap fEnv.BmEqTbl
+                while bmi < bmCnt && bmi < bmCapK && not hasKeyDef do
                     if cCnt > 0 && (Simd.findEq4 comp 0 cCnt fBm.PKey.[bmi] >= 0 || Simd.findEq4 comp 0 cCnt fBm.WKey.[bmi] >= 0 || Simd.findEq4 comp 0 cCnt fBm.PVarH.[bmi] >= 0) then
                         hasKeyDef <- true
                     bmi <- bmi + 1
@@ -2701,7 +2704,7 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
                     let mutable relXor = 0
                     let mutable ri = 0
-                    while ri < rCnt && ri < REL_MAX do
+                    while ri < rCnt && ri < (feTblCap relEnv.EdgeTbl) do
                         let tag = rEdge.Tag.[ri]
                         if tag <> 0 && cCnt > 0 then
                             let lh = rEdge.Lhs.[ri]
@@ -2719,18 +2722,18 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     let mutable linXor = 0
                     if lCnt > 0 && compMask <> 0 then
                         let mutable li = 0
-                        while li < lCnt && li < LIN_MAX do
-                            let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-                            if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Raw.[lo + linSlot LinSlot.VarMask64] &&& compMask) <> 0 then
-                                let vc = relEnv.Raw.[lo]
-                                let mutable rH = (vc * 31 ^^^ relEnv.Raw.[lo + linSlot LinSlot.Rhs]) * 1099511628211
+                        while li < lCnt && li < (feTblCap relEnv.LinTbl / LIN_STRIDE) do
+                            let lo = li * LIN_STRIDE
+                            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& compMask) <> 0 then
+                                let vc = relEnv.Lin.[lo]
+                                let mutable rH = (vc * 31 ^^^ relEnv.Lin.[lo + linSlot LinSlot.Rhs]) * 1099511628211
                                 let mutable vi = 0
                                 while vi < vc && vi < 8 do
-                                    let vh = relEnv.Raw.[lo + 4 + vi]
+                                    let vh = relEnv.Lin.[lo + 4 + vi]
                                     let vs = if cCnt > 0 then Simd.findEq4 comp 0 cCnt vh else -1
                                     let vk = if vs >= 0 then vs + 1 else vh
                                     rH <- (rH ^^^ vk) * 1099511628211
-                                    rH <- (rH ^^^ relEnv.Raw.[lo + 12 + vi]) * 1099511628211
+                                    rH <- (rH ^^^ relEnv.Lin.[lo + 12 + vi]) * 1099511628211
                                     vi <- vi + 1
                                 linXor <- linXor ^^^ rH
                             li <- li + 1
@@ -2739,7 +2742,7 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     let mutable neqXor = 0
                     if nqCnt > 0 && cCnt > 0 then
                         let mutable ni = 0
-                        while ni < nqCnt && ni < NEQ_MAX do
+                        while ni < nqCnt && ni < (feTblCap relEnv.NeqTbl) do
                             if rNeq.Active.[ni] <> 0 then
                                 let n1 = rNeq.LhsH.[ni]
                                 let n2 = rNeq.RhsH.[ni]
@@ -2832,7 +2835,7 @@ let ccTryProveByContra (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         else
             let prevRelCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
             let mutable prevRelSum = 0
-            let rLim0 = if prevRelCnt < 0 then 0 elif prevRelCnt > REL_MAX then REL_MAX else prevRelCnt
+            let rLim0 = ccClampCnt prevRelCnt (feTblCap relEnv.EdgeTbl)
             let mutable ri0 = 0
             while ri0 < rLim0 do
                 invariant (0 <= ri0 && ri0 <= rLim0)
@@ -2852,7 +2855,8 @@ let ccTryProveByContra (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     let mutable relChanged = curRelCnt <> prevRelCnt
                     if not relChanged && curRelCnt >= 2 then
                         let mutable curRelSum = 0
-                        let rLim1 = if curRelCnt > REL_MAX then REL_MAX else curRelCnt
+                        let edgeCap1 = feTblCap relEnv.EdgeTbl
+                        let rLim1 = if curRelCnt > edgeCap1 then edgeCap1 else curRelCnt
                         let mutable ri1 = 0
                         while ri1 < rLim1 do
                             invariant (0 <= ri1 && ri1 <= rLim1)

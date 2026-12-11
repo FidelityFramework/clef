@@ -433,7 +433,7 @@ let ccHasRelUpperGap (relEnv: RelEnvStore) (fMeta: int array) (varH: int) (needG
     if varH = 0 || needGap <= 0 then false
     else
         let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
-        let rLim = if rCnt < 0 then 0 elif rCnt > REL_MAX then REL_MAX else rCnt
+        let rLim = ccClampCnt rCnt (feTblCap relEnv.EdgeTbl)
         let mutable i = 0
         let mutable ok = false
         while i < rLim && not ok do
@@ -495,19 +495,19 @@ let ccLiaVarSafeBound (varH: int) (off: int) (lim: int) (isUpper: bool) (fEnv: F
 /// which guarantees `0 <= varH * c <= Int64.MaxValue` for `varH >= 0` and `1 <= c <= 64`!
 let ccLinHasScaledUpper (varH: int) (c: int) (relEnv: RelEnvStore) (fMeta: int array) : bool =
     require (c > 0 && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    let lim = fmGetClamped fMeta FMetaSlot.LinCnt LIN_MAX
+    let lim = fmGetClamped fMeta FMetaSlot.LinCnt (feTblCap relEnv.LinTbl / LIN_STRIDE)
     if varH = 0 || lim <= 0 then false
     else
         let mutable li = 0
         let mutable ok = false
         while li < lim && not ok do
             invariant (0 <= li && li <= lim)
-            let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-            if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && relEnv.Raw.[lo] = 2 && relEnv.Raw.[lo + linSlot LinSlot.Rhs] <= 0 then
-                let h0 = relEnv.Raw.[lo + 4]
-                let h1 = relEnv.Raw.[lo + 5]
-                let c0 = relEnv.Raw.[lo + 12]
-                let c1 = relEnv.Raw.[lo + 13]
+            let lo = li * LIN_STRIDE
+            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && relEnv.Lin.[lo] = 2 && relEnv.Lin.[lo + linSlot LinSlot.Rhs] <= 0 then
+                let h0 = relEnv.Lin.[lo + 4]
+                let h1 = relEnv.Lin.[lo + 5]
+                let c0 = relEnv.Lin.[lo + 12]
+                let c1 = relEnv.Lin.[lo + 13]
                 if (h0 = varH && c0 >= c && c1 = -1) || (h1 = varH && c1 >= c && c0 = -1) then
                     ok <- true
             li <- li + 1
@@ -705,19 +705,19 @@ let ccMaterializeQFactsForExpr (exprN: int) (src: int array) (tok: TokenSoA) (as
                     let tArrEg = egLookupVar relEnv tArrH
                     let mutable qi = 0
                     while qi < savedQC do
-                        let qo = (relSlot RelRegion.QFact) + qi * QF_STRIDE
-                        if relEnv.Raw.[qo] <> 0 then
-                            let qKind = relEnv.Raw.[qo + qfSlot QFactSlot.Kind]
-                            let qArrH = relEnv.Raw.[qo + qfSlot QFactSlot.ArrH]
+                        let qo = qi * QF_STRIDE
+                        if relEnv.QFact.[qo] <> 0 then
+                            let qKind = relEnv.QFact.[qo + qfSlot QFactSlot.Kind]
+                            let qArrH = relEnv.QFact.[qo + qfSlot QFactSlot.ArrH]
                             let arrMatch =
                                 qArrH = tArrH ||
                                 (tArrEg >= 0 && egLookupVar relEnv qArrH >= 0 && egFind relEnv tArrEg = egFind relEnv (egLookupVar relEnv qArrH))
                             if qKind = 2 && ixCnt.[0] >= 2 && xi = 0 then
-                                let qVar1H = relEnv.Raw.[qo + qfSlot QFactSlot.VarH]
-                                let qLo1N = relEnv.Raw.[qo + qfSlot QFactSlot.LoN]
-                                let qHi1N = relEnv.Raw.[qo + qfSlot QFactSlot.HiN]
-                                let innerForN = relEnv.Raw.[qo + qfSlot QFactSlot.PredN]
-                                let qSc = relEnv.Raw.[qo + qfSlot QFactSlot.SubCnt]
+                                let qVar1H = relEnv.QFact.[qo + qfSlot QFactSlot.VarH]
+                                let qLo1N = relEnv.QFact.[qo + qfSlot QFactSlot.LoN]
+                                let qHi1N = relEnv.QFact.[qo + qfSlot QFactSlot.HiN]
+                                let innerForN = relEnv.QFact.[qo + qfSlot QFactSlot.PredN]
+                                let qSc = relEnv.QFact.[qo + qfSlot QFactSlot.SubCnt]
                                 let qArr2H = fQb.Arr2H.[qi]
                                 if innerForN >= 0 && (int ast.Kind.[innerForN]) = (int NodeKind.Forall) && ast.F3.[innerForN].Idx >= 0 && qSc >= 0 && qSc <= 4 then
                                     let v2Tok = ast.F1.[innerForN].Idx
@@ -739,8 +739,8 @@ let ccMaterializeQFactsForExpr (exprN: int) (src: int array) (tok: TokenSoA) (as
                                         let qSubA : int array = Array.zeroCreate 8
                                         let mutable si = 0
                                         while si < qSc do
-                                            qSubP.[si] <- relEnv.Raw.[qo + 8 + si]
-                                            qSubA.[si] <- relEnv.Raw.[qo + 12 + si]
+                                            qSubP.[si] <- relEnv.QFact.[qo + 8 + si]
+                                            qSubA.[si] <- relEnv.QFact.[qo + 12 + si]
                                             si <- si + 1
                                         let lo1B : int array = Array.zeroCreate 8
                                         let hi1B : int array = Array.zeroCreate 8
@@ -782,18 +782,18 @@ let ccMaterializeQFactsForExpr (exprN: int) (src: int array) (tok: TokenSoA) (as
                                                 fMeta.[fmSlot FMetaSlot.QFactCnt] <- savedQC
                                                 fMeta.[fmSlot FMetaSlot.ArrBitMask] <- savedQM
                             elif arrMatch && qKind <> 2 then
-                                let qVarH = relEnv.Raw.[qo + qfSlot QFactSlot.VarH]
-                                let qLoN = relEnv.Raw.[qo + qfSlot QFactSlot.LoN]
-                                let qHiN = relEnv.Raw.[qo + qfSlot QFactSlot.HiN]
-                                let qPredN = relEnv.Raw.[qo + qfSlot QFactSlot.PredN]
-                                let qSc = relEnv.Raw.[qo + qfSlot QFactSlot.SubCnt]
+                                let qVarH = relEnv.QFact.[qo + qfSlot QFactSlot.VarH]
+                                let qLoN = relEnv.QFact.[qo + qfSlot QFactSlot.LoN]
+                                let qHiN = relEnv.QFact.[qo + qfSlot QFactSlot.HiN]
+                                let qPredN = relEnv.QFact.[qo + qfSlot QFactSlot.PredN]
+                                let qSc = relEnv.QFact.[qo + qfSlot QFactSlot.SubCnt]
                                 if qSc >= 0 && qSc <= 4 then
                                     let qSubP : int array = Array.zeroCreate 8
                                     let qSubA : int array = Array.zeroCreate 8
                                     let mutable si = 0
                                     while si < qSc do
-                                        qSubP.[si] <- relEnv.Raw.[qo + 8 + si]
-                                        qSubA.[si] <- relEnv.Raw.[qo + 12 + si]
+                                        qSubP.[si] <- relEnv.QFact.[qo + 8 + si]
+                                        qSubA.[si] <- relEnv.QFact.[qo + 12 + si]
                                         si <- si + 1
                                     let mutable inB = false
                                     if qKind = 1 || qKind = 4 then
@@ -971,20 +971,20 @@ let ccInstantiateCollQFacts (xsH: int) (varNode: int) (vh: int) (src: int array)
         let qMask = fMeta.[fmSlot FMetaSlot.ArrBitMask]
         let mutable qi = 0
         while qi < qCnt do
-            let qo = (relSlot RelRegion.QFact) + qi * QF_STRIDE
-            if relEnv.Raw.[qo] <> 0 && relEnv.Raw.[qo + qfSlot QFactSlot.ArrH] = xsH then
-                let qk = relEnv.Raw.[qo + qfSlot QFactSlot.Kind]
+            let qo = qi * QF_STRIDE
+            if relEnv.QFact.[qo] <> 0 && relEnv.QFact.[qo + qfSlot QFactSlot.ArrH] = xsH then
+                let qk = relEnv.QFact.[qo + qfSlot QFactSlot.Kind]
                 if qk = 1 && varNode >= 0 then
-                    let qVar = relEnv.Raw.[qo + qfSlot QFactSlot.VarH]
-                    let qPred = relEnv.Raw.[qo + qfSlot QFactSlot.PredN]
-                    let qSc = relEnv.Raw.[qo + qfSlot QFactSlot.SubCnt]
+                    let qVar = relEnv.QFact.[qo + qfSlot QFactSlot.VarH]
+                    let qPred = relEnv.QFact.[qo + qfSlot QFactSlot.PredN]
+                    let qSc = relEnv.QFact.[qo + qfSlot QFactSlot.SubCnt]
                     if qPred >= 0 && qSc >= 0 && qSc <= 4 then
                         let qSubP : int array = Array.zeroCreate 8
                         let qSubA : int array = Array.zeroCreate 8
                         let mutable si = 0
                         while si < qSc do
-                            qSubP.[si] <- relEnv.Raw.[qo + 8 + si]
-                            qSubA.[si] <- relEnv.Raw.[qo + 12 + si]
+                            qSubP.[si] <- relEnv.QFact.[qo + 8 + si]
+                            qSubA.[si] <- relEnv.QFact.[qo + 12 + si]
                             si <- si + 1
                         qSubP.[qSc] <- qVar
                         qSubA.[qSc] <- varNode
@@ -3014,7 +3014,8 @@ let ccArrIdxLtLen (idxN: int) (lenH: int) (iB: int array) (src: int array) (tok:
             let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
             let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
             let mutable di = 0
-            while di < dc && di < FE_DEF_MAX do
+            let dCapD = feTblCap fEnv.DefTbl
+            while di < dc && di < dCapD do
                 dH.[di] <- fDef.KeyH.[di]
                 dN.[di] <- fDef.AstN.[di]
                 di <- di + 1

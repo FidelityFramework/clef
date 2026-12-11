@@ -459,7 +459,7 @@ let rec ccCheckWhileDecPostLtPre (mN: int) (preDecVH: int array) (preDecVC: int 
             decreases (preCnt - ti)
             pkAddTerm diffVH diffVC diffMeta preDecVH.[ti] (0 - preDecVC.[ti])
             ti <- ti + 1
-        let dc = fmGetClamped fMeta FMetaSlot.DefCnt FE_DEF_MAX
+        let dc = fmGetClamped fMeta FMetaSlot.DefCnt (feTblCap fEnv.DefTbl)
         let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
         let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
         let mutable di = 0
@@ -732,7 +732,7 @@ let ccCollectIfRhsRelLowerBounds (vh: int) (rhsN: int) (src: int array) (tok: To
                     cands.[cCnt] <- sh
                     cCnt <- cCnt + 1
             let rCntRaw = fMeta.[fmSlot FMetaSlot.RelCnt]
-            let rLim = if rCntRaw < 0 then 0 elif rCntRaw > REL_MAX then REL_MAX else rCntRaw
+            let rLim = ccClampCnt rCntRaw (feTblCap relEnv.EdgeTbl)
             let mutable ri = 0
             while ri < rLim && cCnt < 8 do
                 invariant (0 <= ri && ri <= rLim && 0 <= cCnt && cCnt <= 8)
@@ -799,7 +799,7 @@ let ccCollectIfRhsRelBounds (vh: int) (rhsN: int) (src: int array) (tok: TokenSo
                     cands.[cCnt] <- sh
                     cCnt <- cCnt + 1
             let rCntRaw = fMeta.[fmSlot FMetaSlot.RelCnt]
-            let rLim = if rCntRaw < 0 then 0 elif rCntRaw > REL_MAX then REL_MAX else rCntRaw
+            let rLim = ccClampCnt rCntRaw (feTblCap relEnv.EdgeTbl)
             let mutable ri = 0
             while ri < rLim && cCnt < 8 do
                 invariant (0 <= ri && ri <= rLim && 0 <= cCnt && cCnt <= 8)
@@ -843,7 +843,8 @@ let ccCondEvalPremiseInCaller (kind: int) (arrArgN: int) (argAN: int) (argBN: in
     let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
     let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
     let mutable di = 0
-    while di < dc && di < FE_DEF_MAX do
+    let dCapM = feTblCap fEnv.DefTbl
+    while di < dc && di < dCapM do
         dH.[di] <- fDef.KeyH.[di]
         dN.[di] <- fDef.AstN.[di]
         di <- di + 1

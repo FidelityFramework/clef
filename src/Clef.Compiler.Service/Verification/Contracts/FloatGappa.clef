@@ -560,7 +560,7 @@ let ccTryTightenFloatLinearRange (nid: int) (src: int array) (tok: TokenSoA) (as
                         hiSum <- hiSum + cf
                 else
                     // Find variable in `fEnv.Var` matching masked hash `h3`
-                    let vCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] FE_VAR_MAX
+                    let vCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] (feTblCap fEnv.VarTbl)
                     let mutable hitIdx = -1
                     let mutable vi = 0
                     while vi < vCnt && hitIdx < 0 do

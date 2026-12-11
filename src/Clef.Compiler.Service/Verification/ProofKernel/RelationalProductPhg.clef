@@ -1558,12 +1558,12 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                                     let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
                                     pkVerifyAlignInvBody invBody hA hB sA sB dA dB callA callB src tok ast ex sym st 0
 
+/// Column count of the FactEnv variable table (`Hash`, `Flags`, `Lo`, `Hi`, `EqBase`, `EqOff`).
 let literal FE_STRIDE = 6
-let literal FE_VAR_MAX = 512
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
-let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: int array) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
-    require (defCnt >= 0 && fEnv.Length >= FE_STRIDE * FE_VAR_MAX)
+let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (vHash: View<int>) (vFlags: View<int>) (vLo: View<int>) (vHi: View<int>) (vCnt: int) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
+    require (defCnt >= 0 && vCnt >= 0)
     let _sFn = sym.Core.Fn
     if ck = (int CallKind.TraceSameResult) && pairArgN >= 0 && (int ast.Kind.[pairArgN]) = (int NodeKind.Call) && ast.F4.[pairArgN].Idx = (int CallKind.TraceAlignLoops) && ast.Aux.[pairArgN] <> 0 then
         // Aligned loops proved stride & bound alignment — NOW verify accumulator equivalence AND divisibility/epilogue!
@@ -1632,7 +1632,11 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                 if bh <> 0 then
                                     let dk = pkHashDivKey bh blockSpan
                                     let cnt = fMeta.[0]
-                                    let limCnt = if cnt <= 0 then 0 elif cnt <= FE_VAR_MAX then cnt else FE_VAR_MAX
+                                    let lim0 = if cnt <= 0 then 0 elif cnt <= vCnt then cnt else vCnt
+                                    let lim1 = if lim0 <= vHash.Length then lim0 else vHash.Length
+                                    let lim2 = if lim1 <= vFlags.Length then lim1 else vFlags.Length
+                                    let lim3 = if lim2 <= vLo.Length then lim2 else vLo.Length
+                                    let limCnt = if lim3 <= vHi.Length then lim3 else vHi.Length
                                     let mutable fi = 0
                                     let mutable foundDiv = false
                                     let mutable knownConst = false
@@ -1640,17 +1644,17 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                     while fi < limCnt do
                                         invariant (0 <= fi && fi <= limCnt)
                                         decreases (limCnt - fi)
-                                        let kh = fEnv.[fi]
-                                        let fl = fEnv.[FE_VAR_MAX + fi]
+                                        let kh = vHash.[fi]
+                                        let fl = vFlags.[fi]
                                         let hLo = fl &&& 3
-                                        let vLo = fEnv.[2 * FE_VAR_MAX + fi]
+                                        let loV = vLo.[fi]
                                         let hHi = (fl >>> 2) &&& 3
-                                        let vHi = fEnv.[3 * FE_VAR_MAX + fi]
-                                        if kh = dk && hLo <> 0 && vLo = 0 && hHi <> 0 && vHi = 0 then
+                                        let hiV = vHi.[fi]
+                                        if kh = dk && hLo <> 0 && loV = 0 && hHi <> 0 && hiV = 0 then
                                             foundDiv <- true
-                                        if kh = bh && hLo <> 0 && hHi <> 0 && vLo = vHi then
+                                        if kh = bh && hLo <> 0 && hHi <> 0 && loV = hiV then
                                             knownConst <- true
-                                            knownVal <- vLo
+                                            knownVal <- loV
                                         fi <- fi + 1
                                     if knownConst then
                                         divVerdict <- if knownVal <= 0 || (knownVal % blockSpan) = 0 then (int ProofOutcome.Proved) else (int ProofOutcome.Refuted)

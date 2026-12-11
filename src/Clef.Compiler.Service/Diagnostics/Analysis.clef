@@ -3349,7 +3349,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                         if pnt >= 0 then
                             let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
                             let idx = feFind fEnv fMeta ph
-                            if idx >= 0 && idx < FE_VAR_MAX then
+                            if idx >= 0 then
                                 let fv = fEnv.Var
                                 if idx < fv.Flags.Length && feHasLo fv idx <> 0 && feHasHi fv idx <> 0 then
                                     let pLo = fv.Lo.[idx]
@@ -3365,6 +3365,8 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                                             phgNodes.Core.Selw.[pnid] <- { phgSelwOfWidth (swP &&& 255) ((swP &&& 256) <> 0) with ExactBits = ebP }
                         pi2 <- pi2 + 1
         fi <- fi + 1
+    relEnvStoreRelease relEnv
+    fEnvStoreRelease fEnv
     if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         if promoteOctets then
             promoteOctetArrays src tok ast ex sym st phgNodes

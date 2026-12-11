@@ -35,69 +35,97 @@ let ccRecordAuditVerdict (sym: SymStore) (st: int array) (ok: bool) (tag: string
         reportOblDiag (String.concat2 "CCS8488 [KernelRejected]: independent proof witness audit failed: " tag) st
         false
 
-/// O(1) open-addressed lookup of vertex hash `h` in `relEnv.RgNode.HashTab` (load factor <= 0.5).
-let rgLookupVertex (relEnv: RelEnvStore) (h: int) : int =
-    require (relEnv.Raw.Length >= REL_ENV_LEN)
-    if h = 0 then -1
+let rgWeightInRange (value: int) (limit: int) : bool =
+    value >= 0 - limit && value <= limit
+
+/// Probes a committed power-of-two table for the matching vertex or the first empty slot.
+let rgHashSlot (relEnv: RelEnvStore) (cap: int) (h: int) : int =
+    ensure fun r -> r = -1 || (0 <= r && r < cap && r < relEnv.RgHt.Length)
+    if cap <= 0 || cap > relEnv.RgHt.Length || cap > feTblCap relEnv.RgHtTbl || (cap &&& (cap - 1)) <> 0 then -1
     else
-        let rgN = relEnv.RgNode
-        let mask = REL_GRAPH_HT_CAP - 1
-        let mutable s = (h ^^^ (h >>> 17) ^^^ (h >>> 33)) &&& mask
-        let mutable found = -1
+        let nodeCap = feTblCap relEnv.RgNodeTbl
+        let mutable slot = (h ^^^ (h >>> 17) ^^^ (h >>> 33)) &&& (cap - 1)
         let mutable probes = 0
-        while probes < REL_GRAPH_HT_CAP && found < 0 do
-            invariant (0 <= probes && probes <= REL_GRAPH_HT_CAP && 0 <= s && s < REL_GRAPH_HT_CAP)
-            decreases (REL_GRAPH_HT_CAP - probes)
-            let e = rgN.HashTab.[s]
-            if e = 0 then
-                probes <- REL_GRAPH_HT_CAP
+        let mutable found = -1
+        while probes < cap && found < 0 && slot >= 0 && slot < cap do
+            invariant (0 <= probes && probes <= cap && (found = -1 || (0 <= found && found < cap)))
+            decreases (cap - probes)
+            let vi = relEnv.RgHt.[slot]
+            if vi = -1 || (vi >= 0 && vi < nodeCap && vi < relEnv.RgNode.NodeHash.Length && relEnv.RgNode.NodeHash.[vi] = h) then
+                found <- slot
             else
-                let vi = e - 1
-                if vi >= 0 && vi < REL_GRAPH_VMAX && rgN.NodeHash.[vi] = h then
-                    found <- vi
-                    probes <- REL_GRAPH_HT_CAP
-                else
-                    s <- (s + 1) &&& mask
-                    probes <- probes + 1
+                slot <- if slot + 1 = cap then 0 else slot + 1
+            probes <- probes + 1
         found
 
-/// Intern vertex hash `h` into `relEnv.RgNode`, returning its dense `0..REL_GRAPH_VMAX-1` index or `-1` on saturation.
+let rgLookupVertex (relEnv: RelEnvStore) (h: int) : int =
+    require (relEnv.Raw.Length >= REL_ENV_LEN)
+    let cap = relEnv.Raw.[relSlot RelRegion.RgHtCap]
+    if h = 0 then -1
+    else
+        let slot = rgHashSlot relEnv cap h
+        if slot < 0 || slot >= relEnv.RgHt.Length then -1 else relEnv.RgHt.[slot]
+
+/// Commit the new hash range before changing any live slot. Vertex indices are stable across rehashes.
+let rgRehash (relEnv: RelEnvStore) (cap: int) (vCnt: int) : bool =
+    require (relEnv.Raw.Length >= REL_ENV_LEN)
+    if cap <= 0 || cap > relEnv.RgHt.Length || (cap &&& (cap - 1)) <> 0 ||
+       vCnt < 0 || vCnt > cap / 2 || vCnt > feTblCap relEnv.RgNodeTbl || vCnt > relEnv.RgNode.NodeHash.Length ||
+       not (feTblEnsure relEnv.RgHtTbl cap) then false
+    else
+        let mutable s = 0
+        while s < cap do
+            invariant (0 <= s && s <= cap)
+            decreases (cap - s)
+            relEnv.RgHt.[s] <- -1
+            s <- s + 1
+        let mutable vi = 0
+        let mutable ok = true
+        while vi < vCnt && ok do
+            invariant (0 <= vi && vi <= vCnt)
+            decreases (vCnt - vi)
+            let slot = rgHashSlot relEnv cap relEnv.RgNode.NodeHash.[vi]
+            if slot >= 0 && slot < cap then relEnv.RgHt.[slot] <- vi
+            else ok <- false
+            vi <- vi + 1
+        relEnv.Raw.[relSlot RelRegion.RgHtCap] <- if ok then cap else 0
+        ok
+
 let rgInternVertex (relEnv: RelEnvStore) (vCntRef: int array) (h: int) : int =
     require (relEnv.Raw.Length >= REL_ENV_LEN && vCntRef.Length >= 1)
-    if h = 0 then -1
+    ensure fun r -> r >= -1
+    let vc = vCntRef.[0]
+    let existing = rgLookupVertex relEnv h
+    if h = 0 || vc < 0 || vc > 1000000000 then -1
+    elif existing >= 0 then
+        if existing < vc then existing else -1
     else
         let rgN = relEnv.RgNode
         let rgW = relEnv.RgWork
-        let mask = REL_GRAPH_HT_CAP - 1
-        let mutable s = (h ^^^ (h >>> 17) ^^^ (h >>> 33)) &&& mask
-        let mutable found = -1
-        let mutable probes = 0
-        while probes < REL_GRAPH_HT_CAP && found < 0 do
-            invariant (0 <= probes && probes <= REL_GRAPH_HT_CAP && 0 <= s && s < REL_GRAPH_HT_CAP)
-            decreases (REL_GRAPH_HT_CAP - probes)
-            let e = rgN.HashTab.[s]
-            if e = 0 then
-                let vc = vCntRef.[0]
-                if vc >= 0 && vc < REL_GRAPH_VMAX then
-                    rgN.NodeHash.[vc] <- h
-                    rgN.HashSlot.[vc] <- s
-                    rgN.OutHead.[vc] <- -1
-                    rgN.Pi.[vc] <- 0
-                    rgN.PiStrict.[vc] <- 0
-                    rgW.RelaxCnt.[vc] <- 0
-                    rgN.HashTab.[s] <- vc + 1
-                    vCntRef.[0] <- vc + 1
-                    found <- vc
-                probes <- REL_GRAPH_HT_CAP
+        let cap = relEnv.Raw.[relSlot RelRegion.RgHtCap]
+        let ready =
+            if cap <= 0 then rgRehash relEnv 1024 vc
+            elif vc < cap / 2 then true
+            elif cap <= relEnv.RgHtTbl.ColVSpaceElems / 2 then rgRehash relEnv (cap * 2) vc
+            else false
+        if ready && vc < rgN.NodeHash.Length && vc < rgN.OutHead.Length && vc < rgN.Pi.Length && vc < rgN.PiStrict.Length &&
+           vc < rgW.RelaxCnt.Length && vc < rgW.InQueue.Length && vc < rgW.Stamp.Length && vc < rgW.Queue.Length &&
+           vc < rgW.Dist.Length && vc < rgW.DistStrict.Length &&
+           feTblEnsure relEnv.RgNodeTbl (vc + 1) && feTblEnsure relEnv.RgWorkTbl (vc + 1) then
+            let slot = rgHashSlot relEnv relEnv.Raw.[relSlot RelRegion.RgHtCap] h
+            if slot < 0 || slot >= relEnv.RgHt.Length then -1
             else
-                let vi = e - 1
-                if vi >= 0 && vi < REL_GRAPH_VMAX && rgN.NodeHash.[vi] = h then
-                    found <- vi
-                    probes <- REL_GRAPH_HT_CAP
-                else
-                    s <- (s + 1) &&& mask
-                    probes <- probes + 1
-        found
+                rgN.NodeHash.[vc] <- h
+                rgN.OutHead.[vc] <- -1
+                rgN.Pi.[vc] <- 0
+                rgN.PiStrict.[vc] <- 0
+                rgW.RelaxCnt.[vc] <- 0
+                rgW.InQueue.[vc] <- 0
+                rgW.Stamp.[vc] <- 0
+                relEnv.RgHt.[slot] <- vc
+                vCntRef.[0] <- vc + 1
+                vc
+        else -1
 
 /// Lazily build dense CSR adjacency (`OutHead`/`EdgeNext`) and Johnson potentials (`Pi`, `PiStrict`) over `relEnv.Edge`.
 /// Rebuilds ONLY when `RelMutSeq`, `RelCnt`, or `RelPotDirty` changed; detects negative & strict-0 cycles in one SPFA pass.
@@ -114,92 +142,89 @@ let feEnsureRelGraph (relEnv: RelEnvStore) (fMeta: int array) : unit =
         let rgW = relEnv.RgWork
         let rgE = relEnv.RgEdge
         let rEdge = relEnv.Edge
-        let prevVCnt = relEnv.Raw.[(relSlot RelRegion.RelGraphVCnt)]
-        let mutable ci = 0
-        while ci < prevVCnt && ci < REL_GRAPH_VMAX do
-            invariant (0 <= ci && ci <= REL_GRAPH_VMAX)
-            decreases (REL_GRAPH_VMAX - ci)
-            let hs = rgN.HashSlot.[ci]
-            if hs >= 0 && hs < REL_GRAPH_HT_CAP then rgN.HashTab.[hs] <- 0
-            ci <- ci + 1
+        relEnv.Raw.[relSlot RelRegion.RgHtCap] <- 0
         let vCntRef : int array = Array.zeroCreate 1
         let mutable graphSat = 0
+        let mutable edgeLimit = 0
         let mutable ei = 0
-        let limR = if rCnt < 0 then 0 elif rCnt > REL_MAX then REL_MAX else rCnt
+        let edgeCap = feTblCap relEnv.EdgeTbl
+        let limR = if rCnt < 0 then 0 elif rCnt > edgeCap then edgeCap else rCnt
         while ei < limR do
-            invariant (0 <= ei && ei <= limR && limR <= REL_MAX)
+            invariant (0 <= ei && ei <= limR && limR <= edgeCap)
             decreases (limR - ei)
             if rEdge.Tag.[ei] <> 0 && rEdge.Lhs.[ei] <> 0 && rEdge.Rhs.[ei] <> 0 then
                 let uV = rgInternVertex relEnv vCntRef rEdge.Lhs.[ei]
                 let vV = rgInternVertex relEnv vCntRef rEdge.Rhs.[ei]
-                if uV >= 0 && uV < REL_GRAPH_VMAX && vV >= 0 && vV < REL_GRAPH_VMAX then
+                if uV >= 0 && vV >= 0 && feTblEnsure relEnv.RgEdgeTbl (ei + 1) then
                     rgE.EdgeDstV.[ei] <- vV
                     rgE.EdgeW.[ei] <- rEdge.Delta.[ei]
                     rgE.EdgeTag.[ei] <- rEdge.Tag.[ei]
                     rgE.EdgeNext.[ei] <- rgN.OutHead.[uV]
                     rgN.OutHead.[uV] <- ei
+                    edgeLimit <- ei + 1
                 else
                     graphSat <- 1
             ei <- ei + 1
         let vCnt = vCntRef.[0]
         let mutable negCycle = 0
         let mutable potOvf = 0
-        if vCnt >= 2 then
+        if vCnt > 0 then
             let stamp = relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] + 1
             relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] <- stamp
-            let qMask = REL_GRAPH_VMAX - 1
             let mutable qHead = 0
             let mutable qTail = 0
             let mutable qLen = 0
             let mutable vi = 0
-            while vi < vCnt && vi < REL_GRAPH_VMAX do
-                invariant (0 <= vi && vi <= REL_GRAPH_VMAX)
-                decreases (REL_GRAPH_VMAX - vi)
+            while vi < vCnt do
+                invariant (0 <= vi && vi <= vCnt)
+                decreases (vCnt - vi)
                 rgW.Queue.[qTail] <- vi
-                qTail <- (qTail + 1) &&& qMask
+                qTail <- if qTail + 1 = vCnt then 0 else qTail + 1
                 qLen <- qLen + 1
                 rgW.InQueue.[vi] <- stamp
                 vi <- vi + 1
             let potLim = PK_SAFE_SUM / 2
-            let maxPops = if vCnt * vCnt + 64 < 16384 then vCnt * vCnt + 64 else 16384
+            let maxPops = vCnt * vCnt + vCnt
             let mutable pops = 0
             while qLen > 0 && negCycle = 0 && pops < maxPops do
                 let u = rgW.Queue.[qHead]
-                qHead <- (qHead + 1) &&& qMask
+                qHead <- if qHead + 1 = vCnt then 0 else qHead + 1
                 qLen <- qLen - 1
                 pops <- pops + 1
-                if u >= 0 && u < REL_GRAPH_VMAX then
+                if u >= 0 && u < vCnt then
                     rgW.InQueue.[u] <- 0
                     let piU = rgN.Pi.[u]
                     let piSU = rgN.PiStrict.[u]
+                    let depthU = rgW.RelaxCnt.[u]
                     let mutable e = rgN.OutHead.[u]
-                    while e >= 0 && e < REL_GRAPH_EMAX && negCycle = 0 do
+                    while e >= 0 && e < edgeLimit && negCycle = 0 do
                         let v = rgE.EdgeDstV.[e]
                         let w = rgE.EdgeW.[e]
                         let tg = rgE.EdgeTag.[e]
-                        if v >= 0 && v < REL_GRAPH_VMAX then
-                            if pkAbs piU > potLim || pkAbs w > potLim then
+                        if v >= 0 && v < vCnt then
+                            if not (rgWeightInRange piU potLim) || not (rgWeightInRange w potLim) then
                                 potOvf <- 1
                             else
                                 let cand = piU + w
                                 let isStr = if tg = 3 || tg = 4 then 1 else 0
                                 let candStr = piSU + isStr
-                                if pkAbs cand > potLim then
+                                if not (rgWeightInRange cand potLim) then
                                     potOvf <- 1
                                 elif cand < rgN.Pi.[v] || (cand = rgN.Pi.[v] && candStr > rgN.PiStrict.[v]) then
                                     rgN.Pi.[v] <- cand
                                     rgN.PiStrict.[v] <- candStr
-                                    let rc = rgW.RelaxCnt.[v] + 1
+                                    let rc = depthU + 1
                                     rgW.RelaxCnt.[v] <- rc
                                     if rc >= vCnt then
                                         negCycle <- 1
-                                    elif rgW.InQueue.[v] <> stamp && qLen < REL_GRAPH_VMAX then
+                                    elif rgW.InQueue.[v] <> stamp && qLen < vCnt then
                                         rgW.Queue.[qTail] <- v
-                                        qTail <- (qTail + 1) &&& qMask
+                                        qTail <- if qTail + 1 = vCnt then 0 else qTail + 1
                                         qLen <- qLen + 1
                                         rgW.InQueue.[v] <- stamp
                         e <- rgE.EdgeNext.[e]
             if qLen > 0 && negCycle = 0 then potOvf <- 1
+        relEnv.Raw.[relSlot RelRegion.RgECnt] <- edgeLimit
         relEnv.Raw.[(relSlot RelRegion.RelGraphEpoch)] <- curMut
         relEnv.Raw.[(relSlot RelRegion.RelGraphRCnt)] <- rCnt
         relEnv.Raw.[(relSlot RelRegion.RelGraphVCnt)] <- vCnt
@@ -218,15 +243,15 @@ let feExtractAndAuditNegCycle (relEnv: RelEnvStore) (fMeta: int array) (sym: Sym
         feEnsureRelGraph relEnv fMeta
         let rgN = relEnv.RgNode
         let rgE = relEnv.RgEdge
-        let vCntRaw = relEnv.Raw.[(relSlot RelRegion.RelGraphVCnt)]
-        let vCnt = if vCntRaw < 0 then 0 elif vCntRaw > REL_GRAPH_VMAX then REL_GRAPH_VMAX else vCntRaw
-        if vCnt < 2 then
+        let vCnt = relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
+        let edgeLimit = relEnv.Raw.[relSlot RelRegion.RgECnt]
+        if vCnt < 1 then
             ccRecordAuditVerdict sym st false "octagon-vcnt"
         else
-            let dist : int array = Array.zeroCreate REL_GRAPH_VMAX
-            let distStr : int array = Array.zeroCreate REL_GRAPH_VMAX
-            let predV : int array = Array.zeroCreate REL_GRAPH_VMAX
-            let predE : int array = Array.zeroCreate REL_GRAPH_VMAX
+            let dist : int array = Array.zeroCreate vCnt
+            let distStr : int array = Array.zeroCreate vCnt
+            let predV : int array = Array.zeroCreate vCnt
+            let predE : int array = Array.zeroCreate vCnt
             let mutable vi = 0
             while vi < vCnt do
                 invariant (0 <= vi && vi <= vCnt)
@@ -249,17 +274,18 @@ let feExtractAndAuditNegCycle (relEnv: RelEnvStore) (fMeta: int array) (sym: Sym
                     let dSU = distStr.[u]
                     let mutable e = rgN.OutHead.[u]
                     let mutable guard = 0
-                    while e >= 0 && e < REL_GRAPH_EMAX && guard < REL_GRAPH_EMAX do
-                        invariant (0 <= guard && guard <= REL_GRAPH_EMAX)
-                        decreases (REL_GRAPH_EMAX - guard)
+                    let eLim = if edgeLimit > 0 then edgeLimit else 0
+                    while e >= 0 && e < eLim && guard < eLim do
+                        invariant (0 <= guard && guard <= eLim)
+                        decreases (eLim - guard)
                         let v = rgE.EdgeDstV.[e]
                         let w = rgE.EdgeW.[e]
                         let tg = rgE.EdgeTag.[e]
-                        if v >= 0 && v < vCnt && pkAbs dU <= potLim && pkAbs w <= potLim then
+                        if v >= 0 && v < vCnt && rgWeightInRange dU potLim && rgWeightInRange w potLim then
                             let cand = dU + w
                             let isStr = if tg = 3 || tg = 4 then 1 else 0
                             let candStr = dSU + isStr
-                            if pkAbs cand <= potLim && (cand < dist.[v] || (cand = dist.[v] && candStr > distStr.[v])) then
+                            if rgWeightInRange cand potLim && (cand < dist.[v] || (cand = dist.[v] && candStr > distStr.[v])) then
                                 dist.[v] <- cand
                                 distStr.[v] <- candStr
                                 predV.[v] <- u
@@ -283,26 +309,26 @@ let feExtractAndAuditNegCycle (relEnv: RelEnvStore) (fMeta: int array) (sym: Sym
                 if x < 0 || x >= vCnt then
                     ccRecordAuditVerdict sym st false "octagon-pred"
                 else
-                    let revEdges : int array = Array.zeroCreate PK_AUDIT_MAX_EDGES
-                    let cycEdges : int array = Array.zeroCreate PK_AUDIT_MAX_EDGES
+                    let revEdges : int array = Array.zeroCreate vCnt
+                    let cycEdges : int array = Array.zeroCreate vCnt
                     let mutable cycLen = 0
                     let mutable cur = x
                     let mutable closed = false
                     let mutable step = 0
-                    while step < PK_AUDIT_MAX_EDGES && not closed && cur >= 0 && cur < vCnt do
-                        invariant (0 <= step && step <= PK_AUDIT_MAX_EDGES && 0 <= cycLen && cycLen <= step)
-                        decreases (PK_AUDIT_MAX_EDGES - step)
+                    while step < vCnt && not closed && cur >= 0 && cur < vCnt do
+                        invariant (0 <= step && step <= vCnt && 0 <= cycLen && cycLen <= step)
+                        decreases (vCnt - step)
                         let pe = predE.[cur]
                         let pv = predV.[cur]
                         if pe < 0 || pv < 0 || pv >= vCnt then
-                            step <- PK_AUDIT_MAX_EDGES
+                            step <- vCnt
                         else
                             revEdges.[cycLen] <- pe
                             cycLen <- cycLen + 1
                             cur <- pv
                             if cur = x then closed <- true
-                        step <- step + 1
-                    if not closed || cycLen < 1 || cycLen > PK_AUDIT_MAX_EDGES then
+                            step <- step + 1
+                    if not closed || cycLen < 1 || cycLen > vCnt then
                         ccRecordAuditVerdict sym st false "octagon-unclosed"
                     else
                         let mutable k = 0
@@ -311,9 +337,9 @@ let feExtractAndAuditNegCycle (relEnv: RelEnvStore) (fMeta: int array) (sym: Sym
                             decreases (cycLen - k)
                             cycEdges.[k] <- revEdges.[cycLen - 1 - k]
                             k <- k + 1
-                        ccRecordAuditVerdict sym st (pkAuditNegCycleWitness relEnv cycEdges cycLen) "octagon-check"
+                        ccRecordAuditVerdict sym st (pkAuditNegCycleWitness relEnv fMeta.[fmSlot FMetaSlot.RelCnt] cycEdges cycLen) "octagon-check"
 
-/// Dense CSR + lazy potential difference-graph closure (`lhsH - rhsH <= needDelta`) over up to `REL_GRAPH_VMAX = 512` vertices.
+/// Dense CSR + lazy potential difference-graph closure (`lhsH - rhsH <= needDelta`) over the live vertices.
 /// Zero heap allocations per query; Johnson potential pruning (`Pi[dst] - Pi[src] > needDelta`) rejects unreachable/tight misses in O(1).
 let feCheckRelLe (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: int) (needDelta: int) : bool =
     require (relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -324,32 +350,32 @@ let feCheckRelLe (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: int
         if rCnt <= 0 then false
         else
             feEnsureRelGraph relEnv fMeta
+            let vCnt = relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
+            let edgeLimit = relEnv.Raw.[relSlot RelRegion.RgECnt]
             let srcV = rgLookupVertex relEnv lhsH
             let dstV = rgLookupVertex relEnv rhsH
-            if srcV < 0 || srcV >= REL_GRAPH_VMAX || dstV < 0 || dstV >= REL_GRAPH_VMAX then false
+            if srcV < 0 || srcV >= vCnt || dstV < 0 || dstV >= vCnt then false
             else
                 let rgN = relEnv.RgNode
                 let rgW = relEnv.RgWork
                 let rgE = relEnv.RgEdge
-                let rEdge = relEnv.Edge
+
                 if relEnv.Raw.[(relSlot RelRegion.RelContradiction)] = 0 &&
                    relEnv.Raw.[(relSlot RelRegion.RelPotOverflow)] = 0 &&
-                   pkAbs needDelta <= PK_SAFE_SUM &&
+                   rgWeightInRange needDelta PK_SAFE_SUM &&
                    rgN.Pi.[dstV] - rgN.Pi.[srcV] > needDelta then
                     false
                 else
                     // O(out-degree) direct 1-hop fast path
                     let mutable ok = false
                     let mutable e1 = rgN.OutHead.[srcV]
-                    while e1 >= 0 && e1 < REL_GRAPH_EMAX && not ok do
+                    while e1 >= 0 && e1 < edgeLimit && not ok do
                         if rgE.EdgeDstV.[e1] = dstV && rgE.EdgeW.[e1] <= needDelta then ok <- true
                         e1 <- rgE.EdgeNext.[e1]
                     if ok || rgN.OutHead.[srcV] < 0 then ok
                     else
-                        let vCnt = relEnv.Raw.[(relSlot RelRegion.RelGraphVCnt)]
                         let qStamp = relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] + 1
                         relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] <- qStamp
-                        let qMask = REL_GRAPH_VMAX - 1
                         rgW.Dist.[srcV] <- 0
                         rgW.Stamp.[srcV] <- qStamp
                         rgW.RelaxCnt.[srcV] <- 0
@@ -358,33 +384,33 @@ let feCheckRelLe (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH: int
                         let mutable qHead = 0
                         let mutable qTail = 1
                         let mutable qLen = 1
-                        let maxPops = if vCnt * 8 + 64 < 8192 then vCnt * 8 + 64 else 8192
+                        let maxPops = vCnt * vCnt + vCnt
                         let mutable pops = 0
                         while qLen > 0 && not ok && pops < maxPops do
                             let u = rgW.Queue.[qHead]
-                            qHead <- (qHead + 1) &&& qMask
+                            qHead <- if qHead + 1 = vCnt then 0 else qHead + 1
                             qLen <- qLen - 1
                             pops <- pops + 1
-                            if u >= 0 && u < REL_GRAPH_VMAX then
+                            if u >= 0 && u < vCnt then
                                 rgW.InQueue.[u] <- 0
                                 let du = rgW.Dist.[u]
                                 let mutable e = rgN.OutHead.[u]
-                                while e >= 0 && e < REL_GRAPH_EMAX && not ok do
+                                while e >= 0 && e < edgeLimit && not ok do
                                     let v = rgE.EdgeDstV.[e]
                                     let w = rgE.EdgeW.[e]
-                                    if v >= 0 && v < REL_GRAPH_VMAX && pkAbs du <= PK_SAFE_SUM && pkAbs w <= PK_SAFE_SUM then
+                                    if v >= 0 && v < vCnt && rgWeightInRange du PK_SAFE_SUM && rgWeightInRange w PK_SAFE_SUM then
                                         let nd = du + w
-                                        if pkAbs nd <= PK_SAFE_SUM then
+                                        if rgWeightInRange nd PK_SAFE_SUM then
                                             if v = dstV && nd <= needDelta then
                                                 ok <- true
                                             elif rgW.Stamp.[v] <> qStamp || nd < rgW.Dist.[v] then
-                                                let rc = if rgW.Stamp.[v] <> qStamp then 1 else rgW.RelaxCnt.[v] + 1
+                                                let rc = rgW.RelaxCnt.[u] + 1
                                                 rgW.Dist.[v] <- nd
                                                 rgW.Stamp.[v] <- qStamp
                                                 rgW.RelaxCnt.[v] <- rc
-                                                if rc <= vCnt && rgW.InQueue.[v] <> qStamp && qLen < REL_GRAPH_VMAX then
+                                                if rc <= vCnt && rgW.InQueue.[v] <> qStamp && qLen < vCnt then
                                                     rgW.Queue.[qTail] <- v
-                                                    qTail <- (qTail + 1) &&& qMask
+                                                    qTail <- if qTail + 1 = vCnt then 0 else qTail + 1
                                                     qLen <- qLen + 1
                                                     rgW.InQueue.[v] <- qStamp
                                     e <- rgE.EdgeNext.[e]
@@ -401,23 +427,25 @@ let feCheckFloatRelLt (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH
         if rCnt <= 0 then false
         else
             feEnsureRelGraph relEnv fMeta
+            let vCnt = relEnv.Raw.[relSlot RelRegion.RelGraphVCnt]
+            let edgeLimit = relEnv.Raw.[relSlot RelRegion.RgECnt]
             let srcV = rgLookupVertex relEnv lhsH
             let dstV = rgLookupVertex relEnv rhsH
-            if srcV < 0 || srcV >= REL_GRAPH_VMAX || dstV < 0 || dstV >= REL_GRAPH_VMAX then false
+            if srcV < 0 || srcV >= vCnt || dstV < 0 || dstV >= vCnt then false
             else
                 let rgN = relEnv.RgNode
                 let rgW = relEnv.RgWork
                 let rgE = relEnv.RgEdge
-                let rEdge = relEnv.Edge
+
                 if relEnv.Raw.[(relSlot RelRegion.RelContradiction)] = 0 &&
                    relEnv.Raw.[(relSlot RelRegion.RelPotOverflow)] = 0 &&
-                   pkAbs needDelta <= LRA_SAFE_VAL &&
+                   rgWeightInRange needDelta LRA_SAFE_VAL &&
                    rgN.Pi.[dstV] - rgN.Pi.[srcV] > needDelta then
                     false
                 else
                     let mutable ok = false
                     let mutable e1 = rgN.OutHead.[srcV]
-                    while e1 >= 0 && e1 < REL_GRAPH_EMAX && not ok do
+                    while e1 >= 0 && e1 < edgeLimit && not ok do
                         if rgE.EdgeDstV.[e1] = dstV then
                             let w = rgE.EdgeW.[e1]
                             let tg = rgE.EdgeTag.[e1]
@@ -425,10 +453,8 @@ let feCheckFloatRelLt (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH
                         e1 <- rgE.EdgeNext.[e1]
                     if ok || rgN.OutHead.[srcV] < 0 then ok
                     else
-                        let vCnt = relEnv.Raw.[(relSlot RelRegion.RelGraphVCnt)]
                         let qStamp = relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] + 1
                         relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] <- qStamp
-                        let qMask = REL_GRAPH_VMAX - 1
                         rgW.Dist.[srcV] <- 0
                         rgW.DistStrict.[srcV] <- 0
                         rgW.Stamp.[srcV] <- qStamp
@@ -438,37 +464,37 @@ let feCheckFloatRelLt (relEnv: RelEnvStore) (fMeta: int array) (lhsH: int) (rhsH
                         let mutable qHead = 0
                         let mutable qTail = 1
                         let mutable qLen = 1
-                        let maxPops = if vCnt * 8 + 64 < 8192 then vCnt * 8 + 64 else 8192
+                        let maxPops = vCnt * vCnt + vCnt
                         let mutable pops = 0
                         while qLen > 0 && not ok && pops < maxPops do
                             let u = rgW.Queue.[qHead]
-                            qHead <- (qHead + 1) &&& qMask
+                            qHead <- if qHead + 1 = vCnt then 0 else qHead + 1
                             qLen <- qLen - 1
                             pops <- pops + 1
-                            if u >= 0 && u < REL_GRAPH_VMAX then
+                            if u >= 0 && u < vCnt then
                                 rgW.InQueue.[u] <- 0
                                 let du = rgW.Dist.[u]
                                 let su = rgW.DistStrict.[u]
                                 let mutable e = rgN.OutHead.[u]
-                                while e >= 0 && e < REL_GRAPH_EMAX && not ok do
+                                while e >= 0 && e < edgeLimit && not ok do
                                     let v = rgE.EdgeDstV.[e]
                                     let w = rgE.EdgeW.[e]
                                     let tg = rgE.EdgeTag.[e]
-                                    if v >= 0 && v < REL_GRAPH_VMAX && pkAbs du <= LRA_SAFE_VAL && pkAbs w <= LRA_SAFE_VAL then
+                                    if v >= 0 && v < vCnt && rgWeightInRange du LRA_SAFE_VAL && rgWeightInRange w LRA_SAFE_VAL then
                                         let nd = du + w
                                         let ns = if su <> 0 || tg = 3 || tg = 4 then 1 else 0
-                                        if pkAbs nd <= LRA_SAFE_VAL then
+                                        if rgWeightInRange nd LRA_SAFE_VAL then
                                             if v = dstV && (nd < needDelta || (nd = needDelta && ns <> 0)) then
                                                 ok <- true
                                             elif rgW.Stamp.[v] <> qStamp || nd < rgW.Dist.[v] || (nd = rgW.Dist.[v] && ns > rgW.DistStrict.[v]) then
-                                                let rc = if rgW.Stamp.[v] <> qStamp then 1 else rgW.RelaxCnt.[v] + 1
+                                                let rc = rgW.RelaxCnt.[u] + 1
                                                 rgW.Dist.[v] <- nd
                                                 rgW.DistStrict.[v] <- ns
                                                 rgW.Stamp.[v] <- qStamp
                                                 rgW.RelaxCnt.[v] <- rc
-                                                if rc <= vCnt && rgW.InQueue.[v] <> qStamp && qLen < REL_GRAPH_VMAX then
+                                                if rc <= vCnt && rgW.InQueue.[v] <> qStamp && qLen < vCnt then
                                                     rgW.Queue.[qTail] <- v
-                                                    qTail <- (qTail + 1) &&& qMask
+                                                    qTail <- if qTail + 1 = vCnt then 0 else qTail + 1
                                                     qLen <- qLen + 1
                                                     rgW.InQueue.[v] <- qStamp
                                     e <- rgE.EdgeNext.[e]
@@ -488,7 +514,7 @@ let fePropagateZeroSccToEg (relEnv: RelEnvStore) (fMeta: int array) : unit =
             let egId : int array = Array.zeroCreate 32
             let mutable ec = 0
             let mutable vi = 0
-            while vi < vCnt && vi < REL_GRAPH_VMAX && ec < 32 do
+            while vi < vCnt && ec < 32 do
                 let id = egLookupVar relEnv rgN.NodeHash.[vi]
                 if id >= 0 then
                     egV.[ec] <- vi
@@ -530,7 +556,7 @@ let feOctLitHash (h: int) (sign: int) : int =
 let feOctPushEdge (relEnv: RelEnvStore) (eCntRef: int array) (uV: int) (vV: int) (w: int) : unit =
     require (relEnv.Raw.Length >= REL_ENV_LEN && eCntRef.Length >= 1)
     let ec = eCntRef.[0]
-    if uV >= 0 && uV < REL_GRAPH_VMAX && vV >= 0 && vV < REL_GRAPH_VMAX && ec >= 0 && ec < REL_GRAPH_EMAX then
+    if uV >= 0 && vV >= 0 && ec >= 0 && feTblEnsure relEnv.RgEdgeTbl (ec + 1) then
         let rgN = relEnv.RgNode
         let rgE = relEnv.RgEdge
         rgE.EdgeDstV.[ec] <- vV
@@ -546,16 +572,16 @@ let feOctPushEdge (relEnv: RelEnvStore) (eCntRef: int array) (uV: int) (vV: int)
 let feCheckOctLe (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (srcH: int) (srcSign: int) (dstH: int) (dstSign: int) (needDelta: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let lCnt = fMeta.[fmSlot FMetaSlot.LinCnt]
-    if srcH = 0 || dstH = 0 || lCnt <= 0 || pkAbs needDelta > PK_SAFE_SUM then false
+    if srcH = 0 || dstH = 0 || lCnt <= 0 || not (rgWeightInRange needDelta PK_SAFE_SUM) then false
     else
         let mutable hasOctLin = false
         let mutable li0 = 0
         while li0 < lCnt && not hasOctLin do
-            let lo = (relSlot RelRegion.Lin) + li0 * LIN_STRIDE
-            if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && relEnv.Raw.[lo] = 2 then
-                let c0 = relEnv.Raw.[lo + 12]
-                let c1 = relEnv.Raw.[lo + 13]
-                if (c0 = 1 || c0 = -1) && (c1 = 1 || c1 = -1) && pkAbs relEnv.Raw.[lo + linSlot LinSlot.Rhs] <= PK_SAFE_SUM / 2 then
+            let lo = li0 * LIN_STRIDE
+            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && relEnv.Lin.[lo] = 2 then
+                let c0 = relEnv.Lin.[lo + 12]
+                let c1 = relEnv.Lin.[lo + 13]
+                if (c0 = 1 || c0 = -1) && (c1 = 1 || c1 = -1) && rgWeightInRange relEnv.Lin.[lo + linSlot LinSlot.Rhs] (PK_SAFE_SUM / 2) then
                     hasOctLin <- true
             li0 <- li0 + 1
         if not hasOctLin then false
@@ -565,28 +591,21 @@ let feCheckOctLe (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (src
             let rgE = relEnv.RgEdge
             let rEdge = relEnv.Edge
             let fv = fEnv.Var
-            let prevVCnt = relEnv.Raw.[(relSlot RelRegion.RelGraphVCnt)]
-            let mutable ci = 0
-            while ci < prevVCnt && ci < REL_GRAPH_VMAX do
-                invariant (0 <= ci && ci <= REL_GRAPH_VMAX)
-                decreases (REL_GRAPH_VMAX - ci)
-                let hs = rgN.HashSlot.[ci]
-                if hs >= 0 && hs < REL_GRAPH_HT_CAP then rgN.HashTab.[hs] <- 0
-                ci <- ci + 1
+            relEnv.Raw.[relSlot RelRegion.RgHtCap] <- 0
             relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
             let vCntRef : int array = Array.zeroCreate 1
             let eCntRef : int array = Array.zeroCreate 1
             // 1. Add all active 2-variable unit-coefficient `Lin` rows as coherent dual $2n$ edges
             let mutable li = 0
             while li < lCnt do
-                let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-                if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && relEnv.Raw.[lo] = 2 then
-                    let c0 = relEnv.Raw.[lo + 12]
-                    let c1 = relEnv.Raw.[lo + 13]
-                    let rhs = relEnv.Raw.[lo + linSlot LinSlot.Rhs]
-                    let h0 = relEnv.Raw.[lo + 4]
-                    let h1 = relEnv.Raw.[lo + 5]
-                    if h0 <> 0 && h1 <> 0 && (c0 = 1 || c0 = -1) && (c1 = 1 || c1 = -1) && pkAbs rhs <= PK_SAFE_SUM / 2 then
+                let lo = li * LIN_STRIDE
+                if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && relEnv.Lin.[lo] = 2 then
+                    let c0 = relEnv.Lin.[lo + 12]
+                    let c1 = relEnv.Lin.[lo + 13]
+                    let rhs = relEnv.Lin.[lo + linSlot LinSlot.Rhs]
+                    let h0 = relEnv.Lin.[lo + 4]
+                    let h1 = relEnv.Lin.[lo + 5]
+                    if h0 <> 0 && h1 <> 0 && (c0 = 1 || c0 = -1) && (c1 = 1 || c1 = -1) && rgWeightInRange rhs (PK_SAFE_SUM / 2) then
                         // `c0*h0 + c1*h1 <= rhs` <=> `(c0*h0) - ((-c1)*h1) <= rhs` AND `(c1*h1) - ((-c0)*h0) <= rhs`
                         let u1 = rgInternVertex relEnv vCntRef (feOctLitHash h0 c0)
                         let v1 = rgInternVertex relEnv vCntRef (feOctLitHash h1 (0 - c1))
@@ -597,10 +616,11 @@ let feCheckOctLe (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (src
                 li <- li + 1
             // 2. Add all active difference edges `u - v <= d` as coherent dual pairs `(u+, v+, d)` and `(v-, u-, d)`
             let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
-            let limR = if rCnt < 0 then 0 elif rCnt > REL_MAX then REL_MAX else rCnt
+            let edgeCap = feTblCap relEnv.EdgeTbl
+            let limR = if rCnt < 0 then 0 elif rCnt > edgeCap then edgeCap else rCnt
             let mutable ri = 0
             while ri < limR do
-                if rEdge.Tag.[ri] <> 0 && rEdge.Lhs.[ri] <> 0 && rEdge.Rhs.[ri] <> 0 && pkAbs rEdge.Delta.[ri] <= PK_SAFE_SUM / 2 then
+                if rEdge.Tag.[ri] <> 0 && rEdge.Lhs.[ri] <> 0 && rEdge.Rhs.[ri] <> 0 && rgWeightInRange rEdge.Delta.[ri] (PK_SAFE_SUM / 2) then
                     let uH = rEdge.Lhs.[ri]
                     let vH = rEdge.Rhs.[ri]
                     let d = rEdge.Delta.[ri]
@@ -613,14 +633,15 @@ let feCheckOctLe (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (src
                 ri <- ri + 1
             // 3. Add unary bounds `u <= hi` (`u+ -> u-, 2*hi`) and `u >= lo` (`u- -> u+, -2*lo`) for vars present in the $2n$ graph
             let fCnt = fMeta.[fmSlot FMetaSlot.VarCnt]
-            let limF = if fCnt < 0 then 0 elif fCnt > FE_VAR_MAX then FE_VAR_MAX else fCnt
+            let vCapF = feTblCap fEnv.VarTbl
+            let limF = if fCnt < 0 then 0 elif fCnt > vCapF then vCapF else fCnt
             let unaryLim = PK_SAFE_SUM / 4
             let mutable fi = 0
             while fi < limF do
                 let vh = fv.Hash.[fi]
                 if vh <> 0 then
-                    let hasHi = (feHasHi fv fi) <> 0 && pkAbs fv.Hi.[fi] <= unaryLim
-                    let hasLo = (feHasLo fv fi) <> 0 && pkAbs fv.Lo.[fi] <= unaryLim
+                    let hasHi = (feHasHi fv fi) <> 0 && rgWeightInRange fv.Hi.[fi] unaryLim
+                    let hasLo = (feHasLo fv fi) <> 0 && rgWeightInRange fv.Lo.[fi] unaryLim
                     if hasHi || hasLo then
                         let pPos = rgLookupVertex relEnv (feOctLitHash vh 1)
                         let pNeg = rgLookupVertex relEnv (feOctLitHash vh (-1))
@@ -632,14 +653,14 @@ let feCheckOctLe (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (src
                 fi <- fi + 1
             let vCnt = vCntRef.[0]
             relEnv.Raw.[(relSlot RelRegion.RelGraphVCnt)] <- vCnt
+            relEnv.Raw.[relSlot RelRegion.RgECnt] <- eCntRef.[0]
             let srcV = rgLookupVertex relEnv (feOctLitHash srcH srcSign)
             let dstV = rgLookupVertex relEnv (feOctLitHash dstH dstSign)
-            if srcV < 0 || srcV >= REL_GRAPH_VMAX || dstV < 0 || dstV >= REL_GRAPH_VMAX then false
+            if srcV < 0 || srcV >= vCnt || dstV < 0 || dstV >= vCnt then false
             elif srcV = dstV then 0 <= needDelta
             else
                 let qStamp = relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] + 1
                 relEnv.Raw.[(relSlot RelRegion.RelQueryStamp)] <- qStamp
-                let qMask = REL_GRAPH_VMAX - 1
                 rgW.Dist.[srcV] <- 0
                 rgW.Stamp.[srcV] <- qStamp
                 rgW.RelaxCnt.[srcV] <- 0
@@ -648,34 +669,34 @@ let feCheckOctLe (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (src
                 let mutable qHead = 0
                 let mutable qTail = 1
                 let mutable qLen = 1
-                let maxPops = if vCnt * 8 + 64 < 8192 then vCnt * 8 + 64 else 8192
+                let maxPops = vCnt * vCnt + vCnt
                 let mutable pops = 0
                 let mutable ok = false
                 while qLen > 0 && not ok && pops < maxPops do
                     let u = rgW.Queue.[qHead]
-                    qHead <- (qHead + 1) &&& qMask
+                    qHead <- if qHead + 1 = vCnt then 0 else qHead + 1
                     qLen <- qLen - 1
                     pops <- pops + 1
-                    if u >= 0 && u < REL_GRAPH_VMAX then
+                    if u >= 0 && u < vCnt then
                         rgW.InQueue.[u] <- 0
                         let du = rgW.Dist.[u]
                         let mutable e = rgN.OutHead.[u]
-                        while e >= 0 && e < REL_GRAPH_EMAX && not ok do
+                        while e >= 0 && e < eCntRef.[0] && not ok do
                             let v = rgE.EdgeDstV.[e]
                             let w = rgE.EdgeW.[e]
-                            if v >= 0 && v < REL_GRAPH_VMAX && pkAbs du <= PK_SAFE_SUM && pkAbs w <= PK_SAFE_SUM then
+                            if v >= 0 && v < vCnt && rgWeightInRange du PK_SAFE_SUM && rgWeightInRange w PK_SAFE_SUM then
                                 let nd = du + w
-                                if pkAbs nd <= PK_SAFE_SUM then
+                                if rgWeightInRange nd PK_SAFE_SUM then
                                     if v = dstV && nd <= needDelta then
                                         ok <- true
                                     elif rgW.Stamp.[v] <> qStamp || nd < rgW.Dist.[v] then
-                                        let rc = if rgW.Stamp.[v] <> qStamp then 1 else rgW.RelaxCnt.[v] + 1
+                                        let rc = rgW.RelaxCnt.[u] + 1
                                         rgW.Dist.[v] <- nd
                                         rgW.Stamp.[v] <- qStamp
                                         rgW.RelaxCnt.[v] <- rc
-                                        if rc <= vCnt && rgW.InQueue.[v] <> qStamp && qLen < REL_GRAPH_VMAX then
+                                        if rc <= vCnt && rgW.InQueue.[v] <> qStamp && qLen < vCnt then
                                             rgW.Queue.[qTail] <- v
-                                            qTail <- (qTail + 1) &&& qMask
+                                            qTail <- if qTail + 1 = vCnt then 0 else qTail + 1
                                             qLen <- qLen + 1
                                             rgW.InQueue.[v] <- qStamp
                             e <- rgE.EdgeNext.[e]
@@ -747,19 +768,19 @@ let ccPopulateCutSat (cs: CutSatStore) (seeds: int array) (seedCnt: int) (fEnv: 
         let mutable li = 0
         while li < lCnt do
             invariant (0 <= vCnt)
-            let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-            if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && (vCnt = 0 || (relEnv.Raw.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0) then
-                let lvc = relEnv.Raw.[lo]
+            let lo = li * LIN_STRIDE
+            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && (vCnt = 0 || (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0) then
+                let lvc = relEnv.Lin.[lo]
                 let mutable touches = vCnt = 0
                 let mutable k = 0
                 while k < lvc && not touches do
-                    if Simd.findEq4 vars 0 vCnt relEnv.Raw.[lo + 4 + k] >= 0 then touches <- true
+                    if Simd.findEq4 vars 0 vCnt relEnv.Lin.[lo + 4 + k] >= 0 then touches <- true
                     k <- k + 1
                 if touches then
                     k <- 0
                     while k < lvc do
                         invariant (0 <= vCnt)
-                        let vh = relEnv.Raw.[lo + 4 + k]
+                        let vh = relEnv.Lin.[lo + 4 + k]
                         if vh <> 0 && Simd.findEq4 vars 0 vCnt vh < 0 && vCnt <= 1000000000 then
                             vars <- ccCutSatGrowVars vars vCnt
                             vars.[vCnt] <- vh
@@ -853,21 +874,21 @@ let ccPopulateCutSat (cs: CutSatStore) (seeds: int array) (seedCnt: int) (fEnv: 
         // 3. Multi-variable linear inequalities from `linEnv`
         let mutable li = 0
         while li < lCnt do
-            let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-            if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && pkAbs relEnv.Raw.[lo + linSlot LinSlot.Rhs] <= PK_SAFE_SUM then
-                let lvc = relEnv.Raw.[lo]
+            let lo = li * LIN_STRIDE
+            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && pkAbs relEnv.Lin.[lo + linSlot LinSlot.Rhs] <= PK_SAFE_SUM then
+                let lvc = relEnv.Lin.[lo]
                 if lvc >= 1 && lvc <= 8 then
                     let mutable allMapped = true
                     let mutable k = 0
                     while k < lvc && allMapped do
-                        let mIdx = Simd.findEq4 vars 0 vCnt relEnv.Raw.[lo + 4 + k]
+                        let mIdx = Simd.findEq4 vars 0 vCnt relEnv.Lin.[lo + 4 + k]
                         if mIdx < 0 then allMapped <- false
                         else
                             vBuf.[k] <- mIdx
-                            cBuf.[k] <- relEnv.Raw.[lo + 12 + k]
+                            cBuf.[k] <- relEnv.Lin.[lo + 12 + k]
                         k <- k + 1
                     if allMapped then
-                        let _ = pkCutSatAddLe cs vBuf cBuf lvc relEnv.Raw.[lo + linSlot LinSlot.Rhs] 1
+                        let _ = pkCutSatAddLe cs vBuf cBuf lvc relEnv.Lin.[lo + linSlot LinSlot.Rhs] 1
                         ()
             li <- li + 1
         // 4. Disequalities from `relEnv.Neq` (`lhsH <> off` or `lhsH - rhsH <> off`)
@@ -991,7 +1012,7 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
         tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
         tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
         tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
-        if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && dc <= FE_DEF_MAX && fEnv.DefH.Length >= FE_DEF_MAX && fEnv.DefN.Length >= FE_DEF_MAX then
+        if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && dc <= fEnv.DefH.Length && dc <= fEnv.DefN.Length then
             let mutable di = 0
             while di < dc do
                 fEnv.DefH.[di] <- fDef.KeyH.[di]
@@ -1088,20 +1109,20 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
             let lCnt = fMeta.[fmSlot FMetaSlot.LinCnt]
             let mutable li = 0
             while li < lCnt && vCnt < 8 do
-                let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-                if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Raw.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0 then
-                    let lvc = relEnv.Raw.[lo]
+                let lo = li * LIN_STRIDE
+                if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0 then
+                    let lvc = relEnv.Lin.[lo]
                     let mutable touches = false
                     let mutable k = 0
                     while k < lvc && not touches do
-                        let vh = relEnv.Raw.[lo + 4 + k]
+                        let vh = relEnv.Lin.[lo + 4 + k]
                         if Simd.findEq4 vars 0 vCnt vh >= 0 then touches <- true
                         k <- k + 1
                     if touches then
                         touchedLin <- true
                         k <- 0
                         while k < lvc && vCnt < 8 do
-                            let vh = relEnv.Raw.[lo + 4 + k]
+                            let vh = relEnv.Lin.[lo + 4 + k]
                             if Simd.findEq4 vars 0 vCnt vh < 0 then
                                 vars.[vCnt] <- vh
                                 vMask <- vMask ||| feVarBit vh
@@ -1264,13 +1285,13 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
             let mutable linSkipped = false
             let mutable li = 0
             while li < lCnt && bCnt < 44 do
-                let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
-                if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Raw.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0 && relEnv.Raw.[lo + linSlot LinSlot.Rhs] >= -PK_SAFE_SUM && relEnv.Raw.[lo + linSlot LinSlot.Rhs] <= PK_SAFE_SUM then
-                    let lvc = relEnv.Raw.[lo]
+                let lo = li * LIN_STRIDE
+                if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0 && relEnv.Lin.[lo + linSlot LinSlot.Rhs] >= -PK_SAFE_SUM && relEnv.Lin.[lo + linSlot LinSlot.Rhs] <= PK_SAFE_SUM then
+                    let lvc = relEnv.Lin.[lo]
                     let mutable allMapped = true
                     let mutable k = 0
                     while k < lvc && allMapped do
-                        if Simd.findEq4 vars 0 vCnt relEnv.Raw.[lo + 4 + k] < 0 then allMapped <- false
+                        if Simd.findEq4 vars 0 vCnt relEnv.Lin.[lo + 4 + k] < 0 then allMapped <- false
                         k <- k + 1
                     if allMapped then
                         let rowBase = bRowsOff + bCnt * 8
@@ -1280,11 +1301,11 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                             z <- z + 1
                         k <- 0
                         while k < lvc do
-                            let mIdx = Simd.findEq4 vars 0 vCnt relEnv.Raw.[lo + 4 + k]
+                            let mIdx = Simd.findEq4 vars 0 vCnt relEnv.Lin.[lo + 4 + k]
                             if mIdx >= 0 && mIdx < 8 then
-                                relEnv.Raw.[rowBase + mIdx] <- relEnv.Raw.[rowBase + mIdx] + relEnv.Raw.[lo + 12 + k]
+                                relEnv.Raw.[rowBase + mIdx] <- relEnv.Raw.[rowBase + mIdx] + relEnv.Lin.[lo + 12 + k]
                             k <- k + 1
-                        relEnv.Raw.[bRhsOff + bCnt] <- relEnv.Raw.[lo + linSlot LinSlot.Rhs]
+                        relEnv.Raw.[bRhsOff + bCnt] <- relEnv.Lin.[lo + linSlot LinSlot.Rhs]
                         bCnt <- bCnt + 1
                         linAdded <- linAdded + 1
                     else
@@ -1353,7 +1374,7 @@ let ccCheckLiaTermsCore (tVH: int array) (tVC: int array) (tMeta: int array) (op
                 let nCntR = relEnv.Raw.[(relSlot RelRegion.NeqCnt)]
                 if nCntR > 0 then
                     let rNeq = relEnv.Neq
-                    let limN = if nCntR > NEQ_MAX then NEQ_MAX else nCntR
+                    let limN = ccClampCnt nCntR (feTblCap relEnv.NeqTbl)
                     let mutable ni = 0
                     while ni < limN && not neqRelevant do
                         if rNeq.Active.[ni] <> 0 then
@@ -1404,7 +1425,7 @@ let ccCheckLiaEntails (lN: int) (rN: int) (op: int) (src: int array) (tok: Token
         if dc = 0 then
             pkAccumLinear lN 1 src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tVH tVC tMeta 2 0
             pkAccumLinear rN (-1) src tok ast ex sym st subParamH subArgNode subCnt fMeta fMeta 0 tVH tVC tMeta 2 0
-        elif fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && dc <= FE_DEF_MAX && fEnv.DefH.Length >= FE_DEF_MAX && fEnv.DefN.Length >= FE_DEF_MAX then
+        elif fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && dc <= fEnv.DefH.Length && dc <= fEnv.DefN.Length then
             let mutable di = 0
             while di < dc do
                 fEnv.DefH.[di] <- fDef.KeyH.[di]
@@ -2761,16 +2782,6 @@ let feProveIdxOutsideRange (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
 /// Preserves provably disjoint arrays (`ccArraysDisjoint`) and provably distinct indices (`feProveIdxDistinct` / `feProveIdxOutsideRange`).
 /// Fails closed (drops all indexed/qFacts) when `wArrH = 0` or `FE_OVF_IDX_BIT` is set.
 /// RFC 0007 §4.4 View Provenance & `View.disjoint` Ghost Fact Table (zero extra allocations, auto-scoped by `ccPoolPush`/`Pop`).
-let relDisjPairOff (i: int) : int =
-    require (0 <= i && i < REL_DISJ_MAX)
-    ensure fun r -> r >= int RelRegion.DisjBase && r + 1 < int RelRegion.VProvCnt
-    int RelRegion.DisjBase + i * 2
-
-let relVProvOff (i: int) : int =
-    require (0 <= i && i < REL_VPROV_MAX)
-    ensure fun r -> r >= int RelRegion.VProvBase && r + REL_VPROV_STRIDE <= EG_BASE
-    int RelRegion.VProvBase + i * REL_VPROV_STRIDE
-
 let feNextVProvSeq (relEnv: RelEnvStore) : int =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     ensure fun r -> r >= 1
@@ -2781,16 +2792,21 @@ let feNextVProvSeq (relEnv: RelEnvStore) : int =
 
 let feFindVProv (relEnv: RelEnvStore) (kh: int) : int =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
-    ensure fun r -> r >= -1 && r < REL_VPROV_MAX
+    ensure fun r -> r >= -1
     let rVp = relEnv.VProv
-    if kh = 0 then -1
+    let vLen = rVp.KeyH.Length
+    if kh = 0 || vLen <= 0 then -1
     else
         let rawCnt = relEnv.Raw.[relSlot RelRegion.VProvCnt]
-        let cnt = if rawCnt <= 0 then 0 elif rawCnt > REL_VPROV_MAX then REL_VPROV_MAX else rawCnt
+        let cap0 = feTblCap relEnv.VProvTbl
+        let cnt0 = ccClampCnt rawCnt cap0
+        let cnt = ccClampCnt cnt0 vLen
+        if cnt <= 0 || cnt > vLen then -1
+        else
         let mutable i = cnt - 1
         let mutable hit = -1
         while i >= 0 && hit < 0 do
-            invariant (-1 <= i && i < cnt && hit >= -1 && hit < REL_VPROV_MAX)
+            invariant (-1 <= i && i < cnt && hit >= -1 && hit < cnt)
             decreases (i + 1)
             if rVp.KeyH.[i] = kh then hit <- i
             i <- i - 1
@@ -2806,11 +2822,13 @@ let feSetVProv (relEnv: RelEnvStore) (kh: int) (rootId: int) (allocSeq: int) (sl
             else
                 let rawCnt = relEnv.Raw.[relSlot RelRegion.VProvCnt]
                 let cnt = if rawCnt < 0 then 0 else rawCnt
-                if cnt < REL_VPROV_MAX then
+                if feTblEnsure relEnv.VProvTbl (cnt + 1) then
                     relEnv.Raw.[relSlot RelRegion.VProvCnt] <- cnt + 1
                     cnt
-                else -1
-        if slot >= 0 && slot < REL_VPROV_MAX then
+                else
+                    relRecordSat relEnv (int SatMaskBit.Aux)
+                    -1
+        if slot >= 0 && slot < rVp.KeyH.Length then
             rVp.KeyH.[slot] <- kh
             rVp.RootId.[slot] <- rootId
             rVp.AllocSeq.[slot] <- allocSeq
@@ -2823,7 +2841,7 @@ let feAddDisjointPair (relEnv: RelEnvStore) (h1: int) (h2: int) : unit =
     let rDisj = relEnv.Disj
     if h1 <> 0 && h2 <> 0 && h1 <> h2 then
         let rawCnt = relEnv.Raw.[relSlot RelRegion.DisjCnt]
-        let cnt = if rawCnt <= 0 then 0 elif rawCnt > REL_DISJ_MAX then REL_DISJ_MAX else rawCnt
+        let cnt = ccClampCnt rawCnt (feTblCap relEnv.DisjTbl)
         let mutable exists = false
         let mutable i = 0
         while i < cnt && not exists do
@@ -2833,10 +2851,12 @@ let feAddDisjointPair (relEnv: RelEnvStore) (h1: int) (h2: int) : unit =
             let b = rDisj.H2.[i]
             if (a = h1 && b = h2) || (a = h2 && b = h1) then exists <- true
             i <- i + 1
-        if not exists && cnt < REL_DISJ_MAX then
-            rDisj.H1.[cnt] <- h1
-            rDisj.H2.[cnt] <- h2
-            relEnv.Raw.[relSlot RelRegion.DisjCnt] <- cnt + 1
+        if not exists then
+            if feTblEnsure relEnv.DisjTbl (cnt + 1) then
+                rDisj.H1.[cnt] <- h1
+                rDisj.H2.[cnt] <- h2
+                relEnv.Raw.[relSlot RelRegion.DisjCnt] <- cnt + 1
+            else relRecordSat relEnv (int SatMaskBit.Aux)
 
 let feAreAssumedDisjoint (relEnv: RelEnvStore) (h1: int) (h2: int) : bool =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
@@ -2850,7 +2870,7 @@ let feAreAssumedDisjoint (relEnv: RelEnvStore) (h1: int) (h2: int) : bool =
         let p2 = feFindVProv relEnv h2
         let b2 = if p2 >= 0 then rVp.SliceBaseH.[p2] else 0
         let rawCnt = relEnv.Raw.[relSlot RelRegion.DisjCnt]
-        let cnt = if rawCnt <= 0 then 0 elif rawCnt > REL_DISJ_MAX then REL_DISJ_MAX else rawCnt
+        let cnt = ccClampCnt rawCnt (feTblCap relEnv.DisjTbl)
         let mutable hit = false
         let mutable i = 0
         while i < cnt && not hit do
@@ -2881,7 +2901,7 @@ let feCopyVProv (relEnv: RelEnvStore) (dstH: int) (srcH: int) : unit =
                 rVp.SliceLenN.[sp]
         // Propagate any assumed-disjoint facts referencing `srcH` onto `dstH`
         let rawCnt = relEnv.Raw.[relSlot RelRegion.DisjCnt]
-        let cnt = if rawCnt <= 0 then 0 elif rawCnt > REL_DISJ_MAX then REL_DISJ_MAX else rawCnt
+        let cnt = ccClampCnt rawCnt (feTblCap relEnv.DisjTbl)
         let mutable i = 0
         while i < cnt do
             invariant (0 <= i && i <= cnt)
@@ -2902,7 +2922,7 @@ let feDropArenaAllocs (relEnv: RelEnvStore) (arenaH: int) : unit =
         rVp.RootId.[ap] <- newRoot
         // Invalidate previous allocations from `oldRoot` so post-reset allocs cannot alias-bypass
         let rawCnt = relEnv.Raw.[relSlot RelRegion.VProvCnt]
-        let cnt = if rawCnt <= 0 then 0 elif rawCnt > REL_VPROV_MAX then REL_VPROV_MAX else rawCnt
+        let cnt = ccClampCnt (ccClampCnt rawCnt (feTblCap relEnv.VProvTbl)) rVp.KeyH.Length
         let mutable i = 0
         while i < cnt do
             invariant (0 <= i && i <= cnt)
@@ -2968,10 +2988,10 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
         let qc = fMeta.[fmSlot FMetaSlot.QFactCnt]
         let mutable qi = 0
         while qi < qc do
-            let qo = (relSlot RelRegion.QFact) + qi * QF_STRIDE
-            if relEnv.Raw.[qo] <> 0 then
-                let qKind = relEnv.Raw.[qo + qfSlot QFactSlot.Kind]
-                let qArrH = relEnv.Raw.[qo + qfSlot QFactSlot.ArrH]
+            let qo = qi * QF_STRIDE
+            if relEnv.QFact.[qo] <> 0 then
+                let qKind = relEnv.QFact.[qo + qfSlot QFactSlot.Kind]
+                let qArrH = relEnv.QFact.[qo + qfSlot QFactSlot.ArrH]
                 let qArr2H = fQb.Arr2H.[qi]
                 let arrDisjoint =
                     (ccArraysDisjoint fEnv wArrH qArrH || feAreAssumedDisjoint relEnv wArrH qArrH) &&
@@ -2983,7 +3003,7 @@ let feInvalidateArrayWrite (wArrH: int) (wIdxN: int) (src: int array) (tok: Toke
                     qLoK >= 1 && qLoK <= 2 && qHiK >= 1 && qHiK <= 2 &&
                     feProveIdxOutsideRange fEnv relEnv fMeta wK wV wO qLoK fQb.LoVal.[qi] fQb.LoOff.[qi] qHiK fQb.HiVal.[qi] fQb.HiOff.[qi]
                 if not (arrDisjoint || idxOutside) then
-                    relEnv.Raw.[qo] <- 0
+                    relEnv.QFact.[qo] <- 0
             qi <- qi + 1
         fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
 
@@ -3385,8 +3405,8 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
             if subCnt = 0 && fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] = 0 then
                 egAssumeBoolExpr nid truth relEnv src tok ast ex sym st fMeta fMeta 0 3 0
             else
-                let sH : int array = Array.zeroCreate CC_EG_SUB_BUF_LEN
-                let sEg : int array = Array.zeroCreate CC_EG_SUB_BUF_LEN
+                let sH : int array = Array.zeroCreate (ccEgSubBufLen fEnv subCnt)
+                let sEg : int array = Array.zeroCreate (ccEgSubBufLen fEnv subCnt)
                 sH.[0] <- -1
                 sEg.[0] <- -1
                 let sc = ccEgBuildSubWithArr fEnv relEnv src tok ast ex sym st subParamH subArgNode subCnt sH sEg
@@ -4249,7 +4269,8 @@ let ccNelsonOppenRound (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array
     let mutable changed = false
     // Step A: Re-tighten sign-safe constant `BmEq` entries (`(p &&& M) = reqBits` with `M >= 0`, `p >= 0`)
     let bmCntRaw = fEnv.Raw.[(feSlot FeRegion.BmEqCnt)]
-    let bmCnt = if bmCntRaw < 0 then 0 elif bmCntRaw > FE_BMEQ_MAX then FE_BMEQ_MAX else bmCntRaw
+    let bmCap = feTblCap fEnv.BmEqTbl
+    let bmCnt = if bmCntRaw < 0 then 0 elif bmCntRaw > bmCap then bmCap else bmCntRaw
     let mutable bmi = 0
     while bmi < bmCnt do
         invariant (0 <= bmi && bmi <= bmCnt)
@@ -4286,7 +4307,8 @@ let ccNelsonOppenRound (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array
     if relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
         let egMutBefore = relEnv.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)]
         let fCntRaw = fMeta.[fmSlot FMetaSlot.VarCnt]
-        let fCnt = if fCntRaw < 0 then 0 elif fCntRaw > FE_VAR_MAX then FE_VAR_MAX else fCntRaw
+        let vCapB = feTblCap fEnv.VarTbl
+        let fCnt = if fCntRaw < 0 then 0 elif fCntRaw > vCapB then vCapB else fCntRaw
         let mutable fi = 0
         while fi < fCnt do
             invariant (0 <= fi && fi <= fCnt)
@@ -4330,7 +4352,8 @@ let ccNelsonOppenRound (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array
         if fMeta.[fmSlot FMetaSlot.RelCnt] > 0 && sCnt < 32 then
             feEnsureRelGraph relEnv fMeta
             let vCntRaw = relEnv.Raw.[(relSlot RelRegion.RelGraphVCnt)]
-            let vCnt = if vCntRaw < 0 then 0 elif vCntRaw > REL_GRAPH_VMAX then REL_GRAPH_VMAX else vCntRaw
+            let vCap = feTblCap relEnv.RgNodeTbl
+            let vCnt = if vCntRaw < 0 then 0 elif vCntRaw > vCap then vCap else vCntRaw
             let rgNode = relEnv.RgNode
             let mutable vi = 0
             while vi < vCnt && sCnt < 32 do

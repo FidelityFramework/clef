@@ -1,6 +1,7 @@
 module Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.VmSoaArena
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgCompilerSlots
 open Fidelity.PHG.PhgSoaLayout
@@ -255,11 +256,6 @@ let feVarSlotOff (s: FeVarSlot) : int =
     ensure fun r -> r >= 0 && r <= 5
     int s
 
-let feVarIdx (idx: int) (s: FeVarSlot) : int =
-    require (idx >= 0 && idx < FE_VAR_MAX && int s >= 0 && int s <= 5)
-    ensure fun r -> r >= 0 && r < 3072 && r = int s * FE_VAR_MAX + idx
-    int s * FE_VAR_MAX + idx
-
 /// Static proof that packed `FeVarSoA.Flags` (`HasLo` bits 0..1, `HasHi` bits 2..3, `Neq0` bits 4..5) round-trips losslessly.
 prove fe_flags_pack_roundtrip =
     for lo in 0 .. 2 ->
@@ -270,7 +266,7 @@ prove fe_flags_pack_roundtrip =
                 ((((lo ||| (hi <<< 2) ||| (nz <<< 4)) >>> 4) &&& 3) = nz)
 
 /// RFC 0007 Dogfooding (T10): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned)
-/// over the 6 packed columnar FactEnv variable columns (`0..3071`, `FE_VAR_MAX = 512` slots each).
+/// over the 6 strided FactEnv variable columns of `FEnvStore.VarTbl` (`FE_VAR_VSPACE` virtual slots each, live prefix `FMetaSlot.VarCnt`).
 /// `Flags.[i]` packs `HasLo` (bits 0..1), `HasHi` (bits 2..3), and `Neq0` (bit 4).
 type FeVarSoA : struct(alignment = CacheLine) = {
     Hash   : View<int>
@@ -312,18 +308,7 @@ let feSetNeq0 (fv: FeVarSoA) (idx: int) (v: int) : unit =
     if idx >= 0 && idx < fv.Flags.Length then
         fv.Flags.[idx] <- (fv.Flags.[idx] &&& (~~~48)) ||| ((v &&& 3) <<< 4)
 
-let feVarSoaOfFEnv (fEnv: int array) : FeVarSoA =
-    require (fEnv.Length >= 3072)
-    ensure fun r -> r.Hash.Length = FE_VAR_MAX && r.Flags.Length = FE_VAR_MAX
-    let c0 = View.slice (0 * FE_VAR_MAX) (1 * FE_VAR_MAX - 1) fEnv
-    let c1 = View.slice (1 * FE_VAR_MAX) (2 * FE_VAR_MAX - 1) fEnv
-    let c2 = View.slice (2 * FE_VAR_MAX) (3 * FE_VAR_MAX - 1) fEnv
-    let c3 = View.slice (3 * FE_VAR_MAX) (4 * FE_VAR_MAX - 1) fEnv
-    let c4 = View.slice (4 * FE_VAR_MAX) (5 * FE_VAR_MAX - 1) fEnv
-    let c5 = View.slice (5 * FE_VAR_MAX) (6 * FE_VAR_MAX - 1) fEnv
-    { Hash = c0; Flags = c1; Lo = c2; Hi = c3; EqBase = c4; EqOff = c5 }
-
-/// RFC 0007 Dogfooding (T10): Tier-2 Inferred `StructOfArrays` for FactEnv immutable `let` definitions (`FeRegion.Def`, 2 cols x 256).
+/// RFC 0007 Dogfooding (T10): Tier-2 Inferred `StructOfArrays` for FactEnv immutable `let` definitions (`FEnvStore.DefTbl`, 2 strided columns).
 type FeDefSoA : struct(alignment = CacheLine) = {
     KeyH : View<int>
     AstN : View<int>
@@ -342,54 +327,66 @@ let hasFeOvfBit (mask: int) (bit: FeOvfBit) : bool =
 let setFeOvfBit (mask: int) (bit: FeOvfBit) : int =
     mask ||| int bit
 
+/// Compact scalar header of `FEnvStore.Raw`: ONLY fixed-size counters and sticky bits live here.
+/// Every variable-size FactEnv table is a `VmSoaTable` with one fixed virtual stride per column (see `FEnvStore`).
 type FeRegion =
-    | Def = 3072
-    | Mut = 3840
-    | FldKey = 4036
-    | FldName = 4424
-    | BmEq = 4812
-    | BmEqCnt = 4940
-    | FldCnt = 4941
-    | Ovf = 4942
-    | Fresh = 4944
-    | FreshCnt = 5076
-    | Idx = 5080
-    | IdxCnt = 6616
-    | QBnd = 6620
-    | ArrEg = 7004
-    | ArrEgCnt = 7260
-    | SatCnt = 7264
-    | SatMask = 7265
-    | EgEnabled = 7266
-    | OrCnt = 7268
-    | Or = 7269
+    | BmEqCnt = 0
+    | FldCnt = 1
+    | Ovf = 2
+    | FreshCnt = 3
+    | IdxCnt = 4
+    | ArrEgCnt = 5
+    | SatCnt = 6
+    | SatMask = 7
+    | EgEnabled = 8
+    | OrCnt = 9
+
+/// Length of the compact `FEnvStore.Raw` scalar header (slots `10..15` reserved, zero).
+let literal CC_POOL_FENV_LEN = 16
 
 let feSlot (r: FeRegion) : int =
-    require (int r >= 3072 && int r < 7296)
-    ensure fun idx -> idx >= 3072 && idx < 7296 && idx = int r
+    require (int r >= 0 && int r < CC_POOL_FENV_LEN)
+    ensure fun idx -> idx >= 0 && idx < CC_POOL_FENV_LEN && idx = int r
     int r
 
-let literal FE_DEF_MAX = 384
-let literal FE_MUT_MAX = 192
-let literal FE_FLD_MAX = 384
-let literal FE_BMEQ_MAX = 32
 let literal FE_BMEQ_STRIDE = 4
-let literal FE_FRESH_MAX = 128
-let literal FE_IDX_MAX = 256
 let literal FE_IDX_STRIDE = 6
 let literal FE_QBND_STRIDE = 8
-let literal FE_ARR_EG_MAX = 128
-let literal FE_OR_MAX = 16
 let literal QF_STRIDE = 16
-let literal QF_MAX = 48
-let literal CC_POOL_FENV_LEN = 7296
 
-let feDefSoaOfFEnv (fEnv: int array) : FeDefSoA =
-    require (fEnv.Length >= CC_POOL_FENV_LEN)
-    ensure fun r -> r.KeyH.Length = FE_DEF_MAX
-    let c0 = View.slice ((int FeRegion.Def) + 0 * FE_DEF_MAX) ((int FeRegion.Def) + 1 * FE_DEF_MAX - 1) fEnv
-    let c1 = View.slice ((int FeRegion.Def) + 1 * FE_DEF_MAX) ((int FeRegion.Def) + 2 * FE_DEF_MAX - 1) fEnv
-    { KeyH = c0; AstN = c1 }
+/// Per-column virtual strides (elements) of the 10 `FEnvStore` tables. Only the warm floor
+/// (`FE_WARM_ELEMS`, one 512-element page per column) is committed up front; growth commits lazily
+/// in place, so column views sliced once at `fEnvStoreCreate` never move.
+let literal FE_VAR_VSPACE = 262144
+let literal FE_DEF_VSPACE = 262144
+let literal FE_MUT_VSPACE = 262144
+let literal FE_FLD_VSPACE = 262144
+let literal FE_BMEQ_VSPACE = 65536
+let literal FE_FRESH_VSPACE = 262144
+let literal FE_IDX_VSPACE = 262144
+let literal FE_QBND_VSPACE = 65536
+let literal FE_ARR_EG_VSPACE = 262144
+let literal FE_OR_VSPACE = 65536
+let literal FE_WARM_ELEMS = 512
+/// Size of the reusable `DefH`/`DefN` scratch arrays; larger def sets take the allocating path.
+let literal FE_DEF_SCRATCH = 512
+
+prove fe_vspace_layout_valid =
+    ensure (
+        FE_STRIDE = 6 && FE_WARM_ELEMS = VM_PAGE_ELEMS
+        && FE_VAR_VSPACE >= VM_GROW_MIN_ELEMS && FE_VAR_VSPACE % VM_GROW_MIN_ELEMS = 0 && FE_STRIDE * FE_VAR_VSPACE <= 16777216
+        && FE_DEF_VSPACE >= VM_GROW_MIN_ELEMS && FE_DEF_VSPACE % VM_GROW_MIN_ELEMS = 0
+        && FE_MUT_VSPACE >= VM_GROW_MIN_ELEMS && FE_MUT_VSPACE % VM_GROW_MIN_ELEMS = 0
+        && FE_FLD_VSPACE >= VM_GROW_MIN_ELEMS && FE_FLD_VSPACE % VM_GROW_MIN_ELEMS = 0
+        && FE_BMEQ_VSPACE >= VM_GROW_MIN_ELEMS && FE_BMEQ_VSPACE % VM_GROW_MIN_ELEMS = 0
+        && FE_FRESH_VSPACE >= VM_GROW_MIN_ELEMS && FE_FRESH_VSPACE % VM_GROW_MIN_ELEMS = 0
+        && FE_IDX_VSPACE >= VM_GROW_MIN_ELEMS && FE_IDX_VSPACE % VM_GROW_MIN_ELEMS = 0 && FE_IDX_STRIDE * FE_IDX_VSPACE <= 16777216
+        && FE_QBND_VSPACE >= VM_GROW_MIN_ELEMS && FE_QBND_VSPACE % VM_GROW_MIN_ELEMS = 0
+        && FE_ARR_EG_VSPACE >= VM_GROW_MIN_ELEMS && FE_ARR_EG_VSPACE % VM_GROW_MIN_ELEMS = 0
+        && FE_OR_VSPACE >= VM_GROW_MIN_ELEMS && FE_OR_VSPACE % VM_GROW_MIN_ELEMS = 0
+        && FE_WARM_ELEMS <= FE_BMEQ_VSPACE && FE_DEF_SCRATCH >= FE_WARM_ELEMS
+        && int FeRegion.OrCnt < CC_POOL_FENV_LEN
+    )
 
 type FeBmEqSoA : struct(alignment = CacheLine) = {
     PKey  : View<int>
@@ -401,15 +398,6 @@ type FeBmEqSoA : struct(alignment = CacheLine) = {
     View.disjoint PKey Mask && View.disjoint PKey WKey && View.disjoint PKey PVarH &&
     View.disjoint Mask WKey && View.disjoint Mask PVarH && View.disjoint WKey PVarH
 )
-
-let feBmEqSoaOfFEnv (fEnv: int array) : FeBmEqSoA =
-    require (fEnv.Length >= CC_POOL_FENV_LEN)
-    ensure fun r -> r.PKey.Length = FE_BMEQ_MAX
-    let c0 = View.slice ((int FeRegion.BmEq) + 0 * FE_BMEQ_MAX) ((int FeRegion.BmEq) + 1 * FE_BMEQ_MAX - 1) fEnv
-    let c1 = View.slice ((int FeRegion.BmEq) + 1 * FE_BMEQ_MAX) ((int FeRegion.BmEq) + 2 * FE_BMEQ_MAX - 1) fEnv
-    let c2 = View.slice ((int FeRegion.BmEq) + 2 * FE_BMEQ_MAX) ((int FeRegion.BmEq) + 3 * FE_BMEQ_MAX - 1) fEnv
-    let c3 = View.slice ((int FeRegion.BmEq) + 3 * FE_BMEQ_MAX) ((int FeRegion.BmEq) + 4 * FE_BMEQ_MAX - 1) fEnv
-    { PKey = c0; Mask = c1; WKey = c2; PVarH = c3 }
 
 type FeIdxSoA : struct(alignment = CacheLine) = {
     Active   : View<int>
@@ -426,17 +414,6 @@ type FeIdxSoA : struct(alignment = CacheLine) = {
     View.disjoint ArrH IdxKind && View.disjoint ArrH IdxVal && View.disjoint ArrH IdxOff &&
     View.disjoint IdxKind IdxVal && View.disjoint IdxKind IdxOff && View.disjoint IdxVal IdxOff
 )
-
-let feIdxSoaOfFEnv (fEnv: int array) : FeIdxSoA =
-    require (fEnv.Length >= CC_POOL_FENV_LEN)
-    ensure fun r -> r.Active.Length = FE_IDX_MAX
-    let c0 = View.slice ((int FeRegion.Idx) + 0 * FE_IDX_MAX) ((int FeRegion.Idx) + 1 * FE_IDX_MAX - 1) fEnv
-    let c1 = View.slice ((int FeRegion.Idx) + 1 * FE_IDX_MAX) ((int FeRegion.Idx) + 2 * FE_IDX_MAX - 1) fEnv
-    let c2 = View.slice ((int FeRegion.Idx) + 2 * FE_IDX_MAX) ((int FeRegion.Idx) + 3 * FE_IDX_MAX - 1) fEnv
-    let c3 = View.slice ((int FeRegion.Idx) + 3 * FE_IDX_MAX) ((int FeRegion.Idx) + 4 * FE_IDX_MAX - 1) fEnv
-    let c4 = View.slice ((int FeRegion.Idx) + 4 * FE_IDX_MAX) ((int FeRegion.Idx) + 5 * FE_IDX_MAX - 1) fEnv
-    let c5 = View.slice ((int FeRegion.Idx) + 5 * FE_IDX_MAX) ((int FeRegion.Idx) + 6 * FE_IDX_MAX - 1) fEnv
-    { Active = c0; ElemKeyH = c1; ArrH = c2; IdxKind = c3; IdxVal = c4; IdxOff = c5 }
 
 type FeQBndSoA : struct(alignment = CacheLine) = {
     LoKind : View<int>
@@ -458,19 +435,6 @@ type FeQBndSoA : struct(alignment = CacheLine) = {
     View.disjoint HiOff Arr2H && View.disjoint HiOff Flags && View.disjoint Arr2H Flags
 )
 
-let feQBndSoaOfFEnv (fEnv: int array) : FeQBndSoA =
-    require (fEnv.Length >= CC_POOL_FENV_LEN)
-    ensure fun r -> r.LoKind.Length = QF_MAX
-    let c0 = View.slice ((int FeRegion.QBnd) + 0 * QF_MAX) ((int FeRegion.QBnd) + 1 * QF_MAX - 1) fEnv
-    let c1 = View.slice ((int FeRegion.QBnd) + 1 * QF_MAX) ((int FeRegion.QBnd) + 2 * QF_MAX - 1) fEnv
-    let c2 = View.slice ((int FeRegion.QBnd) + 2 * QF_MAX) ((int FeRegion.QBnd) + 3 * QF_MAX - 1) fEnv
-    let c3 = View.slice ((int FeRegion.QBnd) + 3 * QF_MAX) ((int FeRegion.QBnd) + 4 * QF_MAX - 1) fEnv
-    let c4 = View.slice ((int FeRegion.QBnd) + 4 * QF_MAX) ((int FeRegion.QBnd) + 5 * QF_MAX - 1) fEnv
-    let c5 = View.slice ((int FeRegion.QBnd) + 5 * QF_MAX) ((int FeRegion.QBnd) + 6 * QF_MAX - 1) fEnv
-    let c6 = View.slice ((int FeRegion.QBnd) + 6 * QF_MAX) ((int FeRegion.QBnd) + 7 * QF_MAX - 1) fEnv
-    let c7 = View.slice ((int FeRegion.QBnd) + 7 * QF_MAX) ((int FeRegion.QBnd) + 8 * QF_MAX - 1) fEnv
-    { LoKind = c0; LoVal = c1; LoOff = c2; HiKind = c3; HiVal = c4; HiOff = c5; Arr2H = c6; Flags = c7 }
-
 type FeArrEgSoA : struct(alignment = CacheLine) = {
     ArrH : View<int>
     EgId : View<int>
@@ -478,57 +442,247 @@ type FeArrEgSoA : struct(alignment = CacheLine) = {
     EgId.Length = ArrH.Length && View.disjoint ArrH EgId
 )
 
-let feArrEgSoaOfFEnv (fEnv: int array) : FeArrEgSoA =
-    require (fEnv.Length >= CC_POOL_FENV_LEN)
-    ensure fun r -> r.ArrH.Length = FE_ARR_EG_MAX
-    let c0 = View.slice ((int FeRegion.ArrEg) + 0 * FE_ARR_EG_MAX) ((int FeRegion.ArrEg) + 1 * FE_ARR_EG_MAX - 1) fEnv
-    let c1 = View.slice ((int FeRegion.ArrEg) + 1 * FE_ARR_EG_MAX) ((int FeRegion.ArrEg) + 2 * FE_ARR_EG_MAX - 1) fEnv
-    { ArrH = c0; EgId = c1 }
-
 type FieldTrackSoA : struct(alignment = CacheLine) = {
     Keys  : View<int>
     Names : View<int>
 } invariant (Names.Length = Keys.Length && View.disjoint Keys Names)
 
-let feFieldTrackSoaOfFEnv (fEnv: int array) : FieldTrackSoA =
-    require (fEnv.Length >= CC_POOL_FENV_LEN)
-    let kCol = View.slice (int FeRegion.FldKey) ((int FeRegion.FldKey) + FE_FLD_MAX - 1) fEnv
-    let nCol = View.slice (int FeRegion.FldName) ((int FeRegion.FldName) + FE_FLD_MAX - 1) fEnv
-    { Keys = kCol; Names = nCol }
+/// Slices the 6 `FeVarSoA` columns ONCE from a `FE_STRIDE`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
+let feVarSoaOfTbl (t: VmSoaTable) : FeVarSoA =
+    if t.ColVSpaceElems = FE_VAR_VSPACE && t.Backing.Length = FE_STRIDE * FE_VAR_VSPACE then
+        let c0 = View.slice (0 * FE_VAR_VSPACE) (1 * FE_VAR_VSPACE - 1) t.Backing
+        let c1 = View.slice (1 * FE_VAR_VSPACE) (2 * FE_VAR_VSPACE - 1) t.Backing
+        let c2 = View.slice (2 * FE_VAR_VSPACE) (3 * FE_VAR_VSPACE - 1) t.Backing
+        let c3 = View.slice (3 * FE_VAR_VSPACE) (4 * FE_VAR_VSPACE - 1) t.Backing
+        let c4 = View.slice (4 * FE_VAR_VSPACE) (5 * FE_VAR_VSPACE - 1) t.Backing
+        let c5 = View.slice (5 * FE_VAR_VSPACE) (6 * FE_VAR_VSPACE - 1) t.Backing
+        { Hash = c0; Flags = c1; Lo = c2; Hi = c3; EqBase = c4; EqOff = c5 }
+    else
+        let e0 : int array = Array.zeroCreate 0
+        let e1 : int array = Array.zeroCreate 0
+        let e2 : int array = Array.zeroCreate 0
+        let e3 : int array = Array.zeroCreate 0
+        let e4 : int array = Array.zeroCreate 0
+        let e5 : int array = Array.zeroCreate 0
+        { Hash = View.ofArray e0; Flags = View.ofArray e1; Lo = View.ofArray e2; Hi = View.ofArray e3; EqBase = View.ofArray e4; EqOff = View.ofArray e5 }
 
+/// Slices the 2 `FeDefSoA` columns ONCE from a `2`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
+let feDefSoaOfTbl (t: VmSoaTable) : FeDefSoA =
+    if t.ColVSpaceElems = FE_DEF_VSPACE && t.Backing.Length = 2 * FE_DEF_VSPACE then
+        let c0 = View.slice (0 * FE_DEF_VSPACE) (1 * FE_DEF_VSPACE - 1) t.Backing
+        let c1 = View.slice (1 * FE_DEF_VSPACE) (2 * FE_DEF_VSPACE - 1) t.Backing
+        { KeyH = c0; AstN = c1 }
+    else
+        let e0 : int array = Array.zeroCreate 0
+        let e1 : int array = Array.zeroCreate 0
+        { KeyH = View.ofArray e0; AstN = View.ofArray e1 }
+
+/// Slices the 2 `FieldTrackSoA` columns ONCE from a `2`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
+let feFieldTrackSoaOfTbl (t: VmSoaTable) : FieldTrackSoA =
+    if t.ColVSpaceElems = FE_FLD_VSPACE && t.Backing.Length = 2 * FE_FLD_VSPACE then
+        let c0 = View.slice (0 * FE_FLD_VSPACE) (1 * FE_FLD_VSPACE - 1) t.Backing
+        let c1 = View.slice (1 * FE_FLD_VSPACE) (2 * FE_FLD_VSPACE - 1) t.Backing
+        { Keys = c0; Names = c1 }
+    else
+        let e0 : int array = Array.zeroCreate 0
+        let e1 : int array = Array.zeroCreate 0
+        { Keys = View.ofArray e0; Names = View.ofArray e1 }
+
+/// Slices the 4 `FeBmEqSoA` columns ONCE from a `FE_BMEQ_STRIDE`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
+let feBmEqSoaOfTbl (t: VmSoaTable) : FeBmEqSoA =
+    if t.ColVSpaceElems = FE_BMEQ_VSPACE && t.Backing.Length = FE_BMEQ_STRIDE * FE_BMEQ_VSPACE then
+        let c0 = View.slice (0 * FE_BMEQ_VSPACE) (1 * FE_BMEQ_VSPACE - 1) t.Backing
+        let c1 = View.slice (1 * FE_BMEQ_VSPACE) (2 * FE_BMEQ_VSPACE - 1) t.Backing
+        let c2 = View.slice (2 * FE_BMEQ_VSPACE) (3 * FE_BMEQ_VSPACE - 1) t.Backing
+        let c3 = View.slice (3 * FE_BMEQ_VSPACE) (4 * FE_BMEQ_VSPACE - 1) t.Backing
+        { PKey = c0; Mask = c1; WKey = c2; PVarH = c3 }
+    else
+        let e0 : int array = Array.zeroCreate 0
+        let e1 : int array = Array.zeroCreate 0
+        let e2 : int array = Array.zeroCreate 0
+        let e3 : int array = Array.zeroCreate 0
+        { PKey = View.ofArray e0; Mask = View.ofArray e1; WKey = View.ofArray e2; PVarH = View.ofArray e3 }
+
+/// Slices the 6 `FeIdxSoA` columns ONCE from a `FE_IDX_STRIDE`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
+let feIdxSoaOfTbl (t: VmSoaTable) : FeIdxSoA =
+    if t.ColVSpaceElems = FE_IDX_VSPACE && t.Backing.Length = FE_IDX_STRIDE * FE_IDX_VSPACE then
+        let c0 = View.slice (0 * FE_IDX_VSPACE) (1 * FE_IDX_VSPACE - 1) t.Backing
+        let c1 = View.slice (1 * FE_IDX_VSPACE) (2 * FE_IDX_VSPACE - 1) t.Backing
+        let c2 = View.slice (2 * FE_IDX_VSPACE) (3 * FE_IDX_VSPACE - 1) t.Backing
+        let c3 = View.slice (3 * FE_IDX_VSPACE) (4 * FE_IDX_VSPACE - 1) t.Backing
+        let c4 = View.slice (4 * FE_IDX_VSPACE) (5 * FE_IDX_VSPACE - 1) t.Backing
+        let c5 = View.slice (5 * FE_IDX_VSPACE) (6 * FE_IDX_VSPACE - 1) t.Backing
+        { Active = c0; ElemKeyH = c1; ArrH = c2; IdxKind = c3; IdxVal = c4; IdxOff = c5 }
+    else
+        let e0 : int array = Array.zeroCreate 0
+        let e1 : int array = Array.zeroCreate 0
+        let e2 : int array = Array.zeroCreate 0
+        let e3 : int array = Array.zeroCreate 0
+        let e4 : int array = Array.zeroCreate 0
+        let e5 : int array = Array.zeroCreate 0
+        { Active = View.ofArray e0; ElemKeyH = View.ofArray e1; ArrH = View.ofArray e2; IdxKind = View.ofArray e3; IdxVal = View.ofArray e4; IdxOff = View.ofArray e5 }
+
+/// Slices the 8 `FeQBndSoA` columns ONCE from a `FE_QBND_STRIDE`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
+let feQBndSoaOfTbl (t: VmSoaTable) : FeQBndSoA =
+    if t.ColVSpaceElems = FE_QBND_VSPACE && t.Backing.Length = FE_QBND_STRIDE * FE_QBND_VSPACE then
+        let c0 = View.slice (0 * FE_QBND_VSPACE) (1 * FE_QBND_VSPACE - 1) t.Backing
+        let c1 = View.slice (1 * FE_QBND_VSPACE) (2 * FE_QBND_VSPACE - 1) t.Backing
+        let c2 = View.slice (2 * FE_QBND_VSPACE) (3 * FE_QBND_VSPACE - 1) t.Backing
+        let c3 = View.slice (3 * FE_QBND_VSPACE) (4 * FE_QBND_VSPACE - 1) t.Backing
+        let c4 = View.slice (4 * FE_QBND_VSPACE) (5 * FE_QBND_VSPACE - 1) t.Backing
+        let c5 = View.slice (5 * FE_QBND_VSPACE) (6 * FE_QBND_VSPACE - 1) t.Backing
+        let c6 = View.slice (6 * FE_QBND_VSPACE) (7 * FE_QBND_VSPACE - 1) t.Backing
+        let c7 = View.slice (7 * FE_QBND_VSPACE) (8 * FE_QBND_VSPACE - 1) t.Backing
+        { LoKind = c0; LoVal = c1; LoOff = c2; HiKind = c3; HiVal = c4; HiOff = c5; Arr2H = c6; Flags = c7 }
+    else
+        let e0 : int array = Array.zeroCreate 0
+        let e1 : int array = Array.zeroCreate 0
+        let e2 : int array = Array.zeroCreate 0
+        let e3 : int array = Array.zeroCreate 0
+        let e4 : int array = Array.zeroCreate 0
+        let e5 : int array = Array.zeroCreate 0
+        let e6 : int array = Array.zeroCreate 0
+        let e7 : int array = Array.zeroCreate 0
+        { LoKind = View.ofArray e0; LoVal = View.ofArray e1; LoOff = View.ofArray e2; HiKind = View.ofArray e3; HiVal = View.ofArray e4; HiOff = View.ofArray e5; Arr2H = View.ofArray e6; Flags = View.ofArray e7 }
+
+/// Slices the 2 `FeArrEgSoA` columns ONCE from a `2`-column `VmSoaTable`; a failed reservation yields 0-length columns (fail-closed).
+let feArrEgSoaOfTbl (t: VmSoaTable) : FeArrEgSoA =
+    if t.ColVSpaceElems = FE_ARR_EG_VSPACE && t.Backing.Length = 2 * FE_ARR_EG_VSPACE then
+        let c0 = View.slice (0 * FE_ARR_EG_VSPACE) (1 * FE_ARR_EG_VSPACE - 1) t.Backing
+        let c1 = View.slice (1 * FE_ARR_EG_VSPACE) (2 * FE_ARR_EG_VSPACE - 1) t.Backing
+        { ArrH = c0; EgId = c1 }
+    else
+        let e0 : int array = Array.zeroCreate 0
+        let e1 : int array = Array.zeroCreate 0
+        { ArrH = View.ofArray e0; EgId = View.ofArray e1 }
+
+/// Slices the sole column of a 1-column FactEnv `VmSoaTable` ONCE; a failed reservation yields a 0-length view.
+let feTblSoleCol (t: VmSoaTable) (vspace: int) : View<int> =
+    require (vspace >= 1)
+    if t.ColCnt = 1 && t.ColVSpaceElems = vspace && t.Backing.Length = vspace then View.slice 0 (vspace - 1) t.Backing
+    else
+        let emptyArr : int array = Array.zeroCreate 0
+        View.ofArray emptyArr
+
+/// Committed per-column capacity of a FactEnv table (`0` when failed, released, or malformed).
+let feTblCap (t: VmSoaTable) : int =
+    ensure fun r -> r >= 0
+    if t.Meta.Length >= VM_META_LEN then
+        let c = vmTableCap t
+        if c > 0 then c else 0
+    else 0
+
+/// Commits at least `needElems` rows of a FactEnv table; `false` only on genuine VM/VSpace exhaustion or a retired table.
+let feTblEnsure (t: VmSoaTable) (needElems: int) : bool =
+    needElems >= 0 && t.Meta.Length >= VM_META_LEN && vmTableEnsure t needElems
+
+/// FactEnv store: compact scalar header `Raw` (`CC_POOL_FENV_LEN` slots, `FeRegion`) plus 10 `VmSoaTable`-backed
+/// strided tables. Live row counts: `Var`/`Def`/`Mut` in `fMeta` (`VarCnt`/`DefCnt`/`MutCnt`), the rest in `Raw`.
+/// Writers MUST `feTblEnsure <tbl> (cnt + 1)` before writing row `cnt`; readers stay below the live count.
 type FEnvStore : struct =
     { Raw: int array
+      VarTbl: VmSoaTable
       Var: FeVarSoA
+      DefTbl: VmSoaTable
       Def: FeDefSoA
-      BmEq: FeBmEqSoA
-      Idx: FeIdxSoA
-      QBnd: FeQBndSoA
-      ArrEg: FeArrEgSoA
+      MutTbl: VmSoaTable
+      Mut: View<int>
+      FldTbl: VmSoaTable
       FldTrk: FieldTrackSoA
+      BmEqTbl: VmSoaTable
+      BmEq: FeBmEqSoA
+      FreshTbl: VmSoaTable
+      Fresh: View<int>
+      IdxTbl: VmSoaTable
+      Idx: FeIdxSoA
+      QBndTbl: VmSoaTable
+      QBnd: FeQBndSoA
+      ArrEgTbl: VmSoaTable
+      ArrEg: FeArrEgSoA
+      OrTbl: VmSoaTable
+      Or: View<int>
       ArithStk: int array
       DefH: int array
       DefN: int array
       FoldMask: int array }
 
+/// Reserves all 10 FactEnv tables (warm floor `FE_WARM_ELEMS` per column) and slices every column exactly once.
+/// A failed reservation leaves that table retired over 0-length columns, so every later `feTblEnsure` fails closed.
 let fEnvStoreCreate (cap: int) : FEnvStore =
-    ensure fun r -> r.Raw.Length >= CC_POOL_FENV_LEN && r.ArithStk.Length >= 320 && r.DefH.Length >= FE_DEF_MAX && r.DefN.Length >= FE_DEF_MAX && r.FoldMask.Length >= 2
+    ensure fun r -> r.Raw.Length >= CC_POOL_FENV_LEN && r.ArithStk.Length >= 320 && r.DefH.Length >= FE_DEF_SCRATCH && r.DefN.Length >= FE_DEF_SCRATCH && r.FoldMask.Length >= 2
     let n = if cap >= CC_POOL_FENV_LEN then cap else CC_POOL_FENV_LEN
     let raw : int array = Array.zeroCreate n
     let fm : int array = Array.zeroCreate 2
     fm.[0] <- 255
     fm.[1] <- 0
+    let varTbl = vmTableCreate FE_STRIDE FE_VAR_VSPACE FE_WARM_ELEMS
+    let defTbl = vmTableCreate 2 FE_DEF_VSPACE FE_WARM_ELEMS
+    let mutTbl = vmTableCreate 1 FE_MUT_VSPACE FE_WARM_ELEMS
+    let fldTbl = vmTableCreate 2 FE_FLD_VSPACE FE_WARM_ELEMS
+    let bmEqTbl = vmTableCreate FE_BMEQ_STRIDE FE_BMEQ_VSPACE FE_WARM_ELEMS
+    let freshTbl = vmTableCreate 1 FE_FRESH_VSPACE FE_WARM_ELEMS
+    let idxTbl = vmTableCreate FE_IDX_STRIDE FE_IDX_VSPACE FE_WARM_ELEMS
+    let qBndTbl = vmTableCreate FE_QBND_STRIDE FE_QBND_VSPACE FE_WARM_ELEMS
+    let arrEgTbl = vmTableCreate 2 FE_ARR_EG_VSPACE FE_WARM_ELEMS
+    let orTbl = vmTableCreate 1 FE_OR_VSPACE FE_WARM_ELEMS
     { Raw = raw
-      Var = feVarSoaOfFEnv raw
-      Def = feDefSoaOfFEnv raw
-      BmEq = feBmEqSoaOfFEnv raw
-      Idx = feIdxSoaOfFEnv raw
-      QBnd = feQBndSoaOfFEnv raw
-      ArrEg = feArrEgSoaOfFEnv raw
-      FldTrk = feFieldTrackSoaOfFEnv raw
+      VarTbl = varTbl
+      Var = feVarSoaOfTbl varTbl
+      DefTbl = defTbl
+      Def = feDefSoaOfTbl defTbl
+      MutTbl = mutTbl
+      Mut = feTblSoleCol mutTbl FE_MUT_VSPACE
+      FldTbl = fldTbl
+      FldTrk = feFieldTrackSoaOfTbl fldTbl
+      BmEqTbl = bmEqTbl
+      BmEq = feBmEqSoaOfTbl bmEqTbl
+      FreshTbl = freshTbl
+      Fresh = feTblSoleCol freshTbl FE_FRESH_VSPACE
+      IdxTbl = idxTbl
+      Idx = feIdxSoaOfTbl idxTbl
+      QBndTbl = qBndTbl
+      QBnd = feQBndSoaOfTbl qBndTbl
+      ArrEgTbl = arrEgTbl
+      ArrEg = feArrEgSoaOfTbl arrEgTbl
+      OrTbl = orTbl
+      Or = feTblSoleCol orTbl FE_OR_VSPACE
       ArithStk = Array.zeroCreate 320
-      DefH = Array.zeroCreate FE_DEF_MAX
-      DefN = Array.zeroCreate FE_DEF_MAX
+      DefH = Array.zeroCreate FE_DEF_SCRATCH
+      DefN = Array.zeroCreate FE_DEF_SCRATCH
       FoldMask = fm }
+
+let feTblTrim (t: VmSoaTable) : unit =
+    if t.Meta.Length >= VM_META_LEN then vmTableTrimToWarm t
+
+let feTblRelease (t: VmSoaTable) : unit =
+    if t.Meta.Length >= VM_META_LEN then vmTableRelease t
+
+/// Decommits every FactEnv table back to its warm floor. Rows above `FE_WARM_ELEMS` are LOST, so call this only
+/// between functions, after the live counts (`fMeta` `VarCnt`/`DefCnt`/`MutCnt` and the `Raw` header counts) are reset.
+let fEnvStoreTrim (f: FEnvStore) : unit =
+    feTblTrim f.VarTbl
+    feTblTrim f.DefTbl
+    feTblTrim f.MutTbl
+    feTblTrim f.FldTbl
+    feTblTrim f.BmEqTbl
+    feTblTrim f.FreshTbl
+    feTblTrim f.IdxTbl
+    feTblTrim f.QBndTbl
+    feTblTrim f.ArrEgTbl
+    feTblTrim f.OrTbl
+
+/// Exact-once idempotent release of all 10 FactEnv reservations; the store must not be used afterwards.
+let fEnvStoreRelease (f: FEnvStore) : unit =
+    feTblRelease f.VarTbl
+    feTblRelease f.DefTbl
+    feTblRelease f.MutTbl
+    feTblRelease f.FldTbl
+    feTblRelease f.BmEqTbl
+    feTblRelease f.FreshTbl
+    feTblRelease f.IdxTbl
+    feTblRelease f.QBndTbl
+    feTblRelease f.ArrEgTbl
+    feTblRelease f.OrTbl
 
 let pkFillBitsBelow (x0: int) : int =
     let mutable x = x0
@@ -629,9 +783,10 @@ prove pk_tnum_sub_wf_sound =
 
 let pkTnumLookupVarVal (vh: int) (fEnv: FEnvStore) (fCnt: int) : TnumVal =
     let mutable res = { Val = 0; Mask = -1 }
-    if fEnv.Raw.Length >= 3072 then
+    if fEnv.Raw.Length >= CC_POOL_FENV_LEN then
         let fv = fEnv.Var
-        let lim = if fCnt <= 0 then 0 elif fCnt <= FE_VAR_MAX then fCnt else FE_VAR_MAX
+        let vCap = feTblCap fEnv.VarTbl
+        let lim = if fCnt <= 0 then 0 elif fCnt <= vCap then fCnt else vCap
         let mutable i = 0
         let mutable found = -1
         while i < lim && found < 0 do
@@ -650,7 +805,8 @@ let pkTnumFindDef (vh: int) (fEnv: FEnvStore) (defCnt: int) : int =
     if fEnv.Raw.Length < CC_POOL_FENV_LEN then -1
     else
         let fd = fEnv.Def
-        let lim = if defCnt <= 0 then 0 elif defCnt <= FE_DEF_MAX then defCnt else FE_DEF_MAX
+        let dCap = feTblCap fEnv.DefTbl
+        let lim = if defCnt <= 0 then 0 elif defCnt <= dCap then defCnt else dCap
         let mutable i = lim - 1
         let mutable found = -1
         while i >= 0 && found < 0 do
