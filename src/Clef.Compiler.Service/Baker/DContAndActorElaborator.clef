@@ -372,6 +372,107 @@ let dkElabOne (o: int) (code: int) (fieldToks: int array) (ok: int array) (visit
         dkSetUnit o ast ex st
     else false
 
+// ---- Real delimited continuations (`DCont.create` / `yieldCut` / `step` / `clone` / `abort`) ----------------
+
+let literal DK_SITE_CAP = 256
+
+/// Rewrites call `o` into a direct call of the checked, capture-free lambda `lam` over its own arguments.
+let dkSetLambdaCall (o: int) (lam: int) (ast: AstSoA) : bool =
+    if lam < 0 || lam >= ast.Kind.Length || (int ast.Kind.[lam]) <> (int NodeKind.Lambda) || ast.F5.[lam] < 0 then false
+    else
+        ast.F1.[o] <- nodeIndex (lam)
+        ast.F4.[o] <- nodeIndex ((int CallKind.FnLambda))
+        ast.F5.[o] <- ast.F5.[lam]
+        ast.Aux.[o] <- 0
+        true
+
+/// First saturated site after node `after` whose handle type is `hTy`, or `-1`.
+let dkNextSite (after: int) (hTy: int) (siteNode: int array) (siteTy: int array) (siteCntRaw: int) : int =
+    let siteCnt = if siteCntRaw > 0 then siteCntRaw else 0
+    let mutable found = -1
+    let mutable i = 0
+    while i < siteCnt && found < 0 do
+        invariant (0 <= i && i <= siteCnt)
+        decreases (siteCnt - i)
+        if i < siteNode.Length && i < siteTy.Length && siteNode.[i] > after && siteTy.[i] = hTy then found <- i
+        i <- i + 1
+    found
+
+/// Saturates every `DCont.create` site and routes the frame operations (dcont-representation.md §§4-6):
+///   * a create site becomes its creation block (frame allocation, capture spills, not-started handle); its body
+///     lambda is erased and its now-dead cuts become unit;
+///   * `DCont.step h x` calls the step function of the first site of `h`'s handle type; each step function falls
+///     through to the next site of that type, the last one to the aborted step;
+///   * `DCont.clone` / `DCont.abort` call the slot-copying clone / first-claim abort over the handle.
+/// A frame operation without a saturated helper is reported (`CCS0001`) when the program is otherwise error-free.
+let bakeDContFrames (limRaw: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let _sFn = sym.Core.Fn
+    let lim = if limRaw > ast.Kind.Length then ast.Kind.Length elif limRaw < 0 then 0 else limRaw
+    let siteNode : int array = Array.create DK_SITE_CAP (-1)
+    let siteTy : int array = Array.zeroCreate DK_SITE_CAP
+    let siteStep : int array = Array.create DK_SITE_CAP (-1)
+    let mutable siteCnt = 0
+    let mutable o = 0
+    while o < lim do
+        invariant (0 <= o && o <= lim && 0 <= siteCnt && siteCnt <= DK_SITE_CAP)
+        decreases (lim - o)
+        if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Ty.[o].Idx <> (int PrimType.Unknown) && ast.Aux.[o] = -1
+            && acCallCode o src tok ast sym st = AC_IN_DC_CREATE && siteCnt < DK_SITE_CAP then
+            let a = ast.F2.[o].Idx
+            if a >= 0 && a + 3 < ex.Length then
+                siteNode.[siteCnt] <- o
+                siteTy.[siteCnt] <- ast.Ty.[o].Idx
+                siteStep.[siteCnt] <- ex.[a + 3]
+                siteCnt <- siteCnt + 1
+        o <- o + 1
+    o <- 0
+    while o < lim do
+        invariant (0 <= o && o <= lim)
+        decreases (lim - o)
+        if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Ty.[o].Idx <> (int PrimType.Unknown) then
+            let code = acCallCode o src tok ast sym st
+            if code >= AC_IN_DC_CREATE && code <= AC_IN_DC_ABORT then
+                let a = ast.F2.[o].Idx
+                let argCnt = ast.F3.[o].Idx
+                let aux = ast.Aux.[o]
+                let mutable okD = false
+                if code = AC_IN_DC_YIELD_CUT then
+                    // Cuts of the erased body lambda: the step functions carry the suspension.
+                    okD <- dkSetUnit o ast ex st
+                elif code = AC_IN_DC_CREATE then
+                    if aux = -1 && argCnt = 2 && a >= 0 && a + 3 < ex.Length then
+                        let body = ex.[a + 1]
+                        let creation = ex.[a + 2]
+                        if creation >= 0 && creation < ast.Kind.Length then
+                            if body >= 0 && body < ast.Kind.Length && (int ast.Kind.[body]) = (int NodeKind.Lambda) then
+                                let bfi = ast.F5.[body]
+                                if bfi >= 0 && bfi < _sFn.Flags.Length then _sFn.Flags.[bfi] <- _sFn.Flags.[bfi] ||| (int FnFlag.Erased)
+                            let ty = ast.Ty.[o]
+                            ast.Kind.[o] <- ast.Kind.[creation]
+                            ast.F1.[o] <- ast.F1.[creation]
+                            ast.F2.[o] <- ast.F2.[creation]
+                            ast.F3.[o] <- ast.F3.[creation]
+                            ast.F4.[o] <- ast.F4.[creation]
+                            ast.F5.[o] <- ast.F5.[creation]
+                            ast.Aux.[o] <- ast.Aux.[creation]
+                            ast.Ty.[o] <- ty
+                            okD <- true
+                elif (aux = -1 || aux <= -2) && a >= 0 && argCnt >= 1 && a + argCnt < ex.Length then
+                    let helper = ex.[a + argCnt]
+                    if code = AC_IN_DC_STEP && argCnt = 2 then
+                        let h = ex.[a]
+                        let hTy = if h >= 0 && h < ast.Kind.Length then ast.Ty.[h].Idx else (int PrimType.Unknown)
+                        let after = if aux <= -2 then -(aux + 2) else -1
+                        let si = dkNextSite after hTy siteNode siteTy siteCnt
+                        let target = if si >= 0 then siteStep.[si] else helper
+                        okD <- dkSetLambdaCall o target ast
+                    elif (code = AC_IN_DC_CLONE_REAL || code = AC_IN_DC_ABORT) && argCnt = 1 then
+                        okD <- dkSetLambdaCall o helper ast
+                if not okD && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    let t = acCallTok o ast
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: delimited continuation outside the supported suspension shape (a cut nested in an operand or closure, a live-across value that is not a scalar, a captured mutable, or more than DContRuntime.DcrtSlots live values)" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-1) sym st
+        o <- o + 1
+
 /// Elaborates every checked `Clef.Core.Actors` intrinsic call in the AST arena. Runs once per PHG build;
 /// rewritten nodes are no longer intrinsic calls, so a repeated run is a no-op on them. A call left
 /// unelaborated (a non-elidable turn fuel check) is reported when the program is otherwise clean.
@@ -401,3 +502,4 @@ let bakeDContAndActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     let t = acCallTok o ast
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: actor/continuation intrinsic has no single-image native elaboration (a turn whose fuel check cannot be elided)" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-1) sym st
         o <- o + 1
+    bakeDContFrames lim src tok ast ex sym st

@@ -35,6 +35,7 @@ sources = [
     "Frontend/TypeChecker/DContAndRpcChecker.clef",
     "Frontend/TypeChecker/PatMailboxProtocolChecker.clef",
     "Baker/ReactorIncrementalElaborator.clef",
+    "Baker/DContStateMachineElaborator.clef",
     "Frontend/TypeChecker/ExprChecker.clef",
     "Frontend/TypeChecker/DeclAndSigChecker.clef",
     "Frontend/TypeChecker/TypeInvariants.clef",

@@ -21,6 +21,7 @@ open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
 open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+open Clef.Compiler.Service.Baker.DContStateMachineElaborator
 
 /// True iff nominal type name `(rOff, rLen)` matches base token `nt` (exact or generic-instantiation suffix).
 let tcNominalNameMatchesTok (src: int array) (rOff: int) (rLen: int) (tok: TokenSoA) (nt: int) : bool =
@@ -1467,6 +1468,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if expectedTy <> (int PrimType.Unknown) then
                     let _ = tcAcUnifyTypeChecked retNA expectedTy fiA inferredA tpCntA src tok ast ex sym
                     ()
+                // Real delimited continuations: `DCont.create` keeps an unchecked copy of its body for the suspension recipe.
+                let lhsPreA = ast.F1.[callee].Idx
+                let ckPreA = classifyBuiltinQName src tok ast.F1.[lhsPreA].Idx ast.F2.[callee].Idx
+                let isDcCreateA = ckPreA = (int CallKind.DContCreate) && argCnt = 2
+                let dcPristineA = if isDcCreateA then tcCloneAstSubtree ex.[argStart + 1] ast ex st 0 else -1
+                let dcErrBeforeA = st.[(stSlotIdx StateSlot.ErrCnt)]
                 let argCapA = if argCnt > 0 then argCnt else 1
                 let argTysA : int array = Array.create argCapA (int PrimType.Unknown)
                 let argUnifyOkA : int array = Array.create argCapA 1
@@ -1512,6 +1519,49 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 ast.F4.[o] <- nodeIndex (if ckA >= (int CallKind.ActorSelf) then ckA else (int CallKind.User))
                 ast.F5.[o] <- fiA
                 ty <- acInstType retNA fiA inferredA true tpCntA tpOwnA src tok ast ex sym st
+                let dcTokA = ast.F1.[lhsA].Idx
+                if isDcCreateA && ckA = (int CallKind.DContCreate) && dcPristineA >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
+                    // Saturate the site: an unchecked creation block and step lambda, typed here and stashed past the
+                    // call's arguments (`[cuts; body; creation; step]`) for Baker (`bakeDContFrames`).
+                    let cOkA : int array = Array.create 1 1
+                    let cutsA = acConst ex.[argStart] cOkA src tok ast ex sym st
+                    let outA : int array = Array.create 3 (-1)
+                    let anchorA = acCallTok o ast
+                    if cOkA.[0] <> 0 && dsmSaturate o cutsA dcPristineA ex.[argStart + 1] (if anchorA >= 0 then anchorA else dcTokA) dcTokA outA src tok ast ex sym st then
+                        let rTyNA = if retNA >= 0 && (int ast.Kind.[retNA]) = (int NodeKind.TyNamed) && ast.F3.[retNA].Idx >= 3 then ex.[ast.F2.[retNA].Idx + 1] else -1
+                        let resumeTyA = if rTyNA >= 0 then acInstType rTyNA fiA inferredA true tpCntA tpOwnA src tok ast ex sym st else (int PrimType.Int)
+                        let _ = checkExpr outA.[0] ty src tok ast ex sym strBuf st
+                        let psA : int array = Array.create 2 ty
+                        psA.[1] <- resumeTyA
+                        let _ = checkExpr outA.[1] (internFnSigArr sym st 2 (int PrimType.Unknown) psA) src tok ast ex sym strBuf st
+                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA && at >= 0 && at + 4 <= ex.Length then
+                            ex.[at] <- ex.[argStart]
+                            ex.[at + 1] <- ex.[argStart + 1]
+                            ex.[at + 2] <- outA.[0]
+                            ex.[at + 3] <- outA.[1]
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + 4
+                            ast.F2.[o] <- nodeIndex (at)
+                            ast.Aux.[o] <- -1
+                            if outA.[2] >= 0 then ast.Aux.[outA.[2]] <- -(o + 2)
+                elif (ckA = (int CallKind.DContStep) && argCnt = 2) || ((ckA = (int CallKind.DContClone) || ckA = (int CallKind.DContAbort)) && argCnt = 1) then
+                    // Helper for a handle whose site is not known statically: the aborted step, slot-copying clone or
+                    // first-claim abort, stashed at `ex.[F2 + F3]`.
+                    let helperA = dsmIntrinsicHelper ckA dcTokA src tok ast ex sym st
+                    if helperA >= 0 then
+                        let psA : int array = Array.create 2 argTysA.[0]
+                        if argCnt = 2 then psA.[1] <- argTysA.[1]
+                        let _ = checkExpr helperA (internFnSigArr sym st argCnt (int PrimType.Unknown) psA) src tok ast ex sym strBuf st
+                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if at >= 0 && at + argCnt + 1 <= ex.Length then
+                            let mutable hiA = 0
+                            while hiA < argCnt do
+                                ex.[at + hiA] <- ex.[argStart + hiA]
+                                hiA <- hiA + 1
+                            ex.[at + argCnt] <- helperA
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + argCnt + 1
+                            ast.F2.[o] <- nodeIndex (at)
+                            ast.Aux.[o] <- -1
             elif naIntrinsicOf callee src tok ast sym st > 0 then
                 // RFC 0014 signal / named tensor intrinsics: typed and layout-checked here, elaborated by Baker (`bakeNamedTensors`).
                 let nCode = naIntrinsicOf callee src tok ast sym st

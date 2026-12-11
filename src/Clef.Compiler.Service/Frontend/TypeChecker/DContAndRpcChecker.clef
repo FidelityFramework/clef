@@ -95,6 +95,13 @@ let literal AC_IN_RX_COMBINE = 31
 let literal AC_IN_RX_TIE_BREAK = 32
 let literal AC_IN_INC_CUTOFF = 33
 let literal AC_IN_PHASE_B_FIRST = 24
+// Real delimited-continuation surface (`DCont.create` / `yieldCut` / `step` / `clone` / `abort`): checked here (VC-STATE,
+// VC-ONE, VC-MULTI), saturated by `DContStateMachineElaborator`, and rewritten by `DContAndActorElaborator`.
+let literal AC_IN_DC_CREATE = 34
+let literal AC_IN_DC_YIELD_CUT = 35
+let literal AC_IN_DC_STEP = 36
+let literal AC_IN_DC_CLONE_REAL = 37
+let literal AC_IN_DC_ABORT = 38
 
 // ---- Affine use-count modes -------------------------------------------------
 let literal AC_USE_MOVE = 0      // passing the token (or an alias) as a call argument consumes it (ReplyToken linearity)
@@ -163,7 +170,9 @@ prove ac_codes_ordered =
         && AC_IN_PA_COMPLETE < AC_IN_PHASE_B_FIRST && AC_IN_PHASE_B_FIRST = AC_IN_SPAWN && AC_IN_SPAWN < AC_IN_ARM_TIMER
         && AC_IN_ARM_TIMER < AC_IN_PAT_PROTOCOL && AC_IN_PAT_PROTOCOL < AC_IN_PAT_STEP && AC_IN_PAT_STEP < AC_IN_PAT_SELECT
         && AC_IN_PAT_SELECT < AC_IN_RX_LEVELIZE && AC_IN_RX_LEVELIZE < AC_IN_RX_FAN_OUT && AC_IN_RX_FAN_OUT < AC_IN_RX_COMBINE
-        && AC_IN_RX_COMBINE < AC_IN_RX_TIE_BREAK && AC_IN_RX_TIE_BREAK < AC_IN_INC_CUTOFF)
+        && AC_IN_RX_COMBINE < AC_IN_RX_TIE_BREAK && AC_IN_RX_TIE_BREAK < AC_IN_INC_CUTOFF
+        && AC_IN_INC_CUTOFF < AC_IN_DC_CREATE && AC_IN_DC_CREATE < AC_IN_DC_YIELD_CUT && AC_IN_DC_YIELD_CUT < AC_IN_DC_STEP
+        && AC_IN_DC_STEP < AC_IN_DC_CLONE_REAL && AC_IN_DC_CLONE_REAL < AC_IN_DC_ABORT)
 
 prove ac_use_modes_distinct =
     ensure (AC_USE_MOVE <> AC_USE_RESUME && AC_USE_RESUME <> AC_USE_PAT_STEP && AC_USE_MOVE <> AC_USE_PAT_STEP
@@ -216,6 +225,11 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
         elif tokEqLit src tok m "cloneFrame" then AC_IN_DC_CLONE
         elif tokEqLit src tok m "registerAbortDrop" then AC_IN_DC_ABORT_DROP
         elif tokEqLit src tok m "checkStateRange" then AC_IN_DC_STATE
+        elif tokEqLit src tok m "create" then AC_IN_DC_CREATE
+        elif tokEqLit src tok m "yieldCut" then AC_IN_DC_YIELD_CUT
+        elif tokEqLit src tok m "step" then AC_IN_DC_STEP
+        elif tokEqLit src tok m "clone" then AC_IN_DC_CLONE_REAL
+        elif tokEqLit src tok m "abort" then AC_IN_DC_ABORT
         else AC_IN_NONE
     elif modTag = AC_MOD_PROSPERO then
         if tokEqLit src tok m "resetFrame" then AC_IN_PR_RESET
@@ -270,7 +284,7 @@ let acIntrinsicFnOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.CoreIntrinsic then fi
                         else -1
 
-/// Map a post-typecheck stamped `CallKind` (`122..154`, stamped by `ExprChecker` only on verified `[<ClefIntrinsic>]`
+/// Map a post-typecheck stamped `CallKind` (`122..159`, stamped by `ExprChecker` only on verified `[<ClefIntrinsic>]`
 /// actor/protocol/reactor calls) to its `AC_IN_*` code (`AC_IN_NONE` for any other call kind).
 let acCallKindToCode (ck: int) : int =
     if ck = (int CallKind.ActorSelf) then AC_IN_SELF
@@ -290,6 +304,11 @@ let acCallKindToCode (ck: int) : int =
     elif ck = (int CallKind.DContCloneFrame) then AC_IN_DC_CLONE
     elif ck = (int CallKind.DContRegisterAbortDrop) then AC_IN_DC_ABORT_DROP
     elif ck = (int CallKind.DContCheckStateRange) then AC_IN_DC_STATE
+    elif ck = (int CallKind.DContCreate) then AC_IN_DC_CREATE
+    elif ck = (int CallKind.DContYieldCut) then AC_IN_DC_YIELD_CUT
+    elif ck = (int CallKind.DContStep) then AC_IN_DC_STEP
+    elif ck = (int CallKind.DContClone) then AC_IN_DC_CLONE_REAL
+    elif ck = (int CallKind.DContAbort) then AC_IN_DC_ABORT
     elif ck = (int CallKind.ProsperoResetFrame) then AC_IN_PR_RESET
     elif ck = (int CallKind.ProsperoCheckGenWrap) then AC_IN_PR_GEN_WRAP
     elif ck = (int CallKind.ProsperoTransferForeignHandle) then AC_IN_PR_XFER
@@ -7790,8 +7809,26 @@ let rec acCheckClosureRetireAt (nid: int) (rem: int) (callSite: int) (fnBody: in
                 if c >= 0 && rem > 0 then acCheckClosureRetireAt c (rem - 1) callSite fnBody retireMask lamVis src tok ast ex sym st
                 i <- i + 1
 
+/// The body lambda of the `DCont.create` call that handle expression `e` denotes, peeling any chain of real
+/// `DCont.clone` calls (each hop resolves through `acResolveExpr`, bounded by the arena size), else `-1`
+/// (an unknown origin, such as a parameter, fails closed at every caller).
+let acRealFrameLambdaOf (e: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1
+    let lim = ast.Kind.Length
+    let mutable cur = acResolveExpr e fnBody src tok ast ex
+    let mutable hops = 0
+    while hops < lim && cur >= 0 && acCallCode cur src tok ast sym st = AC_IN_DC_CLONE_REAL do
+        invariant (0 <= hops && hops <= lim)
+        decreases (lim - hops)
+        cur <- acResolveExpr (acArg cur 0 ast ex) fnBody src tok ast ex
+        hops <- hops + 1
+    if cur >= 0 && acCallCode cur src tok ast sym st = AC_IN_DC_CREATE then
+        let lam = acArg cur 1 ast ex
+        if lam >= 0 && lam < lim && (int ast.Kind.[lam]) = (int NodeKind.Lambda) then lam else -1
+    else -1
+
 /// Check one call site `n` with intrinsic code `code` inside function declaration `dn` / body `fnBody`.
-let acCheckCallSite (n: int) (code: int) (frameCuts: int) (dn: int) (fnBody: int) (retireMask: int array) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+let acCheckCallSite(n: int) (code: int) (frameCuts: int) (dn: int) (fnBody: int) (retireMask: int array) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (ok.Length >= 1 && workCnt.Length >= 1)
     let anchor = acCallTok n ast
     if code = AC_IN_PAR || code = AC_IN_PAR_PRIO then
@@ -7838,10 +7875,20 @@ let acCheckCallSite (n: int) (code: int) (frameCuts: int) (dn: int) (fnBody: int
         let opq = acTurnOpaqueCallIn body fnBody visited work workCnt src tok ast ex sym st
         if opq >= 0 then
             acReport "CCS8372 [TurnFuelUnprovedOpaqueFfi]: opaque foreign call inside a strict-fuel turn has unproved fuel and no watchdog backstop" opq DiagKind.TurnFuelUnprovedOpaqueFfi tok sym st
-    elif code = AC_IN_DC_FRAME then
+    elif code = AC_IN_DC_FRAME || code = AC_IN_DC_CREATE then
         let cuts = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
         if ok.[0] = 0 || cuts < 0 then
             acReport "CCS8364 [DContStateOutOfRange]: the frame cut count is not a provably non-negative constant" anchor DiagKind.DContStateOutOfRange tok sym st
+    elif code = AC_IN_DC_YIELD_CUT then
+        // VC-STATE: every cut lies inside its enclosing `DCont.create cuts ...` with `1 <= cut <= cuts`.
+        let cut = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        if frameCuts < 0 || ok.[0] = 0 || cut < 1 || cut > frameCuts then
+            acReport "CCS8364 [DContStateOutOfRange]: the cut lies outside the enclosing frame's [1, cuts] range" anchor DiagKind.DContStateOutOfRange tok sym st
+    elif code = AC_IN_DC_CLONE_REAL then
+        // VC-MULTI: a multi-shot copy of a real frame requires every capture of its body to be PureCopyable.
+        let lam = acRealFrameLambdaOf (acArg n 0 ast ex) fnBody src tok ast ex sym st
+        if lam < 0 || acFrameBadCapture lam dn fnBody src tok ast ex sym st >= 0 then
+            acReport "CCS8366 [DContNonCopyableMultiShot]: the frame is ineligible for multi-shot resumption" anchor DiagKind.DContNonCopyableMultiShot tok sym st
     elif code = AC_IN_DC_SUSPEND then
         let cut = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
         if frameCuts < 0 || ok.[0] = 0 || cut < 1 || cut > frameCuts then
@@ -7927,7 +7974,7 @@ let rec acScanCallsAt (nid: int) (rem: int) (frameCuts: int) (dn: int) (fnBody: 
             let code = acCallCode nid src tok ast sym st
             if code <> AC_IN_NONE then
                 acCheckCallSite nid code frameCuts dn fnBody retireMask ok visited work workCnt src tok ast ex sym st
-                if code = AC_IN_DC_FRAME then
+                if code = AC_IN_DC_FRAME || code = AC_IN_DC_CREATE then
                     isDcFrame <- true
                     let cuts = acConst (acArg nid 0 ast ex) ok src tok ast ex sym st
                     childFrameCuts <- if ok.[0] <> 0 && cuts >= 0 then cuts else -1
@@ -8067,6 +8114,82 @@ let acCheckFrameOrigins (nid: int) (fnBody: int) (src: int array) (tok: TokenSoA
         let resSeenCnt : int array = Array.zeroCreate 1
         acCheckFrameOriginsAt nid ast.Kind.Length (-1) nid fnBody resSeen resSeenCnt src tok ast ex sym st
     else ()
+
+/// Direct `DCont.step` claims, on the worst path through `nid`, of the handle bound by `Let` node `letB` (name
+/// `(nOff, nLen)`): `If` / `Match` branches take the maximum, sequencing sums, and a closure body is its own claim
+/// context (its steps are dynamic, like a call through a stepping helper).
+let rec acStepClaimsAt (nid: int) (rem: int) (letB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0)
+    ensure fun r -> r >= 0 && r <= 2
+    decreases rem
+    let lim = ast.Kind.Length
+    if nid < 0 || nid >= lim || rem = 0 then 0
+    else
+        let k = (int ast.Kind.[nid])
+        if k = (int NodeKind.Lambda) then 0
+        elif k = (int NodeKind.If) then
+            let c = acStepClaimsAt ast.F1.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+            let t = acStepClaimsAt ast.F2.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+            let e = acStepClaimsAt ast.F3.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+            let r = c + (if t > e then t else e)
+            if r > 2 then 2 elif r < 0 then 0 else r
+        elif k = (int NodeKind.Match) then
+            let mutable best = 0
+            let aStart = ast.F2.[nid].Idx
+            let aCntRaw = ast.F3.[nid].Idx
+            let aCnt = if aCntRaw > 0 then aCntRaw else 0
+            let mutable ai = 0
+            while ai < aCnt do
+                invariant (0 <= ai && ai <= aCnt && best >= 0 && best <= 2)
+                decreases (aCnt - ai)
+                let arm = acExAt ex (aStart + ai)
+                let a = acStepClaimsAt arm (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+                if a > best && a <= 2 then best <- a
+                ai <- ai + 1
+            let r = acStepClaimsAt ast.F1.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st + best
+            if r > 2 then 2 elif r < 0 then 0 else r
+        else
+            let mutable total = 0
+            if k = (int NodeKind.Call) && acCallCode nid src tok ast sym st = AC_IN_DC_STEP then
+                let a0 = acArg nid 0 ast ex
+                if acIsVarNamed a0 nOff nLen src tok ast && acVarBinder a0 fnBody src tok ast ex = letB then total <- 1
+            let ccRaw = acChildCnt nid ast
+            let cc = if ccRaw > 0 then ccRaw else 0
+            let mutable i = 0
+            while i < cc do
+                invariant (0 <= i && i <= cc && total >= 0 && total <= 2)
+                decreases (cc - i)
+                let c = acChildAt nid i ast ex
+                if c >= 0 then
+                    let sum = total + acStepClaimsAt c (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+                    total <- if sum > 2 then 2 elif sum < 0 then 0 else sum
+                i <- i + 1
+            total
+
+/// VC-ONE (`CCS8365`) for real frames: a single-shot handle bound by `DCont.create` / `DCont.clone` is stepped at
+/// most once on any path of its scope; a repeated static step must go through a rebinding, a clone, or a stepping
+/// helper whose own single call site claims the frame dynamically.
+let rec acCheckStepOriginsAt (nid: int) (rem: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (rem >= 0)
+    decreases rem
+    let lim = ast.Kind.Length
+    if nid >= 0 && nid < lim && rem > 0 then
+        if (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 then
+            let rc = acCallCode (acPeel ast.F4.[nid].Idx ast) src tok ast sym st
+            if rc = AC_IN_DC_CREATE || rc = AC_IN_DC_CLONE_REAL then
+                let t = ast.F1.[nid].Idx
+                let ps = acParentScopeOfAt fnBody lim nid ast ex
+                let scope = if ps >= 0 then ps else fnBody
+                if acStepClaimsAt scope lim nid (tokStart tok t) (tokLen tok t) fnBody src tok ast ex sym st > 1 then
+                    acReport "CCS8365 [DContDoubleResume]: a single-shot frame handle is stepped more than once on one path" t DiagKind.DContDoubleResume tok sym st
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 then acCheckStepOriginsAt c (rem - 1) fnBody src tok ast ex sym st
+            i <- i + 1
 
 /// True iff resolved type `ty` is a `ReplyToken<...>` record.
 let acTyIsReplyToken (ty: int) (src: int array) (sym: SymStore) (st: int array) : bool =
@@ -10304,6 +10427,7 @@ let acCheckActorPhaseA (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     acCheckReplyParams dn body src tok ast ex sym st
                     acCheckReplyBindersAt body ast.Kind.Length body src tok ast ex sym st
                     acCheckFrameOrigins body body src tok ast ex sym st
+                    acCheckStepOriginsAt body ast.Kind.Length body src tok ast ex sym st
                     acScanCalls body dn body retireMask okScr visited work workCnt src tok ast ex sym st
             fi <- fi + 1
         acCheckSelfWaitCycles fnCnt src tok ast ex sym st

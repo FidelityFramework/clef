@@ -2002,6 +2002,11 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         elif tokEqLit src tok memT "cloneFrame" then (int CallKind.DContCloneFrame)
         elif tokEqLit src tok memT "registerAbortDrop" then (int CallKind.DContRegisterAbortDrop)
         elif tokEqLit src tok memT "checkStateRange" then (int CallKind.DContCheckStateRange)
+        elif tokEqLit src tok memT "create" then (int CallKind.DContCreate)
+        elif tokEqLit src tok memT "yieldCut" then (int CallKind.DContYieldCut)
+        elif tokEqLit src tok memT "step" then (int CallKind.DContStep)
+        elif tokEqLit src tok memT "clone" then (int CallKind.DContClone)
+        elif tokEqLit src tok memT "abort" then (int CallKind.DContAbort)
         else -1
     elif tokEqLit src tok modT "Prospero" then
         if tokEqLit src tok memT "resetFrame" then (int CallKind.ProsperoResetFrame)

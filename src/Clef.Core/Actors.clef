@@ -108,6 +108,20 @@ type SlotHeader : struct(layout = BitPacked) = {
 type PatSession : struct =
     | PatSessionOpen
 
+/// Outcome of one `DCont.step`: suspended at a cut, ran to the delimiter, or claimed and retired.
+type DContStep<'Yield, 'Result> =
+    | DContSuspended of 'Yield
+    | DContCompleted of 'Result
+    | DContAborted
+
+/// Handle of a flat delimited-continuation frame (dcont-representation.md §4, §6).
+/// `Id` names the frame slot; `State` and `CutClaim` snapshot its discriminant and first-claim word.
+type DContHandle<'Yield, 'Resume, 'Result> : struct = {
+    Id       : int
+    State    : int
+    CutClaim : int
+}
+
 /// Slot-addressed messaging and fuel-bounded turns.
 [<ClefCorePrelude>]
 module Actor =
@@ -233,6 +247,195 @@ module DCont =
     /// @returns: Checked state tag.
     [<ClefIntrinsic("DCont.checkStateRange")>]
     val checkStateRange (cuts: int) (state: int) : int
+
+    /// Saturates a resumable body into a flat single-shot frame.
+    /// @param cuts: Number of suspension cuts in the body.
+    /// @param body: Delimited body; each `yieldCut` inside it is one cut.
+    /// @returns: Handle of the not-yet-started frame.
+    [<ClefIntrinsic("DCont.create")>]
+    val create<'Yield, 'Resume, 'Result> (cuts: int) (body: unit -> 'Result) : DContHandle<'Yield, 'Resume, 'Result>
+
+    /// Suspends the enclosing frame at a cut, passing a value outward.
+    /// @param cut: Suspension cut index in `[1, cuts]`.
+    /// @param outVal: Value yielded to the stepping caller.
+    /// @returns: Value delivered by the next step.
+    [<ClefIntrinsic("DCont.yieldCut")>]
+    val yieldCut<'Yield, 'Resume> (cut: int) (outVal: 'Yield) : 'Resume
+
+    /// Claims the frame and runs it to its next cut or its delimiter.
+    /// @param h: Frame handle.
+    /// @param input: Value delivered at the suspended cut (ignored before the first cut).
+    /// @returns: Suspension, completion, or abort.
+    [<ClefIntrinsic("DCont.step")>]
+    val step<'Yield, 'Resume, 'Result> (h: DContHandle<'Yield, 'Resume, 'Result>) (input: 'Resume) : DContStep<'Yield, 'Result>
+
+    /// Copies a multi-shot frame: the discriminant and every live-across slot, with a fresh open claim.
+    /// @param h: Frame handle.
+    /// @returns: Independent frame handle.
+    [<ClefIntrinsic("DCont.clone")>]
+    val clone<'Yield, 'Resume, 'Result> (h: DContHandle<'Yield, 'Resume, 'Result>) : DContHandle<'Yield, 'Resume, 'Result>
+
+    /// Retires a suspended frame through its first-claim word.
+    /// @param h: Frame handle.
+    /// @returns: `true` iff this call won the claim and retired the frame.
+    [<ClefIntrinsic("DCont.abort")>]
+    val abort<'Yield, 'Resume, 'Result> (h: DContHandle<'Yield, 'Resume, 'Result>) : bool
+
+/// Flat frame pool behind `DCont.create` / `step` / `clone` / `abort` (dcont-representation.md §4-§6).
+/// Frame `f` (`1 <= f <= DcrtFrameCap`) occupies `pool.[f * DcrtStride .. f * DcrtStride + DcrtStride - 1]`:
+/// `[State; CutClaim; Site; Cuts; slot 0 .. slot DcrtSlots - 1]`. Frame `0` is the null frame (never valid),
+/// and `pool.[1]` is the bump allocator. `State` is `0` before the first step, `1..Cuts` at a cut and
+/// `Cuts + 1` once completed or retired (VC-STATE); `CutClaim` is `0` open, `1` claimed by the resumption
+/// edge, `2` claimed by retirement (VC-ONE). Called only by compiler-saturated frames.
+[<ClefCorePrelude>]
+module DContRuntime =
+    /// Words per frame (literal extent `E`, VC-EXT).
+    let literal DcrtStride = 32
+
+    /// Header words before the live-across slots.
+    let literal DcrtHeader = 4
+
+    /// Live-across slots per frame.
+    let literal DcrtSlots = 28
+
+    /// Frames in the pool.
+    let literal DcrtFrameCap = 4096
+
+    prove dcrt_layout_extent =
+        ensure (DcrtHeader + DcrtSlots = DcrtStride && DcrtFrameCap >= 1 && DcrtStride >= 8)
+
+    // Discriminant and slot literals read by saturated frames (zero runtime ops).
+    prove dcrt_discriminant_literals =
+        ensure (0 < 1 && 1 < 2 && 2 < 3 && 3 < 4 && 4 < 5 && 5 < 6 && 6 < 7 && 7 < 8 && 8 < 9 && 9 < 10
+            && 10 < 11 && 11 < 12 && 12 < 13 && 13 < 14 && 14 < 15 && 15 < 16 && 16 < 17 && 17 < 18 && 18 < 19 && 19 < 20
+            && 20 < 21 && 21 < 22 && 22 < 23 && 23 < 24 && 24 < 25 && 25 < 26 && 26 < 27 && 27 < 28 && 28 < 29 && 29 < 30
+            && 30 < 31 && 31 < 32 && 32 < 33 && 33 < 34 && 34 < 35 && 35 < 36 && 36 < 37 && 37 < 38 && 38 < 39 && 39 < 40
+            && 40 < 41 && 41 < 42 && 42 < 43 && 43 < 44 && 44 < 45 && 45 < 46 && 46 < 47 && 47 < 48 && 48 < 49 && 49 < 50
+            && 50 < 51 && 51 < 52 && 52 < 53 && 53 < 54 && 54 < 55 && 55 < 56 && 56 < 57 && 57 < 58 && 58 < 59 && 59 < 60
+            && 60 < 61 && 61 < 62 && 62 < 63)
+
+    /// The frame pool; `Array.create` keeps the memoized global word-typed.
+    let dcrtPool : int array = Array.create ((DcrtFrameCap + 1) * DcrtStride) 0
+
+    /// True iff `fid` names an allocated frame.
+    let dcrtValid (fid: int) : bool =
+        fid >= 1 && fid <= DcrtFrameCap && fid <= dcrtPool.[1]
+
+    /// Allocates a not-started frame for saturated site `site` with `cuts` cuts; `0` (the null frame) when exhausted.
+    let dcrtAlloc (site: int) (cuts: int) : int =
+        ensure fun r -> 0 <= r && r <= DcrtFrameCap
+        let next = dcrtPool.[1] + 1
+        if next < 1 || next > DcrtFrameCap then 0
+        else
+            dcrtPool.[1] <- next
+            let b = next * DcrtStride
+            let mutable i = 0
+            while i < DcrtStride do
+                invariant (0 <= i && i <= DcrtStride)
+                decreases (DcrtStride - i)
+                dcrtPool.[b + i] <- 0
+                i <- i + 1
+            dcrtPool.[b + 2] <- site
+            dcrtPool.[b + 3] <- cuts
+            next
+
+    /// Saturated site of frame `fid`, or `-1` for the null frame.
+    let dcrtSite (fid: int) : int =
+        if dcrtValid fid then dcrtPool.[fid * DcrtStride + 2] else -1
+
+    /// Discriminant of frame `fid` (`-1` for the null frame).
+    let dcrtState (fid: int) : int =
+        if dcrtValid fid then dcrtPool.[fid * DcrtStride] else -1
+
+    /// Claims frame `fid` for one resumption (VC-ONE): returns its discriminant when it is not yet completed and its
+    /// cut is open (taking the claim for the resumption edge), else `-1` (completed, retired, or claimed).
+    let dcrtEnter (fid: int) : int =
+        ensure fun r -> -1 <= r
+        if not (dcrtValid fid) then -1
+        else
+            let b = fid * DcrtStride
+            let s = dcrtPool.[b]
+            if s < 0 || s > dcrtPool.[b + 3] || dcrtPool.[b + 1] <> 0 then -1
+            else
+                dcrtPool.[b + 1] <- 1
+                s
+
+    /// Records a suspension of frame `fid` at cut `cut`: stores the discriminant and opens the new cut's claim.
+    let dcrtSuspend (fid: int) (cut: int) : unit =
+        if dcrtValid fid then
+            let b = fid * DcrtStride
+            if cut <= dcrtPool.[b + 3] then
+                dcrtPool.[b] <- cut
+                dcrtPool.[b + 1] <- 0
+
+    /// Records that frame `fid` ran to its delimiter: discriminant `Cuts + 1`, claim kept by the resumption edge.
+    let dcrtFinish (fid: int) : unit =
+        if dcrtValid fid then
+            let b = fid * DcrtStride
+            dcrtPool.[b] <- dcrtPool.[b + 3] + 1
+
+    /// Reads live-across slot `k` of frame `fid`.
+    let dcrtLoad (fid: int) (k: int) : int =
+        if dcrtValid fid && k >= 0 && k < DcrtSlots then dcrtPool.[fid * DcrtStride + DcrtHeader + k] else 0
+
+    /// Spills `v` into live-across slot `k` of frame `fid`.
+    let dcrtStore (fid: int) (k: int) (v: int) : unit =
+        if dcrtValid fid && k >= 0 && k < DcrtSlots then dcrtPool.[fid * DcrtStride + DcrtHeader + k] <- v
+
+    /// Multi-shot copy: a fresh frame holding the discriminant and every live-across slot of `src`, with an open
+    /// claim; `0` when `src` is not a frame or the pool is exhausted.
+    let dcrtClone (src: int) : int =
+        ensure fun r -> 0 <= r && r <= DcrtFrameCap
+        if not (dcrtValid src) then 0
+        else
+            let sb = src * DcrtStride
+            let dst = dcrtAlloc dcrtPool.[sb + 2] dcrtPool.[sb + 3]
+            if dst < 1 then 0
+            else
+                let db = dst * DcrtStride
+                let mutable i = 0
+                while i < DcrtStride do
+                    invariant (0 <= i && i <= DcrtStride)
+                    decreases (DcrtStride - i)
+                    dcrtPool.[db + i] <- dcrtPool.[sb + i]
+                    i <- i + 1
+                dcrtPool.[db + 1] <- 0
+                dst
+
+    /// Retirement first-claim (VC-ONE, VC-ABORT-DROP): retires frame `fid` iff it is not completed and its cut is
+    /// open, moving the discriminant to `Cuts + 1`; `false` when the claim was already taken or the frame is done.
+    let dcrtAbort (fid: int) : bool =
+        if not (dcrtValid fid) then false
+        else
+            let b = fid * DcrtStride
+            let s = dcrtPool.[b]
+            if s < 0 || s > dcrtPool.[b + 3] || dcrtPool.[b + 1] <> 0 then false
+            else
+                dcrtPool.[b + 1] <- 2
+                dcrtPool.[b] <- dcrtPool.[b + 3] + 1
+                true
+
+    /// Discriminant snapshot for a handle of frame `fid` (`0` for the null frame).
+    let dcrtStateOrZero (fid: int) : int =
+        let s = dcrtState fid
+        if s < 0 then 0 else s
+
+    /// The `DContAborted` outcome at the step type of handle `dcrtHandle`.
+    let dcrtAbortedOf<'Yield, 'Resume, 'Result> (dcrtHandle: DContHandle<'Yield, 'Resume, 'Result>) : DContStep<'Yield, 'Result> =
+        DContAborted
+
+    /// Multi-shot copy of the frame behind `dcrtHandle` as a handle of the same type, with an open claim.
+    let dcrtCloneHandle<'Yield, 'Resume, 'Result> (dcrtHandle: DContHandle<'Yield, 'Resume, 'Result>) : DContHandle<'Yield, 'Resume, 'Result> =
+        let fid = dcrtClone dcrtHandle.Id
+        { Id = fid; State = dcrtStateOrZero fid; CutClaim = 0 }
+
+    /// Retirement first-claim of the frame behind `dcrtHandle`.
+    let dcrtAbortHandle<'Yield, 'Resume, 'Result> (dcrtHandle: DContHandle<'Yield, 'Resume, 'Result>) : bool =
+        dcrtAbort dcrtHandle.Id
+
+    /// Binder names of compiler-saturated frames, resolved by spelling (never called).
+    let dcrtBinders (dcrtFrameId: int) (dcrtInput: int) (dcrtDisc: int) (dcrtRun: bool) (dcrtOut: int) : int =
+        if dcrtRun then dcrtFrameId + dcrtInput + dcrtDisc + dcrtOut else 0
 
 /// Non-blocking supervision and retirement operations.
 [<ClefCorePrelude>]

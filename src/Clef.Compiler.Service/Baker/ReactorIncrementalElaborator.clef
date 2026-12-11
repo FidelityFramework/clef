@@ -741,7 +741,7 @@ let rxBakePhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
         decreases (lim - o)
         if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Ty.[o].Idx <> (int PrimType.Unknown) then
             let code = acCallCode o src tok ast sym st
-            if code >= AC_IN_PHASE_B_FIRST then
+            if code >= AC_IN_PHASE_B_FIRST && code <= AC_IN_INC_CUTOFF then
                 if code = AC_IN_SPAWN && fieldToks.[0] < 0 then
                     fieldToks.[0] <- rxFindIdentTok "BootEpoch" src tok st
                     fieldToks.[1] <- rxFindIdentTok "Slot" src tok st
