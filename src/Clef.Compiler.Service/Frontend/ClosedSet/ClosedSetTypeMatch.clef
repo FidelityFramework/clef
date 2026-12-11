@@ -70,22 +70,64 @@ let csMatchTypePatAtRow (patN: int) (scrutTpIdx: int) (scrutStart: int) (scrutCn
     let d = if depth < 0 then 0 elif depth > 32 then 32 else depth
     csMatchTypePatAtRowBuf patN scrutTpIdx scrutStart scrutCnt rowTy tpStart tpCnt offs lens src tok ast ex sym st d
 
-/// Validate pattern atoms of `type-pat` against §4.1.2 (tuple arity, no `_`/`^ident`, no bare unconstrained `'U`,
-/// constrained type abbreviations enforced via §3.3.1 on reachable rows `rIn`, symmetric outer-parametric invariance against scrutinee universe). Returns false on violation.
-/// Token of a `match 'T with` arm pattern naming an RPC wait-class or turn-fuel coeffect case, else `-1`.
-let csWaitClassCoeffectTok (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
-    if patN < 0 || patN >= ast.Kind.Length then -1
+/// True iff token `nt` names a Tier-2 PHG coeffect that is never nominal type identity: RPC wait classes and
+/// reasons, turn fuel, routing kinds (synchronous-rpc-liveness.md), and the Phase B Pat protocol state and
+/// reactor APG level / fractional port permission (closed-set-type-constraints.md, Mailbox Protocols and
+/// Reactor Coeffects).
+let csIsCoeffectName (nt: int) (src: int array) (tok: TokenSoA) : bool =
+    nt >= 0
+    && (tokEqLit src tok nt "AcyclicStatic" || tokEqLit src tok nt "OrderedCyclic" || tokEqLit src tok nt "Unresolved"
+        || tokEqLit src tok nt "UnresolvedRouting" || tokEqLit src tok nt "UnprovedWaitOrder" || tokEqLit src tok nt "RequestedSupervision"
+        || tokEqLit src tok nt "WaitClass" || tokEqLit src tok nt "WaitReason" || tokEqLit src tok nt "TurnFuel"
+        || tokEqLit src tok nt "RoutingKind" || tokEqLit src tok nt "SelfReferencePassed" || tokEqLit src tok nt "ContentRouted"
+        || tokEqLit src tok nt "DynamicHandle"
+        || tokEqLit src tok nt "PatProtocol" || tokEqLit src tok nt "ReactorLevel" || tokEqLit src tok nt "PortFraction")
+
+/// Token of the first coeffect name inside type pattern `patN`, recursing through constructed type arguments
+/// (`Option<WaitClass>`, `Result<_, PatProtocol>`), arrays, options, tuples and function types; else `-1`.
+let rec csCoeffectTokAt (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if patN < 0 || patN >= ast.Kind.Length || depth >= 16 then -1
     else
         let k = (int ast.Kind.[patN])
-        let nt =
-            if k = (int NodeKind.TyNamed) || k = (int NodeKind.Var) || k = (int NodeKind.PatCtor) || k = (int NodeKind.PatVar) then ast.F1.[patN].Idx
-            else -1
-        if nt < 0 then -1
-        elif tokEqLit src tok nt "AcyclicStatic" || tokEqLit src tok nt "OrderedCyclic" || tokEqLit src tok nt "Unresolved"
-            || tokEqLit src tok nt "UnresolvedRouting" || tokEqLit src tok nt "UnprovedWaitOrder" || tokEqLit src tok nt "RequestedSupervision"
-            || tokEqLit src tok nt "WaitClass" || tokEqLit src tok nt "TurnFuel" then nt
+        let f1 = ast.F1.[patN].Idx
+        if (k = (int NodeKind.TyNamed) || k = (int NodeKind.Var) || k = (int NodeKind.PatCtor) || k = (int NodeKind.PatVar)) && csIsCoeffectName f1 src tok then f1
+        elif k = (int NodeKind.TyNamed) && ast.F4.[patN].Idx = 0 then
+            // Constructed type arguments (a measure-span argument list holds tokens, not type nodes).
+            let aStart = ast.F2.[patN].Idx
+            let aCnt = if ast.F3.[patN].Idx > 0 then ast.F3.[patN].Idx else 0
+            let mutable found = -1
+            let mutable i = 0
+            while i < aCnt && found < 0 do
+                invariant (0 <= i && i <= aCnt)
+                decreases (aCnt - i)
+                let ai = aStart + i
+                if ai >= 0 && ai < ex.Length then found <- csCoeffectTokAt ex.[ai] src tok ast ex (depth + 1)
+                i <- i + 1
+            found
+        elif k = (int NodeKind.TyArr) || k = (int NodeKind.TyOpt) then csCoeffectTokAt f1 src tok ast ex (depth + 1)
+        elif k = (int NodeKind.TyTup) || k = (int NodeKind.TyFn) then
+            let eCnt = if ast.F2.[patN].Idx > 0 then ast.F2.[patN].Idx else 0
+            let mutable found = -1
+            let mutable i = 0
+            while i < eCnt && found < 0 do
+                invariant (0 <= i && i <= eCnt)
+                decreases (eCnt - i)
+                let ei = f1 + i
+                if ei >= 0 && ei < ex.Length then found <- csCoeffectTokAt ex.[ei] src tok ast ex (depth + 1)
+                i <- i + 1
+            if found < 0 && k = (int NodeKind.TyFn) then csCoeffectTokAt ast.F3.[patN].Idx src tok ast ex (depth + 1)
+            else found
         else -1
 
+/// Token of a `match 'T with` arm pattern naming (at any depth) an RPC wait-class, routing, turn-fuel, Pat
+/// protocol or reactor coeffect, else `-1`.
+let csWaitClassCoeffectTok (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    csCoeffectTokAt patN src tok ast ex 0
+
+/// Validate pattern atoms of `type-pat` against §4.1.2 (tuple arity, no `_`/`^ident`, no bare unconstrained `'U`,
+/// constrained type abbreviations enforced via §3.3.1 on reachable rows `rIn`, symmetric outer-parametric invariance against scrutinee universe). Returns false on violation.
 let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (scrutTpIdx: int) (scrutStart: int) (scrutCnt: int) (constrainedMask: int) (unconstrainedMask: int) (tpStart: int) (tpCnt: int) (rowTys: int array) (rowCnt: int) (rIn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : bool =
     require (0 <= depth && depth <= 32 && tpCnt >= 0 && tpCnt <= CS_MAX_TP && rowCnt >= 0 && rowTys.Length >= rowCnt * CS_MAX_TP)
     decreases (32 - depth)
@@ -123,7 +165,7 @@ let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (s
                     i <- i + 1
                 ok
         | _ ->
-            let wcTok = csWaitClassCoeffectTok patN src tok ast
+            let wcTok = csWaitClassCoeffectTok patN src tok ast ex
             if wcTok >= 0 then
                 // `WaitClass` / `WaitReason` / turn-fuel are Tier-2 PHG coeffects, not nominal type identity:
                 // never a `match 'T with` discriminant (synchronous-rpc-liveness.md §Wait Classification, `CCS8503`).

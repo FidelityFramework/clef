@@ -228,11 +228,11 @@ let dkSetSelfRef (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (
             true
 
 /// Elaborates intrinsic call `o` with checker code `code`; `false` when it could not be elaborated.
-let dkElabOne (o: int) (code: int) (fieldToks: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    require (fieldToks.Length >= 2)
+let dkElabOne (o: int) (code: int) (fieldToks: int array) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (fieldToks.Length >= 2 && ok.Length >= 1 && workCnt.Length >= 1)
     if code = AC_IN_SELF then dkSetSelfRef o fieldToks ast ex st
     elif code = AC_IN_TURN_FUEL then
-        if ccTryElideTurnFuel o src tok ast ex sym st then dkSetElidedTurn o ast ex sym st else false
+        if ccTryElideTurnFuel o ok visited work workCnt src tok ast ex sym st then dkSetElidedTurn o ast ex sym st else false
     elif code = AC_IN_TELL || code = AC_IN_SEND_TOKEN || code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP then
         dkRefuseSend o src ast ex sym st
     elif code = AC_IN_PAR_OWNED then dkRefuseOwnedSend o src ast ex sym st
@@ -252,17 +252,25 @@ let bakeDContAndActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
     let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
     let fieldToks : int array = Array.create 2 (-1)
+    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
+    // Fuel-elision scratch, allocated once per bake and reused by every turn.
+    let ok : int array = Array.zeroCreate 1
+    let visited : int array = Array.zeroCreate (fnCnt + 1)
+    let work : int array = Array.zeroCreate (fnCnt + 1)
+    let workCnt : int array = Array.zeroCreate 1
     let mutable o = 0
     while o < lim do
         invariant (0 <= o && o <= lim)
         decreases (lim - o)
         if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Ty.[o].Idx <> (int PrimType.Unknown) then
             let code = acCallCode o src tok ast sym st
-            if code <> AC_IN_NONE then
+            // Phase B codes are elaborated first, by `ReactorIncrementalElaborator.bakeActorsAndReactors`.
+            if code <> AC_IN_NONE && code < AC_IN_PHASE_B_FIRST then
                 if code = AC_IN_SELF && fieldToks.[0] < 0 then
                     fieldToks.[0] <- dkFindIdentTok "BootEpoch" src tok st
                     fieldToks.[1] <- dkFindIdentTok "Slot" src tok st
-                if not (dkElabOne o code fieldToks src tok ast ex sym st) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                if not (dkElabOne o code fieldToks ok visited work workCnt src tok ast ex sym st) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                     let t = acCallTok o ast
                     acReport "CCS0001 [TypeMismatch]: actor/continuation intrinsic has no single-image native elaboration (a turn whose fuel check cannot be elided)" t DiagKind.TypeMismatch tok sym st
         o <- o + 1

@@ -1401,15 +1401,17 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let pCntA = if _sFn.ParamCnt.[fiA] > 0 then _sFn.ParamCnt.[fiA] else 0
                 let retNA = if dnA >= 0 then ast.F4.[dnA].Idx else -1
                 let inferredA : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                let tpCntA : int array = Array.zeroCreate 1
+                let tpOwnA : int array = Array.zeroCreate 1
                 if expectedTy <> (int PrimType.Unknown) then
-                    acUnifyType retNA expectedTy fiA inferredA src tok ast ex sym
+                    acUnifyType retNA expectedTy fiA inferredA tpCntA src tok ast ex sym
                 let mutable aiA = 0
                 while aiA < argCnt do
                     let argNA = ex.[argStart + aiA]
                     let pTyNA = if aiA < pCntA then ast.F2.[ex.[pStartA + aiA]].Idx else -1
-                    let expA = acInstType pTyNA fiA inferredA false src tok ast ex sym st
+                    let expA = acInstType pTyNA fiA inferredA false tpCntA tpOwnA src tok ast ex sym st
                     let atA = checkExpr argNA expA src tok ast ex sym strBuf st
-                    acUnifyType pTyNA atA fiA inferredA src tok ast ex sym
+                    acUnifyType pTyNA atA fiA inferredA tpCntA src tok ast ex sym
                     if expA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) && atA <> expA && not (tcTypesTupleCompat atA expA false sym 0) then
                         let atTokA = tcAstTok ast argNA 0
                         let tmAuxA = ((expA &&& 65535) <<< 16) ||| (atA &&& 65535)
@@ -1417,9 +1419,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     if atA >= (int TypeRange.FnBase) && atA < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr argNA ast ex sym st 0
                     aiA <- aiA + 1
-                ast.F4.[o] <- nodeIndex ((int CallKind.User))
+                // Stamp the intrinsic's own call kind (122..154); Baker rewrites every one before the PHG reaches Alex.
+                let lhsA = ast.F1.[callee].Idx
+                let ckA = classifyBuiltinQName src tok ast.F1.[lhsA].Idx ast.F2.[callee].Idx
+                ast.F4.[o] <- nodeIndex (if ckA >= (int CallKind.ActorSelf) then ckA else (int CallKind.User))
                 ast.F5.[o] <- fiA
-                ty <- acInstType retNA fiA inferredA true src tok ast ex sym st
+                ty <- acInstType retNA fiA inferredA true tpCntA tpOwnA src tok ast ex sym st
             elif naIntrinsicOf callee src tok ast sym st > 0 then
                 // RFC 0014 signal / named tensor intrinsics: typed and layout-checked here, elaborated by Baker (`bakeNamedTensors`).
                 let nCode = naIntrinsicOf callee src tok ast sym st
@@ -1485,6 +1490,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let modT = ast.F1.[lhsN].Idx
                     if findLocal src sym st (tokStart tok modT) (tokLen tok modT) < 0 then
                         bi <- classifyBuiltinQName src tok modT memT
+                        // Actor / reactor kinds are admitted only through the trusted-intrinsic branch above.
+                        if bi >= (int CallKind.ActorSelf) then bi <- -1
                         if bi = (int CallKind.AtomicFence) then
                             if tokEqLit src tok memT "fenceAcquire" then atomicOrd <- (int AtomicOrder.Acquire)
                             elif tokEqLit src tok memT "fenceRelease" then atomicOrd <- (int AtomicOrder.Release)
@@ -1526,6 +1533,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static array allocation length" (if at >= 0 then tokStart tok at else tokStart tok memT) (if at >= 0 then tokLen tok at else tokLen tok memT) (int DiagKind.OblBounds) sym st
                         if isAnyArrTy expectedTy then
                             let elemZ = arrElemTy expectedTy sym
+                            let ziBndZ : int array = Array.zeroCreate 4
+                            tcSettleLazyInvZi elemZ src tok ast ex sym st ziBndZ 0
                             if tcTyContainsOpaqueOutside elemZ sym st 0 then
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract elements with Array.zeroCreate" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             elif not (tcComputeZeroInhabited elemZ sym 0) then
@@ -1757,6 +1766,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
                                 reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
                         let elemA = if isAnyViewTy expectedTy then accessElemTy sym expectedTy else (int PrimType.Int)
+                        let ziBndA : int array = Array.zeroCreate 4
+                        tcSettleLazyInvZi elemA src tok ast ex sym st ziBndA 0
                         if tcTyContainsOpaqueOutside elemA sym st 0 then
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract elements with Arena.alloc" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                         elif not (tcComputeZeroInhabited elemA sym 0) then

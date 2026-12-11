@@ -304,6 +304,7 @@ let isRfc0008RemovedOrVestigialAttr (src: int array) (tok: TokenSoA) (t: int) : 
     || tokEqLit src tok t "Measure"
     || tokEqLit src tok t "RpcPriority"
     || tokEqLit src tok t "SupervisedRpc"
+    || tokEqLit src tok t "IncrementalCutoff"
 
 /// True iff hard cutover is active and `t` names a moved or pruned attribute that must be rejected with `CCS0040`.
 let isRejectedRfc0008Attr (src: int array) (tok: TokenSoA) (t: int) : bool =

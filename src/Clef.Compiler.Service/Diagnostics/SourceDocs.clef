@@ -244,13 +244,14 @@ let docFindAttachedTargetOff (src: int array) (afterDoc: int) (n: int) : int =
                 keepAttrs <- false
         if failed || p >= n then -1
         else
-            // Check documentable item starters: `module`, `signature`, `let`, `val`, `type`, `prove`, `require`, `member`, `|`, or record field `Ident :`
+            // Check documentable item starters: `module`, `signature`, `let`, `val`, `type`, `prove`, `require`, `member`, `dimension`, `measure`, `axis`, `|`, or record field `Ident :`
             let rem = n - p
             if docSliceStartsWith src p rem "module " || docSliceStartsWith src p rem "let " ||
                docSliceStartsWith src p rem "val " || docSliceStartsWith src p rem "type " ||
                docSliceStartsWith src p rem "prove " || docSliceStartsWith src p rem "require " ||
                docSliceStartsWith src p rem "signature " || docSliceStartsWith src p rem "inline " ||
-               docSliceStartsWith src p rem "member " || src.[p] = 124 then p
+               docSliceStartsWith src p rem "member " || docSliceStartsWith src p rem "dimension " ||
+               docSliceStartsWith src p rem "measure " || docSliceStartsWith src p rem "axis " || src.[p] = 124 then p
             else
                 // Record field starter: `[A-Za-z_][A-Za-z0-9_']* [spaces/tabs] :`
                 let c0 = src.[p]

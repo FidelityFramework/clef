@@ -1,0 +1,302 @@
+module Clef.Compiler.Service.Baker.ReactorIncrementalElaborator
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+
+// =========================================================================
+// Phase B reactors, Pat protocols, dynamic spawn and timers
+// (incremental-computation.md §15, prospero-supervision.md §8.1-§8.2, scheduler-contract.md §7.1).
+//
+// Checks (`rxCheckReactorPhaseB`, run once per compilation from FileChecker):
+//   * `CCS8379`: `Reactor.combine assoc left right` joins parallel branches; `assoc` must be the literal `true`
+//     attesting the `prove` + `Proof.equals` associativity law of §15.4. `Reactor.portFanOut a b total`
+//     splits a `ReadWrite` port into `ReadOnly` shares that must rejoin to exactly pi = 1 in `QF_LRA`:
+//     `a > 0`, `b > 0`, `total > 0` and `a + b = total` over literals (shares `a/total + b/total = 1`).
+//   * `Reactor.levelize level width` is compile-time APG levelization (§15.1): literal `level >= 0`,
+//     `width >= 1`; `Reactor.tieBreak` literal components must fit their key field (below).
+//
+// Elaboration (`rxBakePhaseB`, run by Baker before `bakeDContAndActors`): every Phase B intrinsic call is
+// rewritten in place into baseline Clef nodes that Alex already witnesses (`CallKind.Id`, `Binop`, `Tuple`,
+// `Record`, `Ok`, nullary DU case), so no Phase B call kind crosses the witness boundary:
+//   * `Reactor.levelize level _` -> `level`; `Reactor.portFanOut _ _ total` -> `total`;
+//   * `Reactor.combine _ l r` -> `(l, r)`: the canonically ordered join pair. Proved associativity makes
+//     every grouping of the pair reduction equal, so the pair is the grouping-independent join value;
+//   * `Reactor.tieBreak tag micro level slot` -> the lexicographic key
+//     `((tag * 2^16 + micro) * 2^16 + level) * 2^16 + slot` (`tag < 2^15`, others `< 2^16`): an
+//     order-embedding of `(logicalTag, microstep, apgLevel, slotIndex)` into one signed 64-bit integer;
+//   * `Incremental.withCutoff _ value` -> `value` (single-image stabilization recomputes eagerly; the typed
+//     cutoff only suppresses downstream propagation, which a single evaluation never performs);
+//   * `Pat.protocol ...` -> `PatSessionOpen`; `Pat.step proto ...` -> `proto` (the multiset state is erased
+//     `prove let` ghost state); `Pat.selectiveReceive _ _ msgTag` -> `msgTag` (O(1) table hit on a checked tag);
+//   * `Actor.armTimer _ tag` -> `tag` (the `TimerExpiry` edge has no scheduler to deliver to in one image);
+//   * `Actor.spawn behavior initial` -> `Ok { BootEpoch = 1; Slot = 1 }`: the single image's control plane
+//     holds the root slot `0` and one vacant slot, which the spawn claims (`SlotVacant -> SlotInitializing`).
+// =========================================================================
+
+/// Key field width of the canonical tie-break (`2^16`).
+let literal RX_TIE_FIELD = 65536
+
+/// Exclusive bound on the logical tag component so the packed key stays a non-negative signed 64-bit value.
+let literal RX_TIE_TAG_LIMIT = 32768
+
+prove rx_tie_key_fits =
+    ensure (RX_TIE_FIELD = 65536 && RX_TIE_TAG_LIMIT = 32768 && RX_TIE_TAG_LIMIT * 2 = RX_TIE_FIELD)
+
+// ---- Checks ------------------------------------------------------------------
+
+/// Run the per-site Phase B reactor checks on call `n` with intrinsic code `code`.
+let rxCheckCallSite (n: int) (code: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (ok.Length >= 1)
+    let anchor = acCallTok n ast
+    if code = AC_IN_RX_COMBINE then
+        let assoc = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        if ok.[0] = 0 || assoc = 0 then
+            acReport "CCS8379 [ReactorCombineNotAssociative]: the parallel join `combine` lacks a proved associativity law" anchor DiagKind.ReactorCombineNotAssociative tok sym st
+    elif code = AC_IN_RX_FAN_OUT then
+        let a = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        let aOk = ok.[0] <> 0
+        let b = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+        let bOk = ok.[0] <> 0
+        let total = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+        let tOk = ok.[0] <> 0
+        // `a <= total - b` with every term positive cannot overflow; together with `a >= total - b` it is `a + b = total`.
+        let balanced = aOk && bOk && tOk && a > 0 && b > 0 && total > 0 && a <= total - b && a >= total - b
+        if not balanced then
+            acReport "CCS8379 [ReactorCombineNotAssociative]: the fractional port shares do not rejoin to a balanced pi = 1 (QF_LRA port conservation)" anchor DiagKind.ReactorCombineNotAssociative tok sym st
+    elif code = AC_IN_RX_LEVELIZE then
+        let level = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        let lOk = ok.[0] <> 0
+        let width = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+        if not (lOk && ok.[0] <> 0 && level >= 0 && width >= 1) then
+            acReport "CCS0001 [TypeMismatch]: reactor levelization needs a literal level >= 0 and width >= 1 (compile-time APG levelization)" anchor DiagKind.TypeMismatch tok sym st
+    elif code = AC_IN_RX_TIE_BREAK then
+        let mutable bad = false
+        let mutable i = 0
+        while i < 4 do
+            invariant (0 <= i && i <= 4)
+            decreases (4 - i)
+            let v = acConst (acArg n i ast ex) ok src tok ast ex sym st
+            let lim = if i = 0 then RX_TIE_TAG_LIMIT else RX_TIE_FIELD
+            if ok.[0] <> 0 && (v < 0 || v >= lim) then bad <- true
+            i <- i + 1
+        if bad then
+            acReport "CCS0001 [TypeMismatch]: a tie-break component lies outside its canonical key field (tag < 2^15, microstep/level/slot < 2^16)" anchor DiagKind.TypeMismatch tok sym st
+
+/// Visit every reactor call in `nid` and run the per-site checks.
+let rec rxScanAt (nid: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0 && ok.Length >= 1)
+    decreases nid
+    if nid < ast.Kind.Length then
+        if (int ast.Kind.[nid]) = (int NodeKind.Call) then
+            let code = acCallCode nid src tok ast sym st
+            if code >= AC_IN_RX_LEVELIZE && code <= AC_IN_RX_TIE_BREAK then rxCheckCallSite nid code ok src tok ast ex sym st
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then rxScanAt c ok src tok ast ex sym st
+            i <- i + 1
+
+/// Reactor checks (`CCS8379`, levelization and tie-break ranges) over every concrete function body.
+let rxCheckReactorPhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if acActorSurfacePresent src sym st then
+        let _sFn = sym.Core.Fn
+        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = if fnCntRaw > 0 && fnCntRaw <= _sFn.Flags.Length then fnCntRaw else 0
+        let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
+        let ok : int array = Array.zeroCreate 1
+        let mutable fi = 0
+        while fi < fnCnt do
+            invariant (0 <= fi && fi <= fnCnt)
+            decreases (fnCnt - fi)
+            let body = acCheckedFnBody fi ast sym
+            if body >= 0 && fi < _sFn.NameOff.Length && acSeenInsert seen _sFn.NameOff.[fi] then
+                rxScanAt body ok src tok ast ex sym st
+            fi <- fi + 1
+
+// ---- Elaboration -------------------------------------------------------------
+
+/// Rewrites call `o` into the pass-through of its `argIdx`-th argument (`CallKind.Id`).
+let rxSetId (o: int) (argIdx: int) (ast: AstSoA) (ex: int array) : bool =
+    let a = ast.F2.[o].Idx
+    if argIdx < 0 || argIdx >= ast.F3.[o].Idx || a < 0 || a + argIdx >= ex.Length then false
+    else
+        ex.[a] <- ex.[a + argIdx]
+        ast.F3.[o] <- nodeIndex (1)
+        ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+        ast.F5.[o] <- 0
+        true
+
+/// Allocates the integer literal `v`; `-1` when the arena is exhausted.
+let rxIntLit (v: int) (ast: AstSoA) (st: int array) : int =
+    let n = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) 0
+    if n >= 0 then
+        ast.Aux.[n] <- v
+        ast.Ty.[n] <- nodeIndex ((int PrimType.Int))
+    n
+
+/// Allocates `lhs op rhs : int`; `-1` when an operand is missing or the arena is exhausted.
+let rxIntBin (op: TokenKind) (lhs: int) (rhs: int) (ast: AstSoA) (st: int array) : int =
+    if lhs < 0 || rhs < 0 then -1
+    else
+        let b = allocAst ast st (int NodeKind.Binop) (int op) lhs rhs 0 0
+        if b >= 0 then ast.Ty.[b] <- nodeIndex ((int PrimType.Int))
+        b
+
+/// `Reactor.tieBreak tag micro level slot` -> `((tag * F + micro) * F + level) * F + slot` in place.
+let rxSetTieBreak (o: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    let a = ast.F2.[o].Idx
+    if ast.F3.[o].Idx < 4 || a < 0 || a + 3 >= ex.Length then false
+    else
+        let tag = ex.[a]
+        let micro = ex.[a + 1]
+        let level = ex.[a + 2]
+        let slot = ex.[a + 3]
+        let k1 = rxIntBin TokenKind.Plus (rxIntBin TokenKind.Star tag (rxIntLit RX_TIE_FIELD ast st) ast st) micro ast st
+        let k2 = rxIntBin TokenKind.Plus (rxIntBin TokenKind.Star k1 (rxIntLit RX_TIE_FIELD ast st) ast st) level ast st
+        let k3 = rxIntBin TokenKind.Star k2 (rxIntLit RX_TIE_FIELD ast st) ast st
+        if k3 < 0 || slot < 0 then false
+        else
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Binop))
+            ast.F1.[o] <- nodeIndex ((int TokenKind.Plus))
+            ast.F2.[o] <- nodeIndex (k3)
+            ast.F3.[o] <- nodeIndex (slot)
+            ast.F4.[o] <- nodeIndex (0)
+            ast.F5.[o] <- 0
+            ast.Ty.[o] <- nodeIndex ((int PrimType.Int))
+            true
+
+/// `Reactor.combine _ l r` -> the tuple `(l, r)` in place (the call's own result type is `'T * 'T`).
+let rxSetCombinePair (o: int) (ast: AstSoA) (ex: int array) : bool =
+    let a = ast.F2.[o].Idx
+    let ty = ast.Ty.[o].Idx
+    if ast.F3.[o].Idx < 3 || a < 0 || a + 2 >= ex.Length || ty < (int TypeRange.TupBase) || ty >= (int TypeRange.OptBase) then false
+    else
+        ex.[a] <- ex.[a + 1]
+        ex.[a + 1] <- ex.[a + 2]
+        ast.Kind.[o] <- toNodeKind ((int NodeKind.Tuple))
+        ast.F1.[o] <- nodeIndex (a)
+        ast.F2.[o] <- nodeIndex (2)
+        ast.F3.[o] <- nodeIndex (1)
+        ast.F4.[o] <- nodeIndex (0)
+        ast.F5.[o] <- 0
+        true
+
+/// The DU case of `duId` spelled `name`, or `-1`.
+let rxFindCase (duId: int) (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
+    let cases = sym.Core.DuCase
+    let lim = st.[(stSlotIdx StateSlot.DuCaseCnt)]
+    let n = if lim < 0 then 0 elif lim > cases.DuId.Length then cases.DuId.Length else lim
+    let mutable found = -1
+    let mutable c = 0
+    while c < n && found < 0 do
+        invariant (0 <= c && c <= n)
+        decreases (n - c)
+        if cases.DuId.[c] = duId && bytesEqLit src cases.NameOff.[c] cases.NameLen.[c] name then found <- c
+        c <- c + 1
+    found
+
+/// Rewrites call `o` into nullary case `caseName` of its own DU result type.
+let rxSetNullary (o: int) (caseName: string) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    let ty = ast.Ty.[o].Idx
+    let duId = if ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then ty - (int TypeRange.DuBase) else -1
+    let ci = if duId >= 0 then rxFindCase duId caseName src sym st else -1
+    if ci < 0 then false
+    else
+        let anchor = acCallTok o ast
+        ast.Kind.[o] <- toNodeKind ((int NodeKind.Var))
+        ast.F1.[o] <- nodeIndex (anchor)
+        ast.F2.[o] <- nodeIndex (0)
+        ast.F3.[o] <- nodeIndex (0)
+        ast.F4.[o] <- nodeIndex ((int VarKind.NullaryDu))
+        ast.F5.[o] <- ci
+        true
+
+/// First identifier token spelling `name` (the `Clef.Core.Actors` prelude declares every field it needs), or `-1`.
+let rxFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int array) : int =
+    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
+    let mutable found = -1
+    let mutable t = 0
+    while t < n && found < 0 do
+        invariant (0 <= t && t <= n)
+        decreases (n - t)
+        if tok.Kind.[t] = TokenKind.Ident && tokEqLit src tok t name then found <- t
+        t <- t + 1
+    found
+
+/// `Actor.spawn behavior initial` -> `Ok { BootEpoch = 1; Slot = 1 }` (result type `Result<ActorRef<'Msg>, RpcFault>`).
+/// `fieldToks` holds the `BootEpoch` and `Slot` field-name tokens.
+let rxSetSpawn (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (fieldToks.Length >= 2)
+    let resTy = ast.Ty.[o].Idx
+    let refTy = if resTy >= (int TypeRange.ResBase) && resTy < (int TypeRange.FnBase) then sym.Core.Res.OkTy.[resTy - (int TypeRange.ResBase)] else -1
+    let at = st.[(stSlotIdx StateSlot.ExCnt)]
+    let a = ast.F2.[o].Idx
+    if refTy < (int TypeRange.RecBase) || refTy >= (int TypeRange.DuBase) || fieldToks.[0] < 0 || fieldToks.[1] < 0
+        || at < 0 || at + 4 > ex.Length || a < 0 || a >= ex.Length || ast.F3.[o].Idx < 1 then false
+    else
+        let epoch = rxIntLit 1 ast st
+        let slot = rxIntLit 1 ast st
+        if epoch < 0 || slot < 0 then false
+        else
+            st.[(stSlotIdx StateSlot.ExCnt)] <- at + 4
+            ex.[at] <- fieldToks.[0]
+            ex.[at + 1] <- epoch
+            ex.[at + 2] <- fieldToks.[1]
+            ex.[at + 3] <- slot
+            let r = allocAst ast st (int NodeKind.Record) (-1) at 2 (refTy - (int TypeRange.RecBase)) 0
+            if r < 0 then false
+            else
+                ast.Ty.[r] <- nodeIndex (refTy)
+                ex.[a] <- r
+                ast.F3.[o] <- nodeIndex (1)
+                ast.F4.[o] <- nodeIndex ((int CallKind.CtorOk))
+                ast.F5.[o] <- 0
+                true
+
+/// Elaborates Phase B intrinsic call `o` with checker code `code`; `false` when it could not be elaborated.
+let rxElabOne (o: int) (code: int) (fieldToks: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (fieldToks.Length >= 2)
+    if code = AC_IN_RX_LEVELIZE then rxSetId o 0 ast ex
+    elif code = AC_IN_RX_FAN_OUT then rxSetId o 2 ast ex
+    elif code = AC_IN_RX_COMBINE then rxSetCombinePair o ast ex
+    elif code = AC_IN_RX_TIE_BREAK then rxSetTieBreak o ast ex st
+    elif code = AC_IN_INC_CUTOFF then rxSetId o 1 ast ex
+    elif code = AC_IN_PAT_PROTOCOL then rxSetNullary o "PatSessionOpen" src ast sym st
+    elif code = AC_IN_PAT_STEP then rxSetId o 0 ast ex
+    elif code = AC_IN_PAT_SELECT then rxSetId o 2 ast ex
+    elif code = AC_IN_ARM_TIMER then rxSetId o 1 ast ex
+    elif code = AC_IN_SPAWN then rxSetSpawn o fieldToks ast ex sym st
+    else false
+
+/// Elaborates every checked Phase B intrinsic call in the AST arena (runs before `bakeDContAndActors`). A call
+/// left unelaborated is reported when the program is otherwise clean, so none ever reaches the Alex boundary.
+let rxBakePhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
+    let fieldToks : int array = Array.create 2 (-1)
+    let mutable o = 0
+    while o < lim do
+        invariant (0 <= o && o <= lim)
+        decreases (lim - o)
+        if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Ty.[o].Idx <> (int PrimType.Unknown) then
+            let code = acCallCode o src tok ast sym st
+            if code >= AC_IN_PHASE_B_FIRST then
+                if code = AC_IN_SPAWN && fieldToks.[0] < 0 then
+                    fieldToks.[0] <- rxFindIdentTok "BootEpoch" src tok st
+                    fieldToks.[1] <- rxFindIdentTok "Slot" src tok st
+                if not (rxElabOne o code fieldToks src tok ast ex sym st) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    acReport "CCS0001 [TypeMismatch]: reactor/protocol intrinsic has no single-image native elaboration" (acCallTok o ast) DiagKind.TypeMismatch tok sym st
+        o <- o + 1

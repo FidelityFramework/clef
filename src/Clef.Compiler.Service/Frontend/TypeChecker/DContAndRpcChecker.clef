@@ -47,6 +47,9 @@ let literal AC_MOD_REPLY = 2
 let literal AC_MOD_DCONT = 3
 let literal AC_MOD_PROSPERO = 4
 let literal AC_MOD_PLATFORM = 5
+let literal AC_MOD_PAT = 6
+let literal AC_MOD_REACTOR = 7
+let literal AC_MOD_INCREMENTAL = 8
 
 // ---- Intrinsic codes -------------------------------------------------------
 let literal AC_IN_NONE = 0
@@ -73,6 +76,20 @@ let literal AC_IN_PR_DISPATCH = 20
 let literal AC_IN_PA_SUBMIT = 21
 let literal AC_IN_PA_CANCEL = 22
 let literal AC_IN_PA_COMPLETE = 23
+// Phase B (prospero-supervision.md §8.1-§8.2, incremental-computation.md §15). Codes at or above
+// `AC_IN_PHASE_B_FIRST` are checked by `PatMailboxProtocolChecker` / `ReactorIncrementalElaborator`
+// and elaborated by `ReactorIncrementalElaborator`.
+let literal AC_IN_SPAWN = 24
+let literal AC_IN_ARM_TIMER = 25
+let literal AC_IN_PAT_PROTOCOL = 26
+let literal AC_IN_PAT_STEP = 27
+let literal AC_IN_PAT_SELECT = 28
+let literal AC_IN_RX_LEVELIZE = 29
+let literal AC_IN_RX_FAN_OUT = 30
+let literal AC_IN_RX_COMBINE = 31
+let literal AC_IN_RX_TIE_BREAK = 32
+let literal AC_IN_INC_CUTOFF = 33
+let literal AC_IN_PHASE_B_FIRST = 24
 
 // ---- Affine use-count modes -------------------------------------------------
 let literal AC_USE_MOVE = 0      // every by-value occurrence of the name is a move (ReplyToken linearity)
@@ -84,8 +101,8 @@ let literal AC_USE_SAT = 3
 // `CCS8360` aux: the `WaitReason` discriminant `RequestedSupervision` renders as info.
 let literal AC_WAIT_REQUESTED_SUPERVISION = 2
 
-// Bit width beyond which `2^genBits` exceeds every representable restart count.
-let literal AC_GEN_BITS_SATURATED = 30
+// Bit width at which `2^genBits` exceeds every representable (signed 64-bit) restart count.
+let literal AC_GEN_BITS_SATURATED = 63
 
 let literal AC_NO_BOUND = -2147483647
 
@@ -96,10 +113,14 @@ prove ac_codes_ordered =
         && AC_IN_DC_RESUME < AC_IN_DC_CLONE && AC_IN_DC_CLONE < AC_IN_DC_ABORT_DROP && AC_IN_DC_ABORT_DROP < AC_IN_DC_STATE
         && AC_IN_DC_STATE < AC_IN_PR_RESET && AC_IN_PR_RESET < AC_IN_PR_GEN_WRAP && AC_IN_PR_GEN_WRAP < AC_IN_PR_XFER
         && AC_IN_PR_XFER < AC_IN_PR_RETIRE && AC_IN_PR_RETIRE < AC_IN_PR_DISPATCH && AC_IN_PR_DISPATCH < AC_IN_PA_SUBMIT
-        && AC_IN_PA_SUBMIT < AC_IN_PA_CANCEL && AC_IN_PA_CANCEL < AC_IN_PA_COMPLETE)
+        && AC_IN_PA_SUBMIT < AC_IN_PA_CANCEL && AC_IN_PA_CANCEL < AC_IN_PA_COMPLETE
+        && AC_IN_PA_COMPLETE < AC_IN_PHASE_B_FIRST && AC_IN_PHASE_B_FIRST = AC_IN_SPAWN && AC_IN_SPAWN < AC_IN_ARM_TIMER
+        && AC_IN_ARM_TIMER < AC_IN_PAT_PROTOCOL && AC_IN_PAT_PROTOCOL < AC_IN_PAT_STEP && AC_IN_PAT_STEP < AC_IN_PAT_SELECT
+        && AC_IN_PAT_SELECT < AC_IN_RX_LEVELIZE && AC_IN_RX_LEVELIZE < AC_IN_RX_FAN_OUT && AC_IN_RX_FAN_OUT < AC_IN_RX_COMBINE
+        && AC_IN_RX_COMBINE < AC_IN_RX_TIE_BREAK && AC_IN_RX_TIE_BREAK < AC_IN_INC_CUTOFF)
 
 prove ac_use_modes_distinct =
-    ensure (AC_USE_MOVE <> AC_USE_RESUME && AC_USE_SAT > 1 && AC_NO_BOUND < 0 && AC_GEN_BITS_SATURATED < 31)
+    ensure (AC_USE_MOVE <> AC_USE_RESUME && AC_USE_SAT > 1 && AC_NO_BOUND < 0 && AC_GEN_BITS_SATURATED = 63)
 
 // =========================================================================
 // Intrinsic recognition
@@ -113,6 +134,9 @@ let acModTag (src: int array) (tok: TokenSoA) (t: int) : int =
     elif tokEqLit src tok t "DCont" then AC_MOD_DCONT
     elif tokEqLit src tok t "Prospero" then AC_MOD_PROSPERO
     elif tokEqLit src tok t "PlatformAsync" then AC_MOD_PLATFORM
+    elif tokEqLit src tok t "Pat" then AC_MOD_PAT
+    elif tokEqLit src tok t "Reactor" then AC_MOD_REACTOR
+    elif tokEqLit src tok t "Incremental" then AC_MOD_INCREMENTAL
     else AC_MOD_NONE
 
 /// Intrinsic code of member token `m` inside actor-family module `modTag`.
@@ -127,6 +151,8 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
         elif tokEqLit src tok m "postAndReplySupervised" then AC_IN_PAR_SUP
         elif tokEqLit src tok m "tryPostAndReplyOwned" then AC_IN_PAR_OWNED
         elif tokEqLit src tok m "turnStrictFuel" then AC_IN_TURN_FUEL
+        elif tokEqLit src tok m "spawn" then AC_IN_SPAWN
+        elif tokEqLit src tok m "armTimer" then AC_IN_ARM_TIMER
         else AC_IN_NONE
     elif modTag = AC_MOD_REPLY then
         if tokEqLit src tok m "reply" then AC_IN_REPLY else AC_IN_NONE
@@ -150,6 +176,19 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
         elif tokEqLit src tok m "cancel" then AC_IN_PA_CANCEL
         elif tokEqLit src tok m "onComplete" then AC_IN_PA_COMPLETE
         else AC_IN_NONE
+    elif modTag = AC_MOD_PAT then
+        if tokEqLit src tok m "protocol" then AC_IN_PAT_PROTOCOL
+        elif tokEqLit src tok m "step" then AC_IN_PAT_STEP
+        elif tokEqLit src tok m "selectiveReceive" then AC_IN_PAT_SELECT
+        else AC_IN_NONE
+    elif modTag = AC_MOD_REACTOR then
+        if tokEqLit src tok m "levelize" then AC_IN_RX_LEVELIZE
+        elif tokEqLit src tok m "portFanOut" then AC_IN_RX_FAN_OUT
+        elif tokEqLit src tok m "combine" then AC_IN_RX_COMBINE
+        elif tokEqLit src tok m "tieBreak" then AC_IN_RX_TIE_BREAK
+        else AC_IN_NONE
+    elif modTag = AC_MOD_INCREMENTAL then
+        if tokEqLit src tok m "withCutoff" then AC_IN_INC_CUTOFF else AC_IN_NONE
     else AC_IN_NONE
 
 /// Function index of the trusted `[<ClefIntrinsic>]` val named by the `Mod.member` callee, else `-1`.
@@ -193,10 +232,11 @@ let acCallCode (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: Sym
 /// Collect the type variables of intrinsic val `fi`'s declared signature into the scratch
 /// `TParam` rows starting at the current `TParamCnt` (not committed). Re-run before each use:
 /// nested argument checking may overwrite the scratch rows. Returns the type-variable count.
-let acIntrinsicTpCollect (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
+let acIntrinsicTpCollect (fi: int) (cnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
+    require (cnt.Length >= 1)
     let _sFn = sym.Core.Fn
     let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
-    let cnt : int array = Array.zeroCreate 1
+    cnt.[0] <- 0
     if fi >= 0 && fi < _sFn.DeclNode.Length && tpStart >= 0 && tpStart < SYM_TPARAM_CAP then
         let dn = _sFn.DeclNode.[fi]
         let pStart = _sFn.ParamStart.[fi]
@@ -217,16 +257,18 @@ let acIntrinsicTpCollect (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 /// Resolve declared type node `tyNode` of intrinsic `fi` under the call-site substitution `inferred`
 /// (index-aligned with `acIntrinsicTpCollect`). With `defaultInt`, uninferred variables default to
 /// `int` (the generic-call convention); otherwise a node mentioning an uninferred variable is `Unknown`.
-let acInstType (tyNode: int) (fi: int) (inferred: int array) (defaultInt: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+let acInstType (tyNode: int) (fi: int) (inferred: int array) (defaultInt: bool) (scrCnt: int array) (scrOwn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (scrCnt.Length >= 1 && scrOwn.Length >= 1)
     let _sFn = sym.Core.Fn
     let _sTParam = sym.Ext.TParam
     let _sTSub = sym.Ext.TSub
     if tyNode < 0 || tyNode >= ast.Kind.Length then (if tyNode = -2 then (int PrimType.Unit) else (int PrimType.Unknown))
     else
         let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
-        let tpCnt = acIntrinsicTpCollect fi src tok ast ex sym
+        let tpCnt = acIntrinsicTpCollect fi scrCnt src tok ast ex sym
         // The node's own variables go in the scratch rows just past the signature's.
-        let own : int array = Array.zeroCreate 1
+        let own = scrOwn
+        own.[0] <- 0
         let ownStart = tpStart + tpCnt
         if ownStart < SYM_TPARAM_CAP then
             tcCollectTypeVarsInNode tyNode ownStart own src tok ast ex sym 0
@@ -267,11 +309,12 @@ let acInstType (tyNode: int) (fi: int) (inferred: int array) (defaultInt: bool) 
             r
 
 /// Unify declared type node `tyNode` of intrinsic `fi` against concrete `actTy`, refining `inferred`.
-let acUnifyType (tyNode: int) (actTy: int) (fi: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
+let acUnifyType (tyNode: int) (actTy: int) (fi: int) (inferred: int array) (scrCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
+    require (scrCnt.Length >= 1)
     let _sFn = sym.Core.Fn
     if tyNode >= 0 && tyNode < ast.Kind.Length then
         let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
-        let tpCnt = acIntrinsicTpCollect fi src tok ast ex sym
+        let tpCnt = acIntrinsicTpCollect fi scrCnt src tok ast ex sym
         let savedSc = sym.Raw.[(symSlot SymRegion.CsCurScope)]
         sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if fi >= 0 && fi < _sFn.Flags.Length then (_sFn.Flags.[fi] >>> 16) &&& 4095 else savedSc
         tcUnifyTypePattern tyNode actTy tpStart tpCnt inferred src tok ast ex sym 0
@@ -281,7 +324,9 @@ let acUnifyType (tyNode: int) (actTy: int) (fi: int) (inferred: int array) (src:
 // Structural AST children (children always precede their parent)
 // =========================================================================
 
-/// Number of expression children of node `nid` traversed by the Phase A walkers.
+/// Number of expression children of node `nid` traversed by the actor walkers. Every runtime expression kind is
+/// enumerated (fail-closed: a walker never silently skips a subtree that can hold a call, loop or capture);
+/// erased contract-only bindings (`prove let`, `require let`) are not runtime children.
 let acChildCnt (nid: int) (ast: AstSoA) : int =
     ensure fun r -> r >= 0
     if nid < 0 || nid >= ast.Kind.Length then 0
@@ -289,35 +334,65 @@ let acChildCnt (nid: int) (ast: AstSoA) : int =
         let k = (int ast.Kind.[nid])
         let f2Raw = ast.F2.[nid].Idx
         let f3Raw = ast.F3.[nid].Idx
+        let f4Raw = ast.F4.[nid].Idx
         let f2 = if f2Raw > 0 then f2Raw else 0
         let f3 = if f3Raw > 0 then f3Raw else 0
-        if k = (int NodeKind.Call) then 1 + f3
+        let f4 = if f4Raw > 0 then f4Raw else 0
+        if k = (int NodeKind.Call) || k = (int NodeKind.Record) || k = (int NodeKind.Match) || k = (int NodeKind.CeMatchBang) then 1 + f3
         elif k = (int NodeKind.Field) || k = (int NodeKind.Unary) || k = (int NodeKind.Let) || k = (int NodeKind.Lambda) || k = (int NodeKind.TyAnnot) then 1
         elif k = (int NodeKind.Require) || k = (int NodeKind.Invariant) || k = (int NodeKind.Decreases) || k = (int NodeKind.Prove) then 1
+        elif k = (int NodeKind.AssignVar) || k = (int NodeKind.LetTup) || k = (int NodeKind.Eager) || k = (int NodeKind.ArrLength) || k = (int NodeKind.EnumCast) then 1
+        elif k = (int NodeKind.CeDoBang) || k = (int NodeKind.CeUse) || k = (int NodeKind.CeReturn) || k = (int NodeKind.CeYield) then 1
         elif k = (int NodeKind.Binop) || k = (int NodeKind.While) || k = (int NodeKind.Index) || k = (int NodeKind.MatchArm) then 2
-        elif k = (int NodeKind.If) || k = (int NodeKind.For) then 3
-        elif k = (int NodeKind.Block) || k = (int NodeKind.Tuple) || k = (int NodeKind.ArrLit) then f2
-        elif k = (int NodeKind.Match) then 1 + f3
+        elif k = (int NodeKind.AssignField) || k = (int NodeKind.CeExpr) || k = (int NodeKind.TypeMatchArm) then 2
+        elif k = (int NodeKind.If) || k = (int NodeKind.For) || k = (int NodeKind.AssignIdx) || k = (int NodeKind.Slice) || k = (int NodeKind.Check) || k = (int NodeKind.CeSeqFor) then 3
+        elif k = (int NodeKind.Block) || k = (int NodeKind.Tuple) || k = (int NodeKind.ArrLit) || k = (int NodeKind.CeAsyncAll) then f2
+        elif k = (int NodeKind.InterpStr) then f2 / 2
+        elif k = (int NodeKind.CeLetBang) || k = (int NodeKind.TypeMatch) then f4
+        elif k = (int NodeKind.ArrComp) then
+            if f2Raw = (int ArrCompKind.Range) then 2
+            elif f2Raw = (int ArrCompKind.RangeStep) || f2Raw = (int ArrCompKind.ForIn) then 3
+            elif f2Raw = (int ArrCompKind.ForRange) then 4
+            elif f2Raw = (int ArrCompKind.YieldBlock) then f4
+            else 0
         else 0
 
-/// The `i`-th child of `nid` (see `acChildCnt`), or `-1`.
+/// `ex.[i]` when `i` lies inside the extra-data arena, else `-1`.
+let acExAt (ex: int array) (i: int) : int =
+    if i >= 0 && i < ex.Length then ex.[i] else -1
+
+/// The `i`-th child of `nid` (see `acChildCnt`), or `-1`. Children always precede their parent in the arena.
 let acChildAt (nid: int) (i: int) (ast: AstSoA) (ex: int array) : int =
+    ensure fun r -> r = -1 || (0 <= r && r < nid)
     if nid < 0 || nid >= ast.Kind.Length || i < 0 then -1
     else
         let k = (int ast.Kind.[nid])
+        let f1 = ast.F1.[nid].Idx
+        let f2 = ast.F2.[nid].Idx
+        let f3 = ast.F3.[nid].Idx
+        let f4 = ast.F4.[nid].Idx
         let r =
-            if k = (int NodeKind.Call) then (if i = 0 then ast.F1.[nid].Idx else ex.[ast.F2.[nid].Idx + i - 1])
-            elif k = (int NodeKind.Field) || k = (int NodeKind.TyAnnot) then ast.F1.[nid].Idx
-            elif k = (int NodeKind.Unary) || k = (int NodeKind.Require) || k = (int NodeKind.Invariant) || k = (int NodeKind.Decreases) || k = (int NodeKind.Prove) then ast.F2.[nid].Idx
-            elif k = (int NodeKind.Let) then ast.F4.[nid].Idx
-            elif k = (int NodeKind.Lambda) then ast.F3.[nid].Idx
-            elif k = (int NodeKind.Binop) then (if i = 0 then ast.F2.[nid].Idx else ast.F3.[nid].Idx)
-            elif k = (int NodeKind.While) || k = (int NodeKind.Index) then (if i = 0 then ast.F1.[nid].Idx else ast.F2.[nid].Idx)
-            elif k = (int NodeKind.MatchArm) then (if i = 0 then ast.F2.[nid].Idx else ast.F3.[nid].Idx)
-            elif k = (int NodeKind.If) then (if i = 0 then ast.F1.[nid].Idx elif i = 1 then ast.F2.[nid].Idx else ast.F3.[nid].Idx)
-            elif k = (int NodeKind.For) then (if i = 0 then ast.F2.[nid].Idx elif i = 1 then ast.F3.[nid].Idx else ast.F5.[nid])
-            elif k = (int NodeKind.Block) || k = (int NodeKind.Tuple) || k = (int NodeKind.ArrLit) then ex.[ast.F1.[nid].Idx + i]
-            elif k = (int NodeKind.Match) then (if i = 0 then ast.F1.[nid].Idx else ex.[ast.F2.[nid].Idx + i - 1])
+            if k = (int NodeKind.Call) then (if i = 0 then f1 else acExAt ex (f2 + i - 1))
+            elif k = (int NodeKind.Field) || k = (int NodeKind.TyAnnot) || k = (int NodeKind.Eager) || k = (int NodeKind.ArrLength) then f1
+            elif k = (int NodeKind.Unary) || k = (int NodeKind.Require) || k = (int NodeKind.Invariant) || k = (int NodeKind.Decreases) || k = (int NodeKind.Prove) || k = (int NodeKind.AssignVar) then f2
+            elif k = (int NodeKind.Let) then f4
+            elif k = (int NodeKind.Lambda) || k = (int NodeKind.LetTup) || k = (int NodeKind.EnumCast) then f3
+            elif k = (int NodeKind.CeDoBang) || k = (int NodeKind.CeReturn) || k = (int NodeKind.CeYield) then f1
+            elif k = (int NodeKind.CeUse) then f2
+            elif k = (int NodeKind.Binop) then (if i = 0 then f2 else f3)
+            elif k = (int NodeKind.While) || k = (int NodeKind.Index) || k = (int NodeKind.CeExpr) then (if i = 0 then f1 else f2)
+            elif k = (int NodeKind.MatchArm) || k = (int NodeKind.TypeMatchArm) then (if i = 0 then f2 else f3)
+            elif k = (int NodeKind.AssignField) then (if i = 0 then f1 else f3)
+            elif k = (int NodeKind.If) || k = (int NodeKind.AssignIdx) || k = (int NodeKind.Slice) then (if i = 0 then f1 elif i = 1 then f2 else f3)
+            elif k = (int NodeKind.Check) then (if i = 0 then f2 elif i = 1 then f3 else f4)
+            elif k = (int NodeKind.For) then (if i = 0 then f2 elif i = 1 then f3 else ast.F5.[nid])
+            elif k = (int NodeKind.CeSeqFor) then (if i = 0 then f3 elif i = 1 then f4 else ast.F5.[nid])
+            elif k = (int NodeKind.Block) || k = (int NodeKind.Tuple) || k = (int NodeKind.ArrLit) || k = (int NodeKind.CeAsyncAll) || k = (int NodeKind.ArrComp) then acExAt ex (f1 + i)
+            elif k = (int NodeKind.Record) then (if i = 0 then f1 else acExAt ex (f2 + (i - 1) * 2 + 1))
+            elif k = (int NodeKind.InterpStr) then acExAt ex (f1 + i * 2 + 1)
+            elif k = (int NodeKind.CeLetBang) then acExAt ex (f3 + i * 2 + 1)
+            elif k = (int NodeKind.TypeMatch) then acExAt ex (f3 + i)
+            elif k = (int NodeKind.Match) || k = (int NodeKind.CeMatchBang) then (if i = 0 then f1 else acExAt ex (f2 + i - 1))
             else -1
         if r >= 0 && r < nid then r else -1
 
@@ -489,38 +564,39 @@ let acHasCallBefore (nid: int) (code: int) (nOff: int) (nLen: int) (limit: int) 
 
 /// Strongest constant lower bound on parameter `(nOff, nLen)` stated by a conjunct of predicate `p`
 /// (`v > c`, `v >= c`, `c < v`, `c <= v`, `v = c`); `AC_NO_BOUND` when none.
-let rec acPredLowerBoundAt (p: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    require (p >= 0)
+let rec acPredLowerBoundAt (p: int) (nOff: int) (nLen: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (p >= 0 && ok.Length >= 1)
     decreases p
     if p < 0 || p >= ast.Kind.Length || (int ast.Kind.[p]) <> (int NodeKind.Binop) then AC_NO_BOUND
     else
         let op = ast.F1.[p].Idx
         let l = ast.F2.[p].Idx
         let r = ast.F3.[p].Idx
-        let ok : int array = Array.zeroCreate 1
         if op = (int TokenKind.And) then
-            let bl = if l >= 0 && l < p then acPredLowerBoundAt l nOff nLen src tok ast ex sym st else AC_NO_BOUND
-            let br = if r >= 0 && r < p then acPredLowerBoundAt r nOff nLen src tok ast ex sym st else AC_NO_BOUND
+            let bl = if l >= 0 && l < p then acPredLowerBoundAt l nOff nLen ok src tok ast ex sym st else AC_NO_BOUND
+            let br = if r >= 0 && r < p then acPredLowerBoundAt r nOff nLen ok src tok ast ex sym st else AC_NO_BOUND
             if bl > br then bl else br
         elif acIsVarNamed (acPeel l ast) nOff nLen src tok ast then
             let c = acConst r ok src tok ast ex sym st
             if ok.[0] = 0 then AC_NO_BOUND
-            elif op = (int TokenKind.Gt) then c + 1
+            elif op = (int TokenKind.Gt) then (if c < 9223372036854775807 then c + 1 else AC_NO_BOUND)
             elif op = (int TokenKind.Ge) || op = (int TokenKind.Eq) then c
             else AC_NO_BOUND
         elif acIsVarNamed (acPeel r ast) nOff nLen src tok ast then
             let c = acConst l ok src tok ast ex sym st
             if ok.[0] = 0 then AC_NO_BOUND
-            elif op = (int TokenKind.Lt) then c + 1
+            elif op = (int TokenKind.Lt) then (if c < 9223372036854775807 then c + 1 else AC_NO_BOUND)
             elif op = (int TokenKind.Le) || op = (int TokenKind.Eq) then c
             else AC_NO_BOUND
         else AC_NO_BOUND
 
-let acPredLowerBound (p: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    if p >= 0 then acPredLowerBoundAt p nOff nLen src tok ast ex sym st else AC_NO_BOUND
+let acPredLowerBound (p: int) (nOff: int) (nLen: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (ok.Length >= 1)
+    if p >= 0 then acPredLowerBoundAt p nOff nLen ok src tok ast ex sym st else AC_NO_BOUND
 
 /// Strongest lower bound on `(nOff, nLen)` from the top-level `require` clauses of function body `body`.
-let acRequireLowerBound (body: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+let acRequireLowerBound (body: int) (nOff: int) (nLen: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (ok.Length >= 1)
     let mutable best = AC_NO_BOUND
     if body >= 0 && body < ast.Kind.Length && (int ast.Kind.[body]) = (int NodeKind.Block) then
         let bs = ast.F1.[body].Idx
@@ -532,7 +608,7 @@ let acRequireLowerBound (body: int) (nOff: int) (nLen: int) (src: int array) (to
             decreases (bc - i)
             let s = ex.[bs + i]
             if s >= 0 && s < ast.Kind.Length && (int ast.Kind.[s]) = (int NodeKind.Require) then
-                let b = acPredLowerBound ast.F2.[s].Idx nOff nLen src tok ast ex sym st
+                let b = acPredLowerBound ast.F2.[s].Idx nOff nLen ok src tok ast ex sym st
                 if b > best then best <- b
             i <- i + 1
     best
@@ -638,7 +714,7 @@ let rec acFrameBadCaptureAt (nid: int) (dn: int) (fnBody: int) (src: int array) 
             else -1
         else
             let code = if k = (int NodeKind.Call) then acCallCode nid src tok ast sym st else AC_IN_NONE
-            if code <> AC_IN_NONE && code <= AC_IN_REPLY then acCallTok nid ast
+            if code <> AC_IN_NONE && (code <= AC_IN_REPLY || code = AC_IN_SPAWN || code = AC_IN_ARM_TIMER) then acCallTok nid ast
             else
                 let cc = acChildCnt nid ast
                 let mutable found = -1
@@ -718,13 +794,11 @@ let acScanOpaque (nid: int) (work: int array) (workCnt: int array) (visited: int
     if nid >= 0 then acScanOpaqueAt nid work workCnt visited src tok ast ex sym st else -1
 
 /// Token of the first opaque foreign call reachable from turn body `body` (transitively through user
-/// functions, each visited once), else `-1`.
-let acTurnOpaqueCall (body: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
-    let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
-    let visited : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
-    let work : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
-    let workCnt : int array = Array.zeroCreate 1
+/// functions, each visited once), else `-1`. `visited` / `work` (each at least `FnCnt` long) and `workCnt`
+/// are caller-owned scratch: `visited` must be all-zero on entry and is restored to all-zero on exit.
+let acTurnOpaqueCall (body: int) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (workCnt.Length >= 1)
+    workCnt.[0] <- 0
     let mutable found = acScanOpaque body work workCnt visited src tok ast ex sym st
     let mutable wi = 0
     // `acScanOpaque` appends to `work`; each function is enqueued at most once, so the queue is bounded by its length.
@@ -732,11 +806,21 @@ let acTurnOpaqueCall (body: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         invariant (0 <= wi && wi <= work.Length)
         decreases (work.Length - wi)
         let fi = work.[wi]
-        let dn = sym.Core.Fn.DeclNode.[fi]
+        let dn = if fi >= 0 && fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
         if dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
             found <- acScanOpaque ast.F5.[dn] work workCnt visited src tok ast ex sym st
         wi <- wi + 1
+    // Clear exactly the marks this scan set so the scratch is reusable at the next call site.
+    let enq = if workCnt.[0] < 0 then 0 elif workCnt.[0] < work.Length then workCnt.[0] else work.Length
+    let mutable ri = 0
+    while ri < enq do
+        invariant (0 <= ri && ri <= enq)
+        decreases (enq - ri)
+        let fi = work.[ri]
+        if fi >= 0 && fi < visited.Length then visited.[fi] <- 0
+        ri <- ri + 1
     found
+
 
 // =========================================================================
 // Per-call-site checks
@@ -760,9 +844,9 @@ let acCheckMessageHandle (msgArg: int) (dn: int) (anchor: int) (src: int array) 
             acReport "CCS8371 [ForeignHandleEscapesActor]: a foreign handle escapes its owning actor" anchor DiagKind.ForeignHandleEscapesActor tok sym st
 
 /// Check one call site `n` with intrinsic code `code` inside function declaration `dn` / body `fnBody`.
-let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (ok.Length >= 1 && workCnt.Length >= 1)
     let anchor = acCallTok n ast
-    let ok : int array = Array.zeroCreate 1
     if code = AC_IN_PAR || code = AC_IN_PAR_PRIO then
         // Statically guaranteed blocking waits: a wait on the caller's own slot is a feasible cycle.
         let target = acArg n (if code = AC_IN_PAR then 0 else 1) ast ex
@@ -774,7 +858,7 @@ let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (src: int array
             if ok.[0] = 0 then
                 let lb =
                     if prioN >= 0 && (int ast.Kind.[prioN]) = (int NodeKind.Var) && ast.F1.[prioN].Idx >= 0 then
-                        acRequireLowerBound fnBody (tokStart tok ast.F1.[prioN].Idx) (tokLen tok ast.F1.[prioN].Idx) src tok ast ex sym st
+                        acRequireLowerBound fnBody (tokStart tok ast.F1.[prioN].Idx) (tokLen tok ast.F1.[prioN].Idx) ok src tok ast ex sym st
                     else AC_NO_BOUND
                 if lb = AC_NO_BOUND then
                     acReport "CCS8362 [RpcPriorityContradicted]: the priority ordering of this blocking call is unproved" anchor DiagKind.RpcPriorityContradicted tok sym st
@@ -785,7 +869,7 @@ let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (src: int array
         let proved =
             if ok.[0] <> 0 then tv > 0
             elif tN >= 0 && (int ast.Kind.[tN]) = (int NodeKind.Var) && ast.F1.[tN].Idx >= 0 then
-                acRequireLowerBound fnBody (tokStart tok ast.F1.[tN].Idx) (tokLen tok ast.F1.[tN].Idx) src tok ast ex sym st > 0
+                acRequireLowerBound fnBody (tokStart tok ast.F1.[tN].Idx) (tokLen tok ast.F1.[tN].Idx) ok src tok ast ex sym st > 0
             else false
         if proved then
             recordWarnDiag (if anchor >= 0 then tokStart tok anchor else 0) (if anchor >= 0 then tokLen tok anchor else 1) (int DiagKind.RpcSupervisedTimeoutInfo) AC_WAIT_REQUESTED_SUPERVISION sym st
@@ -804,7 +888,7 @@ let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (src: int array
             acCheckMessageHandle (acArg n 1 ast ex) dn anchor src tok ast ex sym st
     elif code = AC_IN_TURN_FUEL then
         let body = acArg n 1 ast ex
-        let opq = acTurnOpaqueCall body src tok ast ex sym st
+        let opq = acTurnOpaqueCall body visited work workCnt src tok ast ex sym st
         if opq >= 0 then
             acReport "CCS8372 [TurnFuelUnprovedOpaqueFfi]: opaque foreign call inside a strict-fuel turn has unproved fuel and no watchdog backstop" opq DiagKind.TurnFuelUnprovedOpaqueFfi tok sym st
     elif code = AC_IN_DC_STATE then
@@ -831,6 +915,7 @@ let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (src: int array
         let wOk = ok.[0] <> 0
         let bounded =
             if not (gOk && rOk && wOk) || g <= 0 || r <= 0 || w <= 0 then false
+            // `2^63` exceeds every signed 64-bit restart count; below that, `1 <<< g` cannot overflow (`g <= 62`).
             elif g >= AC_GEN_BITS_SATURATED then true
             else (1 <<< g) >= r
         if not bounded then
@@ -873,24 +958,25 @@ let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (src: int array
             acReport "CCS8366 [DContNonCopyableMultiShot]: the frame is ineligible for multi-shot resumption" bad DiagKind.DContNonCopyableMultiShot tok sym st
 
 /// Visit every call in `nid` and run the per-site checks.
-let rec acScanCallsAt (nid: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    require (nid >= 0)
+let rec acScanCallsAt (nid: int) (dn: int) (fnBody: int) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0 && ok.Length >= 1 && workCnt.Length >= 1)
     decreases nid
     if nid >= 0 && nid < ast.Kind.Length then
         if (int ast.Kind.[nid]) = (int NodeKind.Call) then
             let code = acCallCode nid src tok ast sym st
-            if code <> AC_IN_NONE then acCheckCallSite nid code dn fnBody src tok ast ex sym st
+            if code <> AC_IN_NONE then acCheckCallSite nid code dn fnBody ok visited work workCnt src tok ast ex sym st
         let cc = acChildCnt nid ast
         let mutable i = 0
         while i < cc do
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt nid i ast ex
-            if c >= 0 && c < nid then acScanCallsAt c dn fnBody src tok ast ex sym st
+            if c >= 0 && c < nid then acScanCallsAt c dn fnBody ok visited work workCnt src tok ast ex sym st
             i <- i + 1
 
-let acScanCalls (nid: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    if nid >= 0 then acScanCallsAt nid dn fnBody src tok ast ex sym st else ()
+let acScanCalls (nid: int) (dn: int) (fnBody: int) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (ok.Length >= 1 && workCnt.Length >= 1)
+    if nid >= 0 then acScanCallsAt nid dn fnBody ok visited work workCnt src tok ast ex sym st else ()
 
 /// VC-ONE (`CCS8365`): every `let f = DCont.frame ...` / `DCont.cloneFrame ...` is resumed at most once per path.
 let rec acCheckFrameLetsAt (nid: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
@@ -952,7 +1038,8 @@ let acActorSurfacePresent (src: int array) (sym: SymStore) (st: int array) : boo
         let off = _sMod.NameOff.[mi]
         let len = _sMod.NameLen.[mi]
         if bytesEqLit src off len "Actor" || bytesEqLit src off len "DCont" || bytesEqLit src off len "Prospero"
-            || bytesEqLit src off len "ReplyToken" || bytesEqLit src off len "PlatformAsync" then
+            || bytesEqLit src off len "ReplyToken" || bytesEqLit src off len "PlatformAsync" || bytesEqLit src off len "Pat"
+            || bytesEqLit src off len "Reactor" || bytesEqLit src off len "Incremental" then
             hit <- true
         mi <- mi + 1
     hit
@@ -1142,6 +1229,11 @@ let acCheckActorPhaseA (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
         let fnCnt = if fnCntRaw > 0 && fnCntRaw <= _sFn.Flags.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
+        // Walker scratch, allocated once per compilation and reused by every call site.
+        let okScr : int array = Array.zeroCreate 1
+        let visited : int array = Array.zeroCreate (fnCnt + 1)
+        let work : int array = Array.zeroCreate (fnCnt + 1)
+        let workCnt : int array = Array.zeroCreate 1
         let mutable fi = 0
         while fi < fnCnt do
             invariant (0 <= fi && fi <= fnCnt)
@@ -1155,6 +1247,6 @@ let acCheckActorPhaseA (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                 if body >= 0 && body < ast.Kind.Length && acSeenInsert seen _sFn.NameOff.[fi] then
                     acCheckReplyParams dn body src tok ast ex sym st
                     acCheckFrameLets body body src tok ast ex sym st
-                    acScanCalls body dn body src tok ast ex sym st
+                    acScanCalls body dn body okScr visited work workCnt src tok ast ex sym st
             fi <- fi + 1
         acCheckSelfWaitCycles fnCnt src tok ast ex sym st

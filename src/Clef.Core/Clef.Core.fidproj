@@ -21,5 +21,6 @@ sources = [
     "Verification.clef",
     "JsInterop.clef",
     "SI.clef",
-    "Actors.clef"
+    "Actors.clef",
+    "Reactors.clef"
 ]

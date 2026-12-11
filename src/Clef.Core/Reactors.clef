@@ -1,0 +1,48 @@
+/// Deterministic single-latency-domain reactors and typed incremental cutoffs.
+[<ClefCorePrelude>]
+module Clef.Core.Reactors
+
+/// Compile-time APG levelization, fractional ports, associative joins and canonical tie-breaks.
+[<ClefCorePrelude>]
+module Reactor =
+    /// Places a reactor node on its compile-time APG level.
+    /// @param level: APG level of the node.
+    /// @param width: Number of nodes sharing the level.
+    /// @returns: Settled APG level.
+    [<ClefIntrinsic("Reactor.levelize")>]
+    val levelize (level: int) (width: int) : int
+
+    /// Splits a written port into two read-only shares that rejoin to one whole.
+    /// @param shareA: First share numerator.
+    /// @param shareB: Second share numerator.
+    /// @param total: Common share denominator.
+    /// @returns: Share denominator of the balanced fan-out.
+    [<ClefIntrinsic("Reactor.portFanOut")>]
+    val portFanOut (shareA: int) (shareB: int) (total: int) : int
+
+    /// Joins two parallel branch values under a proved associative combine.
+    /// @param associative: Attests the discharged associativity law of the join's `combine`.
+    /// @param left: Left branch value.
+    /// @param right: Right branch value.
+    /// @returns: Canonically ordered join pair.
+    [<ClefIntrinsic("Reactor.combine")>]
+    val combine<'T> (associative: bool) (left: 'T) (right: 'T) : 'T * 'T
+
+    /// Orders otherwise unordered decisions by `(logicalTag, microstep, apgLevel, slotIndex)`.
+    /// @param logicalTag: Logical tag of the reactor.
+    /// @param microstep: Same-tag microstep index.
+    /// @param apgLevel: Compile-time APG level.
+    /// @param slotIndex: Control-plane slot or SoA node index.
+    /// @returns: Lexicographic ordering key.
+    [<ClefIntrinsic("Reactor.tieBreak")>]
+    val tieBreak (logicalTag: int) (microstep: int) (apgLevel: int) (slotIndex: int) : int
+
+/// Incremental nodes with typed cutoffs.
+[<ClefCorePrelude>]
+module Incremental =
+    /// Associates a typed cutoff predicate with an incremental node value.
+    /// @param cutoff: Returns `true` when a change need not propagate.
+    /// @param value: Node value.
+    /// @returns: Node value.
+    [<ClefIntrinsic("Incremental.withCutoff")>]
+    val withCutoff<'T> (cutoff: 'T -> 'T -> bool) (value: 'T) : 'T

@@ -104,6 +104,10 @@ type SlotHeader : struct(layout = BitPacked) = {
     Gen : int
 } invariant (0 <= Gen && Gen <= 65535)
 
+/// Erased session of a count-bounded Pat mailbox protocol; the multiset state itself is `prove let` ghost state.
+type PatSession : struct =
+    | PatSessionOpen
+
 /// Slot-addressed messaging and fuel-bounded turns.
 [<ClefCorePrelude>]
 module Actor =
@@ -163,6 +167,20 @@ module Actor =
     /// @returns: Turn result or budget fault.
     [<ClefIntrinsic("Actor.turnStrictFuel")>]
     val turnStrictFuel<'T> (fuel: int) (turn: unit -> 'T) : Result<'T, RpcFault>
+
+    /// Spawns a supervised actor into a vacant slot of the caller's supervision domain.
+    /// @param behavior: Turn function folding one message into the actor state.
+    /// @param initial: Initial actor state.
+    /// @returns: Slot-stable reference to the new actor, or `RpcAdmissionRefused` when no slot is vacant.
+    [<ClefIntrinsic("Actor.spawn")>]
+    val spawn<'State, 'Msg> (behavior: 'State -> 'Msg -> 'State) (initial: 'State) : Result<ActorRef<'Msg>, RpcFault>
+
+    /// Arms a standalone timer bound to the calling incarnation.
+    /// @param delay: Expiry delay in milliseconds.
+    /// @param tag: Tag carried by the `TimerExpiry` resumption edge.
+    /// @returns: Armed timer tag.
+    [<ClefIntrinsic("Actor.armTimer")>]
+    val armTimer (delay: int<ms>) (tag: int) : int
 
 /// Linear reply-table operations.
 [<ClefCorePrelude>]
@@ -271,3 +289,31 @@ module PlatformAsync =
     /// @param operation: Platform operation identifier.
     [<ClefIntrinsic("PlatformAsync.onComplete")>]
     val onComplete (token: IncarnationToken) (operation: int) : unit
+
+/// Count-bounded, star-free mailbox protocols settled in QF_LIA.
+[<ClefCorePrelude>]
+module Pat =
+    /// Declares a mailbox protocol with literal send and receive bounds.
+    /// @param maxSends: Upper bound on `!` send obligations.
+    /// @param maxRecvs: Upper bound on `?` receive capabilities.
+    /// @param bounded: `true` for a star-free protocol; `false` declares an unbounded `*`.
+    /// @returns: Erased protocol session.
+    [<ClefIntrinsic("Pat.protocol")>]
+    val protocol (maxSends: int) (maxRecvs: int) (bounded: bool) : PatSession
+
+    /// Advances a protocol by one step of sends and receives.
+    /// @param session: Protocol session before the step.
+    /// @param sends: Sends performed by the step.
+    /// @param receives: Receives performed by the step.
+    /// @param admitted: Whether the step's reservation was admitted; a refused step leaves the state unchanged.
+    /// @returns: Protocol session after the step.
+    [<ClefIntrinsic("Pat.step")>]
+    val step (session: PatSession) (sends: int) (receives: int) (admitted: bool) : PatSession
+
+    /// Dispatches a message through a two-entry per-tag table in constant time.
+    /// @param tag0: First table tag.
+    /// @param tag1: Second table tag.
+    /// @param messageTag: Tag of the received message.
+    /// @returns: Selected message tag.
+    [<ClefIntrinsic("Pat.selectiveReceive")>]
+    val selectiveReceive (tag0: int) (tag1: int) (messageTag: int) : int

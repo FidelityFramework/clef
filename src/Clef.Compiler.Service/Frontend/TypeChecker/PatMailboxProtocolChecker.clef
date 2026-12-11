@@ -1,0 +1,216 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.PatMailboxProtocolChecker
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+
+// =========================================================================
+// Count-bounded, star-free Pat mailbox protocols (prospero-supervision.md §8.2, CCS8376-CCS8378).
+//
+// A protocol `Pat.protocol maxSends maxRecvs bounded` declares the `!` / `?` multiplicity bounds of one
+// mailbox. Settlement is a Tier-2 `QF_LIA` coeffect over literal tag counts:
+//   * `CCS8376`: a protocol whose bounds are not compile-time literals, are negative, or that declares an
+//     unbounded `*` (`bounded = false`) leaves decidable `QF_LIA` and is rejected before the ProofKernel
+//     is ever asked to decide it;
+//   * `CCS8377`: `Pat.step proto sends recvs admitted` advances the protocol state. Steps chain through
+//     their first argument (`let p1 = Pat.step p0 ...`), so the multiset at a step is the sum of the counts
+//     along its chain back to the declaring `Pat.protocol`. A count that is not a literal, is negative, or
+//     whose chain sum exceeds the declared bound is a violation, as is a step whose protocol cannot be
+//     traced to a declaration. A step with a literal `admitted = false` is a refused reservation (§8 / §8.2
+//     rule 4) and leaves the state unchanged; a run-time `admitted` is costed as admitted (worst case);
+//   * `CCS8378`: `Pat.selectiveReceive tag0 tag1 msgTag` lowers to an O(1) per-tag dispatch table, so its
+//     tags must be distinct non-negative literals; a literal negative message tag is out of range.
+//
+// The protocol state is `prove let` ghost state. A count argument that names a `prove let` binding is not
+// costed here: reading ghost state from runtime code is `CCS8485`, reported by the expression checker.
+// The pass is a pure AST analysis over checked bodies; it allocates only its caller-owned scratch.
+// =========================================================================
+
+/// Upper bound on protocol chain links followed from one step (each link strictly decreases the node id).
+let literal PM_MAX_CHAIN = 4096
+
+prove pm_chain_bounded =
+    ensure (PM_MAX_CHAIN > 0)
+
+/// True iff `nid` contains a `prove let (nOff, nLen)` ghost binding (searched through runtime children only:
+/// a ghost binding is a block statement, which is itself a child).
+let rec pmHasProveLetAt (nid: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    require (nid >= 0)
+    decreases nid
+    if nid >= ast.Kind.Length then false
+    elif (int ast.Kind.[nid]) = (int NodeKind.ProveLet) && ast.F1.[nid].Idx >= 0
+        && bytesEq src (tokStart tok ast.F1.[nid].Idx) (tokLen tok ast.F1.[nid].Idx) src nOff nLen then true
+    else
+        let cc = acChildCnt nid ast
+        let mutable hit = false
+        let mutable i = 0
+        while i < cc && not hit do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then hit <- pmHasProveLetAt c nOff nLen src tok ast ex
+            i <- i + 1
+        hit
+
+/// True iff argument `a` names a `prove let` ghost binding of function body `fnBody`.
+let pmIsGhostRef (a: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    if a < 0 || a >= ast.Kind.Length || (int ast.Kind.[a]) <> (int NodeKind.Var) || ast.F1.[a].Idx < 0 || fnBody < 0 then false
+    else
+        let t = ast.F1.[a].Idx
+        pmHasProveLetAt fnBody (tokStart tok t) (tokLen tok t) src tok ast ex
+
+/// The protocol-valued expression `p` resolved through `let` aliases to a `Pat.protocol` / `Pat.step` call, or `-1`.
+let pmResolveProto (p: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let mutable cur = acPeel p ast
+    let mutable hops = 0
+    let mutable settled = false
+    while not settled && hops < PM_MAX_CHAIN do
+        invariant (0 <= hops && hops <= PM_MAX_CHAIN)
+        decreases (PM_MAX_CHAIN - hops)
+        let code = acCallCode cur src tok ast sym st
+        if code = AC_IN_PAT_PROTOCOL || code = AC_IN_PAT_STEP then settled <- true
+        elif cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Var) && ast.F1.[cur].Idx >= 0 then
+            let t = ast.F1.[cur].Idx
+            let rhs = acFindLetRhs fnBody (tokStart tok t) (tokLen tok t) src tok ast ex
+            // A `let` right-hand side precedes its use; anything else is not a traceable alias.
+            if rhs >= 0 && rhs < cur then cur <- rhs
+            else
+                cur <- -1
+                settled <- true
+        else
+            cur <- -1
+            settled <- true
+        hops <- hops + 1
+    if settled then cur else -1
+
+/// `CCS8376` for a `Pat.protocol` call whose bounds are not finite non-negative literals.
+let pmCheckProtocol (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (ok.Length >= 1)
+    let maxS = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+    let sOk = ok.[0] <> 0
+    let maxR = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+    let rOk = ok.[0] <> 0
+    let bounded = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+    let bOk = ok.[0] <> 0
+    if not (sOk && rOk && bOk && bounded <> 0 && maxS >= 0 && maxR >= 0) then
+        acReport "CCS8376 [PatProtocolUnboundedStar]: the mailbox protocol has an unbounded `*` or a non-literal multiplicity bound, leaving decidable QF_LIA" (acCallTok n ast) DiagKind.PatProtocolUnboundedStar tok sym st
+
+/// True iff the `Pat.protocol` call `n` declares well-formed literal bounds (no `CCS8376`); bounds into `bounds`.
+let pmProtocolBounds (n: int) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (bounds.Length >= 2 && ok.Length >= 1)
+    let maxS = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+    let sOk = ok.[0] <> 0
+    let maxR = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+    let rOk = ok.[0] <> 0
+    let bounded = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+    let bOk = ok.[0] <> 0
+    bounds.[0] <- maxS
+    bounds.[1] <- maxR
+    sOk && rOk && bOk && bounded <> 0 && maxS >= 0 && maxR >= 0
+
+/// `CCS8377` for `Pat.step` call `n`: literal non-negative counts whose chain sums stay within the declared bounds.
+/// `acc` (length >= 4) and `bounds` (length >= 2) are caller-owned scratch.
+let pmCheckStep (n: int) (fnBody: int) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (acc.Length >= 4 && bounds.Length >= 2 && ok.Length >= 1)
+    let anchor = acCallTok n ast
+    // acc.[0] / acc.[1]: send / receive sums; acc.[2]: 1 while every count is settled; acc.[3]: 1 on a ghost count.
+    acc.[0] <- 0
+    acc.[1] <- 0
+    acc.[2] <- 1
+    acc.[3] <- 0
+    let mutable cur = n
+    let mutable root = -1
+    let mutable hops = 0
+    while cur >= 0 && root < 0 && hops < PM_MAX_CHAIN do
+        invariant (0 <= hops && hops <= PM_MAX_CHAIN)
+        decreases (PM_MAX_CHAIN - hops)
+        let code = acCallCode cur src tok ast sym st
+        if code = AC_IN_PAT_PROTOCOL then root <- cur
+        elif code = AC_IN_PAT_STEP then
+            let sArg = acArg cur 1 ast ex
+            let rArg = acArg cur 2 ast ex
+            let adm = acConst (acArg cur 3 ast ex) ok src tok ast ex sym st
+            // A literal refused reservation leaves the state unchanged (§8.2 rule 4).
+            let refused = ok.[0] <> 0 && adm = 0
+            if pmIsGhostRef sArg fnBody src tok ast ex || pmIsGhostRef rArg fnBody src tok ast ex then acc.[3] <- 1
+            else
+                let s = acConst sArg ok src tok ast ex sym st
+                let sOk = ok.[0] <> 0
+                let r = acConst rArg ok src tok ast ex sym st
+                let rOk = ok.[0] <> 0
+                if not (sOk && rOk) || s < 0 || r < 0 then acc.[2] <- 0
+                elif not refused then
+                    // Sums saturate above any representable bound instead of overflowing.
+                    acc.[0] <- if s > 4611686018427387903 - acc.[0] then 4611686018427387903 else acc.[0] + s
+                    acc.[1] <- if r > 4611686018427387903 - acc.[1] then 4611686018427387903 else acc.[1] + r
+            let prev = pmResolveProto (acArg cur 0 ast ex) fnBody src tok ast ex sym st
+            cur <- if prev >= 0 && prev < cur then prev else -1
+        else cur <- -1
+        hops <- hops + 1
+    if acc.[3] = 0 then
+        if root < 0 then
+            acReport "CCS8377 [PatProtocolMultisetViolation]: the protocol advanced by this step cannot be traced to a `Pat.protocol` declaration" anchor DiagKind.PatProtocolMultisetViolation tok sym st
+        elif pmProtocolBounds root bounds ok src tok ast ex sym st then
+            if acc.[2] = 0 then
+                acReport "CCS8377 [PatProtocolMultisetViolation]: a protocol step count is not a non-negative literal settled in QF_LIA" anchor DiagKind.PatProtocolMultisetViolation tok sym st
+            elif acc.[0] > bounds.[0] || acc.[1] > bounds.[1] then
+                acReport "CCS8377 [PatProtocolMultisetViolation]: the sends or receives exceed the declared bounded `!`/`?` multiset protocol" anchor DiagKind.PatProtocolMultisetViolation tok sym st
+
+/// `CCS8378` for `Pat.selectiveReceive tag0 tag1 msgTag`: distinct non-negative literal table tags.
+let pmCheckSelect (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (ok.Length >= 1)
+    let t0 = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+    let ok0 = ok.[0] <> 0
+    let t1 = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+    let ok1 = ok.[0] <> 0
+    let m = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+    let mOk = ok.[0] <> 0
+    if not (ok0 && ok1) || t0 < 0 || t1 < 0 || t0 = t1 || (mOk && m < 0) then
+        acReport "CCS8378 [PatSelectiveReceiveDuplicateTag]: the selective-receive tag table has a duplicate, non-literal or out-of-range tag" (acCallTok n ast) DiagKind.PatSelectiveReceiveDuplicateTag tok sym st
+
+/// Visit every Pat call in `nid` (function body `fnBody`) and run the per-site checks.
+let rec pmScanAt (nid: int) (fnBody: int) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0 && acc.Length >= 4 && bounds.Length >= 2 && ok.Length >= 1)
+    decreases nid
+    if nid < ast.Kind.Length then
+        if (int ast.Kind.[nid]) = (int NodeKind.Call) then
+            let code = acCallCode nid src tok ast sym st
+            if code = AC_IN_PAT_PROTOCOL then pmCheckProtocol nid ok src tok ast ex sym st
+            elif code = AC_IN_PAT_STEP then pmCheckStep nid fnBody acc bounds ok src tok ast ex sym st
+            elif code = AC_IN_PAT_SELECT then pmCheckSelect nid ok src tok ast ex sym st
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then pmScanAt c fnBody acc bounds ok src tok ast ex sym st
+            i <- i + 1
+
+/// Pat mailbox protocol checks (`CCS8376`-`CCS8378`) over every concrete function body; specializations of one
+/// template share its name token and are checked once.
+let pmCheckPatProtocols (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if acActorSurfacePresent src sym st then
+        let _sFn = sym.Core.Fn
+        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = if fnCntRaw > 0 && fnCntRaw <= _sFn.Flags.Length then fnCntRaw else 0
+        let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
+        let acc : int array = Array.zeroCreate 4
+        let bounds : int array = Array.zeroCreate 2
+        let ok : int array = Array.zeroCreate 1
+        let mutable fi = 0
+        while fi < fnCnt do
+            invariant (0 <= fi && fi <= fnCnt)
+            decreases (fnCnt - fi)
+            let body = acCheckedFnBody fi ast sym
+            if body >= 0 && fi < _sFn.NameOff.Length && acSeenInsert seen _sFn.NameOff.[fi] then
+                pmScanAt body body acc bounds ok src tok ast ex sym st
+            fi <- fi + 1
