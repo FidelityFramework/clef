@@ -1024,29 +1024,30 @@ let tcSettleAllBitPackedRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
         decreases (lim - ri)
         if recLayoutKindOf sym ri = LayoutKind.BitPacked then
             tcSettleBitPackedRec ri src tok ast ex sym st 0
-        elif hasRecFlag sym ri RecFlag.Struct && ri < _sRec.FldCnt.Length && _sRec.FldCnt.[ri] = 1 && _sRec.OwnerMod.[ri] = 0 then
-            let invBlkS = recInvBlk sym ri
-            let foS = _sRec.FldStart.[ri]
-            if invBlkS >= 0 && foS >= 0 && foS < _sRecFld.Ty.Length && _sRecFld.Ty.[foS] = (int PrimType.Int) && not (isRecFldMutable sym foS) then
-                bndS.[0] <- 0; bndS.[1] <- 0; bndS.[2] <- 0; bndS.[3] <- 0
-                tcExtractInvFieldBounds invBlkS _sRecFld.NameOff.[foS] _sRecFld.NameLen.[foS] _sRec.DeclNode.[ri] src tok ast ex sym st bndS
-                if bndS.[0] <> 0 && bndS.[2] <> 0 && bndS.[1] <= bndS.[3] then
-                    let loV = bndS.[1]
-                    let hiV = bndS.[3]
-                    let wPack = phgSelectNtuCarrierBits loV hiV
-                    let cBits = wPack &&& 255
-                    if ri < _sRecLayout.CarrierBits.Length && ri < _sRecLayout.TotalBits.Length then
-                        _sRecLayout.CarrierBits.[ri] <- cBits
-                        _sRecLayout.TotalBits.[ri] <- if loV < 0 then 1 else 2
-                    let rTy = makeTypeId TypeRange.RecBase ri
-                    if rTy >= 0 && rTy < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (int SymRegion.ZiValBase) + SYM_ZI_WORDS <= sym.Raw.Length then
-                        let wi = ziWordIdx rTy
-                        let bm = ziBitMask rTy
-                        let zi = sym.Zi
-                        check (ziWordInRange zi wi) then
-                            tcZiBitsetMark zi wi bm (loV <= 0 && 0 <= hiV)
-                        else ()
-        elif hasRecFlag sym ri RecFlag.Struct && ri < _sRec.FldCnt.Length && _sRec.FldCnt.[ri] > 1 then
-            tcSettleInvRecNonZi ri src tok ast ex sym st bndS
+        else
+            if hasRecFlag sym ri RecFlag.Struct && ri < _sRec.FldCnt.Length && _sRec.FldCnt.[ri] = 1 && _sRec.OwnerMod.[ri] = 0 then
+                let invBlkS = recInvBlk sym ri
+                let foS = _sRec.FldStart.[ri]
+                if invBlkS >= 0 && foS >= 0 && foS < _sRecFld.Ty.Length && _sRecFld.Ty.[foS] = (int PrimType.Int) && not (isRecFldMutable sym foS) then
+                    bndS.[0] <- 0; bndS.[1] <- 0; bndS.[2] <- 0; bndS.[3] <- 0
+                    tcExtractInvFieldBounds invBlkS _sRecFld.NameOff.[foS] _sRecFld.NameLen.[foS] _sRec.DeclNode.[ri] src tok ast ex sym st bndS
+                    if bndS.[0] <> 0 && bndS.[2] <> 0 && bndS.[1] <= bndS.[3] then
+                        let loV = bndS.[1]
+                        let hiV = bndS.[3]
+                        let wPack = phgSelectNtuCarrierBits loV hiV
+                        let cBits = wPack &&& 255
+                        if ri < _sRecLayout.CarrierBits.Length && ri < _sRecLayout.TotalBits.Length then
+                            _sRecLayout.CarrierBits.[ri] <- cBits
+                            _sRecLayout.TotalBits.[ri] <- if loV < 0 then 1 else 2
+                        let rTy = makeTypeId TypeRange.RecBase ri
+                        if rTy >= 0 && rTy < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (int SymRegion.ZiValBase) + SYM_ZI_WORDS <= sym.Raw.Length then
+                            let wi = ziWordIdx rTy
+                            let bm = ziBitMask rTy
+                            let zi = sym.Zi
+                            check (ziWordInRange zi wi) then
+                                tcZiBitsetMark zi wi bm (loV <= 0 && 0 <= hiV)
+                            else ()
+            if ri < _sRec.FldCnt.Length && _sRec.FldCnt.[ri] >= 1 then
+                tcSettleInvRecNonZi ri src tok ast ex sym st bndS
         ri <- ri + 1
 

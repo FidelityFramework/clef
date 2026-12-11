@@ -1108,7 +1108,7 @@ let rec tcMatchConcreteTypePat (patN: int) (scrutStart: int) (scrutCnt: int) (sc
                 ok
         | _ ->
             // A wait-class / turn-fuel coeffect never names a type (rejected at the def site with `CCS8503`).
-            if csWaitClassCoeffectTok patN src tok ast ex >= 0 then false
+            if csCoeffectTokExpanded patN src tok ast ex sym st <> -1 then false
             elif scrutIdx >= 0 && scrutIdx < scrutCnt then
                 let pTy = resolveTypeNode patN src tok ast ex sym st
                 pTy = scrutConcreteTys.[scrutIdx] || tcNormOctetForClosedSet pTy sym = tcNormOctetForClosedSet scrutConcreteTys.[scrutIdx] sym

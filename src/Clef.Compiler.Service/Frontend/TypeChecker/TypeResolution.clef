@@ -1667,7 +1667,7 @@ let rec evalConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             0
 
 /// Compiler-derived `ZeroInhabited('T)` structural predicate memoized in `ZiSettledBase`/`ZiValBase` (RFC 0007 Â§4.2).
-/// Checks logical zero inhabitance across primitives, closed enums (0 enumerator or `flags`), records, tuples, and DUs.
+/// Checks logical zero inhabitance across primitives, closed enums (0 enumerator or `flags`), records, tuples, DUs, and Results.
 let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
@@ -1724,25 +1724,39 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
                     ok
             elif classifyType rty = TypeKind.Union then
                 let di = rty - (int TypeRange.DuBase)
-                if di < 0 || di >= _sDu.CaseCnt.Length || _sDu.CaseCnt.[di] <= 0 then false
+                if di < 0 || di >= _sDu.CaseCnt.Length then false
                 else
-                    let co = _sDu.CaseStart.[di]
-                    if co < 0 || co >= _sDuCase.PayCnt.Length then false
+                    let rawDuInv = if di < SYM_DU_INV_CAP && (symSlot SymRegion.DuInvBase) + di < sym.Raw.Length then sym.Raw.[(symSlot SymRegion.DuInvBase) + di] else 0
+                    if rawDuInv <> 0 then false
                     else
-                        let pc = if _sDuCase.PayCnt.[co] > 64 then 64 elif _sDuCase.PayCnt.[co] < 0 then 0 else _sDuCase.PayCnt.[co]
+                        let cStart = _sDu.CaseStart.[di]
+                        let cCnt = if _sDu.CaseCnt.[di] > 0 then _sDu.CaseCnt.[di] else 0
+                        let mutable hasZeroTag = false
                         let mutable ok = true
-                        let mutable pi = 0
-                        while pi < pc && ok do
-                            invariant (0 <= pi && pi <= pc)
-                            decreases (pc - pi)
-                            let pt = phgDuCasePayloadTy sym co pi
-                            if pt <> ty && pt <> rty && not (tcComputeZeroInhabited pt sym (depth + 1)) then ok <- false
-                            pi <- pi + 1
-                        ok
+                        let mutable ci = 0
+                        while ci < cCnt && ok do
+                            invariant (0 <= ci && ci <= cCnt)
+                            decreases (cCnt - ci)
+                            let co = cStart + ci
+                            if co >= 0 && co < _sDuCase.PayCnt.Length && _sDuCase.Tag.[co] = 0 then
+                                hasZeroTag <- true
+                                let pcRaw = _sDuCase.PayCnt.[co]
+                                let pc = if pcRaw > 64 then 64 elif pcRaw < 0 then 0 else pcRaw
+                                let mutable pi = 0
+                                while pi < pc && ok do
+                                    invariant (0 <= pi && pi <= pc)
+                                    decreases (pc - pi)
+                                    let pTy = phgDuCasePayloadTy sym co pi
+                                    if pTy <> ty && pTy <> rty && not (tcComputeZeroInhabited pTy sym (depth + 1)) then ok <- false
+                                    pi <- pi + 1
+                            ci <- ci + 1
+                        hasZeroTag && ok
             elif classifyType rty = TypeKind.Result then
                 let ro = rty - (int TypeRange.ResBase)
                 if ro < 0 || ro >= _sRes.OkTy.Length then false
-                else tcComputeZeroInhabited _sRes.OkTy.[ro] sym (depth + 1)
+                else
+                    let okTy = _sRes.OkTy.[ro]
+                    okTy = ty || okTy = rty || tcComputeZeroInhabited okTy sym (depth + 1)
             elif classifyType rty = TypeKind.Tuple then
                 let ti = rty - (int TypeRange.TupBase)
                 let toff = ti
@@ -3018,21 +3032,33 @@ let tcSettleInvRecNonZi (ri: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     tcZiBitsetMark zi wi bm false
                 else ()
 
-/// Settle invariant-refuted `ZeroInhabited = false` for every struct record reachable from `ty` through record
-/// fields and tuple elements. Generic instances first named inside a Pass 2 body (`ActorRef<int>`) are created
-/// after Pass 1b settled the declared records, so `Array.zeroCreate` / `Arena.alloc` call this before reading the
-/// `ZeroInhabited` memo (RFC 0007 §4.2, `CCS8530`).
+/// Settle invariant-refuted `ZeroInhabited = false` for every record (struct or non-struct, `FldCnt >= 1`)
+/// reachable from `ty` through record fields, tuple elements, union tag-0 payloads, and `Result` Ok payloads.
+/// Generic instances first named inside a Pass 2 body (`ActorRef<int>`) are created after Pass 1b settled the
+/// declared records, so `Array.zeroCreate` / `Arena.alloc` call this before reading the `ZeroInhabited` memo
+/// (RFC 0007 §4.2, `CCS8530`). Fails closed (`ZeroInhabited = false`) on depth exhaustion (>= 16).
 let rec tcSettleLazyInvZi (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bnd: int array) (depth: int) : unit =
-    require (bnd.Length >= 4 && 0 <= depth && depth <= 8)
-    decreases (8 - depth)
+    require (bnd.Length >= 4 && 0 <= depth && depth <= 16)
+    decreases (16 - depth)
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
+    let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
+    let _sRes = sym.Core.Res
     let _sTup = sym.Core.Tup
-    if ty >= 0 && depth < 8 then
-        if classifyType ty = TypeKind.Record then
+    if ty >= 0 then
+        if depth >= 16 then
+            if ty < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (int SymRegion.ZiValBase) + SYM_ZI_WORDS <= sym.Raw.Length then
+                let wi = ziWordIdx ty
+                let bm = ziBitMask ty
+                let zi = sym.Zi
+                check (ziWordInRange zi wi) then
+                    tcZiBitsetMark zi wi bm false
+                else ()
+        elif classifyType ty = TypeKind.Record then
             let ri = ty - (int TypeRange.RecBase)
             if ri >= 0 && ri < SYM_REC_FLAGS_CAP && ri < _sRec.FldCnt.Length then
-                if hasRecFlag sym ri RecFlag.Struct && _sRec.FldCnt.[ri] > 1 then
+                if _sRec.FldCnt.[ri] >= 1 then
                     tcSettleInvRecNonZi ri src tok ast ex sym st bnd
                 let fStart = _sRec.FldStart.[ri]
                 let fCnt = if _sRec.FldCnt.[ri] > 0 then _sRec.FldCnt.[ri] else 0
@@ -3044,6 +3070,32 @@ let rec tcSettleLazyInvZi (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                     if fo >= 0 && fo < _sRecFld.Ty.Length && _sRecFld.Ty.[fo] <> ty then
                         tcSettleLazyInvZi _sRecFld.Ty.[fo] src tok ast ex sym st bnd (depth + 1)
                     fi <- fi + 1
+        elif classifyType ty = TypeKind.Union then
+            let di = ty - (int TypeRange.DuBase)
+            if di >= 0 && di < _sDu.CaseCnt.Length then
+                let cStart = _sDu.CaseStart.[di]
+                let cCnt = if _sDu.CaseCnt.[di] > 0 then _sDu.CaseCnt.[di] else 0
+                let mutable ci = 0
+                while ci < cCnt do
+                    invariant (0 <= ci && ci <= cCnt)
+                    decreases (cCnt - ci)
+                    let co = cStart + ci
+                    if co >= 0 && co < _sDuCase.PayCnt.Length && _sDuCase.Tag.[co] = 0 then
+                        let pcRaw = _sDuCase.PayCnt.[co]
+                        let pc = if pcRaw > 0 then pcRaw else 0
+                        let mutable pi = 0
+                        while pi < pc do
+                            invariant (0 <= pi && pi <= pc)
+                            decreases (pc - pi)
+                            let pTy = phgDuCasePayloadTy sym co pi
+                            if pTy <> ty then
+                                tcSettleLazyInvZi pTy src tok ast ex sym st bnd (depth + 1)
+                            pi <- pi + 1
+                    ci <- ci + 1
+        elif classifyType ty = TypeKind.Result then
+            let ro = ty - (int TypeRange.ResBase)
+            if ro >= 0 && ro < _sRes.OkTy.Length && _sRes.OkTy.[ro] <> ty then
+                tcSettleLazyInvZi _sRes.OkTy.[ro] src tok ast ex sym st bnd (depth + 1)
         elif classifyType ty = TypeKind.Tuple then
             let toff = ty - (int TypeRange.TupBase)
             if toff >= 0 && toff < _sTup.Arity.Length then

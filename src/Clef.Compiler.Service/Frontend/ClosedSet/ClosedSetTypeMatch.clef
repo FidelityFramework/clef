@@ -83,62 +83,129 @@ let csIsCoeffectName (nt: int) (src: int array) (tok: TokenSoA) : bool =
         || tokEqLit src tok nt "DynamicHandle"
         || tokEqLit src tok nt "PatProtocol" || tokEqLit src tok nt "ReactorLevel" || tokEqLit src tok nt "PortFraction")
 
-/// Token of the first coeffect name inside type pattern `patN`, recursing through constructed type arguments
-/// (`Option<WaitClass>`, `Result<_, PatProtocol>`), arrays, options, tuples and function types; else `-1`.
-let rec csCoeffectTokAt (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
-    if patN < 0 || patN >= ast.Kind.Length || depth >= 16 then -1
+/// True iff token `nt` resolves to a declared nominal record, union, enum, generic type, or type abbreviation in
+/// the current compilation, so a user-declared type like `type Unresolved = { Code: int }` is never misclassified
+/// as a Tier-2 PHG coeffect.
+let csIsDeclaredTypeName (nt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
+    if nt < 0 then false
     else
+        let ns = tokStart tok nt
+        let nl = tokLen tok nt
+        let mutable hit = csFindAbbrev src sym ns nl >= 0
+        if not hit then
+            let _sRec = sym.Core.Rec
+            let rRaw = st.[(stSlotIdx StateSlot.RecCnt)]
+            let rLim = if rRaw < 0 then 0 elif rRaw > _sRec.NameOff.Length then _sRec.NameOff.Length else rRaw
+            let mutable i = 0
+            while i < rLim && not hit do
+                invariant (0 <= i && i <= rLim)
+                decreases (rLim - i)
+                if bytesEq src _sRec.NameOff.[i] _sRec.NameLen.[i] src ns nl then hit <- true
+                i <- i + 1
+        if not hit then
+            let _sDu = sym.Core.Du
+            let dRaw = st.[(stSlotIdx StateSlot.DuCnt)]
+            let dLim = if dRaw < 0 then 0 elif dRaw > _sDu.NameOff.Length then _sDu.NameOff.Length else dRaw
+            let mutable i = 0
+            while i < dLim && not hit do
+                invariant (0 <= i && i <= dLim)
+                decreases (dLim - i)
+                if bytesEq src _sDu.NameOff.[i] _sDu.NameLen.[i] src ns nl then hit <- true
+                i <- i + 1
+        if not hit then
+            let _sEnum = sym.Ext.Enum
+            let eRaw = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+            let eLim = if eRaw < 0 then 0 elif eRaw > _sEnum.NameOff.Length then _sEnum.NameOff.Length else eRaw
+            let mutable i = 0
+            while i < eLim && not hit do
+                invariant (0 <= i && i <= eLim)
+                decreases (eLim - i)
+                if bytesEq src _sEnum.NameOff.[i] _sEnum.NameLen.[i] src ns nl then hit <- true
+                i <- i + 1
+        if not hit then
+            let _sGType = sym.Ext.GType
+            let gRaw = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+            let gLim = if gRaw < 0 then 0 elif gRaw > _sGType.NameOff.Length then _sGType.NameOff.Length else gRaw
+            let mutable i = 0
+            while i < gLim && not hit do
+                invariant (0 <= i && i <= gLim)
+                decreases (gLim - i)
+                if bytesEq src _sGType.NameOff.[i] _sGType.NameLen.[i] src ns nl then hit <- true
+                i <- i + 1
+        hit
+
+/// Anchor token of type pattern node `patN`, falling back to `fallbackTok` (never offset 0).
+let csPatAnchorTok (patN: int) (fallbackTok: int) (ast: AstSoA) : int =
+    if patN >= 0 && patN < ast.Kind.Length then
+        let k = (int ast.Kind.[patN])
+        if (k = (int NodeKind.TyNamed) || k = (int NodeKind.Var) || k = (int NodeKind.PatCtor) || k = (int NodeKind.PatVar)) && ast.F1.[patN].Idx >= 0 then
+            ast.F1.[patN].Idx
+        else fallbackTok
+    else fallbackTok
+
+/// Token of the first coeffect name inside type pattern `patN`, recursing through constructed type arguments
+/// (`Option<WaitClass>`, `Result<_, PatProtocol>`), arrays, options, tuples and function types; fails closed on
+/// depth exhaustion (>= 32) returning `patN`'s anchor token (or `-2` when no token is attached); else `-1`.
+let rec csCoeffectTokAt (patN: int) (fallbackTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if patN < 0 || patN >= ast.Kind.Length then -1
+    elif depth >= 32 then
+        let at = csPatAnchorTok patN fallbackTok ast
+        if at >= 0 then at else -2
+    else
+        let anchor = csPatAnchorTok patN fallbackTok ast
         let k = (int ast.Kind.[patN])
         let f1 = ast.F1.[patN].Idx
-        if (k = (int NodeKind.TyNamed) || k = (int NodeKind.Var) || k = (int NodeKind.PatCtor) || k = (int NodeKind.PatVar)) && csIsCoeffectName f1 src tok then f1
+        if (k = (int NodeKind.TyNamed) || k = (int NodeKind.Var) || k = (int NodeKind.PatCtor) || k = (int NodeKind.PatVar)) && csIsCoeffectName f1 src tok && not (csIsDeclaredTypeName f1 src tok sym st) then f1
         elif k = (int NodeKind.TyNamed) && ast.F4.[patN].Idx = 0 then
             // Constructed type arguments (a measure-span argument list holds tokens, not type nodes).
             let aStart = ast.F2.[patN].Idx
             let aCnt = if ast.F3.[patN].Idx > 0 then ast.F3.[patN].Idx else 0
             let mutable found = -1
             let mutable i = 0
-            while i < aCnt && found < 0 do
+            while i < aCnt && found = -1 do
                 invariant (0 <= i && i <= aCnt)
                 decreases (aCnt - i)
                 let ai = aStart + i
-                if ai >= 0 && ai < ex.Length then found <- csCoeffectTokAt ex.[ai] src tok ast ex (depth + 1)
+                if ai >= 0 && ai < ex.Length then found <- csCoeffectTokAt ex.[ai] anchor src tok ast ex sym st (depth + 1)
                 i <- i + 1
             found
-        elif k = (int NodeKind.TyArr) || k = (int NodeKind.TyOpt) then csCoeffectTokAt f1 src tok ast ex (depth + 1)
+        elif k = (int NodeKind.TyArr) || k = (int NodeKind.TyOpt) then csCoeffectTokAt f1 anchor src tok ast ex sym st (depth + 1)
         elif k = (int NodeKind.TyTup) || k = (int NodeKind.TyFn) then
             let eCnt = if ast.F2.[patN].Idx > 0 then ast.F2.[patN].Idx else 0
             let mutable found = -1
             let mutable i = 0
-            while i < eCnt && found < 0 do
+            while i < eCnt && found = -1 do
                 invariant (0 <= i && i <= eCnt)
                 decreases (eCnt - i)
                 let ei = f1 + i
-                if ei >= 0 && ei < ex.Length then found <- csCoeffectTokAt ex.[ei] src tok ast ex (depth + 1)
+                if ei >= 0 && ei < ex.Length then found <- csCoeffectTokAt ex.[ei] anchor src tok ast ex sym st (depth + 1)
                 i <- i + 1
-            if found < 0 && k = (int NodeKind.TyFn) then csCoeffectTokAt ast.F3.[patN].Idx src tok ast ex (depth + 1)
+            if found = -1 && k = (int NodeKind.TyFn) then csCoeffectTokAt ast.F3.[patN].Idx anchor src tok ast ex sym st (depth + 1)
             else found
         else -1
 
 /// Token of a `match 'T with` arm pattern naming (at any depth) an RPC wait-class, routing, turn-fuel, Pat
-/// protocol or reactor coeffect, else `-1`.
-let csWaitClassCoeffectTok (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
-    csCoeffectTokAt patN src tok ast ex 0
+/// protocol or reactor coeffect, `-2` on depth exhaustion without anchor token, else `-1`.
+let csWaitClassCoeffectTok (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    csCoeffectTokAt patN (csPatAnchorTok patN (-1) ast) src tok ast ex sym st 0
 
 /// `csWaitClassCoeffectTok` that also sees through type abbreviations: a pattern naming no coeffect itself but whose
 /// abbreviation expansion does (`type MyWC = WaitClass` / `type MyProto = PatProtocol`, at any depth) is the same
 /// coeffect guard, reported at the pattern's own name token. An abbreviation never launders a Tier-2 coeffect into a
 /// nominal type identity (`CCS8503`).
 let csCoeffectTokExpanded (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    let direct = csWaitClassCoeffectTok patN src tok ast ex
-    if direct >= 0 then direct
+    let direct = csWaitClassCoeffectTok patN src tok ast ex sym st
+    if direct <> -1 then direct
     elif patN < 0 || patN >= ast.Kind.Length || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] <= 0 then -1
     elif not (csTypeAstMentionsAbbrev patN src tok ast ex sym 0) then -1
     else
-        let expTok = csWaitClassCoeffectTok (csExpandAbbrevTypeNode patN src tok ast ex sym st 0) src tok ast ex
-        if expTok < 0 then -1
-        elif (int ast.Kind.[patN]) = (int NodeKind.TyNamed) && ast.F1.[patN].Idx >= 0 then ast.F1.[patN].Idx
+        let anchor = csPatAnchorTok patN (-1) ast
+        let expNode = csExpandAbbrevTypeNode patN src tok ast ex sym st 0
+        let expTok = csCoeffectTokAt expNode anchor src tok ast ex sym st 0
+        if expTok = -1 then -1
+        elif anchor >= 0 then anchor
         else expTok
 
 /// Validate pattern atoms of `type-pat` against §4.1.2 (tuple arity, no `_`/`^ident`, no bare unconstrained `'U`,
@@ -181,10 +248,11 @@ let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (s
                 ok
         | _ ->
             let wcTok = csCoeffectTokExpanded patN src tok ast ex sym st
-            if wcTok >= 0 then
+            if wcTok <> -1 then
                 // `WaitClass` / `WaitReason` / turn-fuel are Tier-2 PHG coeffects, not nominal type identity:
                 // never a `match 'T with` discriminant (synchronous-rpc-liveness.md §Wait Classification, `CCS8503`).
-                csRecordDiag (tokStart tok wcTok) (tokLen tok wcTok) (int DiagKind.CsCoeffectGuard) sym st
+                let repTok = if wcTok >= 0 then wcTok else ex.[scrutStart]
+                csRecordDiag (tokStart tok repTok) (tokLen tok repTok) (int DiagKind.CsCoeffectGuard) sym st
                 false
             elif scrutCnt > 1 then
                 let sTok = ex.[scrutStart]

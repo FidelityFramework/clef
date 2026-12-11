@@ -49,48 +49,88 @@ let pmIsGhostRef (a: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: A
         let b = acVarBinder a fnBody src tok ast ex
         b >= 0 && b < ast.Kind.Length && ((int ast.Kind.[b]) = (int NodeKind.ProveLet) || (int ast.Kind.[b]) = (int NodeKind.ProveLetTup))
 
-/// The protocol-valued expression `p` resolved (`acResolveExpr`: lexical `let` aliases, `LetTup` slots of tuple
-/// literals, record fields and match projections) to a `Pat.protocol` / `Pat.step` call, or `-1`.
-let pmResolveProto (p: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    let r = acResolveExpr p fnBody src tok ast ex
+/// Resolve `p` inside `fnBody`: through `acResolveExpr` (lexical `Let`/`LetTup`/record/match projections) and,
+/// when `inProveLet` is true (inside a `prove let` / `require let` context), also through `ProveLet`/`RequireLet`
+/// and `ProveLetTup`/`RequireLetTup` ghost bindings.
+let pmResolveInCtx (p: int) (fnBody: int) (inProveLet: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    if p < 0 || p >= ast.Kind.Length then p
+    elif not inProveLet then acResolveExpr p fnBody src tok ast ex
+    else
+        let mutable cur = p
+        let mutable steps = 0
+        let mutable more = true
+        while more && cur >= 0 && cur < ast.Kind.Length && steps < 64 do
+            invariant (0 <= steps && steps <= 64)
+            decreases (64 - steps)
+            let r = acResolveExpr cur fnBody src tok ast ex
+            cur <- if r >= 0 && r < ast.Kind.Length then r else cur
+            if (int ast.Kind.[cur]) = (int NodeKind.Var) && ast.F1.[cur].Idx >= 0 then
+                let b = acVarBinder cur fnBody src tok ast ex
+                if b >= 0 && b < ast.Kind.Length then
+                    let bk = (int ast.Kind.[b])
+                    if bk = (int NodeKind.ProveLet) || bk = (int NodeKind.RequireLet) then
+                        let next = acPeel ast.F3.[b].Idx ast
+                        if next >= 0 && next < cur then cur <- next
+                        else more <- false
+                    elif bk = (int NodeKind.ProveLetTup) || bk = (int NodeKind.RequireLetTup) then
+                        let t = ast.F1.[cur].Idx
+                        let slot = acLetTupSlot b (tokStart tok t) (tokLen tok t) src tok ast ex
+                        let rhs = acPeel ast.F3.[b].Idx ast
+                        let ar = ast.F2.[b].Idx
+                        if slot >= 0 && rhs >= 0 && rhs < ast.Kind.Length && (int ast.Kind.[rhs]) = (int NodeKind.Tuple) && ast.F2.[rhs].Idx = ar then
+                            let next = acPeel (acExAt ex (ast.F1.[rhs].Idx + slot)) ast
+                            if next >= 0 && next < cur then cur <- next
+                            else more <- false
+                        else more <- false
+                    else more <- false
+                else more <- false
+            else more <- false
+            steps <- steps + 1
+        cur
+
+/// The protocol-valued expression `p` resolved to a `Pat.protocol` / `Pat.step` call, or `-1`.
+let pmResolveProto (p: int) (fnBody: int) (inProveLet: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let r = pmResolveInCtx p fnBody inProveLet src tok ast ex
     let code = acCallCode r src tok ast sym st
     if code = AC_IN_PAT_PROTOCOL || code = AC_IN_PAT_STEP then r else -1
 
-/// `CCS8376` for a `Pat.protocol` call whose bounds are not finite non-negative literals.
-let pmCheckProtocol (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+/// `CCS8376` for a `Pat.protocol` call whose bounds are not finite non-negative literals (resolving local aliases).
+let pmCheckProtocol (n: int) (fnBody: int) (inProveLet: bool) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (ok.Length >= 1)
-    let maxS = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+    let maxS = acConst (pmResolveInCtx (acArg n 0 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let sOk = ok.[0] <> 0
-    let maxR = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+    let maxR = acConst (pmResolveInCtx (acArg n 1 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let rOk = ok.[0] <> 0
-    let bounded = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+    let bounded = acConst (pmResolveInCtx (acArg n 2 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let bOk = ok.[0] <> 0
     if not (sOk && rOk && bOk && bounded <> 0 && maxS >= 0 && maxR >= 0) then
         acReport "CCS8376 [PatProtocolUnboundedStar]: the mailbox protocol has an unbounded `*` or a non-literal multiplicity bound, leaving decidable QF_LIA" (acCallTok n ast) DiagKind.PatProtocolUnboundedStar tok sym st
 
 /// True iff the `Pat.protocol` call `n` declares well-formed literal bounds (no `CCS8376`); bounds into `bounds`.
-let pmProtocolBounds (n: int) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+let pmProtocolBounds (n: int) (fnBody: int) (inProveLet: bool) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (bounds.Length >= 2 && ok.Length >= 1)
-    let maxS = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+    let maxS = acConst (pmResolveInCtx (acArg n 0 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let sOk = ok.[0] <> 0
-    let maxR = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+    let maxR = acConst (pmResolveInCtx (acArg n 1 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let rOk = ok.[0] <> 0
-    let bounded = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+    let bounded = acConst (pmResolveInCtx (acArg n 2 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let bOk = ok.[0] <> 0
     bounds.[0] <- maxS
     bounds.[1] <- maxR
     sOk && rOk && bOk && bounded <> 0 && maxS >= 0 && maxR >= 0
 
 /// `CCS8377` for `Pat.step` call `n`: literal non-negative counts whose chain sums stay within the declared bounds.
-/// `acc` (length >= 4) and `bounds` (length >= 2) are caller-owned scratch.
-let pmCheckStep (n: int) (fnBody: int) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    require (acc.Length >= 4 && bounds.Length >= 2 && ok.Length >= 1)
+/// `acc` (length >= 5) and `bounds` (length >= 2) are caller-owned scratch.
+let pmCheckStep (n: int) (fnBody: int) (inProveLet: bool) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (acc.Length >= 5 && bounds.Length >= 2 && ok.Length >= 1)
     let anchor = acCallTok n ast
-    // acc.[0] / acc.[1]: send / receive sums; acc.[2]: 1 while every count is settled; acc.[3]: 1 on a ghost count.
+    // acc.[0] / acc.[1]: send / receive sums; acc.[2]: 1 while every count is settled;
+    // acc.[3]: 1 on a runtime ghost leak (`CCS8485`); acc.[4]: 1 on signed 64-bit sum overflow.
     acc.[0] <- 0
     acc.[1] <- 0
     acc.[2] <- 1
     acc.[3] <- 0
+    acc.[4] <- 0
     let mutable cur = n
     let mutable root = -1
     let mutable hops = 0
@@ -100,47 +140,54 @@ let pmCheckStep (n: int) (fnBody: int) (acc: int array) (bounds: int array) (ok:
         let code = acCallCode cur src tok ast sym st
         if code = AC_IN_PAT_PROTOCOL then root <- cur
         elif code = AC_IN_PAT_STEP then
-            // A `prove let` ghost session as the advanced protocol is `CCS8485` (reported by the expression
-            // checker); the chain through it carries no runtime multiset to cost here.
-            if pmIsGhostRef (acArg cur 0 ast ex) fnBody src tok ast ex then acc.[3] <- 1
+            // Only suppress `CCS8377` for a `prove let` reference in a RUNTIME context (where `CCS8485` fires);
+            // inside a `prove let` / `require let` context, ghost protocol state is checked normally.
+            if not inProveLet && pmIsGhostRef (acArg cur 0 ast ex) fnBody src tok ast ex then acc.[3] <- 1
             let sArg = acArg cur 1 ast ex
             let rArg = acArg cur 2 ast ex
-            let adm = acConst (acArg cur 3 ast ex) ok src tok ast ex sym st
+            let admArg = pmResolveInCtx (acArg cur 3 ast ex) fnBody inProveLet src tok ast ex
+            let adm = acConst admArg ok src tok ast ex sym st
             // A literal refused reservation leaves the state unchanged (§8.2 rule 4).
             let refused = ok.[0] <> 0 && adm = 0
-            if pmIsGhostRef sArg fnBody src tok ast ex || pmIsGhostRef rArg fnBody src tok ast ex then acc.[3] <- 1
+            if not inProveLet && (pmIsGhostRef sArg fnBody src tok ast ex || pmIsGhostRef rArg fnBody src tok ast ex) then acc.[3] <- 1
             else
-                let s = acConst sArg ok src tok ast ex sym st
+                let s = acConst (pmResolveInCtx sArg fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
                 let sOk = ok.[0] <> 0
-                let r = acConst rArg ok src tok ast ex sym st
+                let r = acConst (pmResolveInCtx rArg fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
                 let rOk = ok.[0] <> 0
                 if not (sOk && rOk) || s < 0 || r < 0 then acc.[2] <- 0
                 elif not refused then
-                    // Sums saturate above any representable bound instead of overflowing.
-                    acc.[0] <- if s > 4611686018427387903 - acc.[0] then 4611686018427387903 else acc.[0] + s
-                    acc.[1] <- if r > 4611686018427387903 - acc.[1] then 4611686018427387903 else acc.[1] + r
-            let prev = pmResolveProto (acArg cur 0 ast ex) fnBody src tok ast ex sym st
+                    // Track exact Int64.MaxValue overflow in `acc.[4]` so sums never saturate below a large bound.
+                    if s > 9223372036854775807 - acc.[0] then
+                        acc.[4] <- 1
+                        acc.[0] <- 9223372036854775807
+                    else acc.[0] <- acc.[0] + s
+                    if r > 9223372036854775807 - acc.[1] then
+                        acc.[4] <- 1
+                        acc.[1] <- 9223372036854775807
+                    else acc.[1] <- acc.[1] + r
+            let prev = pmResolveProto (acArg cur 0 ast ex) fnBody inProveLet src tok ast ex sym st
             cur <- if prev >= 0 && prev < cur then prev else -1
         else cur <- -1
         hops <- hops + 1
     if acc.[3] = 0 then
         if root < 0 then
             acReport "CCS8377 [PatProtocolMultisetViolation]: the protocol advanced by this step cannot be traced to a `Pat.protocol` declaration" anchor DiagKind.PatProtocolMultisetViolation tok sym st
-        elif pmProtocolBounds root bounds ok src tok ast ex sym st then
+        elif pmProtocolBounds root fnBody inProveLet bounds ok src tok ast ex sym st then
             if acc.[2] = 0 then
                 acReport "CCS8377 [PatProtocolMultisetViolation]: a protocol step count is not a non-negative literal settled in QF_LIA" anchor DiagKind.PatProtocolMultisetViolation tok sym st
-            elif acc.[0] > bounds.[0] || acc.[1] > bounds.[1] then
+            elif acc.[4] <> 0 || acc.[0] > bounds.[0] || acc.[1] > bounds.[1] then
                 acReport "CCS8377 [PatProtocolMultisetViolation]: the sends or receives exceed the declared bounded `!`/`?` multiset protocol" anchor DiagKind.PatProtocolMultisetViolation tok sym st
 
 /// `CCS8378` for `Pat.selectiveReceive tag0 tag1 msgTag`: distinct non-negative literal table tags, and a literal
-/// message tag that is one of the two table entries (any other literal tag has no dispatch slot).
-let pmCheckSelect (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+/// message tag that is one of the two table entries (resolving local `let` aliases).
+let pmCheckSelect (n: int) (fnBody: int) (inProveLet: bool) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (ok.Length >= 1)
-    let t0 = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+    let t0 = acConst (pmResolveInCtx (acArg n 0 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let ok0 = ok.[0] <> 0
-    let t1 = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+    let t1 = acConst (pmResolveInCtx (acArg n 1 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let ok1 = ok.[0] <> 0
-    let m = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+    let m = acConst (pmResolveInCtx (acArg n 2 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
     let mOk = ok.[0] <> 0
     if not (ok0 && ok1) || t0 < 0 || t1 < 0 || t0 = t1 || (mOk && (m < 0 || (m <> t0 && m <> t1))) then
         acReport "CCS8378 [PatSelectiveReceiveDuplicateTag]: the selective-receive tag table has a duplicate, non-literal or out-of-range tag" (acCallTok n ast) DiagKind.PatSelectiveReceiveDuplicateTag tok sym st
@@ -171,59 +218,90 @@ let pmCheckSessionParams (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA
                     pmCheckAffineSession ast.F1.[pn].Idx (-1) fnBody src tok ast ex sym st
             pi <- pi + 1
 
-/// Visit every Pat call in `nid` (function body `fnBody`) and run the per-site checks. Every session-producing call
-/// (`Pat.protocol` / `Pat.step`) carries the affine obligation: one bound directly by `let p = ...` is keyed on that
-/// binding (reported at `p`); any other (bound through a `LetTup` slot, a record field, a match projection, or used
-/// inline) is keyed on the call node itself (reported at the call), its uses matched by resolution to that node.
-/// `skipCall` is the producing call already covered by its enclosing `let`.
-let rec pmScanAt (nid: int) (rem: int) (skipCall: int) (fnBody: int) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    require (nid >= 0 && rem >= 0 && acc.Length >= 4 && bounds.Length >= 2 && ok.Length >= 1)
+/// Visit every Pat call in `nid` (function body `fnBody`) and run the per-site checks, descending into local
+/// `prove let` / `require let` bindings with `inProveLet = true` so ghost protocol steps are checked too.
+let rec pmScanAt (nid: int) (rem: int) (skipCall: int) (fnBody: int) (inProveLet: bool) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0 && rem >= 0 && acc.Length >= 5 && bounds.Length >= 2 && ok.Length >= 1)
     decreases rem
     if nid < ast.Kind.Length then
+        let k = (int ast.Kind.[nid])
         let mutable covered = skipCall
-        if (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 then
+        if k = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 then
             let rhs = acPeel ast.F4.[nid].Idx ast
             let rhsCode = acCallCode rhs src tok ast sym st
             if rhsCode = AC_IN_PAT_PROTOCOL || rhsCode = AC_IN_PAT_STEP then
                 covered <- rhs
                 let t = ast.F1.[nid].Idx
                 pmCheckAffineSession t nid fnBody src tok ast ex sym st
-        if (int ast.Kind.[nid]) = (int NodeKind.Call) then
+        elif (k = (int NodeKind.ProveLet) || k = (int NodeKind.RequireLet)) && rem > 0 then
+            let rhs = ast.F3.[nid].Idx
+            if rhs >= 0 && rhs < ast.Kind.Length then
+                pmScanAt rhs (rem - 1) (-1) fnBody true acc bounds ok src tok ast ex sym st
+        elif (k = (int NodeKind.ProveLetTup) || k = (int NodeKind.RequireLetTup)) && rem > 0 then
+            let rhs = ast.F3.[nid].Idx
+            if rhs >= 0 && rhs < ast.Kind.Length then
+                pmScanAt rhs (rem - 1) (-1) fnBody true acc bounds ok src tok ast ex sym st
+        if k = (int NodeKind.Call) then
             let code = acCallCode nid src tok ast sym st
             if (code = AC_IN_PAT_PROTOCOL || code = AC_IN_PAT_STEP) && nid <> skipCall then
                 let t = acCallTok nid ast
                 if t >= 0 && acUseCnt fnBody fnBody AC_USE_PAT_STEP true nid 0 0 src tok ast ex sym st > 1 then
                     acReport "CCS8377 [PatProtocolMultisetViolation]: one protocol session is advanced more than once on a path, forking its bounded `!`/`?` multiset" t DiagKind.PatProtocolMultisetViolation tok sym st
-            if code = AC_IN_PAT_PROTOCOL then pmCheckProtocol nid ok src tok ast ex sym st
-            elif code = AC_IN_PAT_STEP then pmCheckStep nid fnBody acc bounds ok src tok ast ex sym st
-            elif code = AC_IN_PAT_SELECT then pmCheckSelect nid ok src tok ast ex sym st
+            if code = AC_IN_PAT_PROTOCOL then pmCheckProtocol nid fnBody inProveLet ok src tok ast ex sym st
+            elif code = AC_IN_PAT_STEP then pmCheckStep nid fnBody inProveLet acc bounds ok src tok ast ex sym st
+            elif code = AC_IN_PAT_SELECT then pmCheckSelect nid fnBody inProveLet ok src tok ast ex sym st
         let cc = acChildCnt nid ast
         let mutable i = 0
         while i < cc do
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt nid i ast ex
-            if c >= 0 && rem > 0 then pmScanAt c (rem - 1) covered fnBody acc bounds ok src tok ast ex sym st
+            if c >= 0 && rem > 0 then pmScanAt c (rem - 1) covered fnBody inProveLet acc bounds ok src tok ast ex sym st
             i <- i + 1
 
-/// Pat mailbox protocol checks (`CCS8376`-`CCS8378`) over every concrete function body; specializations of one
-/// template share its name token and are checked once.
+/// Checked body node for declaration `fi`: includes concrete `DeclFn` / `DeclDo` (non-erased) AND `DeclProveLet` /
+/// `DeclRequireLet` (sets `isProveOut.[0] <- 1`), else `-1`.
+let pmCheckedDeclBody (fi: int) (isProveOut: int array) (ast: AstSoA) (sym: SymStore) : int =
+    require (isProveOut.Length >= 1)
+    isProveOut.[0] <- 0
+    if fi < 0 || fi >= sym.Core.Fn.Flags.Length || fi >= sym.Core.Fn.DeclNode.Length then -1
+    else
+        let flags = sym.Core.Fn.Flags.[fi]
+        let dn = sym.Core.Fn.DeclNode.[fi]
+        if hasFnFlag flags FnFlag.Extern || hasFnFlag flags FnFlag.Lambda || hasFnFlag flags FnFlag.GenericTmpl then -1
+        elif dn < 0 || dn >= ast.Kind.Length then -1
+        else
+            let dk = (int ast.Kind.[dn])
+            if dk = (int NodeKind.DeclFn) || dk = (int NodeKind.DeclDo) then
+                if hasFnFlag flags FnFlag.Erased then -1
+                else
+                    let body = ast.F5.[dn]
+                    if body >= 0 && body < ast.Kind.Length then body else -1
+            elif dk = (int NodeKind.DeclProveLet) || dk = (int NodeKind.DeclRequireLet) then
+                isProveOut.[0] <- 1
+                let body = ast.F5.[dn]
+                if body >= 0 && body < ast.Kind.Length then body else -1
+            else -1
+
+/// Pat mailbox protocol checks (`CCS8376`-`CCS8378`) over every concrete function, `do`, `prove let` and
+/// `require let` body; deduplicated by body node so every monomorphized specialization is checked.
 let pmCheckPatProtocols (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if acActorSurfacePresent src sym st then
         let _sFn = sym.Core.Fn
         let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
         let fnCnt = if fnCntRaw > 0 && fnCntRaw <= _sFn.Flags.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
-        let acc : int array = Array.zeroCreate 4
+        let acc : int array = Array.zeroCreate 5
         let bounds : int array = Array.zeroCreate 2
         let ok : int array = Array.zeroCreate 1
+        let isProve : int array = Array.zeroCreate 1
         let mutable fi = 0
         while fi < fnCnt do
             invariant (0 <= fi && fi <= fnCnt)
             decreases (fnCnt - fi)
-            let body = acCheckedFnBody fi ast sym
-            if body >= 0 && fi < _sFn.NameOff.Length && acSeenInsert seen _sFn.NameOff.[fi] then
+            let body = pmCheckedDeclBody fi isProve ast sym
+            if body >= 0 && acSeenInsert seen body then
                 let dn = _sFn.DeclNode.[fi]
                 pmCheckSessionParams dn body src tok ast ex sym st
-                pmScanAt body ast.Kind.Length (-1) body acc bounds ok src tok ast ex sym st
+                pmScanAt body ast.Kind.Length (-1) body (isProve.[0] <> 0) acc bounds ok src tok ast ex sym st
             fi <- fi + 1

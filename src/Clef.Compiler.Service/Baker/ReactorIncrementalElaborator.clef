@@ -53,62 +53,379 @@ prove rx_tie_key_fits =
 
 // ---- Checks ------------------------------------------------------------------
 
-/// Run the per-site Phase B reactor checks on call `n` with intrinsic code `code`.
-let rxCheckCallSite (n: int) (code: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    require (ok.Length >= 1)
+/// Resolve `p` inside `fnBody`: through `acResolveExpr` and, when `inProveLet` is true, also through `ProveLet` /
+/// `RequireLet` and `ProveLetTup` / `RequireLetTup` bindings.
+let rxResolveInCtx (p: int) (fnBody: int) (inProveLet: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    if p < 0 || p >= ast.Kind.Length then p
+    elif not inProveLet then acResolveExpr p fnBody src tok ast ex
+    else
+        let mutable cur = p
+        let mutable steps = 0
+        let mutable more = true
+        while more && cur >= 0 && cur < ast.Kind.Length && steps < 64 do
+            invariant (0 <= steps && steps <= 64)
+            decreases (64 - steps)
+            let r = acResolveExpr cur fnBody src tok ast ex
+            cur <- if r >= 0 && r < ast.Kind.Length then r else cur
+            if (int ast.Kind.[cur]) = (int NodeKind.Var) && ast.F1.[cur].Idx >= 0 then
+                let b = acVarBinder cur fnBody src tok ast ex
+                if b >= 0 && b < ast.Kind.Length then
+                    let bk = (int ast.Kind.[b])
+                    if bk = (int NodeKind.ProveLet) || bk = (int NodeKind.RequireLet) then
+                        let next = acPeel ast.F4.[b].Idx ast
+                        if next >= 0 && next < cur then cur <- next
+                        else more <- false
+                    elif bk = (int NodeKind.ProveLetTup) || bk = (int NodeKind.RequireLetTup) then
+                        let t = ast.F1.[cur].Idx
+                        let slot = acLetTupSlot b (tokStart tok t) (tokLen tok t) src tok ast ex
+                        let rhs = acPeel ast.F3.[b].Idx ast
+                        let ar = ast.F2.[b].Idx
+                        if slot >= 0 && rhs >= 0 && rhs < ast.Kind.Length && (int ast.Kind.[rhs]) = (int NodeKind.Tuple) && ast.F2.[rhs].Idx = ar then
+                            let next = acPeel (acExAt ex (ast.F1.[rhs].Idx + slot)) ast
+                            if next >= 0 && next < cur then cur <- next
+                            else more <- false
+                        else more <- false
+                    else more <- false
+                else more <- false
+            else more <- false
+            steps <- steps + 1
+        cur
+
+/// Statically evaluate a `Reactor.tieBreak` argument expression (resolving local `let` aliases and transparent
+/// Phase B constant-returning intrinsics `Reactor.levelize`, `Reactor.portFanOut`, `Pat.selectiveReceive`,
+/// `Actor.armTimer`, `Incremental.withCutoff`, `DCont.suspend`/`checkStateRange`); `ok.[0] = 1` on success.
+let rec rxEvalTieConstAt (n: int) (rem: int) (fnBody: int) (inProveLet: bool) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0 && ok.Length >= 1)
+    decreases rem
+    let r = rxResolveInCtx n fnBody inProveLet src tok ast ex
+    let v = acConst r ok src tok ast ex sym st
+    if ok.[0] <> 0 then v
+    elif rem = 0 || r < 0 || r >= ast.Kind.Length || (int ast.Kind.[r]) <> (int NodeKind.Call) then
+        ok.[0] <- 0
+        0
+    else
+        let code = acCallCode r src tok ast sym st
+        if code = AC_IN_RX_LEVELIZE then rxEvalTieConstAt (acArg r 0 ast ex) (rem - 1) fnBody inProveLet ok src tok ast ex sym st
+        elif code = AC_IN_RX_FAN_OUT || code = AC_IN_PAT_SELECT then rxEvalTieConstAt (acArg r 2 ast ex) (rem - 1) fnBody inProveLet ok src tok ast ex sym st
+        elif code = AC_IN_ARM_TIMER || code = AC_IN_INC_CUTOFF || code = AC_IN_DC_SUSPEND || code = AC_IN_DC_STATE then
+            rxEvalTieConstAt (acArg r 1 ast ex) (rem - 1) fnBody inProveLet ok src tok ast ex sym st
+        else
+            ok.[0] <- 0
+            0
+
+/// Extract constant lower/upper bounds on variable `(vOff, vLen)` from boolean predicate `predN` into `bnd.[0..3]`
+/// (`[hasLo, lo, hasHi, hi]`), walking `&&` conjuncts and `<, <=, >, >=, =` comparisons.
+let rec rxWalkRequirePred (predN: int) (rem: int) (vOff: int) (vLen: int) (bnd: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (rem >= 0 && bnd.Length >= 4)
+    decreases rem
+    let p = acPeel predN ast
+    if p >= 0 && p < ast.Kind.Length && rem > 0 && (int ast.Kind.[p]) = (int NodeKind.Binop) then
+        let op = ast.F1.[p].Idx
+        let lN = acPeel ast.F2.[p].Idx ast
+        let rN = acPeel ast.F3.[p].Idx ast
+        if op = (int TokenKind.And) then
+            rxWalkRequirePred lN (rem - 1) vOff vLen bnd src tok ast ex sym st
+            rxWalkRequirePred rN (rem - 1) vOff vLen bnd src tok ast ex sym st
+        elif op = (int TokenKind.Le) || op = (int TokenKind.Lt) || op = (int TokenKind.Ge) || op = (int TokenKind.Gt) || op = (int TokenKind.Eq) then
+            let lIsV = acIsVarNamed lN vOff vLen src tok ast
+            let rIsV = acIsVarNamed rN vOff vLen src tok ast
+            if lIsV && not rIsV then
+                let cv = evalConstIntScoped rN src tok ast ex sym st
+                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                    if op = (int TokenKind.Ge) then
+                        if bnd.[0] = 0 || cv > bnd.[1] then bnd.[0] <- 1; bnd.[1] <- cv
+                    elif op = (int TokenKind.Gt) && cv < 9223372036854775807 then
+                        let lo = cv + 1
+                        if bnd.[0] = 0 || lo > bnd.[1] then bnd.[0] <- 1; bnd.[1] <- lo
+                    elif op = (int TokenKind.Le) then
+                        if bnd.[2] = 0 || cv < bnd.[3] then bnd.[2] <- 1; bnd.[3] <- cv
+                    elif op = (int TokenKind.Lt) && cv > -9223372036854775807 then
+                        let hi = cv - 1
+                        if bnd.[2] = 0 || hi < bnd.[3] then bnd.[2] <- 1; bnd.[3] <- hi
+                    elif op = (int TokenKind.Eq) then
+                        if bnd.[0] = 0 || cv > bnd.[1] then bnd.[0] <- 1; bnd.[1] <- cv
+                        if bnd.[2] = 0 || cv < bnd.[3] then bnd.[2] <- 1; bnd.[3] <- cv
+            elif rIsV && not lIsV then
+                let cv = evalConstIntScoped lN src tok ast ex sym st
+                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                    if op = (int TokenKind.Le) then
+                        if bnd.[0] = 0 || cv > bnd.[1] then bnd.[0] <- 1; bnd.[1] <- cv
+                    elif op = (int TokenKind.Lt) && cv < 9223372036854775807 then
+                        let lo = cv + 1
+                        if bnd.[0] = 0 || lo > bnd.[1] then bnd.[0] <- 1; bnd.[1] <- lo
+                    elif op = (int TokenKind.Ge) then
+                        if bnd.[2] = 0 || cv < bnd.[3] then bnd.[2] <- 1; bnd.[3] <- cv
+                    elif op = (int TokenKind.Gt) && cv > -9223372036854775807 then
+                        let hi = cv - 1
+                        if bnd.[2] = 0 || hi < bnd.[3] then bnd.[2] <- 1; bnd.[3] <- hi
+                    elif op = (int TokenKind.Eq) then
+                        if bnd.[0] = 0 || cv > bnd.[1] then bnd.[0] <- 1; bnd.[1] <- cv
+                        if bnd.[2] = 0 || cv < bnd.[3] then bnd.[2] <- 1; bnd.[3] <- cv
+
+/// True iff `exprN` resolves to an immutable function parameter whose enclosing `fnBody` carries `require` bounds
+/// proving `0 <= v < lim`.
+let rxHasRequireRange (exprN: int) (fnBody: int) (inProveLet: bool) (lim: int) (bnd: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (bnd.Length >= 4)
+    let r = rxResolveInCtx exprN fnBody inProveLet src tok ast ex
+    if r < 0 || r >= ast.Kind.Length || (int ast.Kind.[r]) <> (int NodeKind.Var) || ast.F1.[r].Idx < 0 || fnBody < 0 || fnBody >= ast.Kind.Length then false
+    elif acVarBinder r fnBody src tok ast ex >= 0 then false
+    else
+        let t = ast.F1.[r].Idx
+        let vOff = tokStart tok t
+        let vLen = tokLen tok t
+        bnd.[0] <- 0; bnd.[1] <- 0; bnd.[2] <- 0; bnd.[3] <- 0
+        if (int ast.Kind.[fnBody]) = (int NodeKind.Block) then
+            let bs = ast.F1.[fnBody].Idx
+            let bcRaw = ast.F2.[fnBody].Idx
+            let bc = if bcRaw > 0 then bcRaw else 0
+            let mutable i = 0
+            while i < bc do
+                invariant (0 <= i && i <= bc)
+                decreases (bc - i)
+                let s = acExAt ex (bs + i)
+                if s >= 0 && s < ast.Kind.Length && (int ast.Kind.[s]) = (int NodeKind.Require) then
+                    rxWalkRequirePred ast.F2.[s].Idx 32 vOff vLen bnd src tok ast ex sym st
+                i <- i + 1
+        elif (int ast.Kind.[fnBody]) = (int NodeKind.Require) then
+            rxWalkRequirePred ast.F2.[fnBody].Idx 32 vOff vLen bnd src tok ast ex sym st
+        bnd.[0] <> 0 && bnd.[2] <> 0 && bnd.[1] >= 0 && bnd.[3] < lim && bnd.[1] <= bnd.[3]
+
+/// True iff subtree `scope` declares a local `Let` binding named `(nOff, nLen)`.
+let rec rxHasLocalLetAt (nid: int) (rem: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    require (rem >= 0)
+    decreases rem
+    if nid < 0 || nid >= ast.Kind.Length then false
+    elif (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0
+        && bytesEq src (tokStart tok ast.F1.[nid].Idx) (tokLen tok ast.F1.[nid].Idx) src nOff nLen then true
+    elif rem = 0 then false
+    else
+        let cc = acChildCnt nid ast
+        let mutable hit = false
+        let mutable i = 0
+        while i < cc && not hit do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 then hit <- rxHasLocalLetAt c (rem - 1) nOff nLen src tok ast ex
+            i <- i + 1
+        hit
+
+/// Enqueue function `fi` into `visited`/`work` for cutoff purity closure; returns `false` on overflow.
+let rxEnqueueFn (fi: int) (visited: int array) (work: int array) (workCnt: int array) : bool =
+    require (workCnt.Length >= 1)
+    if fi < 0 || fi >= visited.Length then false
+    elif visited.[fi] <> 0 then true
+    elif workCnt.[0] < 0 || workCnt.[0] >= work.Length then false
+    else
+        visited.[fi] <- 1
+        work.[workCnt.[0]] <- fi
+        workCnt.[0] <- workCnt.[0] + 1
+        true
+
+/// True iff `Incremental.withCutoff` predicate body subtree `nid` performs an impure effect (outer mutable write,
+/// field/array mutation, console/arena/blit side effect, foreign call, actor/reactor intrinsic, or indirect call).
+let rec rxImpureAt (nid: int) (rem: int) (predScope: int) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (rem >= 0 && workCnt.Length >= 1)
+    decreases rem
+    if nid < 0 || nid >= ast.Kind.Length then false
+    elif rem = 0 then true
+    else
+        let k = (int ast.Kind.[nid])
+        let mutable impure = false
+        if k = (int NodeKind.AssignField) || k = (int NodeKind.AssignIdx) then
+            impure <- true
+        elif k = (int NodeKind.AssignVar) then
+            let vt = ast.F1.[nid].Idx
+            if vt < 0 || not (rxHasLocalLetAt predScope ast.Kind.Length (tokStart tok vt) (tokLen tok vt) src tok ast ex) then
+                impure <- true
+        elif k = (int NodeKind.Call) then
+            let code = acCallCode nid src tok ast sym st
+            if code <> AC_IN_NONE then impure <- true
+            else
+                let ck = ast.F4.[nid].Idx
+                if ck = (int CallKind.ConWriteln) || ck = (int CallKind.ConWrite) || ck = (int CallKind.ConEwriteln) || ck = (int CallKind.ConEwrite)
+                    || ck = (int CallKind.ArrBlit) || ck = (int CallKind.ArenaAlloc) || ck = (int CallKind.ArenaAllocFill)
+                    || ck = (int CallKind.ArenaAllocInit) || ck = (int CallKind.ArenaReset)
+                    || ck = (int CallKind.FnIndirect) || ck = (int CallKind.FnLambda) then
+                    impure <- true
+                elif ck = (int CallKind.User) then
+                    let f5 = ast.F5.[nid]
+                    let c = ast.F1.[nid].Idx
+                    let fi =
+                        if f5 >= 0 then f5
+                        elif c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Field) then acCallTargetFn nid src tok ast sym st
+                        else -1
+                    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+                    if fi < 0 || fi >= fnCnt || fi >= sym.Core.Fn.Flags.Length || fi >= sym.Core.Fn.DeclNode.Length then
+                        impure <- true
+                    else
+                        let flags = sym.Core.Fn.Flags.[fi]
+                        if hasFnFlag flags FnFlag.CoreIntrinsic && hasFnFlag flags FnFlag.Erased then ()
+                        elif hasAnyForeignFnFlag flags || hasFnFlag flags FnFlag.JsBridge then impure <- true
+                        elif not (rxEnqueueFn fi visited work workCnt) then impure <- true
+        elif (k = (int NodeKind.Var) && toVarKind ast.F4.[nid].Idx = VarKind.ZeroArgFn)
+            || (k = (int NodeKind.Field) && toFieldKind ast.F4.[nid].Idx = FieldKind.ModZeroArgFn) then
+            let fi = ast.F5.[nid]
+            let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+            if fi < 0 || fi >= fnCnt || fi >= sym.Core.Fn.Flags.Length then impure <- true
+            else
+                let flags = sym.Core.Fn.Flags.[fi]
+                if hasAnyForeignFnFlag flags || hasFnFlag flags FnFlag.JsBridge then impure <- true
+                elif not (rxEnqueueFn fi visited work workCnt) then impure <- true
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc && not impure do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 then impure <- rxImpureAt c (rem - 1) predScope visited work workCnt src tok ast ex sym st
+            i <- i + 1
+        impure
+
+/// True iff the cutoff predicate argument passed to `Incremental.withCutoff` performs impure effects (outer
+/// mutable writes, array/field writes, externs, or actor-plane intrinsics).
+let rxCutoffPredImpure (predArg: int) (fnBody: int) (inProveLet: bool) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (workCnt.Length >= 1)
+    let pred = rxResolveInCtx predArg fnBody inProveLet src tok ast ex
+    if pred < 0 || pred >= ast.Kind.Length then false
+    else
+        workCnt.[0] <- 0
+        let pk = (int ast.Kind.[pred])
+        let mutable impure = false
+        if pk = (int NodeKind.Lambda) then
+            let lb = ast.F3.[pred].Idx
+            if lb >= 0 && lb < ast.Kind.Length then
+                impure <- rxImpureAt lb ast.Kind.Length lb visited work workCnt src tok ast ex sym st
+        elif (pk = (int NodeKind.Var) && toVarKind ast.F4.[pred].Idx = VarKind.FnRef)
+            || (pk = (int NodeKind.Field) && toFieldKind ast.F4.[pred].Idx = FieldKind.ModFnRef) then
+            let fi = ast.F5.[pred]
+            let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+            if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length then
+                let flags = sym.Core.Fn.Flags.[fi]
+                if hasAnyForeignFnFlag flags || hasFnFlag flags FnFlag.JsBridge then impure <- true
+                elif not (rxEnqueueFn fi visited work workCnt) then impure <- true
+        let mutable wi = 0
+        while not impure && wi < work.Length && wi < workCnt.[0] do
+            invariant (0 <= wi && wi <= work.Length)
+            decreases (work.Length - wi)
+            let fi = work.[wi]
+            let dn = if fi >= 0 && fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
+            let fb = if dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then ast.F5.[dn] else -1
+            if fb < 0 || fb >= ast.Kind.Length then impure <- true
+            else impure <- rxImpureAt fb ast.Kind.Length fb visited work workCnt src tok ast ex sym st
+            wi <- wi + 1
+        let enq = if workCnt.[0] < 0 then 0 elif workCnt.[0] < work.Length then workCnt.[0] else work.Length
+        let mutable ri = 0
+        while ri < enq do
+            invariant (0 <= ri && ri <= enq)
+            decreases (enq - ri)
+            let fi = work.[ri]
+            if fi >= 0 && fi < visited.Length then visited.[fi] <- 0
+            ri <- ri + 1
+        impure
+
+/// Run the per-site Phase B reactor and incremental checks on call `n` with intrinsic code `code`.
+let rxCheckCallSite (n: int) (code: int) (fnBody: int) (inProveLet: bool) (ok: int array) (bnd: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (ok.Length >= 1 && bnd.Length >= 4 && workCnt.Length >= 1)
     let anchor = acCallTok n ast
+    let aOff = if anchor >= 0 then tokStart tok anchor else 0
+    let aLen = if anchor >= 0 then tokLen tok anchor else 1
     if code = AC_IN_RX_COMBINE then
-        let assoc = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        let assoc = acConst (rxResolveInCtx (acArg n 0 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
         if ok.[0] = 0 || assoc = 0 then
             acReport "CCS8379 [ReactorCombineNotAssociative]: the parallel join `combine` lacks a proved associativity law" anchor DiagKind.ReactorCombineNotAssociative tok sym st
     elif code = AC_IN_RX_FAN_OUT then
-        let a = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        let a = acConst (rxResolveInCtx (acArg n 0 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
         let aOk = ok.[0] <> 0
-        let b = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+        let b = acConst (rxResolveInCtx (acArg n 1 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
         let bOk = ok.[0] <> 0
-        let total = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+        let total = acConst (rxResolveInCtx (acArg n 2 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
         let tOk = ok.[0] <> 0
         // `a <= total - b` with every term positive cannot overflow; together with `a >= total - b` it is `a + b = total`.
         let balanced = aOk && bOk && tOk && a > 0 && b > 0 && total > 0 && a <= total - b && a >= total - b
         if not balanced then
             acReport "CCS8379 [ReactorCombineNotAssociative]: the fractional port shares do not rejoin to a balanced pi = 1 (QF_LRA port conservation)" anchor DiagKind.ReactorCombineNotAssociative tok sym st
     elif code = AC_IN_RX_LEVELIZE then
-        let level = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        let level = acConst (rxResolveInCtx (acArg n 0 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
         let lOk = ok.[0] <> 0
-        let width = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+        let width = acConst (rxResolveInCtx (acArg n 1 ast ex) fnBody inProveLet src tok ast ex) ok src tok ast ex sym st
         if not (lOk && ok.[0] <> 0 && level >= 0 && width >= 1) then
-            acReport "CCS0001 [TypeMismatch]: reactor levelization needs a literal level >= 0 and width >= 1 (compile-time APG levelization)" anchor DiagKind.TypeMismatch tok sym st
+            reportOblDiagAtAux "CCS0001 [TypeMismatch]: reactor levelization needs a literal level >= 0 and width >= 1 (compile-time APG levelization)" aOff aLen (int DiagKind.TypeMismatch) (-2) sym st
     elif code = AC_IN_RX_TIE_BREAK then
         let mutable bad = false
         let mutable i = 0
         while i < 4 do
             invariant (0 <= i && i <= 4)
             decreases (4 - i)
-            let v = acConst (acArg n i ast ex) ok src tok ast ex sym st
+            let argN = acArg n i ast ex
             let lim = if i = 0 then RX_TIE_TAG_LIMIT else RX_TIE_FIELD
-            if ok.[0] <> 0 && (v < 0 || v >= lim) then bad <- true
+            let v = rxEvalTieConstAt argN 16 fnBody inProveLet ok src tok ast ex sym st
+            if ok.[0] <> 0 then
+                if v < 0 || v >= lim then bad <- true
+            elif not (rxHasRequireRange argN fnBody inProveLet lim bnd src tok ast ex sym st) then
+                bad <- true
             i <- i + 1
         if bad then
-            acReport "CCS0001 [TypeMismatch]: a tie-break component lies outside its canonical key field (tag < 2^15, microstep/level/slot < 2^16)" anchor DiagKind.TypeMismatch tok sym st
+            reportOblDiagAtAux "CCS0001 [TypeMismatch]: a tie-break component must be proved within its canonical key field (tag < 2^15, microstep/level/slot < 2^16)" aOff aLen (int DiagKind.TypeMismatch) (-3) sym st
+    elif code = AC_IN_INC_CUTOFF then
+        if rxCutoffPredImpure (acArg n 0 ast ex) fnBody inProveLet visited work workCnt src tok ast ex sym st then
+            acReport "CCS8379 [ReactorCombineNotAssociative]: Incremental.withCutoff predicate must be pure (no outer mutable writes, foreign calls, or actor effects)" anchor DiagKind.ReactorCombineNotAssociative tok sym st
 
-/// Visit every reactor call in `nid` and run the per-site checks.
-let rec rxScanAt (nid: int) (rem: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    require (nid >= 0 && rem >= 0 && ok.Length >= 1)
+/// Visit every reactor and incremental call in `nid` (including local `prove let` / `require let` bindings) and
+/// run the per-site checks.
+let rec rxScanAt (nid: int) (rem: int) (fnBody: int) (inProveLet: bool) (ok: int array) (bnd: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0 && rem >= 0 && ok.Length >= 1 && bnd.Length >= 4 && workCnt.Length >= 1)
     decreases rem
     if nid < ast.Kind.Length then
-        if (int ast.Kind.[nid]) = (int NodeKind.Call) then
+        let k = (int ast.Kind.[nid])
+        if k = (int NodeKind.Call) then
             let code = acCallCode nid src tok ast sym st
-            if code >= AC_IN_RX_LEVELIZE && code <= AC_IN_RX_TIE_BREAK then rxCheckCallSite nid code ok src tok ast ex sym st
+            if code >= AC_IN_RX_LEVELIZE && code <= AC_IN_INC_CUTOFF then
+                rxCheckCallSite nid code fnBody inProveLet ok bnd visited work workCnt src tok ast ex sym st
+        elif (k = (int NodeKind.ProveLet) || k = (int NodeKind.RequireLet)) && rem > 0 then
+            let rhs = ast.F4.[nid].Idx
+            if rhs >= 0 && rhs < ast.Kind.Length then
+                rxScanAt rhs (rem - 1) fnBody true ok bnd visited work workCnt src tok ast ex sym st
+        elif (k = (int NodeKind.ProveLetTup) || k = (int NodeKind.RequireLetTup)) && rem > 0 then
+            let rhs = ast.F3.[nid].Idx
+            if rhs >= 0 && rhs < ast.Kind.Length then
+                rxScanAt rhs (rem - 1) fnBody true ok bnd visited work workCnt src tok ast ex sym st
         let cc = acChildCnt nid ast
         let mutable i = 0
         while i < cc do
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt nid i ast ex
-            if c >= 0 && rem > 0 then rxScanAt c (rem - 1) ok src tok ast ex sym st
+            if c >= 0 && rem > 0 then rxScanAt c (rem - 1) fnBody inProveLet ok bnd visited work workCnt src tok ast ex sym st
             i <- i + 1
 
-/// Reactor checks (`CCS8379`, levelization and tie-break ranges) over every concrete function body.
+/// Checked body node for declaration `fi`: includes concrete `DeclFn` / `DeclDo` (non-erased) AND `DeclProveLet` /
+/// `DeclRequireLet` (sets `isProveOut.[0] <- 1`), else `-1`.
+let rxCheckedDeclBody (fi: int) (isProveOut: int array) (ast: AstSoA) (sym: SymStore) : int =
+    require (isProveOut.Length >= 1)
+    isProveOut.[0] <- 0
+    if fi < 0 || fi >= sym.Core.Fn.Flags.Length || fi >= sym.Core.Fn.DeclNode.Length then -1
+    else
+        let flags = sym.Core.Fn.Flags.[fi]
+        let dn = sym.Core.Fn.DeclNode.[fi]
+        if hasFnFlag flags FnFlag.Extern || hasFnFlag flags FnFlag.Lambda || hasFnFlag flags FnFlag.GenericTmpl then -1
+        elif dn < 0 || dn >= ast.Kind.Length then -1
+        else
+            let dk = (int ast.Kind.[dn])
+            if dk = (int NodeKind.DeclFn) || dk = (int NodeKind.DeclDo) then
+                if hasFnFlag flags FnFlag.Erased then -1
+                else
+                    let body = ast.F5.[dn]
+                    if body >= 0 && body < ast.Kind.Length then body else -1
+            elif dk = (int NodeKind.DeclProveLet) || dk = (int NodeKind.DeclRequireLet) then
+                isProveOut.[0] <- 1
+                let body = ast.F5.[dn]
+                if body >= 0 && body < ast.Kind.Length then body else -1
+            else -1
+
+/// Reactor and incremental checks (`CCS8379`, levelization, tie-break ranges, and cutoff purity) over every
+/// concrete function, `do`, `prove let` and `require let` body; deduplicated by body node so every monomorphized
+/// specialization is checked.
 let rxCheckReactorPhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if acActorSurfacePresent src sym st then
         let _sFn = sym.Core.Fn
@@ -116,27 +433,118 @@ let rxCheckReactorPhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int
         let fnCnt = if fnCntRaw > 0 && fnCntRaw <= _sFn.Flags.Length then fnCntRaw else 0
         let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
         let ok : int array = Array.zeroCreate 1
+        let bnd : int array = Array.zeroCreate 4
+        let isProve : int array = Array.zeroCreate 1
+        let visited : int array = Array.zeroCreate (fnCnt + 1)
+        let work : int array = Array.zeroCreate (fnCnt + 1)
+        let workCnt : int array = Array.zeroCreate 1
         let mutable fi = 0
         while fi < fnCnt do
             invariant (0 <= fi && fi <= fnCnt)
             decreases (fnCnt - fi)
-            let body = acCheckedFnBody fi ast sym
-            if body >= 0 && fi < _sFn.NameOff.Length && acSeenInsert seen _sFn.NameOff.[fi] then
-                rxScanAt body ast.Kind.Length ok src tok ast ex sym st
+            let body = rxCheckedDeclBody fi isProve ast sym
+            if body >= 0 && acSeenInsert seen body then
+                rxScanAt body ast.Kind.Length body (isProve.[0] <> 0) ok bnd visited work workCnt src tok ast ex sym st
             fi <- fi + 1
 
 // ---- Elaboration -------------------------------------------------------------
 
-/// Rewrites call `o` into the pass-through of its `argIdx`-th argument (`CallKind.Id`).
-let rxSetId (o: int) (argIdx: int) (ast: AstSoA) (ex: int array) : bool =
+/// True iff `n` is a pure, side-effect-free trivial expression (literal, lambda value, or non-ZeroArgFn var)
+/// that needs no evaluation when dropped by a Phase B intrinsic rewrite.
+let rxIsTrivialArg (n: int) (ast: AstSoA) : bool =
+    let p = acPeel n ast
+    if p < 0 || p >= ast.Kind.Length then true
+    else
+        let k = (int ast.Kind.[p])
+        k = (int NodeKind.Int) || k = (int NodeKind.Bool) || k = (int NodeKind.Float)
+        || k = (int NodeKind.Str) || k = (int NodeKind.Unit)
+        || k = (int NodeKind.Lambda)
+        || (k = (int NodeKind.Var) && toVarKind ast.F4.[p].Idx <> VarKind.ZeroArgFn)
+
+/// Wrap non-unit dropped argument `argN` in `CallKind.Ignore` for sequenced evaluation inside a `NodeKind.Block`.
+let rxDiscardStmt (argN: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    if argN < 0 || argN >= ast.Kind.Length then -1
+    elif ast.Ty.[argN].Idx = (int PrimType.Unit) then argN
+    else
+        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+        if at < 0 || at >= ex.Length then -1
+        else
+            ex.[at] <- argN
+            st.[(stSlotIdx StateSlot.ExCnt)] <- at + 1
+            let c = allocAst ast st (int NodeKind.Call) (-1) at 1 (int CallKind.Ignore) 0
+            if c >= 0 then ast.Ty.[c] <- nodeIndex ((int PrimType.Unit))
+            c
+
+/// Collect non-trivial dropped arguments of call `o` (argument indices with bit 0 in `keepMask`) into `drops`.
+let rxCollectDrops (o: int) (keepMask: int) (drops: int array) (ast: AstSoA) (ex: int array) : int =
+    require (drops.Length >= 8)
+    ensure fun r -> 0 <= r && r <= 8
+    let a = ast.F2.[o].Idx
+    let acRaw = ast.F3.[o].Idx
+    let ac = if acRaw < 0 then 0 elif acRaw > 8 then 8 else acRaw
+    let mutable cnt = 0
+    let mutable i = 0
+    while i < ac && cnt < 8 do
+        invariant (0 <= i && i <= ac && 0 <= cnt && cnt <= 8)
+        decreases (ac - i)
+        if (keepMask &&& (1 <<< i)) = 0 && a >= 0 && a + i < ex.Length then
+            let argN = ex.[a + i]
+            if not (rxIsTrivialArg argN ast) then
+                drops.[cnt] <- argN
+                cnt <- cnt + 1
+        i <- i + 1
+    cnt
+
+/// Rewrite `o` in place into `NodeKind.Block [ discard drops.[0]; ...; resNode ]` preserving `ast.Ty.[o]`.
+let rxRewriteBlock (o: int) (drops: int array) (dropCnt: int) (resNode: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    require (dropCnt >= 1 && dropCnt <= drops.Length)
+    if resNode < 0 then false
+    else
+        let stmts : int array = Array.zeroCreate (dropCnt + 1)
+        let mutable ok = true
+        let mutable i = 0
+        while i < dropCnt && ok do
+            invariant (0 <= i && i <= dropCnt)
+            decreases (dropCnt - i)
+            let s = rxDiscardStmt drops.[i] ast ex st
+            if s < 0 then ok <- false
+            else stmts.[i] <- s
+            i <- i + 1
+        stmts.[dropCnt] <- resNode
+        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+        if not ok || at < 0 || at + dropCnt + 1 > ex.Length then false
+        else
+            let mutable j = 0
+            while j <= dropCnt do
+                invariant (0 <= j && j <= dropCnt + 1)
+                decreases (dropCnt + 1 - j)
+                ex.[at + j] <- stmts.[j]
+                j <- j + 1
+            st.[(stSlotIdx StateSlot.ExCnt)] <- at + dropCnt + 1
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Block))
+            ast.F1.[o] <- nodeIndex (at)
+            ast.F2.[o] <- nodeIndex (dropCnt + 1)
+            ast.F3.[o] <- nodeIndex (0)
+            ast.F4.[o] <- nodeIndex (0)
+            ast.F5.[o] <- 0
+            true
+
+/// Rewrites call `o` into the pass-through of its `argIdx`-th argument (`CallKind.Id`), sequencing any non-trivial
+/// dropped arguments so side effects execute left-to-right.
+let rxSetId (o: int) (argIdx: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
     let a = ast.F2.[o].Idx
     if argIdx < 0 || argIdx >= ast.F3.[o].Idx || a < 0 || a + argIdx >= ex.Length then false
     else
-        ex.[a] <- ex.[a + argIdx]
-        ast.F3.[o] <- nodeIndex (1)
-        ast.F4.[o] <- nodeIndex ((int CallKind.Id))
-        ast.F5.[o] <- 0
-        true
+        let kept = ex.[a + argIdx]
+        let drops : int array = Array.zeroCreate 8
+        let dropCnt = rxCollectDrops o (1 <<< argIdx) drops ast ex
+        if dropCnt > 0 then rxRewriteBlock o drops dropCnt kept ast ex st
+        else
+            ex.[a] <- kept
+            ast.F3.[o] <- nodeIndex (1)
+            ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+            ast.F5.[o] <- 0
+            true
 
 /// Allocates the integer literal `v`; `-1` when the arena is exhausted.
 let rxIntLit (v: int) (ast: AstSoA) (st: int array) : int =
@@ -177,21 +585,38 @@ let rxSetTieBreak (o: int) (ast: AstSoA) (ex: int array) (st: int array) : bool 
             ast.Ty.[o] <- nodeIndex ((int PrimType.Int))
             true
 
-/// `Reactor.combine _ l r` -> the tuple `(l, r)` in place (the call's own result type is `'T * 'T`).
-let rxSetCombinePair (o: int) (ast: AstSoA) (ex: int array) : bool =
+/// `Reactor.combine _ l r` -> the tuple `(l, r)` in place (sequencing any non-trivial arg 0).
+let rxSetCombinePair (o: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
     let a = ast.F2.[o].Idx
     let ty = ast.Ty.[o].Idx
     if ast.F3.[o].Idx < 3 || a < 0 || a + 2 >= ex.Length || ty < (int TypeRange.TupBase) || ty >= (int TypeRange.OptBase) then false
     else
-        ex.[a] <- ex.[a + 1]
-        ex.[a + 1] <- ex.[a + 2]
-        ast.Kind.[o] <- toNodeKind ((int NodeKind.Tuple))
-        ast.F1.[o] <- nodeIndex (a)
-        ast.F2.[o] <- nodeIndex (2)
-        ast.F3.[o] <- nodeIndex (1)
-        ast.F4.[o] <- nodeIndex (0)
-        ast.F5.[o] <- 0
-        true
+        let l = ex.[a + 1]
+        let r = ex.[a + 2]
+        let drops : int array = Array.zeroCreate 8
+        let dropCnt = rxCollectDrops o ((1 <<< 1) ||| (1 <<< 2)) drops ast ex
+        if dropCnt > 0 then
+            let at = st.[(stSlotIdx StateSlot.ExCnt)]
+            if at < 0 || at + 2 > ex.Length then false
+            else
+                ex.[at] <- l
+                ex.[at + 1] <- r
+                st.[(stSlotIdx StateSlot.ExCnt)] <- at + 2
+                let tup = allocAst ast st (int NodeKind.Tuple) at 2 1 0 0
+                if tup < 0 then false
+                else
+                    ast.Ty.[tup] <- nodeIndex (ty)
+                    rxRewriteBlock o drops dropCnt tup ast ex st
+        else
+            ex.[a] <- l
+            ex.[a + 1] <- r
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Tuple))
+            ast.F1.[o] <- nodeIndex (a)
+            ast.F2.[o] <- nodeIndex (2)
+            ast.F3.[o] <- nodeIndex (1)
+            ast.F4.[o] <- nodeIndex (0)
+            ast.F5.[o] <- 0
+            true
 
 /// The DU case of `duId` spelled `name`, or `-1`.
 let rxFindCase (duId: int) (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
@@ -207,21 +632,30 @@ let rxFindCase (duId: int) (name: string) (src: int array) (sym: SymStore) (st: 
         c <- c + 1
     found
 
-/// Rewrites call `o` into nullary case `caseName` of its own DU result type.
-let rxSetNullary (o: int) (caseName: string) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+/// Rewrites call `o` into nullary case `caseName` of its own DU result type, sequencing any non-trivial dropped args.
+let rxSetNullary (o: int) (caseName: string) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     let ty = ast.Ty.[o].Idx
     let duId = if ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then ty - (int TypeRange.DuBase) else -1
     let ci = if duId >= 0 then rxFindCase duId caseName src sym st else -1
     if ci < 0 then false
     else
         let anchor = acCallTok o ast
-        ast.Kind.[o] <- toNodeKind ((int NodeKind.Var))
-        ast.F1.[o] <- nodeIndex (anchor)
-        ast.F2.[o] <- nodeIndex (0)
-        ast.F3.[o] <- nodeIndex (0)
-        ast.F4.[o] <- nodeIndex ((int VarKind.NullaryDu))
-        ast.F5.[o] <- ci
-        true
+        let drops : int array = Array.zeroCreate 8
+        let dropCnt = rxCollectDrops o 0 drops ast ex
+        if dropCnt > 0 then
+            let v = allocAst ast st (int NodeKind.Var) anchor 0 0 (int VarKind.NullaryDu) ci
+            if v < 0 then false
+            else
+                ast.Ty.[v] <- nodeIndex (ty)
+                rxRewriteBlock o drops dropCnt v ast ex st
+        else
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Var))
+            ast.F1.[o] <- nodeIndex (anchor)
+            ast.F2.[o] <- nodeIndex (0)
+            ast.F3.[o] <- nodeIndex (0)
+            ast.F4.[o] <- nodeIndex ((int VarKind.NullaryDu))
+            ast.F5.[o] <- ci
+            true
 
 /// First identifier token spelling `name` (the `Clef.Core.Actors` prelude declares every field it needs), or `-1`.
 let rxFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int array) : int =
@@ -236,7 +670,7 @@ let rxFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int arra
         t <- t + 1
     found
 
-/// `Actor.spawn behavior initial` -> `Ok { BootEpoch = 1; Slot = 1 }` (result type `Result<ActorRef<'Msg>, RpcFault>`).
+/// `Actor.spawn behavior initial` -> `Ok { BootEpoch = 1; Slot = 1 }` (sequencing any non-trivial arguments).
 /// `fieldToks` holds the `BootEpoch` and `Slot` field-name tokens.
 let rxSetSpawn (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (fieldToks.Length >= 2)
@@ -247,6 +681,8 @@ let rxSetSpawn (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (sy
     if refTy < (int TypeRange.RecBase) || refTy >= (int TypeRange.DuBase) || fieldToks.[0] < 0 || fieldToks.[1] < 0
         || at < 0 || at + 4 > ex.Length || a < 0 || a >= ex.Length || ast.F3.[o].Idx < 1 then false
     else
+        let drops : int array = Array.zeroCreate 8
+        let dropCnt = rxCollectDrops o 0 drops ast ex
         let epoch = rxIntLit 1 ast st
         let slot = rxIntLit 1 ast st
         if epoch < 0 || slot < 0 then false
@@ -260,24 +696,36 @@ let rxSetSpawn (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (sy
             if r < 0 then false
             else
                 ast.Ty.[r] <- nodeIndex (refTy)
-                ex.[a] <- r
-                ast.F3.[o] <- nodeIndex (1)
-                ast.F4.[o] <- nodeIndex ((int CallKind.CtorOk))
-                ast.F5.[o] <- 0
-                true
+                if dropCnt > 0 then
+                    let atC = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if atC < 0 || atC >= ex.Length then false
+                    else
+                        ex.[atC] <- r
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- atC + 1
+                        let c = allocAst ast st (int NodeKind.Call) (-1) atC 1 (int CallKind.CtorOk) 0
+                        if c < 0 then false
+                        else
+                            ast.Ty.[c] <- nodeIndex (resTy)
+                            rxRewriteBlock o drops dropCnt c ast ex st
+                else
+                    ex.[a] <- r
+                    ast.F3.[o] <- nodeIndex (1)
+                    ast.F4.[o] <- nodeIndex ((int CallKind.CtorOk))
+                    ast.F5.[o] <- 0
+                    true
 
 /// Elaborates Phase B intrinsic call `o` with checker code `code`; `false` when it could not be elaborated.
 let rxElabOne (o: int) (code: int) (fieldToks: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (fieldToks.Length >= 2)
-    if code = AC_IN_RX_LEVELIZE then rxSetId o 0 ast ex
-    elif code = AC_IN_RX_FAN_OUT then rxSetId o 2 ast ex
-    elif code = AC_IN_RX_COMBINE then rxSetCombinePair o ast ex
+    if code = AC_IN_RX_LEVELIZE then rxSetId o 0 ast ex st
+    elif code = AC_IN_RX_FAN_OUT then rxSetId o 2 ast ex st
+    elif code = AC_IN_RX_COMBINE then rxSetCombinePair o ast ex st
     elif code = AC_IN_RX_TIE_BREAK then rxSetTieBreak o ast ex st
-    elif code = AC_IN_INC_CUTOFF then rxSetId o 1 ast ex
-    elif code = AC_IN_PAT_PROTOCOL then rxSetNullary o "PatSessionOpen" src ast sym st
-    elif code = AC_IN_PAT_STEP then rxSetId o 0 ast ex
-    elif code = AC_IN_PAT_SELECT then rxSetId o 2 ast ex
-    elif code = AC_IN_ARM_TIMER then rxSetId o 1 ast ex
+    elif code = AC_IN_INC_CUTOFF then rxSetId o 1 ast ex st
+    elif code = AC_IN_PAT_PROTOCOL then rxSetNullary o "PatSessionOpen" src ast ex sym st
+    elif code = AC_IN_PAT_STEP then rxSetId o 0 ast ex st
+    elif code = AC_IN_PAT_SELECT then rxSetId o 2 ast ex st
+    elif code = AC_IN_ARM_TIMER then rxSetId o 1 ast ex st
     elif code = AC_IN_SPAWN then rxSetSpawn o fieldToks ast ex sym st
     else false
 
@@ -298,5 +746,6 @@ let rxBakePhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
                     fieldToks.[0] <- rxFindIdentTok "BootEpoch" src tok st
                     fieldToks.[1] <- rxFindIdentTok "Slot" src tok st
                 if not (rxElabOne o code fieldToks src tok ast ex sym st) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                    acReport "CCS0001 [TypeMismatch]: reactor/protocol intrinsic has no single-image native elaboration" (acCallTok o ast) DiagKind.TypeMismatch tok sym st
+                    let t = acCallTok o ast
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: reactor/protocol intrinsic has no single-image native elaboration" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-4) sym st
         o <- o + 1

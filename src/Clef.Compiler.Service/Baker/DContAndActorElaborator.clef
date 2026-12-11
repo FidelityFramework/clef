@@ -57,58 +57,176 @@ let dkFindCase (duId: int) (name: string) (src: int array) (sym: SymStore) (st: 
 let dkDuIdOf (ty: int) : int =
     if ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then ty - (int TypeRange.DuBase) else -1
 
+/// True iff `n` is a pure, side-effect-free trivial expression (literal, lambda value, or non-ZeroArgFn var)
+/// that can be safely omitted when dropped by an intrinsic rewrite.
+let dkIsTrivialArg (n: int) (ast: AstSoA) : bool =
+    let p = acPeel n ast
+    if p < 0 || p >= ast.Kind.Length then true
+    else
+        let k = (int ast.Kind.[p])
+        k = (int NodeKind.Int) || k = (int NodeKind.Bool) || k = (int NodeKind.Float)
+        || k = (int NodeKind.Str) || k = (int NodeKind.Unit)
+        || k = (int NodeKind.Lambda)
+        || (k = (int NodeKind.Var) && toVarKind ast.F4.[p].Idx <> VarKind.ZeroArgFn)
+
+/// Wrap non-unit dropped argument `argN` in `CallKind.Ignore` so it executes for side effects and frees any fresh
+/// owned allocation inside a sequenced `NodeKind.Block`.
+let dkDiscardStmt (argN: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    if argN < 0 || argN >= ast.Kind.Length then -1
+    elif ast.Ty.[argN].Idx = (int PrimType.Unit) then argN
+    else
+        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+        if at < 0 || at >= ex.Length then -1
+        else
+            ex.[at] <- argN
+            st.[(stSlotIdx StateSlot.ExCnt)] <- at + 1
+            let c = allocAst ast st (int NodeKind.Call) (-1) at 1 (int CallKind.Ignore) 0
+            if c >= 0 then ast.Ty.[c] <- nodeIndex ((int PrimType.Unit))
+            c
+
+/// Collect non-trivial dropped arguments of call `o` (every argument index `i` whose bit is 0 in `keepMask`) into
+/// `drops` (length >= 8) in left-to-right order; returns the count collected.
+let dkCollectDrops (o: int) (keepMask: int) (drops: int array) (ast: AstSoA) (ex: int array) : int =
+    require (drops.Length >= 8)
+    ensure fun r -> 0 <= r && r <= 8
+    let a = ast.F2.[o].Idx
+    let acRaw = ast.F3.[o].Idx
+    let ac = if acRaw < 0 then 0 elif acRaw > 8 then 8 else acRaw
+    let mutable cnt = 0
+    let mutable i = 0
+    while i < ac && cnt < 8 do
+        invariant (0 <= i && i <= ac && 0 <= cnt && cnt <= 8)
+        decreases (ac - i)
+        if (keepMask &&& (1 <<< i)) = 0 && a >= 0 && a + i < ex.Length then
+            let argN = ex.[a + i]
+            if not (dkIsTrivialArg argN ast) then
+                drops.[cnt] <- argN
+                cnt <- cnt + 1
+        i <- i + 1
+    cnt
+
+/// Rewrite `o` in place into `NodeKind.Block [ discard drops.[0]; ...; resNode ]` preserving `ast.Ty.[o]`.
+let dkRewriteBlock (o: int) (drops: int array) (dropCnt: int) (resNode: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    require (dropCnt >= 1 && dropCnt <= drops.Length)
+    if resNode < 0 then false
+    else
+        let stmts : int array = Array.zeroCreate (dropCnt + 1)
+        let mutable ok = true
+        let mutable i = 0
+        while i < dropCnt && ok do
+            invariant (0 <= i && i <= dropCnt)
+            decreases (dropCnt - i)
+            let s = dkDiscardStmt drops.[i] ast ex st
+            if s < 0 then ok <- false
+            else stmts.[i] <- s
+            i <- i + 1
+        stmts.[dropCnt] <- resNode
+        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+        if not ok || at < 0 || at + dropCnt + 1 > ex.Length then false
+        else
+            let mutable j = 0
+            while j <= dropCnt do
+                invariant (0 <= j && j <= dropCnt + 1)
+                decreases (dropCnt + 1 - j)
+                ex.[at + j] <- stmts.[j]
+                j <- j + 1
+            st.[(stSlotIdx StateSlot.ExCnt)] <- at + dropCnt + 1
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Block))
+            ast.F1.[o] <- nodeIndex (at)
+            ast.F2.[o] <- nodeIndex (dropCnt + 1)
+            ast.F3.[o] <- nodeIndex (0)
+            ast.F4.[o] <- nodeIndex (0)
+            ast.F5.[o] <- 0
+            true
+
 /// Allocates a nullary-case value of case `caseId` with DU type `ty`; `-1` when the arena is exhausted.
 let dkNullaryCase (caseId: int) (ty: int) (anchorTok: int) (ast: AstSoA) (st: int array) : int =
     let v = allocAst ast st (int NodeKind.Var) anchorTok 0 0 (int VarKind.NullaryDu) caseId
     if v >= 0 then ast.Ty.[v] <- nodeIndex (ty)
     v
 
-/// Rewrites call `o` into the pass-through of its `argIdx`-th argument.
-let dkSetId (o: int) (argIdx: int) (ast: AstSoA) (ex: int array) : bool =
+/// Rewrites call `o` into the pass-through of its `argIdx`-th argument, sequencing any non-trivial dropped args.
+let dkSetId (o: int) (argIdx: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
     let a = ast.F2.[o].Idx
-    if argIdx < 0 || argIdx >= ast.F3.[o].Idx then false
+    if argIdx < 0 || argIdx >= ast.F3.[o].Idx || a < 0 || a + argIdx >= ex.Length then false
     else
-        ex.[a] <- ex.[a + argIdx]
-        ast.F3.[o] <- nodeIndex (1)
-        ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+        let kept = ex.[a + argIdx]
+        let drops : int array = Array.zeroCreate 8
+        let dropCnt = dkCollectDrops o (1 <<< argIdx) drops ast ex
+        if dropCnt > 0 then dkRewriteBlock o drops dropCnt kept ast ex st
+        else
+            ex.[a] <- kept
+            ast.F3.[o] <- nodeIndex (1)
+            ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+            ast.F5.[o] <- 0
+            true
+
+/// Rewrites call `o` into the unit literal, sequencing any non-trivial dropped arguments left-to-right.
+let dkSetUnit (o: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    let drops : int array = Array.zeroCreate 8
+    let dropCnt = dkCollectDrops o 0 drops ast ex
+    if dropCnt > 0 then
+        let u = allocAst ast st (int NodeKind.Unit) (-1) 0 0 0 0
+        if u < 0 then false
+        else
+            ast.Ty.[u] <- nodeIndex ((int PrimType.Unit))
+            ast.Ty.[o] <- nodeIndex ((int PrimType.Unit))
+            dkRewriteBlock o drops dropCnt u ast ex st
+    else
+        ast.Kind.[o] <- toNodeKind ((int NodeKind.Unit))
+        ast.F1.[o] <- nodeIndex (-1)
+        ast.F2.[o] <- nodeIndex (0)
+        ast.F3.[o] <- nodeIndex (0)
+        ast.F4.[o] <- nodeIndex (0)
         ast.F5.[o] <- 0
+        ast.Ty.[o] <- nodeIndex ((int PrimType.Unit))
         true
 
-/// Rewrites call `o` into the unit literal.
-let dkSetUnit (o: int) (ast: AstSoA) : bool =
-    ast.Kind.[o] <- toNodeKind ((int NodeKind.Unit))
-    ast.F1.[o] <- nodeIndex (-1)
-    ast.F2.[o] <- nodeIndex (0)
-    ast.F3.[o] <- nodeIndex (0)
-    ast.F4.[o] <- nodeIndex (0)
-    ast.F5.[o] <- 0
-    ast.Ty.[o] <- nodeIndex ((int PrimType.Unit))
-    true
-
-/// Rewrites call `o` into a nullary-case value of its own DU result type.
-let dkSetNullary (o: int) (caseName: string) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+/// Rewrites call `o` into a nullary-case value of its own DU result type, sequencing any non-trivial dropped args.
+let dkSetNullary (o: int) (caseName: string) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     let ty = ast.Ty.[o].Idx
     let ci = dkFindCase (dkDuIdOf ty) caseName src sym st
     if ci < 0 then false
     else
         let anchor = acCallTok o ast
-        ast.Kind.[o] <- toNodeKind ((int NodeKind.Var))
-        ast.F1.[o] <- nodeIndex (anchor)
-        ast.F2.[o] <- nodeIndex (0)
-        ast.F3.[o] <- nodeIndex (0)
-        ast.F4.[o] <- nodeIndex ((int VarKind.NullaryDu))
-        ast.F5.[o] <- ci
-        true
+        let drops : int array = Array.zeroCreate 8
+        let dropCnt = dkCollectDrops o 0 drops ast ex
+        if dropCnt > 0 then
+            dkRewriteBlock o drops dropCnt (dkNullaryCase ci ty anchor ast st) ast ex st
+        else
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Var))
+            ast.F1.[o] <- nodeIndex (anchor)
+            ast.F2.[o] <- nodeIndex (0)
+            ast.F3.[o] <- nodeIndex (0)
+            ast.F4.[o] <- nodeIndex ((int VarKind.NullaryDu))
+            ast.F5.[o] <- ci
+            true
 
-/// Rewrites call `o` (result type `Result<_, E>`) into `Ok payload` (`isOk`) or `Error payload`.
-let dkSetResult (o: int) (isOk: bool) (payload: int) (ast: AstSoA) (ex: int array) : bool =
+/// Rewrites call `o` (result type `Result<_, E>`) into `Ok payload` (`isOk`) or `Error payload`, sequencing any
+/// non-trivial dropped arguments (outside `keepMask`) left-to-right.
+let dkSetResult (o: int) (isOk: bool) (payload: int) (keepMask: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
     if payload < 0 || ast.F3.[o].Idx < 1 then false
     else
-        ex.[ast.F2.[o].Idx] <- payload
-        ast.F3.[o] <- nodeIndex (1)
-        ast.F4.[o] <- nodeIndex (if isOk then (int CallKind.CtorOk) else (int CallKind.CtorErr))
-        ast.F5.[o] <- 0
-        true
+        let drops : int array = Array.zeroCreate 8
+        let dropCnt = dkCollectDrops o keepMask drops ast ex
+        let ck = if isOk then (int CallKind.CtorOk) else (int CallKind.CtorErr)
+        if dropCnt > 0 then
+            let at = st.[(stSlotIdx StateSlot.ExCnt)]
+            if at < 0 || at >= ex.Length then false
+            else
+                ex.[at] <- payload
+                st.[(stSlotIdx StateSlot.ExCnt)] <- at + 1
+                let c = allocAst ast st (int NodeKind.Call) (-1) at 1 ck 0
+                if c < 0 then false
+                else
+                    ast.Ty.[c] <- ast.Ty.[o]
+                    dkRewriteBlock o drops dropCnt c ast ex st
+        else
+            ex.[ast.F2.[o].Idx] <- payload
+            ast.F3.[o] <- nodeIndex (1)
+            ast.F4.[o] <- nodeIndex (ck)
+            ast.F5.[o] <- 0
+            true
 
 /// The error type of `Result` type `ty`, or `-1`.
 let dkResErrTy (ty: int) (sym: SymStore) : int =
@@ -123,7 +241,7 @@ let dkRefuseSend (o: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: S
     let errTy = dkResErrTy ast.Ty.[o].Idx sym
     let ci = dkFindCase (dkDuIdOf errTy) "RpcAdmissionRefused" src sym st
     if ci < 0 then false
-    else dkSetResult o false (dkNullaryCase ci errTy (acCallTok o ast) ast st) ast ex
+    else dkSetResult o false (dkNullaryCase ci errTy (acCallTok o ast) ast st) 0 ast ex st
 
 /// `Error (RpcOwnedAdmissionRefused request)`: the refused request's ownership returns to the caller.
 let dkRefuseOwnedSend (o: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
@@ -139,7 +257,7 @@ let dkRefuseOwnedSend (o: int) (src: int array) (ast: AstSoA) (ex: int array) (s
         if c < 0 then false
         else
             ast.Ty.[c] <- nodeIndex (errTy)
-            dkSetResult o false c ast ex
+            dkSetResult o false c (1 <<< 2) ast ex st
 
 /// Applies function value `fnNode` to `argNode` through its signature (`CallKind.FnIndirect`); `-1` on exhaustion.
 let dkApply (fnNode: int) (argNode: int) (retTy: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
@@ -183,7 +301,7 @@ let dkSetElidedTurn (o: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: 
         if u < 0 then false
         else
             ast.Ty.[u] <- nodeIndex ((int PrimType.Unit))
-            dkSetResult o true (dkApply turn u okTy ast ex sym st) ast ex
+            dkSetResult o true (dkApply turn u okTy ast ex sym st) (1 <<< 1) ast ex st
 
 /// First identifier token spelling `name` (the `Clef.Core.Actors` prelude declares every field it needs), or `-1`.
 let dkFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int array) : int =
@@ -206,6 +324,8 @@ let dkSetSelfRef (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (
     let at = st.[(stSlotIdx StateSlot.ExCnt)]
     if ty < (int TypeRange.RecBase) || ty >= (int TypeRange.DuBase) || fieldToks.[0] < 0 || fieldToks.[1] < 0 || at < 0 || at + 4 > ex.Length then false
     else
+        let drops : int array = Array.zeroCreate 8
+        let dropCnt = dkCollectDrops o 0 drops ast ex
         let epoch = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) 0
         let slot = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) 0
         if epoch < 0 || slot < 0 then false
@@ -219,13 +339,20 @@ let dkSetSelfRef (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (
             ex.[at + 1] <- epoch
             ex.[at + 2] <- fieldToks.[1]
             ex.[at + 3] <- slot
-            ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
-            ast.F1.[o] <- nodeIndex (-1)
-            ast.F2.[o] <- nodeIndex (at)
-            ast.F3.[o] <- nodeIndex (2)
-            ast.F4.[o] <- nodeIndex (ty - (int TypeRange.RecBase))
-            ast.F5.[o] <- 0
-            true
+            if dropCnt > 0 then
+                let r = allocAst ast st (int NodeKind.Record) (-1) at 2 (ty - (int TypeRange.RecBase)) 0
+                if r < 0 then false
+                else
+                    ast.Ty.[r] <- nodeIndex (ty)
+                    dkRewriteBlock o drops dropCnt r ast ex st
+            else
+                ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
+                ast.F1.[o] <- nodeIndex (-1)
+                ast.F2.[o] <- nodeIndex (at)
+                ast.F3.[o] <- nodeIndex (2)
+                ast.F4.[o] <- nodeIndex (ty - (int TypeRange.RecBase))
+                ast.F5.[o] <- 0
+                true
 
 /// Elaborates intrinsic call `o` with checker code `code`; `false` when it could not be elaborated.
 let dkElabOne (o: int) (code: int) (fieldToks: int array) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
@@ -236,13 +363,13 @@ let dkElabOne (o: int) (code: int) (fieldToks: int array) (ok: int array) (visit
     elif code = AC_IN_TELL || code = AC_IN_SEND_TOKEN || code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP then
         dkRefuseSend o src ast ex sym st
     elif code = AC_IN_PAR_OWNED then dkRefuseOwnedSend o src ast ex sym st
-    elif code = AC_IN_DC_FRAME || code = AC_IN_DC_SUSPEND || code = AC_IN_DC_STATE then dkSetId o 1 ast ex
-    elif code = AC_IN_DC_CLONE then dkSetId o 0 ast ex
+    elif code = AC_IN_DC_FRAME || code = AC_IN_DC_SUSPEND || code = AC_IN_DC_STATE then dkSetId o 1 ast ex st
+    elif code = AC_IN_DC_CLONE then dkSetId o 0 ast ex st
     elif code = AC_IN_DC_RESUME then dkSetResume o ast ex sym st
-    elif code = AC_IN_PR_RESET then dkSetNullary o "SlotDown" src ast sym st
-    elif code = AC_IN_PA_CANCEL then dkSetNullary o "QuiescedNow" src ast sym st
+    elif code = AC_IN_PR_RESET then dkSetNullary o "SlotDown" src ast ex sym st
+    elif code = AC_IN_PA_CANCEL then dkSetNullary o "QuiescedNow" src ast ex sym st
     elif code = AC_IN_REPLY || code = AC_IN_DC_ABORT_DROP || code = AC_IN_PR_GEN_WRAP || code = AC_IN_PR_XFER || code = AC_IN_PR_RETIRE || code = AC_IN_PR_DISPATCH || code = AC_IN_PA_SUBMIT || code = AC_IN_PA_COMPLETE then
-        dkSetUnit o ast
+        dkSetUnit o ast ex st
     else false
 
 /// Elaborates every checked `Clef.Core.Actors` intrinsic call in the AST arena. Runs once per PHG build;
@@ -272,5 +399,5 @@ let bakeDContAndActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     fieldToks.[1] <- dkFindIdentTok "Slot" src tok st
                 if not (dkElabOne o code fieldToks ok visited work workCnt src tok ast ex sym st) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                     let t = acCallTok o ast
-                    acReport "CCS0001 [TypeMismatch]: actor/continuation intrinsic has no single-image native elaboration (a turn whose fuel check cannot be elided)" t DiagKind.TypeMismatch tok sym st
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: actor/continuation intrinsic has no single-image native elaboration (a turn whose fuel check cannot be elided)" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-1) sym st
         o <- o + 1

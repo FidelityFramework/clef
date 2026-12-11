@@ -22,6 +22,63 @@ open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
 
+/// True iff nominal type name `(rOff, rLen)` matches base token `nt` (exact or generic-instantiation suffix).
+let tcNominalNameMatchesTok (src: int array) (rOff: int) (rLen: int) (tok: TokenSoA) (nt: int) : bool =
+    let nOff = tokStart tok nt
+    let nLen = tokLen tok nt
+    if rOff < 0 || nOff < 0 || rLen < nLen || nLen <= 0 || rOff + rLen > src.Length || nOff + nLen > src.Length then false
+    elif not (bytesEq src rOff nLen src nOff nLen) then false
+    elif rLen = nLen then true
+    else
+        let c = src.[rOff + nLen]
+        c = 60 || c = 95 || c = 96
+
+/// Structural head check for `[<ClefIntrinsic>]` type-pattern unification: returns `false` on head mismatch
+/// (`ActorRef<'Msg>` vs `int`, `ReplyToken<'Reply>` vs `string`, `'A -> 'B` vs `int`, etc.).
+let tcAcUnifyTypeChecked (tyNode: int) (actTy: int) (fi: int) (inferred: int array) (scrCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    require (scrCnt.Length >= 1)
+    let headOk =
+        if tyNode = -2 then actTy = (int PrimType.Unit) || actTy = (int PrimType.Unknown) || isTyVarTy actTy
+        elif tyNode < 0 || tyNode >= ast.Kind.Length || actTy = (int PrimType.Unknown) || isTyVarTy actTy then true
+        else
+            let k = (int ast.Kind.[tyNode])
+            if k = (int NodeKind.TyNamed) then
+                let nt = ast.F1.[tyNode].Idx
+                let aStart = ast.F2.[tyNode].Idx
+                let aCnt = ast.F3.[tyNode].Idx
+                let varTok = if ast.F4.[tyNode].Idx = 1 && aCnt = 1 && tokKind tok aStart = (int TokenKind.Typar) then aStart else nt
+                if tokLen tok varTok >= 2 && src.[tokStart tok varTok] = 39 then true
+                elif ast.F5.[tyNode] = 0 && csFindAbbrevForNamed tyNode src tok ast ex sym >= 0 then true
+                elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then
+                    actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase)
+                elif (tokEqLit src tok nt "Result" || tokEqLit src tok nt "result") && aCnt >= 2 then
+                    actTy >= (int TypeRange.ResBase) && actTy < (int TypeRange.FnBase)
+                elif tokEqLit src tok nt "array" && aCnt >= 1 then isAnyArrTy actTy
+                elif (tokEqLit src tok nt "list" || tokEqLit src tok nt "List") && aCnt >= 1 then isBuiltinListTy actTy
+                elif tokEqLit src tok nt "inref" && aCnt = 1 then isInRefTy actTy || isByRefTy actTy
+                elif tokEqLit src tok nt "outref" && aCnt = 1 then isOutRefTy actTy || isByRefTy actTy
+                elif tokEqLit src tok nt "byref" && aCnt = 1 then isByRefTy actTy
+                elif tokEqLit src tok nt "View" && aCnt >= 1 then isViewTy actTy
+                elif tokEqLit src tok nt "ReadOnlyView" && aCnt >= 1 then isRoViewTy actTy || isViewTy actTy || isAnyArrTy actTy
+                elif tokEqLit src tok nt "WriteOnlyView" && aCnt = 1 then isWoViewTy actTy || isViewTy actTy || isAnyArrTy actTy
+                elif aCnt >= 1 && ast.F4.[tyNode].Idx = 0 then
+                    if actTy >= (int TypeRange.RecBase) && actTy < (int TypeRange.DuBase) then
+                        let ri = actTy - (int TypeRange.RecBase)
+                        ri >= 0 && ri < sym.Core.Rec.NameOff.Length && tcNominalNameMatchesTok src sym.Core.Rec.NameOff.[ri] sym.Core.Rec.NameLen.[ri] tok nt
+                    elif actTy >= (int TypeRange.DuBase) && actTy < (int TypeRange.TupBase) then
+                        let di = actTy - (int TypeRange.DuBase)
+                        di >= 0 && di < sym.Core.Du.NameOff.Length && tcNominalNameMatchesTok src sym.Core.Du.NameOff.[di] sym.Core.Du.NameLen.[di] tok nt
+                    else false
+                else true
+            elif k = (int NodeKind.TyFn) then actTy >= (int TypeRange.FnBase) && actTy < (int TypeRange.TvarBase)
+            elif k = (int NodeKind.TyArr) then isAnyArrTy actTy
+            elif k = (int NodeKind.TyOpt) then actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase)
+            elif k = (int NodeKind.TyTup) then actTy >= (int TypeRange.TupBase) && actTy < (int TypeRange.OptBase)
+            else true
+    if headOk then
+        acUnifyType tyNode actTy fi inferred scrCnt src tok ast ex sym
+    headOk
+
 /// Resolve a callee AST (`NodeKind.Var` or `NodeKind.Field`) to a generic template function ID (`>= 0`), or `-1` if not a generic template call with zero explicit type args.
 let tcFindPhantomCallTemplateFi (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if callee < 0 then -1
@@ -1400,25 +1457,55 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let pStartA = _sFn.ParamStart.[fiA]
                 let pCntA = if _sFn.ParamCnt.[fiA] > 0 then _sFn.ParamCnt.[fiA] else 0
                 let retNA = if dnA >= 0 then ast.F4.[dnA].Idx else -1
+                if argCnt <> pCntA then
+                    let cTokA = acCallTok o ast
+                    let rTokA = if cTokA >= 0 then cTokA else tcAstTok ast callee 0
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: intrinsic call argument count mismatch" (if rTokA >= 0 then tokStart tok rTokA else 0) (if rTokA >= 0 then tokLen tok rTokA else 1) (int DiagKind.TypeMismatch) (-5) sym st
                 let inferredA : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
                 let tpCntA : int array = Array.zeroCreate 1
                 let tpOwnA : int array = Array.zeroCreate 1
                 if expectedTy <> (int PrimType.Unknown) then
-                    acUnifyType retNA expectedTy fiA inferredA tpCntA src tok ast ex sym
+                    let _ = tcAcUnifyTypeChecked retNA expectedTy fiA inferredA tpCntA src tok ast ex sym
+                    ()
+                let argCapA = if argCnt > 0 then argCnt else 1
+                let argTysA : int array = Array.create argCapA (int PrimType.Unknown)
+                let argUnifyOkA : int array = Array.create argCapA 1
+                let argReportedA : int array = Array.zeroCreate argCapA
                 let mutable aiA = 0
                 while aiA < argCnt do
                     let argNA = ex.[argStart + aiA]
                     let pTyNA = if aiA < pCntA then ast.F2.[ex.[pStartA + aiA]].Idx else -1
                     let expA = acInstType pTyNA fiA inferredA false tpCntA tpOwnA src tok ast ex sym st
                     let atA = checkExpr argNA expA src tok ast ex sym strBuf st
-                    acUnifyType pTyNA atA fiA inferredA tpCntA src tok ast ex sym
-                    if expA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) && atA <> expA && not (tcTypesTupleCompat atA expA false sym 0) then
+                    argTysA.[aiA] <- atA
+                    if aiA < pCntA then
+                        let uOkA = tcAcUnifyTypeChecked pTyNA atA fiA inferredA tpCntA src tok ast ex sym
+                        if not uOkA then argUnifyOkA.[aiA] <- 0
+                    if expA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) && not (isTyVarTy atA) && atA <> expA && not (tcTypesTupleCompat atA expA false sym 0) then
                         let atTokA = tcAstTok ast argNA 0
                         let tmAuxA = ((expA &&& 65535) <<< 16) ||| (atA &&& 65535)
                         reportOblDiagAtAux "CCS0001 [TypeMismatch]: intrinsic argument type mismatch" (if atTokA >= 0 then tokStart tok atTokA else 0) (if atTokA >= 0 then tokLen tok atTokA else 1) (int DiagKind.TypeMismatch) tmAuxA sym st
+                        argReportedA.[aiA] <- 1
                     if atA >= (int TypeRange.FnBase) && atA < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr argNA ast ex sym st 0
                     aiA <- aiA + 1
+                // Post-inference validation: re-instantiate every parameter type with final `inferredA` (defaulting
+                // uninferred variables to `int`) and reject any argument whose type or structural head mismatches.
+                let checkLimA = if argCnt < pCntA then argCnt else pCntA
+                let mutable ciA = 0
+                while ciA < checkLimA do
+                    if argReportedA.[ciA] = 0 then
+                        let argNA = ex.[argStart + ciA]
+                        let pTyNA = ast.F2.[ex.[pStartA + ciA]].Idx
+                        let atA = argTysA.[ciA]
+                        let finalExpA = acInstType pTyNA fiA inferredA true tpCntA tpOwnA src tok ast ex sym st
+                        let badHeadA = argUnifyOkA.[ciA] = 0
+                        let badTyA = finalExpA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) && not (isTyVarTy atA) && atA <> finalExpA && not (tcTypesTupleCompat atA finalExpA false sym 0)
+                        if badHeadA || badTyA then
+                            let atTokA = tcAstTok ast argNA 0
+                            let tmAuxA = if finalExpA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) then ((finalExpA &&& 65535) <<< 16) ||| (atA &&& 65535) else 0
+                            reportOblDiagAtAux "CCS0001 [TypeMismatch]: intrinsic argument type mismatch" (if atTokA >= 0 then tokStart tok atTokA else 0) (if atTokA >= 0 then tokLen tok atTokA else 1) (int DiagKind.TypeMismatch) tmAuxA sym st
+                    ciA <- ciA + 1
                 // Stamp the intrinsic's own call kind (122..154); Baker rewrites every one before the PHG reaches Alex.
                 let lhsA = ast.F1.[callee].Idx
                 let ckA = classifyBuiltinQName src tok ast.F1.[lhsA].Idx ast.F2.[callee].Idx

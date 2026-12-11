@@ -348,6 +348,19 @@ let rejectRemovedAttr (tok: TokenSoA) (ast: AstSoA) (st: int array) (atok: int) 
     let _ = recordParseErrAst ast (tokStart tok atok) (tokLen tok atok) (int DiagKind.RemovedAttr) st
     skipAttrArgs tok ast st
 
+/// Parse a possibly qualified attribute name (`Ident (. Ident)*`), returning the final leaf token.
+let parseAttrNameTok (tok: TokenSoA) (st: int array) : int =
+    let mutable atok = advance tok st
+    let mutable hops = 0
+    while curKind tok st = (int TokenKind.Dot) && hops < 64 do
+        invariant (0 <= hops && hops <= 64)
+        decreases (64 - hops)
+        let _ = advance tok st
+        if curKind tok st = (int TokenKind.Ident) then
+            atok <- advance tok st
+        hops <- hops + 1
+    atok
+
 /// Record `CCS0041 [UnknownTrait]` on trait or field-modifier token `t` and skip any balanced `( ... )` arguments.
 let rejectUnknownTrait (tok: TokenSoA) (ast: AstSoA) (st: int array) (t: int) : unit =
     let _ = recordParseErrAst ast (tokStart tok t) (tokLen tok t) (int DiagKind.UnknownTrait) st
@@ -1205,7 +1218,7 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                 let _ = advance tok st
                 let mutable inAttrList = true
                 while inAttrList && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
-                    let atok = advance tok st
+                    let atok = parseAttrNameTok tok st
                     if isRejectedRfc0008Attr src tok atok then
                         rejectRemovedAttr tok ast st atok
                     elif tokEqLit src tok atok "NullTerminated" then
@@ -4112,7 +4125,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                     let _ = advance tok st
                     let mutable moreAttrs = true
                     while moreAttrs && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
-                        let atok = advance tok st
+                        let atok = parseAttrNameTok tok st
                         if isRejectedRfc0008Attr src tok atok then
                             rejectRemovedAttr tok ast st atok
                             if tokEqLit src tok atok "Measure" then removedMeasure <- true
@@ -4461,6 +4474,10 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                     while curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
                         let _ = advance tok st
                     let _ = expectAst tok ast st (int TokenKind.Rattr)
+                if isCoreIntrinsic <> 0 && (isExtern <> 0 || isJsExtern <> 0 || isJsBridge <> 0 || isJsHostClass <> 0) then
+                    let cp = curTok st
+                    let _ = recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.CoreRestrictedAttr) st
+                    isCoreIntrinsic <- 0
                 let nameOffset = contextualDeclNameOffset src tok (curTok st)
                 if nameOffset > 0 then
                     parseContextualDecl src tok ast ex stk st nameOffset false
@@ -4683,7 +4700,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileS
                         let _ = advance tok st
                         let mutable moreLetAttrs = true
                         while moreLetAttrs && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
-                            let atok = advance tok st
+                            let atok = parseAttrNameTok tok st
                             if isRejectedRfc0008Attr src tok atok then
                                 rejectRemovedAttr tok ast st atok
                             elif tokEqLit src tok atok "AutoOpen" then

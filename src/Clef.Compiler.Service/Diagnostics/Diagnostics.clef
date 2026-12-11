@@ -385,7 +385,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.PatProtocolUnboundedStar -> "A mailbox protocol multiplicity has no compile-time finite bound (unbounded `*`)"
     | DiagKind.PatProtocolMultisetViolation -> "A send or receive violates the bounded `!`/`?` multiset protocol"
     | DiagKind.PatSelectiveReceiveDuplicateTag -> "A selective-receive tag table is ambiguous or out of range"
-    | DiagKind.ReactorCombineNotAssociative -> "A reactor join lacks proved associativity or balanced port shares"
+    | DiagKind.ReactorCombineNotAssociative -> "A reactor join lacks proved associativity, balanced port shares, or a pure cutoff predicate"
     | DiagKind.SyntaxChar -> "Unexpected character in Clef source"
     | DiagKind.SyntaxExpect -> "Syntax error: unexpected token"
     | DiagKind.SyntaxAssign -> "Invalid assignment target (left-hand side must be a mutable binding, array element, or field)"
@@ -460,7 +460,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.CsLegacyTypeTest -> "Legacy dynamic type test (:? / :?>) is forbidden in native Clef"
     | DiagKind.CsNotAType -> "Closed-set disjunction (T1 | T2) is a constraint form, not a value type"
     | DiagKind.CsEmptyMeet -> "Type does not satisfy closed-set constraint or intersection is empty"
-    | DiagKind.CsCoeffectGuard -> "Static type-match guard (when) cannot observe runtime values or impure coeffects"
+    | DiagKind.CsCoeffectGuard -> "Static type-match pattern or guard (when) cannot observe Tier-2 coeffects or runtime values"
     | DiagKind.CsRelMustDeclare -> "Relational closed-set constraint must be explicitly declared and cannot be synthesized for inference variables"
     | DiagKind.CsUntouchableVar -> "Cannot unify outer inference variable inside a static `match 'T with` arm"
     | DiagKind.CsNeedsExpected -> "Static `match 'T with` or closed-set expression requires an explicit expected type annotation"
@@ -526,7 +526,13 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.LexUntermComment -> "Unterminated block comment"
     | DiagKind.SyntaxOffside -> "Syntax error: unexpected indentation (offside rule)"
     | DiagKind.LexInvalidEscape -> "Invalid escape sequence in string literal"
-    | DiagKind.TypeMismatch -> "Type mismatch"
+    | DiagKind.TypeMismatch ->
+        if aux = -1 then "Turn fuel check cannot be elided statically (requires bounded loops, non-recursive callees, and no opaque calls)"
+        elif aux = -2 then "Reactor levelization requires compile-time literal level >= 0 and width >= 1"
+        elif aux = -3 then "Reactor tie-break component must be proved within its canonical key field (0 <= tag < 32768; 0 <= microstep, level, slot < 65536)"
+        elif aux = -4 then "Reactor or protocol intrinsic has no single-image native elaboration"
+        elif aux = -5 then "Intrinsic call argument count mismatch"
+        else "Type mismatch"
     | _ -> "Type error in Clef source"
 
 let diagHintStr (diagId: int) (aux: int) : string =
@@ -584,7 +590,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.CsLegacyTypeTest -> "Use static `match 'T with` over closed-set type constraints or a discriminated union for runtime heterogeneity"
     | DiagKind.CsNotAType -> "Declare a constrained type parameter `'T when 'T : (T1 | T2)` or a standard constrained type abbreviation"
     | DiagKind.CsEmptyMeet -> "Ensure the argument type belongs to the declared closed set and conjoined constraints have a non-empty intersection"
-    | DiagKind.CsCoeffectGuard -> "Restrict `when` guards on `match 'T with` to specialization-invariant static predicates (`Platform.*`, `let literal`, or nested `match 'U with`)"
+    | DiagKind.CsCoeffectGuard -> "Remove Tier-2 coeffects (`WaitClass`, `TurnFuel`, `PatProtocol`, `ReactorLevel`, `PortFraction`) from type patterns and restrict `when` guards on `match 'T with` to specialization-invariant static predicates"
     | DiagKind.CsRelMustDeclare -> "Declare the relational constraint `'T : ('A | 'B)` explicitly in the `<... when ...>` signature"
     | DiagKind.CsUntouchableVar -> "Annotate the outer binding's type before entering `match 'T with`"
     | DiagKind.CsNeedsExpected -> "Provide an explicit return or expected type annotation"
@@ -1042,6 +1048,7 @@ let diagFormatRichHint (src: int array) (sym: SymStore) (st: int array) (off: in
     elif diagId = (int DiagKind.RemovedAttr) && off >= 0 && len > 0 && off <= src.Length - len then
         if bytesEqLit src off len "RpcPriority" then "Pass the priority to Actor.postAndReplyWithPriority"
         elif bytesEqLit src off len "SupervisedRpc" then "Pass a positive duration to Actor.postAndReplySupervised"
+        elif bytesEqLit src off len "IncrementalCutoff" then "Pass a typed cutoff predicate to Incremental.withCutoff or declare a signature cutoff member"
         else baseHint
     elif baseHint.Length > 0 then baseHint
     elif diagId = (int DiagKind.UndefIdent) || diagId = (int DiagKind.UndefFn) || diagId = (int DiagKind.UndefType) || diagId = (int DiagKind.UndefField) then
