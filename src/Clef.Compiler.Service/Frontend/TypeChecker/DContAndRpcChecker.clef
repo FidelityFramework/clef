@@ -704,6 +704,76 @@ let acTySeenMark (seen: int array) (slot: int) : bool =
         seen.[slot] <- 1
         true
 
+/// Advances past ASCII spaces/tabs in `src` starting at `p0`.
+let acSkipWs (src: int array) (p0: int) : int =
+    let lim = src.Length
+    if p0 < 0 then 0
+    elif p0 >= lim then lim
+    else
+        let mutable p = p0
+        while p < lim && (src.[p] = 32 || src.[p] = 9) do
+            invariant (0 <= p && p <= lim)
+            decreases (lim - p)
+            p <- p + 1
+        p
+
+/// Advances past a `<...>` type parameter list in `src` starting at `p0` (if `src.[p0] = '<'`).
+let acSkipTypeArgs (src: int array) (p0: int) : int =
+    let lim = src.Length
+    if p0 < 0 then 0
+    elif p0 >= lim then lim
+    elif src.[p0] <> 60 then p0
+    else
+        let mutable depth = 1
+        let mutable p = p0 + 1
+        while p < lim && depth > 0 do
+            invariant (0 <= p && p <= lim)
+            decreases (lim - p)
+            let ch = src.[p]
+            if ch = 60 then depth <- depth + 1
+            elif ch = 62 then depth <- depth - 1
+            p <- p + 1
+        p
+
+/// True iff the type declaration whose name token sits at `(nameOff, nameLen)` carries the `: ..., noCopy` trait.
+let acDeclHasNoCopyTrait (src: int array) (nameOff: int) (nameLen: int) : bool =
+    let lim = src.Length
+    let p0 = nameOff + nameLen
+    if nameOff < 0 || nameLen <= 0 || p0 < 0 || p0 >= lim then false
+    else
+        let p1 = acSkipWs src p0
+        let p2 = acSkipTypeArgs src p1
+        let p3 = acSkipWs src p2
+        if p3 >= 0 && p3 < lim && src.[p3] = 58 then
+            let mutable p = p3 + 1
+            let mutable found = false
+            let mutable paren = 0
+            let mutable stop = false
+            while p < lim && not found && not stop do
+                invariant (0 <= p && p <= lim)
+                decreases (lim - p)
+                let ch = src.[p]
+                if ch = 10 || ch = 13 || (ch = 61 && paren = 0) then
+                    stop <- true
+                    p <- p + 1
+                elif ch = 40 then
+                    paren <- paren + 1
+                    p <- p + 1
+                elif ch = 41 then
+                    if paren > 0 then paren <- paren - 1
+                    p <- p + 1
+                elif paren = 0 && ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch = 95) then
+                    let start = p
+                    p <- p + 1
+                    while p < lim && ((src.[p] >= 65 && src.[p] <= 90) || (src.[p] >= 97 && src.[p] <= 122) || (src.[p] >= 48 && src.[p] <= 57) || src.[p] = 95) do
+                        invariant (0 <= start && start < p && p <= lim)
+                        decreases (lim - p)
+                        p <- p + 1
+                    if p - start = 6 && bytesEqLit src start 6 "noCopy" then found <- true
+                else p <- p + 1
+            found
+        else false
+
 /// True iff resolved type `ty` is, or structurally contains, a leaf satisfying predicate `want` (`AC_TY_NON_COPYABLE`,
 /// `AC_TY_FOREIGN_HANDLE`, `AC_TY_REPLY_TOKEN`, `AC_TY_FN`, or `AC_TY_MAY_CARRY_FOREIGN`). Components followed: record
 /// fields, every tuple element, the `Option` payload, both `Result` sides, every payload of every union case, and the
@@ -732,7 +802,7 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
             let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
             if ri < 0 || ri >= recCnt || ri >= _sRec.NameOff.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
             elif (want = AC_TY_FOREIGN_HANDLE || want = AC_TY_MAY_CARRY_FOREIGN) && acNameIsTy src _sRec.NameOff.[ri] _sRec.NameLen.[ri] "CHandle" then true
-            elif want = AC_TY_NON_COPYABLE && acNameIsLinear src _sRec.NameOff.[ri] _sRec.NameLen.[ri] then true
+            elif want = AC_TY_NON_COPYABLE && (acNameIsLinear src _sRec.NameOff.[ri] _sRec.NameLen.[ri] || acDeclHasNoCopyTrait src _sRec.NameOff.[ri] _sRec.NameLen.[ri]) then true
             elif want = AC_TY_REPLY_TOKEN && acNameIsTy src _sRec.NameOff.[ri] _sRec.NameLen.[ri] "ReplyToken" then true
             elif not (acTySeenMark seen ri) then false
             else
@@ -755,6 +825,7 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
             let di = ty - (int TypeRange.DuBase)
             let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
             if di < 0 || di >= duCnt || di >= _sDu.CaseCnt.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
+            elif want = AC_TY_NON_COPYABLE && di < _sDu.NameOff.Length && acDeclHasNoCopyTrait src _sDu.NameOff.[di] _sDu.NameLen.[di] then true
             elif not (acTySeenMark seen (SYM_REC_CAP + di)) then false
             else
                 let cStart = _sDu.CaseStart.[di]
@@ -2580,12 +2651,12 @@ let rec acCollectFrameBodiesAt (e: int) (rem: int) (wantMax: bool) (wantLam: boo
             else hasUnknown.[0] <- 1
         else
             let cc = acCallCode r src tok ast sym st
-            if cc = AC_IN_DC_CLONE then
+            if cc = AC_IN_DC_CLONE || cc = AC_IN_DC_CLONE_REAL then
                 let inner = acArg r 0 ast ex
                 if inner >= 0 then
                     acCollectFrameBodiesAt inner (rem - 1) wantMax wantLam 0 pKind pA pB pC outBodies outCnt hasUnknown overflow fnBody src tok ast ex sym st
                 else hasUnknown.[0] <- 1
-            elif cc = AC_IN_DC_FRAME then
+            elif cc = AC_IN_DC_FRAME || cc = AC_IN_DC_CREATE then
                 let lam = acArg r 1 ast ex
                 let fb = if lam >= 0 && lam < lim && (int ast.Kind.[lam]) = (int NodeKind.Lambda) then (if wantLam then lam else ast.F3.[lam].Idx) else -1
                 if fb >= 0 then
@@ -5295,6 +5366,13 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 let fb = if lam >= 0 && (int ast.Kind.[lam]) = (int NodeKind.Lambda) then ast.F3.[lam].Idx else -1
                 if fb >= 0 && (wantMax || isTail) then
                     total <- acSat (total + acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+            elif code = AC_IN_DC_CREATE then
+                // A single-shot delimited continuation executes its body along one path (cloning a linear capture is
+                // already rejected by `CCS8366`), so count its body once instead of saturating as a multi-call closure.
+                let lam = acArg nid 1 ast ex
+                let fb = if lam >= 0 && lam < lim && (int ast.Kind.[lam]) = (int NodeKind.Lambda) then ast.F3.[lam].Idx else -1
+                if fb >= 0 then
+                    total <- acSat (total + acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
             let mutable i = 0
             while i < cc do
                 invariant (0 <= i && i <= cc)
@@ -5308,8 +5386,8 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                     (k = (int NodeKind.Call) && i = 0 && pcBound)
                     // The frame argument of `DCont.resume` / `DCont.cloneFrame` is claimed / copied, not escaped.
                     || ((code = AC_IN_DC_RESUME || code = AC_IN_DC_CLONE) && i = 1 && pcBound)
-                    // The body lambda of an unbound frame was counted once above.
-                    || (code = AC_IN_DC_FRAME && i = 2)
+                    // The body lambda of a frame / continuation was counted once above.
+                    || ((code = AC_IN_DC_FRAME || code = AC_IN_DC_CREATE) && i = 2)
                     // A discarded statement: a dropped frame never runs, and a bare variable evaluates nothing.
                     || (k = (int NodeKind.Block) && i < cc - 1 && (pcBound || pcFrame))
                 let cTail =
@@ -7860,6 +7938,44 @@ let acRealFrameLambdaOf (e: int) (fnBody: int) (src: int array) (tok: TokenSoA) 
         if lam >= 0 && lam < lim && (int ast.Kind.[lam]) = (int NodeKind.Lambda) then lam else -1
     else -1
 
+/// True iff closure `lam` captures a linear / non-copyable resource (`ReplyToken`, `CHandle`, `: noCopy`, view,
+/// byref, or arena) from an enclosing scope, so aborting the frame without a disjoint drop-map leaks it (`CCS8367`).
+let rec acFrameHasLinearCaptureAt (nid: int) (rem: int) (lam: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (rem >= 0)
+    decreases rem
+    let lim = ast.Kind.Length
+    if nid < 0 || nid >= lim || rem = 0 then false
+    else
+        let k = (int ast.Kind.[nid])
+        let mutable hit = false
+        if k = (int NodeKind.Var) && ast.F1.[nid].Idx >= 0 then
+            let t = ast.F1.[nid].Idx
+            let nOff = tokStart tok t
+            let nLen = tokLen tok t
+            let b = if lam >= 0 then acBinderAt lam lim nid nOff nLen src tok ast ex else -1
+            if b < 0 then
+                let ty = ast.Ty.[nid].Idx
+                if acTyIsNonCopyable ty src sym st || acTyHasForeignHandle ty src sym st || acTyReaches ty AC_TY_REPLY_TOKEN src sym st then
+                    hit <- true
+                else
+                    let ob = if fnBody >= 0 then acBinderAt fnBody lim nid nOff nLen src tok ast ex else -1
+                    if ob < 0 then
+                        if acParamTyIsLinear dn nOff nLen src tok ast ex then hit <- true
+                    elif ob < lim && (int ast.Kind.[ob]) = (int NodeKind.Lambda) then
+                        if acParamListTyIsLinear ast.F1.[ob].Idx ast.F2.[ob].Idx nOff nLen src tok ast ex then hit <- true
+                    elif ob < lim && (int ast.Kind.[ob]) = (int NodeKind.Let) then
+                        if acTyNodeIsLinear ast.F3.[ob].Idx src tok ast then hit <- true
+        if not hit then
+            let cc = acChildCnt nid ast
+            let mutable i = 0
+            while i < cc && not hit do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                let c = acChildAt nid i ast ex
+                if c >= 0 then hit <- acFrameHasLinearCaptureAt c (rem - 1) lam dn fnBody src tok ast ex sym st
+                i <- i + 1
+        hit
+
 /// Check one call site `n` with intrinsic code `code` inside function declaration `dn` / body `fnBody`.
 let acCheckCallSite(n: int) (code: int) (frameCuts: int) (dn: int) (fnBody: int) (retireMask: int array) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (ok.Length >= 1 && workCnt.Length >= 1)
@@ -7918,10 +8034,50 @@ let acCheckCallSite(n: int) (code: int) (frameCuts: int) (dn: int) (fnBody: int)
         if frameCuts < 0 || ok.[0] = 0 || cut < 1 || cut > frameCuts then
             acReport "CCS8364 [DContStateOutOfRange]: the cut lies outside the enclosing frame's [1, cuts] range" anchor DiagKind.DContStateOutOfRange tok sym st
     elif code = AC_IN_DC_CLONE_REAL then
-        // VC-MULTI: a multi-shot copy of a real frame requires every capture of its body to be PureCopyable.
-        let lam = acRealFrameLambdaOf (acArg n 0 ast ex) fnBody src tok ast ex sym st
-        if lam < 0 || acFrameBadCapture lam dn fnBody src tok ast ex sym st >= 0 then
-            acReport "CCS8366 [DContNonCopyableMultiShot]: the frame is ineligible for multi-shot resumption" anchor DiagKind.DContNonCopyableMultiShot tok sym st
+        // VC-MULTI: a multi-shot copy of a real frame requires every capture of every reachable body to be PureCopyable.
+        let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let lams : int array = Array.zeroCreate 32
+        let lCnt : int array = Array.zeroCreate 1
+        let hasUnk : int array = Array.zeroCreate 1
+        let bOv : int array = Array.zeroCreate 1
+        acCollectFrameBodiesAt (acArg n 0 ast ex) ast.Kind.Length true true 0 pKind pA pB pC lams lCnt hasUnk bOv fnBody src tok ast ex sym st
+        let mutable bad = if hasUnk.[0] <> 0 || bOv.[0] <> 0 || lCnt.[0] <= 0 then anchor else -1
+        let cnt = if lCnt.[0] > lams.Length then lams.Length elif lCnt.[0] > 0 then lCnt.[0] else 0
+        let mutable li = 0
+        while li < cnt && bad < 0 do
+            invariant (0 <= li && li <= cnt)
+            decreases (cnt - li)
+            if acFrameBadCapture lams.[li] dn fnBody src tok ast ex sym st >= 0 then bad <- anchor
+            li <- li + 1
+        if bad >= 0 then
+            acReport "CCS8366 [DContNonCopyableMultiShot]: the frame is ineligible for multi-shot resumption" bad DiagKind.DContNonCopyableMultiShot tok sym st
+    elif code = AC_IN_DC_ABORT then
+        // VC-ABORT-DROP: aborting a handle whose body captures an unconsumed linear resource (`ReplyToken`, `CHandle`,
+        // `: noCopy`, view, or arena) without a disjoint drop-map leaks or overlaps cleanup (`CCS8367`).
+        let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let lams : int array = Array.zeroCreate 32
+        let lCnt : int array = Array.zeroCreate 1
+        let hasUnk : int array = Array.zeroCreate 1
+        let bOv : int array = Array.zeroCreate 1
+        acCollectFrameBodiesAt (acArg n 0 ast ex) ast.Kind.Length true true 0 pKind pA pB pC lams lCnt hasUnk bOv fnBody src tok ast ex sym st
+        let cnt = if lCnt.[0] > lams.Length then lams.Length elif lCnt.[0] > 0 then lCnt.[0] else 0
+        let mutable bad = false
+        let mutable li = 0
+        while li < cnt && not bad do
+            invariant (0 <= li && li <= cnt)
+            decreases (cnt - li)
+            let lm = lams.[li]
+            if lm >= 0 && lm < ast.Kind.Length && acFrameHasLinearCaptureAt ast.F3.[lm].Idx ast.Kind.Length lm dn fnBody src tok ast ex sym st then
+                bad <- true
+            li <- li + 1
+        if bad then
+            acReport "CCS8367 [DContAbortDropOverlap]: aborting a continuation frame that captures a linear or non-copyable resource leaks or overlaps cleanup" anchor DiagKind.DContAbortDropOverlap tok sym st
     elif code = AC_IN_DC_SUSPEND then
         let cut = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
         if frameCuts < 0 || ok.[0] = 0 || cut < 1 || cut > frameCuts then
@@ -8148,9 +8304,11 @@ let acCheckFrameOrigins (nid: int) (fnBody: int) (src: int array) (tok: TokenSoA
         acCheckFrameOriginsAt nid ast.Kind.Length (-1) nid fnBody resSeen resSeenCnt src tok ast ex sym st
     else ()
 
-/// Direct `DCont.step` claims, on the worst path through `nid`, of the handle bound by `Let` node `letB` (name
-/// `(nOff, nLen)`): `If` / `Match` branches take the maximum, sequencing sums, and a closure body is its own claim
-/// context (its steps are dynamic, like a call through a stepping helper).
+/// Direct `DCont.step` claims, on the worst path through `nid`, of the handle rooted at `letB` (name `(nOff, nLen)`,
+/// or `nLen = 0` for an anonymous `DCont.create`/`DCont.clone` call node): tracks `let` aliases, tuple destructuring,
+/// and record wrapping via `acInAliasClassM`, saturates steps inside loops when `letB` is declared outside the loop,
+/// resets on unconditional `AssignVar` rebinding of a `let mutable` handle, takes max over `If`/`Match` branches, and
+/// leaves closure bodies as their own dynamic claim contexts.
 let rec acStepClaimsAt (nid: int) (rem: int) (letB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0)
     ensure fun r -> r >= 0 && r <= 2
@@ -8160,6 +8318,34 @@ let rec acStepClaimsAt (nid: int) (rem: int) (letB: int) (nOff: int) (nLen: int)
     else
         let k = (int ast.Kind.[nid])
         if k = (int NodeKind.Lambda) then 0
+        elif k = (int NodeKind.Block) then
+            let bs = ast.F1.[nid].Idx
+            let bcRaw = ast.F2.[nid].Idx
+            let bc = if bcRaw > 0 then bcRaw else 0
+            let mutable cur = 0
+            let mutable best = 0
+            let mutable si = 0
+            while si < bc do
+                invariant (0 <= si && si <= bc && cur >= 0 && cur <= 2 && best >= 0 && best <= 2)
+                decreases (bc - si)
+                let s = acExAt ex (bs + si)
+                if s >= 0 && s < lim then
+                    let sk = (int ast.Kind.[s])
+                    if sk = (int NodeKind.AssignVar) && nLen > 0 && ast.F1.[s].Idx >= 0
+                        && bytesEq src (tokStart tok ast.F1.[s].Idx) (tokLen tok ast.F1.[s].Idx) src nOff nLen
+                        && fnBody >= 0 && acBinderAt fnBody lim s nOff nLen src tok ast ex = letB then
+                        let rU = acStepClaimsAt ast.F2.[s].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+                        let sum = cur + rU
+                        cur <- if sum > 2 then 2 elif sum < 0 then 0 else sum
+                        if cur > best then best <- cur
+                        cur <- 0
+                    else
+                        let sU = acStepClaimsAt s (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+                        let sum = cur + sU
+                        cur <- if sum > 2 then 2 elif sum < 0 then 0 else sum
+                        if cur > best then best <- cur
+                si <- si + 1
+            if cur > best then cur else best
         elif k = (int NodeKind.If) then
             let c = acStepClaimsAt ast.F1.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
             let t = acStepClaimsAt ast.F2.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
@@ -8181,11 +8367,24 @@ let rec acStepClaimsAt (nid: int) (rem: int) (letB: int) (nOff: int) (nLen: int)
                 ai <- ai + 1
             let r = acStepClaimsAt ast.F1.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st + best
             if r > 2 then 2 elif r < 0 then 0 else r
+        elif k = (int NodeKind.While) then
+            let uc = acStepClaimsAt ast.F1.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+            let ub = acStepClaimsAt ast.F2.[nid].Idx (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+            let r = uc + ub + ub
+            if r > 2 then 2 elif r < 0 then 0 else r
+        elif k = (int NodeKind.For) || k = (int NodeKind.CeSeqFor) then
+            let c0 = if k = (int NodeKind.For) then ast.F2.[nid].Idx else ast.F3.[nid].Idx
+            let c1 = if k = (int NodeKind.For) then ast.F3.[nid].Idx else ast.F4.[nid].Idx
+            let ul = acStepClaimsAt c0 (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+            let uh = acStepClaimsAt c1 (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+            let ub = acStepClaimsAt ast.F5.[nid] (rem - 1) letB nOff nLen fnBody src tok ast ex sym st
+            let r = ul + uh + ub + ub
+            if r > 2 then 2 elif r < 0 then 0 else r
         else
             let mutable total = 0
             if k = (int NodeKind.Call) && acCallCode nid src tok ast sym st = AC_IN_DC_STEP then
                 let a0 = acArg nid 0 ast ex
-                if acIsVarNamed a0 nOff nLen src tok ast && acVarBinder a0 fnBody src tok ast ex = letB then total <- 1
+                if a0 >= 0 && acInAliasClassM a0 true letB nOff nLen fnBody src tok ast ex then total <- 1
             let ccRaw = acChildCnt nid ast
             let cc = if ccRaw > 0 then ccRaw else 0
             let mutable i = 0
@@ -8199,21 +8398,32 @@ let rec acStepClaimsAt (nid: int) (rem: int) (letB: int) (nOff: int) (nLen: int)
                 i <- i + 1
             total
 
-/// VC-ONE (`CCS8365`) for real frames: a single-shot handle bound by `DCont.create` / `DCont.clone` is stepped at
-/// most once on any path of its scope; a repeated static step must go through a rebinding, a clone, or a stepping
-/// helper whose own single call site claims the frame dynamically.
-let rec acCheckStepOriginsAt (nid: int) (rem: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+/// Walk `nid` tracking enclosing `scope` (so handles created inside a loop body are scoped to one iteration)
+/// and `skipCall` (so a `Let`/`AssignVar` RHS is not checked twice).
+let rec acCheckStepOriginsWalk (nid: int) (rem: int) (skipCall: int) (scope: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0)
     decreases rem
     let lim = ast.Kind.Length
     if nid >= 0 && nid < lim && rem > 0 then
-        if (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 then
-            let rc = acCallCode (acPeel ast.F4.[nid].Idx ast) src tok ast sym st
+        let k = (int ast.Kind.[nid])
+        let mutable covered = skipCall
+        if k = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 then
+            let rhs = acPeel ast.F4.[nid].Idx ast
+            let rc = acCallCode rhs src tok ast sym st
             if rc = AC_IN_DC_CREATE || rc = AC_IN_DC_CLONE_REAL then
+                covered <- rhs
                 let t = ast.F1.[nid].Idx
-                let ps = acParentScopeOfAt fnBody lim nid ast ex
-                let scope = if ps >= 0 then ps else fnBody
                 if acStepClaimsAt scope lim nid (tokStart tok t) (tokLen tok t) fnBody src tok ast ex sym st > 1 then
+                    acReport "CCS8365 [DContDoubleResume]: a single-shot frame handle is stepped more than once on one path" t DiagKind.DContDoubleResume tok sym st
+        elif k = (int NodeKind.AssignVar) then
+            let rhs = acPeel ast.F2.[nid].Idx ast
+            let rc = acCallCode rhs src tok ast sym st
+            if rc = AC_IN_DC_CREATE || rc = AC_IN_DC_CLONE_REAL then covered <- rhs
+        elif nid <> skipCall && k = (int NodeKind.Call) then
+            let rc = acCallCode nid src tok ast sym st
+            if rc = AC_IN_DC_CREATE || rc = AC_IN_DC_CLONE_REAL then
+                let t = acCallTok nid ast
+                if t >= 0 && acStepClaimsAt scope lim nid 0 0 fnBody src tok ast ex sym st > 1 then
                     acReport "CCS8365 [DContDoubleResume]: a single-shot frame handle is stepped more than once on one path" t DiagKind.DContDoubleResume tok sym st
         let cc = acChildCnt nid ast
         let mutable i = 0
@@ -8221,8 +8431,23 @@ let rec acCheckStepOriginsAt (nid: int) (rem: int) (fnBody: int) (src: int array
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt nid i ast ex
-            if c >= 0 then acCheckStepOriginsAt c (rem - 1) fnBody src tok ast ex sym st
+            if c >= 0 then
+                let nextScope =
+                    if k = (int NodeKind.Block) then nid
+                    elif k = (int NodeKind.Lambda) && c = ast.F3.[nid].Idx then c
+                    elif k = (int NodeKind.While) && i = 1 then c
+                    elif (k = (int NodeKind.For) || k = (int NodeKind.CeSeqFor)) && i = 2 then c
+                    elif k = (int NodeKind.ArrComp) && i = cc - 1 then c
+                    else scope
+                acCheckStepOriginsWalk c (rem - 1) covered nextScope fnBody src tok ast ex sym st
             i <- i + 1
+
+/// VC-ONE (`CCS8365`) for real frames: a single-shot handle produced by `DCont.create` / `DCont.clone` is stepped at
+/// most once on any path of its scope; a repeated static step must go through a rebinding, a clone, or a stepping
+/// helper whose own single call site claims the frame dynamically.
+let acCheckStepOriginsAt (nid: int) (rem: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (rem >= 0)
+    acCheckStepOriginsWalk nid rem (-1) fnBody fnBody src tok ast ex sym st
 
 /// True iff resolved type `ty` is a `ReplyToken<...>` record.
 let acTyIsReplyToken (ty: int) (src: int array) (sym: SymStore) (st: int array) : bool =

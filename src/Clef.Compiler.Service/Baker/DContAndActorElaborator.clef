@@ -376,9 +376,19 @@ let dkElabOne (o: int) (code: int) (fieldToks: int array) (ok: int array) (visit
 
 let literal DK_SITE_CAP = 256
 
-/// Rewrites call `o` into a direct call of the checked, capture-free lambda `lam` over its own arguments.
-let dkSetLambdaCall (o: int) (lam: int) (ast: AstSoA) : bool =
+/// True iff `lam` is a checked, capture-free `NodeKind.Lambda` (`CapCnt = 0`).
+let dkIsCaptureFreeLam (lam: int) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
     if lam < 0 || lam >= ast.Kind.Length || (int ast.Kind.[lam]) <> (int NodeKind.Lambda) || ast.F5.[lam] < 0 then false
+    else
+        let lfi = ast.F5.[lam]
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let lid = if lfi >= 0 && lfi < fnCnt && lfi < sym.Core.Fn.Aux.Length then sym.Core.Fn.Aux.[lfi] else -1
+        let capCnt = if lid >= 0 && lid < sym.Ext.LamMeta.CapCnt.Length then sym.Ext.LamMeta.CapCnt.[lid] else 0
+        capCnt = 0
+
+/// Rewrites call `o` into a direct call of the checked, capture-free lambda `lam` over its own arguments.
+let dkSetLambdaCall (o: int) (lam: int) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    if not (dkIsCaptureFreeLam lam ast sym st) then false
     else
         ast.F1.[o] <- nodeIndex (lam)
         ast.F4.[o] <- nodeIndex ((int CallKind.FnLambda))
@@ -386,92 +396,284 @@ let dkSetLambdaCall (o: int) (lam: int) (ast: AstSoA) : bool =
         ast.Aux.[o] <- 0
         true
 
-/// First saturated site after node `after` whose handle type is `hTy`, or `-1`.
-let dkNextSite (after: int) (hTy: int) (siteNode: int array) (siteTy: int array) (siteCntRaw: int) : int =
-    let siteCnt = if siteCntRaw > 0 then siteCntRaw else 0
-    let mutable found = -1
-    let mutable i = 0
-    while i < siteCnt && found < 0 do
-        invariant (0 <= i && i <= siteCnt)
-        decreases (siteCnt - i)
-        if i < siteNode.Length && i < siteTy.Length && siteNode.[i] > after && siteTy.[i] = hTy then found <- i
-        i <- i + 1
-    found
+/// Finds `DContRuntime.dcrtSite` function index in `sym`, or `-1`.
+let dkFindDcrtSiteFn (src: int array) (sym: SymStore) (st: int array) : int =
+    let _sMod = sym.Core.Mod
+    let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+    let mc = if mcRaw > 0 && mcRaw <= _sMod.NameOff.Length then mcRaw else 0
+    let mutable rtMod = -1
+    let mutable m = 0
+    while m < mc && rtMod < 0 do
+        invariant (0 <= m && m <= mc)
+        decreases (mc - m)
+        if bytesEqLit src _sMod.NameOff.[m] _sMod.NameLen.[m] "DContRuntime" then rtMod <- m
+        m <- m + 1
+    if rtMod < 0 then -1
+    else
+        let _sFn = sym.Core.Fn
+        let fcRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fc = if fcRaw > 0 && fcRaw <= _sFn.Flags.Length then fcRaw else 0
+        let want = rtMod + 1
+        let mutable found = -1
+        let mutable fi = 0
+        while fi < fc && found < 0 do
+            invariant (0 <= fi && fi <= fc)
+            decreases (fc - fi)
+            let flags = _sFn.Flags.[fi]
+            if ((flags >>> 3) &&& 1) = 0 && ((flags >>> 16) &&& 4095) = want && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] "dcrtSite" then
+                found <- fi
+            fi <- fi + 1
+        found
+
+/// Allocates a checked local variable reference `NodeKind.Var` (`VarKind.Local`).
+let dkMakeLocalVar (tokIdx: int) (varTy: int) (ast: AstSoA) (st: int array) : int =
+    let v = allocAst ast st (int NodeKind.Var) tokIdx 0 0 (int VarKind.Local) 0
+    if v >= 0 then ast.Ty.[v] <- nodeIndex (varTy)
+    v
+
+/// Allocates a checked integer constant `NodeKind.Var` (`VarKind.ConstLit`).
+let dkMakeConstInt (value: int) (ast: AstSoA) (st: int array) : int =
+    let v = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) 0
+    if v >= 0 then
+        ast.Aux.[v] <- value
+        ast.Ty.[v] <- nodeIndex ((int PrimType.Int))
+    v
+
+/// Allocates a direct call `siteLam dcrtHandle dcrtInput` (`CallKind.FnLambda`), or `-1`.
+let dkMakeSiteCall (siteLam: int) (tkH: int) (hTy: int) (tkIn: int) (inTy: int) (retTy: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if not (dkIsCaptureFreeLam siteLam ast sym st) then -1
+    else
+        let vh = dkMakeLocalVar tkH hTy ast st
+        let vin = dkMakeLocalVar tkIn inTy ast st
+        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+        if vh < 0 || vin < 0 || at < 0 || at + 2 > ex.Length then -1
+        else
+            ex.[at] <- vh
+            ex.[at + 1] <- vin
+            st.[(stSlotIdx StateSlot.ExCnt)] <- at + 2
+            let c = allocAst ast st (int NodeKind.Call) siteLam at 2 (int CallKind.FnLambda) ast.F5.[siteLam]
+            if c >= 0 then ast.Ty.[c] <- nodeIndex (retTy)
+            c
+
+/// Allocates a fallback call `DContRuntime.dcrtAbortedOf dcrtHandle`, or `-1`.
+let dkMakeAbortedCall (abortCk: int) (abortFi: int) (tkH: int) (hTy: int) (retTy: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    let vh = dkMakeLocalVar tkH hTy ast st
+    let at = st.[(stSlotIdx StateSlot.ExCnt)]
+    if vh < 0 || at < 0 || at + 1 > ex.Length then -1
+    else
+        ex.[at] <- vh
+        st.[(stSlotIdx StateSlot.ExCnt)] <- at + 1
+        let c = allocAst ast st (int NodeKind.Call) (-1) at 1 abortCk abortFi
+        if c >= 0 then ast.Ty.[c] <- nodeIndex (retTy)
+        c
+
+/// Balanced binary-search dispatch tree over sorted site ids `sNodes.[lo .. hi]` (call depth 1 to `sLams.[i]`).
+let rec dkBuildSiteDispTree (lo: int) (hi: int) (rem: int) (sNodes: int array) (sLams: int array) (tkDisc: int) (tkH: int) (hTy: int) (tkIn: int) (inTy: int) (retTy: int) (abortCk: int) (abortFi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0 && lo >= 0 && lo <= hi && hi < sNodes.Length && hi < sLams.Length)
+    decreases rem
+    if lo = hi then
+        let vSite = dkMakeLocalVar tkDisc (int PrimType.Int) ast st
+        let cSite = dkMakeConstInt sNodes.[lo] ast st
+        let cond = if vSite < 0 || cSite < 0 then -1 else allocAst ast st (int NodeKind.Binop) (int TokenKind.Eq) vSite cSite 0 0
+        if cond >= 0 then ast.Ty.[cond] <- nodeIndex ((int PrimType.Bool))
+        let thenN = dkMakeSiteCall sLams.[lo] tkH hTy tkIn inTy retTy ast ex sym st
+        let elseN = dkMakeAbortedCall abortCk abortFi tkH hTy retTy ast ex st
+        let ifN = if cond < 0 || thenN < 0 || elseN < 0 then -1 else allocAst ast st (int NodeKind.If) cond thenN elseN 0 0
+        if ifN >= 0 then ast.Ty.[ifN] <- nodeIndex (retTy)
+        ifN
+    elif rem = 0 then -1
+    else
+        let mid = lo + ((hi - lo) / 2)
+        if mid < lo || mid >= hi then -1
+        else
+            let vSite = dkMakeLocalVar tkDisc (int PrimType.Int) ast st
+            let cMid = dkMakeConstInt sNodes.[mid] ast st
+            let cond = if vSite < 0 || cMid < 0 then -1 else allocAst ast st (int NodeKind.Binop) (int TokenKind.Le) vSite cMid 0 0
+            if cond >= 0 then ast.Ty.[cond] <- nodeIndex ((int PrimType.Bool))
+            let leftN = dkBuildSiteDispTree lo mid (rem - 1) sNodes sLams tkDisc tkH hTy tkIn inTy retTy abortCk abortFi ast ex sym st
+            let rightN = dkBuildSiteDispTree (mid + 1) hi (rem - 1) sNodes sLams tkDisc tkH hTy tkIn inTy retTy abortCk abortFi ast ex sym st
+            let ifN = if cond < 0 || leftN < 0 || rightN < 0 then -1 else allocAst ast st (int NodeKind.If) cond leftN rightN 0 0
+            if ifN >= 0 then ast.Ty.[ifN] <- nodeIndex (retTy)
+            ifN
+
+/// Rewrites `dispLam`'s body in place into a flat O(log N) dispatcher over all `mCnt >= 2` sites of `hTy`
+/// (call depth 2 total: caller -> `dispLam` -> `sLams.[i]`), avoiding linear fallback recursion chains (`CCS8488`).
+let dkBuildSiteDispatcher (dispLam: int) (sNodes: int array) (sLams: int array) (mCnt: int) (dcrtSiteFi: int) (tkId: int) (tkDisc: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (mCnt >= 2 && mCnt <= sNodes.Length && mCnt <= sLams.Length)
+    if dcrtSiteFi < 0 || tkId < 0 || tkDisc < 0 || not (dkIsCaptureFreeLam dispLam ast sym st) || ast.F2.[dispLam].Idx <> 2 then false
+    else
+        let ps = ast.F1.[dispLam].Idx
+        let origBody = ast.F3.[dispLam].Idx
+        if ps < 0 || ps + 1 >= ex.Length || origBody < 0 || origBody >= ast.Kind.Length || (int ast.Kind.[origBody]) <> (int NodeKind.Call) then false
+        else
+            let pH = ex.[ps]
+            let pIn = ex.[ps + 1]
+            if pH < 0 || pH >= ast.Kind.Length || pIn < 0 || pIn >= ast.Kind.Length then false
+            else
+                let tkH = ast.F1.[pH].Idx
+                let hTy = ast.Ty.[pH].Idx
+                let tkIn = ast.F1.[pIn].Idx
+                let inTy = ast.Ty.[pIn].Idx
+                let retTy = ast.Ty.[origBody].Idx
+                let abortCk = ast.F4.[origBody].Idx
+                let abortFi = ast.F5.[origBody]
+                let vh = dkMakeLocalVar tkH hTy ast st
+                let idFld = if vh < 0 then -1 else allocAst ast st (int NodeKind.Field) vh tkId 0 (int FieldKind.RecordField) 0
+                if idFld >= 0 then ast.Ty.[idFld] <- nodeIndex ((int PrimType.Int))
+                let atArg = st.[(stSlotIdx StateSlot.ExCnt)]
+                if idFld < 0 || atArg < 0 || atArg + 1 > ex.Length then false
+                else
+                    ex.[atArg] <- idFld
+                    st.[(stSlotIdx StateSlot.ExCnt)] <- atArg + 1
+                    let siteCall = allocAst ast st (int NodeKind.Call) (-1) atArg 1 (int CallKind.User) dcrtSiteFi
+                    if siteCall >= 0 then ast.Ty.[siteCall] <- nodeIndex ((int PrimType.Int))
+                    let letSite = if siteCall < 0 then -1 else allocAst ast st (int NodeKind.Let) tkDisc 0 (-1) siteCall (int PrimType.Int)
+                    if letSite >= 0 then ast.Ty.[letSite] <- nodeIndex ((int PrimType.Unit))
+                    let tree = dkBuildSiteDispTree 0 (mCnt - 1) DK_SITE_CAP sNodes sLams tkDisc tkH hTy tkIn inTy retTy abortCk abortFi ast ex sym st
+                    let atBlk = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if letSite < 0 || tree < 0 || atBlk < 0 || atBlk + 2 > ex.Length then false
+                    else
+                        ex.[atBlk] <- letSite
+                        ex.[atBlk + 1] <- tree
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- atBlk + 2
+                        let blk = allocAst ast st (int NodeKind.Block) atBlk 2 0 0 0
+                        if blk < 0 then false
+                        else
+                            ast.Ty.[blk] <- nodeIndex (retTy)
+                            ast.F3.[dispLam] <- nodeIndex (blk)
+                            true
+
+/// Rewrites one `DCont.step` call `o` to its 0-site aborted helper, 1-site step lambda, or shared O(log N) dispatcher.
+let dkLowerStepSite (o: int) (a: int) (helper: int) (siteCnt: int) (siteNode: int array) (siteTy: int array) (siteStep: int array) (mNodes: int array) (mLams: int array) (dispTy: int array) (dispLam: int array) (dispState: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (0 <= siteCnt && siteCnt <= DK_SITE_CAP && siteNode.Length >= DK_SITE_CAP && siteTy.Length >= DK_SITE_CAP && siteStep.Length >= DK_SITE_CAP && mNodes.Length >= DK_SITE_CAP && mLams.Length >= DK_SITE_CAP && dispTy.Length >= DK_SITE_CAP && dispLam.Length >= DK_SITE_CAP && dispState.Length >= 4)
+    if a < 0 || a >= ex.Length then false
+    else
+        let h = ex.[a]
+        let hTy = if h >= 0 && h < ast.Kind.Length then ast.Ty.[h].Idx else (int PrimType.Unknown)
+        let mutable mCnt = 0
+        let mutable si = 0
+        while si < siteCnt && mCnt < DK_SITE_CAP do
+            invariant (0 <= si && si <= siteCnt && 0 <= mCnt && mCnt <= DK_SITE_CAP)
+            decreases (siteCnt - si)
+            if siteTy.[si] = hTy then
+                mNodes.[mCnt] <- siteNode.[si]
+                mLams.[mCnt] <- siteStep.[si]
+                mCnt <- mCnt + 1
+            si <- si + 1
+        if mCnt = 0 then
+            dkSetLambdaCall o helper ast sym st
+        elif mCnt = 1 then
+            dkSetLambdaCall o mLams.[0] ast sym st
+        else
+            let dCntRaw = dispState.[0]
+            let dCnt = if dCntRaw < 0 then 0 elif dCntRaw > DK_SITE_CAP then DK_SITE_CAP else dCntRaw
+            let mutable foundDisp = -1
+            let mutable di = 0
+            while di < dCnt && foundDisp < 0 do
+                invariant (0 <= di && di <= dCnt)
+                decreases (dCnt - di)
+                if dispTy.[di] = hTy then foundDisp <- dispLam.[di]
+                di <- di + 1
+            if foundDisp >= 0 then
+                dkSetLambdaCall o foundDisp ast sym st
+            elif dCnt < DK_SITE_CAP then
+                if dispState.[1] = -2 then
+                    dispState.[1] <- dkFindDcrtSiteFn src sym st
+                    dispState.[2] <- dkFindIdentTok "Id" src tok st
+                    dispState.[3] <- dkFindIdentTok "dcrtDisc" src tok st
+                if mCnt >= 2 && mCnt <= mNodes.Length && mCnt <= mLams.Length && dkBuildSiteDispatcher helper mNodes mLams mCnt dispState.[1] dispState.[2] dispState.[3] ast ex sym st then
+                    dispTy.[dCnt] <- hTy
+                    dispLam.[dCnt] <- helper
+                    dispState.[0] <- dCnt + 1
+                    dkSetLambdaCall o helper ast sym st
+                else false
+            else false
 
 /// Saturates every `DCont.create` site and routes the frame operations (dcont-representation.md §§4-6):
 ///   * a create site becomes its creation block (frame allocation, capture spills, not-started handle); its body
 ///     lambda is erased and its now-dead cuts become unit;
-///   * `DCont.step h x` calls the step function of the first site of `h`'s handle type; each step function falls
-///     through to the next site of that type, the last one to the aborted step;
+///   * `DCont.step h x` calls the single site's step function directly when `h`'s type has 1 site, the aborted
+///     step when it has 0 sites, or one flat O(log N) dispatcher lambda shared per distinct handle type;
 ///   * `DCont.clone` / `DCont.abort` call the slot-copying clone / first-claim abort over the handle.
-/// A frame operation without a saturated helper is reported (`CCS0001`) when the program is otherwise error-free.
+/// A frame operation without a saturated helper (or exceeding `DK_SITE_CAP`) is reported (`CCS0001`, `aux = -6`)
+/// when the program is otherwise error-free.
 let bakeDContFrames (limRaw: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let lim = if limRaw > ast.Kind.Length then ast.Kind.Length elif limRaw < 0 then 0 else limRaw
     let siteNode : int array = Array.create DK_SITE_CAP (-1)
     let siteTy : int array = Array.zeroCreate DK_SITE_CAP
     let siteStep : int array = Array.create DK_SITE_CAP (-1)
+    let dispTy : int array = Array.zeroCreate DK_SITE_CAP
+    let dispLam : int array = Array.create DK_SITE_CAP (-1)
+    let dispState : int array = Array.create 4 (-1)
+    dispState.[0] <- 0
+    dispState.[1] <- -2
     let mutable siteCnt = 0
+    let mutable siteOverflow = false
     let mutable o = 0
     while o < lim do
         invariant (0 <= o && o <= lim && 0 <= siteCnt && siteCnt <= DK_SITE_CAP)
         decreases (lim - o)
         if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Ty.[o].Idx <> (int PrimType.Unknown) && ast.Aux.[o] = -1
-            && acCallCode o src tok ast sym st = AC_IN_DC_CREATE && siteCnt < DK_SITE_CAP then
+            && acCallCode o src tok ast sym st = AC_IN_DC_CREATE then
             let a = ast.F2.[o].Idx
-            if a >= 0 && a + 3 < ex.Length then
-                siteNode.[siteCnt] <- o
-                siteTy.[siteCnt] <- ast.Ty.[o].Idx
-                siteStep.[siteCnt] <- ex.[a + 3]
-                siteCnt <- siteCnt + 1
+            if siteCnt < DK_SITE_CAP then
+                if a >= 0 && a + 3 < ex.Length then
+                    siteNode.[siteCnt] <- o
+                    siteTy.[siteCnt] <- ast.Ty.[o].Idx
+                    siteStep.[siteCnt] <- ex.[a + 3]
+                    siteCnt <- siteCnt + 1
+            else
+                siteOverflow <- true
+                if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    let t = acCallTok o ast
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: program exceeds the flat-frame continuation site limit (256)" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-6) sym st
         o <- o + 1
-    o <- 0
-    while o < lim do
-        invariant (0 <= o && o <= lim)
-        decreases (lim - o)
-        if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Ty.[o].Idx <> (int PrimType.Unknown) then
-            let code = acCallCode o src tok ast sym st
+    let mNodes : int array = Array.create DK_SITE_CAP (-1)
+    let mLams : int array = Array.create DK_SITE_CAP (-1)
+    let mutable o2 = 0
+    while o2 < lim do
+        invariant (0 <= o2 && o2 <= lim)
+        decreases (lim - o2)
+        if (int ast.Kind.[o2]) = (int NodeKind.Call) && ast.Ty.[o2].Idx <> (int PrimType.Unknown) then
+            let code = acCallCode o2 src tok ast sym st
             if code >= AC_IN_DC_CREATE && code <= AC_IN_DC_ABORT then
-                let a = ast.F2.[o].Idx
-                let argCnt = ast.F3.[o].Idx
-                let aux = ast.Aux.[o]
+                let a = ast.F2.[o2].Idx
+                let argCnt = ast.F3.[o2].Idx
+                let aux = ast.Aux.[o2]
                 let mutable okD = false
                 if code = AC_IN_DC_YIELD_CUT then
                     // Cuts of the erased body lambda: the step functions carry the suspension.
-                    okD <- dkSetUnit o ast ex st
+                    okD <- dkSetUnit o2 ast ex st
                 elif code = AC_IN_DC_CREATE then
-                    if aux = -1 && argCnt = 2 && a >= 0 && a + 3 < ex.Length then
+                    if not siteOverflow && aux = -1 && argCnt = 2 && a >= 0 && a + 3 < ex.Length then
                         let body = ex.[a + 1]
                         let creation = ex.[a + 2]
-                        if creation >= 0 && creation < ast.Kind.Length then
+                        let step = ex.[a + 3]
+                        if creation >= 0 && creation < ast.Kind.Length && dkIsCaptureFreeLam step ast sym st then
                             if body >= 0 && body < ast.Kind.Length && (int ast.Kind.[body]) = (int NodeKind.Lambda) then
                                 let bfi = ast.F5.[body]
                                 if bfi >= 0 && bfi < _sFn.Flags.Length then _sFn.Flags.[bfi] <- _sFn.Flags.[bfi] ||| (int FnFlag.Erased)
-                            let ty = ast.Ty.[o]
-                            ast.Kind.[o] <- ast.Kind.[creation]
-                            ast.F1.[o] <- ast.F1.[creation]
-                            ast.F2.[o] <- ast.F2.[creation]
-                            ast.F3.[o] <- ast.F3.[creation]
-                            ast.F4.[o] <- ast.F4.[creation]
-                            ast.F5.[o] <- ast.F5.[creation]
-                            ast.Aux.[o] <- ast.Aux.[creation]
-                            ast.Ty.[o] <- ty
+                            let ty = ast.Ty.[o2]
+                            ast.Kind.[o2] <- ast.Kind.[creation]
+                            ast.F1.[o2] <- ast.F1.[creation]
+                            ast.F2.[o2] <- ast.F2.[creation]
+                            ast.F3.[o2] <- ast.F3.[creation]
+                            ast.F4.[o2] <- ast.F4.[creation]
+                            ast.F5.[o2] <- ast.F5.[creation]
+                            ast.Aux.[o2] <- ast.Aux.[creation]
+                            ast.Ty.[o2] <- ty
                             okD <- true
                 elif (aux = -1 || aux <= -2) && a >= 0 && argCnt >= 1 && a + argCnt < ex.Length then
                     let helper = ex.[a + argCnt]
                     if code = AC_IN_DC_STEP && argCnt = 2 then
-                        let h = ex.[a]
-                        let hTy = if h >= 0 && h < ast.Kind.Length then ast.Ty.[h].Idx else (int PrimType.Unknown)
-                        let after = if aux <= -2 then -(aux + 2) else -1
-                        let si = dkNextSite after hTy siteNode siteTy siteCnt
-                        let target = if si >= 0 then siteStep.[si] else helper
-                        okD <- dkSetLambdaCall o target ast
+                        okD <- dkLowerStepSite o2 a helper siteCnt siteNode siteTy siteStep mNodes mLams dispTy dispLam dispState src tok ast ex sym st
                     elif (code = AC_IN_DC_CLONE_REAL || code = AC_IN_DC_ABORT) && argCnt = 1 then
-                        okD <- dkSetLambdaCall o helper ast
+                        okD <- dkSetLambdaCall o2 helper ast sym st
                 if not okD && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                    let t = acCallTok o ast
-                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: delimited continuation outside the supported suspension shape (a cut nested in an operand or closure, a live-across value that is not a scalar, a captured mutable, or more than DContRuntime.DcrtSlots live values)" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-1) sym st
-        o <- o + 1
+                    let t = acCallTok o2 ast
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: delimited continuation uses a suspension shape or live-across value not supported by flat-frame synthesis" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-6) sym st
+        o2 <- o2 + 1
 
 /// Elaborates every checked `Clef.Core.Actors` intrinsic call in the AST arena. Runs once per PHG build;
 /// rewritten nodes are no longer intrinsic calls, so a repeated run is a no-op on them. A call left

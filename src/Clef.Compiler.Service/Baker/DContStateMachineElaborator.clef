@@ -65,6 +65,7 @@ let literal DSM_SLOT_CNT = 10   // slots assigned so far (named, then hidden)
 let literal DSM_ANCHOR = 11     // anchor token for synthesized nodes
 let literal DSM_CUT_SEEN = 12   // bitmask of cut literals already lowered (duplicate cuts are rejected)
 let literal DSM_DEFER_CNT = 13  // loop-exit blocks patched once emission completes
+let literal DSM_BIND_CNT = 14   // lexical node -> binding index entries
 let literal DSM_WORDS = 16
 
 /// Named tokens.
@@ -95,12 +96,19 @@ let literal DSM_FN_STORE = 6
 let literal DSM_FN_ABORTED_OF = 7
 let literal DSM_FN_CLONE_H = 8
 let literal DSM_FN_ABORT_H = 9
-let literal DSM_FN_CNT = 10
+let literal DSM_FN_MK_REF = 10
+let literal DSM_FN_MK_TOKEN = 11
+let literal DSM_FN_MK_REPLY = 12
+let literal DSM_FN_CNT = 13
 
 /// Capacities.
 let literal DSM_LIT_CAP = 64       // Int literal tokens 0..63 (the prelude's `dcrt_discriminant_literals`)
 let literal DSM_STATE_CAP = 62     // states 0..61 (the liveness mask is one word)
-let literal DSM_NAME_CAP = 64
+let literal DSM_NAME_CAP = 128
+let literal DSM_BIND_CAP = 2048
+let literal DSM_SCOPE_CAP = 128
+let literal DSM_TMP_CAP = 16       // prelude scratch tokens `rtK0..rtK15` for multi-word spills
+let literal DSM_TY_DEPTH = 16      // nesting depth of flat struct records / tuples
 let literal DSM_LIST_CAP = 512
 let literal DSM_CELL_CAP = 8192
 let literal DSM_SLOT_CAP = 28      // `DContRuntime.DcrtSlots`
@@ -108,12 +116,15 @@ let literal DSM_DEPTH = 48         // structural depth bound of a saturated body
 let literal DSM_DEFER_CAP = 64     // loops containing a cut
 
 /// Name flags.
-let literal DSM_NF_LET = 1        // bound by `let` / `let mutable` / `<-` destination
-let literal DSM_NF_PAT = 2        // bound by a pattern, a lambda parameter or a cut-free `for`: never a slot
-let literal DSM_NF_FOR = 4        // induction variable of a `for` containing a cut: always a slot
-let literal DSM_NF_CAP = 8        // captured outer value: always a slot, spilled at creation
-let literal DSM_NF_CONFLICT = 16  // bound at two different types
-let literal DSM_NF_MUTCAP = 32    // captured `let mutable`: shared storage cannot be copied into a frame
+let literal DSM_NF_LET = 1         // bound by `let` / `let mutable`
+let literal DSM_NF_PAT = 2         // bound by a nested lambda parameter or a cut-free `for`
+let literal DSM_NF_FOR = 4         // induction variable of a `for` containing a cut: always a slot
+let literal DSM_NF_CAP = 8         // captured outer value: always a slot, spilled at creation
+let literal DSM_NF_CONFLICT = 16   // bound at two different types
+let literal DSM_NF_MUTCAP = 32     // captured `let mutable`: shared storage cannot be copied into a frame
+let literal DSM_NF_BODY_PARAM = 64 // `DCont.create` body lambda's unit parameter: rewrites to `()`
+let literal DSM_NF_LETTUP = 128    // bound by `let (a, b) = e`: spilled right after `LetTup` if live across cut
+let literal DSM_NF_ARMPAT = 256    // bound by `MatchArm` pattern: spilled at arm entry if live across cut
 
 /// Destinations of a lowered expression.
 let literal DSM_D_RET = 0
@@ -135,6 +146,7 @@ type DsmCtx =
     { W: int array
       Lit: int array
       Tk: int array
+      TmpTk: int array
       Fn: int array
       NmOff: int array
       NmLen: int array
@@ -142,7 +154,10 @@ type DsmCtx =
       NmFlag: int array
       NmMask: int array
       NmSlot: int array
+      NmWords: int array
       NmTok: int array
+      BindNode: int array
+      BindIdx: int array
       LsHead: int array
       LsTail: int array
       LsCnt: int array
@@ -157,6 +172,7 @@ let dsmNewCtx () : DsmCtx =
     { W = Array.zeroCreate DSM_WORDS
       Lit = Array.create DSM_LIT_CAP (-1)
       Tk = Array.create 32 (-1)
+      TmpTk = Array.create DSM_TMP_CAP (-1)
       Fn = Array.create DSM_FN_CNT (-1)
       NmOff = Array.zeroCreate DSM_NAME_CAP
       NmLen = Array.zeroCreate DSM_NAME_CAP
@@ -164,7 +180,10 @@ let dsmNewCtx () : DsmCtx =
       NmFlag = Array.zeroCreate DSM_NAME_CAP
       NmMask = Array.zeroCreate DSM_NAME_CAP
       NmSlot = Array.create DSM_NAME_CAP (-1)
+      NmWords = Array.zeroCreate DSM_NAME_CAP
       NmTok = Array.create DSM_NAME_CAP (-1)
+      BindNode = Array.zeroCreate DSM_BIND_CAP
+      BindIdx = Array.create DSM_BIND_CAP (-1)
       LsHead = Array.create DSM_LIST_CAP (-1)
       LsTail = Array.create DSM_LIST_CAP (-1)
       LsCnt = Array.zeroCreate DSM_LIST_CAP
@@ -255,7 +274,29 @@ let dsmFnName (i: int) : string =
     elif i = DSM_FN_STORE then "dcrtStore"
     elif i = DSM_FN_ABORTED_OF then "dcrtAbortedOf"
     elif i = DSM_FN_CLONE_H then "dcrtCloneHandle"
-    else "dcrtAbortHandle"
+    elif i = DSM_FN_ABORT_H then "dcrtAbortHandle"
+    elif i = DSM_FN_MK_REF then "dcrtMkRef"
+    elif i = DSM_FN_MK_TOKEN then "dcrtMkToken"
+    else "dcrtMkReply"
+
+/// Scratch binder names guaranteed by `Actors.clef` (`rtK0`..`rtK7`, `rtA0`..`rtA3`, `rtEnv`, `rtH`, `rtX`, `rtN`).
+let dsmTmpName (i: int) : string =
+    if i = 0 then "rtK0"
+    elif i = 1 then "rtK1"
+    elif i = 2 then "rtK2"
+    elif i = 3 then "rtK3"
+    elif i = 4 then "rtK4"
+    elif i = 5 then "rtK5"
+    elif i = 6 then "rtK6"
+    elif i = 7 then "rtK7"
+    elif i = 8 then "rtA0"
+    elif i = 9 then "rtA1"
+    elif i = 10 then "rtA2"
+    elif i = 11 then "rtA3"
+    elif i = 12 then "rtEnv"
+    elif i = 13 then "rtH"
+    elif i = 14 then "rtX"
+    else "rtN"
 
 /// Resolves every token and runtime function the saturated code names; `false` when the prelude is incomplete.
 let dsmResolveSymbols (c: DsmCtx) (dcontTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
@@ -274,6 +315,12 @@ let dsmResolveSymbols (c: DsmCtx) (dcontTok: int) (src: int array) (tok: TokenSo
     c.Tk.[DSM_TK_RTMOD] <- dsmFindIdentTok "DContRuntime" src tok st
     c.Tk.[DSM_TK_STEP] <- dsmFindIdentTok "step" src tok st
     c.Tk.[DSM_TK_DCONT] <- dcontTok
+    let mutable ki = 0
+    while ki < DSM_TMP_CAP do
+        invariant (0 <= ki && ki <= DSM_TMP_CAP)
+        decreases (DSM_TMP_CAP - ki)
+        c.TmpTk.[ki] <- dsmFindIdentTok (dsmTmpName ki) src tok st
+        ki <- ki + 1
     let rtMod = dsmRuntimeMod src sym st
     let mutable ok = rtMod >= 0
     let mutable i = 0
@@ -325,88 +372,449 @@ let dsmBool (b: bool) (ast: AstSoA) (st: int array) : int =
     allocAst ast st (int NodeKind.Bool) (if b then 1 else 0) 0 0 0 0
 
 let dsmBinop (op: int) (l: int) (r: int) (ast: AstSoA) (st: int array) : int =
-    allocAst ast st (int NodeKind.Binop) op l r 0 0
+    if l < 0 || r < 0 then -1
+    else allocAst ast st (int NodeKind.Binop) op l r 0 0
 
 /// Integer literal `v >= 0`: a literal token below `DSM_LIT_CAP`, else `(v / 60) * 60 + v % 60` (depth-bounded).
 let rec dsmIntAt (c: DsmCtx) (v: int) (rem: int) (ast: AstSoA) (st: int array) : int =
     require (rem >= 0)
     decreases rem
-    if v >= 0 && v < DSM_LIT_CAP then allocAst ast st (int NodeKind.Int) c.Lit.[v] 0 0 0 0
+    if v >= 0 && v < DSM_LIT_CAP then
+        let n = allocAst ast st (int NodeKind.Int) c.Lit.[v] 0 0 0 0
+        if n < 0 then dsmFail c
+        n
     elif v < 0 || rem = 0 then
         dsmFail c
-        allocAst ast st (int NodeKind.Int) c.Lit.[0] 0 0 0 0
+        -1
     else
         let hi = dsmIntAt c (v / 60) (rem - 1) ast st
         let sixty = allocAst ast st (int NodeKind.Int) c.Lit.[60] 0 0 0 0
         let lo = allocAst ast st (int NodeKind.Int) c.Lit.[v % 60] 0 0 0 0
-        dsmBinop (int TokenKind.Plus) (dsmBinop (int TokenKind.Star) hi sixty ast st) lo ast st
+        let mul = dsmBinop (int TokenKind.Star) hi sixty ast st
+        let add = dsmBinop (int TokenKind.Plus) mul lo ast st
+        if add < 0 then dsmFail c
+        add
 
 let dsmInt (c: DsmCtx) (v: int) (ast: AstSoA) (st: int array) : int =
     dsmIntAt c v 8 ast st
 
 /// Call of runtime function `fnIdx` (`DContRuntime.<name> args`), pre-resolved to its function symbol.
 let dsmRtCall (c: DsmCtx) (fnIdx: int) (args: int array) (argCnt: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (0 <= fnIdx && fnIdx < DSM_FN_CNT)
+    let mutable badArg = false
+    let ac = if argCnt < 0 then 0 elif argCnt > args.Length then args.Length else argCnt
+    let mutable ai = 0
+    while ai < ac && not badArg do
+        invariant (0 <= ai && ai <= ac)
+        decreases (ac - ai)
+        if args.[ai] < 0 then badArg <- true
+        ai <- ai + 1
     let modV = dsmVar c.Tk.[DSM_TK_RTMOD] ast st
-    let callee = allocAst ast st (int NodeKind.Field) modV c.Tk.[DSM_TK_CNT + fnIdx] 0 0 0
-    let at = dsmExList args argCnt ex st
-    if at < 0 then
+    let callee = if modV < 0 then -1 else allocAst ast st (int NodeKind.Field) modV c.Tk.[DSM_TK_CNT + fnIdx] 0 0 0
+    let at = if badArg || callee < 0 then -1 else dsmExList args argCnt ex st
+    if badArg || callee < 0 || at < 0 then
         dsmFail c
-        dsmUnit ast st
+        -1
     else
         let n = allocAst ast st (int NodeKind.Call) callee at argCnt 0 0
-        ast.Aux.[n] <- c.Fn.[fnIdx] + 1
-        n
+        if n < 0 then
+            dsmFail c
+            -1
+        else
+            ast.Aux.[n] <- c.Fn.[fnIdx] + 1
+            n
 
 let dsmRtCall1 (c: DsmCtx) (fnIdx: int) (a0: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (0 <= fnIdx && fnIdx < DSM_FN_CNT)
     let a : int array = Array.zeroCreate 1
     a.[0] <- a0
     dsmRtCall c fnIdx a 1 ast ex st
 
 let dsmRtCall2 (c: DsmCtx) (fnIdx: int) (a0: int) (a1: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (0 <= fnIdx && fnIdx < DSM_FN_CNT)
     let a : int array = Array.zeroCreate 2
     a.[0] <- a0
     a.[1] <- a1
     dsmRtCall c fnIdx a 2 ast ex st
 
 let dsmRtCall3 (c: DsmCtx) (fnIdx: int) (a0: int) (a1: int) (a2: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (0 <= fnIdx && fnIdx < DSM_FN_CNT)
     let a : int array = Array.zeroCreate 3
     a.[0] <- a0
     a.[1] <- a1
     a.[2] <- a2
     dsmRtCall c fnIdx a 3 ast ex st
 
-/// Constructor application `Ctor v`.
+/// Constructor application `Ctor v` (`-1` on arena exhaustion).
 let dsmCtor (ctorTok: int) (v: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    let a : int array = Array.zeroCreate 1
-    a.[0] <- v
-    let at = dsmExList a 1 ex st
-    allocAst ast st (int NodeKind.Call) (dsmVar ctorTok ast st) at 1 0 0
+    if v < 0 then -1
+    else
+        let cv = dsmVar ctorTok ast st
+        let a : int array = Array.zeroCreate 1
+        a.[0] <- v
+        let at = if cv < 0 then -1 else dsmExList a 1 ex st
+        if cv < 0 || at < 0 then -1
+        else allocAst ast st (int NodeKind.Call) cv at 1 0 0
 
 let dsmFid (c: DsmCtx) (ast: AstSoA) (st: int array) : int =
     dsmVar c.Tk.[DSM_TK_FID] ast st
 
-/// Reload of slot `slot` at type `ty` (`int` as stored, `bool` as `<> 0`).
+/// Reload of scalar slot `slot` at type `ty` (`int` as stored, `bool` as `<> 0`).
 let dsmLoad (c: DsmCtx) (slot: int) (ty: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     let ld = dsmRtCall2 c DSM_FN_LOAD (dsmFid c ast st) (dsmInt c slot ast st) ast ex st
-    if ty = (int PrimType.Bool) then dsmBinop (int TokenKind.Neq) ld (dsmInt c 0 ast st) ast st else ld
+    if ld < 0 then
+        dsmFail c
+        -1
+    elif ty = (int PrimType.Bool) then
+        let cmp = dsmBinop (int TokenKind.Neq) ld (dsmInt c 0 ast st) ast st
+        if cmp < 0 then dsmFail c
+        cmp
+    else ld
 
-/// Spill of value `v` (type `ty`) into slot `slot`.
+/// Spill of scalar value `v` (type `ty`) into slot `slot`.
 let dsmStore (c: DsmCtx) (slot: int) (ty: int) (v: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    let enc =
-        if ty = (int PrimType.Bool) then allocAst ast st (int NodeKind.If) v (dsmInt c 1 ast st) (dsmInt c 0 ast st) 0 0
-        else v
-    dsmRtCall3 c DSM_FN_STORE (dsmFid c ast st) (dsmInt c slot ast st) enc ast ex st
+    if v < 0 then
+        dsmFail c
+        -1
+    else
+        let enc =
+            if ty = (int PrimType.Bool) then
+                let i1 = dsmInt c 1 ast st
+                let i0 = dsmInt c 0 ast st
+                if i1 < 0 || i0 < 0 then -1 else allocAst ast st (int NodeKind.If) v i1 i0 0 0
+            else v
+        if enc < 0 then
+            dsmFail c
+            -1
+        else dsmRtCall3 c DSM_FN_STORE (dsmFid c ast st) (dsmInt c slot ast st) enc ast ex st
 
 /// Assignment `name <- v` to synthesized local token `t`.
 let dsmAssign (t: int) (v: int) (ast: AstSoA) (st: int array) : int =
-    allocAst ast st (int NodeKind.AssignVar) t v 0 0 0
+    if v < 0 then -1
+    else allocAst ast st (int NodeKind.AssignVar) t v 0 0 0
 
-/// Block over statements `stmts.[0 .. cnt - 1]` (unit when empty).
+/// Block over statements `stmts.[0 .. cnt - 1]` (unit when empty; `-1` on exhaustion).
 let dsmBlock (stmts: int array) (cnt: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
     if cnt <= 0 then dsmUnit ast st
     else
         let at = dsmExList stmts cnt ex st
-        if at < 0 then dsmUnit ast st else allocAst ast st (int NodeKind.Block) at cnt 0 0 0
+        if at < 0 then -1 else allocAst ast st (int NodeKind.Block) at cnt 0 0 0
+
+/// Block checked against arena exhaustion (`dsmFail c` on `-1`).
+let dsmBlockOk (c: DsmCtx) (stmts: int array) (cnt: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    let b = dsmBlock stmts cnt ast ex st
+    if b < 0 then dsmFail c
+    b
+
+// ---- Flat composite values (records and tuples of int/bool leaves) ------------------
+
+/// First identifier token whose bytes equal `src.[off .. off + len - 1]`, or `-1`.
+let dsmFindTokBytes (off: int) (len: int) (src: int array) (tok: TokenSoA) (st: int array) : int =
+    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
+    let mutable found = -1
+    let mutable t = 0
+    while t < n && found < 0 do
+        invariant (0 <= t && t <= n)
+        decreases (n - t)
+        if tok.Kind.[t] = TokenKind.Ident && tokLen tok t = len && bytesEq src (tokStart tok t) len src off len then found <- t
+        t <- t + 1
+    found
+
+/// True iff field `fi` of record `ro` is named `name`.
+let dsmFieldIs (ro: int) (fi: int) (name: string) (src: int array) (sym: SymStore) : bool =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let fo = _sRec.FldStart.[ro] + fi
+    fo >= 0 && fo < _sRecFld.NameOff.Length && _sRecFld.NameLen.[fo] = name.Length && bytesEqLit src _sRecFld.NameOff.[fo] name.Length name
+
+/// Prelude invariant-bearing record tag (`1` = `ActorRef`, `2` = `IncarnationToken`, `3` = `ReplyToken`, `0` = other).
+let dsmPreludeRecKind (ty: int) (src: int array) (sym: SymStore) (st: int array) : int =
+    if ty < (int TypeRange.RecBase) || ty >= (int TypeRange.DuBase) then 0
+    else
+        let ro = ty - (int TypeRange.RecBase)
+        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then 0
+        else
+            let fc = sym.Core.Rec.FldCnt.[ro]
+            if fc = 2 && dsmFieldIs ro 0 "BootEpoch" src sym && dsmFieldIs ro 1 "Slot" src sym then 1
+            elif fc = 3 && dsmFieldIs ro 0 "BootEpoch" src sym && dsmFieldIs ro 1 "Slot" src sym && dsmFieldIs ro 2 "Gen" src sym then 2
+            elif fc = 2 && dsmFieldIs ro 0 "Caller" src sym && dsmFieldIs ro 1 "Sequence" src sym then 3
+            else 0
+
+/// Number of flat scalar slots required by `ty`, or `-1` when `ty` is not flat-encodable across a cut.
+let rec dsmTypeWords (ty: int) (rem: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0)
+    decreases rem
+    if ty = (int PrimType.Int) || ty = (int PrimType.Bool) then 1
+    elif rem = 0 then -1
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ro = ty - (int TypeRange.RecBase)
+        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then -1
+        else
+            let pk = dsmPreludeRecKind ty src sym st
+            if (recInvBlk sym ro >= 0 && pk = 0)
+                || (ro < sym.Core.Rec.OwnerMod.Length && sym.Core.Rec.OwnerMod.[ro] <> 0 && sym.Core.Rec.DeclNode.[ro] <> st.[(stSlotIdx StateSlot.CurMod)]) then -1
+            else
+                let fStart = sym.Core.Rec.FldStart.[ro]
+                let fcRaw = sym.Core.Rec.FldCnt.[ro]
+                let fc = if fcRaw > 0 then fcRaw else 0
+                if fc = 0 then -1
+                else
+                    let mutable total = 0
+                    let mutable i = 0
+                    while i < fc && total >= 0 do
+                        invariant (0 <= i && i <= fc)
+                        decreases (fc - i)
+                        let fo = fStart + i
+                        if fo < 0 || fo >= sym.Core.RecFld.Ty.Length || (fo < sym.Core.RecFld.Flags.Length && (sym.Core.RecFld.Flags.[fo] &&& (int RecFldFlag.Mutable)) <> 0) then
+                            total <- -1
+                        elif dsmFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st < 0 then
+                            total <- -1
+                        else
+                            let w = dsmTypeWords sym.Core.RecFld.Ty.[fo] (rem - 1) src tok sym st
+                            total <- if w < 0 || total + w > DSM_SLOT_CAP then -1 else total + w
+                        i <- i + 1
+                    total
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let ti = ty - (int TypeRange.TupBase)
+        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        if ti < 0 || ti >= tupCnt || ti >= sym.Core.Tup.Arity.Length then -1
+        else
+            let arRaw = sym.Core.Tup.Arity.[ti]
+            let ar = if arRaw > 0 then arRaw else 0
+            if ar = 0 then -1
+            else
+                let mutable total = 0
+                let mutable i = 0
+                while i < ar && total >= 0 do
+                    invariant (0 <= i && i <= ar)
+                    decreases (ar - i)
+                    let w = dsmTypeWords (phgTupElemTy sym ti i) (rem - 1) src tok sym st
+                    total <- if w < 0 || total + w > DSM_SLOT_CAP then -1 else total + w
+                    i <- i + 1
+                total
+    else -1
+
+/// Pins `expr` to exact checked type `ty` via `(let rtX : <ty> = expr; rtX)` so generic prelude constructors
+/// (`dcrtMkRef<'Msg>`, `dcrtMkReply<'Reply>`) receive `expectedTy = ty` and never default `'Msg`/`'Reply` to `int`.
+let dsmPinTy (c: DsmCtx) (ty: int) (expr: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    let tk = c.TmpTk.[14]
+    let tyNode = if ty <> (int PrimType.Unknown) && ty > 0 then 0 - ty - 100 else -1
+    if expr < 0 || tk < 0 then
+        dsmFail c
+        -1
+    else
+        let stmts : int array = Array.zeroCreate 2
+        let lt = allocAst ast st (int NodeKind.Let) tk 0 tyNode expr 0
+        let vr = dsmVar tk ast st
+        if lt < 0 || vr < 0 then
+            dsmFail c
+            -1
+        else
+            stmts.[0] <- lt
+            stmts.[1] <- vr
+            dsmBlockOk c stmts 2 ast ex st
+
+/// Reconstructs a value of flat type `ty` from consecutive frame slots starting at `off.[0]`.
+let rec dsmLoadValAt (c: DsmCtx) (off: int array) (ty: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0 && off.Length >= 1)
+    decreases rem
+    if ty = (int PrimType.Int) || ty = (int PrimType.Bool) then
+        let s = off.[0]
+        off.[0] <- s + 1
+        dsmLoad c s ty ast ex st
+    elif rem = 0 then
+        dsmFail c
+        -1
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ro = ty - (int TypeRange.RecBase)
+        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length then
+            dsmFail c
+            -1
+        else
+            let pk = dsmPreludeRecKind ty src sym st
+            if pk = 1 || pk = 2 || pk = 3 then
+                let cnt = if pk = 1 then 2 elif pk = 2 then 3 else 4
+                let a : int array = Array.zeroCreate 4
+                let mutable wi = 0
+                while wi < cnt do
+                    invariant (0 <= wi && wi <= cnt && cnt <= 4)
+                    decreases (cnt - wi)
+                    a.[wi] <- dsmLoadValAt c off (int PrimType.Int) (rem - 1) src tok ast ex sym st
+                    wi <- wi + 1
+                let fnIdx = if pk = 1 then DSM_FN_MK_REF elif pk = 2 then DSM_FN_MK_TOKEN else DSM_FN_MK_REPLY
+                let call = dsmRtCall c fnIdx a cnt ast ex st
+                if pk = 2 then call else dsmPinTy c ty call ast ex st
+            else
+                let fStart = sym.Core.Rec.FldStart.[ro]
+                let fcRaw = sym.Core.Rec.FldCnt.[ro]
+                let fc = if fcRaw > 0 then fcRaw else 0
+                let pairs : int array = Array.create (if fc > 0 then fc * 2 else 1) (-1)
+                let mutable i = 0
+                while i < fc do
+                    invariant (0 <= i && i <= fc)
+                    decreases (fc - i)
+                    let fo = fStart + i
+                    if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
+                        let ft = dsmFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st
+                        if ft < 0 then dsmFail c
+                        let fv = dsmLoadValAt c off sym.Core.RecFld.Ty.[fo] (rem - 1) src tok ast ex sym st
+                        if fv < 0 then dsmFail c
+                        pairs.[i * 2] <- ft
+                        pairs.[i * 2 + 1] <- fv
+                    else dsmFail c
+                    i <- i + 1
+                let at = if fc = 0 then -1 else dsmExList pairs (fc * 2) ex st
+                if fc = 0 || at < 0 then
+                    dsmFail c
+                    -1
+                else
+                    let r = allocAst ast st (int NodeKind.Record) (-1) at fc ro (-2)
+                    if r < 0 then dsmFail c
+                    r
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let ti = ty - (int TypeRange.TupBase)
+        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let arRaw = if ti >= 0 && ti < tupCnt && ti < sym.Core.Tup.Arity.Length then sym.Core.Tup.Arity.[ti] else 0
+        let ar = if arRaw > 0 then arRaw else 0
+        let items : int array = Array.create (if ar > 0 then ar else 1) (-1)
+        let mutable i = 0
+        while i < ar do
+            invariant (0 <= i && i <= ar)
+            decreases (ar - i)
+            items.[i] <- dsmLoadValAt c off (phgTupElemTy sym ti i) (rem - 1) src tok ast ex sym st
+            if items.[i] < 0 then dsmFail c
+            i <- i + 1
+        let at = if ar = 0 then -1 else dsmExList items ar ex st
+        if ar = 0 || at < 0 then
+            dsmFail c
+            -1
+        else
+            let t = allocAst ast st (int NodeKind.Tuple) at ar 0 0 0
+            if t < 0 then dsmFail c
+            t
+    else
+        dsmFail c
+        -1
+
+/// Reload of slot `slot` at flat type `ty` (scalar, record, or tuple).
+let dsmLoadVal (c: DsmCtx) (slot: int) (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if ty = (int PrimType.Int) || ty = (int PrimType.Bool) then dsmLoad c slot ty ast ex st
+    else
+        let off : int array = Array.create 1 slot
+        dsmLoadValAt c off ty DSM_TY_DEPTH src tok ast ex sym st
+
+/// Field projection chain `rootTok.steps.[0]....steps.[depth - 1]`.
+let dsmBuildPath (c: DsmCtx) (rootTok: int) (steps: int array) (depth: int) (ast: AstSoA) (st: int array) : int =
+    let mutable e = dsmVar rootTok ast st
+    let lim = if depth < 0 then 0 elif depth > steps.Length then steps.Length else depth
+    let mutable i = 0
+    while i < lim && e >= 0 do
+        invariant (0 <= i && i <= lim)
+        decreases (lim - i)
+        e <- allocAst ast st (int NodeKind.Field) e steps.[i] 0 0 0
+        i <- i + 1
+    if e < 0 then dsmFail c
+    e
+
+/// Emits `dcrtStore` statements for every leaf of `(rootTok, steps.[0..depth-1])` of flat type `ty` into `stmts`.
+let rec dsmStorePathAt (c: DsmCtx) (off: int array) (ty: int) (rootTok: int) (steps: int array) (depth: int) (stmts: int array) (sc: int array) (tmpNext: int array) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (rem >= 0 && off.Length >= 1 && sc.Length >= 1 && tmpNext.Length >= 1)
+    decreases rem
+    if ty = (int PrimType.Int) || ty = (int PrimType.Bool) then
+        let s = off.[0]
+        off.[0] <- s + 1
+        let p = dsmBuildPath c rootTok steps depth ast st
+        let stN = dsmStore c s ty p ast ex st
+        let idx = sc.[0]
+        if stN < 0 || idx < 0 || idx >= stmts.Length then dsmFail c
+        else
+            stmts.[idx] <- stN
+            sc.[0] <- idx + 1
+    elif rem = 0 then dsmFail c
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ro = ty - (int TypeRange.RecBase)
+        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        if ro < 0 || ro >= recCnt || ro >= sym.Core.Rec.FldCnt.Length || depth < 0 || depth >= steps.Length then dsmFail c
+        else
+            let fStart = sym.Core.Rec.FldStart.[ro]
+            let fcRaw = sym.Core.Rec.FldCnt.[ro]
+            let fc = if fcRaw > 0 then fcRaw else 0
+            let mutable i = 0
+            while i < fc && not (dsmFailed c) do
+                invariant (0 <= i && i <= fc)
+                decreases (fc - i)
+                let fo = fStart + i
+                if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
+                    let ft = dsmFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st
+                    if ft < 0 then dsmFail c
+                    else
+                        steps.[depth] <- ft
+                        dsmStorePathAt c off sym.Core.RecFld.Ty.[fo] rootTok steps (depth + 1) stmts sc tmpNext (rem - 1) src tok ast ex sym st
+                else dsmFail c
+                i <- i + 1
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let ti = ty - (int TypeRange.TupBase)
+        let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
+        let arRaw = if ti >= 0 && ti < tupCnt && ti < sym.Core.Tup.Arity.Length then sym.Core.Tup.Arity.[ti] else 0
+        let ar = if arRaw > 0 then arRaw else 0
+        let names : int array = Array.create (if ar > 0 then ar else 1) (-1)
+        let mutable i = 0
+        while i < ar && not (dsmFailed c) do
+            invariant (0 <= i && i <= ar)
+            decreases (ar - i)
+            let ki = tmpNext.[0]
+            if ki < 0 || ki >= DSM_TMP_CAP || c.TmpTk.[ki] < 0 then dsmFail c
+            else
+                names.[i] <- c.TmpTk.[ki]
+                tmpNext.[0] <- ki + 1
+            i <- i + 1
+        let idx = sc.[0]
+        if ar = 0 || dsmFailed c || idx < 0 || idx >= stmts.Length then dsmFail c
+        else
+            let nStart = dsmExList names ar ex st
+            let p = dsmBuildPath c rootTok steps depth ast st
+            let lt = if nStart < 0 || p < 0 then -1 else allocAst ast st (int NodeKind.LetTup) nStart ar p (-1) 0
+            if lt < 0 then dsmFail c
+            else
+                stmts.[idx] <- lt
+                sc.[0] <- idx + 1
+                let mutable j = 0
+                while j < ar && not (dsmFailed c) do
+                    invariant (0 <= j && j <= ar)
+                    decreases (ar - j)
+                    dsmStorePathAt c off (phgTupElemTy sym ti j) names.[j] steps 0 stmts sc tmpNext (rem - 1) src tok ast ex sym st
+                    j <- j + 1
+    else dsmFail c
+
+/// Spill of value `v` of flat type `ty` (scalar, record, or tuple) into slots `[slot .. slot + W - 1]`.
+let dsmStoreVal (c: DsmCtx) (slot: int) (ty: int) (v: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if ty = (int PrimType.Int) || ty = (int PrimType.Bool) then dsmStore c slot ty v ast ex st
+    elif v < 0 || c.TmpTk.[0] < 0 then
+        dsmFail c
+        -1
+    else
+        let stmts : int array = Array.create (DSM_SLOT_CAP + DSM_TMP_CAP + 4) (-1)
+        let sc : int array = Array.zeroCreate 1
+        let tmpNext : int array = Array.create 1 1
+        let off : int array = Array.create 1 slot
+        let steps : int array = Array.create DSM_TY_DEPTH (-1)
+        let rootTk = c.TmpTk.[0]
+        let bindN = allocAst ast st (int NodeKind.Let) rootTk 0 (-1) v 0
+        if bindN < 0 then
+            dsmFail c
+            -1
+        else
+            stmts.[0] <- bindN
+            sc.[0] <- 1
+            dsmStorePathAt c off ty rootTk steps 0 stmts sc tmpNext DSM_TY_DEPTH src tok ast ex sym st
+            if dsmFailed c || sc.[0] <= 1 then
+                dsmFail c
+                -1
+            else dsmBlockOk c stmts sc.[0] ast ex st
 
 // ---- Statement lists ------------------------------------------------------------
 
@@ -423,25 +831,30 @@ let dsmNewList (c: DsmCtx) : int =
         c.LsCnt.[l] <- 0
         l
 
-/// Appends node `n` to the current list (emission pass; `-1` nodes are skipped).
+/// Appends node `n` to the current list (emission pass; negative nodes signal exhaustion).
 let dsmPush (c: DsmCtx) (n: int) : unit =
     let l = c.W.[DSM_CUR_LIST]
-    if dsmEmitting c && n >= 0 && l >= 0 && l < DSM_LIST_CAP then
-        let cell = c.W.[DSM_CELL_CNT]
-        if cell < 0 || cell >= DSM_CELL_CAP then dsmFail c
+    if dsmEmitting c then
+        if n < 0 || l < 0 || l >= DSM_LIST_CAP then dsmFail c
         else
-            c.W.[DSM_CELL_CNT] <- cell + 1
-            c.CellNode.[cell] <- n
-            c.CellNext.[cell] <- -1
-            let tail = c.LsTail.[l]
-            if tail >= 0 && tail < DSM_CELL_CAP then c.CellNext.[tail] <- cell
-            else c.LsHead.[l] <- cell
-            c.LsTail.[l] <- cell
-            c.LsCnt.[l] <- c.LsCnt.[l] + 1
+            let cell = c.W.[DSM_CELL_CNT]
+            if cell < 0 || cell >= DSM_CELL_CAP then dsmFail c
+            else
+                c.W.[DSM_CELL_CNT] <- cell + 1
+                c.CellNode.[cell] <- n
+                c.CellNext.[cell] <- -1
+                let tail = c.LsTail.[l]
+                if tail >= 0 && tail < DSM_CELL_CAP then c.CellNext.[tail] <- cell
+                else c.LsHead.[l] <- cell
+                c.LsTail.[l] <- cell
+                c.LsCnt.[l] <- c.LsCnt.[l] + 1
 
 /// Materializes list `l` as a `Block` (unit when empty).
 let dsmListBlock (c: DsmCtx) (l: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    if l < 0 || l >= DSM_LIST_CAP || c.LsCnt.[l] <= 0 then dsmUnit ast st
+    if l < 0 || l >= DSM_LIST_CAP || c.LsCnt.[l] <= 0 then
+        let u = dsmUnit ast st
+        if u < 0 then dsmFail c
+        u
     else
         let cnt = c.LsCnt.[l]
         let items : int array = Array.zeroCreate cnt
@@ -453,7 +866,7 @@ let dsmListBlock (c: DsmCtx) (l: int) (ast: AstSoA) (ex: int array) (st: int arr
             items.[i] <- c.CellNode.[cell]
             cell <- c.CellNext.[cell]
             i <- i + 1
-        dsmBlock items i ast ex st
+        dsmBlockOk c items i ast ex st
 
 /// Moves the emission point to the list of state `s` (allocating it on first use).
 let dsmEnterState (c: DsmCtx) (s: int) : unit =
@@ -477,10 +890,30 @@ let dsmNewState (c: DsmCtx) : int =
 let dsmGoto (c: DsmCtx) (s: int) (ast: AstSoA) (st: int array) : unit =
     if dsmEmitting c then dsmPush c (dsmAssign c.Tk.[DSM_TK_DISC] (dsmInt c s ast st) ast st)
 
-// ---- Names and liveness -----------------------------------------------------------
+// ---- Lexical names, binding map and liveness --------------------------------------
 
-/// Index of the binding spelled like token `t`, or `-1`.
-let dsmNameOf (c: DsmCtx) (t: int) (tok: TokenSoA) (src: int array) : int =
+/// Allocates a brand-new binding entry for token `t` with flags `fl`; returns its index or `-1`.
+let dsmAllocName (c: DsmCtx) (t: int) (fl: int) (tok: TokenSoA) : int =
+    if t < 0 then -1
+    else
+        let n = c.W.[DSM_NAME_CNT]
+        if n < 0 || n >= DSM_NAME_CAP then
+            dsmFail c
+            -1
+        else
+            c.W.[DSM_NAME_CNT] <- n + 1
+            c.NmOff.[n] <- tokStart tok t
+            c.NmLen.[n] <- tokLen tok t
+            c.NmTok.[n] <- t
+            c.NmFlag.[n] <- fl
+            c.NmTy.[n] <- (int PrimType.Unknown)
+            c.NmMask.[n] <- 0
+            c.NmSlot.[n] <- -1
+            c.NmWords.[n] <- 0
+            n
+
+/// Finds an existing outer capture entry (`DSM_NF_CAP`) matching token `t`, or `-1`.
+let dsmFindCapName (c: DsmCtx) (t: int) (tok: TokenSoA) (src: int array) : int =
     if t < 0 then -1
     else
         let off = tokStart tok t
@@ -492,103 +925,108 @@ let dsmNameOf (c: DsmCtx) (t: int) (tok: TokenSoA) (src: int array) : int =
         while i < n && found < 0 do
             invariant (0 <= i && i <= n)
             decreases (n - i)
-            if c.NmLen.[i] = len && bytesEq src c.NmOff.[i] len src off len then found <- i
+            if (c.NmFlag.[i] &&& DSM_NF_CAP) <> 0 && c.NmLen.[i] = len && bytesEq src c.NmOff.[i] len src off len then found <- i
             i <- i + 1
         found
 
-/// Registers (or extends) the binding spelled like token `t` with flags `fl`; returns its index or `-1`.
-let dsmAddName (c: DsmCtx) (t: int) (fl: int) (tok: TokenSoA) (src: int array) : int =
-    if t < 0 then -1
-    else
-        let i = dsmNameOf c t tok src
-        if i >= 0 then
-            c.NmFlag.[i] <- c.NmFlag.[i] ||| fl
-            i
+/// Records `(nodeKey -> nmIdx)` in the lexical binding map; fails closed on capacity overflow.
+let dsmSetBind (c: DsmCtx) (nodeKey: int) (nmIdx: int) : unit =
+    if nmIdx >= 0 then
+        let cnt = c.W.[DSM_BIND_CNT]
+        if cnt < 0 || cnt >= DSM_BIND_CAP then dsmFail c
         else
-            let n = c.W.[DSM_NAME_CNT]
-            if n < 0 || n >= DSM_NAME_CAP then
-                dsmFail c
-                -1
-            else
-                c.W.[DSM_NAME_CNT] <- n + 1
-                c.NmOff.[n] <- tokStart tok t
-                c.NmLen.[n] <- tokLen tok t
-                c.NmTok.[n] <- t
-                c.NmFlag.[n] <- fl
-                c.NmTy.[n] <- (int PrimType.Unknown)
-                c.NmMask.[n] <- 0
-                c.NmSlot.[n] <- -1
-                n
+            c.BindNode.[cnt] <- nodeKey
+            c.BindIdx.[cnt] <- nmIdx
+            c.W.[DSM_BIND_CNT] <- cnt + 1
 
-/// Records that the binding of token `t` is defined or used in the current state (liveness pass).
-let dsmTouch (c: DsmCtx) (t: int) (tok: TokenSoA) (src: int array) : unit =
+/// Looks up the lexical binding index for `nodeKey` (an AST `NodeId`, or `-(letTupNode * 32 + slot + 1)`), or `-1`.
+let dsmGetBind (c: DsmCtx) (nodeKey: int) : int =
+    let cntRaw = c.W.[DSM_BIND_CNT]
+    let cnt = if cntRaw < 0 then 0 elif cntRaw > DSM_BIND_CAP then DSM_BIND_CAP else cntRaw
+    let mutable found = -1
+    let mutable i = cnt - 1
+    while i >= 0 && found < 0 do
+        invariant (-1 <= i && i < cnt)
+        decreases (i + 1)
+        if c.BindNode.[i] = nodeKey then found <- c.BindIdx.[i]
+        i <- i - 1
+    found
+
+/// Synthetic key in `BindNode` for `LetTup` binder slot `slot` of node `ltNode`.
+let dsmLetTupKey (ltNode: int) (slot: int) : int =
+    -(ltNode * 32 + slot + 1)
+
+/// Looks up token `t` in lexical scope stack `sc.[lo .. top - 1]` from innermost (`top - 1`) down to `lo`; `-1` if absent.
+let dsmLookupScope (c: DsmCtx) (sc: int array) (lo: int) (top: int) (t: int) (tok: TokenSoA) (src: int array) : int =
+    if t < 0 || lo < 0 || top <= lo then -1
+    else
+        let lim = if top > sc.Length then sc.Length else top
+        if lim <= lo then -1
+        else
+            let off = tokStart tok t
+            let len = tokLen tok t
+            let n = lim - lo
+            let mutable found = -1
+            let mutable k = 0
+            while k < n && found < 0 do
+                invariant (0 <= k && k <= n)
+                decreases (n - k)
+                let i = lim - 1 - k
+                let ni = sc.[i]
+                if ni >= 0 && ni < DSM_NAME_CAP && c.NmLen.[ni] = len && bytesEq src c.NmOff.[ni] len src off len then found <- ni
+                k <- k + 1
+            found
+
+/// Pushes binding index `ni` onto `sc` at `top`, returning the new top (fails closed on overflow).
+let dsmPushScope (c: DsmCtx) (sc: int array) (top: int) (ni: int) : int =
+    if ni < 0 then top
+    elif top < 0 || top >= sc.Length then
+        dsmFail c
+        top
+    else
+        sc.[top] <- ni
+        top + 1
+
+/// Records settled type `ty` on binding `ni` (flags `DSM_NF_CONFLICT` if two incompatible types are recorded).
+let dsmRecordTy (c: DsmCtx) (ni: int) (ty: int) : unit =
+    if ni >= 0 && ni < DSM_NAME_CAP && ty > (int PrimType.Unknown) then
+        if c.NmTy.[ni] = (int PrimType.Unknown) then c.NmTy.[ni] <- ty
+        elif c.NmTy.[ni] <> ty then c.NmFlag.[ni] <- c.NmFlag.[ni] ||| DSM_NF_CONFLICT
+
+/// Records that binding `ni` is defined or used in the current state (liveness pass).
+let dsmTouchIdx (c: DsmCtx) (ni: int) : unit =
     if not (dsmEmitting c) then
-        let i = dsmNameOf c t tok src
         let s = c.W.[DSM_CUR_STATE]
-        if i >= 0 && (c.NmFlag.[i] &&& DSM_NF_PAT) = 0 && s >= 0 && s < DSM_STATE_CAP then
-            c.NmMask.[i] <- c.NmMask.[i] ||| (1 <<< s)
-
-/// Slot of the binding spelled like token `t`, or `-1` when it is segment-local.
-let dsmSlotOfTok (c: DsmCtx) (t: int) (tok: TokenSoA) (src: int array) : int =
-    let i = dsmNameOf c t tok src
-    if i >= 0 then c.NmSlot.[i] else -1
-
-let dsmTyOfTok (c: DsmCtx) (t: int) (tok: TokenSoA) (src: int array) : int =
-    let i = dsmNameOf c t tok src
-    if i >= 0 then c.NmTy.[i] else (int PrimType.Unknown)
-
-/// Collects every pattern-bound identifier under pattern `p` with `DSM_NF_PAT` (capitalized names are DU cases).
-let rec dsmCollectPat (c: DsmCtx) (p: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
-    require (rem >= 0)
-    decreases rem
-    if p >= 0 && p < ast.Kind.Length && rem > 0 then
-        let k = (int ast.Kind.[p])
-        if k = (int NodeKind.PatVar) then
-            let t = ast.F1.[p].Idx
-            if t >= 0 then
-                let ch = src.[tokStart tok t]
-                if not (ch >= 65 && ch <= 90) then
-                    let _ = dsmAddName c t DSM_NF_PAT tok src
-                    ()
-        elif k = (int NodeKind.PatCtor) then
-            let ps = ast.F2.[p].Idx
-            let pcRaw = ast.F3.[p].Idx
-            let pc = if pcRaw > 0 then pcRaw else 0
-            let mutable i = 0
-            while i < pc do
-                invariant (0 <= i && i <= pc)
-                decreases (pc - i)
-                dsmCollectPat c (acExAt ex (ps + i)) (rem - 1) src tok ast ex
-                i <- i + 1
-        elif k = (int NodeKind.PatTup) then
-            let ps = ast.F1.[p].Idx
-            let pcRaw = ast.F2.[p].Idx
-            let pc = if pcRaw > 0 then pcRaw else 0
-            let mutable i = 0
-            while i < pc do
-                invariant (0 <= i && i <= pc)
-                decreases (pc - i)
-                dsmCollectPat c (acExAt ex (ps + i)) (rem - 1) src tok ast ex
-                i <- i + 1
-        elif k = (int NodeKind.PatOr) || k = (int NodeKind.PatAnd) || k = (int NodeKind.PatCons) then
-            dsmCollectPat c ast.F1.[p].Idx (rem - 1) src tok ast ex
-            dsmCollectPat c ast.F2.[p].Idx (rem - 1) src tok ast ex
+        if ni >= 0 && ni < DSM_NAME_CAP && s >= 0 && s < DSM_STATE_CAP then
+            c.NmMask.[ni] <- c.NmMask.[ni] ||| (1 <<< s)
 
 /// True iff `n` is a `DCont.yieldCut k v` call of the unchecked body.
 let dsmIsCut (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
-    if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Call) then false
+    let p = acPeel n ast
+    if p < 0 || p >= ast.Kind.Length || (int ast.Kind.[p]) <> (int NodeKind.Call) then false
     else
-        let callee = ast.F1.[n].Idx
+        let callee = ast.F1.[p].Idx
         callee >= 0 && callee < ast.Kind.Length && (int ast.Kind.[callee]) = (int NodeKind.Field)
         && ast.F2.[callee].Idx >= 0 && tokEqLit src tok ast.F2.[callee].Idx "yieldCut"
         && acIntrinsicFnOf callee src tok ast sym st >= 0
 
-/// True iff subtree `n` contains a cut outside nested closures.
+/// True iff `n` is a nested `DCont.create cuts body` call of the unchecked body.
+let dsmIsCreate (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    let p = acPeel n ast
+    if p < 0 || p >= ast.Kind.Length || (int ast.Kind.[p]) <> (int NodeKind.Call) then false
+    else
+        let callee = ast.F1.[p].Idx
+        callee >= 0 && callee < ast.Kind.Length && (int ast.Kind.[callee]) = (int NodeKind.Field)
+        && ast.F2.[callee].Idx >= 0 && tokEqLit src tok ast.F2.[callee].Idx "create"
+        && acIntrinsicFnOf callee src tok ast sym st >= 0
+
+/// True iff subtree `n` contains a cut belonging to this frame (stops at nested closures and nested `DCont.create`).
 let rec dsmHasCut (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (rem >= 0)
     decreases rem
     if n < 0 || n >= ast.Kind.Length || rem = 0 then false
     elif dsmIsCut n src tok ast sym st then true
+    elif dsmIsCreate n src tok ast sym st then false
     elif (int ast.Kind.[n]) = (int NodeKind.Lambda) then false
     else
         let cc = acChildCnt n ast
@@ -604,12 +1042,13 @@ let rec dsmHasCut (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: Ast
 let dsmCut (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     dsmHasCut n DSM_DEPTH src tok ast ex sym st
 
-/// True iff subtree `n` contains a cut anywhere, closures included.
+/// True iff subtree `n` contains a cut anywhere inside nested closures (stops at nested `DCont.create`).
 let rec dsmHasCutDeep (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (rem >= 0)
     decreases rem
     if n < 0 || n >= ast.Kind.Length || rem = 0 then false
     elif dsmIsCut n src tok ast sym st then true
+    elif dsmIsCreate n src tok ast sym st then false
     else
         let k = (int ast.Kind.[n])
         let ccRaw = if k = (int NodeKind.Lambda) then 1 else acChildCnt n ast
@@ -624,98 +1063,255 @@ let rec dsmHasCutDeep (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast:
             i <- i + 1
         hit
 
-/// Pass 0 over the unchecked body: registers every binding and rejects cuts inside nested closures.
-let rec dsmCollectBinders (c: DsmCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+/// Collects pattern-bound variables under pattern `(p, chkP)` into `sc.[armBase .. curTop - 1]` with `DSM_NF_ARMPAT`.
+/// Reuses an arm-local entry on `PatOr` duplicates; returns the updated scope top.
+let rec dsmCollectPatLex (c: DsmCtx) (p: int) (chkP: int) (sc: int array) (armBase: int) (top: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    require (rem >= 0)
+    decreases rem
+    if p < 0 || p >= ast.Kind.Length then top
+    elif rem = 0 then
+        dsmFail c
+        top
+    else
+        let k = (int ast.Kind.[p])
+        let chkOk = chkP >= 0 && chkP < ast.Kind.Length && (int ast.Kind.[chkP]) = k
+        if k = (int NodeKind.PatVar) then
+            let t = ast.F1.[p].Idx
+            if t >= 0 then
+                let off = tokStart tok t
+                if off >= 0 && off < src.Length then
+                    let ch = src.[off]
+                    if not (ch >= 65 && ch <= 90) && not (tokEqLit src tok t "_") then
+                        let existing = dsmLookupScope c sc armBase top t tok src
+                        let ni = if existing >= 0 then existing else dsmAllocName c t DSM_NF_ARMPAT tok
+                        if ni >= 0 then
+                            if chkOk then dsmRecordTy c ni ast.Ty.[chkP].Idx
+                            dsmSetBind c p ni
+                            if existing >= 0 then top else dsmPushScope c sc top ni
+                        else top
+                    else top
+                else top
+            else top
+        elif k = (int NodeKind.PatCtor) then
+            let ps = ast.F2.[p].Idx
+            let pcRaw = ast.F3.[p].Idx
+            let pc = if pcRaw > 0 then pcRaw else 0
+            let cps = if chkOk then ast.F2.[chkP].Idx else -1
+            let mutable cur = top
+            let mutable i = 0
+            while i < pc do
+                invariant (0 <= i && i <= pc)
+                decreases (pc - i)
+                let cp = if cps >= 0 then acExAt ex (cps + i) else -1
+                cur <- dsmCollectPatLex c (acExAt ex (ps + i)) cp sc armBase cur (rem - 1) src tok ast ex
+                i <- i + 1
+            cur
+        elif k = (int NodeKind.PatTup) || k = (int NodeKind.PatArr) then
+            let ps = ast.F1.[p].Idx
+            let pcRaw = ast.F2.[p].Idx
+            let pc = if pcRaw > 0 then pcRaw else 0
+            let cps = if chkOk then ast.F1.[chkP].Idx else -1
+            let mutable cur = top
+            let mutable i = 0
+            while i < pc do
+                invariant (0 <= i && i <= pc)
+                decreases (pc - i)
+                let cp = if cps >= 0 then acExAt ex (cps + i) else -1
+                cur <- dsmCollectPatLex c (acExAt ex (ps + i)) cp sc armBase cur (rem - 1) src tok ast ex
+                i <- i + 1
+            cur
+        elif k = (int NodeKind.PatOr) || k = (int NodeKind.PatAnd) || k = (int NodeKind.PatCons) then
+            let c1 = if chkOk then ast.F1.[chkP].Idx else -1
+            let c2 = if chkOk then ast.F2.[chkP].Idx else -1
+            let t1 = dsmCollectPatLex c ast.F1.[p].Idx c1 sc armBase top (rem - 1) src tok ast ex
+            dsmCollectPatLex c ast.F2.[p].Idx c2 sc armBase t1 (rem - 1) src tok ast ex
+        else top
+
+/// Registers a `LetTup` node's binder tokens `(ex.[F1 + 0 .. F1 + F2 - 1])` into `sc` with `DSM_NF_LETTUP`.
+let dsmRegisterLetTup (c: DsmCtx) (n: int) (chkN: int) (sc: int array) (top: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
+    let bs = ast.F1.[n].Idx
+    let arRaw = ast.F2.[n].Idx
+    let ar = if arRaw > 0 then arRaw else 0
+    let chkRhs = if chkN >= 0 && chkN < ast.Kind.Length && (int ast.Kind.[chkN]) = (int NodeKind.LetTup) then ast.F3.[chkN].Idx else -1
+    let tupTy = if chkRhs >= 0 && chkRhs < ast.Kind.Length then ast.Ty.[chkRhs].Idx else (int PrimType.Unknown)
+    let ti = if tupTy >= (int TypeRange.TupBase) && tupTy < (int TypeRange.OptBase) then tupTy - (int TypeRange.TupBase) else -1
+    let mutable cur = top
+    let mutable j = 0
+    while j < ar do
+        invariant (0 <= j && j <= ar)
+        decreases (ar - j)
+        let bt = acExAt ex (bs + j)
+        if bt >= 0 && not (tokEqLit src tok bt "_") then
+            let ni = dsmAllocName c bt DSM_NF_LETTUP tok
+            if ni >= 0 then
+                if ti >= 0 then dsmRecordTy c ni (phgTupElemTy sym ti j)
+                dsmSetBind c (dsmLetTupKey n j) ni
+                cur <- dsmPushScope c sc cur ni
+        j <- j + 1
+    cur
+
+/// Unified lexical Pass 0 over `(n, chkN)` in lockstep: binds every `Let`, `LetTup`, `For`, `MatchArm` pattern,
+/// `Lambda` parameter, and free outer capture with exact lexical scoping (shadowing never collides, outer reads
+/// before inner shadows capture the outer binding, and nested `DCont.create` bodies are allowed).
+let rec dsmCollectLexical (c: DsmCtx) (n: int) (chkN: int) (sc: int array) (scTop: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0)
     decreases rem
     if n >= 0 && n < ast.Kind.Length then
         if rem = 0 then dsmFail c
         else
             let k = (int ast.Kind.[n])
-            if k = (int NodeKind.Let) then
-                let _ = dsmAddName c ast.F1.[n].Idx DSM_NF_LET tok src
+            let chkOk = chkN >= 0 && chkN < ast.Kind.Length && (int ast.Kind.[chkN]) = k
+            if k = (int NodeKind.Block) then
+                let bs = ast.F1.[n].Idx
+                let bcRaw = ast.F2.[n].Idx
+                let bc = if bcRaw > 0 then bcRaw else 0
+                let cbs = if chkOk && ast.F2.[chkN].Idx = bc then ast.F1.[chkN].Idx else -1
+                let mutable curTop = scTop
+                let mutable i = 0
+                while i < bc do
+                    invariant (0 <= i && i <= bc)
+                    decreases (bc - i)
+                    let s = acExAt ex (bs + i)
+                    let cs = if cbs >= 0 then acExAt ex (cbs + i) else -1
+                    if s >= 0 && s < ast.Kind.Length then
+                        let sk = (int ast.Kind.[s])
+                        let csOk = cs >= 0 && cs < ast.Kind.Length && (int ast.Kind.[cs]) = sk
+                        if sk = (int NodeKind.Let) then
+                            let cRhs = if csOk then ast.F4.[cs].Idx else -1
+                            dsmCollectLexical c ast.F4.[s].Idx cRhs sc curTop (rem - 1) src tok ast ex sym st
+                            let lt = ast.F1.[s].Idx
+                            if lt >= 0 && not (tokEqLit src tok lt "_") then
+                                let ni = dsmAllocName c lt DSM_NF_LET tok
+                                if ni >= 0 then
+                                    if csOk then dsmRecordTy c ni ast.F5.[cs]
+                                    dsmSetBind c s ni
+                                    curTop <- dsmPushScope c sc curTop ni
+                        elif sk = (int NodeKind.LetTup) then
+                            let cRhs = if csOk then ast.F3.[cs].Idx else -1
+                            dsmCollectLexical c ast.F3.[s].Idx cRhs sc curTop (rem - 1) src tok ast ex sym st
+                            curTop <- dsmRegisterLetTup c s (if csOk then cs else -1) sc curTop src tok ast ex sym
+                        else
+                            dsmCollectLexical c s cs sc curTop (rem - 1) src tok ast ex sym st
+                    i <- i + 1
+            elif k = (int NodeKind.Let) then
+                let cRhs = if chkOk then ast.F4.[chkN].Idx else -1
+                dsmCollectLexical c ast.F4.[n].Idx cRhs sc scTop (rem - 1) src tok ast ex sym st
+                let lt = ast.F1.[n].Idx
+                if lt >= 0 && not (tokEqLit src tok lt "_") then
+                    let ni = dsmAllocName c lt DSM_NF_LET tok
+                    if ni >= 0 then
+                        if chkOk then dsmRecordTy c ni ast.F5.[chkN]
+                        dsmSetBind c n ni
+            elif k = (int NodeKind.LetTup) then
+                let cRhs = if chkOk then ast.F3.[chkN].Idx else -1
+                dsmCollectLexical c ast.F3.[n].Idx cRhs sc scTop (rem - 1) src tok ast ex sym st
+                let _ = dsmRegisterLetTup c n (if chkOk then chkN else -1) sc scTop src tok ast ex sym
                 ()
             elif k = (int NodeKind.For) then
+                let cLo = if chkOk then ast.F2.[chkN].Idx else -1
+                let cHi = if chkOk then ast.F3.[chkN].Idx else -1
+                let cBody = if chkOk then ast.F5.[chkN] else -1
+                dsmCollectLexical c ast.F2.[n].Idx cLo sc scTop (rem - 1) src tok ast ex sym st
+                dsmCollectLexical c ast.F3.[n].Idx cHi sc scTop (rem - 1) src tok ast ex sym st
                 let hasCut = dsmHasCut ast.F5.[n] (rem - 1) src tok ast ex sym st
-                let _ = dsmAddName c ast.F1.[n].Idx (if hasCut then DSM_NF_FOR else DSM_NF_PAT) tok src
-                ()
-            elif k = (int NodeKind.LetTup) then
-                dsmCollectPat c ast.F1.[n].Idx DSM_DEPTH src tok ast ex
+                let ft = ast.F1.[n].Idx
+                let mutable innerTop = scTop
+                if ft >= 0 && not (tokEqLit src tok ft "_") then
+                    let ni = dsmAllocName c ft (if hasCut then DSM_NF_FOR else DSM_NF_PAT) tok
+                    if ni >= 0 then
+                        dsmRecordTy c ni (int PrimType.Int)
+                        dsmSetBind c n ni
+                        innerTop <- dsmPushScope c sc scTop ni
+                dsmCollectLexical c ast.F5.[n] cBody sc innerTop (rem - 1) src tok ast ex sym st
             elif k = (int NodeKind.MatchArm) then
-                dsmCollectPat c ast.F1.[n].Idx DSM_DEPTH src tok ast ex
+                let cPat = if chkOk then ast.F1.[chkN].Idx else -1
+                let cGuard = if chkOk then ast.F2.[chkN].Idx else -1
+                let cBody = if chkOk then ast.F3.[chkN].Idx else -1
+                let innerTop = dsmCollectPatLex c ast.F1.[n].Idx cPat sc scTop scTop DSM_DEPTH src tok ast ex
+                dsmCollectLexical c ast.F2.[n].Idx cGuard sc innerTop (rem - 1) src tok ast ex sym st
+                dsmCollectLexical c ast.F3.[n].Idx cBody sc innerTop (rem - 1) src tok ast ex sym st
+            elif k = (int NodeKind.Call) && dsmIsCreate n src tok ast sym st && ast.F3.[n].Idx = 2 then
+                // Nested `DCont.create`: cuts inside belong to the nested frame; still walk for outer captures.
+                let a0 = acExAt ex ast.F2.[n].Idx
+                let a1 = acExAt ex (ast.F2.[n].Idx + 1)
+                let ca0 = if chkOk && ast.F3.[chkN].Idx = 2 then acExAt ex ast.F2.[chkN].Idx else -1
+                let ca1 = if chkOk && ast.F3.[chkN].Idx = 2 then acExAt ex (ast.F2.[chkN].Idx + 1) else -1
+                dsmCollectLexical c a0 ca0 sc scTop (rem - 1) src tok ast ex sym st
+                if a1 >= 0 && a1 < ast.Kind.Length && (int ast.Kind.[a1]) = (int NodeKind.Lambda) then
+                    let ps = ast.F1.[a1].Idx
+                    let pcRaw = ast.F2.[a1].Idx
+                    let pc = if pcRaw > 0 then pcRaw else 0
+                    let mutable innerTop = scTop
+                    let mutable pi = 0
+                    while pi < pc do
+                        invariant (0 <= pi && pi <= pc)
+                        decreases (pc - pi)
+                        let pn = acExAt ex (ps + pi)
+                        if pn >= 0 && pn < ast.Kind.Length && ast.F1.[pn].Idx >= 0 && not (tokEqLit src tok ast.F1.[pn].Idx "_") then
+                            let ni = dsmAllocName c ast.F1.[pn].Idx DSM_NF_PAT tok
+                            innerTop <- dsmPushScope c sc innerTop ni
+                        pi <- pi + 1
+                    let ca1Body = if ca1 >= 0 && ca1 < ast.Kind.Length && (int ast.Kind.[ca1]) = (int NodeKind.Lambda) then ast.F3.[ca1].Idx else -1
+                    dsmCollectLexical c ast.F3.[a1].Idx ca1Body sc innerTop (rem - 1) src tok ast ex sym st
+                else
+                    dsmCollectLexical c a1 ca1 sc scTop (rem - 1) src tok ast ex sym st
             elif k = (int NodeKind.Lambda) then
                 let ps = ast.F1.[n].Idx
                 let pcRaw = ast.F2.[n].Idx
                 let pc = if pcRaw > 0 then pcRaw else 0
-                let mutable i = 0
-                while i < pc do
-                    invariant (0 <= i && i <= pc)
-                    decreases (pc - i)
-                    let pn = acExAt ex (ps + i)
-                    if pn >= 0 && pn < ast.Kind.Length then
-                        let _ = dsmAddName c ast.F1.[pn].Idx DSM_NF_PAT tok src
-                        ()
-                    i <- i + 1
-                if dsmHasCut ast.F3.[n].Idx (rem - 1) src tok ast ex sym st then dsmFail c
+                let mutable innerTop = scTop
+                let mutable pi = 0
+                while pi < pc do
+                    invariant (0 <= pi && pi <= pc)
+                    decreases (pc - pi)
+                    let pn = acExAt ex (ps + pi)
+                    if pn >= 0 && pn < ast.Kind.Length && ast.F1.[pn].Idx >= 0 && not (tokEqLit src tok ast.F1.[pn].Idx "_") then
+                        let ni = dsmAllocName c ast.F1.[pn].Idx DSM_NF_PAT tok
+                        innerTop <- dsmPushScope c sc innerTop ni
+                    pi <- pi + 1
                 // A cut inside a closure belongs to no frame of this extent.
                 if dsmHasCutDeep ast.F3.[n].Idx (rem - 1) src tok ast ex sym st then dsmFail c
-            let cc = acChildCnt n ast
-            let mutable i = 0
-            while i < cc do
-                invariant (0 <= i && i <= cc)
-                decreases (cc - i)
-                dsmCollectBinders c (acChildAt n i ast ex) (rem - 1) src tok ast ex sym st
-                i <- i + 1
+                let cBody = if chkOk then ast.F3.[chkN].Idx else -1
+                dsmCollectLexical c ast.F3.[n].Idx cBody sc innerTop (rem - 1) src tok ast ex sym st
+            elif k = (int NodeKind.Var) || k = (int NodeKind.AssignVar) then
+                let t = ast.F1.[n].Idx
+                if t >= 0 then
+                    let found = dsmLookupScope c sc 0 scTop t tok src
+                    if found >= 0 then
+                        dsmSetBind c n found
+                        if chkOk && k = (int NodeKind.Var) then dsmRecordTy c found ast.Ty.[chkN].Idx
+                        if k = (int NodeKind.AssignVar) && (c.NmFlag.[found] &&& (DSM_NF_CAP ||| DSM_NF_BODY_PARAM)) <> 0 then
+                            c.NmFlag.[found] <- c.NmFlag.[found] ||| DSM_NF_MUTCAP
+                    else
+                        let li = findLocal src sym st (tokStart tok t) (tokLen tok t)
+                        if li >= 0 then
+                            let _sLoc = sym.Core.Loc
+                            let existing = dsmFindCapName c t tok src
+                            let ci = if existing >= 0 then existing else dsmAllocName c t DSM_NF_CAP tok
+                            if ci >= 0 then
+                                dsmRecordTy c ci _sLoc.Ty.[li]
+                                let slotInfo = _sLoc.SlotInfo.[li]
+                                let lk = toLocKind _sLoc.Kind.[li]
+                                if (slotInfo &&& 1) <> 0 || k = (int NodeKind.AssignVar) || lk = LocKind.LocalFn || lk = LocKind.MutLocal || isErasedLocSlot slotInfo then
+                                    c.NmFlag.[ci] <- c.NmFlag.[ci] ||| DSM_NF_MUTCAP
+                                dsmSetBind c n ci
+                if k = (int NodeKind.AssignVar) then
+                    let cRhs = if chkOk then ast.F2.[chkN].Idx else -1
+                    dsmCollectLexical c ast.F2.[n].Idx cRhs sc scTop (rem - 1) src tok ast ex sym st
+            else
+                let cc = acChildCnt n ast
+                let chkCc = if chkOk then acChildCnt chkN ast else -1
+                let mutable i = 0
+                while i < cc do
+                    invariant (0 <= i && i <= cc)
+                    decreases (cc - i)
+                    let ch = acChildAt n i ast ex
+                    let cch = if chkOk && chkCc = cc then acChildAt chkN i ast ex else -1
+                    dsmCollectLexical c ch cch sc scTop (rem - 1) src tok ast ex sym st
+                    i <- i + 1
 
-/// Pass 0b over the unchecked body: every free identifier naming an enclosing local is a capture.
-let rec dsmCollectCaptures (c: DsmCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    require (rem >= 0)
-    decreases rem
-    if n >= 0 && n < ast.Kind.Length && rem > 0 then
-        let k = (int ast.Kind.[n])
-        if k = (int NodeKind.Var) || k = (int NodeKind.AssignVar) then
-            let t = ast.F1.[n].Idx
-            if t >= 0 && dsmNameOf c t tok src < 0 then
-                let li = findLocal src sym st (tokStart tok t) (tokLen tok t)
-                if li >= 0 then
-                    let _sLoc = sym.Core.Loc
-                    let i = dsmAddName c t DSM_NF_CAP tok src
-                    if i >= 0 then
-                        c.NmTy.[i] <- _sLoc.Ty.[li]
-                        let slotInfo = _sLoc.SlotInfo.[li]
-                        let lk = toLocKind _sLoc.Kind.[li]
-                        if (slotInfo &&& 1) <> 0 || k = (int NodeKind.AssignVar) || lk = LocKind.LocalFn || lk = LocKind.MutLocal || isErasedLocSlot slotInfo then
-                            c.NmFlag.[i] <- c.NmFlag.[i] ||| DSM_NF_MUTCAP
-        let cc = acChildCnt n ast
-        let mutable i = 0
-        while i < cc do
-            invariant (0 <= i && i <= cc)
-            decreases (cc - i)
-            dsmCollectCaptures c (acChildAt n i ast ex) (rem - 1) src tok ast ex sym st
-            i <- i + 1
-
-/// Settles binding types from the checked body (`let` result types; `for` variables are `int`).
-let rec dsmCollectTypes (c: DsmCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
-    require (rem >= 0)
-    decreases rem
-    if n >= 0 && n < ast.Kind.Length && rem > 0 then
-        let k = (int ast.Kind.[n])
-        if k = (int NodeKind.Let) || k = (int NodeKind.For) then
-            let i = dsmNameOf c ast.F1.[n].Idx tok src
-            if i >= 0 && (c.NmFlag.[i] &&& DSM_NF_CAP) = 0 then
-                let ty = if k = (int NodeKind.For) then (int PrimType.Int) else ast.F5.[n]
-                if c.NmTy.[i] = (int PrimType.Unknown) then c.NmTy.[i] <- ty
-                elif c.NmTy.[i] <> ty then c.NmFlag.[i] <- c.NmFlag.[i] ||| DSM_NF_CONFLICT
-        let cc = acChildCnt n ast
-        let mutable i = 0
-        while i < cc do
-            invariant (0 <= i && i <= cc)
-            decreases (cc - i)
-            dsmCollectTypes c (acChildAt n i ast ex) (rem - 1) src tok ast ex
-            i <- i + 1
-
-/// Settles the slot set after the liveness pass; `false` when a live-across binding cannot be a flat slot.
-let dsmAssignSlots (c: DsmCtx) : bool =
+/// Settles the slot set after the liveness pass; `false` when a live-across binding cannot be a flat slot range.
+let dsmAssignSlots (c: DsmCtx) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
     let cnt = c.W.[DSM_NAME_CNT]
     let n = if cnt < 0 then 0 elif cnt > DSM_NAME_CAP then DSM_NAME_CAP else cnt
     let mutable ok = true
@@ -727,15 +1323,19 @@ let dsmAssignSlots (c: DsmCtx) : bool =
         let fl = c.NmFlag.[i]
         let m = c.NmMask.[i]
         let multi = m <> 0 && (m &&& (m - 1)) <> 0
-        let live = (fl &&& DSM_NF_CAP) <> 0 || (fl &&& DSM_NF_FOR) <> 0 || ((fl &&& DSM_NF_PAT) = 0 && multi)
-        if live then
-            let ty = c.NmTy.[i]
-            if (fl &&& (DSM_NF_PAT ||| DSM_NF_CONFLICT ||| DSM_NF_MUTCAP)) <> 0 then ok <- false
-            elif ty <> (int PrimType.Int) && ty <> (int PrimType.Bool) then ok <- false
-            elif slots >= DSM_SLOT_CAP then ok <- false
-            else
-                c.NmSlot.[i] <- slots
-                slots <- slots + 1
+        if (fl &&& DSM_NF_MUTCAP) <> 0 then ok <- false
+        elif (fl &&& DSM_NF_BODY_PARAM) <> 0 then ()
+        else
+            let live = (fl &&& DSM_NF_CAP) <> 0 || (fl &&& DSM_NF_FOR) <> 0 || multi
+            if live then
+                let ty = c.NmTy.[i]
+                let w = dsmTypeWords ty DSM_TY_DEPTH src tok sym st
+                if (fl &&& (DSM_NF_PAT ||| DSM_NF_CONFLICT)) <> 0 then ok <- false
+                elif w <= 0 || slots + w > DSM_SLOT_CAP then ok <- false
+                else
+                    c.NmSlot.[i] <- slots
+                    c.NmWords.[i] <- w
+                    slots <- slots + w
         i <- i + 1
     c.W.[DSM_SLOT_CNT] <- slots
     ok
@@ -752,20 +1352,127 @@ let dsmHiddenSlot (c: DsmCtx) : int =
 
 // ---- Cut-free segments ------------------------------------------------------------
 
-/// Liveness pass over a cut-free subtree: every identifier use, `let` and assignment touches the current state.
-let rec dsmTouchTree (c: DsmCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : unit =
+/// Touches every pattern-bound variable under pattern `p` in the current state (liveness pass).
+let rec dsmTouchPat (c: DsmCtx) (p: int) (rem: int) (ast: AstSoA) (ex: int array) : unit =
+    require (rem >= 0)
+    decreases rem
+    if p >= 0 && p < ast.Kind.Length && rem > 0 then
+        let k = (int ast.Kind.[p])
+        if k = (int NodeKind.PatVar) then
+            dsmTouchIdx c (dsmGetBind c p)
+        elif k = (int NodeKind.PatCtor) then
+            let ps = ast.F2.[p].Idx
+            let pcRaw = ast.F3.[p].Idx
+            let pc = if pcRaw > 0 then pcRaw else 0
+            let mutable i = 0
+            while i < pc do
+                invariant (0 <= i && i <= pc)
+                decreases (pc - i)
+                dsmTouchPat c (acExAt ex (ps + i)) (rem - 1) ast ex
+                i <- i + 1
+        elif k = (int NodeKind.PatTup) || k = (int NodeKind.PatArr) then
+            let ps = ast.F1.[p].Idx
+            let pcRaw = ast.F2.[p].Idx
+            let pc = if pcRaw > 0 then pcRaw else 0
+            let mutable i = 0
+            while i < pc do
+                invariant (0 <= i && i <= pc)
+                decreases (pc - i)
+                dsmTouchPat c (acExAt ex (ps + i)) (rem - 1) ast ex
+                i <- i + 1
+        elif k = (int NodeKind.PatOr) || k = (int NodeKind.PatAnd) || k = (int NodeKind.PatCons) then
+            dsmTouchPat c ast.F1.[p].Idx (rem - 1) ast ex
+            dsmTouchPat c ast.F2.[p].Idx (rem - 1) ast ex
+
+/// Collects distinct slotted binding indices under pattern `p` into `out.[0 .. cnt.[0] - 1]` for arm-entry spilling.
+let rec dsmCollectSlottedPat (c: DsmCtx) (p: int) (rem: int) (out: int array) (cnt: int array) (ast: AstSoA) (ex: int array) : unit =
+    require (rem >= 0 && cnt.Length >= 1)
+    decreases rem
+    if p >= 0 && p < ast.Kind.Length && rem > 0 then
+        let k = (int ast.Kind.[p])
+        if k = (int NodeKind.PatVar) then
+            let ni = dsmGetBind c p
+            if ni >= 0 && ni < DSM_NAME_CAP && c.NmSlot.[ni] >= 0 then
+                let cur = cnt.[0]
+                let n = if cur < 0 then 0 elif cur > out.Length then out.Length else cur
+                let mutable dup = false
+                let mutable j = 0
+                while j < n && not dup do
+                    invariant (0 <= j && j <= n)
+                    decreases (n - j)
+                    if out.[j] = ni then dup <- true
+                    j <- j + 1
+                if not dup then
+                    if n < out.Length then
+                        out.[n] <- ni
+                        cnt.[0] <- n + 1
+                    else dsmFail c
+        elif k = (int NodeKind.PatCtor) then
+            let ps = ast.F2.[p].Idx
+            let pcRaw = ast.F3.[p].Idx
+            let pc = if pcRaw > 0 then pcRaw else 0
+            let mutable i = 0
+            while i < pc do
+                invariant (0 <= i && i <= pc)
+                decreases (pc - i)
+                dsmCollectSlottedPat c (acExAt ex (ps + i)) (rem - 1) out cnt ast ex
+                i <- i + 1
+        elif k = (int NodeKind.PatTup) || k = (int NodeKind.PatArr) then
+            let ps = ast.F1.[p].Idx
+            let pcRaw = ast.F2.[p].Idx
+            let pc = if pcRaw > 0 then pcRaw else 0
+            let mutable i = 0
+            while i < pc do
+                invariant (0 <= i && i <= pc)
+                decreases (pc - i)
+                dsmCollectSlottedPat c (acExAt ex (ps + i)) (rem - 1) out cnt ast ex
+                i <- i + 1
+        elif k = (int NodeKind.PatOr) || k = (int NodeKind.PatAnd) || k = (int NodeKind.PatCons) then
+            dsmCollectSlottedPat c ast.F1.[p].Idx (rem - 1) out cnt ast ex
+            dsmCollectSlottedPat c ast.F2.[p].Idx (rem - 1) out cnt ast ex
+
+/// Emits frame-slot spills at match-arm entry for every pattern variable of `pat` that is live across a cut.
+let dsmEmitPatSpills (c: DsmCtx) (pat: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if dsmEmitting c && pat >= 0 then
+        let out : int array = Array.create 32 (-1)
+        let cnt : int array = Array.zeroCreate 1
+        dsmCollectSlottedPat c pat DSM_DEPTH out cnt ast ex
+        let n = if cnt.[0] < 0 then 0 elif cnt.[0] > out.Length then out.Length else cnt.[0]
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let ni = out.[i]
+            if ni >= 0 && ni < DSM_NAME_CAP && c.NmSlot.[ni] >= 0 then
+                let v = dsmVar c.NmTok.[ni] ast st
+                dsmPush c (dsmStoreVal c c.NmSlot.[ni] c.NmTy.[ni] v src tok ast ex sym st)
+            i <- i + 1
+
+/// Liveness pass over a cut-free subtree: every lexical binding definition/use touches the current state.
+let rec dsmTouchTree (c: DsmCtx) (n: int) (rem: int) (ast: AstSoA) (ex: int array) : unit =
     require (rem >= 0)
     decreases rem
     if n >= 0 && n < ast.Kind.Length && rem > 0 then
         let k = (int ast.Kind.[n])
         if k = (int NodeKind.Var) || k = (int NodeKind.AssignVar) || k = (int NodeKind.Let) || k = (int NodeKind.For) then
-            dsmTouch c ast.F1.[n].Idx tok src
+            dsmTouchIdx c (dsmGetBind c n)
+        elif k = (int NodeKind.LetTup) then
+            let arRaw = ast.F2.[n].Idx
+            let ar = if arRaw > 0 then arRaw else 0
+            let mutable j = 0
+            while j < ar do
+                invariant (0 <= j && j <= ar)
+                decreases (ar - j)
+                dsmTouchIdx c (dsmGetBind c (dsmLetTupKey n j))
+                j <- j + 1
+        elif k = (int NodeKind.MatchArm) then
+            dsmTouchPat c ast.F1.[n].Idx DSM_DEPTH ast ex
         let cc = acChildCnt n ast
         let mutable i = 0
         while i < cc do
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
-            dsmTouchTree c (acChildAt n i ast ex) (rem - 1) src tok ast ex
+            dsmTouchTree c (acChildAt n i ast ex) (rem - 1) ast ex
             i <- i + 1
 
 /// Overwrites node `n` in place with the fields of node `m`.
@@ -780,44 +1487,110 @@ let dsmBecome (n: int) (m: int) (ast: AstSoA) : unit =
         ast.Ty.[n] <- ast.Ty.[m]
         ast.Aux.[n] <- ast.Aux.[m]
 
-/// Emission pass over a cloned cut-free subtree: references to slotted bindings become reloads, and `let` /
-/// assignments of slotted bindings become spills, rewritten in place.
-let rec dsmRewriteTree (c: DsmCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) : unit =
+/// Emission pass over a cloned cut-free subtree walking `(origN, cloneN)` in lockstep: references to slotted
+/// lexical bindings become reloads, `let` / assignments of slotted bindings become spills, `DCont.create` body
+/// unit-parameter uses become `()`, and slotted `LetTup` binders in a block get sibling spills right after `LetTup`.
+let rec dsmRewriteTree (c: DsmCtx) (origN: int) (cloneN: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0)
     decreases rem
-    if n >= 0 && n < ast.Kind.Length then
+    if origN >= 0 && origN < ast.Kind.Length && cloneN >= 0 && cloneN < ast.Kind.Length then
         if rem = 0 then dsmFail c
         else
-            let cc = acChildCnt n ast
-            let mutable i = 0
-            while i < cc do
-                invariant (0 <= i && i <= cc)
-                decreases (cc - i)
-                dsmRewriteTree c (acChildAt n i ast ex) (rem - 1) src tok ast ex st
-                i <- i + 1
-            let k = (int ast.Kind.[n])
-            if k = (int NodeKind.Var) || k = (int NodeKind.Let) || k = (int NodeKind.AssignVar) then
-                let t = ast.F1.[n].Idx
-                let slot = dsmSlotOfTok c t tok src
-                if slot >= 0 then
-                    let ty = dsmTyOfTok c t tok src
-                    if k = (int NodeKind.Var) then dsmBecome n (dsmLoad c slot ty ast ex st) ast
-                    elif k = (int NodeKind.Let) then dsmBecome n (dsmStore c slot ty ast.F4.[n].Idx ast ex st) ast
-                    else dsmBecome n (dsmStore c slot ty ast.F2.[n].Idx ast ex st) ast
+            let k = (int ast.Kind.[origN])
+            if k = (int NodeKind.Block) then
+                let bs = ast.F1.[origN].Idx
+                let cbs = ast.F1.[cloneN].Idx
+                let bcRaw = ast.F2.[origN].Idx
+                let bc = if bcRaw > 0 then bcRaw else 0
+                let mutable needExpand = 0
+                let mutable i = 0
+                while i < bc do
+                    invariant (0 <= i && i <= bc)
+                    decreases (bc - i)
+                    let os = acExAt ex (bs + i)
+                    let cs = acExAt ex (cbs + i)
+                    dsmRewriteTree c os cs (rem - 1) src tok ast ex sym st
+                    if os >= 0 && os < ast.Kind.Length && (int ast.Kind.[os]) = (int NodeKind.LetTup) then
+                        let arRaw = ast.F2.[os].Idx
+                        let ar = if arRaw > 0 then arRaw else 0
+                        let mutable j = 0
+                        while j < ar do
+                            invariant (0 <= j && j <= ar)
+                            decreases (ar - j)
+                            let ni = dsmGetBind c (dsmLetTupKey os j)
+                            if ni >= 0 && ni < DSM_NAME_CAP && c.NmSlot.[ni] >= 0 then needExpand <- needExpand + 1
+                            j <- j + 1
+                    i <- i + 1
+                if needExpand > 0 then
+                    let tot = bc + needExpand
+                    let items : int array = Array.create tot (-1)
+                    let mutable outI = 0
+                    let mutable si = 0
+                    while si < bc do
+                        invariant (0 <= si && si <= bc)
+                        decreases (bc - si)
+                        let os = acExAt ex (bs + si)
+                        let cs = acExAt ex (cbs + si)
+                        if outI < tot then
+                            items.[outI] <- cs
+                            outI <- outI + 1
+                        if os >= 0 && os < ast.Kind.Length && (int ast.Kind.[os]) = (int NodeKind.LetTup) then
+                            let arRaw = ast.F2.[os].Idx
+                            let ar = if arRaw > 0 then arRaw else 0
+                            let mutable j = 0
+                            while j < ar do
+                                invariant (0 <= j && j <= ar)
+                                decreases (ar - j)
+                                let ni = dsmGetBind c (dsmLetTupKey os j)
+                                if ni >= 0 && ni < DSM_NAME_CAP && c.NmSlot.[ni] >= 0 && outI < tot then
+                                    let v = dsmVar c.NmTok.[ni] ast st
+                                    let sp = dsmStoreVal c c.NmSlot.[ni] c.NmTy.[ni] v src tok ast ex sym st
+                                    if sp < 0 then dsmFail c
+                                    items.[outI] <- sp
+                                    outI <- outI + 1
+                                j <- j + 1
+                        si <- si + 1
+                    let at = dsmExList items outI ex st
+                    if at < 0 then dsmFail c
+                    else
+                        ast.F1.[cloneN] <- nodeIndex (at)
+                        ast.F2.[cloneN] <- nodeIndex (outI)
+            else
+                let cc = acChildCnt origN ast
+                let mutable i = 0
+                while i < cc do
+                    invariant (0 <= i && i <= cc)
+                    decreases (cc - i)
+                    dsmRewriteTree c (acChildAt origN i ast ex) (acChildAt cloneN i ast ex) (rem - 1) src tok ast ex sym st
+                    i <- i + 1
+                if k = (int NodeKind.Var) || k = (int NodeKind.Let) || k = (int NodeKind.AssignVar) then
+                    let ni = dsmGetBind c origN
+                    if ni >= 0 && ni < DSM_NAME_CAP then
+                        if k = (int NodeKind.Var) && (c.NmFlag.[ni] &&& DSM_NF_BODY_PARAM) <> 0 then
+                            let u = dsmUnit ast st
+                            if u < 0 then dsmFail c else dsmBecome cloneN u ast
+                        elif c.NmSlot.[ni] >= 0 then
+                            let slot = c.NmSlot.[ni]
+                            let ty = c.NmTy.[ni]
+                            let repl =
+                                if k = (int NodeKind.Var) then dsmLoadVal c slot ty src tok ast ex sym st
+                                elif k = (int NodeKind.Let) then dsmStoreVal c slot ty ast.F4.[cloneN].Idx src tok ast ex sym st
+                                else dsmStoreVal c slot ty ast.F2.[cloneN].Idx src tok ast ex sym st
+                            if repl < 0 then dsmFail c else dsmBecome cloneN repl ast
 
 /// The lowered form of cut-free subtree `n` (`-1` in the liveness pass).
-let dsmCutFree (c: DsmCtx) (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) : int =
+let dsmCutFree (c: DsmCtx) (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     if n < 0 then -1
     elif dsmEmitting c then
         let cl = tcCloneAstSubtree n ast ex st 0
-        if cl = n then
+        if cl < 0 || cl = n then
             dsmFail c
             -1
         else
-            dsmRewriteTree c cl DSM_DEPTH src tok ast ex st
+            dsmRewriteTree c n cl DSM_DEPTH src tok ast ex sym st
             cl
     else
-        dsmTouchTree c n DSM_DEPTH src tok ast ex
+        dsmTouchTree c n DSM_DEPTH ast ex
         -1
 
 // ---- Destinations -----------------------------------------------------------------
@@ -826,20 +1599,23 @@ let dsmCutFree (c: DsmCtx) (n: int) (src: int array) (tok: TokenSoA) (ast: AstSo
 let dsmEmitFinish (c: DsmCtx) (v: int) (ast: AstSoA) (ex: int array) (st: int array) : unit =
     if dsmEmitting c then
         let vv = if v >= 0 then v else dsmUnit ast st
-        dsmPush c (dsmRtCall1 c DSM_FN_FINISH (dsmFid c ast st) ast ex st)
-        dsmPush c (dsmAssign c.Tk.[DSM_TK_OUT] (dsmCtor c.Tk.[DSM_TK_DONE] vv ast ex st) ast st)
-        dsmPush c (dsmAssign c.Tk.[DSM_TK_RUN] (dsmBool false ast st) ast st)
+        if vv < 0 then dsmFail c
+        else
+            dsmPush c (dsmRtCall1 c DSM_FN_FINISH (dsmFid c ast st) ast ex st)
+            dsmPush c (dsmAssign c.Tk.[DSM_TK_OUT] (dsmCtor c.Tk.[DSM_TK_DONE] vv ast ex st) ast st)
+            dsmPush c (dsmAssign c.Tk.[DSM_TK_RUN] (dsmBool false ast st) ast st)
 
-/// Delivers value `v` to destination `(dk, dTok, dMut, dTy)`.
-let dsmEmitDest (c: DsmCtx) (v: int) (dk: int) (dTok: int) (dMut: int) (dTyNode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) : unit =
+/// Delivers value `v` to destination `(dk, dBindIdx, dTok, dMut, dTyNode)`.
+let dsmEmitDest (c: DsmCtx) (v: int) (dk: int) (dBindIdx: int) (dTok: int) (dMut: int) (dTyNode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if dk = DSM_D_RET then dsmEmitFinish c v ast ex st
     elif dk = DSM_D_BIND || dk = DSM_D_ASSIGN then
         if dTok >= 0 then
-            dsmTouch c dTok tok src
+            dsmTouchIdx c dBindIdx
             if dsmEmitting c then
-                let slot = dsmSlotOfTok c dTok tok src
+                let slot = if dBindIdx >= 0 && dBindIdx < DSM_NAME_CAP then c.NmSlot.[dBindIdx] else -1
                 let vv = if v >= 0 then v else dsmUnit ast st
-                if slot >= 0 then dsmPush c (dsmStore c slot (dsmTyOfTok c dTok tok src) vv ast ex st)
+                if vv < 0 then dsmFail c
+                elif slot >= 0 then dsmPush c (dsmStoreVal c slot c.NmTy.[dBindIdx] vv src tok ast ex sym st)
                 elif dk = DSM_D_BIND then dsmPush c (allocAst ast st (int NodeKind.Let) dTok dMut dTyNode vv 0)
                 else dsmPush c (dsmAssign dTok vv ast st)
         elif dsmEmitting c && v >= 0 then
@@ -847,13 +1623,42 @@ let dsmEmitDest (c: DsmCtx) (v: int) (dk: int) (dTok: int) (dMut: int) (dTyNode:
             dsmPush c (allocAst ast st (int NodeKind.Let) (-1) 0 (-1) v 0)
     elif dsmEmitting c && v >= 0 then dsmPush c v
 
+/// Lowers `arm`'s `when` guard during emission: keeps `arm`'s own pattern variables as local references (since
+/// arm-entry slot spills run only after the guard succeeds) while still reloading outer slotted variables.
+let dsmEmitArmGuard (c: DsmCtx) (pat: int) (guardN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if guardN < 0 then -1
+    else
+        let out : int array = Array.create 32 (-1)
+        let saved : int array = Array.create 32 (-1)
+        let cnt : int array = Array.zeroCreate 1
+        dsmCollectSlottedPat c pat DSM_DEPTH out cnt ast ex
+        let n = if cnt.[0] < 0 then 0 elif cnt.[0] > out.Length then out.Length else cnt.[0]
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let ni = out.[i]
+            if ni >= 0 && ni < DSM_NAME_CAP then
+                saved.[i] <- c.NmSlot.[ni]
+                c.NmSlot.[ni] <- -1
+            i <- i + 1
+        let g = dsmCutFree c guardN src tok ast ex sym st
+        i <- 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let ni = out.[i]
+            if ni >= 0 && ni < DSM_NAME_CAP then c.NmSlot.[ni] <- saved.[i]
+            i <- i + 1
+        g
+
 // ---- Structural lowering ---------------------------------------------------------
 
 /// Lowers body node `n` of the unchecked body into the state machine (`op`: an expression delivering its value to
 /// the destination, a non-final block statement, an `If` / `Match` with a cut in a branch — each branch flows to the
 /// destination, then to a join state, none when the destination is the frame's completion — or a `while` / `for`
 /// containing a cut, lowered through a header state whose exit continues in the header).
-let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dTok: int) (dMut: int) (dTy: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dBindIdx: int) (dTok: int) (dMut: int) (dTy: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0)
     decreases rem
     if op = DSM_OP_STMT then
@@ -861,14 +1666,29 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dTok: int) (dMut: int
         if s < 0 || s >= ast.Kind.Length || rem = 0 then dsmFail c
         elif (int ast.Kind.[s]) = (int NodeKind.Let) && dsmCut s src tok ast ex sym st then
             // `let [mutable] x = <expression containing a cut>`.
-            dsmTxAny DSM_OP_EXPR c ast.F4.[s].Idx DSM_D_BIND ast.F1.[s].Idx ast.F2.[s].Idx ast.F3.[s].Idx (rem - 1) src tok ast ex sym st
-        else dsmTxAny DSM_OP_EXPR c s DSM_D_DISC (-1) 0 (-1) (rem - 1) src tok ast ex sym st
+            dsmTxAny DSM_OP_EXPR c ast.F4.[s].Idx DSM_D_BIND (dsmGetBind c s) ast.F1.[s].Idx ast.F2.[s].Idx ast.F3.[s].Idx (rem - 1) src tok ast ex sym st
+        elif (int ast.Kind.[s]) = (int NodeKind.LetTup) && not (dsmCut s src tok ast ex sym st) then
+            let lt = dsmCutFree c s src tok ast ex sym st
+            if dsmEmitting c then
+                dsmPush c lt
+                let arRaw = ast.F2.[s].Idx
+                let ar = if arRaw > 0 then arRaw else 0
+                let mutable j = 0
+                while j < ar && not (dsmFailed c) do
+                    invariant (0 <= j && j <= ar)
+                    decreases (ar - j)
+                    let ni = dsmGetBind c (dsmLetTupKey s j)
+                    if ni >= 0 && ni < DSM_NAME_CAP && c.NmSlot.[ni] >= 0 then
+                        let v = dsmVar c.NmTok.[ni] ast st
+                        dsmPush c (dsmStoreVal c c.NmSlot.[ni] c.NmTy.[ni] v src tok ast ex sym st)
+                    j <- j + 1
+        else dsmTxAny DSM_OP_EXPR c s DSM_D_DISC (-1) (-1) 0 (-1) (rem - 1) src tok ast ex sym st
     elif op = DSM_OP_BRANCH then
         let isIf = (int ast.Kind.[n]) = (int NodeKind.If)
         let scrut = ast.F1.[n].Idx
         if rem = 0 || dsmCut scrut src tok ast ex sym st then dsmFail c
         else
-            let sv = dsmCutFree c scrut src tok ast ex st
+            let sv = dsmCutFree c scrut src tok ast ex sym st
             let join = if dk = DSM_D_RET then -1 else dsmNewState c
             let homeList = c.W.[DSM_CUR_LIST]
             let homeState = c.W.[DSM_CUR_STATE]
@@ -889,14 +1709,17 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dTok: int) (dMut: int
                         if arm >= 0 && arm < ast.Kind.Length then
                             if dsmCut ast.F2.[arm].Idx src tok ast ex sym st then dsmFail c
                             else
-                                let _ = dsmCutFree c ast.F2.[arm].Idx src tok ast ex st
-                                ()
+                                dsmTouchPat c ast.F1.[arm].Idx DSM_DEPTH ast ex
+                                if not (dsmEmitting c) then
+                                    let _ = dsmCutFree c ast.F2.[arm].Idx src tok ast ex sym st
+                                    ()
+                                dsmEmitPatSpills c ast.F1.[arm].Idx src tok ast ex sym st
                             ast.F3.[arm].Idx
                         else -1
-                if body >= 0 then dsmTxAny DSM_OP_EXPR c body dk dTok dMut dTy (rem - 1) src tok ast ex sym st
+                if body >= 0 then dsmTxAny DSM_OP_EXPR c body dk dBindIdx dTok dMut dTy (rem - 1) src tok ast ex sym st
                 elif dk <> DSM_D_DISC then
                     // `if c then e` without `else`: the missing branch is unit.
-                    dsmEmitDest c (if dsmEmitting c then dsmUnit ast st else -1) dk dTok dMut dTy src tok ast ex st
+                    dsmEmitDest c (if dsmEmitting c then dsmUnit ast st else -1) dk dBindIdx dTok dMut dTy src tok ast ex sym st
                 if join >= 0 then dsmGoto c join ast st
                 bi <- bi + 1
             c.W.[DSM_CUR_LIST] <- homeList
@@ -905,36 +1728,42 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dTok: int) (dMut: int
                 if isIf then
                     let t = dsmListBlock c brList.[0] ast ex st
                     let e = dsmListBlock c brList.[1] ast ex st
-                    dsmPush c (allocAst ast st (int NodeKind.If) sv t e 0 0)
+                    if t < 0 || e < 0 then dsmFail c
+                    else dsmPush c (allocAst ast st (int NodeKind.If) sv t e 0 0)
                 else
-                    let arms : int array = Array.zeroCreate brCnt
+                    let arms : int array = Array.create (if brCnt > 0 then brCnt else 1) (-1)
                     let mutable ai = 0
-                    while ai < brCnt do
+                    while ai < brCnt && not (dsmFailed c) do
                         invariant (0 <= ai && ai <= brCnt)
                         decreases (brCnt - ai)
                         let arm = acExAt ex (ast.F2.[n].Idx + ai)
-                        let pat = if arm >= 0 then tcCloneAstSubtree ast.F1.[arm].Idx ast ex st 0 else -1
-                        let guard = if arm >= 0 && ast.F2.[arm].Idx >= 0 then dsmCutFree c ast.F2.[arm].Idx src tok ast ex st else -1
-                        arms.[ai] <- allocAst ast st (int NodeKind.MatchArm) pat guard (dsmListBlock c brList.[ai] ast ex st) 0 0
+                        let pat = if arm >= 0 && ast.F1.[arm].Idx >= 0 then tcCloneAstSubtree ast.F1.[arm].Idx ast ex st 0 else -1
+                        if arm >= 0 && ast.F1.[arm].Idx >= 0 && pat < 0 then dsmFail c
+                        let guard = if arm >= 0 && ast.F2.[arm].Idx >= 0 then dsmEmitArmGuard c ast.F1.[arm].Idx ast.F2.[arm].Idx src tok ast ex sym st else -1
+                        let blk = dsmListBlock c brList.[ai] ast ex st
+                        let an = if blk < 0 then -1 else allocAst ast st (int NodeKind.MatchArm) pat guard blk 0 0
+                        if an < 0 then dsmFail c else arms.[ai] <- an
                         ai <- ai + 1
-                    let at = dsmExList arms brCnt ex st
-                    dsmPush c (allocAst ast st (int NodeKind.Match) sv at brCnt c.W.[DSM_ANCHOR] 0)
+                    if not (dsmFailed c) then
+                        let at = dsmExList arms brCnt ex st
+                        if at < 0 then dsmFail c
+                        else dsmPush c (allocAst ast st (int NodeKind.Match) sv at brCnt c.W.[DSM_ANCHOR] 0)
             if join >= 0 then dsmEnterState c join
     elif op = DSM_OP_LOOP then
         let isFor = (int ast.Kind.[n]) = (int NodeKind.For)
-        let varTok = if isFor then ast.F1.[n].Idx else -1
+        let varBind = if isFor then dsmGetBind c n else -1
         let mode = if isFor then ast.F4.[n].Idx else 0
         if rem = 0 || (isFor && (mode <> (int ForLoopMode.RangeUp) && mode <> (int ForLoopMode.RangeDown))) then dsmFail c
         elif (isFor && (dsmCut ast.F2.[n].Idx src tok ast ex sym st || dsmCut ast.F3.[n].Idx src tok ast ex sym st))
             || ((not isFor) && dsmCut ast.F1.[n].Idx src tok ast ex sym st) then dsmFail c
         else
-            let varSlot = if isFor then dsmSlotOfTok c varTok tok src else -1
+            let varSlot = if isFor && varBind >= 0 && varBind < DSM_NAME_CAP then c.NmSlot.[varBind] else -1
             let hiSlot = if isFor && dsmEmitting c then dsmHiddenSlot c else -1
             if isFor then
                 // Induction variable and bound are spilled once at loop entry.
-                dsmTouch c varTok tok src
-                let lo = dsmCutFree c ast.F2.[n].Idx src tok ast ex st
-                let hi = dsmCutFree c ast.F3.[n].Idx src tok ast ex st
+                dsmTouchIdx c varBind
+                let lo = dsmCutFree c ast.F2.[n].Idx src tok ast ex sym st
+                let hi = dsmCutFree c ast.F3.[n].Idx src tok ast ex sym st
                 if dsmEmitting c then
                     if varSlot < 0 || hiSlot < 0 then dsmFail c
                     else
@@ -946,52 +1775,54 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dTok: int) (dMut: int
             let headerList = c.W.[DSM_CUR_LIST]
             let cond =
                 if isFor then
-                    dsmTouch c varTok tok src
+                    dsmTouchIdx c varBind
                     if dsmEmitting c && varSlot >= 0 && hiSlot >= 0 then
-                        let op = if mode = (int ForLoopMode.RangeDown) then (int TokenKind.Ge) else (int TokenKind.Le)
-                        dsmBinop op (dsmLoad c varSlot (int PrimType.Int) ast ex st) (dsmLoad c hiSlot (int PrimType.Int) ast ex st) ast st
+                        let opK = if mode = (int ForLoopMode.RangeDown) then (int TokenKind.Ge) else (int TokenKind.Le)
+                        dsmBinop opK (dsmLoad c varSlot (int PrimType.Int) ast ex st) (dsmLoad c hiSlot (int PrimType.Int) ast ex st) ast st
                     else -1
-                else dsmCutFree c ast.F1.[n].Idx src tok ast ex st
+                else dsmCutFree c ast.F1.[n].Idx src tok ast ex sym st
             let bodyList = dsmNewList c
             let exitList = dsmNewList c
             c.W.[DSM_CUR_LIST] <- bodyList
             let body = if isFor then ast.F5.[n] else ast.F2.[n].Idx
-            dsmTxAny DSM_OP_EXPR c body DSM_D_DISC (-1) 0 (-1) (rem - 1) src tok ast ex sym st
+            dsmTxAny DSM_OP_EXPR c body DSM_D_DISC (-1) (-1) 0 (-1) (rem - 1) src tok ast ex sym st
             if isFor then
-                dsmTouch c varTok tok src
+                dsmTouchIdx c varBind
                 if dsmEmitting c && varSlot >= 0 then
-                    let op = if mode = (int ForLoopMode.RangeDown) then (int TokenKind.Minus) else (int TokenKind.Plus)
-                    let next = dsmBinop op (dsmLoad c varSlot (int PrimType.Int) ast ex st) (dsmInt c 1 ast st) ast st
+                    let opK = if mode = (int ForLoopMode.RangeDown) then (int TokenKind.Minus) else (int TokenKind.Plus)
+                    let next = dsmBinop opK (dsmLoad c varSlot (int PrimType.Int) ast ex st) (dsmInt c 1 ast st) ast st
                     dsmPush c (dsmStore c varSlot (int PrimType.Int) next ast ex st)
             dsmGoto c header ast st
             c.W.[DSM_CUR_LIST] <- headerList
             c.W.[DSM_CUR_STATE] <- header
             if dsmEmitting c && not (dsmFailed c) then
                 // The exit block receives the loop's continuation, so it is materialized once emission completes.
-            let hIf = allocAst ast st (int NodeKind.If) cond (dsmListBlock c bodyList ast ex st) (-1) 0 0
-            let d = c.W.[DSM_DEFER_CNT]
-            if d < 0 || d >= DSM_DEFER_CAP then dsmFail c
-            else
-                c.DefIf.[d] <- hIf
-                c.DefList.[d] <- exitList
-                c.W.[DSM_DEFER_CNT] <- d + 1
-            dsmPush c hIf
+                let bodyBlk = dsmListBlock c bodyList ast ex st
+                let hIf = if cond < 0 || bodyBlk < 0 then -1 else allocAst ast st (int NodeKind.If) cond bodyBlk (-1) 0 0
+                let d = c.W.[DSM_DEFER_CNT]
+                if hIf < 0 || d < 0 || d >= DSM_DEFER_CAP then dsmFail c
+                else
+                    c.DefIf.[d] <- hIf
+                    c.DefList.[d] <- exitList
+                    c.W.[DSM_DEFER_CNT] <- d + 1
+                    dsmPush c hIf
             c.W.[DSM_CUR_LIST] <- exitList
             c.W.[DSM_CUR_STATE] <- header
     else
         if n < 0 || n >= ast.Kind.Length || rem = 0 || dsmFailed c then dsmFail c
         elif not (dsmCut n src tok ast ex sym st) then
-            dsmEmitDest c (dsmCutFree c n src tok ast ex st) dk dTok dMut dTy src tok ast ex st
+            dsmEmitDest c (dsmCutFree c n src tok ast ex sym st) dk dBindIdx dTok dMut dTy src tok ast ex sym st
         elif dsmIsCut n src tok ast sym st then
-            let a0 = acExAt ex ast.F2.[n].Idx
-            let a1 = acExAt ex (ast.F2.[n].Idx + 1)
-            let k =
-                if a0 >= 0 && (int ast.Kind.[a0]) = (int NodeKind.Int) && ast.F1.[a0].Idx >= 0 then parseIntVal src tok ast.F1.[a0].Idx else -1
+            let cn = acPeel n ast
+            let a0 = acExAt ex ast.F2.[cn].Idx
+            let a1 = acExAt ex (ast.F2.[cn].Idx + 1)
+            let kOk : int array = Array.create 1 1
+            let k = acConst a0 kOk src tok ast ex sym st
             let cuts = c.W.[DSM_CUTS]
-            if ast.F3.[n].Idx <> 2 || k < 1 || k > cuts || dsmCut a1 src tok ast ex sym st || ((c.W.[DSM_CUT_SEEN] >>> k) &&& 1) <> 0 then dsmFail c
+            if ast.F3.[cn].Idx <> 2 || kOk.[0] = 0 || k < 1 || k > cuts || dsmCut a1 src tok ast ex sym st || ((c.W.[DSM_CUT_SEEN] >>> k) &&& 1) <> 0 then dsmFail c
             else
                 c.W.[DSM_CUT_SEEN] <- c.W.[DSM_CUT_SEEN] ||| (1 <<< k)
-                let v = dsmCutFree c a1 src tok ast ex st
+                let v = dsmCutFree c a1 src tok ast ex sym st
                 if dsmEmitting c then
                     dsmPush c (dsmRtCall2 c DSM_FN_SUSPEND (dsmFid c ast st) (dsmInt c k ast st) ast ex st)
                     dsmPush c (dsmAssign c.Tk.[DSM_TK_OUT] (dsmCtor c.Tk.[DSM_TK_SUSP] v ast ex st) ast st)
@@ -999,10 +1830,12 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dTok: int) (dMut: int
                 // Resumption at cut `k`: the delivered value flows to the destination.
                 dsmEnterState c k
                 let inp = if dsmEmitting c then dsmVar c.Tk.[DSM_TK_INPUT] ast st else -1
-                if dk <> DSM_D_DISC then dsmEmitDest c inp dk dTok dMut dTy src tok ast ex st
+                if dk <> DSM_D_DISC then dsmEmitDest c inp dk dBindIdx dTok dMut dTy src tok ast ex sym st
         else
             let k = (int ast.Kind.[n])
-            if k = (int NodeKind.Block) then
+            if k = (int NodeKind.TyAnnot) then
+                dsmTxAny DSM_OP_EXPR c ast.F1.[n].Idx dk dBindIdx dTok dMut dTy (rem - 1) src tok ast ex sym st
+            elif k = (int NodeKind.Block) then
                 let bs = ast.F1.[n].Idx
                 let bcRaw = ast.F2.[n].Idx
                 let bc = if bcRaw > 0 then bcRaw else 0
@@ -1011,26 +1844,26 @@ let rec dsmTxAny (op: int) (c: DsmCtx) (n: int) (dk: int) (dTok: int) (dMut: int
                     invariant (0 <= i && i <= bc)
                     decreases (bc - i)
                     let s = acExAt ex (bs + i)
-                    if i = bc - 1 then dsmTxAny DSM_OP_EXPR c s dk dTok dMut dTy (rem - 1) src tok ast ex sym st
-                    else dsmTxAny DSM_OP_STMT c s DSM_D_DISC (-1) 0 (-1) (rem - 1) src tok ast ex sym st
+                    if i = bc - 1 then dsmTxAny DSM_OP_EXPR c s dk dBindIdx dTok dMut dTy (rem - 1) src tok ast ex sym st
+                    else dsmTxAny DSM_OP_STMT c s DSM_D_DISC (-1) (-1) 0 (-1) (rem - 1) src tok ast ex sym st
                     i <- i + 1
             elif k = (int NodeKind.If) then
-                dsmTxAny DSM_OP_BRANCH c n dk dTok dMut dTy (rem - 1) src tok ast ex sym st
+                dsmTxAny DSM_OP_BRANCH c n dk dBindIdx dTok dMut dTy (rem - 1) src tok ast ex sym st
             elif k = (int NodeKind.Match) then
-                dsmTxAny DSM_OP_BRANCH c n dk dTok dMut dTy (rem - 1) src tok ast ex sym st
+                dsmTxAny DSM_OP_BRANCH c n dk dBindIdx dTok dMut dTy (rem - 1) src tok ast ex sym st
             elif k = (int NodeKind.While) || k = (int NodeKind.For) then
-                dsmTxAny DSM_OP_LOOP c n DSM_D_DISC (-1) 0 (-1) (rem - 1) src tok ast ex sym st
+                dsmTxAny DSM_OP_LOOP c n DSM_D_DISC (-1) (-1) 0 (-1) (rem - 1) src tok ast ex sym st
                 if not (dsmFailed c) && dk <> DSM_D_DISC then
-                    dsmEmitDest c (if dsmEmitting c then dsmUnit ast st else -1) dk dTok dMut dTy src tok ast ex st
+                    dsmEmitDest c (if dsmEmitting c then dsmUnit ast st else -1) dk dBindIdx dTok dMut dTy src tok ast ex sym st
             elif k = (int NodeKind.AssignVar) then
-                dsmTxAny DSM_OP_EXPR c ast.F2.[n].Idx DSM_D_ASSIGN ast.F1.[n].Idx 0 (-1) (rem - 1) src tok ast ex sym st
+                dsmTxAny DSM_OP_EXPR c ast.F2.[n].Idx DSM_D_ASSIGN (dsmGetBind c n) ast.F1.[n].Idx 0 (-1) (rem - 1) src tok ast ex sym st
                 if not (dsmFailed c) && dk <> DSM_D_DISC then
-                    dsmEmitDest c (if dsmEmitting c then dsmUnit ast st else -1) dk dTok dMut dTy src tok ast ex st
+                    dsmEmitDest c (if dsmEmitting c then dsmUnit ast st else -1) dk dBindIdx dTok dMut dTy src tok ast ex sym st
             elif k = (int NodeKind.Let) then
                 // A `let` in value position evaluates to unit after binding.
-                dsmTxAny DSM_OP_STMT c n DSM_D_DISC (-1) 0 (-1) (rem - 1) src tok ast ex sym st
+                dsmTxAny DSM_OP_STMT c n DSM_D_DISC (-1) (-1) 0 (-1) (rem - 1) src tok ast ex sym st
                 if not (dsmFailed c) && dk <> DSM_D_DISC then
-                    dsmEmitDest c (if dsmEmitting c then dsmUnit ast st else -1) dk dTok dMut dTy src tok ast ex st
+                    dsmEmitDest c (if dsmEmitting c then dsmUnit ast st else -1) dk dBindIdx dTok dMut dTy src tok ast ex sym st
             else
                 // A cut nested inside an operand (call argument, operator, record field, ...).
                 dsmFail c
@@ -1050,16 +1883,18 @@ let dsmRunPass (c: DsmCtx) (body: int) (emit: bool) (src: int array) (tok: Token
         c.StList.[s] <- -1
         s <- s + 1
     dsmEnterState c 0
-    dsmTxAny DSM_OP_EXPR c body DSM_D_RET (-1) 0 (-1) DSM_DEPTH src tok ast ex sym st
+    dsmTxAny DSM_OP_EXPR c body DSM_D_RET (-1) (-1) 0 (-1) DSM_DEPTH src tok ast ex sym st
     if emit && not (dsmFailed c) then
         let dRaw = c.W.[DSM_DEFER_CNT]
         let dc = if dRaw < 0 then 0 elif dRaw > DSM_DEFER_CAP then DSM_DEFER_CAP else dRaw
         let mutable d = 0
-        while d < dc do
+        while d < dc && not (dsmFailed c) do
             invariant (0 <= d && d <= dc)
             decreases (dc - d)
             let hIf = c.DefIf.[d]
-            if hIf >= 0 && hIf < ast.Kind.Length then ast.F3.[hIf] <- nodeIndex (dsmListBlock c c.DefList.[d] ast ex st)
+            let exBlk = dsmListBlock c c.DefList.[d] ast ex st
+            if exBlk < 0 then dsmFail c
+            elif hIf >= 0 && hIf < ast.Kind.Length then ast.F3.[hIf] <- nodeIndex (exBlk)
             d <- d + 1
 
 // ---- Assembly ---------------------------------------------------------------------
@@ -1070,21 +1905,26 @@ let dsmParam (t: int) (ast: AstSoA) (st: int array) : int =
 
 /// Lambda over parameters `ps.[0 .. pc - 1]` with body `body`.
 let dsmLambda (ps: int array) (pc: int) (body: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
-    let at = dsmExList ps pc ex st
-    allocAst ast st (int NodeKind.Lambda) at pc body (-1) 0
+    if body < 0 then -1
+    else
+        let at = dsmExList ps pc ex st
+        if at < 0 then -1 else allocAst ast st (int NodeKind.Lambda) at pc body (-1) 0
 
 /// `fun dcrtHandle -> DContRuntime.<fnIdx> dcrtHandle` (clone and abort helpers).
 let dsmHandleLambda (c: DsmCtx) (fnIdx: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (0 <= fnIdx && fnIdx < DSM_FN_CNT)
     let ps : int array = Array.zeroCreate 1
     ps.[0] <- dsmParam c.Tk.[DSM_TK_HANDLE] ast st
-    dsmLambda ps 1 (dsmRtCall1 c fnIdx (dsmVar c.Tk.[DSM_TK_HANDLE] ast st) ast ex st) ast ex st
+    if ps.[0] < 0 then -1
+    else dsmLambda ps 1 (dsmRtCall1 c fnIdx (dsmVar c.Tk.[DSM_TK_HANDLE] ast st) ast ex st) ast ex st
 
 /// `fun dcrtHandle dcrtInput -> DContRuntime.dcrtAbortedOf dcrtHandle` (a step with no frame of its type).
 let dsmAbortedLambda (c: DsmCtx) (ast: AstSoA) (ex: int array) (st: int array) : int =
     let ps : int array = Array.zeroCreate 2
     ps.[0] <- dsmParam c.Tk.[DSM_TK_HANDLE] ast st
     ps.[1] <- dsmParam c.Tk.[DSM_TK_INPUT] ast st
-    dsmLambda ps 2 (dsmRtCall1 c DSM_FN_ABORTED_OF (dsmVar c.Tk.[DSM_TK_HANDLE] ast st) ast ex st) ast ex st
+    if ps.[0] < 0 || ps.[1] < 0 then -1
+    else dsmLambda ps 2 (dsmRtCall1 c DSM_FN_ABORTED_OF (dsmVar c.Tk.[DSM_TK_HANDLE] ast st) ast ex st) ast ex st
 
 /// Unchecked helper lambda for a `DCont.step` (`isStep`) / `DCont.clone` / `DCont.abort` call: the aborted step,
 /// the slot-copying clone, or the first-claim retirement. `-1` when the prelude runtime is unavailable.
@@ -1103,8 +1943,8 @@ let literal DSM_OUT_FALLBACK = 2
 
 /// Saturates `DCont.create cuts (fun () -> body)` at call node `site` (anchor token `anchor`, `DCont` token
 /// `dcontTok`): `pristineLam` is an unchecked clone of the body lambda and `checkedLam` the checked original (read
-/// for binding types). On success writes the unchecked creation expression, step lambda and fallback step call to
-/// `outN` and returns `true`; `false` leaves the site unsaturated.
+/// for binding types). On success writes the unchecked creation expression, step lambda and `-1` (flat dispatch
+/// is installed in `bakeDContFrames`) to `outN` and returns `true`; `false` leaves the site unsaturated.
 let dsmSaturate (site: int) (cuts: int) (pristineLam: int) (checkedLam: int) (anchor: int) (dcontTok: int) (outN: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (outN.Length >= 3)
     let c = dsmNewCtx ()
@@ -1120,13 +1960,20 @@ let dsmSaturate (site: int) (cuts: int) (pristineLam: int) (checkedLam: int) (an
     if not okShape || not (dsmResolveSymbols c dcontTok src tok sym st) then false
     else
         let body = ast.F3.[pristineLam].Idx
-        // Pass 0: bindings, captures and their settled types.
-        dsmCollectBinders c body DSM_DEPTH src tok ast ex sym st
-        dsmCollectCaptures c body DSM_DEPTH src tok ast ex sym st
-        dsmCollectTypes c ast.F3.[checkedLam].Idx DSM_DEPTH src tok ast ex
+        // Register the body lambda's unit parameter (e.g. `fun (u: unit) -> ...`) so uses rewrite to `()` instead of failing or capturing an outer binding.
+        let sc : int array = Array.create DSM_SCOPE_CAP (-1)
+        let mutable scTop = 0
+        let p0 = acExAt ex ast.F1.[pristineLam].Idx
+        if p0 >= 0 && p0 < lim && (int ast.Kind.[p0]) = (int NodeKind.Param) then
+            let pt = ast.F1.[p0].Idx
+            if pt >= 0 && not (tokEqLit src tok pt "_") then
+                let pni = dsmAllocName c pt DSM_NF_BODY_PARAM tok
+                scTop <- dsmPushScope c sc scTop pni
+        // Pass 0: unified lexical bindings, captures and settled types.
+        dsmCollectLexical c body ast.F3.[checkedLam].Idx sc scTop DSM_DEPTH src tok ast ex sym st
         // Pass 1: per-state liveness, then the flat slot set.
         if not (dsmFailed c) then dsmRunPass c body false src tok ast ex sym st
-        if dsmFailed c || not (dsmAssignSlots c) then false
+        if dsmFailed c || not (dsmAssignSlots c src tok sym st) then false
         else
             // Pass 2: emit segments.
             dsmRunPass c body true src tok ast ex sym st
@@ -1137,70 +1984,85 @@ let dsmSaturate (site: int) (cuts: int) (pristineLam: int) (checkedLam: int) (an
                 let stRaw = c.W.[DSM_NEXT_STATE]
                 let stateCnt = if stRaw < 1 then 1 elif stRaw > DSM_STATE_CAP then DSM_STATE_CAP else stRaw
                 let armCnt = stateCnt + 1
-                let arms : int array = Array.zeroCreate armCnt
+                let arms : int array = Array.create armCnt (-1)
                 let mutable s = 0
-                while s < stateCnt do
+                while s < stateCnt && not (dsmFailed c) do
                     invariant (0 <= s && s <= stateCnt)
                     decreases (stateCnt - s)
                     let blk =
                         if s < DSM_STATE_CAP && c.StList.[s] >= 0 then dsmListBlock c c.StList.[s] ast ex st
                         else dsmAssign tk.[DSM_TK_RUN] (dsmBool false ast st) ast st
                     let pat = allocAst ast st (int NodeKind.PatInt) c.Lit.[s] 0 0 0 0
-                    arms.[s] <- allocAst ast st (int NodeKind.MatchArm) pat (-1) blk 0 0
+                    let an = if blk < 0 || pat < 0 then -1 else allocAst ast st (int NodeKind.MatchArm) pat (-1) blk 0 0
+                    if an < 0 then dsmFail c else arms.[s] <- an
                     s <- s + 1
                 let wild = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
-                arms.[armCnt - 1] <- allocAst ast st (int NodeKind.MatchArm) wild (-1) (dsmAssign tk.[DSM_TK_RUN] (dsmBool false ast st) ast st) 0 0
-                let armAt = dsmExList arms armCnt ex st
-                let dispatch = allocAst ast st (int NodeKind.Match) (dsmVar tk.[DSM_TK_DISC] ast st) armAt armCnt anchor 0
-                let loopBody : int array = Array.zeroCreate 1
-                loopBody.[0] <- dispatch
-                let loop = allocAst ast st (int NodeKind.While) (dsmVar tk.[DSM_TK_RUN] ast st) (dsmBlock loopBody 1 ast ex st) anchor 0 0
-                let run : int array = Array.zeroCreate 5
-                run.[0] <- allocAst ast st (int NodeKind.Let) tk.[DSM_TK_DISC] 1 (-1) (dsmRtCall1 c DSM_FN_ENTER (dsmFid c ast st) ast ex st) 0
-                run.[1] <- allocAst ast st (int NodeKind.Let) tk.[DSM_TK_OUT] 1 (-1) (dsmRtCall1 c DSM_FN_ABORTED_OF (dsmVar tk.[DSM_TK_HANDLE] ast st) ast ex st) 0
-                run.[2] <- allocAst ast st (int NodeKind.Let) tk.[DSM_TK_RUN] 1 (-1) (dsmBool true ast st) 0
+                let wildBody = dsmAssign tk.[DSM_TK_RUN] (dsmBool false ast st) ast st
+                let wildArm = if wild < 0 || wildBody < 0 then -1 else allocAst ast st (int NodeKind.MatchArm) wild (-1) wildBody 0 0
+                if wildArm < 0 then dsmFail c else arms.[armCnt - 1] <- wildArm
+                let armAt = if dsmFailed c then -1 else dsmExList arms armCnt ex st
+                let discVar = dsmVar tk.[DSM_TK_DISC] ast st
+                let dispatch = if armAt < 0 || discVar < 0 then -1 else allocAst ast st (int NodeKind.Match) discVar armAt armCnt anchor 0
+                let loopBody : int array = Array.create 1 dispatch
+                let loopBlk = if dispatch < 0 then -1 else dsmBlock loopBody 1 ast ex st
+                let runVar = dsmVar tk.[DSM_TK_RUN] ast st
+                let loop = if loopBlk < 0 || runVar < 0 then -1 else allocAst ast st (int NodeKind.While) runVar loopBlk anchor 0 0
+                let run : int array = Array.create 5 (-1)
+                let enterCall = dsmRtCall1 c DSM_FN_ENTER (dsmFid c ast st) ast ex st
+                let abortCall = dsmRtCall1 c DSM_FN_ABORTED_OF (dsmVar tk.[DSM_TK_HANDLE] ast st) ast ex st
+                let trueN = dsmBool true ast st
+                run.[0] <- if enterCall < 0 then -1 else allocAst ast st (int NodeKind.Let) tk.[DSM_TK_DISC] 1 (-1) enterCall 0
+                run.[1] <- if abortCall < 0 then -1 else allocAst ast st (int NodeKind.Let) tk.[DSM_TK_OUT] 1 (-1) abortCall 0
+                run.[2] <- if trueN < 0 then -1 else allocAst ast st (int NodeKind.Let) tk.[DSM_TK_RUN] 1 (-1) trueN 0
                 run.[3] <- loop
                 run.[4] <- dsmVar tk.[DSM_TK_OUT] ast st
+                let runBlk =
+                    if run.[0] < 0 || run.[1] < 0 || run.[2] < 0 || run.[3] < 0 || run.[4] < 0 then -1
+                    else dsmBlock run 5 ast ex st
                 let mine = dsmBinop (int TokenKind.Eq) (dsmRtCall1 c DSM_FN_SITE (dsmFid c ast st) ast ex st) (dsmInt c site ast st) ast st
-                // Another site's frame of the same handle type: Baker routes this call to the next site.
-                let fbArgs : int array = Array.zeroCreate 2
-                fbArgs.[0] <- dsmVar tk.[DSM_TK_HANDLE] ast st
-                fbArgs.[1] <- dsmVar tk.[DSM_TK_INPUT] ast st
-                let fbAt = dsmExList fbArgs 2 ex st
-                let fbCallee = allocAst ast st (int NodeKind.Field) (dsmVar tk.[DSM_TK_DCONT] ast st) tk.[DSM_TK_STEP] 0 0 0
-                let fallback = allocAst ast st (int NodeKind.Call) fbCallee fbAt 2 0 0
-                let top : int array = Array.zeroCreate 2
-                top.[0] <- allocAst ast st (int NodeKind.Let) tk.[DSM_TK_FID] 0 (-1) (allocAst ast st (int NodeKind.Field) (dsmVar tk.[DSM_TK_HANDLE] ast st) tk.[DSM_TK_ID] 0 0 0) 0
-                top.[1] <- allocAst ast st (int NodeKind.If) mine (dsmBlock run 5 ast ex st) fallback 0 0
-                let ps : int array = Array.zeroCreate 2
+                let fallback = dsmRtCall1 c DSM_FN_ABORTED_OF (dsmVar tk.[DSM_TK_HANDLE] ast st) ast ex st
+                let hVarTop = dsmVar tk.[DSM_TK_HANDLE] ast st
+                let idFld = if hVarTop < 0 then -1 else allocAst ast st (int NodeKind.Field) hVarTop tk.[DSM_TK_ID] 0 0 0
+                let top : int array = Array.create 2 (-1)
+                top.[0] <- if idFld < 0 then -1 else allocAst ast st (int NodeKind.Let) tk.[DSM_TK_FID] 0 (-1) idFld 0
+                top.[1] <- if mine < 0 || runBlk < 0 || fallback < 0 then -1 else allocAst ast st (int NodeKind.If) mine runBlk fallback 0 0
+                let topBlk = if top.[0] < 0 || top.[1] < 0 then -1 else dsmBlock top 2 ast ex st
+                let ps : int array = Array.create 2 (-1)
                 ps.[0] <- dsmParam tk.[DSM_TK_HANDLE] ast st
                 ps.[1] <- dsmParam tk.[DSM_TK_INPUT] ast st
-                let stepLam = dsmLambda ps 2 (dsmBlock top 2 ast ex st) ast ex st
+                let stepLam = if ps.[0] < 0 || ps.[1] < 0 || topBlk < 0 then -1 else dsmLambda ps 2 topBlk ast ex st
                 // Creation: allocate the frame, spill every capture, return the not-started handle.
                 let nameCnt = c.W.[DSM_NAME_CNT]
                 let nc = if nameCnt < 0 then 0 elif nameCnt > DSM_NAME_CAP then DSM_NAME_CAP else nameCnt
-                let mk : int array = Array.zeroCreate (nc + 2)
-                mk.[0] <- allocAst ast st (int NodeKind.Let) tk.[DSM_TK_FID] 0 (-1) (dsmRtCall2 c DSM_FN_ALLOC (dsmInt c site ast st) (dsmInt c cuts ast st) ast ex st) 0
+                let mk : int array = Array.create (nc + 2) (-1)
+                let allocCall = dsmRtCall2 c DSM_FN_ALLOC (dsmInt c site ast st) (dsmInt c cuts ast st) ast ex st
+                mk.[0] <- if allocCall < 0 then -1 else allocAst ast st (int NodeKind.Let) tk.[DSM_TK_FID] 0 (-1) allocCall 0
+                if mk.[0] < 0 then dsmFail c
                 let mutable mc = 1
                 let mutable i = 0
-                while i < nc do
+                while i < nc && not (dsmFailed c) do
                     invariant (0 <= i && i <= nc && 1 <= mc && mc <= i + 1)
                     decreases (nc - i)
                     if (c.NmFlag.[i] &&& DSM_NF_CAP) <> 0 && c.NmSlot.[i] >= 0 && mc < nc + 1 then
-                        mk.[mc] <- dsmStore c c.NmSlot.[i] c.NmTy.[i] (dsmVar c.NmTok.[i] ast st) ast ex st
+                        let capV = dsmVar c.NmTok.[i] ast st
+                        let sp = dsmStoreVal c c.NmSlot.[i] c.NmTy.[i] capV src tok ast ex sym st
+                        if sp < 0 then dsmFail c else mk.[mc] <- sp
                         mc <- mc + 1
                     i <- i + 1
-                let flds : int array = Array.zeroCreate 6
+                let flds : int array = Array.create 6 (-1)
                 flds.[0] <- tk.[DSM_TK_ID]
                 flds.[1] <- dsmFid c ast st
                 flds.[2] <- tk.[DSM_TK_STATE]
                 flds.[3] <- dsmInt c 0 ast st
                 flds.[4] <- tk.[DSM_TK_CLAIM]
                 flds.[5] <- dsmInt c 0 ast st
-                let fAt = dsmExList flds 6 ex st
-                mk.[mc] <- allocAst ast st (int NodeKind.Record) (-1) fAt 3 0 anchor
-                let creation = dsmBlock mk (mc + 1) ast ex st
+                let fAt =
+                    if flds.[1] < 0 || flds.[3] < 0 || flds.[5] < 0 then -1
+                    else dsmExList flds 6 ex st
+                mk.[mc] <- if fAt < 0 then -1 else allocAst ast st (int NodeKind.Record) (-1) fAt 3 0 anchor
+                let creation = if mk.[mc] < 0 || dsmFailed c then -1 else dsmBlock mk (mc + 1) ast ex st
+                if creation < 0 || stepLam < 0 then dsmFail c
                 outN.[DSM_OUT_CREATE] <- creation
                 outN.[DSM_OUT_STEP] <- stepLam
-                outN.[DSM_OUT_FALLBACK] <- fallback
-                not (dsmFailed c) && fAt >= 0 && armAt >= 0
+                outN.[DSM_OUT_FALLBACK] <- -1
+                not (dsmFailed c) && creation >= 0 && stepLam >= 0

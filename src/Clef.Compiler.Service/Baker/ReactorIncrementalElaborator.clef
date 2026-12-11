@@ -72,7 +72,7 @@ let rxResolveInCtx (p: int) (fnBody: int) (inProveLet: bool) (src: int array) (t
                 if b >= 0 && b < ast.Kind.Length then
                     let bk = (int ast.Kind.[b])
                     if bk = (int NodeKind.ProveLet) || bk = (int NodeKind.RequireLet) then
-                        let next = acPeel ast.F4.[b].Idx ast
+                        let next = acPeel ast.F3.[b].Idx ast
                         if next >= 0 && next < cur then cur <- next
                         else more <- false
                     elif bk = (int NodeKind.ProveLetTup) || bk = (int NodeKind.RequireLetTup) then
@@ -367,9 +367,9 @@ let rxCheckCallSite (n: int) (code: int) (fnBody: int) (inProveLet: bool) (ok: i
             i <- i + 1
         if bad then
             reportOblDiagAtAux "CCS0001 [TypeMismatch]: a tie-break component must be proved within its canonical key field (tag < 2^15, microstep/level/slot < 2^16)" aOff aLen (int DiagKind.TypeMismatch) (-3) sym st
-    elif code = AC_IN_INC_CUTOFF then
+    elif code = AC_IN_INC_CUTOFF || code = AC_IN_INC_MAP1 || code = AC_IN_INC_MAP2 then
         if rxCutoffPredImpure (acArg n 0 ast ex) fnBody inProveLet visited work workCnt src tok ast ex sym st then
-            acReport "CCS8379 [ReactorCombineNotAssociative]: Incremental.withCutoff predicate must be pure (no outer mutable writes, foreign calls, or actor effects)" anchor DiagKind.ReactorCombineNotAssociative tok sym st
+            acReport "CCS8379 [ReactorCombineNotAssociative]: Incremental cutoff predicate must be pure (no outer mutable writes, foreign calls, or actor effects)" anchor DiagKind.ReactorCombineNotAssociative tok sym st
 
 /// Visit every reactor and incremental call in `nid` (including local `prove let` / `require let` bindings) and
 /// run the per-site checks.
@@ -380,10 +380,10 @@ let rec rxScanAt (nid: int) (rem: int) (fnBody: int) (inProveLet: bool) (ok: int
         let k = (int ast.Kind.[nid])
         if k = (int NodeKind.Call) then
             let code = acCallCode nid src tok ast sym st
-            if code >= AC_IN_RX_LEVELIZE && code <= AC_IN_INC_CUTOFF then
+            if (code >= AC_IN_RX_LEVELIZE && code <= AC_IN_INC_CUTOFF) || code = AC_IN_INC_MAP1 || code = AC_IN_INC_MAP2 then
                 rxCheckCallSite nid code fnBody inProveLet ok bnd visited work workCnt src tok ast ex sym st
         elif (k = (int NodeKind.ProveLet) || k = (int NodeKind.RequireLet)) && rem > 0 then
-            let rhs = ast.F4.[nid].Idx
+            let rhs = ast.F3.[nid].Idx
             if rhs >= 0 && rhs < ast.Kind.Length then
                 rxScanAt rhs (rem - 1) fnBody true ok bnd visited work workCnt src tok ast ex sym st
         elif (k = (int NodeKind.ProveLetTup) || k = (int NodeKind.RequireLetTup)) && rem > 0 then

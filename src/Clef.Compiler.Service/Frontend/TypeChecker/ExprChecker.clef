@@ -1496,12 +1496,38 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let argTysA : int array = Array.create argCapA (int PrimType.Unknown)
                 let argUnifyOkA : int array = Array.create argCapA 1
                 let argReportedA : int array = Array.zeroCreate argCapA
-                let mutable aiA = 0
-                while aiA < argCnt do
+                // For `Incremental.map1` / `map2`, check `src` (`srcA`, `srcB`) and `compute` BEFORE `cutoff` so
+                // `'A`/`'B`/`'C` are bound before checking `cutoff: 'Res -> 'Res -> bool` without annotations.
+                let isIncMapA = (laCodeA = AC_IN_INC_MAP1 && argCnt = 3) || (laCodeA = AC_IN_INC_MAP2 && argCnt = 4)
+                let mutable stepA = 0
+                while stepA < argCnt do
+                    let aiA = if isIncMapA then (if stepA + 1 < argCnt then stepA + 1 else 0) else stepA
                     let argNA = ex.[argStart + aiA]
                     let pTyNA = if aiA < pCntA then ast.F2.[ex.[pStartA + aiA]].Idx else -1
                     let expA = acInstType pTyNA fiA inferredA false tpCntA tpOwnA src tok ast ex sym st
-                    let atA = checkExpr argNA expA src tok ast ex sym strBuf st
+                    // When a function parameter's return type variable is still unsolved (e.g. `compute: 'A -> 'B`
+                    // after `src: IncNode<'A>` solved `'A`), synthesize a partial function-signature hint with the
+                    // solved parameter types and `Unknown` return so lambda parameters get their exact types.
+                    let mutable hintExpA = expA
+                    if hintExpA = (int PrimType.Unknown) && pTyNA >= 0 && pTyNA < ast.Kind.Length && (int ast.Kind.[pTyNA]) = (int NodeKind.TyFn) then
+                        let fpStartA = ast.F1.[pTyNA].Idx
+                        let fpCntA = ast.F2.[pTyNA].Idx
+                        let frNodeA = ast.F3.[pTyNA].Idx
+                        if fpCntA > 0 && fpCntA <= 8 && fpStartA >= 0 && fpStartA + fpCntA <= ex.Length then
+                            let fpArrA : int array = Array.create fpCntA (int PrimType.Unknown)
+                            let mutable anyKnownA = false
+                            let mutable fpiA = 0
+                            while fpiA < fpCntA do
+                                let ptI = acInstType ex.[fpStartA + fpiA] fiA inferredA false tpCntA tpOwnA src tok ast ex sym st
+                                fpArrA.[fpiA] <- ptI
+                                if ptI <> (int PrimType.Unknown) then anyKnownA <- true
+                                fpiA <- fpiA + 1
+                            if anyKnownA then
+                                let rHintA = acInstType frNodeA fiA inferredA false tpCntA tpOwnA src tok ast ex sym st
+                                // Preserve unsolved return type variables across `internFnSigArr` (which defaults `Unknown` to `int`).
+                                let rHintPassA = if rHintA = (int PrimType.Unknown) then (int TypeRange.TvarBase) else rHintA
+                                hintExpA <- internFnSigArr sym st fpCntA rHintPassA fpArrA
+                    let atA = checkExpr argNA hintExpA src tok ast ex sym strBuf st
                     argTysA.[aiA] <- atA
                     if aiA < pCntA then
                         let uOkA = tcAcUnifyTypeChecked pTyNA atA fiA inferredA tpCntA src tok ast ex sym
@@ -1513,7 +1539,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         argReportedA.[aiA] <- 1
                     if atA >= (int TypeRange.FnBase) && atA < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr argNA ast ex sym st 0
-                    aiA <- aiA + 1
+                    stepA <- stepA + 1
                 // Post-inference validation: re-instantiate every parameter type with final `inferredA` (defaulting
                 // uninferred variables to `int`) and reject any argument whose type or structural head mismatches.
                 let checkLimA = if argCnt < pCntA then argCnt else pCntA
@@ -1552,6 +1578,13 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let psA : int array = Array.create 2 ty
                         psA.[1] <- resumeTyA
                         let _ = checkExpr outA.[1] (internFnSigArr sym st 2 (int PrimType.Unknown) psA) src tok ast ex sym strBuf st
+                        // Defense-in-depth (`F1-02`): the synthesized `DCont.create` step function must be capture-free.
+                        let stepFiA = if outA.[1] >= 0 && outA.[1] < ast.Kind.Length then ast.F5.[outA.[1]] else -1
+                        let stepLamIdA = if stepFiA >= 0 && stepFiA < st.[(stSlotIdx StateSlot.FnCnt)] && stepFiA < _sFn.Aux.Length then _sFn.Aux.[stepFiA] else -1
+                        let stepCapCntA = if stepLamIdA >= 0 && stepLamIdA < SYM_LAM_META_CAP && stepLamIdA < _sLamMeta.CapCnt.Length then _sLamMeta.CapCnt.[stepLamIdA] else 0
+                        if stepCapCntA <> 0 then
+                            let capTokA = if anchorA >= 0 then anchorA else dcTokA
+                            reportOblDiagAtAux "CCS0001 [TypeMismatch]: DCont.create step function unexpectedly captured an outer variable" (if capTokA >= 0 then tokStart tok capTokA else 0) (if capTokA >= 0 then tokLen tok capTokA else 1) (int DiagKind.TypeMismatch) (-6) sym st
                         let at = st.[(stSlotIdx StateSlot.ExCnt)]
                         if st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA && at >= 0 && at + 4 <= ex.Length then
                             ex.[at] <- ex.[argStart]
@@ -1588,10 +1621,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     while lti < argCnt && lti < LA_ARG_CAP do
                         laTysA.[lti] <- argTysA.[lti]
                         lti <- lti + 1
-                    let laR = laLower laCodeA laPrisA laTysA argCnt ty src tok ast ex sym st
+                    let checkedBehA = if argCnt >= 1 && argStart >= 0 && argStart < ex.Length then ex.[argStart] else -1
+                    let laR = laLower laCodeA laPrisA checkedBehA laTysA argCnt ty src tok ast ex sym st
                     if laR < 0 then
                         let laTok = acCallTok o ast
-                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: live actor runtime cannot lower this call (a message, request, reply or node value that is not a record or tuple of int and bool leaves, or a split behavior outside the supported suspension shape)" (if laTok >= 0 then tokStart tok laTok else 0) (if laTok >= 0 then tokLen tok laTok else 1) (int DiagKind.TypeMismatch) (-1) sym st
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: live actor runtime cannot lower this call (unsupported payload type, payload exceeds word limit, or split behavior outside the supported suspension shape)" (if laTok >= 0 then tokStart tok laTok else 0) (if laTok >= 0 then tokLen tok laTok else 1) (int DiagKind.TypeMismatch) (-7) sym st
                     else
                         let laErrA = st.[(stSlotIdx StateSlot.ErrCnt)]
                         if laInPlace laCodeA then

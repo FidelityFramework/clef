@@ -1186,6 +1186,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     // Sweep 0 checks unannotated non-entry functions and 0-arg module/top-level bindings in declaration order so both helper
     // return types (e.g. `computeForce` before `let f = computeForce ...`) and cross-module globals (`Config.tbl`) are settled before `main`!
     let origFnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    laInitLiveProgram fnSkip origFnCnt src tok ast ex sym st
     let checkedP2 : int array = Array.zeroCreate (if origFnCnt > 0 then origFnCnt else 1)
     let mutable p2Sweep = 0
     while p2Sweep < 2 do

@@ -176,8 +176,8 @@ let pmCheckStep (n: int) (fnBody: int) (inProveLet: bool) (acc: int array) (boun
         elif pmProtocolBounds root fnBody inProveLet bounds ok src tok ast ex sym st then
             if acc.[2] = 0 then
                 acReport "CCS8377 [PatProtocolMultisetViolation]: a protocol step count is not a non-negative literal settled in QF_LIA" anchor DiagKind.PatProtocolMultisetViolation tok sym st
-            elif acc.[4] <> 0 || acc.[0] > bounds.[0] || acc.[1] > bounds.[1] then
-                acReport "CCS8377 [PatProtocolMultisetViolation]: the sends or receives exceed the declared bounded `!`/`?` multiset protocol" anchor DiagKind.PatProtocolMultisetViolation tok sym st
+            elif acc.[4] <> 0 || acc.[0] > bounds.[0] || acc.[1] > bounds.[1] || acc.[1] > acc.[0] then
+                acReport "CCS8377 [PatProtocolMultisetViolation]: the sends or receives exceed the declared bounded `!`/`?` multiset protocol or receive more messages than sent" anchor DiagKind.PatProtocolMultisetViolation tok sym st
 
 /// `CCS8378` for `Pat.selectiveReceive tag0 tag1 msgTag`: distinct non-negative literal table tags, and a literal
 /// message tag that is one of the two table entries (resolving local `let` aliases).
