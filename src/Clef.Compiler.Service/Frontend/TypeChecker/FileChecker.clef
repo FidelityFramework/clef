@@ -18,6 +18,7 @@ open Clef.Compiler.Service.Baker.GeometricFrameElaborator
 open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
 open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Baker.LiveActorLowering
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
@@ -1247,6 +1248,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     st.[(stSlotIdx StateSlot.InContract)] <-
                         if dkP2 = (int NodeKind.DeclRequireLet) then (int ContractTier.Check)
                         else (int ContractTier.Proof)
+                // A function that may be spawned as a split behavior keeps an unchecked copy of its body (live runtime).
+                if (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then laRecordPristine ast.F1.[dn].Idx dn bodyNode src tok ast ex sym st
                 let bodyTy = checkExpr bodyNode retTy src tok ast ex sym strBuf st
                 if bodyTy >= (int TypeRange.FnBase) && bodyTy < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr bodyNode ast ex sym st 0

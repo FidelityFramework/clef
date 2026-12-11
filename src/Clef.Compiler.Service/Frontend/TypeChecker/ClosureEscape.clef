@@ -650,6 +650,10 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
                     ex.[newS + i * 2 + 1] <- tcCloneAstSubtree ex.[oldS + i * 2 + 1] ast ex st (depth + 1)
                     i <- i + 1
                 ast.F2.[no] <- nodeIndex (newS)
+            // A synthesized record literal pinned to its record type (`F4 = record id`, `F5 = -2`) stays pinned.
+            if ast.F5.[o] = -2 then
+                ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+                ast.F5.[no] <- -2
         | NodeKind.PatCtor ->
             let oldS = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx

@@ -2,6 +2,13 @@
 [<ClefCorePrelude>]
 module Clef.Core.Reactors
 
+/// Handle of a node of an `Incremental` cutoff graph: `Id` names the node in creation (topological) order and
+/// `Version` is its value version when the handle was minted.
+type IncNode<'T> : struct = {
+    Id      : int
+    Version : int
+}
+
 /// Compile-time APG levelization, fractional ports, associative joins and canonical tie-breaks.
 [<ClefCorePrelude>]
 module Reactor =
@@ -46,3 +53,213 @@ module Incremental =
     /// @returns: Node value.
     [<ClefIntrinsic("Incremental.withCutoff")>]
     val withCutoff<'T> (cutoff: 'T -> 'T -> bool) (value: 'T) : 'T
+
+    /// Creates an input node holding `initial`.
+    /// @param initial: Initial node value.
+    /// @returns: Handle of the input node.
+    [<ClefIntrinsic("Incremental.var")>]
+    val var<'T> (initial: 'T) : IncNode<'T>
+
+    /// Writes an input node; the change propagates at the next `stabilize`.
+    /// @param node: Input node.
+    /// @param value: New value.
+    [<ClefIntrinsic("Incremental.set")>]
+    val set<'T> (node: IncNode<'T>) (value: 'T) : unit
+
+    /// Derives a node from one source; a recomputed value equal under `cutoff` does not propagate.
+    /// @param cutoff: Returns `true` when the old and new values are equivalent.
+    /// @param src: Source node.
+    /// @param compute: Node function.
+    /// @returns: Handle of the derived node.
+    [<ClefIntrinsic("Incremental.map1")>]
+    val map1<'A, 'B> (cutoff: 'B -> 'B -> bool) (src: IncNode<'A>) (compute: 'A -> 'B) : IncNode<'B>
+
+    /// Derives a node from two sources; a recomputed value equal under `cutoff` does not propagate.
+    /// @param cutoff: Returns `true` when the old and new values are equivalent.
+    /// @param srcA: First source node.
+    /// @param srcB: Second source node.
+    /// @param compute: Node function.
+    /// @returns: Handle of the derived node.
+    [<ClefIntrinsic("Incremental.map2")>]
+    val map2<'A, 'B, 'C> (cutoff: 'C -> 'C -> bool) (srcA: IncNode<'A>) (srcB: IncNode<'B>) (compute: 'A -> 'B -> 'C) : IncNode<'C>
+
+    /// Propagates every pending change in topological order (CSR §6.1): a node recomputes only when a source
+    /// changed in this pass, and changes only when its cutoff rejects the new value.
+    /// @returns: Number of nodes recomputed.
+    [<ClefIntrinsic("Incremental.stabilize")>]
+    val stabilize () : int
+
+    /// Reads a node's last stabilized value.
+    /// @param node: Node handle.
+    /// @returns: Node value.
+    [<ClefIntrinsic("Incremental.read")>]
+    val read<'T> (node: IncNode<'T>) : 'T
+
+/// Bounded runtime of `Incremental` cutoff graphs (CSR §6.1). Node values are word-encoded by compiler-saturated
+/// encoders; each derived node owns a recompute closure that decodes its sources, applies the node function, and
+/// stores the new value unless the typed cutoff accepts it. Two bits per node drive stabilization: `IncDirty`
+/// (written input, or derived node never computed) and `IncChanged` (value changed in the current pass).
+[<ClefCorePrelude>]
+module IncrementalRuntime =
+    let literal IncCap = 256
+    let literal IncWords = 16
+    let literal IncSrcCap = 2
+    let literal IncDirty = 1
+    let literal IncChanged = 2
+
+    /// Word offsets of saturated encoders and decoders (literal tokens `0..63`).
+    prove inc_word_literals =
+        ensure (0 < 1 && 1 < 2 && 2 < 3 && 3 < 4 && 4 < 5 && 5 < 6 && 6 < 7 && 7 < 8 && 8 < 9 && 9 < 10
+            && 10 < 11 && 11 < 12 && 12 < 13 && 13 < 14 && 14 < 15 && 15 < 16 && 16 < 17 && 17 < 18 && 18 < 19 && 19 < 20
+            && 20 < 21 && 21 < 22 && 22 < 23 && 23 < 24 && 24 < 25 && 25 < 26 && 26 < 27 && 27 < 28 && 28 < 29 && 29 < 30
+            && 30 < 31 && 31 < 32 && 32 < 33 && 33 < 34 && 34 < 35 && 35 < 36 && 36 < 37 && 37 < 38 && 38 < 39 && 39 < 40
+            && 40 < 41 && 41 < 42 && 42 < 43 && 43 < 44 && 44 < 45 && 45 < 46 && 46 < 47 && 47 < 48 && 48 < 49 && 49 < 50
+            && 50 < 51 && 51 < 52 && 52 < 53 && 53 < 54 && 54 < 55 && 55 < 56 && 56 < 57 && 57 < 58 && 58 < 59 && 59 < 60
+            && 60 < 61 && 61 < 62 && 62 < 63)
+
+    prove inc_layout =
+        ensure (IncCap >= 1 && IncWords >= 1 && IncSrcCap = 2 && IncDirty <> IncChanged && (IncDirty &&& IncChanged) = 0)
+
+    /// Binder names of compiler-saturated encoders, decoders and recompute closures, resolved by spelling (never called).
+    let incBinders (rtA0: int) (rtA1: int) (rtA2: int) (rtA3: int) (rtX: int) (rtN: int) (rtNew: int) (rtOld: int)
+                   (rtK0: int) (rtK1: int) (rtK2: int) (rtK3: int) (rtK4: int) (rtK5: int) (rtK6: int) (rtK7: int)
+                   (rtK8: int) (rtK9: int) (rtK10: int) (rtK11: int) (rtK12: int) (rtK13: int) (rtK14: int) (rtK15: int) : int =
+        rtA0 + rtA1 + rtA2 + rtA3 + rtX + rtN + rtNew + rtOld + rtK0 + rtK1 + rtK2 + rtK3 + rtK4 + rtK5 + rtK6 + rtK7
+            + rtK8 + rtK9 + rtK10 + rtK11 + rtK12 + rtK13 + rtK14 + rtK15
+
+    let incRegs : int array = Array.create 4 0
+    let incFlags : int array = Array.create IncCap 0
+    let incVersion : int array = Array.create IncCap 0
+    let incSrc : int array = Array.create (IncCap * IncSrcCap) (-1)
+    let incVal : int array = Array.create (IncCap * IncWords) 0
+    let incStage : int array = Array.create IncWords 0
+    let incRecompute : (int -> bool) array = Array.create IncCap (fun (n: int) -> false)
+
+    /// Number of allocated nodes.
+    let incCount () : int =
+        ensure fun r -> 0 <= r && r <= IncCap
+        let n = incRegs.[0]
+        if n < 0 then 0 elif n > IncCap then IncCap else n
+
+    /// Opens an empty staged value; returns the first word offset.
+    let incBegin () : int =
+        ensure fun r -> r = 0
+        0
+
+    /// Stages word `w` at offset `at`; returns the next offset.
+    let incPut (at: int) (w: int) : int =
+        if at >= 0 && at < IncWords then incStage.[at] <- w
+        if at >= 0 then at + 1 else IncWords + 1
+
+    /// Word `k` of node `n`'s value.
+    let incWord (n: int) (k: int) : int =
+        let i = n * IncWords + k
+        if n >= 0 && n < IncCap && k >= 0 && k < IncWords && i >= 0 && i < incVal.Length then incVal.[i] else 0
+
+    /// Commits the `len` staged words as node `n`'s value and bumps its version.
+    let incCommit (n: int) (len: int) : bool =
+        if n >= 0 && n < IncCap then
+            let lim = if len < 0 then 0 elif len > IncWords then IncWords else len
+            let mutable k = 0
+            while k < lim do
+                invariant (0 <= k && k <= lim)
+                decreases (lim - k)
+                let i = n * IncWords + k
+                if i >= 0 && i < incVal.Length then incVal.[i] <- incStage.[k]
+                k <- k + 1
+            incVersion.[n] <- incVersion.[n] + 1
+        true
+
+    /// Allocates a node with sources `a` and `b` (`-1` for none), marked dirty; `-1` when the graph is full.
+    let incAlloc (a: int) (b: int) : int =
+        ensure fun r -> -1 <= r && r < IncCap
+        let n = incCount ()
+        if n >= IncCap then -1
+        else
+            incRegs.[0] <- n + 1
+            incFlags.[n] <- IncDirty
+            incVersion.[n] <- 0
+            incSrc.[n * IncSrcCap] <- a
+            incSrc.[n * IncSrcCap + 1] <- b
+            incRecompute.[n] <- (fun (m: int) -> false)
+            n
+
+    /// `Incremental.var`: an input node holding the `len` staged words.
+    let incVar (len: int) : int =
+        ensure fun r -> -1 <= r && r < IncCap
+        let n = incAlloc (-1) (-1)
+        if n >= 0 then
+            let _ = incCommit n len
+            ()
+        n
+
+    /// `Incremental.set`: writes input node `n` and marks it dirty.
+    let incSet (n: int) (len: int) : unit =
+        if n >= 0 && n < incCount () && incSrc.[n * IncSrcCap] < 0 then
+            let _ = incCommit n len
+            incFlags.[n] <- incFlags.[n] ||| IncDirty
+
+    /// `Incremental.map1` / `map2`: a derived node over sources `a` and `b` with recompute closure `recompute`.
+    let incMap (a: int) (b: int) (recompute: int -> bool) : int =
+        ensure fun r -> -1 <= r && r < IncCap
+        let n = incAlloc a b
+        if n >= 0 then incRecompute.[n] <- recompute
+        n
+
+    /// Handle of node `n` at version `ver`.
+    let incMkNode<'T> (n: int) (ver: int) : IncNode<'T> =
+        let h : IncNode<'T> = { Id = n; Version = ver }
+        h
+
+    /// True iff node `n` has never been computed (its first recompute bypasses the cutoff).
+    let incFresh (n: int) : bool =
+        n >= 0 && n < IncCap && incVersion.[n] = 0
+
+    /// Version of node `n`.
+    let incVersionOf (n: int) : int =
+        ensure fun r -> r >= 0
+        if n >= 0 && n < IncCap && incVersion.[n] >= 0 then incVersion.[n] else 0
+
+    /// True iff source `s` changed in the current pass.
+    let incSrcChanged (s: int) : bool =
+        s >= 0 && s < IncCap && (incFlags.[s] &&& IncChanged) <> 0
+
+    /// Settles node `j` within the current pass: a dirty input changes; a derived node is a candidate when it is
+    /// dirty or a source changed, and changes only when its recompute stores a new value. Returns `1` iff it recomputed.
+    let incVisit (j: int) : int =
+        ensure fun r -> 0 <= r && r <= 1
+        if j < 0 || j >= IncCap then 0
+        else
+            let dirty = (incFlags.[j] &&& IncDirty) <> 0
+            let a = incSrc.[j * IncSrcCap]
+            let b = incSrc.[j * IncSrcCap + 1]
+            if a < 0 then
+                incFlags.[j] <- if dirty then IncChanged else 0
+                0
+            elif dirty || incSrcChanged a || incSrcChanged b then
+                let changed = incRecompute.[j] j
+                incFlags.[j] <- if changed then IncChanged else 0
+                1
+            else
+                incFlags.[j] <- 0
+                0
+
+    /// `Incremental.stabilize`: one pass in creation (topological) order over every node (`incVisit`).
+    let incStabilize () : int =
+        ensure fun r -> 0 <= r
+        let n = incCount ()
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            incFlags.[i] <- incFlags.[i] &&& IncDirty
+            i <- i + 1
+        let mutable runs = 0
+        let mutable j = 0
+        while j < n do
+            invariant (0 <= j && j <= n && 0 <= runs && runs <= j)
+            decreases (n - j)
+            let r = incVisit j
+            runs <- runs + r
+            j <- j + 1
+        runs

@@ -16,6 +16,7 @@ open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Compiler.Service.Baker.ReactorIncrementalElaborator
 open Clef.Compiler.Service.Baker.DContAndActorElaborator
+open Clef.Compiler.Service.Baker.LiveActorLowering
 
 // =========================================================================
 // Zone A AST -> Immutable SoA PHG Revision Builder (Clef.Compiler.Service)
@@ -1289,6 +1290,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
     // Baker: settle actor / continuation intrinsics into ordinary nodes before the node count is fixed.
     // Nodes at or above `userAstCnt` are Baker-synthesized carriers, never user-written escapes (`CCS8023`).
     let userAstCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    bakeLiveActors src tok ast ex sym st
     rxBakePhaseB src tok ast ex sym st
     bakeDContAndActors src tok ast ex sym st
     let _sFn = sym.Core.Fn

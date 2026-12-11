@@ -1991,6 +1991,7 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         elif tokEqLit src tok memT "turnStrictFuel" then (int CallKind.ActorTurnStrictFuel)
         elif tokEqLit src tok memT "spawn" then (int CallKind.ActorSpawn)
         elif tokEqLit src tok memT "armTimer" then (int CallKind.ActorArmTimer)
+        elif tokEqLit src tok memT "runSystem" then (int CallKind.ActorRunSystem)
         else -1
     elif tokEqLit src tok modT "ReplyToken" then
         if tokEqLit src tok memT "reply" then (int CallKind.ReplyTokenReply)
@@ -2014,6 +2015,8 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         elif tokEqLit src tok memT "transferForeignHandle" then (int CallKind.ProsperoTransferForeignHandle)
         elif tokEqLit src tok memT "retireToken" then (int CallKind.ProsperoRetireToken)
         elif tokEqLit src tok memT "dispatchControlViaMailbox" then (int CallKind.ProsperoDispatchControlViaMailbox)
+        elif tokEqLit src tok memT "currentToken" then (int CallKind.ProsperoCurrentToken)
+        elif tokEqLit src tok memT "superviseFault" then (int CallKind.ProsperoSuperviseFault)
         else -1
     elif tokEqLit src tok modT "PlatformAsync" then
         if tokEqLit src tok memT "submit" then (int CallKind.PlatformAsyncSubmit)
@@ -2033,6 +2036,12 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         else -1
     elif tokEqLit src tok modT "Incremental" then
         if tokEqLit src tok memT "withCutoff" then (int CallKind.IncrementalWithCutoff)
+        elif tokEqLit src tok memT "var" then (int CallKind.IncrementalVar)
+        elif tokEqLit src tok memT "set" then (int CallKind.IncrementalSet)
+        elif tokEqLit src tok memT "map1" then (int CallKind.IncrementalMap1)
+        elif tokEqLit src tok memT "map2" then (int CallKind.IncrementalMap2)
+        elif tokEqLit src tok memT "stabilize" then (int CallKind.IncrementalStabilize)
+        elif tokEqLit src tok memT "read" then (int CallKind.IncrementalRead)
         else -1
     else -1
 

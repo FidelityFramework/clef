@@ -102,6 +102,17 @@ let literal AC_IN_DC_YIELD_CUT = 35
 let literal AC_IN_DC_STEP = 36
 let literal AC_IN_DC_CLONE_REAL = 37
 let literal AC_IN_DC_ABORT = 38
+// Live runtime surface (`Actor.runSystem`, Prospero tokens and supervision, `Incremental` cutoff graphs): typed in place
+// by ExprChecker, lowered onto the prelude `ActorRuntime` / `IncrementalRuntime` modules (`LiveActorLowering`).
+let literal AC_IN_RUN_SYSTEM = 39
+let literal AC_IN_PR_CUR_TOKEN = 40
+let literal AC_IN_PR_SUPERVISE = 41
+let literal AC_IN_INC_VAR = 42
+let literal AC_IN_INC_SET = 43
+let literal AC_IN_INC_MAP1 = 44
+let literal AC_IN_INC_MAP2 = 45
+let literal AC_IN_INC_STABILIZE = 46
+let literal AC_IN_INC_READ = 47
 
 // ---- Affine use-count modes -------------------------------------------------
 let literal AC_USE_MOVE = 0      // passing the token (or an alias) as a call argument consumes it (ReplyToken linearity)
@@ -172,7 +183,10 @@ prove ac_codes_ordered =
         && AC_IN_PAT_SELECT < AC_IN_RX_LEVELIZE && AC_IN_RX_LEVELIZE < AC_IN_RX_FAN_OUT && AC_IN_RX_FAN_OUT < AC_IN_RX_COMBINE
         && AC_IN_RX_COMBINE < AC_IN_RX_TIE_BREAK && AC_IN_RX_TIE_BREAK < AC_IN_INC_CUTOFF
         && AC_IN_INC_CUTOFF < AC_IN_DC_CREATE && AC_IN_DC_CREATE < AC_IN_DC_YIELD_CUT && AC_IN_DC_YIELD_CUT < AC_IN_DC_STEP
-        && AC_IN_DC_STEP < AC_IN_DC_CLONE_REAL && AC_IN_DC_CLONE_REAL < AC_IN_DC_ABORT)
+        && AC_IN_DC_STEP < AC_IN_DC_CLONE_REAL && AC_IN_DC_CLONE_REAL < AC_IN_DC_ABORT
+        && AC_IN_DC_ABORT < AC_IN_RUN_SYSTEM && AC_IN_RUN_SYSTEM < AC_IN_PR_CUR_TOKEN && AC_IN_PR_CUR_TOKEN < AC_IN_PR_SUPERVISE
+        && AC_IN_PR_SUPERVISE < AC_IN_INC_VAR && AC_IN_INC_VAR < AC_IN_INC_SET && AC_IN_INC_SET < AC_IN_INC_MAP1
+        && AC_IN_INC_MAP1 < AC_IN_INC_MAP2 && AC_IN_INC_MAP2 < AC_IN_INC_STABILIZE && AC_IN_INC_STABILIZE < AC_IN_INC_READ)
 
 prove ac_use_modes_distinct =
     ensure (AC_USE_MOVE <> AC_USE_RESUME && AC_USE_RESUME <> AC_USE_PAT_STEP && AC_USE_MOVE <> AC_USE_PAT_STEP
@@ -215,6 +229,7 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
         elif tokEqLit src tok m "turnStrictFuel" then AC_IN_TURN_FUEL
         elif tokEqLit src tok m "spawn" then AC_IN_SPAWN
         elif tokEqLit src tok m "armTimer" then AC_IN_ARM_TIMER
+        elif tokEqLit src tok m "runSystem" then AC_IN_RUN_SYSTEM
         else AC_IN_NONE
     elif modTag = AC_MOD_REPLY then
         if tokEqLit src tok m "reply" then AC_IN_REPLY else AC_IN_NONE
@@ -237,6 +252,8 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
         elif tokEqLit src tok m "transferForeignHandle" then AC_IN_PR_XFER
         elif tokEqLit src tok m "retireToken" then AC_IN_PR_RETIRE
         elif tokEqLit src tok m "dispatchControlViaMailbox" then AC_IN_PR_DISPATCH
+        elif tokEqLit src tok m "currentToken" then AC_IN_PR_CUR_TOKEN
+        elif tokEqLit src tok m "superviseFault" then AC_IN_PR_SUPERVISE
         else AC_IN_NONE
     elif modTag = AC_MOD_PLATFORM then
         if tokEqLit src tok m "submit" then AC_IN_PA_SUBMIT
@@ -255,7 +272,14 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
         elif tokEqLit src tok m "tieBreak" then AC_IN_RX_TIE_BREAK
         else AC_IN_NONE
     elif modTag = AC_MOD_INCREMENTAL then
-        if tokEqLit src tok m "withCutoff" then AC_IN_INC_CUTOFF else AC_IN_NONE
+        if tokEqLit src tok m "withCutoff" then AC_IN_INC_CUTOFF
+        elif tokEqLit src tok m "var" then AC_IN_INC_VAR
+        elif tokEqLit src tok m "set" then AC_IN_INC_SET
+        elif tokEqLit src tok m "map1" then AC_IN_INC_MAP1
+        elif tokEqLit src tok m "map2" then AC_IN_INC_MAP2
+        elif tokEqLit src tok m "stabilize" then AC_IN_INC_STABILIZE
+        elif tokEqLit src tok m "read" then AC_IN_INC_READ
+        else AC_IN_NONE
     else AC_IN_NONE
 
 /// Function index of the trusted `[<ClefIntrinsic>]` val named by the `Mod.member` callee, else `-1`.
@@ -284,7 +308,7 @@ let acIntrinsicFnOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.CoreIntrinsic then fi
                         else -1
 
-/// Map a post-typecheck stamped `CallKind` (`122..159`, stamped by `ExprChecker` only on verified `[<ClefIntrinsic>]`
+/// Map a post-typecheck stamped `CallKind` (`122..168`, stamped by `ExprChecker` only on verified `[<ClefIntrinsic>]`
 /// actor/protocol/reactor calls) to its `AC_IN_*` code (`AC_IN_NONE` for any other call kind).
 let acCallKindToCode (ck: int) : int =
     if ck = (int CallKind.ActorSelf) then AC_IN_SELF
@@ -325,6 +349,15 @@ let acCallKindToCode (ck: int) : int =
     elif ck = (int CallKind.ReactorCombine) then AC_IN_RX_COMBINE
     elif ck = (int CallKind.ReactorTieBreak) then AC_IN_RX_TIE_BREAK
     elif ck = (int CallKind.IncrementalWithCutoff) then AC_IN_INC_CUTOFF
+    elif ck = (int CallKind.ActorRunSystem) then AC_IN_RUN_SYSTEM
+    elif ck = (int CallKind.ProsperoCurrentToken) then AC_IN_PR_CUR_TOKEN
+    elif ck = (int CallKind.ProsperoSuperviseFault) then AC_IN_PR_SUPERVISE
+    elif ck = (int CallKind.IncrementalVar) then AC_IN_INC_VAR
+    elif ck = (int CallKind.IncrementalSet) then AC_IN_INC_SET
+    elif ck = (int CallKind.IncrementalMap1) then AC_IN_INC_MAP1
+    elif ck = (int CallKind.IncrementalMap2) then AC_IN_INC_MAP2
+    elif ck = (int CallKind.IncrementalStabilize) then AC_IN_INC_STABILIZE
+    elif ck = (int CallKind.IncrementalRead) then AC_IN_INC_READ
     else AC_IN_NONE
 
 /// Typechecker-resolved concrete callee function index stamped on a direct `CallKind.User` call (`ast.F5.[n]`),

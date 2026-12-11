@@ -22,6 +22,7 @@ open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
 open Clef.Compiler.Service.Baker.DContStateMachineElaborator
+open Clef.Compiler.Service.Baker.LiveActorLowering
 
 /// True iff nominal type name `(rOff, rLen)` matches base token `nt` (exact or generic-instantiation suffix).
 let tcNominalNameMatchesTok (src: int array) (rOff: int) (rLen: int) (tok: TokenSoA) (nt: int) : bool =
@@ -858,7 +859,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let bt = tcAstTok ast baseN 0
                     recordTypeDiag (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.NotRecord) sym st
             else
-                if expectedTy >= (int TypeRange.RecBase) && expectedTy < (int TypeRange.DuBase) then
+                if ast.F5.[o] = -2 && ast.F4.[o].Idx >= 0 && ast.F4.[o].Idx < st.[(stSlotIdx StateSlot.RecCnt)] then
+                    // A synthesized record literal pinned to its record type (`LiveActorLowering` decoders).
+                    recId <- ast.F4.[o].Idx
+                elif expectedTy >= (int TypeRange.RecBase) && expectedTy < (int TypeRange.DuBase) then
                     recId <- expectedTy - (int TypeRange.RecBase)
                 elif fCnt > 0 then
                     recId <- findRecByAllFields src tok ex sym st fStart fCnt
@@ -1322,6 +1326,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let retTyNode = ast.F4.[o].Idx
             let boundNameTok = ast.F5.[o] - 1
             let rawLamAux = ast.Aux.[o]
+            // A let-bound function that may be spawned as a split behavior keeps an unchecked copy (live runtime).
+            if boundNameTok >= 0 && bodyN >= 0 then laRecordPristine boundNameTok o bodyN src tok ast ex sym st
             let isRec = (rawLamAux &&& 1) <> 0
             let isNamed = ((rawLamAux >>> 1) &&& 1) <> 0
             let hasExpFn = expectedTy >= (int TypeRange.FnBase) && expectedTy < (int TypeRange.TvarBase)
@@ -1329,7 +1335,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let expPCnt = if hasExpFn then _sFnSig.ParamCnt.[expSigOff] else 0
             let expRet = if hasExpFn then _sFnSig.RetTy.[expSigOff] else (int PrimType.Unknown)
             let annotRet = if retTyNode >= 0 then resolveTypeNode retTyNode src tok ast ex sym st else (int PrimType.Unknown)
-            let targetRet = if annotRet <> (int PrimType.Unknown) then annotRet else expRet
+            // An expected return that is still a type variable (an uninferred callee type parameter) carries no
+            // information: the body's own type settles the signature, so the lambda joins its concrete closure set.
+            let targetRet = if annotRet <> (int PrimType.Unknown) then annotRet elif isTyVarTy expRet then (int PrimType.Unknown) else expRet
             let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
             let savedFloor = st.[(stSlotIdx StateSlot.LocFloor)]
             let pcSafeL = if pCnt > 0 then pCnt else 0
@@ -1341,6 +1349,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let pty =
                     if pTyNode = -2 then (int PrimType.Unit)
                     elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
+                    elif pTyNode <= -100 then 0 - pTyNode - 100
                     elif hasExpFn && pi < expPCnt then
                         let ep = tcFnParamTy sym expSigOff pi
                         if ep <> (int PrimType.Unknown) && not (isTyVarTy ep) then ep else (int PrimType.Int)
@@ -1474,6 +1483,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let isDcCreateA = ckPreA = (int CallKind.DContCreate) && argCnt = 2
                 let dcPristineA = if isDcCreateA then tcCloneAstSubtree ex.[argStart + 1] ast ex st 0 else -1
                 let dcErrBeforeA = st.[(stSlotIdx StateSlot.ErrCnt)]
+                // Live runtime lowering: in-place codes keep unchecked copies of their arguments.
+                let laCodeA = acCallKindToCode ckPreA
+                let laOnA = laLowers laCodeA (laLiveProgram src tok sym st)
+                let laPrisA : int array = Array.create LA_ARG_CAP (-1)
+                if laOnA && laInPlace laCodeA then
+                    let mutable lpi = 0
+                    while lpi < argCnt && lpi < LA_ARG_CAP do
+                        laPrisA.[lpi] <- tcCloneAstSubtree ex.[argStart + lpi] ast ex st 0
+                        lpi <- lpi + 1
                 let argCapA = if argCnt > 0 then argCnt else 1
                 let argTysA : int array = Array.create argCapA (int PrimType.Unknown)
                 let argUnifyOkA : int array = Array.create argCapA 1
@@ -1559,6 +1577,39 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ex.[at + hiA] <- ex.[argStart + hiA]
                                 hiA <- hiA + 1
                             ex.[at + argCnt] <- helperA
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- at + argCnt + 1
+                            ast.F2.[o] <- nodeIndex (at)
+                            ast.Aux.[o] <- -1
+                if laOnA && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
+                    // Live runtime: the typed lowering (closed helper over the arguments, or in-place block) is stashed
+                    // past the arguments (`ex.[F2 + F3]`) for Baker (`bakeLiveActors`).
+                    let laTysA : int array = Array.create LA_ARG_CAP (int PrimType.Unknown)
+                    let mutable lti = 0
+                    while lti < argCnt && lti < LA_ARG_CAP do
+                        laTysA.[lti] <- argTysA.[lti]
+                        lti <- lti + 1
+                    let laR = laLower laCodeA laPrisA laTysA argCnt ty src tok ast ex sym st
+                    if laR < 0 then
+                        let laTok = acCallTok o ast
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: live actor runtime cannot lower this call (a message, request, reply or node value that is not a record or tuple of int and bool leaves, or a split behavior outside the supported suspension shape)" (if laTok >= 0 then tokStart tok laTok else 0) (if laTok >= 0 then tokLen tok laTok else 1) (int DiagKind.TypeMismatch) (-1) sym st
+                    else
+                        let laErrA = st.[(stSlotIdx StateSlot.ErrCnt)]
+                        if laInPlace laCodeA then
+                            let _ = checkExpr laR ty src tok ast ex sym strBuf st
+                            ()
+                        else
+                            let laPc = if argCnt < 0 then 0 else argCnt
+                            let laSig = if laPc >= 0 then internFnSigArr sym st laPc ty laTysA else -1
+                            let _ = checkExpr laR laSig src tok ast ex sym strBuf st
+                            ()
+                        laMarkEscapes laR LA_DEPTH ast ex sym st
+                        let at = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] = laErrA && at >= 0 && at + argCnt + 1 <= ex.Length then
+                            let mutable lsi = 0
+                            while lsi < argCnt do
+                                ex.[at + lsi] <- ex.[argStart + lsi]
+                                lsi <- lsi + 1
+                            ex.[at + argCnt] <- laR
                             st.[(stSlotIdx StateSlot.ExCnt)] <- at + argCnt + 1
                             ast.F2.[o] <- nodeIndex (at)
                             ast.Aux.[o] <- -1
@@ -4033,9 +4084,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: mutable binding is forbidden inside erased contracts" (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) (int DiagKind.ContractImpure) sym st
             let tyNode = ast.F3.[o].Idx
             let rhsN = ast.F4.[o].Idx
-            let mutable tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st else (int PrimType.Unknown)
+            // `tyNode <= -100` pins a synthesized binding to checked type `-tyNode - 100` (`LiveActorLowering`).
+            let mutable tyAnnot = if tyNode >= 0 then resolveTypeNode tyNode src tok ast ex sym st elif tyNode <= -100 then 0 - tyNode - 100 else (int PrimType.Unknown)
             let mutable handledPolyLet = false
-            if isMut = 0 && tyNode < 0 && nameTok >= 0 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
+            if isMut = 0 && tyNode < 0 && tyNode > -100 && nameTok >= 0 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
                 let pRetNode : int array = Array.create 1 (-1)
                 let pTpInfo : int array = Array.zeroCreate 2
                 let pMeetTys : int array = Array.zeroCreate 64

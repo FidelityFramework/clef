@@ -196,6 +196,14 @@ module Actor =
     [<ClefIntrinsic("Actor.armTimer")>]
     val armTimer (delay: int<ms>) (tag: int) : int
 
+    /// Boots a live supervision domain, runs `entry` as its root, then dispatches actor turns until the domain is
+    /// quiescent or `maxTurns` dispatch steps have run.
+    /// @param maxTurns: Upper bound on dispatch steps (turns, resumptions and timer edges).
+    /// @param entry: Root body; spawns and sends inside it target the live domain.
+    /// @returns: Result of `entry`.
+    [<ClefIntrinsic("Actor.runSystem")>]
+    val runSystem<'T> (maxTurns: int) (entry: unit -> 'T) : 'T
+
 /// Linear reply-table operations.
 [<ClefCorePrelude>]
 module ReplyToken =
@@ -471,6 +479,21 @@ module Prospero =
     [<ClefIntrinsic("Prospero.dispatchControlViaMailbox")>]
     val dispatchControlViaMailbox (mailbox: int) (event: ControlEventKind) : unit
 
+    /// Pins the current incarnation of a slot.
+    /// @param target: Supervised actor slot.
+    /// @returns: Token naming the slot's live generation.
+    [<ClefIntrinsic("Prospero.currentToken")>]
+    val currentToken<'Msg> (target: ActorRef<'Msg>) : IncarnationToken
+
+    /// Records a fault of `target` and applies the supervisor's restart strategy within the restart window.
+    /// @param target: Faulted actor slot.
+    /// @param strategy: Restart scope.
+    /// @param maxRestarts: Restarts admitted per window before escalation.
+    /// @param window: Restart window duration.
+    /// @returns: Directive applied to the faulted slot.
+    [<ClefIntrinsic("Prospero.superviseFault")>]
+    val superviseFault<'Msg> (target: ActorRef<'Msg>) (strategy: RestartStrategy) (maxRestarts: int) (window: int<ms>) : SupervisorDirective
+
 /// Incarnation-bound asynchronous platform operations.
 [<ClefCorePrelude>]
 module PlatformAsync =
@@ -492,6 +515,812 @@ module PlatformAsync =
     /// @param operation: Platform operation identifier.
     [<ClefIntrinsic("PlatformAsync.onComplete")>]
     val onComplete (token: IncarnationToken) (operation: int) : unit
+
+/// Live supervision domain behind `Actor.runSystem` (prospero-supervision.md §§2-9, scheduler-contract.md §§3-9,
+/// synchronous-rpc-liveness.md, platform-bindings.md "PlatformAsync Quiescence Boundary"). One boot epoch owns:
+///   * Prospero control columns: per-slot `SlotHeader` (`State`, `Severity`, `Fate`, `Gen`), `SpawnOrder`,
+///     `RestartCount`, `WindowStart`, `TeardownCount` and `CutClaim`;
+///   * Olivier mailbox rings over a bounded per-slot `EnvelopePool` of `RtMboxCap` envelopes (`RtEnvWords` words
+///     each); a full pool refuses admission;
+///   * the epoch-keyed `replyTable`, one entry per caller slot, keyed by `(BootEpoch, Slot, Gen, Seq)`;
+///   * the `TimerEdgeTable`: armed timers and submitted platform operations, each counted in its incarnation's
+///     `TeardownCount` until it fires, completes or is cancelled (`QuiescedNow`);
+///   * the Ariel ready ring and `ActiveSlot`.
+/// Each slot's typed state and behavior live in its turn closure (`rtTurn`); messages and replies cross slots as
+/// flat words written by compiler-saturated encoders and read back by saturated decoders. A behavior that calls
+/// `Actor.postAndReply*` runs as a real `DCont` frame: the call yields at an `RpcReplyReady` cut, the caller slot
+/// parks with an open `CutClaim`, and `ReplyToken.reply` claims the cut and re-enqueues the caller, whose frame
+/// resumes after the call. Outside `Actor.runSystem` the domain is not live and every operation keeps its
+/// single-image meaning (sends refused, `Actor.self ()` the root slot).
+[<ClefCorePrelude>]
+module ActorRuntime =
+    /// Slots per boot epoch.
+    let literal RtSlotCap = 64
+
+    /// Envelopes per slot pool.
+    let literal RtMboxCap = 16
+
+    /// Words per envelope (message words, then the four reply-key words of a call).
+    let literal RtEnvWords = 16
+
+    /// Timer and platform-operation edges per boot epoch.
+    let literal RtTimerCap = 64
+
+    /// Generation horizon of `SlotHeader.Gen`.
+    let literal RtMaxGen = 65535
+
+    /// Scalar registers.
+    let literal RgLive = 0
+    let literal RgEpoch = 1
+    let literal RgActive = 2
+    let literal RgNextSeq = 3
+    let literal RgSlotCnt = 4
+    let literal RgSpawnSeq = 5
+    let literal RgReadyHead = 6
+    let literal RgReadyCnt = 7
+    let literal RgStageLen = 8
+    let literal RgTurns = 9
+    let literal RgRefused = 10
+    let literal RgRegs = 16
+
+    /// Turn-closure operations and outcomes.
+    let literal RtOpDeliver = 0
+    let literal RtOpResume = 1
+    let literal RtOpReset = 2
+    let literal RtTurnDone = 0
+    let literal RtTurnSuspended = 1
+
+    /// Suspension state of a slot's frame.
+    let literal RtSusNone = 0
+    let literal RtSusAwaiting = 1
+    let literal RtSusResumeReady = 2
+
+    /// First-claim word of a slot's suspended cut.
+    let literal RtCutNone = 0
+    let literal RtCutOpen = 1
+    let literal RtCutClaimed = 2
+
+    /// Reply-table entry states.
+    let literal RtRpVacant = 0
+    let literal RtRpPending = 1
+    let literal RtRpReplied = 2
+    let literal RtRpFaulted = 3
+
+    /// Fault codes (the `RpcFault` cases in declaration order).
+    let literal RtFtTimeout = 0
+    let literal RtFtCrashed = 1
+    let literal RtFtStopped = 2
+    let literal RtFtBudget = 3
+    let literal RtFtAdmission = 4
+
+    /// Edge kinds of the timer table.
+    let literal RtTmFree = 0
+    let literal RtTmTimer = 1
+    let literal RtTmOp = 2
+    let literal RtTmOpCancelling = 3
+
+    prove rt_layout =
+        ensure (RtSlotCap >= 1 && RtMboxCap >= 1 && RtEnvWords >= 8 && RtTimerCap >= 1 && RgRefused < RgRegs
+            && RtOpDeliver < RtOpResume && RtOpResume < RtOpReset && RtSusNone < RtSusAwaiting && RtSusAwaiting < RtSusResumeReady
+            && RtCutNone < RtCutOpen && RtCutOpen < RtCutClaimed && RtRpVacant < RtRpPending && RtRpPending < RtRpReplied && RtRpReplied < RtRpFaulted)
+
+    let rtRegs : int array = Array.create RgRegs 0
+    let rtNow : int<ms> array = Array.create 1 0<ms>
+    let rtHeader : SlotHeader array = Array.create RtSlotCap { State = SlotVacant; Severity = StopUnrequested; Fate = FatePending; Gen = 0 }
+    let rtSpawnOrder : int array = Array.create RtSlotCap 0
+    let rtRestartCount : int array = Array.create RtSlotCap 0
+    let rtWindowStart : int<ms> array = Array.create RtSlotCap 0<ms>
+    let rtTeardown : int array = Array.create RtSlotCap 0
+    let rtCutClaim : int array = Array.create RtSlotCap 0
+    let rtSuspend : int array = Array.create RtSlotCap 0
+    let rtQueued : int array = Array.create RtSlotCap 0
+    let rtReady : int array = Array.create RtSlotCap 0
+    let rtMbHead : int array = Array.create RtSlotCap 0
+    let rtMbCount : int array = Array.create RtSlotCap 0
+    let rtMbWords : int array = Array.create (RtSlotCap * RtMboxCap * RtEnvWords) 0
+    let rtStage : int array = Array.create RtEnvWords 0
+    let rtRpState : int array = Array.create RtSlotCap 0
+    let rtRpCallee : int array = Array.create RtSlotCap (-1)
+    let rtRpGen : int array = Array.create RtSlotCap 0
+    let rtRpSeq : int array = Array.create RtSlotCap (-1)
+    let rtRpFault : int array = Array.create RtSlotCap 0
+    let rtRpTimed : int array = Array.create RtSlotCap 0
+    let rtRpDeadline : int<ms> array = Array.create RtSlotCap 0<ms>
+    let rtRpWords : int array = Array.create (RtSlotCap * RtEnvWords) 0
+    let rtTmKind : int array = Array.create RtTimerCap 0
+    let rtTmSlot : int array = Array.create RtTimerCap 0
+    let rtTmGen : int array = Array.create RtTimerCap 0
+    let rtTmTag : int array = Array.create RtTimerCap 0
+    let rtTmDeadline : int<ms> array = Array.create RtTimerCap 0<ms>
+    let rtTurn : (int -> int -> int) array = Array.create RtSlotCap (fun (op: int) (arg: int) -> RtTurnDone)
+
+    /// Binder names of compiler-saturated encoders, decoders and behavior frames, resolved by spelling (never called).
+    let rtBinders (rtA0: int) (rtA1: int) (rtA2: int) (rtA3: int) (rtEnv: int) (rtH: int) (rtX: int) (rtN: int) (rtNew: int) (rtOld: int)
+                  (rtK0: int) (rtK1: int) (rtK2: int) (rtK3: int) (rtK4: int) (rtK5: int) (rtK6: int) (rtK7: int)
+                  (rtK8: int) (rtK9: int) (rtK10: int) (rtK11: int) (rtK12: int) (rtK13: int) (rtK14: int) (rtK15: int)
+                  (rtSeq1: int) (rtSeq2: int) (rtSeq3: int) (rtSeq4: int) (rtSeq5: int) (rtSeq6: int) (rtSeq7: int) (rtSeq8: int)
+                  (rtRpc1: int) (rtRpc2: int) (rtRpc3: int) (rtRpc4: int) (rtRpc5: int) (rtRpc6: int) (rtRpc7: int) (rtRpc8: int)
+                  (rtReq1: int) (rtReq2: int) (rtReq3: int) (rtReq4: int) (rtReq5: int) (rtReq6: int) (rtReq7: int) (rtReq8: int) : int =
+        rtA0 + rtA1 + rtA2 + rtA3 + rtEnv + rtH + rtX + rtN + rtNew + rtOld + rtK0 + rtK1 + rtK2 + rtK3 + rtK4 + rtK5 + rtK6 + rtK7
+            + rtK8 + rtK9 + rtK10 + rtK11 + rtK12 + rtK13 + rtK14 + rtK15 + rtSeq1 + rtSeq2 + rtSeq3 + rtSeq4 + rtSeq5 + rtSeq6
+            + rtSeq7 + rtSeq8 + rtRpc1 + rtRpc2 + rtRpc3 + rtRpc4 + rtRpc5 + rtRpc6 + rtRpc7 + rtRpc8 + rtReq1 + rtReq2 + rtReq3
+            + rtReq4 + rtReq5 + rtReq6 + rtReq7 + rtReq8
+
+    // ---- Registers and slot predicates -------------------------------------------------------
+
+    /// True while an `Actor.runSystem` domain is live.
+    let rtLive () : bool =
+        rtRegs.[RgLive] = 1
+
+    /// Boot epoch of the live domain (`1` outside it).
+    let rtEpoch () : int =
+        ensure fun r -> r >= 1
+        let e = rtRegs.[RgEpoch]
+        if e >= 1 then e else 1
+
+    /// True iff `s` names an allocated slot.
+    let rtValidSlot (s: int) : bool =
+        s >= 0 && s < RtSlotCap && s < rtRegs.[RgSlotCnt]
+
+    /// Live generation of slot `s` (`0` when unallocated).
+    let rtGenOf (s: int) : int =
+        ensure fun r -> 0 <= r && r <= RtMaxGen
+        if rtValidSlot s then
+            let g = rtHeader.[s].Gen
+            if g >= 0 && g <= RtMaxGen then g else 0
+        else 0
+
+    /// True iff slot `s` admits and dispatches turns.
+    let rtIsActive (s: int) : bool =
+        if rtValidSlot s then
+            match rtHeader.[s].State with
+            | SlotActive -> true
+            | _ -> false
+        else false
+
+    /// Slot of the turn currently executing, or `-1`.
+    let rtActive () : int =
+        ensure fun r -> -1 <= r && r < RtSlotCap
+        let a = rtRegs.[RgActive]
+        if a >= 0 && a < RtSlotCap && a < rtRegs.[RgSlotCnt] then a else -1
+
+    // ---- Ariel ready ring ----------------------------------------------------------------------
+
+    /// Enqueues slot `s` once (`rtQueued` guards duplicates).
+    let rtEnqueue (s: int) : unit =
+        if rtValidSlot s && rtQueued.[s] = 0 then
+            let cnt = rtRegs.[RgReadyCnt]
+            let head = rtRegs.[RgReadyHead]
+            if cnt >= 0 && cnt < RtSlotCap && head >= 0 && head < RtSlotCap then
+                let tail = (head + cnt) % RtSlotCap
+                if tail >= 0 && tail < RtSlotCap then
+                    rtReady.[tail] <- s
+                    rtRegs.[RgReadyCnt] <- cnt + 1
+                    rtQueued.[s] <- 1
+
+    /// Dequeues the next ready slot, or `-1` when the ring is empty.
+    let rtDequeue () : int =
+        ensure fun r -> -1 <= r && r < RtSlotCap
+        let cnt = rtRegs.[RgReadyCnt]
+        let head = rtRegs.[RgReadyHead]
+        if cnt <= 0 || cnt > RtSlotCap || head < 0 || head >= RtSlotCap then -1
+        else
+            let s = rtReady.[head]
+            rtRegs.[RgReadyHead] <- (head + 1) % RtSlotCap
+            rtRegs.[RgReadyCnt] <- cnt - 1
+            if s >= 0 && s < RtSlotCap then
+                rtQueued.[s] <- 0
+                s
+            else -1
+
+    // ---- Word staging (compiler-saturated encoders) ----------------------------------------------
+
+    /// Opens an empty staged message; returns the first word offset.
+    let rtBegin () : int =
+        ensure fun r -> r = 0
+        rtRegs.[RgStageLen] <- 0
+        0
+
+    /// Stages word `w` at offset `at`; returns the next offset. Words past `RtEnvWords` overflow the envelope.
+    let rtPut (at: int) (w: int) : int =
+        if at >= 0 && at < RtEnvWords then rtStage.[at] <- w
+        let next = if at >= 0 then at + 1 else RtEnvWords + 1
+        rtRegs.[RgStageLen] <- next
+        next
+
+    /// Word `k` of the envelope whose first word is at `env`.
+    let rtEnvWord (env: int) (k: int) : int =
+        let i = env + k
+        if env >= 0 && k >= 0 && k < RtEnvWords && i >= 0 && i < rtMbWords.Length then rtMbWords.[i] else 0
+
+    /// First word of envelope `i` of slot `s`.
+    let rtEnvBase (s: int) (i: int) : int =
+        require (0 <= s && s < RtSlotCap && 0 <= i && i < RtMboxCap)
+        ensure fun r -> 0 <= r && r + RtEnvWords <= RtSlotCap * RtMboxCap * RtEnvWords
+        (s * RtMboxCap + i) * RtEnvWords
+
+    // ---- Olivier mailbox rings ---------------------------------------------------------------------
+
+    /// Commits the `len` staged words into slot `s`'s ring; `false` when the pool is exhausted (admission refused).
+    let rtPush (s: int) (len: int) : bool =
+        if s < 0 || s >= RtSlotCap || not (rtIsActive s) || len < 0 || len > RtEnvWords then false
+        else
+            let cnt = rtMbCount.[s]
+            let head = rtMbHead.[s]
+            if cnt < 0 || cnt >= RtMboxCap || head < 0 || head >= RtMboxCap then
+                rtRegs.[RgRefused] <- rtRegs.[RgRefused] + 1
+                false
+            else
+                let idx = (head + cnt) % RtMboxCap
+                if idx < 0 || idx >= RtMboxCap then false
+                else
+                    let b = rtEnvBase s idx
+                    let mutable k = 0
+                    while k < len do
+                        invariant (0 <= k && k <= len)
+                        decreases (len - k)
+                        if b + k < rtMbWords.Length && k < rtStage.Length then rtMbWords.[b + k] <- rtStage.[k]
+                        k <- k + 1
+                    rtMbCount.[s] <- cnt + 1
+                    if rtSuspend.[s] = RtSusNone then rtEnqueue s
+                    true
+
+    /// Retires the head envelope of slot `s` once its turn completed.
+    let rtPop (s: int) : unit =
+        if s >= 0 && s < RtSlotCap then
+            let cnt = rtMbCount.[s]
+            if cnt > 0 && cnt <= RtMboxCap then
+                rtMbHead.[s] <- (rtMbHead.[s] + 1) % RtMboxCap
+                rtMbCount.[s] <- cnt - 1
+
+    /// Empties slot `s`'s ring (a retired incarnation's envelopes never reach its successor).
+    let rtClearMailbox (s: int) : unit =
+        if s >= 0 && s < RtSlotCap then
+            rtMbHead.[s] <- 0
+            rtMbCount.[s] <- 0
+
+    // ---- Sends --------------------------------------------------------------------------------------
+
+    /// `Actor.tell`: commits the staged message to slot `slot` of epoch `epoch`.
+    let rtTell (epoch: int) (slot: int) (len: int) : Result<unit, RpcFault> =
+        if not (rtLive ()) then Error RpcAdmissionRefused
+        elif epoch <> rtEpoch () || not (rtIsActive slot) then Error RpcCalleeStopped
+        elif rtPush slot len then Ok ()
+        else Error RpcAdmissionRefused
+
+    /// `Actor.sendWithToken`: as `rtTell`, admitted only while generation `gen` is the slot's live incarnation.
+    let rtSendWithToken (epoch: int) (slot: int) (gen: int) (len: int) : Result<unit, RpcFault> =
+        if not (rtLive ()) then Error RpcAdmissionRefused
+        elif epoch <> rtEpoch () || not (rtIsActive slot) || gen <> rtGenOf slot then Error RpcCalleeStopped
+        elif rtPush slot len then Ok ()
+        else Error RpcAdmissionRefused
+
+    // ---- Reply table ----------------------------------------------------------------------------------
+
+    /// Claims caller `c`'s open cut after its reply entry settled, and re-enqueues it for resumption.
+    let rtSettle (c: int) : unit =
+        if rtValidSlot c && rtSuspend.[c] = RtSusAwaiting && rtCutClaim.[c] = RtCutOpen then
+            rtCutClaim.[c] <- RtCutClaimed
+            rtSuspend.[c] <- RtSusResumeReady
+            rtEnqueue c
+
+    /// Faults caller `c`'s pending entry with fault code `code` and resumes it.
+    let rtFaultEntry (c: int) (code: int) : unit =
+        if rtValidSlot c && rtRpState.[c] = RtRpPending then
+            rtRpState.[c] <- RtRpFaulted
+            rtRpFault.[c] <- code
+            rtSettle c
+
+    /// `Actor.postAndReply*`: opens the active slot's reply entry, appends the reply key
+    /// `(BootEpoch, Slot, Gen, Seq)` to the staged request and commits it to `slot`. Returns the entry's sequence
+    /// number; a refused or undeliverable request settles the entry as faulted at once. `timed` arms `timeout`.
+    let rtPostCore (epoch: int) (slot: int) (timed: bool) (timeout: int<ms>) (len: int) : int =
+        ensure fun r -> -1 <= r
+        let me = rtActive ()
+        if not (rtLive ()) || me < 0 then -1
+        else
+            let seqRaw = rtRegs.[RgNextSeq]
+            let seq = if seqRaw >= 0 then seqRaw else 0
+            rtRegs.[RgNextSeq] <- seq + 1
+            rtRpState.[me] <- RtRpPending
+            rtRpCallee.[me] <- slot
+            rtRpGen.[me] <- rtGenOf me
+            rtRpSeq.[me] <- seq
+            rtRpFault.[me] <- RtFtTimeout
+            rtRpTimed.[me] <- if timed then 1 else 0
+            rtRpDeadline.[me] <- rtNow.[0] + (if timeout > 0<ms> then timeout else 0<ms>)
+            if len < 0 || len + 4 > RtEnvWords then
+                rtRpState.[me] <- RtRpFaulted
+                rtRpFault.[me] <- RtFtAdmission
+            elif epoch <> rtEpoch () || not (rtIsActive slot) then
+                rtRpState.[me] <- RtRpFaulted
+                rtRpFault.[me] <- RtFtStopped
+            else
+                let a0 = rtPut len (rtEpoch ())
+                let a1 = rtPut a0 me
+                let a2 = rtPut a1 (rtGenOf me)
+                let a3 = rtPut a2 seq
+                if not (rtPush slot a3) then
+                    rtRpState.[me] <- RtRpFaulted
+                    rtRpFault.[me] <- RtFtAdmission
+            seq
+
+    /// `Actor.postAndReply` / `postAndReplyWithPriority`: an unsupervised call (`rtPostCore`).
+    let rtPost (epoch: int) (slot: int) (len: int) : int =
+        ensure fun r -> -1 <= r
+        rtPostCore epoch slot false 0<ms> len
+
+    /// `Actor.postAndReplySupervised` / `tryPostAndReplyOwned`: a call that faults with `RpcTimeout` after `timeout`.
+    let rtPostTimed (epoch: int) (slot: int) (timeout: int<ms>) (len: int) : int =
+        ensure fun r -> -1 <= r
+        rtPostCore epoch slot true timeout len
+
+    /// True iff the active slot's entry `seq` holds a reply.
+    let rtRpcOk (seq: int) : bool =
+        let me = rtActive ()
+        me >= 0 && seq >= 0 && rtRpSeq.[me] = seq && rtRpState.[me] = RtRpReplied
+
+    /// Reply word `k` of the active slot's entry `seq`.
+    let rtRpcWord (seq: int) (k: int) : int =
+        let me = rtActive ()
+        let i = me * RtEnvWords + k
+        if me >= 0 && seq >= 0 && k >= 0 && k < RtEnvWords && i >= 0 && i < rtRpWords.Length then rtRpWords.[i] else 0
+
+    /// Fault code of the active slot's entry `seq` (`RtFtAdmission` outside a live turn).
+    let rtRpcCode (seq: int) : int =
+        ensure fun r -> RtFtTimeout <= r && r <= RtFtAdmission
+        let me = rtActive ()
+        if me < 0 || seq < 0 || rtRpSeq.[me] <> seq then RtFtAdmission
+        else
+            let f = rtRpFault.[me]
+            if f >= RtFtTimeout && f <= RtFtAdmission then f else RtFtAdmission
+
+    /// The `RpcFault` of fault code `code`.
+    let rtFaultOf (code: int) : RpcFault =
+        if code = RtFtTimeout then RpcTimeout
+        elif code = RtFtCrashed then RpcCalleeCrashed
+        elif code = RtFtStopped then RpcCalleeStopped
+        elif code = RtFtBudget then RpcBudgetFault
+        else RpcAdmissionRefused
+
+    /// Fault of the active slot's entry `seq`.
+    let rtRpcFault (seq: int) : RpcFault =
+        rtFaultOf (rtRpcCode seq)
+
+    /// `ReplyToken.reply`: settles caller `cSlot`'s entry keyed `(cEpoch, cSlot, cGen, seq)` with the staged reply
+    /// words, claims its cut and re-enqueues it. A stale key (restarted caller, superseded call) is dropped.
+    let rtReply (cEpoch: int) (cSlot: int) (cGen: int) (seq: int) (len: int) : unit =
+        if rtLive () && cEpoch = rtEpoch () && rtValidSlot cSlot && len >= 0 && len <= RtEnvWords
+            && rtRpState.[cSlot] = RtRpPending && rtRpSeq.[cSlot] = seq && rtRpGen.[cSlot] = cGen && cGen = rtGenOf cSlot then
+            let b = cSlot * RtEnvWords
+            let mutable k = 0
+            while k < len do
+                invariant (0 <= k && k <= len)
+                decreases (len - k)
+                if b + k >= 0 && b + k < rtRpWords.Length && k < rtStage.Length then rtRpWords.[b + k] <- rtStage.[k]
+                k <- k + 1
+            rtRpState.[cSlot] <- RtRpReplied
+            rtSettle cSlot
+
+    // ---- Reference constructors (decoded words; invariants settled by clamping) --------------------------
+
+    /// `ActorRef` of slot `slot` in boot epoch `epoch`.
+    let rtMkRef<'Msg> (epoch: int) (slot: int) : ActorRef<'Msg> =
+        let r : ActorRef<'Msg> = { BootEpoch = (if epoch >= 1 then epoch else 1); Slot = (if slot >= 0 then slot else 0) }
+        r
+
+    /// `IncarnationToken` of incarnation `(slot, gen)` in boot epoch `epoch`.
+    let rtMkToken (epoch: int) (slot: int) (gen: int) : IncarnationToken =
+        let t : IncarnationToken = { BootEpoch = (if epoch >= 1 then epoch else 1); Slot = (if slot >= 0 then slot else 0); Gen = (if gen >= 0 then gen else 0) }
+        t
+
+    /// `ReplyToken` of the reply-table entry keyed `(epoch, slot, gen, seq)`.
+    let rtMkReply<'Reply> (epoch: int) (slot: int) (gen: int) (seq: int) : ReplyToken<'Reply> =
+        let sq = if seq >= 0 then seq else 0
+        { Caller = rtMkToken epoch slot gen; Sequence = sq }
+
+    // ---- Spawn ----------------------------------------------------------------------------------------
+
+    /// Claims the next vacant slot (`SlotVacant -> SlotInitializing`), or `-1` when the domain is full.
+    let rtAllocSlot () : int =
+        ensure fun r -> -1 <= r && r < RtSlotCap
+        let n = rtRegs.[RgSlotCnt]
+        if n < 0 || n >= RtSlotCap then -1
+        else
+            rtRegs.[RgSlotCnt] <- n + 1
+            rtHeader.[n] <- { State = SlotInitializing; Severity = StopUnrequested; Fate = FatePending; Gen = 0 }
+            rtSpawnOrder.[n] <- rtRegs.[RgSpawnSeq]
+            rtRegs.[RgSpawnSeq] <- rtRegs.[RgSpawnSeq] + 1
+            rtRestartCount.[n] <- 0
+            rtWindowStart.[n] <- rtNow.[0]
+            rtTeardown.[n] <- 0
+            rtCutClaim.[n] <- RtCutNone
+            rtSuspend.[n] <- RtSusNone
+            rtQueued.[n] <- 0
+            rtMbHead.[n] <- 0
+            rtMbCount.[n] <- 0
+            rtRpState.[n] <- RtRpVacant
+            rtRpSeq.[n] <- -1
+            n
+
+    /// Completes a spawn: the slot admits turns (`SlotInitializing -> SlotActive`).
+    let rtActivate (s: int) : unit =
+        if s >= 0 && s < RtSlotCap then rtHeader.[s] <- { rtHeader.[s] with State = SlotActive }
+
+    /// `Actor.spawn` of a behavior without suspension cuts: the slot's turn folds one decoded message into `state`.
+    /// Returns the claimed slot, `-1` when the domain is full; outside a live domain the single image claims its one
+    /// vacant slot `1`.
+    let rtSpawnSlot<'State> (initial: 'State) (turn: 'State -> int -> 'State) : int =
+        ensure fun r -> -1 <= r && r < RtSlotCap
+        if not (rtLive ()) then 1
+        else
+            let slot = rtAllocSlot ()
+            if slot < 0 then -1
+            else
+                let mutable state = initial
+                rtTurn.[slot] <- (fun (op: int) (arg: int) ->
+                    if op = RtOpReset then state <- initial
+                    elif op = RtOpDeliver then state <- turn state arg
+                    RtTurnDone)
+                rtActivate slot
+                slot
+
+    /// `Actor.spawn` of a behavior split at its `postAndReply*` cuts: each delivered message starts a frame
+    /// (`start state env`), and the slot drives it with `step` until it completes; a suspension parks the slot until
+    /// its reply edge claims the cut. Returns the claimed slot as `rtSpawnSlot`.
+    let rtSpawnFrameSlot<'State> (initial: 'State) (start: 'State -> int -> DContHandle<int, int, 'State>) (step: DContHandle<int, int, 'State> -> int -> DContStep<int, 'State>) : int =
+        ensure fun r -> -1 <= r && r < RtSlotCap
+        if not (rtLive ()) then 1
+        else
+            let slot = rtAllocSlot ()
+            if slot < 0 then -1
+            else
+                let mutable state = initial
+                let mutable cur : DContHandle<int, int, 'State> = { Id = 0; State = 0; CutClaim = 0 }
+                rtTurn.[slot] <- (fun (op: int) (arg: int) ->
+                    if op = RtOpReset then
+                        if cur.Id > 0 then
+                            let _ = DContRuntime.dcrtAbort cur.Id
+                            ()
+                        cur <- { Id = 0; State = 0; CutClaim = 0 }
+                        state <- initial
+                        RtTurnDone
+                    else
+                        if op = RtOpDeliver then cur <- start state arg
+                        match step cur (if op = RtOpDeliver then 0 else arg) with
+                        | DContCompleted s ->
+                            state <- s
+                            cur <- { Id = 0; State = 0; CutClaim = 0 }
+                            RtTurnDone
+                        | DContSuspended _ -> RtTurnSuspended
+                        | DContAborted ->
+                            cur <- { Id = 0; State = 0; CutClaim = 0 }
+                            RtTurnDone)
+                rtActivate slot
+                slot
+
+    /// `Actor.self ()`: the executing turn's slot, or the root slot `0` outside a live turn.
+    let rtSelfSlot () : int =
+        ensure fun r -> 0 <= r && r < RtSlotCap
+        let a = rtActive ()
+        if rtLive () && a >= 0 then a else 0
+
+    // ---- TimerEdgeTable and PlatformAsync -------------------------------------------------------------
+
+    /// First free edge, or `-1`.
+    let rtFreeEdge () : int =
+        ensure fun r -> -1 <= r && r < RtTimerCap
+        let mutable found = -1
+        let mutable i = 0
+        while i < RtTimerCap && found < 0 do
+            invariant (0 <= i && i <= RtTimerCap && -1 <= found && found < RtTimerCap)
+            decreases (RtTimerCap - i)
+            if rtTmKind.[i] = RtTmFree then found <- i
+            i <- i + 1
+        found
+
+    /// Releases edge `i` and decrements its incarnation's teardown count.
+    let rtReleaseEdge (i: int) : unit =
+        if i >= 0 && i < RtTimerCap && rtTmKind.[i] <> RtTmFree then
+            let s = rtTmSlot.[i]
+            rtTmKind.[i] <- RtTmFree
+            if s >= 0 && s < RtSlotCap && rtTeardown.[s] > 0 then rtTeardown.[s] <- rtTeardown.[s] - 1
+
+    /// Opens an edge of kind `kind` for incarnation `(s, gen)`; `false` when the table is full.
+    let rtOpenEdge (kind: int) (s: int) (gen: int) (tag: int) (deadline: int<ms>) : bool =
+        let i = rtFreeEdge ()
+        if i < 0 || s < 0 || s >= RtSlotCap then false
+        else
+            rtTmKind.[i] <- kind
+            rtTmSlot.[i] <- s
+            rtTmGen.[i] <- gen
+            rtTmTag.[i] <- tag
+            rtTmDeadline.[i] <- deadline
+            rtTeardown.[s] <- rtTeardown.[s] + 1
+            true
+
+    /// The open edge of incarnation `(s, gen)` with tag `tag`, or `-1`.
+    let rtFindEdge (s: int) (gen: int) (tag: int) : int =
+        ensure fun r -> -1 <= r && r < RtTimerCap
+        let mutable found = -1
+        let mutable i = 0
+        while i < RtTimerCap && found < 0 do
+            invariant (0 <= i && i <= RtTimerCap && -1 <= found && found < RtTimerCap)
+            decreases (RtTimerCap - i)
+            if rtTmKind.[i] <> RtTmFree && rtTmSlot.[i] = s && rtTmGen.[i] = gen && rtTmTag.[i] = tag then found <- i
+            i <- i + 1
+        found
+
+    /// Releases every edge of slot `s` (an incarnation's teardown), leaving its teardown count at zero.
+    let rtReleaseSlotEdges (s: int) : unit =
+        let mutable i = 0
+        while i < RtTimerCap do
+            invariant (0 <= i && i <= RtTimerCap)
+            decreases (RtTimerCap - i)
+            if rtTmKind.[i] <> RtTmFree && rtTmSlot.[i] = s then rtReleaseEdge i
+            i <- i + 1
+        if s >= 0 && s < RtSlotCap then rtTeardown.[s] <- 0
+
+    /// `Actor.armTimer`: arms a `TimerExpiry` edge delivering `tag` to the executing incarnation after `delay`.
+    let rtArmTimer (delay: int<ms>) (tag: int) : int =
+        let a = rtActive ()
+        if rtLive () && a >= 0 then
+            let d = if delay > 0<ms> then delay else 0<ms>
+            let _ = rtOpenEdge RtTmTimer a (rtGenOf a) tag (rtNow.[0] + d)
+            tag
+        else tag
+
+    /// `PlatformAsync.submit`: arms platform operation `op` for incarnation `(slot, gen)`.
+    let rtSubmit (epoch: int) (slot: int) (gen: int) (op: int) : unit =
+        if rtLive () && epoch = rtEpoch () && rtIsActive slot && gen = rtGenOf slot then
+            let _ = rtOpenEdge RtTmOp slot gen op rtNow.[0]
+            ()
+
+    /// `PlatformAsync.cancel`: a timer or not-yet-armed operation quiesces at once (`QuiescedNow`); a submitted
+    /// operation reports `CancelPending` until its completion is delivered.
+    let rtCancel (epoch: int) (slot: int) (gen: int) (op: int) : CancelResult =
+        if not (rtLive ()) || epoch <> rtEpoch () then QuiescedNow
+        else
+            let i = rtFindEdge slot gen op
+            if i < 0 then QuiescedNow
+            elif rtTmKind.[i] = RtTmTimer then
+                rtReleaseEdge i
+                QuiescedNow
+            else
+                rtTmKind.[i] <- RtTmOpCancelling
+                CancelPending
+
+    /// `PlatformAsync.onComplete`: delivers operation `op`'s completion, decrementing the teardown count.
+    let rtOnComplete (epoch: int) (slot: int) (gen: int) (op: int) : unit =
+        if rtLive () && epoch = rtEpoch () then
+            let i = rtFindEdge slot gen op
+            if i >= 0 && rtTmKind.[i] <> RtTmTimer then rtReleaseEdge i
+
+    // ---- Prospero supervision ---------------------------------------------------------------------------
+
+    /// `Prospero.currentToken`: pins slot `slot`'s live generation.
+    let rtCurrentToken (epoch: int) (slot: int) : IncarnationToken =
+        let t : IncarnationToken = { BootEpoch = (if epoch >= 1 then epoch else 1); Slot = (if slot >= 0 then slot else 0); Gen = rtGenOf slot }
+        t
+
+    /// Two-stage quiescence of slot `s`'s incarnation: faults the calls awaiting its replies (`RpcCalleeCrashed`),
+    /// drops its own pending call, releases its timer and operation edges, empties its ring, retires its suspended
+    /// frame's cut claim and resets its typed state.
+    let rtQuiesce (s: int) : unit =
+        if rtValidSlot s then
+            let n = rtRegs.[RgSlotCnt]
+            let lim = if n < 0 then 0 elif n > RtSlotCap then RtSlotCap else n
+            let mutable c = 0
+            while c < lim do
+                invariant (0 <= c && c <= lim)
+                decreases (lim - c)
+                if c <> s && rtRpState.[c] = RtRpPending && rtRpCallee.[c] = s then rtFaultEntry c RtFtCrashed
+                c <- c + 1
+            rtRpState.[s] <- RtRpVacant
+            rtRpSeq.[s] <- -1
+            rtReleaseSlotEdges s
+            rtClearMailbox s
+            rtSuspend.[s] <- RtSusNone
+            rtCutClaim.[s] <- RtCutNone
+            let _ = rtTurn.[s] RtOpReset 0
+            ()
+
+    /// Restarts slot `s` as a fresh incarnation (`Gen + 1`); a slot at the generation horizon retires instead.
+    let rtRestart (s: int) : unit =
+        if rtValidSlot s then
+            rtQuiesce s
+            let g = rtGenOf s
+            if g >= RtMaxGen then rtHeader.[s] <- { State = SlotRetired; Severity = StopEscalatedKill; Fate = FateCrashed; Gen = g }
+            else rtHeader.[s] <- { State = SlotActive; Severity = StopUnrequested; Fate = FatePending; Gen = g + 1 }
+
+    /// Stops slot `s` permanently in this epoch with fate `fate`, invalidating every outstanding token (`Gen + 1`).
+    let rtStop (s: int) (fate: IncarnationFate) : unit =
+        if rtValidSlot s then
+            rtQuiesce s
+            let g = rtGenOf s
+            rtHeader.[s] <- { State = SlotRetired; Severity = StopGraceful; Fate = fate; Gen = (if g < RtMaxGen then g + 1 else g) }
+
+    /// `Prospero.superviseFault`: records a crash of `slot` and applies `strategy` while the slot's restart count in
+    /// the current `window` stays within `maxRestarts`; past it the fault escalates and the slot retires.
+    /// `OneForOne` restarts the slot; `OneForAll` every active slot; `RestForOne` the slot and every active slot
+    /// spawned after it (`SpawnOrder`); `Temporary` stops the slot without restart.
+    let rtSuperviseFault (epoch: int) (slot: int) (strategy: RestartStrategy) (maxRestarts: int) (window: int<ms>) : SupervisorDirective =
+        if not (rtLive ()) then DirRestart
+        elif epoch <> rtEpoch () || not (rtIsActive slot) then DirStop
+        else
+            rtHeader.[slot] <- { rtHeader.[slot] with State = SlotQuarantined; Severity = StopBudgetFault; Fate = FateCrashed }
+            let now = rtNow.[0]
+            if now - rtWindowStart.[slot] > window then
+                rtWindowStart.[slot] <- now
+                rtRestartCount.[slot] <- 0
+            rtRestartCount.[slot] <- rtRestartCount.[slot] + 1
+            if rtRestartCount.[slot] > maxRestarts then
+                rtStop slot FateCrashed
+                DirEscalate
+            else
+                match strategy with
+                | Temporary ->
+                    rtStop slot FateCrashed
+                    DirStop
+                | OneForOne ->
+                    rtRestart slot
+                    DirRestart
+                | _ ->
+                    let pivot = rtSpawnOrder.[slot]
+                    let isAll =
+                        match strategy with
+                        | OneForAll -> true
+                        | _ -> false
+                    let n = rtRegs.[RgSlotCnt]
+                    let lim = if n < 0 then 0 elif n > RtSlotCap then RtSlotCap else n
+                    let mutable i = 0
+                    while i < lim do
+                        invariant (0 <= i && i <= lim)
+                        decreases (lim - i)
+                        if i = slot || ((isAll || rtSpawnOrder.[i] > pivot) && rtIsActive i) then rtRestart i
+                        i <- i + 1
+                    DirRestart
+
+    /// `Prospero.retireToken`: retires the pinned incarnation when it is still the slot's live generation.
+    let rtRetire (epoch: int) (slot: int) (gen: int) : unit =
+        if rtLive () && epoch = rtEpoch () && rtIsActive slot && gen = rtGenOf slot then rtStop slot FateStopped
+
+    // ---- Ariel dispatch --------------------------------------------------------------------------------------
+
+    /// Completes a turn of slot `s` with outcome `r`: a suspension parks the slot behind an open cut (or resumes at
+    /// once when its reply entry already settled); a completion retires the head envelope.
+    let rtAfterTurn (s: int) (r: int) : unit =
+        if s >= 0 && s < RtSlotCap then
+            if r = RtTurnSuspended then
+                if rtRpState.[s] = RtRpReplied || rtRpState.[s] = RtRpFaulted then
+                    rtCutClaim.[s] <- RtCutClaimed
+                    rtSuspend.[s] <- RtSusResumeReady
+                    rtEnqueue s
+                else
+                    rtCutClaim.[s] <- RtCutOpen
+                    rtSuspend.[s] <- RtSusAwaiting
+            else
+                rtPop s
+                rtSuspend.[s] <- RtSusNone
+                rtCutClaim.[s] <- RtCutNone
+                if rtMbCount.[s] > 0 then rtEnqueue s
+
+    /// Runs one non-preemptive turn of slot `s`: resumes its claimed frame, or delivers its head envelope.
+    let rtRunTurn (s: int) : unit =
+        if s >= 0 && s < RtSlotCap && rtIsActive s then
+            if rtSuspend.[s] = RtSusResumeReady then
+                rtSuspend.[s] <- RtSusNone
+                rtRegs.[RgActive] <- s
+                let r = rtTurn.[s] RtOpResume rtRpSeq.[s]
+                rtRegs.[RgActive] <- -1
+                rtAfterTurn s r
+            elif rtSuspend.[s] = RtSusNone && rtMbCount.[s] > 0 && rtMbHead.[s] >= 0 && rtMbHead.[s] < RtMboxCap then
+                let env = rtEnvBase s rtMbHead.[s]
+                rtRegs.[RgActive] <- s
+                let r = rtTurn.[s] RtOpDeliver env
+                rtRegs.[RgActive] <- -1
+                rtAfterTurn s r
+
+    /// Earliest pending deadline (timer expiry or supervised-call timeout), or `-1<ms>` when none is pending.
+    let rtNextDeadline () : int<ms> =
+        let mutable best = -1<ms>
+        let mutable i = 0
+        while i < RtTimerCap do
+            invariant (0 <= i && i <= RtTimerCap)
+            decreases (RtTimerCap - i)
+            if rtTmKind.[i] = RtTmTimer && (best < 0<ms> || rtTmDeadline.[i] < best) then best <- rtTmDeadline.[i]
+            i <- i + 1
+        let n = rtRegs.[RgSlotCnt]
+        let lim = if n < 0 then 0 elif n > RtSlotCap then RtSlotCap else n
+        let mutable c = 0
+        while c < lim do
+            invariant (0 <= c && c <= lim)
+            decreases (lim - c)
+            if rtRpState.[c] = RtRpPending && rtRpTimed.[c] = 1 && (best < 0<ms> || rtRpDeadline.[c] < best) then best <- rtRpDeadline.[c]
+            c <- c + 1
+        best
+
+    /// Advances the logical clock to `now` and fires every due edge: an expired timer delivers its tag to its
+    /// incarnation (when it is still live), and an expired supervised call faults with `RpcTimeout`.
+    let rtAdvance (now: int<ms>) : unit =
+        if now > rtNow.[0] then rtNow.[0] <- now
+        let mutable i = 0
+        while i < RtTimerCap do
+            invariant (0 <= i && i <= RtTimerCap)
+            decreases (RtTimerCap - i)
+            if rtTmKind.[i] = RtTmTimer && rtTmDeadline.[i] <= rtNow.[0] then
+                let s = rtTmSlot.[i]
+                let live = rtIsActive s && rtTmGen.[i] = rtGenOf s
+                let tag = rtTmTag.[i]
+                rtReleaseEdge i
+                if live then
+                    let len = rtPut (rtBegin ()) tag
+                    let _ = rtPush s len
+                    ()
+            i <- i + 1
+        let n = rtRegs.[RgSlotCnt]
+        let lim = if n < 0 then 0 elif n > RtSlotCap then RtSlotCap else n
+        let mutable c = 0
+        while c < lim do
+            invariant (0 <= c && c <= lim)
+            decreases (lim - c)
+            if rtRpState.[c] = RtRpPending && rtRpTimed.[c] = 1 && rtRpDeadline.[c] <= rtNow.[0] then rtFaultEntry c RtFtTimeout
+            c <- c + 1
+
+    /// Dispatches until the domain is quiescent (empty ready ring, no pending deadline) or `maxTurns` dispatch steps
+    /// ran. Each step is one turn, one resumption, or one logical-clock edge.
+    let rtDrain (maxTurns: int) : unit =
+        let budget = if maxTurns > 0 then maxTurns else 0
+        let mutable turns = 0
+        let mutable go = true
+        while go && turns < budget do
+            invariant (0 <= turns && turns <= budget)
+            decreases (budget - turns)
+            let s = rtDequeue ()
+            if s >= 0 then rtRunTurn s
+            else
+                let d = rtNextDeadline ()
+                if d < 0<ms> then go <- false
+                else rtAdvance d
+            turns <- turns + 1
+        rtRegs.[RgTurns] <- turns
+
+    /// Resets every column for a fresh boot epoch and marks the domain live.
+    let rtBoot () : unit =
+        let mutable r = 0
+        while r < RgRegs do
+            invariant (0 <= r && r <= RgRegs)
+            decreases (RgRegs - r)
+            rtRegs.[r] <- 0
+            r <- r + 1
+        let mutable i = 0
+        while i < RtTimerCap do
+            invariant (0 <= i && i <= RtTimerCap)
+            decreases (RtTimerCap - i)
+            rtTmKind.[i] <- RtTmFree
+            i <- i + 1
+        let mutable s = 0
+        while s < RtSlotCap do
+            invariant (0 <= s && s <= RtSlotCap)
+            decreases (RtSlotCap - s)
+            rtHeader.[s] <- { State = SlotVacant; Severity = StopUnrequested; Fate = FatePending; Gen = 0 }
+            rtQueued.[s] <- 0
+            rtRpState.[s] <- RtRpVacant
+            s <- s + 1
+        rtNow.[0] <- 0<ms>
+        rtRegs.[RgEpoch] <- 1
+        rtRegs.[RgActive] <- -1
+        rtRegs.[RgLive] <- 1
+
+    /// `Actor.runSystem`: boots the domain, runs `entry` as its root, drains it within `maxTurns` steps and shuts it
+    /// down; the root's result is returned.
+    let rtRunSystem<'T> (maxTurns: int) (entry: unit -> 'T) : 'T =
+        rtBoot ()
+        let r = entry ()
+        rtDrain maxTurns
+        rtRegs.[RgLive] <- 0
+        rtRegs.[RgActive] <- -1
+        r
 
 /// Count-bounded, star-free mailbox protocols settled in QF_LIA.
 [<ClefCorePrelude>]
