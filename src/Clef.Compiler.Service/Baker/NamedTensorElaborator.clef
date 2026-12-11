@@ -1046,7 +1046,9 @@ let naCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) 
                     naReportCode NA_ERR_AXIS_MISMATCH memT tok sym st
                     unk
                 else
-                    let prc = naCheckHardwarePin NA_ACTIVE_PLAT hw conflict
+                    let activePlat0 = sym.Raw.[tcFlagIdx TcFlagSlot.TargetPlat]
+                    let activePlat = if activePlat0 >= NA_PLAT_LLVM && activePlat0 <= NA_PLAT_CIRCT then activePlat0 else NA_ACTIVE_PLAT
+                    let prc = naCheckHardwarePin activePlat hw conflict
                     if prc <> NA_OK then
                         naReportCode prc memT tok sym st
                         unk

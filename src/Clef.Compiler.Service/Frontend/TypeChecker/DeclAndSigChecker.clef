@@ -141,43 +141,47 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let ak = declRecAlignKind rawAttrW
                 let hasPack1 = declRecHasPack1 rawAttrW
                 let invBlkR = ast.Ty.[o].Idx
-                let ri = st.[(stSlotIdx StateSlot.RecCnt)]
-                st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
-                let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-                st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
-                let ro = ri
                 let rNs = tokStart tok nt
                 let rNl = tokLen tok nt
-                _sRec.NameOff.[ro] <- rNs
-                _sRec.NameLen.[ro] <- rNl
-                _sRec.FldStart.[ro] <- fldStart
-                _sRec.FldCnt.[ro] <- fCnt
-                _sRec.DeclNode.[ro] <- ownerModId
-                _sRec.OwnerMod.[ro] <- 0
-                if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
-                    sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- if isStructRec then (int RecFlag.Struct) else 0
-                    let lo = ri
-                    let mutable lFlags = 0
-                    if hasPack1 then lFlags <- lFlags ||| (int RecLayoutFlag.HasPack1)
-                    if declRecHasInvalidArg rawAttrW then
-                        lFlags <- lFlags ||| (int RecLayoutFlag.InvalidArg)
-                        reportOblDiagAt "CCS8535 [StructLayoutInvalidArg]: invalid LayoutKind, Pack, or Alignment argument on `struct(...)`" rNs rNl (int DiagKind.StructLayoutInvalidArg) sym st
-                    if declRecHasBadPack rawAttrW then
-                        lFlags <- lFlags ||| (int RecLayoutFlag.BadPack)
-                        reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: Pack = 1 is only valid on LayoutKind.Sequential" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
-                    if lk = LayoutKind.BitPacked && not isStructRec then
-                        lFlags <- lFlags ||| (int RecLayoutFlag.NonStructBitPacked)
-                        reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: `layout = BitPacked` requires a `struct` record" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
-                    let packVal = if hasPack1 then 1 else 0
-                    let flagMask = lFlags &&& 15
-                    _sRecLayout.LayoutKind.[lo] <- int lk
-                    _sRecLayout.AlignAndMeta.[lo] <- packRecLayoutMeta (int ak) packVal (int SoaTier.None) 0 flagMask
-                    _sRecLayout.TotalBits.[lo] <- 0
-                    _sRecLayout.CarrierBits.[lo] <- 0
-                if ri >= 0 && ri < SYM_REC_INV_CAP then
-                    sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- if invBlkR >= 0 then invBlkR + 1 else 0
-                insertRecHash src sym ri rNs rNl
-                ast.F4.[o] <- nodeIndex (ri)
+                let ri = st.[(stSlotIdx StateSlot.RecCnt)]
+                if ri < 0 || ri >= SYM_REC_CAP then
+                    reportOblDiagAt "CCS8514 [CsResourceBudget]: record symbol table capacity exhausted (max 1000 records)" rNs rNl (int DiagKind.CsResourceBudget) sym st
+                    ast.F4.[o] <- nodeIndex (-1)
+                else
+                    st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
+                    let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
+                    st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
+                    let ro = ri
+                    _sRec.NameOff.[ro] <- rNs
+                    _sRec.NameLen.[ro] <- rNl
+                    _sRec.FldStart.[ro] <- fldStart
+                    _sRec.FldCnt.[ro] <- fCnt
+                    _sRec.DeclNode.[ro] <- ownerModId
+                    _sRec.OwnerMod.[ro] <- 0
+                    if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
+                        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- if isStructRec then (int RecFlag.Struct) else 0
+                        let lo = ri
+                        let mutable lFlags = 0
+                        if hasPack1 then lFlags <- lFlags ||| (int RecLayoutFlag.HasPack1)
+                        if declRecHasInvalidArg rawAttrW then
+                            lFlags <- lFlags ||| (int RecLayoutFlag.InvalidArg)
+                            reportOblDiagAt "CCS8535 [StructLayoutInvalidArg]: invalid LayoutKind, Pack, or Alignment argument on `struct(...)`" rNs rNl (int DiagKind.StructLayoutInvalidArg) sym st
+                        if declRecHasBadPack rawAttrW then
+                            lFlags <- lFlags ||| (int RecLayoutFlag.BadPack)
+                            reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: Pack = 1 is only valid on LayoutKind.Sequential" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
+                        if lk = LayoutKind.BitPacked && not isStructRec then
+                            lFlags <- lFlags ||| (int RecLayoutFlag.NonStructBitPacked)
+                            reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: `layout = BitPacked` requires a `struct` record" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
+                        let packVal = if hasPack1 then 1 else 0
+                        let flagMask = lFlags &&& 15
+                        _sRecLayout.LayoutKind.[lo] <- int lk
+                        _sRecLayout.AlignAndMeta.[lo] <- packRecLayoutMeta (int ak) packVal (int SoaTier.None) 0 flagMask
+                        _sRecLayout.TotalBits.[lo] <- 0
+                        _sRecLayout.CarrierBits.[lo] <- 0
+                    if ri >= 0 && ri < SYM_REC_INV_CAP then
+                        sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- if invBlkR >= 0 then invBlkR + 1 else 0
+                    insertRecHash src sym ri rNs rNl
+                    ast.F4.[o] <- nodeIndex (ri)
             else
                 let nt = ast.F1.[o].Idx
                 let cCnt = ast.F3.[o].Idx

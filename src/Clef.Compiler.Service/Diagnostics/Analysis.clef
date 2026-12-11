@@ -686,11 +686,12 @@ let linTblSoaCreate (cap: int) : LinTblSoA =
     { Hash = c0; Kind = c1; Rem = c2 }
 
 let linFind (tbl: LinTblSoA) (cnt: int) (h: int) : int =
-    let mutable i = 0
+    let lim = if cnt > tbl.Hash.Length then tbl.Hash.Length else cnt
+    let mutable i = lim - 1
     let mutable found = -1
-    while i < cnt && found < 0 do
+    while i >= 0 && found < 0 do
         if tbl.Hash.[i] = h then found <- i
-        i <- i + 1
+        i <- i - 1
     found
 
 let linAdd (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: int) : unit =
@@ -701,6 +702,33 @@ let linAdd (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: i
         tbl.Rem.[idx] <- nodeIndex valInit
         cntBox.[0] <- idx + 1
 
+let linAddChecked (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (valInit: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
+    if h <> 0 then
+        if cntBox.[0] >= 0 && cntBox.[0] < tbl.Hash.Length then
+            let idx = cntBox.[0]
+            tbl.Hash.[idx] <- h
+            tbl.Kind.[idx] <- smallCount kind
+            tbl.Rem.[idx] <- nodeIndex valInit
+            cntBox.[0] <- idx + 1
+        else
+            let dk = if kind = 2 then (int DiagKind.FracLeak) else (int DiagKind.LinearInverseMultiplicity)
+            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear inverse tracking capacity exceeded" off len dk sym st
+
+let linCheckScopeExit (linTbl: LinTblSoA) (startIdx: int) (endIdx: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
+    let s = if startIdx < 0 then 0 else startIdx
+    let e = if endIdx > linTbl.Hash.Length then linTbl.Hash.Length else endIdx
+    let mutable li = s
+    while li < e do
+        let lKind = linTbl.Kind.[li].N
+        let rem = linTbl.Rem.[li].Idx
+        if lKind = 1 && rem <> 0 then
+            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear Neg<T> inverse leaked without Neg.eps cancellation" off len (int DiagKind.LinearInverseMultiplicity) sym st
+        elif lKind = 3 && rem <> 0 then
+            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear Frac<T> inverse leaked without Frac.discharge cancellation" off len (int DiagKind.LinearInverseMultiplicity) sym st
+        elif lKind = 2 && rem <> 0 then
+            reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: Frac<T> shares leaked without Frac.join" off len (int DiagKind.FracLeak) sym st
+        li <- li + 1
+
 // Structural invariant using accProjectPerm (zero runtime MLIR ops).
 prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: int) =
     require (0 < n && n < d && 0 <= p && p <= 3)
@@ -710,7 +738,11 @@ prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: 
 
 let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (fnParamWriteMask: int array) (recFldWritten: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
-    if nid < 0 || depth > 48 || accCnt.[0] < 0 || accCnt.[0] > accEnv.Hash.Length then ()
+    if nid < 0 || accCnt.[0] < 0 || accCnt.[0] > accEnv.Hash.Length then ()
+    elif depth > 48 then
+        if linCnt.[0] > 0 then
+            let dt = tcAstTok ast nid 0
+            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: expression depth exceeded linearity checker limit with active linear inverses" (if dt >= 0 then tokStart tok dt else 0) (if dt >= 0 then tokLen tok dt else 1) (int DiagKind.LinearInverseMultiplicity) sym st
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -737,10 +769,14 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                 if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
                     let cN = ast.F1.[rhsN].Idx
                     if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) then
-                        if isQNamePair cN src tok ast "Neg" "alloc" then
-                            linAdd linTbl linCnt vh 1 1
+                        let vOff = if vTok >= 0 then tokStart tok vTok else 0
+                        let vLen = if vTok >= 0 then tokLen tok vTok else 1
+                        if isQNamePair cN src tok ast "Neg" "eta" || isQNamePair cN src tok ast "Neg" "alloc" then
+                            linAddChecked linTbl linCnt vh 1 1 vOff vLen sym st
+                        elif isQNamePair cN src tok ast "Frac" "alloc" then
+                            linAddChecked linTbl linCnt vh 3 1 vOff vLen sym st
                         elif isQNamePair cN src tok ast "Frac" "split" then
-                            linAdd linTbl linCnt vh 2 512
+                            linAddChecked linTbl linCnt vh 2 512 vOff vLen sym st
         | NodeKind.LetTup ->
             let rhsN = ast.F3.[o].Idx
             checkAccessAndLinearExpr rhsN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
@@ -748,16 +784,21 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                 let cN = ast.F1.[rhsN].Idx
                 let vStart = ast.F1.[o].Idx
                 let vCnt = ast.F2.[o].Idx
-                if isQNamePair cN src tok ast "Neg" "alloc" && vCnt >= 2 then
+                if (isQNamePair cN src tok ast "Neg" "eta" || isQNamePair cN src tok ast "Neg" "alloc") && vCnt >= 2 then
                     let nTok = ex.[vStart + 1]
                     if nTok <> -1 then
                         let nh = tokHashSynth src tok nTok
-                        linAdd linTbl linCnt nh 1 1
+                        linAddChecked linTbl linCnt nh 1 1 (if nTok >= 0 then tokStart tok nTok else 0) (if nTok >= 0 then tokLen tok nTok else 1) sym st
+                elif isQNamePair cN src tok ast "Frac" "alloc" && vCnt >= 2 then
+                    let fTok = ex.[vStart + 1]
+                    if fTok <> -1 then
+                        let fh = tokHashSynth src tok fTok
+                        linAddChecked linTbl linCnt fh 3 1 (if fTok >= 0 then tokStart tok fTok else 0) (if fTok >= 0 then tokLen tok fTok else 1) sym st
                 elif isQNamePair cN src tok ast "Frac" "split" && vCnt >= 2 then
                     let t0 = ex.[vStart]
                     let t1 = ex.[vStart + 1]
-                    if t0 <> -1 then linAdd linTbl linCnt (tokHashSynth src tok t0) 2 512
-                    if t1 <> -1 then linAdd linTbl linCnt (tokHashSynth src tok t1) 2 512
+                    if t0 <> -1 then linAddChecked linTbl linCnt (tokHashSynth src tok t0) 2 512 (if t0 >= 0 then tokStart tok t0 else 0) (if t0 >= 0 then tokLen tok t0 else 1) sym st
+                    if t1 <> -1 then linAddChecked linTbl linCnt (tokHashSynth src tok t1) 2 512 (if t1 >= 0 then tokStart tok t1 else 0) (if t1 >= 0 then tokLen tok t1 else 1) sym st
         | NodeKind.Var ->
             let nt = ast.F1.[o].Idx
             if nt <> -1 && accCnt.Length >= 2 && accCnt.[1] <> 0 && accCnt.[0] > 0 && accCnt.[0] <= accEnv.Hash.Length then
@@ -806,39 +847,192 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
         | NodeKind.If ->
             checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let savedAcc = accCnt.[0]
-            checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
-            accCnt.[0] <- savedAcc
-            if ast.F3.[o].Idx >= 0 then
-                checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+            let preCnt0 = linCnt.[0]
+            let preCnt = if preCnt0 < 0 then 0 elif preCnt0 > linTbl.Hash.Length then linTbl.Hash.Length else preCnt0
+            if preCnt = 0 then
+                checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 accCnt.[0] <- savedAcc
+                if linCnt.[0] > 0 then
+                    let it0 = tcAstTok ast o 0
+                    linCheckScopeExit linTbl 0 linCnt.[0] (if it0 >= 0 then tokStart tok it0 else 0) (if it0 >= 0 then tokLen tok it0 else 1) sym st
+                    linCnt.[0] <- 0
+                if ast.F3.[o].Idx >= 0 then
+                    checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    accCnt.[0] <- savedAcc
+                    if linCnt.[0] > 0 then
+                        let it1 = tcAstTok ast o 0
+                        linCheckScopeExit linTbl 0 linCnt.[0] (if it1 >= 0 then tokStart tok it1 else 0) (if it1 >= 0 then tokLen tok it1 else 1) sym st
+                        linCnt.[0] <- 0
+            else
+                let preRem : int array = Array.zeroCreate preCnt
+                let thenRem : int array = Array.zeroCreate preCnt
+                let mutable li = 0
+                while li < preCnt do
+                    preRem.[li] <- linTbl.Rem.[li].Idx
+                    li <- li + 1
+                let ifTok = tcAstTok ast o 0
+                let ifOff = if ifTok >= 0 then tokStart tok ifTok else 0
+                let ifLen = if ifTok >= 0 then tokLen tok ifTok else 1
+                checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                accCnt.[0] <- savedAcc
+                if linCnt.[0] > preCnt then
+                    linCheckScopeExit linTbl preCnt linCnt.[0] ifOff ifLen sym st
+                linCnt.[0] <- preCnt
+                li <- 0
+                while li < preCnt do
+                    thenRem.[li] <- linTbl.Rem.[li].Idx
+                    linTbl.Rem.[li] <- nodeIndex preRem.[li]
+                    li <- li + 1
+                if ast.F3.[o].Idx >= 0 then
+                    checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    accCnt.[0] <- savedAcc
+                    if linCnt.[0] > preCnt then
+                        linCheckScopeExit linTbl preCnt linCnt.[0] ifOff ifLen sym st
+                    linCnt.[0] <- preCnt
+                li <- 0
+                while li < preCnt do
+                    if thenRem.[li] <> linTbl.Rem.[li].Idx then
+                        let lKind = linTbl.Kind.[li].N
+                        if lKind = 2 then
+                            reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: unbalanced Frac<T> share consumption across if/else branches" ifOff ifLen (int DiagKind.FracLeak) sym st
+                        else
+                            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: unbalanced Neg<T>/Frac<T> inverse cancellation across if/else branches" ifOff ifLen (int DiagKind.LinearInverseMultiplicity) sym st
+                        linTbl.Rem.[li] <- { Idx = 0 }
+                    li <- li + 1
         | NodeKind.Match ->
             let scrutN = ast.F1.[o].Idx
             checkAccessAndLinearExpr scrutN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let scrutMask = if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask scrutN src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0 else (int AccessPerm.ReadWrite)
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            let mutable ai = 0
-            while ai < aCnt do
-                let armN = ex.[aStart + ai]
-                let savedAcc = accCnt.[0]
-                if armN >= 0 then
-                    accBindPat ast.F1.[armN].Idx scrutMask src tok ast ex accEnv accCnt 0
-                    if ast.F2.[armN].Idx >= 0 then
-                        checkAccessAndLinearExpr ast.F2.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
-                    checkAccessAndLinearExpr ast.F3.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
-                accCnt.[0] <- savedAcc
-                ai <- ai + 1
+            let preCnt0 = linCnt.[0]
+            let preCnt = if preCnt0 < 0 then 0 elif preCnt0 > linTbl.Hash.Length then linTbl.Hash.Length else preCnt0
+            if preCnt = 0 then
+                let mutable ai = 0
+                while ai < aCnt do
+                    let armN = ex.[aStart + ai]
+                    let savedAcc = accCnt.[0]
+                    if armN >= 0 then
+                        accBindPat ast.F1.[armN].Idx scrutMask src tok ast ex accEnv accCnt 0
+                        if ast.F2.[armN].Idx >= 0 then
+                            checkAccessAndLinearExpr ast.F2.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                        checkAccessAndLinearExpr ast.F3.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    accCnt.[0] <- savedAcc
+                    if linCnt.[0] > 0 then
+                        let mt0 = tcAstTok ast o 0
+                        linCheckScopeExit linTbl 0 linCnt.[0] (if mt0 >= 0 then tokStart tok mt0 else 0) (if mt0 >= 0 then tokLen tok mt0 else 1) sym st
+                        linCnt.[0] <- 0
+                    ai <- ai + 1
+            else
+                let preRem : int array = Array.zeroCreate preCnt
+                let firstRem : int array = Array.zeroCreate preCnt
+                let diverged : int array = Array.zeroCreate preCnt
+                let mutable li = 0
+                while li < preCnt do
+                    preRem.[li] <- linTbl.Rem.[li].Idx
+                    li <- li + 1
+                let mTok = tcAstTok ast o 0
+                let mOff = if mTok >= 0 then tokStart tok mTok else 0
+                let mLen = if mTok >= 0 then tokLen tok mTok else 1
+                let mutable ai = 0
+                while ai < aCnt do
+                    let armN = ex.[aStart + ai]
+                    let savedAcc = accCnt.[0]
+                    li <- 0
+                    while li < preCnt do
+                        linTbl.Rem.[li] <- nodeIndex preRem.[li]
+                        li <- li + 1
+                    if armN >= 0 then
+                        accBindPat ast.F1.[armN].Idx scrutMask src tok ast ex accEnv accCnt 0
+                        if ast.F2.[armN].Idx >= 0 then
+                            checkAccessAndLinearExpr ast.F2.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                        checkAccessAndLinearExpr ast.F3.[armN].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    accCnt.[0] <- savedAcc
+                    if linCnt.[0] > preCnt then
+                        linCheckScopeExit linTbl preCnt linCnt.[0] mOff mLen sym st
+                    linCnt.[0] <- preCnt
+                    li <- 0
+                    while li < preCnt do
+                        let curR = linTbl.Rem.[li].Idx
+                        if ai = 0 then firstRem.[li] <- curR
+                        elif curR <> firstRem.[li] then diverged.[li] <- 1
+                        li <- li + 1
+                    ai <- ai + 1
+                if aCnt > 0 then
+                    li <- 0
+                    while li < preCnt do
+                        if diverged.[li] <> 0 then
+                            let lKind = linTbl.Kind.[li].N
+                            if lKind = 2 then
+                                reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: unbalanced Frac<T> share consumption across match arms" mOff mLen (int DiagKind.FracLeak) sym st
+                            else
+                                reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: unbalanced Neg<T>/Frac<T> inverse cancellation across match arms" mOff mLen (int DiagKind.LinearInverseMultiplicity) sym st
+                            linTbl.Rem.[li] <- { Idx = 0 }
+                        else
+                            linTbl.Rem.[li] <- nodeIndex firstRem.[li]
+                        li <- li + 1
         | NodeKind.Check ->
             let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
             checkAccessAndLinearExpr effPred inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
-            if ast.F3.[o].Idx >= 0 then
-                let savedAccT = accCnt.[0]
-                checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
-                accCnt.[0] <- savedAccT
-            if ast.F4.[o].Idx >= 0 then
-                let savedAccE = accCnt.[0]
-                checkAccessAndLinearExpr ast.F4.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
-                accCnt.[0] <- savedAccE
+            let preCnt0 = linCnt.[0]
+            let preCnt = if preCnt0 < 0 then 0 elif preCnt0 > linTbl.Hash.Length then linTbl.Hash.Length else preCnt0
+            if preCnt = 0 then
+                if ast.F3.[o].Idx >= 0 then
+                    let savedAccT = accCnt.[0]
+                    checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    accCnt.[0] <- savedAccT
+                    if linCnt.[0] > 0 then
+                        let ct0 = tcAstTok ast o 0
+                        linCheckScopeExit linTbl 0 linCnt.[0] (if ct0 >= 0 then tokStart tok ct0 else 0) (if ct0 >= 0 then tokLen tok ct0 else 1) sym st
+                        linCnt.[0] <- 0
+                if ast.F4.[o].Idx >= 0 then
+                    let savedAccE = accCnt.[0]
+                    checkAccessAndLinearExpr ast.F4.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    accCnt.[0] <- savedAccE
+                    if linCnt.[0] > 0 then
+                        let ct1 = tcAstTok ast o 0
+                        linCheckScopeExit linTbl 0 linCnt.[0] (if ct1 >= 0 then tokStart tok ct1 else 0) (if ct1 >= 0 then tokLen tok ct1 else 1) sym st
+                        linCnt.[0] <- 0
+            else
+                let preRem : int array = Array.zeroCreate preCnt
+                let thenRem : int array = Array.zeroCreate preCnt
+                let mutable li = 0
+                while li < preCnt do
+                    preRem.[li] <- linTbl.Rem.[li].Idx
+                    thenRem.[li] <- preRem.[li]
+                    li <- li + 1
+                let cTok = tcAstTok ast o 0
+                let cOff = if cTok >= 0 then tokStart tok cTok else 0
+                let cLen = if cTok >= 0 then tokLen tok cTok else 1
+                if ast.F3.[o].Idx >= 0 then
+                    let savedAccT = accCnt.[0]
+                    checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    accCnt.[0] <- savedAccT
+                    if linCnt.[0] > preCnt then
+                        linCheckScopeExit linTbl preCnt linCnt.[0] cOff cLen sym st
+                    linCnt.[0] <- preCnt
+                    li <- 0
+                    while li < preCnt do
+                        thenRem.[li] <- linTbl.Rem.[li].Idx
+                        linTbl.Rem.[li] <- nodeIndex preRem.[li]
+                        li <- li + 1
+                if ast.F4.[o].Idx >= 0 then
+                    let savedAccE = accCnt.[0]
+                    checkAccessAndLinearExpr ast.F4.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                    accCnt.[0] <- savedAccE
+                    if linCnt.[0] > preCnt then
+                        linCheckScopeExit linTbl preCnt linCnt.[0] cOff cLen sym st
+                    linCnt.[0] <- preCnt
+                li <- 0
+                while li < preCnt do
+                    if thenRem.[li] <> linTbl.Rem.[li].Idx then
+                        let lKind = linTbl.Kind.[li].N
+                        if lKind = 2 then
+                            reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: unbalanced Frac<T> share consumption across check branches" cOff cLen (int DiagKind.FracLeak) sym st
+                        else
+                            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: unbalanced Neg<T>/Frac<T> inverse cancellation across check branches" cOff cLen (int DiagKind.LinearInverseMultiplicity) sym st
+                        linTbl.Rem.[li] <- { Idx = 0 }
+                    li <- li + 1
         | NodeKind.While ->
             checkAccessAndLinearExpr ast.F1.[o].Idx true src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             let savedAcc = accCnt.[0]
@@ -951,23 +1145,52 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     let nh = ccHashSlice src (tokStart tok nTok) (tokLen tok nTok)
                     let li = linFind linTbl linCnt.[0] nh
                     if inLoop then
-                        reportOblDiagAt "CCS8470 [LinearInverseMultiplicityError]: Neg.eps cannot cancel linear inverse inside loop" (tokStart tok nTok) (tokLen tok nTok) (int DiagKind.LinearLeak) sym st
+                        reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: Neg.eps cannot cancel linear inverse inside loop" (tokStart tok nTok) (tokLen tok nTok) (int DiagKind.LinearInverseMultiplicity) sym st
                     elif li >= 0 then
-                        if linTbl.Rem.[li].Idx <= 0 then
-                            reportOblDiagAt "CCS8470 [LinearInverseMultiplicityError]: duplicate Neg.eps cancellation of linear inverse" (tokStart tok nTok) (tokLen tok nTok) (int DiagKind.LinearLeak) sym st
+                        if linTbl.Kind.[li].N <> 1 || linTbl.Rem.[li].Idx <= 0 then
+                            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: duplicate Neg.eps cancellation of linear inverse" (tokStart tok nTok) (tokLen tok nTok) (int DiagKind.LinearInverseMultiplicity) sym st
+                        else
+                            linTbl.Rem.[li] <- nodeIndex (linTbl.Rem.[li].Idx - 1)
+            elif cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Frac" "discharge" && aCnt >= 1 then
+                let fArg = if aCnt >= 2 then ex.[aStart + 1] else ex.[aStart]
+                if fArg >= 0 && (int ast.Kind.[fArg]) = (int NodeKind.Var) then
+                    let fTok = ast.F1.[fArg].Idx
+                    let fh = ccHashSlice src (tokStart tok fTok) (tokLen tok fTok)
+                    let li = linFind linTbl linCnt.[0] fh
+                    if inLoop then
+                        reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: Frac.discharge cannot cancel fractional inverse inside loop" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.LinearInverseMultiplicity) sym st
+                    elif li >= 0 then
+                        if linTbl.Kind.[li].N <> 3 || linTbl.Rem.[li].Idx <= 0 then
+                            reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: duplicate Frac.discharge cancellation of fractional inverse" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.LinearInverseMultiplicity) sym st
                         else
                             linTbl.Rem.[li] <- nodeIndex (linTbl.Rem.[li].Idx - 1)
             elif cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Frac" "join" && aCnt >= 2 then
                 let a0 = ex.[aStart]
                 let a1 = ex.[aStart + 1]
-                if a0 >= 0 && (int ast.Kind.[a0]) = (int NodeKind.Var) then
-                    let h0 = ccHashSlice src (tokStart tok ast.F1.[a0].Idx) (tokLen tok ast.F1.[a0].Idx)
-                    let li0 = linFind linTbl linCnt.[0] h0
-                    if li0 >= 0 then linTbl.Rem.[li0] <- { Idx = 0 }
-                if a1 >= 0 && (int ast.Kind.[a1]) = (int NodeKind.Var) then
-                    let h1 = ccHashSlice src (tokStart tok ast.F1.[a1].Idx) (tokLen tok ast.F1.[a1].Idx)
-                    let li1 = linFind linTbl linCnt.[0] h1
-                    if li1 >= 0 then linTbl.Rem.[li1] <- { Idx = 0 }
+                let jTok = tcAstTok ast o 0
+                let jOff = if jTok >= 0 then tokStart tok jTok else 0
+                let jLen = if jTok >= 0 then tokLen tok jTok else 1
+                if inLoop then
+                    reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: Frac.join cannot recombine fractional shares inside loop" jOff jLen (int DiagKind.FracLeak) sym st
+                else
+                    let h0 = if a0 >= 0 && (int ast.Kind.[a0]) = (int NodeKind.Var) then ccHashSlice src (tokStart tok ast.F1.[a0].Idx) (tokLen tok ast.F1.[a0].Idx) else 0
+                    let h1 = if a1 >= 0 && (int ast.Kind.[a1]) = (int NodeKind.Var) then ccHashSlice src (tokStart tok ast.F1.[a1].Idx) (tokLen tok ast.F1.[a1].Idx) else 0
+                    let li0 = if h0 <> 0 then linFind linTbl linCnt.[0] h0 else -1
+                    let li1 = if h1 <> 0 then linFind linTbl linCnt.[0] h1 else -1
+                    if h0 <> 0 && h0 = h1 then
+                        reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: cannot self-join the same fractional share" jOff jLen (int DiagKind.FracLeak) sym st
+                    elif li0 >= 0 && li1 >= 0 then
+                        if li0 = li1 || linTbl.Kind.[li0].N <> 2 || linTbl.Kind.[li1].N <> 2 then
+                            reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: invalid Frac.join operands" jOff jLen (int DiagKind.FracLeak) sym st
+                        elif linTbl.Rem.[li0].Idx <= 0 || linTbl.Rem.[li1].Idx <= 0 then
+                            reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: fractional share already joined" jOff jLen (int DiagKind.FracLeak) sym st
+                        elif linTbl.Rem.[li0].Idx + linTbl.Rem.[li1].Idx <> 1024 then
+                            reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: fractional shares do not sum to whole permission" jOff jLen (int DiagKind.FracLeak) sym st
+                        else
+                            linTbl.Rem.[li0] <- { Idx = 0 }
+                            linTbl.Rem.[li1] <- { Idx = 0 }
+                    elif li0 >= 0 || li1 >= 0 then
+                        reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: cannot join tracked fractional share with untracked value" jOff jLen (int DiagKind.FracLeak) sym st
             elif ast.F4.[o].Idx = (int CallKind.ArrBlit) && aCnt >= 5 then
                 let dstN = ex.[aStart + 2]
                 let dstMask = if accCnt.[0] >= 0 && accCnt.[0] <= accEnv.Hash.Length then accExprMask dstN src tok ast ex sym fnRetAcc accEnv accCnt.[0] 0 else (int AccessPerm.ReadWrite)
@@ -3278,15 +3501,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
             let bodyN = ast.F5.[dn]
             checkAccessAndLinearExpr bodyN false src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt 0
             // Check uncancelled Neg<T> or unbalanced Frac<T> leaks on scope exit
-            let mutable li = 0
-            while li < linCnt.[0] do
-                let lKind = linTbl.Kind.[li].N
-                let rem = linTbl.Rem.[li].Idx
-                if lKind = 1 && rem <> 0 then
-                    reportOblDiagAt "CCS8470 [LinearInverseMultiplicityError]: linear Neg<T> inverse leaked without Neg.eps cancellation" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.LinearLeak) sym st
-                elif lKind = 2 && rem <> 0 then
-                    reportOblDiagAt "CCS8471 [FractionalShareLeakOrImbalance]: Frac<T> shares leaked without Frac.join" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.FracLeak) sym st
-                li <- li + 1
+            linCheckScopeExit linTbl 0 linCnt.[0] _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st
 
             // 2. NTU Width Inference seeding from leading `require` clauses into `phgNodes`!
             if bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Block) then

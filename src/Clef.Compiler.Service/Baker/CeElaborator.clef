@@ -1499,6 +1499,18 @@ let rec ceExprUsesIdent (nid: int) (ns: int) (nl: int) (src: int array) (tok: To
                 if ceExprUsesIdent ex.[s + i * 2 + 1] ns nl src tok ast ex (depth + 1) then hit <- true
                 i <- i + 1
             hit
+        | NodeKind.CeExpr ->
+            ceExprUsesIdent ast.F1.[o].Idx ns nl src tok ast ex (depth + 1)
+            || ceExprUsesIdent ast.F2.[o].Idx ns nl src tok ast ex (depth + 1)
+        | NodeKind.CeAsyncAll ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                if ceExprUsesIdent ex.[s + i] ns nl src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
         | NodeKind.InterpStr ->
             let ps = ast.F1.[o].Idx
             let pc = ast.F2.[o].Idx
@@ -2294,44 +2306,54 @@ let ceWriteSoaCreate () : CeWriteSoA =
     let c2 : View<NodeIndex> = Arena.alloc a 32
     { Start = c0; Len = c1; Tok = c2 }
 
+/// Extract the root container identifier token of an lvalue expression (`arr`, `arr.[i]`, `rec.sub`, `(arr : T)`).
+let rec ceRootVarTok (nid: int) (ast: AstSoA) (depth: int) : int =
+    if nid < 0 || depth > 16 then -1
+    else
+        match toNodeKind ((int ast.Kind.[nid])) with
+        | NodeKind.Var -> ast.F1.[nid].Idx
+        | NodeKind.Index | NodeKind.Field | NodeKind.Slice | NodeKind.TyAnnot | NodeKind.Eager ->
+            ceRootVarTok ast.F1.[nid].Idx ast (depth + 1)
+        | _ -> -1
+
+let ceRecordWriteTok (t: int) (tok: TokenSoA) (outW: CeWriteSoA) (cntRef: int array) : unit =
+    require (cntRef.Length >= 3)
+    if t >= 0 then
+        if cntRef.[2] < 0 then cntRef.[2] <- t
+        let c = cntRef.[0]
+        if c >= 0 && c < 32 then
+            outW.Start.[c] <- sourceOffset (tokStart tok t)
+            outW.Len.[c] <- sourceOffset (tokLen tok t)
+            outW.Tok.[c] <- nodeIndex t
+            cntRef.[0] <- c + 1
+        else
+            cntRef.[1] <- 1
+
 /// Collect identifiers written (`NK_ASSIGN_VAR`, `NK_ASSIGN_IDX`, `NK_ASSIGN_FIELD`) in `nid` into `(outW, cntRef)` for `and!` fractional-permission conflict checking (`CCS8470`).
+/// Sets `cntRef.[1] <- 1` (fail-closed conservative conflict) if write buffer capacity or AST nesting depth is exceeded.
 let rec ceCollectWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (outW: CeWriteSoA) (cntRef: int array) (depth: int) : unit =
-    if nid >= 0 && depth <= 24 then
+    require (cntRef.Length >= 3)
+    if nid < 0 then ()
+    elif depth > 48 then
+        cntRef.[1] <- 1
+    else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.AssignVar ->
-            let t = ast.F1.[o].Idx
-            let c = cntRef.[0]
-            if t >= 0 && c < 32 then
-                outW.Start.[c] <- sourceOffset (tokStart tok t)
-                outW.Len.[c] <- sourceOffset (tokLen tok t)
-                outW.Tok.[c] <- nodeIndex t
-                cntRef.[0] <- c + 1
+            ceRecordWriteTok ast.F1.[o].Idx tok outW cntRef
             ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
         | NodeKind.AssignIdx ->
             let arrN = ast.F1.[o].Idx
-            if arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var) then
-                let t = ast.F1.[arrN].Idx
-                let c = cntRef.[0]
-                if t >= 0 && c < 32 then
-                    outW.Start.[c] <- sourceOffset (tokStart tok t)
-                    outW.Len.[c] <- sourceOffset (tokLen tok t)
-                    outW.Tok.[c] <- nodeIndex t
-                    cntRef.[0] <- c + 1
+            ceRecordWriteTok (ceRootVarTok arrN ast 0) tok outW cntRef
+            ceCollectWrites arrN src tok ast ex outW cntRef (depth + 1)
             ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
             ceCollectWrites ast.F3.[o].Idx src tok ast ex outW cntRef (depth + 1)
         | NodeKind.AssignField ->
             let recN = ast.F1.[o].Idx
-            if recN >= 0 && (int ast.Kind.[recN]) = (int NodeKind.Var) then
-                let t = ast.F1.[recN].Idx
-                let c = cntRef.[0]
-                if t >= 0 && c < 32 then
-                    outW.Start.[c] <- sourceOffset (tokStart tok t)
-                    outW.Len.[c] <- sourceOffset (tokLen tok t)
-                    outW.Tok.[c] <- nodeIndex t
-                    cntRef.[0] <- c + 1
+            ceRecordWriteTok (ceRootVarTok recN ast 0) tok outW cntRef
+            ceCollectWrites recN src tok ast ex outW cntRef (depth + 1)
             ceCollectWrites ast.F3.[o].Idx src tok ast ex outW cntRef (depth + 1)
-        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit | NodeKind.CeAsyncAll ->
             let s = ast.F1.[o].Idx
             let c = ast.F2.[o].Idx
             let mutable i = 0
@@ -2339,6 +2361,29 @@ let rec ceCollectWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 ceCollectWrites ex.[s + i] src tok ast ex outW cntRef (depth + 1)
                 i <- i + 1
         | NodeKind.Let -> ceCollectWrites ast.F4.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.LetTup -> ceCollectWrites ast.F3.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.Binop ->
+            ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
+            ceCollectWrites ast.F3.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.Unary ->
+            ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.Index ->
+            ceCollectWrites ast.F1.[o].Idx src tok ast ex outW cntRef (depth + 1)
+            ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.CeReturn | NodeKind.CeYield | NodeKind.CeDoBang | NodeKind.TyAnnot | NodeKind.Eager ->
+            ceCollectWrites ast.F1.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.CeUse ->
+            ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.CeExpr ->
+            ceCollectWrites ast.F1.[o].Idx src tok ast ex outW cntRef (depth + 1)
+            ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.CeLetBang ->
+            let s = ast.F3.[o].Idx
+            let c = ast.F4.[o].Idx
+            let mutable i = 0
+            while i < c do
+                ceCollectWrites ex.[s + i * 2 + 1] src tok ast ex outW cntRef (depth + 1)
+                i <- i + 1
         | NodeKind.If | NodeKind.Slice ->
             ceCollectWrites ast.F1.[o].Idx src tok ast ex outW cntRef (depth + 1)
             ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
@@ -2347,6 +2392,34 @@ let rec ceCollectWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
             ceCollectWrites ast.F3.[o].Idx src tok ast ex outW cntRef (depth + 1)
             ceCollectWrites ast.F4.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.Match | NodeKind.CeMatchBang ->
+            ceCollectWrites ast.F1.[o].Idx src tok ast ex outW cntRef (depth + 1)
+            let s = ast.F2.[o].Idx
+            let c = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < c do
+                let armN = ex.[s + i]
+                if armN >= 0 then
+                    ceCollectWrites ast.F2.[armN].Idx src tok ast ex outW cntRef (depth + 1)
+                    ceCollectWrites ast.F3.[armN].Idx src tok ast ex outW cntRef (depth + 1)
+                i <- i + 1
+        | NodeKind.Record ->
+            ceCollectWrites ast.F1.[o].Idx src tok ast ex outW cntRef (depth + 1)
+            let s = ast.F2.[o].Idx
+            let c = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < c do
+                ceCollectWrites ex.[s + i * 2 + 1] src tok ast ex outW cntRef (depth + 1)
+                i <- i + 1
+        | NodeKind.Lambda ->
+            ceCollectWrites ast.F3.[o].Idx src tok ast ex outW cntRef (depth + 1)
+        | NodeKind.InterpStr ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            let mutable i = 1
+            while i < pc do
+                ceCollectWrites ex.[ps + i] src tok ast ex outW cntRef (depth + 1)
+                i <- i + 2
         | NodeKind.ArrComp ->
             ceCollectWrites ast.F5.[o] src tok ast ex outW cntRef (depth + 1)
             let s = ast.F1.[o].Idx
@@ -2359,8 +2432,11 @@ let rec ceCollectWrites (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             ceCollectWrites ast.F1.[o].Idx src tok ast ex outW cntRef (depth + 1)
             ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
         | NodeKind.For ->
+            ceCollectWrites ast.F2.[o].Idx src tok ast ex outW cntRef (depth + 1)
+            ceCollectWrites ast.F3.[o].Idx src tok ast ex outW cntRef (depth + 1)
             ceCollectWrites ast.F5.[o] src tok ast ex outW cntRef (depth + 1)
         | NodeKind.Call ->
+            ceCollectWrites ast.F1.[o].Idx src tok ast ex outW cntRef (depth + 1)
             let s = ast.F2.[o].Idx
             let c = ast.F3.[o].Idx
             let mutable i = 0
@@ -2385,12 +2461,17 @@ let ceCheckAndBangConflict (andStart: int) (armCnt: int) (src: int array) (tok: 
     if armCnt <= 1 then -1
     else
         let outW = ceWriteSoaCreate ()
-        let wCnt : int array = Array.zeroCreate 1
+        let wCnt : int array = Array.zeroCreate 3
         let mutable conflictTok = -1
         let mutable i = 0
         while i < armCnt && conflictTok < 0 do
             wCnt.[0] <- 0
+            wCnt.[1] <- 0
+            wCnt.[2] <- -1
             ceCollectWrites ex.[andStart + i * 2 + 1] src tok ast ex outW wCnt 0
+            if wCnt.[1] <> 0 then
+                let fb = if wCnt.[2] >= 0 then wCnt.[2] else ex.[andStart + i * 2]
+                conflictTok <- if fb >= 0 then fb else 0
             let wc = wCnt.[0]
             let mutable wi = 0
             while wi < wc && conflictTok < 0 do

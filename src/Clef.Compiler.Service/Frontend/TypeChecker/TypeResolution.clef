@@ -473,48 +473,54 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                     let fExStart = ast.F2.[dn].Idx
                     let fCnt = ast.F3.[dn].Idx
                     let ri = st.[(stSlotIdx StateSlot.RecCnt)]
-                    st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
-                    let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
-                    st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
-                    let ro = ri
-                    _sRec.NameOff.[ro] <- _sGType.NameOff.[go]
-                    _sRec.NameLen.[ro] <- _sGType.NameLen.[go]
-                    _sRec.FldStart.[ro] <- fldStart
-                    _sRec.FldCnt.[ro] <- fCnt
-                    _sRec.DeclNode.[ro] <- ownerModId
-                    _sRec.OwnerMod.[ro] <- if isAbstractGt then 1 else 0
-                    if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
-                        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (int RecFlag.Mono) ||| (if (_sGType.Kind.[go] &&& (int GTypeFlag.Struct)) <> 0 then (int RecFlag.Struct) else 0)
-                    if ri >= 0 && ri < SYM_REC_INV_CAP then
-                        let gInvR = ast.Ty.[dn].Idx
-                        sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- if gInvR >= 0 then -(gInvR + 2) else 0
-                    sym.Raw.[(symSlot SymRegion.MonoTypeKeyBase) + mCnt] <- key
-                    let mo = mCnt
-                    _sMonoType.KindAndTid.[mo] <- gtId
-                    _sMonoType.ArgCnt.[mo] <- ac
-                    _sMonoType.A0.[mo] <- a0
-                    _sMonoType.A1.[mo] <- a1
-                    _sMonoType.A2.[mo] <- extraArgOff
-                    _sMonoType.ConcreteId.[mo] <- ri
-                    sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- mCnt + 1
-                    tcCopyDocAttrs 6 gtId 3 ri sym
-                    let mutable fi = 0
-                    while fi < fCnt do
-                        let fn = ex.[fExStart + fi]
-                        let fTok = ast.F1.[fn].Idx
-                        let fTyNode = ast.F2.[fn].Idx
-                        let fIsMut = (ast.F3.[fn].Idx &&& (int FieldModFlag.Mutable)) <> 0
-                        let fTy = resolveTypeNodeRec 0 fTyNode 0 0 0 0 src tok ast ex sym st
-                        noteBoxNeed sym fTy st
-                        let fo = fldStart + fi
-                        _sRecFld.NameOff.[fo] <- tokStart tok fTok
-                        _sRecFld.NameLen.[fo] <- tokLen tok fTok
-                        _sRecFld.Ty.[fo] <- fTy
-                        _sRecFld.Flags.[fo] <- ri ||| (if fIsMut then (int RecFldFlag.Mutable) else 0)
-                        fi <- fi + 1
-                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
-                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
-                    (int TypeRange.RecBase) + ri
+                    if ri < 0 || ri >= SYM_REC_CAP then
+                        reportOblDiagAt "CCS8514 [CsResourceBudget]: record symbol table capacity exhausted (max 1000 records)" _sGType.NameOff.[go] _sGType.NameLen.[go] (int DiagKind.CsResourceBudget) sym st
+                        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
+                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                        (int PrimType.Unknown)
+                    else
+                        st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
+                        let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
+                        st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
+                        let ro = ri
+                        _sRec.NameOff.[ro] <- _sGType.NameOff.[go]
+                        _sRec.NameLen.[ro] <- _sGType.NameLen.[go]
+                        _sRec.FldStart.[ro] <- fldStart
+                        _sRec.FldCnt.[ro] <- fCnt
+                        _sRec.DeclNode.[ro] <- ownerModId
+                        _sRec.OwnerMod.[ro] <- if isAbstractGt then 1 else 0
+                        if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
+                            sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (int RecFlag.Mono) ||| (if (_sGType.Kind.[go] &&& (int GTypeFlag.Struct)) <> 0 then (int RecFlag.Struct) else 0)
+                        if ri >= 0 && ri < SYM_REC_INV_CAP then
+                            let gInvR = ast.Ty.[dn].Idx
+                            sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- if gInvR >= 0 then -(gInvR + 2) else 0
+                        sym.Raw.[(symSlot SymRegion.MonoTypeKeyBase) + mCnt] <- key
+                        let mo = mCnt
+                        _sMonoType.KindAndTid.[mo] <- gtId
+                        _sMonoType.ArgCnt.[mo] <- ac
+                        _sMonoType.A0.[mo] <- a0
+                        _sMonoType.A1.[mo] <- a1
+                        _sMonoType.A2.[mo] <- extraArgOff
+                        _sMonoType.ConcreteId.[mo] <- ri
+                        sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- mCnt + 1
+                        tcCopyDocAttrs 6 gtId 3 ri sym
+                        let mutable fi = 0
+                        while fi < fCnt do
+                            let fn = ex.[fExStart + fi]
+                            let fTok = ast.F1.[fn].Idx
+                            let fTyNode = ast.F2.[fn].Idx
+                            let fIsMut = (ast.F3.[fn].Idx &&& (int FieldModFlag.Mutable)) <> 0
+                            let fTy = resolveTypeNodeRec 0 fTyNode 0 0 0 0 src tok ast ex sym st
+                            noteBoxNeed sym fTy st
+                            let fo = fldStart + fi
+                            _sRecFld.NameOff.[fo] <- tokStart tok fTok
+                            _sRecFld.NameLen.[fo] <- tokLen tok fTok
+                            _sRecFld.Ty.[fo] <- fTy
+                            _sRecFld.Flags.[fo] <- ri ||| (if fIsMut then (int RecFldFlag.Mutable) else 0)
+                            fi <- fi + 1
+                        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
+                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+                        (int TypeRange.RecBase) + ri
                 else
                     let cExStart = ast.F2.[dn].Idx
                     let cCnt = ast.F3.[dn].Idx

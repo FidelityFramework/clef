@@ -449,6 +449,9 @@ let rec ccIncHashAst (nid: int) (useCalleeDigests: bool) (fnIface: int array) (f
                 aiM <- aiM + 1
         | _ ->
             acc.[0] <- (acc.[0] ^^^ (ast.F1.[o].Idx * 3 + ast.F2.[o].Idx * 5 + ast.F3.[o].Idx * 7)) * 1099511628211
+    elif nid >= 0 then
+        // BUG-080: fail-closed when AST depth reaches recursion cap so deep edits never hit stale proof cache
+        acc.[1] <- 1
 
 /// Compute inclusive `[minAid, maxAid]` AST ID bounds of expression tree `nid` into `outB.[0..1]`.
 let rec ccIncAstSpan (nid: int) (ast: AstSoA) (ex: int array) (outB: int array) (depth: int) : unit =
@@ -555,6 +558,10 @@ let rec ccIncAstSpan (nid: int) (ast: AstSoA) (ex: int array) (outB: int array) 
             ccIncAstSpan ast.F3.[o].Idx ast ex outB (depth + 1)
             ccIncAstSpan ast.F4.[o].Idx ast ex outB (depth + 1)
         | _ -> ()
+    elif nid >= 0 then
+        // BUG-080: conservatively cover full AST span on depth exhaustion
+        outB.[ivSlot IntervalSlot.Lo] <- 0
+        if ast.Kind.Length > 0 then outB.[ivSlot IntervalSlot.Hi] <- ast.Kind.Length - 1
 
 /// Binary search first obligation index `i` in sorted `phgObs` with `siteNid >= minSite`.
 let ccIncFindFirstObl (minSite: int) (obCnt: int) (phgObs: PhgObsSoA) : int =

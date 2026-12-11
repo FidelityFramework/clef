@@ -825,6 +825,33 @@ let gfFieldRead (recv: int) (slot: int) (fieldTok: int) (compTy: int) (ast: AstS
     ast.Ty.[f] <- nodeIndex (compTy)
     f
 
+/// True iff any geometric synthetic record (`RecFlag.Geo`) was interned during type checking.
+let gfHasGeoRecs (sym: SymStore) (st: int array) : bool =
+    let cnt0 = st.[(stSlotIdx StateSlot.RecCnt)]
+    let cnt = if cnt0 > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else cnt0
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < cnt do
+        if (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + i] &&& (int RecFlag.Geo)) <> 0 then found <- true
+        i <- i + 1
+    found
+
+/// Rewrites node `o` in place as the 1-field record literal `{ f0 = v0 }` of record type `ty`.
+let gfSetRecordLit1 (o: int) (ty: int) (v0: int) (name0: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    let at = gfReserveEx 2 ex st
+    if at < 0 then false
+    else
+        ex.[at] <- name0
+        ex.[at + 1] <- v0
+        ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
+        ast.F1.[o] <- nodeIndex (-1)
+        ast.F2.[o] <- nodeIndex (at)
+        ast.F3.[o] <- nodeIndex (1)
+        ast.F4.[o] <- nodeIndex (ty - (int TypeRange.RecBase))
+        ast.F5.[o] <- 0
+        ast.Ty.[o] <- nodeIndex (ty)
+        true
+
 /// Rewrites node `o` in place as the record literal `{ f0 = v0; f1 = v1; f2 = v2 }` of record type `ty`.
 let gfSetRecordLit (o: int) (ty: int) (vals: int array) (names: int array) (ast: AstSoA) (ex: int array) (st: int array) : bool =
     let at = gfReserveEx 6 ex st
@@ -994,7 +1021,7 @@ let gfFrameOpenAt (g: GeometricFrameStore) (frameHide: int array) (id: int) (at:
 /// elaboration, and record-literal elaboration of `Vector.of3` and component-wise vector arithmetic.
 let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let astCnt = gfAstBound ast st
-    let hasDecls = gfHasGeoDecls dStart dCnt ast ex astCnt 0
+    let hasDecls = gfHasGeoDecls dStart dCnt ast ex astCnt 0 || gfHasGeoRecs sym st
     if hasDecls then
         let mg = mcBuildScaleGraph dStart dCnt false src tok ast ex sym st
         let g = gfCreate ()
@@ -1040,7 +1067,9 @@ let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                     if fromOpen then g.FrameAbstract.[fromId] <- 1
                     if toOpen then g.FrameAbstract.[toId] <- 1
                     if rc = GF_ERR_CAPACITY then
-                        // The checker already rejected this call (unknown target frame or non-vector operand).
+                        // The checker normally rejected this call (unknown target frame or non-vector operand); fail closed if not.
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                            reportOblDiagAt "CCS8542 [FramesNotReorientable]: unable to resolve frames for Frame.reorient / Frame.reflect" (tokStart tok memT) (tokLen tok memT) (int DiagKind.FramesNotReorientable) sym st
                         ok <- false
                     elif rc = GF_ERR_NOT_REORIENTABLE then
                         reportOblDiagAt "CCS8542 [FramesNotReorientable]: the frames do not span the same transparent basis set; use an explicit Transform" (tokStart tok memT) (tokLen tok memT) (int DiagKind.FramesNotReorientable) sym st
@@ -1048,8 +1077,9 @@ let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                     elif rc = GF_ERR_IMPROPER then
                         reportOblDiagAt "CCS8543 [ImproperFrameReorientation]: this reorientation reverses handedness (det = -1); use Frame.reflect" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ImproperFrameReorient) sym st
                         ok <- false
-                    elif toId < 0 || toId >= GF_FRAME_CAP || g.FrameArity.[toId] <> 3 then
-                        // Vectors carry three components; other arities stay unelaborated.
+                    elif fromId < 0 || fromId >= GF_FRAME_CAP || toId < 0 || toId >= GF_FRAME_CAP || g.FrameArity.[fromId] <> 3 || g.FrameArity.[toId] <> 3 then
+                        // BUG-083: fail closed on non-3D frames rather than leaving unelaborated or aliasing fn #0.
+                        reportOblDiagAt "CCS8542 [FramesNotReorientable]: Frame.reorient / Frame.reflect require 3D frames (arity = 3)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.FramesNotReorientable) sym st
                         ok <- false
                     else
                         // Steps are met outermost first: the accumulated (pc, sc) is applied after this step: total = acc ∘ step.
@@ -1078,9 +1108,10 @@ let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                     if not (gfElaborateReorient o xN compTy pc sc names ast ex st) then
                         reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating Frame.reorient" 0 1 (int DiagKind.TypeMismatch) sym st
                 else
-                    ast.F5.[o] <- 0
+                    // Fail-closed: error diagnostic has already been emitted; never rewrite F5 to 0 (which aliases fn #0).
+                    ()
             o <- o - 1
-        // 2. `Vector.of3` and component-wise vector arithmetic.
+        // 2. `Vector.of3`, `Transform.*`, `Multivector.*`, and component-wise geometric arithmetic.
         o <- 0
         let vals : int array = Array.zeroCreate 3
         let lim = gfAstBound ast st
@@ -1093,6 +1124,10 @@ let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                 vals.[2] <- ex.[a + 2]
                 let _ = gfSetRecordLit o ast.Ty.[o].Idx vals names ast ex st
                 ()
+            elif k = (int NodeKind.Call) && (gfIsPendingCall o GF_IN_MV_SCALAR src tok ast sym st || gfIsPendingCall o GF_IN_MV_BLADE src tok ast sym st) && ast.F3.[o].Idx = 1 then
+                let a = ast.F2.[o].Idx
+                if not (gfSetRecordLit1 o ast.Ty.[o].Idx ex.[a] names.[0] ast ex st) then
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating Multivector" 0 1 (int DiagKind.TypeMismatch) sym st
             elif k = (int NodeKind.Call) && gfGeoKind sym ast.Ty.[o].Idx = GF_KIND_XFORM && (gfIsPendingCall o GF_IN_XF_IDENTITY src tok ast sym st || gfIsPendingCall o GF_IN_XF_COMPOSE src tok ast sym st || gfIsPendingCall o GF_IN_XF_INVERSE src tok ast sym st) then
                 if not (gfElaborateXform o (gfIntrinsicOf ast.F1.[o].Idx src tok ast sym st) names src tok ast ex sym st) then
                     reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating a Transform" 0 1 (int DiagKind.TypeMismatch) sym st
@@ -1123,4 +1158,20 @@ let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSo
                         j <- j + 1
                     let _ = gfSetRecordLit o ty vals names ast ex st
                     ()
+            elif k = (int NodeKind.Binop) && gfGeoKind sym ast.Ty.[o].Idx = GF_KIND_MV then
+                let op = ast.F1.[o].Idx
+                let lN = ast.F2.[o].Idx
+                let rN = ast.F3.[o].Idx
+                let lt = ast.Ty.[lN].Idx
+                let rt = ast.Ty.[rN].Idx
+                let ty = ast.Ty.[o].Idx
+                let lMv = gfGeoKind sym lt = GF_KIND_MV
+                let rMv = gfGeoKind sym rt = GF_KIND_MV
+                if lMv || rMv then
+                    let lE = if lMv then gfFieldRead lN 0 names.[0] (int PrimType.Float) ast st else lN
+                    let rE = if rMv then gfFieldRead rN 0 names.[0] (int PrimType.Float) ast st else rN
+                    let b = allocAst ast st (int NodeKind.Binop) op lE rE 0 0
+                    ast.Ty.[b] <- nodeIndex ((int PrimType.Float))
+                    if not (gfSetRecordLit1 o ty b names.[0] ast ex st) then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating Multivector arithmetic" 0 1 (int DiagKind.TypeMismatch) sym st
             o <- o + 1

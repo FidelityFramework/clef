@@ -53,7 +53,7 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "[PASS] ALEX003: Alex compiles standalone consuming ONLY Fidelity.PHG!" -ForegroundColor Green
 
 # 5. Verify zero target-committing backend dialects or emitters under Alex/src/**/*.clef (ALEX004)
-$targetDialectPattern = 'jsir\.|jshir\.|gpu\.func|gpu\.module|hw\.module|aie\.device|aie\.tile|emitJsirFile|emitGpuFile|emitFpgaFile|emitNpuFile'
+$targetDialectPattern = 'jsir\.|jshir\.|llvm\.|!llvm\.ptr|unrealized_conversion_cast|gpu\.func|gpu\.module|hw\.module|aie\.device|aie\.tile|emitJsirFile|emitGpuFile|emitFpgaFile|emitNpuFile'
 foreach ($f in $alexClefFiles) {
     $txt = [System.IO.File]::ReadAllText($f.FullName)
     if ($txt -match $targetDialectPattern) {

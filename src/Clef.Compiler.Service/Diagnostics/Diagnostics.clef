@@ -123,6 +123,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.GradeZero -> "CCS8090"
     | DiagKind.LinearLeak -> "CCS8470"
     | DiagKind.FracLeak -> "CCS8471"
+    | DiagKind.LinearInverseMultiplicity -> "CCS8475"
     | DiagKind.ProofRefuted -> "CCS8482"
     | DiagKind.ProofUnsettled -> "CCS8483"
     | DiagKind.LemmaTotal -> "CCS8486"
@@ -258,6 +259,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.GradeZero -> "BoundaryGradeViolation"
     | DiagKind.LinearLeak -> "LinearInverseMultiplicityError"
     | DiagKind.FracLeak -> "FractionalShareLeakOrImbalance"
+    | DiagKind.LinearInverseMultiplicity -> "LinearInverseMultiplicityError"
     | DiagKind.ProofRefuted ->
         match toContractKind aux with
         | ContractKind.Require -> "PreconditionRefuted"
@@ -351,8 +353,9 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.AccessWiden -> "Cannot widen ReadOnly/WriteOnly access permission at call boundary"
     | DiagKind.AccessWriteOnly -> "Cannot read from a WriteOnly parameter"
     | DiagKind.GradeZero -> "`gradeZero` function transitively reaches the foreign JS host boundary"
-    | DiagKind.LinearLeak -> "Linear Neg<'T> inverse leaked, duplicated, or cancelled inside a loop"
-    | DiagKind.FracLeak -> "Fractional Frac<'T> shares leaked or unbalanced without Frac.join"
+    | DiagKind.LinearLeak -> "Conflicting write across concurrent `and!` arms or linear inverse violation"
+    | DiagKind.FracLeak -> "Fractional Frac<'T> shares leaked, self-joined, or unbalanced without Frac.join"
+    | DiagKind.LinearInverseMultiplicity -> "Linear Neg<'T> / Frac<'T> inverse leaked, duplicated, cancelled inside a loop, or unbalanced across branches"
     | DiagKind.ProofRefuted ->
         match toContractKind aux with
         | ContractKind.Require -> "Precondition (require) refuted statically"
@@ -475,8 +478,9 @@ let diagHintStr (diagId: int) (aux: int) : string =
         | ContractKind.TypeInvariant -> "Ensure all fields or constructor arguments satisfy the nominal type's attached invariant"
         | ContractKind.Decreases -> "Supply a non-negative measure that strictly decreases on every iteration or recursive call"
         | _ -> "Add explicit `require` bounds, split intermediate `prove` steps, or annotate range constraints"
-    | DiagKind.LinearLeak -> "Cancel each linear Neg<'T> token exactly once with `Neg.eps` outside loops"
-    | DiagKind.FracLeak -> "Recombine split Frac<'T> shares via `Frac.join` before scope exit"
+    | DiagKind.LinearLeak -> "Ensure concurrent `and!` arms do not mutate state read or written by another arm"
+    | DiagKind.FracLeak -> "Recombine distinct split Frac<'T> shares via `Frac.join` across every branch outside loops"
+    | DiagKind.LinearInverseMultiplicity -> "Cancel each linear Neg<'T> token with `Neg.eps` (or Frac<'T> with `Frac.discharge`) exactly once across every branch outside loops"
     | DiagKind.LemmaTotal -> "Use `prove rec` with a `decreases` measure, and define helper lemmas before their callers"
     | DiagKind.DecreasesWf -> "Ensure each recursive call passes a strictly smaller non-negative measure (or strict ADT subterm)"
     | DiagKind.ContractImpure -> "Remove mutation, loops, mutable locals, and FFI calls from erased contract expressions"
