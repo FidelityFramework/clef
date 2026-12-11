@@ -359,6 +359,22 @@ let skipRefinedPredTokens (tok: TokenSoA) (st: int array) : unit =
             let _ = advance tok st
             ()
 
+let isDimensionBoundToken (kind: TokenKind) : bool =
+    match kind with
+    | TokenKind.Ident | TokenKind.Typar | TokenKind.Int | TokenKind.Star | TokenKind.Slash | TokenKind.Caret | TokenKind.Minus | TokenKind.Plus | TokenKind.Dot | TokenKind.Lparen | TokenKind.Rparen -> true
+    | _ -> false
+
+/// Return the first token outside a declaration span or generic dimension bound.
+let measureSpanEnd (tok: TokenSoA) (start: int) (inHeader: bool) (stopAtEq: bool) : int =
+    ensure fun r -> r >= start
+    let limit = tok.Kind.Length
+    let mutable pos = start
+    while pos >= 0 && pos < limit && tok.Kind.[pos] <> TokenKind.Eof && tok.Kind.[pos] <> TokenKind.End && (not stopAtEq || tok.Kind.[pos] <> TokenKind.Eq) && (if inHeader then isDimensionBoundToken tok.Kind.[pos] else not (tokIsLineStart tok pos)) do
+        invariant (start <= pos)
+        decreases (limit - pos)
+        pos <- pos + 1
+    pos
+
 // mode = 1 : tuple type `T1 * T2 * ...`
 // mode = 2 : atom + postfix (`array`, `[]`, `option`)
 let rec parseTypeRec (mode: TypeParseMode) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
@@ -508,9 +524,30 @@ let rec parseTypeRec (mode: TypeParseMode) (src: int array) (tok: TokenSoA) (ast
                     let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
                     let mutable moreArgs = true
                     while moreArgs && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.Eof) do
-                        let aTy = parseTypeRec TypeParseMode.Arrow src tok ast ex stk st
+                        let argTok = curTok st
+                        let isMeasureArg = st.[stSlotIdx StateSlot.StkTop] = baseTop + 1 && (tokEqLit src tok nameT "Vector" || tokEqLit src tok nameT "Multivector")
+                        let spanEnd = if isMeasureArg then measureSpanEnd tok argTok true false else argTok
+                        let mutable op = argTok
+                        while op < spanEnd && tok.Kind.[op] <> TokenKind.Slash && tok.Kind.[op] <> TokenKind.Star && tok.Kind.[op] <> TokenKind.Caret do
+                            op <- op + 1
+                        let firstFrame = st.[stSlotIdx StateSlot.StkTop] = baseTop && tokEqLit src tok nameT "Transform"
+                        let aTy =
+                            if op < spanEnd && spanEnd < tok.Kind.Length && (tok.Kind.[spanEnd] = TokenKind.Gt || tok.Kind.[spanEnd] = TokenKind.Shr) then
+                                st.[stSlotIdx StateSlot.Pos] <- spanEnd
+                                allocAst ast st (int NodeKind.TyNamed) argTok argTok (spanEnd - argTok) 1 0
+                            elif firstFrame then parseTypeRec TypeParseMode.Tuple src tok ast ex stk st
+                            else parseTypeRec TypeParseMode.Arrow src tok ast ex stk st
                         pushStk stk st aTy
-                        if curKind tok st = (int TokenKind.Comma) then
+                        if firstFrame && curKind tok st = (int TokenKind.Rarrow) then
+                            let _ = advance tok st
+                            if curKind tok st = (int TokenKind.Ident) || curKind tok st = (int TokenKind.Typar) then
+                                let target = parseTypeRec TypeParseMode.Atom src tok ast ex stk st
+                                pushStk stk st target
+                            else
+                                let _ = expectAst tok ast st (int TokenKind.Ident)
+                                ()
+                            moreArgs <- false
+                        elif curKind tok st = (int TokenKind.Comma) then
                             let _ = advance tok st
                         else
                             moreArgs <- false
@@ -577,22 +614,6 @@ let parseLawWitnessArgs (tok: TokenSoA) (st: int array) : int =
 let isRemovedMeasureAttribute (src: int array) (tok: TokenSoA) (pos: int) : bool =
     pos >= 0 && pos <= tok.Kind.Length - 3 && tok.Kind.[pos] = TokenKind.Lattr && tok.Kind.[pos + 1] = TokenKind.Ident && tokEqLit src tok (pos + 1) "Measure" && tok.Kind.[pos + 2] = TokenKind.Rattr
 
-let isDimensionBoundToken (kind: TokenKind) : bool =
-    match kind with
-    | TokenKind.Ident | TokenKind.Typar | TokenKind.Int | TokenKind.Star | TokenKind.Slash | TokenKind.Caret | TokenKind.Minus | TokenKind.Plus | TokenKind.Dot | TokenKind.Lparen | TokenKind.Rparen -> true
-    | _ -> false
-
-/// Return the first token outside a declaration span or generic dimension bound.
-let measureSpanEnd (tok: TokenSoA) (start: int) (inHeader: bool) (stopAtEq: bool) : int =
-    ensure fun r -> r >= start
-    let limit = tok.Kind.Length
-    let mutable pos = start
-    while pos >= 0 && pos < limit && tok.Kind.[pos] <> TokenKind.Eof && tok.Kind.[pos] <> TokenKind.End && (not stopAtEq || tok.Kind.[pos] <> TokenKind.Eq) && (if inHeader then isDimensionBoundToken tok.Kind.[pos] else not (tokIsLineStart tok pos)) do
-        invariant (start <= pos)
-        decreases (limit - pos)
-        pos <- pos + 1
-    pos
-
 /// Metadata triples immediately precede the contiguous typar token list in ex.
 let pushHeaderTypar (stk: int array) (ex: int array) (st: int array) (tpt: int) (sort: TyparSort) (boundStart: int) (boundCount: int) : unit =
     require (boundCount >= 0)
@@ -628,6 +649,8 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         elif curKind tok st = (int TokenKind.Ident) && tokKind tok (prefix + 1) = (int TokenKind.Typar) then
             if tokEqLit src tok prefix "dimension" then sort <- TyparSort.Dimension
             elif tokEqLit src tok prefix "measure" then sort <- TyparSort.Measure
+            elif tokEqLit src tok prefix "basis" then sort <- TyparSort.Basis
+            elif tokEqLit src tok prefix "frame" then sort <- TyparSort.Frame
             if sort <> TyparSort.Type then
                 let _ = advance tok st
                 ()
@@ -2924,11 +2947,11 @@ let isNestedModuleHeader (src: int array) (tok: TokenSoA) (st: int array) : bool
         found
 
 /// The declaration name follows its contextual head and optional access modifier.
-let dimensionalNameOffset (src: int array) (tok: TokenSoA) (head: int) : int =
+let contextualDeclNameOffset (src: int array) (tok: TokenSoA) (head: int) : int =
     ensure fun r -> 0 <= r && r <= 2
     let next = head + 1
     if head < 0 || next >= tok.Kind.Length then 0
-    elif tokKind tok head <> (int TokenKind.Ident) || not (tokEqLit src tok head "dimension" || tokEqLit src tok head "measure") then 0
+    elif tokKind tok head <> (int TokenKind.Ident) || not (tokEqLit src tok head "dimension" || tokEqLit src tok head "measure" || tokEqLit src tok head "basis" || tokEqLit src tok head "frame" || tokEqLit src tok head "algebra") then 0
     elif tokKind tok next <> (int TokenKind.Ident) || tokIsLineStart tok next then 0
     elif tokEqLit src tok next "private" || tokEqLit src tok next "internal" || tokEqLit src tok next "public" then
         let name = next + 1
@@ -2938,7 +2961,7 @@ let dimensionalNameOffset (src: int array) (tok: TokenSoA) (head: int) : int =
 let isSigElementStart (src: int array) (tok: TokenSoA) (pos: int) : bool =
     match tok.Kind.[pos] with
     | TokenKind.Val | TokenKind.Type | TokenKind.Prove | TokenKind.Require | TokenKind.Open | TokenKind.Module | TokenKind.End -> true
-    | TokenKind.Ident -> dimensionalNameOffset src tok pos > 0
+    | TokenKind.Ident -> contextualDeclNameOffset src tok pos > 0
     | TokenKind.Lattr -> isRemovedMeasureAttribute src tok pos
     | _ -> false
 
@@ -3022,6 +3045,109 @@ let parseDimensionalDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int
     ast.Aux.[d] <- dimCount
     pushStk stk st d
 
+/// One declaration per generator. F2/F3 exclude the metric suffix.
+let parseBasisDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (stk: int array) (st: int array) (offset: int) : unit =
+    let first = curTok st + offset
+    let access = if offset = 2 then curTok st + 2 else 0
+    st.[stSlotIdx StateSlot.Pos] <- first + 1
+    let mutable last = first
+    let mutable moreNames = true
+    while moreNames && curKind tok st = (int TokenKind.Comma) && not (curIsLineStart tok st) do
+        let _ = advance tok st
+        let name = expectAst tok ast st (int TokenKind.Ident)
+        if curTok st > name then last <- name else moreNames <- false
+    let mutable dimStart = 0
+    let mutable dimCount = 0
+    let mutable stop = curTok st
+    let hasDim = curKind tok st = (int TokenKind.Colon) && not (curIsLineStart tok st)
+    if hasDim then
+        let _ = advance tok st
+        dimStart <- curTok st
+        stop <- measureSpanEnd tok dimStart false false
+    elif curKind tok st = (int TokenKind.Lparen) && not (curIsLineStart tok st) then
+        stop <- measureSpanEnd tok stop false false
+    let mutable metric = 0
+    if stop - curTok st >= 3 && tok.Kind.[stop - 3] = TokenKind.Lparen && tok.Kind.[stop - 1] = TokenKind.Rparen then
+        match tok.Kind.[stop - 2] with
+        | TokenKind.Plus -> metric <- 1
+        | TokenKind.Minus -> metric <- 2
+        | TokenKind.Int -> if tokEqLit src tok (stop - 2) "0" then metric <- 3
+        | _ -> ()
+    if hasDim then
+        dimCount <- stop - dimStart
+        if metric <> 0 then dimCount <- dimCount - 3
+        if dimCount = 0 then
+            recordParseErr (tokStart tok dimStart) (tokLen tok dimStart) (int DiagKind.SyntaxExpr) st
+        st.[stSlotIdx StateSlot.Pos] <- stop
+    elif metric <> 0 && stop = curTok st + 3 then
+        st.[stSlotIdx StateSlot.Pos] <- stop
+    let mutable name = first
+    while name <= last do
+        let d = allocAst ast st (int NodeKind.DeclBasis) name dimStart dimCount metric access
+        pushStk stk st d
+        name <- name + 2
+
+let parseContextualDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (offset: int) (inSignature: bool) : unit =
+    require (offset > 0)
+    let head = curTok st
+    let name = head + offset
+    let access = if offset = 2 then head + 2 else 0
+    if tokEqLit src tok head "basis" then
+        parseBasisDecl src tok ast stk st offset
+    elif tokEqLit src tok head "frame" then
+        st.[stSlotIdx StateSlot.Pos] <- name + 1
+        let mutable start = 0
+        let mutable count = 0
+        if curKind tok st = (int TokenKind.Eq) then
+            let _ = advance tok st
+            let _ = expectAst tok ast st (int TokenKind.Lparen)
+            start <- curTok st
+            let mutable more = true
+            while more do
+                if curKind tok st = (int TokenKind.Plus) || curKind tok st = (int TokenKind.Minus) then
+                    let _ = advance tok st
+                    ()
+                let _ = expectAst tok ast st (int TokenKind.Ident)
+                while curKind tok st = (int TokenKind.Dot) do
+                    let _ = advance tok st
+                    let _ = expectAst tok ast st (int TokenKind.Ident)
+                    ()
+                if curKind tok st = (int TokenKind.Comma) then
+                    let _ = advance tok st
+                    ()
+                else more <- false
+            count <- curTok st - start
+            let _ = expectAst tok ast st (int TokenKind.Rparen)
+            ()
+        elif not inSignature then
+            let _ = expectAst tok ast st (int TokenKind.Eq)
+            ()
+        let d = allocAst ast st (int NodeKind.DeclFrame) name start count 0 access
+        pushStk stk st d
+    elif tokEqLit src tok head "algebra" then
+        let headCol = curCol tok st
+        st.[stSlotIdx StateSlot.Pos] <- name + 1
+        let _ = expectAst tok ast st (int TokenKind.Eq)
+        let bodyCol = curCol tok st
+        let baseTop = st.[stSlotIdx StateSlot.StkTop]
+        while bodyCol > headCol && curCol tok st >= bodyCol && curKind tok st <> (int TokenKind.Eof) && curKind tok st <> (int TokenKind.End) do
+            let member = curTok st
+            let memberOffset = contextualDeclNameOffset src tok member
+            if memberOffset > 0 && tokEqLit src tok member "basis" then
+                parseBasisDecl src tok ast stk st memberOffset
+            else
+                let _ = recordParseErrAst ast (tokStart tok member) (tokLen tok member) (int DiagKind.SyntaxExpr) st
+                let _ = advance tok st
+                st.[stSlotIdx StateSlot.Pos] <- measureSpanEnd tok (curTok st) false false
+        let count = st.[stSlotIdx StateSlot.StkTop] - baseTop
+        if count = 0 then
+            recordParseErr (tokStart tok name) (tokLen tok name) (int DiagKind.SyntaxOffside) st
+        let start = flushStkToEx stk ex st baseTop
+        let d = allocAst ast st (int NodeKind.DeclAlgebra) name start count 0 access
+        pushStk stk st d
+    else
+        parseDimensionalDecl src tok ast st stk offset
+
 let parseSigBlock (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
     let sigCol = curCol tok st
     let _ = advance tok st
@@ -3047,9 +3173,9 @@ let parseSigBlock (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
     let mutable keepSig = true
     while keepSig && curKind tok st <> (int TokenKind.Eof) && curKind tok st <> (int TokenKind.End) do
         let k = curKind tok st
-        let nameOffset = dimensionalNameOffset src tok (curTok st)
+        let nameOffset = contextualDeclNameOffset src tok (curTok st)
         if nameOffset > 0 then
-            parseDimensionalDecl src tok ast st stk nameOffset
+            parseContextualDecl src tok ast ex stk st nameOffset true
         elif isRemovedMeasureAttribute src tok (curTok st) then
             let _ = advance tok st
             let atok = advance tok st
@@ -4022,9 +4148,9 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                     while curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
                         let _ = advance tok st
                     let _ = expectAst tok ast st (int TokenKind.Rattr)
-                let nameOffset = dimensionalNameOffset src tok (curTok st)
+                let nameOffset = contextualDeclNameOffset src tok (curTok st)
                 if nameOffset > 0 then
-                    parseDimensionalDecl src tok ast st stk nameOffset
+                    parseContextualDecl src tok ast ex stk st nameOffset false
                 elif curKind tok st = (int TokenKind.Module) && isNestedModuleHeader src tok st then
                     let modCol = curCol tok st
                     let _ = advance tok st

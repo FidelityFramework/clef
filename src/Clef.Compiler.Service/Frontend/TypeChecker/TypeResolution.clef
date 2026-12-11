@@ -15,6 +15,7 @@ open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetTypeMatch
 open Clef.Compiler.Service.Baker.CeElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Baker.GeometricFrameElaborator
 
 let internAccessType (sym: SymStore) (st: int array) (elemTy: int) (cntSlot: int) (table: int) (cap: int) : int =
     require (0 < cap && cap <= (int TypeRange.OutRefBase) - (int TypeRange.InRefBase))
@@ -623,6 +624,9 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 (int PrimType.Int)
             elif tokEqLit src tok nt "JsValue" then
                 (int PrimType.JsValue)
+            elif aCnt = 2 && (tokEqLit src tok nt "Vector" || tokEqLit src tok nt "Transform" || tokEqLit src tok nt "Multivector") && findGenericTypeScoped src sym st (tcScopePreferredMod ast sym st) (tokStart tok nt) (tokLen tok nt) < 0 then
+                // RFC 0012 nominal geometric types (synthetic `RecFlag.Geo` struct records).
+                gfResolveGeoTyNamed tnid src tok ast ex sym st
             elif tokEqLit src tok nt "inref" && aCnt = 1 then
                 internInRefType sym st (resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st)
             elif tokEqLit src tok nt "outref" && aCnt = 1 then
@@ -1137,6 +1141,20 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                 let ro = actTy - (int TypeRange.ResBase)
                 tcUnifyTypePattern ex.[aStart] _sRes.OkTy.[ro] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
                 tcUnifyTypePattern ex.[aStart + 1] _sRes.ErrTy.[ro] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "Vector" && aCnt = 2 && gfGeoKind sym actTy = GF_KIND_VEC then
+                // RFC 0012: `'F` binds the vector itself as its frame witness (only its frame tag is read), `'U` the component measure.
+                let fa = ex.[aStart]
+                let ft = if fa >= 0 && (int ast.Kind.[fa]) = (int NodeKind.TyNamed) then ast.F1.[fa].Idx else -1
+                if ft >= 0 && tokKind tok ft = (int TokenKind.Typar) && gfTagA sym actTy > 0 then
+                    let ns = tokStart tok ft
+                    let nl = tokLen tok ft
+                    let mutable j = 0
+                    while j < tpCnt && j < inferred.Length do
+                        let tpo = tpStart + j
+                        if bytesEq src _sTParam.Off.[tpo] _sTParam.Len.[tpo] src ns nl && inferred.[j] = (int PrimType.Unknown) then
+                            inferred.[j] <- actTy
+                        j <- j + 1
+                tcUnifyTypePattern ex.[aStart + 1] (gfCompTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "inref" && aCnt = 1 && (isInRefTy actTy || isByRefTy actTy) then
                 tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "outref" && aCnt = 1 && (isOutRefTy actTy || isByRefTy actTy) then

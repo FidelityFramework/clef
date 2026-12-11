@@ -1,0 +1,601 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.GeometricFrameAlgebra
+
+open Clef.Compiler.Service.Frontend.TypeChecker.MeasureScaleGraph
+
+// =========================================================================
+// RFC 0012 §3.2–§3.5: Geometric `basis` generators, ordered signed coordinate
+// `frame`s, dimensioned Clifford `algebra`s, the static signed-permutation /
+// handedness solver behind `Frame.reorient` / `Frame.reflect`, and the
+// signed-permutation composition Baker uses to fuse adjacent reorientations.
+//
+// Layout: flat columnar SoA `int array` stores allocated ONCE by `gfCreate`
+// (zero per-call allocation; scratch D-vectors are pooled inside the store).
+// Basis dimension vectors are dense D-vector rows of width `MS_VEC_STRIDE`
+// (the same base-dimension slots as `MeasureScaleGraph.DimVec`), so a
+// `basis e0 : 1 / Length (0)` row is directly comparable with RFC 0011 dims.
+//
+// Solver separation (§3.2.4): identity of basis / frame / algebra entries is
+// nominal (`QF_UF`: entry ids, never structural); blade support is a bit mask
+// (`QF_BV`) over algebra generator slots; blade dimensions are D-vectors
+// (`QF_LIA`). No routine below mixes a mask with a dimension coordinate.
+//
+// Fail-closed: every stored count is clamped into its physical capacity before
+// it bounds a loop, and corrupted frame rows (out-of-range ids, signs other
+// than `+1` / `-1`, non-bijective slot maps) are reported as non-reorientable.
+// =========================================================================
+
+// ---- Store geometry (physical capacities, not compute budgets) ----------
+let literal GF_BASIS_CAP = 256
+let literal GF_FRAME_CAP = 128
+let literal GF_FRAME_MAX_ARITY = 8
+let literal GF_ALG_CAP = 32
+let literal GF_ALG_MAX_GEN = 8
+
+// ---- Meta slots ----------------------------------------------------------
+let literal GF_META_BASIS_CNT = 0
+let literal GF_META_FRAME_CNT = 1
+let literal GF_META_ALG_CNT = 2
+let literal GF_META_LEN = 4
+
+// ---- Scope sentinels -----------------------------------------------------
+let literal GF_ANY_MOD = -1     // lookup across every module (first match wins)
+let literal GF_NO_ALG = -1      // free-standing `basis` (not an `algebra` generator)
+
+// ---- Metric signature tags (`(+)`, `(-)`, `(0)`) -------------------------
+let literal GF_METRIC_NONE = 0
+let literal GF_METRIC_POS = 1
+let literal GF_METRIC_NEG = 2
+let literal GF_METRIC_ZERO = 3
+
+// ---- Result codes (diagnostic mapping in comments) ----------------------
+let literal GF_OK = 0
+let literal GF_ERR_DUP_BASIS = 1          // CCS8541 DuplicateBasisInDeclaration
+let literal GF_ERR_NOT_REORIENTABLE = 2   // CCS8542 FramesNotReorientable
+let literal GF_ERR_IMPROPER = 3           // CCS8543 ImproperFrameReorientation
+let literal GF_ERR_BLADE_DIM = 4          // CCS8544 BladeDimensionMismatch
+let literal GF_ERR_MISSING_METRIC = 5     // CCS8545 MissingBasisMetric
+let literal GF_ERR_BAD_SORT = 6           // CCS8546 BasisSortMismatch (invalid / wrong-sort id)
+let literal GF_ERR_CAPACITY = 7           // physical store exhaustion
+
+// Live Clef proof guards (zero runtime MLIR ops).
+
+// Row geometry: frame / algebra rows never overlap, every blade mask over `GF_ALG_MAX_GEN`
+// generators is a non-negative i64 bit pattern, and a frame slot map fits the `seen` bit mask.
+prove gf_layout_sound =
+    ensure (GF_FRAME_MAX_ARITY > 0 && GF_ALG_MAX_GEN > 0 && GF_ALG_MAX_GEN <= 30 && GF_FRAME_MAX_ARITY <= 30 && GF_ALG_MAX_GEN <= MS_VEC_STRIDE && GF_META_ALG_CNT < GF_META_LEN && GF_BASIS_CAP * MS_VEC_STRIDE > 0 && GF_FRAME_CAP * GF_FRAME_MAX_ARITY > 0 && GF_ALG_CAP * GF_ALG_MAX_GEN > 0)
+
+prove gf_codes_distinct =
+    ensure (GF_OK <> GF_ERR_DUP_BASIS && GF_ERR_DUP_BASIS <> GF_ERR_NOT_REORIENTABLE && GF_ERR_NOT_REORIENTABLE <> GF_ERR_IMPROPER && GF_ERR_IMPROPER <> GF_ERR_BLADE_DIM && GF_ERR_BLADE_DIM <> GF_ERR_MISSING_METRIC && GF_ERR_MISSING_METRIC <> GF_ERR_BAD_SORT && GF_ERR_BAD_SORT <> GF_ERR_CAPACITY && GF_METRIC_NONE < GF_METRIC_POS && GF_METRIC_POS < GF_METRIC_NEG && GF_METRIC_NEG < GF_METRIC_ZERO)
+
+// Row-major slot addressing stays inside the flat column: `id * W + s < CAP * W`.
+prove gf_row_slot_in_bounds (id: int) (s: int) =
+    require (0 <= id && id < GF_FRAME_CAP && 0 <= s && s < GF_FRAME_MAX_ARITY)
+    ensure (0 <= id * GF_FRAME_MAX_ARITY + s && id * GF_FRAME_MAX_ARITY + s < GF_FRAME_CAP * GF_FRAME_MAX_ARITY)
+
+// =========================================================================
+// Erased specifications (contract-only, RFC erasable-contracts §8)
+// =========================================================================
+
+/// Selects component `i` of a 3-slot row `(a0, a1, a2)`.
+require let gfAt3Spec (i: int) (a0: int) (a1: int) (a2: int) : int =
+    if i = 0 then a0 elif i = 1 then a1 else a2
+
+/// Slot of basis `b` inside the 3-slot frame row `(f0, f1, f2)`; `-1` if absent.
+require let gfSlotOf3Spec (b: int) (f0: int) (f1: int) (f2: int) : int =
+    if f0 = b then 0 elif f1 = b then 1 elif f2 = b then 2 else -1
+
+/// Inversion count `#{(a, b) | a < b && p[a] > p[b]}` of a 3-slot permutation.
+require let gfInv3Spec (p0: int) (p1: int) (p2: int) : int =
+    (if p0 > p1 then 1 else 0) + (if p0 > p2 then 1 else 0) + (if p1 > p2 then 1 else 0)
+
+/// Permutation sign `sgn(pi)` from its inversion count.
+require let gfParitySignSpec (n: int) : int = if n % 2 = 0 then 1 else -1
+
+/// Product of two signs in `{+1, -1}` (comparison form, as computed by `gfComputeReorient`).
+require let gfSignMulSpec (a: int) (b: int) : int = if a = b then 1 else -1
+
+/// Bit `i` of a `QF_BV` blade mask (`0` or `1`).
+require let gfBitSpec (mask: int) (i: int) : int = (mask >>> i) &&& 1
+
+/// Dimension exponent (one D-coordinate) of a blade over two generators with membership bits `b0`, `b1` and exponents `d0`, `d1`.
+require let gfBladeDim2Spec (b0: int) (b1: int) (d0: int) (d1: int) : int =
+    (if b0 = 1 then d0 else 0) + (if b1 = 1 then d1 else 0)
+
+// =========================================================================
+// Basis / frame / algebra store
+// =========================================================================
+
+/// Flat columnar SoA store for `basis` generators, signed coordinate `frame`s, and dimensioned Clifford `algebra`s.
+type GeometricFrameStore : struct = {
+    Meta          : int array
+    BasisOff      : int array
+    BasisLen      : int array
+    BasisModId    : int array
+    BasisDimVec   : int array
+    BasisMetric   : int array
+    BasisAlgId    : int array
+    FrameOff      : int array
+    FrameLen      : int array
+    FrameModId    : int array
+    FrameArity    : int array
+    FrameAbstract : int array
+    FrameBasisId  : int array
+    FrameSign     : int array
+    AlgOff        : int array
+    AlgLen        : int array
+    AlgModId      : int array
+    AlgGenCnt     : int array
+    AlgBasisId    : int array
+    ScrA          : int array
+    ScrB          : int array
+}
+
+require let gfStoreShape (g: GeometricFrameStore) : bool =
+    g.Meta.Length >= GF_META_LEN && g.BasisOff.Length >= GF_BASIS_CAP && g.BasisLen.Length >= GF_BASIS_CAP && g.BasisModId.Length >= GF_BASIS_CAP && g.BasisDimVec.Length >= (GF_BASIS_CAP * MS_VEC_STRIDE) && g.BasisMetric.Length >= GF_BASIS_CAP && g.BasisAlgId.Length >= GF_BASIS_CAP && g.FrameOff.Length >= GF_FRAME_CAP && g.FrameLen.Length >= GF_FRAME_CAP && g.FrameModId.Length >= GF_FRAME_CAP && g.FrameArity.Length >= GF_FRAME_CAP && g.FrameAbstract.Length >= GF_FRAME_CAP && g.FrameBasisId.Length >= (GF_FRAME_CAP * GF_FRAME_MAX_ARITY) && g.FrameSign.Length >= (GF_FRAME_CAP * GF_FRAME_MAX_ARITY) && g.AlgOff.Length >= GF_ALG_CAP && g.AlgLen.Length >= GF_ALG_CAP && g.AlgModId.Length >= GF_ALG_CAP && g.AlgGenCnt.Length >= GF_ALG_CAP && g.AlgBasisId.Length >= (GF_ALG_CAP * GF_ALG_MAX_GEN) && g.ScrA.Length >= MS_VEC_STRIDE && g.ScrB.Length >= MS_VEC_STRIDE
+
+/// Allocates an empty store once per compile (scratch D-vectors pooled inside).
+let gfCreate () : GeometricFrameStore =
+    ensure (fun r -> gfStoreShape r)
+    {
+        Meta = Array.zeroCreate GF_META_LEN
+        BasisOff = Array.zeroCreate GF_BASIS_CAP
+        BasisLen = Array.zeroCreate GF_BASIS_CAP
+        BasisModId = Array.zeroCreate GF_BASIS_CAP
+        BasisDimVec = Array.zeroCreate (GF_BASIS_CAP * MS_VEC_STRIDE)
+        BasisMetric = Array.zeroCreate GF_BASIS_CAP
+        BasisAlgId = Array.zeroCreate GF_BASIS_CAP
+        FrameOff = Array.zeroCreate GF_FRAME_CAP
+        FrameLen = Array.zeroCreate GF_FRAME_CAP
+        FrameModId = Array.zeroCreate GF_FRAME_CAP
+        FrameArity = Array.zeroCreate GF_FRAME_CAP
+        FrameAbstract = Array.zeroCreate GF_FRAME_CAP
+        FrameBasisId = Array.zeroCreate (GF_FRAME_CAP * GF_FRAME_MAX_ARITY)
+        FrameSign = Array.zeroCreate (GF_FRAME_CAP * GF_FRAME_MAX_ARITY)
+        AlgOff = Array.zeroCreate GF_ALG_CAP
+        AlgLen = Array.zeroCreate GF_ALG_CAP
+        AlgModId = Array.zeroCreate GF_ALG_CAP
+        AlgGenCnt = Array.zeroCreate GF_ALG_CAP
+        AlgBasisId = Array.zeroCreate (GF_ALG_CAP * GF_ALG_MAX_GEN)
+        ScrA = Array.zeroCreate MS_VEC_STRIDE
+        ScrB = Array.zeroCreate MS_VEC_STRIDE
+    }
+
+/// Clamps a stored count into `[0, cap]` so loop bounds read from mutable metadata are sound on entry.
+let gfClampCount (raw: int) (cap: int) : int =
+    require (cap >= 0)
+    ensure (fun r -> 0 <= r && r <= cap && (raw < 0 || raw > cap || r = raw))
+    if raw < 0 then 0 elif raw > cap then cap else raw
+
+/// Number of registered `basis` generators, clamped into `[0, GF_BASIS_CAP]`.
+let gfBasisCount (g: GeometricFrameStore) : int =
+    require (gfStoreShape g)
+    ensure (fun r -> 0 <= r && r <= GF_BASIS_CAP)
+    gfClampCount g.Meta.[GF_META_BASIS_CNT] GF_BASIS_CAP
+
+/// Number of registered frames, clamped into `[0, GF_FRAME_CAP]`.
+let gfFrameCount (g: GeometricFrameStore) : int =
+    require (gfStoreShape g)
+    ensure (fun r -> 0 <= r && r <= GF_FRAME_CAP)
+    gfClampCount g.Meta.[GF_META_FRAME_CNT] GF_FRAME_CAP
+
+/// Number of registered algebras, clamped into `[0, GF_ALG_CAP]`.
+let gfAlgebraCount (g: GeometricFrameStore) : int =
+    require (gfStoreShape g)
+    ensure (fun r -> 0 <= r && r <= GF_ALG_CAP)
+    gfClampCount g.Meta.[GF_META_ALG_CNT] GF_ALG_CAP
+
+/// Generator count of algebra `algId`, clamped into `[0, GF_ALG_MAX_GEN]`.
+let gfAlgebraGenCount (g: GeometricFrameStore) (algId: int) : int =
+    require (gfStoreShape g && 0 <= algId && algId < GF_ALG_CAP)
+    ensure (fun r -> 0 <= r && r <= GF_ALG_MAX_GEN)
+    gfClampCount g.AlgGenCnt.[algId] GF_ALG_MAX_GEN
+
+/// True iff `m` is one of the four metric tags.
+let gfIsMetricTag (m: int) : bool =
+    ensure (fun r -> r = (GF_METRIC_NONE <= m && m <= GF_METRIC_ZERO))
+    GF_METRIC_NONE <= m && m <= GF_METRIC_ZERO
+
+// =========================================================================
+// Nominal lookup (QF_UF identity: name span + module scope)
+// =========================================================================
+
+/// Finds a `basis` by name span into `src` in module `modId` (`GF_ANY_MOD` = any) and algebra `algId` (`GF_NO_ALG` = free basis); `-1` if absent.
+let gfFindBasis (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLen: int) (modId: int) (algId: int) : int =
+    require (gfStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
+    ensure (fun r -> r >= -1 && r < GF_BASIS_CAP)
+    let cnt = gfClampCount g.Meta.[GF_META_BASIS_CNT] GF_BASIS_CAP
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < cnt do
+        invariant (0 <= i && i <= cnt && cnt <= GF_BASIS_CAP && -1 <= found && found < GF_BASIS_CAP)
+        decreases (cnt - i)
+        let o = g.BasisOff.[i]
+        let l = g.BasisLen.[i]
+        let modOk = modId = GF_ANY_MOD || g.BasisModId.[i] = modId
+        if modOk && g.BasisAlgId.[i] = algId && o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        i <- i + 1
+    found
+
+/// Finds a `frame` by name span into `src` in module `modId` (`GF_ANY_MOD` = any); `-1` if absent.
+let gfFindFrame (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLen: int) (modId: int) : int =
+    require (gfStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
+    ensure (fun r -> r >= -1 && r < GF_FRAME_CAP)
+    let cnt = gfClampCount g.Meta.[GF_META_FRAME_CNT] GF_FRAME_CAP
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < cnt do
+        invariant (0 <= i && i <= cnt && cnt <= GF_FRAME_CAP && -1 <= found && found < GF_FRAME_CAP)
+        decreases (cnt - i)
+        let o = g.FrameOff.[i]
+        let l = g.FrameLen.[i]
+        let modOk = modId = GF_ANY_MOD || g.FrameModId.[i] = modId
+        if modOk && o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        i <- i + 1
+    found
+
+/// Finds an `algebra` by name span into `src` in module `modId` (`GF_ANY_MOD` = any); `-1` if absent.
+let gfFindAlgebra (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLen: int) (modId: int) : int =
+    require (gfStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
+    ensure (fun r -> r >= -1 && r < GF_ALG_CAP)
+    let cnt = gfClampCount g.Meta.[GF_META_ALG_CNT] GF_ALG_CAP
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < cnt do
+        invariant (0 <= i && i <= cnt && cnt <= GF_ALG_CAP && -1 <= found && found < GF_ALG_CAP)
+        decreases (cnt - i)
+        let o = g.AlgOff.[i]
+        let l = g.AlgLen.[i]
+        let modOk = modId = GF_ANY_MOD || g.AlgModId.[i] = modId
+        if modOk && o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        i <- i + 1
+    found
+
+// =========================================================================
+// Registration
+// =========================================================================
+
+/// Registers `basis Name : D (metric)` in module `modId`, owned by algebra `algId` (`GF_NO_ALG` for a free basis).
+/// The D-vector row `dimVec.[dOff ..]` (width `MS_VEC_STRIDE`) is copied; `metric` is a `GF_METRIC_*` tag.
+/// Writes the new id to `outId.[0]`. Returns `GF_OK`, `GF_ERR_DUP_BASIS` (same name, module and algebra; CCS8541),
+/// `GF_ERR_BAD_SORT` (invalid metric tag or algebra id), or `GF_ERR_CAPACITY`.
+let gfRegisterBasis (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLen: int) (modId: int) (algId: int) (dimVec: int array) (dOff: int) (metric: int) (outId: int array) : int =
+    require (gfStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= dimVec.Length && outId.Length >= 1)
+    ensure (fun r -> r = GF_OK || r = GF_ERR_DUP_BASIS || r = GF_ERR_BAD_SORT || r = GF_ERR_CAPACITY)
+    let algCnt = gfClampCount g.Meta.[GF_META_ALG_CNT] GF_ALG_CAP
+    if not (gfIsMetricTag metric) then GF_ERR_BAD_SORT
+    elif algId <> GF_NO_ALG && (algId < 0 || algId >= algCnt) then GF_ERR_BAD_SORT
+    elif gfFindBasis g src nameOff nameLen modId algId >= 0 then GF_ERR_DUP_BASIS
+    else
+        let id = g.Meta.[GF_META_BASIS_CNT]
+        if id < 0 || id >= GF_BASIS_CAP then GF_ERR_CAPACITY
+        else
+            g.Meta.[GF_META_BASIS_CNT] <- id + 1
+            g.BasisOff.[id] <- nameOff
+            g.BasisLen.[id] <- nameLen
+            g.BasisModId.[id] <- modId
+            mgVecCopy dimVec dOff g.BasisDimVec (id * MS_VEC_STRIDE)
+            g.BasisMetric.[id] <- metric
+            g.BasisAlgId.[id] <- algId
+            outId.[0] <- id
+            GF_OK
+
+/// Registers `frame Name = (σ_0 b_0, ..., σ_{k-1} b_{k-1})` (or abstract `frame Name` with `isAbstract = true`) in module `modId`.
+/// Slots are read from `basisIds.[start .. start+arity)` and `signs.[start .. start+arity)` (each `+1` or `-1`). Writes the new id to
+/// `outId.[0]`. Returns `GF_OK`, `GF_ERR_DUP_BASIS` (repeated basis; CCS8541), `GF_ERR_BAD_SORT` (non-basis id or bad sign; CCS8546),
+/// or `GF_ERR_CAPACITY` (store full or `arity > GF_FRAME_MAX_ARITY`). Frame names are nominal: no structural deduplication.
+let gfRegisterFrame (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLen: int) (modId: int) (isAbstract: bool) (basisIds: int array) (signs: int array) (start: int) (arity: int) (outId: int array) : int =
+    require (gfStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= start && 0 <= arity && start + arity <= basisIds.Length && start + arity <= signs.Length && outId.Length >= 1)
+    ensure (fun r -> r = GF_OK || r = GF_ERR_DUP_BASIS || r = GF_ERR_BAD_SORT || r = GF_ERR_CAPACITY)
+    if arity > GF_FRAME_MAX_ARITY then GF_ERR_CAPACITY
+    else
+        let basisCnt = gfClampCount g.Meta.[GF_META_BASIS_CNT] GF_BASIS_CAP
+        let mutable bad = false
+        let mutable dup = false
+        let mutable i = 0
+        while not bad && not dup && i < arity do
+            invariant (0 <= i && i <= arity && arity <= GF_FRAME_MAX_ARITY)
+            decreases (arity - i)
+            let b = basisIds.[start + i]
+            let s = signs.[start + i]
+            if b < 0 || b >= basisCnt then bad <- true
+            elif s <> 1 && s <> -1 then bad <- true
+            else
+                let mutable j = 0
+                while not dup && j < i do
+                    invariant (0 <= j && j <= i && i < arity)
+                    decreases (i - j)
+                    if basisIds.[start + j] = b then dup <- true
+                    j <- j + 1
+            i <- i + 1
+        if bad then GF_ERR_BAD_SORT
+        elif dup then GF_ERR_DUP_BASIS
+        else
+            let id = g.Meta.[GF_META_FRAME_CNT]
+            if id < 0 || id >= GF_FRAME_CAP then GF_ERR_CAPACITY
+            else
+                g.Meta.[GF_META_FRAME_CNT] <- id + 1
+                g.FrameOff.[id] <- nameOff
+                g.FrameLen.[id] <- nameLen
+                g.FrameModId.[id] <- modId
+                g.FrameArity.[id] <- arity
+                g.FrameAbstract.[id] <- if isAbstract then 1 else 0
+                let row = id * GF_FRAME_MAX_ARITY
+                let mutable t = 0
+                while t < GF_FRAME_MAX_ARITY do
+                    invariant (0 <= t && t <= GF_FRAME_MAX_ARITY)
+                    decreases (GF_FRAME_MAX_ARITY - t)
+                    if t < arity then
+                        g.FrameBasisId.[row + t] <- basisIds.[start + t]
+                        g.FrameSign.[row + t] <- signs.[start + t]
+                    else
+                        g.FrameBasisId.[row + t] <- -1
+                        g.FrameSign.[row + t] <- 0
+                    t <- t + 1
+                outId.[0] <- id
+                GF_OK
+
+/// Registers an empty `algebra Name` in module `modId`; generators are appended with `gfAddAlgebraBasis`.
+/// Writes the new id to `outId.[0]`. Returns `GF_OK` or `GF_ERR_CAPACITY`.
+let gfRegisterAlgebra (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLen: int) (modId: int) (outId: int array) : int =
+    require (gfStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && outId.Length >= 1)
+    ensure (fun r -> r = GF_OK || r = GF_ERR_CAPACITY)
+    let id = g.Meta.[GF_META_ALG_CNT]
+    if id < 0 || id >= GF_ALG_CAP then GF_ERR_CAPACITY
+    else
+        g.Meta.[GF_META_ALG_CNT] <- id + 1
+        g.AlgOff.[id] <- nameOff
+        g.AlgLen.[id] <- nameLen
+        g.AlgModId.[id] <- modId
+        g.AlgGenCnt.[id] <- 0
+        let row = id * GF_ALG_MAX_GEN
+        let mutable t = 0
+        while t < GF_ALG_MAX_GEN do
+            invariant (0 <= t && t <= GF_ALG_MAX_GEN)
+            decreases (GF_ALG_MAX_GEN - t)
+            g.AlgBasisId.[row + t] <- -1
+            t <- t + 1
+        outId.[0] <- id
+        GF_OK
+
+/// Appends `basisId` as the next generator (blade-mask bit `AlgGenCnt`) of algebra `algId`.
+/// Returns `GF_OK`, `GF_ERR_BAD_SORT` (invalid id, or basis owned by another algebra; CCS8546), `GF_ERR_MISSING_METRIC`
+/// (`metric = GF_METRIC_NONE`; CCS8545), `GF_ERR_DUP_BASIS` (generator already present; CCS8541), or `GF_ERR_CAPACITY`.
+let gfAddAlgebraBasis (g: GeometricFrameStore) (algId: int) (basisId: int) : int =
+    require (gfStoreShape g)
+    ensure (fun r -> r = GF_OK || r = GF_ERR_BAD_SORT || r = GF_ERR_MISSING_METRIC || r = GF_ERR_DUP_BASIS || r = GF_ERR_CAPACITY)
+    let algCnt = gfClampCount g.Meta.[GF_META_ALG_CNT] GF_ALG_CAP
+    let basisCnt = gfClampCount g.Meta.[GF_META_BASIS_CNT] GF_BASIS_CAP
+    if algId < 0 || algId >= algCnt then GF_ERR_BAD_SORT
+    elif basisId < 0 || basisId >= basisCnt then GF_ERR_BAD_SORT
+    elif g.BasisAlgId.[basisId] <> GF_NO_ALG && g.BasisAlgId.[basisId] <> algId then GF_ERR_BAD_SORT
+    elif g.BasisMetric.[basisId] = GF_METRIC_NONE then GF_ERR_MISSING_METRIC
+    else
+        let genRaw = g.AlgGenCnt.[algId]
+        let genCnt = gfClampCount genRaw GF_ALG_MAX_GEN
+        let row = algId * GF_ALG_MAX_GEN
+        let mutable dup = false
+        let mutable i = 0
+        while not dup && i < genCnt do
+            invariant (0 <= i && i <= genCnt && genCnt <= GF_ALG_MAX_GEN)
+            decreases (genCnt - i)
+            if g.AlgBasisId.[row + i] = basisId then dup <- true
+            i <- i + 1
+        if dup then GF_ERR_DUP_BASIS
+        elif genRaw < 0 || genRaw >= GF_ALG_MAX_GEN then GF_ERR_CAPACITY
+        else
+            g.AlgBasisId.[row + genRaw] <- basisId
+            g.AlgGenCnt.[algId] <- genRaw + 1
+            g.BasisAlgId.[basisId] <- algId
+            GF_OK
+
+// =========================================================================
+// Signed permutations, orientation determinant, and Baker fusion (§3.3)
+// =========================================================================
+
+/// Solves the signed permutation `P : fromFrame -> toFrame` behind `Frame.reorient` / `Frame.reflect`:
+/// slot `j` of `toFrame` reads slot `outPerm.[j]` of `fromFrame` with sign `outSign.[j] = fromSign * toSign`,
+/// and `outDet.[0] = sgn(perm) * prod outSign` (parity from the inversion count). Returns `GF_OK`,
+/// `GF_ERR_NOT_REORIENTABLE` (invalid / abstract frame, arity mismatch, different basis sets, or corrupt row; CCS8542),
+/// or `GF_ERR_IMPROPER` (`det = -1` and `allowReflect = false`; CCS8543). Outputs are written only on success paths.
+let gfComputeReorient (g: GeometricFrameStore) (fromFrameId: int) (toFrameId: int) (allowReflect: bool) (outPerm: int array) (outSign: int array) (outDet: int array) : int =
+    require (gfStoreShape g && outPerm.Length >= GF_FRAME_MAX_ARITY && outSign.Length >= GF_FRAME_MAX_ARITY && outDet.Length >= 1)
+    ensure (fun r -> r = GF_OK || r = GF_ERR_NOT_REORIENTABLE || r = GF_ERR_IMPROPER)
+    let frameCnt = gfClampCount g.Meta.[GF_META_FRAME_CNT] GF_FRAME_CAP
+    if fromFrameId < 0 || fromFrameId >= frameCnt || toFrameId < 0 || toFrameId >= frameCnt then GF_ERR_NOT_REORIENTABLE
+    elif g.FrameAbstract.[fromFrameId] <> 0 || g.FrameAbstract.[toFrameId] <> 0 then GF_ERR_NOT_REORIENTABLE
+    elif g.FrameArity.[fromFrameId] <> g.FrameArity.[toFrameId] then GF_ERR_NOT_REORIENTABLE
+    else
+        let kRaw = g.FrameArity.[fromFrameId]
+        if kRaw < 0 || kRaw > GF_FRAME_MAX_ARITY then GF_ERR_NOT_REORIENTABLE
+        else
+            let k = gfClampCount kRaw GF_FRAME_MAX_ARITY
+            let fRow = fromFrameId * GF_FRAME_MAX_ARITY
+            let tRow = toFrameId * GF_FRAME_MAX_ARITY
+            // Pass 1: slot map j -> i over identical basis ids; `seen` (bit i) enforces bijectivity.
+            let mutable ok = true
+            let mutable seen = 0
+            let mutable sp = 1
+            let mutable j = 0
+            while ok && j < k do
+                invariant (0 <= j && j <= k && k <= GF_FRAME_MAX_ARITY && (sp = 1 || sp = -1))
+                decreases (k - j)
+                let b = g.FrameBasisId.[tRow + j]
+                let ts = g.FrameSign.[tRow + j]
+                let mutable hit = -1
+                let mutable i = 0
+                while hit < 0 && i < k do
+                    invariant (0 <= i && i <= k && k <= GF_FRAME_MAX_ARITY && -1 <= hit && hit < k)
+                    decreases (k - i)
+                    if g.FrameBasisId.[fRow + i] = b then hit <- i
+                    i <- i + 1
+                if hit < 0 || hit >= k then ok <- false
+                else
+                    let fs = g.FrameSign.[fRow + hit]
+                    let bit = 1 <<< hit
+                    if (fs <> 1 && fs <> -1) || (ts <> 1 && ts <> -1) then ok <- false
+                    elif (seen &&& bit) <> 0 then ok <- false
+                    else
+                        seen <- seen ||| bit
+                        let s = if fs = ts then 1 else -1
+                        outPerm.[j] <- hit
+                        outSign.[j] <- s
+                        sp <- if s = sp then 1 else -1
+                j <- j + 1
+            if not ok then GF_ERR_NOT_REORIENTABLE
+            else
+                // Pass 2: permutation parity = inversion count mod 2.
+                let mutable par = 0
+                let mutable a = 0
+                while a < k do
+                    invariant (0 <= a && a <= k && k <= GF_FRAME_MAX_ARITY && (par = 0 || par = 1))
+                    decreases (k - a)
+                    let pa = outPerm.[a]
+                    let mutable b = a + 1
+                    while b < k do
+                        invariant (a + 1 <= b && b <= k && k <= GF_FRAME_MAX_ARITY && (par = 0 || par = 1))
+                        decreases (k - b)
+                        if pa > outPerm.[b] then par <- 1 - par
+                        b <- b + 1
+                    a <- a + 1
+                let parSign = if par = 0 then 1 else -1
+                let det = if parSign = sp then 1 else -1
+                outDet.[0] <- det
+                if det < 0 && not allowReflect then GF_ERR_IMPROPER else GF_OK
+
+/// Composes signed permutation `(p1, s1)` followed by `(p2, s2)` into `(outP, outS)`: `outP.[j] = p1.[p2.[j]]`,
+/// `outS.[j] = s1.[p2.[j]] * s2.[j]` (Baker fusion `P2 ∘ P1`). An out-of-range `p2.[j]` yields `outP.[j] = -1`, `outS.[j] = 0`
+/// so the result can never be mistaken for the identity.
+let gfComposePerm (k: int) (p1: int array) (s1: int array) (p2: int array) (s2: int array) (outP: int array) (outS: int array) : unit =
+    require (0 <= k && k <= GF_FRAME_MAX_ARITY && k <= p1.Length && k <= s1.Length && k <= p2.Length && k <= s2.Length && k <= outP.Length && k <= outS.Length)
+    let mutable j = 0
+    while j < k do
+        invariant (0 <= j && j <= k)
+        decreases (k - j)
+        let m = p2.[j]
+        if m < 0 || m >= k then
+            outP.[j] <- -1
+            outS.[j] <- 0
+        else
+            outP.[j] <- p1.[m]
+            outS.[j] <- s1.[m] * s2.[j]
+        j <- j + 1
+
+/// True iff `(p, s)` is the identity signed permutation on `k` slots (`p.[j] = j && s.[j] = 1`); Baker then elides the node.
+let gfIsIdentityPerm (k: int) (p: int array) (s: int array) : bool =
+    require (0 <= k && k <= p.Length && k <= s.Length)
+    let mutable id = true
+    let mutable j = 0
+    while id && j < k do
+        invariant (0 <= j && j <= k)
+        decreases (k - j)
+        if p.[j] <> j || s.[j] <> 1 then id <- false
+        j <- j + 1
+    id
+
+// =========================================================================
+// Dimensioned Clifford blades (§3.2): QF_BV mask -> QF_LIA D-vector
+// =========================================================================
+
+/// Writes `dim(e_A) = Σ_{i ∈ A} BasisDimVec(gen_i)` for blade mask `bladeMask` of algebra `algId` into `outDim.[0 ..]`
+/// (width `MS_VEC_STRIDE`). `false` for an invalid algebra, a mask bit outside `[0, AlgGenCnt)`, a corrupt generator id,
+/// or an exponent leaving `[-MS_EXP_LIM, MS_EXP_LIM]`.
+let gfEvalBladeDim (g: GeometricFrameStore) (algId: int) (bladeMask: int) (outDim: int array) : bool =
+    require (gfStoreShape g && outDim.Length >= MS_VEC_STRIDE)
+    let algCnt = gfClampCount g.Meta.[GF_META_ALG_CNT] GF_ALG_CAP
+    if algId < 0 || algId >= algCnt then false
+    else
+        let genCnt = gfClampCount g.AlgGenCnt.[algId] GF_ALG_MAX_GEN
+        if bladeMask < 0 || (bladeMask >>> genCnt) <> 0 then false
+        else
+            let basisCnt = gfClampCount g.Meta.[GF_META_BASIS_CNT] GF_BASIS_CAP
+            let row = algId * GF_ALG_MAX_GEN
+            mgVecClear outDim 0
+            let mutable ok = true
+            let mutable i = 0
+            while ok && i < genCnt do
+                invariant (0 <= i && i <= genCnt && genCnt <= GF_ALG_MAX_GEN)
+                decreases (genCnt - i)
+                if ((bladeMask >>> i) &&& 1) <> 0 then
+                    let b = g.AlgBasisId.[row + i]
+                    if b < 0 || b >= basisCnt then ok <- false
+                    elif not (mgVecAxpy 1 g.BasisDimVec (b * MS_VEC_STRIDE) outDim 0) then ok <- false
+                i <- i + 1
+            ok
+
+/// Dimensional homogeneity of `a_A e_A + b_B e_B` (§3.2.2): `dimA + dim(e_A) = dimB + dim(e_B)` over D-vector rows
+/// `dimA.[0 ..]` / `dimB.[0 ..]`. Returns `GF_OK`, `GF_ERR_BLADE_DIM` (mismatch or exponent overflow; CCS8544),
+/// or `GF_ERR_BAD_SORT` (invalid algebra id or blade mask).
+let gfCheckBladeAddHomogeneous (g: GeometricFrameStore) (algId: int) (maskA: int) (dimA: int array) (maskB: int) (dimB: int array) : int =
+    require (gfStoreShape g && dimA.Length >= MS_VEC_STRIDE && dimB.Length >= MS_VEC_STRIDE)
+    ensure (fun r -> r = GF_OK || r = GF_ERR_BLADE_DIM || r = GF_ERR_BAD_SORT)
+    if not (gfEvalBladeDim g algId maskA g.ScrA) || not (gfEvalBladeDim g algId maskB g.ScrB) then GF_ERR_BAD_SORT
+    elif not (mgVecAxpy 1 dimA 0 g.ScrA 0) || not (mgVecAxpy 1 dimB 0 g.ScrB 0) then GF_ERR_BLADE_DIM
+    elif mgVecEq g.ScrA 0 g.ScrB 0 then GF_OK
+    else GF_ERR_BLADE_DIM
+
+// =========================================================================
+// Compile-time laws (pure `require let` specifications only)
+//
+// The proof kernel discharges a composed spec term by rewriting with previously
+// proved ground facts, so each law is preceded by its atomic `gf_lemma_*` steps.
+// Det(P) is spelled out as `sgn(pi) * (s0 * (s1 * s2))` with comparison-form sign products.
+// =========================================================================
+
+prove gf_lemma_parity_even =
+    ensure (gfParitySignSpec 0 = 1)
+
+prove gf_lemma_parity_odd =
+    ensure (gfParitySignSpec 1 = -1)
+
+prove gf_lemma_sign_pp =
+    ensure (gfSignMulSpec 1 1 = 1)
+
+prove gf_lemma_sign_pn =
+    ensure (gfSignMulSpec 1 (-1) = -1)
+
+prove gf_lemma_sign_np =
+    ensure (gfSignMulSpec (-1) 1 = -1)
+
+prove gf_lemma_sign_nn =
+    ensure (gfSignMulSpec (-1) (-1) = 1)
+
+prove gf_lemma_inv_102 =
+    ensure (gfInv3Spec 1 0 2 = 1)
+
+prove gf_lemma_inv_012 =
+    ensure (gfInv3Spec 0 1 2 = 0)
+
+prove gf_lemma_bit_3_0 =
+    ensure (gfBitSpec 3 0 = 1)
+
+prove gf_lemma_bit_3_1 =
+    ensure (gfBitSpec 3 1 = 1)
+
+prove gf_lemma_blade_e01 =
+    ensure (gfBladeDim2Spec 1 1 (-1) 0 = -1)
+
+prove gf_lemma_blade_mask_e01 =
+    ensure (gfBladeDim2Spec (gfBitSpec 3 0) (gfBitSpec 3 1) (-1) 0 = -1)
+
+// Basis ids: North = 0, East = 1, Up = 2. ENU rows = (East, North, Up) = (1, 0, 2) with signs (+1, +1, +1).
+// ENU -> NED = (North, East, -Up): perm (1, 0, 2), signs (+1, +1, -1), one inversion,
+// det = (-1) * (-1) = +1 (proper; `Frame.reorient` accepted, lowered to one swap and one sign-bit flip).
+prove gf_enu_ned_proper_det =
+    ensure (gfSlotOf3Spec 0 1 0 2 = 1 && gfSlotOf3Spec 1 1 0 2 = 0 && gfSlotOf3Spec 2 1 0 2 = 2 && gfSignMulSpec 1 1 = 1 && gfSignMulSpec 1 (-1) = -1 && gfInv3Spec 1 0 2 = 1 && gfSignMulSpec (gfParitySignSpec (gfInv3Spec 1 0 2)) (gfSignMulSpec 1 (gfSignMulSpec 1 (-1))) = 1)
+
+// ENU -> ENU_LH = (East, North, -Up): perm (0, 1, 2), signs (+1, +1, -1), no inversions,
+// det = -1 (improper; `Frame.reorient` rejects with CCS8543, `Frame.reflect` accepts).
+prove gf_enu_lh_improper_det =
+    ensure (gfSlotOf3Spec 1 1 0 2 = 0 && gfSlotOf3Spec 0 1 0 2 = 1 && gfSlotOf3Spec 2 1 0 2 = 2 && gfInv3Spec 0 1 2 = 0 && gfSignMulSpec (gfParitySignSpec (gfInv3Spec 0 1 2)) (gfSignMulSpec 1 (gfSignMulSpec 1 (-1))) = -1)
+
+// (ENU -> NED) = (p1, s1) = ((1, 0, 2), (+1, +1, -1)) followed by (NED -> ENU) = (p2, s2) = ((1, 0, 2), (+1, +1, -1)).
+// gfComposePerm: outP[j] = p1[p2[j]] = (0, 1, 2), outS[j] = s1[p2[j]] * s2[j] = (+1, +1, +1): the identity,
+// so Baker eliminates both nodes before PHG publication.
+prove gf_enu_ned_roundtrip_identity =
+    ensure (gfAt3Spec 1 1 0 2 = 0 && gfAt3Spec 0 1 0 2 = 1 && gfAt3Spec 2 1 0 2 = 2 && gfSignMulSpec (gfAt3Spec 1 1 1 (-1)) 1 = 1 && gfSignMulSpec (gfAt3Spec 0 1 1 (-1)) 1 = 1 && gfSignMulSpec (gfAt3Spec 2 1 1 (-1)) (-1) = 1)
+
+// Dimensional PGA Cl(3,0,1), Length coordinate: dim(e0) = -1 (`1 / Length`), dim(e1) = 0, translation magnitude m = +1.
+// The translator term `m * e01` (mask 0b11) has exponent +1 + dim(e01) = +1 - 1 = 0, homogeneous with the
+// dimensionless scalar rotor (empty blade, dimension 0): exactly the `gfCheckBladeAddHomogeneous` equation.
+prove gf_pga_motor_homogeneous =
+    ensure ((-1) + 1 = 0 && 1 + gfBladeDim2Spec (gfBitSpec 3 0) (gfBitSpec 3 1) (-1) 0 = 0)

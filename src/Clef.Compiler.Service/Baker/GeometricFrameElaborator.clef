@@ -1,0 +1,1125 @@
+module Clef.Compiler.Service.Baker.GeometricFrameElaborator
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.MeasureScaleGraph
+open Clef.Compiler.Service.Frontend.TypeChecker.GeometricFrameAlgebra
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Baker.MeasureConvertElaborator
+
+// =========================================================================
+// RFC 0012: geometric `basis` / `frame` / `algebra` declarations, the nominal
+// `Vector<'F, 'U>`, `Transform<'From -> 'To>` and `Multivector<'A, 'P>` types,
+// and Baker elaboration of `Frame.reorient` / `Frame.reflect` before PHG publication.
+//
+// Nominal types are synthetic mono `: struct` records tagged `RecFlag.Geo`; the record's flag
+// word carries the nominal tag (kind, frame / algebra declaration node, second frame or blade
+// dimension), so `.X` / `.Y` / `.Z` reads and record literals lower through Alex unchanged:
+//   * `Vector<F, U>`        -> { X: float<U>; Y: float<U>; Z: float<U> }, tag (VEC, F, 0)
+//   * `Transform<A -> B>`   -> three column vectors `Vector<B, 1>`,          tag (XFORM, A, B)
+//   * `Multivector<A, P>`   -> { scalar: float },  tag (MV, A, effective blade dimension of P)
+// Frame / algebra identity is the declaring AST node (nominal `QF_UF`); `0` in a tag slot is
+// the flexible frame / algebra of a value whose frame is not yet known (`Vector.of3` without an
+// expected type, a frame type variable, `Multivector.scalar`).
+//
+// Baker (`bakeGeometricFrames`, after checking) replays the declarations into a
+// `GeometricFrameStore` (CCS8541 / CCS8545 / CCS8546), checks every `Frame.reorient` /
+// `Frame.reflect` with `gfComputeReorient` (CCS8542 / CCS8543), fuses nested reorientations by
+// composing signed permutations, and rewrites each site in place: the identity becomes a
+// `CallKind.Id` pass-through, anything else a record literal of (possibly negated) component
+// reads -- zero multiplications, additions or divisions. `Vector.of3` and component-wise vector
+// arithmetic are elaborated into plain record literals the same way.
+// =========================================================================
+
+let literal GF_KIND_VEC = 1
+let literal GF_KIND_XFORM = 2
+let literal GF_KIND_MV = 3
+let literal GF_TAG_MASK = 16777215
+
+// Intrinsic codes for `Head.member` callees.
+let literal GF_IN_OF3 = 1
+let literal GF_IN_REORIENT = 2
+let literal GF_IN_REFLECT = 3
+let literal GF_IN_XF_IDENTITY = 4
+let literal GF_IN_XF_INVERSE = 5
+let literal GF_IN_XF_COMPOSE = 6
+let literal GF_IN_XF_APPLY = 7
+let literal GF_IN_MV_SCALAR = 8
+let literal GF_IN_MV_BLADE = 9
+
+prove gf_tag_layout_sound =
+    ensure (GF_TAG_MASK > 0 && GF_KIND_MV < 16 && (int RecFlag.Geo) = 4 && (int RecFlag.Struct) = 1 && (int RecFlag.Mono) = 2)
+
+// ---- Type tags -----------------------------------------------------------
+
+/// Flag word of a geometric record: struct + mono + geo, kind in bits 4..7, tag A in 8..31, tag B in 32..55.
+let gfPackFlags (kind: int) (a: int) (b: int) : int =
+    (int RecFlag.Struct) ||| (int RecFlag.Mono) ||| (int RecFlag.Geo) ||| ((kind &&& 15) <<< 4) ||| ((a &&& GF_TAG_MASK) <<< 8) ||| ((b &&& GF_TAG_MASK) <<< 32)
+
+/// Raw flag word of record type `ty`, or `0` when `ty` is not a record.
+let gfRecFlags (sym: SymStore) (ty: int) : int =
+    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        if ri >= 0 && ri < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] else 0
+    else 0
+
+/// Geometric kind (`GF_KIND_*`) of type `ty`, or `0` for any other type.
+let gfGeoKind (sym: SymStore) (ty: int) : int =
+    let f = gfRecFlags sym ty
+    if (f &&& (int RecFlag.Geo)) <> 0 then (f >>> 4) &&& 15 else 0
+
+let gfIsGeoTy (sym: SymStore) (ty: int) : bool = gfGeoKind sym ty > 0
+
+/// Tag A: frame (vector / transform source) or algebra declaration node `+ 1`; `0` = flexible.
+let gfTagA (sym: SymStore) (ty: int) : int = ((gfRecFlags sym ty) >>> 8) &&& GF_TAG_MASK
+
+/// Tag B: transform target frame node `+ 1`, or multivector blade-dimension id `+ 1`.
+let gfTagB (sym: SymStore) (ty: int) : int = ((gfRecFlags sym ty) >>> 32) &&& GF_TAG_MASK
+
+/// Component (field 0) type of a geometric record.
+let gfCompTy (sym: SymStore) (ty: int) : int =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    if gfIsGeoTy sym ty then
+        let ri = ty - (int TypeRange.RecBase)
+        if _sRec.FldCnt.[ri] > 0 then _sRecFld.Ty.[_sRec.FldStart.[ri]] else (int PrimType.Float)
+    else (int PrimType.Unknown)
+
+/// Picks three tokens with pairwise distinct spellings to name record fields (preferring `X`, `Y`, `Z`).
+/// The choice depends only on the token stream, so Baker recomputes the same tokens for its literals.
+let gfPickFieldToks (src: int array) (tok: TokenSoA) (st: int array) (out: int array) : unit =
+    require (out.Length >= 3)
+    let tokCnt0 = st.[(stSlotIdx StateSlot.TokCnt)]
+    let tokCnt = if tokCnt0 > tok.Kind.Length then tok.Kind.Length else tokCnt0
+    out.[0] <- -1
+    out.[1] <- -1
+    out.[2] <- -1
+    let mutable t = 0
+    while t < tokCnt do
+        if tokLen tok t = 1 then
+            if out.[0] < 0 && tokEqLit src tok t "X" then out.[0] <- t
+            elif out.[1] < 0 && tokEqLit src tok t "Y" then out.[1] <- t
+            elif out.[2] < 0 && tokEqLit src tok t "Z" then out.[2] <- t
+        t <- t + 1
+    let mutable k = 0
+    while k < 3 do
+        if out.[k] < 0 then
+            let mutable c = 0
+            while out.[k] < 0 && c < tokCnt do
+                let l = tokLen tok c
+                let mutable clash = l <= 0 || (l = 1 && (tokEqLit src tok c "X" || tokEqLit src tok c "Y" || tokEqLit src tok c "Z"))
+                let mutable j = 0
+                while not clash && j < 3 do
+                    let p = out.[j]
+                    if p >= 0 && bytesEq src (tokStart tok p) (tokLen tok p) src (tokStart tok c) l then clash <- true
+                    j <- j + 1
+                if not clash then out.[k] <- c
+                c <- c + 1
+        k <- k + 1
+
+/// Finds or creates the geometric record with flag word `flags`, `fCnt` fields of type `compTy`; `Unknown` on capacity exhaustion.
+let gfInternGeoRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
+        if sym.Raw.[(symSlot SymRegion.RecFlagsBase) + i] = flags && _sRec.FldCnt.[i] = fCnt && (fCnt = 0 || _sRecFld.Ty.[_sRec.FldStart.[i]] = compTy) then found <- i
+        i <- i + 1
+    if found >= 0 then (int TypeRange.RecBase) + found
+    elif cnt < 0 || cnt >= 1000 || cnt >= SYM_REC_FLAGS_CAP then (int PrimType.Unknown)
+    else
+        let names : int array = Array.zeroCreate 3
+        gfPickFieldToks src tok st names
+        let ri = cnt
+        st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
+        let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
+        st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
+        _sRec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
+        _sRec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
+        _sRec.FldStart.[ri] <- fldStart
+        _sRec.FldCnt.[ri] <- fCnt
+        _sRec.DeclNode.[ri] <- -1
+        _sRec.OwnerMod.[ri] <- 0
+        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- flags
+        if ri < SYM_REC_INV_CAP then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- 0
+        let mutable f = 0
+        while f < fCnt do
+            let nt = if f < 3 then names.[f] else -1
+            let fo = fldStart + f
+            _sRecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
+            _sRecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
+            _sRecFld.Ty.[fo] <- compTy
+            _sRecFld.Flags.[fo] <- ri
+            f <- f + 1
+        (int TypeRange.RecBase) + ri
+
+/// `Vector<frame, comp>` (frame = declaration node + 1, `0` = flexible).
+let gfVecTy (frameTag: int) (compTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    gfInternGeoRec (gfPackFlags GF_KIND_VEC frameTag 0) 3 compTy headTok src tok sym st
+
+/// `Transform<from -> to>`: three dimensionless column vectors of the target frame.
+let gfXformTy (fromTag: int) (toTag: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    let col = gfVecTy toTag (int PrimType.Float) headTok src tok sym st
+    if col = (int PrimType.Unknown) then col
+    else gfInternGeoRec (gfPackFlags GF_KIND_XFORM fromTag toTag) 3 col headTok src tok sym st
+
+/// `Multivector<alg, P>` with effective blade dimension id `effTag - 1` (`0` = unknown).
+let gfMvTy (algTag: int) (effTag: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    gfInternGeoRec (gfPackFlags GF_KIND_MV algTag effTag) 1 (int PrimType.Float) headTok src tok sym st
+
+// ---- Declaration lookup (nominal identity = declaring node) --------------
+
+let gfTokSame (src: int array) (tok: TokenSoA) (a: int) (b: int) : bool =
+    a >= 0 && b >= 0 && bytesEq src (tokStart tok a) (tokLen tok a) src (tokStart tok b) (tokLen tok b)
+
+let gfAstBound (ast: AstSoA) (st: int array) : int =
+    let c = st.[(stSlotIdx StateSlot.AstCnt)]
+    if c > ast.Kind.Length then ast.Kind.Length else c
+
+/// Depth-first search (direct declarations before nested modules; signatures skipped) for a declaration
+/// of node kind `kind` named like token `nameTok`; `-1` if absent. `depth` is bounded by the AST size.
+let rec gfFindDeclRec (kind: int) (nameTok: int) (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (bound: int) (depth: int) : int =
+    if depth >= bound || dCnt <= 0 then -1
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 && (int ast.Kind.[dn]) = kind && gfTokSame src tok ast.F1.[dn].Idx nameTok then found <- dn
+            i <- i + 1
+        i <- 0
+        while found < 0 && i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclMod) then
+                found <- gfFindDeclRec kind nameTok ast.F2.[dn].Idx ast.F3.[dn].Idx src tok ast ex bound (depth + 1)
+            i <- i + 1
+        found
+
+/// Finds the `DeclMod` named like `modTok`, depth-first; `-1` if absent.
+let rec gfFindModRec (modTok: int) (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (bound: int) (depth: int) : int =
+    if depth >= bound || dCnt <= 0 then -1
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclMod) then
+                if gfTokSame src tok ast.F1.[dn].Idx modTok then found <- dn
+                else found <- gfFindModRec modTok ast.F2.[dn].Idx ast.F3.[dn].Idx src tok ast ex bound (depth + 1)
+            i <- i + 1
+        found
+
+/// Resolves a (possibly `Mod.`-qualified, `qualTok = -1` otherwise) declaration of `kind` named `nameTok`.
+let gfLookupDecl (kind: int) (nameTok: int) (qualTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
+    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let bound = gfAstBound ast st
+    if nameTok < 0 then -1
+    elif qualTok >= 0 then
+        let md = gfFindModRec qualTok dStart dCnt src tok ast ex bound 0
+        if md >= 0 then gfFindDeclRec kind nameTok ast.F2.[md].Idx ast.F3.[md].Idx src tok ast ex bound 0 else -1
+    else gfFindDeclRec kind nameTok dStart dCnt src tok ast ex bound 0
+
+/// Qualifier token of a `TyNamed` node (`Mod.Name` keeps `modTok + 1` in `Ty`), or `-1`.
+let gfTyQual (tn: int) (ast: AstSoA) : int =
+    let q = ast.Ty.[tn].Idx
+    if q > 0 then q - 1 else -1
+
+// ---- Type-argument resolution -------------------------------------------
+
+/// Frame tag (`node + 1`) named by type argument `fa`; `0` for a type variable without a frame binding,
+/// `-1` (after reporting CCS8546) for a name that is not a frame.
+let gfResolveFrameArg (fa: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if fa < 0 || (int ast.Kind.[fa]) <> (int NodeKind.TyNamed) then 0
+    else
+        let nt = ast.F1.[fa].Idx
+        if nt < 0 then 0
+        elif tokKind tok nt = (int TokenKind.Typar) then
+            let sub = lookupTypeSub src sym (tokStart tok nt) (tokLen tok nt)
+            if gfGeoKind sym sub = GF_KIND_VEC then gfTagA sym sub else 0
+        else
+            let fd = gfLookupDecl (int NodeKind.DeclFrame) nt (gfTyQual fa ast) src tok ast ex st
+            if fd >= 0 then fd + 1
+            else
+                reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected a `frame`" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BasisSortMismatch) sym st
+                -1
+
+/// Algebra tag (`node + 1`) named by type argument `aa`; `0` for a type variable, `-1` after CCS8546.
+let gfResolveAlgArg (aa: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if aa < 0 || (int ast.Kind.[aa]) <> (int NodeKind.TyNamed) then 0
+    else
+        let nt = ast.F1.[aa].Idx
+        if nt < 0 || tokKind tok nt = (int TokenKind.Typar) then 0
+        else
+            let ad = gfLookupDecl (int NodeKind.DeclAlgebra) nt (gfTyQual aa ast) src tok ast ex st
+            if ad >= 0 then ad + 1
+            else
+                reportOblDiagAt "CCS8546 [BasisSortMismatch]: expected an `algebra`" (tokStart tok nt) (tokLen tok nt) (int DiagKind.BasisSortMismatch) sym st
+                -1
+
+/// Float type carried by the measure type argument `ma` (`float<'U>` polymorphic for an unbound measure variable).
+let gfResolveMeasArg (ma: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    let polyF = (int TypeRange.TvarBase) + 250
+    if ma < 0 || (int ast.Kind.[ma]) <> (int NodeKind.TyNamed) then (int PrimType.Float)
+    else
+        let nt = ast.F1.[ma].Idx
+        let isSpan = ast.F4.[ma].Idx = 1 && ast.F3.[ma].Idx > 0
+        let sStart = if isSpan then ast.F2.[ma].Idx else nt
+        let sCnt = if isSpan then ast.F3.[ma].Idx else 1
+        if sStart < 0 then (int PrimType.Float)
+        elif sCnt = 1 && tokKind tok sStart = (int TokenKind.Typar) then
+            let sub = lookupTypeSub src sym (tokStart tok sStart) (tokLen tok sStart)
+            if isFloatTy sub then sub else polyF
+        else
+            let did = evalMeasureSpan sStart sCnt src tok sym st
+            if did = -2 then polyF
+            elif did >= 0 then (int TypeRange.FloatDimBase) + did
+            else (int PrimType.Float)
+
+/// Interns the D-vector (dimension space) of float type `fTy` via the file's scale graph; `-1` when unknown.
+let gfDimIdOfFloat (g: MeasureGraphStore) (fTy: int) (sym: SymStore) (st: int array) : int =
+    require (mgStoreShape g)
+    let mId = measuredTypeDimId fTy
+    if mId < 0 || mId >= SYM_DIM_CAP || not (isFloatTy fTy) then -1
+    else
+        let u : int array = Array.zeroCreate MS_VEC_STRIDE
+        mbLoadMeasVec mId sym u
+        let d : int array = Array.zeroCreate MS_VEC_STRIDE
+        if mgEvalDimOfMeasVec g u 0 d 0 then internDimVec d sym st else -1
+
+/// Resolves `Vector<F, U>`, `Transform<A -> B>` and `Multivector<A, P>`; `Unknown` for any other named type.
+let gfResolveGeoTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let nt = ast.F1.[tn].Idx
+    let aStart = ast.F2.[tn].Idx
+    let aCnt = ast.F3.[tn].Idx
+    if nt < 0 || aCnt <> 2 || ast.F4.[tn].Idx = 1 then (int PrimType.Unknown)
+    elif tokEqLit src tok nt "Vector" then
+        let fr = gfResolveFrameArg ex.[aStart] src tok ast ex sym st
+        let comp = gfResolveMeasArg ex.[aStart + 1] src tok ast sym st
+        gfVecTy (if fr > 0 then fr else 0) comp nt src tok sym st
+    elif tokEqLit src tok nt "Transform" then
+        let a = gfResolveFrameArg ex.[aStart] src tok ast ex sym st
+        let b = gfResolveFrameArg ex.[aStart + 1] src tok ast ex sym st
+        gfXformTy (if a > 0 then a else 0) (if b > 0 then b else 0) nt src tok sym st
+    elif tokEqLit src tok nt "Multivector" then
+        let a = gfResolveAlgArg ex.[aStart] src tok ast ex sym st
+        let pTy = gfResolveMeasArg ex.[aStart + 1] src tok ast sym st
+        let g = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+        let eff = gfDimIdOfFloat g pTy sym st
+        gfMvTy (if a > 0 then a else 0) (if eff >= 0 then eff + 1 else 0) nt src tok sym st
+    else (int PrimType.Unknown)
+
+// ---- Declaration replay into the GeometricFrameStore ---------------------
+// Node maps: `basisNode.[id]` / `frameNode.[id]` / `algNode.[id]` hold the declaring AST node of each store id.
+
+/// Frame slot rows parsed from a `frame` declaration (`(σ b, ...)` tokens).
+let gfFrameRowToks (fd: int) (ast: AstSoA) (tok: TokenSoA) (nameToks: int array) (qualToks: int array) (signs: int array) : int =
+    require (nameToks.Length = qualToks.Length && nameToks.Length = signs.Length)
+    let start = ast.F2.[fd].Idx
+    let cnt = ast.F3.[fd].Idx
+    let mutable k = 0
+    let mutable i = 0
+    let mutable sign = 1
+    let mutable last = -1
+    let mutable qual = -1
+    while i < cnt do
+        let t = start + i
+        let tk = tokKind tok t
+        if tk = (int TokenKind.Minus) then sign <- -1
+        elif tk = (int TokenKind.Ident) then
+            if last >= 0 then qual <- last
+            last <- t
+        elif tk = (int TokenKind.Comma) then
+            if last >= 0 && k >= 0 && k < nameToks.Length then
+                nameToks.[k] <- last
+                qualToks.[k] <- if qual >= 0 then qual else -1
+                signs.[k] <- sign
+                k <- k + 1
+            sign <- 1
+            last <- -1
+            qual <- -1
+        i <- i + 1
+    if last >= 0 && k >= 0 && k < nameToks.Length then
+        nameToks.[k] <- last
+        qualToks.[k] <- if qual >= 0 then qual else -1
+        signs.[k] <- sign
+        k <- k + 1
+    k
+
+/// True iff module `md`'s inline signature declares `frame Name` abstractly (no `= (...)`).
+let gfSigHidesFrame (md: int) (nameTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    let sg = if md >= 0 then ast.F4.[md].Idx else -1
+    if sg < 0 || (int ast.Kind.[sg]) <> (int NodeKind.DeclSig) then false
+    else
+        let eStart = ast.F2.[sg].Idx
+        let eCnt = ast.F3.[sg].Idx
+        let mutable hit = false
+        let mutable i = 0
+        while not hit && i < eCnt do
+            let en = ex.[eStart + i]
+            if en >= 0 && (int ast.Kind.[en]) = (int NodeKind.DeclFrame) && ast.F3.[en].Idx = 0 && gfTokSame src tok ast.F1.[en].Idx nameTok then hit <- true
+            i <- i + 1
+        hit
+
+let gfReport (report: bool) (msg: string) (t: int) (kind: int) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
+    if report then reportOblDiagAt msg (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) kind sym st
+
+/// Writes the D-vector of declaration `dn`'s dimension span (`0` when absent or unresolved) into `mg.ScrD1`.
+let gfBasisDim (mg: MeasureGraphStore) (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    require (mgStoreShape mg)
+    let dCnt = ast.F3.[dn].Idx
+    let ok = dCnt > 0 && mcEvalDimSpan mg ast.F2.[dn].Idx dCnt false src tok sym st
+    if not ok then mgVecClear mg.ScrD1 0
+
+/// Phase 1: free `basis` generators (module id = enclosing `DeclMod` node + 1, `0` at file scope).
+let rec gfReplayBases (g: GeometricFrameStore) (basisNode: int array) (mg: MeasureGraphStore) (dStart: int) (dCnt: int) (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bound: int) (depth: int) : unit =
+    require (gfStoreShape g && mgStoreShape mg && basisNode.Length >= GF_BASIS_CAP)
+    if depth < bound then
+        let outId : int array = Array.zeroCreate 1
+        let mutable i = 0
+        while i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 then
+                let k = (int ast.Kind.[dn])
+                if k = (int NodeKind.DeclBasis) then
+                    let nt = ast.F1.[dn].Idx
+                    let nOff = tokStart tok nt
+                    let nLen = tokLen tok nt
+                    gfBasisDim mg dn src tok ast sym st
+                    if 0 <= nOff && 0 <= nLen && nOff + nLen <= src.Length then
+                        if gfRegisterBasis g src nOff nLen modId GF_NO_ALG mg.ScrD1 0 ast.F4.[dn].Idx outId = GF_OK then
+                            let id = outId.[0]
+                            if id >= 0 && id < GF_BASIS_CAP then basisNode.[id] <- dn
+                elif k = (int NodeKind.DeclMod) then
+                    gfReplayBases g basisNode mg ast.F2.[dn].Idx ast.F3.[dn].Idx (dn + 1) src tok ast ex sym st bound (depth + 1)
+            i <- i + 1
+
+/// Phase 2: algebras and their generators (CCS8541 duplicate generator, CCS8545 missing metric).
+let rec gfReplayAlgebras (g: GeometricFrameStore) (basisNode: int array) (algNode: int array) (mg: MeasureGraphStore) (dStart: int) (dCnt: int) (modId: int) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bound: int) (depth: int) : unit =
+    require (gfStoreShape g && mgStoreShape mg && basisNode.Length >= GF_BASIS_CAP && algNode.Length >= GF_ALG_CAP)
+    if depth < bound then
+        let outId : int array = Array.zeroCreate 1
+        let mutable i = 0
+        while i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 then
+                let k = (int ast.Kind.[dn])
+                if k = (int NodeKind.DeclAlgebra) then
+                    let an = ast.F1.[dn].Idx
+                    let aOff = tokStart tok an
+                    let aLen = tokLen tok an
+                    if 0 <= aOff && 0 <= aLen && aOff + aLen <= src.Length && gfRegisterAlgebra g src aOff aLen modId outId = GF_OK then
+                        let algId = outId.[0]
+                        if algId >= 0 && algId < GF_ALG_CAP then algNode.[algId] <- dn
+                        let gStart = ast.F2.[dn].Idx
+                        let gCnt = ast.F3.[dn].Idx
+                        let mutable j = 0
+                        while j < gCnt do
+                            let bn = ex.[gStart + j]
+                            if bn >= 0 && (int ast.Kind.[bn]) = (int NodeKind.DeclBasis) then
+                                let nt = ast.F1.[bn].Idx
+                                let nOff = tokStart tok nt
+                                let nLen = tokLen tok nt
+                                gfBasisDim mg bn src tok ast sym st
+                                if 0 <= nOff && 0 <= nLen && nOff + nLen <= src.Length then
+                                    let rc = gfRegisterBasis g src nOff nLen modId algId mg.ScrD1 0 ast.F4.[bn].Idx outId
+                                    if rc = GF_ERR_DUP_BASIS then
+                                        gfReport report "CCS8541 [DuplicateBasisInDeclaration]: basis generator repeated in this algebra" nt (int DiagKind.DuplicateBasisInDecl) tok sym st
+                                    elif rc = GF_OK then
+                                        let bId = outId.[0]
+                                        if bId >= 0 && bId < GF_BASIS_CAP then basisNode.[bId] <- bn
+                                        let ac = gfAddAlgebraBasis g algId bId
+                                        if ac = GF_ERR_MISSING_METRIC then
+                                            gfReport report "CCS8545 [MissingBasisMetric]: an algebra generator requires a metric signature `(+)`, `(-)` or `(0)`" nt (int DiagKind.MissingBasisMetric) tok sym st
+                                        elif ac = GF_ERR_DUP_BASIS then
+                                            gfReport report "CCS8541 [DuplicateBasisInDeclaration]: basis generator repeated in this algebra" nt (int DiagKind.DuplicateBasisInDecl) tok sym st
+                            j <- j + 1
+                elif k = (int NodeKind.DeclMod) then
+                    gfReplayAlgebras g basisNode algNode mg ast.F2.[dn].Idx ast.F3.[dn].Idx (dn + 1) report src tok ast ex sym st bound (depth + 1)
+            i <- i + 1
+
+/// Store id of the free basis spelled like token `bt` (qualified by module token `qt`, or `-1`), preferring module `modId`.
+let gfLookupFreeBasis (g: GeometricFrameStore) (bt: int) (qt: int) (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (bound: int) : int =
+    require (gfStoreShape g)
+    let bOff = tokStart tok bt
+    let bLen = tokLen tok bt
+    if bOff < 0 || bLen < 0 || bOff + bLen > src.Length then -1
+    elif qt >= 0 then
+        let qMod = gfFindModRec qt st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex bound 0
+        if qMod >= 0 then gfFindBasis g src bOff bLen (qMod + 1) GF_NO_ALG else -1
+    else
+        let b = gfFindBasis g src bOff bLen modId GF_NO_ALG
+        if b >= 0 then b else gfFindBasis g src bOff bLen GF_ANY_MOD GF_NO_ALG
+
+/// Phase 3: frames (CCS8541 duplicate basis, CCS8546 non-basis slot). `encMod` is the enclosing `DeclMod` node (`-1` at file scope).
+let rec gfReplayFrames (g: GeometricFrameStore) (frameNode: int array) (frameHide: int array) (dStart: int) (dCnt: int) (encMod: int) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bound: int) (depth: int) : unit =
+    require (gfStoreShape g && frameNode.Length >= GF_FRAME_CAP && frameHide.Length >= GF_FRAME_CAP)
+    if depth < bound then
+        let outId : int array = Array.zeroCreate 1
+        let nameToks : int array = Array.zeroCreate (GF_FRAME_MAX_ARITY + 1)
+        let qualToks : int array = Array.zeroCreate (GF_FRAME_MAX_ARITY + 1)
+        let signs : int array = Array.zeroCreate (GF_FRAME_MAX_ARITY + 1)
+        let ids : int array = Array.zeroCreate (GF_FRAME_MAX_ARITY + 1)
+        let modId = encMod + 1
+        let mutable i = 0
+        while i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 then
+                let k = (int ast.Kind.[dn])
+                if k = (int NodeKind.DeclFrame) then
+                    let fnTok = ast.F1.[dn].Idx
+                    let fOff = tokStart tok fnTok
+                    let fLen = tokLen tok fnTok
+                    let arity = gfFrameRowToks dn ast tok nameToks qualToks signs
+                    let sigHidden = ast.F3.[dn].Idx > 0 && gfSigHidesFrame encMod fnTok src tok ast ex
+                    let isAbs = ast.F3.[dn].Idx = 0 || sigHidden
+                    let mutable bad = -1
+                    let mutable s = 0
+                    while s < arity && s < GF_FRAME_MAX_ARITY do
+                        let b = gfLookupFreeBasis g nameToks.[s] qualToks.[s] modId src tok ast ex st bound
+                        ids.[s] <- b
+                        if b < 0 && bad < 0 then bad <- nameToks.[s]
+                        s <- s + 1
+                    if bad >= 0 then
+                        gfReport report "CCS8546 [BasisSortMismatch]: frame slots must name `basis` generators" bad (int DiagKind.BasisSortMismatch) tok sym st
+                    elif arity > GF_FRAME_MAX_ARITY || arity < 0 then
+                        gfReport report "CCS8546 [BasisSortMismatch]: frame arity exceeds the supported basis count" fnTok (int DiagKind.BasisSortMismatch) tok sym st
+                    elif 0 <= fOff && 0 <= fLen && fOff + fLen <= src.Length then
+                        let rc = gfRegisterFrame g src fOff fLen modId isAbs ids signs 0 arity outId
+                        if rc = GF_OK then
+                            let id = outId.[0]
+                            if id >= 0 && id < GF_FRAME_CAP then
+                                frameNode.[id] <- dn
+                                frameHide.[id] <- if sigHidden then encMod else -1
+                        elif rc = GF_ERR_DUP_BASIS then
+                            gfReport report "CCS8541 [DuplicateBasisInDeclaration]: basis generator repeated in this frame" fnTok (int DiagKind.DuplicateBasisInDecl) tok sym st
+                        elif rc = GF_ERR_BAD_SORT then
+                            gfReport report "CCS8546 [BasisSortMismatch]: frame slots must name `basis` generators" fnTok (int DiagKind.BasisSortMismatch) tok sym st
+                elif k = (int NodeKind.DeclMod) then
+                    gfReplayFrames g frameNode frameHide ast.F2.[dn].Idx ast.F3.[dn].Idx dn report src tok ast ex sym st bound (depth + 1)
+            i <- i + 1
+
+/// True iff the declaration span holds any `basis` / `frame` / `algebra` (gates store allocation).
+let rec gfHasGeoDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int array) (bound: int) (depth: int) : bool =
+    if depth >= bound then false
+    else
+        let mutable found = false
+        let mutable i = 0
+        while not found && i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 then
+                let k = (int ast.Kind.[dn])
+                if k = (int NodeKind.DeclBasis) || k = (int NodeKind.DeclFrame) || k = (int NodeKind.DeclAlgebra) then found <- true
+                elif k = (int NodeKind.DeclMod) then found <- gfHasGeoDecls ast.F2.[dn].Idx ast.F3.[dn].Idx ast ex bound (depth + 1)
+            i <- i + 1
+        found
+
+/// Replays every geometric declaration of the file into store `g` (diagnostics only when `report`).
+let gfReplay (g: GeometricFrameStore) (basisNode: int array) (frameNode: int array) (frameHide: int array) (algNode: int array) (mg: MeasureGraphStore) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (gfStoreShape g && mgStoreShape mg && basisNode.Length >= GF_BASIS_CAP && frameNode.Length >= GF_FRAME_CAP && frameHide.Length >= GF_FRAME_CAP && algNode.Length >= GF_ALG_CAP)
+    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
+    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let bound = gfAstBound ast st
+    gfReplayBases g basisNode mg dStart dCnt 0 src tok ast ex sym st bound 0
+    gfReplayAlgebras g basisNode algNode mg dStart dCnt 0 report src tok ast ex sym st bound 0
+    gfReplayFrames g frameNode frameHide dStart dCnt (-1) report src tok ast ex sym st bound 0
+
+/// Store id whose declaring node in `nodes` is `n` (`cnt` live ids), or `-1`.
+let gfIdOfNode (nodes: int array) (cnt: int) (n: int) : int =
+    let lim = if cnt > nodes.Length then nodes.Length else cnt
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < lim do
+        if nodes.[i] = n then found <- i
+        i <- i + 1
+    found
+
+// ---- Intrinsic call checking --------------------------------------------
+
+/// Intrinsic code of callee `Field (Var Head) member` (`Vector.of3`, `Frame.reorient`, ...), or `0`.
+/// A local or module named like the head shadows the intrinsic.
+let gfIntrinsicOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    if callee < 0 || (int ast.Kind.[callee]) <> (int NodeKind.Field) then 0
+    else
+        let recv = ast.F1.[callee].Idx
+        let memT = ast.F2.[callee].Idx
+        if recv < 0 || memT < 0 || (int ast.Kind.[recv]) <> (int NodeKind.Var) then 0
+        else
+            let ht = ast.F1.[recv].Idx
+            if ht < 0 then 0
+            else
+                let code =
+                    if tokEqLit src tok ht "Vector" then (if tokEqLit src tok memT "of3" then GF_IN_OF3 else 0)
+                    elif tokEqLit src tok ht "Frame" then
+                        if tokEqLit src tok memT "reorient" then GF_IN_REORIENT
+                        elif tokEqLit src tok memT "reflect" then GF_IN_REFLECT
+                        else 0
+                    elif tokEqLit src tok ht "Transform" then
+                        if tokEqLit src tok memT "identity" then GF_IN_XF_IDENTITY
+                        elif tokEqLit src tok memT "inverse" then GF_IN_XF_INVERSE
+                        elif tokEqLit src tok memT "compose" then GF_IN_XF_COMPOSE
+                        elif tokEqLit src tok memT "apply" then GF_IN_XF_APPLY
+                        else 0
+                    elif tokEqLit src tok ht "Multivector" then
+                        if tokEqLit src tok memT "scalar" then GF_IN_MV_SCALAR
+                        elif tokEqLit src tok memT "blade" then GF_IN_MV_BLADE
+                        else 0
+                    else 0
+                if code = 0 then 0
+                elif findLocal src sym st (tokStart tok ht) (tokLen tok ht) >= 0 || findMod src sym st (tokStart tok ht) (tokLen tok ht) >= 0 then 0
+                else code
+
+let gfDiagAtNode (msg: string) (n: int) (kind: int) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    let t = tcAstTok ast n 0
+    reportOblDiagAt msg (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) kind sym st
+
+/// True iff two frame / algebra tags may unify (`0` = flexible).
+let gfTagsUnify (a: int) (b: int) : bool = a = 0 || b = 0 || a = b
+
+let gfIsPolyComp (ty: int) : bool = ty = (int TypeRange.TvarBase) + 250
+
+/// Type of the intrinsic call `o` (callee `callee`, checked argument types `argTys.[0 .. argCnt)`) against `expectedTy`.
+let gfCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) (argCnt: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let memT = ast.F2.[callee].Idx
+    let argStart = ast.F2.[o].Idx
+    let taStart = ast.F3.[callee].Idx
+    let taCnt = ast.Aux.[callee]
+    let expKind = gfGeoKind sym expectedTy
+    if code = GF_IN_OF3 then
+        if argCnt <> 3 then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Vector.of3 expects three components" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        else
+            let c0 = argTys.[0]
+            let mutable ok = true
+            let mutable i = 0
+            while i < 3 do
+                let ci = argTys.[i]
+                if not (isFloatTy ci) && not (gfIsPolyComp ci) && ci <> (int PrimType.Unknown) then
+                    gfDiagAtNode "CCS0001 [TypeMismatch]: vector components must be floats" ex.[argStart + i] (int DiagKind.TypeMismatch) tok ast sym st
+                    ok <- false
+                elif ok && i > 0 && isFloatTy ci && isFloatTy c0 && ci <> c0 then
+                    gfDiagAtNode "CCS8040 [UnitMismatch]: vector components carry different units of measure" ex.[argStart + i] (int DiagKind.UnitMismatch) tok ast sym st
+                    ok <- false
+                i <- i + 1
+            if expKind = GF_KIND_VEC then
+                let ec = gfCompTy sym expectedTy
+                if ok && isFloatTy ec && isFloatTy c0 && ec <> c0 then
+                    gfDiagAtNode "CCS8040 [UnitMismatch]: vector components do not carry the expected unit of measure" ex.[argStart] (int DiagKind.UnitMismatch) tok ast sym st
+                if gfIsPolyComp ec && isFloatTy c0 then gfVecTy (gfTagA sym expectedTy) c0 memT src tok sym st else expectedTy
+            else gfVecTy 0 (if isFloatTy c0 || gfIsPolyComp c0 then c0 else (int PrimType.Float)) memT src tok sym st
+    elif code = GF_IN_REORIENT || code = GF_IN_REFLECT then
+        let vTy = if argCnt >= 1 then argTys.[0] else (int PrimType.Unknown)
+        if argCnt <> 1 || taCnt < 1 then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Frame.reorient<'To> / Frame.reflect<'To> expect an explicit target frame and one vector" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        elif gfGeoKind sym vTy <> GF_KIND_VEC then
+            gfDiagAtNode "CCS0001 [TypeMismatch]: Frame.reorient / Frame.reflect expect a Vector<'F, 'U>" ex.[argStart] (int DiagKind.TypeMismatch) tok ast sym st
+            (int PrimType.Unknown)
+        else
+            let toTag = gfResolveFrameArg ex.[taStart] src tok ast ex sym st
+            if toTag < 0 then (int PrimType.Unknown)
+            else gfVecTy toTag (gfCompTy sym vTy) memT src tok sym st
+    elif code = GF_IN_XF_IDENTITY then
+        if expKind = GF_KIND_XFORM then expectedTy
+        else gfXformTy 0 0 memT src tok sym st
+    elif code = GF_IN_XF_INVERSE then
+        let t = if argCnt >= 1 then argTys.[0] else (int PrimType.Unknown)
+        if argCnt <> 1 || gfGeoKind sym t <> GF_KIND_XFORM then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Transform.inverse expects one Transform<'A -> 'B>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        else gfXformTy (gfTagB sym t) (gfTagA sym t) memT src tok sym st
+    elif code = GF_IN_XF_COMPOSE then
+        let t2 = if argCnt >= 1 then argTys.[0] else (int PrimType.Unknown)
+        let t1 = if argCnt >= 2 then argTys.[1] else (int PrimType.Unknown)
+        if argCnt <> 2 || gfGeoKind sym t1 <> GF_KIND_XFORM || gfGeoKind sym t2 <> GF_KIND_XFORM then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Transform.compose expects Transform<'B -> 'C> and Transform<'A -> 'B>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        else
+            // compose (b2c: B -> C) (a2b: A -> B) : A -> C; the middle frames must coincide.
+            if not (gfTagsUnify (gfTagB sym t1) (gfTagA sym t2)) then
+                gfDiagAtNode "CCS8540 [FrameMismatch]: Transform.compose middle frames differ (the inner target is not the outer source)" ex.[argStart + 1] (int DiagKind.FrameMismatch) tok ast sym st
+            gfXformTy (gfTagA sym t1) (gfTagB sym t2) memT src tok sym st
+    elif code = GF_IN_XF_APPLY then
+        let t = if argCnt >= 1 then argTys.[0] else (int PrimType.Unknown)
+        let v = if argCnt >= 2 then argTys.[1] else (int PrimType.Unknown)
+        if argCnt <> 2 || gfGeoKind sym t <> GF_KIND_XFORM || gfGeoKind sym v <> GF_KIND_VEC then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Transform.apply expects Transform<'A -> 'B> and Vector<'A, 'U>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        else
+            if not (gfTagsUnify (gfTagA sym t) (gfTagA sym v)) then
+                gfDiagAtNode "CCS8540 [FrameMismatch]: vector frame differs from the transform source frame" ex.[argStart + 1] (int DiagKind.FrameMismatch) tok ast sym st
+            gfVecTy (gfTagB sym t) (gfCompTy sym v) memT src tok sym st
+    elif code = GF_IN_MV_SCALAR then
+        let c = if argCnt >= 1 then argTys.[0] else (int PrimType.Unknown)
+        if argCnt <> 1 || not (isFloatTy c) then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Multivector.scalar expects one float coefficient" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        else
+            let mg = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+            let eff = gfDimIdOfFloat mg c sym st
+            gfMvTy (if expKind = GF_KIND_MV then gfTagA sym expectedTy else 0) (if eff >= 0 then eff + 1 else 0) memT src tok sym st
+    elif code = GF_IN_MV_BLADE then
+        let c = if argCnt >= 1 then argTys.[0] else (int PrimType.Unknown)
+        if argCnt <> 1 || taCnt < 2 || not (isFloatTy c) then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Multivector.blade<'A, b...> expects an algebra, its generators, and one float coefficient" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        else
+            let algTag = gfResolveAlgArg ex.[taStart] src tok ast ex sym st
+            if algTag <= 0 then (int PrimType.Unknown)
+            else
+                let mg = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+                let g = gfCreate ()
+                let basisNode : int array = Array.create GF_BASIS_CAP (-1)
+                let frameNode : int array = Array.create GF_FRAME_CAP (-1)
+                let frameHide : int array = Array.create GF_FRAME_CAP (-1)
+                let algNode : int array = Array.create GF_ALG_CAP (-1)
+                gfReplay g basisNode frameNode frameHide algNode mg false src tok ast ex sym st
+                let algId = gfIdOfNode algNode (gfAlgebraCount g) (algTag - 1)
+                if algId < 0 || algId >= GF_ALG_CAP then (int PrimType.Unknown)
+                else
+                    // QF_BV: blade support mask over the algebra's generator slots.
+                    let genCnt = gfAlgebraGenCount g algId
+                    let mutable mask = 0
+                    let mutable ok = true
+                    let mutable i = 1
+                    while ok && i < taCnt do
+                        let gn = ex.[taStart + i]
+                        let gt = if gn >= 0 && (int ast.Kind.[gn]) = (int NodeKind.TyNamed) then ast.F1.[gn].Idx else -1
+                        let gOff = if gt >= 0 then tokStart tok gt else -1
+                        let gLen = if gt >= 0 then tokLen tok gt else -1
+                        let bId = if 0 <= gOff && 0 <= gLen && gOff + gLen <= src.Length then gfFindBasis g src gOff gLen GF_ANY_MOD algId else -1
+                        let mutable slot = -1
+                        let mutable sl = 0
+                        while slot < 0 && sl < genCnt do
+                            if g.AlgBasisId.[algId * GF_ALG_MAX_GEN + sl] = bId then slot <- sl
+                            sl <- sl + 1
+                        if bId < 0 || slot < 0 then
+                            if gt >= 0 then
+                                reportOblDiagAt "CCS8546 [BasisSortMismatch]: blade generators must be `basis` generators of the algebra" (tokStart tok gt) (tokLen tok gt) (int DiagKind.BasisSortMismatch) sym st
+                            ok <- false
+                        elif (mask &&& (1 <<< slot)) <> 0 then
+                            reportOblDiagAt "CCS8541 [DuplicateBasisInDeclaration]: blade generator repeated" (tokStart tok gt) (tokLen tok gt) (int DiagKind.DuplicateBasisInDecl) sym st
+                            ok <- false
+                        else mask <- mask ||| (1 <<< slot)
+                        i <- i + 1
+                    if not ok then (int PrimType.Unknown)
+                    else
+                        // QF_LIA: effective dimension = dim(coeff) + dim(e_A).
+                        let cD : int array = Array.zeroCreate MS_VEC_STRIDE
+                        let u : int array = Array.zeroCreate MS_VEC_STRIDE
+                        mbLoadMeasVec (measuredTypeDimId c) sym u
+                        let bladeD : int array = Array.zeroCreate MS_VEC_STRIDE
+                        if mgEvalDimOfMeasVec mg u 0 cD 0 && gfEvalBladeDim g algId mask bladeD && mgVecAxpy 1 bladeD 0 cD 0 then
+                            gfMvTy algTag ((internDimVec cD sym st) + 1) memT src tok sym st
+                        else gfMvTy algTag 0 memT src tok sym st
+    else (int PrimType.Unknown)
+
+/// Loads the effective blade-dimension row of multivector type `ty` into `out` (zero for the dimensionless id `0`); `false` if unknown.
+let gfLoadEffDim (ty: int) (sym: SymStore) (out: int array) : bool =
+    let e = gfTagB sym ty
+    if e <= 0 then false
+    else
+        let did = e - 1
+        mbLoadMeasVec did sym out
+        true
+
+/// Type of `lhs op rhs` where at least one operand is a geometric type (CCS8540 / CCS8040 / CCS8544).
+let gfCheckGeoBinop (op: int) (lt: int) (rt: int) (lhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let lk = gfGeoKind sym lt
+    let rk = gfGeoKind sym rt
+    let isAdd = op = (int TokenKind.Plus) || op = (int TokenKind.Minus)
+    if lk = GF_KIND_VEC && rk = GF_KIND_VEC && isAdd then
+        let la = gfTagA sym lt
+        let ra = gfTagA sym rt
+        let lc = gfCompTy sym lt
+        let rc = gfCompTy sym rt
+        if not (gfTagsUnify la ra) then
+            gfDiagAtNode "CCS8540 [FrameMismatch]: vectors in different coordinate frames cannot be added or subtracted" lhsN (int DiagKind.FrameMismatch) tok ast sym st
+            lt
+        elif isFloatTy lc && isFloatTy rc && lc <> rc then
+            gfDiagAtNode "CCS8040 [UnitMismatch]: incompatible units of measure in vector addition/subtraction" lhsN (int DiagKind.UnitMismatch) tok ast sym st
+            lt
+        elif la = 0 then rt
+        else lt
+    elif lk = GF_KIND_VEC && rk = 0 && (op = (int TokenKind.Star) || op = (int TokenKind.Slash)) && (isFloatTy rt || gfIsPolyComp rt) then
+        let lc = gfCompTy sym lt
+        let c = if isFloatTy lc && isFloatTy rt then combineNumericDim lc rt (if op = (int TokenKind.Star) then 1 else -1) sym st else lc
+        gfVecTy (gfTagA sym lt) c (tcAstTok ast lhsN 0) src tok sym st
+    elif rk = GF_KIND_VEC && lk = 0 && op = (int TokenKind.Star) && (isFloatTy lt || gfIsPolyComp lt) then
+        let rc = gfCompTy sym rt
+        let c = if isFloatTy lt && isFloatTy rc then combineNumericDim lt rc 1 sym st else rc
+        gfVecTy (gfTagA sym rt) c (tcAstTok ast lhsN 0) src tok sym st
+    elif lk = GF_KIND_MV && rk = GF_KIND_MV && isAdd then
+        let la = gfTagA sym lt
+        let ra = gfTagA sym rt
+        if not (gfTagsUnify la ra) then
+            gfDiagAtNode "CCS8540 [FrameMismatch]: multivectors of different algebras cannot be added" lhsN (int DiagKind.FrameMismatch) tok ast sym st
+            lt
+        else
+            let alg = if la = 0 then ra else la
+            let dA : int array = Array.zeroCreate MS_VEC_STRIDE
+            let dB : int array = Array.zeroCreate MS_VEC_STRIDE
+            if gfLoadEffDim lt sym dA && gfLoadEffDim rt sym dB then
+                let hg = gfCreate ()
+                let hId : int array = Array.zeroCreate 1
+                // Effective dimensions already include each blade's own dimension: compare them over the empty blade.
+                if gfRegisterAlgebra hg src 0 0 0 hId = GF_OK && gfCheckBladeAddHomogeneous hg hId.[0] 0 dA 0 dB <> GF_OK then
+                    gfDiagAtNode "CCS8544 [BladeDimensionMismatch]: multivector terms have different effective blade dimensions" lhsN (int DiagKind.BladeDimMismatch) tok ast sym st
+            gfMvTy alg (if gfTagB sym lt > 0 then gfTagB sym lt else gfTagB sym rt) (tcAstTok ast lhsN 0) src tok sym st
+    elif (lk = GF_KIND_MV && rk = 0 && op = (int TokenKind.Star) && isFloatTy rt) || (rk = GF_KIND_MV && lk = 0 && op = (int TokenKind.Star) && isFloatTy lt) then
+        let mvT = if lk = GF_KIND_MV then lt else rt
+        let sT = if lk = GF_KIND_MV then rt else lt
+        let dA : int array = Array.zeroCreate MS_VEC_STRIDE
+        if gfLoadEffDim mvT sym dA then
+            let mg = mcBuildScaleGraph st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] false src tok ast ex sym st
+            let sD : int array = Array.zeroCreate MS_VEC_STRIDE
+            let u : int array = Array.zeroCreate MS_VEC_STRIDE
+            mbLoadMeasVec (measuredTypeDimId sT) sym u
+            if mgEvalDimOfMeasVec mg u 0 sD 0 && mgVecAxpy 1 sD 0 dA 0 then gfMvTy (gfTagA sym mvT) ((internDimVec dA sym st) + 1) (tcAstTok ast lhsN 0) src tok sym st
+            else mvT
+        else mvT
+    else
+        gfDiagAtNode "CCS0001 [TypeMismatch]: invalid operands to a geometric operator" lhsN (int DiagKind.TypeMismatch) tok ast sym st
+        lt
+
+/// Component index named by field token `fTok` on a vector (`X` / `Y` / `Z`), or `-1`.
+let gfVecFieldIdx (fTok: int) (src: int array) (tok: TokenSoA) : int =
+    if tokEqLit src tok fTok "X" then 0
+    elif tokEqLit src tok fTok "Y" then 1
+    elif tokEqLit src tok fTok "Z" then 2
+    else -1
+
+// =========================================================================
+// Baker: in-place elaboration before PHG publication
+// =========================================================================
+
+/// True iff `o` is a typed intrinsic call not yet elaborated (the checker marks it `User` with `F5 = -1`).
+let gfIsPendingCall (o: int) (code: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    o >= 0 && (int ast.Kind.[o]) = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.User) && ast.F5.[o] = -1 &&
+    gfIntrinsicOf ast.F1.[o].Idx src tok ast sym st = code
+
+let gfIsPendingReorient (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    gfIsPendingCall o GF_IN_REORIENT src tok ast sym st || gfIsPendingCall o GF_IN_REFLECT src tok ast sym st
+
+/// Reserves `n` contiguous `ex` slots; `-1` when the arena is exhausted.
+let gfReserveEx (n: int) (ex: int array) (st: int array) : int =
+    let at = st.[(stSlotIdx StateSlot.ExCnt)]
+    if at < 0 || at + n > ex.Length then -1
+    else
+        st.[(stSlotIdx StateSlot.ExCnt)] <- at + n
+        at
+
+/// Allocates the component read `recv.<slot>` of type `compTy`.
+let gfFieldRead (recv: int) (slot: int) (fieldTok: int) (compTy: int) (ast: AstSoA) (st: int array) : int =
+    let f = allocAst ast st (int NodeKind.Field) recv fieldTok 0 (int FieldKind.RecordField) slot
+    ast.Ty.[f] <- nodeIndex (compTy)
+    f
+
+/// Rewrites node `o` in place as the record literal `{ f0 = v0; f1 = v1; f2 = v2 }` of record type `ty`.
+let gfSetRecordLit (o: int) (ty: int) (vals: int array) (names: int array) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    let at = gfReserveEx 6 ex st
+    if at < 0 then false
+    else
+        let mutable j = 0
+        while j < 3 do
+            ex.[at + 2 * j] <- names.[j]
+            ex.[at + 2 * j + 1] <- vals.[j]
+            j <- j + 1
+        ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
+        ast.F1.[o] <- nodeIndex (-1)
+        ast.F2.[o] <- nodeIndex (at)
+        ast.F3.[o] <- nodeIndex (3)
+        ast.F4.[o] <- nodeIndex (ty - (int TypeRange.RecBase))
+        ast.F5.[o] <- 0
+        ast.Ty.[o] <- nodeIndex (ty)
+        true
+
+/// Elaborates the (fused) reorientation at `o` reading vector `xN` (components of type `compTy`) through the
+/// signed permutation `(perm, sign)`: the identity becomes a `CallKind.Id` pass-through, anything else a record
+/// literal of component reads, negated (`arith.negf`) only where `sign.[j] = -1`.
+let gfElaborateReorient (o: int) (xN: int) (compTy: int) (perm: int array) (sign: int array) (names: int array) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    require (perm.Length >= 3 && sign.Length >= 3 && names.Length >= 3)
+    let ty = ast.Ty.[o].Idx
+    if gfIsIdentityPerm 3 perm sign then
+        ex.[ast.F2.[o].Idx] <- xN
+        ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+        ast.F5.[o] <- 0
+        true
+    else
+        let vals : int array = Array.zeroCreate 3
+        let mutable ok = true
+        let mutable j = 0
+        while j < 3 do
+            let p = perm.[j]
+            if p < 0 || p >= 3 then ok <- false
+            else
+                let rd = gfFieldRead xN p names.[p] compTy ast st
+                if sign.[j] < 0 then
+                    let neg = allocAst ast st (int NodeKind.Unary) (int TokenKind.Minus) rd 0 0 0
+                    ast.Ty.[neg] <- nodeIndex (compTy)
+                    vals.[j] <- neg
+                else vals.[j] <- rd
+            j <- j + 1
+        ok && gfSetRecordLit o ty vals names ast ex st
+
+/// Allocates a fresh record literal `{ f0 = v0; f1 = v1; f2 = v2 }` of record type `ty`; `-1` when the arenas are exhausted.
+let gfNewRecordLit (ty: int) (vals: int array) (names: int array) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (vals.Length >= 3 && names.Length >= 3)
+    let at = gfReserveEx 6 ex st
+    if at < 0 then -1
+    else
+        let mutable j = 0
+        while j < 3 do
+            ex.[at + 2 * j] <- names.[j]
+            ex.[at + 2 * j + 1] <- vals.[j]
+            j <- j + 1
+        let n = allocAst ast st (int NodeKind.Record) (-1) at 3 (ty - (int TypeRange.RecBase)) 0
+        ast.Ty.[n] <- nodeIndex (ty)
+        n
+
+/// Allocates `lhs op rhs` of type `ty`.
+let gfBin (op: int) (lhs: int) (rhs: int) (ty: int) (ast: AstSoA) (st: int array) : int =
+    let b = allocAst ast st (int NodeKind.Binop) op lhs rhs 0 0
+    ast.Ty.[b] <- nodeIndex (ty)
+    b
+
+/// Component `j` of `Transform.apply`: `t.c0.j * v.X + t.c1.j * v.Y + t.c2.j * v.Z` (columns are dimensionless).
+/// `vComp k` reads component `k` of the applied vector `vN` (type `vTy`).
+let gfApplyRow (tN: int) (colTy: int) (vN: int) (vTy: int) (j: int) (names: int array) (sym: SymStore) (ast: AstSoA) (st: int array) : int =
+    require (names.Length >= 3 && 0 <= j && j < 3)
+    let vc = gfCompTy sym vTy
+    let mutable acc = -1
+    let mutable i = 0
+    while i < 3 do
+        let col = gfFieldRead tN i names.[i] colTy ast st
+        let cij = gfFieldRead col j names.[j] (int PrimType.Float) ast st
+        let vi = gfFieldRead vN i names.[i] vc ast st
+        let term = gfBin (int TokenKind.Star) cij vi vc ast st
+        acc <- if acc < 0 then term else gfBin (int TokenKind.Plus) acc term vc ast st
+        i <- i + 1
+    acc
+
+/// Elaborates the `Transform` intrinsics at node `o` (code `code`) over the three-column carrier; `false` on arena exhaustion.
+let gfElaborateXform (o: int) (code: int) (names: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (names.Length >= 3)
+    let ty = ast.Ty.[o].Idx
+    let vals : int array = Array.zeroCreate 3
+    let cols : int array = Array.zeroCreate 3
+    if code = GF_IN_XF_IDENTITY then
+        let colTy = gfCompTy sym ty
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < 3 do
+            let mutable j = 0
+            while ok && j < 3 do
+                let c = mbConstFloat (if i = j then 1 else 0) ast ex st
+                if c < 0 then ok <- false else vals.[j] <- c
+                j <- j + 1
+            if ok then
+                let col = gfNewRecordLit colTy vals names ast ex st
+                if col < 0 then ok <- false else cols.[i] <- col
+            i <- i + 1
+        ok && gfSetRecordLit o ty cols names ast ex st
+    else
+        let a = ast.F2.[o].Idx
+        if code = GF_IN_XF_APPLY then
+            let tN = ex.[a]
+            let vN = ex.[a + 1]
+            let colTy = gfCompTy sym ast.Ty.[tN].Idx
+            let mutable j = 0
+            while j < 3 do
+                vals.[j] <- gfApplyRow tN colTy vN ast.Ty.[vN].Idx j names sym ast st
+                j <- j + 1
+            gfSetRecordLit o ty vals names ast ex st
+        elif code = GF_IN_XF_COMPOSE then
+            // compose b2c a2b: column i of the product is b2c applied to column i of a2b.
+            let bN = ex.[a]
+            let aN = ex.[a + 1]
+            let bColTy = gfCompTy sym ast.Ty.[bN].Idx
+            let aColTy = gfCompTy sym ast.Ty.[aN].Idx
+            let colTy = gfCompTy sym ty
+            let mutable ok = true
+            let mutable i = 0
+            while ok && i < 3 do
+                let aCol = gfFieldRead aN i names.[i] aColTy ast st
+                let mutable j = 0
+                while j < 3 do
+                    vals.[j] <- gfApplyRow bN bColTy aCol aColTy j names sym ast st
+                    j <- j + 1
+                let col = gfNewRecordLit colTy vals names ast ex st
+                if col < 0 then ok <- false else cols.[i] <- col
+                i <- i + 1
+            ok && gfSetRecordLit o ty cols names ast ex st
+        elif code = GF_IN_XF_INVERSE then
+            // The carrier is an orthonormal rotation, whose inverse is its transpose.
+            let tN = ex.[a]
+            let tColTy = gfCompTy sym ast.Ty.[tN].Idx
+            let colTy = gfCompTy sym ty
+            let mutable ok = true
+            let mutable i = 0
+            while ok && i < 3 do
+                let mutable j = 0
+                while j < 3 do
+                    let cj = gfFieldRead tN j names.[j] tColTy ast st
+                    vals.[j] <- gfFieldRead cj i names.[i] (int PrimType.Float) ast st
+                    j <- j + 1
+                let col = gfNewRecordLit colTy vals names ast ex st
+                if col < 0 then ok <- false else cols.[i] <- col
+                i <- i + 1
+            ok && gfSetRecordLit o ty cols names ast ex st
+        else true
+
+/// True iff frame `id` is hidden only by its module's signature and node `at` lies inside that module's body.
+let gfFrameOpenAt (g: GeometricFrameStore) (frameHide: int array) (id: int) (at: int) (ast: AstSoA) : bool =
+    require (gfStoreShape g && frameHide.Length >= GF_FRAME_CAP)
+    if id < 0 || id >= GF_FRAME_CAP then false
+    else
+        let md = frameHide.[id]
+        if md < 0 || md >= ast.Kind.Length then false
+        else
+            let sg = ast.F4.[md].Idx
+            sg >= 0 && sg < at && at < md && g.FrameAbstract.[id] <> 0
+
+/// RFC 0012 Baker pass: declaration diagnostics, `Frame.reorient` / `Frame.reflect` checking, fusion and zero-FLOP
+/// elaboration, and record-literal elaboration of `Vector.of3` and component-wise vector arithmetic.
+let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let astCnt = gfAstBound ast st
+    let hasDecls = gfHasGeoDecls dStart dCnt ast ex astCnt 0
+    if hasDecls then
+        let mg = mcBuildScaleGraph dStart dCnt false src tok ast ex sym st
+        let g = gfCreate ()
+        let basisNode : int array = Array.create GF_BASIS_CAP (-1)
+        let frameNode : int array = Array.create GF_FRAME_CAP (-1)
+        let frameHide : int array = Array.create GF_FRAME_CAP (-1)
+        let algNode : int array = Array.create GF_ALG_CAP (-1)
+        gfReplay g basisNode frameNode frameHide algNode mg true src tok ast ex sym st
+        let names : int array = Array.zeroCreate 3
+        gfPickFieldToks src tok st names
+        let p1 : int array = Array.zeroCreate GF_FRAME_MAX_ARITY
+        let s1 : int array = Array.zeroCreate GF_FRAME_MAX_ARITY
+        let p2 : int array = Array.zeroCreate GF_FRAME_MAX_ARITY
+        let s2 : int array = Array.zeroCreate GF_FRAME_MAX_ARITY
+        let pc : int array = Array.zeroCreate GF_FRAME_MAX_ARITY
+        let sc : int array = Array.zeroCreate GF_FRAME_MAX_ARITY
+        let det : int array = Array.zeroCreate 1
+        // 1. Reorientations, outermost first (an outer call has a higher node id than its argument).
+        let mutable o = astCnt - 1
+        while o >= 0 do
+            if gfIsPendingReorient o src tok ast sym st then
+                // Peel the chain: steps.[0] = o (outermost) ... innermost; xN = innermost source vector.
+                let mutable ok = true
+                let mutable first = true
+                let mutable cur = o
+                let mutable peel = 0
+                while ok && peel < astCnt && gfIsPendingReorient cur src tok ast sym st do
+                    let callee = ast.F1.[cur].Idx
+                    let memT = ast.F2.[callee].Idx
+                    let allowReflect = gfIntrinsicOf callee src tok ast sym st = GF_IN_REFLECT
+                    let argN = ex.[ast.F2.[cur].Idx]
+                    let fromFd = gfTagA sym ast.Ty.[argN].Idx - 1
+                    let toFd = gfTagA sym ast.Ty.[cur].Idx - 1
+                    let fromId = if fromFd >= 0 then gfIdOfNode frameNode (gfFrameCount g) fromFd else -1
+                    let toId = if toFd >= 0 then gfIdOfNode frameNode (gfFrameCount g) toFd else -1
+                    // A frame made abstract by its module's signature stays transparent inside that module's body,
+                    // whose nodes are allocated strictly between the signature node and the module node.
+                    let fromOpen = gfFrameOpenAt g frameHide fromId cur ast
+                    let toOpen = gfFrameOpenAt g frameHide toId cur ast
+                    if fromOpen then g.FrameAbstract.[fromId] <- 0
+                    if toOpen then g.FrameAbstract.[toId] <- 0
+                    let rc = if gfGeoKind sym ast.Ty.[cur].Idx <> GF_KIND_VEC || toFd < 0 then GF_ERR_CAPACITY else gfComputeReorient g fromId toId allowReflect p2 s2 det
+                    if fromOpen then g.FrameAbstract.[fromId] <- 1
+                    if toOpen then g.FrameAbstract.[toId] <- 1
+                    if rc = GF_ERR_CAPACITY then
+                        // The checker already rejected this call (unknown target frame or non-vector operand).
+                        ok <- false
+                    elif rc = GF_ERR_NOT_REORIENTABLE then
+                        reportOblDiagAt "CCS8542 [FramesNotReorientable]: the frames do not span the same transparent basis set; use an explicit Transform" (tokStart tok memT) (tokLen tok memT) (int DiagKind.FramesNotReorientable) sym st
+                        ok <- false
+                    elif rc = GF_ERR_IMPROPER then
+                        reportOblDiagAt "CCS8543 [ImproperFrameReorientation]: this reorientation reverses handedness (det = -1); use Frame.reflect" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ImproperFrameReorient) sym st
+                        ok <- false
+                    elif toId < 0 || toId >= GF_FRAME_CAP || g.FrameArity.[toId] <> 3 then
+                        // Vectors carry three components; other arities stay unelaborated.
+                        ok <- false
+                    else
+                        // Steps are met outermost first: the accumulated (pc, sc) is applied after this step: total = acc ∘ step.
+                        if first then
+                            let mutable j = 0
+                            while j < GF_FRAME_MAX_ARITY do
+                                pc.[j] <- p2.[j]
+                                sc.[j] <- s2.[j]
+                                j <- j + 1
+                            first <- false
+                        else
+                            gfComposePerm 3 p2 s2 pc sc p1 s1
+                            let mutable j = 0
+                            while j < 3 do
+                                pc.[j] <- p1.[j]
+                                sc.[j] <- s1.[j]
+                                j <- j + 1
+                        if cur <> o then
+                            ast.F4.[cur] <- nodeIndex ((int CallKind.Id))
+                            ast.F5.[cur] <- 0
+                        cur <- argN
+                    peel <- peel + 1
+                if ok then
+                    let xN = cur
+                    let compTy = gfCompTy sym ast.Ty.[xN].Idx
+                    if not (gfElaborateReorient o xN compTy pc sc names ast ex st) then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating Frame.reorient" 0 1 (int DiagKind.TypeMismatch) sym st
+                else
+                    ast.F5.[o] <- 0
+            o <- o - 1
+        // 2. `Vector.of3` and component-wise vector arithmetic.
+        o <- 0
+        let vals : int array = Array.zeroCreate 3
+        let lim = gfAstBound ast st
+        while o < lim do
+            let k = (int ast.Kind.[o])
+            if k = (int NodeKind.Call) && gfIsPendingCall o GF_IN_OF3 src tok ast sym st && ast.F3.[o].Idx = 3 then
+                let a = ast.F2.[o].Idx
+                vals.[0] <- ex.[a]
+                vals.[1] <- ex.[a + 1]
+                vals.[2] <- ex.[a + 2]
+                let _ = gfSetRecordLit o ast.Ty.[o].Idx vals names ast ex st
+                ()
+            elif k = (int NodeKind.Call) && gfGeoKind sym ast.Ty.[o].Idx = GF_KIND_XFORM && (gfIsPendingCall o GF_IN_XF_IDENTITY src tok ast sym st || gfIsPendingCall o GF_IN_XF_COMPOSE src tok ast sym st || gfIsPendingCall o GF_IN_XF_INVERSE src tok ast sym st) then
+                if not (gfElaborateXform o (gfIntrinsicOf ast.F1.[o].Idx src tok ast sym st) names src tok ast ex sym st) then
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating a Transform" 0 1 (int DiagKind.TypeMismatch) sym st
+            elif k = (int NodeKind.Call) && gfGeoKind sym ast.Ty.[o].Idx = GF_KIND_VEC && gfIsPendingCall o GF_IN_XF_APPLY src tok ast sym st then
+                if not (gfElaborateXform o GF_IN_XF_APPLY names src tok ast ex sym st) then
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating Transform.apply" 0 1 (int DiagKind.TypeMismatch) sym st
+            elif k = (int NodeKind.Field) && gfGeoKind sym ast.Ty.[o].Idx = GF_KIND_XFORM && gfIntrinsicOf o src tok ast sym st = GF_IN_XF_IDENTITY then
+                if not (gfElaborateXform o GF_IN_XF_IDENTITY names src tok ast ex sym st) then
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating Transform.identity" 0 1 (int DiagKind.TypeMismatch) sym st
+            elif k = (int NodeKind.Binop) && gfGeoKind sym ast.Ty.[o].Idx = GF_KIND_VEC then
+                let op = ast.F1.[o].Idx
+                let lN = ast.F2.[o].Idx
+                let rN = ast.F3.[o].Idx
+                let lt = ast.Ty.[lN].Idx
+                let rt = ast.Ty.[rN].Idx
+                let ty = ast.Ty.[o].Idx
+                let cTy = gfCompTy sym ty
+                let lVec = gfGeoKind sym lt = GF_KIND_VEC
+                let rVec = gfGeoKind sym rt = GF_KIND_VEC
+                if lVec || rVec then
+                    let mutable j = 0
+                    while j < 3 do
+                        let lE = if lVec then gfFieldRead lN j names.[j] (gfCompTy sym lt) ast st else lN
+                        let rE = if rVec then gfFieldRead rN j names.[j] (gfCompTy sym rt) ast st else rN
+                        let b = allocAst ast st (int NodeKind.Binop) op lE rE 0 0
+                        ast.Ty.[b] <- nodeIndex (cTy)
+                        vals.[j] <- b
+                        j <- j + 1
+                    let _ = gfSetRecordLit o ty vals names ast ex st
+                    ()
+            o <- o + 1
