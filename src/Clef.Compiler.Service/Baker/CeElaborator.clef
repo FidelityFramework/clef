@@ -795,7 +795,7 @@ let rec ceTyNodeScore (fi: int) (tyNode: int) (argTy: int) (src: int array) (tok
     elif argTy = (int PrimType.Unknown) || tyNode < 0 then CeScore.Unconstrained
     else
         let savedScCe = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-        if fi >= 0 && fi < 4096 then
+        if fi >= 0 && fi < SYM_FN_CAP then
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- (_sFn.Flags.[fi] >>> 16) &&& 4095
         let o = tyNode
         let resScore =

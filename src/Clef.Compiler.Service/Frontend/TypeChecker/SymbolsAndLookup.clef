@@ -18,12 +18,28 @@ open Clef.Compiler.Service.Baker.CeElaborator
 // 6. Phase 3: Literal Decoding, Symbol Tables & Type Checking
 // =========================================================================
 
+let reserveFnSlot (off: int) (len: int) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1 && r < SYM_FN_CAP
+    let fi = st.[(stSlotIdx StateSlot.FnCnt)]
+    if fi < 0 || fi >= SYM_FN_CAP || fi >= sym.Core.Fn.NameOff.Length then
+        csRecordDiag off len (int DiagKind.CsResourceBudget) sym st
+        -1
+    else
+        st.[(stSlotIdx StateSlot.FnCnt)] <- fi + 1
+        fi
+
 let clearSymHashTables (sym: SymStore) : unit =
     if sym.Raw.[(symSlot SymRegion.HashDirty)] <> 0 then
         let mutable i = (symSlot SymRegion.HashConstBase)
         while i <= (symSlot SymRegion.HashDirty) do
             sym.Raw.[i] <- 0
             i <- i + 1
+        let mutable fi = 0
+        while fi <= SYM_HASH_FN_MASK do
+            invariant (0 <= fi && fi <= SYM_HASH_FN_MASK + 1)
+            decreases (SYM_HASH_FN_MASK + 1 - fi)
+            sym.Raw.[(symSlot SymRegion.HashFnBase) + fi] <- 0
+            fi <- fi + 1
         let mutable ei = 0
         while ei <= SYM_HASH_ENUM_MASK do
             invariant (0 <= ei && ei <= SYM_HASH_ENUM_MASK + 1)

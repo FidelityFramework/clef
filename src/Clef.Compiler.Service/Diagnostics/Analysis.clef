@@ -1035,7 +1035,7 @@ prove octet_poison_monotone =
 let literal OCT_MAX_ARR = 8192
 let literal OCT_MAX_EDGES = 65536
 let literal OCT_MAX_RW = 262144
-let literal OCT_MAX_FN = 4096
+let literal OCT_MAX_FN = SYM_FN_CAP
 let literal OCT_MAX_PARAMS = 32
 let literal OCT_MAX_SC = 1024
 

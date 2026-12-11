@@ -414,11 +414,12 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             let doTok = ast.F1.[o].Idx
             let doFlags = ast.Aux.[o]
             let ownerTag = if ownerModId < 0 then 0 else ownerModId + 1
-            let fi = st.[(stSlotIdx StateSlot.FnCnt)]
-            if fi < 4096 then
-                st.[(stSlotIdx StateSlot.FnCnt)] <- fi + 1
+            let off = if doTok >= 0 then tokStart tok doTok else 0
+            let len = if doTok >= 0 then tokLen tok doTok else 0
+            let fi = reserveFnSlot off len sym st
+            if fi >= 0 then
                 openModBindFn fi curOpenSnap sym
-                _sFn.NameOff.[fi] <- if doTok >= 0 then tokStart tok doTok else 0
+                _sFn.NameOff.[fi] <- off
                 _sFn.NameLen.[fi] <- 0
                 _sFn.DeclNode.[fi] <- dn
                 _sFn.ParamStart.[fi] <- 0
@@ -428,8 +429,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 _sFn.Aux.[fi] <- -1
                 if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then
                     sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- 0
-                if fi < 4096 then
-                    sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] <- 0
+                sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] <- 0
                 if ownerModId < 0 && ((doFlags >>> 1) &&& 1) = 1 then
                     st.[(stSlotIdx StateSlot.EntryFn)] <- fi
         | NodeKind.DeclLit ->
@@ -554,91 +554,90 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                     (baseFlags &&& (~~~((int ProveDeclFlag.Rec) ||| (int ProveDeclFlag.MutualHead) ||| (int ProveDeclFlag.MutualSibling) ||| (int ProveDeclFlag.MutErr)))) ||| (if isErasedRec then (int FnFlag.Rec) else 0)
                 else baseFlags
             let flags = cleanBaseFlags ||| isHidden ||| (ownerTag <<< 16) ||| (if gTpCnt > 0 then (int FnFlag.GenericTmpl) else 0)
-            let fi = st.[(stSlotIdx StateSlot.FnCnt)]
-            st.[(stSlotIdx StateSlot.FnCnt)] <- fi + 1
-            openModBindFn fi curOpenSnap sym
-            let fo = fi
-            let fNs = tokStart tok nt
-            let fNl = tokLen tok nt
-            if dk = (int NodeKind.DeclFn) && pCnt > 1 then
-                let mutable dpi = 1
-                while dpi < pCnt do
-                    let pti = ast.F1.[ex.[pStart + dpi]].Idx
-                    if pti >= 0 then
-                        let pIns = tokStart tok pti
-                        let pInl = tokLen tok pti
-                        let mutable dpj = 0
-                        let mutable dupP = false
-                        while dpj < dpi && not dupP do
-                            let ptj = ast.F1.[ex.[pStart + dpj]].Idx
-                            if ptj >= 0 && bytesEq src pIns pInl src (tokStart tok ptj) (tokLen tok ptj) then
-                                dupP <- true
-                            dpj <- dpj + 1
-                        if dupP then
-                            recordTypeDiag pIns pInl (int DiagKind.DuplicateDecl) sym st
-                    dpi <- dpi + 1
-            let isCeOverloadMod =
-                ownerModId >= 0 && ownerModId < SYM_CE_MOD_FLAGS_CAP &&
-                ((sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + ownerModId] &&& ((int ModFlag.CeBuilder) ||| (int ModFlag.CeExtends) ||| (int ModFlag.CeExtension) ||| (int ModFlag.InterpHandler))) <> 0)
-            if dk = (int NodeKind.DeclFn) && not isCeOverloadMod && fNl > 0 && not (bytesEqLit src fNs fNl "_") then
-                let prevFi = findFnInMod src sym st ownerModId fNs fNl
-                if prevFi >= 0 && _sFn.NameOff.[prevFi] >= segStartOff then
-                    recordTypeDiag fNs fNl (int DiagKind.DuplicateDecl) sym st
-            _sFn.NameOff.[fo] <- fNs
-            _sFn.NameLen.[fo] <- fNl
-            _sFn.DeclNode.[fo] <- dn
-            _sFn.ParamStart.[fo] <- pStart
-            _sFn.ParamCnt.[fo] <- pCnt
-            _sFn.RetTy.[fo] <- retTy
-            _sFn.Flags.[fo] <- flags
-            _sFn.Aux.[fo] <- if isExt = 1 then ast.F5.[o] elif gTpCnt > 0 then (tpStart <<< 8) ||| gTpCnt else -1
-            if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then
-                if (dk = (int NodeKind.DeclProve) || dk = (int NodeKind.DeclProveLet)) && (baseFlags &&& (int ProveDeclFlag.MutualHead)) <> 0 then
-                    if (baseFlags &&& (int ProveDeclFlag.MutualSibling)) = 0 then
-                        let nextGrp = sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] + 1
-                        sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] <- nextGrp
-                        curMutualGrp <- nextGrp
-                    sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- curMutualGrp
-                else
-                    sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- 0
-                    curMutualGrp <- 0
-            if fi < 4096 then
+            let fi = reserveFnSlot (tokStart tok nt) (tokLen tok nt) sym st
+            if fi >= 0 then
+                openModBindFn fi curOpenSnap sym
+                let fo = fi
+                let fNs = tokStart tok nt
+                let fNl = tokLen tok nt
+                if dk = (int NodeKind.DeclFn) && pCnt > 1 then
+                    let mutable dpi = 1
+                    while dpi < pCnt do
+                        let pti = ast.F1.[ex.[pStart + dpi]].Idx
+                        if pti >= 0 then
+                            let pIns = tokStart tok pti
+                            let pInl = tokLen tok pti
+                            let mutable dpj = 0
+                            let mutable dupP = false
+                            while dpj < dpi && not dupP do
+                                let ptj = ast.F1.[ex.[pStart + dpj]].Idx
+                                if ptj >= 0 && bytesEq src pIns pInl src (tokStart tok ptj) (tokLen tok ptj) then
+                                    dupP <- true
+                                dpj <- dpj + 1
+                            if dupP then
+                                recordTypeDiag pIns pInl (int DiagKind.DuplicateDecl) sym st
+                        dpi <- dpi + 1
+                let isCeOverloadMod =
+                    ownerModId >= 0 && ownerModId < SYM_CE_MOD_FLAGS_CAP &&
+                    ((sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + ownerModId] &&& ((int ModFlag.CeBuilder) ||| (int ModFlag.CeExtends) ||| (int ModFlag.CeExtension) ||| (int ModFlag.InterpHandler))) <> 0)
+                if dk = (int NodeKind.DeclFn) && not isCeOverloadMod && fNl > 0 && not (bytesEqLit src fNs fNl "_") then
+                    let prevFi = findFnInMod src sym st ownerModId fNs fNl
+                    if prevFi >= 0 && _sFn.NameOff.[prevFi] >= segStartOff then
+                        recordTypeDiag fNs fNl (int DiagKind.DuplicateDecl) sym st
+                _sFn.NameOff.[fo] <- fNs
+                _sFn.NameLen.[fo] <- fNl
+                _sFn.DeclNode.[fo] <- dn
+                _sFn.ParamStart.[fo] <- pStart
+                _sFn.ParamCnt.[fo] <- pCnt
+                _sFn.RetTy.[fo] <- retTy
+                _sFn.Flags.[fo] <- flags
+                _sFn.Aux.[fo] <- if isExt = 1 then ast.F5.[o] elif gTpCnt > 0 then (tpStart <<< 8) ||| gTpCnt else -1
+                if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then
+                    if (dk = (int NodeKind.DeclProve) || dk = (int NodeKind.DeclProveLet)) && (baseFlags &&& (int ProveDeclFlag.MutualHead)) <> 0 then
+                        if (baseFlags &&& (int ProveDeclFlag.MutualSibling)) = 0 then
+                            let nextGrp = sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] + 1
+                            sym.Raw.[(symSlot SymRegion.MutualGrpCnt)] <- nextGrp
+                            curMutualGrp <- nextGrp
+                        sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- curMutualGrp
+                    else
+                        sym.Raw.[(symSlot SymRegion.MutualGrpBase) + fi] <- 0
+                        curMutualGrp <- 0
                 sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] <- if isExt = 1 then ast.Ty.[o].Idx else 0
-            insertFnHash src sym fi ownerTag fNs fNl
-            // Register explicit & two-phase header-promoted closed-set/relational constraints on `(CsOwnerKind.Fn, fi)` and validate!
-            if isExt = 0 && gTpCnt > 0 then
-                if cmFn >= 0 then
-                    csRegisterDeclConstrMeta CsOwnerKind.Fn fi cmFn tpStart gTpCnt src tok ast ex sym st
-                let mutable piP = 0
-                while piP < pCnt do
-                    let pTyN = ast.F2.[ex.[pStart + piP]].Idx
-                    if pTyN >= 0 then
-                        csPromoteAbbrevInTypeAst pTyN CsOwnerKind.Fn fi tpStart gTpCnt CsPromoteMode.HeaderPhase1Bare src tok ast ex sym st 0
-                    piP <- piP + 1
-                if retTyNode >= 0 then
-                    csPromoteAbbrevInTypeAst retTyNode CsOwnerKind.Fn fi tpStart gTpCnt CsPromoteMode.HeaderPhase1Bare src tok ast ex sym st 0
-                piP <- 0
-                while piP < pCnt do
-                    let pTyN = ast.F2.[ex.[pStart + piP]].Idx
-                    if pTyN >= 0 then
-                        csPromoteAbbrevInTypeAst pTyN CsOwnerKind.Fn fi tpStart gTpCnt CsPromoteMode.HeaderPhase2Validate src tok ast ex sym st 0
-                    piP <- piP + 1
-                if retTyNode >= 0 then
-                    csPromoteAbbrevInTypeAst retTyNode CsOwnerKind.Fn fi tpStart gTpCnt CsPromoteMode.HeaderPhase2Validate src tok ast ex sym st 0
-                if csHasAnyConstr CsOwnerKind.Fn fi sym then
-                    csValidateDeclConstraints CsOwnerKind.Fn fi tpStart gTpCnt fNs fNl src tok ast ex sym st
-            if isExt = 1 then
-                let mutable pi2 = 0
-                while pi2 < pCnt do
-                    let pn = ex.[pStart + pi2]
-                    if (ast.F3.[pn].Idx &&& 1) <> 0 then
-                        st.[(stSlotIdx StateSlot.UseCStr)] <- 1
-                    pi2 <- pi2 + 1
-            if ownerModId < 0 && (isEntry = 1 || tokEqLit src tok nt "main") then
-                st.[(stSlotIdx StateSlot.EntryFn)] <- fi
-                if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.StrArr) then
-                    st.[(stSlotIdx StateSlot.UseArgv)] <- 1
-                    st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
+                insertFnHash src sym fi ownerTag fNs fNl
+                // Register explicit & two-phase header-promoted closed-set/relational constraints on `(CsOwnerKind.Fn, fi)` and validate!
+                if isExt = 0 && gTpCnt > 0 then
+                    if cmFn >= 0 then
+                        csRegisterDeclConstrMeta CsOwnerKind.Fn fi cmFn tpStart gTpCnt src tok ast ex sym st
+                    let mutable piP = 0
+                    while piP < pCnt do
+                        let pTyN = ast.F2.[ex.[pStart + piP]].Idx
+                        if pTyN >= 0 then
+                            csPromoteAbbrevInTypeAst pTyN CsOwnerKind.Fn fi tpStart gTpCnt CsPromoteMode.HeaderPhase1Bare src tok ast ex sym st 0
+                        piP <- piP + 1
+                    if retTyNode >= 0 then
+                        csPromoteAbbrevInTypeAst retTyNode CsOwnerKind.Fn fi tpStart gTpCnt CsPromoteMode.HeaderPhase1Bare src tok ast ex sym st 0
+                    piP <- 0
+                    while piP < pCnt do
+                        let pTyN = ast.F2.[ex.[pStart + piP]].Idx
+                        if pTyN >= 0 then
+                            csPromoteAbbrevInTypeAst pTyN CsOwnerKind.Fn fi tpStart gTpCnt CsPromoteMode.HeaderPhase2Validate src tok ast ex sym st 0
+                        piP <- piP + 1
+                    if retTyNode >= 0 then
+                        csPromoteAbbrevInTypeAst retTyNode CsOwnerKind.Fn fi tpStart gTpCnt CsPromoteMode.HeaderPhase2Validate src tok ast ex sym st 0
+                    if csHasAnyConstr CsOwnerKind.Fn fi sym then
+                        csValidateDeclConstraints CsOwnerKind.Fn fi tpStart gTpCnt fNs fNl src tok ast ex sym st
+                if isExt = 1 then
+                    let mutable pi2 = 0
+                    while pi2 < pCnt do
+                        let pn = ex.[pStart + pi2]
+                        if (ast.F3.[pn].Idx &&& 1) <> 0 then
+                            st.[(stSlotIdx StateSlot.UseCStr)] <- 1
+                        pi2 <- pi2 + 1
+                if ownerModId < 0 && (isEntry = 1 || tokEqLit src tok nt "main") then
+                    st.[(stSlotIdx StateSlot.EntryFn)] <- fi
+                    if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.StrArr) then
+                        st.[(stSlotIdx StateSlot.UseArgv)] <- 1
+                        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
         | _ -> ()
         i <- i + 1
 
@@ -1146,7 +1145,7 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
     if badWit || (witCnt > 0 && parsedW = 0) || parsedW <> fnParamCnt then
         csRecordDiag lns lnl (int DiagKind.CsLawFailed) sym st
     elif parsedW > 0 && fnParamCnt > 0 then
-        if st.[(stSlotIdx StateSlot.FnCnt)] >= 4096 || (st.[(stSlotIdx StateSlot.AstCnt)] + lpCnt + 4) > ast.Kind.Length || st.[(stSlotIdx StateSlot.ExCnt)] + lpCnt + 1 > ex.Length then
+        if st.[(stSlotIdx StateSlot.FnCnt)] >= SYM_FN_CAP || (st.[(stSlotIdx StateSlot.AstCnt)] + lpCnt + 4) > ast.Kind.Length || st.[(stSlotIdx StateSlot.ExCnt)] + lpCnt + 1 > ex.Length then
             csRecordDiag lns lnl (int DiagKind.CsResourceBudget) sym st
         else
             // Verify EVERY named function witness (`wKinds = 2`) and binary-op witness (`wKinds = 1`) matches the instantiated law param signature!
@@ -1301,62 +1300,62 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
             if not witTypeOk then
                 csRecordDiag lns lnl (int DiagKind.CsLawFailed) sym st
             else
-            let rawRemCnt = lpCnt - parsedW
-            let remCnt = if rawRemCnt > 0 then rawRemCnt else 0
-            let newPStart = st.[(stSlotIdx StateSlot.ExCnt)]
-            if remCnt > 0 then st.[(stSlotIdx StateSlot.ExCnt)] <- newPStart + remCnt
-            let savedLocW = st.[(stSlotIdx StateSlot.LocCnt)]
-            let savedFloorW = st.[(stSlotIdx StateSlot.LocFloor)]
-            let savedInCW = st.[(stSlotIdx StateSlot.InContract)]
-            let savedModW = st.[(stSlotIdx StateSlot.CurMod)]
-            let savedFnW = st.[(stSlotIdx StateSlot.CurFn)]
-            let savedScW = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-            let lawFo = lawFi
-            let lawOwnerTag = (_sFn.Flags.[lawFo] >>> 16) &&& 4095
-            st.[(stSlotIdx StateSlot.CurMod)] <- if lawOwnerTag > 0 then lawOwnerTag - 1 else -1
-            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- lawOwnerTag
-            st.[(stSlotIdx StateSlot.LocFloor)] <- savedLocW
-            st.[(stSlotIdx StateSlot.InContract)] <- 1
-            let errBeforeW = st.[(stSlotIdx StateSlot.ErrCnt)]
-            let mutable ri = 0
-            while ri < remCnt do
-                invariant (0 <= ri && ri <= remCnt)
-                decreases (remCnt - ri)
-                let opN = ex.[lpStart + parsedW + ri]
-                let pnt = ast.F1.[opN].Idx
-                let pTyN = ast.F2.[opN].Idx
-                let pty = if pTyN = -2 then (int PrimType.Unit) elif pTyN >= 0 then resolveTypeNode pTyN src tok ast ex sym st else (int PrimType.Int)
-                let cpN = allocAst ast st (int NodeKind.Param) pnt pTyN (ast.F3.[opN].Idx ||| accessParamFlags pty) 0 0
-                ast.Ty.[cpN] <- nodeIndex (pty)
-                ex.[newPStart + ri] <- cpN
-                if pnt >= 0 then pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
-                ri <- ri + 1
-            let rawClonedBody = tcCloneAstSubtree ast.F5.[lawDn] ast ex st 0
-            let rewrittenBody = tcRewriteLawWitnessCalls rawClonedBody pOffs pLens wKinds wOps wFis parsedW src tok ast ex st 0
-            let cFlagsW = (_sFn.Flags.[lawFo] &&& (~~~((int FnFlag.GenericTmpl) ||| (int FnFlag.LawSchema)))) ||| 32 ||| (int FnFlag.CsLaw)
-            let cdnW = allocAst ast st (int NodeKind.DeclProve) ast.F1.[lawDn].Idx newPStart remCnt ast.F4.[lawDn].Idx rewrittenBody
-            ast.Aux.[cdnW] <- cFlagsW
-            let wLawFi = st.[(stSlotIdx StateSlot.FnCnt)]
-            st.[(stSlotIdx StateSlot.FnCnt)] <- wLawFi + 1
-            let wfo = wLawFi
-            _sFn.NameOff.[wfo] <- _sFn.NameOff.[lawFo]
-            _sFn.NameLen.[wfo] <- _sFn.NameLen.[lawFo]
-            _sFn.DeclNode.[wfo] <- cdnW
-            _sFn.ParamStart.[wfo] <- newPStart
-            _sFn.ParamCnt.[wfo] <- remCnt
-            _sFn.RetTy.[wfo] <- (int PrimType.Unit)
-            _sFn.Flags.[wfo] <- cFlagsW
-            _sFn.Aux.[wfo] <- -1
-            st.[(stSlotIdx StateSlot.CurFn)] <- wLawFi
-            let _ = checkExpr rewrittenBody (int PrimType.Unit) src tok ast ex sym strBuf st
-            st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocW
-            st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloorW
-            st.[(stSlotIdx StateSlot.InContract)] <- savedInCW
-            st.[(stSlotIdx StateSlot.CurMod)] <- savedModW
-            st.[(stSlotIdx StateSlot.CurFn)] <- savedFnW
-            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScW
-            if st.[(stSlotIdx StateSlot.ErrCnt)] > errBeforeW then
-                csRecordDiag lns lnl (int DiagKind.CsLawFailed) sym st
+                let rawRemCnt = lpCnt - parsedW
+                let remCnt = if rawRemCnt > 0 then rawRemCnt else 0
+                let newPStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                if remCnt > 0 then st.[(stSlotIdx StateSlot.ExCnt)] <- newPStart + remCnt
+                let savedLocW = st.[(stSlotIdx StateSlot.LocCnt)]
+                let savedFloorW = st.[(stSlotIdx StateSlot.LocFloor)]
+                let savedInCW = st.[(stSlotIdx StateSlot.InContract)]
+                let savedModW = st.[(stSlotIdx StateSlot.CurMod)]
+                let savedFnW = st.[(stSlotIdx StateSlot.CurFn)]
+                let savedScW = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                let lawFo = lawFi
+                let lawOwnerTag = (_sFn.Flags.[lawFo] >>> 16) &&& 4095
+                st.[(stSlotIdx StateSlot.CurMod)] <- if lawOwnerTag > 0 then lawOwnerTag - 1 else -1
+                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- lawOwnerTag
+                st.[(stSlotIdx StateSlot.LocFloor)] <- savedLocW
+                st.[(stSlotIdx StateSlot.InContract)] <- 1
+                let errBeforeW = st.[(stSlotIdx StateSlot.ErrCnt)]
+                let mutable ri = 0
+                while ri < remCnt do
+                    invariant (0 <= ri && ri <= remCnt)
+                    decreases (remCnt - ri)
+                    let opN = ex.[lpStart + parsedW + ri]
+                    let pnt = ast.F1.[opN].Idx
+                    let pTyN = ast.F2.[opN].Idx
+                    let pty = if pTyN = -2 then (int PrimType.Unit) elif pTyN >= 0 then resolveTypeNode pTyN src tok ast ex sym st else (int PrimType.Int)
+                    let cpN = allocAst ast st (int NodeKind.Param) pnt pTyN (ast.F3.[opN].Idx ||| accessParamFlags pty) 0 0
+                    ast.Ty.[cpN] <- nodeIndex (pty)
+                    ex.[newPStart + ri] <- cpN
+                    if pnt >= 0 then pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                    ri <- ri + 1
+                let rawClonedBody = tcCloneAstSubtree ast.F5.[lawDn] ast ex st 0
+                let rewrittenBody = tcRewriteLawWitnessCalls rawClonedBody pOffs pLens wKinds wOps wFis parsedW src tok ast ex st 0
+                let cFlagsW = (_sFn.Flags.[lawFo] &&& (~~~((int FnFlag.GenericTmpl) ||| (int FnFlag.LawSchema)))) ||| 32 ||| (int FnFlag.CsLaw)
+                let cdnW = allocAst ast st (int NodeKind.DeclProve) ast.F1.[lawDn].Idx newPStart remCnt ast.F4.[lawDn].Idx rewrittenBody
+                ast.Aux.[cdnW] <- cFlagsW
+                let wLawFi = reserveFnSlot lns lnl sym st
+                if wLawFi >= 0 then
+                    let wfo = wLawFi
+                    _sFn.NameOff.[wfo] <- _sFn.NameOff.[lawFo]
+                    _sFn.NameLen.[wfo] <- _sFn.NameLen.[lawFo]
+                    _sFn.DeclNode.[wfo] <- cdnW
+                    _sFn.ParamStart.[wfo] <- newPStart
+                    _sFn.ParamCnt.[wfo] <- remCnt
+                    _sFn.RetTy.[wfo] <- (int PrimType.Unit)
+                    _sFn.Flags.[wfo] <- cFlagsW
+                    _sFn.Aux.[wfo] <- -1
+                    st.[(stSlotIdx StateSlot.CurFn)] <- wLawFi
+                    let _ = checkExpr rewrittenBody (int PrimType.Unit) src tok ast ex sym strBuf st
+                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocW
+                st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloorW
+                st.[(stSlotIdx StateSlot.InContract)] <- savedInCW
+                st.[(stSlotIdx StateSlot.CurMod)] <- savedModW
+                st.[(stSlotIdx StateSlot.CurFn)] <- savedFnW
+                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScW
+                if st.[(stSlotIdx StateSlot.ErrCnt)] > errBeforeW then
+                    csRecordDiag lns lnl (int DiagKind.CsLawFailed) sym st
     elif (_sFn.Flags.[lawFi] &&& (int FnFlag.GenericTmpl)) <> 0 then
         let errBeforeLaw = st.[(stSlotIdx StateSlot.ErrCnt)]
         let lawSpecFi = checkExpr (-1000 - lawFi) lTpCnt src tok ast ex sym strBuf st
@@ -1578,7 +1577,7 @@ let tcCheckLawSchemaWitness (pfi: int) (pdn: int) (pflags: int) (src: int array)
     let pfo = pfi
     let tpStartP = _sFn.ParamStart.[pfo]
     let tpCntP = _sFn.ParamCnt.[pfo]
-    if st.[(stSlotIdx StateSlot.FnCnt)] >= 4096 || (st.[(stSlotIdx StateSlot.AstCnt)] + tpCntP + 4) > ast.Kind.Length || st.[(stSlotIdx StateSlot.ExCnt)] + tpCntP + 1 > ex.Length then
+    if st.[(stSlotIdx StateSlot.FnCnt)] >= SYM_FN_CAP || (st.[(stSlotIdx StateSlot.AstCnt)] + tpCntP + 4) > ast.Kind.Length || st.[(stSlotIdx StateSlot.ExCnt)] + tpCntP + 1 > ex.Length then
         csRecordDiag _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] (int DiagKind.CsResourceBudget) sym st
     else
         let savedLocS = st.[(stSlotIdx StateSlot.LocCnt)]
@@ -1609,19 +1608,19 @@ let tcCheckLawSchemaWitness (pfi: int) (pdn: int) (pflags: int) (src: int array)
         let cFlagsS = (pflags &&& (~~~(int FnFlag.GenericTmpl))) ||| 32 ||| (int FnFlag.LawSchema)
         let cdnS = allocAst ast st (int NodeKind.DeclProve) ast.F1.[pdn].Idx cPStartS tpCntP ast.F4.[pdn].Idx cBodyS
         ast.Aux.[cdnS] <- cFlagsS
-        let wCfiS = st.[(stSlotIdx StateSlot.FnCnt)]
-        st.[(stSlotIdx StateSlot.FnCnt)] <- wCfiS + 1
-        let wfoS = wCfiS
-        _sFn.NameOff.[wfoS] <- _sFn.NameOff.[pfo]
-        _sFn.NameLen.[wfoS] <- _sFn.NameLen.[pfo]
-        _sFn.DeclNode.[wfoS] <- cdnS
-        _sFn.ParamStart.[wfoS] <- cPStartS
-        _sFn.ParamCnt.[wfoS] <- tpCntP
-        _sFn.RetTy.[wfoS] <- (int PrimType.Unit)
-        _sFn.Flags.[wfoS] <- cFlagsS
-        _sFn.Aux.[wfoS] <- -1
-        st.[(stSlotIdx StateSlot.CurFn)] <- wCfiS
-        let _ = checkExpr cBodyS (int PrimType.Unit) src tok ast ex sym strBuf st
+        let wCfiS = reserveFnSlot _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] sym st
+        if wCfiS >= 0 then
+            let wfoS = wCfiS
+            _sFn.NameOff.[wfoS] <- _sFn.NameOff.[pfo]
+            _sFn.NameLen.[wfoS] <- _sFn.NameLen.[pfo]
+            _sFn.DeclNode.[wfoS] <- cdnS
+            _sFn.ParamStart.[wfoS] <- cPStartS
+            _sFn.ParamCnt.[wfoS] <- tpCntP
+            _sFn.RetTy.[wfoS] <- (int PrimType.Unit)
+            _sFn.Flags.[wfoS] <- cFlagsS
+            _sFn.Aux.[wfoS] <- -1
+            st.[(stSlotIdx StateSlot.CurFn)] <- wCfiS
+            let _ = checkExpr cBodyS (int PrimType.Unit) src tok ast ex sym strBuf st
         st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocS
         st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloorS
         st.[(stSlotIdx StateSlot.InContract)] <- savedInCS

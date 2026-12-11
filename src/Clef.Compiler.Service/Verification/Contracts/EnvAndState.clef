@@ -46,7 +46,7 @@ let literal COND_CACHE_STRIDE = 24
 let literal COND_EDGE_CACHE_CAP = 8192
 let literal COND_EDGE_CACHE_STRIDE = 3
 let literal CC_OWNER_STACK_CAP = 32
-let literal CC_POOL_LEN = 369212
+let literal CC_POOL_LEN = 664124
 // VM-backed (`VmSoaTable`) variable-size regions of `CcPoolStore`: frame-offset stack, If-join table, frame snapshot slab.
 let literal CC_FRAME_WARM = 512
 let literal CC_IF_WARM_FRAMES = 512
@@ -326,11 +326,11 @@ type CcPoolRegion =
     | CondObLink = 147988
     | CondEdges = 213524
     | CondCache = 246292
-    | CondEdgeCacheCnt = 344596
-    | CondEdgeCache = 344600
-    | OwnerStackCnt = 369176
-    | SuppressInvTy = 369177
-    | OwnerStackBase = 369180
+    | CondEdgeCacheCnt = 639508
+    | CondEdgeCache = 639512
+    | OwnerStackCnt = 664088
+    | SuppressInvTy = 664089
+    | OwnerStackBase = 664092
 
 let ccPoolSlot (r: CcPoolRegion) : int =
     require (int r >= 0 && int r < CC_POOL_LEN)
@@ -358,7 +358,7 @@ prove cc_pool_cond_layout_slots =
         && int CcPoolRegion.CondPrems + COND_FN_CAP * COND_PREM_PER_FN * COND_PREM_STRIDE = int CcPoolRegion.CondObLink
         && int CcPoolRegion.CondObLink + COND_OB_CAP = int CcPoolRegion.CondEdges
         && int CcPoolRegion.CondEdges + COND_EDGE_CAP * COND_EDGE_STRIDE = int CcPoolRegion.CondCache
-        && int CcPoolRegion.CondCache + 4096 * COND_CACHE_STRIDE = int CcPoolRegion.CondEdgeCacheCnt
+        && int CcPoolRegion.CondCache + CC_INC_FN_CAP * COND_CACHE_STRIDE = int CcPoolRegion.CondEdgeCacheCnt
         && int CcPoolRegion.CondEdgeCacheCnt + 4 = int CcPoolRegion.CondEdgeCache
         && int CcPoolRegion.CondEdgeCache + COND_EDGE_CACHE_CAP * COND_EDGE_CACHE_STRIDE = int CcPoolRegion.OwnerStackCnt
         && int CcPoolRegion.OwnerStackCnt + 4 = int CcPoolRegion.OwnerStackBase
@@ -838,17 +838,22 @@ type IncCacheMetaSoA : struct(alignment = CacheLine) = {
     View.disjoint CtsCnt T4Flags && View.disjoint CtsCnt ExpFlags && View.disjoint T4Flags ExpFlags
 )
 
-let incCacheMetaSoaCreate () : IncCacheMetaSoA =
-    let ar = Arena.create ((CC_INC_FN_CAP + 8) * 5 + 32)
-    let c0 : View<int> = Arena.alloc ar CC_INC_FN_CAP
-    let c1 : View<int> = Arena.alloc ar CC_INC_FN_CAP
-    let c2 : View<NodeIndex> = Arena.alloc ar CC_INC_FN_CAP
-    let c3 : View<NodeIndex> = Arena.alloc ar CC_INC_FN_CAP
-    let c4 : View<NodeIndex> = Arena.alloc ar CC_INC_FN_CAP
-    let c5 : View<NodeIndex> = Arena.alloc ar CC_INC_FN_CAP
-    let c6 : View<SmallCount> = Arena.alloc ar CC_INC_FN_CAP
-    let c7 : View<SmallCount> = Arena.alloc ar CC_INC_FN_CAP
+/// Per-function summary metadata SoA with `fnCap` rows per column (callers bound every slot by `FnKey.Length`).
+let incCacheMetaSoaCreateWithCap (fnCap: int) : IncCacheMetaSoA =
+    require (fnCap >= 1)
+    let ar = Arena.create ((fnCap + 8) * 5 + 32)
+    let c0 : View<int> = Arena.alloc ar fnCap
+    let c1 : View<int> = Arena.alloc ar fnCap
+    let c2 : View<NodeIndex> = Arena.alloc ar fnCap
+    let c3 : View<NodeIndex> = Arena.alloc ar fnCap
+    let c4 : View<NodeIndex> = Arena.alloc ar fnCap
+    let c5 : View<NodeIndex> = Arena.alloc ar fnCap
+    let c6 : View<SmallCount> = Arena.alloc ar fnCap
+    let c7 : View<SmallCount> = Arena.alloc ar fnCap
     { FnKey = c0; BodyDigest = c1; ObsStart = c2; ObCnt = c3; CtsStart = c4; CtsCnt = c5; T4Flags = c6; ExpFlags = c7 }
+
+let incCacheMetaSoaCreate () : IncCacheMetaSoA =
+    incCacheMetaSoaCreateWithCap CC_INC_FN_CAP
 
 type IncCacheCtsSoA : struct(alignment = CacheLine) = {
     Packed : View<PhgCtPacked>
@@ -859,12 +864,17 @@ type IncCacheCtsSoA : struct(alignment = CacheLine) = {
     View.disjoint Packed RelCl && View.disjoint Packed RelPr && View.disjoint RelCl RelPr
 )
 
-let incCacheCtsSoaCreate () : IncCacheCtsSoA =
-    let ar = Arena.create ((CC_INC_CTS_CAP + 8) * 2 + 32)
-    let c0 : View<PhgCtPacked> = Arena.alloc ar CC_INC_CTS_CAP
-    let c1 : View<NodeIndex> = Arena.alloc ar CC_INC_CTS_CAP
-    let c2 : View<NodeIndex> = Arena.alloc ar CC_INC_CTS_CAP
+/// Cached-constraint SoA with `ctsCap` rows per column (callers bound every slot by `Packed.Length`).
+let incCacheCtsSoaCreateWithCap (ctsCap: int) : IncCacheCtsSoA =
+    require (ctsCap >= 1)
+    let ar = Arena.create ((ctsCap + 8) * 2 + 32)
+    let c0 : View<PhgCtPacked> = Arena.alloc ar ctsCap
+    let c1 : View<NodeIndex> = Arena.alloc ar ctsCap
+    let c2 : View<NodeIndex> = Arena.alloc ar ctsCap
     { Packed = c0; RelCl = c1; RelPr = c2 }
+
+let incCacheCtsSoaCreate () : IncCacheCtsSoA =
+    incCacheCtsSoaCreateWithCap CC_INC_CTS_CAP
 
 /// Bounds-checked 4-wide SIMD copy `src.[srcOff ..] -> dst.[dstOff ..]`; out-of-range is a no-op.
 let ccBlitArrToView (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (cnt: int) : unit =
@@ -2707,7 +2717,7 @@ let ccFnBodyNode (fi: int) (ast: AstSoA) (sym: SymStore) : int =
     let fo = fi
     let dn = _sFn.DeclNode.[fo]
     if (_sFn.Flags.[fo] &&& 1) <> 0 then
-        if fi >= 0 && fi < 4096 then
+        if fi >= 0 && fi < SYM_FN_CAP then
             let ec = sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi]
             if ec > 0 then ec - 1 else -1
         else -1

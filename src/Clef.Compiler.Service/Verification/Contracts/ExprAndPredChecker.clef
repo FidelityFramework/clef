@@ -2462,7 +2462,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                 ccReportDiag "CCS8012 [RangeOverflow]: extern ABI argument provably outside carrier bounds" st
                         pi <- pi + 1
                     // Verify declared `require` preconditions & inline `ensure` bounds on `[<FidelityExtern>] val` (`erasable-contracts.md` §2.2, §5.4)!
-                    let extBlk = if fi >= 0 && fi < 4096 then sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] - 1 else -1
+                    let extBlk = if fi >= 0 && fi < SYM_FN_CAP then sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] - 1 else -1
                     if extBlk >= 0 && pCnt >= 0 && pCnt = aCnt && pCnt <= 16 then
                         let eReqs : int array = Array.zeroCreate 16
                         let eEnss : int array = Array.zeroCreate 16

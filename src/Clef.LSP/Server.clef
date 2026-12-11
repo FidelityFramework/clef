@@ -999,6 +999,33 @@ let lspApplyContentChanges (reqBuf: int array) (clen: int) (docBuf: int array) (
             applied <- true
     if applied then outLen else -1
 
+/// Per-cycle spike reclamation for the session-lifetime proof stores. Every live row count (`ccPool` frame stack and
+/// slab top, `fMeta`/`modFMeta` Var/Def/Mut counts, the `FEnvStore.Raw` header counts) is zeroed FIRST, so the
+/// `vmTableTrimToWarm` decommit never unmaps a live row; `relEnvStoreTrim` clears its own header. Each cycle rebuilds
+/// these facts from scratch, so nothing observable is lost.
+let lspTrimAnalysisStores (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (modFEnv: FEnvStore) (modRelEnv: RelEnvStore) (modFMeta: int array) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN && fMeta.Length >= FMETA_LEN && modFMeta.Length >= FMETA_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && modFEnv.Raw.Length >= CC_POOL_FENV_LEN)
+    ccPoolResetStack ccPool
+    let mutable i = 0
+    while i < FMETA_LEN do
+        invariant (0 <= i && i <= FMETA_LEN)
+        decreases (FMETA_LEN - i)
+        fMeta.[i] <- 0
+        modFMeta.[i] <- 0
+        i <- i + 1
+    let mutable j = 0
+    while j < CC_POOL_FENV_LEN do
+        invariant (0 <= j && j <= CC_POOL_FENV_LEN)
+        decreases (CC_POOL_FENV_LEN - j)
+        fEnv.Raw.[j] <- 0
+        modFEnv.Raw.[j] <- 0
+        j <- j + 1
+    ccPoolStoreTrim ccPool
+    fEnvStoreTrim fEnv
+    relEnvStoreTrim relEnv
+    fEnvStoreTrim modFEnv
+    relEnvStoreTrim modRelEnv
+
 let cmdLsp () : int =
     let one : int array = Array.zeroCreate 1
     let reqBuf : int array = Array.zeroCreate 4194304
@@ -1145,6 +1172,7 @@ let cmdLsp () : int =
         let isCoreDoc = hostIsClefCorePath (lspUriToPath targetUri)
         lspAnalyzeWorkBuf isCoreDoc workBuf activeMeta.[0] fileSpans tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr tokCache tokCacheMeta prefixSnap
         lspUpdateProjectStatsFromAnalysis targetUri wsProjs wsFilePaths wsCounters st phgHdr
+        lspTrimAnalysisStores ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta
     while running && openTbl.Off.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openTbl.Cap.Length >= LSP_OPEN_CAP do
         let clen = lspReadHeaderLen one
         if clen <= 0 || clen > 4194304 then

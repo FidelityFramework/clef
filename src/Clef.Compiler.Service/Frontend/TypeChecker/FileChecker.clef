@@ -1283,7 +1283,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 st.[(stSlotIdx StateSlot.CurMod)] <- -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
                 openModReset sym
-            elif p2Sweep = 1 && hasFnFlag flags FnFlag.Extern && fi < 4096 && sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] > 0 then
+            elif p2Sweep = 1 && hasFnFlag flags FnFlag.Extern && fi < SYM_FN_CAP && sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] > 0 then
                 // Type-check declared `require`/`ensure` boundary contracts on `[<FidelityExtern>] val` (`erasable-contracts.md` §2.2)
                 openModLoadFn fi sym
                 let pStart = _sFn.ParamStart.[fo]
@@ -1682,56 +1682,56 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                 else (int ContractTier.Runtime)
                             let tpStartP = _sFn.ParamStart.[pfo]
                             let tpCntP = _sFn.ParamCnt.[pfo]
-                            if st.[(stSlotIdx StateSlot.FnCnt)] >= 4096 || (st.[(stSlotIdx StateSlot.AstCnt)] + tpCntP + 4) > ast.Kind.Length || st.[(stSlotIdx StateSlot.ExCnt)] + tpCntP + 1 > ex.Length then
+                            if (st.[(stSlotIdx StateSlot.AstCnt)] + tpCntP + 4) > ast.Kind.Length || st.[(stSlotIdx StateSlot.ExCnt)] + tpCntP + 1 > ex.Length then
                                 csRecordDiag _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] (int DiagKind.CsResourceBudget) sym st
                             else
-                                let cPStartAlt = st.[(stSlotIdx StateSlot.ExCnt)]
-                                if tpCntP > 0 then st.[(stSlotIdx StateSlot.ExCnt)] <- cPStartAlt + tpCntP
-                                let mutable piAlt = 0
-                                while piAlt < tpCntP do
-                                    let pnAlt = ex.[tpStartP + piAlt]
-                                    let pntAlt = ast.F1.[pnAlt].Idx
-                                    let pTyNodeAlt = ast.F2.[pnAlt].Idx
-                                    let ptyAlt = if pTyNodeAlt = -2 then (int PrimType.Unit) elif pTyNodeAlt >= 0 then resolveTypeNode pTyNodeAlt src tok ast ex sym st else (int PrimType.Int)
-                                    let cpAlt = allocAst ast st (int NodeKind.Param) pntAlt pTyNodeAlt 0 0 0
-                                    ast.Ty.[cpAlt] <- nodeIndex (ptyAlt)
-                                    ex.[cPStartAlt + piAlt] <- cpAlt
-                                    if pntAlt >= 0 then pushLocal sym st (tokStart tok pntAlt) (tokLen tok pntAlt) ptyAlt 0
-                                    piAlt <- piAlt + 1
-                                let initRetAlt =
-                                    let rNAlt = ast.F4.[pdn].Idx
-                                    if rNAlt >= 0 then resolveTypeNode rNAlt src tok ast ex sym st
-                                    elif (int ast.Kind.[pdn]) = (int NodeKind.DeclProve) then (int PrimType.Unit)
-                                    elif (int ast.Kind.[pdn]) = (int NodeKind.DeclRequire) then (int PrimType.Bool)
-                                    else (int PrimType.Unknown)
-                                let cBodyAlt = tcCloneAstSubtree pBodyN ast ex st 0
-                                let cFlagsAlt = (pflags &&& (~~~(int FnFlag.GenericTmpl))) ||| (if (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) then (int FnFlag.Unreachable) else 0) ||| (if isLawSchema then (int FnFlag.LawSchema) else 0)
-                                let cdnAlt = allocAst ast st (int ast.Kind.[pdn]) ast.F1.[pdn].Idx cPStartAlt tpCntP ast.F4.[pdn].Idx cBodyAlt
-                                ast.Aux.[cdnAlt] <- cFlagsAlt
-                                let altCfi = st.[(stSlotIdx StateSlot.FnCnt)]
-                                st.[(stSlotIdx StateSlot.FnCnt)] <- altCfi + 1
-                                let altFo = altCfi
-                                _sFn.NameOff.[altFo] <- _sFn.NameOff.[pfo]
-                                _sFn.NameLen.[altFo] <- _sFn.NameLen.[pfo]
-                                _sFn.DeclNode.[altFo] <- cdnAlt
-                                _sFn.ParamStart.[altFo] <- cPStartAlt
-                                _sFn.ParamCnt.[altFo] <- tpCntP
-                                _sFn.RetTy.[altFo] <- initRetAlt
-                                _sFn.Flags.[altFo] <- cFlagsAlt
-                                _sFn.Aux.[altFo] <- -1
-                                st.[(stSlotIdx StateSlot.CurFn)] <- altCfi
-                                let altBodyTy = checkExpr cBodyAlt initRetAlt src tok ast ex sym strBuf st
-                                if initRetAlt = (int PrimType.Unknown) then
-                                    _sFn.RetTy.[altFo] <- if altBodyTy <> (int PrimType.Unknown) then altBodyTy else (int PrimType.Int)
-                                if initRetAlt <> (int PrimType.Unknown) then
-                                    checkForeignCompat initRetAlt altBodyTy _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] sym st
-                                elif not hasRetAnnot && firstRowRet <> (int PrimType.Unknown) && altBodyTy <> (int PrimType.Unknown) && altBodyTy <> firstRowRet then
-                                    depRetMismatch <- true
-                                let mutable kAlt = prevFnAlt
-                                while kAlt < st.[(stSlotIdx StateSlot.FnCnt)] do
-                                    if (_sFn.Flags.[kAlt] &&& 32) = 0 then
-                                        _sFn.Flags.[kAlt] <- _sFn.Flags.[kAlt] ||| (int FnFlag.Unreachable)
-                                    kAlt <- kAlt + 1
+                                let altCfi = reserveFnSlot _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] sym st
+                                if altCfi >= 0 then
+                                    let cPStartAlt = st.[(stSlotIdx StateSlot.ExCnt)]
+                                    if tpCntP > 0 then st.[(stSlotIdx StateSlot.ExCnt)] <- cPStartAlt + tpCntP
+                                    let mutable piAlt = 0
+                                    while piAlt < tpCntP do
+                                        let pnAlt = ex.[tpStartP + piAlt]
+                                        let pntAlt = ast.F1.[pnAlt].Idx
+                                        let pTyNodeAlt = ast.F2.[pnAlt].Idx
+                                        let ptyAlt = if pTyNodeAlt = -2 then (int PrimType.Unit) elif pTyNodeAlt >= 0 then resolveTypeNode pTyNodeAlt src tok ast ex sym st else (int PrimType.Int)
+                                        let cpAlt = allocAst ast st (int NodeKind.Param) pntAlt pTyNodeAlt 0 0 0
+                                        ast.Ty.[cpAlt] <- nodeIndex (ptyAlt)
+                                        ex.[cPStartAlt + piAlt] <- cpAlt
+                                        if pntAlt >= 0 then pushLocal sym st (tokStart tok pntAlt) (tokLen tok pntAlt) ptyAlt 0
+                                        piAlt <- piAlt + 1
+                                    let initRetAlt =
+                                        let rNAlt = ast.F4.[pdn].Idx
+                                        if rNAlt >= 0 then resolveTypeNode rNAlt src tok ast ex sym st
+                                        elif (int ast.Kind.[pdn]) = (int NodeKind.DeclProve) then (int PrimType.Unit)
+                                        elif (int ast.Kind.[pdn]) = (int NodeKind.DeclRequire) then (int PrimType.Bool)
+                                        else (int PrimType.Unknown)
+                                    let cBodyAlt = tcCloneAstSubtree pBodyN ast ex st 0
+                                    let cFlagsAlt = (pflags &&& (~~~(int FnFlag.GenericTmpl))) ||| (if (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) then (int FnFlag.Unreachable) else 0) ||| (if isLawSchema then (int FnFlag.LawSchema) else 0)
+                                    let cdnAlt = allocAst ast st (int ast.Kind.[pdn]) ast.F1.[pdn].Idx cPStartAlt tpCntP ast.F4.[pdn].Idx cBodyAlt
+                                    ast.Aux.[cdnAlt] <- cFlagsAlt
+                                    let altFo = altCfi
+                                    _sFn.NameOff.[altFo] <- _sFn.NameOff.[pfo]
+                                    _sFn.NameLen.[altFo] <- _sFn.NameLen.[pfo]
+                                    _sFn.DeclNode.[altFo] <- cdnAlt
+                                    _sFn.ParamStart.[altFo] <- cPStartAlt
+                                    _sFn.ParamCnt.[altFo] <- tpCntP
+                                    _sFn.RetTy.[altFo] <- initRetAlt
+                                    _sFn.Flags.[altFo] <- cFlagsAlt
+                                    _sFn.Aux.[altFo] <- -1
+                                    st.[(stSlotIdx StateSlot.CurFn)] <- altCfi
+                                    let altBodyTy = checkExpr cBodyAlt initRetAlt src tok ast ex sym strBuf st
+                                    if initRetAlt = (int PrimType.Unknown) then
+                                        _sFn.RetTy.[altFo] <- if altBodyTy <> (int PrimType.Unknown) then altBodyTy else (int PrimType.Int)
+                                    if initRetAlt <> (int PrimType.Unknown) then
+                                        checkForeignCompat initRetAlt altBodyTy _sFn.NameOff.[pfo] _sFn.NameLen.[pfo] sym st
+                                    elif not hasRetAnnot && firstRowRet <> (int PrimType.Unknown) && altBodyTy <> (int PrimType.Unknown) && altBodyTy <> firstRowRet then
+                                        depRetMismatch <- true
+                                    let mutable kAlt = prevFnAlt
+                                    while kAlt < st.[(stSlotIdx StateSlot.FnCnt)] do
+                                        if (_sFn.Flags.[kAlt] &&& 32) = 0 then
+                                            _sFn.Flags.[kAlt] <- _sFn.Flags.[kAlt] ||| (int FnFlag.Unreachable)
+                                        kAlt <- kAlt + 1
                             sym.Raw.[(symSlot SymRegion.MonoFnCnt)] <- prevMonoAlt
                             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocAlt
                             st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloorAlt

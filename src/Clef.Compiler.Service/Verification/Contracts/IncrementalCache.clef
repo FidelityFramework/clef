@@ -45,11 +45,11 @@ open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
 //   - Zero stale replay: erroring functions are never cached; capacity overflow fails closed by resetting cache
 // =========================================================================
 
-let literal CC_INC_FN_CAP = 4096
-let literal CC_INC_HASH_CAP = 8192
+let literal CC_INC_FN_CAP = 16384
+let literal CC_INC_HASH_CAP = 32768
 let literal CC_INC_META_STRIDE = 8
-let literal CC_INC_OBS_CAP = 131072
-let literal CC_INC_CTS_CAP = 65536
+let literal CC_INC_OBS_CAP = 262144
+let literal CC_INC_CTS_CAP = 131072
 
 let literal CC_INC_TYDIG_REC = 0
 let literal CC_INC_TYDIG_DU = 1000
