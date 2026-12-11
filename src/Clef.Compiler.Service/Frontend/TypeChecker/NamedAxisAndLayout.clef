@@ -1,0 +1,425 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.NamedAxisAndLayout
+
+// =========================================================================
+// RFC 0014: Named logical axes, single-tail axis polymorphism, linear extent
+// and reshape guards, zero-copy stride views, hardware-axis pinning, and
+// BAREWire physical-layout reconciliation.
+//
+// An axis slot is a pair `(role, axis)`:
+//   * `role > 0`  — a role-tagged slot (`Batch`, `Channel`, ...); at most one
+//                   slot per role in a shape, axis id optional (`<= 0` = any).
+//   * `role = 0`  — a bare named axis; at most one slot per axis id.
+//   * `role < 0`  — never well-formed; fail-closed (never matches).
+//
+// Solver separation (grade discipline):
+//   * Axis / role identity is nominal tag equality (`QF_UF`): `naSlotMatches`,
+//     `naCheckNoDupSlots`, `naFindSlot`, `naCheckElemwiseEqual`,
+//     `naCheckSingleTailMatch`. Extents never enter these functions.
+//   * Extents are linear integer facts (`QF_LIA`): `naCheckSharedExtent`,
+//     `naCheckLinearFlatten`. A flatten of two symbolic extents would need the
+//     product `a * b` of two unknowns (`QF_NIA`) and is rejected (`CCS8564`).
+//   * Hardware pins and BAREWire stride order are closed-tag checks on the
+//     target pathway: `naCheckHardwarePin`, `naCheckContiguous`,
+//     `naCheckBareWireLayout`.
+//
+// Logical axes are order-agnostic (`naCheckElemwiseEqual` is set equality);
+// physical BAREWire layouts are order-sensitive (`naCheckBareWireLayout`).
+//
+// Fail-closed: every unknown tag, out-of-range rank, or short array yields an
+// error code, never `NA_OK`.
+// =========================================================================
+
+// ---- Normative rank ceiling ---------------------------------------------
+let literal NA_MAX_RANK = 8
+
+// ---- Hardware execution / memory axis targets ---------------------------
+let literal NA_HW_NONE = 0
+let literal NA_HW_SIMD_LANE = 1     // SimdLane
+let literal NA_HW_WARP_LANE = 2     // WarpLane
+let literal NA_HW_NPU_TILE = 3      // NpuTile
+let literal NA_HW_FPGA_STAGE = 4    // FpgaPipelineStage
+
+// ---- Target pathway kinds -----------------------------------------------
+let literal NA_PLAT_LLVM = 0
+let literal NA_PLAT_GPU = 1
+let literal NA_PLAT_AIE = 2
+let literal NA_PLAT_CIRCT = 3
+
+// ---- Result codes (diagnostic mapping in comments) ----------------------
+let literal NA_OK = 0
+let literal NA_ERR_AXIS_MISMATCH = 1        // CCS8560 NamedAxisMismatch
+let literal NA_ERR_DUP_BARE = 2             // CCS8561 DuplicateAxisSlot
+let literal NA_ERR_IMPLICIT_BCAST = 3       // CCS8562 ImplicitBroadcastDisallowed
+let literal NA_ERR_EXTENT_PROOF = 4         // CCS8563 SharedExtentNotProved
+let literal NA_ERR_NONLINEAR_RESHAPE = 5    // CCS8564 NonlinearReshapeExtent
+let literal NA_ERR_INVALID_PIN = 6          // CCS8565 InvalidHardwareAxisPin
+let literal NA_ERR_IMPLICIT_COPY = 7        // CCS8566 ImplicitLayoutCopyDisallowed
+let literal NA_ERR_BAREWIRE_MISMATCH = 8    // CCS8567 BareWireLayoutMismatch
+
+// ---- Extent sentinel -----------------------------------------------------
+let literal NA_EXT_SYMBOLIC = -1
+
+// ---- Exact-flatten constant ceiling (keeps `eA * eB` inside 32-bit range) --
+let literal NA_FLAT_CONST_MAX = 10000
+
+// Live Clef proof guards (zero runtime MLIR ops).
+
+prove na_codes_distinct =
+    ensure (NA_OK < NA_ERR_AXIS_MISMATCH && NA_ERR_AXIS_MISMATCH < NA_ERR_DUP_BARE && NA_ERR_DUP_BARE < NA_ERR_IMPLICIT_BCAST && NA_ERR_IMPLICIT_BCAST < NA_ERR_EXTENT_PROOF && NA_ERR_EXTENT_PROOF < NA_ERR_NONLINEAR_RESHAPE && NA_ERR_NONLINEAR_RESHAPE < NA_ERR_INVALID_PIN && NA_ERR_INVALID_PIN < NA_ERR_IMPLICIT_COPY && NA_ERR_IMPLICIT_COPY < NA_ERR_BAREWIRE_MISMATCH)
+
+prove na_hw_tags_ordered =
+    ensure (NA_HW_NONE < NA_HW_SIMD_LANE && NA_HW_SIMD_LANE < NA_HW_WARP_LANE && NA_HW_WARP_LANE < NA_HW_NPU_TILE && NA_HW_NPU_TILE < NA_HW_FPGA_STAGE)
+
+prove na_plat_tags_ordered =
+    ensure (NA_PLAT_LLVM < NA_PLAT_GPU && NA_PLAT_GPU < NA_PLAT_AIE && NA_PLAT_AIE < NA_PLAT_CIRCT)
+
+prove na_sentinel_not_extent =
+    ensure (NA_EXT_SYMBOLIC < 0 && NA_FLAT_CONST_MAX * NA_FLAT_CONST_MAX <= 100000000)
+
+// =========================================================================
+// Erased specifications (contract-only, RFC erasable-contracts §8)
+// =========================================================================
+
+/// True iff `hw` is one of the five `NA_HW_*` tags.
+require let naIsHwSpec (hw: int) : bool = NA_HW_NONE <= hw && hw <= NA_HW_FPGA_STAGE
+
+/// True iff `plat` is one of the four `NA_PLAT_*` pathway tags.
+require let naIsPlatSpec (plat: int) : bool = NA_PLAT_LLVM <= plat && plat <= NA_PLAT_CIRCT
+
+/// Native hardware axis of each pathway; `NA_HW_NONE` (unpinned) is supported everywhere.
+require let naPlatformSupportsHwSpec (plat: int) (hw: int) : bool =
+    if hw = NA_HW_NONE then true
+    elif plat = NA_PLAT_LLVM then hw = NA_HW_SIMD_LANE
+    elif plat = NA_PLAT_GPU then hw = NA_HW_WARP_LANE
+    elif plat = NA_PLAT_AIE then hw = NA_HW_NPU_TILE
+    elif plat = NA_PLAT_CIRCT then hw = NA_HW_FPGA_STAGE
+    else false
+
+/// Hardware pin settlement (`conflict <> 0` = already pinned): conflicts, unpinned requests, and
+/// unsupported pathway axes are `CCS8565`.
+require let naHardwarePinSpec (plat: int) (hw: int) (conflict: int) : int =
+    if conflict <> 0 then NA_ERR_INVALID_PIN
+    elif hw = NA_HW_NONE then NA_ERR_INVALID_PIN
+    elif naPlatformSupportsHwSpec plat hw then NA_OK
+    else NA_ERR_INVALID_PIN
+
+/// Shared-extent settlement: symbolic discharges at runtime entry, positive constants must agree.
+require let naSharedExtentSpec (e1: int) (e2: int) : int =
+    if e1 = NA_EXT_SYMBOLIC || e2 = NA_EXT_SYMBOLIC then NA_OK
+    elif e1 > 0 && e2 > 0 then (if e1 = e2 then NA_OK else NA_ERR_EXTENT_PROOF)
+    else NA_ERR_EXTENT_PROOF
+
+/// Linear flatten guard: two symbolic factors leave `QF_LIA` (`CCS8564`); a zero factor is `CCS8563`.
+require let naLinearFlattenSpec (eA: int) (eB: int) : int =
+    if eA < 0 && eB < 0 then NA_ERR_NONLINEAR_RESHAPE
+    elif eA = 0 || eB = 0 then NA_ERR_EXTENT_PROOF
+    else NA_OK
+
+/// Zero-copy stride view: the innermost physical axis must be exactly the required one.
+require let naContiguousSpec (innermostIdx: int) (requiredIdx: int) : int =
+    if innermostIdx >= 0 && innermostIdx = requiredIdx then NA_OK else NA_ERR_IMPLICIT_COPY
+
+/// Nominal slot match against a lookup key (`keyRole > 0` role key, `keyRole = 0` bare key).
+require let naSlotMatchesSpec (slotRole: int) (slotAxis: int) (keyRole: int) (keyAxis: int) : bool =
+    if keyRole > 0 then slotRole = keyRole && (keyAxis <= 0 || slotAxis = keyAxis)
+    elif keyRole = 0 then slotRole = 0 && slotAxis = keyAxis
+    else false
+
+// =========================================================================
+// QF_UF: tag classification and nominal axis identity
+// =========================================================================
+
+/// True iff `hw` is one of the five `NA_HW_*` hardware axis tags.
+let naIsHwAxis (hw: int) : bool =
+    ensure (fun r -> r = (NA_HW_NONE <= hw && hw <= NA_HW_FPGA_STAGE))
+    NA_HW_NONE <= hw && hw <= NA_HW_FPGA_STAGE
+
+/// True iff `plat` is one of the four `NA_PLAT_*` target pathway tags.
+let naIsPlat (plat: int) : bool =
+    ensure (fun r -> r = (NA_PLAT_LLVM <= plat && plat <= NA_PLAT_CIRCT))
+    NA_PLAT_LLVM <= plat && plat <= NA_PLAT_CIRCT
+
+/// True iff slot `(slotRole, slotAxis)` answers lookup key `(keyRole, keyAxis)`.
+/// A role key (`keyRole > 0`) matches the slot carrying that role, optionally pinned to `keyAxis > 0`;
+/// a bare key (`keyRole = 0`) matches only the bare slot of the same axis id; negative roles never match.
+let naSlotMatches (slotRole: int) (slotAxis: int) (keyRole: int) (keyAxis: int) : bool =
+    ensure (fun r -> r = ((keyRole > 0 && slotRole = keyRole && (keyAxis <= 0 || slotAxis = keyAxis)) || (keyRole = 0 && slotRole = 0 && slotAxis = keyAxis)))
+    (keyRole > 0 && slotRole = keyRole && (keyAxis <= 0 || slotAxis = keyAxis)) || (keyRole = 0 && slotRole = 0 && slotAxis = keyAxis)
+
+/// True iff slots `(ri, ai)` and `(rj, aj)` collide: two bare slots on one axis id, or two slots sharing a role.
+let naSlotsCollide (ri: int) (ai: int) (rj: int) (aj: int) : bool =
+    ensure (fun r -> r = ((ri = 0 && rj = 0 && ai = aj) || (ri > 0 && ri = rj)))
+    (ri = 0 && rj = 0 && ai = aj) || (ri > 0 && ri = rj)
+
+/// True iff `rank` is within `[0, NA_MAX_RANK]` and both parallel arrays cover it.
+let naShapeOk (rank: int) (roles: int array) (axes: int array) : bool =
+    ensure (fun r -> r = (0 <= rank && rank <= NA_MAX_RANK && rank <= roles.Length && rank <= axes.Length))
+    0 <= rank && rank <= NA_MAX_RANK && rank <= roles.Length && rank <= axes.Length
+
+/// `NA_OK` iff the shape is well-formed and no two slots `i < j` collide (`naSlotsCollide`);
+/// `NA_ERR_DUP_BARE` (CCS8561) on a collision or a malformed shape (fail-closed).
+let naCheckNoDupSlots (rank: int) (roles: int array) (axes: int array) : int =
+    ensure (fun r -> r = NA_OK || r = NA_ERR_DUP_BARE)
+    if rank < 0 then NA_ERR_DUP_BARE
+    elif rank > NA_MAX_RANK then NA_ERR_DUP_BARE
+    elif not (naShapeOk rank roles axes) then NA_ERR_DUP_BARE
+    else
+        let mutable dup = false
+        let mutable i = 0
+        while not dup && i < rank do
+            invariant (0 <= i && i <= rank && rank <= NA_MAX_RANK)
+            decreases (rank - i)
+            let mutable j = i + 1
+            while not dup && j < rank do
+                invariant (i < j && j <= rank)
+                decreases (rank - j)
+                if naSlotsCollide roles.[i] axes.[i] roles.[j] axes.[j] then dup <- true
+                j <- j + 1
+            i <- i + 1
+        if dup then NA_ERR_DUP_BARE else NA_OK
+
+/// Index in `[0, rank)` of the first slot answering key `(keyRole, keyAxis)` (`naSlotMatches`),
+/// or `-1` when absent or the shape is malformed.
+let naFindSlot (rank: int) (roles: int array) (axes: int array) (keyRole: int) (keyAxis: int) : int =
+    ensure (fun r -> -1 <= r && r < NA_MAX_RANK && (r < 0 || r < rank))
+    if rank < 0 then -1
+    elif rank > NA_MAX_RANK then -1
+    elif not (naShapeOk rank roles axes) then -1
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < rank do
+            invariant (0 <= i && i <= rank && rank <= NA_MAX_RANK && -1 <= found && found < rank)
+            decreases (rank - i)
+            if naSlotMatches roles.[i] axes.[i] keyRole keyAxis then found <- i
+            i <- i + 1
+        found
+
+/// Elementwise operand agreement (no implicit broadcasting): `NA_OK` iff `r1 = r2`, both shapes are
+/// well-formed, and every slot of operand 1 is present in operand 2 (order-independent: logical axes
+/// carry no order); otherwise `NA_ERR_IMPLICIT_BCAST` (CCS8562). Callers settle `naCheckNoDupSlots` first.
+let naCheckElemwiseEqual (r1: int) (roles1: int array) (axes1: int array) (r2: int) (roles2: int array) (axes2: int array) : int =
+    ensure (fun r -> r = NA_OK || r = NA_ERR_IMPLICIT_BCAST)
+    if r1 <> r2 then NA_ERR_IMPLICIT_BCAST
+    elif r1 < 0 then NA_ERR_IMPLICIT_BCAST
+    elif r1 > NA_MAX_RANK then NA_ERR_IMPLICIT_BCAST
+    elif not (naShapeOk r1 roles1 axes1 && naShapeOk r2 roles2 axes2) then NA_ERR_IMPLICIT_BCAST
+    else
+        let mutable missing = false
+        let mutable i = 0
+        while not missing && i < r1 do
+            invariant (0 <= i && i <= r1 && r1 <= NA_MAX_RANK && r1 = r2)
+            decreases (r1 - i)
+            let ri = roles1.[i]
+            // Exact (role, axis) membership in operand 2; position is irrelevant.
+            let mutable hit = false
+            let mutable j = 0
+            while not hit && j < r2 do
+                invariant (0 <= j && j <= r2 && r1 = r2)
+                decreases (r2 - j)
+                if roles2.[j] = ri && axes2.[j] = axes1.[i] then hit <- true
+                j <- j + 1
+            if not hit then missing <- true
+            i <- i + 1
+        if missing then NA_ERR_IMPLICIT_BCAST else NA_OK
+
+/// Single-tail polymorphism `[P0; ..; Pn-1; ..'Rest]`: `NA_OK` iff both shapes are well-formed,
+/// `concreteRank >= prefLen`, and prefix slot `k` equals concrete slot `k` for every `k < prefLen`
+/// (the tail `'Rest` binds the remaining `concreteRank - prefLen` slots); else `NA_ERR_AXIS_MISMATCH` (CCS8560).
+let naCheckSingleTailMatch (prefLen: int) (prefRoles: int array) (prefAxes: int array) (concreteRank: int) (cRoles: int array) (cAxes: int array) : int =
+    ensure (fun r -> r = NA_OK || r = NA_ERR_AXIS_MISMATCH)
+    if prefLen < 0 then NA_ERR_AXIS_MISMATCH
+    elif concreteRank < prefLen then NA_ERR_AXIS_MISMATCH
+    elif concreteRank > NA_MAX_RANK then NA_ERR_AXIS_MISMATCH
+    elif not (naShapeOk prefLen prefRoles prefAxes && naShapeOk concreteRank cRoles cAxes) then NA_ERR_AXIS_MISMATCH
+    else
+        let mutable ok = true
+        let mutable k = 0
+        while ok && k < prefLen do
+            invariant (0 <= k && k <= prefLen && prefLen <= concreteRank)
+            decreases (prefLen - k)
+            if prefRoles.[k] <> cRoles.[k] || prefAxes.[k] <> cAxes.[k] then ok <- false
+            k <- k + 1
+        if ok then NA_OK else NA_ERR_AXIS_MISMATCH
+
+// =========================================================================
+// QF_LIA: linear extent and reshape guards
+// =========================================================================
+
+/// Shared-extent settlement for two occurrences of one named axis:
+/// `NA_OK` if either extent is `NA_EXT_SYMBOLIC` (discharged by the runtime entry check) or both are
+/// equal positive constants; `NA_ERR_EXTENT_PROOF` (CCS8563) for unequal or non-positive constants.
+let naCheckSharedExtent (e1: int) (e2: int) : int =
+    ensure (fun r -> (r = NA_OK || r = NA_ERR_EXTENT_PROOF) && (r = NA_OK) = (e1 = NA_EXT_SYMBOLIC || e2 = NA_EXT_SYMBOLIC || (e1 > 0 && e1 = e2)))
+    if e1 = NA_EXT_SYMBOLIC then NA_OK
+    elif e2 = NA_EXT_SYMBOLIC then NA_OK
+    elif e1 <= 0 then NA_ERR_EXTENT_PROOF
+    elif e1 = e2 then NA_OK
+    else NA_ERR_EXTENT_PROOF
+
+/// Flatten `A * B -> AB` stays in `QF_LIA` only while at least one factor is a compile-time constant:
+/// both symbolic is `NA_ERR_NONLINEAR_RESHAPE` (CCS8564, the product would need `QF_NIA`),
+/// a zero factor is `NA_ERR_EXTENT_PROOF` (CCS8563), otherwise `NA_OK`.
+let naCheckLinearFlatten (eA: int) (eB: int) : int =
+    ensure (fun r -> (r = NA_ERR_NONLINEAR_RESHAPE) = (eA < 0 && eB < 0) && (r = NA_OK || r = NA_ERR_EXTENT_PROOF || r = NA_ERR_NONLINEAR_RESHAPE))
+    if eA < 0 then
+        if eB < 0 then NA_ERR_NONLINEAR_RESHAPE
+        elif eB = 0 then NA_ERR_EXTENT_PROOF
+        else NA_OK
+    elif eA = 0 then NA_ERR_EXTENT_PROOF
+    elif eB = 0 then NA_ERR_EXTENT_PROOF
+    else NA_OK
+
+/// Exact flattened extent `eA * eB` when both are positive constants `<= NA_FLAT_CONST_MAX`
+/// (so the product fits without overflow), otherwise `NA_EXT_SYMBOLIC` (carried as a runtime extent).
+let naComputeFlatExtent (eA: int) (eB: int) : int =
+    ensure (fun r -> r = NA_EXT_SYMBOLIC || (0 < eA && eA <= NA_FLAT_CONST_MAX && 0 < eB && eB <= NA_FLAT_CONST_MAX && r = eA * eB))
+    if eA > 0 && eB > 0 && eA <= NA_FLAT_CONST_MAX && eB <= NA_FLAT_CONST_MAX then eA * eB
+    else NA_EXT_SYMBOLIC
+
+// =========================================================================
+// Zero-copy stride views, hardware-axis pinning, BAREWire reconciliation
+// =========================================================================
+
+/// Zero-copy view guard: `NA_OK` iff the innermost physical axis index is valid and equals the axis the
+/// consumer requires contiguous; otherwise `NA_ERR_IMPLICIT_COPY` (CCS8566, a relayout copy would be needed).
+let naCheckContiguous (innermostIdx: int) (requiredIdx: int) : int =
+    ensure (fun r -> (r = NA_OK || r = NA_ERR_IMPLICIT_COPY) && (r = NA_OK) = (innermostIdx >= 0 && innermostIdx = requiredIdx))
+    if innermostIdx < 0 then NA_ERR_IMPLICIT_COPY
+    elif innermostIdx = requiredIdx then NA_OK
+    else NA_ERR_IMPLICIT_COPY
+
+/// Native hardware axis of each pathway: `LLVM -> SimdLane`, `GPU -> WarpLane`, `AIE -> NpuTile`,
+/// `CIRCT -> FpgaPipelineStage`. `NA_HW_NONE` is supported by every pathway; anything else is `false`.
+let naPlatformSupportsHw (plat: int) (hwAxis: int) : bool =
+    ensure (fun r -> r = (hwAxis = NA_HW_NONE || (plat = NA_PLAT_LLVM && hwAxis = NA_HW_SIMD_LANE) || (plat = NA_PLAT_GPU && hwAxis = NA_HW_WARP_LANE) || (plat = NA_PLAT_AIE && hwAxis = NA_HW_NPU_TILE) || (plat = NA_PLAT_CIRCT && hwAxis = NA_HW_FPGA_STAGE)))
+    hwAxis = NA_HW_NONE || (plat = NA_PLAT_LLVM && hwAxis = NA_HW_SIMD_LANE) || (plat = NA_PLAT_GPU && hwAxis = NA_HW_WARP_LANE) || (plat = NA_PLAT_AIE && hwAxis = NA_HW_NPU_TILE) || (plat = NA_PLAT_CIRCT && hwAxis = NA_HW_FPGA_STAGE)
+
+/// Pathway-native pin core (`QF_UF` closed-tag table): `NA_OK` iff `hwAxis` is the native hardware axis of
+/// `plat` (`NA_HW_NONE` and unknown tags are never pinnable), else `NA_ERR_INVALID_PIN` (CCS8565).
+let naCheckNativePin (plat: int) (hwAxis: int) : int =
+    ensure (fun r -> (r = NA_OK || r = NA_ERR_INVALID_PIN) && (r = NA_OK) = ((plat = NA_PLAT_LLVM && hwAxis = NA_HW_SIMD_LANE) || (plat = NA_PLAT_GPU && hwAxis = NA_HW_WARP_LANE) || (plat = NA_PLAT_AIE && hwAxis = NA_HW_NPU_TILE) || (plat = NA_PLAT_CIRCT && hwAxis = NA_HW_FPGA_STAGE)))
+    if hwAxis = NA_HW_NONE then NA_ERR_INVALID_PIN
+    elif plat = NA_PLAT_LLVM then (if hwAxis = NA_HW_SIMD_LANE then NA_OK else NA_ERR_INVALID_PIN)
+    elif plat = NA_PLAT_GPU then (if hwAxis = NA_HW_WARP_LANE then NA_OK else NA_ERR_INVALID_PIN)
+    elif plat = NA_PLAT_AIE then (if hwAxis = NA_HW_NPU_TILE then NA_OK else NA_ERR_INVALID_PIN)
+    elif plat = NA_PLAT_CIRCT then (if hwAxis = NA_HW_FPGA_STAGE then NA_OK else NA_ERR_INVALID_PIN)
+    else NA_ERR_INVALID_PIN
+
+/// Settles a hardware-axis pin of a logical axis on pathway `plat`: `NA_ERR_INVALID_PIN` (CCS8565) if the
+/// hardware axis is already pinned elsewhere, is `NA_HW_NONE`, or is not native to `plat`
+/// (`not (naPlatformSupportsHw plat hwAxis)`); else `NA_OK`. The exact table lives in `naCheckNativePin`.
+let naCheckHardwarePin (plat: int) (hwAxis: int) (conflictWithExisting: bool) : int =
+    ensure (fun r -> r = NA_OK || r = NA_ERR_INVALID_PIN)
+    if conflictWithExisting then NA_ERR_INVALID_PIN
+    elif naCheckNativePin plat hwAxis = NA_OK then NA_OK
+    else NA_ERR_INVALID_PIN
+
+/// BAREWire reconciliation: physical stride order is order-sensitive. `NA_OK` iff `r1 = r2`, both shapes
+/// are well-formed, and slot `i` of each layout is identical for every `i < r1`; else
+/// `NA_ERR_BAREWIRE_MISMATCH` (CCS8567).
+let naCheckBareWireLayout (r1: int) (roles1: int array) (axes1: int array) (r2: int) (roles2: int array) (axes2: int array) : int =
+    ensure (fun r -> r = NA_OK || r = NA_ERR_BAREWIRE_MISMATCH)
+    if r1 <> r2 then NA_ERR_BAREWIRE_MISMATCH
+    elif r1 < 0 then NA_ERR_BAREWIRE_MISMATCH
+    elif r1 > NA_MAX_RANK then NA_ERR_BAREWIRE_MISMATCH
+    elif not (naShapeOk r1 roles1 axes1 && naShapeOk r2 roles2 axes2) then NA_ERR_BAREWIRE_MISMATCH
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < r1 do
+            invariant (0 <= i && i <= r1 && r1 = r2)
+            decreases (r1 - i)
+            if roles1.[i] <> roles2.[i] || axes1.[i] <> axes2.[i] then ok <- false
+            i <- i + 1
+        if ok then NA_OK else NA_ERR_BAREWIRE_MISMATCH
+
+// =========================================================================
+// Compile-time laws (pure `require let` specifications only)
+//
+// Each composite law is preceded by its atomic `na_lemma_*` steps so the proof
+// kernel can discharge it by rewriting with previously proved ground facts.
+// =========================================================================
+
+prove na_lemma_flatten_both_symbolic =
+    ensure (naLinearFlattenSpec NA_EXT_SYMBOLIC NA_EXT_SYMBOLIC = NA_ERR_NONLINEAR_RESHAPE)
+
+prove na_lemma_flatten_const_symbolic =
+    ensure (naLinearFlattenSpec 4 NA_EXT_SYMBOLIC = NA_OK)
+
+prove na_lemma_flatten_symbolic_const =
+    ensure (naLinearFlattenSpec NA_EXT_SYMBOLIC 16 = NA_OK)
+
+prove na_lemma_flatten_both_const =
+    ensure (naLinearFlattenSpec 4 8 = NA_OK)
+
+prove na_lemma_flatten_zero =
+    ensure (naLinearFlattenSpec 0 8 = NA_ERR_EXTENT_PROOF)
+
+// Both symbolic -> CCS8564; one constant + one symbolic -> OK; both constant -> OK; zero -> CCS8563.
+prove na_linear_flatten_laws =
+    ensure (naLinearFlattenSpec NA_EXT_SYMBOLIC NA_EXT_SYMBOLIC = NA_ERR_NONLINEAR_RESHAPE && naLinearFlattenSpec 4 NA_EXT_SYMBOLIC = NA_OK && naLinearFlattenSpec NA_EXT_SYMBOLIC 16 = NA_OK && naLinearFlattenSpec 4 8 = NA_OK && naLinearFlattenSpec 0 8 = NA_ERR_EXTENT_PROOF)
+
+prove na_lemma_pin_llvm_simd =
+    ensure (naHardwarePinSpec NA_PLAT_LLVM NA_HW_SIMD_LANE 0 = NA_OK)
+
+prove na_lemma_pin_conflict =
+    ensure (naHardwarePinSpec NA_PLAT_LLVM NA_HW_SIMD_LANE 1 = NA_ERR_INVALID_PIN)
+
+prove na_lemma_pin_llvm_warp =
+    ensure (naHardwarePinSpec NA_PLAT_LLVM NA_HW_WARP_LANE 0 = NA_ERR_INVALID_PIN)
+
+prove na_lemma_pin_gpu_warp =
+    ensure (naHardwarePinSpec NA_PLAT_GPU NA_HW_WARP_LANE 0 = NA_OK)
+
+prove na_lemma_pin_aie_npu =
+    ensure (naHardwarePinSpec NA_PLAT_AIE NA_HW_NPU_TILE 0 = NA_OK)
+
+prove na_lemma_pin_circt_fpga =
+    ensure (naHardwarePinSpec NA_PLAT_CIRCT NA_HW_FPGA_STAGE 0 = NA_OK)
+
+prove na_lemma_pin_none =
+    ensure (naHardwarePinSpec NA_PLAT_GPU NA_HW_NONE 0 = NA_ERR_INVALID_PIN)
+
+// Each pathway accepts exactly its native hardware axis; conflicts and unpinned requests are CCS8565.
+prove na_hardware_pin_laws =
+    ensure (naHardwarePinSpec NA_PLAT_LLVM NA_HW_SIMD_LANE 0 = NA_OK && naHardwarePinSpec NA_PLAT_LLVM NA_HW_SIMD_LANE 1 = NA_ERR_INVALID_PIN && naHardwarePinSpec NA_PLAT_LLVM NA_HW_WARP_LANE 0 = NA_ERR_INVALID_PIN && naHardwarePinSpec NA_PLAT_GPU NA_HW_WARP_LANE 0 = NA_OK && naHardwarePinSpec NA_PLAT_AIE NA_HW_NPU_TILE 0 = NA_OK && naHardwarePinSpec NA_PLAT_CIRCT NA_HW_FPGA_STAGE 0 = NA_OK && naHardwarePinSpec NA_PLAT_GPU NA_HW_NONE 0 = NA_ERR_INVALID_PIN)
+
+prove na_lemma_contiguous_exact =
+    ensure (naContiguousSpec 2 2 = NA_OK)
+
+prove na_lemma_contiguous_mismatch =
+    ensure (naContiguousSpec 2 0 = NA_ERR_IMPLICIT_COPY)
+
+prove na_lemma_contiguous_absent =
+    ensure (naContiguousSpec (-1) (-1) = NA_ERR_IMPLICIT_COPY)
+
+// Exact innermost match is zero-copy; any mismatch (or absent innermost axis) would copy: CCS8566.
+prove na_zero_copy_laws =
+    ensure (naContiguousSpec 2 2 = NA_OK && naContiguousSpec 2 0 = NA_ERR_IMPLICIT_COPY && naContiguousSpec (-1) (-1) = NA_ERR_IMPLICIT_COPY)
+
+prove na_lemma_extent_equal =
+    ensure (naSharedExtentSpec 8 8 = NA_OK)
+
+prove na_lemma_extent_unequal =
+    ensure (naSharedExtentSpec 4 8 = NA_ERR_EXTENT_PROOF)
+
+prove na_lemma_extent_symbolic =
+    ensure (naSharedExtentSpec NA_EXT_SYMBOLIC 8 = NA_OK)
+
+prove na_lemma_extent_zero =
+    ensure (naSharedExtentSpec 0 0 = NA_ERR_EXTENT_PROOF)
+
+// Equal constants agree, 4 vs 8 is CCS8563, symbolic defers to the runtime entry check, zero is rejected.
+prove na_shared_extent_laws =
+    ensure (naSharedExtentSpec 8 8 = NA_OK && naSharedExtentSpec 4 8 = NA_ERR_EXTENT_PROOF && naSharedExtentSpec NA_EXT_SYMBOLIC 8 = NA_OK && naSharedExtentSpec 0 0 = NA_ERR_EXTENT_PROOF)
+
+prove na_lemma_role_key_any_axis =
+    ensure (naSlotMatchesSpec 3 7 3 0 = true)
+
+prove na_lemma_bare_key_skips_role =
+    ensure (naSlotMatchesSpec 3 7 0 7 = false)
+
+// Role keys ignore the axis id unless pinned; bare keys never match a role-tagged slot.
+prove na_slot_match_laws =
+    ensure (naSlotMatchesSpec 3 7 3 0 && not (naSlotMatchesSpec 3 7 0 7) && naSlotMatchesSpec 0 7 0 7 && not (naSlotMatchesSpec 3 7 3 9) && not (naSlotMatchesSpec 0 7 (-1) 7))

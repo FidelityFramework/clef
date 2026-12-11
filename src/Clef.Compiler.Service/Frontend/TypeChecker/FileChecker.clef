@@ -16,6 +16,7 @@ open Clef.Compiler.Service.Baker.CeElaborator
 open Clef.Compiler.Service.Baker.MeasureConvertElaborator
 open Clef.Compiler.Service.Baker.GeometricFrameElaborator
 open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
+open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -2489,6 +2490,7 @@ let checkFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sy
     let zeroPfx : int array = Array.zeroCreate 10
     checkFileCore false zeroPfx src tok ast ex sym strBuf st
     bakeMeasureConverts st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
+    bakeNamedTensors st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
     bakeStaticBasis st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
     bakeGeometricFrames st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
 
@@ -2496,6 +2498,7 @@ let checkFileSuffix (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstS
     require (pfx.Length >= 10)
     checkFileCore true pfx src tok ast ex sym strBuf st
     bakeMeasureConverts st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
+    bakeNamedTensors st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
     bakeStaticBasis st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
     bakeGeometricFrames st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex sym st
 

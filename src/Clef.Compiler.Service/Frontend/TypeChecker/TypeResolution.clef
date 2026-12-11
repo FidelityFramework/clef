@@ -17,6 +17,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Baker.GeometricFrameElaborator
 open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
+open Clef.Compiler.Service.Baker.NamedTensorElaborator
 
 let internAccessType (sym: SymStore) (st: int array) (elemTy: int) (cntSlot: int) (table: int) (cap: int) : int =
     require (0 < cap && cap <= (int TypeRange.OutRefBase) - (int TypeRange.InRefBase))
@@ -629,6 +630,10 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 // RFC 0012 nominal geometric types and RFC 0013 packed static-basis tensors (synthetic `RecFlag.Geo` struct records).
                 if sbTensorClsOfName nt aCnt src tok >= 0 then sbResolveTensorTyNamed tnid src tok ast ex sym st
                 else gfResolveGeoTyNamed tnid src tok ast ex sym st
+            elif naTyConOf nt aCnt aStart src tok ast ex > 0 && findGenericTypeScoped src sym st (tcScopePreferredMod ast sym st) (tokStart tok nt) (tokLen tok nt) < 0 then
+                // RFC 0014 `Signal<'Axis, 'Step, 'Val>` and `Tensor<elem, [axes]>` (synthetic `RecFlag.Geo` struct records).
+                if naTyConOf nt aCnt aStart src tok ast ex = 1 then naResolveSignalTyNamed tnid src tok ast ex sym st
+                else naResolveTensorTyNamed tnid (resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st) src tok ast ex sym st
             elif tokEqLit src tok nt "inref" && aCnt = 1 then
                 internInRefType sym st (resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st)
             elif tokEqLit src tok nt "outref" && aCnt = 1 then

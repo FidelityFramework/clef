@@ -18,6 +18,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 open Clef.Compiler.Service.Baker.GeometricFrameElaborator
 open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
+open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 
 /// Resolve a callee AST (`NodeKind.Var` or `NodeKind.Field`) to a generic template function ID (`>= 0`), or `-1` if not a generic template call with zero explicit type args.
@@ -538,6 +539,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 else
                     reportOblDiagAt "CCS0001 [TypeMismatch]: this packed tensor intrinsic must be applied to its arguments" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.TypeMismatch) sym st
                     ty <- (int PrimType.Unknown)
+            let naIn = if handled then 0 else naIntrinsicOf o src tok ast sym st
+            if naIn > 0 then
+                // RFC 0014: signal / named tensor intrinsics are not first-class values.
+                handled <- true
+                ty <- naCheckUnapplied fTok tok sym st
             let geoIn = if handled then 0 else gfIntrinsicOf o src tok ast sym st
             if geoIn > 0 then
                 // RFC 0012: an unapplied geometric intrinsic; only `Transform.identity` is a value.
@@ -1027,7 +1033,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 lt <- checkExpr lhsN lhsExpB src tok ast ex sym strBuf st
             else
                 lt <- checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
-                let rhsExpB = if isUnresolvedEmptyContainer lt sym || sbIsPackedTy sym lt then (int PrimType.Unknown) else lt
+                let rhsExpB = if isUnresolvedEmptyContainer lt sym || sbIsPackedTy sym lt || naIsNamedTy sym lt then (int PrimType.Unknown) else lt
                 rt <- checkExpr rhsN rhsExpB src tok ast ex sym strBuf st
             if isForeignHandleTy lt || isForeignHandleTy rt then
                 let bt = tcAstTok ast lhsN 0
@@ -1095,6 +1101,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let tmAux = (((int PrimType.Bool) &&& 65535) <<< 16) ||| (actL &&& 65535)
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: logical `&&`/`||` requires bool operands" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                 ty <- (int PrimType.Bool)
+            elif naIsNamedTy sym lt || naIsNamedTy sym rt then
+                // RFC 0014 named tensor element-wise algebra and scalar scaling (CCS8562 / CCS8563 / CCS8040).
+                ty <- naCheckBinop op lt rt lhsN rhsN src tok ast ex sym st
             elif sbIsPackedTy sym lt || sbIsPackedTy sym rt then
                 // RFC 0013 packed tensor algebra (CCS8555 frames; class propagation on the symmetry lattice).
                 ty <- sbCheckBinop op lt rt lhsN rhsN src tok ast ex sym st
@@ -1326,6 +1335,18 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if argCnt <> 1 || not hasSpan || ty = (int PrimType.Unknown) then
                     reportOblDiagAt "CCS0001 [TypeMismatch]: Measure.convert<'V> expects an explicit target measure and one measured int or float argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                     ty <- aTy
+            elif naIntrinsicOf callee src tok ast sym st > 0 then
+                // RFC 0014 signal / named tensor intrinsics: typed and layout-checked here, elaborated by Baker (`bakeNamedTensors`).
+                let nCode = naIntrinsicOf callee src tok ast sym st
+                let nArgCnt = if argCnt > 0 then argCnt else 0
+                let nArgTys : int array = Array.zeroCreate (if nArgCnt > 0 then nArgCnt else 1)
+                let mutable nai = 0
+                while nai < nArgCnt do
+                    nArgTys.[nai] <- checkExpr ex.[argStart + nai] (int PrimType.Unknown) src tok ast ex sym strBuf st
+                    nai <- nai + 1
+                ast.F4.[o] <- nodeIndex ((int CallKind.User))
+                ast.F5.[o] <- -1
+                ty <- naCheckIntrinsicCall nCode o callee nArgTys nArgCnt expectedTy src tok ast ex sym st
             elif sbIntrinsicOf callee src tok ast sym st > 0 then
                 // RFC 0013 packed static-basis tensor intrinsics: typed here, elaborated by Baker (`bakeStaticBasis`).
                 let sCode = sbIntrinsicOf callee src tok ast sym st
@@ -2546,7 +2567,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 else (int PrimType.Unknown)
                             let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
                             let at = tcAstTok ast ex.[argStart + i] 0
-                            checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                            if not (naIsTensorTy sym expArgTy && naIsTensorTy sym actArgTy) then checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                             i <- i + 1
                         let rawModRet = _sFn.RetTy.[fo]
                         if modFi = st.[(stSlotIdx StateSlot.CurFn)] && not (hasFnFlag _sFn.Flags.[fo] FnFlag.Rec) then
@@ -2567,7 +2588,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNR
                                 if rtR <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtR sym 0) then rtR else _sFn.RetTy.[fo]
                             else _sFn.RetTy.[fo]
-                        ty <- extRetNG
+                        // RFC 0014: a row tail `..'Rest` bound by the arguments is substituted into the result shape.
+                        ty <- if naIsTensorTy sym extRetNG then naBindTailCall o pStart pCnt argStart argCnt extRetNG src tok ast ex sym st else extRetNG
                     elif resolvedModId >= 0 && modFi < 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) &&
                          findFn src sym st (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx) < 0 &&
                          findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx) < 0 then
@@ -3442,7 +3464,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                             if i = 0 then polyArg0Ty <- actArgTy
                                             elif i = 1 then polyArg1Ty <- actArgTy
                                         else
-                                            checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                                            if not (naIsTensorTy sym expArgTy && naIsTensorTy sym actArgTy) then checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                                         if isFloatTy expArgTy && isFloatTy actArgTy && expArgTy <> actArgTy then
                                             reportOblDiagAt "CCS8040 [UnitMismatch]: argument unit of measure does not match parameter" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.UnitMismatch) sym st
                                         elif expArgTy = (int TypeRange.TvarBase) + 250 && isFloatTy actArgTy then
@@ -3487,6 +3509,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         if isPolyBinopFn && polyFloatTy <> (int PrimType.Unknown) then polyFloatTy
                                         elif rawRet = (int TypeRange.TvarBase) + 250 && polyFloatTy <> (int PrimType.Unknown) then polyFloatTy
                                         elif rawRet = (int PrimType.Unknown) then (int PrimType.Int)
+                                        // RFC 0014: a row tail `..'Rest` bound by the arguments is substituted into the result shape.
+                                        elif naIsTensorTy sym rawRet then naBindTailCall o pStart pCnt argStart argCnt rawRet src tok ast ex sym st
                                         else rawRet
         | NodeKind.Let ->
             let nameTok = ast.F1.[o].Idx
@@ -3559,6 +3583,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Lambda) && ast.F5.[rhsN] >= 0 then
                         cFlags <- 3
                         cVal <- ast.F5.[rhsN]
+                    elif rhsN >= 0 && naIsNamedTy sym finalTy then
+                        // RFC 0014: immutable named-tensor / signal bindings remember their value node (static extents & layout).
+                        cVal <- rhsN
                     elif finalTy = (int PrimType.Int) then
                         let cv = evalConstIntScoped rhsN src tok ast ex sym st
                         if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
@@ -4893,6 +4920,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 i <- i + 1
             ty <- internTupType sym st armCnt t0 t1 t2 t3
         | _ -> ()
+        if expectedTy <> ty && naIsNamedTy sym expectedTy && naIsNamedTy sym ty then
+            // RFC 0014: axis / layout settlement against the declared signal or tensor type (CCS8560 / CCS8040).
+            ty <- naSettleAt o expectedTy ty src tok ast ex sym st
         if expectedTy <> ty && sbIsPackedTy sym expectedTy && sbIsPackedTy sym ty then
             // RFC 0013 §3.4: a strictly tighter packed carrier is repacked into the declared one (advisory CCS8552).
             ast.Ty.[o] <- nodeIndex (ty)

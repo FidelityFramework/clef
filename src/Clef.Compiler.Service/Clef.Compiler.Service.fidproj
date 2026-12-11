@@ -28,6 +28,8 @@ sources = [
     "Baker/MeasureConvertElaborator.clef",
     "Baker/GeometricFrameElaborator.clef",
     "Baker/StaticBasisSparsityElaborator.clef",
+    "Frontend/TypeChecker/NamedAxisAndLayout.clef",
+    "Baker/NamedTensorElaborator.clef",
     "Frontend/TypeChecker/TypeResolution.clef",
     "Frontend/TypeChecker/ClosureEscape.clef",
     "Frontend/TypeChecker/ExprChecker.clef",
