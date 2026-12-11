@@ -87,8 +87,7 @@ let pkTaintAdd (tArr: int array) (tCnt: int array) (h: int) : unit =
         tArr.[tCnt.[0]] <- h
         tCnt.[0] <- tCnt.[0] + 1
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type PkPairSoA =
+type PkPairSoA : struct(alignment = CacheLine) =
     { A: View<int>
       B: View<int> }
     invariant (B.Length = A.Length && View.disjoint A B)
@@ -1537,8 +1536,8 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
                                     let hB = pkHashSlice src (tokStart tok tB) (tokLen tok tB)
                                     pkVerifyAlignInvBody invBody hA hB sA sB dA dB callA callB src tok ast ex sym st 0
 
-let [<Literal>] FE_STRIDE = 6
-let [<Literal>] FE_VAR_MAX = 512
+let literal FE_STRIDE = 6
+let literal FE_VAR_MAX = 512
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
 let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: int array) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =

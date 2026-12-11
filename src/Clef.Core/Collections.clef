@@ -24,7 +24,7 @@ module Array =
 
     /// Allocates a contiguous array of `count` elements initialized by calling `initializer i` for each index `0 <= i < count`.
     /// @param count: Non-negative number of elements to allocate.
-    /// @param initializer: Index-to-element callback (inlined when annotated `[<InlineIfLambda>]`).
+    /// @param initializer: Index-to-element callback (inlined when annotated `inline`).
     /// @returns: Newly allocated initialized array of length `count`.
     [<ClefIntrinsic("Array.init")>]
     val init<'T> (count: int) (initializer: int -> 'T) : 'T array

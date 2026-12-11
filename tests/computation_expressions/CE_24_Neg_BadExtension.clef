@@ -1,7 +1,6 @@
 module CE_24_Neg_BadExtension
 
-[<CeExtension(DoesNotExist)>]
-module BadExt =
+module BadExt : ceExtension(DoesNotExist) =
     [<CustomOperation("noop")>]
     let noop (x: int) : unit = ()
 

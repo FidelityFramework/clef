@@ -5,8 +5,7 @@ type Acc = { mutable V: int }
 [<MustUse("check return value")>]
 let importantCheck () : bool = true
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module IntOnlyHtml =
+module IntOnlyHtml : ceBuilder, ceFlatYield, ceImplicitYield =
     let Init () : Acc = { V = 0 }
     let YieldInto (a: Acc) (x: int) : unit = a.V <- a.V + x
     let Run (a: Acc) : int = a.V

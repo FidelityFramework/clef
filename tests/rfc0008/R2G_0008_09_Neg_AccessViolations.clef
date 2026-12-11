@@ -1,0 +1,24 @@
+module R2G_0008_09_Neg_AccessViolations
+
+// case WriteInref
+let write (x: inref<int>) : unit = x <- 1
+
+// case ReadOutref
+let read (dst: outref<int>) : int = dst
+
+// case ReadWriteOnlyView
+let first (v: WriteOnlyView<int>) : int =
+    require (v.Length > 0)
+    v.[0]
+
+// case WidenInref
+let needRef (r: byref<int>) : unit = r <- 1
+let widenRef (x: inref<int>) : unit = needRef x
+
+// case WidenView
+let needView (v: View<int>) : int = v.Length
+let widenView (x: ReadOnlyView<int>) : int = needView x
+
+// case WidenJsRef
+let needJs (x: JsRef<int>) : unit = ()
+let widenJs (x: ReadOnlyJsRef<int>) : unit = needJs x

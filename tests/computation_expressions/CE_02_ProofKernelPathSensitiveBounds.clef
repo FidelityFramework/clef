@@ -1,7 +1,6 @@
 module CE_02_ProofKernelPathSensitiveBounds
 
-[<CeBuilder>]
-module ResultCe =
+module ResultCe : ceBuilder =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v

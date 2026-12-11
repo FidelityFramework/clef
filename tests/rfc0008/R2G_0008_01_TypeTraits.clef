@@ -1,0 +1,10 @@
+module R2G_0008_01_TypeTraits
+
+type PackedEntry : struct(layout = BitPacked) = { Kind: int; Value: int } invariant (0 <= Kind && Kind <= 3 && 0 <= Value && Value <= 1023)
+type SeqRec : struct(layout = Sequential, alignment = CacheLine, pack = 1) = { A: int; B: int }
+type SoaPair : structOfArrays(alignment = CacheLine), noCopy = { Xs: View<int>; Ys: View<int> } invariant (Ys.Length = Xs.Length && View.disjoint Xs Ys)
+type PermFlags : flags = | Read = 1 | Write = 2
+type OpaqueKey : noEquality, noComparison, requireQualifiedAccess = { Id: int }
+
+[<EntryPoint>]
+let main (_: string array) : int = 0

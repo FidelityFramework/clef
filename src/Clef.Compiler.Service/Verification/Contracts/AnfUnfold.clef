@@ -51,9 +51,9 @@ type ReqLetTrackSlot =
     | Fi = 8
     | Active = 9
 
-let [<Literal>] RL_TRACK_CAP = 64
-let [<Literal>] RL_TRACK_STRIDE = 10
-let [<Literal>] CHK_UNFOLD_NODE_BUDGET = 2048
+let literal RL_TRACK_CAP = 64
+let literal RL_TRACK_STRIDE = 10
+let literal CHK_UNFOLD_NODE_BUDGET = 2048
 
 let rlTrackIdx (entry: int) (slot: ReqLetTrackSlot) : int =
     require (entry >= 0 && entry < RL_TRACK_CAP && (int slot) >= 0 && (int slot) < RL_TRACK_STRIDE)

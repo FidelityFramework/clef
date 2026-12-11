@@ -28,16 +28,16 @@ open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 // Canonical 64-bit orthogonal truth-table variable masks (all 2^6 = 64 assignments in 1 i64 word):
 //   M0 = 0xAAAAAAAAAAAAAAAA, M1 = 0xCCCCCCCCCCCCCCCC, M2 = 0xF0F0F0F0F0F0F0F0,
 //   M3 = 0xFF00FF00FF00FF00, M4 = 0xFFFF0000FFFF0000, M5 = 0xFFFFFFFF00000000
-let [<Literal>] PK_TT_M0 = -6148914691236517206
-let [<Literal>] PK_TT_M1 = -3689348814741910324
-let [<Literal>] PK_TT_M2 = -1085102592571150096
-let [<Literal>] PK_TT_M3 = -71777214294589696
-let [<Literal>] PK_TT_M4 = -281470681808896
-let [<Literal>] PK_TT_M5 = -4294967296
+let literal PK_TT_M0 = -6148914691236517206
+let literal PK_TT_M1 = -3689348814741910324
+let literal PK_TT_M2 = -1085102592571150096
+let literal PK_TT_M3 = -71777214294589696
+let literal PK_TT_M4 = -281470681808896
+let literal PK_TT_M5 = -4294967296
 
-let [<Literal>] PK_SAT_MAX_VARS = 64
-let [<Literal>] PK_SAT_MAX_CLAUSES = 192
-let [<Literal>] PK_SAT_DEC_CAP = 64
+let literal PK_SAT_MAX_VARS = 64
+let literal PK_SAT_MAX_CLAUSES = 192
+let literal PK_SAT_DEC_CAP = 64
 
 prove pk_tt64_masks_orthogonal =
     ensure ((PK_TT_M0 &&& 255) = 170 && (PK_TT_M1 &&& 255) = 204 && (PK_TT_M2 &&& 255) = 240 &&
@@ -206,43 +206,43 @@ let pkDpllSolveUnsat (numVars: int) (clL0: int array) (clL1: int array) (clL2: i
 //     literals, 1-UIP conflict analysis, deterministic EVSIDS, phase saving.
 // =========================================================================
 
-let [<Literal>] PK_CDCL_MAX_VARS = 256
-let [<Literal>] PK_CDCL_MAX_LITS = 512
-let [<Literal>] PK_CDCL_MAX_CLAUSES = 1024
-let [<Literal>] PK_CDCL_ARENA_CAP = 8192
-let [<Literal>] PK_CDCL_WATCH_CAP = 4096
-let [<Literal>] PK_CDCL_MAX_CONFLICTS = 256
+let literal PK_CDCL_MAX_VARS = 256
+let literal PK_CDCL_MAX_LITS = 512
+let literal PK_CDCL_MAX_CLAUSES = 1024
+let literal PK_CDCL_ARENA_CAP = 8192
+let literal PK_CDCL_WATCH_CAP = 4096
+let literal PK_CDCL_MAX_CONFLICTS = 256
 
-let [<Literal>] CDCL_NVARS = 0
-let [<Literal>] CDCL_NCL = 1
-let [<Literal>] CDCL_ARENA_TOP = 2
-let [<Literal>] CDCL_WTOP = 3
-let [<Literal>] CDCL_TR_TOP = 4
-let [<Literal>] CDCL_QHEAD = 5
-let [<Literal>] CDCL_DLVL = 6
-let [<Literal>] CDCL_UNSAT = 7
-let [<Literal>] CDCL_CONFLICTS = 8
-let [<Literal>] CDCL_SEEN_STAMP = 9
-let [<Literal>] CDCL_ACT_INC = 10
-let [<Literal>] CDCL_HIT_CAP = 11
+let literal CDCL_NVARS = 0
+let literal CDCL_NCL = 1
+let literal CDCL_ARENA_TOP = 2
+let literal CDCL_WTOP = 3
+let literal CDCL_TR_TOP = 4
+let literal CDCL_QHEAD = 5
+let literal CDCL_DLVL = 6
+let literal CDCL_UNSAT = 7
+let literal CDCL_CONFLICTS = 8
+let literal CDCL_SEEN_STAMP = 9
+let literal CDCL_ACT_INC = 10
+let literal CDCL_HIT_CAP = 11
 
-let [<Literal>] CDCL_CL_START = 16
-let [<Literal>] CDCL_CL_LEN = 1040
-let [<Literal>] CDCL_CL_LITS = 2064
-let [<Literal>] CDCL_WHEAD = 10256
-let [<Literal>] CDCL_WNEXT = 10768
-let [<Literal>] CDCL_WCL = 14864
-let [<Literal>] CDCL_WBLK = 18960
-let [<Literal>] CDCL_VAL = 23056
-let [<Literal>] CDCL_LEVEL = 23316
-let [<Literal>] CDCL_REASON = 23576
-let [<Literal>] CDCL_TRAIL = 23836
-let [<Literal>] CDCL_TRAIL_LIM = 24096
-let [<Literal>] CDCL_PHASE = 24356
-let [<Literal>] CDCL_ACT = 24616
-let [<Literal>] CDCL_SEEN = 24876
-let [<Literal>] CDCL_LEARNT = 25136
-let [<Literal>] PK_CDCL_ALLOC_LEN = 25400
+let literal CDCL_CL_START = 16
+let literal CDCL_CL_LEN = 1040
+let literal CDCL_CL_LITS = 2064
+let literal CDCL_WHEAD = 10256
+let literal CDCL_WNEXT = 10768
+let literal CDCL_WCL = 14864
+let literal CDCL_WBLK = 18960
+let literal CDCL_VAL = 23056
+let literal CDCL_LEVEL = 23316
+let literal CDCL_REASON = 23576
+let literal CDCL_TRAIL = 23836
+let literal CDCL_TRAIL_LIM = 24096
+let literal CDCL_PHASE = 24356
+let literal CDCL_ACT = 24616
+let literal CDCL_SEEN = 24876
+let literal CDCL_LEARNT = 25136
+let literal PK_CDCL_ALLOC_LEN = 25400
 
 prove pk_cdcl_layout_valid =
     ensure (CDCL_CL_START + PK_CDCL_MAX_CLAUSES = CDCL_CL_LEN &&

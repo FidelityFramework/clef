@@ -49,11 +49,10 @@ open Fidelity.Data.Toml
 // Per-project int record stride (8 ints):
 //   0: fileStart, 1: fileCnt, 2: depStart, 3: depCnt,
 //   4: nodeCnt, 5: obCnt, 6: violCnt, 7: errCnt
-let [<Literal>] WS_PROJ_STRIDE = 8
-let [<Literal>] WS_FILE_STRIDE = 4
+let literal WS_PROJ_STRIDE = 8
+let literal WS_FILE_STRIDE = 4
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type WsProjSoA =
+type WsProjSoA : struct(alignment = CacheLine) =
     { FileStart: View<NodeIndex>
       FileCnt: View<NodeIndex>
       DepStart: View<NodeIndex>
@@ -71,8 +70,7 @@ let wsProjSoaCreate (cap: int) : WsProjSoA =
     let c4 : View<NodeIndex> = Arena.alloc a n; let c5 : View<NodeIndex> = Arena.alloc a n; let c6 : View<NodeIndex> = Arena.alloc a n; let c7 : View<NodeIndex> = Arena.alloc a n
     { FileStart = c0; FileCnt = c1; DepStart = c2; DepCnt = c3; NodeCnt = c4; ObCnt = c5; ViolCnt = c6; ErrCnt = c7 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type WsFileSoA =
+type WsFileSoA : struct(alignment = CacheLine) =
     { ErrCnt: View<NodeIndex>
       WarnCnt: View<NodeIndex>
       ObCnt: View<NodeIndex>
@@ -85,8 +83,7 @@ let wsFileSoaCreate (cap: int) : WsFileSoA =
     let c0 : View<NodeIndex> = Arena.alloc a n; let c1 : View<NodeIndex> = Arena.alloc a n; let c2 : View<NodeIndex> = Arena.alloc a n; let c3 : View<NodeIndex> = Arena.alloc a n
     { ErrCnt = c0; WarnCnt = c1; ObCnt = c2; ViolCnt = c3 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type LspOpenSoA =
+type LspOpenSoA : struct(alignment = CacheLine) =
     { Off: View<SourceOffset>
       Len: View<SourceOffset>
       Cap: View<SourceOffset> }
@@ -257,7 +254,7 @@ let lspCollectDagSources (projPathRaw: string) (visPaths: string array) (visStat
     let st : int array = Array.zeroCreate 64
     collectFidprojDag projPathRaw visPaths visState allFiles meta st false true true true
 
-let [<Literal>] LSP_OPEN_CAP = 32
+let literal LSP_OPEN_CAP = 32
 
 let lspOpenFind (normKey: string) (openKeys: string array) (openTbl: LspOpenSoA) (openMeta: int array) : int =
     require (openKeys.Length >= LSP_OPEN_CAP && openTbl.Len.Length >= LSP_OPEN_CAP && openMeta.Length >= 4)

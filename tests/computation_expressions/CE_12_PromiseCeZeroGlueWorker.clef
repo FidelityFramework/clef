@@ -1,7 +1,6 @@
 module CE_12_PromiseCeZeroGlueWorker
 
-[<CeBuilder; CeAsync>]
-module PromiseCe =
+module PromiseCe : ceBuilder, ceAsync =
     let Bind (m: Promise<'A>) (f: 'A -> Promise<'B>) : Promise<'B> =
         f (Promise.await m)
     let Return (x: 'A) : Promise<'A> = Promise.resolve x

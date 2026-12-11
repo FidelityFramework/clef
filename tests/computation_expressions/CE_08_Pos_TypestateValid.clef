@@ -1,7 +1,6 @@
 module CE_08_Pos_TypestateValid
 
-[<CeBuilder>]
-module ProtoCe =
+module ProtoCe : ceBuilder =
     let Init () : int =
         ensure (fun r -> r = 0)
         0

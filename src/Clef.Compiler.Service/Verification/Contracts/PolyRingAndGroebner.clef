@@ -33,9 +33,9 @@ open Clef.Compiler.Service.Verification.Contracts.FloatGappa
 // Zero exponential bisection, zero fEnv mutation, exact zero-slack bounds!
 // =========================================================================
 
-let [<Literal>] CC_FQUAD_COEFF_LIM = 10000000
-let [<Literal>] CC_POLYBOX_FLT_LIM = 10000000
-let [<Literal>] CC_POLYBOX_BISECT_STEPS = 26
+let literal CC_FQUAD_COEFF_LIM = 10000000
+let literal CC_POLYBOX_FLT_LIM = 10000000
+let literal CC_POLYBOX_BISECT_STEPS = 26
 
 /// Closed-form quadratic/SOS checker for `float` degree-<=2 inequalities (`<=`, `<`, `>=`, `>`) over exact `LRA_SCALE`.
 /// Handles zero-slack global tangent boundaries like `x * (1.0 - x) <= 0.25` and `x * x - x >= -0.25` in all 4 orientations (Sin #9).
@@ -748,9 +748,9 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSo
 // + Word-Level Bitvector Carry/Shift/Mod/Parity Identities (`bv-word`)
 // =========================================================================
 
-let [<Literal>] CC_GB_MAX_RULES = 8
-let [<Literal>] CC_GB_MAX_VARS = 6
-let [<Literal>] CC_GB_MAX_STEPS = 16
+let literal CC_GB_MAX_RULES = 8
+let literal CC_GB_MAX_VARS = 6
+let literal CC_GB_MAX_STEPS = 16
 
 let ccMaskPolyHash (hRaw: int) : int =
     ensure fun r -> r >= 0
@@ -1087,8 +1087,8 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
 // Exact integer pseudo-reduction over Z[x] (integral domain -> Q[x] ideal membership is 100% sound over Z!).
 // =========================================================================
 
-let [<Literal>] CC_NLGB_MAX_BASIS = 32
-let [<Literal>] CC_NLGB_MAX_PAIRS = 64
+let literal CC_NLGB_MAX_BASIS = 32
+let literal CC_NLGB_MAX_PAIRS = 64
 
 /// Degree-<=3 graded reverse lexicographical (`grevlex`) monomial comparison on sorted triples `0 <= a1 <= a2 <= a3`.
 /// Returns `+1` if `a > b`, `-1` if `a < b`, `0` if equal.

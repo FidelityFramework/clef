@@ -518,7 +518,7 @@ prove pk_oct_half_floor_sound (x: int) (c: int) =
     require (-1000000 <= x && x <= 1000000 && -1000000 <= c && c <= 1000000 && 2 * x <= 2 * c + 1)
     ensure (x <= c)
 
-let [<Literal>] OCT_NEG_HASH_MASK = 5711502418987024385
+let literal OCT_NEG_HASH_MASK = 5711502418987024385
 
 let feOctLitHash (h: int) (sign: int) : int =
     if h = 0 then 0
@@ -2145,7 +2145,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             let rIsConst =
                 rNode >= 0 && ((int ast.Kind.[rNode]) = (int NodeKind.Int) || ((int ast.Kind.[rNode]) = (int NodeKind.Var) && ast.F4.[rNode].Idx = 1 && (ast.Ty.[rNode].Idx = (int PrimType.Int) || ast.Ty.[rNode].Idx = (int PrimType.Char))))
             if (op = (int TokenKind.Plus) || op = (int TokenKind.Minus)) && rIsConst then
-                // Zero-alloc in-place fast path for `x + const` / `x - const` (dominates SoA indexing & [<Literal>] offsets!)
+                // Zero-alloc in-place fast path for `x + const` / `x - const` (dominates SoA indexing & literal offsets!)
                 let rawC = if (int ast.Kind.[rNode]) = (int NodeKind.Int) then parseIntVal src tok ast.F1.[rNode].Idx else ast.Aux.[rNode]
                 let delta = if op = (int TokenKind.Plus) then rawC else 0 - rawC
                 ccEvalArithInto lNode src tok ast fEnv fMeta subParamH subArgNode subCnt outB outOff (depth + 1)

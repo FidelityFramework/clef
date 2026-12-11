@@ -1,0 +1,8 @@
+module R2G_0008_03_FieldModifiers
+
+type RegBlock : struct(layout = Explicit) = { mutable volatile Status : int with offset(0); Control : int with offset(4), defaultValue }
+
+type LineRegs : struct(layout = Explicit) = {
+    mutable volatile Status : int with offset(0)
+    Control : int with offset(4), defaultValue
+}

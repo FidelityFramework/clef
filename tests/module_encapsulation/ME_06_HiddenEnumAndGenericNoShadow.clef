@@ -6,9 +6,10 @@ type Mode =
 
 type Box<'T> = { Val: 'T }
 
-module SealedShadow : signature
+signature
     val bump (x: int) : int
-end =
+end
+module SealedShadow =
     type Mode =
         | SecretMode = 99
 

@@ -1,7 +1,6 @@
 module CE_25_AdversarialLibraryStress
 
-[<CeBuilder>]
-module CoreResultCe =
+module CoreResultCe : ceBuilder =
     let Bind (m: Result<'A, 'E>) (f: 'A -> Result<'B, 'E>) : Result<'B, 'E> =
         match m with
         | Ok v -> f v

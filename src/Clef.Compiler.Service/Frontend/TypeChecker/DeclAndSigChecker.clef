@@ -161,13 +161,13 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     if hasPack1 then lFlags <- lFlags ||| (int RecLayoutFlag.HasPack1)
                     if declRecHasInvalidArg rawAttrW then
                         lFlags <- lFlags ||| (int RecLayoutFlag.InvalidArg)
-                        reportOblDiagAt "CCS8535 [StructLayoutInvalidArg]: invalid LayoutKind, Pack, or Alignment argument on [<StructLayout(...)>]" rNs rNl (int DiagKind.StructLayoutInvalidArg) sym st
+                        reportOblDiagAt "CCS8535 [StructLayoutInvalidArg]: invalid LayoutKind, Pack, or Alignment argument on `struct(...)`" rNs rNl (int DiagKind.StructLayoutInvalidArg) sym st
                     if declRecHasBadPack rawAttrW then
                         lFlags <- lFlags ||| (int RecLayoutFlag.BadPack)
                         reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: Pack = 1 is only valid on LayoutKind.Sequential" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
                     if lk = LayoutKind.BitPacked && not isStructRec then
                         lFlags <- lFlags ||| (int RecLayoutFlag.NonStructBitPacked)
-                        reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: LayoutKind.BitPacked requires a [<Struct>] record" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
+                        reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: `layout = BitPacked` requires a `struct` record" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
                     let packVal = if hasPack1 then 1 else 0
                     let flagMask = lFlags &&& 15
                     _sRecLayout.LayoutKind.[lo] <- int lk
@@ -255,7 +255,7 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
                 let fn = ex.[fExStart + fi]
                 let fTok = ast.F1.[fn].Idx
                 let fTyNode = ast.F2.[fn].Idx
-                let fIsMut = ast.F3.[fn].Idx <> 0
+                let fIsMut = (ast.F3.[fn].Idx &&& (int FieldModFlag.Mutable)) <> 0
                 let fTy = resolveTypeNode fTyNode src tok ast ex sym st
                 noteBoxNeed sym fTy st
                 let fo = fldStart + fi
@@ -542,7 +542,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                         if pTyNode = -2 then (int PrimType.Unit)
                         elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
                         else (int PrimType.Int)
-                    ast.Ty.[pn] <- nodeIndex (pty)
+                    setAccessParamType pn pty ast tok sym st
                     pi <- pi + 1
             let isEntry = (baseFlags >>> 1) &&& 1
             let ownerTag = if ownerModId < 0 then 0 else ownerModId + 1
@@ -1326,7 +1326,7 @@ let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt:
                 let pnt = ast.F1.[opN].Idx
                 let pTyN = ast.F2.[opN].Idx
                 let pty = if pTyN = -2 then (int PrimType.Unit) elif pTyN >= 0 then resolveTypeNode pTyN src tok ast ex sym st else (int PrimType.Int)
-                let cpN = allocAst ast st (int NodeKind.Param) pnt pTyN 0 0 0
+                let cpN = allocAst ast st (int NodeKind.Param) pnt pTyN (ast.F3.[opN].Idx ||| accessParamFlags pty) 0 0
                 ast.Ty.[cpN] <- nodeIndex (pty)
                 ex.[newPStart + ri] <- cpN
                 if pnt >= 0 then pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
@@ -1600,7 +1600,7 @@ let tcCheckLawSchemaWitness (pfi: int) (pdn: int) (pflags: int) (src: int array)
             let pntS = ast.F1.[pnS].Idx
             let pTyNodeS = ast.F2.[pnS].Idx
             let ptyS = if pTyNodeS = -2 then (int PrimType.Unit) elif pTyNodeS >= 0 then resolveTypeNode pTyNodeS src tok ast ex sym st else (int PrimType.Int)
-            let cpS = allocAst ast st (int NodeKind.Param) pntS pTyNodeS 0 0 0
+            let cpS = allocAst ast st (int NodeKind.Param) pntS pTyNodeS (ast.F3.[pnS].Idx ||| accessParamFlags ptyS) 0 0
             ast.Ty.[cpS] <- nodeIndex (ptyS)
             ex.[cPStartS + piS] <- cpS
             if pntS >= 0 then pushLocal sym st (tokStart tok pntS) (tokLen tok pntS) ptyS 0

@@ -45,7 +45,7 @@ function Assert-Test([string]$name, [bool]$ok, [string]$detail) {
     }
 }
 
-Write-Host "=== Clef Interpolated Strings & [<InterpolatedHandler>] R2G Suite ==="
+Write-Host "=== Clef Interpolated Strings & interpolatedHandler R2G Suite ==="
 Write-Host "Compiler: $ClefExe"
 
 $n1 = Run-Native 'INTERP_01_PlainBasic.clef' 'i01'

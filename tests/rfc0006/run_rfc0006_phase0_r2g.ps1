@@ -154,10 +154,11 @@ let f (x: int) : int =
 
 # P0-10: Abstract DU nullary pattern match outside sealed module (CCS8461)
 Expect-Fail "P0_10_AbstractDuNullaryPatOpacity" @"
-module M : signature
+signature
     type Token
     val make : unit -> Token
-end =
+end
+module M =
     type Token =
         | Empty
         | Val of int

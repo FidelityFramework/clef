@@ -74,8 +74,7 @@ let accParamMask (attrFlags: int) : int =
     else (int AccessPerm.ReadWrite)
 
 // Access variable map: Arena-backed CacheLine StructOfArrays (Hash, Val = (accessPerm &&& 3) ||| (if isRebindableMut then 4 else 0))
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type AccEnvSoA =
+type AccEnvSoA : struct(alignment = CacheLine) =
     { Hash: View<int>
       Val: View<int> }
     invariant (Val.Length = Hash.Length && View.disjoint Hash Val)
@@ -130,7 +129,8 @@ let rec accExprMask (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
         let o = nid
         let k = (int ast.Kind.[o])
         let nTy = ast.Ty.[o].Idx
-        if isRoViewTy nTy then (int AccessPerm.ReadOnly)
+        if isRoViewTy nTy || isInRefTy nTy || isRoJsRefTy nTy then (int AccessPerm.ReadOnly)
+        elif isWoViewTy nTy || isOutRefTy nTy then (int AccessPerm.WriteOnly)
         elif k = (int NodeKind.Var) then
             let vk = toVarKind ast.F4.[o].Idx
             if vk = VarKind.ZeroArgFn then
@@ -671,8 +671,7 @@ let isQNamePair (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (mLit:
         else false
 
 // Neg/Frac tracking table: Arena-backed CacheLine StructOfArrays (Hash, Kind: 1=Neg 2=Frac, Rem: Neg=1, Frac=1024)
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type LinTblSoA =
+type LinTblSoA : struct(alignment = CacheLine) =
     { Hash: View<int>
       Kind: View<SmallCount>
       Rem: View<NodeIndex> }
@@ -870,8 +869,12 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.Unary ->
             checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
-        | NodeKind.Field | NodeKind.ArrLength | NodeKind.CeYield ->
+        | NodeKind.Field | NodeKind.CeYield ->
             checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+        | NodeKind.ArrLength ->
+            let tgtN = ast.F1.[o].Idx
+            if tgtN >= 0 && (int ast.Kind.[tgtN]) <> (int NodeKind.Var) then
+                checkAccessAndLinearExpr tgtN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.Index ->
             checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
@@ -920,9 +923,26 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let cN = ast.F1.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
+            let isUserCall = ast.F4.[o].Idx = (int CallKind.User) || ast.F4.[o].Idx = (int CallKind.FnLambda)
+            let callFi = if isUserCall then ast.F5.[o] else -1
+            let callPStart = if callFi >= 0 && callFi < _sFn.ParamStart.Length then _sFn.ParamStart.[callFi] else -1
+            let callPCnt = if callFi >= 0 && callFi < _sFn.ParamCnt.Length then _sFn.ParamCnt.[callFi] else 0
             let mutable ai = 0
             while ai < aCnt do
-                checkAccessAndLinearExpr ex.[aStart + ai] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                let argN = ex.[aStart + ai]
+                let mutable isWoForward = false
+                if callPStart >= 0 && ai < callPCnt then
+                    let pAttr = ast.F3.[ex.[callPStart + ai]].Idx
+                    if accParamMask pAttr = (int AccessPerm.WriteOnly) && argN >= 0 then
+                        let ak = (int ast.Kind.[argN])
+                        if ak = (int NodeKind.Var) then
+                            isWoForward <- true
+                        elif ak = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp) then
+                            let subN = ast.F2.[argN].Idx
+                            if subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Var) then
+                                isWoForward <- true
+                if not isWoForward then
+                    checkAccessAndLinearExpr argN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 ai <- ai + 1
             if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Neg" "eps" && aCnt >= 2 then
                 let nArg = ex.[aStart + 1]
@@ -1012,28 +1032,25 @@ prove octet_add_range_safe (lo1: int) (hi1: int) (lo2: int) (hi2: int) =
 prove octet_poison_monotone =
     for e in 0 .. 1 -> (for s in 0 .. 1 -> ((e &&& s) <= e) && (((e &&& s) &&& s) = (e &&& s)))
 
-let [<Literal>] OCT_MAX_ARR = 8192
-let [<Literal>] OCT_MAX_EDGES = 65536
-let [<Literal>] OCT_MAX_RW = 262144
-let [<Literal>] OCT_MAX_FN = 4096
-let [<Literal>] OCT_MAX_PARAMS = 32
-let [<Literal>] OCT_MAX_SC = 1024
+let literal OCT_MAX_ARR = 8192
+let literal OCT_MAX_EDGES = 65536
+let literal OCT_MAX_RW = 262144
+let literal OCT_MAX_FN = 4096
+let literal OCT_MAX_PARAMS = 32
+let literal OCT_MAX_SC = 1024
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type OctEdgeSoA =
+type OctEdgeSoA : struct(alignment = CacheLine) =
     { Src: View<NodeIndex>
       Dst: View<NodeIndex> }
     invariant (Dst.Length = Src.Length && View.disjoint Src Dst)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type OctRwSoA =
+type OctRwSoA : struct(alignment = CacheLine) =
     { Node: View<NodeIndex>
       Slot: View<SmallCount>
       Id: View<NodeIndex> }
     invariant (Slot.Length = Node.Length && Id.Length = Node.Length && View.disjoint Node Slot && View.disjoint Node Id && View.disjoint Slot Id)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type OctScopeSoA =
+type OctScopeSoA : struct(alignment = CacheLine) =
     { Hash: View<int>
       Arr: View<NodeIndex>
       VK: View<SmallCount>
@@ -1718,7 +1735,9 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
             let mutable pi = 0
             while pi < pCnt && pi < OCT_MAX_PARAMS do
                 let pn = ex.[pStart + pi]
-                if ast.Ty.[pn].Idx = (int PrimType.IntArr) then
+                let ptyRaw = ast.Ty.[pn].Idx
+                let ptyEff = if isExt && isPassingRefTy ptyRaw then passingRefElemTy sym ptyRaw else ptyRaw
+                if ptyEff = (int PrimType.IntArr) then
                     let pAttr = ast.F3.[pn].Idx
                     let extU8Ok = (not isExt) || (((pAttr &&& 2) <> 0) && (((pAttr >>> 4) &&& 15) = 5))
                     if extU8Ok && meta.[0] < OCT_MAX_ARR then
@@ -1989,7 +2008,7 @@ let markReachableFunctions (ast: AstSoA) (ex: int array) (sym: SymStore) (st: in
 // =========================================================================
 // JSIR Boundary-Grade Coeffect Enforcement (`CCS8090`, `spec/javascript-boundary.md §3.3, §8`)
 // Grade 0 = pure Clef interior; Grade >= 1 = transitively touches `[<JsExtern>]` host boundary.
-// Any `[<GradeZero>]` function reaching Grade >= 1 fails closed with `CCS8090`.
+// Any `gradeZero` function reaching Grade >= 1 fails closed with `CCS8090`.
 // =========================================================================
 
 // Live Clef proof guards for boundary-grade monotonicity and grade-0 closure (zero runtime MLIR ops).
@@ -2220,7 +2239,7 @@ let checkBoundaryGrades (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int a
                 let jfo = j
                 let flags = _sFn.Flags.[jfo]
                 if (flags &&& (int FnFlag.GradeZero)) <> 0 && fnGrade.[j] <> 0 then
-                    reportOblDiagAt "CCS8090 [BoundaryGradeViolation]: [<GradeZero>] function transitively reaches JS host boundary" _sFn.NameOff.[jfo] _sFn.NameLen.[jfo] (int DiagKind.GradeZero) sym st
+                    reportOblDiagAt "CCS8090 [BoundaryGradeViolation]: `gradeZero` function transitively reaches JS host boundary" _sFn.NameOff.[jfo] _sFn.NameLen.[jfo] (int DiagKind.GradeZero) sym st
                 j <- j + 1
 
 // =========================================================================
@@ -3099,7 +3118,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
     let emptyA : int array = Array.zeroCreate 1
     let resB : int array = Array.zeroCreate 8
 
-    // Seed top-level [<ReadOnly>] constants/bindings & zero-arg ReadOnly module values
+    // Seed top-level ReadOnly constants/bindings & zero-arg ReadOnly module values
     let useCallerBufs = fnRetAccIn.Length >= fnCnt && fnParamWriteIn.Length >= fnCnt && fnCnt > 0
     let fnRetAcc : int array = if useCallerBufs then fnRetAccIn else Array.create (if fnCnt > 0 then fnCnt else 1) (int AccessPerm.ReadWrite)
     let fnParamWriteMask : int array = if useCallerBufs then fnParamWriteIn else Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)

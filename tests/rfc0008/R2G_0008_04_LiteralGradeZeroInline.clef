@@ -1,0 +1,13 @@
+module R2G_0008_04_LiteralGradeZeroInline
+
+let literal MAX_N = 64
+let gradeZero pureDouble (x: int) : int = x * 2
+let inline apply2 (f: inline int -> int -> int) (a: int) (b: int) : int = f a b
+
+[<Measure>]
+type m
+
+[<EntryPoint>]
+let main (_: string array) : int =
+    let total = apply2 (fun a b -> a + b) MAX_N (pureDouble 1)
+    if total = 66 then 0 else 1

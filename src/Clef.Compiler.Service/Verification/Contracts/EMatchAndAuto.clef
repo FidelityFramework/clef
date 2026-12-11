@@ -54,7 +54,7 @@ open Clef.Compiler.Service.Verification.Contracts.PolyRingAndGroebner
 // indirect `0 <= idx.[i] < m` + `data.[j] >= 0`). Records `SAT_QF_BUDGET` on cap.
 // =========================================================================
 
-let [<Literal>] QF_INST_BUDGET_MAX = 8
+let literal QF_INST_BUDGET_MAX = 8
 
 prove cc_qf_budget_sanity () =
     ensure (QF_INST_BUDGET_MAX = 8 && (int SatMaskBit.QfBudget) = 512)

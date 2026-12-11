@@ -2,8 +2,7 @@ module CE_07_FlatYieldAndOverloadedCustomOps
 
 type Acc = { mutable sum: int }
 
-[<CeBuilder; CeFlatYield>]
-module DomAccCe =
+module DomAccCe : ceBuilder, ceFlatYield =
     let Init (a: Acc) : Acc = a
 
     [<CeOp("YieldInto")>]

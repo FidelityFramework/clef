@@ -1,15 +1,13 @@
 module CE_16_CeExtendsOverride
 
-[<CeBuilder>]
-module BaseCe =
+module BaseCe : ceBuilder =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v
         | Error e -> Error e
     let Return (x: int) : Result<int, int> = Ok x
 
-[<CeBuilder; CeExtends(BaseCe)>]
-module PlusTenCe =
+module PlusTenCe : ceBuilder, ceExtends(BaseCe) =
     let Return (x: int) : Result<int, int> = Ok (x + 10)
 
 let run () : int =

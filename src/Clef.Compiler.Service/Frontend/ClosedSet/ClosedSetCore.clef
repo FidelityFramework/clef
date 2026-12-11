@@ -21,9 +21,9 @@ open Clef.Arena.SyntaxKinds
 //   (`CCS8511`), empty meet (`CCS8502`), and unsettled Tier 2/4 verdicts.
 // =========================================================================
 
-let [<Literal>] CS_MAX_ROWS = 256
-let [<Literal>] CS_MAX_TP = 8
-let [<Literal>] CS_MAX_ARMS = 64
+let literal CS_MAX_ROWS = 256
+let literal CS_MAX_TP = 8
+let literal CS_MAX_ARMS = 64
 
 prove cs_engine_budget_bounds =
     ensure (CS_MAX_ROWS = CS_UNIV_CAP && CS_MAX_ROWS = CS_UNIV_WORDS * 64 && CS_MAX_TP = 8)

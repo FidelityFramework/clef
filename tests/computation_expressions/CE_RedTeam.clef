@@ -5,10 +5,9 @@ module CE_RedTeam
 // 2. Hygiene / variable-capture defense (outer `let v = 100` vs `ResultCe.Bind`'s `| Ok v -> f v`!)
 // 3. `return` expression referencing `Return`'s param name `x` (JS TDZ defense!)
 // 4. `use!` + downstream `let!` short-circuit still releases resource deterministically!
-// 5. `if/elif/else` inside `[<CeFlatYield>]`!
+// 5. `if/elif/else` inside `ceFlatYield`!
 
-[<CeBuilder>]
-module ResultCe =
+module ResultCe : ceBuilder =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v
@@ -20,8 +19,7 @@ module ResultCe =
 
 type Trace = { mutable v: int }
 
-[<CeBuilder>]
-module TraceResCe =
+module TraceResCe : ceBuilder =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v
@@ -54,8 +52,7 @@ let testUseShortCircuit (tr: Trace) : Result<int, int> =
 
 type Bag = { mutable acc: int }
 
-[<CeBuilder; CeFlatYield>]
-module BagCe =
+module BagCe : ceBuilder, ceFlatYield =
     let Init (b: Bag) : Bag = b
     let YieldInto (b: Bag) (v: int) : unit = b.acc <- b.acc + v
     let Run (b: Bag) : int = b.acc

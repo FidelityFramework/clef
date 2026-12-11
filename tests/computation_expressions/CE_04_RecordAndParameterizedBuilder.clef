@@ -14,8 +14,7 @@ let optReturn (x: int) : Option<int> = Some x
 
 type Ctx = { mutable total: int }
 
-[<CeBuilder; CeFlatYield>]
-module ParamCe =
+module ParamCe : ceBuilder, ceFlatYield =
     let Init (c: Ctx) : Ctx = c
     let YieldInto (c: Ctx) (x: int) : unit =
         c.total <- c.total + x

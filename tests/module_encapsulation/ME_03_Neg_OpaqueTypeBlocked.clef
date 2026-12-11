@@ -1,9 +1,10 @@
 module ME_03_Neg_OpaqueTypeBlocked
 
-module HandleMod : signature
+signature
     type Handle
     val mk : int -> Handle
-end =
+end
+module HandleMod =
     type Handle = { rawId: int }
     let mk (x: int) : Handle = { rawId = x }
 

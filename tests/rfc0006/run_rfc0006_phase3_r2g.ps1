@@ -223,8 +223,7 @@ type BadArrInv =
 # P3-11: Transitive zero-init violating struct record invariant -> CCS8482 / CCS8483
 Expect-Fail "P3_11_ZeroInitViolatesInvariant" @"
 module M
-[<Struct>]
-type PosBox =
+type PosBox : struct =
     { Val: int }
     invariant fun b -> b.Val > 0
 let bad () : PosBox array = Array.zeroCreate<PosBox> 4
@@ -233,8 +232,7 @@ let bad () : PosBox array = Array.zeroCreate<PosBox> 4
 # P3-12: Transitive zero-init ALLOWED when struct zero_value satisfies invariant
 Expect-PassAndRun "P3_12_ZeroInitSatisfiesInvariant" @"
 module M
-[<Struct>]
-type NonNeg =
+type NonNeg : struct =
     { Val: int }
     invariant fun b -> b.Val >= 0
 [<EntryPoint>]
@@ -251,8 +249,7 @@ signature S =
     type Box
 end
 module Impl : S =
-    [<Struct>]
-    type Box = { X: int }
+    type Box : struct = { X: int }
 let bad () : Impl.Box array = Array.zeroCreate<Impl.Box> 4
 "@ "CCS8461"
 

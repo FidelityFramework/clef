@@ -1,7 +1,6 @@
 module CE_05_OverloadedBindAndSourceLifting
 
-[<CeBuilder>]
-module FlexCe =
+module FlexCe : ceBuilder =
     [<CeOp("Source")>]
     let sourceRes (m: Result<int, int>) : Result<int, int> = m
 

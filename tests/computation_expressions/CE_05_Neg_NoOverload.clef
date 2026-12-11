@@ -1,7 +1,6 @@
 module CE_05_Neg_NoOverload
 
-[<CeBuilder>]
-module IntOnlyCe =
+module IntOnlyCe : ceBuilder =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v

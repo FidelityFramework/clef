@@ -16,8 +16,7 @@ let makeCapturingCmd (bias: int) : Cmd =
     let f = fun (p: ParseRes) -> p.Raw.Length + bias
     { Name = "cap"; Handler = f }
 
-[<CeBuilder; CeFlatYield>]
-module SharedSpecBuilder =
+module SharedSpecBuilder : ceBuilder, ceFlatYield =
     let Init () : CmdAcc = { Spec = "init"; Count = 0 }
     [<CustomOperation("add")>]
     let Add (acc: CmdAcc) (n: int) : unit =

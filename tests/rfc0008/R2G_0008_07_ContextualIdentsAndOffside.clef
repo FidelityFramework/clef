@@ -1,0 +1,23 @@
+module R2G_0008_07_ContextualIdentsAndOffside : ceBuilder
+let x = 1
+
+let literal = "ok"
+let gradeZero = 0
+let volatile = 1
+let offset = 4
+let flags = 3
+let ceBuilder = true
+let noCopy = 7
+
+type Names = {
+    literal : string
+    gradeZero : int
+    volatile : int
+    offset : int
+    flags : int
+    ceBuilder : bool
+    noCopy : int
+}
+
+let names () : Names =
+    { literal = literal; gradeZero = gradeZero; volatile = volatile; offset = offset; flags = flags; ceBuilder = ceBuilder; noCopy = noCopy }

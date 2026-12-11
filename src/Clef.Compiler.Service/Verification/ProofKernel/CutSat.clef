@@ -20,33 +20,33 @@ open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 //     an exact integer contradiction `0 <= -1` (never wraps `int64`).
 // =========================================================================
 
-let [<Literal>] PK_CS_MAX_VARS = 64
-let [<Literal>] PK_CS_MAX_CONSTRS = 256
-let [<Literal>] PK_CS_MAX_NEQ = 32
-let [<Literal>] PK_CS_MAX_STEPS = 512
-let [<Literal>] PK_CS_ROW_STRIDE = 68
-let [<Literal>] PK_CS_LE_BASE = 16
-let [<Literal>] PK_CS_NEQ_BASE = 17424
-let [<Literal>] PK_CS_VAL_BASE = 19600
-let [<Literal>] PK_CS_ELIM_BASE = 19664
-let [<Literal>] PK_CS_ORDER_BASE = 19728
-let [<Literal>] PK_CS_RANK_BASE = 19792
-let [<Literal>] PK_CS_TMP_BASE = 19856
-let [<Literal>] PK_CS_ALLOC_LEN = 20000
+let literal PK_CS_MAX_VARS = 64
+let literal PK_CS_MAX_CONSTRS = 256
+let literal PK_CS_MAX_NEQ = 32
+let literal PK_CS_MAX_STEPS = 512
+let literal PK_CS_ROW_STRIDE = 68
+let literal PK_CS_LE_BASE = 16
+let literal PK_CS_NEQ_BASE = 17424
+let literal PK_CS_VAL_BASE = 19600
+let literal PK_CS_ELIM_BASE = 19664
+let literal PK_CS_ORDER_BASE = 19728
+let literal PK_CS_RANK_BASE = 19792
+let literal PK_CS_TMP_BASE = 19856
+let literal PK_CS_ALLOC_LEN = 20000
 
 // Header slot indices (`0..15`)
-let [<Literal>] PK_CS_HDR_NVARS = 0
-let [<Literal>] PK_CS_HDR_NLE = 1
-let [<Literal>] PK_CS_HDR_NNEQ = 2
-let [<Literal>] PK_CS_HDR_UNSAT = 3
-let [<Literal>] PK_CS_HDR_UNSAT_MASK = 4
-let [<Literal>] PK_CS_HDR_OVF = 5
+let literal PK_CS_HDR_NVARS = 0
+let literal PK_CS_HDR_NLE = 1
+let literal PK_CS_HDR_NNEQ = 2
+let literal PK_CS_HDR_UNSAT = 3
+let literal PK_CS_HDR_UNSAT_MASK = 4
+let literal PK_CS_HDR_OVF = 5
 
 // Row field offsets inside each `PK_CS_ROW_STRIDE = 68` slot
-let [<Literal>] PK_CS_OFF_RHS = 64
-let [<Literal>] PK_CS_OFF_MASK = 65
-let [<Literal>] PK_CS_OFF_ACTIVE = 66
-let [<Literal>] PK_CS_OFF_MAXV = 67
+let literal PK_CS_OFF_RHS = 64
+let literal PK_CS_OFF_MASK = 65
+let literal PK_CS_OFF_ACTIVE = 66
+let literal PK_CS_OFF_MAXV = 67
 
 prove pk_cutsat_layout_valid =
     ensure (PK_CS_LE_BASE + PK_CS_MAX_CONSTRS * PK_CS_ROW_STRIDE = PK_CS_NEQ_BASE &&
