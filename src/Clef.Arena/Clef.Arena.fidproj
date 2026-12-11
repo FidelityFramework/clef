@@ -15,6 +15,7 @@ Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fid
 output_kind = "library"
 sources = [
     "SyntaxKinds.clef",
+    "VmSoaArena.clef",
     "Utf8Lexer.clef",
     "ClefParser.clef"
 ]

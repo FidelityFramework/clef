@@ -1,0 +1,222 @@
+module Clef.Arena.VmSoaArena
+
+// =========================================================================
+// 64-bit Host Virtual-Memory Reserved Strided-Column SoA Arena (Zone A)
+//   One contiguous `View<int>` reservation of `ColCnt * ColVSpaceElems` i64
+//   elements; column `c` owns the fixed stride `[c * V .. (c + 1) * V)`.
+//   Pages are committed lazily per column and retired exactly once via the
+//   sticky `VM_META_RELEASED` bit. No raw addresses, no pointer arithmetic,
+//   no null views: failed reservations yield a non-null 0-length view.
+// =========================================================================
+
+[<FidelityExtern("clef_rt", "__clef_vm_reserve_i64")>]
+val clef_vm_reserve_i64 ([<Abi(Sint64)>] totalElems: int) : View<int>
+    require (totalElems >= 0)
+    ensure fun r -> r.Length = 0 || r.Length = totalElems
+
+/// Commits `[elemOff .. elemOff + elemCnt)` of `backing`; returns `1` on success, `0` on rejection or OS failure.
+[<FidelityExtern("clef_rt", "__clef_vm_commit_i64", Ret = Sint32)>]
+val clef_vm_commit_i64 (backing: View<int>) ([<Abi(Sint64)>] elemOff: int) ([<Abi(Sint64)>] elemCnt: int) : int
+    require (elemOff >= 0 && elemCnt >= 0 && elemOff + elemCnt <= backing.Length)
+
+/// Decommits `[elemOff .. elemOff + elemCnt)` of `backing`; returns `1` on success, `0` on rejection or OS failure.
+[<FidelityExtern("clef_rt", "__clef_vm_decommit_i64", Ret = Sint32)>]
+val clef_vm_decommit_i64 (backing: View<int>) ([<Abi(Sint64)>] elemOff: int) ([<Abi(Sint64)>] elemCnt: int) : int
+    require (elemOff >= 0 && elemCnt >= 0 && elemOff + elemCnt <= backing.Length)
+
+/// Releases the whole reservation behind `backing`; a 0-length sentinel view is a no-op returning `1`.
+[<FidelityExtern("clef_rt", "__clef_vm_release_i64", Ret = Sint32)>]
+val clef_vm_release_i64 (backing: View<int>) : int
+
+let literal VM_PAGE_ELEMS = 512
+let literal VM_GROW_MIN_ELEMS = 8192
+let literal VM_GROW_MAX_STEP = 262144
+let literal VM_VSPACE_STD = 2097152
+let literal VM_VSPACE_LARGE = 8388608
+
+let literal VM_META_CAP = 0
+let literal VM_META_HIGHWATER = 1
+let literal VM_META_FAILED = 2
+let literal VM_META_GROWS = 3
+let literal VM_META_RELEASED = 4
+let literal VM_META_LEN = 5
+
+prove vm_soa_alignment_laws =
+    ensure (
+        VM_PAGE_ELEMS % 4 = 0
+        && VM_PAGE_ELEMS % 8 = 0
+        && VM_GROW_MIN_ELEMS % VM_PAGE_ELEMS = 0
+        && VM_GROW_MAX_STEP % VM_GROW_MIN_ELEMS = 0
+        && VM_VSPACE_STD % VM_GROW_MIN_ELEMS = 0
+        && VM_VSPACE_LARGE % VM_GROW_MIN_ELEMS = 0
+    )
+
+/// Rounds `n` up to the next multiple of `gran`.
+let vmAlignUpElems (n: int) (gran: int) : int =
+    require (n >= 0 && gran >= 1 && n <= 1000000000 && gran <= 1000000000)
+    ensure fun r -> r >= n && r >= 0
+    let rem = n % gran
+    if rem <= 0 || rem >= gran then n else n + (gran - rem)
+
+type VmSoaTable : struct =
+    { ColCnt: int
+      ColVSpaceElems: int
+      WarmFloorElems: int
+      Backing: View<int>
+      Meta: int array }
+
+/// Warm per-column capacity of `t`: `WarmFloorElems` page-aligned and clamped to the column stride (`0` if out of range).
+let vmTableWarmElems (t: VmSoaTable) : int =
+    ensure fun r -> r >= 0
+    if t.WarmFloorElems < 0 || t.WarmFloorElems > 1000000000 || t.ColVSpaceElems <= 0 then 0
+    else
+        let w = vmAlignUpElems t.WarmFloorElems VM_PAGE_ELEMS
+        if w > t.ColVSpaceElems then t.ColVSpaceElems else w
+
+/// Reserves `colCnt` column strides of `colVSpaceElems` elements and pre-commits the warm floor per column.
+/// On any reserve/commit failure the table is returned already retired (`FAILED = 1`, `RELEASED = 1`) over a 0-length view.
+let vmTableCreate (colCnt: int) (colVSpaceElems: int) (warmFloorElems: int) : VmSoaTable =
+    require (colCnt >= 1 && colCnt <= 64 && colVSpaceElems >= VM_GROW_MIN_ELEMS && colVSpaceElems <= 16777216 && warmFloorElems >= VM_PAGE_ELEMS && warmFloorElems <= colVSpaceElems)
+    ensure fun r -> r.ColCnt = colCnt && r.Meta.Length >= VM_META_LEN && ((r.ColVSpaceElems = colVSpaceElems && r.Backing.Length = colCnt * colVSpaceElems) || (r.ColVSpaceElems = 0 && r.Backing.Length = 0))
+    let meta : int array = Array.zeroCreate VM_META_LEN
+    let totalElems = colCnt * colVSpaceElems
+    let warmA = vmAlignUpElems warmFloorElems VM_PAGE_ELEMS
+    let warmElems = if warmA > colVSpaceElems then colVSpaceElems else warmA
+    let backing : View<int> = if totalElems >= 0 then clef_vm_reserve_i64 totalElems else View.ofArray (Array.zeroCreate 0)
+    let mutable ok = totalElems > 0 && backing.Length = totalElems
+    let mutable c = 0
+    let mutable colOff = 0
+    while ok && c < colCnt do
+        invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * 16777216)
+        decreases (colCnt - c)
+        if warmElems > 0 && colOff + warmElems <= backing.Length then
+            if clef_vm_commit_i64 backing colOff warmElems <> 1 then ok <- false
+        else
+            ok <- false
+        colOff <- colOff + colVSpaceElems
+        c <- c + 1
+    if ok && backing.Length = colCnt * colVSpaceElems then
+        meta.[VM_META_CAP] <- warmElems
+        meta.[VM_META_HIGHWATER] <- warmElems
+        meta.[VM_META_FAILED] <- 0
+        meta.[VM_META_GROWS] <- 0
+        meta.[VM_META_RELEASED] <- 0
+        { ColCnt = colCnt
+          ColVSpaceElems = colVSpaceElems
+          WarmFloorElems = warmFloorElems
+          Backing = backing
+          Meta = meta }
+    else
+        if backing.Length > 0 then
+            let _ = clef_vm_release_i64 backing
+            ()
+        meta.[VM_META_CAP] <- 0
+        meta.[VM_META_HIGHWATER] <- 0
+        meta.[VM_META_FAILED] <- 1
+        meta.[VM_META_GROWS] <- 0
+        meta.[VM_META_RELEASED] <- 1
+        let emptyArr : int array = Array.zeroCreate 0
+        { ColCnt = colCnt
+          ColVSpaceElems = 0
+          WarmFloorElems = warmFloorElems
+          Backing = View.ofArray emptyArr
+          Meta = meta }
+
+/// Committed per-column capacity, or `0` once the table is failed or released.
+let vmTableCap (t: VmSoaTable) : int =
+    require (t.Meta.Length >= VM_META_LEN)
+    if t.Meta.[VM_META_RELEASED] <> 0 || t.Meta.[VM_META_FAILED] <> 0 then 0 else t.Meta.[VM_META_CAP]
+
+/// `true` iff the reservation is live, well-shaped, and neither failed nor released.
+let vmTableIsReady (t: VmSoaTable) : bool =
+    require (t.Meta.Length >= VM_META_LEN)
+    t.ColVSpaceElems > 0 && t.Backing.Length = t.ColCnt * t.ColVSpaceElems && t.Meta.[VM_META_FAILED] = 0 && t.Meta.[VM_META_RELEASED] = 0
+
+/// The full reserved stride of column `colIdx` (only `[0 .. vmTableCap t)` is committed).
+let vmTableCol (t: VmSoaTable) (colIdx: int) : View<int> =
+    require (0 <= colIdx && colIdx < t.ColCnt && t.ColVSpaceElems >= 1 && t.ColCnt * t.ColVSpaceElems = t.Backing.Length && t.Meta.Length >= VM_META_LEN && t.Meta.[VM_META_RELEASED] = 0 && t.Meta.[VM_META_FAILED] = 0)
+    ensure fun r -> r.Length >= 0 && r.Length <= t.Backing.Length
+    let vspace = t.ColVSpaceElems
+    let lo = colIdx * vspace
+    let hi = lo + vspace - 1
+    let res = View.slice lo hi t.Backing
+    res
+
+/// Cold path: commits `[oldCap .. newCap)` in every column, where `newCap >= needElems` grows by
+/// `max(VM_GROW_MIN_ELEMS, min(oldCap, VM_GROW_MAX_STEP))`, aligned up to `VM_GROW_MIN_ELEMS` and clamped to the stride.
+/// Fails closed (`false`, no state change) on a retired/malformed table, an over-stride request, or a commit failure.
+let vmTableGrowCold (t: VmSoaTable) (needElems: int) : bool =
+    require (t.Meta.Length >= VM_META_LEN && needElems >= 0)
+    let colCnt = t.ColCnt
+    let vspace = t.ColVSpaceElems
+    if t.Meta.[VM_META_RELEASED] <> 0 || t.Meta.[VM_META_FAILED] <> 0 || colCnt <= 0 || colCnt > 64 || vspace <= 0 || vspace > 16777216 || t.Backing.Length <> colCnt * vspace || needElems > vspace then
+        false
+    else
+        let oldCap = t.Meta.[VM_META_CAP]
+        if oldCap < 0 || oldCap > vspace then false
+        elif needElems <= oldCap then true
+        else
+            let stepA = if oldCap < VM_GROW_MAX_STEP then oldCap else VM_GROW_MAX_STEP
+            let step = if stepA < VM_GROW_MIN_ELEMS then VM_GROW_MIN_ELEMS else stepA
+            let target0 = if needElems > oldCap + step then needElems else oldCap + step
+            let target = if target0 > vspace then vspace else target0
+            let alignedA = if target <= 1000000000 then vmAlignUpElems target VM_GROW_MIN_ELEMS else vspace
+            let newCap = if alignedA > vspace then vspace else alignedA
+            let growCnt = newCap - oldCap
+            let mutable ok = growCnt > 0
+            let mutable c = 0
+            let mutable colOff = 0
+            while ok && c < colCnt do
+                invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * 16777216)
+                decreases (colCnt - c)
+                let off = colOff + oldCap
+                if off >= 0 && growCnt > 0 && off + growCnt <= t.Backing.Length then
+                    if clef_vm_commit_i64 t.Backing off growCnt <> 1 then ok <- false
+                else
+                    ok <- false
+                colOff <- colOff + vspace
+                c <- c + 1
+            if ok then
+                t.Meta.[VM_META_CAP] <- newCap
+                if t.Meta.[VM_META_HIGHWATER] < newCap then t.Meta.[VM_META_HIGHWATER] <- newCap
+                t.Meta.[VM_META_GROWS] <- t.Meta.[VM_META_GROWS] + 1
+                true
+            else
+                false
+
+/// Hot path: `true` iff `needElems` per-column elements are committed, growing cold only on a miss.
+let vmTableEnsure (t: VmSoaTable) (needElems: int) : bool =
+    require (t.Meta.Length >= VM_META_LEN && needElems >= 0)
+    if t.Meta.[VM_META_RELEASED] = 0 && t.Meta.[VM_META_FAILED] = 0 && needElems <= t.Meta.[VM_META_CAP] then true
+    else vmTableGrowCold t needElems
+
+/// Decommits every column back to its warm floor (`[warm .. cap)`) and resets `CAP` to the warm floor.
+let vmTableTrimToWarm (t: VmSoaTable) : unit =
+    require (t.Meta.Length >= VM_META_LEN)
+    let warm = vmTableWarmElems t
+    let curCap = t.Meta.[VM_META_CAP]
+    let colCnt = t.ColCnt
+    let vspace = t.ColVSpaceElems
+    if t.Meta.[VM_META_RELEASED] = 0 && t.Meta.[VM_META_FAILED] = 0 && colCnt > 0 && colCnt <= 64 && vspace > 0 && vspace <= 16777216 && curCap > warm && curCap <= vspace then
+        let trimCnt = curCap - warm
+        let mutable c = 0
+        let mutable colOff = 0
+        while c < colCnt do
+            invariant (0 <= c && c <= colCnt && 0 <= colOff && colOff <= c * 16777216)
+            decreases (colCnt - c)
+            let off = colOff + warm
+            if off >= 0 && trimCnt > 0 && off + trimCnt <= t.Backing.Length then
+                let _ = clef_vm_decommit_i64 t.Backing off trimCnt
+                ()
+            colOff <- colOff + vspace
+            c <- c + 1
+        t.Meta.[VM_META_CAP] <- warm
+
+/// Exact-once idempotent retirement: the first call sets the sticky `RELEASED` bit and unmaps the reservation.
+let vmTableRelease (t: VmSoaTable) : unit =
+    require (t.Meta.Length >= VM_META_LEN)
+    if t.Meta.[VM_META_RELEASED] = 0 then
+        t.Meta.[VM_META_RELEASED] <- 1
+        t.Meta.[VM_META_CAP] <- 0
+        let _ = clef_vm_release_i64 t.Backing
+        ()
