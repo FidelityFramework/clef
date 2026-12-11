@@ -150,6 +150,9 @@ let rec tcExtractPhantomElemUniverse (elN: int) (outRetNode: int array) (outTpIn
                     else -1
         else -1
 
+let isForeignHandleTy (ty: int) : bool =
+    isForeignTy ty || isRoJsRefTy ty
+
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : int =
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
@@ -260,7 +263,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 if pTyNode = -2 then (int PrimType.Unit)
                                 elif pTyNode >= 0 then resolveTypeNode pTyNode src tok ast ex sym st
                                 else (int PrimType.Int)
-                            ast.Ty.[cpn] <- nodeIndex (pty)
+                            setAccessParamType cpn pty ast tok sym st
                             ex.[cPStart + pi] <- cpn
                             pi <- pi + 1
                     let initRet =
@@ -329,7 +332,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     if initRet = (int PrimType.Unknown) then
                         _sFn.RetTy.[cfo] <- if bodyTy <> (int PrimType.Unknown) then bodyTy else (int PrimType.Int)
                     else
-                        checkForeignCompat initRet bodyTy _sFn.NameOff.[cfo] _sFn.NameLen.[cfo] sym st
+                        checkAccessCompat initRet bodyTy _sFn.NameOff.[cfo] _sFn.NameLen.[cfo] sym st
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
                     st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloor
                     st.[(stSlotIdx StateSlot.InContract)] <- savedInC
@@ -402,6 +405,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 ast.F4.[o] <- nodeIndex (int VarKind.Local)
                 ast.F5.[o] <- li
                 ty <- _sLoc.Ty.[loV]
+                if isPassingRefTy ty && not (isPassingRefTy expectedTy) then
+                    if isOutRefTy ty then
+                        reportOblDiagAt "CCS8021 [AccessWriteOnly]: cannot load an outref" ns nl (int DiagKind.AccessWriteOnly) sym st
+                    ty <- accessElemTy sym ty
                 if locKindV = LocKind.LocalErased then
                     ast.Aux.[o] <- _sLoc.AuxVal.[loV] + 1
                 elif locKindV = LocKind.LocalFn then
@@ -629,7 +636,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ast.F4.[o] <- nodeIndex (int FieldKind.LoopStateField)
                         ast.F5.[o] <- 0
                         ty <- (int PrimType.Int)
-                    elif isForeignTy lhsTy then
+                    elif isForeignHandleTy lhsTy then
                         reportOblDiagAt "CCS8091 [ForeignOpForbidden]: property access is forbidden on foreign JsValue/JsRef<'T>" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.ForeignOp) sym st
                         ty <- (int PrimType.Int)
                     else
@@ -642,7 +649,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let targetTy = resolveTypeNode tyNode src tok ast ex sym st
             let argTyE = checkExpr argN (int PrimType.Int) src tok ast ex sym strBuf st
             let atokE = tcAstTok ast argN 0
-            checkForeignCompat (int PrimType.Int) argTyE (if atokE >= 0 then tokStart tok atokE else tokStart tok kwT) (if atokE >= 0 then tokLen tok atokE else tokLen tok kwT) sym st
+            checkAccessCompat (int PrimType.Int) argTyE (if atokE >= 0 then tokStart tok atokE else tokStart tok kwT) (if atokE >= 0 then tokLen tok atokE else tokLen tok kwT) sym st
             if isEnumTy targetTy then
                 let ei = targetTy - (int TypeRange.EnumBase)
                 let eoC = ei
@@ -823,7 +830,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let vTokR = tcAstTok ast vExpr 0
                     let rErrOff = if vTokR >= 0 then tokStart tok vTokR else tokStart tok fTok
                     let rErrLen = if vTokR >= 0 then tokLen tok vTokR else tokLen tok fTok
-                    checkForeignCompat fTy actFTy rErrOff rErrLen sym st
+                    checkAccessCompat fTy actFTy rErrOff rErrLen sym st
                     noteBoxNeed sym fTy st
                     i <- i + 1
                 if baseN < 0 then
@@ -875,16 +882,27 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
         | NodeKind.Unary ->
             let op = ast.F1.[o].Idx
             let subN = ast.F2.[o].Idx
-            let subTy = checkExpr subN expectedTy src tok ast ex sym strBuf st
+            let operandHint =
+                if op = (int TokenKind.Amp) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Var) then
+                    let nt = ast.F1.[subN].Idx
+                    let li = findLocal src sym st (tokStart tok nt) (tokLen tok nt)
+                    if li >= 0 && isPassingRefTy _sLoc.Ty.[li] then _sLoc.Ty.[li] else expectedTy
+                else expectedTy
+            let subTy = checkExpr subN operandHint src tok ast ex sym strBuf st
             if op = (int TokenKind.Amp) then
                 if subN >= 0 && subN < ast.Kind.Length && (int ast.Kind.[subN]) = (int NodeKind.Field) && toFieldKind ast.F4.[subN].Idx <> FieldKind.EnumMember then
                     let recvN = ast.F1.[subN].Idx
                     if recvN >= 0 && recvN < ast.Kind.Length && isBitPackedTy sym ast.Ty.[recvN].Idx then
                         let ft = ast.F2.[subN].Idx
                         reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: cannot take byref of an individual sub-byte BitPacked field; take whole-struct byref instead" (if ft >= 0 then tokStart tok ft else 0) (if ft >= 0 then tokLen tok ft else 1) (int DiagKind.BitPackedInvalidTarget) sym st
-                ty <- subTy
+                if isPassingRefTy subTy then ty <- subTy
+                elif (expectedTy = (int PrimType.Unknown) || isPassingRefTy expectedTy) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Var) && toVarKind ast.F4.[subN].Idx = VarKind.Local then
+                    let li = ast.F5.[subN]
+                    if li >= 0 && (_sLoc.SlotInfo.[li] &&& 1) <> 0 then ty <- internByRefType sym st subTy
+                    else ty <- internInRefType sym st subTy
+                else ty <- subTy
             else
-                if isForeignTy subTy then
+                if isForeignHandleTy subTy then
                     let ut = tcAstTok ast ast.F2.[o].Idx 0
                     reportOblDiagAt "CCS8091 [ForeignOpForbidden]: unary operation is forbidden on foreign JsValue/JsRef<'T>" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.ForeignOp) sym st
                 elif tcIsOpaqueNominalOutside subTy sym st then
@@ -939,7 +957,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     else
                         if rtElem <> (int PrimType.Unknown) && ht <> (int PrimType.Unknown) then
                             let ltTok = tcAstTok ast lhsN 0
-                            checkForeignCompat rtElem ht (if ltTok >= 0 then tokStart tok ltTok else 0) (if ltTok >= 0 then tokLen tok ltTok else 1) sym st
+                            checkAccessCompat rtElem ht (if ltTok >= 0 then tokStart tok ltTok else 0) (if ltTok >= 0 then tokLen tok ltTok else 1) sym st
                         ty <- if rtElem <> (int PrimType.Unknown) then rt else internListType sym ht
             else
             let lhsIsBareEmpty =
@@ -960,7 +978,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 lt <- checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
                 let rhsExpB = if isUnresolvedEmptyContainer lt sym then (int PrimType.Unknown) else lt
                 rt <- checkExpr rhsN rhsExpB src tok ast ex sym strBuf st
-            if isForeignTy lt || isForeignTy rt then
+            if isForeignHandleTy lt || isForeignHandleTy rt then
                 let bt = tcAstTok ast lhsN 0
                 reportOblDiagAt "CCS8091 [ForeignOpForbidden]: arithmetic and comparison operations are forbidden on foreign JsValue/JsRef<'T>" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.ForeignOp) sym st
             elif (tcIsOpaqueNominalOutside lt sym st || tcIsOpaqueNominalOutside rt sym st) &&
@@ -1065,18 +1083,22 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let at = checkExpr arrN (int PrimType.Unknown) src tok ast ex sym strBuf st
             let idxTy = checkExpr idxN (int PrimType.Int) src tok ast ex sym strBuf st
             let itokI = tcAstTok ast idxN 0
-            checkForeignCompat (int PrimType.Int) idxTy (if itokI >= 0 then tokStart tok itokI else 0) (if itokI >= 0 then tokLen tok itokI else 1) sym st
+            checkAccessCompat (int PrimType.Int) idxTy (if itokI >= 0 then tokStart tok itokI else 0) (if itokI >= 0 then tokLen tok itokI else 1) sym st
             checkStaticArrBounds arrN idxN at src tok ast ex sym st
-            if at = (int PrimType.IntArr) || at = (int PrimType.OctetArr) || at = (int PrimType.OctetView) || at = (int PrimType.OctetRoView) then ty <- (int PrimType.Int)
+            if isWoViewTy at then
+                let atok = tcAstTok ast arrN 0
+                checkViewLoad at (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) sym st
+                ty <- accessElemTy sym at
+            elif at = (int PrimType.IntArr) || at = (int PrimType.OctetArr) || at = (int PrimType.OctetView) || at = (int PrimType.OctetRoView) then ty <- (int PrimType.Int)
             elif at = (int PrimType.Str) then ty <- (int PrimType.Char)
             elif at = (int PrimType.StrArr) then
                 st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                 ty <- (int PrimType.Str)
             elif isGenericArrTy at || isStridedI64ViewTy at then
-                let et = contiguousElemTy sym at
+                let et = accessElemTy sym at
                 noteBoxNeed sym et st
                 ty <- et
-            elif isForeignTy at then
+            elif isForeignHandleTy at then
                 let atok = tcAstTok ast arrN 0
                 reportOblDiagAt "CCS8091 [ForeignOpForbidden]: indexing is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.ForeignOp) sym st
                 ty <- (int PrimType.Int)
@@ -1090,7 +1112,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 ty <- (int PrimType.Int)
         | NodeKind.ArrLength ->
             let tgtTy = checkExpr ast.F1.[o].Idx (int PrimType.Unknown) src tok ast ex sym strBuf st
-            if isForeignTy tgtTy then
+            if isForeignHandleTy tgtTy then
                 let atok = tcAstTok ast ast.F1.[o].Idx 0
                 reportOblDiagAt "CCS8091 [ForeignOpForbidden]: .Length is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.ForeignOp) sym st
             elif tcIsAbsAbbrevTy tgtTy sym then
@@ -1138,7 +1160,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             if hitTok >= 0 then
                                 csRecordDiag (tokStart tok hitTok) (tokLen tok hitTok) (int DiagKind.CsUntouchableVar) sym st
                         (int PrimType.Int)
-                ast.Ty.[pn] <- nodeIndex (pty)
+                setAccessParamType pn pty ast tok sym st
                 psL.[pi] <- pty
                 pi <- pi + 1
             // Pre-allocate function & lambda metadata slots so recursive nested functions can resolve themselves!
@@ -1256,7 +1278,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         if argCnt >= 1 then
                             let lTyZ = ast.Ty.[ex.[argStart]].Idx
                             let atZ = tcAstTok ast ex.[argStart] 0
-                            checkForeignCompat (int PrimType.Int) lTyZ (if atZ >= 0 then tokStart tok atZ else tokStart tok memT) (if atZ >= 0 then tokLen tok atZ else tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) lTyZ (if atZ >= 0 then tokStart tok atZ else tokStart tok memT) (if atZ >= 0 then tokLen tok atZ else tokLen tok memT) sym st
                             let lv = evalConstIntScoped ex.[argStart] src tok ast ex sym st
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
                                 let at = tcAstTok ast ex.[argStart] 0
@@ -1270,15 +1292,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             ty <- expectedTy
                         else ty <- (int PrimType.IntArr)
                     | CallKind.ArrBlit ->
+                        if argCnt >= 1 then checkViewLoad ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
                             reportOblDiagAt "CCS8480 [ContractImpureExpression]: Array.blit mutation is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
                         if argCnt >= 1 && tcIsOpaqueNominalOutside ast.Ty.[ex.[argStart]].Idx sym st then
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Array.blit cannot inspect opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                         if argCnt >= 3 && tcIsOpaqueNominalOutside ast.Ty.[ex.[argStart + 2]].Idx sym st then
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Array.blit cannot mutate opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
-                        if argCnt >= 2 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
-                        if argCnt >= 4 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 3]].Idx (tokStart tok memT) (tokLen tok memT) sym st
-                        if argCnt >= 5 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 4]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 2 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 4 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 3]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 5 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 4]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.Unit)
                     | CallKind.ArrLen ->
                         if argCnt >= 1 then
@@ -1291,14 +1314,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         else ast.F5.[o] <- -1
                         ty <- (int PrimType.Int)
                     | CallKind.ArrSlice ->
-                        if argCnt >= 1 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
-                        if argCnt >= 2 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 2 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         let srcTy = if argCnt >= 3 then ast.Ty.[ex.[argStart + 2]].Idx else (int PrimType.IntArr)
+                        checkViewLoad srcTy (tokStart tok memT) (tokLen tok memT) sym st
                         if isOctetViewTy srcTy || srcTy = (int PrimType.OctetArr) then
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
                             ty <- (int PrimType.OctetArr)
                         elif isContiguousTy srcTy then
-                            let et = contiguousElemTy sym srcTy
+                            let et = accessElemTy sym srcTy
                             if et = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                             elif et <> (int PrimType.Int) && et <> (int PrimType.Unknown) then noteBoxNeed sym et st
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
@@ -1307,13 +1331,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             reportOblDiagAt "CCS0001 [TypeMismatch]: Array.slice requires an array or view argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                             ty <- (int PrimType.IntArr)
                     | CallKind.ArrTake | CallKind.ArrSkip ->
-                        if argCnt >= 1 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         let srcTy = if argCnt >= 2 then ast.Ty.[ex.[argStart + 1]].Idx else (int PrimType.IntArr)
+                        checkViewLoad srcTy (tokStart tok memT) (tokLen tok memT) sym st
                         if isOctetViewTy srcTy || srcTy = (int PrimType.OctetArr) then
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
                             ty <- (int PrimType.OctetArr)
                         elif isContiguousTy srcTy then
-                            let et = contiguousElemTy sym srcTy
+                            let et = accessElemTy sym srcTy
                             if et = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                             elif et <> (int PrimType.Int) && et <> (int PrimType.Unknown) then noteBoxNeed sym et st
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
@@ -1323,11 +1348,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             ty <- (int PrimType.IntArr)
                     | CallKind.ArrCopy ->
                         let srcTy = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.IntArr)
+                        checkViewLoad srcTy (tokStart tok memT) (tokLen tok memT) sym st
                         if isOctetViewTy srcTy || srcTy = (int PrimType.OctetArr) then
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
                             ty <- (int PrimType.OctetArr)
                         elif isContiguousTy srcTy then
-                            let et = contiguousElemTy sym srcTy
+                            let et = accessElemTy sym srcTy
                             if et = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                             elif et <> (int PrimType.Int) && et <> (int PrimType.Unknown) then noteBoxNeed sym et st
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
@@ -1344,24 +1370,27 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             reportOblDiagAt "CCS8022 [AccessWiden]: cannot widen ReadOnlyView to mutable View" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessWiden) sym st
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
                             ty <- (int PrimType.OctetView)
-                        elif isRoViewTy srcTy then
+                        elif isRoViewTy srcTy || isWoViewTy srcTy then
                             reportOblDiagAt "CCS8022 [AccessWiden]: cannot widen ReadOnlyView to mutable View" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessWiden) sym st
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                            ty <- internViewType sym (contiguousElemTy sym srcTy)
+                            ty <- internViewType sym (accessElemTy sym srcTy)
                         elif isContiguousTy srcTy then
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                            ty <- internViewType sym (contiguousElemTy sym srcTy)
+                            ty <- internViewType sym (accessElemTy sym srcTy)
                         else
                             reportOblDiagAt "CCS0001 [TypeMismatch]: View.ofArray requires an array argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                             ty <- internViewType sym (int PrimType.Int)
                     | CallKind.ViewAsRo ->
                         let srcTy = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.IntArr)
-                        if srcTy = (int PrimType.OctetArr) || isOctetViewTy srcTy then
+                        if isWoViewTy srcTy then
+                            reportOblDiagAt "CCS8022 [AccessWiden]: cannot convert a write-only view to read-only" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessWiden) sym st
+                            ty <- internRoViewType sym (accessElemTy sym srcTy)
+                        elif srcTy = (int PrimType.OctetArr) || isOctetViewTy srcTy then
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
                             ty <- (int PrimType.OctetRoView)
                         elif isContiguousTy srcTy then
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                            ty <- internRoViewType sym (contiguousElemTy sym srcTy)
+                            ty <- internRoViewType sym (accessElemTy sym srcTy)
                         else
                             reportOblDiagAt "CCS0001 [TypeMismatch]: View.asReadOnly requires a view or array argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                             ty <- internRoViewType sym (int PrimType.Int)
@@ -1376,10 +1405,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         else ast.F5.[o] <- -1
                         ty <- (int PrimType.Int)
                     | CallKind.ViewSlice ->
-                        if argCnt >= 1 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
-                        if argCnt >= 2 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 2 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         let srcTy = if argCnt >= 3 then ast.Ty.[ex.[argStart + 2]].Idx else (int PrimType.IntArr)
-                        if isRoViewTy srcTy || isViewTy srcTy then
+                        if isAnyViewTy srcTy then
                             noteEmptyGlobalNeed sym srcTy
                             ty <- srcTy
                         elif srcTy = (int PrimType.OctetArr) then
@@ -1394,11 +1423,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             ty <- internViewType sym (int PrimType.Int)
                     | CallKind.ViewToArray ->
                         let srcTy = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.IntArr)
+                        checkViewLoad srcTy (tokStart tok memT) (tokLen tok memT) sym st
                         if isOctetViewTy srcTy || srcTy = (int PrimType.OctetArr) then
                             sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
                             ty <- (int PrimType.OctetArr)
                         elif isContiguousTy srcTy then
-                            let et = contiguousElemTy sym srcTy
+                            let et = accessElemTy sym srcTy
                             if et = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                             elif et <> (int PrimType.Int) && et <> (int PrimType.Unknown) then noteBoxNeed sym et st
                             let resA = if et = (int PrimType.Str) then (int PrimType.StrArr) elif et = (int PrimType.Int) then (int PrimType.IntArr) else internArrType sym et
@@ -1409,10 +1439,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             ty <- (int PrimType.IntArr)
                     | CallKind.ListOf ->
                         let srcTy = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.IntArr)
+                        checkViewLoad srcTy (tokStart tok memT) (tokLen tok memT) sym st
                         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 1
                         st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
                         if isContiguousTy srcTy then
-                            let et = contiguousElemTy sym srcTy
+                            let et = accessElemTy sym srcTy
                             if et <> (int PrimType.Unknown) then noteBoxNeed sym et st
                             ty <- internListType sym et
                         else
@@ -1429,7 +1460,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ty <- (int PrimType.Int)
                     | CallKind.ArenaCreate ->
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                         st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
                         ty <- (int PrimType.Arena)
@@ -1453,7 +1484,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ty <- cTyA
                             else
                                 let arTy = checkExpr arArgN (int PrimType.Arena) src tok ast ex sym strBuf st
-                                checkForeignCompat (int PrimType.Arena) arTy (tokStart tok memT) (tokLen tok memT) sym st
+                                checkAccessCompat (int PrimType.Arena) arTy (tokStart tok memT) (tokLen tok memT) sym st
                                 ty <- checkExpr compN expectedTy src tok ast ex sym strBuf st
                         else
                             ty <- (int PrimType.IntArr)
@@ -1471,14 +1502,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     | CallKind.ArenaAlloc ->
                         if argCnt >= 1 then
                             let a0T = ast.Ty.[ex.[argStart]].Idx
-                            checkForeignCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 2 then
                             let nTy = ast.Ty.[ex.[argStart + 1]].Idx
-                            checkForeignCompat (int PrimType.Int) nTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) nTy (tokStart tok memT) (tokLen tok memT) sym st
                             let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
                                 reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
-                        let elemA = if isAnyViewTy expectedTy then contiguousElemTy sym expectedTy else (int PrimType.Int)
+                        let elemA = if isAnyViewTy expectedTy then accessElemTy sym expectedTy else (int PrimType.Int)
                         if tcTyContainsOpaqueOutside elemA sym st 0 then
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract elements with Arena.alloc" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                         elif not (tcComputeZeroInhabited elemA sym 0) then
@@ -1491,16 +1522,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     | CallKind.ArenaAllocFill ->
                         if argCnt >= 1 then
                             let a0T = ast.Ty.[ex.[argStart]].Idx
-                            checkForeignCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 2 then
                             let nTy = ast.Ty.[ex.[argStart + 1]].Idx
-                            checkForeignCompat (int PrimType.Int) nTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) nTy (tokStart tok memT) (tokLen tok memT) sym st
                             let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
                                 reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
                         let valTy =
                             if argCnt >= 3 && ast.Ty.[ex.[argStart + 2]].Idx <> (int PrimType.Unknown) then ast.Ty.[ex.[argStart + 2]].Idx
-                            elif isAnyViewTy expectedTy then contiguousElemTy sym expectedTy
+                            elif isAnyViewTy expectedTy then accessElemTy sym expectedTy
                             else (int PrimType.Int)
                         noteBoxNeed sym valTy st
                         if valTy = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
@@ -1510,21 +1541,21 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     | CallKind.ArenaAllocInit ->
                         if argCnt >= 1 then
                             let arTy = checkExpr ex.[argStart] (int PrimType.Arena) src tok ast ex sym strBuf st
-                            checkForeignCompat (int PrimType.Arena) arTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Arena) arTy (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 2 then
                             let lTyI = checkExpr ex.[argStart + 1] (int PrimType.Int) src tok ast ex sym strBuf st
-                            checkForeignCompat (int PrimType.Int) lTyI (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) lTyI (tokStart tok memT) (tokLen tok memT) sym st
                             let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
                                 reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
-                        let rawExpElem = if isAnyViewTy expectedTy then contiguousElemTy sym expectedTy else (int PrimType.Unknown)
+                        let rawExpElem = if isAnyViewTy expectedTy then accessElemTy sym expectedTy else (int PrimType.Unknown)
                         let expElem = if rawExpElem <> (int PrimType.Unknown) && not (tcTypeContainsTvar rawExpElem sym 0) then rawExpElem else (int PrimType.Unknown)
                         let mutable elemTy = if expElem <> (int PrimType.Unknown) then expElem else (int PrimType.Int)
                         if argCnt >= 3 then
                             let fHint = internFnSig sym st 1 expElem (int PrimType.Int) 0 0 0
                             let fTy = checkExpr ex.[argStart + 2] fHint src tok ast ex sym strBuf st
                             let ftI = tcAstTok ast ex.[argStart + 2] 0
-                            checkForeignCompat fHint fTy (if ftI >= 0 then tokStart tok ftI else tokStart tok memT) (if ftI >= 0 then tokLen tok ftI else tokLen tok memT) sym st
+                            checkAccessCompat fHint fTy (if ftI >= 0 then tokStart tok ftI else tokStart tok memT) (if ftI >= 0 then tokLen tok ftI else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart + 2] (if ftI >= 0 then tokStart tok ftI else tokStart tok memT) (if ftI >= 0 then tokLen tok ftI else tokLen tok memT) src tok ast ex sym st
                             tcMarkEscapeExpr ex.[argStart + 2] ast ex sym st 0
                             if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then
@@ -1538,17 +1569,17 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ty <- internViewType sym elemTy
                     | CallKind.ArenaRemaining ->
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Arena) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Arena) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.Int)
                     | CallKind.ArenaReset ->
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Arena) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Arena) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.Unit)
                     | CallKind.ArrCreate ->
                         if argCnt >= 1 then
                             let lTyC = ast.Ty.[ex.[argStart]].Idx
                             let atC = tcAstTok ast ex.[argStart] 0
-                            checkForeignCompat (int PrimType.Int) lTyC (if atC >= 0 then tokStart tok atC else tokStart tok memT) (if atC >= 0 then tokLen tok atC else tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) lTyC (if atC >= 0 then tokStart tok atC else tokStart tok memT) (if atC >= 0 then tokLen tok atC else tokLen tok memT) sym st
                             let lv = evalConstIntScoped ex.[argStart] src tok ast ex sym st
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
                                 let at = tcAstTok ast ex.[argStart] 0
@@ -1571,7 +1602,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         if argCnt >= 1 then
                             let lTyI = checkExpr ex.[argStart] (int PrimType.Int) src tok ast ex sym strBuf st
                             let atI = tcAstTok ast ex.[argStart] 0
-                            checkForeignCompat (int PrimType.Int) lTyI (if atI >= 0 then tokStart tok atI else tokStart tok memT) (if atI >= 0 then tokLen tok atI else tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) lTyI (if atI >= 0 then tokStart tok atI else tokStart tok memT) (if atI >= 0 then tokLen tok atI else tokLen tok memT) sym st
                             let lv = evalConstIntScoped ex.[argStart] src tok ast ex sym st
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
                                 let at = tcAstTok ast ex.[argStart] 0
@@ -1583,7 +1614,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let fHint = internFnSig sym st 1 expElem (int PrimType.Int) 0 0 0
                             let fTy = checkExpr ex.[argStart + 1] fHint src tok ast ex sym strBuf st
                             let ftI = tcAstTok ast ex.[argStart + 1] 0
-                            checkForeignCompat fHint fTy (if ftI >= 0 then tokStart tok ftI else tokStart tok memT) (if ftI >= 0 then tokLen tok ftI else tokLen tok memT) sym st
+                            checkAccessCompat fHint fTy (if ftI >= 0 then tokStart tok ftI else tokStart tok memT) (if ftI >= 0 then tokLen tok ftI else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart + 1] (if ftI >= 0 then tokStart tok ftI else tokStart tok memT) (if ftI >= 0 then tokLen tok ftI else tokLen tok memT) src tok ast ex sym st
                             tcMarkEscapeExpr ex.[argStart + 1] ast ex sym st 0
                             if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then
@@ -1599,14 +1630,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             if bi = (int CallKind.ArrFilter) && isAnyArrTy expectedTy && not (tcTypeContainsTvar expectedTy sym 0) then expectedTy
                             else (int PrimType.Unknown)
                         let mutable xsTy = if argCnt >= 2 then checkExpr ex.[argStart + 1] expXsArr src tok ast ex sym strBuf st else (int PrimType.IntArr)
+                        checkViewLoad xsTy (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 2 && tcIsOpaqueNominalOutside xsTy sym st then
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Array HOF cannot inspect opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
-                        let mutable elemTy = if isContiguousTy xsTy then contiguousElemTy sym xsTy else (int PrimType.Int)
+                        let mutable elemTy = if isContiguousTy xsTy then accessElemTy sym xsTy else (int PrimType.Int)
                         if argCnt >= 1 then
                             let pHint = internFnSig sym st 1 (int PrimType.Bool) elemTy 0 0 0
                             let pTy = checkExpr ex.[argStart] pHint src tok ast ex sym strBuf st
                             let ptF = tcAstTok ast ex.[argStart] 0
-                            checkForeignCompat pHint pTy (if ptF >= 0 then tokStart tok ptF else tokStart tok memT) (if ptF >= 0 then tokLen tok ptF else tokLen tok memT) sym st
+                            checkAccessCompat pHint pTy (if ptF >= 0 then tokStart tok ptF else tokStart tok memT) (if ptF >= 0 then tokLen tok ptF else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart] (if ptF >= 0 then tokStart tok ptF else tokStart tok memT) (if ptF >= 0 then tokLen tok ptF else tokLen tok memT) src tok ast ex sym st
                             tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                             if pTy >= (int TypeRange.FnBase) && pTy < (int TypeRange.TvarBase) then
@@ -1629,9 +1661,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             else xsTy
                     | CallKind.ArrMap ->
                         let mutable xsTy = if argCnt >= 2 then checkExpr ex.[argStart + 1] (int PrimType.Unknown) src tok ast ex sym strBuf st else (int PrimType.IntArr)
+                        checkViewLoad xsTy (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 2 && tcIsOpaqueNominalOutside xsTy sym st then
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Array.map cannot inspect opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
-                        let mutable inElemTy = if isContiguousTy xsTy then contiguousElemTy sym xsTy else (int PrimType.Int)
+                        let mutable inElemTy = if isContiguousTy xsTy then accessElemTy sym xsTy else (int PrimType.Int)
                         let rawExpOut = if isAnyArrTy expectedTy then arrElemTy expectedTy sym else (int PrimType.Unknown)
                         let expOutElem = if rawExpOut <> (int PrimType.Unknown) && not (tcTypeContainsTvar rawExpOut sym 0) then rawExpOut else (int PrimType.Unknown)
                         let mutable outElemTy = if expOutElem <> (int PrimType.Unknown) then expOutElem elif inElemTy <> (int PrimType.Unknown) then inElemTy else (int PrimType.Int)
@@ -1640,11 +1673,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let fTy = checkExpr ex.[argStart] fHint src tok ast ex sym strBuf st
                             let ftM = tcAstTok ast ex.[argStart] 0
                             if inElemTy <> (int PrimType.Unknown) && expOutElem <> (int PrimType.Unknown) then
-                                checkForeignCompat fHint fTy (if ftM >= 0 then tokStart tok ftM else tokStart tok memT) (if ftM >= 0 then tokLen tok ftM else tokLen tok memT) sym st
+                                checkAccessCompat fHint fTy (if ftM >= 0 then tokStart tok ftM else tokStart tok memT) (if ftM >= 0 then tokLen tok ftM else tokLen tok memT) sym st
                             elif fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then
                                 let p0Chk = tcFnParamTy sym (fTy - (int TypeRange.FnBase)) 0
                                 if inElemTy <> (int PrimType.Unknown) && p0Chk <> (int PrimType.Unknown) then
-                                    checkForeignCompat inElemTy p0Chk (if ftM >= 0 then tokStart tok ftM else tokStart tok memT) (if ftM >= 0 then tokLen tok ftM else tokLen tok memT) sym st
+                                    checkAccessCompat inElemTy p0Chk (if ftM >= 0 then tokStart tok ftM else tokStart tok memT) (if ftM >= 0 then tokLen tok ftM else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart] (if ftM >= 0 then tokStart tok ftM else tokStart tok memT) (if ftM >= 0 then tokLen tok ftM else tokLen tok memT) src tok ast ex sym st
                             tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                             if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then
@@ -1686,7 +1719,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let pHint = internFnSig sym st 1 (int PrimType.Bool) elemTy 0 0 0
                             let pTy = checkExpr ex.[argStart] pHint src tok ast ex sym strBuf st
                             let ptL = tcAstTok ast ex.[argStart] 0
-                            checkForeignCompat pHint pTy (if ptL >= 0 then tokStart tok ptL else tokStart tok memT) (if ptL >= 0 then tokLen tok ptL else tokLen tok memT) sym st
+                            checkAccessCompat pHint pTy (if ptL >= 0 then tokStart tok ptL else tokStart tok memT) (if ptL >= 0 then tokLen tok ptL else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart] (if ptL >= 0 then tokStart tok ptL else tokStart tok memT) (if ptL >= 0 then tokLen tok ptL else tokLen tok memT) src tok ast ex sym st
                             tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                             if pTy >= (int TypeRange.FnBase) && pTy < (int TypeRange.TvarBase) then
@@ -1726,11 +1759,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let fTy = checkExpr ex.[argStart] fHint src tok ast ex sym strBuf st
                             let ftL = tcAstTok ast ex.[argStart] 0
                             if inElemTy <> (int PrimType.Unknown) && expOutL <> (int PrimType.Unknown) then
-                                checkForeignCompat fHint fTy (if ftL >= 0 then tokStart tok ftL else tokStart tok memT) (if ftL >= 0 then tokLen tok ftL else tokLen tok memT) sym st
+                                checkAccessCompat fHint fTy (if ftL >= 0 then tokStart tok ftL else tokStart tok memT) (if ftL >= 0 then tokLen tok ftL else tokLen tok memT) sym st
                             elif fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then
                                 let p0ChkL = tcFnParamTy sym (fTy - (int TypeRange.FnBase)) 0
                                 if inElemTy <> (int PrimType.Unknown) && p0ChkL <> (int PrimType.Unknown) then
-                                    checkForeignCompat inElemTy p0ChkL (if ftL >= 0 then tokStart tok ftL else tokStart tok memT) (if ftL >= 0 then tokLen tok ftL else tokLen tok memT) sym st
+                                    checkAccessCompat inElemTy p0ChkL (if ftL >= 0 then tokStart tok ftL else tokStart tok memT) (if ftL >= 0 then tokLen tok ftL else tokLen tok memT) sym st
                             tcCheckHofCallbackInContract ex.[argStart] (if ftL >= 0 then tokStart tok ftL else tokStart tok memT) (if ftL >= 0 then tokLen tok ftL else tokLen tok memT) src tok ast ex sym st
                             tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                             if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then
@@ -1782,38 +1815,38 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
                             reportOblDiagAt "CCS8480 [ContractImpureExpression]: Console I/O is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         st.[(stSlotIdx StateSlot.UseStdout)] <- 1
                         ty <- (int PrimType.Unit)
                     | CallKind.ConEwriteln | CallKind.ConEwrite ->
                         if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
                             reportOblDiagAt "CCS8480 [ContractImpureExpression]: Console I/O is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         st.[(stSlotIdx StateSlot.UseStderr)] <- 1
                         ty <- (int PrimType.Unit)
                     | CallKind.FmtInt ->
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         st.[(stSlotIdx StateSlot.UseFmtInt)] <- 1
                         ty <- (int PrimType.Str)
                     | CallKind.FmtFloat ->
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Float) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Float) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         st.[(stSlotIdx StateSlot.UseFmtInt)] <- 1
                         st.[(stSlotIdx StateSlot.UseFmtFloat)] <- 1
                         ty <- (int PrimType.Str)
                     | CallKind.FmtChar ->
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Char) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Char) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.Str)
                     | CallKind.StrTobytes ->
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.IntArr)
                     | CallKind.StrFrombytes ->
                         if argCnt >= 1 then
-                            checkForeignCompat (int PrimType.IntArr) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.IntArr) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.Str)
                     | CallKind.StrLen ->
                         if argCnt >= 1 then
@@ -1824,14 +1857,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 reportOblDiagAt "CCS0001 [TypeMismatch]: String.length requires a string argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                         ty <- (int PrimType.Int)
                     | CallKind.StrCat2 ->
-                        if argCnt >= 1 then checkForeignCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
-                        if argCnt >= 2 then checkForeignCompat (int PrimType.Str) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 2 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         st.[(stSlotIdx StateSlot.UseStrCat)] <- 1
                         ty <- (int PrimType.Str)
                     | CallKind.BitsDivU | CallKind.BitsRemU ->
                         let mutable biChk = 0
                         while biChk < argCnt do
-                            checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + biChk]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + biChk]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                             biChk <- biChk + 1
                         if argCnt >= 2 then
                             let rv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
@@ -1842,7 +1875,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     | CallKind.BitsShrU ->
                         let mutable biChk = 0
                         while biChk < argCnt do
-                            checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + biChk]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + biChk]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                             biChk <- biChk + 1
                         if argCnt >= 2 then
                             let rv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
@@ -1853,7 +1886,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     | CallKind.BitsLtU | CallKind.BitsLeU | CallKind.BitsGtU | CallKind.BitsGeU ->
                         let mutable biChk = 0
                         while biChk < argCnt do
-                            checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + biChk]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + biChk]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                             biChk <- biChk + 1
                         ty <- (int PrimType.Bool)
                     | CallKind.BitsCtz | CallKind.BitsPopcount | CallKind.BitsSelect | CallKind.SimdMatchEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 | CallKind.SimdAnyNz4 | CallKind.SimdFindEq4 ->
@@ -1878,7 +1911,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             if tcIsOpaqueNominalOutside optArgT sym st then
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Option.defaultValue cannot unwrap opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             elif optArgT >= (int TypeRange.OptBase) && optArgT < (int TypeRange.ResBase) then
-                                checkForeignCompat sym.Raw.[(symSlot SymRegion.OptBase) + (optArgT - (int TypeRange.OptBase))] ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                                checkAccessCompat sym.Raw.[(symSlot SymRegion.OptBase) + (optArgT - (int TypeRange.OptBase))] ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 1 then ty <- ast.Ty.[ex.[argStart]].Idx
                         else ty <- (int PrimType.Int)
                     | CallKind.OptIssome | CallKind.OptIsnone | CallKind.ResIsok | CallKind.ResIserr ->
@@ -2081,6 +2114,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         let subTpS0M = if useSigP0M then seTpSDefM else tpStart
                                         let pAst0M = if useSigP0M then sigPNodesDefM.[ai1] else ast.F2.[ex.[pStart + ai1]].Idx
                                         if pAst0M >= 0 then
+                                            if (int ast.Kind.[pAst0M]) = (int NodeKind.TyNamed) then
+                                                let nt = ast.F1.[pAst0M].Idx
+                                                if tokEqLit src tok nt "inref" || tokEqLit src tok nt "outref" || tokEqLit src tok nt "byref" then
+                                                    expArg1M <- resolveTypeNode pAst0M src tok ast ex sym st
                                             let needM0 = csCollectTpMask pAst0M subTpS0M tpCntG src tok ast ex sym 0
                                             if needM0 <> 0 then
                                                 let mutable allB0 = true
@@ -2323,7 +2360,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                             else
                                                 argTys.[ci3] <- tcTryRefinePartialResCtor ex.[argStart + ci3] argTys.[ci3] expArgTy ast sym
                                             let atTok = tcAstTok ast ex.[argStart + ci3] 0
-                                            checkForeignCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                            checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
                                             ci3 <- ci3 + 1
                                         if sigRetAstG >= 0 then
                                             extRetG <- resolveTypeNode sigRetAstG src tok ast ex sym st
@@ -2341,7 +2378,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                             else
                                                 argTys.[ci3] <- tcTryRefinePartialResCtor ex.[argStart + ci3] argTys.[ci3] expArgTy ast sym
                                             let atTok = tcAstTok ast ex.[argStart + ci3] 0
-                                            checkForeignCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                            checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
                                             ci3 <- ci3 + 1
                                     let rawRet = if extRetG <> (int PrimType.Unknown) && not (tcTypeContainsTvar extRetG sym 0) then extRetG else _sFn.RetTy.[cfo]
                                     ty <- if rawRet = (int PrimType.Unknown) then (int PrimType.Int) else rawRet
@@ -2386,7 +2423,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 else (int PrimType.Unknown)
                             let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
                             let at = tcAstTok ast ex.[argStart + i] 0
-                            checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                            checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                             i <- i + 1
                         let rawModRet = _sFn.RetTy.[fo]
                         if modFi = st.[(stSlotIdx StateSlot.CurFn)] && not (hasFnFlag _sFn.Flags.[fo] FnFlag.Rec) then
@@ -2433,10 +2470,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 let expArgTy = if i < pCnt then phgFnParamTy sym so i else (int PrimType.Unknown)
                                 let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
                                 let at = tcAstTok ast ex.[argStart + i] 0
-                                checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                                checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                                 i <- i + 1
                             ty <- _sFnSig.RetTy.[so]
-                        elif isForeignTy cTy then
+                        elif isForeignHandleTy cTy then
                             reportOblDiagAt "CCS8091 [ForeignOpForbidden]: direct invocation is forbidden on foreign JsValue/JsRef<'T>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ForeignOp) sym st
                             ty <- (int PrimType.Int)
                         else
@@ -2460,10 +2497,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let expArgTy = if i < pCnt then phgFnParamTy sym so i else (int PrimType.Unknown)
                         let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
                         let at = tcAstTok ast ex.[argStart + i] 0
-                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                        checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                         i <- i + 1
                     ty <- _sFnSig.RetTy.[so]
-                elif isForeignTy cTy then
+                elif isForeignHandleTy cTy then
                     let ct = tcAstTok ast callee 0
                     reportOblDiagAt "CCS8091 [ForeignOpForbidden]: direct invocation is forbidden on foreign JsValue/JsRef<'T>" (if ct >= 0 then tokStart tok ct else 0) (if ct >= 0 then tokLen tok ct else 1) (int DiagKind.ForeignOp) sym st
                     ty <- (int PrimType.Int)
@@ -2478,7 +2515,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let preFiVar = ast.Aux.[o] - 1
                 let hasPreFiVar = preFiVar >= 0 && preFiVar < st.[(stSlotIdx StateSlot.FnCnt)]
                 let li = if hasPreFiVar then -1 else findLocal src sym st nns nnl
-                if li >= 0 && isForeignTy _sLoc.Ty.[li] then
+                if li >= 0 && isForeignHandleTy _sLoc.Ty.[li] then
                     let _ = checkExpr callee (int PrimType.Unknown) src tok ast ex sym strBuf st
                     reportOblDiagAt "CCS8091 [ForeignOpForbidden]: direct invocation is forbidden on foreign JsValue/JsRef<'T>" nns nnl (int DiagKind.ForeignOp) sym st
                     ty <- (int PrimType.Int)
@@ -2504,7 +2541,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let expArgTy = if i < pCnt then ast.Ty.[ex.[pStart + i]].Idx else (int PrimType.Unknown)
                         let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
                         let at = tcAstTok ast ex.[argStart + i] 0
-                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                        checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                         i <- i + 1
                     ty <- _sFn.RetTy.[efo]
                 elif li >= 0 && toLocKind _sLoc.Kind.[li] = LocKind.LocalFn then
@@ -2534,7 +2571,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let expArgTy = if i < pCnt then ast.Ty.[ex.[pStart + i]].Idx else (int PrimType.Unknown)
                         let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
                         let at = tcAstTok ast ex.[argStart + i] 0
-                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                        checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                         i <- i + 1
                     ty <- _sFn.RetTy.[fo]
                 elif li >= 0 && _sLoc.Ty.[li] >= (int TypeRange.FnBase) && _sLoc.Ty.[li] < (int TypeRange.TvarBase) then
@@ -2562,7 +2599,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let expArgTy = if i < pCnt then phgFnParamTy sym so i else (int PrimType.Unknown)
                         let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
                         let at = tcAstTok ast ex.[argStart + i] 0
-                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                        checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                         i <- i + 1
                     ty <- _sFnSig.RetTy.[so]
                 elif not hasPreFiVar && tokEqLit src tok nameTok "Some" then
@@ -2574,7 +2611,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let et = if argCnt >= 1 then checkExpr ex.[argStart] expElem src tok ast ex sym strBuf st else (int PrimType.Int)
                     if argCnt >= 1 then
                         let atS = tcAstTok ast ex.[argStart] 0
-                        checkForeignCompat expElem et (if atS >= 0 then tokStart tok atS else nns) (if atS >= 0 then tokLen tok atS else nnl) sym st
+                        checkAccessCompat expElem et (if atS >= 0 then tokStart tok atS else nns) (if atS >= 0 then tokLen tok atS else nnl) sym st
                     if argCnt >= 1 && et >= (int TypeRange.FnBase) && et < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                     noteBoxNeed sym et st
@@ -2588,7 +2625,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let ot = if argCnt >= 1 then checkExpr ex.[argStart] expOk src tok ast ex sym strBuf st else (int PrimType.Int)
                     if argCnt >= 1 then
                         let atO = tcAstTok ast ex.[argStart] 0
-                        checkForeignCompat expOk ot (if atO >= 0 then tokStart tok atO else nns) (if atO >= 0 then tokLen tok atO else nnl) sym st
+                        checkAccessCompat expOk ot (if atO >= 0 then tokStart tok atO else nns) (if atO >= 0 then tokLen tok atO else nnl) sym st
                     if argCnt >= 1 && ot >= (int TypeRange.FnBase) && ot < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                     noteBoxNeed sym ot st
@@ -2603,7 +2640,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let et = if argCnt >= 1 then checkExpr ex.[argStart] expErr src tok ast ex sym strBuf st else (int PrimType.Int)
                     if argCnt >= 1 then
                         let atE = tcAstTok ast ex.[argStart] 0
-                        checkForeignCompat expErr et (if atE >= 0 then tokStart tok atE else nns) (if atE >= 0 then tokLen tok atE else nnl) sym st
+                        checkAccessCompat expErr et (if atE >= 0 then tokStart tok atE else nns) (if atE >= 0 then tokLen tok atE else nnl) sym st
                     if argCnt >= 1 && et >= (int TypeRange.FnBase) && et < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr ex.[argStart] ast ex sym st 0
                     noteBoxNeed sym et st
@@ -2812,14 +2849,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 let expTup = internTupTypeArr sym st pCapD pArrD TupleKind.Ref
                                 let actTup = checkExpr ex.[argStart] expTup src tok ast ex sym strBuf st
                                 let atD = tcAstTok ast ex.[argStart] 0
-                                checkForeignCompat expTup actTup (if atD >= 0 then tokStart tok atD else nns) (if atD >= 0 then tokLen tok atD else nnl) sym st
+                                checkAccessCompat expTup actTup (if atD >= 0 then tokStart tok atD else nns) (if atD >= 0 then tokLen tok atD else nnl) sym st
                             else
                                 let mutable i = 0
                                 while i < argCnt do
                                     let expP = if i < payCnt then phgDuCasePayloadTy sym co i else (int PrimType.Unknown)
                                     let pt = checkExpr ex.[argStart + i] expP src tok ast ex sym strBuf st
                                     let atD = tcAstTok ast ex.[argStart + i] 0
-                                    checkForeignCompat expP pt (if atD >= 0 then tokStart tok atD else nns) (if atD >= 0 then tokLen tok atD else nnl) sym st
+                                    checkAccessCompat expP pt (if atD >= 0 then tokStart tok atD else nns) (if atD >= 0 then tokLen tok atD else nnl) sym st
                                     if pt >= (int TypeRange.FnBase) && pt < (int TypeRange.TvarBase) then
                                         tcMarkEscapeExpr ex.[argStart + i] ast ex sym st 0
                                     noteBoxNeed sym pt st
@@ -2933,6 +2970,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                                 let subTpS0U = if useSigP0U then seTpSDefU else tpStart
                                                 let pAst0U = if useSigP0U then sigPNodesDefU.[ai1] else ast.F2.[ex.[pStart + ai1]].Idx
                                                 if pAst0U >= 0 then
+                                                    if (int ast.Kind.[pAst0U]) = (int NodeKind.TyNamed) then
+                                                        let nt = ast.F1.[pAst0U].Idx
+                                                        if tokEqLit src tok nt "inref" || tokEqLit src tok nt "outref" || tokEqLit src tok nt "byref" then
+                                                            expArg1U <- resolveTypeNode pAst0U src tok ast ex sym st
                                                     let needU0 = csCollectTpMask pAst0U subTpS0U tpCntG src tok ast ex sym 0
                                                     if needU0 <> 0 then
                                                         let mutable allB0 = true
@@ -3173,7 +3214,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                                 else
                                                     argTys.[ci3] <- tcTryRefinePartialResCtor ex.[argStart + ci3] argTys.[ci3] expArgTy ast sym
                                                 let atTok = tcAstTok ast ex.[argStart + ci3] 0
-                                                checkForeignCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                                checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
                                                 ci3 <- ci3 + 1
                                             if sigRetAstGU >= 0 then
                                                 extRetGU <- resolveTypeNode sigRetAstGU src tok ast ex sym st
@@ -3191,7 +3232,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                                 else
                                                     argTys.[ci3] <- tcTryRefinePartialResCtor ex.[argStart + ci3] argTys.[ci3] expArgTy ast sym
                                                 let atTok = tcAstTok ast ex.[argStart + ci3] 0
-                                                checkForeignCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
+                                                checkAccessCompat expArgTy argTys.[ci3] (if atTok >= 0 then tokStart tok atTok else 0) (if atTok >= 0 then tokLen tok atTok else 1) sym st
                                                 ci3 <- ci3 + 1
                                         let rawRet = if extRetGU <> (int PrimType.Unknown) && not (tcTypeContainsTvar extRetGU sym 0) then extRetGU else _sFn.RetTy.[cfo]
                                         ty <- if rawRet = (int PrimType.Unknown) then (int PrimType.Int) else rawRet
@@ -3213,7 +3254,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         let expArgTy = if i < pCnt then phgFnParamTy sym so i else (int PrimType.Unknown)
                                         let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
                                         let at = tcAstTok ast ex.[argStart + i] 0
-                                        checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                                        checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                                         i <- i + 1
                                     ty <- _sFnSig.RetTy.[so]
                                 else
@@ -3277,7 +3318,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                             if i = 0 then polyArg0Ty <- actArgTy
                                             elif i = 1 then polyArg1Ty <- actArgTy
                                         else
-                                            checkForeignCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                                            checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                                         if isFloatTy expArgTy && isFloatTy actArgTy && expArgTy <> actArgTy then
                                             reportOblDiagAt "CCS8710 [UnitMismatch]: argument unit of measure does not match parameter" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.UnitMismatch) sym st
                                         elif expArgTy = (int TypeRange.TvarBase) + 250 && isFloatTy actArgTy then
@@ -3305,8 +3346,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         elif isFloatTy polyArg0Ty <> isFloatTy polyArg1Ty then
                                             reportOblDiagAt "CCS0001 [TypeMismatch]: mixed float and non-float operands in polymorphic arithmetic call" nns nnl (int DiagKind.TypeMismatch) sym st
                                         else
-                                            checkForeignCompat ast.Ty.[ex.[pStart]].Idx polyArg0Ty nns nnl sym st
-                                            checkForeignCompat ast.Ty.[ex.[pStart + 1]].Idx polyArg1Ty nns nnl sym st
+                                            checkAccessCompat ast.Ty.[ex.[pStart]].Idx polyArg0Ty nns nnl sym st
+                                            checkAccessCompat ast.Ty.[ex.[pStart + 1]].Idx polyArg1Ty nns nnl sym st
                                     let rawRet =
                                         if sigElNGU >= 0 && sigRetAstNGU >= 0 then
                                             let savedScNRU = sym.Raw.[(symSlot SymRegion.CsCurScope)]
@@ -3379,7 +3420,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if isMut = 0 && nameTok >= 0 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Lambda) then
                 ast.F5.[rhsN] <- nameTok + 1
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
-            checkForeignCompat tyAnnot rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) sym st
+            checkAccessCompat tyAnnot rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) sym st
             if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
                 reportOblDiagAt "CCS8710 [UnitMismatch]: let binding unit of measure does not match annotation" (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) (int DiagKind.UnitMismatch) sym st
             let finalTy = if tyAnnot <> (int PrimType.Unknown) then tyAnnot else rhsTy
@@ -3447,7 +3488,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 reportOblDiagAt "CCS8710 [UnitMismatch]: let binding unit of measure does not match annotation" (if nt0 >= 0 then tokStart tok nt0 else 0) (if nt0 >= 0 then tokLen tok nt0 else 1) (int DiagKind.UnitMismatch) sym st
             if tyAnnot <> (int PrimType.Unknown) then
                 let nt0 = if arity > 0 then ex.[nStart] else -1
-                checkForeignCompat tyAnnot rhsTy (if nt0 >= 0 then tokStart tok nt0 else 0) (if nt0 >= 0 then tokLen tok nt0 else 1) sym st
+                checkAccessCompat tyAnnot rhsTy (if nt0 >= 0 then tokStart tok nt0 else 0) (if nt0 >= 0 then tokLen tok nt0 else 1) sym st
             let finalTy = if tyAnnot <> (int PrimType.Unknown) then tyAnnot else rhsTy
             ast.F5.[o] <- finalTy
             if finalTy >= (int TypeRange.TupBase) && finalTy < (int TypeRange.OptBase) then
@@ -3473,15 +3514,18 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: mutable assignment is forbidden inside erased contracts" (tokStart tok ti) (tokLen tok ti) (int DiagKind.ContractImpure) sym st
             let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
             ast.F5.[o] <- li
-            let varTy = if li >= 0 then _sLoc.Ty.[li] else (int PrimType.Int)
+            let locTy = if li >= 0 then _sLoc.Ty.[li] else (int PrimType.Int)
+            let varTy = if isPassingRefTy locTy then accessElemTy sym locTy else locTy
             if li < 0 then
                 recordTypeDiag (tokStart tok ti) (tokLen tok ti) (int DiagKind.UndefIdent) sym st
-            elif (_sLoc.SlotInfo.[li] &&& 1) = 0 then
+            elif isInRefTy locTy then
+                reportOblDiagAt "CCS8020 [AccessImmutable]: cannot store through an inref" (tokStart tok ti) (tokLen tok ti) (int DiagKind.AccessImmut) sym st
+            elif not (isPassingRefTy locTy) && (_sLoc.SlotInfo.[li] &&& 1) = 0 then
                 reportOblDiagAt "CCS8020 [ImmutableBinding]: cannot reassign immutable binding" (tokStart tok ti) (tokLen tok ti) (int DiagKind.ImmutBinding) sym st
             let rhsTy = checkExpr ast.F2.[o].Idx varTy src tok ast ex sym strBuf st
             if rhsTy >= (int TypeRange.FnBase) && rhsTy < (int TypeRange.TvarBase) then
                 tcMarkEscapeExpr ast.F2.[o].Idx ast ex sym st 0
-            checkForeignCompat varTy rhsTy (tokStart tok ti) (tokLen tok ti) sym st
+            checkAccessCompat varTy rhsTy (tokStart tok ti) (tokLen tok ti) sym st
             ty <- (int PrimType.Unit)
         | NodeKind.AssignIdx ->
             let arrN = ast.F1.[o].Idx
@@ -3492,21 +3536,22 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let at = checkExpr arrN (int PrimType.Unknown) src tok ast ex sym strBuf st
             let idxTy = checkExpr idxN (int PrimType.Int) src tok ast ex sym strBuf st
             let itokAI = tcAstTok ast idxN 0
-            checkForeignCompat (int PrimType.Int) idxTy (if itokAI >= 0 then tokStart tok itokAI else 0) (if itokAI >= 0 then tokLen tok itokAI else 1) sym st
+            checkAccessCompat (int PrimType.Int) idxTy (if itokAI >= 0 then tokStart tok itokAI else 0) (if itokAI >= 0 then tokLen tok itokAI else 1) sym st
             checkStaticArrBounds arrN idxN at src tok ast ex sym st
             let elemTy =
-                if isRoViewTy at then
+                if isRoViewTy at || isRoJsRefTy at then
                     let atok = tcAstTok ast arrN 0
-                    reportOblDiagAt "CCS8020 [AccessImmutable]: cannot write through ReadOnlyView" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.AccessImmut) sym st
-                    contiguousElemTy sym at
+                    reportOblDiagAt "CCS8020 [AccessImmutable]: cannot write through a read-only view or handle" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.AccessImmut) sym st
+                    accessElemTy sym at
+                elif isWoViewTy at then accessElemTy sym at
                 elif at = (int PrimType.StrArr) then
                     st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                     (int PrimType.Str)
                 elif at = (int PrimType.IntArr) || at = (int PrimType.OctetArr) || at = (int PrimType.OctetView) then
                     (int PrimType.Int)
                 elif isGenericArrTy at || isStridedI64ViewTy at then
-                    contiguousElemTy sym at
-                elif isForeignTy at then
+                    accessElemTy sym at
+                elif isForeignHandleTy at then
                     let atok = tcAstTok ast arrN 0
                     reportOblDiagAt "CCS8091 [ForeignOpForbidden]: indexed assignment is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.ForeignOp) sym st
                     (int PrimType.Int)
@@ -3523,12 +3568,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 tcMarkEscapeExpr ast.F3.[o].Idx ast ex sym st 0
             noteBoxNeed sym valTy st
             let vt = tcAstTok ast ast.F3.[o].Idx 0
-            checkForeignCompat elemTy valTy (if vt >= 0 then tokStart tok vt else 0) (if vt >= 0 then tokLen tok vt else 1) sym st
+            checkAccessCompat elemTy valTy (if vt >= 0 then tokStart tok vt else 0) (if vt >= 0 then tokLen tok vt else 1) sym st
             ty <- (int PrimType.Unit)
         | NodeKind.If ->
             let condTy = checkExpr ast.F1.[o].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
             let ctokI = tcAstTok ast ast.F1.[o].Idx 0
-            checkForeignCompat (int PrimType.Bool) condTy (if ctokI >= 0 then tokStart tok ctokI else 0) (if ctokI >= 0 then tokLen tok ctokI else 1) sym st
+            checkAccessCompat (int PrimType.Bool) condTy (if ctokI >= 0 then tokStart tok ctokI else 0) (if ctokI >= 0 then tokLen tok ctokI else 1) sym st
             let thenN = ast.F2.[o].Idx
             let tt = checkExpr thenN expectedTy src tok ast ex sym strBuf st
             let elseN = ast.F3.[o].Idx
@@ -3550,7 +3595,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ty <- et
                     else
                         let etok = tcAstTok ast elseN 0
-                        checkForeignCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
+                        checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                         ty <- et
                 elif isUnresolvedEmptyContainer et sym && not (isUnresolvedEmptyContainer tt sym) then
                     if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) then
@@ -3558,11 +3603,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ty <- tt
                     else
                         let etok = tcAstTok ast elseN 0
-                        checkForeignCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
+                        checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                         ty <- tt
                 else
                     let etok = tcAstTok ast elseN 0
-                    checkForeignCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
+                    checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                     ty <- tt
         | NodeKind.Match ->
             let scrutN = ast.F1.[o].Idx
@@ -3597,7 +3642,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if guardN >= 0 then
                     let gTy = checkExpr guardN (int PrimType.Bool) src tok ast ex sym strBuf st
                     let gtokM = tcAstTok ast guardN 0
-                    checkForeignCompat (int PrimType.Bool) gTy (if gtokM >= 0 then tokStart tok gtokM else 0) (if gtokM >= 0 then tokLen tok gtokM else 1) sym st
+                    checkAccessCompat (int PrimType.Bool) gTy (if gtokM >= 0 then tokStart tok gtokM else 0) (if gtokM >= 0 then tokLen tok gtokM else 1) sym st
                 let armExp = if isUnresolvedEmptyContainer resTy sym then (int PrimType.Unknown) else resTy
                 let armTy = checkExpr bodyN armExp src tok ast ex sym strBuf st
                 if resTy = (int PrimType.Unknown) then resTy <- armTy
@@ -3612,16 +3657,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         resTy <- armTy
                     else
                         let btok = tcAstTok ast bodyN 0
-                        checkForeignCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
+                        checkAccessCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
                 elif isUnresolvedEmptyContainer armTy sym && not (isUnresolvedEmptyContainer resTy sym) && resTy <> (int PrimType.Unit) then
                     if (isAnyArrTy resTy && isAnyArrTy armTy) || (isBuiltinListTy resTy && isBuiltinListTy armTy) then
                         tcRefineEmptyContainerNode bodyN resTy ast ex sym 0
                     else
                         let btok = tcAstTok ast bodyN 0
-                        checkForeignCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
+                        checkAccessCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
                 elif resTy <> (int PrimType.Unit) && armTy <> (int PrimType.Unit) then
                     let btok = tcAstTok ast bodyN 0
-                    checkForeignCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
+                    checkAccessCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
                 st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
                 ai <- ai + 1
             if scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.TupBase) && armCnt > 0 then
@@ -3681,7 +3726,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: while loop is forbidden inside erased contracts" (if wt >= 0 then tokStart tok wt else 0) (if wt >= 0 then tokLen tok wt else 1) (int DiagKind.ContractImpure) sym st
             let condTyW = checkExpr ast.F1.[o].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
             let ctokW = tcAstTok ast ast.F1.[o].Idx 0
-            checkForeignCompat (int PrimType.Bool) condTyW (if ctokW >= 0 then tokStart tok ctokW else 0) (if ctokW >= 0 then tokLen tok ctokW else 1) sym st
+            checkAccessCompat (int PrimType.Bool) condTyW (if ctokW >= 0 then tokStart tok ctokW else 0) (if ctokW >= 0 then tokLen tok ctokW else 1) sym st
             let _ = checkExpr ast.F2.[o].Idx (int PrimType.Unit) src tok ast ex sym strBuf st
             ty <- (int PrimType.Unit)
         | NodeKind.For ->
@@ -3692,6 +3737,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if forLoopMode forMode = ForLoopMode.ContigIn then
                 let domN = ast.F2.[o].Idx
                 let domTy = checkExpr domN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let dt = tcAstTok ast domN 0
+                checkViewLoad domTy (if dt >= 0 then tokStart tok dt else 0) (if dt >= 0 then tokLen tok dt else 1) sym st
                 let mutable seqIdx = -1
                 if domN >= 0 && (int ast.Kind.[domN]) = (int NodeKind.CeSeqFor) then
                     seqIdx <- ast.F1.[domN].Idx
@@ -3704,7 +3751,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     if seqIdx >= 0 && seqIdx < SYM_CE_SEQ_CAP then
                         ast.F4.[o] <- nodeIndex (packForLoopMode ForLoopMode.ContigIn (seqIdx + 1))
                         _sCeSeq.C5.[seqIdx]
-                    elif isContiguousTy domTy then contiguousElemTy sym domTy
+                    elif isContiguousTy domTy then accessElemTy sym domTy
                     elif tcIsAbsAbbrevTy domTy sym then
                         let dtokFor = tcAstTok ast domN 0
                         reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot iterate over opaque abstract type outside its defining sealed module" (if dtokFor >= 0 then tokStart tok dtokFor else 0) (if dtokFor >= 0 then tokLen tok dtokFor else 1) (int DiagKind.OpaqueType) sym st
@@ -3719,10 +3766,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             else
                 let loTyF = checkExpr ast.F2.[o].Idx (int PrimType.Int) src tok ast ex sym strBuf st
                 let ltokF = tcAstTok ast ast.F2.[o].Idx 0
-                checkForeignCompat (int PrimType.Int) loTyF (if ltokF >= 0 then tokStart tok ltokF else 0) (if ltokF >= 0 then tokLen tok ltokF else 1) sym st
+                checkAccessCompat (int PrimType.Int) loTyF (if ltokF >= 0 then tokStart tok ltokF else 0) (if ltokF >= 0 then tokLen tok ltokF else 1) sym st
                 let hiTyF = checkExpr ast.F3.[o].Idx (int PrimType.Int) src tok ast ex sym strBuf st
                 let htokF = tcAstTok ast ast.F3.[o].Idx 0
-                checkForeignCompat (int PrimType.Int) hiTyF (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) sym st
+                checkAccessCompat (int PrimType.Int) hiTyF (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) sym st
                 let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
                 if varTok >= 0 then
                     pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) (int PrimType.Int) 0
@@ -3764,16 +3811,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         elemTy <- et
                     else
                         let etok = tcAstTok ast elN 0
-                        checkForeignCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
+                        checkAccessCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                 elif isUnresolvedEmptyContainer et sym && not (isUnresolvedEmptyContainer elemTy sym) then
                     if (isAnyArrTy elemTy && isAnyArrTy et) || (isBuiltinListTy elemTy && isBuiltinListTy et) then
                         tcRefineEmptyContainerNode elN elemTy ast ex sym 0
                     else
                         let etok = tcAstTok ast elN 0
-                        checkForeignCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
+                        checkAccessCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                 else
                     let etok = tcAstTok ast elN 0
-                    checkForeignCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
+                    checkAccessCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                 i <- i + 1
             if cnt = 0 then
                 if isAnyArrTy expectedTy && not (tcTypeContainsTvar expectedTy sym 0) then
@@ -3809,7 +3856,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if loN >= 0 then
                 let loTy = checkExpr loN (int PrimType.Int) src tok ast ex sym strBuf st
                 let lTok = tcAstTok ast loN 0
-                checkForeignCompat (int PrimType.Int) loTy (if lTok >= 0 then tokStart tok lTok else 0) (if lTok >= 0 then tokLen tok lTok else 1) sym st
+                checkAccessCompat (int PrimType.Int) loTy (if lTok >= 0 then tokStart tok lTok else 0) (if lTok >= 0 then tokLen tok lTok else 1) sym st
                 loVS <- evalConstIntScoped loN src tok ast ex sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
                     loOkS <- true
@@ -3820,7 +3867,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if hiN >= 0 then
                 let hiTy = checkExpr hiN (int PrimType.Int) src tok ast ex sym strBuf st
                 let hTok = tcAstTok ast hiN 0
-                checkForeignCompat (int PrimType.Int) hiTy (if hTok >= 0 then tokStart tok hTok else 0) (if hTok >= 0 then tokLen tok hTok else 1) sym st
+                checkAccessCompat (int PrimType.Int) hiTy (if hTok >= 0 then tokStart tok hTok else 0) (if hTok >= 0 then tokLen tok hTok else 1) sym st
                 hiVS <- evalConstIntScoped hiN src tok ast ex sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
                     hiOkS <- true
@@ -3834,7 +3881,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if hiOkS && hiVS >= arrLenS then
                     let hTok = tcAstTok ast hiN 0
                     reportOblDiagAt "CCS8350 [ArrayBounds]: compile-time slice end index out of bounds" (if hTok >= 0 then tokStart tok hTok else 0) (if hTok >= 0 then tokLen tok hTok else 1) (int DiagKind.OblBounds) sym st
-            if isForeignTy aTy then
+            if isForeignHandleTy aTy then
                 let atok = tcAstTok ast arrN 0
                 reportOblDiagAt "CCS8091 [ForeignOpForbidden]: slicing is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.ForeignOp) sym st
                 ty <- (int PrimType.Int)
@@ -3842,7 +3889,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let atok = tcAstTok ast arrN 0
                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: slicing is forbidden on opaque abstract type outside its defining sealed module" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.OpaqueType) sym st
                 ty <- (int PrimType.Int)
-            elif isRoViewTy aTy || isViewTy aTy then
+            elif isAnyViewTy aTy then
                 noteEmptyGlobalNeed sym aTy
                 ty <- aTy
             elif aTy = (int PrimType.OctetArr) then
@@ -3868,7 +3915,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if arenaN >= 0 then
                 let arTy = checkExpr arenaN (int PrimType.Arena) src tok ast ex sym strBuf st
                 let arTok = tcAstTok ast arenaN 0
-                checkForeignCompat (int PrimType.Arena) arTy (if arTok >= 0 then tokStart tok arTok else 0) (if arTok >= 0 then tokLen tok arTok else 1) sym st
+                checkAccessCompat (int PrimType.Arena) arTy (if arTok >= 0 then tokStart tok arTok else 0) (if arTok >= 0 then tokLen tok arTok else 1) sym st
             let elemHint =
                 if isAnyArrTy expectedTy then arrElemTy expectedTy sym
                 else (int PrimType.Unknown)
@@ -3878,26 +3925,26 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if compKind = ArrCompKind.Range then
                 let loTyC = checkExpr ex.[exStart] (int PrimType.Int) src tok ast ex sym strBuf st
                 let lTokC = tcAstTok ast ex.[exStart] 0
-                checkForeignCompat (int PrimType.Int) loTyC (if lTokC >= 0 then tokStart tok lTokC else 0) (if lTokC >= 0 then tokLen tok lTokC else 1) sym st
+                checkAccessCompat (int PrimType.Int) loTyC (if lTokC >= 0 then tokStart tok lTokC else 0) (if lTokC >= 0 then tokLen tok lTokC else 1) sym st
                 let hiTyC = checkExpr ex.[exStart + 1] (int PrimType.Int) src tok ast ex sym strBuf st
                 let hTokC = tcAstTok ast ex.[exStart + 1] 0
-                checkForeignCompat (int PrimType.Int) hiTyC (if hTokC >= 0 then tokStart tok hTokC else 0) (if hTokC >= 0 then tokLen tok hTokC else 1) sym st
+                checkAccessCompat (int PrimType.Int) hiTyC (if hTokC >= 0 then tokStart tok hTokC else 0) (if hTokC >= 0 then tokLen tok hTokC else 1) sym st
                 sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
                 ty <- (int PrimType.IntArr)
             elif compKind = ArrCompKind.RangeStep then
                 let loTyC = checkExpr ex.[exStart] (int PrimType.Int) src tok ast ex sym strBuf st
                 let lTokC = tcAstTok ast ex.[exStart] 0
-                checkForeignCompat (int PrimType.Int) loTyC (if lTokC >= 0 then tokStart tok lTokC else 0) (if lTokC >= 0 then tokLen tok lTokC else 1) sym st
+                checkAccessCompat (int PrimType.Int) loTyC (if lTokC >= 0 then tokStart tok lTokC else 0) (if lTokC >= 0 then tokLen tok lTokC else 1) sym st
                 let stepN = ex.[exStart + 1]
                 let stTyC = checkExpr stepN (int PrimType.Int) src tok ast ex sym strBuf st
                 let sTokC = tcAstTok ast stepN 0
-                checkForeignCompat (int PrimType.Int) stTyC (if sTokC >= 0 then tokStart tok sTokC else 0) (if sTokC >= 0 then tokLen tok sTokC else 1) sym st
+                checkAccessCompat (int PrimType.Int) stTyC (if sTokC >= 0 then tokStart tok sTokC else 0) (if sTokC >= 0 then tokLen tok sTokC else 1) sym st
                 let sv = evalConstIntScoped stepN src tok ast ex sym st
                 if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && sv = 0 then
                     reportOblDiagAt "CCS8350 [DivisorNonZero]: compile-time zero step in range comprehension" (if sTokC >= 0 then tokStart tok sTokC else 0) (if sTokC >= 0 then tokLen tok sTokC else 1) (int DiagKind.OblDiv0) sym st
                 let hiTyC = checkExpr ex.[exStart + 2] (int PrimType.Int) src tok ast ex sym strBuf st
                 let hTokC = tcAstTok ast ex.[exStart + 2] 0
-                checkForeignCompat (int PrimType.Int) hiTyC (if hTokC >= 0 then tokStart tok hTokC else 0) (if hTokC >= 0 then tokLen tok hTokC else 1) sym st
+                checkAccessCompat (int PrimType.Int) hiTyC (if hTokC >= 0 then tokStart tok hTokC else 0) (if hTokC >= 0 then tokLen tok hTokC else 1) sym st
                 sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
                 ty <- (int PrimType.IntArr)
             elif compKind = ArrCompKind.ForIn then
@@ -3905,8 +3952,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let condN = ex.[exStart + 1]
                 let bodyN = ex.[exStart + 2]
                 let xsTy = checkExpr xsN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let dt = tcAstTok ast xsN 0
+                checkViewLoad xsTy (if dt >= 0 then tokStart tok dt else 0) (if dt >= 0 then tokLen tok dt else 1) sym st
                 let domElem =
-                    if isContiguousTy xsTy then contiguousElemTy sym xsTy
+                    if isContiguousTy xsTy then accessElemTy sym xsTy
                     else
                         let xTok = tcAstTok ast xsN 0
                         reportOblDiagAt "CCS0001 [TypeMismatch]: array comprehension 'for ... in' requires an array or view" (if xTok >= 0 then tokStart tok xTok else 0) (if xTok >= 0 then tokLen tok xTok else 1) (int DiagKind.TypeMismatch) sym st
@@ -3917,7 +3966,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if condN >= 0 then
                     let cTyC = checkExpr condN (int PrimType.Bool) src tok ast ex sym strBuf st
                     let cTokC = tcAstTok ast condN 0
-                    checkForeignCompat (int PrimType.Bool) cTyC (if cTokC >= 0 then tokStart tok cTokC else 0) (if cTokC >= 0 then tokLen tok cTokC else 1) sym st
+                    checkAccessCompat (int PrimType.Bool) cTyC (if cTokC >= 0 then tokStart tok cTokC else 0) (if cTokC >= 0 then tokLen tok cTokC else 1) sym st
                 let bt = checkExpr bodyN settledHint src tok ast ex sym strBuf st
                 if bt >= (int TypeRange.FnBase) && bt < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr bodyN ast ex sym st 0
@@ -3935,10 +3984,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             elif compKind = ArrCompKind.ForRange then
                 let loTyC = checkExpr ex.[exStart] (int PrimType.Int) src tok ast ex sym strBuf st
                 let lTokC = tcAstTok ast ex.[exStart] 0
-                checkForeignCompat (int PrimType.Int) loTyC (if lTokC >= 0 then tokStart tok lTokC else 0) (if lTokC >= 0 then tokLen tok lTokC else 1) sym st
+                checkAccessCompat (int PrimType.Int) loTyC (if lTokC >= 0 then tokStart tok lTokC else 0) (if lTokC >= 0 then tokLen tok lTokC else 1) sym st
                 let hiTyC = checkExpr ex.[exStart + 1] (int PrimType.Int) src tok ast ex sym strBuf st
                 let hTokC = tcAstTok ast ex.[exStart + 1] 0
-                checkForeignCompat (int PrimType.Int) hiTyC (if hTokC >= 0 then tokStart tok hTokC else 0) (if hTokC >= 0 then tokLen tok hTokC else 1) sym st
+                checkAccessCompat (int PrimType.Int) hiTyC (if hTokC >= 0 then tokStart tok hTokC else 0) (if hTokC >= 0 then tokLen tok hTokC else 1) sym st
                 let condN = ex.[exStart + 2]
                 let bodyN = ex.[exStart + 3]
                 let savedLocC = st.[(stSlotIdx StateSlot.LocCnt)]
@@ -3947,7 +3996,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if condN >= 0 then
                     let cTyC = checkExpr condN (int PrimType.Bool) src tok ast ex sym strBuf st
                     let cTokC = tcAstTok ast condN 0
-                    checkForeignCompat (int PrimType.Bool) cTyC (if cTokC >= 0 then tokStart tok cTokC else 0) (if cTokC >= 0 then tokLen tok cTokC else 1) sym st
+                    checkAccessCompat (int PrimType.Bool) cTyC (if cTokC >= 0 then tokStart tok cTokC else 0) (if cTokC >= 0 then tokLen tok cTokC else 1) sym st
                 let bt = checkExpr bodyN settledHint src tok ast ex sym strBuf st
                 if bt >= (int TypeRange.FnBase) && bt < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr bodyN ast ex sym st 0
@@ -3996,25 +4045,29 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if yIsBang then
                 let expDom = if curElem <> (int PrimType.Unknown) then internArrType sym curElem else (int PrimType.Unknown)
                 let yt = checkExpr yExpr expDom src tok ast ex sym strBuf st
+                let dt = tcAstTok ast yExpr 0
+                checkViewLoad yt (if dt >= 0 then tokStart tok dt else 0) (if dt >= 0 then tokLen tok dt else 1) sym st
                 if isContiguousTy yt then
-                    let yEl = contiguousElemTy sym yt
+                    let yEl = accessElemTy sym yt
                     if sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] = (int PrimType.Unknown) && yEl <> (int PrimType.Unknown) then
                         sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] <- yEl
                     elif sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] <> (int PrimType.Unknown) && yEl <> (int PrimType.Unknown) then
                         let yTok = tcAstTok ast yExpr 0
-                        checkForeignCompat sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] yEl (if yTok >= 0 then tokStart tok yTok else 0) (if yTok >= 0 then tokLen tok yTok else 1) sym st
+                        checkAccessCompat sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] yEl (if yTok >= 0 then tokStart tok yTok else 0) (if yTok >= 0 then tokLen tok yTok else 1) sym st
                 else
                     let yTok = tcAstTok ast yExpr 0
                     reportOblDiagAt "CCS0001 [TypeMismatch]: 'yield!' inside array comprehension requires an array or view" (if yTok >= 0 then tokStart tok yTok else 0) (if yTok >= 0 then tokLen tok yTok else 1) (int DiagKind.TypeMismatch) sym st
             else
                 let yt = checkExpr yExpr curElem src tok ast ex sym strBuf st
+                let dt = tcAstTok ast yExpr 0
+                checkViewLoad yt (if dt >= 0 then tokStart tok dt else 0) (if dt >= 0 then tokLen tok dt else 1) sym st
                 if yt >= (int TypeRange.FnBase) && yt < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr yExpr ast ex sym st 0
                 if sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] = (int PrimType.Unknown) && yt <> (int PrimType.Unknown) then
                     sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] <- yt
                 elif sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] <> (int PrimType.Unknown) && yt <> (int PrimType.Unknown) then
                     let yTok = tcAstTok ast yExpr 0
-                    checkForeignCompat sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] yt (if yTok >= 0 then tokStart tok yTok else 0) (if yTok >= 0 then tokLen tok yTok else 1) sym st
+                    checkAccessCompat sym.Raw.[tcFlagIdx TcFlagSlot.CompYieldElemTy] yt (if yTok >= 0 then tokStart tok yTok else 0) (if yTok >= 0 then tokLen tok yTok else 1) sym st
             ty <- (int PrimType.Unit)
         | NodeKind.AssignField ->
             let recN = ast.F1.[o].Idx
@@ -4023,7 +4076,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: field mutation is forbidden inside erased contracts" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.ContractImpure) sym st
             let rTy = checkExpr recN (int PrimType.Unknown) src tok ast ex sym strBuf st
-            if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) then
+            if isRoJsRefTy rTy then
+                reportOblDiagAt "CCS8020 [AccessImmutable]: cannot mutate a read-only JavaScript handle" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.AccessImmut) sym st
+                checkExpr rhsN (int PrimType.Unknown) src tok ast ex sym strBuf st |> ignore
+            elif rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) then
                 let recId = rTy - (int TypeRange.RecBase)
                 let ro = recId
                 if _sRec.OwnerMod.[ro] <> 0 && _sRec.DeclNode.[ro] <> st.[(stSlotIdx StateSlot.CurMod)] then
@@ -4037,7 +4093,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     ast.F4.[o] <- nodeIndex (fIdx)
                     ast.F5.[o] <- fTy
                     let rFTy = checkExpr rhsN fTy src tok ast ex sym strBuf st
-                    checkForeignCompat fTy rFTy (tokStart tok fTok) (tokLen tok fTok) sym st
+                    checkAccessCompat fTy rFTy (tokStart tok fTok) (tokLen tok fTok) sym st
                     if rFTy >= (int TypeRange.FnBase) && rFTy < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr rhsN ast ex sym st 0
                     noteBoxNeed sym fTy st
@@ -4059,7 +4115,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             st.[(stSlotIdx StateSlot.InContract)] <- if prevInC = (int ContractTier.Check) then (int ContractTier.Check) else (int ContractTier.Proof)
             let cTyC = checkExpr ast.F2.[o].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
             let ctokC = tcAstTok ast ast.F2.[o].Idx 0
-            checkForeignCompat (int PrimType.Bool) cTyC (if ctokC >= 0 then tokStart tok ctokC else 0) (if ctokC >= 0 then tokLen tok ctokC else 1) sym st
+            checkAccessCompat (int PrimType.Bool) cTyC (if ctokC >= 0 then tokStart tok ctokC else 0) (if ctokC >= 0 then tokLen tok ctokC else 1) sym st
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             ty <- (int PrimType.Unit)
         | NodeKind.Decreases ->
@@ -4071,7 +4127,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let mTyD = checkExpr ast.F2.[o].Idx (int PrimType.Int) src tok ast ex sym strBuf st
             let mtokD = tcAstTok ast ast.F2.[o].Idx 0
             if not ((mTyD >= (int TypeRange.DuBase) && mTyD < (int TypeRange.TupBase)) || isBuiltinListTy mTyD) then
-                checkForeignCompat (int PrimType.Int) mTyD (if mtokD >= 0 then tokStart tok mtokD else 0) (if mtokD >= 0 then tokLen tok mtokD else 1) sym st
+                checkAccessCompat (int PrimType.Int) mTyD (if mtokD >= 0 then tokStart tok mtokD else 0) (if mtokD >= 0 then tokLen tok mtokD else 1) sym st
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             ty <- (int PrimType.Unit)
         | NodeKind.Ensure ->
@@ -4093,7 +4149,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 pushLocal sym st (tokStart tok rTok) (tokLen tok rTok) fnRetTy 0
             let eTyE = checkExpr ast.F2.[o].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
             let etokE = tcAstTok ast ast.F2.[o].Idx 0
-            checkForeignCompat (int PrimType.Bool) eTyE (if etokE >= 0 then tokStart tok etokE else 0) (if etokE >= 0 then tokLen tok etokE else 1) sym st
+            checkAccessCompat (int PrimType.Bool) eTyE (if etokE >= 0 then tokStart tok etokE else 0) (if etokE >= 0 then tokLen tok etokE else 1) sym st
             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
             sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- prevInE
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
@@ -4112,7 +4168,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             st.[(stSlotIdx StateSlot.InContract)] <- (int ContractTier.Check)
             let cTyK = checkExpr ast.F2.[o].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
             let ctokK = tcAstTok ast ast.F2.[o].Idx 0
-            checkForeignCompat (int PrimType.Bool) cTyK (if ctokK >= 0 then tokStart tok ctokK else kwOffK) (if ctokK >= 0 then tokLen tok ctokK else kwLenK) sym st
+            checkAccessCompat (int PrimType.Bool) cTyK (if ctokK >= 0 then tokStart tok ctokK else kwOffK) (if ctokK >= 0 then tokLen tok ctokK else kwLenK) sym st
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             if thenN >= 0 && elseN >= 0 then
                 let tt = checkExpr thenN expectedTy src tok ast ex sym strBuf st
@@ -4128,7 +4184,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ty <- et
                     else
                         let etok = tcAstTok ast elseN 0
-                        checkForeignCompat tt et (if etok >= 0 then tokStart tok etok else kwOffK) (if etok >= 0 then tokLen tok etok else kwLenK) sym st
+                        checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else kwOffK) (if etok >= 0 then tokLen tok etok else kwLenK) sym st
                         ty <- et
                 elif isUnresolvedEmptyContainer et sym && not (isUnresolvedEmptyContainer tt sym) then
                     if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) then
@@ -4136,11 +4192,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ty <- tt
                     else
                         let etok = tcAstTok ast elseN 0
-                        checkForeignCompat tt et (if etok >= 0 then tokStart tok etok else kwOffK) (if etok >= 0 then tokLen tok etok else kwLenK) sym st
+                        checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else kwOffK) (if etok >= 0 then tokLen tok etok else kwLenK) sym st
                         ty <- tt
                 else
                     let etok = tcAstTok ast elseN 0
-                    checkForeignCompat tt et (if etok >= 0 then tokStart tok etok else kwOffK) (if etok >= 0 then tokLen tok etok else kwLenK) sym st
+                    checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else kwOffK) (if etok >= 0 then tokLen tok etok else kwLenK) sym st
                     ty <- tt
             elif thenN >= 0 then
                 ty <- checkExpr thenN expectedTy src tok ast ex sym strBuf st
@@ -4159,23 +4215,25 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let hiN = ast.F3.[o].Idx
             let predN = ast.F4.[o].Idx
             let domTy = checkExpr domN (int PrimType.Int) src tok ast ex sym strBuf st
+            let dt = tcAstTok ast domN 0
+            checkViewLoad domTy (if dt >= 0 then tokStart tok dt else 0) (if dt >= 0 then tokLen tok dt else 1) sym st
             let dtokF = tcAstTok ast domN 0
             if hiN >= 0 then
-                checkForeignCompat (int PrimType.Int) domTy (if dtokF >= 0 then tokStart tok dtokF else 0) (if dtokF >= 0 then tokLen tok dtokF else 1) sym st
+                checkAccessCompat (int PrimType.Int) domTy (if dtokF >= 0 then tokStart tok dtokF else 0) (if dtokF >= 0 then tokLen tok dtokF else 1) sym st
                 let hiTyF = checkExpr hiN (int PrimType.Int) src tok ast ex sym strBuf st
                 let htokF = tcAstTok ast hiN 0
-                checkForeignCompat (int PrimType.Int) hiTyF (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) sym st
+                checkAccessCompat (int PrimType.Int) hiTyF (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) sym st
             elif tcIsAbsAbbrevTy domTy sym then
                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: abstract type is opaque outside its defining sealed module" (if dtokF >= 0 then tokStart tok dtokF else 0) (if dtokF >= 0 then tokLen tok dtokF else 1) (int DiagKind.OpaqueType) sym st
             let elemTy =
                 if hiN >= 0 then (int PrimType.Int)
-                elif isContiguousTy domTy then contiguousElemTy sym domTy
+                elif isContiguousTy domTy then accessElemTy sym domTy
                 else (int PrimType.Int)
             if vTok >= 0 then
                 pushLocal sym st (tokStart tok vTok) (tokLen tok vTok) elemTy 0
             let pTyF = checkExpr predN (int PrimType.Bool) src tok ast ex sym strBuf st
             let ptokF = tcAstTok ast predN 0
-            checkForeignCompat (int PrimType.Bool) pTyF (if ptokF >= 0 then tokStart tok ptokF else 0) (if ptokF >= 0 then tokLen tok ptokF else 1) sym st
+            checkAccessCompat (int PrimType.Bool) pTyF (if ptokF >= 0 then tokStart tok ptokF else 0) (if ptokF >= 0 then tokLen tok ptokF else 1) sym st
             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             ty <- (int PrimType.Bool)
@@ -4199,7 +4257,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let rhsTy = checkExpr rhsN expTy src tok ast ex sym strBuf st
             if expTy <> (int PrimType.Unknown) then
                 let rtokP = tcAstTok ast rhsN 0
-                checkForeignCompat expTy rhsTy (if rtokP >= 0 then tokStart tok rtokP else kwOffPL) (if rtokP >= 0 then tokLen tok rtokP else kwLenPL) sym st
+                checkAccessCompat expTy rhsTy (if rtokP >= 0 then tokStart tok rtokP else kwOffPL) (if rtokP >= 0 then tokLen tok rtokP else kwLenPL) sym st
             let varTy = if expTy <> (int PrimType.Unknown) then expTy else rhsTy
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
             if nameTok >= 0 then
@@ -4225,7 +4283,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let rhsTy = checkExpr rhsN expTy src tok ast ex sym strBuf st
             if expTy <> (int PrimType.Unknown) then
                 let rtokT = tcAstTok ast rhsN 0
-                checkForeignCompat expTy rhsTy (if rtokT >= 0 then tokStart tok rtokT else kwOffPT) (if rtokT >= 0 then tokLen tok rtokT else kwLenPT) sym st
+                checkAccessCompat expTy rhsTy (if rtokT >= 0 then tokStart tok rtokT else kwOffPT) (if rtokT >= 0 then tokLen tok rtokT else kwLenPT) sym st
             let finalTy = if expTy <> (int PrimType.Unknown) then expTy else rhsTy
             ast.F5.[o] <- finalTy
             st.[(stSlotIdx StateSlot.InContract)] <- prevInC
@@ -4273,7 +4331,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let pn = ex.[pStart + piL]
                 let pTyN = ast.F2.[pn].Idx
                 let pty = if pTyN = -2 then (int PrimType.Unit) elif pTyN >= 0 then resolveTypeNode pTyN src tok ast ex sym st else (int PrimType.Int)
-                ast.Ty.[pn] <- nodeIndex (pty)
+                setAccessParamType pn pty ast tok sym st
                 piL <- piL + 1
             let lfi = st.[(stSlotIdx StateSlot.FnCnt)]
             if lfi < 4096 then
@@ -4311,7 +4369,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if mutInitRet = (int PrimType.Unknown) then
                     _sFn.RetTy.[lfo] <- if bTyL <> (int PrimType.Unknown) then bTyL else (int PrimType.Int)
                 else
-                    checkForeignCompat mutInitRet bTyL nOff nLen sym st
+                    checkAccessCompat mutInitRet bTyL nOff nLen sym st
                 st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocBeforeFn
                 st.[(stSlotIdx StateSlot.CurFn)] <- savedCurFnL
                 st.[(stSlotIdx StateSlot.InContract)] <- prevInC
@@ -4584,7 +4642,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let finalTy = checkExpr innerN (if annTy <> (int PrimType.Unknown) then annTy else expectedTy) src tok ast ex sym strBuf st
             if annTy <> (int PrimType.Unknown) then
                 let at = tcAstTok ast innerN 0
-                checkForeignCompat annTy finalTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                checkAccessCompat annTy finalTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
             ceReplaceNodeInPlace nid innerN ast
             ty <- finalTy
         | NodeKind.TypeMatch ->
@@ -4661,17 +4719,17 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let yieldN = ast.Aux.[o]
             let loTyS = checkExpr loN (int PrimType.Int) src tok ast ex sym strBuf st
             let ltokS = tcAstTok ast loN 0
-            checkForeignCompat (int PrimType.Int) loTyS (if ltokS >= 0 then tokStart tok ltokS else 0) (if ltokS >= 0 then tokLen tok ltokS else 1) sym st
+            checkAccessCompat (int PrimType.Int) loTyS (if ltokS >= 0 then tokStart tok ltokS else 0) (if ltokS >= 0 then tokLen tok ltokS else 1) sym st
             let hiTyS = checkExpr hiN (int PrimType.Int) src tok ast ex sym strBuf st
             let htokS = tcAstTok ast hiN 0
-            checkForeignCompat (int PrimType.Int) hiTyS (if htokS >= 0 then tokStart tok htokS else 0) (if htokS >= 0 then tokLen tok htokS else 1) sym st
+            checkAccessCompat (int PrimType.Int) hiTyS (if htokS >= 0 then tokStart tok htokS else 0) (if htokS >= 0 then tokLen tok htokS else 1) sym st
             let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
             if varTok >= 0 then
                 pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) (int PrimType.Int) 0
             if condN >= 0 then
                 let cTyS = checkExpr condN (int PrimType.Bool) src tok ast ex sym strBuf st
                 let ctokS = tcAstTok ast condN 0
-                checkForeignCompat (int PrimType.Bool) cTyS (if ctokS >= 0 then tokStart tok ctokS else 0) (if ctokS >= 0 then tokLen tok ctokS else 1) sym st
+                checkAccessCompat (int PrimType.Bool) cTyS (if ctokS >= 0 then tokStart tok ctokS else 0) (if ctokS >= 0 then tokLen tok ctokS else 1) sym st
             let elemTy = checkExpr yieldN (int PrimType.Unknown) src tok ast ex sym strBuf st
             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
             if seqIdx >= 0 && seqIdx < SYM_CE_SEQ_CAP then
@@ -4698,5 +4756,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             ty <- internTupType sym st armCnt t0 t1 t2 t3
         | _ -> ()
         ast.Ty.[o] <- nodeIndex (ty)
-        ty
+        let fi = st.[(stSlotIdx StateSlot.CurFn)]
+        if expectedTy <> ty && (isPassingRefTy expectedTy || isAnyViewTy expectedTy || isRoJsRefTy expectedTy || isRoJsRefTy ty) && fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] && _sFn.DeclNode.[fi] >= 0 && ast.F5.[_sFn.DeclNode.[fi]] = nid then
+            checkAccessCompat expectedTy ty _sFn.NameOff.[fi] _sFn.NameLen.[fi] sym st
+            if expectedTy <> (int PrimType.Unknown) then expectedTy else ty
+        else ty
 

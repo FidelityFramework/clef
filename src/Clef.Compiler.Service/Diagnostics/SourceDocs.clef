@@ -30,7 +30,8 @@ open Fidelity.Data.Json
 //   - Compiler/PHG/Dossier/CE auto-projection (`clef.doc.v1`)
 //   - `clef doc` (`--emit-json`, `--llms`, `--html`, `--diff`, `--deny-warnings`)
 //   - `clef test --doc` doctest extraction (`clef`, `check`, `prove`, `compile_fail`)
-//   - `clef-lsp` hover projection + `[<Unlisted>]`/`[<Advanced>]` discovery
+//   - `clef-lsp` hover projection + `@unlisted` / `@advanced` / `@group:` / `@deprecated:` / `@experimental:`
+//     discovery & lifecycle banners (Pass 1a-doc `DocAttr` side channel, `FileChecker.tcScanDeclDocTags`)
 // =========================================================================
 
 let [<Literal>] DOC_MAX_ENTRIES = 1024
@@ -112,7 +113,9 @@ prove doc_table_strides_sound (i: int) =
     let o = i * DOC_ENTRY_STRIDE
     ensure (o >= 0 && o + 5 < DOC_MAX_ENTRIES * DOC_ENTRY_STRIDE)
 
-/// Emit unquoted bytes of a `TK_STR` token into `dst`/`pos` (JSON-escaped if `jsonEsc`).
+/// Emit a `DocAttr` message slot into `dst`/`pos` (JSON-escaped if `jsonEsc`): a `TK_STR` token slot (`>= 0`) emits the
+/// unquoted string bytes; a Pass 1a-doc `///` comment slot (`<= DOC_MSG_SRC_BASE`) emits the tag message from source up to
+/// end-of-line or `}///` (`FileChecker.tcDocMsgSrcEnd`); `-1` emits nothing.
 let docEmitTokStr (dst: int array) (pos: int array) (src: int array) (tok: TokenSoA) (t: int) (jsonEsc: bool) : unit =
     require (pos.Length >= 1)
     if t >= 0 then
@@ -121,6 +124,40 @@ let docEmitTokStr (dst: int array) (pos: int array) (src: int array) (tok: Token
         let (us, ul) = if l >= 2 then (s + 1, l - 2) else (s, l)
         if jsonEsc then bufEmitJsonEscSlice dst pos src us ul
         else fdEmitSlice dst pos src us ul
+    elif t <= DOC_MSG_SRC_BASE && t >= DOC_MSG_SRC_BASE - DOC_MSG_SRC_OFF_MAX then
+        let off = tcDocMsgSrcOff t
+        if off < src.Length then
+            let e = tcDocMsgSrcEnd src src.Length off
+            if jsonEsc then bufEmitJsonEscSlice dst pos src off (e - off)
+            else fdEmitSlice dst pos src off (e - off)
+
+/// HTML-escape (`&`, `<`, `>`, `"`) and emit a `DocAttr` message slot (token or `///` comment form) for `clef doc --html`.
+let docEmitMsgSlotHtml (dst: int array) (pos: int array) (src: int array) (tok: TokenSoA) (t: int) : unit =
+    require (pos.Length >= 1)
+    let mutable s = 0
+    let mutable e = 0
+    if t >= 0 then
+        let ts = tokStart tok t
+        let tl = tokLen tok t
+        s <- if tl >= 2 then ts + 1 else ts
+        e <- if tl >= 2 then ts + tl - 1 else ts + tl
+    elif t <= DOC_MSG_SRC_BASE && t >= DOC_MSG_SRC_BASE - DOC_MSG_SRC_OFF_MAX then
+        let off = tcDocMsgSrcOff t
+        if off < src.Length then
+            s <- off
+            e <- tcDocMsgSrcEnd src src.Length off
+    let lim = if e <= src.Length then e else src.Length
+    let mutable i = if s >= 0 then s else 0
+    while i < lim do
+        invariant (0 <= i)
+        decreases (lim - i)
+        let c = src.[i]
+        if c = 38 then fdEmitStr dst pos "&amp;"
+        elif c = 60 then fdEmitStr dst pos "&lt;"
+        elif c = 62 then fdEmitStr dst pos "&gt;"
+        elif c = 34 then fdEmitStr dst pos "&quot;"
+        else fdEmitByte dst pos c
+        i <- i + 1
 
 /// Lookup `SYM_DOC_ATTR_BASE` row index for `(itemKind, itemId)`, or `-1` if none.
 let docFindAttrRow (itemKind: int) (itemId: int) (sym: SymStore) : int =
@@ -409,20 +446,31 @@ let docFindEntryForDecl (src: int array) (declNameOff: int) (entries: DocEntrySo
 
 /// Compute the summary slice `(off, len)` (first paragraph up to blank line, `#` heading, or `@`-tag) of normalized doc text.
 let docSummarySlice (textBuf: int array) (dOff: int) (dLen: int) : int * int =
-    let mutable s = dOff
-    let lim = dOff + dLen
-    while s < lim && (textBuf.[s] = 10 || textBuf.[s] = 32) do s <- s + 1
-    let mutable e = s
-    let mutable stop = false
-    while e < lim && not stop do
-        if textBuf.[e] = 10 then
-            let nxt = e + 1
-            if nxt >= lim || textBuf.[nxt] = 10 || textBuf.[nxt] = 64 || textBuf.[nxt] = 35 ||
-               (nxt + 2 < lim && textBuf.[nxt] = 96 && textBuf.[nxt + 1] = 96 && textBuf.[nxt + 2] = 96) then
-                stop <- true
-            else e <- e + 1
-        else e <- e + 1
-    (s, if e > s then e - s else 0)
+    // §3.1: the summary is the first paragraph, ending at a blank line, heading, fence, or `@`-tag line. A block that opens
+    // with an `@`-tag (e.g. only `/// @deprecated: ...`) or a code fence has an empty summary; `\@` escapes are prose.
+    let lo = if dOff >= 0 then dOff else 0
+    let lim0 = if dLen > 0 then lo + dLen else lo
+    let lim = if lim0 <= textBuf.Length then lim0 else textBuf.Length
+    let mutable s = lo
+    while s < lim && (textBuf.[s] = 10 || textBuf.[s] = 32) do
+        invariant (0 <= lo && lo <= s)
+        decreases (lim - s)
+        s <- s + 1
+    if s < lim && (textBuf.[s] = 64 || (s + 2 < lim && textBuf.[s] = 96 && textBuf.[s + 1] = 96 && textBuf.[s + 2] = 96)) then (s, 0)
+    else
+        let mutable e = s
+        let mutable stopAt = -1
+        while e < lim && stopAt < 0 do
+            invariant (0 <= s && s <= e)
+            decreases (lim - e)
+            if textBuf.[e] = 10 then
+                let nxt = e + 1
+                if nxt >= lim || textBuf.[nxt] = 10 || textBuf.[nxt] = 64 || textBuf.[nxt] = 35 ||
+                   (nxt + 2 < lim && textBuf.[nxt] = 96 && textBuf.[nxt + 1] = 96 && textBuf.[nxt + 2] = 96) then
+                    stopAt <- e
+            e <- e + 1
+        let fin = if stopAt >= s then stopAt else e
+        (s, if fin > s then fin - s else 0)
 
 /// Emit formatted type name for `ty` into `dst`/`pos` (using `formatTypeToBuf` from `TypeChecker` / `Lsp` conventions).
 let docEmitTypeName (dst: int array) (pos: int array) (ty: int) (src: int array) (sym: SymStore) : unit =
@@ -710,8 +758,8 @@ let docIsTagNameStart (c: int) : bool =
 let docIsTagNameCont (c: int) : bool =
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 45
 
-/// Try to parse a top-level `@tag [target]:` header on `[ls .. le)`.
-/// Writes `[tagS, tagL, tgtS, tgtL, colPos]` into `out5` and returns `true` on match.
+/// Try to parse a top-level `@tag [target]:` header on `[ls .. le)`, or a bare flag tag `@unlisted` / `@advanced` (§3.2).
+/// Writes `[tagS, tagL, tgtS, tgtL, colPos]` into `out5` and returns `true` on match; a bare flag tag sets `colPos = -1`.
 let docTryParseTagHeader (buf: int array) (ls: int) (le: int) (out5: int array) : bool =
     require (out5.Length >= 5)
     if ls >= le || buf.[ls] <> 64 then false
@@ -723,7 +771,14 @@ let docTryParseTagHeader (buf: int array) (ls: int) (le: int) (out5: int array) 
             q <- q + 1
         let tagL = q - tagS
         let p0 = docSkipHorizWs buf q le
-        if p0 < le && buf.[p0] = 58 then
+        if p0 >= le && (bytesEqLit buf tagS tagL "unlisted" || bytesEqLit buf tagS tagL "advanced") then
+            out5.[0] <- tagS
+            out5.[1] <- tagL
+            out5.[2] <- 0
+            out5.[3] <- 0
+            out5.[4] <- -1
+            true
+        elif p0 < le && buf.[p0] = 58 then
             out5.[0] <- tagS
             out5.[1] <- tagL
             out5.[2] <- 0
@@ -787,12 +842,14 @@ let docParseTags (textBuf: int array) (dOff: int) (dLen: int) : DocTagTable =
             let tTgtOff = tpos.[0]
             if tgtL > 0 then fdEmitSlice tagBuf tpos textBuf tgtS tgtL
             let tTgtLen = tpos.[0] - tTgtOff
-            let inlineS = docSkipHorizWs textBuf (colPos + 1) leTrim
+            let isBareFlag = colPos < 0
+            let inlineS = if isBareFlag then leTrim else docSkipHorizWs textBuf (colPos + 1) leTrim
             let inlineL = if leTrim > inlineS then leTrim - inlineS else 0
             p <- if le < dLim then le + 1 else dLim
             let bOff = tpos.[0]
             let mutable isBlk = 0
-            if inlineL = 0 then
+            if isBareFlag then ()
+            elif inlineL = 0 then
                 let blkInd = docPeekNextNonBlankIndent textBuf p dLim
                 if blkInd > 0 then
                     isBlk <- 1
@@ -888,6 +945,62 @@ let docParseTags (textBuf: int array) (dOff: int) (dLen: int) : DocTagTable =
       BodyLen = bodyLen
       IsBlock = isBlock
       Count = cnt }
+
+/// Classify parsed tag `i` of `tbl` as one of the five Pass 1a-doc discovery/lifecycle tags (`FileChecker.DOC_TAG_*`),
+/// or `DOC_TAG_NONE` for every other tag (§3.2).
+let docTagKindAt (tbl: DocTagTable) (i: int) : int =
+    require (0 <= i && i < tbl.Count)
+    let o = tbl.TagOff.[i]
+    let l = tbl.TagLen.[i]
+    if bytesEqLit tbl.TagBuf o l "group" then DOC_TAG_GROUP
+    elif bytesEqLit tbl.TagBuf o l "deprecated" then DOC_TAG_DEPRECATED
+    elif bytesEqLit tbl.TagBuf o l "experimental" then DOC_TAG_EXPERIMENTAL
+    elif bytesEqLit tbl.TagBuf o l "unlisted" then DOC_TAG_UNLISTED
+    elif bytesEqLit tbl.TagBuf o l "advanced" then DOC_TAG_ADVANCED
+    else DOC_TAG_NONE
+
+/// Index of the first parsed tag of kind `kind` in `tbl`, or `-1`.
+let docFindTagKind (tbl: DocTagTable) (kind: int) : int =
+    let lim = if tbl.Count <= 0 then 0 elif tbl.Count < DOC_TAG_CAP then tbl.Count else DOC_TAG_CAP
+    let mutable hit = -1
+    let mutable i = 0
+    while i < lim && hit < 0 do
+        invariant (0 <= i && i <= lim)
+        decreases (lim - i)
+        if i < tbl.Count && docTagKindAt tbl i = kind then hit <- i
+        i <- i + 1
+    hit
+
+/// `DocFlag` bits implied by parsed discovery/lifecycle tags (for items with no `DocAttr` row, e.g. `Clef.Core` enums).
+let docTagTableFlags (tbl: DocTagTable) : int =
+    let mutable f = 0
+    if docFindTagKind tbl DOC_TAG_DEPRECATED >= 0 then f <- f ||| (int DocFlag.Obsolete)
+    if docFindTagKind tbl DOC_TAG_EXPERIMENTAL >= 0 then f <- f ||| (int DocFlag.Experimental)
+    if docFindTagKind tbl DOC_TAG_UNLISTED >= 0 then f <- f ||| (int DocFlag.Unlisted)
+    if docFindTagKind tbl DOC_TAG_ADVANCED >= 0 then f <- f ||| (int DocFlag.Advanced)
+    f
+
+/// Emit JSON-escaped Markdown lifecycle/discovery banners from parsed `@`-tags (used when no `DocAttr` row exists):
+/// `**Deprecated:**`, `**Experimental:**`, `*Group: ...*`, and `*Visibility: Advanced|Unlisted*`.
+let docEmitTagBanners (resp: int array) (rpos: int array) (tbl: DocTagTable) : unit =
+    require (rpos.Length >= 1)
+    let dep = docFindTagKind tbl DOC_TAG_DEPRECATED
+    let exp = docFindTagKind tbl DOC_TAG_EXPERIMENTAL
+    let grp = docFindTagKind tbl DOC_TAG_GROUP
+    if dep >= 0 then
+        fdEmitStr resp rpos "\\n\\n**Deprecated:** "
+        if tbl.BodyLen.[dep] > 0 then bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[dep] tbl.BodyLen.[dep]
+        else fdEmitStr resp rpos "This API is deprecated."
+    elif exp >= 0 then
+        fdEmitStr resp rpos "\\n\\n**Experimental:** "
+        if tbl.BodyLen.[exp] > 0 then bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[exp] tbl.BodyLen.[exp]
+        else fdEmitStr resp rpos "Unstable opt-in API."
+    if grp >= 0 && tbl.BodyLen.[grp] > 0 then
+        fdEmitStr resp rpos "\\n\\n*Group: "
+        bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[grp] tbl.BodyLen.[grp]
+        fdEmitStr resp rpos "*"
+    if docFindTagKind tbl DOC_TAG_ADVANCED >= 0 then fdEmitStr resp rpos "\\n\\n*Visibility: Advanced*"
+    elif docFindTagKind tbl DOC_TAG_UNLISTED >= 0 then fdEmitStr resp rpos "\\n\\n*Visibility: Unlisted*"
 
 let docSliceHasNewline (buf: int array) (off: int) (len: int) : bool =
     let mutable i = 0
@@ -991,7 +1104,9 @@ let docEmitFormattedMarkdown (resp: int array) (rpos: int array) (tbl: DocTagTab
         let isParam = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "param"
         let isTp = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeParam" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "typeparam"
         let isRet = bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "returns" || bytesEqLit tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i] "return"
-        if not isParam && not isTp && not isRet then
+        // Discovery/lifecycle tags are structured metadata rendered as banners (`docEmitTagBanners` / `DocAttr`), not prose tags.
+        let isDiscovery = docTagKindAt tbl i <> DOC_TAG_NONE
+        if not isParam && not isTp && not isRet && not isDiscovery then
             if hasOutput then fdEmitStr resp rpos "\\n\\n"
             fdEmitStr resp rpos "**"
             docEmitTagTitleJsonEsc resp rpos tbl.TagBuf tbl.TagOff.[i] tbl.TagLen.[i]
@@ -1235,10 +1350,16 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
         else (0, 0)
     let _sDocAttr = sym.Ext.DocAttr
     let aRow = if itemKind > 0 && itemId >= 0 then docFindAttrRow itemKind itemId sym else -1
-    let df = if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0
+    // `DocAttr` (Pass 1a-doc + attributes) is authoritative; parsed `@`-tags fill in items without a row (e.g. `Clef.Core` enums).
+    let df = (if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0) ||| docTagTableFlags tbl
     let grpTok = if aRow >= 0 then _sDocAttr.DocGroupTok.[aRow] else -1
     let lifeTok = if aRow >= 0 then _sDocAttr.LifeMsgTok.[aRow] else -1
     let mustTok = if aRow >= 0 then _sDocAttr.MustUseMsgTok.[aRow] else -1
+    let grpTi = docFindTagKind tbl DOC_TAG_GROUP
+    let lifeTi =
+        if (df &&& (int DocFlag.Obsolete)) <> 0 then docFindTagKind tbl DOC_TAG_DEPRECATED
+        elif (df &&& (int DocFlag.Experimental)) <> 0 then docFindTagKind tbl DOC_TAG_EXPERIMENTAL
+        else -1
     let visStr =
         if (df &&& (int DocFlag.Unlisted)) <> 0 then "unlisted"
         elif (df &&& (int DocFlag.Advanced)) <> 0 then "advanced"
@@ -1256,23 +1377,31 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
     fdEmitStr resp rpos "\",\"visibility\":\""
     fdEmitStr resp rpos visStr
     fdEmitStr resp rpos "\",\"docGroup\":"
-    if grpTok >= 0 then
+    if tcDocMsgPresent grpTok then
         fdEmitByte resp rpos 34
         docEmitTokStr resp rpos src tok grpTok true
+        fdEmitByte resp rpos 34
+    elif grpTi >= 0 && tbl.BodyLen.[grpTi] > 0 then
+        fdEmitByte resp rpos 34
+        bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[grpTi] tbl.BodyLen.[grpTi]
         fdEmitByte resp rpos 34
     else fdEmitStr resp rpos "null"
     fdEmitStr resp rpos ",\"lifecycle\":{\"status\":\""
     fdEmitStr resp rpos lifeStr
     fdEmitStr resp rpos "\",\"message\":"
-    if lifeTok >= 0 then
+    if tcDocMsgPresent lifeTok then
         fdEmitByte resp rpos 34
         docEmitTokStr resp rpos src tok lifeTok true
+        fdEmitByte resp rpos 34
+    elif lifeTi >= 0 && tbl.BodyLen.[lifeTi] > 0 then
+        fdEmitByte resp rpos 34
+        bufEmitJsonEscSlice resp rpos tbl.TagBuf tbl.BodyOff.[lifeTi] tbl.BodyLen.[lifeTi]
         fdEmitByte resp rpos 34
     else fdEmitStr resp rpos "null"
     fdEmitStr resp rpos "},\"mustUse\":"
     if (df &&& (int DocFlag.MustUse)) <> 0 then
         fdEmitByte resp rpos 34
-        if mustTok >= 0 then docEmitTokStr resp rpos src tok mustTok true
+        if tcDocMsgPresent mustTok then docEmitTokStr resp rpos src tok mustTok true
         else fdEmitStr resp rpos "Return value must be bound or explicitly passed to `ignore`."
         fdEmitByte resp rpos 34
     else fdEmitStr resp rpos "null"
@@ -1386,40 +1515,53 @@ let docEmitStructuredClefDoc (resp: int array) (rpos: int array) (sigBuf: int ar
     docEmitContractsJson resp rpos src srcLen declNameOff
     fdEmitByte resp rpos 125
 
-/// Emit live Markdown hover snippet (doc summary + formatted tags + `[<Experimental>]`/`[<Obsolete>]`/`[<MustUse>]` banners)
-/// JSON-escaped directly into `resp`/`rpos` for `clef-lsp`.
-let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId: int) (declNameOff: int) (src: int array) (srcLen: int) (tok: TokenSoA) (sym: SymStore) : unit =
+/// Emit JSON-escaped Markdown banners from `DocAttr` row `aRow` (Pass 1a-doc `/// @tag:` side channel merged with attributes):
+/// `**Deprecated:**` / `**Experimental:**` (lifecycle message), `**MustUse:**`, `*Group: ...*`, and `*Visibility: ...*`.
+let docEmitAttrBanners (resp: int array) (rpos: int array) (aRow: int) (src: int array) (tok: TokenSoA) (sym: SymStore) : unit =
     require (rpos.Length >= 1)
     let _sDocAttr = sym.Ext.DocAttr
-    let aRow = docFindAttrRow itemKind itemId sym
-    if aRow >= 0 then
+    if aRow >= 0 && aRow < SYM_DOC_ATTR_CAP then
         let ao = aRow
         let df = _sDocAttr.DocFlags.[ao]
+        let grpTok = _sDocAttr.DocGroupTok.[ao]
         let lifeTok = _sDocAttr.LifeMsgTok.[ao]
         let mustTok = _sDocAttr.MustUseMsgTok.[ao]
         if (df &&& (int DocFlag.Obsolete)) <> 0 then
-            fdEmitStr resp rpos "\\n\\n**Obsolete:** "
-            if lifeTok >= 0 then docEmitTokStr resp rpos src tok lifeTok true
+            fdEmitStr resp rpos "\\n\\n**Deprecated:** "
+            if tcDocMsgPresent lifeTok then docEmitTokStr resp rpos src tok lifeTok true
             else fdEmitStr resp rpos "This API is deprecated."
         elif (df &&& (int DocFlag.Experimental)) <> 0 then
             fdEmitStr resp rpos "\\n\\n**Experimental:** "
-            if lifeTok >= 0 then docEmitTokStr resp rpos src tok lifeTok true
+            if tcDocMsgPresent lifeTok then docEmitTokStr resp rpos src tok lifeTok true
             else fdEmitStr resp rpos "Unstable opt-in API."
         if (df &&& (int DocFlag.MustUse)) <> 0 then
             fdEmitStr resp rpos "\\n\\n**MustUse:** "
-            if mustTok >= 0 then docEmitTokStr resp rpos src tok mustTok true
+            if tcDocMsgPresent mustTok then docEmitTokStr resp rpos src tok mustTok true
             else fdEmitStr resp rpos "Return value must be bound or explicitly passed to `ignore`."
+        if tcDocMsgPresent grpTok then
+            fdEmitStr resp rpos "\\n\\n*Group: "
+            docEmitTokStr resp rpos src tok grpTok true
+            fdEmitStr resp rpos "*"
         if (df &&& (int DocFlag.Advanced)) <> 0 then
             fdEmitStr resp rpos "\\n\\n*Visibility: Advanced*"
         elif (df &&& (int DocFlag.Unlisted)) <> 0 then
             fdEmitStr resp rpos "\\n\\n*Visibility: Unlisted*"
+
+/// Emit live Markdown hover snippet (lifecycle/discovery/`[<MustUse>]` banners + doc summary + formatted tags)
+/// JSON-escaped directly into `resp`/`rpos` for `clef-lsp`. Banners come from the `DocAttr` row (Pass 1a-doc `/// @tag:`
+/// side channel merged with attributes); items without a row fall back to the parsed `@`-tags of the attached doc block.
+let docEmitLspHover (resp: int array) (rpos: int array) (itemKind: int) (itemId: int) (declNameOff: int) (src: int array) (srcLen: int) (tok: TokenSoA) (sym: SymStore) : unit =
+    require (rpos.Length >= 1)
     let textBuf : int array = Array.zeroCreate 8192
     let textPos : int array = Array.zeroCreate 1
-    if docExtractRawAboveDecl src srcLen declNameOff textBuf textPos && textPos.[0] > 0 then
-        let tbl = docParseTags textBuf 0 textPos.[0]
-        if tbl.ProseLen > 0 || tbl.Count > 0 then
-            fdEmitStr resp rpos "\\n\\n---\\n\\n"
-            docEmitFormattedMarkdown resp rpos tbl
+    let hasDoc = docExtractRawAboveDecl src srcLen declNameOff textBuf textPos && textPos.[0] > 0
+    let tbl = docParseTags textBuf 0 (if hasDoc then textPos.[0] else 0)
+    let aRow = docFindAttrRow itemKind itemId sym
+    if aRow >= 0 then docEmitAttrBanners resp rpos aRow src tok sym
+    else docEmitTagBanners resp rpos tbl
+    if hasDoc && (tbl.ProseLen > 0 || tbl.Count > 0) then
+        fdEmitStr resp rpos "\\n\\n---\\n\\n"
+        docEmitFormattedMarkdown resp rpos tbl
 
 /// Emit `clef.doc.v1` JSON document (`source-documentation.md §8`) and write lint count into `lintOut.[0]`.
 let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (showPending: bool) (lintOut: int array) (outBuf: int array) : int =
@@ -1549,7 +1691,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             fdEmitStr outBuf pos "\",\"kind\":\"fn\",\"visibility\":\""
             fdEmitStr outBuf pos visStr
             fdEmitStr outBuf pos "\",\"docGroup\":"
-            if grpTok >= 0 then
+            if tcDocMsgPresent grpTok then
                 fdEmitByte outBuf pos 34
                 docEmitTokStr outBuf pos src tok grpTok true
                 fdEmitByte outBuf pos 34
@@ -1557,7 +1699,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             fdEmitStr outBuf pos ",\"lifecycle\":{\"status\":\""
             fdEmitStr outBuf pos lifeStr
             fdEmitStr outBuf pos "\",\"message\":"
-            if lifeTok >= 0 then
+            if tcDocMsgPresent lifeTok then
                 fdEmitByte outBuf pos 34
                 docEmitTokStr outBuf pos src tok lifeTok true
                 fdEmitByte outBuf pos 34
@@ -1565,7 +1707,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
             fdEmitStr outBuf pos "},\"mustUse\":"
             if (df &&& (int DocFlag.MustUse)) <> 0 then
                 fdEmitByte outBuf pos 34
-                if mustTok >= 0 then docEmitTokStr outBuf pos src tok mustTok true
+                if tcDocMsgPresent mustTok then docEmitTokStr outBuf pos src tok mustTok true
                 else fdEmitStr outBuf pos "Return value must be handled or explicitly ignored."
                 fdEmitByte outBuf pos 34
             else fdEmitStr outBuf pos "null"
@@ -1627,6 +1769,9 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                         fdEmitStr outBuf pos blkStr
                         fdEmitByte outBuf pos 125
                         parEm <- parEm + 1
+                    elif docTagKindAt tbl ti <> DOC_TAG_NONE then
+                        // Core discovery/lifecycle tags (§3.2) are projected via `visibility` / `docGroup` / `lifecycle`, not `extensions[]`.
+                        ()
                     else
                         if extEm > 0 then fdEmitByte extBuf epos 44
                         fdEmitStr extBuf epos "{\"tag\":\""
@@ -1786,10 +1931,20 @@ let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
                     fdEmitStr outBuf pos "- `"
                     fdEmitSlice outBuf pos sigBuf 0 spos.[0]
                     fdEmitStr outBuf pos "`"
-                    if (flags &&& (int FnFlag.GradeZero)) <> 0 then fdEmitStr outBuf pos " `[GradeZero]`"
+                    if (flags &&& (int FnFlag.GradeZero)) <> 0 then fdEmitStr outBuf pos " `gradeZero`"
                     if (df &&& (int DocFlag.MustUse)) <> 0 then fdEmitStr outBuf pos " `[MustUse]`"
                     if (df &&& (int DocFlag.Experimental)) <> 0 then fdEmitStr outBuf pos " `[Experimental]`"
-                    if (df &&& (int DocFlag.Obsolete)) <> 0 then fdEmitStr outBuf pos " `[Obsolete]`"
+                    if (df &&& (int DocFlag.Obsolete)) <> 0 then fdEmitStr outBuf pos " `[Deprecated]`"
+                    let grpTokL = if aRow >= 0 then _sDocAttr.DocGroupTok.[aRow] else -1
+                    let lifeTokL = if aRow >= 0 then _sDocAttr.LifeMsgTok.[aRow] else -1
+                    if tcDocMsgPresent grpTokL then
+                        fdEmitStr outBuf pos " `[Group: "
+                        docEmitTokStr outBuf pos src tok grpTokL false
+                        fdEmitStr outBuf pos "]`"
+                    if (df &&& ((int DocFlag.Obsolete) ||| (int DocFlag.Experimental))) <> 0 && tcDocMsgPresent lifeTokL then
+                        fdEmitStr outBuf pos (if (df &&& (int DocFlag.Obsolete)) <> 0 then " (deprecated: " else " (experimental: ")
+                        docEmitTokStr outBuf pos src tok lifeTokL false
+                        fdEmitStr outBuf pos ")"
                     let docHit = docFindEntryForDecl src _sFn.NameOff.[fo] entries eCnt
                     if docHit >= 0 && docHit < entries.TextOff.Length then
                         let (sumOff, sumLen) = docSummarySlice textBuf entries.TextOff.[docHit].Pos entries.TextLen.[docHit].Pos
@@ -1857,36 +2012,61 @@ let docEmitHtml (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let sigBuf : int array = Array.zeroCreate 2048
     let spos : int array = Array.zeroCreate 1
-    let mutable fi = 0
-    while fi < fnCnt && pos.[0] < outBuf.Length - 2048 do
-        let fo = fi
-        let flags = _sFn.Flags.[fo]
-        let dn = _sFn.DeclNode.[fo]
-        if (flags &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda))) = 0 && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
-            let aRow = docFindAttrRow 1 fi sym
-            let df = if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0
-            if (df &&& (int DocFlag.Unlisted)) = 0 then
-                spos.[0] <- 0
-                docEmitFnSignature sigBuf spos fi src tok ast ex sym
-                fdEmitStr outBuf pos "<section class=\"card\"><h3><code>"
-                fdEmitSlice outBuf pos sigBuf 0 spos.[0]
-                fdEmitStr outBuf pos "</code>"
-                if (df &&& (int DocFlag.Advanced)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Advanced</span>"
-                if (df &&& (int DocFlag.Experimental)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Experimental</span>"
-                if (df &&& (int DocFlag.Obsolete)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Obsolete</span>"
-                if (df &&& (int DocFlag.MustUse)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">MustUse</span>"
-                fdEmitStr outBuf pos "</h3>"
-                let docHit = docFindEntryForDecl src _sFn.NameOff.[fo] entries eCnt
-                if docHit >= 0 && docHit < entries.TextOff.Length then
-                    let (sumOff, sumLen) = docSummarySlice textBuf entries.TextOff.[docHit].Pos entries.TextLen.[docHit].Pos
-                    if sumLen > 0 then
-                        fdEmitStr outBuf pos "<p>"
-                        fdEmitSlice outBuf pos textBuf sumOff sumLen
+    // `@advanced` items are grouped into a secondary collapsible section (§3.2); `@unlisted` items are omitted.
+    let mutable pass = 0
+    while pass < 2 do
+        invariant (0 <= pass && pass <= 2)
+        decreases (2 - pass)
+        if pass = 1 then fdEmitStr outBuf pos "<details class=\"advanced\"><summary>Advanced</summary>"
+        let mutable fi = 0
+        while fi < fnCnt && pos.[0] < outBuf.Length - 2048 do
+            let fo = fi
+            let flags = _sFn.Flags.[fo]
+            let dn = _sFn.DeclNode.[fo]
+            if (flags &&& ((int FnFlag.Hidden) ||| (int FnFlag.Lambda))) = 0 && dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
+                let aRow = docFindAttrRow 1 fi sym
+                let df = if aRow >= 0 then _sDocAttr.DocFlags.[aRow] else 0
+                let isAdvH = (df &&& (int DocFlag.Advanced)) <> 0
+                if (df &&& (int DocFlag.Unlisted)) = 0 && ((pass = 0 && not isAdvH) || (pass = 1 && isAdvH)) then
+                    spos.[0] <- 0
+                    docEmitFnSignature sigBuf spos fi src tok ast ex sym
+                    fdEmitStr outBuf pos "<section class=\"card\"><h3><code>"
+                    fdEmitSlice outBuf pos sigBuf 0 spos.[0]
+                    fdEmitStr outBuf pos "</code>"
+                    if (df &&& (int DocFlag.Advanced)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Advanced</span>"
+                    if (df &&& (int DocFlag.Experimental)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Experimental</span>"
+                    if (df &&& (int DocFlag.Obsolete)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">Deprecated</span>"
+                    if (df &&& (int DocFlag.MustUse)) <> 0 then fdEmitStr outBuf pos "<span class=\"badge\">MustUse</span>"
+                    let grpTokH = if aRow >= 0 then _sDocAttr.DocGroupTok.[aRow] else -1
+                    let lifeTokH = if aRow >= 0 then _sDocAttr.LifeMsgTok.[aRow] else -1
+                    if tcDocMsgPresent grpTokH then
+                        fdEmitStr outBuf pos "<span class=\"badge\">"
+                        docEmitMsgSlotHtml outBuf pos src tok grpTokH
+                        fdEmitStr outBuf pos "</span>"
+                    fdEmitStr outBuf pos "</h3>"
+                    if (df &&& (int DocFlag.Obsolete)) <> 0 then
+                        fdEmitStr outBuf pos "<p class=\"deprecated\"><strong>Deprecated:</strong> "
+                        if tcDocMsgPresent lifeTokH then docEmitMsgSlotHtml outBuf pos src tok lifeTokH
+                        else fdEmitStr outBuf pos "This API is deprecated."
                         fdEmitStr outBuf pos "</p>"
-                fdEmitStr outBuf pos "<div class=\"proof\"><strong>Contracts, Permissions &amp; Proofs:</strong> "
-                if (flags &&& (int FnFlag.GradeZero)) <> 0 then fdEmitStr outBuf pos "Grade 0 (pure) · "
-                fdEmitStr outBuf pos "Verified by ProofKernel</div></section>"
-        fi <- fi + 1
+                    elif (df &&& (int DocFlag.Experimental)) <> 0 then
+                        fdEmitStr outBuf pos "<p class=\"experimental\"><strong>Experimental:</strong> "
+                        if tcDocMsgPresent lifeTokH then docEmitMsgSlotHtml outBuf pos src tok lifeTokH
+                        else fdEmitStr outBuf pos "Unstable opt-in API."
+                        fdEmitStr outBuf pos "</p>"
+                    let docHit = docFindEntryForDecl src _sFn.NameOff.[fo] entries eCnt
+                    if docHit >= 0 && docHit < entries.TextOff.Length then
+                        let (sumOff, sumLen) = docSummarySlice textBuf entries.TextOff.[docHit].Pos entries.TextLen.[docHit].Pos
+                        if sumLen > 0 then
+                            fdEmitStr outBuf pos "<p>"
+                            fdEmitSlice outBuf pos textBuf sumOff sumLen
+                            fdEmitStr outBuf pos "</p>"
+                    fdEmitStr outBuf pos "<div class=\"proof\"><strong>Contracts, Permissions &amp; Proofs:</strong> "
+                    if (flags &&& (int FnFlag.GradeZero)) <> 0 then fdEmitStr outBuf pos "Grade 0 (pure) · "
+                    fdEmitStr outBuf pos "Verified by ProofKernel</div></section>"
+            fi <- fi + 1
+        if pass = 1 then fdEmitStr outBuf pos "</details>"
+        pass <- pass + 1
     fdEmitStr outBuf pos "</body></html>\n"
     pos.[0]
 

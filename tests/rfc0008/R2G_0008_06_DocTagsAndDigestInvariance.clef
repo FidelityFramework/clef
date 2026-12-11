@@ -1,0 +1,37 @@
+module R2G_0008_06_DocTagsAndDigestInvariance
+
+/// Returns its argument.
+/// @group: Core
+let v2 (x: int) : int =
+    ensure fun r -> r = x
+    x
+
+/// @deprecated: Use v2 instead.
+let oldApi (x: int) : int = v2 x
+
+/// @experimental: Surface may change.
+let betaApi (x: int) : int = v2 x
+
+/// @unlisted
+let hidden () : int = 1
+
+/// @advanced: Internal helper.
+let helper () : int = 1
+
+/// @deprecated: Detached.
+
+let notDeprecated () : int = 1
+
+///{
+```
+@deprecated: example
+```
+}///
+let fenced () : int = 1
+
+let exercise () : int =
+    let a = oldApi 1
+    let b = betaApi 2
+    let c = notDeprecated ()
+    let d = fenced ()
+    a + b + c + d

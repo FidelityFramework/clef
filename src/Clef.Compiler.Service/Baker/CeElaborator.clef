@@ -445,16 +445,58 @@ let ceLookupFnSigTy (sym: SymStore) (st: int array) (pCnt: int) (retTy: int) (p0
         let r = ceLookupFnSigTyArr sym st pCnt retTy ps
         if r >= (int TypeRange.FnBase) && r < (int TypeRange.FnBase) + 930 then r else (int PrimType.Unknown)
 
+let accessElemTy (sym: SymStore) (ty: int) : int =
+    if isInRefTy ty then
+        let i = ty - (int TypeRange.InRefBase)
+        if i >= 0 && i < SYM_INREF_CAP && i < sym.Raw.[symSlot SymRegion.InRefCnt] then sym.Raw.[(symSlot SymRegion.InRefBase) + i] else (int PrimType.Unknown)
+    elif isOutRefTy ty then
+        let i = ty - (int TypeRange.OutRefBase)
+        if i >= 0 && i < SYM_OUTREF_CAP && i < sym.Raw.[symSlot SymRegion.OutRefCnt] then sym.Raw.[(symSlot SymRegion.OutRefBase) + i] else (int PrimType.Unknown)
+    elif isByRefTy ty then
+        let i = ty - (int TypeRange.ByRefBase)
+        if i >= 0 && i < SYM_BYREF_CAP && i < sym.Raw.[symSlot SymRegion.ByRefCnt] then sym.Raw.[(symSlot SymRegion.ByRefBase) + i] else (int PrimType.Unknown)
+    elif isWoViewTy ty then
+        let i = ty - (int TypeRange.WoViewBase)
+        if i >= 0 && i < SYM_WOVIEW_CAP && i < sym.Raw.[symSlot SymRegion.WoViewCnt] then sym.Raw.[(symSlot SymRegion.WoViewBase) + i] else (int PrimType.Unknown)
+    elif isRoJsRefTy ty then
+        let i = ty - (int TypeRange.RoJsRefBase)
+        if i >= 0 && i < SYM_ROJSREF_CAP && i < sym.Raw.[symSlot SymRegion.RoJsRefCnt] then sym.Raw.[(symSlot SymRegion.RoJsRefBase) + i] else (int PrimType.Unknown)
+    elif classifyType ty = TypeKind.JsRef then
+        let i = ty - (int TypeRange.JsRefBase)
+        if i >= 0 && i < SYM_JSREF_CAP && i < sym.Raw.[symSlot SymRegion.JsRefCnt] then sym.Raw.[(symSlot SymRegion.JsRefBase) + i] else (int PrimType.Unknown)
+    else contiguousElemTy sym ty
+
+let isPassingRefTy (ty: int) : bool =
+    isInRefTy ty || isOutRefTy ty || isByRefTy ty
+
+// Access Kinds, "The Access Lattice": bit 0 permits loads, bit 1 permits stores.
+let permittedAccess (ty: int) : int =
+    ensure (fun r -> 1 <= r && r <= 3)
+    if isInRefTy ty || isRoViewTy ty || isRoJsRefTy ty then 1
+    elif isOutRefTy ty || isWoViewTy ty then 2
+    else 3
+
+let sameAccessFamily (dst: int) (src: int) : bool =
+    if isPassingRefTy dst then isPassingRefTy src
+    elif isAnyViewTy dst then isContiguousTy src
+    elif isRoJsRefTy dst || classifyType dst = TypeKind.JsRef then isRoJsRefTy src || classifyType src = TypeKind.JsRef
+    else false
+
 /// Type specificity score for a single CE overload parameter (5-level lattice §7.1):
 /// `Concrete` (4) > `Parametric` (3) > `ClosedSet` (2) > `Unconstrained` (1) > `Mismatch` (0).
 let ceParamScore (paramTy: int) (argTy: int) (sym: SymStore) : CeScore =
     let _sFnSig = sym.Core.FnSig
     if argTy = (int PrimType.Unknown) then CeScore.Unconstrained
     elif paramTy = argTy then CeScore.Concrete
+    elif sameAccessFamily paramTy argTy then
+        let dst = permittedAccess paramTy
+        let src = permittedAccess argTy
+        let elem = accessElemTy sym paramTy
+        if (src &&& dst) <> dst || (isViewTy paramTy && isAnyArrTyPhg argTy) || elem = (int PrimType.Unknown) || elem <> accessElemTy sym argTy then CeScore.Mismatch
+        elif src = dst then CeScore.Concrete
+        else CeScore.Parametric
     elif isFloatTy paramTy && isFloatTy argTy then CeScore.Parametric
-    elif (paramTy = (int PrimType.IntArr) && argTy = (int PrimType.OctetArr)) || (paramTy = (int PrimType.OctetArr) && argTy = (int PrimType.IntArr)) ||
-         (isViewTy paramTy && isViewTy argTy && contiguousElemTy sym paramTy = (int PrimType.Int) && contiguousElemTy sym argTy = (int PrimType.Int)) ||
-         (isRoViewTy paramTy && isRoViewTy argTy && contiguousElemTy sym paramTy = (int PrimType.Int) && contiguousElemTy sym argTy = (int PrimType.Int)) then
+    elif (paramTy = (int PrimType.IntArr) && argTy = (int PrimType.OctetArr)) || (paramTy = (int PrimType.OctetArr) && argTy = (int PrimType.IntArr)) then
         CeScore.Concrete
     elif (isAnyArrTyPhg paramTy && isAnyArrTyPhg argTy && contiguousElemTy sym argTy = (int PrimType.Unknown)) ||
          (isBuiltinListTy paramTy && isBuiltinListTy argTy && builtinListElemTy sym argTy = (int PrimType.Unknown)) then
@@ -1855,7 +1897,7 @@ let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt
             while pi < pCnt do
                 let pn = ex.[pStart + pi]
                 let pnt = ast.F1.[pn].Idx
-                pTmp.[pi] <- allocAst ast st (int NodeKind.Param) pnt ast.F2.[pn].Idx 0 0 0
+                pTmp.[pi] <- allocAst ast st (int NodeKind.Param) pnt ast.F2.[pn].Idx ast.F3.[pn].Idx 0 0
                 if pnt >= 0 then
                     let mutable sj = 0
                     while sj < subCnt do

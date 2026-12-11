@@ -1,0 +1,21 @@
+module R2G_0008_02_ModuleTraitsAndSig : requireQualifiedAccess
+
+module AddCe : ceBuilder, ceFlatYield =
+    let Init () : int = 0
+    let YieldInto (acc: int) (x: int) : int = acc + x
+    let Run (acc: int) : int = acc
+
+module ExtCe : ceBuilder, ceExtends(AddCe) =
+    let Return (x: int) : int = x
+
+signature Monoid<'T> =
+    val zero : 'T
+    val add : 'T -> 'T -> 'T
+end
+module IntAdd : Monoid<int>, gradeZero =
+    let zero = 0
+    let add (a: int) (b: int) : int = a + b
+
+signature val secret : unit -> int end
+module Sealed =
+    let secret () : int = 42

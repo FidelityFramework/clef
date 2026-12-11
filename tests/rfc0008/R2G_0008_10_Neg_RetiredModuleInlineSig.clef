@@ -1,0 +1,3 @@
+module R2G_0008_10_Neg_RetiredModuleInlineSig
+
+module Old : signature val x : int end = let x = 1

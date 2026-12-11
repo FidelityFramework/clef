@@ -404,6 +404,45 @@ let lspCoreEmitDefLocation (resp: int array) (rpos: int array) (coreIdx: LspCore
     else
         bufEmitStr resp rpos ",\"result\":null}"
 
+/// Parsed `@`-tag table of the doc block attached to core entry `idx` (empty table when undocumented).
+let lspCoreDocTable (coreIdx: LspCoreIndex) (idx: int) : DocTagTable =
+    let mutable dOff = 0
+    let mutable dLen = 0
+    if idx >= 0 && idx < coreIdx.Count then
+        let di = coreIdx.DocIdx.[idx]
+        if di >= 0 && di < coreIdx.DocCnt && di < coreIdx.DocEntries.TextOff.Length then
+            let o = coreIdx.DocEntries.TextOff.[di].Pos
+            let l = coreIdx.DocEntries.TextLen.[di].Pos
+            if l > 0 && o >= 0 && o + l <= coreIdx.DocText.Length then
+                dOff <- o
+                dLen <- l
+    docParseTags coreIdx.DocText dOff dLen
+
+/// `SYM_DOC_ATTR_BASE` row of core entry `idx` (functions and attributes resolved to a core `fi`), or `-1`.
+let lspCoreDocAttrRow (coreIdx: LspCoreIndex) (idx: int) : int =
+    if idx < 0 || idx >= coreIdx.Count then -1
+    else
+        let k = coreIdx.SymKind.[idx]
+        let fi = if idx < coreIdx.FnIdx.Length then coreIdx.FnIdx.[idx] else -1
+        if (k = (int CoreSymKind.Fn) || k = (int CoreSymKind.Attr)) && fi >= 0 then docFindAttrRow 1 fi coreIdx.Sym else -1
+
+/// Discovery/lifecycle `DocFlag` bits of core entry `idx`: the Pass 1a-doc `DocAttr` row (from `checkFile` over `Clef.Core`)
+/// merged with the parsed `@unlisted` / `@advanced` / `@deprecated:` / `@experimental:` tags of its doc block.
+let lspCoreDocFlags (coreIdx: LspCoreIndex) (idx: int) (tbl: DocTagTable) : int =
+    let aRow = lspCoreDocAttrRow coreIdx idx
+    let attrFlags = if aRow >= 0 && aRow < SYM_DOC_ATTR_CAP then coreIdx.Sym.Ext.DocAttr.DocFlags.[aRow] else 0
+    attrFlags ||| docTagTableFlags tbl
+
+/// Emit completion-item discovery metadata for flags `df`: `@advanced` ranks below normal items via `sortText`,
+/// `@deprecated:` sets LSP `CompletionItemTag.Deprecated` (`1`).
+let lspCoreEmitCompletionRank (resp: int array) (rpos: int array) (coreIdx: LspCoreIndex) (idx: int) (df: int) : unit =
+    require (rpos.Length >= 1)
+    if (df &&& (int DocFlag.Advanced)) <> 0 then
+        bufEmitStr resp rpos ",\"sortText\":\"z_"
+        bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.NameOff.[idx] coreIdx.NameLen.[idx]
+        bufEmitStr resp rpos "\""
+    if (df &&& (int DocFlag.Obsolete)) <> 0 then bufEmitStr resp rpos ",\"tags\":[1]"
+
 /// Emits hover markdown contents for a `Clef.Core` symbol (leaves the JSON `"value"` string open so caller can append PHG metadata + hover range).
 let lspCoreEmitHoverPrefix (resp: int array) (rpos: int array) (coreIdx: LspCoreIndex) (idx: int) : bool =
     require (rpos.Length >= 1)
@@ -420,15 +459,14 @@ let lspCoreEmitHoverPrefix (resp: int array) (rpos: int array) (coreIdx: LspCore
         else
             bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.NameOff.[idx] coreIdx.NameLen.[idx]
         bufEmitStr resp rpos "\\n```"
-        let di = coreIdx.DocIdx.[idx]
-        if di >= 0 && di < coreIdx.DocCnt && di < coreIdx.DocEntries.TextOff.Length then
-            let dOff = coreIdx.DocEntries.TextOff.[di].Pos
-            let dLen = coreIdx.DocEntries.TextLen.[di].Pos
-            if dLen > 0 && dOff >= 0 && dOff + dLen <= coreIdx.DocText.Length then
-                let tbl = docParseTags coreIdx.DocText dOff dLen
-                if tbl.ProseLen > 0 || tbl.Count > 0 then
-                    bufEmitStr resp rpos "\\n\\n---\\n\\n"
-                    docEmitFormattedMarkdown resp rpos tbl
+        let tbl = lspCoreDocTable coreIdx idx
+        // Lifecycle/discovery banners: Pass 1a-doc `DocAttr` row when the core item has one, else the parsed `@`-tags.
+        let aRow = lspCoreDocAttrRow coreIdx idx
+        if aRow >= 0 then docEmitAttrBanners resp rpos aRow coreIdx.Src coreIdx.Tok coreIdx.Sym
+        else docEmitTagBanners resp rpos tbl
+        if tbl.ProseLen > 0 || tbl.Count > 0 then
+            bufEmitStr resp rpos "\\n\\n---\\n\\n"
+            docEmitFormattedMarkdown resp rpos tbl
         true
 
 /// Emits structured `,"clefDoc":{...}` JSON metadata for a `Clef.Core` symbol.
@@ -528,29 +566,27 @@ let lspCoreEmitModCompletions (resp: int array) (rpos: int array) (cntRef: int a
             if (k = (int CoreSymKind.Fn) || k = (int CoreSymKind.EnumCase)) && coreIdx.ModLen.[i] > 0 &&
                bytesEq coreIdx.Src coreIdx.ModOff.[i] coreIdx.ModLen.[i] buf mOff mLen then
                 matched <- true
-                if cntRef.[0] > 0 then bufEmitStr resp rpos ","
-                bufEmitStr resp rpos "{\"label\":\""
-                bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.NameOff.[i] coreIdx.NameLen.[i]
-                bufEmitStr resp rpos "\",\"kind\":"
-                bufEmitInt resp rpos (if k = (int CoreSymKind.EnumCase) then 20 else 3)
-                if coreIdx.SigLen.[i] > 0 then
-                    bufEmitStr resp rpos ",\"detail\":\""
-                    bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.SigOff.[i] coreIdx.SigLen.[i]
-                    bufEmitStr resp rpos "\""
-                let di = coreIdx.DocIdx.[i]
-                if di >= 0 && di < coreIdx.DocCnt && di < coreIdx.DocEntries.TextOff.Length then
-                    let dOff = coreIdx.DocEntries.TextOff.[di].Pos
-                    let dLen = coreIdx.DocEntries.TextLen.[di].Pos
-                    if dLen > 0 && dOff >= 0 && dOff + dLen <= coreIdx.DocText.Length then
-                        let tbl = docParseTags coreIdx.DocText dOff dLen
-                        if tbl.ProseLen > 0 || tbl.Count > 0 then
-                            bufEmitStr resp rpos ",\"documentation\":{\"kind\":\"markdown\",\"value\":\""
-                            docEmitFormattedMarkdown resp rpos tbl
-                            bufEmitStr resp rpos "\"}"
-                bufEmitStr resp rpos ",\"data\":{\"source\":\"clef-core\""
-                lspCoreEmitClefDoc resp rpos coreIdx i
-                bufEmitStr resp rpos "}}"
-                cntRef.[0] <- cntRef.[0] + 1
+                let tbl = lspCoreDocTable coreIdx i
+                let df = lspCoreDocFlags coreIdx i tbl
+                // `@unlisted` core items stay callable / navigable but never appear in completion (user code is outside `Clef.Core`).
+                if (df &&& (int DocFlag.Unlisted)) = 0 then
+                    if cntRef.[0] > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"label\":\""
+                    bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.NameOff.[i] coreIdx.NameLen.[i]
+                    bufEmitStr resp rpos "\",\"kind\":"
+                    bufEmitInt resp rpos (if k = (int CoreSymKind.EnumCase) then 20 else 3)
+                    lspCoreEmitCompletionRank resp rpos coreIdx i df
+                    if coreIdx.SigLen.[i] > 0 then
+                        bufEmitStr resp rpos ",\"detail\":\""
+                        bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.SigOff.[i] coreIdx.SigLen.[i]
+                        bufEmitStr resp rpos "\""
+                    if tbl.ProseLen > 0 || tbl.Count > 0 then
+                        bufEmitStr resp rpos ",\"documentation\":{\"kind\":\"markdown\",\"value\":\""
+                        docEmitFormattedMarkdown resp rpos tbl
+                        bufEmitStr resp rpos "\"}"
+                        lspCoreEmitClefDoc resp rpos coreIdx i
+                    bufEmitStr resp rpos "}}"
+                    cntRef.[0] <- cntRef.[0] + 1
             i <- i + 1
         matched
 
@@ -562,28 +598,26 @@ let lspCoreEmitAttrCompletions (resp: int array) (rpos: int array) (cntRef: int 
         let mutable i = 0
         while i < coreIdx.Count && rpos.[0] < resp.Length - 4096 do
             if coreIdx.SymKind.[i] = (int CoreSymKind.Attr) then
-                emitted <- true
-                if cntRef.[0] > 0 then bufEmitStr resp rpos ","
-                bufEmitStr resp rpos "{\"label\":\""
-                bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.NameOff.[i] coreIdx.NameLen.[i]
-                bufEmitStr resp rpos "\",\"kind\":7"
-                if coreIdx.SigLen.[i] > 0 then
-                    bufEmitStr resp rpos ",\"detail\":\""
-                    bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.SigOff.[i] coreIdx.SigLen.[i]
-                    bufEmitStr resp rpos "\""
-                let di = coreIdx.DocIdx.[i]
-                if di >= 0 && di < coreIdx.DocCnt && di < coreIdx.DocEntries.TextOff.Length then
-                    let dOff = coreIdx.DocEntries.TextOff.[di].Pos
-                    let dLen = coreIdx.DocEntries.TextLen.[di].Pos
-                    if dLen > 0 && dOff >= 0 && dOff + dLen <= coreIdx.DocText.Length then
-                        let tbl = docParseTags coreIdx.DocText dOff dLen
-                        if tbl.ProseLen > 0 || tbl.Count > 0 then
-                            bufEmitStr resp rpos ",\"documentation\":{\"kind\":\"markdown\",\"value\":\""
-                            docEmitFormattedMarkdown resp rpos tbl
-                            bufEmitStr resp rpos "\"}"
-                bufEmitStr resp rpos ",\"data\":{\"source\":\"clef-core\""
-                lspCoreEmitClefDoc resp rpos coreIdx i
-                bufEmitStr resp rpos "}}"
-                cntRef.[0] <- cntRef.[0] + 1
+                let tbl = lspCoreDocTable coreIdx i
+                let df = lspCoreDocFlags coreIdx i tbl
+                if (df &&& (int DocFlag.Unlisted)) = 0 then
+                    emitted <- true
+                    if cntRef.[0] > 0 then bufEmitStr resp rpos ","
+                    bufEmitStr resp rpos "{\"label\":\""
+                    bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.NameOff.[i] coreIdx.NameLen.[i]
+                    bufEmitStr resp rpos "\",\"kind\":7"
+                    lspCoreEmitCompletionRank resp rpos coreIdx i df
+                    if coreIdx.SigLen.[i] > 0 then
+                        bufEmitStr resp rpos ",\"detail\":\""
+                        bufEmitJsonEscSlice resp rpos coreIdx.Src coreIdx.SigOff.[i] coreIdx.SigLen.[i]
+                        bufEmitStr resp rpos "\""
+                    if tbl.ProseLen > 0 || tbl.Count > 0 then
+                        bufEmitStr resp rpos ",\"documentation\":{\"kind\":\"markdown\",\"value\":\""
+                        docEmitFormattedMarkdown resp rpos tbl
+                        bufEmitStr resp rpos "\"}"
+                    bufEmitStr resp rpos ",\"data\":{\"source\":\"clef-core\""
+                    lspCoreEmitClefDoc resp rpos coreIdx i
+                    bufEmitStr resp rpos "}}"
+                    cntRef.[0] <- cntRef.[0] + 1
             i <- i + 1
         emitted

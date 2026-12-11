@@ -111,6 +111,134 @@ let isCoreRestrictedAttr (src: int array) (tok: TokenSoA) (t: int) : bool =
     || tokEqLit src tok t "ClefIntrinsic"
     || tokEqLit src tok t "ClefAttribute"
 
+// =========================================================================
+// RFC 0008: Attribute Rationalization (native traits, field modifiers, contextual modifiers)
+// =========================================================================
+
+/// RFC 0008 bootstrap switch. `0` (Stage-1a): legacy `[<...>]` forms parse alongside the new trait syntax.
+/// `1` (hard cutover): moved and pruned attributes are rejected with `CCS0040`, and `module M : signature ... end =` is retired.
+let [<Literal>] RFC0008_HARD_CUTOVER = 0
+
+/// Bit offset of the `TypeTraitFlag` word inside the parse-time `F4` slot of `DeclRec` / `DeclDu` / `DeclEnum`.
+/// Bits 0..7 hold the `packDeclRecAttrWord` layout word (`DeclDu` reads bit 0, `DeclEnum` reads bit 1).
+let [<Literal>] TYPE_TRAIT_F4_SHIFT = 9
+
+/// Mask of the nine `TypeTraitFlag` bits (`Struct` .. `RequireQualifiedAccess`).
+let [<Literal>] TYPE_TRAIT_MASK = 511
+
+/// `ModFlag` bits that do not fit the 8-bit CE flag field of the packed `DeclMod`/`DeclModHdr` `Ty` word; stored in parse-time `F5`.
+let [<Literal>] MOD_TRAIT_EXT_MASK = 1536
+
+/// Upper bound on items in one `:` trait list or `with` field-modifier list.
+let [<Literal>] TRAIT_LIST_MAX = 32
+
+/// Upper bound on tokens consumed by one balanced `( ... )` skip or one header lookahead scan.
+let [<Literal>] TRAIT_SCAN_MAX = 4096
+
+/// RFC 0008 §3.7–3.8: attributes moved to native syntax plus the 18 pruned vestigial F#/CLR/OOP attributes.
+/// `Measure` (RFC 0009) and the retained FFI/JSIR/CE-op/safety/core attributes are deliberately absent.
+let isRfc0008RemovedOrVestigialAttr (src: int array) (tok: TokenSoA) (t: int) : bool =
+    tokEqLit src tok t "Struct"
+    || tokEqLit src tok t "StructLayout"
+    || tokEqLit src tok t "StructOfArrays"
+    || tokEqLit src tok t "Flags"
+    || tokEqLit src tok t "Literal"
+    || tokEqLit src tok t "GradeZero"
+    || tokEqLit src tok t "ReadOnly"
+    || tokEqLit src tok t "WriteOnly"
+    || tokEqLit src tok t "ByRef"
+    || tokEqLit src tok t "In"
+    || tokEqLit src tok t "Out"
+    || tokEqLit src tok t "NoCopy"
+    || tokEqLit src tok t "Volatile"
+    || tokEqLit src tok t "VolatileField"
+    || tokEqLit src tok t "DefaultValue"
+    || tokEqLit src tok t "FieldOffset"
+    || tokEqLit src tok t "InlineIfLambda"
+    || tokEqLit src tok t "CeBuilder"
+    || tokEqLit src tok t "CeFlatYield"
+    || tokEqLit src tok t "CeImplicitYield"
+    || tokEqLit src tok t "CeAsync"
+    || tokEqLit src tok t "CeSeq"
+    || tokEqLit src tok t "CeExtends"
+    || tokEqLit src tok t "CeExtension"
+    || tokEqLit src tok t "InterpolatedHandler"
+    || tokEqLit src tok t "DocGroup"
+    || tokEqLit src tok t "Obsolete"
+    || tokEqLit src tok t "Experimental"
+    || tokEqLit src tok t "Unlisted"
+    || tokEqLit src tok t "Advanced"
+    || tokEqLit src tok t "NoEquality"
+    || tokEqLit src tok t "NoComparison"
+    || tokEqLit src tok t "CustomEquality"
+    || tokEqLit src tok t "CustomComparison"
+    || tokEqLit src tok t "RequireQualifiedAccess"
+    || tokEqLit src tok t "CompilationRepresentation"
+    || tokEqLit src tok t "Conditional"
+    || tokEqLit src tok t "DefaultAugmentation"
+    || tokEqLit src tok t "CompilerMessage"
+    || tokEqLit src tok t "RequiresExplicitTypeArguments"
+    || tokEqLit src tok t "GeneralizableValue"
+    || tokEqLit src tok t "NoDynamicInvocation"
+    || tokEqLit src tok t "ReflectedDefinition"
+    || tokEqLit src tok t "CompiledName"
+    || tokEqLit src tok t "Sealed"
+    || tokEqLit src tok t "Abstract"
+    || tokEqLit src tok t "ReferenceEquality"
+    || tokEqLit src tok t "StructuralEquality"
+    || tokEqLit src tok t "StructuralComparison"
+    || tokEqLit src tok t "Extern"
+    || tokEqLit src tok t "OptionalArgument"
+    || tokEqLit src tok t "Optional"
+    || tokEqLit src tok t "DefaultParameterValue"
+
+/// True iff hard cutover is active and `t` names a moved or pruned attribute that must be rejected with `CCS0040`.
+let isRejectedRfc0008Attr (src: int array) (tok: TokenSoA) (t: int) : bool =
+    RFC0008_HARD_CUTOVER = 1 && isRfc0008RemovedOrVestigialAttr src tok t
+
+/// True iff the current token is the contextual identifier `lit` immediately followed by an identifier
+/// (`let literal NAME`, `let gradeZero f`, `val gradeZero f`), so `let literal = ...` still binds a variable named `literal`.
+let isCtxModifierBeforeIdent (src: int array) (tok: TokenSoA) (st: int array) (lit: string) : bool =
+    let p = curTok st
+    tokKind tok p = (int TokenKind.Ident) && tokEqLit src tok p lit && tokKind tok (p + 1) = (int TokenKind.Ident)
+
+/// True iff the token's first source byte is an ASCII uppercase letter (`PascalCase` signature reference vs `camelCase` trait).
+let tokStartsUpper (src: int array) (tok: TokenSoA) (t: int) : bool =
+    let off = tokStart tok t
+    if off >= 0 && off < src.Length then
+        let b = src.[off]
+        b >= 65 && b <= 90
+    else false
+
+/// Skip one balanced `( ... )` argument group after an unknown trait or field modifier (no-op unless at `(`).
+/// Bounded by `TRAIT_SCAN_MAX` tokens; stops early at end of file or a column-0 declaration start.
+let skipBalancedTraitArgs (tok: TokenSoA) (ast: AstSoA) (st: int array) : unit =
+    if curKind tok st = (int TokenKind.Lparen) then
+        let _ = advance tok st
+        let mutable depth = 1
+        let mutable steps = 0
+        while depth > 0 && steps < TRAIT_SCAN_MAX && not (isCol0DeclStart tok st) do
+            invariant (0 <= steps && steps <= TRAIT_SCAN_MAX && 0 <= depth && depth <= steps + 1)
+            decreases (TRAIT_SCAN_MAX - steps)
+            let k = curKind tok st
+            if k = (int TokenKind.Lparen) then depth <- depth + 1
+            elif k = (int TokenKind.Rparen) then depth <- depth - 1
+            let _ = advance tok st
+            steps <- steps + 1
+        if depth > 0 then
+            let _ = expectAst tok ast st (int TokenKind.Rparen)
+            ()
+
+/// Record `CCS0040 [RemovedAttribute]` on attribute token `atok` and skip its argument list.
+let rejectRemovedAttr (tok: TokenSoA) (ast: AstSoA) (st: int array) (atok: int) : unit =
+    let _ = recordParseErrAst ast (tokStart tok atok) (tokLen tok atok) (int DiagKind.RemovedAttr) st
+    skipAttrArgs tok ast st
+
+/// Record `CCS0041 [UnknownTrait]` on trait or field-modifier token `t` and skip any balanced `( ... )` arguments.
+let rejectUnknownTrait (tok: TokenSoA) (ast: AstSoA) (st: int array) (t: int) : unit =
+    let _ = recordParseErrAst ast (tokStart tok t) (tokLen tok t) (int DiagKind.UnknownTrait) st
+    skipBalancedTraitArgs tok ast st
+
 let opPrec (k: int) : int =
     match toTokenKind (k) with
     | TokenKind.Or -> 2
@@ -819,7 +947,9 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                 let mutable inAttrList = true
                 while inAttrList && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
                     let atok = advance tok st
-                    if tokEqLit src tok atok "NullTerminated" then
+                    if isRejectedRfc0008Attr src tok atok then
+                        rejectRemovedAttr tok ast st atok
+                    elif tokEqLit src tok atok "NullTerminated" then
                         attrFlags <- setParamAttr attrFlags ParamAttrFlag.NullTerminated
                     elif tokEqLit src tok atok "ReadOnly" then
                         attrFlags <- setParamAttr attrFlags ParamAttrFlag.ReadOnly
@@ -891,6 +1021,10 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                         let _ = recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExpr) st
                         ()
                     else
+                        // RFC 0008 §3.3: `(f: inline 'A -> 'B)` — `inline` binds across the whole arrow chain parsed by `parseType`.
+                        if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "inline" && tokKind tok (curTok st + 1) <> (int TokenKind.Rparen) then
+                            let _ = advance tok st
+                            attrFlags <- setParamAttr attrFlags ParamAttrFlag.InlineFn
                         ptyNode <- parseType src tok ast ex stk st
                 let _ = expectAst tok ast st (int TokenKind.Rparen)
                 allocAst ast st (int NodeKind.Param) finalName ptyNode attrFlags 0 0
@@ -2397,6 +2531,330 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     ast.Aux.[an] <- arrFlags
                     an
 
+/// Mask of the trailing `with` field-modifier bits (`FieldModFlag.HasOffset ||| FieldModFlag.DefaultValue`).
+let [<Literal>] FIELD_MOD_TRAILING_MASK = 12
+
+/// Read a trait-argument enum value written bare (`BitPacked`) or qualified (`LayoutKind.BitPacked`).
+/// Returns the value-name token, or `-1` when no identifier is present.
+let parseTraitEnumVal (src: int array) (tok: TokenSoA) (st: int array) (qual: string) : int =
+    if curKind tok st = (int TokenKind.Ident) then
+        let t0 = advance tok st
+        if tokEqLit src tok t0 qual && curKind tok st = (int TokenKind.Dot) then
+            let _ = advance tok st
+            if curKind tok st = (int TokenKind.Ident) then advance tok st else -1
+        else t0
+    else -1
+
+/// Parse `(layout = Sequential|Explicit|BitPacked, alignment = Natural|CacheLine|Page, pack = 1)` after `struct`
+/// (or `(alignment = ...)` after `structOfArrays` when `allowLayout = false`) into `outW.[1..5]`
+/// = `layoutKind, alignKind, hasPack1, invalidArg, badPack`, preserving the `CCS8533`/`CCS8535` inputs of `[<StructLayout(...)>]`.
+let parseStructTraitArgs (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) (allowLayout: bool) (outW: int array) : unit =
+    require (outW.Length >= 6)
+    let mutable lk = int LayoutKind.Sequential
+    let mutable ak = int AlignmentKind.Natural
+    let mutable hp1 = 0
+    let mutable invA = 0
+    let mutable bp = 0
+    let mutable sawPack = false
+    let _ = expectAst tok ast st (int TokenKind.Lparen)
+    let mutable more = true
+    let mutable ai = 0
+    while more && ai < TRAIT_LIST_MAX && curKind tok st <> (int TokenKind.Rparen) && not (isCol0DeclStart tok st) do
+        invariant (0 <= ai && ai <= TRAIT_LIST_MAX && 0 <= lk && lk <= 2 && 0 <= ak && ak <= 2 && 0 <= hp1 && hp1 <= 1 && 0 <= invA && invA <= 1 && 0 <= bp && bp <= 1)
+        decreases (TRAIT_LIST_MAX - ai)
+        if curKind tok st = (int TokenKind.Ident) && tokKind tok (curTok st + 1) = (int TokenKind.Eq) then
+            let keyT = advance tok st
+            let _ = advance tok st
+            if allowLayout && tokEqLit src tok keyT "layout" then
+                let vt = parseTraitEnumVal src tok st "LayoutKind"
+                if vt >= 0 && tokEqLit src tok vt "Sequential" then lk <- int LayoutKind.Sequential
+                elif vt >= 0 && tokEqLit src tok vt "Explicit" then lk <- int LayoutKind.Explicit
+                elif vt >= 0 && tokEqLit src tok vt "BitPacked" then lk <- int LayoutKind.BitPacked
+                else invA <- 1
+            elif tokEqLit src tok keyT "alignment" then
+                let vt = parseTraitEnumVal src tok st "AlignmentKind"
+                if vt >= 0 && tokEqLit src tok vt "Natural" then ak <- int AlignmentKind.Natural
+                elif vt >= 0 && tokEqLit src tok vt "CacheLine" then ak <- int AlignmentKind.CacheLine
+                elif vt >= 0 && tokEqLit src tok vt "Page" then ak <- int AlignmentKind.Page
+                else invA <- 1
+            elif allowLayout && tokEqLit src tok keyT "pack" then
+                sawPack <- true
+                if curKind tok st = (int TokenKind.Int) then
+                    let pv = parseIntVal src tok (advance tok st)
+                    if pv = 1 then hp1 <- 1
+                    else bp <- 1
+                else invA <- 1
+            else
+                invA <- 1
+        else
+            invA <- 1
+        if curKind tok st = (int TokenKind.Comma) then
+            let _ = advance tok st
+            ()
+        elif curKind tok st = (int TokenKind.Rparen) then
+            more <- false
+        else
+            // Malformed argument: consume one token; the `TRAIT_LIST_MAX` bound guarantees termination.
+            invA <- 1
+            let _ = advance tok st
+            ()
+        ai <- ai + 1
+    let _ = expectAst tok ast st (int TokenKind.Rparen)
+    if sawPack && lk <> (int LayoutKind.Sequential) then
+        bp <- 1
+    outW.[1] <- lk
+    outW.[2] <- ak
+    outW.[3] <- hp1
+    outW.[4] <- invA
+    outW.[5] <- bp
+
+/// Parse a `,`-delimited `camelCase` type-trait list after `type Name<...> :` (RFC 0008 §3.1) and return its `TypeTraitFlag` bitmask.
+/// `outW.[1..5]` receive the `struct(...)` / `structOfArrays(...)` layout arguments; unknown traits emit `CCS0041 [UnknownTrait]`.
+let parseTypeTraitList (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) (outW: int array) : int =
+    require (outW.Length >= 6)
+    ensure fun r -> 0 <= r && r <= TYPE_TRAIT_MASK
+    outW.[0] <- 0
+    outW.[1] <- int LayoutKind.Sequential
+    outW.[2] <- int AlignmentKind.Natural
+    outW.[3] <- 0
+    outW.[4] <- 0
+    outW.[5] <- 0
+    let mutable bits = 0
+    let mutable more = true
+    let mutable needItem = true
+    let mutable ti = 0
+    while more && ti < TRAIT_LIST_MAX && curKind tok st = (int TokenKind.Ident) && not (isCol0DeclStart tok st) do
+        invariant (0 <= ti && ti <= TRAIT_LIST_MAX)
+        decreases (TRAIT_LIST_MAX - ti)
+        let t = advance tok st
+        needItem <- false
+        if tokEqLit src tok t "struct" then
+            bits <- bits ||| (int TypeTraitFlag.Struct)
+            if curKind tok st = (int TokenKind.Lparen) then
+                parseStructTraitArgs src tok ast st true outW
+        elif tokEqLit src tok t "structOfArrays" then
+            bits <- bits ||| (int TypeTraitFlag.StructOfArrays)
+            if curKind tok st = (int TokenKind.Lparen) then
+                parseStructTraitArgs src tok ast st false outW
+        elif tokEqLit src tok t "flags" then
+            bits <- bits ||| (int TypeTraitFlag.Flags)
+        elif tokEqLit src tok t "noCopy" then
+            bits <- bits ||| (int TypeTraitFlag.NoCopy)
+        elif tokEqLit src tok t "noEquality" then
+            bits <- bits ||| (int TypeTraitFlag.NoEquality)
+        elif tokEqLit src tok t "noComparison" then
+            bits <- bits ||| (int TypeTraitFlag.NoComparison)
+        elif tokEqLit src tok t "customEquality" then
+            bits <- bits ||| (int TypeTraitFlag.CustomEquality)
+        elif tokEqLit src tok t "customComparison" then
+            bits <- bits ||| (int TypeTraitFlag.CustomComparison)
+        elif tokEqLit src tok t "requireQualifiedAccess" then
+            bits <- bits ||| (int TypeTraitFlag.RequireQualifiedAccess)
+        else
+            rejectUnknownTrait tok ast st t
+        if curKind tok st = (int TokenKind.Comma) then
+            let _ = advance tok st
+            needItem <- true
+        else
+            more <- false
+        ti <- ti + 1
+    if needItem then
+        let _ = expectAst tok ast st (int TokenKind.Ident)
+        ()
+    outW.[0] <- bits &&& TYPE_TRAIT_MASK
+    bits &&& TYPE_TRAIT_MASK
+
+/// Encode type traits on an abstract `type Handle : noEquality` signature element into its `F5` slot as `-1 - traitBits`.
+/// No traits yields `-1` (the existing "no transparent RHS" sentinel), so every `F5 >= 0` / `TypeDef`-gated reader is unaffected.
+let packSigAbstractTraits (traitBits: int) : int =
+    require (0 <= traitBits && traitBits <= TYPE_TRAIT_MASK)
+    ensure fun r -> r < 0 && r = -1 - traitBits
+    -1 - traitBits
+
+/// Parse trailing record-field modifiers after `with` (RFC 0008 §3.2): `,`-delimited `offset(n)` and `defaultValue`.
+/// Returns the `FieldModFlag.HasOffset ||| FieldModFlag.DefaultValue` subset; `outOff.[0]` receives the `offset(n)` value.
+let parseFieldModifiers (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) (outOff: int array) : int =
+    require (outOff.Length >= 1)
+    ensure fun r -> 0 <= r && r <= FIELD_MOD_TRAILING_MASK
+    outOff.[0] <- 0
+    let _ = expectAst tok ast st (int TokenKind.With)
+    let mutable mods = 0
+    let mutable more = true
+    let mutable needItem = true
+    let mutable fi = 0
+    while more && fi < TRAIT_LIST_MAX && curKind tok st = (int TokenKind.Ident) && not (isCol0DeclStart tok st) do
+        invariant (0 <= fi && fi <= TRAIT_LIST_MAX)
+        decreases (TRAIT_LIST_MAX - fi)
+        let t = advance tok st
+        needItem <- false
+        if tokEqLit src tok t "offset" then
+            mods <- mods ||| (int FieldModFlag.HasOffset)
+            let _ = expectAst tok ast st (int TokenKind.Lparen)
+            if curKind tok st = (int TokenKind.Int) then
+                outOff.[0] <- parseIntVal src tok (advance tok st)
+            else
+                let _ = expectAst tok ast st (int TokenKind.Int)
+                ()
+            let _ = expectAst tok ast st (int TokenKind.Rparen)
+            ()
+        elif tokEqLit src tok t "defaultValue" then
+            mods <- mods ||| (int FieldModFlag.DefaultValue)
+        else
+            rejectUnknownTrait tok ast st t
+        if curKind tok st = (int TokenKind.Comma) then
+            let _ = advance tok st
+            needItem <- true
+        else
+            more <- false
+        fi <- fi + 1
+    if needItem then
+        let _ = expectAst tok ast st (int TokenKind.Ident)
+        ()
+    mods &&& FIELD_MOD_TRAILING_MASK
+
+/// Parse `(M1, M2.Sub, ...)` module references of `ceExtends(...)` / `ceExtension(...)` into `ex`, keeping the last
+/// segment of each dotted path and at most `maxCnt` references. Writes `outE.[0]` = ex start, `outE.[1]` = count.
+let parseTraitModRefArgs (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (maxCnt: int) (outE: int array) : unit =
+    require (outE.Length >= 2 && maxCnt >= 0)
+    let _ = expectAst tok ast st (int TokenKind.Lparen)
+    let eb = st.[(stSlotIdx StateSlot.StkTop)]
+    let mutable kept = 0
+    let mutable lastKept = false
+    let mutable steps = 0
+    while steps < TRAIT_SCAN_MAX && curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) && not (isCol0DeclStart tok st) do
+        invariant (0 <= steps && steps <= TRAIT_SCAN_MAX && 0 <= kept && kept <= steps && kept <= maxCnt)
+        decreases (TRAIT_SCAN_MAX - steps)
+        if curKind tok st = (int TokenKind.Ident) then
+            let segT = advance tok st
+            if kept < maxCnt then
+                pushStk stk st segT
+                kept <- kept + 1
+                lastKept <- true
+            else
+                lastKept <- false
+        elif curKind tok st = (int TokenKind.Dot) && tokKind tok (curTok st + 1) = (int TokenKind.Ident) then
+            let _ = advance tok st
+            let segT = advance tok st
+            let top = st.[(stSlotIdx StateSlot.StkTop)]
+            if lastKept && top > 0 && top <= stk.Length then
+                stk.[top - 1] <- segT
+        else
+            let _ = advance tok st
+            lastKept <- false
+        steps <- steps + 1
+    let _ = expectAst tok ast st (int TokenKind.Rparen)
+    outE.[1] <- st.[(stSlotIdx StateSlot.StkTop)] - eb
+    outE.[0] <- flushStkToEx stk ex st eb
+
+/// Pack the CE subset of a module trait word into the `DeclMod` / `DeclModHdr` `Ty` layout copied to `CeModFlagsBase`
+/// (bits 0..7 CE flags, 8..15 `ceExtends`/`ceExtension` count, 16.. ex start of the referenced module tokens).
+let packModTraitTyWord (flags: int) (extCnt: int) (extStart: int) : int =
+    (flags &&& 255) ||| ((extCnt &&& 255) <<< 8) ||| (extStart <<< 16)
+
+/// Parse RFC 0008 module header clauses after `module M :` (nested, `allowSigRef = true`: optional leading `PascalCase`
+/// signature reference with `<...>` arguments) or after `module A.B :` (top-level, `stopAtLineStart = true`).
+/// Writes `outM.[0]` = sigRefTok (`-1` if none), `[1]` = `ModFlag` bitmask, `[2]` = CE ext ex start, `[3]` = CE ext count.
+let parseModuleHeaderTraits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (allowSigRef: bool) (stopAtLineStart: bool) (outM: int array) : unit =
+    require (outM.Length >= 4)
+    let extW : int array = Array.zeroCreate 2
+    let mutable flags = 0
+    let mutable sigRef = -1
+    let mutable extStart = 0
+    let mutable extCnt = 0
+    let mutable more = true
+    let mutable needItem = true
+    let mutable first = true
+    let mutable mi = 0
+    while more && mi < TRAIT_LIST_MAX && curKind tok st = (int TokenKind.Ident) && not (stopAtLineStart && curIsLineStart tok st) && not (isCol0DeclStart tok st) do
+        invariant (0 <= mi && mi <= TRAIT_LIST_MAX)
+        decreases (TRAIT_LIST_MAX - mi)
+        needItem <- false
+        if first && allowSigRef && tokStartsUpper src tok (curTok st) then
+            sigRef <- advance tok st
+            if curKind tok st = (int TokenKind.Lt) then
+                let _ = advance tok st
+                let _ = parseType src tok ast ex stk st
+                let mutable ta = 0
+                while curKind tok st = (int TokenKind.Comma) && ta < TRAIT_LIST_MAX do
+                    invariant (0 <= ta && ta <= TRAIT_LIST_MAX)
+                    decreases (TRAIT_LIST_MAX - ta)
+                    let _ = advance tok st
+                    let _ = parseType src tok ast ex stk st
+                    ta <- ta + 1
+                expectTypeGtAst tok ast st
+        else
+            let t = advance tok st
+            if tokEqLit src tok t "ceBuilder" then
+                flags <- flags ||| (int ModFlag.CeBuilder)
+            elif tokEqLit src tok t "ceFlatYield" then
+                flags <- flags ||| (int ModFlag.CeFlatYield)
+            elif tokEqLit src tok t "ceImplicitYield" then
+                flags <- flags ||| (int ModFlag.CeImplicitYield)
+            elif tokEqLit src tok t "ceAsync" then
+                flags <- flags ||| (int ModFlag.CeAsync)
+            elif tokEqLit src tok t "ceSeq" then
+                flags <- flags ||| (int ModFlag.CeSeq)
+            elif tokEqLit src tok t "ceExtends" then
+                flags <- flags ||| (int ModFlag.CeExtends)
+                if curKind tok st = (int TokenKind.Lparen) then
+                    parseTraitModRefArgs tok ast ex stk st 255 extW
+                    extStart <- extW.[0]
+                    extCnt <- extW.[1]
+            elif tokEqLit src tok t "ceExtension" then
+                flags <- flags ||| (int ModFlag.CeExtension)
+                if curKind tok st = (int TokenKind.Lparen) then
+                    parseTraitModRefArgs tok ast ex stk st 1 extW
+                    extStart <- extW.[0]
+                    extCnt <- extW.[1]
+            elif tokEqLit src tok t "interpolatedHandler" then
+                flags <- flags ||| (int ModFlag.InterpHandler)
+            elif tokEqLit src tok t "requireQualifiedAccess" then
+                flags <- flags ||| (int ModFlag.RequireQualifiedAccess)
+            elif tokEqLit src tok t "gradeZero" then
+                flags <- flags ||| (int ModFlag.GradeZero)
+            else
+                rejectUnknownTrait tok ast st t
+        first <- false
+        if curKind tok st = (int TokenKind.Comma) then
+            let _ = advance tok st
+            needItem <- true
+        else
+            more <- false
+        mi <- mi + 1
+    if needItem then
+        let _ = expectAst tok ast st (int TokenKind.Ident)
+        ()
+    outM.[0] <- sigRef
+    outM.[1] <- flags
+    outM.[2] <- extStart
+    outM.[3] <- extCnt
+
+/// LL(k) disambiguation at `module Name`: nested `module M = ...` / `module M : header =` (an `=` before the next line
+/// start, or an inline `signature`) versus a single-segment top-level `module M : trait-list` terminated by newline.
+let isNestedModuleHeader (src: int array) (tok: TokenSoA) (st: int array) : bool =
+    let p = curTok st
+    if tokKind tok (p + 1) <> (int TokenKind.Ident) then false
+    elif tokKind tok (p + 2) = (int TokenKind.Eq) then true
+    elif tokKind tok (p + 2) <> (int TokenKind.Colon) then false
+    elif tokKind tok (p + 3) = (int TokenKind.Ident) && tokEqLit src tok (p + 3) "signature" then true
+    else
+        let mutable q = p + 3
+        let mutable steps = 0
+        let mutable found = false
+        let mutable stop = false
+        while not stop && steps < TRAIT_SCAN_MAX do
+            invariant (0 <= steps && steps <= TRAIT_SCAN_MAX)
+            decreases (TRAIT_SCAN_MAX - steps)
+            let k = tokKind tok q
+            if k = (int TokenKind.Eof) || tokIsLineStart tok q then
+                stop <- true
+            elif k = (int TokenKind.Eq) then
+                found <- true
+                stop <- true
+            q <- q + 1
+            steps <- steps + 1
+        found
+
 let isContextualSignature (src: int array) (tok: TokenSoA) (st: int array) : bool =
     let p = st.[(stSlotIdx StateSlot.Pos)]
     if tokKind tok p = (int TokenKind.Ident) && tokEqLit src tok p "signature" then
@@ -2477,6 +2935,10 @@ let parseSigBlock (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
             let _ = advance tok st
             if curKind tok st = (int TokenKind.Mutable) then
                 let _ = advance tok st
+            // RFC 0008 §3.3: contextual `val gradeZero f ...` (a `val gradeZero : T` still declares a value named `gradeZero`).
+            if isCtxModifierBeforeIdent src tok st "gradeZero" then
+                let _ = advance tok st
+                ()
             let vTok = advance tok st
             let hdrOut = Array.zeroCreate 4
             if curKind tok st = (int TokenKind.Lt) then
@@ -2504,6 +2966,12 @@ let parseSigBlock (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
             let hdrOut = Array.zeroCreate 4
             if curKind tok st = (int TokenKind.Lt) then
                 parseGenericHeader src tok ast ex stk st hdrOut
+            // RFC 0008 §3.1 rule 2: abstract signature types MAY carry traits (`type Handle : noEquality`).
+            let sigTraitW : int array = Array.zeroCreate 6
+            let mutable sigTraitBits = 0
+            if curKind tok st = (int TokenKind.Colon) && not (curIsLineStart tok st) then
+                let _ = advance tok st
+                sigTraitBits <- parseTypeTraitList src tok ast st sigTraitW
             if curKind tok st = (int TokenKind.Eq) then
                 let _ = advance tok st
                 let mutable abRhs = -1
@@ -2549,7 +3017,8 @@ let parseSigBlock (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
                 let invBlk = parseTypeInvariants tCol src tok ast ex stk st
                 let safeCc = if hdrOut.[3] >= 0 && hdrOut.[3] < 256 then hdrOut.[3] else 0
                 let safeInv = if invBlk >= -1 && invBlk < 16777215 then invBlk else -1
-                let el = allocAst ast st (int NodeKind.SigElem) (int SigElemKind.AbstractType) tTok hdrOut.[0] hdrOut.[1] (-1)
+                let safeTraits = if sigTraitBits >= 0 && sigTraitBits <= TYPE_TRAIT_MASK then sigTraitBits else 0
+                let el = allocAst ast st (int NodeKind.SigElem) (int SigElemKind.AbstractType) tTok hdrOut.[0] hdrOut.[1] (packSigAbstractTraits safeTraits)
                 ast.Ty.[el] <- nodeIndex (-1)
                 ast.Aux.[el] <- packSigTypeAux safeCc safeInv
                 pushStk stk st el
@@ -2645,6 +3114,62 @@ let parseSigBlock (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
     let eStart = flushStkToEx stk ex st elemBase
     allocAst ast st (int NodeKind.DeclSig) sigNameTok eStart eCnt sigTpStart sigTpCnt
 
+/// Parse the clauses after `module M :` of a nested module: the inline `signature ... end` form (bootstrap only; retired with
+/// `CCS` `SyntaxExpr` under `RFC0008_HARD_CUTOVER = 1`) or RFC 0008 header clauses (`Sig<...>`, `camelCase` module traits).
+/// Writes `outM.[0..3]` as `parseModuleHeaderTraits` and `outM.[4]` = inline signature node (`-1` if none).
+let parseNestedModuleClauses (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (outM: int array) : unit =
+    require (outM.Length >= 5)
+    outM.[0] <- -1
+    outM.[1] <- 0
+    outM.[2] <- 0
+    outM.[3] <- 0
+    outM.[4] <- -1
+    let _ = expectAst tok ast st (int TokenKind.Colon)
+    if isContextualSignature src tok st then
+        if RFC0008_HARD_CUTOVER = 1 then
+            let cp = curTok st
+            let _ = recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExpr) st
+            ()
+        outM.[4] <- parseSigBlock src tok ast ex stk st
+    else
+        parseModuleHeaderTraits src tok ast ex stk st true false outM
+
+/// Parse optional newline-terminated `: trait-list` after a top-level `module A.B` name into `outM.[0..3]`.
+let parseTopModuleTraits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (outM: int array) : unit =
+    require (outM.Length >= 4)
+    outM.[0] <- -1
+    outM.[1] <- 0
+    outM.[2] <- 0
+    outM.[3] <- 0
+    if curKind tok st = (int TokenKind.Colon) && not (curIsLineStart tok st) then
+        let _ = advance tok st
+        parseModuleHeaderTraits src tok ast ex stk st false true outM
+
+/// Apply top-level module traits to a `DeclModHdr` node: CE subset in `Ty` (same packing as `DeclMod`), `MOD_TRAIT_EXT_MASK` bits in `F5`.
+let applyTopModuleTraits (ast: AstSoA) (mh: int) (outM: int array) : unit =
+    require (outM.Length >= 4)
+    if mh >= 0 && mh < ast.Kind.Length && outM.[1] <> 0 then
+        ast.Ty.[mh] <- nodeIndex (packModTraitTyWord outM.[1] outM.[3] outM.[2])
+        ast.F5.[mh] <- outM.[1] &&& MOD_TRAIT_EXT_MASK
+
+/// Parse `NAME [: type] = expr` of a compile-time literal (`let literal NAME = ...` or bootstrap `let [<Literal>] NAME = ...`)
+/// into a `DeclLit` node.
+let parseLitDeclTail (letCol: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
+    let nameTok = advance tok st
+    let mutable tyNode = -1
+    if curKind tok st = (int TokenKind.Colon) then
+        let _ = advance tok st
+        tyNode <- parseType src tok ast ex stk st
+    let _ = expectAst tok ast st (int TokenKind.Eq)
+    let valExpr = parseRec ParserMode.Infix (letCol + 1) 1 src tok ast ex stk st
+    allocAst ast st (int NodeKind.DeclLit) nameTok valExpr tyNode 0 0
+
+/// True iff the current token is contextual `gradeZero` modifying a binding (`let gradeZero f` / `let gradeZero rec f`).
+let isLetGradeZeroModifier (src: int array) (tok: TokenSoA) (st: int array) : bool =
+    let p = curTok st
+    tokKind tok p = (int TokenKind.Ident) && tokEqLit src tok p "gradeZero"
+    && (tokKind tok (p + 1) = (int TokenKind.Ident) || tokKind tok (p + 1) = (int TokenKind.Rec))
+
 let rec isDirectEagerExpr (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
     if nid < 0 || depth > 16 then false
     else
@@ -2655,46 +3180,9 @@ let rec isDirectEagerExpr (nid: int) (ast: AstSoA) (ex: int array) (depth: int) 
         elif k = (int NodeKind.Block) && ast.F2.[o].Idx = 1 then isDirectEagerExpr ex.[ast.F1.[o].Idx] ast ex (depth + 1)
         else false
 
-let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (hdrOut: int array) : int =
+/// Body of `parseTypeDecl` after `=`: record, enum, abbreviation, or discriminated union.
+let parseTypeDeclBody (tCol: int) (nameTok: int) (tpStart: int) (tpCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (hdrOut: int array) : int =
     require (hdrOut.Length >= 4)
-    hdrOut.[0] <- 0
-    hdrOut.[1] <- 0
-    hdrOut.[2] <- 0
-    hdrOut.[3] <- 0
-    let tCol = curCol tok st
-    let _ = advance tok st
-    let mutable tpStart = 0
-    let mutable tpCnt = 0
-    // ML-prefix generic type params: `type 'T mylist = ...` or `type ('A, 'B) mypair = ...`
-    if curKind tok st = (int TokenKind.Typar) then
-        let tpBase = st.[(stSlotIdx StateSlot.StkTop)]
-        let tpt = advance tok st
-        pushStk stk st tpt
-        tpCnt <- st.[(stSlotIdx StateSlot.StkTop)] - tpBase
-        tpStart <- flushStkToEx stk ex st tpBase
-    elif curKind tok st = (int TokenKind.Lparen) then
-        let _ = advance tok st
-        let tpBase = st.[(stSlotIdx StateSlot.StkTop)]
-        while curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) do
-            if curKind tok st = (int TokenKind.Typar) then
-                let tpt = advance tok st
-                pushStk stk st tpt
-            else
-                let _ = advance tok st
-                ()
-            if curKind tok st = (int TokenKind.Comma) then
-                let _ = advance tok st
-                ()
-        let _ = expect tok st (int TokenKind.Rparen)
-        tpCnt <- st.[(stSlotIdx StateSlot.StkTop)] - tpBase
-        tpStart <- flushStkToEx stk ex st tpBase
-    let nameTok = advance tok st
-    // Postfix generic type params + optional `when` closed-set constraints: `type Box<'T when ...> = ...`
-    if curKind tok st = (int TokenKind.Lt) then
-        parseGenericHeader src tok ast ex stk st hdrOut
-        tpStart <- hdrOut.[0]
-        tpCnt <- hdrOut.[1]
-    let _ = expectAst tok ast st (int TokenKind.Eq)
     if isCol0DeclStart tok st then
         recordParseErrAst ast (tokStart tok nameTok) (tokLen tok nameTok) (int DiagKind.SyntaxExpr) st
     else
@@ -2708,11 +3196,19 @@ let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
             let _ = advance tok st
             let fBase = st.[(stSlotIdx StateSlot.StkTop)]
             let mutable keepFlds = true
+            let fldOffOut : int array = Array.zeroCreate 1
             while keepFlds && curKind tok st <> (int TokenKind.Rbrace) && not (isCol0DeclStart tok st) do
-                let mutable isMutFld = 0
+                // RFC 0008 §3.2: `FieldModFlag` word (`Mutable = 1` keeps legacy `F3 <> 0` mutability readers exact for plain `mutable`).
+                let fldCol = curCol tok st
+                let mutable fldMods = 0
+                let mutable fldOffset = 0
                 if curKind tok st = (int TokenKind.Mutable) then
                     let _ = advance tok st
-                    isMutFld <- 1
+                    fldMods <- fldMods ||| (int FieldModFlag.Mutable)
+                // Contextual `volatile` only when followed by `Ident :`, so a field named `volatile` still parses.
+                if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "volatile" && tokKind tok (curTok st + 1) = (int TokenKind.Ident) && tokKind tok (curTok st + 2) = (int TokenKind.Colon) then
+                    let _ = advance tok st
+                    fldMods <- fldMods ||| (int FieldModFlag.Volatile)
                 if curKind tok st <> (int TokenKind.Ident) then
                     let cp = curTok st
                     let _ = recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExpr) st
@@ -2725,7 +3221,12 @@ let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
                         keepFlds <- false
                     else
                         let fTyNode = parseType src tok ast ex stk st
-                        let fn = allocAst ast st (int NodeKind.RecFldDecl) fTok fTyNode isMutFld 0 0
+                        // Trailing `with offset(n), defaultValue` (LL(1): type-extension `with member` only follows the closing `}`).
+                        if curKind tok st = (int TokenKind.With) && (not (curIsLineStart tok st) || curCol tok st > fldCol) then
+                            fldMods <- fldMods ||| (parseFieldModifiers src tok ast st fldOffOut)
+                            if (fldMods &&& (int FieldModFlag.HasOffset)) <> 0 then
+                                fldOffset <- fldOffOut.[0]
+                        let fn = allocAst ast st (int NodeKind.RecFldDecl) fTok fTyNode fldMods fldOffset 0
                         pushStk stk st fn
                         if curKind tok st = (int TokenKind.Semi) then
                             let _ = advance tok st
@@ -2844,6 +3345,80 @@ let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
             ast.Aux.[dn] <- tpCnt
             dn
 
+/// Apply parsed RFC 0008 type traits to the parse-time `F4` word of a type declaration (before TypeChecker reassigns `F4`).
+/// `DeclRec`: `packDeclRecAttrWord` layout word in bits 0..7; `DeclEnum`: `flags` sets bit 1; `DeclDu`: `struct` sets bit 0.
+/// All three carry the full `TypeTraitFlag` word at `TYPE_TRAIT_F4_SHIFT`. `DeclAbbrev` keeps `F4` = type-parameter count.
+let applyTypeTraits (ast: AstSoA) (td: int) (traitBits: int) (traitW: int array) : unit =
+    require (traitW.Length >= 6)
+    if traitBits <> 0 && td >= 0 && td < ast.Kind.Length then
+        let k = (int ast.Kind.[td])
+        let hi = (traitBits &&& TYPE_TRAIT_MASK) <<< TYPE_TRAIT_F4_SHIFT
+        if k = (int NodeKind.DeclRec) then
+            let isS = if (traitBits &&& ((int TypeTraitFlag.Struct) ||| (int TypeTraitFlag.StructOfArrays))) <> 0 then 1 else 0
+            let lk = if traitW.[1] >= 0 && traitW.[1] <= 2 then traitW.[1] else 0
+            let ak = if traitW.[2] >= 0 && traitW.[2] <= 2 then traitW.[2] else 0
+            let hp = if traitW.[3] <> 0 then 1 else 0
+            let ia = if traitW.[4] <> 0 then 1 else 0
+            let bp = if traitW.[5] <> 0 then 1 else 0
+            ast.F4.[td] <- nodeIndex ((packDeclRecAttrWord isS lk ak hp ia bp) ||| hi)
+        elif k = (int NodeKind.DeclEnum) then
+            let fl = if (traitBits &&& (int TypeTraitFlag.Flags)) <> 0 then 2 else 0
+            ast.F4.[td] <- nodeIndex (ast.F4.[td].Idx ||| fl ||| hi)
+        elif k = (int NodeKind.DeclDu) then
+            let sb = if (traitBits &&& (int TypeTraitFlag.Struct)) <> 0 then 1 else 0
+            ast.F4.[td] <- nodeIndex (ast.F4.[td].Idx ||| sb ||| hi)
+
+let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (hdrOut: int array) : int =
+    require (hdrOut.Length >= 4)
+    hdrOut.[0] <- 0
+    hdrOut.[1] <- 0
+    hdrOut.[2] <- 0
+    hdrOut.[3] <- 0
+    let tCol = curCol tok st
+    let _ = advance tok st
+    let mutable tpStart = 0
+    let mutable tpCnt = 0
+    // ML-prefix generic type params: `type 'T mylist = ...` or `type ('A, 'B) mypair = ...`
+    if curKind tok st = (int TokenKind.Typar) then
+        let tpBase = st.[(stSlotIdx StateSlot.StkTop)]
+        let tpt = advance tok st
+        pushStk stk st tpt
+        tpCnt <- st.[(stSlotIdx StateSlot.StkTop)] - tpBase
+        tpStart <- flushStkToEx stk ex st tpBase
+    elif curKind tok st = (int TokenKind.Lparen) then
+        let _ = advance tok st
+        let tpBase = st.[(stSlotIdx StateSlot.StkTop)]
+        while curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) do
+            if curKind tok st = (int TokenKind.Typar) then
+                let tpt = advance tok st
+                pushStk stk st tpt
+            else
+                let _ = advance tok st
+                ()
+            if curKind tok st = (int TokenKind.Comma) then
+                let _ = advance tok st
+                ()
+        let _ = expect tok st (int TokenKind.Rparen)
+        tpCnt <- st.[(stSlotIdx StateSlot.StkTop)] - tpBase
+        tpStart <- flushStkToEx stk ex st tpBase
+    let nameTok = advance tok st
+    // Postfix generic type params + optional `when` closed-set constraints: `type Box<'T when ...> = ...`
+    if curKind tok st = (int TokenKind.Lt) then
+        parseGenericHeader src tok ast ex stk st hdrOut
+        tpStart <- hdrOut.[0]
+        tpCnt <- hdrOut.[1]
+    // RFC 0008 §3.1: optional `: trait-list` after the name and generic header (`type T<'K> : struct, noEquality = ...`).
+    let traitW : int array = Array.zeroCreate 6
+    let mutable traitBits = 0
+    if curKind tok st = (int TokenKind.Colon) then
+        let _ = advance tok st
+        traitBits <- parseTypeTraitList src tok ast st traitW
+    let _ = expectAst tok ast st (int TokenKind.Eq)
+    let td =
+        parseTypeDeclBody tCol nameTok tpStart tpCnt src tok ast ex stk st hdrOut
+    applyTypeTraits ast td traitBits traitW
+    td
+
 /// Parse `[<StructLayout(...)>]` argument list into `outW.[0..4]` (`layoutKind, alignKind, hasPack1, invalidArg, badPack`).
 let parseStructLayoutAttr (src: int array) (tok: TokenSoA) (st: int array) (outW: int array) : unit =
     require (outW.Length >= 5)
@@ -2923,26 +3498,18 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
             let k = curKind tok st
             if k = (int TokenKind.Module) then
                 // Check nested `module Name [: SigName[<...>]] = ...` vs top-level `module A.B`
-                if tokKind tok (curTok st + 1) = (int TokenKind.Ident) && (tokKind tok (curTok st + 2) = (int TokenKind.Eq) || tokKind tok (curTok st + 2) = (int TokenKind.Colon)) then
+                if isNestedModuleHeader src tok st then
                     let modCol = curCol tok st
                     let _ = advance tok st
                     let mNameTok = advance tok st
-                    let mutable sigRefTok = -1
+                    let modW : int array = Array.zeroCreate 5
+                    modW.[0] <- -1
+                    modW.[4] <- -1
                     if curKind tok st = (int TokenKind.Colon) then
-                        let _ = advance tok st
-                        if isContextualSignature src tok st then
-                            pendingSig <- parseSigBlock src tok ast ex stk st
-                        else
-                            sigRefTok <- advance tok st
-                            if curKind tok st = (int TokenKind.Lt) then
-                                let _ = advance tok st
-                                let _ = parseType src tok ast ex stk st
-                                while curKind tok st = (int TokenKind.Comma) do
-                                    let _ = advance tok st
-                                    let _ = parseType src tok ast ex stk st
-                                    ()
-                                let _ = expectTypeGt tok st
-                                ()
+                        parseNestedModuleClauses src tok ast ex stk st modW
+                        if modW.[4] >= 0 then
+                            pendingSig <- modW.[4]
+                    let sigRefTok = modW.[0]
                     let _ = expectAst tok ast st (int TokenKind.Eq)
                     let subStart =
                         if curIsLineStart tok st && curCol tok st <= modCol then
@@ -2954,6 +3521,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                             parseDeclList subCol true allowCoreAttrs src tok ast ex stk st
                     let subCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let md = allocAst ast st (int NodeKind.DeclMod) mNameTok subStart subCnt pendingSig 0
+                    ast.Ty.[md] <- nodeIndex (packModTraitTyWord modW.[1] modW.[3] modW.[2])
+                    ast.F5.[md] <- modW.[1] &&& MOD_TRAIT_EXT_MASK
                     ast.Aux.[md] <- sigRefTok
                     pendingSig <- -1
                     pushStk stk st md
@@ -2972,7 +3541,10 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                     else
                         let _ = expectAst tok ast st (int TokenKind.Ident)
                         ()
+                    let topW : int array = Array.zeroCreate 4
+                    parseTopModuleTraits src tok ast ex stk st topW
                     let mh = allocAst ast st (int NodeKind.DeclModHdr) modKw 0 0 0 0
+                    applyTopModuleTraits ast mh topW
                     pushStk stk st mh
             elif k = (int TokenKind.Open) then
                 let openKw = advance tok st
@@ -3053,7 +3625,9 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                     let mutable moreAttrs = true
                     while moreAttrs && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
                         let atok = advance tok st
-                        if tokEqLit src tok atok "EntryPoint" then
+                        if isRejectedRfc0008Attr src tok atok then
+                            rejectRemovedAttr tok ast st atok
+                        elif tokEqLit src tok atok "EntryPoint" then
                             isEntry <- 1
                         elif tokEqLit src tok atok "ReadOnly" then
                             isReadOnly <- 1
@@ -3322,27 +3896,22 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                     while curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
                         let _ = advance tok st
                     let _ = expectAst tok ast st (int TokenKind.Rattr)
-                if curKind tok st = (int TokenKind.Module) && tokKind tok (curTok st + 1) = (int TokenKind.Ident) && (tokKind tok (curTok st + 2) = (int TokenKind.Eq) || tokKind tok (curTok st + 2) = (int TokenKind.Colon)) then
+                if curKind tok st = (int TokenKind.Module) && isNestedModuleHeader src tok st then
                     let modCol = curCol tok st
                     let _ = advance tok st
                     let mNameTok = advance tok st
-                    let mutable sigRefTok = -1
-                    let mutable inlineSig = -1
+                    let modW : int array = Array.zeroCreate 5
+                    modW.[0] <- -1
+                    modW.[4] <- -1
                     if curKind tok st = (int TokenKind.Colon) then
-                        let _ = advance tok st
-                        if isContextualSignature src tok st then
-                            inlineSig <- parseSigBlock src tok ast ex stk st
-                        else
-                            sigRefTok <- advance tok st
-                            if curKind tok st = (int TokenKind.Lt) then
-                                let _ = advance tok st
-                                let _ = parseType src tok ast ex stk st
-                                while curKind tok st = (int TokenKind.Comma) do
-                                    let _ = advance tok st
-                                    let _ = parseType src tok ast ex stk st
-                                    ()
-                                let _ = expectTypeGtAst tok ast st
-                                ()
+                        parseNestedModuleClauses src tok ast ex stk st modW
+                    let sigRefTok = modW.[0]
+                    let inlineSig = modW.[4]
+                    // Native module traits combine with (bootstrap-era) `[<Ce...>]` attributes; a trait `ceExtends(...)` list wins.
+                    ceModFlags <- ceModFlags ||| modW.[1]
+                    if modW.[3] > 0 then
+                        ceExtStart <- modW.[2]
+                        ceExtCnt <- modW.[3]
                     let _ = expectAst tok ast st (int TokenKind.Eq)
                     let subStart =
                         if curIsLineStart tok st && curCol tok st <= modCol then
@@ -3354,7 +3923,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                             parseDeclList subCol true allowCoreAttrs src tok ast ex stk st
                     let subCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let md = allocAst ast st (int NodeKind.DeclMod) mNameTok subStart subCnt inlineSig 0
-                    ast.Ty.[md] <- nodeIndex ((ceModFlags &&& 255) ||| ((ceExtCnt &&& 255) <<< 8) ||| (ceExtStart <<< 16))
+                    ast.Ty.[md] <- nodeIndex (packModTraitTyWord ceModFlags ceExtCnt ceExtStart)
+                    ast.F5.[md] <- ceModFlags &&& MOD_TRAIT_EXT_MASK
                     ast.Aux.[md] <- sigRefTok
                     pushStk stk st md
                 elif curKind tok st = (int TokenKind.Module) then
@@ -3363,7 +3933,10 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                     while curKind tok st = (int TokenKind.Dot) do
                         let _ = advance tok st
                         let _ = advance tok st
+                    let topW : int array = Array.zeroCreate 4
+                    parseTopModuleTraits src tok ast ex stk st topW
                     let mh = allocAst ast st (int NodeKind.DeclModHdr) modKw 0 0 0 0
+                    applyTopModuleTraits ast mh topW
                     pushStk stk st mh
                 elif curKind tok st = (int TokenKind.Type) && isMeasure = 1 then
                     let _ = advance tok st
@@ -3389,7 +3962,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                             let hpVal = if hasPack1 <> 0 then 1 else 0
                             let iaVal = if invalidLayoutArg <> 0 then 1 else 0
                             let bpVal = if badPack <> 0 then 1 else 0
-                            ast.F4.[td] <- nodeIndex (packDeclRecAttrWord sBit lkVal akVal hpVal iaVal bpVal)
+                            let traitHi = ast.F4.[td].Idx &&& (TYPE_TRAIT_MASK <<< TYPE_TRAIT_F4_SHIFT)
+                            ast.F4.[td] <- nodeIndex ((packDeclRecAttrWord sBit lkVal akVal hpVal iaVal bpVal) ||| traitHi)
                     elif (int ast.Kind.[td]) = (int NodeKind.DeclEnum) then
                         if isFlagsEnum <> 0 then
                             ast.F4.[td] <- nodeIndex (ast.F4.[td].Idx ||| 2)
@@ -3401,6 +3975,10 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                 elif curKind tok st = (int TokenKind.Val) && (isExtern = 1 || isCoreIntrinsic = 1 || isCoreAttr = 1) then
                     let valCol = curCol tok st
                     let _ = advance tok st
+                    // RFC 0008 §3.3: contextual `val gradeZero f ...` on externs.
+                    if isCtxModifierBeforeIdent src tok st "gradeZero" then
+                        let _ = advance tok st
+                        isGradeZero <- 1
                     let nameTok = advance tok st
                     let hdrOut = Array.zeroCreate 4
                     if curKind tok st = (int TokenKind.Lt) then
@@ -3524,7 +4102,9 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                         let mutable moreLetAttrs = true
                         while moreLetAttrs && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
                             let atok = advance tok st
-                            if tokEqLit src tok atok "AutoOpen" then
+                            if isRejectedRfc0008Attr src tok atok then
+                                rejectRemovedAttr tok ast st atok
+                            elif tokEqLit src tok atok "AutoOpen" then
                                 let _ = recordParseErrAst ast (tokStart tok atok) (tokLen tok atok) (int DiagKind.ForbiddenAttr) st
                                 skipAttrArgs tok ast st
                             elif isCoreRestrictedAttr src tok atok then
@@ -3545,20 +4125,25 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                         while curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
                             let _ = advance tok st
                         let _ = expectAst tok ast st (int TokenKind.Rattr)
-                        let nameTok = advance tok st
-                        let mutable tyNode = -1
-                        if curKind tok st = (int TokenKind.Colon) then
-                            let _ = advance tok st
-                            tyNode <- parseType src tok ast ex stk st
-                        let _ = expectAst tok ast st (int TokenKind.Eq)
-                        let valExpr = parseRec ParserMode.Infix (letCol + 1) 1 src tok ast ex stk st
-                        let d = allocAst ast st (int NodeKind.DeclLit) nameTok valExpr tyNode 0 0
+                        let d = parseLitDeclTail letCol src tok ast ex stk st
+                        pushStk stk st d
+                    elif isCtxModifierBeforeIdent src tok st "literal" then
+                        // RFC 0008 §3.3: `let literal NAME = expr` (`let literal = ...` still binds a variable named `literal`).
+                        let _ = advance tok st
+                        let d = parseLitDeclTail letCol src tok ast ex stk st
                         pushStk stk st d
                     else
                         let mutable isRec = 0
+                        // RFC 0008 §3.3: contextual `let gradeZero f ...` (before or after `inline`).
+                        if isLetGradeZeroModifier src tok st then
+                            let _ = advance tok st
+                            isGradeZero <- 1
                         if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "inline" && (tokKind tok (curTok st + 1) = (int TokenKind.Ident) || tokKind tok (curTok st + 1) = (int TokenKind.Rec)) then
                             let _ = advance tok st
                             ()
+                        if isGradeZero = 0 && isLetGradeZeroModifier src tok st then
+                            let _ = advance tok st
+                            isGradeZero <- 1
                         if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "async" && (tokKind tok (curTok st + 1) = (int TokenKind.Ident) || tokKind tok (curTok st + 1) = (int TokenKind.Rec)) then
                             isJsAsync <- 1
                             let _ = advance tok st

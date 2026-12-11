@@ -130,7 +130,8 @@ let rec accExprMask (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
         let o = nid
         let k = (int ast.Kind.[o])
         let nTy = ast.Ty.[o].Idx
-        if isRoViewTy nTy then (int AccessPerm.ReadOnly)
+        if isRoViewTy nTy || isInRefTy nTy || isRoJsRefTy nTy then (int AccessPerm.ReadOnly)
+        elif isWoViewTy nTy || isOutRefTy nTy then (int AccessPerm.WriteOnly)
         elif k = (int NodeKind.Var) then
             let vk = toVarKind ast.F4.[o].Idx
             if vk = VarKind.ZeroArgFn then
@@ -920,9 +921,26 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             let cN = ast.F1.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
+            let isUserCall = ast.F4.[o].Idx = (int CallKind.User) || ast.F4.[o].Idx = (int CallKind.FnLambda)
+            let callFi = if isUserCall then ast.F5.[o] else -1
+            let callPStart = if callFi >= 0 && callFi < _sFn.ParamStart.Length then _sFn.ParamStart.[callFi] else -1
+            let callPCnt = if callFi >= 0 && callFi < _sFn.ParamCnt.Length then _sFn.ParamCnt.[callFi] else 0
             let mutable ai = 0
             while ai < aCnt do
-                checkAccessAndLinearExpr ex.[aStart + ai] inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+                let argN = ex.[aStart + ai]
+                let mutable isWoForward = false
+                if callPStart >= 0 && ai < callPCnt then
+                    let pAttr = ast.F3.[ex.[callPStart + ai]].Idx
+                    if accParamMask pAttr = (int AccessPerm.WriteOnly) && argN >= 0 then
+                        let ak = (int ast.Kind.[argN])
+                        if ak = (int NodeKind.Var) then
+                            isWoForward <- true
+                        elif ak = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp) then
+                            let subN = ast.F2.[argN].Idx
+                            if subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Var) then
+                                isWoForward <- true
+                if not isWoForward then
+                    checkAccessAndLinearExpr argN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
                 ai <- ai + 1
             if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Neg" "eps" && aCnt >= 2 then
                 let nArg = ex.[aStart + 1]

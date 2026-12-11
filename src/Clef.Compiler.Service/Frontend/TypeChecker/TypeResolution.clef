@@ -16,6 +16,96 @@ open Clef.Compiler.Service.Baker.CeElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 
+let internAccessType (sym: SymStore) (st: int array) (elemTy: int) (cntSlot: int) (table: int) (cap: int) : int =
+    require (0 < cap && cap <= (int TypeRange.OutRefBase) - (int TypeRange.InRefBase))
+    require (0 <= cntSlot && cntSlot < table && table <= SYM_CAP - cap)
+    ensure (fun r -> -1 <= r && r < cap)
+    let cnt = sym.Raw.[cntSlot]
+    let mutable i = 0
+    let mutable found = -1
+    if cnt >= 0 && cnt <= cap then
+        while i + 4 <= cnt && found < 0 do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            let hits = Simd.matchEq4 sym.Raw (table + i) elemTy
+            if hits <> 0 then found <- i + Bits.ctz hits
+            i <- i + 4
+        while i < cnt && found < 0 do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            if sym.Raw.[table + i] = elemTy then found <- i
+            i <- i + 1
+    if found >= 0 && found < cnt && found < cap then found
+    elif cnt >= 0 && cnt < cap then
+        sym.Raw.[table + cnt] <- elemTy
+        sym.Raw.[cntSlot] <- cnt + 1
+        cnt
+    else
+        csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+        -1
+
+let internInRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
+    ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.InRefBase) && r <= (int TypeRangeMax.InRefMax)))
+    let slot = internAccessType sym st elemTy (symSlot SymRegion.InRefCnt) (symSlot SymRegion.InRefBase) SYM_INREF_CAP
+    if slot >= 0 && slot < SYM_INREF_CAP then (int TypeRange.InRefBase) + slot else (int PrimType.Unknown)
+
+let internOutRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
+    ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.OutRefBase) && r <= (int TypeRangeMax.OutRefMax)))
+    let slot = internAccessType sym st elemTy (symSlot SymRegion.OutRefCnt) (symSlot SymRegion.OutRefBase) SYM_OUTREF_CAP
+    if slot >= 0 && slot < SYM_OUTREF_CAP then (int TypeRange.OutRefBase) + slot else (int PrimType.Unknown)
+
+let internByRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
+    ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.ByRefBase) && r <= (int TypeRangeMax.ByRefMax)))
+    let slot = internAccessType sym st elemTy (symSlot SymRegion.ByRefCnt) (symSlot SymRegion.ByRefBase) SYM_BYREF_CAP
+    if slot >= 0 && slot < SYM_BYREF_CAP then (int TypeRange.ByRefBase) + slot else (int PrimType.Unknown)
+
+let internWoViewType (sym: SymStore) (st: int array) (elemTy: int) : int =
+    ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.WoViewBase) && r <= (int TypeRangeMax.WoViewMax)))
+    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
+    let slot = internAccessType sym st elemTy (symSlot SymRegion.WoViewCnt) (symSlot SymRegion.WoViewBase) SYM_WOVIEW_CAP
+    if slot >= 0 && slot < SYM_WOVIEW_CAP then (int TypeRange.WoViewBase) + slot else (int PrimType.Unknown)
+
+let internRoJsRefType (sym: SymStore) (st: int array) (elemTy: int) : int =
+    ensure (fun r -> r = (int PrimType.Unknown) || (r >= (int TypeRange.RoJsRefBase) && r <= (int TypeRangeMax.RoJsRefMax)))
+    let slot = internAccessType sym st elemTy (symSlot SymRegion.RoJsRefCnt) (symSlot SymRegion.RoJsRefBase) SYM_ROJSREF_CAP
+    if slot >= 0 && slot < SYM_ROJSREF_CAP then (int TypeRange.RoJsRefBase) + slot else (int PrimType.Unknown)
+
+let accessParamFlags (ty: int) : int =
+    ensure (fun r -> 0 <= r && r < (int ParamAttrFlag.InlineFn))
+    if isInRefTy ty then (int ParamAttrFlag.ByRef) ||| (int ParamAttrFlag.ReadOnly)
+    elif isOutRefTy ty then (int ParamAttrFlag.ByRef) ||| (int ParamAttrFlag.WriteOnly)
+    elif isByRefTy ty then (int ParamAttrFlag.ByRef)
+    elif isRoJsRefTy ty || isRoViewTy ty then (int ParamAttrFlag.ReadOnly)
+    elif isWoViewTy ty then (int ParamAttrFlag.WriteOnly)
+    else 0
+
+let setAccessParamType (pn: int) (ty: int) (ast: AstSoA) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
+    let flags = ast.F3.[pn].Idx ||| accessParamFlags ty
+    ast.F3.[pn] <- nodeIndex flags
+    ast.Ty.[pn] <- nodeIndex ty
+    if hasParamAttr flags ParamAttrFlag.InlineFn && classifyType ty <> TypeKind.Fn then
+        let nt = ast.F1.[pn].Idx
+        reportOblDiagAt "CCS0001 [TypeMismatch]: inline callback parameter requires a function type" (if nt >= 0 then tokStart tok nt else 0) (if nt >= 0 then tokLen tok nt else 1) (int DiagKind.TypeMismatch) sym st
+
+let checkViewLoad (ty: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
+    if isWoViewTy ty then
+        reportOblDiagAt "CCS8021 [AccessWriteOnly]: cannot read elements of a write-only view" off len (int DiagKind.AccessWriteOnly) sym st
+
+let checkAccessCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
+    if expTy <> actTy && expTy <> (int PrimType.Unknown) && actTy <> (int PrimType.Unknown) then
+        if sameAccessFamily expTy actTy then
+            let src = permittedAccess actTy
+            let dst = permittedAccess expTy
+            let elem = accessElemTy sym expTy
+            if (src &&& dst) <> dst then
+                reportOblDiagAt "CCS8022 [AccessWiden]: destination requires access denied by the source" off len (int DiagKind.AccessWiden) sym st
+            elif elem = (int PrimType.Unknown) || elem <> accessElemTy sym actTy || (isViewTy expTy && isAnyArrTy actTy) then
+                reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible access type or element type" off len (int DiagKind.TypeMismatch) sym st
+        elif isTyVarTy expTy || isTyVarTy actTy then ()
+        elif isPassingRefTy expTy || isPassingRefTy actTy || isWoViewTy expTy || isWoViewTy actTy || isRoJsRefTy expTy || isRoJsRefTy actTy then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible access types" off len (int DiagKind.TypeMismatch) sym st
+        else checkForeignCompat expTy actTy off len sym st
+
 /// Check whether a resolved NTU type `ty` is or recursively contains an unresolved `TY_TVAR`
 /// (covers Option, Result, Array, Tuple, FnSig, JsRef, and monomorphized generic records/DUs; fail-closed `true` at depth cap).
 let rec tcTypeContainsTvar (ty: int) (sym: SymStore) (depth: int) : bool =
@@ -29,6 +119,9 @@ let rec tcTypeContainsTvar (ty: int) (sym: SymStore) (depth: int) : bool =
     if ty = (int PrimType.Unknown) then false
     elif depth >= 16 then true
     elif ty >= (int TypeRange.TvarBase) && ty < (int TypeRange.FloatDimBase) then true
+    elif ty >= (int TypeRange.InRefBase) && ty <= (int TypeRangeMax.RoJsRefMax) then
+        let elem = accessElemTy sym ty
+        elem = (int PrimType.Unknown) || tcTypeContainsTvar elem sym (depth + 1)
     elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
         tcTypeContainsTvar sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym (depth + 1)
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
@@ -403,7 +496,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         let fn = ex.[fExStart + fi]
                         let fTok = ast.F1.[fn].Idx
                         let fTyNode = ast.F2.[fn].Idx
-                        let fIsMut = ast.F3.[fn].Idx <> 0
+                        let fIsMut = (ast.F3.[fn].Idx &&& (int FieldModFlag.Mutable)) <> 0
                         let fTy = resolveTypeNodeRec 0 fTyNode 0 0 0 0 src tok ast ex sym st
                         noteBoxNeed sym fTy st
                         let fo = fldStart + fi
@@ -520,6 +613,19 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 (int PrimType.Int)
             elif tokEqLit src tok nt "JsValue" then
                 (int PrimType.JsValue)
+            elif tokEqLit src tok nt "inref" && aCnt = 1 then
+                internInRefType sym st (resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st)
+            elif tokEqLit src tok nt "outref" && aCnt = 1 then
+                internOutRefType sym st (resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st)
+            elif tokEqLit src tok nt "byref" && aCnt = 1 then
+                internByRefType sym st (resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st)
+            elif tokEqLit src tok nt "WriteOnlyView" && aCnt = 1 then
+                internWoViewType sym st (resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st)
+            elif tokEqLit src tok nt "ReadOnlyJsRef" && aCnt = 1 then
+                internRoJsRefType sym st (resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st)
+            elif tokEqLit src tok nt "inref" || tokEqLit src tok nt "outref" || tokEqLit src tok nt "byref" || tokEqLit src tok nt "WriteOnlyView" || tokEqLit src tok nt "ReadOnlyJsRef" then
+                reportOblDiagAt "CCS0001 [TypeMismatch]: access type requires exactly one type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
+                (int PrimType.Unknown)
             elif tokEqLit src tok nt "JsRef" && aCnt >= 1 then
                 let inner = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internJsRefType sym inner
@@ -1020,13 +1126,23 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                 let ro = actTy - (int TypeRange.ResBase)
                 tcUnifyTypePattern ex.[aStart] _sRes.OkTy.[ro] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
                 tcUnifyTypePattern ex.[aStart + 1] _sRes.ErrTy.[ro] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "inref" && aCnt = 1 && (isInRefTy actTy || isByRefTy actTy) then
+                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "outref" && aCnt = 1 && (isOutRefTy actTy || isByRefTy actTy) then
+                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "byref" && aCnt = 1 && (isByRefTy actTy) then
+                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "WriteOnlyView" && aCnt = 1 && (isWoViewTy actTy || isViewTy actTy || isAnyArrTy actTy) then
+                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "ReadOnlyJsRef" && aCnt = 1 && (isRoJsRefTy actTy || classifyType actTy = TypeKind.JsRef) then
+                tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "JsRef" && aCnt >= 1 && actTy >= (int TypeRange.JsRefBase) && actTy <= (int TypeRangeMax.JsRefMax) then
                 tcUnifyTypePattern ex.[aStart] sym.Raw.[(symSlot SymRegion.JsRefBase) + (actTy - (int TypeRange.JsRefBase))] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "array" && aCnt >= 1 && isAnyArrTy actTy then
                 tcUnifyTypePattern ex.[aStart] (arrElemTy actTy sym) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "View" && aCnt >= 1 && isViewTy actTy then
                 tcUnifyTypePattern ex.[aStart] (contiguousElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
-            elif tokEqLit src tok nt "ReadOnlyView" && aCnt >= 1 && (isRoViewTy actTy || isViewTy actTy) then
+            elif tokEqLit src tok nt "ReadOnlyView" && aCnt >= 1 && (isRoViewTy actTy || isViewTy actTy || isAnyArrTy actTy) then
                 tcUnifyTypePattern ex.[aStart] (contiguousElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif (tokEqLit src tok nt "list" || tokEqLit src tok nt "List") && aCnt >= 1 && isBuiltinListTy actTy then
                 tcUnifyTypePattern ex.[aStart] (builtinListElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
@@ -2346,8 +2462,9 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
             let openT = ast.F3.[o].Idx
             if hasArrFlag ast.Aux.[o] ArrFlag.Pipe && openT >= 0 then
                 recordWarnDiag (tokStart tok openT) (tokLen tok openT) (int DiagKind.DeprecatedArrayPipe) 0 sym st
+            if pCnt > 0 then checkViewLoad scrutTy (if openT >= 0 then tokStart tok openT else 0) (if openT >= 0 then tokLen tok openT else 1) sym st
             if isContiguousTy scrutTy then
-                let elTy = contiguousElemTy sym scrutTy
+                let elTy = accessElemTy sym scrutTy
                 if isStridedI64ViewTy scrutTy || isGenericArrTy scrutTy || scrutTy = (int PrimType.StrArr) then
                     noteBoxNeed sym elTy st
                 let mutable i = 0
@@ -2375,8 +2492,10 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                 checkPattern tPat scrutTy src tok ast ex sym strBuf st
                 let cDepth = if tPat >= 0 && (int ast.Kind.[tPat]) = (int NodeKind.PatCons) then 1 + ast.F5.[tPat] else 1
                 ast.F5.[o] <- cDepth
+            elif isWoViewTy scrutTy then
+                checkViewLoad scrutTy (if opT >= 0 then tokStart tok opT else 0) (if opT >= 0 then tokLen tok opT else 1) sym st
             elif isContiguousTy scrutTy then
-                let elTy = contiguousElemTy sym scrutTy
+                let elTy = accessElemTy sym scrutTy
                 let consKind =
                     if scrutTy = (int PrimType.OctetArr) then PatConsKind.OctetArr
                     elif scrutTy = (int PrimType.OctetView) then PatConsKind.OctetMutView

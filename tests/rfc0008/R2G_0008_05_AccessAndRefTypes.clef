@@ -1,0 +1,23 @@
+module R2G_0008_05_AccessAndRefTypes
+
+let load (x: inref<int>) : int = x
+let store (dst: outref<int>) (n: int) : unit = dst <- n
+let copyRef (r: byref<int>) : unit =
+    let n = load r
+    store r n
+
+let first (v: ReadOnlyView<int>) : int =
+    require (v.Length > 0)
+    v.[0]
+
+let fillFirst (w: WriteOnlyView<int>) (n: int) : unit =
+    require (w.Length > 0)
+    w.[0] <- n
+
+let copyFirst (v: View<int>) : unit =
+    require (v.Length > 0)
+    let n = first v
+    fillFirst v n
+
+[<JsExtern("Number", "valueOf")>]
+val valueOf (self: ReadOnlyJsRef<int>) : int

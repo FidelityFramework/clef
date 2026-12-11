@@ -1,0 +1,77 @@
+module R2G_0008_08_Neg_RemovedAndVestigialAttrs
+
+// case Struct
+[<Struct>]
+type S = { X: int }
+
+// case StructLayout
+[<StructLayout(LayoutKind.Sequential)>]
+type Layout = { X: int }
+
+// case Literal
+let [<Literal>] MAX_N = 64
+
+// case ReadOnly
+let read ([<ReadOnly>] v: View<int>) : int = v.Length
+
+// case WriteOnly
+let write ([<WriteOnly>] v: View<int>) : unit = ()
+
+// case ByRef
+let get ([<ByRef>] x: int) : int = x
+
+// case InlineIfLambda
+let inline run ([<InlineIfLambda>] f: int -> int) : int = f 1
+
+// case CeBuilder
+[<CeBuilder>]
+module AddCe =
+    let Return (n: int) : int = n
+
+// case Conditional
+[<Conditional("X")>]
+let conditional () : unit = ()
+
+// case CompilationRepresentation
+[<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
+module Legacy =
+    let x = 1
+
+// case DefaultAugmentation
+[<DefaultAugmentation(false)>]
+type Choice = | A | B
+
+// case Sealed
+[<Sealed>]
+type Closed = { X: int }
+
+// case Abstract
+[<Abstract>]
+type AbstractType = { X: int }
+
+// case Extern
+[<Extern>]
+let externalFn () : unit = ()
+
+// case DocGroup
+[<DocGroup("G")>]
+let sampleDocGroup () : int = 1
+
+// case Obsolete
+[<Obsolete("x")>]
+let sampleObsolete () : int = 1
+
+// case Experimental
+[<Experimental("x")>]
+let sampleExperimental () : int = 1
+
+// case Unlisted
+[<Unlisted>]
+let sampleUnlisted () : int = 1
+
+// case Advanced
+[<Advanced>]
+let sampleAdvanced () : int = 1
+
+// case UnknownTrait
+type Bad : bogusTrait = { X: int }

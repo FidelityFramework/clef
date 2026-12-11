@@ -69,6 +69,430 @@ let rec tcAstSimpleWitnessOk (nid: int) (ast: AstSoA) (ex: int array) (depth: in
                 ok
         | _ -> false
 
+// =========================================================================
+// Pass 1a-doc structured-tag side channel (`source-documentation.md` §1.4, §2.3, §2.4, §3.2; RFC 0008)
+//
+// `DocGroupTok` / `LifeMsgTok` message slots in `SYM_DOC_ATTR_BASE` carry one of:
+//   * `>= 0`                 a `TK_STR` token index (attribute form, e.g. `[<MustUse("...")>]`),
+//   * `-1`                   absent,
+//   * `<= DOC_MSG_SRC_BASE`  a `///` comment message, stored as `DOC_MSG_SRC_BASE - byteOff` where
+//                            `byteOff` is the first message byte after `@tag:` + spaces; the message runs to
+//                            end-of-line or `}///` with trailing spaces trimmed (`tcDocMsgSrcEnd`).
+// Only these five prefixes are read; prose never reaches `DocAttr`, tokens, or the AST, so neither
+// `SemanticRealizationDigest` nor `CanonicalProofSupportDigest` can observe documentation text.
+// =========================================================================
+
+let [<Literal>] DOC_MSG_SRC_BASE = -2
+let [<Literal>] DOC_MSG_SRC_OFF_MAX = 1073741823
+/// Scan-local bit: `@group:` seen. Never stored in `DocFlags` (bits 1..16 are `DocFlag`).
+let [<Literal>] DOC_SCAN_GROUP_BIT = 32
+let [<Literal>] DOC_SCAN_FLAG_MASK = 31
+let [<Literal>] DOC_SCAN_BLOCK_WINDOW = 65536
+let [<Literal>] DOC_SCAN_MODE_FLAGS = 0
+let [<Literal>] DOC_SCAN_MODE_GROUP = 1
+let [<Literal>] DOC_SCAN_MODE_DEPRECATED = 2
+let [<Literal>] DOC_SCAN_MODE_EXPERIMENTAL = 3
+let [<Literal>] DOC_TAG_NONE = 0
+let [<Literal>] DOC_TAG_GROUP = 1
+let [<Literal>] DOC_TAG_DEPRECATED = 2
+let [<Literal>] DOC_TAG_EXPERIMENTAL = 3
+let [<Literal>] DOC_TAG_UNLISTED = 4
+let [<Literal>] DOC_TAG_ADVANCED = 5
+
+/// Encode a `///` message start byte offset into a `DocAttr` message slot.
+let tcDocMsgEncode (off: int) : int =
+    require (0 <= off && off <= DOC_MSG_SRC_OFF_MAX)
+    ensure fun r -> r <= DOC_MSG_SRC_BASE
+    DOC_MSG_SRC_BASE - off
+
+/// True iff a `DocAttr` message slot holds a `///` comment byte offset (not a token, not absent).
+let tcDocMsgIsSrc (v: int) : bool =
+    v <= DOC_MSG_SRC_BASE && v >= DOC_MSG_SRC_BASE - DOC_MSG_SRC_OFF_MAX
+
+/// True iff a `DocAttr` message slot carries a message in either representation.
+let tcDocMsgPresent (v: int) : bool =
+    v >= 0 || tcDocMsgIsSrc v
+
+/// Decode a `///` comment message slot back to its source byte offset.
+let tcDocMsgSrcOff (v: int) : int =
+    require (v <= DOC_MSG_SRC_BASE && v >= DOC_MSG_SRC_BASE - DOC_MSG_SRC_OFF_MAX)
+    ensure fun r -> 0 <= r && r <= DOC_MSG_SRC_OFF_MAX
+    DOC_MSG_SRC_BASE - v
+
+/// Exclusive end of a `///` tag message starting at `off`: stops at `\n`, `\r`, or a `}///` closer; trailing spaces trimmed.
+let tcDocMsgSrcEnd (src: int array) (srcLen: int) (off: int) : int =
+    require (0 <= off && off <= srcLen && srcLen <= src.Length)
+    ensure fun r -> off <= r
+    let mutable e = off
+    let mutable stopAt = -1
+    while e < srcLen && stopAt < 0 do
+        invariant (off <= e && e <= srcLen && stopAt >= -1)
+        decreases (srcLen - e)
+        let c = src.[e]
+        if c = 10 || c = 13 then stopAt <- e
+        elif c = 125 && e + 3 < srcLen && src.[e + 1] = 47 && src.[e + 2] = 47 && src.[e + 3] = 47 then stopAt <- e
+        e <- e + 1
+    let fin = if stopAt >= off then stopAt elif e > off then e else off
+    let mutable t = fin
+    while t > off && (src.[t - 1] = 32 || src.[t - 1] = 9) do
+        invariant (off <= t && t <= fin)
+        decreases (t - off)
+        t <- t - 1
+    t
+
+/// Start offset of the line containing byte position `pos` (`pos` itself may be a `\n`).
+let tcDocLineStartAt (src: int array) (pos: int) : int =
+    require (0 <= pos && pos <= src.Length)
+    ensure fun r -> 0 <= r && r <= pos
+    let mutable r = pos
+    while r > 0 && src.[r - 1] <> 10 do
+        invariant (0 <= r && r <= pos)
+        decreases r
+        r <- r - 1
+    r
+
+/// Exclusive content end (`\r` trimmed) of the line immediately above the line starting at `lineStart > 0`.
+let tcDocPrevLineEnd (src: int array) (lineStart: int) : int =
+    require (0 < lineStart && lineStart <= src.Length)
+    ensure fun r -> 0 <= r && r < lineStart
+    let pe = lineStart - 1
+    if pe > 0 && src.[pe - 1] = 13 then pe - 1 else pe
+
+/// Skip horizontal spaces/tabs in `[p, lim)`.
+let tcDocSkipWs (src: int array) (p: int) (lim: int) : int =
+    require (0 <= p && p <= lim && lim <= src.Length)
+    ensure fun r -> p <= r && r <= lim
+    let mutable i = p
+    while i < lim && (src.[i] = 32 || src.[i] = 9) do
+        invariant (p <= i && i <= lim)
+        decreases (lim - i)
+        i <- i + 1
+    i
+
+/// `///` doc-line opener at `p0` (not `////`, not `///{`) within a line ending at `pe` (§2.1 longest-match dispatch).
+let tcDocIsLineDocAt (src: int array) (p0: int) (pe: int) : bool =
+    require (0 <= p0 && p0 <= pe && pe <= src.Length)
+    p0 + 2 < pe && src.[p0] = 47 && src.[p0 + 1] = 47 && src.[p0 + 2] = 47 &&
+    (p0 + 3 >= pe || (src.[p0 + 3] <> 47 && src.[p0 + 3] <> 123))
+
+/// `[<` attribute line opener at `p0` within a line ending at `pe`.
+let tcDocIsAttrLineAt (src: int array) (p0: int) (pe: int) : bool =
+    require (0 <= p0 && p0 <= pe && pe <= src.Length)
+    p0 + 1 < pe && src.[p0] = 91 && src.[p0 + 1] = 60
+
+/// Triple-backtick fence line (first non-space bytes ```` ``` ````) in content `[cs, ce)`.
+let tcDocIsFenceLine (src: int array) (cs: int) (ce: int) : bool =
+    require (0 <= cs && cs <= ce && ce <= src.Length)
+    let p = tcDocSkipWs src cs ce
+    p + 2 < ce && src.[p] = 96 && src.[p + 1] = 96 && src.[p + 2] = 96
+
+let tcDocIsTagNameByte (c: int) : bool =
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 45
+
+/// Classify the `@`-tag whose `@` is at `at` within content end `ce`; only the five Pass 1a-doc prefixes match (§3.2).
+/// Colon tags require `:`; flag tags (`@unlisted`, `@advanced`) are bare (end-of-line after optional spaces) or take `: reason`.
+let tcDocClassifyTag (src: int array) (at: int) (ce: int) : int =
+    require (0 <= at && at < ce && ce <= src.Length)
+    ensure fun r -> DOC_TAG_NONE <= r && r <= DOC_TAG_ADVANCED
+    let ns = at + 1
+    let mutable ne = ns
+    while ne < ce && tcDocIsTagNameByte src.[ne] do
+        invariant (ns <= ne && ne <= ce)
+        decreases (ce - ne)
+        ne <- ne + 1
+    let nl = ne - ns
+    let afterWs = tcDocSkipWs src ne ce
+    let hasColon = afterWs < ce && src.[afterWs] = 58
+    // Flag tags: bare (`@unlisted` + optional trailing spaces) or with `: reason` (§3.2 `flag-tag-name (":" body)?`).
+    let flagEnd = afterWs >= ce || hasColon
+    if nl = 5 && src.[ns] = 103 && src.[ns + 1] = 114 && src.[ns + 2] = 111 && src.[ns + 3] = 117 && src.[ns + 4] = 112 then
+        if hasColon then DOC_TAG_GROUP else DOC_TAG_NONE
+    elif nl = 10 && src.[ns] = 100 && src.[ns + 1] = 101 && src.[ns + 2] = 112 && src.[ns + 3] = 114 && src.[ns + 4] = 101 &&
+         src.[ns + 5] = 99 && src.[ns + 6] = 97 && src.[ns + 7] = 116 && src.[ns + 8] = 101 && src.[ns + 9] = 100 then
+        if hasColon then DOC_TAG_DEPRECATED else DOC_TAG_NONE
+    elif nl = 12 && src.[ns] = 101 && src.[ns + 1] = 120 && src.[ns + 2] = 112 && src.[ns + 3] = 101 && src.[ns + 4] = 114 &&
+         src.[ns + 5] = 105 && src.[ns + 6] = 109 && src.[ns + 7] = 101 && src.[ns + 8] = 110 && src.[ns + 9] = 116 &&
+         src.[ns + 10] = 97 && src.[ns + 11] = 108 then
+        if hasColon then DOC_TAG_EXPERIMENTAL else DOC_TAG_NONE
+    elif nl = 8 && src.[ns] = 117 && src.[ns + 1] = 110 && src.[ns + 2] = 108 && src.[ns + 3] = 105 && src.[ns + 4] = 115 &&
+         src.[ns + 5] = 116 && src.[ns + 6] = 101 && src.[ns + 7] = 100 then
+        if flagEnd then DOC_TAG_UNLISTED else DOC_TAG_NONE
+    elif nl = 8 && src.[ns] = 97 && src.[ns + 1] = 100 && src.[ns + 2] = 118 && src.[ns + 3] = 97 && src.[ns + 4] = 110 &&
+         src.[ns + 5] = 99 && src.[ns + 6] = 101 && src.[ns + 7] = 100 then
+        if flagEnd then DOC_TAG_ADVANCED else DOC_TAG_NONE
+    else DOC_TAG_NONE
+
+/// Message start byte offset for the colon tag whose `@` is at `at` (first non-space byte after `:`), or `-1` if the body is empty.
+let tcDocTagMsgOff (src: int array) (at: int) (ce: int) : int =
+    require (0 <= at && at < ce && ce <= src.Length)
+    ensure fun r -> r = -1 || (0 <= r && r < ce)
+    let mutable c = at + 1
+    while c < ce && src.[c] <> 58 do
+        invariant (at < c && c <= ce)
+        decreases (ce - c)
+        c <- c + 1
+    if c >= ce then -1
+    else
+        let m = tcDocSkipWs src (c + 1) ce
+        let mutable t = ce
+        while t > m && (src.[t - 1] = 32 || src.[t - 1] = 9 || src.[t - 1] = 13) do
+            invariant (m <= t && t <= ce)
+            decreases (t - m)
+            t <- t - 1
+        if 0 <= m && m < t then m else -1
+
+/// Tag class of one non-fenced doc content line `[cs, ce)`: only lines whose first non-space byte is `@` are classified
+/// (`DOC_TAG_NONE` for prose, `\@` escapes, and unrecognized tags).
+let tcDocLineTag (src: int array) (cs: int) (ce: int) : int =
+    require (0 <= cs && cs <= ce && ce <= src.Length)
+    ensure fun r -> DOC_TAG_NONE <= r && r <= DOC_TAG_ADVANCED
+    let p = tcDocSkipWs src cs ce
+    if p < ce && src.[p] = 64 then tcDocClassifyTag src p ce else DOC_TAG_NONE
+
+/// Accumulate one classified tag into the result for `mode`: `DOC_SCAN_MODE_FLAGS` ORs `DocFlag` bits (+ `DOC_SCAN_GROUP_BIT`);
+/// the message modes keep the encoded message of the FIRST `@group:` / `@deprecated:` / `@experimental:` line respectively.
+let tcDocAccumTag (mode: int) (acc: int) (tag: int) (src: int array) (at: int) (ce: int) : int =
+    require (DOC_SCAN_MODE_FLAGS <= mode && mode <= DOC_SCAN_MODE_EXPERIMENTAL && 0 <= at && at < ce && ce <= src.Length)
+    if mode = DOC_SCAN_MODE_FLAGS then
+        if tag = DOC_TAG_GROUP then acc ||| DOC_SCAN_GROUP_BIT
+        elif tag = DOC_TAG_DEPRECATED then acc ||| (int DocFlag.Obsolete)
+        elif tag = DOC_TAG_EXPERIMENTAL then acc ||| (int DocFlag.Experimental)
+        elif tag = DOC_TAG_UNLISTED then acc ||| (int DocFlag.Unlisted)
+        elif tag = DOC_TAG_ADVANCED then acc ||| (int DocFlag.Advanced)
+        else acc
+    else
+        let want =
+            if mode = DOC_SCAN_MODE_GROUP then DOC_TAG_GROUP
+            elif mode = DOC_SCAN_MODE_DEPRECATED then DOC_TAG_DEPRECATED
+            else DOC_TAG_EXPERIMENTAL
+        if tag = want && acc = -1 then
+            let m = tcDocTagMsgOff src at ce
+            if m >= 0 && m <= DOC_MSG_SRC_OFF_MAX then tcDocMsgEncode m else acc
+        else acc
+
+/// Pass 1a-doc O(doc-bytes) backward attachment scan (§1.4, §2.3) above the declaration whose first token starts at `anchorOff`.
+/// Walks up over contiguous `[<...>]` attribute lines, then requires the immediately preceding line to be either a `///` doc
+/// line (the contiguous `///` block is taken) or to end with `}///` (the balanced `///{ ... }///` block is taken). A blank line or
+/// ordinary `//` comment between the block and the item detaches it. Lines inside triple-backtick fences are never inspected.
+/// Result by `mode`: `DOC_SCAN_MODE_FLAGS` -> `DocFlag` bits | `DOC_SCAN_GROUP_BIT` (`0` if none);
+/// message modes (`GROUP` / `DEPRECATED` / `EXPERIMENTAL`) -> encoded message slot of the first such tag (`-1` if none).
+let tcDocScanAbove (src: int array) (srcLen: int) (anchorOff: int) (mode: int) : int =
+    require (0 <= anchorOff && anchorOff < srcLen && srcLen <= src.Length)
+    require (DOC_SCAN_MODE_FLAGS <= mode && mode <= DOC_SCAN_MODE_EXPERIMENTAL)
+    let none = if mode = DOC_SCAN_MODE_FLAGS then 0 else -1
+    // 1. Line start of the declaration, then climb over directly-adjacent `[<...>]` attribute lines.
+    let declLine = tcDocLineStartAt src anchorOff
+    // Fail closed (no tags) if the line start is out of range; also establishes the loop-entry facts below.
+    if declLine < 0 || declLine > anchorOff then none
+    else
+        let mutable cur = declLine
+        let mutable probe = declLine
+        while probe > 0 do
+            invariant (0 <= probe && probe <= declLine)
+            decreases probe
+            let pe = tcDocPrevLineEnd src probe
+            let ps = tcDocLineStartAt src pe
+            let p0 = tcDocSkipWs src ps pe
+            if 0 <= ps && ps < probe && tcDocIsAttrLineAt src p0 pe then
+                cur <- ps
+                probe <- ps
+            else probe <- 0
+        // `cur` is only assigned guarded line starts in `[0, declLine]`; re-check so the facts below are local.
+        if cur <= 0 || cur > declLine then none
+        else
+            let pe = tcDocPrevLineEnd src cur
+            let ps = tcDocLineStartAt src pe
+            let p0 = tcDocSkipWs src ps pe
+            let mutable acc = none
+            if 0 <= ps && ps < cur && tcDocIsLineDocAt src p0 pe then
+                // 2a. Contiguous `///` line block: climb to its first line (an ordinary `//`, `////`, or blank line ends it).
+                let mutable docStart = ps
+                let mutable up = ps
+                while up > 0 do
+                    invariant (0 <= up && up <= ps)
+                    decreases up
+                    let qe = tcDocPrevLineEnd src up
+                    let qs = tcDocLineStartAt src qe
+                    let q0 = tcDocSkipWs src qs qe
+                    if 0 <= qs && qs < up && tcDocIsLineDocAt src q0 qe then
+                        docStart <- qs
+                        up <- qs
+                    else up <- 0
+                // Forward pass over `[docStart, cur)`: strip `///`, toggle fences, classify `@` lines.
+                if 0 <= docStart && docStart <= ps then
+                    let mutable inFence = false
+                    let mutable ls = docStart
+                    while ls < cur do
+                        invariant (docStart <= ls && ls <= cur)
+                        decreases (cur - ls)
+                        let mutable le = ls
+                        while le < cur && src.[le] <> 10 do
+                            invariant (ls <= le && le <= cur)
+                            decreases (cur - le)
+                            le <- le + 1
+                        let ce = if le > ls && src.[le - 1] = 13 then le - 1 else le
+                        let d0 = tcDocSkipWs src ls ce
+                        if 0 <= d0 && d0 + 3 <= ce && ce <= srcLen && tcDocIsLineDocAt src d0 ce then
+                            let cs = d0 + 3
+                            if tcDocIsFenceLine src cs ce then inFence <- not inFence
+                            elif not inFence then
+                                let tag = tcDocLineTag src cs ce
+                                let at = tcDocSkipWs src cs ce
+                                if tag <> DOC_TAG_NONE && 0 <= at && at < ce then
+                                    acc <- tcDocAccumTag mode acc tag src at ce
+                        ls <- if le < cur then le + 1 else cur
+                acc
+            else
+                // 2b. `///{ ... }///` block: the preceding line must end with `}///`; find the balanced opener backwards.
+                let mutable te = pe
+                while te > ps && (src.[te - 1] = 32 || src.[te - 1] = 9) do
+                    invariant (ps <= te && te <= pe)
+                    decreases (te - ps)
+                    te <- te - 1
+                if 0 <= ps && te - 4 >= ps && src.[te - 4] = 125 && src.[te - 3] = 47 && src.[te - 2] = 47 && src.[te - 1] = 47 then
+                    let closePos = te - 4
+                    let span = if closePos < DOC_SCAN_BLOCK_WINDOW then closePos else DOC_SCAN_BLOCK_WINDOW
+                    let mutable depth = 1
+                    let mutable openAt = -1
+                    let mutable isDoc = false
+                    let mutable k = 0
+                    while k < span && depth > 0 do
+                        invariant (0 <= k && k <= span)
+                        decreases (span - k)
+                        let s = closePos - 1 - k
+                        if s + 3 < closePos && src.[s] = 47 && src.[s + 1] = 47 && src.[s + 2] = 47 && src.[s + 3] = 123 then
+                            depth <- depth - 1
+                            if depth = 0 then
+                                openAt <- s + 4
+                                isDoc <- true
+                        elif s + 2 < closePos && src.[s] = 47 && src.[s + 1] = 47 && src.[s + 2] = 123 && (s = 0 || src.[s - 1] <> 47) then
+                            depth <- depth - 1
+                            if depth = 0 then openAt <- s + 3
+                        elif s + 3 < closePos && src.[s] = 125 && src.[s + 1] = 47 && src.[s + 2] = 47 && src.[s + 3] = 47 then
+                            depth <- depth + 1
+                        elif s + 2 < closePos && src.[s] = 125 && src.[s + 1] = 47 && src.[s + 2] = 47 then
+                            depth <- depth + 1
+                        k <- k + 1
+                    if isDoc && openAt >= 0 && openAt <= closePos then
+                        // Forward pass over block content `[openAt, closePos)`, one normalized line at a time.
+                        let mutable inFence = false
+                        let mutable ls = openAt
+                        while ls < closePos do
+                            invariant (openAt <= ls && ls <= closePos)
+                            decreases (closePos - ls)
+                            let mutable le = ls
+                            while le < closePos && src.[le] <> 10 do
+                                invariant (ls <= le && le <= closePos)
+                                decreases (closePos - le)
+                                le <- le + 1
+                            let ce = if le > ls && src.[le - 1] = 13 then le - 1 else le
+                            if tcDocIsFenceLine src ls ce then inFence <- not inFence
+                            elif not inFence then
+                                let tag = tcDocLineTag src ls ce
+                                let at = tcDocSkipWs src ls ce
+                                if tag <> DOC_TAG_NONE && 0 <= at && at < ce then
+                                    acc <- tcDocAccumTag mode acc tag src at ce
+                            ls <- if le < closePos then le + 1 else closePos
+                        acc
+                    else none
+                else none
+
+/// Merge Pass 1a-doc flags/messages into `SYM_DOC_ATTR_BASE` for `(itemKind, itemId)`: OR into an existing attribute row
+/// (attribute-form messages win over comment-form ones), else append a new row. Capacity overflow drops the row, matching
+/// `tcRegisterDocAttrDecls` (doc metadata never feeds type checking or proofs, §1.4.3).
+let tcDocAttrMerge (itemKind: int) (itemId: int) (flags: int) (grpSlot: int) (lifeSlot: int) (sym: SymStore) : unit =
+    require (itemKind > 0 && itemId >= 0)
+    let _sDocAttr = sym.Ext.DocAttr
+    let cnt = sym.Raw.[(symSlot SymRegion.DocAttrCnt)]
+    let lim = if cnt < 0 then 0 elif cnt < SYM_DOC_ATTR_CAP then cnt else SYM_DOC_ATTR_CAP
+    let mutable hit = -1
+    let mutable i = 0
+    while i < lim && hit < 0 do
+        invariant (0 <= i && i <= lim && hit >= -1 && hit < lim)
+        decreases (lim - i)
+        if _sDocAttr.ItemKind.[i] = itemKind && _sDocAttr.ItemId.[i] = itemId then hit <- i
+        i <- i + 1
+    if hit >= 0 then
+        _sDocAttr.DocFlags.[hit] <- _sDocAttr.DocFlags.[hit] ||| flags
+        if not (tcDocMsgPresent _sDocAttr.DocGroupTok.[hit]) then _sDocAttr.DocGroupTok.[hit] <- grpSlot
+        if not (tcDocMsgPresent _sDocAttr.LifeMsgTok.[hit]) then _sDocAttr.LifeMsgTok.[hit] <- lifeSlot
+    elif cnt >= 0 && cnt < SYM_DOC_ATTR_CAP then
+        _sDocAttr.ItemKind.[cnt] <- itemKind
+        _sDocAttr.ItemId.[cnt] <- itemId
+        _sDocAttr.DocFlags.[cnt] <- flags
+        _sDocAttr.DocGroupTok.[cnt] <- grpSlot
+        _sDocAttr.LifeMsgTok.[cnt] <- lifeSlot
+        _sDocAttr.MustUseMsgTok.[cnt] <- -1
+        sym.Raw.[(symSlot SymRegion.DocAttrCnt)] <- cnt + 1
+
+/// Pass 1a-doc (`source-documentation.md` §1.4): for each documentable declaration in `ex.[dStart .. dStart+dCnt-1]`, run the
+/// lightweight `/// @tag:` scan and merge `@group:` / `@deprecated:` / `@experimental:` / `@unlisted` / `@advanced` into
+/// `sym.Ext.DocAttr`. Item resolution (the only non-O(doc-bytes) step) runs only for declarations carrying a recognized tag.
+let tcScanDeclDocTags (dStart: int) (dCnt: int) (srcLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (0 <= dStart && 0 <= dCnt && 0 <= srcLen && srcLen <= src.Length)
+    let _sFn = sym.Core.Fn
+    let _sGType = sym.Ext.GType
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable i = 0
+    while i < dCnt do
+        invariant (0 <= i && i <= dCnt)
+        decreases (dCnt - i)
+        let dn0 = ex.[dStart + i]
+        let dn =
+            if dn0 >= 0 && (int ast.Kind.[dn0]) = (int NodeKind.TyConstr) && ast.F1.[dn0].Idx >= 0 then ast.F1.[dn0].Idx
+            else dn0
+        if dn >= 0 then
+            let tk = (int ast.Kind.[dn])
+            let isFnLike = tk = (int NodeKind.DeclFn) || tk = (int NodeKind.DeclProve) || tk = (int NodeKind.DeclRequire) || tk = (int NodeKind.DeclRequireLet) || tk = (int NodeKind.DeclProveLet)
+            let isTypeLike = tk = (int NodeKind.DeclRec) || tk = (int NodeKind.DeclDu) || tk = (int NodeKind.DeclEnum)
+            let isModLike = tk = (int NodeKind.DeclMod) || tk = (int NodeKind.DeclModHdr)
+            let anchorTok = ast.F1.[dn].Idx
+            if (isFnLike || isTypeLike || isModLike) && anchorTok >= 0 then
+                let aOff = tokStart tok anchorTok
+                if aOff >= 0 && aOff < srcLen then
+                    let m = tcDocScanAbove src srcLen aOff DOC_SCAN_MODE_FLAGS
+                    if m <> 0 then
+                        let mutable itemKind = 0
+                        let mutable itemId = -1
+                        if isFnLike then
+                            itemKind <- int DocItemKind.Fn
+                            let mutable fi = 0
+                            while fi < fnCnt && itemId < 0 do
+                                invariant (0 <= fi && itemId >= -1)
+                                decreases (fnCnt - fi)
+                                if _sFn.DeclNode.[fi] = dn then itemId <- fi
+                                fi <- fi + 1
+                        elif tk = (int NodeKind.DeclMod) then
+                            itemKind <- int DocItemKind.Mod
+                            itemId <- ast.F5.[dn]
+                        elif tk = (int NodeKind.DeclModHdr) then
+                            itemKind <- int DocItemKind.ModHdr
+                            itemId <- dn
+                        elif tk = (int NodeKind.DeclEnum) then
+                            itemKind <- int DocItemKind.Enum
+                            itemId <- ast.F4.[dn].Idx
+                        elif ast.Aux.[dn] > 0 then
+                            itemKind <- int DocItemKind.GenericType
+                            let gTot = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+                            let mutable gi = 0
+                            while gi < gTot && itemId < 0 do
+                                invariant (0 <= gi && itemId >= -1)
+                                decreases (gTot - gi)
+                                if _sGType.DeclNode.[gi] = dn then itemId <- gi
+                                gi <- gi + 1
+                        else
+                            itemKind <- if tk = (int NodeKind.DeclRec) then int DocItemKind.Rec else int DocItemKind.Du
+                            itemId <- ast.F4.[dn].Idx
+                        if itemKind > 0 && itemId >= 0 then
+                            let grpSlot = if (m &&& DOC_SCAN_GROUP_BIT) <> 0 then tcDocScanAbove src srcLen aOff DOC_SCAN_MODE_GROUP else -1
+                            // Lifecycle message follows the status precedence of `tcWarnFnLifecycle`: deprecation outranks experimental.
+                            let lifeSlot =
+                                if (m &&& (int DocFlag.Obsolete)) <> 0 then tcDocScanAbove src srcLen aOff DOC_SCAN_MODE_DEPRECATED
+                                elif (m &&& (int DocFlag.Experimental)) <> 0 then tcDocScanAbove src srcLen aOff DOC_SCAN_MODE_EXPERIMENTAL
+                                else -1
+                            tcDocAttrMerge itemKind itemId (m &&& DOC_SCAN_FLAG_MASK) grpSlot lifeSlot sym
+        i <- i + 1
+
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
     let _sConst = sym.Core.Const
@@ -309,6 +733,16 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             _sMod.C5.[mo] <- subCnt
             if modId >= 0 && modId < SYM_CE_MOD_FLAGS_CAP then
                 sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + modId] <- ast.Ty.[dn].Idx
+            // RFC 0008: propagate module-level `gradeZero` trait from `DeclMod.F5` before overwriting `F5` with `modId`.
+            if (ast.F5.[dn] &&& (int ModFlag.GradeZero)) <> 0 && subStart >= 0 && subCnt > 0 && subStart + subCnt <= ex.Length then
+                let mutable gzi = 0
+                while gzi < subCnt do
+                    invariant (0 <= gzi && gzi <= subCnt)
+                    decreases (subCnt - gzi)
+                    let gdn = ex.[subStart + gzi]
+                    if gdn >= 0 && gdn < ast.Kind.Length && (int ast.Kind.[gdn]) = (int NodeKind.DeclFn) then
+                        ast.Aux.[gdn] <- ast.Aux.[gdn] ||| (int FnFlag.GradeZero)
+                    gzi <- gzi + 1
             ast.F5.[dn] <- modId
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- modId + 1
             registerTypeNames subStart subCnt modId src tok ast ex sym st
@@ -673,12 +1107,18 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             mExt <- mExt + 1
     if not isSuffix || modCnt > mSkip then
         ceApplyInheritanceAndExtensions src tok ex sym st
-    // Pass 1a-doc: register discovery/lifecycle/safety attributes (`[<Unlisted>]`, `[<Advanced>]`, `[<DocGroup>]`, `[<Experimental>]`, `[<Obsolete>]`, `[<MustUse>]`)
+    // Pass 1a-doc: register `[<MustUse>]` (and transitional bootstrap `[<Unlisted>]`/`[<Advanced>]`/`[<DocGroup>]`/`[<Experimental>]`/`[<Obsolete>]`)
+    // attributes, then merge the `/// @group:` / `@deprecated:` / `@experimental:` / `@unlisted` / `@advanced` side channel (§1.4).
+    let docSrcLen = st.[(stSlotIdx StateSlot.SrcLen)]
     tcRegisterDocAttrDecls dSufStart dSufCnt ast ex sym st
+    if dSufStart >= 0 && dSufCnt >= 0 && docSrcLen >= 0 && docSrcLen <= src.Length then
+        tcScanDeclDocTags dSufStart dSufCnt docSrcLen src tok ast ex sym st
     let mutable mDoc = mSkip
     while mDoc < modCnt do
         let moD = mDoc
         tcRegisterDocAttrDecls _sMod.C4.[moD] _sMod.C5.[moD] ast ex sym st
+        if _sMod.C4.[moD] >= 0 && _sMod.C5.[moD] >= 0 && docSrcLen >= 0 && docSrcLen <= src.Length then
+            tcScanDeclDocTags _sMod.C4.[moD] _sMod.C5.[moD] docSrcLen src tok ast ex sym st
         mDoc <- mDoc + 1
     // Pass 1b: type-check refined function type `require`/`ensure` predicates under `ST_IN_CONTRACT = 1`
     let rfnTot = sym.Raw.[(symSlot SymRegion.RfnCnt)]
@@ -2092,6 +2532,31 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
         elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
             bufEmitStr buf pos "ReadOnlyView<"
             let et = sym.Raw.[(symSlot SymRegion.RoViewBase) + (ty - (int TypeRange.RoViewBase))]
+            if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
+            bufEmitStr buf pos ">"
+        elif ty >= (int TypeRange.WoViewBase) && ty <= (int TypeRangeMax.WoViewMax) then
+            bufEmitStr buf pos "WriteOnlyView<"
+            let et = sym.Raw.[(symSlot SymRegion.WoViewBase) + (ty - (int TypeRange.WoViewBase))]
+            if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
+            bufEmitStr buf pos ">"
+        elif ty >= (int TypeRange.InRefBase) && ty <= (int TypeRangeMax.InRefMax) then
+            bufEmitStr buf pos "inref<"
+            let et = sym.Raw.[(symSlot SymRegion.InRefBase) + (ty - (int TypeRange.InRefBase))]
+            if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
+            bufEmitStr buf pos ">"
+        elif ty >= (int TypeRange.OutRefBase) && ty <= (int TypeRangeMax.OutRefMax) then
+            bufEmitStr buf pos "outref<"
+            let et = sym.Raw.[(symSlot SymRegion.OutRefBase) + (ty - (int TypeRange.OutRefBase))]
+            if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
+            bufEmitStr buf pos ">"
+        elif ty >= (int TypeRange.ByRefBase) && ty <= (int TypeRangeMax.ByRefMax) then
+            bufEmitStr buf pos "byref<"
+            let et = sym.Raw.[(symSlot SymRegion.ByRefBase) + (ty - (int TypeRange.ByRefBase))]
+            if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
+            bufEmitStr buf pos ">"
+        elif ty >= (int TypeRange.RoJsRefBase) && ty <= (int TypeRangeMax.RoJsRefMax) then
+            bufEmitStr buf pos "ReadOnlyJsRef<"
+            let et = sym.Raw.[(symSlot SymRegion.RoJsRefBase) + (ty - (int TypeRange.RoJsRefBase))]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then

@@ -923,14 +923,14 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 bufEmitJsonEscSlice resp rpos sigBuf 0 spos.[0]
                 bufEmitStr resp rpos "\\n```"
                 if (fnFlags &&& (int FnFlag.GradeZero)) <> 0 then
-                    bufEmitStr resp rpos "\\n\\n**Boundary:** `[<GradeZero>]` (pure Clef interior; zero JS host reachability)"
+                    bufEmitStr resp rpos "\\n\\n**Boundary:** `gradeZero` (pure Clef interior; zero JS host reachability)"
                 elif (fnFlags &&& (int FnFlag.JsExtern)) <> 0 then
                     if (fnFlags &&& (int FnFlag.JsTier0)) <> 0 then
                         bufEmitStr resp rpos "\\n\\n**Boundary:** `[<JsExtern>]` (Tier 0 — direct elided JS binding)"
                     else
                         bufEmitStr resp rpos "\\n\\n**Boundary:** `[<JsExtern>]` (Guarded JS host boundary)"
                 elif (fnFlags &&& (int FnFlag.Extern)) <> 0 then
-                    bufEmitStr resp rpos "\\n\\n**Boundary:** `[<Extern>]` (native C ABI)"
+                    bufEmitStr resp rpos "\\n\\n**Boundary:** `[<FidelityExtern>]` (native C ABI)"
                 let gUse = if dn >= 0 then dn + 1 else hitPhgG
                 let srcLenH = st.[(stSlotIdx StateSlot.SrcLen)]
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts gUse
@@ -1451,11 +1451,18 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                     let mutable fiM = 0
                     while fiM < fnCntM && rpos.[0] < resp.Length - 4096 do
                         let flagsM = _sFn.Flags.[fiM]
-                        if ((flagsM >>> 16) &&& 4095) = wantOwner && (flagsM &&& ((int FnFlag.Lambda) ||| (int FnFlag.Hidden))) = 0 && _sFn.NameLen.[fiM] > 0 then
+                        // `@unlisted` is omitted from completion outside its defining module; `@advanced` ranks below normal items (§3.2).
+                        let dfM = tcGetDocAttrFlags 1 fiM sym
+                        if ((flagsM >>> 16) &&& 4095) = wantOwner && (flagsM &&& ((int FnFlag.Lambda) ||| (int FnFlag.Hidden))) = 0 && _sFn.NameLen.[fiM] > 0 && (dfM &&& (int DocFlag.Unlisted)) = 0 then
                             if cntRef.[0] > 0 then bufEmitStr resp rpos ","
                             bufEmitStr resp rpos "{\"label\":\""
                             bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[fiM] _sFn.NameLen.[fiM]
                             bufEmitStr resp rpos "\",\"kind\":3"
+                            if (dfM &&& (int DocFlag.Advanced)) <> 0 then
+                                bufEmitStr resp rpos ",\"sortText\":\"z_"
+                                bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[fiM] _sFn.NameLen.[fiM]
+                                bufEmitStr resp rpos "\""
+                            if (dfM &&& (int DocFlag.Obsolete)) <> 0 then bufEmitStr resp rpos ",\"tags\":[1]"
                             sposM.[0] <- 0
                             lspBuildUserFnSig sigBufM sposM fiM workBuf tok ast ex sym
                             if sposM.[0] > 0 then
@@ -1652,9 +1659,12 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                 if (df &&& (int DocFlag.Advanced)) <> 0 then
                     bufEmitStr resp rpos "\",\"kind\":3,\"sortText\":\"z_"
                     bufEmitJsonEscSlice resp rpos workBuf _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-                    bufEmitStr resp rpos "\"}"
+                    bufEmitStr resp rpos "\""
                 else
-                    bufEmitStr resp rpos "\",\"kind\":3}"
+                    bufEmitStr resp rpos "\",\"kind\":3"
+                // `@deprecated:` -> LSP `CompletionItemTag.Deprecated` (strike-through in clients).
+                if (df &&& (int DocFlag.Obsolete)) <> 0 then bufEmitStr resp rpos ",\"tags\":[1]"
+                bufEmitStr resp rpos "}"
                 cnt <- cnt + 1
             fi <- fi + 1
         let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
