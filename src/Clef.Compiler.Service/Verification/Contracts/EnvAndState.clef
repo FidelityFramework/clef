@@ -1,6 +1,7 @@
 module Clef.Compiler.Service.Verification.Contracts.EnvAndState
 
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.VmSoaArena
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgCompilerSlots
 open Fidelity.PHG.PhgSoaLayout
@@ -35,8 +36,6 @@ let literal LRA_MUL_LIM = 1000000000
 
 // Relational pair & pooled table capacities/strides (region/slot enums + proved indexers below)
 let literal FMETA_LEN = 8
-let literal CC_POOL_MAX = 128
-let literal CC_SLAB_CAP = 131072
 let literal CC_FRAME_HDR_LEN = 32
 let literal CC_AUTO_CAP = 32
 let literal CC_AUTO_STRIDE = 6
@@ -47,7 +46,11 @@ let literal COND_CACHE_STRIDE = 24
 let literal COND_EDGE_CACHE_CAP = 8192
 let literal COND_EDGE_CACHE_STRIDE = 3
 let literal CC_OWNER_STACK_CAP = 32
-let literal CC_POOL_LEN = 651964
+let literal CC_POOL_LEN = 369212
+// VM-backed (`VmSoaTable`) variable-size regions of `CcPoolStore`: frame-offset stack, If-join table, frame snapshot slab.
+let literal CC_FRAME_WARM = 512
+let literal CC_IF_WARM_FRAMES = 512
+let literal CC_SLAB_WARM = 131072
 
 type ArithBoundSlot =
     | HasLo = 0
@@ -303,54 +306,41 @@ let vpSlot (s: VProvSlot) : int =
 type CcPoolRegion =
     | StackTop = 0
     | SlabTop = 1
-    | FrameOff = 4
-    | SlabBase = 132
-    | ThmHdr = 131204
-    | SatCnt = 131206
-    | SatMask = 131207
-    | ThmBase = 131208
-    | RwCnt = 163976
-    | RwBase = 163980
-    | AutoCnt = 164300
-    | AutoDepth = 164301
-    | AutoSteps = 164302
-    | AutoHeadMask = 164303
-    | AutoBase = 164304
-    | IfBase = 164496
-    | CondCurFn = 316048
-    | CondClosedWorld = 316049
-    | CondEdgeCnt = 316050
-    | CondEdgeOvf = 316051
-    | CondFnMeta = 316052
-    | CondPrems = 348820
-    | CondObLink = 430740
-    | CondEdges = 496276
-    | CondCache = 529044
-    | CondEdgeCacheCnt = 627348
-    | CondEdgeCache = 627352
-    | OwnerStackCnt = 651928
-    | SuppressInvTy = 651929
-    | OwnerStackBase = 651932
+    | ThmHdr = 4
+    | SatCnt = 6
+    | SatMask = 7
+    | ThmBase = 8
+    | RwCnt = 32776
+    | RwBase = 32780
+    | AutoCnt = 33100
+    | AutoDepth = 33101
+    | AutoSteps = 33102
+    | AutoHeadMask = 33103
+    | AutoBase = 33104
+    | CondCurFn = 33296
+    | CondClosedWorld = 33297
+    | CondEdgeCnt = 33298
+    | CondEdgeOvf = 33299
+    | CondFnMeta = 33300
+    | CondPrems = 66068
+    | CondObLink = 147988
+    | CondEdges = 213524
+    | CondCache = 246292
+    | CondEdgeCacheCnt = 344596
+    | CondEdgeCache = 344600
+    | OwnerStackCnt = 369176
+    | SuppressInvTy = 369177
+    | OwnerStackBase = 369180
 
 let ccPoolSlot (r: CcPoolRegion) : int =
     require (int r >= 0 && int r < CC_POOL_LEN)
     ensure fun idx -> idx >= 0 && idx < CC_POOL_LEN && idx = int r
     int r
 
-let ccPoolFrameOffSlot (sp: int) : int =
-    require (sp >= 0 && sp < CC_POOL_MAX)
-    ensure fun r -> r >= int CcPoolRegion.FrameOff && r < int CcPoolRegion.SlabBase
-    int CcPoolRegion.FrameOff + sp
-
 let ccPoolOwnerSlot (idx: int) : int =
     require (idx >= 0 && idx < CC_OWNER_STACK_CAP)
     ensure fun r -> r >= int CcPoolRegion.OwnerStackBase && r < CC_POOL_LEN
     int CcPoolRegion.OwnerStackBase + idx
-
-let ccPoolIfFrame (sp: int) : int =
-    require (sp >= 0 && sp < CC_POOL_MAX)
-    ensure fun r -> r >= int CcPoolRegion.IfBase && r + CC_POOL_IF_STRIDE <= CC_POOL_LEN
-    int CcPoolRegion.IfBase + sp * CC_POOL_IF_STRIDE
 
 let ccPoolCondPremIdx (fi: int) (pi: int) : int =
     require (fi >= 0 && fi < COND_FN_CAP && pi >= 0 && pi < COND_PREM_PER_FN)
@@ -360,7 +350,7 @@ let ccPoolCondPremIdx (fi: int) (pi: int) : int =
 prove rel_layout_slots =
     ensure (REL_MAX * REL_STRIDE = int RelRegion.Sub && int RelRegion.Sub + REL_SUB_MAX * 2 = int RelRegion.Lin && int RelRegion.Lin + LIN_MAX * LIN_STRIDE = int RelRegion.QFact && int RelRegion.QFact + QF_MAX * QF_STRIDE = int RelRegion.Neq && int RelRegion.Neq + NEQ_MAX * NEQ_STRIDE = int RelRegion.NeqCnt && int RelRegion.NeqCnt < int RelRegion.SatCnt && int RelRegion.SatCnt + 1 = int RelRegion.SatMask && int RelRegion.SatMask < int RelRegion.DisjCnt && int RelRegion.DisjBase + REL_DISJ_MAX * 2 = int RelRegion.VProvCnt && int RelRegion.VProvBase + REL_VPROV_MAX * REL_VPROV_STRIDE <= EG_BASE)
 prove rel_lia_scratch_layout =
-    ensure (int RelRegion.LiaBaseRows = REL_ENV_LEN && int RelRegion.LiaBaseRows + 384 = int RelRegion.LiaBaseRhs && int RelRegion.LiaBaseRhs + 48 = int RelRegion.LiaQRows && int RelRegion.LiaQRows + 384 = int RelRegion.LiaQRhs && int RelRegion.LiaQRhs + 48 = int RelRegion.LiaFmScratch && int RelRegion.LiaFmScratch + 1160 <= REL_LIA_ALLOC_LEN && int CcPoolRegion.AutoBase + CC_AUTO_CAP * CC_AUTO_STRIDE = int CcPoolRegion.IfBase && int CcPoolRegion.IfBase + CC_POOL_MAX * CC_POOL_IF_STRIDE = int CcPoolRegion.CondCurFn)
+    ensure (int RelRegion.LiaBaseRows = REL_ENV_LEN && int RelRegion.LiaBaseRows + 384 = int RelRegion.LiaBaseRhs && int RelRegion.LiaBaseRhs + 48 = int RelRegion.LiaQRows && int RelRegion.LiaQRows + 384 = int RelRegion.LiaQRhs && int RelRegion.LiaQRhs + 48 = int RelRegion.LiaFmScratch && int RelRegion.LiaFmScratch + 1160 <= REL_LIA_ALLOC_LEN && int CcPoolRegion.AutoBase + CC_AUTO_CAP * CC_AUTO_STRIDE = int CcPoolRegion.CondCurFn)
 prove cc_pool_cond_layout_slots =
     ensure (
         int CcPoolRegion.CondCurFn + 4 = int CcPoolRegion.CondFnMeta
@@ -375,7 +365,7 @@ prove cc_pool_cond_layout_slots =
         && int CcPoolRegion.OwnerStackBase + CC_OWNER_STACK_CAP <= CC_POOL_LEN
     )
 prove cc_pool_layout_slots =
-    ensure (REL_ENV_LEN >= EG_TOTAL_LEN && CC_POOL_FENV_LEN = 1216 * FE_STRIDE && int FeRegion.EgEnabled < int FeRegion.OrCnt && int FeRegion.OrCnt + 1 = int FeRegion.Or && int FeRegion.Or + FE_OR_MAX <= CC_POOL_FENV_LEN && int CcPoolRegion.FrameOff + CC_POOL_MAX = int CcPoolRegion.SlabBase && int CcPoolRegion.SlabBase + CC_SLAB_CAP = int CcPoolRegion.ThmHdr && int CcPoolRegion.ThmHdr + 2 = int CcPoolRegion.SatCnt && int CcPoolRegion.ThmHdr + 3 = int CcPoolRegion.SatMask && int CcPoolRegion.ThmHdr + 4 = int CcPoolRegion.ThmBase && (int CcPoolRegion.ThmBase &&& 3) = 0 && int CcPoolRegion.ThmBase + THM_STRIDE * THM_CAP = int CcPoolRegion.RwCnt && int CcPoolRegion.RwCnt + 4 = int CcPoolRegion.RwBase && (int CcPoolRegion.RwBase &&& 3) = 0 && int CcPoolRegion.RwBase + EG_RW_CAP * EG_RW_STRIDE = int CcPoolRegion.AutoCnt && int CcPoolRegion.AutoCnt + 4 = int CcPoolRegion.AutoBase)
+    ensure (REL_ENV_LEN >= EG_TOTAL_LEN && CC_POOL_FENV_LEN = 1216 * FE_STRIDE && int FeRegion.EgEnabled < int FeRegion.OrCnt && int FeRegion.OrCnt + 1 = int FeRegion.Or && int FeRegion.Or + FE_OR_MAX <= CC_POOL_FENV_LEN && int CcPoolRegion.StackTop + 1 = int CcPoolRegion.SlabTop && int CcPoolRegion.SlabTop < int CcPoolRegion.ThmHdr && int CcPoolRegion.ThmHdr + 2 = int CcPoolRegion.SatCnt && int CcPoolRegion.ThmHdr + 3 = int CcPoolRegion.SatMask && int CcPoolRegion.ThmHdr + 4 = int CcPoolRegion.ThmBase && (int CcPoolRegion.ThmBase &&& 3) = 0 && int CcPoolRegion.ThmBase + THM_STRIDE * THM_CAP = int CcPoolRegion.RwCnt && int CcPoolRegion.RwCnt + 4 = int CcPoolRegion.RwBase && (int CcPoolRegion.RwBase &&& 3) = 0 && int CcPoolRegion.RwBase + EG_RW_CAP * EG_RW_STRIDE = int CcPoolRegion.AutoCnt && int CcPoolRegion.AutoCnt + 4 = int CcPoolRegion.AutoBase)
 // Proof-first Phase 0..Phase 3B layout + 4-wide SIMD alignment + fail-closed invariants (discharged statically; 0 runtime MLIR ops):
 prove fe_layout_slots_a =
     ensure (FE_VAR_MAX * FE_STRIDE = int FeRegion.Def && int FeRegion.Def + FE_DEF_MAX * 2 = int FeRegion.Mut && (int FeRegion.Mut &&& 3) = 0 && int FeRegion.Mut + FE_MUT_MAX + 4 = int FeRegion.FldKey && (int FeRegion.FldKey &&& 3) = 0 && int FeRegion.FldKey + FE_FLD_MAX + 4 = int FeRegion.FldName && (int FeRegion.FldName &&& 3) = 0 && int FeRegion.FldName + FE_FLD_MAX + 4 = int FeRegion.BmEq && int FeRegion.BmEq + FE_BMEQ_MAX * FE_BMEQ_STRIDE = int FeRegion.BmEqCnt && int FeRegion.BmEqCnt < int FeRegion.FldCnt && int FeRegion.FldCnt + 1 = int FeRegion.Ovf)
@@ -623,6 +613,27 @@ let ccThmSoaOfPool (ccPool: int array) : PhgTheoremSoA =
     let c7 = View.slice ((int CcPoolRegion.ThmBase) + 7 * THM_CAP) ((int CcPoolRegion.ThmBase) + 8 * THM_CAP - 1) ccPool
     { Id = c0; PremiseFp = c1; BodyFp = c2; Verdict = c3; Kind = c4; Owner = c5; Flags = c6; Hits = c7 }
 
+/// Slice the sole column of a 1-column `VmSoaTable` ONCE (the reservation never moves, so growth needs no re-slice).
+/// A failed/retired table yields an empty view; every access site re-checks against `ccVmCap`, so this fails closed.
+let ccVmSoleCol (tbl: VmSoaTable) (vspace: int) : View<int> =
+    require (vspace >= 1)
+    if tbl.ColCnt = 1 && tbl.ColVSpaceElems = vspace && tbl.Backing.Length = vspace then View.slice 0 (vspace - 1) tbl.Backing
+    else
+        let emptyArr : int array = Array.zeroCreate 0
+        View.ofArray emptyArr
+
+/// Committed per-column capacity of `t` (`0` if failed, released, or malformed).
+let ccVmCap (t: VmSoaTable) : int =
+    ensure fun r -> r >= 0
+    if t.Meta.Length >= VM_META_LEN then
+        let c = vmTableCap t
+        if c > 0 then c else 0
+    else 0
+
+/// Commit at least `needElems` per column of `t`; `false` (fail-closed) on a failed/released table or exhausted reservation.
+let ccVmEnsure (t: VmSoaTable) (needElems: int) : bool =
+    needElems >= 0 && t.Meta.Length >= VM_META_LEN && vmTableEnsure t needElems
+
 type CcPoolStore : struct =
     { Raw: int array
       Thm: PhgTheoremSoA
@@ -631,9 +642,16 @@ type CcPoolStore : struct =
       CondFnMeta: CondFnMetaSoA
       CondPrem: CondPremSoA
       CondEdge: CondEdgeSoA
+      FrameTbl: VmSoaTable
+      FrameOff: View<int>
+      IfTbl: VmSoaTable
+      IfBuf: View<int>
+      IfScratch: int array
+      SlabTbl: VmSoaTable
+      Slab: View<int>
       FnEff: int array
       FnEffFld: int array
-      CdclWork: int array
+      Cdcl: CdclStore
       FnScratch: Arena
       ThmKey: int array
       HitFlags: int array
@@ -641,8 +659,11 @@ type CcPoolStore : struct =
       StkC: int array }
 
 let ccPoolStoreCreate () : CcPoolStore =
-    ensure fun r -> r.Raw.Length >= CC_POOL_LEN && r.FnEff.Length >= CC_INC_FN_CAP && r.FnEffFld.Length >= CC_INC_FN_CAP * 4 && r.CdclWork.Length >= PK_CDCL_ALLOC_LEN && r.ThmKey.Length >= 8 && r.HitFlags.Length >= 1 && r.FlatC.Length >= 64 && r.StkC.Length >= 64
+    ensure fun r -> r.Raw.Length >= CC_POOL_LEN && r.FnEff.Length >= CC_INC_FN_CAP && r.FnEffFld.Length >= CC_INC_FN_CAP * 4 && r.IfScratch.Length >= CC_POOL_IF_STRIDE && r.ThmKey.Length >= 8 && r.HitFlags.Length >= 1 && r.FlatC.Length >= 64 && r.StkC.Length >= 64
     let raw : int array = Array.zeroCreate CC_POOL_LEN
+    let frameTbl = vmTableCreate 1 VM_VSPACE_STD CC_FRAME_WARM
+    let ifTbl = vmTableCreate 1 VM_VSPACE_STD (CC_IF_WARM_FRAMES * CC_POOL_IF_STRIDE)
+    let slabTbl = vmTableCreate 1 VM_VSPACE_LARGE CC_SLAB_WARM
     { Raw = raw
       Thm = ccThmSoaOfPool raw
       Rw = ccRwSoaOfPool raw
@@ -650,14 +671,60 @@ let ccPoolStoreCreate () : CcPoolStore =
       CondFnMeta = ccCondFnMetaSoaOfPool raw
       CondPrem = ccCondPremSoaOfPool raw
       CondEdge = ccCondEdgeSoaOfPool raw
+      FrameTbl = frameTbl
+      FrameOff = ccVmSoleCol frameTbl VM_VSPACE_STD
+      IfTbl = ifTbl
+      IfBuf = ccVmSoleCol ifTbl VM_VSPACE_STD
+      IfScratch = Array.zeroCreate CC_POOL_IF_STRIDE
+      SlabTbl = slabTbl
+      Slab = ccVmSoleCol slabTbl VM_VSPACE_LARGE
       FnEff = Array.zeroCreate CC_INC_FN_CAP
       FnEffFld = Array.zeroCreate (CC_INC_FN_CAP * 4)
-      CdclWork = Array.zeroCreate PK_CDCL_ALLOC_LEN
+      Cdcl = pkCdclStoreCreate ()
       FnScratch = Arena.create 65536
       ThmKey = Array.zeroCreate 8
       HitFlags = Array.zeroCreate 1
       FlatC = Array.zeroCreate 64
       StkC = Array.zeroCreate 64 }
+
+/// Decommit every VM-backed region back to its warm floor. Only legal between functions (empty frame stack):
+/// live frames above the warm floor would otherwise be unmapped, so a non-empty stack makes this a no-op.
+let ccPoolStoreTrim (ccPool: CcPoolStore) : unit =
+    require (ccPool.Raw.Length >= CC_POOL_LEN)
+    if ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop] <= 0 then
+        ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop] <- 0
+        ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop] <- 0
+        if ccPool.FrameTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm ccPool.FrameTbl
+        if ccPool.IfTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm ccPool.IfTbl
+        if ccPool.SlabTbl.Meta.Length >= VM_META_LEN then vmTableTrimToWarm ccPool.SlabTbl
+        pkCdclStoreTrim ccPool.Cdcl
+
+/// Exact-once retirement of every VM-backed region (idempotent; the store must not be used afterwards).
+let ccPoolStoreRelease (ccPool: CcPoolStore) : unit =
+    if ccPool.FrameTbl.Meta.Length >= VM_META_LEN then vmTableRelease ccPool.FrameTbl
+    if ccPool.IfTbl.Meta.Length >= VM_META_LEN then vmTableRelease ccPool.IfTbl
+    if ccPool.SlabTbl.Meta.Length >= VM_META_LEN then vmTableRelease ccPool.SlabTbl
+    pkCdclStoreRelease ccPool.Cdcl
+
+/// Committed, in-view slab capacity (all slab offsets are relative to `ccPool.Slab`, `0 .. r`).
+let ccPoolSlabCap (ccPool: CcPoolStore) : int =
+    ensure fun r -> r >= 0 && r <= VM_VSPACE_LARGE && r <= ccPool.Slab.Length
+    let c = ccVmCap ccPool.SlabTbl
+    let l = ccPool.Slab.Length
+    let m = if c < l then c else l
+    if m < 0 then 0 elif m > VM_VSPACE_LARGE then VM_VSPACE_LARGE else m
+
+/// Slab offset of frame `sp`, or `-1` if `sp` is outside the committed frame-offset stack.
+let ccPoolFrameOffAt (ccPool: CcPoolStore) (sp: int) : int =
+    ensure fun r -> r >= -1
+    if sp >= 0 && sp < ccPool.FrameOff.Length && sp < ccVmCap ccPool.FrameTbl then
+        let v = ccPool.FrameOff.[sp]
+        if v >= 0 then v else -1
+    else -1
+
+/// Commit If-join frame `sp` (`CC_POOL_IF_STRIDE` words at `sp * CC_POOL_IF_STRIDE` in `IfBuf`); `false` fails closed (caller havocs instead of joining).
+let ccPoolIfReady (ccPool: CcPoolStore) (sp: int) : bool =
+    sp >= 0 && sp < VM_VSPACE_STD / CC_POOL_IF_STRIDE && (sp + 1) * CC_POOL_IF_STRIDE <= ccPool.IfBuf.Length && ccPool.IfScratch.Length >= CC_POOL_IF_STRIDE && ccVmEnsure ccPool.IfTbl ((sp + 1) * CC_POOL_IF_STRIDE)
 
 let ccOwnerStackPush (ccPool: CcPoolStore) (ownerDn: int) : int =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
@@ -806,31 +873,69 @@ let ccBlitCols (src: int array) (srcBase: int) (dst: int array) (dstBase: int) (
         Array.blit src (srcBase + off) dst (dstBase + off) cnt
         c <- c + 1
 
-let ccPackCols (src: int array) (srcBase: int) (dst: int array) (dstOff: int) (nCols: int) (colCap: int) (cnt: int) : int =
-    require (srcBase >= 0 && dstOff >= 0 && dstOff <= CC_POOL_LEN && nCols >= 0 && nCols <= 16 && colCap >= 0 && colCap <= 4096 && cnt >= 0 && cnt <= colCap)
+/// Bounds-checked tight copy `src.[srcOff ..] -> dst.[dstOff ..]` (`View` has no `Array.blit`); out-of-range is a no-op.
+let ccBlitArrToView (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (cnt: int) : unit =
+    if cnt > 0 && srcOff >= 0 && dstOff >= 0 && srcOff <= src.Length - cnt && dstOff <= dst.Length - cnt then
+        let mutable i = 0
+        while i < cnt do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+/// Bounds-checked tight copy `src.[srcOff ..] -> dst.[dstOff ..]` out of a `View`; out-of-range is a no-op.
+let ccBlitViewToArr (src: View<int>) (srcOff: int) (dst: int array) (dstOff: int) (cnt: int) : unit =
+    if cnt > 0 && srcOff >= 0 && dstOff >= 0 && srcOff <= src.Length - cnt && dstOff <= dst.Length - cnt then
+        let mutable i = 0
+        while i < cnt do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            dst.[dstOff + i] <- src.[srcOff + i]
+            i <- i + 1
+
+/// Pack the first `cnt` rows of `nCols` columns (stride `colCap`) of `src` densely into the slab view at `dstOff`.
+let ccPackColsToView (src: int array) (srcBase: int) (dst: View<int>) (dstOff: int) (nCols: int) (colCap: int) (cnt: int) : int =
+    require (srcBase >= 0 && dstOff >= 0 && dstOff <= VM_VSPACE_LARGE && nCols >= 0 && nCols <= 16 && colCap >= 0 && colCap <= 4096 && cnt >= 0 && cnt <= colCap)
     ensure fun r -> r >= dstOff && r <= dstOff + 65536
     let mutable pos = dstOff
     let mutable c = 0
     while c < nCols do
         invariant (0 <= c && c <= nCols && pos >= dstOff && pos <= dstOff + c * 4096)
         decreases (nCols - c)
-        Array.blit src (srcBase + c * colCap) dst pos cnt
+        ccBlitArrToView src (srcBase + c * colCap) dst pos cnt
         pos <- pos + cnt
         c <- c + 1
     pos
 
-let ccUnpackCols (src: int array) (srcOff: int) (dst: int array) (dstBase: int) (nCols: int) (colCap: int) (cnt: int) : int =
-    require (srcOff >= 0 && srcOff <= CC_POOL_LEN && dstBase >= 0 && nCols >= 0 && nCols <= 16 && colCap >= 0 && colCap <= 4096 && cnt >= 0 && cnt <= colCap)
+/// Inverse of `ccPackColsToView`: unpack `nCols` dense runs of `cnt` words at slab offset `srcOff` into strided columns of `dst`.
+let ccUnpackColsFromView (src: View<int>) (srcOff: int) (dst: int array) (dstBase: int) (nCols: int) (colCap: int) (cnt: int) : int =
+    require (srcOff >= 0 && srcOff <= VM_VSPACE_LARGE && dstBase >= 0 && nCols >= 0 && nCols <= 16 && colCap >= 0 && colCap <= 4096 && cnt >= 0 && cnt <= colCap)
     ensure fun r -> r >= srcOff && r <= srcOff + 65536
     let mutable pos = srcOff
     let mutable c = 0
     while c < nCols do
         invariant (0 <= c && c <= nCols && pos >= srcOff && pos <= srcOff + c * 4096)
         decreases (nCols - c)
-        Array.blit src pos dst (dstBase + c * colCap) cnt
+        ccBlitViewToArr src pos dst (dstBase + c * colCap) cnt
         pos <- pos + cnt
         c <- c + 1
     pos
+
+/// Persist one half (`isElse = false`: then, `true`: else) of the If-join snapshot from `IfScratch` into If frame `sp`.
+let ccPoolIfSaveHalf (ccPool: CcPoolStore) (sp: int) (isElse: bool) : unit =
+    if ccPoolIfReady ccPool sp then
+        let b = sp * CC_POOL_IF_STRIDE
+        let s0 = if isElse then 80 else 0
+        let h0 = if isElse then 672 else 160
+        let l0 = if isElse then 928 else 416
+        ccBlitArrToView ccPool.IfScratch s0 ccPool.IfBuf (b + s0) 80
+        ccBlitArrToView ccPool.IfScratch h0 ccPool.IfBuf (b + h0) 256
+        ccBlitArrToView ccPool.IfScratch l0 ccPool.IfBuf (b + l0) 256
+
+/// Load If frame `sp` back into `IfScratch` (offsets `0 .. CC_POOL_IF_STRIDE`) for the join.
+let ccPoolIfLoad (ccPool: CcPoolStore) (sp: int) : unit =
+    if ccPoolIfReady ccPool sp then
+        ccBlitViewToArr ccPool.IfBuf (sp * CC_POOL_IF_STRIDE) ccPool.IfScratch 0 CC_POOL_IF_STRIDE
 
 let ccClampCnt (v: int) (maxV: int) : int =
     require (maxV >= 0)
@@ -884,19 +989,21 @@ let ccPoolResetStack (ccPool: CcPoolStore) : unit =
 
 let ccPoolRewindTop (ccPool: CcPoolStore) (sp: int) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
-    if sp >= 0 && sp < CC_POOL_MAX then
-        let off = ccPool.Raw.[ccPoolFrameOffSlot sp]
-        ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop] <- if off >= 0 && off <= CC_SLAB_CAP then off else 0
+    if sp >= 0 then
+        let off = ccPoolFrameOffAt ccPool sp
+        ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop] <- if off >= 0 && off <= ccPoolSlabCap ccPool then off else 0
         ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop] <- sp
 
 let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    ensure fun r -> r >= -1 && r < CC_POOL_MAX
+    ensure fun r -> r >= -1
     ccFlushSat ccPool fEnv relEnv
     egEnsureRebuilt relEnv
     let sp = ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop]
     let cur = ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop]
-    if sp >= 0 && sp < CC_POOL_MAX && cur >= 0 && cur <= CC_SLAB_CAP then
+    let slab = ccPool.Slab
+    let slabCap0 = ccPoolSlabCap ccPool
+    if sp >= 0 && sp < ccPool.FrameOff.Length && ccVmEnsure ccPool.FrameTbl (sp + 1) && cur >= 0 && cur <= slabCap0 then
         let fCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.VarCnt] FE_VAR_MAX
         let rCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.RelCnt] REL_MAX
         let dCnt = ccClampCnt fMeta.[fmSlot FMetaSlot.DefCnt] FE_DEF_MAX
@@ -927,21 +1034,21 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
         let mutable sharedLinPos = -1
         let mutable sharedQfPos = -1
         if sp > 0 then
-            let prevCur = ccPool.Raw.[ccPoolFrameOffSlot (sp - 1)]
-            if prevCur >= 0 && prevCur + CC_FRAME_HDR_LEN <= CC_SLAB_CAP then
-                let prevHdr = (ccPoolSlot CcPoolRegion.SlabBase) + prevCur
-                if egCnt > 0 && ccPool.Raw.[prevHdr + 24] = curEgMutSeq && ccPool.Raw.[prevHdr + 20] = egCnt then
-                    let pp = ccPool.Raw.[prevHdr + 25]
-                    if pp >= 0 && pp < CC_POOL_LEN then sharedEgPos <- pp
-                if rCnt > 0 && ccPool.Raw.[prevHdr + 26] = curRelMutSeq && ccPool.Raw.[prevHdr + 1] = rCnt then
-                    let pp = ccPool.Raw.[prevHdr + 27]
-                    if pp >= 0 && pp < CC_POOL_LEN then sharedRelPos <- pp
-                if lCnt > 0 && ccPool.Raw.[prevHdr + 28] = curLinMutSeq && ccPool.Raw.[prevHdr + 4] = lCnt then
-                    let pp = ccPool.Raw.[prevHdr + 29]
-                    if pp >= 0 && pp < CC_POOL_LEN then sharedLinPos <- pp
-                if qCnt > 0 && ccPool.Raw.[prevHdr + 30] = curQfMutSeq && ccPool.Raw.[prevHdr + 5] = qCnt then
-                    let pp = ccPool.Raw.[prevHdr + 31]
-                    if pp >= 0 && pp < CC_POOL_LEN then sharedQfPos <- pp
+            let prevCur = ccPoolFrameOffAt ccPool (sp - 1)
+            if prevCur >= 0 && prevCur + CC_FRAME_HDR_LEN <= slabCap0 then
+                let prevHdr = prevCur
+                if egCnt > 0 && slab.[prevHdr + 24] = curEgMutSeq && slab.[prevHdr + 20] = egCnt then
+                    let pp = slab.[prevHdr + 25]
+                    if pp >= 0 && pp < slabCap0 then sharedEgPos <- pp
+                if rCnt > 0 && slab.[prevHdr + 26] = curRelMutSeq && slab.[prevHdr + 1] = rCnt then
+                    let pp = slab.[prevHdr + 27]
+                    if pp >= 0 && pp < slabCap0 then sharedRelPos <- pp
+                if lCnt > 0 && slab.[prevHdr + 28] = curLinMutSeq && slab.[prevHdr + 4] = lCnt then
+                    let pp = slab.[prevHdr + 29]
+                    if pp >= 0 && pp < slabCap0 then sharedLinPos <- pp
+                if qCnt > 0 && slab.[prevHdr + 30] = curQfMutSeq && slab.[prevHdr + 5] = qCnt then
+                    let pp = slab.[prevHdr + 31]
+                    if pp >= 0 && pp < slabCap0 then sharedQfPos <- pp
         let dirtyWords = if egCnt > 0 && sharedEgPos < 0 then (egCnt + 63) / 64 else 0
         let egWords = if egCnt > 0 && sharedEgPos < 0 then 10 + dirtyWords + egCnt * 16 + egHypCnt + egWlCnt * 2 + egTrCnt * 2 + egVgCnt * 2 else 0
         let relWords = if rCnt > 0 && sharedRelPos < 0 then rCnt * REL_STRIDE else 0
@@ -952,102 +1059,105 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
             + fCnt * FE_STRIDE + dCnt * 2 + mCnt + fldCnt * 2 + bmCnt * FE_BMEQ_STRIDE + frCnt + ixCnt * FE_IDX_STRIDE + aegCnt * 2 + orCntP
             + relWords + sCnt * 2 + linWords + qfWords + nCnt * NEQ_STRIDE + djCnt * 2 + vpCnt * REL_VPROV_STRIDE
             + egWords
-        if cur + needed <= CC_SLAB_CAP then
-            ccPool.Raw.[ccPoolFrameOffSlot sp] <- cur
+        let grown = cur + needed <= slab.Length && ccVmEnsure ccPool.SlabTbl (cur + needed)
+        let slabCap = ccPoolSlabCap ccPool
+        if grown && cur + needed <= slabCap && sp < ccPool.FrameOff.Length && sp < ccVmCap ccPool.FrameTbl then
+            ccPool.FrameOff.[sp] <- cur
             ccPool.Raw.[ccPoolSlot CcPoolRegion.SlabTop] <- cur + needed
             ccPool.Raw.[ccPoolSlot CcPoolRegion.StackTop] <- sp + 1
-            let hdr = (ccPoolSlot CcPoolRegion.SlabBase) + cur
-            ccPool.Raw.[hdr + 0] <- fCnt
-            ccPool.Raw.[hdr + 1] <- rCnt
-            ccPool.Raw.[hdr + 2] <- dCnt
-            ccPool.Raw.[hdr + 3] <- sCnt
-            ccPool.Raw.[hdr + 4] <- lCnt
-            ccPool.Raw.[hdr + 5] <- qCnt
-            ccPool.Raw.[hdr + 6] <- fMeta.[fmSlot FMetaSlot.ArrBitMask]
-            ccPool.Raw.[hdr + 7] <- mCnt
-            ccPool.Raw.[hdr + 8] <- bmCnt
-            ccPool.Raw.[hdr + 9] <- fldCnt
-            ccPool.Raw.[hdr + 10] <- fEnv.Raw.[(feSlot FeRegion.Ovf)]
-            ccPool.Raw.[hdr + 11] <- frCnt
-            ccPool.Raw.[hdr + 12] <- ixCnt
-            ccPool.Raw.[hdr + 13] <- aegCnt
-            ccPool.Raw.[hdr + 14] <- fEnv.Raw.[(feSlot FeRegion.EgEnabled)]
-            ccPool.Raw.[hdr + 15] <- orCntP
-            ccPool.Raw.[hdr + 16] <- nCnt
-            ccPool.Raw.[hdr + 17] <- djCnt
-            ccPool.Raw.[hdr + 18] <- vpCnt
-            ccPool.Raw.[hdr + 19] <- relEnv.Raw.[(relSlot RelRegion.VProvSeq)]
-            ccPool.Raw.[hdr + 20] <- egCnt
-            ccPool.Raw.[hdr + 21] <- egHypCnt
-            ccPool.Raw.[hdr + 22] <- egWlCnt
-            ccPool.Raw.[hdr + 23] <- egTrCnt
-            ccPool.Raw.[hdr + 24] <- curEgMutSeq
-            ccPool.Raw.[hdr + 25] <- sharedEgPos
-            ccPool.Raw.[hdr + 26] <- curRelMutSeq
-            ccPool.Raw.[hdr + 27] <- sharedRelPos
-            ccPool.Raw.[hdr + 28] <- curLinMutSeq
-            ccPool.Raw.[hdr + 29] <- sharedLinPos
-            ccPool.Raw.[hdr + 30] <- curQfMutSeq
-            ccPool.Raw.[hdr + 31] <- sharedQfPos
+            let hdr = cur
+            slab.[hdr + 0] <- fCnt
+            slab.[hdr + 1] <- rCnt
+            slab.[hdr + 2] <- dCnt
+            slab.[hdr + 3] <- sCnt
+            slab.[hdr + 4] <- lCnt
+            slab.[hdr + 5] <- qCnt
+            slab.[hdr + 6] <- fMeta.[fmSlot FMetaSlot.ArrBitMask]
+            slab.[hdr + 7] <- mCnt
+            slab.[hdr + 8] <- bmCnt
+            slab.[hdr + 9] <- fldCnt
+            slab.[hdr + 10] <- fEnv.Raw.[(feSlot FeRegion.Ovf)]
+            slab.[hdr + 11] <- frCnt
+            slab.[hdr + 12] <- ixCnt
+            slab.[hdr + 13] <- aegCnt
+            slab.[hdr + 14] <- fEnv.Raw.[(feSlot FeRegion.EgEnabled)]
+            slab.[hdr + 15] <- orCntP
+            slab.[hdr + 16] <- nCnt
+            slab.[hdr + 17] <- djCnt
+            slab.[hdr + 18] <- vpCnt
+            slab.[hdr + 19] <- relEnv.Raw.[(relSlot RelRegion.VProvSeq)]
+            slab.[hdr + 20] <- egCnt
+            slab.[hdr + 21] <- egHypCnt
+            slab.[hdr + 22] <- egWlCnt
+            slab.[hdr + 23] <- egTrCnt
+            slab.[hdr + 24] <- curEgMutSeq
+            slab.[hdr + 25] <- sharedEgPos
+            slab.[hdr + 26] <- curRelMutSeq
+            slab.[hdr + 27] <- sharedRelPos
+            slab.[hdr + 28] <- curLinMutSeq
+            slab.[hdr + 29] <- sharedLinPos
+            slab.[hdr + 30] <- curQfMutSeq
+            slab.[hdr + 31] <- sharedQfPos
             let mutable pos = hdr + CC_FRAME_HDR_LEN
-            if fCnt > 0 && pos <= CC_POOL_LEN then pos <- ccPackCols fEnv.Raw 0 ccPool.Raw pos FE_STRIDE FE_VAR_MAX fCnt
-            if dCnt > 0 && pos <= CC_POOL_LEN then pos <- ccPackCols fEnv.Raw (feSlot FeRegion.Def) ccPool.Raw pos 2 FE_DEF_MAX dCnt
+            if fCnt > 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView fEnv.Raw 0 slab pos FE_STRIDE FE_VAR_MAX fCnt
+            if dCnt > 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView fEnv.Raw (feSlot FeRegion.Def) slab pos 2 FE_DEF_MAX dCnt
             if mCnt > 0 then
-                Array.blit fEnv.Raw (feSlot FeRegion.Mut) ccPool.Raw pos mCnt
+                ccBlitArrToView fEnv.Raw (feSlot FeRegion.Mut) slab pos mCnt
                 pos <- pos + mCnt
             if fldCnt > 0 then
-                Array.blit fEnv.Raw (feSlot FeRegion.FldKey) ccPool.Raw pos fldCnt
+                ccBlitArrToView fEnv.Raw (feSlot FeRegion.FldKey) slab pos fldCnt
                 pos <- pos + fldCnt
-                Array.blit fEnv.Raw (feSlot FeRegion.FldName) ccPool.Raw pos fldCnt
+                ccBlitArrToView fEnv.Raw (feSlot FeRegion.FldName) slab pos fldCnt
                 pos <- pos + fldCnt
-            if bmCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols fEnv.Raw (feSlot FeRegion.BmEq) ccPool.Raw pos FE_BMEQ_STRIDE FE_BMEQ_MAX bmCnt
+            if bmCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView fEnv.Raw (feSlot FeRegion.BmEq) slab pos FE_BMEQ_STRIDE FE_BMEQ_MAX bmCnt
             if frCnt > 0 then
-                Array.blit fEnv.Raw (feSlot FeRegion.Fresh) ccPool.Raw pos frCnt
+                ccBlitArrToView fEnv.Raw (feSlot FeRegion.Fresh) slab pos frCnt
                 pos <- pos + frCnt
-            if ixCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols fEnv.Raw (feSlot FeRegion.Idx) ccPool.Raw pos FE_IDX_STRIDE FE_IDX_MAX ixCnt
-            if aegCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols fEnv.Raw (feSlot FeRegion.ArrEg) ccPool.Raw pos 2 FE_ARR_EG_MAX aegCnt
+            if ixCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView fEnv.Raw (feSlot FeRegion.Idx) slab pos FE_IDX_STRIDE FE_IDX_MAX ixCnt
+            if aegCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView fEnv.Raw (feSlot FeRegion.ArrEg) slab pos 2 FE_ARR_EG_MAX aegCnt
             if orCntP > 0 then
-                Array.blit fEnv.Raw (feSlot FeRegion.Or) ccPool.Raw pos orCntP
+                ccBlitArrToView fEnv.Raw (feSlot FeRegion.Or) slab pos orCntP
                 pos <- pos + orCntP
-            if rCnt > 0 && sharedRelPos < 0 && pos >= 0 && pos <= CC_POOL_LEN then
-                ccPool.Raw.[hdr + 27] <- pos
-                pos <- ccPackCols relEnv.Raw 0 ccPool.Raw pos REL_STRIDE REL_MAX rCnt
-            if sCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (relSlot RelRegion.Sub) ccPool.Raw pos 2 REL_SUB_MAX sCnt
+            if rCnt > 0 && sharedRelPos < 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then
+                slab.[hdr + 27] <- pos
+                pos <- ccPackColsToView relEnv.Raw 0 slab pos REL_STRIDE REL_MAX rCnt
+            if sCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView relEnv.Raw (relSlot RelRegion.Sub) slab pos 2 REL_SUB_MAX sCnt
             if lCnt > 0 && sharedLinPos < 0 then
-                ccPool.Raw.[hdr + 29] <- pos
+                slab.[hdr + 29] <- pos
                 let lWords = lCnt * LIN_STRIDE
-                Array.blit relEnv.Raw (relSlot RelRegion.Lin) ccPool.Raw pos lWords
+                ccBlitArrToView relEnv.Raw (relSlot RelRegion.Lin) slab pos lWords
                 pos <- pos + lWords
             if qCnt > 0 && sharedQfPos < 0 then
-                ccPool.Raw.[hdr + 31] <- pos
+                slab.[hdr + 31] <- pos
                 let qWords = qCnt * QF_STRIDE
-                Array.blit relEnv.Raw (relSlot RelRegion.QFact) ccPool.Raw pos qWords
+                ccBlitArrToView relEnv.Raw (relSlot RelRegion.QFact) slab pos qWords
                 pos <- pos + qWords
-                if pos >= 0 && pos <= CC_POOL_LEN then
-                    pos <- ccPackCols fEnv.Raw (feSlot FeRegion.QBnd) ccPool.Raw pos FE_QBND_STRIDE QF_MAX qCnt
-            if nCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (relSlot RelRegion.Neq) ccPool.Raw pos NEQ_STRIDE NEQ_MAX nCnt
-            if djCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (relSlot RelRegion.DisjBase) ccPool.Raw pos 2 REL_DISJ_MAX djCnt
-            if vpCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (relSlot RelRegion.VProvBase) ccPool.Raw pos REL_VPROV_STRIDE REL_VPROV_MAX vpCnt
+                if pos >= 0 && pos <= VM_VSPACE_LARGE then
+                    pos <- ccPackColsToView fEnv.Raw (feSlot FeRegion.QBnd) slab pos FE_QBND_STRIDE QF_MAX qCnt
+            if nCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView relEnv.Raw (relSlot RelRegion.Neq) slab pos NEQ_STRIDE NEQ_MAX nCnt
+            if djCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView relEnv.Raw (relSlot RelRegion.DisjBase) slab pos 2 REL_DISJ_MAX djCnt
+            if vpCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView relEnv.Raw (relSlot RelRegion.VProvBase) slab pos REL_VPROV_STRIDE REL_VPROV_MAX vpCnt
             if egCnt > 0 && sharedEgPos < 0 then
-                ccPool.Raw.[hdr + 25] <- pos
-                Array.blit relEnv.Raw EG_BASE ccPool.Raw pos 8
+                slab.[hdr + 25] <- pos
+                ccBlitArrToView relEnv.Raw EG_BASE slab pos 8
                 pos <- pos + 8
-                ccPool.Raw.[pos] <- egVgCnt
-                ccPool.Raw.[pos + 1] <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)]
+                if pos >= 0 && pos + 2 <= slabCap then
+                    slab.[pos] <- egVgCnt
+                    slab.[pos + 1] <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)]
                 pos <- pos + 2
-                Array.blit relEnv.Raw (egHdrIdx EgHeaderSlot.DirtyBits) ccPool.Raw pos dirtyWords
+                ccBlitArrToView relEnv.Raw (egHdrIdx EgHeaderSlot.DirtyBits) slab pos dirtyWords
                 pos <- pos + dirtyWords
-                if pos >= 0 && pos <= CC_POOL_LEN then
-                    pos <- ccPackCols relEnv.Raw (egColBase EgCol.Kind) ccPool.Raw pos 16 EG_CAP egCnt
+                if pos >= 0 && pos <= VM_VSPACE_LARGE then
+                    pos <- ccPackColsToView relEnv.Raw (egColBase EgCol.Kind) slab pos 16 EG_CAP egCnt
                 if egHypCnt > 0 then
-                    Array.blit relEnv.Raw (egRegionIdx EgRegion.Hyp) ccPool.Raw pos egHypCnt
+                    ccBlitArrToView relEnv.Raw (egRegionIdx EgRegion.Hyp) slab pos egHypCnt
                     pos <- pos + egHypCnt
-                if egWlCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (egRegionIdx EgRegion.Wl) ccPool.Raw pos 2 EG_WL_CAP egWlCnt
-                if egTrCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccPackCols relEnv.Raw (egRegionIdx EgRegion.Trail) ccPool.Raw pos 2 EG_TRAIL_CAP egTrCnt
+                if egWlCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView relEnv.Raw (egRegionIdx EgRegion.Wl) slab pos 2 EG_WL_CAP egWlCnt
+                if egTrCnt > 0 && pos >= 0 && pos <= VM_VSPACE_LARGE then pos <- ccPackColsToView relEnv.Raw (egRegionIdx EgRegion.Trail) slab pos 2 EG_TRAIL_CAP egTrCnt
                 if egVgCnt > 0 then
-                    Array.blit relEnv.Raw (egRegionIdx EgRegion.VarGenKey) ccPool.Raw pos egVgCnt
+                    ccBlitArrToView relEnv.Raw (egRegionIdx EgRegion.VarGenKey) slab pos egVgCnt
                     pos <- pos + egVgCnt
-                    Array.blit relEnv.Raw (egRegionIdx EgRegion.VarGenVal) ccPool.Raw pos egVgCnt
+                    ccBlitArrToView relEnv.Raw (egRegionIdx EgRegion.VarGenVal) slab pos egVgCnt
                     pos <- pos + egVgCnt
             sp
         else
@@ -1060,19 +1170,21 @@ let ccPoolPush (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fM
         -1
 
 let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
-    require (sp >= -1 && sp < CC_POOL_MAX && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    require (sp >= -1 && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ccFlushSat ccPool fEnv relEnv
     if sp >= 0 then
-        let cur = ccPool.Raw.[ccPoolFrameOffSlot sp]
-        if cur >= 0 && cur + CC_FRAME_HDR_LEN <= CC_SLAB_CAP then
-            let hdr = (ccPoolSlot CcPoolRegion.SlabBase) + cur
-            let fCnt = ccClampCnt ccPool.Raw.[hdr + 0] FE_VAR_MAX
-            let rCnt = ccClampCnt ccPool.Raw.[hdr + 1] REL_MAX
-            let dCnt = ccClampCnt ccPool.Raw.[hdr + 2] FE_DEF_MAX
-            let sCnt = ccClampCnt ccPool.Raw.[hdr + 3] REL_SUB_MAX
-            let lCnt = ccClampCnt ccPool.Raw.[hdr + 4] LIN_MAX
-            let qCnt = ccClampCnt ccPool.Raw.[hdr + 5] QF_MAX
-            let mCnt = ccClampCnt ccPool.Raw.[hdr + 7] FE_MUT_MAX
+        let slab = ccPool.Slab
+        let slabCap = ccPoolSlabCap ccPool
+        let cur = ccPoolFrameOffAt ccPool sp
+        if cur >= 0 && cur + CC_FRAME_HDR_LEN <= slabCap then
+            let hdr = cur
+            let fCnt = ccClampCnt slab.[hdr + 0] FE_VAR_MAX
+            let rCnt = ccClampCnt slab.[hdr + 1] REL_MAX
+            let dCnt = ccClampCnt slab.[hdr + 2] FE_DEF_MAX
+            let sCnt = ccClampCnt slab.[hdr + 3] REL_SUB_MAX
+            let lCnt = ccClampCnt slab.[hdr + 4] LIN_MAX
+            let qCnt = ccClampCnt slab.[hdr + 5] QF_MAX
+            let mCnt = ccClampCnt slab.[hdr + 7] FE_MUT_MAX
             let oldRCnt = fMeta.[1]
             fMeta.[0] <- fCnt
             fMeta.[1] <- rCnt
@@ -1080,64 +1192,64 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
             fMeta.[3] <- sCnt
             fMeta.[4] <- lCnt
             fMeta.[5] <- qCnt
-            fMeta.[6] <- ccPool.Raw.[hdr + 6]
+            fMeta.[6] <- slab.[hdr + 6]
             fMeta.[7] <- mCnt
-            let bmCnt = ccClampCnt ccPool.Raw.[hdr + 8] FE_BMEQ_MAX
-            let fldCnt = ccClampCnt ccPool.Raw.[hdr + 9] FE_FLD_MAX
-            let ovfV = ccPool.Raw.[hdr + 10]
-            let frCnt = ccClampCnt ccPool.Raw.[hdr + 11] FE_FRESH_MAX
-            let ixCnt = ccClampCnt ccPool.Raw.[hdr + 12] FE_IDX_MAX
-            let aegCnt = ccClampCnt ccPool.Raw.[hdr + 13] FE_ARR_EG_MAX
-            let egEnV = ccPool.Raw.[hdr + 14]
-            let orCntR = ccClampCnt ccPool.Raw.[hdr + 15] FE_OR_MAX
-            let nCnt = ccClampCnt ccPool.Raw.[hdr + 16] NEQ_MAX
-            let djCnt = ccClampCnt ccPool.Raw.[hdr + 17] REL_DISJ_MAX
-            let vpCnt = ccClampCnt ccPool.Raw.[hdr + 18] REL_VPROV_MAX
-            let vpSeqV = ccPool.Raw.[hdr + 19]
-            let egCnt = ccClampCnt ccPool.Raw.[hdr + 20] EG_CAP
-            let egHypCnt = ccClampCnt ccPool.Raw.[hdr + 21] EG_HYP_CAP
-            let egWlCnt = ccClampCnt ccPool.Raw.[hdr + 22] EG_WL_CAP
-            let egTrCnt = ccClampCnt ccPool.Raw.[hdr + 23] EG_TRAIL_CAP
-            let savedEgMutSeq = ccPool.Raw.[hdr + 24]
-            let savedEgPos = ccPool.Raw.[hdr + 25]
-            let savedRelMutSeq = ccPool.Raw.[hdr + 26]
-            let savedRelPos = ccPool.Raw.[hdr + 27]
-            let savedLinMutSeq = ccPool.Raw.[hdr + 28]
-            let savedLinPos = ccPool.Raw.[hdr + 29]
-            let savedQfMutSeq = ccPool.Raw.[hdr + 30]
-            let savedQfPos = ccPool.Raw.[hdr + 31]
+            let bmCnt = ccClampCnt slab.[hdr + 8] FE_BMEQ_MAX
+            let fldCnt = ccClampCnt slab.[hdr + 9] FE_FLD_MAX
+            let ovfV = slab.[hdr + 10]
+            let frCnt = ccClampCnt slab.[hdr + 11] FE_FRESH_MAX
+            let ixCnt = ccClampCnt slab.[hdr + 12] FE_IDX_MAX
+            let aegCnt = ccClampCnt slab.[hdr + 13] FE_ARR_EG_MAX
+            let egEnV = slab.[hdr + 14]
+            let orCntR = ccClampCnt slab.[hdr + 15] FE_OR_MAX
+            let nCnt = ccClampCnt slab.[hdr + 16] NEQ_MAX
+            let djCnt = ccClampCnt slab.[hdr + 17] REL_DISJ_MAX
+            let vpCnt = ccClampCnt slab.[hdr + 18] REL_VPROV_MAX
+            let vpSeqV = slab.[hdr + 19]
+            let egCnt = ccClampCnt slab.[hdr + 20] EG_CAP
+            let egHypCnt = ccClampCnt slab.[hdr + 21] EG_HYP_CAP
+            let egWlCnt = ccClampCnt slab.[hdr + 22] EG_WL_CAP
+            let egTrCnt = ccClampCnt slab.[hdr + 23] EG_TRAIL_CAP
+            let savedEgMutSeq = slab.[hdr + 24]
+            let savedEgPos = slab.[hdr + 25]
+            let savedRelMutSeq = slab.[hdr + 26]
+            let savedRelPos = slab.[hdr + 27]
+            let savedLinMutSeq = slab.[hdr + 28]
+            let savedLinPos = slab.[hdr + 29]
+            let savedQfMutSeq = slab.[hdr + 30]
+            let savedQfPos = slab.[hdr + 31]
             let mutable pos = hdr + CC_FRAME_HDR_LEN
-            if fCnt > 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos fEnv.Raw 0 FE_STRIDE FE_VAR_MAX fCnt
-            if dCnt > 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos fEnv.Raw (feSlot FeRegion.Def) 2 FE_DEF_MAX dCnt
+            if fCnt > 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos fEnv.Raw 0 FE_STRIDE FE_VAR_MAX fCnt
+            if dCnt > 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos fEnv.Raw (feSlot FeRegion.Def) 2 FE_DEF_MAX dCnt
             if mCnt > 0 then
-                Array.blit ccPool.Raw pos fEnv.Raw (feSlot FeRegion.Mut) mCnt
+                ccBlitViewToArr slab pos fEnv.Raw (feSlot FeRegion.Mut) mCnt
                 pos <- pos + mCnt
             if fldCnt > 0 then
-                Array.blit ccPool.Raw pos fEnv.Raw (feSlot FeRegion.FldKey) fldCnt
+                ccBlitViewToArr slab pos fEnv.Raw (feSlot FeRegion.FldKey) fldCnt
                 pos <- pos + fldCnt
-                Array.blit ccPool.Raw pos fEnv.Raw (feSlot FeRegion.FldName) fldCnt
+                ccBlitViewToArr slab pos fEnv.Raw (feSlot FeRegion.FldName) fldCnt
                 pos <- pos + fldCnt
-            if bmCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos fEnv.Raw (feSlot FeRegion.BmEq) FE_BMEQ_STRIDE FE_BMEQ_MAX bmCnt
+            if bmCnt > 0 && pos >= 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos fEnv.Raw (feSlot FeRegion.BmEq) FE_BMEQ_STRIDE FE_BMEQ_MAX bmCnt
             fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- bmCnt
             fEnv.Raw.[(feSlot FeRegion.FldCnt)] <- fldCnt
             fEnv.Raw.[(feSlot FeRegion.Ovf)] <- ovfV
             if frCnt > 0 then
-                Array.blit ccPool.Raw pos fEnv.Raw (feSlot FeRegion.Fresh) frCnt
+                ccBlitViewToArr slab pos fEnv.Raw (feSlot FeRegion.Fresh) frCnt
                 pos <- pos + frCnt
             fEnv.Raw.[(feSlot FeRegion.FreshCnt)] <- frCnt
-            if ixCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos fEnv.Raw (feSlot FeRegion.Idx) FE_IDX_STRIDE FE_IDX_MAX ixCnt
+            if ixCnt > 0 && pos >= 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos fEnv.Raw (feSlot FeRegion.Idx) FE_IDX_STRIDE FE_IDX_MAX ixCnt
             fEnv.Raw.[(feSlot FeRegion.IdxCnt)] <- ixCnt
-            if aegCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos fEnv.Raw (feSlot FeRegion.ArrEg) 2 FE_ARR_EG_MAX aegCnt
+            if aegCnt > 0 && pos >= 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos fEnv.Raw (feSlot FeRegion.ArrEg) 2 FE_ARR_EG_MAX aegCnt
             fEnv.Raw.[(feSlot FeRegion.ArrEgCnt)] <- aegCnt
             fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <- egEnV
             if orCntR > 0 then
-                Array.blit ccPool.Raw pos fEnv.Raw (feSlot FeRegion.Or) orCntR
+                ccBlitViewToArr slab pos fEnv.Raw (feSlot FeRegion.Or) orCntR
                 pos <- pos + orCntR
             fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- orCntR
             if rCnt > 0 then
-                if savedRelPos >= 0 && savedRelPos <= CC_POOL_LEN then
+                if savedRelPos >= 0 && savedRelPos <= slabCap then
                     if relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <> savedRelMutSeq then
-                        let _ = ccUnpackCols ccPool.Raw savedRelPos relEnv.Raw 0 REL_STRIDE REL_MAX rCnt
+                        let _ = ccUnpackColsFromView slab savedRelPos relEnv.Raw 0 REL_STRIDE REL_MAX rCnt
                         relEnv.Raw.[(relSlot RelRegion.RelMutSeq)] <- savedRelMutSeq
                         relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
                     elif oldRCnt <> rCnt then
@@ -1145,43 +1257,45 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
                     if savedRelPos = pos then pos <- pos + rCnt * REL_STRIDE
             elif oldRCnt <> 0 then
                 relEnv.Raw.[(relSlot RelRegion.RelPotDirty)] <- 1
-            if sCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (relSlot RelRegion.Sub) 2 REL_SUB_MAX sCnt
+            if sCnt > 0 && pos >= 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos relEnv.Raw (relSlot RelRegion.Sub) 2 REL_SUB_MAX sCnt
             if lCnt > 0 then
-                if savedLinPos >= 0 && savedLinPos + lCnt * LIN_STRIDE <= CC_POOL_LEN then
+                if savedLinPos >= 0 && savedLinPos + lCnt * LIN_STRIDE <= slabCap then
                     let lWords = lCnt * LIN_STRIDE
                     if relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <> savedLinMutSeq then
-                        Array.blit ccPool.Raw savedLinPos relEnv.Raw (relSlot RelRegion.Lin) lWords
+                        ccBlitViewToArr slab savedLinPos relEnv.Raw (relSlot RelRegion.Lin) lWords
                         relEnv.Raw.[(relSlot RelRegion.LinMutSeq)] <- savedLinMutSeq
                     if savedLinPos = pos then pos <- pos + lWords
             if qCnt > 0 then
-                if savedQfPos >= 0 && savedQfPos + qCnt * (QF_STRIDE + FE_QBND_STRIDE) <= CC_POOL_LEN then
+                if savedQfPos >= 0 && savedQfPos + qCnt * (QF_STRIDE + FE_QBND_STRIDE) <= slabCap then
                     let qWords = qCnt * QF_STRIDE
                     if relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <> savedQfMutSeq then
-                        Array.blit ccPool.Raw savedQfPos relEnv.Raw (relSlot RelRegion.QFact) qWords
-                        let _ = ccUnpackCols ccPool.Raw (savedQfPos + qWords) fEnv.Raw (feSlot FeRegion.QBnd) FE_QBND_STRIDE QF_MAX qCnt
+                        ccBlitViewToArr slab savedQfPos relEnv.Raw (relSlot RelRegion.QFact) qWords
+                        if qWords >= 0 && savedQfPos + qWords >= 0 && savedQfPos + qWords <= slabCap then
+                            let _ = ccUnpackColsFromView slab (savedQfPos + qWords) fEnv.Raw (feSlot FeRegion.QBnd) FE_QBND_STRIDE QF_MAX qCnt
+                            ()
                         relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- savedQfMutSeq
                     if savedQfPos = pos then pos <- pos + qCnt * (QF_STRIDE + FE_QBND_STRIDE)
-            if nCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (relSlot RelRegion.Neq) NEQ_STRIDE NEQ_MAX nCnt
+            if nCnt > 0 && pos >= 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos relEnv.Raw (relSlot RelRegion.Neq) NEQ_STRIDE NEQ_MAX nCnt
             relEnv.Raw.[(relSlot RelRegion.NeqCnt)] <- nCnt
-            if djCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (relSlot RelRegion.DisjBase) 2 REL_DISJ_MAX djCnt
+            if djCnt > 0 && pos >= 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos relEnv.Raw (relSlot RelRegion.DisjBase) 2 REL_DISJ_MAX djCnt
             relEnv.Raw.[(relSlot RelRegion.DisjCnt)] <- djCnt
-            if vpCnt > 0 && pos >= 0 && pos <= CC_POOL_LEN then pos <- ccUnpackCols ccPool.Raw pos relEnv.Raw (relSlot RelRegion.VProvBase) REL_VPROV_STRIDE REL_VPROV_MAX vpCnt
+            if vpCnt > 0 && pos >= 0 && pos <= slabCap then pos <- ccUnpackColsFromView slab pos relEnv.Raw (relSlot RelRegion.VProvBase) REL_VPROV_STRIDE REL_VPROV_MAX vpCnt
             relEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- vpCnt
             relEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- vpSeqV
             if egCnt > 0 then
-                if relEnv.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <> savedEgMutSeq && savedEgPos >= 0 && savedEgPos + 10 <= CC_POOL_LEN then
+                if relEnv.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <> savedEgMutSeq && savedEgPos >= 0 && savedEgPos + 10 <= slabCap then
                     let mutable ePos = savedEgPos
-                    let egVgCnt = ccClampCnt ccPool.Raw.[ePos + 8] EG_VARGEN_CAP
-                    let egVgSeq = ccPool.Raw.[ePos + 9]
+                    let egVgCnt = ccClampCnt slab.[ePos + 8] EG_VARGEN_CAP
+                    let egVgSeq = slab.[ePos + 9]
                     let oldDstCnt = ccClampCnt relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] EG_CAP
                     let oldDirtyWords = if oldDstCnt > 0 then (oldDstCnt + 63) / 64 else 0
                     let dirtyWords = (egCnt + 63) / 64
-                    Array.blit ccPool.Raw ePos relEnv.Raw EG_BASE 8
+                    ccBlitViewToArr slab ePos relEnv.Raw EG_BASE 8
                     ePos <- ePos + 8
                     relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] <- egVgCnt
                     relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenSeq)] <- egVgSeq
                     ePos <- ePos + 2
-                    Array.blit ccPool.Raw ePos relEnv.Raw (egHdrIdx EgHeaderSlot.DirtyBits) dirtyWords
+                    ccBlitViewToArr slab ePos relEnv.Raw (egHdrIdx EgHeaderSlot.DirtyBits) dirtyWords
                     ePos <- ePos + dirtyWords
                     if oldDirtyWords > dirtyWords then
                         let mutable z = dirtyWords
@@ -1190,17 +1304,17 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
                             decreases (EG_WORDS - z)
                             relEnv.Raw.[(egHdrIdx EgHeaderSlot.DirtyBits) + z] <- 0
                             z <- z + 1
-                    if ePos >= 0 && ePos <= CC_POOL_LEN then
-                        ePos <- ccUnpackCols ccPool.Raw ePos relEnv.Raw (egColBase EgCol.Kind) 16 EG_CAP egCnt
+                    if ePos >= 0 && ePos <= slabCap then
+                        ePos <- ccUnpackColsFromView slab ePos relEnv.Raw (egColBase EgCol.Kind) 16 EG_CAP egCnt
                     if egHypCnt > 0 then
-                        Array.blit ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.Hyp) egHypCnt
+                        ccBlitViewToArr slab ePos relEnv.Raw (egRegionIdx EgRegion.Hyp) egHypCnt
                         ePos <- ePos + egHypCnt
-                    if egWlCnt > 0 && ePos >= 0 && ePos <= CC_POOL_LEN then ePos <- ccUnpackCols ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.Wl) 2 EG_WL_CAP egWlCnt
-                    if egTrCnt > 0 && ePos >= 0 && ePos <= CC_POOL_LEN then ePos <- ccUnpackCols ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.Trail) 2 EG_TRAIL_CAP egTrCnt
+                    if egWlCnt > 0 && ePos >= 0 && ePos <= slabCap then ePos <- ccUnpackColsFromView slab ePos relEnv.Raw (egRegionIdx EgRegion.Wl) 2 EG_WL_CAP egWlCnt
+                    if egTrCnt > 0 && ePos >= 0 && ePos <= slabCap then ePos <- ccUnpackColsFromView slab ePos relEnv.Raw (egRegionIdx EgRegion.Trail) 2 EG_TRAIL_CAP egTrCnt
                     if egVgCnt > 0 then
-                        Array.blit ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.VarGenKey) egVgCnt
+                        ccBlitViewToArr slab ePos relEnv.Raw (egRegionIdx EgRegion.VarGenKey) egVgCnt
                         ePos <- ePos + egVgCnt
-                        Array.blit ccPool.Raw ePos relEnv.Raw (egRegionIdx EgRegion.VarGenVal) egVgCnt
+                        ccBlitViewToArr slab ePos relEnv.Raw (egRegionIdx EgRegion.VarGenVal) egVgCnt
                         ePos <- ePos + egVgCnt
                     relEnv.Raw.[(egHdrIdx EgHeaderSlot.MutSeq)] <- savedEgMutSeq
                     egReindex relEnv
@@ -1209,7 +1323,7 @@ let ccPoolRestore (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: Rel
                 ccResetEg fEnv relEnv
 
 let ccPoolPop (ccPool: CcPoolStore) (sp: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
-    require (sp >= -1 && sp < CC_POOL_MAX && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    require (sp >= -1 && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if sp >= 0 then
         ccPoolRestore ccPool sp fEnv relEnv fMeta
         ccPoolRewindTop ccPool sp

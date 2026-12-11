@@ -1866,52 +1866,156 @@ let ccCheckTheoryAtomSetUnsat (selAtomN: int array) (selPol: int array) (selCnt:
             ccPoolPop ccPool spT fEnv relEnv fMeta
             unsat
 
-/// Online lazy `DPLL(T)` UNSAT solver over Flat-SoA Kissat 2WL CDCL (`7..64` atoms) with certified T-conflict clauses.
-/// Returns `1` = T-UNSAT, `0` = T-SAT (genuine counterexample model), `-1` = budget/arena cap (fail-closed).
-let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN: int array) (atomFlip: int array) (ac: int) (atomVals: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
-    require (ac >= 1 && ac <= 64 && atomH.Length >= 64 && atomN.Length >= 64 && atomFlip.Length >= 64 && atomVals.Length >= 64 && subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
-    ensure fun r -> r = -1 || r = 0 || r = 1
-    if ccPool.CdclWork.Length < PK_CDCL_ALLOC_LEN then -1
+/// Tseitin-encode a propositional formula into the VM-reserved `CdclStore` (atoms are vars `1..atomCnt`; fresh
+/// auxiliary vars grow `VarTbl`/`WHeadTbl` on demand up to `CDCL_VAR_LIMIT`, so there is no fixed 256-var cap).
+/// Returns the 1-based signed root literal, or `0` on depth overflow, unknown atom, or VM growth failure.
+let rec ccSatTseitinEmitStore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atomH: int array) (atomCnt: int) (cdcl: CdclStore) (nextVar: int array) (depth: int) : int =
+    require (subCnt >= 0 && depth >= 0 && 0 <= atomCnt && atomCnt <= atomH.Length && cdcl.Hdr.Length >= CDCL_HDR_LEN && nextVar.Length >= 1)
+    if nid < 0 || depth > ast.Kind.Length then 0
     else
-      let cdcl = ccPool.CdclWork
-      pkCdclInit cdcl PK_CDCL_MAX_VARS
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Bool) then
+            let v = nextVar.[0]
+            if v >= 1 && v <= CDCL_VAR_LIMIT then
+                nextVar.[0] <- v + 1
+                if pkCdclAddTernary cdcl (if ast.F1.[o].Idx <> 0 then v else 0 - v) 0 0 then v else 0
+            else 0
+        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
+            let iv = ccSatTseitinEmitStore ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            0 - iv
+        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.And) then
+            let lv = ccSatTseitinEmitStore ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let rv = ccSatTseitinEmitStore ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let v = nextVar.[0]
+            if lv <> 0 && rv <> 0 && v >= 1 && v <= CDCL_VAR_LIMIT then
+                nextVar.[0] <- v + 1
+                if pkCdclAddTernary cdcl (0 - v) lv 0 &&
+                   pkCdclAddTernary cdcl (0 - v) rv 0 &&
+                   pkCdclAddTernary cdcl v (0 - lv) (0 - rv) then v
+                else 0
+            else 0
+        elif k = (int NodeKind.Binop) && ast.F1.[o].Idx = (int TokenKind.Or) then
+            let lv = ccSatTseitinEmitStore ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let rv = ccSatTseitinEmitStore ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let v = nextVar.[0]
+            if lv <> 0 && rv <> 0 && v >= 1 && v <= CDCL_VAR_LIMIT then
+                nextVar.[0] <- v + 1
+                if pkCdclAddTernary cdcl v (0 - lv) 0 &&
+                   pkCdclAddTernary cdcl v (0 - rv) 0 &&
+                   pkCdclAddTernary cdcl (0 - v) lv rv then v
+                else 0
+            else 0
+        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Eq) || ast.F1.[o].Idx = (int TokenKind.Neq)) &&
+             ast.F2.[o].Idx >= 0 && ast.F3.[o].Idx >= 0 &&
+             ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Bool) && ast.Ty.[ast.F3.[o].Idx].Idx = (int PrimType.Bool) then
+            let lv = ccSatTseitinEmitStore ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let rv = ccSatTseitinEmitStore ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let v = nextVar.[0]
+            if lv <> 0 && rv <> 0 && v >= 1 && v <= CDCL_VAR_LIMIT then
+                nextVar.[0] <- v + 1
+                if pkCdclAddTernary cdcl (0 - v) (0 - lv) rv &&
+                   pkCdclAddTernary cdcl (0 - v) lv (0 - rv) &&
+                   pkCdclAddTernary cdcl v (0 - lv) (0 - rv) &&
+                   pkCdclAddTernary cdcl v lv rv then
+                    if ast.F1.[o].Idx = (int TokenKind.Eq) then v else 0 - v
+                else 0
+            else 0
+        elif k = (int NodeKind.If) && ast.F3.[o].Idx >= 0 then
+            let cv = ccSatTseitinEmitStore ast.F1.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let tv = ccSatTseitinEmitStore ast.F2.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let ev = ccSatTseitinEmitStore ast.F3.[o].Idx src tok ast ex subParamH subArgNode subCnt atomH atomCnt cdcl nextVar (depth + 1)
+            let v = nextVar.[0]
+            if cv <> 0 && tv <> 0 && ev <> 0 && v >= 1 && v <= CDCL_VAR_LIMIT then
+                nextVar.[0] <- v + 1
+                if pkCdclAddTernary cdcl (0 - v) (0 - cv) tv &&
+                   pkCdclAddTernary cdcl v (0 - cv) (0 - tv) &&
+                   pkCdclAddTernary cdcl (0 - v) cv ev &&
+                   pkCdclAddTernary cdcl v cv (0 - ev) then v
+                else 0
+            else 0
+        else
+            let pair : int array = Array.zeroCreate 2
+            if not (ccCanonBoolAtomKey nid src tok ast ex subParamH subArgNode subCnt pair) then 0
+            else
+                let ch = pair.[0]
+                let mutable idx = -1
+                let mutable i = 0
+                while i < atomCnt && idx < 0 do
+                    invariant (0 <= i && i <= atomCnt)
+                    decreases (atomCnt - i)
+                    if atomH.[i] = ch then idx <- i
+                    i <- i + 1
+                if idx < 0 then 0
+                else
+                    let v = idx + 1
+                    if pair.[1] <> 0 then 0 - v else v
+
+/// Return `flags` if it already covers `need` entries, else a doubled zero-extended copy (audit `isOrig` ledger growth).
+let ccCdclGrowFlags (flags: int array) (need: int) : int array =
+    ensure fun r -> r.Length >= flags.Length && (need < 0 || r.Length >= need)
+    if need <= flags.Length then flags
+    else
+        let dbl = flags.Length * 2
+        let newLen = if dbl >= need then dbl else need
+        let grown : int array = Array.zeroCreate newLen
+        let mutable i = 0
+        while i < flags.Length do
+            invariant (0 <= i && i <= flags.Length)
+            decreases (flags.Length - i)
+            grown.[i] <- flags.[i]
+            i <- i + 1
+        grown
+
+/// Online lazy `DPLL(T)` UNSAT solver over the VM-reserved Kissat 2WL CDCL store (`7..64` atoms, unbounded Tseitin
+/// auxiliaries) with certified T-conflict clauses.
+/// Returns `1` = T-UNSAT, `0` = T-SAT (genuine counterexample model), `-1` = budget/VM exhaustion (fail-closed).
+let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN: int array) (atomFlip: int array) (ac: int) (atomVals: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
+    require (ac >= 1 && ac <= atomH.Length && ac <= atomN.Length && ac <= atomFlip.Length && ac <= atomVals.Length && subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    ensure fun r -> r = -1 || r = 0 || r = 1
+    let cdcl = ccPool.Cdcl
+    if cdcl.Hdr.Length < CDCL_HDR_LEN then -1
+    elif not (pkCdclInit cdcl ac) then -1
+    else
       let nextVar : int array = Array.zeroCreate 1
       nextVar.[0] <- ac + 1
-      let rootLit = ccSatTseitinEmitCdcl nid src tok ast ex subParamH subArgNode subCnt atomH ac cdcl nextVar 0
+      let rootLit = ccSatTseitinEmitStore nid src tok ast ex subParamH subArgNode subCnt atomH ac cdcl nextVar 0
       let numVars = nextVar.[0] - 1
-      if rootLit = 0 || numVars <= 0 || numVars > PK_CDCL_MAX_VARS then -1
+      if rootLit = 0 || numVars <= 0 || numVars > CDCL_VAR_LIMIT || not (pkCdclEnsureVar cdcl numVars) then -1
       else
-        cdcl.[CDCL_NVARS] <- numVars
         let mutable okUnits = true
         let mutable ai = 0
         while ai < ac && okUnits do
+            invariant (0 <= ai && ai <= ac)
+            decreases (ac - ai)
             let av = atomVals.[ai]
             let vLit = if atomFlip.[ai] <> 0 then 0 - (ai + 1) else ai + 1
-            if av = (int ProofOutcome.Proved) then okUnits <- pkCdclAddClause3 cdcl vLit 0 0
-            elif av = (int ProofOutcome.Refuted) then okUnits <- pkCdclAddClause3 cdcl (0 - vLit) 0 0
+            if av = (int ProofOutcome.Proved) then okUnits <- pkCdclAddTernary cdcl vLit 0 0
+            elif av = (int ProofOutcome.Refuted) then okUnits <- pkCdclAddTernary cdcl (0 - vLit) 0 0
             ai <- ai + 1
         let targetLit = if wantTrue then rootLit else 0 - rootLit
-        if not okUnits || not (pkCdclAddClause3 cdcl targetLit 0 0) then -1
+        if not okUnits || not (pkCdclAddTernary cdcl targetLit 0 0) then -1
         else
             let auditOn = sym.Raw.[tcFlagIdx TcFlagSlot.AuditProofs] <> 0
-            let isOrig : int array = Array.zeroCreate (if auditOn then PK_CDCL_MAX_CLAUSES else 1)
+            let origNCl = cdcl.Hdr.[CDCL_NCL]
+            let limO = if origNCl < 0 then 0 else origNCl
+            // Independent caller-side ledger of irredundant clause IDs (originals + theory lemmas), grown on demand.
+            let mutable isOrig : int array = Array.zeroCreate (if auditOn then limO + 64 else 1)
             if auditOn then
-                let origNCl = cdcl.[CDCL_NCL]
-                let limO = if origNCl < 0 then 0 elif origNCl > PK_CDCL_MAX_CLAUSES then PK_CDCL_MAX_CLAUSES else origNCl
                 let mutable oi = 0
-                while oi < limO do
+                while oi < limO && oi < isOrig.Length do
                     invariant (0 <= oi && oi <= limO)
                     decreases (limO - oi)
                     isOrig.[oi] <- 1
                     oi <- oi + 1
-            let selAtomN : int array = Array.zeroCreate 64
-            let selPol : int array = Array.zeroCreate 64
-            let selBlkLit : int array = Array.zeroCreate 64
-            let coreAtomN : int array = Array.zeroCreate 64
-            let corePol : int array = Array.zeroCreate 64
-            let coreLits : int array = Array.zeroCreate 64
+            let selAtomN : int array = Array.zeroCreate ac
+            let selPol : int array = Array.zeroCreate ac
+            let selBlkLit : int array = Array.zeroCreate ac
+            let coreAtomN : int array = Array.zeroCreate ac
+            let corePol : int array = Array.zeroCreate ac
+            let coreLits : int array = Array.zeroCreate ac
             let mutable res = -2
-            if auditOn then cdcl.[CDCL_NO_REDUCE] <- 1
+            if auditOn then cdcl.Hdr.[CDCL_NO_REDUCE] <- 1
             while res = -2 do
                 let mRes = pkCdclStepToModel cdcl 0
                 if mRes = 1 then
@@ -1919,13 +2023,13 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
                 elif mRes = -1 then
                     res <- -1
                 else
-                    // Propositional model in `cdcl.[CDCL_VAL + 1 .. ac]`: collect all assigned theory atoms
+                    // Propositional model in `cdcl.VarVal.[1 .. ac]`: collect all assigned theory atoms
                     let mutable selCnt = 0
                     let mutable i = 0
-                    while i < ac && selCnt < 64 do
+                    while i < ac && selCnt < ac do
                         let an = atomN.[i]
                         if an >= 0 && (int ast.Kind.[an]) = (int NodeKind.Binop) then
-                            let mv = cdcl.[CDCL_VAL + (i + 1)]
+                            let mv = cdcl.VarVal.[i + 1]
                             if mv <> 0 then
                                 let pol = if atomFlip.[i] <> 0 then (if mv < 0 then 1 else 0) else (if mv > 0 then 1 else 0)
                                 selAtomN.[selCnt] <- an
@@ -1939,7 +2043,7 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
                         res <- 0 // Genuine theory-consistent SAT counterexample!
                     else
                         // Certified greedy deletion minimization (Review Focus #4: ONLY drop atom `j` when remaining subset is STILL proved T-UNSAT!)
-                        let keep : int array = Array.zeroCreate 64
+                        let keep : int array = Array.zeroCreate ac
                         let mutable ki = 0
                         while ki < selCnt do
                             keep.[ki] <- 1
@@ -1966,15 +2070,18 @@ let ccSolveCdclTheoryUnsat (nid: int) (wantTrue: bool) (atomH: int array) (atomN
                                 coreLits.[outCoreCnt] <- selBlkLit.[k3]
                                 outCoreCnt <- outCoreCnt + 1
                             k3 <- k3 + 1
-                        let preInjCl = cdcl.[CDCL_NCL]
+                        let preInjCl = cdcl.Hdr.[CDCL_NCL]
                         let inj = pkCdclInjectTheoryConflict cdcl coreLits outCoreCnt
-                        if auditOn && preInjCl >= 0 && preInjCl < PK_CDCL_MAX_CLAUSES && cdcl.[CDCL_NCL] > preInjCl then
-                            isOrig.[preInjCl] <- 1
+                        if auditOn && preInjCl >= 0 && cdcl.Hdr.[CDCL_NCL] > preInjCl then
+                            isOrig <- ccCdclGrowFlags isOrig (preInjCl + 1)
+                            if preInjCl < isOrig.Length then isOrig.[preInjCl] <- 1
                         if inj = 1 then res <- 1
                         elif inj = -1 then res <- -1
             if res = 1 then
-                if auditOn && isOrig.Length >= PK_CDCL_MAX_CLAUSES then
-                    if cdcl.[CDCL_REDUCTIONS] = 0 && ccRecordAuditVerdict sym st (pkAuditCdclRup cdcl isOrig) "cdcl-rup" then 1 else -1
+                if auditOn then
+                    // Learnt clauses appended after the last ledger write stay `0` (= must be RUP-checked).
+                    isOrig <- ccCdclGrowFlags isOrig cdcl.Hdr.[CDCL_NCL]
+                    if cdcl.Hdr.[CDCL_REDUCTIONS] = 0 && ccRecordAuditVerdict sym st (pkAuditCdclRup cdcl isOrig) "cdcl-rup" then 1 else -1
                 else 1
             elif res = 0 then 0
             else -1
@@ -1986,16 +2093,29 @@ let ccEvalBoolSat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved) || r = (int ProofOutcome.Refuted)
     if nid < 0 || not (ccIsBoolConnective nid ast) then (int ProofOutcome.Unsettled)
     else
-        let atomH : int array = Array.zeroCreate 64
-        let atomN : int array = Array.zeroCreate 64
-        let atomFlip : int array = Array.zeroCreate 64
+        let mutable atomH : int array = Array.zeroCreate 64
+        let mutable atomN : int array = Array.zeroCreate 64
+        let mutable atomFlip : int array = Array.zeroCreate 64
         let atomCnt : int array = Array.zeroCreate 1
-        if not (ccSatCollectAtoms nid src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt 0) then
+        let mutable collected = ccSatCollectAtoms nid src tok ast ex subParamH subArgNode subCnt atomH atomN atomFlip atomCnt 0
+        if not collected && atomCnt.[0] >= 64 then
+            let subSz = ccSatCountBoolSubtree nid ast 0
+            let bigCap = if subSz > 64 then subSz else 64
+            let ah2 : int array = Array.zeroCreate bigCap
+            let an2 : int array = Array.zeroCreate bigCap
+            let af2 : int array = Array.zeroCreate bigCap
+            atomCnt.[0] <- 0
+            if ccSatCollectAtoms nid src tok ast ex subParamH subArgNode subCnt ah2 an2 af2 atomCnt 0 then
+                atomH <- ah2
+                atomN <- an2
+                atomFlip <- af2
+                collected <- true
+        if not collected then
             (int ProofOutcome.Unsettled)
         else
             let ac = atomCnt.[0]
-            if ac <= 0 || ac > 64 then (int ProofOutcome.Unsettled)
-            elif ac <= 6 then
+            if ac <= 0 || ac > atomH.Length || ac > atomN.Length || ac > atomFlip.Length then (int ProofOutcome.Unsettled)
+            elif ac <= 6 && atomH.Length >= 64 then
                 let resMask = ccSatEval64 nid src tok ast ex subParamH subArgNode subCnt atomH ac 0
                 if resMask = -1 then (int ProofOutcome.Proved)
                 elif resMask = 0 then (int ProofOutcome.Refuted)
@@ -2075,8 +2195,8 @@ let ccEvalBoolSat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
                             if satRows = 0 && not refBlocked then (int ProofOutcome.Refuted)
                             else (int ProofOutcome.Unsettled)
             else
-                // Opt 5a + 5b (7..64 atoms): Flat-SoA Kissat 2WL CDCL + online lazy `DPLL(T)`
-                let atomVals : int array = Array.zeroCreate 64
+                // Opt 5a + 5b (7+ atoms): VM-backed Kissat 2WL CDCL + online lazy `DPLL(T)`
+                let atomVals : int array = Array.zeroCreate ac
                 let mutable ai = 0
                 while ai < ac do
                     atomVals.[ai] <- ccEvalPredCore atomN.[ai] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 3)
@@ -2251,7 +2371,7 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok
                 let mutable assumedUpTo = 0
                 let mutable ci = 0
                 while ci < flatCnt && not anyRef && allOk do
-                    invariant (0 <= ci && ci <= flatCnt && 0 <= assumedUpTo && assumedUpTo <= ci && -1 <= spFlat && spFlat < CC_POOL_MAX)
+                    invariant (0 <= ci && ci <= flatCnt && 0 <= assumedUpTo && assumedUpTo <= ci && -1 <= spFlat)
                     decreases (flatCnt - ci)
                     let mutable cv = ccEvalPredSearch memo flatC.[ci] src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                     if cv = (int ProofOutcome.Unsettled) && ci > 0 && depth <= 6 then

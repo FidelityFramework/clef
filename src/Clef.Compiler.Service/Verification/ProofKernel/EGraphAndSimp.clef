@@ -652,13 +652,13 @@ type RelEnvStore : struct =
       EgIdx: EgIdxSoA
       EgVarGen: EgVarGenSoA
       EgPf: EgProofSoA
-      CutSatBase: int array
-      CutSatWork: int array
-      CutSatSplit0: int array
-      CutSatSplit1: int array }
+      CutSatBase: CutSatStore
+      CutSatWork: CutSatStore
+      CutSatSplit0: CutSatStore
+      CutSatSplit1: CutSatStore }
 
 let relEnvStoreCreate (cap: int) : RelEnvStore =
-    ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN && r.CutSatBase.Length >= PK_CS_ALLOC_LEN && r.CutSatWork.Length >= PK_CS_ALLOC_LEN && r.CutSatSplit0.Length >= PK_CS_ALLOC_LEN && r.CutSatSplit1.Length >= PK_CS_ALLOC_LEN
+    ensure fun r -> r.Raw.Length >= REL_LIA_ALLOC_LEN
     let n = if cap >= REL_LIA_ALLOC_LEN then cap else REL_LIA_ALLOC_LEN
     let raw : int array = Array.zeroCreate n
     { Raw = raw
@@ -678,10 +678,16 @@ let relEnvStoreCreate (cap: int) : RelEnvStore =
       EgIdx = egIdxSoaOfRelEnv raw
       EgVarGen = egVarGenSoaOfRelEnv raw
       EgPf = egProofSoaOfRelEnv raw
-      CutSatBase = Array.zeroCreate PK_CS_ALLOC_LEN
-      CutSatWork = Array.zeroCreate PK_CS_ALLOC_LEN
-      CutSatSplit0 = Array.zeroCreate PK_CS_ALLOC_LEN
-      CutSatSplit1 = Array.zeroCreate PK_CS_ALLOC_LEN }
+      CutSatBase = pkCutSatStoreCreate ()
+      CutSatWork = pkCutSatStoreCreate ()
+      CutSatSplit0 = pkCutSatStoreCreate ()
+      CutSatSplit1 = pkCutSatStoreCreate () }
+
+let relEnvStoreRelease (r: RelEnvStore) : unit =
+    pkCutSatStoreRelease r.CutSatBase
+    pkCutSatStoreRelease r.CutSatWork
+    pkCutSatStoreRelease r.CutSatSplit0
+    pkCutSatStoreRelease r.CutSatSplit1
 
 let egReset (eg: RelEnvStore) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)

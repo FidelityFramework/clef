@@ -1393,7 +1393,7 @@ let ccVerifyEnsuresAt (retNid: int) (ownerNid: int) (ensList: int array) (ensCnt
                 let roE = riE
                 if roE < _sRec.NameOff.Length then
                     let spRecE = ccPoolPush ccPool fEnv relEnv fMeta
-                    if spRecE >= 0 && spRecE < CC_POOL_MAX then
+                    if spRecE >= 0 then
                         let recFS = _sRec.FldStart.[roE]
                         let recFC = _sRec.FldCnt.[roE]
                         let bN = ast.F1.[effRetNid].Idx

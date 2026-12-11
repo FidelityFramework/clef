@@ -2473,12 +2473,15 @@ let ccCheckLiaUnsatCurrent (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int a
                 if bCnt >= 2 then pkLiaCheckUnsatPooled relEnv.Raw bRowsOff relEnv.Raw bRhsOff bCnt vCnt relEnv.Raw (relSlot RelRegion.LiaFmScratch)
                 else false
             if fmUnsat then true
-            elif lCnt > 0 && relEnv.CutSatBase.Length >= PK_CS_ALLOC_LEN && (vCnt >= 5 || relEnv.Raw.[(relSlot RelRegion.NeqCnt)] > 0 || bCnt >= 44) then
-                let csVars : int array = Array.zeroCreate PK_CS_MAX_VARS
+            elif lCnt > 0 && relEnv.CutSatBase.Hdr.Length = PK_CS_HDR_LEN &&
+                 (vCnt >= 5 || relEnv.Raw.[(relSlot RelRegion.NeqCnt)] > 0 || bCnt >= 44 || rCnt > 44 || lCnt > 44) then
+                let csVars : int array = Array.zeroCreate 512
                 let csArr = relEnv.CutSatBase
-                let coreMask : int array = Array.zeroCreate 1
-                let csVCnt = ccPopulateCutSat64 csArr csVars 0 fEnv relEnv fMeta
-                csVCnt > 0 && ccCutSatSolveUnsatDispatch csArr csVCnt coreMask fEnv relEnv = 1
+                if csArr.Hdr.Length = PK_CS_HDR_LEN then
+                    let coreMask : int array = Array.zeroCreate 1
+                    let csVCnt = ccPopulateCutSat csArr csVars 0 fEnv relEnv fMeta
+                    csVCnt > 0 && ccCutSatSolveUnsatDispatch csArr csVCnt coreMask fEnv relEnv = 1
+                else false
             else false
 
 /// Opt 7a: Expand connected component of `goalKeys.[0..goalCnt-1]` over active `relEnv.Edge` & `fv.EqBase` (cap 32).
@@ -2926,10 +2929,34 @@ let ccIsBoolConnective (nid: int) (ast: AstSoA) : bool =
             else false
         else false
 
-/// Collect up to 64 distinct canonical boolean atoms from a propositional formula.
+/// Count boolean formula AST nodes in the subtree rooted at `nid` (upper bound on distinct canonical atoms).
+let rec ccSatCountBoolSubtree (nid: int) (ast: AstSoA) (depth: int) : int =
+    require (depth >= 0)
+    ensure fun r -> r >= 0 && r <= 1000000000
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then 0
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Bool) then 1
+        elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
+            ccSatCountBoolSubtree ast.F2.[o].Idx ast (depth + 1)
+        elif k = (int NodeKind.If) && ast.F3.[o].Idx >= 0 then
+            let c1 = ccSatCountBoolSubtree ast.F1.[o].Idx ast (depth + 1)
+            let c2 = ccSatCountBoolSubtree ast.F2.[o].Idx ast (depth + 1)
+            let c3 = ccSatCountBoolSubtree ast.F3.[o].Idx ast (depth + 1)
+            if c1 + c2 + c3 < 1000000000 then c1 + c2 + c3 else 1000000000
+        elif k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.And) || ast.F1.[o].Idx = (int TokenKind.Or) ||
+             ((ast.F1.[o].Idx = (int TokenKind.Eq) || ast.F1.[o].Idx = (int TokenKind.Neq)) && ast.F2.[o].Idx >= 0 && ast.F3.[o].Idx >= 0 &&
+              ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Bool) && ast.Ty.[ast.F3.[o].Idx].Idx = (int PrimType.Bool))) then
+            let c1 = ccSatCountBoolSubtree ast.F2.[o].Idx ast (depth + 1)
+            let c2 = ccSatCountBoolSubtree ast.F3.[o].Idx ast (depth + 1)
+            if c1 + c2 < 1000000000 then c1 + c2 else 1000000000
+        else 1
+
+/// Collect distinct canonical boolean atoms from a propositional formula into `atomH/atomN/atomFlip` (up to `atomH.Length`).
 let rec ccSatCollectAtoms (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atomH: int array) (atomN: int array) (atomFlip: int array) (atomCnt: int array) (depth: int) : bool =
-    require (subCnt >= 0 && depth >= 0 && atomH.Length >= 64 && atomN.Length >= 64 && atomFlip.Length >= 64 && atomCnt.Length >= 1)
-    if nid < 0 || depth > 64 then false
+    require (subCnt >= 0 && depth >= 0 && atomH.Length >= 1 && atomN.Length >= atomH.Length && atomFlip.Length >= atomH.Length && atomCnt.Length >= 1)
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -2953,11 +2980,11 @@ let rec ccSatCollectAtoms (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 let ac = atomCnt.[0]
                 let mutable found = -1
                 let mutable i = 0
-                while i < ac && found < 0 do
+                while i < ac && i < atomH.Length && found < 0 do
                     if atomH.[i] = ch then found <- i
                     i <- i + 1
                 if found >= 0 then true
-                elif ac < 64 then
+                elif ac >= 0 && ac < atomH.Length then
                     atomH.[ac] <- ch
                     atomN.[ac] <- nid
                     atomFlip.[ac] <- pair.[1]

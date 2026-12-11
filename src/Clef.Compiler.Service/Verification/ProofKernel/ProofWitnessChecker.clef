@@ -710,24 +710,26 @@ let pkAuditResolutionWitness (lits: int array) (offsets: int array) (lens: int a
 /// Independent naive unit-propagation RUP check on `cdcl` clauses `0 .. clauseLimit - 1`:
 /// Assumes every literal in `assumeClauseIdx` (if `>= 0`) is FALSE, runs pure scan unit propagation
 /// (ZERO trust in Kissat 2WL watches or solver trail!), and returns `true` iff a conflict is derived.
-let pkAuditCdclCheckRupClause (cdcl: int array) (clauseLimit: int) (assumeClauseIdx: int) : bool =
-    require (cdcl.Length >= PK_CDCL_ALLOC_LEN && 0 <= clauseLimit && clauseLimit <= PK_CDCL_MAX_CLAUSES)
-    let nVars = cdcl.[CDCL_NVARS]
-    if nVars <= 0 || nVars > PK_CDCL_MAX_VARS then false
+let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClauseIdx: int) : bool =
+    require (cdcl.Hdr.Length >= CDCL_HDR_LEN && 0 <= clauseLimit)
+    let nVars = cdcl.Hdr.[CDCL_NVARS]
+    let nCl = cdcl.Hdr.[CDCL_NCL]
+    let arenaTop = cdcl.Hdr.[CDCL_ARENA_TOP]
+    if nVars <= 0 || nVars > CDCL_VAR_LIMIT || clauseLimit > nCl || arenaTop < 0 then false
     else
-        let vals : int array = Array.zeroCreate (PK_CDCL_MAX_VARS + 1)
+        let vals : int array = Array.zeroCreate (nVars + 1)
         let mutable confl = false
         let mutable valid = true
-        if assumeClauseIdx >= 0 && assumeClauseIdx < PK_CDCL_MAX_CLAUSES then
-            let st0 = cdcl.[CDCL_CL_START + assumeClauseIdx]
-            let ln0 = cdcl.[CDCL_CL_LEN + assumeClauseIdx]
-            if st0 < 0 || ln0 < 0 || st0 + ln0 > PK_CDCL_ARENA_CAP then valid <- false
+        if assumeClauseIdx >= 0 && assumeClauseIdx < nCl then
+            let st0 = cdcl.ClStart.[assumeClauseIdx]
+            let ln0 = cdcl.ClLen.[assumeClauseIdx]
+            if st0 < 0 || ln0 < 0 || st0 + ln0 > arenaTop then valid <- false
             else
                 let mutable k = 0
                 while k < ln0 && valid && not confl do
                     invariant (0 <= k && k <= ln0)
                     decreases (ln0 - k)
-                    let code = cdcl.[CDCL_CL_LITS + st0 + k]
+                    let code = cdcl.Lits.[st0 + k]
                     let v = (code >>> 1) + 1
                     let wantVal = if (code &&& 1) = 0 then -1 else 1 // negate literal!
                     if v < 1 || v > nVars then valid <- false
@@ -744,9 +746,9 @@ let pkAuditCdclCheckRupClause (cdcl: int array) (clauseLimit: int) (assumeClause
             while ci < clauseLimit && valid && not confl do
                 invariant (0 <= ci && ci <= clauseLimit)
                 decreases (clauseLimit - ci)
-                let cSt = cdcl.[CDCL_CL_START + ci]
-                let cLn = cdcl.[CDCL_CL_LEN + ci]
-                if cSt < 0 || cLn < 0 || cSt + cLn > PK_CDCL_ARENA_CAP then
+                let cSt = cdcl.ClStart.[ci]
+                let cLn = cdcl.ClLen.[ci]
+                if cSt < 0 || cLn < 0 || cSt + cLn > arenaTop then
                     valid <- false
                 else
                     let mutable sat = false
@@ -756,7 +758,7 @@ let pkAuditCdclCheckRupClause (cdcl: int array) (clauseLimit: int) (assumeClause
                     while k < cLn && not sat && valid do
                         invariant (0 <= k && k <= cLn)
                         decreases (cLn - k)
-                        let code = cdcl.[CDCL_CL_LITS + cSt + k]
+                        let code = cdcl.Lits.[cSt + k]
                         let v = (code >>> 1) + 1
                         if v < 1 || v > nVars then valid <- false
                         else
@@ -782,10 +784,12 @@ let pkAuditCdclCheckRupClause (cdcl: int array) (clauseLimit: int) (assumeClause
 /// Independent DRAT/RUP verifier for a Kissat 2WL CDCL UNSAT proof (`Opt 7b-audit`).
 /// Verifies every non-original (learned) clause `c` (`isOrig.[c] = 0`) is RUP over clauses `0 .. c - 1`,
 /// and finally verifies the empty clause `[]` is RUP over all clauses `0 .. nCl - 1`.
-let pkAuditCdclRup (cdcl: int array) (isOrig: int array) : bool =
-    require (cdcl.Length >= PK_CDCL_ALLOC_LEN && isOrig.Length >= PK_CDCL_MAX_CLAUSES)
-    let nCl = cdcl.[CDCL_NCL]
-    if nCl <= 0 || nCl > PK_CDCL_MAX_CLAUSES then false
+/// Rejects outright if any learnt-clause compaction ran (`CDCL_REDUCTIONS <> 0`: clause IDs were renumbered)
+/// or if the caller's independent `isOrig` ledger does not cover every clause ID.
+let pkAuditCdclRup (cdcl: CdclStore) (isOrig: int array) : bool =
+    require (cdcl.Hdr.Length >= CDCL_HDR_LEN)
+    let nCl = cdcl.Hdr.[CDCL_NCL]
+    if nCl <= 0 || isOrig.Length < nCl || cdcl.Hdr.[CDCL_REDUCTIONS] <> 0 then false
     else
         let mutable ok = true
         let mutable ci = 0

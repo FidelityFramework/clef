@@ -501,7 +501,7 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                         let predN = ast.F2.[invN].Idx
                         let patN = ast.F3.[invN].Idx
                         let spInv = ccPoolPush ccPool fEnv relEnv fMeta
-                        if spInv >= 0 && spInv < CC_POOL_MAX then
+                        if spInv >= 0 then
                             let mutable sc = 0
                             let savedInvK = (int ast.Kind.[invN])
                             let mutable toggledInv = false
@@ -700,7 +700,7 @@ let rec ccDischargeZeroInitInv (ty: int) (siteN: int) (ownerNid: int) (src: int 
                     let predN = ast.F2.[invN].Idx
                     let patN = ast.F3.[invN].Idx
                     let spZ = ccPoolPush ccPool fEnv relEnv fMeta
-                    if spZ >= 0 && spZ < CC_POOL_MAX then
+                    if spZ >= 0 then
                         let mutable sc = 0
                         let savedInvK = (int ast.Kind.[invN])
                         let mutable toggledInv = false

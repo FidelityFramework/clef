@@ -46,7 +46,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
     let fDef = fEnv.Def
     let fQb = fEnv.QBnd
     let fv = fEnv.Var
-    if nid < 0 || depth > 48 then ()
+    if nid < 0 || depth > ast.Kind.Length then ()
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -1359,21 +1359,22 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let mutable tDead = false
             let mutable eDead = false
             let spI = ccPoolPush ccPool fEnv relEnv fMeta
-            let useMutJoin = doMutJoin && spI >= 0 && spI < CC_POOL_MAX
-            let safeIfSp = if spI >= 0 && spI < CC_POOL_MAX then spI else 0
-            let ifBase = ccPoolIfFrame safeIfSp
-            let tScalOff = ifBase
-            let eScalOff = ifBase + 80
-            let tRelHiOff = ifBase + 160
-            let tRelLoOff = ifBase + 416
-            let eRelHiOff = ifBase + 672
-            let eRelLoOff = ifBase + 928
+            // If-join snapshots live in VM-backed If frame `spI` (no fixed depth cap); `ccPoolIfReady = false` fails closed to havoc-only.
+            let useMutJoin = doMutJoin && spI >= 0 && ccPoolIfReady ccPool spI
+            let ifScr = ccPool.IfScratch
+            let tScalOff = 0
+            let eScalOff = 80
+            let tRelHiOff = 160
+            let tRelLoOff = 416
+            let eRelHiOff = 672
+            let eRelLoOff = 928
             ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
             tDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta || (fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta)
             if not tDead then
                 ccCheckExpr thenN ownerNid isRetPos ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 if useMutJoin then
-                    ccSnapMutVarsStateAt fEnv relEnv fMeta mutVars mutCnt.[0] partners pCnt ccPool.Raw tScalOff tRelHiOff tRelLoOff
+                    ccSnapMutVarsStateAt fEnv relEnv fMeta mutVars mutCnt.[0] partners pCnt ifScr tScalOff tRelHiOff tRelLoOff
+                    ccPoolIfSaveHalf ccPool spI false
             if elseN >= 0 then
                 ccPoolRestore ccPool spI fEnv relEnv fMeta
                 ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
@@ -1381,7 +1382,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if not eDead then
                     ccCheckExpr elseN ownerNid isRetPos ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                     if useMutJoin then
-                        ccSnapMutVarsStateAt fEnv relEnv fMeta mutVars mutCnt.[0] partners pCnt ccPool.Raw eScalOff eRelHiOff eRelLoOff
+                        ccSnapMutVarsStateAt fEnv relEnv fMeta mutVars mutCnt.[0] partners pCnt ifScr eScalOff eRelHiOff eRelLoOff
+                        ccPoolIfSaveHalf ccPool spI true
             elif isRetPos && ensCnt > 0 then
                 // Implicit `else ()` path in return position MUST also verify all `ensure` postconditions!
                 ccPoolRestore ccPool spI fEnv relEnv fMeta
@@ -1394,48 +1396,50 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccAssumePred condN false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
                 eDead <- relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta || feHasOctagonNegCycle relEnv fMeta || (fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta)
                 if not eDead then
-                    ccSnapMutVarsStateAt fEnv relEnv fMeta mutVars mutCnt.[0] partners pCnt ccPool.Raw eScalOff eRelHiOff eRelLoOff
+                    ccSnapMutVarsStateAt fEnv relEnv fMeta mutVars mutCnt.[0] partners pCnt ifScr eScalOff eRelHiOff eRelLoOff
+                    ccPoolIfSaveHalf ccPool spI true
             ccPoolPop ccPool spI fEnv relEnv fMeta
             // Sound join: havoc any variable or field mutated inside either branch of `if`!
             ccHavocAssigned thenN src tok ast ex sym fEnv relEnv fMeta ccPool 0
             if elseN >= 0 then ccHavocAssigned elseN src tok ast ex sym fEnv relEnv fMeta ccPool 0
             // Restore sound scalar interval & relational join for conditionally updated local mutable vars!
             if useMutJoin && not (tDead && eDead) then
+                ccPoolIfLoad ccPool spI
                 let mutable mi = 0
                 while mi < mutCnt.[0] do
                     let vh = mutVars.[mi]
                     let tso = tScalOff + mi * 5
                     let eso = eScalOff + mi * 5
                     if tDead then
-                        if ccPool.Raw.[eso] <> 0 then feAddLo fEnv fMeta vh ccPool.Raw.[eso + 1]
-                        if ccPool.Raw.[eso + 2] <> 0 then feAddHi fEnv fMeta vh ccPool.Raw.[eso + 3]
-                        if ccPool.Raw.[eso + 4] <> 0 then feAddNeq0 fEnv fMeta vh
+                        if ifScr.[eso] <> 0 then feAddLo fEnv fMeta vh ifScr.[eso + 1]
+                        if ifScr.[eso + 2] <> 0 then feAddHi fEnv fMeta vh ifScr.[eso + 3]
+                        if ifScr.[eso + 4] <> 0 then feAddNeq0 fEnv fMeta vh
                     elif eDead then
-                        if ccPool.Raw.[tso] <> 0 then feAddLo fEnv fMeta vh ccPool.Raw.[tso + 1]
-                        if ccPool.Raw.[tso + 2] <> 0 then feAddHi fEnv fMeta vh ccPool.Raw.[tso + 3]
-                        if ccPool.Raw.[tso + 4] <> 0 then feAddNeq0 fEnv fMeta vh
+                        if ifScr.[tso] <> 0 then feAddLo fEnv fMeta vh ifScr.[tso + 1]
+                        if ifScr.[tso + 2] <> 0 then feAddHi fEnv fMeta vh ifScr.[tso + 3]
+                        if ifScr.[tso + 4] <> 0 then feAddNeq0 fEnv fMeta vh
                     else
-                        if ccPool.Raw.[tso] <> 0 && ccPool.Raw.[eso] <> 0 then
-                            feAddLo fEnv fMeta vh (if ccPool.Raw.[tso + 1] < ccPool.Raw.[eso + 1] then ccPool.Raw.[tso + 1] else ccPool.Raw.[eso + 1])
-                        if ccPool.Raw.[tso + 2] <> 0 && ccPool.Raw.[eso + 2] <> 0 then
-                            feAddHi fEnv fMeta vh (if ccPool.Raw.[tso + 3] > ccPool.Raw.[eso + 3] then ccPool.Raw.[tso + 3] else ccPool.Raw.[eso + 3])
-                        if ccPool.Raw.[tso + 4] <> 0 && ccPool.Raw.[eso + 4] <> 0 then
+                        if ifScr.[tso] <> 0 && ifScr.[eso] <> 0 then
+                            feAddLo fEnv fMeta vh (if ifScr.[tso + 1] < ifScr.[eso + 1] then ifScr.[tso + 1] else ifScr.[eso + 1])
+                        if ifScr.[tso + 2] <> 0 && ifScr.[eso + 2] <> 0 then
+                            feAddHi fEnv fMeta vh (if ifScr.[tso + 3] > ifScr.[eso + 3] then ifScr.[tso + 3] else ifScr.[eso + 3])
+                        if ifScr.[tso + 4] <> 0 && ifScr.[eso + 4] <> 0 then
                             feAddNeq0 fEnv fMeta vh
                     let mutable pi = 0
                     while pi < pCnt do
                         let u = partners.[pi]
                         let ro = (mi * 8 + pi) * 2
                         if tDead then
-                            if ccPool.Raw.[eRelHiOff + ro] <> 0 then feAddRelLe relEnv fMeta vh u ccPool.Raw.[eRelHiOff + ro + 1]
-                            if ccPool.Raw.[eRelLoOff + ro] <> 0 then feAddRelLe relEnv fMeta u vh ccPool.Raw.[eRelLoOff + ro + 1]
+                            if ifScr.[eRelHiOff + ro] <> 0 then feAddRelLe relEnv fMeta vh u ifScr.[eRelHiOff + ro + 1]
+                            if ifScr.[eRelLoOff + ro] <> 0 then feAddRelLe relEnv fMeta u vh ifScr.[eRelLoOff + ro + 1]
                         elif eDead then
-                            if ccPool.Raw.[tRelHiOff + ro] <> 0 then feAddRelLe relEnv fMeta vh u ccPool.Raw.[tRelHiOff + ro + 1]
-                            if ccPool.Raw.[tRelLoOff + ro] <> 0 then feAddRelLe relEnv fMeta u vh ccPool.Raw.[tRelLoOff + ro + 1]
+                            if ifScr.[tRelHiOff + ro] <> 0 then feAddRelLe relEnv fMeta vh u ifScr.[tRelHiOff + ro + 1]
+                            if ifScr.[tRelLoOff + ro] <> 0 then feAddRelLe relEnv fMeta u vh ifScr.[tRelLoOff + ro + 1]
                         else
-                            if ccPool.Raw.[tRelHiOff + ro] <> 0 && ccPool.Raw.[eRelHiOff + ro] <> 0 then
-                                feAddRelLe relEnv fMeta vh u (if ccPool.Raw.[tRelHiOff + ro + 1] > ccPool.Raw.[eRelHiOff + ro + 1] then ccPool.Raw.[tRelHiOff + ro + 1] else ccPool.Raw.[eRelHiOff + ro + 1])
-                            if ccPool.Raw.[tRelLoOff + ro] <> 0 && ccPool.Raw.[eRelLoOff + ro] <> 0 then
-                                feAddRelLe relEnv fMeta u vh (if ccPool.Raw.[tRelLoOff + ro + 1] > ccPool.Raw.[eRelLoOff + ro + 1] then ccPool.Raw.[tRelLoOff + ro + 1] else ccPool.Raw.[eRelLoOff + ro + 1])
+                            if ifScr.[tRelHiOff + ro] <> 0 && ifScr.[eRelHiOff + ro] <> 0 then
+                                feAddRelLe relEnv fMeta vh u (if ifScr.[tRelHiOff + ro + 1] > ifScr.[eRelHiOff + ro + 1] then ifScr.[tRelHiOff + ro + 1] else ifScr.[eRelHiOff + ro + 1])
+                            if ifScr.[tRelLoOff + ro] <> 0 && ifScr.[eRelLoOff + ro] <> 0 then
+                                feAddRelLe relEnv fMeta u vh (if ifScr.[tRelLoOff + ro + 1] > ifScr.[eRelLoOff + ro + 1] then ifScr.[tRelLoOff + ro + 1] else ifScr.[eRelLoOff + ro + 1])
                         pi <- pi + 1
                     mi <- mi + 1
         | NodeKind.Match ->
@@ -2082,7 +2086,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if ai <> skipArgIdx then
                     ccCheckExpr ex.[aStart + ai] ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 ai <- ai + 1
-            if spGhost >= 0 && spGhost < CC_POOL_MAX then
+            if spGhost >= 0 then
                 ccPoolPop ccPool spGhost fEnv relEnv fMeta
             if ck = (int CallKind.ArrInit) && aCnt >= 2 then
                 let nArg = ex.[aStart]
@@ -2719,7 +2723,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                                         let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Unsettled) 0 (dn + 1)
                                         ccReportDiagAt "CCS8483 [ContractUnsettled]: callee require precondition not statically discharged" tok ast nid (int DiagKind.ProofUnsettled) sym st
                                     ri <- ri + 1
-                                if spPre >= 0 && spPre < CC_POOL_MAX then ccPoolPop ccPool spPre fEnv relEnv fMeta
+                                if spPre >= 0 then ccPoolPop ccPool spPre fEnv relEnv fMeta
                             else
                                 ccReportDiag "CCS8483 [ContractUnsettled]: callee parameter count exceeds static substitution cap (fail-closed)" st
                         // Record return bounds & substituted equalities from callee `ensure fun r -> ...` (RFC 0007 §8.1)!
@@ -3376,9 +3380,9 @@ let ccCheckSignatureSubtyping (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
 /// Check whether every pattern variable in `pHashes.[0..pCnt-1]` appearing in `rhsN` also appears in `lhsN`
 /// so matching `lhsN` grounds all variables needed to instantiate `rhsN` without unbound variables.
 let rec ccRwExprMentionsVar (nid: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (depth >= 0 && depth <= 12)
-    decreases (12 - depth)
-    if nid < 0 || depth = 12 then false
+    require (depth >= 0 && depth <= ast.Kind.Length + 1)
+    decreases (ast.Kind.Length + 1 - depth)
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -3409,12 +3413,12 @@ let rec ccRwExprMentionsVar (nid: int) (varH: int) (src: int array) (tok: TokenS
             hit
         else false
 
-/// Compute AST node size of rewrite pattern `nid` (bounded at depth 12, capped at 10000) for Knuth-Bendix orientation (Opt 6).
+/// Compute AST node size of rewrite pattern `nid` (depth-bounded by the finite AST height `ast.Kind.Length`, capped at 10000) for Knuth-Bendix orientation (Opt 6).
 let rec ccRwTermSize (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : int =
-    require (0 <= depth && depth <= 12)
+    require (0 <= depth && depth <= ast.Kind.Length + 1)
     ensure fun r -> 0 <= r && r <= 10000
-    decreases (12 - depth)
-    if nid < 0 || depth >= 12 then 0
+    decreases (ast.Kind.Length + 1 - depth)
+    if nid < 0 || depth > ast.Kind.Length then 0
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -3451,12 +3455,12 @@ let rec ccRwTermSize (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : int
             acc
         else 1
 
-/// Count occurrences of variable `varH` in rewrite pattern `nid` (bounded at depth 12, capped at 10000) for KBO variable condition (Opt 6).
+/// Count occurrences of variable `varH` in rewrite pattern `nid` (depth-bounded by the finite AST height `ast.Kind.Length`, capped at 10000) for KBO variable condition (Opt 6).
 let rec ccRwCountVar (nid: int) (varH: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
-    require (0 <= depth && depth <= 12)
+    require (0 <= depth && depth <= ast.Kind.Length + 1)
     ensure fun r -> 0 <= r && r <= 10000
-    decreases (12 - depth)
-    if nid < 0 || varH = 0 || depth >= 12 then 0
+    decreases (ast.Kind.Length + 1 - depth)
+    if nid < 0 || varH = 0 || depth > ast.Kind.Length then 0
     else
         let o = nid
         let k = (int ast.Kind.[o])

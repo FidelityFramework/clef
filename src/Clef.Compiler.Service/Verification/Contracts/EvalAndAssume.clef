@@ -707,11 +707,27 @@ prove cc_lia_diff_fast_sound (u: int) (v: int) (c0: int) =
     if v <= u + (c0 - 1) then prove (u - v + c0 > 0)
     if v <= u + c0 then prove (u - v + c0 >= 0)
 
-/// Populate a 64-variable `CutSAT` instance from the variable cone seeded by `seedVars.[0..seedCnt-1]`.
-/// Returns the expanded `vCnt` (`<= PK_CS_MAX_VARS`).
-let ccPopulateCutSat64 (cs: int array) (vars: int array) (seedCnt: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
-    require (cs.Length >= PK_CS_ALLOC_LEN && vars.Length >= PK_CS_MAX_VARS && seedCnt >= 0 && seedCnt <= PK_CS_MAX_VARS && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    ensure fun r -> 0 <= r && r <= PK_CS_MAX_VARS
+let ccCutSatGrowVars (vars: int array) (count: int) : int array =
+    require (0 <= count && count <= 1000000000)
+    ensure fun r -> r.Length > count
+    if count < vars.Length then vars
+    elif count < 512 then
+        let grown : int array = Array.zeroCreate 512
+        let cp = if count < vars.Length then count else vars.Length
+        if cp > 0 then Array.blit vars 0 grown 0 cp
+        grown
+    else
+        let newCap = count + count
+        let grown : int array = Array.zeroCreate newCap
+        let cp = if count < vars.Length then count else vars.Length
+        if cp > 0 then Array.blit vars 0 grown 0 cp
+        grown
+
+/// Expand the seeded variable cone to a fixed point, preserving seed indices for goal terms.
+let ccPopulateCutSat (cs: CutSatStore) (seeds: int array) (seedCnt: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
+    require (cs.Hdr.Length = PK_CS_HDR_LEN && seedCnt >= 0 && seedCnt <= seeds.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure fun r -> r >= 0
+    let mutable vars = seeds
     let rEdge = relEnv.Edge
     let rNeq = relEnv.Neq
     let fv = fEnv.Var
@@ -724,16 +740,13 @@ let ccPopulateCutSat64 (cs: int array) (vars: int array) (seedCnt: int) (fEnv: F
     let lCnt = fMeta.[fmSlot FMetaSlot.LinCnt]
     let rCnt = fMeta.[fmSlot FMetaSlot.RelCnt]
     let nCnt = relEnv.Raw.[(relSlot RelRegion.NeqCnt)]
-    // Grow variable cone up to 16 hops across `Lin`, `rEdge`, and `rNeq` (supports 14..64 variable chains!)
-    let mutable round = 0
     let mutable grew = true
-    while grew && round < 16 && vCnt < PK_CS_MAX_VARS do
-        invariant (0 <= vCnt && vCnt <= PK_CS_MAX_VARS && 0 <= round && round <= 16)
-        decreases (16 - round)
+    while grew do
+        invariant (0 <= vCnt)
         grew <- false
         let mutable li = 0
-        while li < lCnt && vCnt < PK_CS_MAX_VARS do
-            invariant (0 <= vCnt && vCnt <= PK_CS_MAX_VARS)
+        while li < lCnt do
+            invariant (0 <= vCnt)
             let lo = (relSlot RelRegion.Lin) + li * LIN_STRIDE
             if relEnv.Raw.[lo + linSlot LinSlot.Active] <> 0 && (vCnt = 0 || (relEnv.Raw.[lo + linSlot LinSlot.VarMask64] &&& vMask) <> 0) then
                 let lvc = relEnv.Raw.[lo]
@@ -744,10 +757,11 @@ let ccPopulateCutSat64 (cs: int array) (vars: int array) (seedCnt: int) (fEnv: F
                     k <- k + 1
                 if touches then
                     k <- 0
-                    while k < lvc && vCnt < PK_CS_MAX_VARS do
-                        invariant (0 <= vCnt && vCnt <= PK_CS_MAX_VARS)
+                    while k < lvc do
+                        invariant (0 <= vCnt)
                         let vh = relEnv.Raw.[lo + 4 + k]
-                        if vh <> 0 && Simd.findEq4 vars 0 vCnt vh < 0 then
+                        if vh <> 0 && Simd.findEq4 vars 0 vCnt vh < 0 && vCnt <= 1000000000 then
+                            vars <- ccCutSatGrowVars vars vCnt
                             vars.[vCnt] <- vh
                             vMask <- vMask ||| feVarBit vh
                             vCnt <- vCnt + 1
@@ -755,47 +769,49 @@ let ccPopulateCutSat64 (cs: int array) (vars: int array) (seedCnt: int) (fEnv: F
                         k <- k + 1
             li <- li + 1
         let mutable ri = 0
-        while ri < rCnt && vCnt < PK_CS_MAX_VARS do
-            invariant (0 <= vCnt && vCnt <= PK_CS_MAX_VARS)
+        while ri < rCnt do
+            invariant (0 <= vCnt)
             if rEdge.Tag.[ri] <> 0 then
                 let uH = rEdge.Lhs.[ri]
                 let wH = rEdge.Rhs.[ri]
                 let hasU = uH <> 0 && Simd.findEq4 vars 0 vCnt uH >= 0
                 let hasW = wH <> 0 && Simd.findEq4 vars 0 vCnt wH >= 0
-                if hasU && wH <> 0 && not hasW && vCnt < PK_CS_MAX_VARS then
+                if hasU && wH <> 0 && not hasW && vCnt <= 1000000000 then
+                    vars <- ccCutSatGrowVars vars vCnt
                     vars.[vCnt] <- wH
                     vMask <- vMask ||| feVarBit wH
                     vCnt <- vCnt + 1
                     grew <- true
-                elif hasW && uH <> 0 && not hasU && vCnt < PK_CS_MAX_VARS then
+                elif hasW && uH <> 0 && not hasU && vCnt <= 1000000000 then
+                    vars <- ccCutSatGrowVars vars vCnt
                     vars.[vCnt] <- uH
                     vMask <- vMask ||| feVarBit uH
                     vCnt <- vCnt + 1
                     grew <- true
             ri <- ri + 1
         let mutable ni = 0
-        while ni < nCnt && vCnt < PK_CS_MAX_VARS do
-            invariant (0 <= vCnt && vCnt <= PK_CS_MAX_VARS)
+        while ni < nCnt do
+            invariant (0 <= vCnt)
             if rNeq.Active.[ni] <> 0 then
                 let lh = rNeq.LhsH.[ni]
                 let rh = rNeq.RhsH.[ni]
                 if lh <> 0 && rh <> 0 then
                     let hasL = Simd.findEq4 vars 0 vCnt lh >= 0
                     let hasR = Simd.findEq4 vars 0 vCnt rh >= 0
-                    if hasL && not hasR && vCnt < PK_CS_MAX_VARS then
+                    if hasL && not hasR && vCnt <= 1000000000 then
+                        vars <- ccCutSatGrowVars vars vCnt
                         vars.[vCnt] <- rh
                         vMask <- vMask ||| feVarBit rh
                         vCnt <- vCnt + 1
                         grew <- true
-                    elif hasR && not hasL && vCnt < PK_CS_MAX_VARS then
+                    elif hasR && not hasL && vCnt <= 1000000000 then
+                        vars <- ccCutSatGrowVars vars vCnt
                         vars.[vCnt] <- lh
                         vMask <- vMask ||| feVarBit lh
                         vCnt <- vCnt + 1
                         grew <- true
             ni <- ni + 1
-        round <- round + 1
-    pkCutSatInit cs vCnt
-    if vCnt = 0 then 0
+    if not (pkCutSatInit cs vCnt) || vCnt = 0 then 0
     else
         let vBuf : int array = Array.zeroCreate 8
         let cBuf : int array = Array.zeroCreate 8
@@ -879,18 +895,18 @@ let ccPopulateCutSat64 (cs: int array) (vars: int array) (seedCnt: int) (fEnv: F
                         let _ = pkCutSatAddNeq cs vBuf cBuf 2 off 1
                         ()
             ni <- ni + 1
-        vCnt
+        if cs.Hdr.[PK_CS_HDR_OVF] <> 0 then 0 else vCnt
 
 /// Dispatch CutSAT UNSAT solver to zero-alloc pooled depth-2 split buffers when `FOLD_BIT_ARITH_STK` is enabled.
-let ccCutSatSolveUnsatDispatch (cs: int array) (vCnt: int) (coreMask: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) : int =
-    require (cs.Length >= PK_CS_ALLOC_LEN && coreMask.Length >= 1 && vCnt >= 0 && vCnt <= PK_CS_MAX_VARS)
+let ccCutSatSolveUnsatDispatch (cs: CutSatStore) (vCnt: int) (coreMask: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) : int =
+    require (cs.Hdr.Length = PK_CS_HDR_LEN && coreMask.Length >= 1 && vCnt >= 0)
     if fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 &&
-       relEnv.CutSatSplit0.Length >= PK_CS_ALLOC_LEN && relEnv.CutSatSplit1.Length >= PK_CS_ALLOC_LEN then
+       relEnv.CutSatSplit0.Hdr.Length = PK_CS_HDR_LEN && relEnv.CutSatSplit1.Hdr.Length = PK_CS_HDR_LEN then
         pkCutSatSolveUnsatPooled cs vCnt coreMask relEnv.CutSatSplit0 relEnv.CutSatSplit1
     else
         pkCutSatSolveUnsat cs vCnt coreMask
 
-/// Hybrid 64-variable pure-integer `CutSAT` entailment/refutation solver (fallback when FM<=8 is unsettled).
+/// Hybrid pure-integer `CutSAT` entailment/refutation solver (fallback when FM<=8 is unsettled).
 let ccCheckLiaCutSat64 (tVH: int array) (tVC: int array) (tMeta: int array) (op: int) (needRefute: bool) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let tCnt = tMeta.[ltmSlot LinTermMetaSlot.TermCnt]
@@ -898,19 +914,19 @@ let ccCheckLiaCutSat64 (tVH: int array) (tVC: int array) (tMeta: int array) (op:
     if tMeta.[ltmSlot LinTermMetaSlot.Valid] = 0 || tCnt <= 0 || tCnt > 8 || pkAbs c0 > PK_SAFE_SUM then
         (int ProofOutcome.Unsettled)
     else
-        let vars : int array = Array.zeroCreate PK_CS_MAX_VARS
+        let vars : int array = Array.zeroCreate 512
         let mutable seedCnt = 0
         let mutable i = 0
-        while i < tCnt && seedCnt < PK_CS_MAX_VARS do
+        while i < tCnt && seedCnt < vars.Length do
             if tVC.[i] <> 0 && tVH.[i] <> 0 && Simd.findEq4 vars 0 seedCnt tVH.[i] < 0 then
                 vars.[seedCnt] <- tVH.[i]
                 seedCnt <- seedCnt + 1
             i <- i + 1
-        if seedCnt = 0 || relEnv.CutSatBase.Length < PK_CS_ALLOC_LEN || relEnv.CutSatWork.Length < PK_CS_ALLOC_LEN then (int ProofOutcome.Unsettled)
+        let csBase = relEnv.CutSatBase
+        let csWork = relEnv.CutSatWork
+        if seedCnt = 0 || csBase.Hdr.Length <> PK_CS_HDR_LEN || csWork.Hdr.Length <> PK_CS_HDR_LEN then (int ProofOutcome.Unsettled)
         else
-            let csBase = relEnv.CutSatBase
-            let csWork = relEnv.CutSatWork
-            let vCnt = ccPopulateCutSat64 csBase vars seedCnt fEnv relEnv fMeta
+            let vCnt = ccPopulateCutSat csBase vars seedCnt fEnv relEnv fMeta
             if vCnt <= 0 then (int ProofOutcome.Unsettled)
             else
                 let tIds : int array = Array.zeroCreate 8
@@ -920,7 +936,7 @@ let ccCheckLiaCutSat64 (tVH: int array) (tVC: int array) (tMeta: int array) (op:
                 let mutable k = 0
                 while k < tCnt do
                     if tVC.[k] <> 0 then
-                        let vi = Simd.findEq4 vars 0 vCnt tVH.[k]
+                        let vi = Simd.findEq4 vars 0 seedCnt tVH.[k]
                         if vi >= 0 then
                             tIds.[mCnt] <- vi
                             tPos.[mCnt] <- tVC.[k]
@@ -938,8 +954,7 @@ let ccCheckLiaCutSat64 (tVH: int array) (tVC: int array) (tMeta: int array) (op:
                     let rhsNeg = 0 - rhsPos - 1
                     let cNegGoal = if mulPos = 1 then tNeg else tPos
                     let cPosGoal = if mulPos = 1 then tPos else tNeg
-                    Array.blit csBase 0 csWork 0 PK_CS_ALLOC_LEN
-                    if pkCutSatAddLe csWork tIds cNegGoal mCnt rhsNeg 2 && ccCutSatSolveUnsatDispatch csWork vCnt coreMask fEnv relEnv = 1 then
+                    if pkCutSatClone csWork csBase && pkCutSatAddLe csWork tIds cNegGoal mCnt rhsNeg 2 && ccCutSatSolveUnsatDispatch csWork vCnt coreMask fEnv relEnv = 1 then
                         (int ProofOutcome.Proved)
                     elif not needRefute then
                         (int ProofOutcome.Unsettled)
@@ -949,8 +964,7 @@ let ccCheckLiaCutSat64 (tVH: int array) (tVC: int array) (tMeta: int array) (op:
                         else (int ProofOutcome.Unsettled)
                 elif op = (int TokenKind.Eq) then
                     // Negation of `T + c0 = 0` is `T <> -c0` (natively supported by `CutSAT`!)
-                    Array.blit csBase 0 csWork 0 PK_CS_ALLOC_LEN
-                    if pkCutSatAddNeq csWork tIds tPos mCnt (0 - c0) 2 && ccCutSatSolveUnsatDispatch csWork vCnt coreMask fEnv relEnv = 1 then
+                    if pkCutSatClone csWork csBase && pkCutSatAddNeq csWork tIds tPos mCnt (0 - c0) 2 && ccCutSatSolveUnsatDispatch csWork vCnt coreMask fEnv relEnv = 1 then
                         (int ProofOutcome.Proved)
                     elif not needRefute then
                         (int ProofOutcome.Unsettled)
@@ -997,20 +1011,20 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
         let c0 = tMeta.[ltmSlot LinTermMetaSlot.ConstTerm]
         if tMeta.[ltmSlot LinTermMetaSlot.Valid] = 0 || tCnt <= 0 || tCnt > 8 || pkAbs c0 > PK_SAFE_SUM then false
         else
-            let vars : int array = Array.zeroCreate PK_CS_MAX_VARS
+            let vars : int array = Array.zeroCreate 512
             let mutable seedCnt = 0
             let mutable i = 0
-            while i < tCnt && seedCnt < PK_CS_MAX_VARS do
+            while i < tCnt && seedCnt < vars.Length do
                 if tVC.[i] <> 0 && tVH.[i] <> 0 && Simd.findEq4 vars 0 seedCnt tVH.[i] < 0 then
                     vars.[seedCnt] <- tVH.[i]
                     seedCnt <- seedCnt + 1
                 i <- i + 1
-            if relEnv.CutSatBase.Length < PK_CS_ALLOC_LEN || relEnv.CutSatWork.Length < PK_CS_ALLOC_LEN then false
+            let csBase = relEnv.CutSatBase
+            let csTry = relEnv.CutSatWork
+            if csBase.Hdr.Length <> PK_CS_HDR_LEN || csTry.Hdr.Length <> PK_CS_HDR_LEN then false
             else
-                let csBase = relEnv.CutSatBase
-                let csTry = relEnv.CutSatWork
-                let vCnt = ccPopulateCutSat64 csBase vars seedCnt fEnv relEnv fMeta
-                if vCnt <= 0 || vCnt >= PK_CS_MAX_VARS then false
+                let vCnt = ccPopulateCutSat csBase vars seedCnt fEnv relEnv fMeta
+                if vCnt <= 0 then false
                 else
                     let tIds : int array = Array.zeroCreate 8
                     let tPos : int array = Array.zeroCreate 8
@@ -1018,7 +1032,7 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
                     let mutable k = 0
                     while k < tCnt do
                         if tVC.[k] <> 0 then
-                            let vi = Simd.findEq4 vars 0 vCnt tVH.[k]
+                            let vi = Simd.findEq4 vars 0 seedCnt tVH.[k]
                             if vi >= 0 then
                                 tIds.[mCnt] <- vi
                                 tPos.[mCnt] <- tVC.[k]
@@ -1028,8 +1042,7 @@ let ccCheckModZeroCutSat (eNode: int) (divisor: int) (src: int array) (tok: Toke
                     let mutable allUnsat = true
                     let mutable rem = 1
                     while rem < divisor && allUnsat do
-                        Array.blit csBase 0 csTry 0 PK_CS_ALLOC_LEN
-                        if pkCutSatAddDiv csTry divisor tIds tPos mCnt (c0 - rem) 2 && ccCutSatSolveUnsatDispatch csTry (vCnt + 1) coreMask fEnv relEnv = 1 then
+                        if pkCutSatClone csTry csBase && pkCutSatAddDiv csTry divisor tIds tPos mCnt (c0 - rem) 2 && ccCutSatSolveUnsatDispatch csTry (vCnt + 1) coreMask fEnv relEnv = 1 then
                             rem <- rem + 1
                         else
                             allUnsat <- false

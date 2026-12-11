@@ -1982,6 +1982,10 @@ let checkContractsSlow (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let emptyMask : int array = Array.zeroCreate 0
     ccRunPostContractCheckValidationAndAnf src tok ast ex sym st fEnv fMeta emptyMask
     phgRecountObligations phgHdr phgObs
+    // Exact-once teardown of the VM-backed pool / relational stores (none of them escape this function).
+    ccPoolStoreRelease ccPool
+    relEnvStoreRelease relEnv
+    relEnvStoreRelease modRelEnv
 
 /// Run full RFC 0004 contract verification & symbolic obligation discharge over all functions in the module.
 /// Zero-allocation O(1) fast-path skip on contract-free & obligation-free modules (Sin #6)!

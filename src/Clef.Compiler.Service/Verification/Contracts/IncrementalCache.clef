@@ -625,7 +625,7 @@ let ccSettleAllSoaRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     fi <- fi + 1
                 if allImmViews then
                     let spSoa = ccPoolPush ccPool fEnv relEnv fMeta
-                    if spSoa >= 0 && spSoa < CC_POOL_MAX then
+                    if spSoa >= 0 then
                         fMeta.[fmSlot FMetaSlot.VarCnt] <- 0
                         fMeta.[fmSlot FMetaSlot.RelCnt] <- 0
                         fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
