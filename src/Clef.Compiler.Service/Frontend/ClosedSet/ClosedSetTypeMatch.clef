@@ -126,6 +126,21 @@ let rec csCoeffectTokAt (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSo
 let csWaitClassCoeffectTok (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
     csCoeffectTokAt patN src tok ast ex 0
 
+/// `csWaitClassCoeffectTok` that also sees through type abbreviations: a pattern naming no coeffect itself but whose
+/// abbreviation expansion does (`type MyWC = WaitClass` / `type MyProto = PatProtocol`, at any depth) is the same
+/// coeffect guard, reported at the pattern's own name token. An abbreviation never launders a Tier-2 coeffect into a
+/// nominal type identity (`CCS8503`).
+let csCoeffectTokExpanded (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let direct = csWaitClassCoeffectTok patN src tok ast ex
+    if direct >= 0 then direct
+    elif patN < 0 || patN >= ast.Kind.Length || sym.Raw.[(symSlot SymRegion.AbbrevCnt)] <= 0 then -1
+    elif not (csTypeAstMentionsAbbrev patN src tok ast ex sym 0) then -1
+    else
+        let expTok = csWaitClassCoeffectTok (csExpandAbbrevTypeNode patN src tok ast ex sym st 0) src tok ast ex
+        if expTok < 0 then -1
+        elif (int ast.Kind.[patN]) = (int NodeKind.TyNamed) && ast.F1.[patN].Idx >= 0 then ast.F1.[patN].Idx
+        else expTok
+
 /// Validate pattern atoms of `type-pat` against §4.1.2 (tuple arity, no `_`/`^ident`, no bare unconstrained `'U`,
 /// constrained type abbreviations enforced via §3.3.1 on reachable rows `rIn`, symmetric outer-parametric invariance against scrutinee universe). Returns false on violation.
 let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (scrutTpIdx: int) (scrutStart: int) (scrutCnt: int) (constrainedMask: int) (unconstrainedMask: int) (tpStart: int) (tpCnt: int) (rowTys: int array) (rowCnt: int) (rIn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : bool =
@@ -165,7 +180,7 @@ let rec csValidateTypePat (patN: int) (ownerKind: CsOwnerKind) (ownerId: int) (s
                     i <- i + 1
                 ok
         | _ ->
-            let wcTok = csWaitClassCoeffectTok patN src tok ast ex
+            let wcTok = csCoeffectTokExpanded patN src tok ast ex sym st
             if wcTok >= 0 then
                 // `WaitClass` / `WaitReason` / turn-fuel are Tier-2 PHG coeffects, not nominal type identity:
                 // never a `match 'T with` discriminant (synchronous-rpc-liveness.md §Wait Classification, `CCS8503`).

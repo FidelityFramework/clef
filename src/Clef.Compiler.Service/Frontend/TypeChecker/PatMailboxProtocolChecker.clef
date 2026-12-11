@@ -40,58 +40,21 @@ let literal PM_MAX_CHAIN = 4096
 prove pm_chain_bounded =
     ensure (PM_MAX_CHAIN > 0)
 
-/// True iff `nid` contains a `prove let (nOff, nLen)` ghost binding (searched through runtime children only:
-/// a ghost binding is a block statement, which is itself a child).
-let rec pmHasProveLetAt (nid: int) (rem: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
-    require (nid >= 0 && rem >= 0)
-    decreases rem
-    if nid >= ast.Kind.Length then false
-    elif (int ast.Kind.[nid]) = (int NodeKind.ProveLet) && ast.F1.[nid].Idx >= 0
-        && bytesEq src (tokStart tok ast.F1.[nid].Idx) (tokLen tok ast.F1.[nid].Idx) src nOff nLen then true
-    else
-        let cc = acChildCnt nid ast
-        let mutable hit = false
-        let mutable i = 0
-        while i < cc && not hit do
-            invariant (0 <= i && i <= cc)
-            decreases (cc - i)
-            let c = acChildAt nid i ast ex
-            if c >= 0 && rem > 0 then hit <- pmHasProveLetAt c (rem - 1) nOff nLen src tok ast ex
-            i <- i + 1
-        hit
-
-/// True iff argument `a` names a `prove let` ghost binding of function body `fnBody`.
+/// True iff argument `a` names a `prove let` ghost binding: the lexical binder of `a` in `fnBody` (`acVarBinder`) is a
+/// `prove let` / `prove let (..)` statement. An unrelated ghost binding of the same name in another (sibling or nested)
+/// scope is not the binding `a` refers to.
 let pmIsGhostRef (a: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
     if a < 0 || a >= ast.Kind.Length || (int ast.Kind.[a]) <> (int NodeKind.Var) || ast.F1.[a].Idx < 0 || fnBody < 0 then false
     else
-        let t = ast.F1.[a].Idx
-        pmHasProveLetAt fnBody ast.Kind.Length (tokStart tok t) (tokLen tok t) src tok ast ex
+        let b = acVarBinder a fnBody src tok ast ex
+        b >= 0 && b < ast.Kind.Length && ((int ast.Kind.[b]) = (int NodeKind.ProveLet) || (int ast.Kind.[b]) = (int NodeKind.ProveLetTup))
 
-/// The protocol-valued expression `p` resolved through `let` aliases to a `Pat.protocol` / `Pat.step` call, or `-1`.
-/// Each hop follows the lexical binder in scope at the current variable (`acVarBinder`), so a same-named `let` in a
-/// sibling or nested scope is never mistaken for the binding that the step actually advances.
+/// The protocol-valued expression `p` resolved (`acResolveExpr`: lexical `let` aliases, `LetTup` slots of tuple
+/// literals, record fields and match projections) to a `Pat.protocol` / `Pat.step` call, or `-1`.
 let pmResolveProto (p: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    let mutable cur = acPeel p ast
-    let mutable hops = 0
-    let mutable settled = false
-    while not settled && hops < PM_MAX_CHAIN do
-        invariant (0 <= hops && hops <= PM_MAX_CHAIN)
-        decreases (PM_MAX_CHAIN - hops)
-        let code = acCallCode cur src tok ast sym st
-        if code = AC_IN_PAT_PROTOCOL || code = AC_IN_PAT_STEP then settled <- true
-        elif cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Var) && ast.F1.[cur].Idx >= 0 then
-            let b = acVarBinder cur fnBody src tok ast ex
-            let rhs = if b >= 0 && (int ast.Kind.[b]) = (int NodeKind.Let) then acPeel ast.F4.[b].Idx ast else -1
-            // A `let` right-hand side precedes its use; a parameter or a non-`let` binder is not a traceable alias.
-            if rhs >= 0 && rhs < cur then cur <- rhs
-            else
-                cur <- -1
-                settled <- true
-        else
-            cur <- -1
-            settled <- true
-        hops <- hops + 1
-    if settled then cur else -1
+    let r = acResolveExpr p fnBody src tok ast ex
+    let code = acCallCode r src tok ast sym st
+    if code = AC_IN_PAT_PROTOCOL || code = AC_IN_PAT_STEP then r else -1
 
 /// `CCS8376` for a `Pat.protocol` call whose bounds are not finite non-negative literals.
 let pmCheckProtocol (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
