@@ -114,17 +114,17 @@ if ($leakedCore.Count -gt 0) {
     Write-Host "FAIL Clef.Core still declares removed/vestigial RFC 0008 attributes: [$($leakedCore -join ', ')]" -ForegroundColor Red
     $fail++
 }
-# The RFC 0008 attribute table: 14 user attributes + [<Measure>] (RFC 0009) + 3 Clef.Core-reserved markers.
+# The RFC 0008 + RFC 0011 attribute table: 14 user attributes + 3 Clef.Core-reserved markers ([<Measure>] retired by RFC 0011).
 $rfc0008Attrs = @('MustUse', 'EntryPoint', 'FidelityExtern', 'Abi', 'NullTerminated', 'CountedBy', 'Callback',
     'JsExtern', 'JsAsync', 'JsExportDefault', 'JsHostClass', 'JsBridge', 'CeOp', 'CustomOperation',
-    'Measure', 'ClefCorePrelude', 'ClefIntrinsic', 'ClefAttribute')
+    'ClefCorePrelude', 'ClefIntrinsic', 'ClefAttribute')
 $tableMissing = @($rfc0008Attrs | Where-Object { -not $coreAttributes.Contains($_) })
 $tableExtra = @($coreAttributes | Where-Object { $rfc0008Attrs -notcontains $_ } | Sort-Object)
-if ($coreAttributes.Count -ne 18 -or $tableMissing.Count -gt 0 -or $tableExtra.Count -gt 0) {
-    Write-Host "FAIL RFC 0008 attribute table: Clef.Core declares $($coreAttributes.Count) (expected 18) missing=[$($tableMissing -join ', ')] extra=[$($tableExtra -join ', ')]" -ForegroundColor Red
+if ($coreAttributes.Count -ne 17 -or $tableMissing.Count -gt 0 -or $tableExtra.Count -gt 0) {
+    Write-Host "FAIL RFC 0008/0011 attribute table: Clef.Core declares $($coreAttributes.Count) (expected 17) missing=[$($tableMissing -join ', ')] extra=[$($tableExtra -join ', ')]" -ForegroundColor Red
     $fail++
 } else {
-    Write-Host "PASS RFC 0008 attribute table: 18 = 14 user + Measure + 3 Clef.Core-reserved"
+    Write-Host "PASS RFC 0008/0011 attribute table: 17 = 14 user + 3 Clef.Core-reserved"
 }
 if ($compilerAttrs.Contains('CLIMutable') -or $compilerAttrs.Contains('AllowNullLiteral')) {
     Write-Host "FAIL Retired attributes CLIMutable/AllowNullLiteral still present in ClefParser.clef" -ForegroundColor Red

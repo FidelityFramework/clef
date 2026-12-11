@@ -263,7 +263,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
     let _sFnCsMap = sym.Cs.FnCsMap
     let _sCsAblaw = sym.Cs.CsAblaw
     if mode = 1 || mode = 2 then
-        // Mode 1 (ac <= 3) / Mode 2 (ac > 3, args pushed on SYM_TSUB_*): Arbitrary-arity generic record/DU monomorphization (§0.6, §6.2)!
+        // Mode 1 (ac <= 3) / Mode 2 (ac > 3, args pushed on SYM_TSUB_*): Arbitrary-arity generic record/DU monomorphization (Â§0.6, Â§6.2)!
         let gtId = tnidOrGt
         let go = gtId
         let kind = toGenericTypeKind _sGType.Kind.[go]
@@ -289,7 +289,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
         let a0 = if ac >= 1 then args.[0] else (int PrimType.Int)
         let a1 = if ac >= 2 then args.[1] else 0
         let a2 = if ac >= 3 then args.[2] else 0
-        // §6.4: Look up any sealed-signature element for generic record/DU `gtId` (tracks both external closed-set narrowing & `AbstractType` opacity!).
+        // Â§6.4: Look up any sealed-signature element for generic record/DU `gtId` (tracks both external closed-set narrowing & `AbstractType` opacity!).
         let mutable sigEiGt = -1
         let mutable isAbstractGt = false
         if ownerModId >= 0 && ownerModId < st.[(stSlotIdx StateSlot.ModCnt)] then
@@ -314,7 +314,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
         let csGtId = if useSigGt then sigEiGt else gtId
         let csGtTpStart = if useSigGt then _sFnCsMap.C0.[sigEiGt] else tpStart
         let csGtTpCnt = if useSigGt then _sFnCsMap.C1.[sigEiGt] else tpCnt
-        // §2.1 / §3.4 / §6.2 / §6.4: Direct O(cCnt * mc) arbitrary-arity closed-set & relational enforcement in owner/signature scope!
+        // Â§2.1 / Â§3.4 / Â§6.2 / Â§6.4: Direct O(cCnt * mc) arbitrary-arity closed-set & relational enforcement in owner/signature scope!
         if csHasAnyConstr csGtKind csGtId sym then
             let errOffG = _sGType.NameOff.[go]
             let errLenG = _sGType.NameLen.[go]
@@ -601,7 +601,13 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
             let nt = ast.F1.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            if tokEqLit src tok nt "int" then (int PrimType.Int)
+            if tokEqLit src tok nt "int" then
+                if ast.F4.[o].Idx = 1 && aCnt > 0 then
+                    let did = evalMeasureSpan aStart aCnt src tok sym st
+                    if did = -2 then (int TypeRange.TvarBase) + 250
+                    elif did > 0 then (int TypeRange.IntDimBase) + did
+                    else (int PrimType.Int)
+                else (int PrimType.Int)
             elif tokEqLit src tok nt "bool" then (int PrimType.Bool)
             elif tokEqLit src tok nt "unit" then (int PrimType.Unit)
             elif tokEqLit src tok nt "char" then (int PrimType.Char)
@@ -668,7 +674,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 let abId = csFindAbbrevForNamed tnid src tok ast ex sym
                 if abId >= 0 then
                     csPromoteAbbrevInTypeAst tnid CsOwnerKind.None (-1) 0 0 CsPromoteMode.NonHeader src tok ast ex sym st 0
-                    // §3.3.1: Enforce abbreviation constraints on enclosing rigid typars bound in `SYM_TSUB_*` (def-site witnesses & call-site concrete args)!
+                    // Â§3.3.1: Enforce abbreviation constraints on enclosing rigid typars bound in `SYM_TSUB_*` (def-site witnesses & call-site concrete args)!
                     let ao = abId
                     let abTpStart = _sAbbrev.C3.[ao]
                     let abTpCnt = _sAbbrev.C4.[ao]
@@ -729,7 +735,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                     ciAb <- ciAb + 1
                                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScAb
                                 sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubAb
-                        // Record concrete carried-law obligations for Pass 2a-ter (handles ground, mixed ground+outer, chained wrappers, generic records/DUs, and narrowed `match 'T` arms exactly; §3.3.1)!
+                        // Record concrete carried-law obligations for Pass 2a-ter (handles ground, mixed ground+outer, chained wrappers, generic records/DUs, and narrowed `match 'T` arms exactly; Â§3.3.1)!
                         let mutable ciLaw = 0
                         while ciLaw < abCsCnt do
                             let cnLaw = ex.[abCsStart + ciLaw]
@@ -766,7 +772,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                                 csRecordDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.CsResourceBudget) sym st
                             ciLaw <- ciLaw + 1
                     // Hygienic capture-free abbreviation expansion: resolve caller args in caller's scope FIRST,
-                    // push onto `SYM_TSUB`, then resolve `abRhs` in `abLexSc` (prevents `M1`'s private abbrevs from capturing `M2`'s args; §3.3.1, §6.4)!
+                    // push onto `SYM_TSUB`, then resolve `abRhs` in `abLexSc` (prevents `M1`'s private abbrevs from capturing `M2`'s args; Â§3.3.1, Â§6.4)!
                     if toAbbrevCycleState _sAbbrev.C7.[ao] = AbbrevCycleState.Cyclic then (int PrimType.Int)
                     else
                         let rawAbLexSc = csAbbrevLexScope sym.Raw.[(symSlot SymRegion.AbbrevOwnerBase) + abId]
@@ -925,7 +931,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                     reportOblDiagAt "CCS8460 [SignatureConformance]: hidden type not exposed by module signature" nOffN nLenN (int DiagKind.SigConform) sym st
                                 (int TypeRange.EnumBase) + ei
                             else
-                                // Inside a `signature ... end` scope (`SYM_CS_CUR_SCOPE < 0`), resolve abstract types declared in the signature (`type Secret`) to a dedicated nameless opaque record (§6.4)!
+                                // Inside a `signature ... end` scope (`SYM_CS_CUR_SCOPE < 0`), resolve abstract types declared in the signature (`type Secret`) to a dedicated nameless opaque record (Â§6.4)!
                                 let mutable sigAbsTy = -1
                                 let curScA = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                                 if curScA < 0 then
@@ -1020,7 +1026,7 @@ let resolveTypeNode (tnid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
 let instantiateGenericType (gtId: int) (ac: int) (a0: int) (a1: int) (a2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     resolveTypeNodeRec 1 gtId ac a0 a1 a2 src tok ast ex sym st
 
-/// Instantiate generic record/DU template `gtId` from arbitrary-arity `inferred.[0..CS_MAX_TP-1]` (§0.6, §3.5.3, §6.2):
+/// Instantiate generic record/DU template `gtId` from arbitrary-arity `inferred.[0..CS_MAX_TP-1]` (Â§0.6, Â§3.5.3, Â§6.2):
 /// never defaults unsolved closed-set constrained typars to `TY_INT`, and routes `tpCnt > 3` through Mode 2 (`SYM_TSUB`).
 let instantiateGenericTypeArr (gtId: int) (tpCnt: int) (inferred: int array) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (inferred.Length >= CS_MAX_TP)
@@ -1082,9 +1088,10 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
             let nt = ast.F1.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            if tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
-                let ns = tokStart tok nt
-                let nl = tokLen tok nt
+            let varTok = if ast.F4.[o].Idx = 1 && aCnt = 1 && tokKind tok aStart = (int TokenKind.Typar) then aStart else nt
+            if tokLen tok varTok >= 2 && src.[tokStart tok varTok] = 39 then
+                let ns = tokStart tok varTok
+                let nl = tokLen tok varTok
                 let mutable j = 0
                 while j < tpCnt && j < inferred.Length do
                     invariant (0 <= j && j <= inferred.Length)
@@ -1587,7 +1594,7 @@ let rec evalConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0
             0
 
-/// Compiler-derived `ZeroInhabited('T)` structural predicate memoized in `ZiSettledBase`/`ZiValBase` (RFC 0007 §4.2).
+/// Compiler-derived `ZeroInhabited('T)` structural predicate memoized in `ZiSettledBase`/`ZiValBase` (RFC 0007 Â§4.2).
 /// Checks logical zero inhabitance across primitives, closed enums (0 enumerator or `flags`), records, tuples, and DUs.
 let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 16)
@@ -1853,7 +1860,7 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         else -1
     else -1
 
-/// Check whether a function body begins with a leading `NK_DECREASES` clause (`erasable-contracts.md` §2.6).
+/// Check whether a function body begins with a leading `NK_DECREASES` clause (`erasable-contracts.md` Â§2.6).
 let tcBodyHasDecreases (bodyN: int) (ast: AstSoA) (ex: int array) : bool =
     if bodyN < 0 then false
     else
@@ -1901,9 +1908,9 @@ let tcFindSigOwnerMod (sigIdx: int) (sym: SymStore) (st: int array) : int =
         om <- om + 1
     if ownerMod >= 0 then ownerMod else -1
 
-/// Bounded AST impurity scanner (`erasable-contracts.md` §3.1 `CCS8480`): rejects calling runtime
+/// Bounded AST impurity scanner (`erasable-contracts.md` Â§3.1 `CCS8480`): rejects calling runtime
 /// user helpers that mutate state, loop, perform Console/Array.blit/Simd/JS/Async I/O, or invoke extern FFI inside contracts.
-/// Fail-closed lattice top `⊤`: exceeding `depth > 12`, `budget.[0] <= 0`, or unknown node conservatively returns `true` (impure).
+/// Fail-closed lattice top `âŠ¤`: exceeding `depth > 12`, `budget.[0] <= 0`, or unknown node conservatively returns `true` (impure).
 let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) (budget: int array) : bool =
     require (depth >= 0)
     let _sFn = sym.Core.Fn

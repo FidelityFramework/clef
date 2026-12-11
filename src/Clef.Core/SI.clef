@@ -1,0 +1,124 @@
+/// Canonical SI dimensions and measures rooted in one connected exact rational scale graph (RFC 0011 §3.2.2, §6.2).
+module Clef.SI : requireQualifiedAccess
+
+// ---- Base dimensions ------------------------------------------------------
+
+/// Spatial extent.
+dimension Length
+/// Temporal duration.
+dimension Time
+/// Inertial mass.
+dimension Mass
+/// Electric current.
+dimension Current
+/// Thermodynamic temperature.
+dimension Temperature
+/// Amount of substance.
+dimension Amount
+/// Luminous intensity.
+dimension Luminosity
+/// Plane angle (first-class, so radians never silently add to `float<1>`).
+dimension Angle
+/// Information content.
+dimension Information
+
+// ---- Derived dimensions ---------------------------------------------------
+
+/// Length per unit time.
+dimension Speed = Length / Time
+/// Speed per unit time.
+dimension Acceleration = Speed / Time
+/// Events per unit time.
+dimension Frequency = 1 / Time
+/// Mass times acceleration.
+dimension Force = Mass * Acceleration
+/// Force acting over a length.
+dimension Energy = Force * Length
+/// Energy per unit time.
+dimension Power = Energy / Time
+/// Force per unit area.
+dimension Pressure = Force / Length^2
+/// Squared length.
+dimension Area = Length^2
+/// Cubed length.
+dimension Volume = Length^3
+
+// ---- Length -----------------------------------------------------------------
+
+/// Metre (SI base unit of length).
+measure m  : Length
+/// Kilometre.
+measure km : Length = 1000 * m
+/// Centimetre.
+measure cm : Length = 10^-2 * m
+/// Millimetre.
+measure mm : Length = 10^-3 * m
+/// Micrometre.
+measure um : Length = 10^-6 * m
+/// Nanometre.
+measure nm : Length = 10^-9 * m
+/// International foot (exactly 0.3048 m).
+measure ft : Length = 3048 / 10000 * m
+
+// ---- Time -------------------------------------------------------------------
+
+/// Second (SI base unit of time).
+measure s   : Time
+/// Millisecond.
+measure ms  : Time = 10^-3 * s
+/// Microsecond.
+measure us  : Time = 10^-6 * s
+/// Nanosecond.
+measure ns  : Time = 10^-9 * s
+/// Minute.
+measure min : Time = 60 * s
+/// Hour.
+measure hr  : Time = 3600 * s
+
+// ---- Mass -------------------------------------------------------------------
+
+/// Kilogram (SI base unit of mass).
+measure kg : Mass
+/// Gram.
+measure g  : Mass = 10^-3 * kg
+/// Milligram.
+measure mg : Mass = 10^-6 * kg
+
+// ---- Remaining SI base units ----------------------------------------------
+
+/// Ampere.
+measure A   : Current
+/// Kelvin.
+measure K   : Temperature
+/// Mole.
+measure mol : Amount
+/// Candela.
+measure cd  : Luminosity
+/// Radian.
+measure rad : Angle
+
+// ---- Coherent derived units (scale-1 abbreviations) -------------------------
+
+/// Hertz.
+measure Hz : Frequency = 1 / s
+/// Newton.
+measure N  : Force     = kg * m / s^2
+/// Joule.
+measure J  : Energy    = N * m
+/// Watt.
+measure W  : Power     = J / s
+/// Pascal.
+measure Pa : Pressure  = N / m^2
+
+// ---- Information (exact powers of 2) ----------------------------------------
+
+/// Bit.
+measure bit  : Information
+/// Octet.
+measure byte : Information = 8 * bit
+/// Kibibyte.
+measure KiB  : Information = 2^10 * byte
+/// Mebibyte.
+measure MiB  : Information = 2^20 * byte
+/// Gibibyte.
+measure GiB  : Information = 2^30 * byte

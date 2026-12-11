@@ -1,0 +1,253 @@
+module Clef.Compiler.Service.Baker.MeasureConvertElaborator
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.MeasureScaleGraph
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+
+// =========================================================================
+// RFC 0011 Â§3.5: Baker elaboration of `Measure.convert<'V> x` before PHG publication.
+//
+// Each concrete conversion site resolves the exact rational r = scale('U -> 'V) from the
+// scale graph G_S (replayed from the file's declarations) and is rewritten in place so the
+// backend only ever sees ordinary nodes:
+//   * r = 1                     -> `CallKind.Id` pass-through (no arithmetic is witnessed)
+//   * int, r = n (integer)      -> `x * n`
+//   * float, r = n / d          -> `x * float n`, `x / float d`, or `x * float n / float d`
+// Nested conversions fuse first: `convert<'W> (convert<'V> x)` resolves scale('U -> 'W) = r1 * r2
+// directly, so an exact round trip collapses to the identity.
+// =========================================================================
+
+/// True iff `o` is a typed `Measure.convert` call not yet elaborated (the checker marks it `User` with `F5 = -1`).
+let mbIsPendingConvert (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    o >= 0 && (int ast.Kind.[o]) = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.User) && ast.F5.[o] = -1 &&
+    ast.F3.[o].Idx = 1 && isMeasureConvertCallee ast.F1.[o].Idx src tok ast
+
+/// Copies the registry M-vector of `dimId` into graph space `out.[0 ..]` (width `MS_VEC_STRIDE`).
+let mbLoadMeasVec (dimId: int) (sym: SymStore) (out: int array) : unit =
+    let off = (symSlot SymRegion.DimBase) + dimId * SYM_DIM_STRIDE
+    let mutable j = 0
+    while j < MS_VEC_STRIDE do
+        out.[j] <- if dimId > 0 && j < SYM_DIM_STRIDE then sym.Raw.[off + j] else 0
+        j <- j + 1
+
+/// Allocates an immediate `int` constant node (`Var` / `VarKind.ConstLit`, value in `Aux`).
+let mbConstInt (v: int) (ast: AstSoA) (st: int array) : int =
+    let k = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) 0
+    ast.Aux.[k] <- v
+    ast.Ty.[k] <- nodeIndex ((int PrimType.Int))
+    k
+
+/// Allocates `float v` (`CallKind.FloatConv` over an immediate), or `-1` when the `ex` arena is exhausted.
+let mbConstFloat (v: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    let exAt = st.[(stSlotIdx StateSlot.ExCnt)]
+    if exAt < 0 || exAt >= ex.Length then -1
+    else
+        let k = mbConstInt v ast st
+        ex.[exAt] <- k
+        st.[(stSlotIdx StateSlot.ExCnt)] <- exAt + 1
+        let c = allocAst ast st (int NodeKind.Call) (-1) exAt 1 (int CallKind.FloatConv) 0
+        ast.Ty.[c] <- nodeIndex ((int PrimType.Float))
+        c
+
+/// Rewrites node `o` in place as the binary operation `lhs op rhs` of type `ty`.
+let mbSetBinop (o: int) (op: int) (lhs: int) (rhs: int) (ty: int) (ast: AstSoA) : unit =
+    ast.Kind.[o] <- toNodeKind ((int NodeKind.Binop))
+    ast.F1.[o] <- nodeIndex (op)
+    ast.F2.[o] <- nodeIndex (lhs)
+    ast.F3.[o] <- nodeIndex (rhs)
+    ast.F4.[o] <- nodeIndex (0)
+    ast.F5.[o] <- 0
+    ast.Ty.[o] <- nodeIndex (ty)
+
+/// Elaborates the conversion at `o` from operand `xN` with exact scale `num / den`; `false` when the arenas are exhausted.
+let mbElaborate (o: int) (xN: int) (num: int) (den: int) (isInt: bool) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    let ty = ast.Ty.[o].Idx
+    let argStart = ast.F2.[o].Idx
+    if msRatIsOne num den then
+        // Identity elision: a pure pass-through of the (possibly fused) source operand.
+        ex.[argStart] <- xN
+        ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+        ast.F5.[o] <- 0
+        true
+    elif isInt then
+        mbSetBinop o (int TokenKind.Star) xN (mbConstInt num ast st) ty ast
+        true
+    elif den = 1 then
+        let nF = mbConstFloat num ast ex st
+        if nF < 0 then false
+        else
+            mbSetBinop o (int TokenKind.Star) xN nF ty ast
+            true
+    elif num = 1 then
+        let dF = mbConstFloat den ast ex st
+        if dF < 0 then false
+        else
+            mbSetBinop o (int TokenKind.Slash) xN dF ty ast
+            true
+    else
+        let nF = mbConstFloat num ast ex st
+        let dF = if nF < 0 then -1 else mbConstFloat den ast ex st
+        if dF < 0 then false
+        else
+            let prod = allocAst ast st (int NodeKind.Binop) (int TokenKind.Star) xN nF 0 0
+            ast.Ty.[prod] <- nodeIndex (ty)
+            mbSetBinop o (int TokenKind.Slash) prod dF ty ast
+            true
+
+// ---- Dimension bounds on sort-qualified generics (`<measure 'L : Length>`) ------------------
+
+/// True iff tokens `a` and `b` spell the same text.
+let mbTokSame (src: int array) (tok: TokenSoA) (a: int) (b: int) : bool =
+    bytesEq src (tokStart tok a) (tokLen tok a) src (tokStart tok b) (tokLen tok b)
+
+/// True iff the token span contains a type variable (a bound such as `'D` is checked by unification, not here).
+let mbSpanHasTypar (bStart: int) (bCnt: int) (tok: TokenSoA) : bool =
+    let mutable hit = false
+    let mutable i = 0
+    while not hit && i < bCnt do
+        if tokKind tok (bStart + i) = (int TokenKind.Typar) then hit <- true
+        i <- i + 1
+    hit
+
+/// Accumulates the expected dimension when every measure variable has a concrete bound.
+let mbExpectedDim (g: MeasureGraphStore) (start: int) (cnt: int) (tpStart: int) (tpCnt: int) (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : bool =
+    require (mgStoreShape g && out.Length >= MS_VEC_STRIDE)
+    mgVecClear out 0
+    let powers = mcFactorPowers start cnt src tok
+    let metaBase = tpStart - 3 * tpCnt
+    let u : int array = Array.zeroCreate MS_VEC_STRIDE
+    let mutable ok = true
+    let mutable i = 0
+    while ok && i < cnt do
+        let t = start + i
+        let tk = tokKind tok t
+        let e = powers.[i]
+        if tk = (int TokenKind.Typar) then
+            let mutable j = 0
+            while j < tpCnt && not (mbTokSame src tok t ex.[tpStart + j]) do
+                j <- j + 1
+            ok <- false
+            if j < tpCnt then
+                let meta = metaBase + 3 * j
+                let bs = ex.[meta + 1]
+                let bc = ex.[meta + 2]
+                if ex.[meta] = (int TyparSort.Measure) && bc > 0 && not (mbSpanHasTypar bs bc tok) && mcEvalDimSpan g bs bc false src tok sym st then
+                    if e >= 0 - MS_EXP_LIM && e <= MS_EXP_LIM then ok <- mgVecAxpy e g.ScrD1 0 out 0
+        elif tk = (int TokenKind.Ident) && not (i + 1 < cnt && tokKind tok (t + 1) = (int TokenKind.Dot)) then
+            let mi = findMeasure src sym st (tokStart tok t) (tokLen tok t)
+            ok <- false
+            if mi >= 0 && e >= 0 - MS_EXP_LIM && e <= MS_EXP_LIM then
+                mbLoadMeasVec sym.Raw.[(symSlot SymRegion.MeasBase) + mi * 4 + 2] sym u
+                if mgEvalDimOfMeasVec g u 0 g.ScrD1 0 then ok <- mgVecAxpy e g.ScrD1 0 out 0
+        i <- i + 1
+    ok
+
+let mbCheckFnBoundsAtCalls (g: MeasureGraphStore) (fnDecl: int) (tpStart: int) (tpCnt: int) (astCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (mgStoreShape g)
+    let nameT = ast.F1.[fnDecl].Idx
+    let pStart = ast.F2.[fnDecl].Idx
+    let expected : int array = Array.zeroCreate MS_VEC_STRIDE
+    let u : int array = Array.zeroCreate MS_VEC_STRIDE
+    if nameT >= 0 && tpStart >= 3 * tpCnt then
+        let mutable j = 0
+        while j < ast.F3.[fnDecl].Idx do
+            let pn = ex.[pStart + j]
+            let tyN = if pn >= 0 && (int ast.Kind.[pn]) = (int NodeKind.Param) then ast.F2.[pn].Idx else -1
+            if tyN >= 0 && (int ast.Kind.[tyN]) = (int NodeKind.TyNamed) && ast.F4.[tyN].Idx = 1 then
+                let start = ast.F2.[tyN].Idx
+                let cnt = ast.F3.[tyN].Idx
+                if mbSpanHasTypar start cnt tok && mbExpectedDim g start cnt tpStart tpCnt src tok ex sym st expected then
+                    let mutable c = 0
+                    while c < astCnt do
+                        if (int ast.Kind.[c]) = (int NodeKind.Call) && ast.F3.[c].Idx > j then
+                            let callee = ast.F1.[c].Idx
+                            if callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Var) && ast.F1.[callee].Idx >= 0 && mbTokSame src tok ast.F1.[callee].Idx nameT then
+                                let an = ex.[ast.F2.[c].Idx + j]
+                                let aId = if an >= 0 then measuredTypeDimId ast.Ty.[an].Idx else -1
+                                if aId >= 0 && aId < SYM_DIM_CAP then
+                                    mbLoadMeasVec aId sym u
+                                    if mgEvalDimOfMeasVec g u 0 g.ScrD2 0 && not (mgVecEq expected 0 g.ScrD2 0) then
+                                        let at = tcAstTok ast an 0
+                                        reportOblDiagAt "CCS8040 [UnitMismatch]: argument measure does not satisfy the generic parameter's dimension bound" (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) (int DiagKind.UnitMismatch) sym st
+                        c <- c + 1
+            j <- j + 1
+
+/// Walks declarations (and nested modules) for generic headers attached to functions via `TyConstr` metadata nodes.
+let rec mbCheckDimensionBounds (g: MeasureGraphStore) (dStart: int) (dCnt: int) (astCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
+    require (mgStoreShape g)
+    if depth < astCnt then
+        let mutable i = 0
+        while i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 then
+                let k = (int ast.Kind.[dn])
+                if k = (int NodeKind.TyConstr) then
+                    let target = ast.F1.[dn].Idx
+                    if target >= 0 && (int ast.Kind.[target]) = (int NodeKind.DeclFn) && ast.F3.[dn].Idx > 0 then
+                        mbCheckFnBoundsAtCalls g target ast.F2.[dn].Idx ast.F3.[dn].Idx astCnt src tok ast ex sym st
+                elif k = (int NodeKind.DeclMod) then
+                    mbCheckDimensionBounds g ast.F2.[dn].Idx ast.F3.[dn].Idx astCnt src tok ast ex sym st (depth + 1)
+            i <- i + 1
+
+/// RFC 0011 conversion checks (CCS8040 / CCS8053 / CCS8054) and Baker elaboration over every `Measure.convert` site.
+/// Nodes are visited from the highest id down, so an outer conversion is seen before the inner one it fuses with.
+let bakeMeasureConverts (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let astCnt0 = st.[(stSlotIdx StateSlot.AstCnt)]
+    let astCnt = if astCnt0 > ast.Kind.Length then ast.Kind.Length else astCnt0
+    let mutable any = false
+    let mutable p = 0
+    while not any && p < astCnt do
+        if mbIsPendingConvert p src tok ast then any <- true
+        p <- p + 1
+    let dims = mcHasDimensionalDecls dStart dCnt ast ex 0
+    if any || dims then
+        let g = mcBuildScaleGraph dStart dCnt false src tok ast ex sym st
+        if dims then mbCheckDimensionBounds g dStart dCnt astCnt src tok ast ex sym st 0
+        let u : int array = Array.zeroCreate MS_VEC_STRIDE
+        let v : int array = Array.zeroCreate MS_VEC_STRIDE
+        let res : int array = Array.zeroCreate MG_RES_LEN
+        let mutable o = astCnt - 1
+        while o >= 0 do
+            if mbIsPendingConvert o src tok ast then
+                let memT = ast.F2.[ast.F1.[o].Idx].Idx
+                let dOff = tokStart tok memT
+                let dLen = tokLen tok memT
+                // Fusion: peel nested conversions down to the innermost source operand.
+                let mutable xN = ex.[ast.F2.[o].Idx]
+                let mutable peel = 0
+                while peel < astCnt && mbIsPendingConvert xN src tok ast do
+                    let inner = xN
+                    xN <- ex.[ast.F2.[inner].Idx]
+                    ast.F4.[inner] <- nodeIndex ((int CallKind.Id))
+                    ast.F5.[inner] <- 0
+                    peel <- peel + 1
+                let srcTy = if xN >= 0 then ast.Ty.[xN].Idx else (int PrimType.Unknown)
+                let dstTy = ast.Ty.[o].Idx
+                let uId = measuredTypeDimId srcTy
+                let vId = measuredTypeDimId dstTy
+                if uId >= 0 && vId >= 0 && uId < SYM_DIM_CAP && vId < SYM_DIM_CAP then
+                    let isInt = not (isFloatTy srcTy)
+                    mbLoadMeasVec uId sym u
+                    mbLoadMeasVec vId sym v
+                    let r = mgResolveScaleRatio g u 0 v 0 res
+                    if r = MG_ERR_DIM_MISMATCH then
+                        reportOblDiagAt "CCS8040 [UnitMismatch]: Measure.convert between measures of different dimensions" dOff dLen (int DiagKind.UnitMismatch) sym st
+                    elif r = MG_ERR_DISCONNECTED then
+                        reportOblDiagAt "CCS8053 [DisconnectedMeasureScale]: no exact scale relation connects the two measures" dOff dLen (int DiagKind.DisconnectedMeasureScale) sym st
+                    elif r <> MG_OK then
+                        reportOblDiagAt "CCS8053 [DisconnectedMeasureScale]: the conversion scale leaves the exact rational envelope" dOff dLen (int DiagKind.DisconnectedMeasureScale) sym st
+                    elif isInt && mgCheckIntConversion res <> MG_OK then
+                        reportOblDiagAt "CCS8054 [NonIntegerMeasureConversion]: the conversion requires a non-integer scale on an integer value" dOff dLen (int DiagKind.NonIntegerMeasureConvert) sym st
+                    else
+                        let n = res.[MG_RES_NUM]
+                        let d = res.[MG_RES_DEN]
+                        if not (mbElaborate o xN (if isInt then n / d else n) (if isInt then 1 else d) isInt ast ex st) then
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating Measure.convert" dOff dLen (int DiagKind.TypeMismatch) sym st
+            o <- o - 1

@@ -4,8 +4,7 @@ let literal MAX_N = 64
 let gradeZero pureDouble (x: int) : int = x * 2
 let inline apply2 (f: inline int -> int -> int) (a: int) (b: int) : int = f a b
 
-[<Measure>]
-type m
+measure m
 
 [<EntryPoint>]
 let main (_: string array) : int =

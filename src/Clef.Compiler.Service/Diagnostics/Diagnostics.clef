@@ -113,7 +113,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.ContractPure -> "CCS8484"
     | DiagKind.ContractRuntime -> "CCS8485"
     | DiagKind.WidthNamedType -> "CCS8706"
-    | DiagKind.UnitMismatch -> "CCS8710"
+    | DiagKind.UnitMismatch -> "CCS8040"
     | DiagKind.ForeignOp -> "CCS8091"
     | DiagKind.ForeignSubsumption -> "CCS8092"
     | DiagKind.AccessImmut -> "CCS8020"
@@ -166,6 +166,12 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.StructLayoutInvalidArg -> "CCS8535"
     | DiagKind.RemovedAttr -> "CCS0040"
     | DiagKind.UnknownTrait -> "CCS0041"
+    | DiagKind.MeasureSortMismatch -> "CCS8045"
+    | DiagKind.MeasureScaleDimMismatch -> "CCS8051"
+    | DiagKind.InconsistentScaleCycle -> "CCS8052"
+    | DiagKind.DisconnectedMeasureScale -> "CCS8053"
+    | DiagKind.NonIntegerMeasureConvert -> "CCS8054"
+    | DiagKind.NonRationalMeasureScale -> "CCS8055"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -178,6 +184,12 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.CoreRestrictedAttr -> "CoreRestrictedAttribute"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
+    | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
+    | DiagKind.MeasureScaleDimMismatch -> "MeasureScaleDimensionMismatch"
+    | DiagKind.InconsistentScaleCycle -> "InconsistentScaleCycle"
+    | DiagKind.DisconnectedMeasureScale -> "DisconnectedMeasureScale"
+    | DiagKind.NonIntegerMeasureConvert -> "NonIntegerMeasureConversion"
+    | DiagKind.NonRationalMeasureScale -> "NonRationalMeasureScale"
     | DiagKind.WrongArity -> "ArityMismatch"
     | DiagKind.MissingRecField -> "MissingRecordField"
     | DiagKind.DuplicateDecl -> "DuplicateDeclaration"
@@ -361,8 +373,14 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.UnknownAttr -> "Unknown attribute"
     | DiagKind.ForbiddenAttr -> "[<AutoOpen>] is forbidden in Clef"
     | DiagKind.CoreRestrictedAttr -> "Compiler-reserved Clef.Core attribute is forbidden in user code"
-    | DiagKind.RemovedAttr -> "Removed or vestigial attribute (RFC 0008)"
+    | DiagKind.RemovedAttr -> "This attribute has been removed"
     | DiagKind.UnknownTrait -> "Unknown type or module trait"
+    | DiagKind.MeasureSortMismatch -> "Expected a different generic parameter sort"
+    | DiagKind.MeasureScaleDimMismatch -> "Scale expression has a different dimension from the declared measure"
+    | DiagKind.InconsistentScaleCycle -> "Scale factors around the cycle do not multiply to one"
+    | DiagKind.DisconnectedMeasureScale -> "No exact scale relation connects the two measures"
+    | DiagKind.NonIntegerMeasureConvert -> "The conversion requires a non-integer scale on an integer value"
+    | DiagKind.NonRationalMeasureScale -> "A measure scale must be a positive rational factor"
     | DiagKind.WrongArity -> "Too many arguments passed to function"
     | DiagKind.MissingRecField -> "Record expression is missing one or more required fields"
     | DiagKind.DuplicateDecl -> "Duplicate declaration or parameter name"
@@ -861,7 +879,9 @@ let diagFormatRichMessageEx (src: int array) (sym: SymStore) (off: int) (len: in
 /// Build a context-rich hint (including "Did you mean '...'?" typo suggestions for undefined names & fields).
 let diagFormatRichHint (src: int array) (sym: SymStore) (st: int array) (off: int) (len: int) (diagId: int) (aux: int) : string =
     let baseHint = diagHintStr diagId aux
-    if baseHint.Length > 0 then baseHint
+    if diagId = (int DiagKind.RemovedAttr) && off >= 0 && len > 0 && off <= src.Length - len && bytesEqLit src off len "Measure" then
+        "[<Measure>] was replaced by `measure Name` or `<measure 'U>`"
+    elif baseHint.Length > 0 then baseHint
     elif diagId = (int DiagKind.UndefIdent) || diagId = (int DiagKind.UndefFn) || diagId = (int DiagKind.UndefType) || diagId = (int DiagKind.UndefField) then
         let matchSpan : int array = Array.zeroCreate 2
         if diagFindTypoMatch src sym st off len diagId matchSpan then

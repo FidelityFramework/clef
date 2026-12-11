@@ -14,6 +14,7 @@ open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetAbbrevs
 open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetTypeMatch
 open Clef.Compiler.Service.Baker.CeElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.MeasureScaleGraph
 
 // =========================================================================
 // Pure-NTU IEEE-754 Float, Units-of-Measure Dimension Algebra & CCS8706 Gate
@@ -70,20 +71,157 @@ let internDimVec (vec: int array) (sym: SymStore) (st: int array) : int =
             nid
         else 0
 
-let findMeasure (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+// ---- RFC 0011 measure registry (`SymRegion.MeasBase`, 4 ints per entry) ----------------
+// [nameOff; nameLen; interned M-vector id; kind]. Generator `j` owns M-vector slot `j`, which is
+// also generator `j` of the per-file `MeasureGraphStore` replayed in the same declaration order.
+prove registry_matches_graph_measure_width =
+    ensure (SYM_DIM_STRIDE = MS_VEC_STRIDE)
+
+let literal MEAS_KIND_ABBREV = 0
+let literal MEAS_KIND_GEN = 1
+let literal MEAS_KIND_DIM = 2
+
+// `mcParseMeasureSpan` output slots and flags.
+let literal MSP_NUM = 0
+let literal MSP_DEN = 1
+let literal MSP_FLAGS = 2
+let literal MSP_BAD_OFF = 3
+let literal MSP_BAD_LEN = 4
+let literal MSP_LEN = 5
+let literal MSP_FLAG_VAR = 1
+let literal MSP_FLAG_NONRAT = 2
+let literal MSP_FLAG_DIMNAME = 4
+let literal MSP_FLAG_UNKNOWN = 8
+let literal MSP_FLAG_OVERFLOW = 16
+
+let findRegistryEntry (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) (wantDim: bool) : int =
     let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
     let mutable i = 0
     let mutable found = -1
     while i < cnt && found < 0 do
         let mo = (symSlot SymRegion.MeasBase) + i * 4
-        if bytesEq src sym.Raw.[mo] sym.Raw.[mo + 1] src ns nl then found <- i
+        let isDim = sym.Raw.[mo + 3] = MEAS_KIND_DIM
+        if isDim = wantDim && bytesEq src sym.Raw.[mo] sym.Raw.[mo + 1] src ns nl then found <- i
         i <- i + 1
     found
 
-/// Evaluate a raw measure token slice `[mStart .. mStart + mCnt)` into a canonical `dimId` (`0` = dimensionless, `-2` = measure variable `'u`).
-let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
-    let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
-    let mutable hasVar = false
+let findMeasure (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+    findRegistryEntry src sym st ns nl false
+
+let findDimensionName (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+    findRegistryEntry src sym st ns nl true
+
+/// Number of measure generators registered so far (the next free M-vector slot).
+let measureGenCount (sym: SymStore) (st: int array) : int =
+    let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
+    let mutable n = 0
+    let mutable i = 0
+    while i < cnt do
+        if sym.Raw.[(symSlot SymRegion.MeasBase) + i * 4 + 3] = MEAS_KIND_GEN then n <- n + 1
+        i <- i + 1
+    n
+
+let addRegistryEntry (sym: SymStore) (st: int array) (ns: int) (nl: int) (dimId: int) (kind: int) : bool =
+    let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
+    if cnt < 0 || cnt >= SYM_MEAS_CAP then false
+    else
+        let mo = (symSlot SymRegion.MeasBase) + cnt * 4
+        sym.Raw.[mo] <- ns
+        sym.Raw.[mo + 1] <- nl
+        sym.Raw.[mo + 2] <- dimId
+        sym.Raw.[mo + 3] <- kind
+        st.[(stSlotIdx StateSlot.MeasCnt)] <- cnt + 1
+        true
+
+/// Reads an optional `^[-]k` exponent after token `mStart + i`; returns the exponent and writes the next index into `next.[0]`.
+let readSpanExponent (mStart: int) (mCnt: int) (i: int) (src: int array) (tok: TokenSoA) (next: int array) : int =
+    let mutable j = i + 1
+    let mutable expV = 1
+    if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Caret) then
+        j <- j + 1
+        let mutable expSign = 1
+        if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Minus) then
+            expSign <- -1
+            j <- j + 1
+        if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Int) then
+            expV <- expSign * parseIntVal src tok (mStart + j)
+            j <- j + 1
+    next.[0] <- j
+    expV
+
+/// Effective exponent of each factor, including enclosing quotients and powers.
+let mcFactorPowers (start: int) (cnt: int) (src: int array) (tok: TokenSoA) : int array =
+    let powers : int array = Array.zeroCreate cnt
+    let stack : int array = Array.zeroCreate (cnt + 1)
+    let next : int array = Array.zeroCreate 1
+    let mutable depth = 0
+    let mutable i = 0
+    while i < cnt do
+        let tk = tokKind tok (start + i)
+        if tk = (int TokenKind.Lparen) then
+            stack.[depth] <- i
+            depth <- depth + 1
+        elif tk = (int TokenKind.Rparen) && depth > 0 then
+            depth <- depth - 1
+            powers.[stack.[depth]] <- readSpanExponent start cnt i src tok next
+        i <- i + 1
+    stack.[0] <- 1
+    let mutable sign = 1
+    depth <- 0
+    i <- 0
+    while i < cnt do
+        let tk = tokKind tok (start + i)
+        if tk = (int TokenKind.Slash) then
+            sign <- -1
+            i <- i + 1
+        elif tk = (int TokenKind.Rparen) then
+            if depth > 0 then depth <- depth - 1
+            let _ = readSpanExponent start cnt i src tok next
+            i <- next.[0]
+        elif tk = (int TokenKind.Lparen) then
+            stack.[depth + 1] <- stack.[depth] * sign * powers.[i]
+            depth <- depth + 1
+            sign <- 1
+            i <- i + 1
+        elif tk = (int TokenKind.Ident) && i + 1 < cnt && tokKind tok (start + i + 1) = (int TokenKind.Dot) then
+            i <- i + 1
+        elif tk = (int TokenKind.Ident) || tk = (int TokenKind.Typar) || tk = (int TokenKind.Int) || tk = (int TokenKind.Float) then
+            powers.[i] <- stack.[depth] * sign * readSpanExponent start cnt i src tok next
+            sign <- 1
+            i <- next.[0]
+        else i <- i + 1
+    powers
+
+/// Parses a measure expression span `[mStart .. mStart + mCnt)` (`r * u^k / v ...`, left-associative `*` and `/`) into
+/// its registry M-vector `vec` (width `SYM_DIM_STRIDE`) and exact positive rational scale `info.[MSP_NUM] / info.[MSP_DEN]`.
+let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (vec: int array) (info: int array) : unit =
+    require (vec.Length >= SYM_DIM_STRIDE && info.Length >= MSP_LEN)
+    let rat : int array = Array.zeroCreate 2
+    let next : int array = Array.zeroCreate 1
+    let mutable z = 0
+    while z < SYM_DIM_STRIDE do
+        vec.[z] <- 0
+        z <- z + 1
+    info.[MSP_NUM] <- 1
+    info.[MSP_DEN] <- 1
+    info.[MSP_FLAGS] <- 0
+    info.[MSP_BAD_OFF] <- -1
+    info.[MSP_BAD_LEN] <- 0
+    let markBad (flag: int) (ti: int) =
+        info.[MSP_FLAGS] <- info.[MSP_FLAGS] ||| flag
+        if info.[MSP_BAD_OFF] < 0 then
+            info.[MSP_BAD_OFF] <- tokStart tok ti
+            info.[MSP_BAD_LEN] <- tokLen tok ti
+    let applyScale (num: int) (den: int) (exp: int) (ti: int) =
+        if exp < 0 - MS_EXP_LIM || exp > MS_EXP_LIM then markBad MSP_FLAG_OVERFLOW ti
+        elif not (msRatPow num den exp rat) then markBad MSP_FLAG_OVERFLOW ti
+        elif not (msRatMul info.[MSP_NUM] info.[MSP_DEN] rat.[0] rat.[1] rat) then markBad MSP_FLAG_OVERFLOW ti
+        else
+            info.[MSP_NUM] <- rat.[0]
+            info.[MSP_DEN] <- rat.[1]
+    let powers = mcFactorPowers mStart mCnt src tok
+    let frames : int array = Array.zeroCreate (3 * mCnt)
+    let mutable frame = 0
     let mutable sign = 1
     let mutable i = 0
     while i < mCnt do
@@ -92,51 +230,92 @@ let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (
         if tk = (int TokenKind.Slash) then
             sign <- -1
             i <- i + 1
-        elif tk = (int TokenKind.Star) || tk = (int TokenKind.Lparen) || tk = (int TokenKind.Rparen) then
+        elif tk = (int TokenKind.Lparen) then
+            frames.[frame] <- info.[MSP_NUM]
+            frames.[frame + 1] <- info.[MSP_DEN]
+            frames.[frame + 2] <- sign
+            frame <- frame + 3
+            info.[MSP_NUM] <- 1
+            info.[MSP_DEN] <- 1
+            sign <- 1
             i <- i + 1
-        elif tk = (int TokenKind.Int) && tokEqLit src tok ti "1" then
+        elif tk = (int TokenKind.Rparen) then
+            let e = readSpanExponent mStart mCnt i src tok next
+            if frame >= 3 then
+                frame <- frame - 3
+                let n = info.[MSP_NUM]
+                let d = info.[MSP_DEN]
+                info.[MSP_NUM] <- frames.[frame]
+                info.[MSP_DEN] <- frames.[frame + 1]
+                applyScale n d (frames.[frame + 2] * e) ti
+            sign <- 1
+            i <- next.[0]
+        elif tk = (int TokenKind.Minus) then
+            markBad MSP_FLAG_NONRAT ti
             i <- i + 1
-        elif tk = (int TokenKind.Typar) then
-            hasVar <- true
+        elif tk = (int TokenKind.Typar) || (tk = (int TokenKind.Ident) && tokLen tok ti >= 2 && src.[tokStart tok ti] = 39) then
+            sign <- 1
+            let binding = lookupTypeSub src sym (tokStart tok ti) (tokLen tok ti)
+            let dim = if isFloatTy binding then binding - (int TypeRange.FloatDimBase) elif isIntDimType binding then binding - (int TypeRange.IntDimBase) else -1
+            if dim < 0 || dim >= SYM_DIM_CAP then info.[MSP_FLAGS] <- info.[MSP_FLAGS] ||| MSP_FLAG_VAR
+            elif dim > 0 then
+                let off = (symSlot SymRegion.DimBase) + dim * SYM_DIM_STRIDE
+                let mutable j = 0
+                while j < SYM_DIM_STRIDE do
+                    vec.[j] <- vec.[j] + sym.Raw.[off + j] * powers.[i]
+                    j <- j + 1
+            let _ = readSpanExponent mStart mCnt i src tok next
+            i <- next.[0]
+        elif tk = (int TokenKind.Ident) && i + 1 < mCnt && tokKind tok (ti + 1) = (int TokenKind.Dot) then
+            // Module qualifier (`Distance.m`): the measure name follows the dot.
             i <- i + 1
-        elif tk = (int TokenKind.Ident) then
-            let ns = tokStart tok ti
-            let nl = tokLen tok ti
-            if nl >= 2 && src.[ns] = 39 then
-                hasVar <- true
-                i <- i + 1
+        elif tk = (int TokenKind.Int) || tk = (int TokenKind.Float) || tk = (int TokenKind.Ident) then
+            let e = powers.[i]
+            let localExp = sign * readSpanExponent mStart mCnt i src tok next
+            sign <- 1
+            i <- next.[0]
+            if tk = (int TokenKind.Float) then markBad MSP_FLAG_NONRAT ti
+            elif tk = (int TokenKind.Int) then
+                let v = parseIntVal src tok ti
+                if v <= 0 then markBad MSP_FLAG_NONRAT ti
+                else applyScale v 1 localExp ti
             else
-                let mutable expV = 1
-                if i + 1 < mCnt && tokKind tok (mStart + i + 1) = (int TokenKind.Caret) then
-                    i <- i + 2
-                    let mutable expSign = 1
-                    if i < mCnt && tokKind tok (mStart + i) = (int TokenKind.Minus) then
-                        expSign <- -1
-                        i <- i + 1
-                    if i < mCnt && tokKind tok (mStart + i) = (int TokenKind.Int) then
-                        let et = mStart + i
-                        expV <- expSign * parseIntVal src tok et
-                        i <- i + 1
-                else
-                    i <- i + 1
+                let ns = tokStart tok ti
+                let nl = tokLen tok ti
                 let mi = findMeasure src sym st ns nl
                 if mi >= 0 then
                     let mDim = sym.Raw.[(symSlot SymRegion.MeasBase) + mi * 4 + 2]
                     if mDim > 0 then
                         let dOff = (symSlot SymRegion.DimBase) + mDim * SYM_DIM_STRIDE
-                        let mult = sign * expV
                         let mutable j = 0
                         while j < SYM_DIM_STRIDE do
-                            vec.[j] <- vec.[j] + sym.Raw.[dOff + j] * mult
+                            vec.[j] <- vec.[j] + sym.Raw.[dOff + j] * e
                             j <- j + 1
+                elif findDimensionName src sym st ns nl >= 0 then markBad MSP_FLAG_DIMNAME ti
+                else markBad MSP_FLAG_UNKNOWN ti
         else
             i <- i + 1
-    if hasVar then -2
+
+/// Evaluate a raw measure token slice `[mStart .. mStart + mCnt)` into a canonical `dimId` (`0` = dimensionless, `-2` = measure variable `'u`).
+/// A dimension used where a measure is expected is a sort mismatch (`CCS8045`).
+let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+    let info : int array = Array.zeroCreate MSP_LEN
+    mcParseMeasureSpan mStart mCnt src tok sym st vec info
+    let flags = info.[MSP_FLAGS]
+    if (flags &&& MSP_FLAG_DIMNAME) <> 0 then
+        reportOblDiagAt "CCS8045 [MeasureSortMismatch]: a dimension is used where a measure is expected" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureSortMismatch) sym st
+    if (flags &&& MSP_FLAG_VAR) <> 0 then -2
     else internDimVec vec sym st
 
-let combineFloatDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int array) : int =
-    let d1 = t1 - (int TypeRange.FloatDimBase)
-    let d2 = t2 - (int TypeRange.FloatDimBase)
+let sameNumericCarrier (a: int) (b: int) : bool =
+    (isFloatTy a && isFloatTy b) ||
+    ((a = int PrimType.Int || isIntDimType a) && (b = int PrimType.Int || isIntDimType b))
+
+let combineNumericDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int array) : int =
+    let baseTag = if isFloatTy t1 then int TypeRange.FloatDimBase else int TypeRange.IntDimBase
+    let d1 = if t1 = int PrimType.Int then 0 else t1 - baseTag
+    let d2 = if t2 = int PrimType.Int then 0 else t2 - baseTag
     let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
     let o1 = (symSlot SymRegion.DimBase) + d1 * SYM_DIM_STRIDE
     let o2 = (symSlot SymRegion.DimBase) + d2 * SYM_DIM_STRIDE
@@ -146,33 +325,256 @@ let combineFloatDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int arr
         let v2 = if d2 > 0 then sym.Raw.[o2 + j] else 0
         vec.[j] <- v1 + sign * v2
         j <- j + 1
-    (int TypeRange.FloatDimBase) + internDimVec vec sym st
+    let dimId = internDimVec vec sym st
+    if dimId = 0 && baseTag = int TypeRange.IntDimBase then int PrimType.Int else baseTag + dimId
 
-let registerMeasureDecls (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let mutable baseIdx = 0
+// ---- `Measure.convert<'V> x` call shape (RFC 0011 Ãƒâ€šÃ‚Â§3.5) --------------------------------
+
+/// True iff `callee` is the `Measure.convert` intrinsic (`Field (Var Measure) convert`).
+let isMeasureConvertCallee (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    if callee < 0 || (int ast.Kind.[callee]) <> (int NodeKind.Field) then false
+    else
+        let recv = ast.F1.[callee].Idx
+        let memT = ast.F2.[callee].Idx
+        recv >= 0 && (int ast.Kind.[recv]) = (int NodeKind.Var) && memT >= 0 &&
+        tokEqLit src tok ast.F1.[recv].Idx "Measure" && tokEqLit src tok memT "convert"
+
+/// Writes the explicit target measure token span `<...>` following the `convert` token into `span.[0..1]`.
+let measureConvertTargetSpan (memT: int) (tok: TokenSoA) (span: int array) : bool =
+    let lt = memT + 1
+    if lt >= tok.Kind.Length || tokKind tok lt <> (int TokenKind.Lt) then false
+    else
+        let mutable j = lt + 1
+        let mutable depth = 0
+        let mutable stop = -1
+        while stop < 0 && j < tok.Kind.Length && tokKind tok j <> (int TokenKind.Eof) && j < lt + 64 do
+            let k = tokKind tok j
+            if k = (int TokenKind.Lparen) then depth <- depth + 1
+            elif k = (int TokenKind.Rparen) then depth <- depth - 1
+            elif k = (int TokenKind.Gt) && depth <= 0 then stop <- j
+            j <- j + 1
+        if stop <= lt + 1 then false
+        else
+            span.[0] <- lt + 1
+            span.[1] <- stop - (lt + 1)
+            true
+
+/// Result type of `Measure.convert<'V> x` for operand type `argTy` and target measure id `did` (`-2` = measure variable).
+let measureConvertResultTy (argTy: int) (did: int) : int =
+    let polyF = (int TypeRange.TvarBase) + 250
+    if did = -2 || argTy = polyF then polyF
+    elif isFloatTy argTy then (int TypeRange.FloatDimBase) + did
+    elif argTy = (int PrimType.Int) || isIntDimType argTy then
+        if did = 0 then (int PrimType.Int) else (int TypeRange.IntDimBase) + did
+    else (int PrimType.Unknown)
+
+/// Registry M-vector id carried by a measured numeric type (`-1` when not a concrete measured int / float).
+let measuredTypeDimId (ty: int) : int =
+    if isFloatTy ty then ty - (int TypeRange.FloatDimBase)
+    elif ty = (int PrimType.Int) then 0
+    elif isIntDimType ty then ty - (int TypeRange.IntDimBase)
+    else -1
+
+// =========================================================================
+// RFC 0011 declaration replay: registry (type identity) + exact scale graph G_S
+// =========================================================================
+
+let literal MC_PH_REG_GEN = 1      // registry: dimensions and measure generators
+let literal MC_PH_REG_ABBREV = 2   // registry: scale-1 measure abbreviations
+let literal MC_PH_G_DIM = 3        // graph: dimensions
+let literal MC_PH_G_GEN = 4        // graph: measure generators
+let literal MC_PH_G_REL = 5        // graph: scale relations and declaration diagnostics
+let literal MC_MAX_TERMS = 32
+
+/// True iff the `measure` declaration `dn` is a fresh generator (no RHS, a non-unit scale, or a non-rational scale).
+let mcMeasureIsGenerator (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (vec: int array) (info: int array) : bool =
+    require (vec.Length >= SYM_DIM_STRIDE && info.Length >= MSP_LEN)
+    let rCnt = ast.F3.[dn].Idx
+    if rCnt <= 0 then true
+    else
+        mcParseMeasureSpan ast.F2.[dn].Idx rCnt src tok sym st vec info
+        (info.[MSP_FLAGS] &&& (MSP_FLAG_NONRAT ||| MSP_FLAG_OVERFLOW)) <> 0 || info.[MSP_NUM] <> info.[MSP_DEN]
+
+/// Accumulates the D-vector of the dimension expression span into `g.ScrD1`; reports `CCS8045` for a measure used as a dimension.
+let mcEvalDimSpan (g: MeasureGraphStore) (dStart: int) (dCnt: int) (report: bool) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
+    require (mgStoreShape g)
+    mgVecClear g.ScrD1 0
+    let next : int array = Array.zeroCreate 1
+    let mutable ok = true
+    let powers = mcFactorPowers dStart dCnt src tok
     let mutable i = 0
     while i < dCnt do
-        let dn = ex.[dStart + i]
-        if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclMeasure) then
-            let nt = ast.F1.[dn].Idx
-            let mStart = ast.F2.[dn].Idx
-            let mCnt = ast.F3.[dn].Idx
-            let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
-            if cnt < SYM_MEAS_CAP then
-                let dimId =
-                    if mCnt > 0 then
-                        evalMeasureSpan mStart mCnt src tok sym st
-                    else
-                        let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
-                        if baseIdx < SYM_DIM_STRIDE then
-                            vec.[baseIdx] <- 1
-                            baseIdx <- baseIdx + 1
-                        internDimVec vec sym st
-                let mo = (symSlot SymRegion.MeasBase) + cnt * 4
-                sym.Raw.[mo] <- tokStart tok nt
-                sym.Raw.[mo + 1] <- tokLen tok nt
-                sym.Raw.[mo + 2] <- if dimId >= 0 then dimId else 0
-                sym.Raw.[mo + 3] <- if mCnt = 0 then 1 else 0
-                st.[(stSlotIdx StateSlot.MeasCnt)] <- cnt + 1
-        i <- i + 1
+        let ti = dStart + i
+        let tk = tokKind tok ti
+        if tk = (int TokenKind.Ident) && i + 1 < dCnt && tokKind tok (ti + 1) = (int TokenKind.Dot) then
+            i <- i + 1
+        elif tk = (int TokenKind.Ident) then
+            let e = powers.[i]
+            let _ = readSpanExponent dStart dCnt i src tok next
+            i <- next.[0]
+            let tOff = tokStart tok ti
+            let tLen = tokLen tok ti
+            let did = if 0 <= tOff && 0 <= tLen && tOff + tLen <= src.Length then mgFindDimension g src tOff tLen else -1
+            if did < 0 then
+                ok <- false
+                if report && findMeasure src sym st (tokStart tok ti) (tokLen tok ti) >= 0 then
+                    reportOblDiagAt "CCS8045 [MeasureSortMismatch]: a measure is used where a dimension is expected" (tokStart tok ti) (tokLen tok ti) (int DiagKind.MeasureSortMismatch) sym st
+            elif not (mgAccumDimension g did e g.ScrD1 0) then ok <- false
+        else
+            i <- i + 1
+    ok
 
+/// Copies a registry M-vector (width `SYM_DIM_STRIDE`) into graph M-vector space (width `MS_VEC_STRIDE`) at `out.[0 ..]`.
+let mcRegistryVecToGraph (vec: int array) (out: int array) : unit =
+    let mutable j = 0
+    while j < MS_VEC_STRIDE do
+        out.[j] <- if j < SYM_DIM_STRIDE then vec.[j] else 0
+        j <- j + 1
+
+let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    require (mgStoreShape g)
+    let nt = ast.F1.[dn].Idx
+    let ns = tokStart tok nt
+    let nl = tokLen tok nt
+    let rStart = ast.F2.[dn].Idx
+    let rCnt = ast.F3.[dn].Idx
+    let dStart = ast.F4.[dn].Idx
+    let dCnt = ast.Aux.[dn]
+    let isDim = (int ast.Kind.[dn]) = (int NodeKind.DeclDimension)
+    let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+    let info : int array = Array.zeroCreate MSP_LEN
+    if phase = MC_PH_REG_GEN then
+        if isDim then
+            if findDimensionName src sym st ns nl < 0 then
+                if not (addRegistryEntry sym st ns nl 0 MEAS_KIND_DIM) then
+                    reportOblDiagAt "CCS8040 [UnitMismatch]: measure registry capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
+        elif findMeasure src sym st ns nl < 0 && mcMeasureIsGenerator dn src tok ast sym st vec info then
+            let slot = measureGenCount sym st
+            if slot < SYM_DIM_STRIDE then
+                let unit : int array = Array.zeroCreate SYM_DIM_STRIDE
+                unit.[slot] <- 1
+                if not (addRegistryEntry sym st ns nl (internDimVec unit sym st) MEAS_KIND_GEN) then
+                    reportOblDiagAt "CCS8040 [UnitMismatch]: measure registry capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
+            else reportOblDiagAt "CCS8040 [UnitMismatch]: measure generator capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
+    elif phase = MC_PH_REG_ABBREV then
+        if not isDim && findMeasure src sym st ns nl < 0 && not (mcMeasureIsGenerator dn src tok ast sym st vec info) then
+            if not (addRegistryEntry sym st ns nl (internDimVec vec sym st) MEAS_KIND_ABBREV) then
+                reportOblDiagAt "CCS8040 [UnitMismatch]: measure registry capacity exceeded" ns nl (int DiagKind.UnitMismatch) sym st
+    elif not (0 <= ns && 0 <= nl && ns + nl <= src.Length) then ()
+    elif phase = MC_PH_G_DIM then
+        if isDim then
+            let tIds : int array = Array.zeroCreate MC_MAX_TERMS
+            let tExps : int array = Array.zeroCreate MC_MAX_TERMS
+            let next : int array = Array.zeroCreate 1
+            let mutable tc = 0
+            let powers = mcFactorPowers rStart rCnt src tok
+            let mutable i = 0
+            while i < rCnt do
+                let ti = rStart + i
+                let tk = tokKind tok ti
+                if tk = (int TokenKind.Ident) && i + 1 < rCnt && tokKind tok (ti + 1) = (int TokenKind.Dot) then
+                    i <- i + 1
+                elif tk = (int TokenKind.Ident) then
+                    let e = powers.[i]
+                    let _ = readSpanExponent rStart rCnt i src tok next
+                    i <- next.[0]
+                    let tOff = tokStart tok ti
+                    let tLen = tokLen tok ti
+                    let id = if 0 <= tOff && 0 <= tLen && tOff + tLen <= src.Length then mgReserveDimension g src tOff tLen else -1
+                    if id >= 0 && tc < MC_MAX_TERMS then
+                        tIds.[tc] <- id
+                        tExps.[tc] <- e
+                        tc <- tc + 1
+                else
+                    i <- i + 1
+            let tcN = mgClampCount tc MC_MAX_TERMS
+            let r = mgRegisterDimension g src ns nl (rCnt > 0) tIds tExps 0 tcN
+            if report && r <> MG_OK && r <> MG_PENDING then
+                reportOblDiagAt "CCS8040 [UnitMismatch]: inconsistent or cyclic dimension declaration" ns nl (int DiagKind.UnitMismatch) sym st
+    elif not isDim then
+        let isGen = mcMeasureIsGenerator dn src tok ast sym st vec info
+        let rhsG : int array = Array.zeroCreate MS_VEC_STRIDE
+        if rCnt > 0 then mcRegistryVecToGraph vec rhsG
+        if phase = MC_PH_G_GEN then
+            if isGen && mgFindMeasure g src ns nl < 0 then
+                let hasDim = dCnt > 0 && mcEvalDimSpan g dStart dCnt false src tok sym st
+                let gHasRhs = not hasDim && rCnt > 0 && (info.[MSP_FLAGS] &&& (MSP_FLAG_NONRAT ||| MSP_FLAG_OVERFLOW)) = 0
+                let _ = mgRegisterMeasure g src ns nl hasDim g.ScrD1 0 gHasRhs info.[MSP_NUM] info.[MSP_DEN] rhsG 0
+                ()
+        elif phase = MC_PH_G_REL then
+            let flags = info.[MSP_FLAGS]
+            let hasDim = dCnt > 0 && mcEvalDimSpan g dStart dCnt report src tok sym st
+            if not report && (rCnt <= 0 || (flags &&& (MSP_FLAG_NONRAT ||| MSP_FLAG_DIMNAME ||| MSP_FLAG_UNKNOWN)) <> 0) then ()
+            elif rCnt > 0 && (flags &&& MSP_FLAG_NONRAT) <> 0 then
+                reportOblDiagAt "CCS8055 [NonRationalMeasureScale]: a measure scale must be an exact positive rational factor" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.NonRationalMeasureScale) sym st
+            elif rCnt > 0 && (flags &&& MSP_FLAG_OVERFLOW) <> 0 then
+                if report then reportOblDiagAt "CCS8055 [NonRationalMeasureScale]: the scale exceeds the exact rational envelope" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.NonRationalMeasureScale) sym st
+            elif rCnt > 0 && (flags &&& MSP_FLAG_DIMNAME) <> 0 then
+                reportOblDiagAt "CCS8045 [MeasureSortMismatch]: a dimension is used where a measure is expected" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureSortMismatch) sym st
+            elif rCnt > 0 && (flags &&& MSP_FLAG_UNKNOWN) = 0 then
+                let mId = mgFindMeasure g src ns nl
+                if isGen && mId >= 0 && mId < MG_MEAS_CAP && hasDim then
+                    let r = mgRelate g g.MeasVec (mId * MS_VEC_STRIDE) info.[MSP_NUM] info.[MSP_DEN] rhsG 0
+                    if not report then ()
+                    elif r = MG_ERR_DIM_MISMATCH then
+                        reportOblDiagAt "CCS8051 [MeasureScaleDimensionMismatch]: scale expression has a different dimension from the declared measure" ns nl (int DiagKind.MeasureScaleDimMismatch) sym st
+                    elif r = MG_ERR_SCALE_CYCLE then
+                        reportOblDiagAt "CCS8052 [InconsistentScaleCycle]: scale factors around the cycle do not multiply to one" ns nl (int DiagKind.InconsistentScaleCycle) sym st
+                    elif r = MG_ERR_NON_RATIONAL then
+                        reportOblDiagAt "CCS8055 [NonRationalMeasureScale]: the scale relation requires root extraction" ns nl (int DiagKind.NonRationalMeasureScale) sym st
+                elif report && not isGen && hasDim then
+                    // Scale-1 abbreviation: its RHS dimension must equal the annotation.
+                    mgVecCopy g.ScrD1 0 g.ScrA 0
+                    if mgEvalDimOfMeasVec g rhsG 0 g.ScrD2 0 && not (mgVecEq g.ScrA 0 g.ScrD2 0) then
+                        reportOblDiagAt "CCS8051 [MeasureScaleDimensionMismatch]: measure expression has a different dimension from the declared measure" ns nl (int DiagKind.MeasureScaleDimMismatch) sym st
+
+/// Walks top-level declarations, nested module bodies, and `signature ... end` element lists in source order.
+let rec mcWalkDecls (phase: int) (dStart: int) (dCnt: int) (g: MeasureGraphStore) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
+    require (mgStoreShape g)
+    if depth <= 16 then
+        let mutable i = 0
+        while i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 then
+                let k = (int ast.Kind.[dn])
+                if k = (int NodeKind.DeclMeasure) || k = (int NodeKind.DeclDimension) then
+                    mcHandleDecl phase dn g report src tok ast sym st
+                elif k = (int NodeKind.DeclMod) || k = (int NodeKind.DeclSig) then
+                    mcWalkDecls phase ast.F2.[dn].Idx ast.F3.[dn].Idx g report src tok ast ex sym st (depth + 1)
+            i <- i + 1
+
+/// True iff the declaration span contains any `dimension` / `measure` declaration (gates graph allocation).
+let rec mcHasDimensionalDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    if depth > 16 then false
+    else
+        let mutable found = false
+        let mutable i = 0
+        while not found && i < dCnt do
+            let dn = ex.[dStart + i]
+            if dn >= 0 then
+                let k = (int ast.Kind.[dn])
+                if k = (int NodeKind.DeclMeasure) || k = (int NodeKind.DeclDimension) then found <- true
+                elif k = (int NodeKind.DeclMod) || k = (int NodeKind.DeclSig) then
+                    found <- mcHasDimensionalDecls ast.F2.[dn].Idx ast.F3.[dn].Idx ast ex (depth + 1)
+            i <- i + 1
+        found
+
+/// Replays every dimensional declaration into a fresh scale graph (generator `j` = registry slot `j`).
+let mcBuildScaleGraph (dStart: int) (dCnt: int) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : MeasureGraphStore =
+    ensure (fun r -> mgStoreShape r)
+    let g = mgCreate ()
+    mcWalkDecls MC_PH_G_DIM dStart dCnt g report src tok ast ex sym st 0
+    let sealRes = mgSealDimensions g
+    if report && sealRes <> MG_OK then
+        reportOblDiagAt "CCS8040 [UnitMismatch]: a derived dimension refers to an undefined or cyclic dimension" 0 1 (int DiagKind.UnitMismatch) sym st
+    mcWalkDecls MC_PH_G_GEN dStart dCnt g report src tok ast ex sym st 0
+    mcWalkDecls MC_PH_G_REL dStart dCnt g report src tok ast ex sym st 0
+    g
+
+let registerMeasureDecls (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if mcHasDimensionalDecls dStart dCnt ast ex 0 then
+        let g0 = mgCreate ()
+        mcWalkDecls MC_PH_REG_GEN dStart dCnt g0 false src tok ast ex sym st 0
+        mcWalkDecls MC_PH_REG_ABBREV dStart dCnt g0 false src tok ast ex sym st 0
+        let _ = mcBuildScaleGraph dStart dCnt true src tok ast ex sym st
+        ()

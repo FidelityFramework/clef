@@ -354,6 +354,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             else
                 let tk = tokKind tok ti
                 if tk = (int TokenKind.Char) then ty <- (int PrimType.Char)
+                elif ast.F3.[o].Idx > 0 then
+                    let did = evalMeasureSpan ast.F2.[o].Idx ast.F3.[o].Idx src tok sym st
+                    if did > 0 then ty <- int TypeRange.IntDimBase + did
                 else ty <- (int PrimType.Int)
         | NodeKind.Float ->
             let mStart = ast.F2.[o].Idx
@@ -1025,9 +1028,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     ty <- (int PrimType.Bool)
                 else
                     if lt = (int PrimType.Str) || rt = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseStrEq)] <- 1
-                    if isFloatTy lt && isFloatTy rt && lt <> rt then
+                    if sameNumericCarrier lt rt && lt <> rt then
                         let bt = tcAstTok ast lhsN 0
-                        reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in equality comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
+                        reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in equality comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
                     elif not (tcAreCmpOperandsCompat lt rt) then
                         let bt = tcAstTok ast lhsN 0
                         let tmAux = ((lt &&& 65535) <<< 16) ||| (rt &&& 65535)
@@ -1037,9 +1040,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         reportOblDiagAt "CCS0001 [TypeMismatch]: runtime equality comparison is not supported on aggregate, function, or opaque types" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
                     ty <- (int PrimType.Bool)
             elif op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then
-                if isFloatTy lt && isFloatTy rt && lt <> rt then
+                if sameNumericCarrier lt rt && lt <> rt then
                     let bt = tcAstTok ast lhsN 0
-                    reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
+                    reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
                 elif (tcIsNonNumericTy lt || tcIsNonNumericTy rt) && not (lt = rt && (isBitPackedTy sym lt || isBoundedSingleIntStructTy sym lt)) then
                     let bt = tcAstTok ast lhsN 0
                     let expB = if tcIsNonNumericTy lt && not (tcIsNonNumericTy rt) then rt elif not (tcIsNonNumericTy lt) then lt else (int PrimType.Int)
@@ -1074,22 +1077,22 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                   (lt <> (int PrimType.Unknown) && rt <> (int PrimType.Unknown) &&
                    not (isTyVarTy lt) &&
                    not (isTyVarTy rt) &&
-                   ((isFloatTy lt <> isFloatTy rt) || (not (isFloatTy lt) && not (tcAreCmpOperandsCompat lt rt))))) then
+                   ((isFloatTy lt <> isFloatTy rt) || (not (sameNumericCarrier lt rt) && not (tcAreCmpOperandsCompat lt rt))))) then
                 let bt = tcAstTok ast lhsN 0
                 let expAr = if tcIsNonNumericTy lt && not (tcIsNonNumericTy rt) then rt elif tcIsNonNumericTy lt then (int PrimType.Int) else lt
                 let actAr = if tcIsNonNumericTy lt && not (tcIsNonNumericTy rt) then lt else rt
                 let tmAux = ((expAr &&& 65535) <<< 16) ||| (actAr &&& 65535)
                 reportOblDiagAtAux "CCS0001 [TypeMismatch]: invalid operands to arithmetic operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                 ty <- lt
-            elif (op = (int TokenKind.Plus) || op = (int TokenKind.Minus)) && isFloatTy lt && isFloatTy rt then
+            elif (op = (int TokenKind.Plus) || op = (int TokenKind.Minus)) && sameNumericCarrier lt rt && (isFloatTy lt || isIntDimType lt || isIntDimType rt) then
                 if lt <> rt then
                     let bt = tcAstTok ast lhsN 0
-                    reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in addition/subtraction" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
+                    reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in addition/subtraction" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
                 ty <- lt
-            elif op = (int TokenKind.Star) && isFloatTy lt && isFloatTy rt then
-                ty <- combineFloatDim lt rt 1 sym st
-            elif op = (int TokenKind.Slash) && isFloatTy lt && isFloatTy rt then
-                ty <- combineFloatDim lt rt (-1) sym st
+            elif op = (int TokenKind.Star) && sameNumericCarrier lt rt && (isFloatTy lt || isIntDimType lt || isIntDimType rt) then
+                ty <- combineNumericDim lt rt 1 sym st
+            elif op = (int TokenKind.Slash) && sameNumericCarrier lt rt && (isFloatTy lt || isIntDimType lt || isIntDimType rt) then
+                ty <- combineNumericDim lt rt (-1) sym st
             else
                 ty <- lt
         | NodeKind.Index ->
@@ -1267,6 +1270,19 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if argCnt >= 1 then
                     ty <- checkExpr ex.[argStart] (int PrimType.Unknown) src tok ast ex sym strBuf st
                 else ty <- (int PrimType.Unit)
+            elif isMeasureConvertCallee callee src tok ast then
+                // RFC 0011 §3.5 `Measure.convert<'V> x`: typed here; scale checks and Baker elaboration run after checking.
+                let memT = ast.F2.[callee].Idx
+                let span : int array = Array.zeroCreate 2
+                let hasSpan = measureConvertTargetSpan memT tok span
+                let aTy = if argCnt >= 1 then checkExpr ex.[argStart] (int PrimType.Unknown) src tok ast ex sym strBuf st else (int PrimType.Unknown)
+                let did = if hasSpan then evalMeasureSpan span.[0] span.[1] src tok sym st else 0
+                ast.F4.[o] <- nodeIndex ((int CallKind.User))
+                ast.F5.[o] <- -1
+                ty <- measureConvertResultTy aTy did
+                if argCnt <> 1 || not hasSpan || ty = (int PrimType.Unknown) then
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: Measure.convert<'V> expects an explicit target measure and one measured int or float argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                    ty <- aTy
             elif ck = (int NodeKind.Lambda) then
                 // Direct call to lambda literal (e.g. `(fun x -> x + 1) 5` or `5 |> (fun x -> x + 1)`)
                 let acSafe = if argCnt > 0 then argCnt else 0
@@ -3356,7 +3372,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         else
                                             checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
                                         if isFloatTy expArgTy && isFloatTy actArgTy && expArgTy <> actArgTy then
-                                            reportOblDiagAt "CCS8710 [UnitMismatch]: argument unit of measure does not match parameter" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.UnitMismatch) sym st
+                                            reportOblDiagAt "CCS8040 [UnitMismatch]: argument unit of measure does not match parameter" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.UnitMismatch) sym st
                                         elif expArgTy = (int TypeRange.TvarBase) + 250 && isFloatTy actArgTy then
                                             polyFloatTy <- actArgTy
                                         i <- i + 1
@@ -3372,12 +3388,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         let bop = ast.F1.[ast.F5.[fnDnU]].Idx
                                         if isFloatTy polyArg0Ty && isFloatTy polyArg1Ty then
                                             if bop = (int TokenKind.Star) then
-                                                polyFloatTy <- combineFloatDim polyArg0Ty polyArg1Ty 1 sym st
+                                                polyFloatTy <- combineNumericDim polyArg0Ty polyArg1Ty 1 sym st
                                             elif bop = (int TokenKind.Slash) then
-                                                polyFloatTy <- combineFloatDim polyArg0Ty polyArg1Ty (-1) sym st
+                                                polyFloatTy <- combineNumericDim polyArg0Ty polyArg1Ty (-1) sym st
                                             else
                                                 if polyArg0Ty <> polyArg1Ty then
-                                                    reportOblDiagAt "CCS8710 [UnitMismatch]: incompatible units of measure in polymorphic arithmetic call" nns nnl (int DiagKind.UnitMismatch) sym st
+                                                    reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in polymorphic arithmetic call" nns nnl (int DiagKind.UnitMismatch) sym st
                                                 polyFloatTy <- polyArg0Ty
                                         elif isFloatTy polyArg0Ty <> isFloatTy polyArg1Ty then
                                             reportOblDiagAt "CCS0001 [TypeMismatch]: mixed float and non-float operands in polymorphic arithmetic call" nns nnl (int DiagKind.TypeMismatch) sym st
@@ -3458,7 +3474,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
             checkAccessCompat tyAnnot rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) sym st
             if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
-                reportOblDiagAt "CCS8710 [UnitMismatch]: let binding unit of measure does not match annotation" (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) (int DiagKind.UnitMismatch) sym st
+                reportOblDiagAt "CCS8040 [UnitMismatch]: let binding unit of measure does not match annotation" (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) (int DiagKind.UnitMismatch) sym st
             let finalTy = if tyAnnot <> (int PrimType.Unknown) then tyAnnot else rhsTy
             ast.F5.[o] <- finalTy
             if nameTok >= 0 then
@@ -3521,7 +3537,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
             if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
                 let nt0 = if arity > 0 then ex.[nStart] else -1
-                reportOblDiagAt "CCS8710 [UnitMismatch]: let binding unit of measure does not match annotation" (if nt0 >= 0 then tokStart tok nt0 else 0) (if nt0 >= 0 then tokLen tok nt0 else 1) (int DiagKind.UnitMismatch) sym st
+                reportOblDiagAt "CCS8040 [UnitMismatch]: let binding unit of measure does not match annotation" (if nt0 >= 0 then tokStart tok nt0 else 0) (if nt0 >= 0 then tokLen tok nt0 else 1) (int DiagKind.UnitMismatch) sym st
             if tyAnnot <> (int PrimType.Unknown) then
                 let nt0 = if arity > 0 then ex.[nStart] else -1
                 checkAccessCompat tyAnnot rhsTy (if nt0 >= 0 then tokStart tok nt0 else 0) (if nt0 >= 0 then tokLen tok nt0 else 1) sym st

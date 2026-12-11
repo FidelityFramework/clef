@@ -1,5 +1,5 @@
 /// Standard compiler-recognized attributes and layout enumerations opened by default in every Clef module.
-/// RFC 0008: the `[<...>]` surface is reserved for 14 user attributes, `[<Measure>]` (RFC 0009), and 3 `Clef.Core`-reserved
+/// RFC 0011 retires `[<Measure>]`. The `[<...>]` surface has 14 user attributes and 3 `Clef.Core`-reserved
 /// markers. Type/module traits, field modifiers, `literal`, `gradeZero`, `inline` callbacks, access types, and `/// @tag`
 /// documentation metadata are native syntax and are not declared here.
 [<ClefCorePrelude>]
@@ -110,14 +110,6 @@ val CeOp (opName: string) : unit
 /// @param keyword: The custom operation keyword recognized inside the CE block.
 [<ClefAttribute("CustomOperation")>]
 val CustomOperation (keyword: string) : unit
-
-// =========================================================================
-// Units of Measure (RFC 0009 scope)
-// =========================================================================
-
-/// Declares a dimensional unit-of-measure type (`[<Measure>] type m`) erased at runtime with zero overhead.
-[<ClefAttribute("Measure")>]
-val Measure () : unit
 
 // =========================================================================
 // Compiler-Reserved Clef.Core Prelude Markers (Forbidden in User Code)

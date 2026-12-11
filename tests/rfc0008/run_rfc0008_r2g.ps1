@@ -104,7 +104,7 @@ function DocChecks {
 try {
     foreach ($id in '01','02','03','04','05') { CheckClean $id (Fixture $id) }
     $measure = Join-Path $work 'Measure.clef'
-    [IO.File]::WriteAllText($measure, "module M`n[<Measure>]`ntype m`n")
+    [IO.File]::WriteAllText($measure, "module M`nmeasure m`n")
     CheckClean '04/Measure' $measure
     DocChecks
     CheckClean '07' (Fixture '07')

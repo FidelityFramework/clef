@@ -1471,7 +1471,7 @@ let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
     elif ty <= (int TypeRangeMax.FloatDimMax) then true
     elif ty < (int TypeRange.EnumBase) then false
     elif ty <= (int TypeRangeMax.EnumMax) then true
-    else false
+    else isIntDimType ty
 
 prove tc_binop_type_guards_sound =
     ensure (

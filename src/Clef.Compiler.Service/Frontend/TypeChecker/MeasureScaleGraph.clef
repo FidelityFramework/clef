@@ -1,0 +1,906 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.MeasureScaleGraph
+
+// =========================================================================
+// RFC 0011 §3.3–§3.5: Two-Tier Dimension (D) / Measure (M) Tables, the
+// homomorphism dim : M -> D, and the Exact Positive Rational Scale Graph G_S.
+//
+// Layout: flat columnar SoA `int array` stores allocated ONCE by `mgCreate`
+// (zero per-call allocation; scratch vectors are pooled inside the store).
+// Exponent vectors are dense rows of width `MS_VEC_STRIDE`:
+//   * D-vectors index base-dimension slots (`DimBaseSlot`).
+//   * M-vectors index measure generator slots (`MeasGen`).
+// Scale-1 measure abbreviations (`N = kg * m / s^2`) are NOT generators: their
+// `MeasVec` row is the expanded RHS. Scaled measures (`km = 1000 * m`) ARE
+// distinct generators, so `float<km/m>` never collapses to `float<1>` (§3.3.2).
+//
+// G_S invariant (path-compressed): every scaled generator `g` stores its edge
+// `g = (GenScaleNum/GenScaleDen) * GenScaleTgt[g]` with the target expressed
+// over ROOT (unscaled) generators only. Reduction to roots is therefore one
+// linear pass with no traversal, and coherence of any new relation is decided
+// by comparing root normal forms (§3.3.3: CCS8052 / CCS8053).
+//
+// Fail-closed: rational envelope overflow (`MS_SAFE_LIM = 10^12`), exponent overflow
+// (`MS_EXP_LIM`) and physical store exhaustion return explicit error codes;
+// an overflow detected mid-mutation sets the sticky `MG_META_POISON` bit so
+// every later query fails closed (`MG_ERR_OVERFLOW`) instead of reading a
+// partially-updated graph.
+// =========================================================================
+
+// ---- Exact rational arithmetic envelope ---------------------------------
+// 10^12 covers every SI / binary prefix (10^-9, 2^30, 3048/10000, 3600) while keeping
+// every guarded product inside the proof kernel envelope (PK_SAFE_SUM = 10^15) and every
+// numerator / denominator an exact IEEE-754 integer (< 2^53).
+let literal MS_SAFE_LIM = 1000000000000
+let literal MS_EXP_LIM = 100000
+let literal MS_FLOAT_EXACT_LIM = 9007199254740992
+
+// ---- Store geometry (physical capacities, not compute budgets) ----------
+let literal MS_VEC_STRIDE = 64
+let literal MG_DIM_CAP = 256
+let literal MG_MEAS_CAP = 512
+let literal MG_TERM_CAP = 2048
+
+// ---- Meta slots ----------------------------------------------------------
+let literal MG_META_DIM_CNT = 0
+let literal MG_META_BASE_DIM_CNT = 1
+let literal MG_META_MEAS_CNT = 2
+let literal MG_META_GEN_CNT = 3
+let literal MG_META_TERM_CNT = 4
+let literal MG_META_POISON = 5
+let literal MG_META_LEN = 8
+
+// ---- Dimension entry states ---------------------------------------------
+let literal MG_DIM_ST_RESERVED = 0
+let literal MG_DIM_ST_UNRESOLVED = 1
+let literal MG_DIM_ST_RESOLVING = 2
+let literal MG_DIM_ST_RESOLVED = 3
+
+// ---- Result codes (diagnostic mapping in comments) ----------------------
+let literal MG_OK = 0
+let literal MG_ERR_DIM_MISMATCH = 1      // CCS8051 at `measure` registration, CCS8040 at conversion
+let literal MG_ERR_SCALE_CYCLE = 2       // CCS8052 InconsistentScaleCycle
+let literal MG_ERR_DISCONNECTED = 3      // CCS8053 DisconnectedMeasureScale
+let literal MG_ERR_NON_INTEGER = 4       // CCS8054 NonIntegerMeasureConversion
+let literal MG_ERR_NON_RATIONAL = 5      // CCS8055 NonRationalMeasureScale
+let literal MG_ERR_OVERFLOW = 6          // fail-closed i64 / exponent envelope exceeded
+let literal MG_ERR_CAPACITY = 7          // physical store exhaustion
+let literal MG_ERR_DIM_CYCLE = 8         // cyclic `dimension` abbreviation
+let literal MG_ERR_DIM_UNDEFINED = 9     // forward-referenced dimension never defined
+let literal MG_ERR_BAD_ID = 10           // invalid dimension / measure id
+let literal MG_PENDING = 11              // derived dimension awaiting a forward reference
+
+// ---- `mgResolveScaleRatio` output layout (`outRes`) ---------------------
+let literal MG_RES_NUM = 0
+let literal MG_RES_DEN = 1
+let literal MG_RES_FLAGS = 2
+let literal MG_RES_LEN = 3
+let literal MG_FLAG_IDENTITY = 1
+let literal MG_FLAG_POW2 = 2
+let literal MG_FLAG_EXACT_INT = 4
+
+// Live Clef proof guards (zero runtime MLIR ops).
+
+// i64 envelope: guarded products stay <= MS_SAFE_LIM; exponent updates
+// `q + k * t` with |q|,|k|,|t| <= MS_EXP_LIM never wrap and stay far below MS_SAFE_LIM;
+// every in-envelope numerator / denominator converts to `float` exactly (< 2^53).
+prove ms_envelope_sound =
+    ensure (MS_SAFE_LIM > 0 && MS_EXP_LIM > 0 && MS_EXP_LIM * MS_EXP_LIM + MS_EXP_LIM < MS_SAFE_LIM && MS_SAFE_LIM < 4611686018427387904 && MS_SAFE_LIM < MS_FLOAT_EXACT_LIM)
+
+// The `a <= MS_SAFE_LIM / b` guard bounds the product by `b * (MS_SAFE_LIM / b)`, which the
+// Euclidean law caps at `MS_SAFE_LIM`; `msMulSafe` re-checks that final step at runtime so its
+// `ensure` is fully discharged.
+prove ms_mul_guard_sound (a: int) (b: int) =
+    require (0 < a && 0 < b && b <= MS_SAFE_LIM && a <= MS_SAFE_LIM / b)
+    ensure (0 < a * b && a * b <= b * (MS_SAFE_LIM / b))
+
+prove ms_layout_disjoint =
+    ensure (MG_RES_NUM <> MG_RES_DEN && MG_RES_DEN <> MG_RES_FLAGS && MG_RES_FLAGS < MG_RES_LEN && (MG_FLAG_IDENTITY &&& MG_FLAG_POW2) = 0 && (MG_FLAG_IDENTITY &&& MG_FLAG_EXACT_INT) = 0 && (MG_FLAG_POW2 &&& MG_FLAG_EXACT_INT) = 0 && MG_META_POISON < MG_META_LEN)
+
+// =========================================================================
+// Exact positive rational arithmetic over i64 (fail-closed on overflow)
+// =========================================================================
+
+/// Absolute value within the rational envelope.
+let msAbs (x: int) : int =
+    require (0 - MS_SAFE_LIM <= x && x <= MS_SAFE_LIM)
+    ensure (fun r -> r >= 0 && r <= MS_SAFE_LIM && (r = x || r = 0 - x))
+    if x < 0 then 0 - x else x
+
+/// Greatest common divisor by the iterative Euclidean algorithm (`gcd 0 b = b`); never exceeds a non-zero operand.
+let msGcd (a: int) (b: int) : int =
+    require (a >= 0 && b >= 0 && (a > 0 || b > 0))
+    ensure (fun r -> r > 0 && (a = 0 || r <= a) && (b = 0 || r <= b))
+    if a = 0 then b
+    elif b = 0 then a
+    else
+        // Start from (hi, lo): after the first step every remainder is below `lo = min a b`.
+        let lo = if a < b then a else b
+        let hi = if a < b then b else a
+        let mutable x = hi
+        let mutable y = lo
+        while y > 0 do
+            invariant (0 < x && 0 <= y && y <= lo && (y > 0 || x <= lo) && x <= hi)
+            decreases y
+            let r = x % y
+            // `0 <= x % y < y` for `x, y > 0`; the explicit check makes the step measure kernel-visible.
+            if r < 0 || r >= y then
+                x <- y
+                y <- 0
+            else
+                x <- y
+                y <- r
+        x
+
+/// Overflow-guarded positive product; `-1` when the product would exceed `MS_SAFE_LIM`.
+let msMulSafe (a: int) (b: int) : int =
+    require (0 < a && a <= MS_SAFE_LIM && 0 < b && b <= MS_SAFE_LIM)
+    ensure (fun r -> r = -1 || (0 < r && r <= MS_SAFE_LIM))
+    if a > MS_SAFE_LIM / b then -1
+    else
+        let p = a * b
+        if p <= 0 || p > MS_SAFE_LIM then -1 else p
+
+// Erased specifications of the exact-rational predicates (contract-only, RFC erasable-contracts §8).
+require let msIsPow2Spec (x: int) : bool = x > 0 && (x &&& (x - 1)) = 0
+require let msRatIsOneSpec (num: int) (den: int) : bool = num > 0 && num = den
+require let msRatIsIntSpec (num: int) (den: int) : bool = num > 0 && den > 0 && num % den = 0
+require let msRatIsPow2Spec (num: int) (den: int) : bool = (den = 1 && msIsPow2Spec num) || (num = 1 && msIsPow2Spec den)
+
+/// True iff `x` is a positive power of two (`1, 2, 4, ...`).
+let msIsPow2 (x: int) : bool =
+    x > 0 && (x &&& (x - 1)) = 0
+
+/// Reduces the positive rational `num/den` to lowest terms into `outRat.[0..1]`; `false` on a non-positive or out-of-envelope operand.
+let msRatReduce (num: int) (den: int) (outRat: int array) : bool =
+    require (outRat.Length >= 2)
+    if num <= 0 || den <= 0 || num > MS_SAFE_LIM || den > MS_SAFE_LIM then false
+    else
+        let g = msGcd num den
+        outRat.[0] <- num / g
+        outRat.[1] <- den / g
+        true
+
+/// Exact product `(n1/d1) * (n2/d2)` in lowest terms; cross-reduces before multiplying, `false` on overflow.
+let msRatMul (n1: int) (d1: int) (n2: int) (d2: int) (outRat: int array) : bool =
+    require (outRat.Length >= 2)
+    if n1 <= 0 || d1 <= 0 || n2 <= 0 || d2 <= 0 || n1 > MS_SAFE_LIM || d1 > MS_SAFE_LIM || n2 > MS_SAFE_LIM || d2 > MS_SAFE_LIM then false
+    else
+        let g1 = msGcd n1 d2
+        let g2 = msGcd n2 d1
+        let a = n1 / g1
+        let b = n2 / g2
+        let c = d1 / g2
+        let d = d2 / g1
+        if a <= 0 || a > MS_SAFE_LIM || b <= 0 || b > MS_SAFE_LIM || c <= 0 || c > MS_SAFE_LIM || d <= 0 || d > MS_SAFE_LIM then false
+        else
+            let num = msMulSafe a b
+            let den = msMulSafe c d
+            if num < 0 || den < 0 then false
+            else msRatReduce num den outRat
+
+/// Exact quotient `(n1/d1) / (n2/d2)` in lowest terms; `false` on overflow or a non-positive operand.
+let msRatDiv (n1: int) (d1: int) (n2: int) (d2: int) (outRat: int array) : bool =
+    require (outRat.Length >= 2)
+    msRatMul n1 d1 d2 n2 outRat
+
+/// Exact integer power `(n/d)^exp` in lowest terms (negative `exp` inverts, `exp = 0` gives `1/1`); `false` on overflow.
+let msRatPow (n: int) (d: int) (exp: int) (outRat: int array) : bool =
+    require (outRat.Length >= 2 && 0 - MS_EXP_LIM <= exp && exp <= MS_EXP_LIM)
+    if not (msRatReduce n d outRat) then false
+    elif exp = 0 then
+        outRat.[0] <- 1
+        outRat.[1] <- 1
+        true
+    else
+        // gcd(n, d) = 1 implies gcd(n^k, d^k) = 1: powers of a reduced base stay reduced.
+        let bn0 = if exp > 0 then outRat.[0] else outRat.[1]
+        let bd0 = if exp > 0 then outRat.[1] else outRat.[0]
+        // msRatReduce kept both terms in (0, MS_SAFE_LIM]; re-check so the loop invariant holds on entry.
+        if bn0 <= 0 || bn0 > MS_SAFE_LIM || bd0 <= 0 || bd0 > MS_SAFE_LIM then false
+        else
+            let mutable bn = bn0
+            let mutable bd = bd0
+            let mutable k = if exp > 0 then exp else 0 - exp
+            let mutable rn = 1
+            let mutable rd = 1
+            let mutable ok = true
+            while ok && k > 0 do
+                invariant (k >= 0 && 0 < rn && rn <= MS_SAFE_LIM && 0 < rd && rd <= MS_SAFE_LIM && 0 < bn && bn <= MS_SAFE_LIM && 0 < bd && bd <= MS_SAFE_LIM)
+                decreases k
+                if k % 2 = 1 then
+                    let pn = msMulSafe rn bn
+                    let pd = msMulSafe rd bd
+                    if pn <= 0 || pn > MS_SAFE_LIM || pd <= 0 || pd > MS_SAFE_LIM then ok <- false
+                    else
+                        rn <- pn
+                        rd <- pd
+                let half = k / 2
+                if half < 0 || half >= k then k <- 0 else k <- half
+                // Square only when another bit remains, so the final unused square cannot spuriously overflow.
+                if ok && k > 0 then
+                    let sn = msMulSafe bn bn
+                    let sd = msMulSafe bd bd
+                    if sn <= 0 || sn > MS_SAFE_LIM || sd <= 0 || sd > MS_SAFE_LIM then ok <- false
+                    else
+                        bn <- sn
+                        bd <- sd
+            if ok then
+                outRat.[0] <- rn
+                outRat.[1] <- rd
+            ok
+
+/// True iff the positive rational `num/den` equals one.
+let msRatIsOne (num: int) (den: int) : bool =
+    ensure (fun r -> r = msRatIsOneSpec num den)
+    num > 0 && num = den
+
+/// True iff the positive rational `num/den` is an exact positive integer (CCS8054 `int<'U> -> int<'V>` gate).
+let msRatIsInt (num: int) (den: int) : bool =
+    ensure (fun r -> r = msRatIsIntSpec num den)
+    num > 0 && den > 0 && num % den = 0
+
+/// True iff the reduced positive rational `num/den` is `2^k` for some integer `k` (zero-ULP conversion, §3.5.5).
+let msRatIsPow2 (num: int) (den: int) : bool =
+    (den = 1 && msIsPow2 num) || (num = 1 && msIsPow2 den)
+
+/// True iff `msRatToFloat num den` is a single correctly-rounded IEEE-754 division (both operands exactly representable).
+let msRatFloatIsCorrectlyRounded (num: int) (den: int) : bool =
+    num > 0 && den > 0 && num <= MS_FLOAT_EXACT_LIM && den <= MS_FLOAT_EXACT_LIM
+
+/// Lowers a concrete scale factor `num/den` to `float` (`float num / float den`); exact for power-of-2 factors and correctly rounded when `msRatFloatIsCorrectlyRounded` holds.
+let msRatToFloat (num: int) (den: int) : float =
+    require (num > 0 && den > 0)
+    float num / float den
+
+prove ms_rat_predicates_exact =
+    ensure (msRatIsOneSpec 7 7 && not (msRatIsOneSpec 1000 1) && msRatIsIntSpec 1000 1 && not (msRatIsIntSpec 1 1000) && msRatIsPow2Spec 1024 1 && msRatIsPow2Spec 1 8 && msRatIsPow2Spec 1 1 && not (msRatIsPow2Spec 1000 1) && not (msRatIsPow2Spec 3 4))
+
+// Reduction by any common divisor `g` (in particular `gcd n d`) is exact: `(k * g) / g * g = k * g`.
+prove ms_rat_reduce_law =
+    ensure (for g in 1 .. 12 -> (for k in 1 .. 12 -> (g <> 0 && ((k * g) / g) * g = k * g)))
+
+// Homomorphism linearity on exponent coordinates: dim(u * v) = dim(u) + dim(v), dim(u^k) = k * dim(u).
+prove ms_dim_hom_linear =
+    ensure (for a in -4 .. 4 -> (for b in -4 .. 4 -> (for t in -4 .. 4 -> ((a + b) * t = a * t + b * t && (0 - a) * t = 0 - (a * t)))))
+
+// ker(dim) is non-trivial: km/m has q = (+1, -1) != 0 in M but dim(q) = L - L = 0 in D (§3.3.2 Dimensionless != Unscaled).
+prove ms_ker_dim_distinct =
+    let qKm = 1
+    let qM = -1
+    let dKm = 1
+    let dM = 1
+    ensure ((qKm <> 0 || qM <> 0) && qKm * dKm + qM * dM = 0)
+
+// =========================================================================
+// Two-tier Dimension & Measure store with the exact scale graph G_S
+// =========================================================================
+
+/// Flat columnar SoA store for dimensions (D), measures (M), dim : M -> D, and the path-compressed scale graph G_S.
+type MeasureGraphStore : struct = {
+    Meta         : int array
+    DimNameOff   : int array
+    DimNameLen   : int array
+    DimState     : int array
+    DimImplicit  : int array
+    DimBaseSlot  : int array
+    DimTermStart : int array
+    DimTermCnt   : int array
+    DimVec       : int array
+    TermDim      : int array
+    TermExp      : int array
+    MeasNameOff  : int array
+    MeasNameLen  : int array
+    MeasGen      : int array
+    MeasDimId    : int array
+    MeasVec      : int array
+    GenMeas      : int array
+    GenDimVec    : int array
+    GenScaled    : int array
+    GenScaleNum  : int array
+    GenScaleDen  : int array
+    GenScaleTgt  : int array
+    ScrA         : int array
+    ScrB         : int array
+    ScrD1        : int array
+    ScrD2        : int array
+    ScrRat       : int array
+}
+
+require let mgStoreShape (g: MeasureGraphStore) : bool =
+    g.Meta.Length >= MG_META_LEN && g.DimNameOff.Length >= MG_DIM_CAP && g.DimNameLen.Length >= MG_DIM_CAP && g.DimState.Length >= MG_DIM_CAP && g.DimImplicit.Length >= MG_DIM_CAP && g.DimBaseSlot.Length >= MG_DIM_CAP && g.DimTermStart.Length >= MG_DIM_CAP && g.DimTermCnt.Length >= MG_DIM_CAP && g.DimVec.Length >= (MG_DIM_CAP * MS_VEC_STRIDE) && g.TermDim.Length >= MG_TERM_CAP && g.TermExp.Length >= MG_TERM_CAP && g.MeasNameOff.Length >= MG_MEAS_CAP && g.MeasNameLen.Length >= MG_MEAS_CAP && g.MeasGen.Length >= MG_MEAS_CAP && g.MeasDimId.Length >= MG_MEAS_CAP && g.MeasVec.Length >= (MG_MEAS_CAP * MS_VEC_STRIDE) && g.GenMeas.Length >= MS_VEC_STRIDE && g.GenDimVec.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.GenScaled.Length >= MS_VEC_STRIDE && g.GenScaleNum.Length >= MS_VEC_STRIDE && g.GenScaleDen.Length >= MS_VEC_STRIDE && g.GenScaleTgt.Length >= (MS_VEC_STRIDE * MS_VEC_STRIDE) && g.ScrA.Length >= MS_VEC_STRIDE && g.ScrB.Length >= MS_VEC_STRIDE && g.ScrD1.Length >= MS_VEC_STRIDE && g.ScrD2.Length >= MS_VEC_STRIDE && g.ScrRat.Length >= 4
+
+/// Allocates an empty store once per compile (all scratch vectors pooled inside).
+let mgCreate () : MeasureGraphStore =
+    ensure (fun r -> mgStoreShape r)
+    {
+        Meta = Array.zeroCreate MG_META_LEN
+        DimNameOff = Array.zeroCreate MG_DIM_CAP
+        DimNameLen = Array.zeroCreate MG_DIM_CAP
+        DimState = Array.zeroCreate MG_DIM_CAP
+        DimImplicit = Array.zeroCreate MG_DIM_CAP
+        DimBaseSlot = Array.zeroCreate MG_DIM_CAP
+        DimTermStart = Array.zeroCreate MG_DIM_CAP
+        DimTermCnt = Array.zeroCreate MG_DIM_CAP
+        DimVec = Array.zeroCreate (MG_DIM_CAP * MS_VEC_STRIDE)
+        TermDim = Array.zeroCreate MG_TERM_CAP
+        TermExp = Array.zeroCreate MG_TERM_CAP
+        MeasNameOff = Array.zeroCreate MG_MEAS_CAP
+        MeasNameLen = Array.zeroCreate MG_MEAS_CAP
+        MeasGen = Array.zeroCreate MG_MEAS_CAP
+        MeasDimId = Array.zeroCreate MG_MEAS_CAP
+        MeasVec = Array.zeroCreate (MG_MEAS_CAP * MS_VEC_STRIDE)
+        GenMeas = Array.zeroCreate MS_VEC_STRIDE
+        GenDimVec = Array.zeroCreate (MS_VEC_STRIDE * MS_VEC_STRIDE)
+        GenScaled = Array.zeroCreate MS_VEC_STRIDE
+        GenScaleNum = Array.zeroCreate MS_VEC_STRIDE
+        GenScaleDen = Array.zeroCreate MS_VEC_STRIDE
+        GenScaleTgt = Array.zeroCreate (MS_VEC_STRIDE * MS_VEC_STRIDE)
+        ScrA = Array.zeroCreate MS_VEC_STRIDE
+        ScrB = Array.zeroCreate MS_VEC_STRIDE
+        ScrD1 = Array.zeroCreate MS_VEC_STRIDE
+        ScrD2 = Array.zeroCreate MS_VEC_STRIDE
+        ScrRat = Array.zeroCreate 4
+    }
+
+/// Number of registered dimension entries (including implicit and reserved ones).
+let mgDimCount (g: MeasureGraphStore) : int =
+    require (mgStoreShape g)
+    g.Meta.[MG_META_DIM_CNT]
+
+/// Number of registered measures.
+let mgMeasureCount (g: MeasureGraphStore) : int =
+    require (mgStoreShape g)
+    g.Meta.[MG_META_MEAS_CNT]
+
+/// True once an overflow mid-mutation has poisoned the store (every later query fails closed).
+let mgIsPoisoned (g: MeasureGraphStore) : bool =
+    require (mgStoreShape g)
+    g.Meta.[MG_META_POISON] <> 0
+
+/// Clamps a stored count into `[0, cap]` so loop bounds read from mutable metadata are sound on entry.
+let mgClampCount (raw: int) (cap: int) : int =
+    require (cap >= 0)
+    ensure (fun r -> 0 <= r && r <= cap && (raw < 0 || raw > cap || r = raw))
+    if raw < 0 then 0 elif raw > cap then cap else raw
+
+// ---- Dense exponent-vector helpers --------------------------------------
+
+/// Zeroes the `MS_VEC_STRIDE`-wide row `v.[off ..]`.
+let mgVecClear (v: int array) (off: int) : unit =
+    require (0 <= off && off + MS_VEC_STRIDE <= v.Length)
+    let mutable j = 0
+    while j < MS_VEC_STRIDE do
+        invariant (0 <= j && j <= MS_VEC_STRIDE)
+        decreases (MS_VEC_STRIDE - j)
+        v.[off + j] <- 0
+        j <- j + 1
+
+/// Copies row `src.[sOff ..]` into `dst.[dOff ..]`.
+let mgVecCopy (src: int array) (sOff: int) (dst: int array) (dOff: int) : unit =
+    require (0 <= sOff && sOff + MS_VEC_STRIDE <= src.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= dst.Length)
+    let mutable j = 0
+    while j < MS_VEC_STRIDE do
+        invariant (0 <= j && j <= MS_VEC_STRIDE)
+        decreases (MS_VEC_STRIDE - j)
+        dst.[dOff + j] <- src.[sOff + j]
+        j <- j + 1
+
+/// True iff the row `v.[off ..]` is the zero vector (the identity `1` of the group).
+let mgVecIsZero (v: int array) (off: int) : bool =
+    require (0 <= off && off + MS_VEC_STRIDE <= v.Length)
+    let mutable z = true
+    let mutable j = 0
+    while z && j < MS_VEC_STRIDE do
+        invariant (0 <= j && j <= MS_VEC_STRIDE)
+        decreases (MS_VEC_STRIDE - j)
+        if v.[off + j] <> 0 then z <- false
+        j <- j + 1
+    z
+
+/// True iff rows `a.[aOff ..]` and `b.[bOff ..]` are equal.
+let mgVecEq (a: int array) (aOff: int) (b: int array) (bOff: int) : bool =
+    require (0 <= aOff && aOff + MS_VEC_STRIDE <= a.Length && 0 <= bOff && bOff + MS_VEC_STRIDE <= b.Length)
+    let mutable eq = true
+    let mutable j = 0
+    while eq && j < MS_VEC_STRIDE do
+        invariant (0 <= j && j <= MS_VEC_STRIDE)
+        decreases (MS_VEC_STRIDE - j)
+        if a.[aOff + j] <> b.[bOff + j] then eq <- false
+        j <- j + 1
+    eq
+
+/// In-place `dst += k * src` over one row; `false` (row partially updated) if any coordinate leaves `[-MS_EXP_LIM, MS_EXP_LIM]`.
+let mgVecAxpy (k: int) (src: int array) (sOff: int) (dst: int array) (dOff: int) : bool =
+    require (0 - MS_EXP_LIM <= k && k <= MS_EXP_LIM && 0 <= sOff && sOff + MS_VEC_STRIDE <= src.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= dst.Length)
+    let mutable ok = true
+    let mutable j = 0
+    while ok && j < MS_VEC_STRIDE do
+        invariant (0 <= j && j <= MS_VEC_STRIDE)
+        decreases (MS_VEC_STRIDE - j)
+        let s = src.[sOff + j]
+        let d = dst.[dOff + j]
+        if s < 0 - MS_EXP_LIM || s > MS_EXP_LIM || d < 0 - MS_EXP_LIM || d > MS_EXP_LIM then ok <- false
+        else
+            let r = d + k * s
+            if r < 0 - MS_EXP_LIM || r > MS_EXP_LIM then ok <- false
+            else dst.[dOff + j] <- r
+        j <- j + 1
+    ok
+
+// ---- Name lookup ----------------------------------------------------------
+
+/// Byte-span equality `src.[aOff .. aOff+aLen) = src.[bOff .. bOff+bLen)`.
+let mgSpanEq (src: int array) (aOff: int) (aLen: int) (bOff: int) (bLen: int) : bool =
+    require (0 <= aOff && 0 <= aLen && aOff + aLen <= src.Length && 0 <= bOff && 0 <= bLen && bOff + bLen <= src.Length)
+    if aLen <> bLen then false
+    else
+        let mutable eq = true
+        let mutable j = 0
+        while eq && j < aLen do
+            invariant (0 <= j && j <= aLen)
+            decreases (aLen - j)
+            if src.[aOff + j] <> src.[bOff + j] then eq <- false
+            j <- j + 1
+        eq
+
+/// Finds a user-visible (non-implicit) dimension by name span into `src`; `-1` if absent.
+let mgFindDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) : int =
+    require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
+    ensure (fun r -> r >= -1 && r < MG_DIM_CAP)
+    let cnt = mgClampCount g.Meta.[MG_META_DIM_CNT] MG_DIM_CAP
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < cnt do
+        invariant (0 <= i && i <= cnt && cnt <= MG_DIM_CAP && -1 <= found && found < MG_DIM_CAP)
+        decreases (cnt - i)
+        let o = g.DimNameOff.[i]
+        let l = g.DimNameLen.[i]
+        if g.DimImplicit.[i] = 0 && o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        i <- i + 1
+    found
+
+/// Finds a measure by name span into `src`; `-1` if absent.
+let mgFindMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) : int =
+    require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
+    ensure (fun r -> r >= -1 && r < MG_MEAS_CAP)
+    let cnt = mgClampCount g.Meta.[MG_META_MEAS_CNT] MG_MEAS_CAP
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < cnt do
+        invariant (0 <= i && i <= cnt && cnt <= MG_MEAS_CAP && -1 <= found && found < MG_MEAS_CAP)
+        decreases (cnt - i)
+        let o = g.MeasNameOff.[i]
+        let l = g.MeasNameLen.[i]
+        if o >= 0 && l >= 0 && o + l <= src.Length && mgSpanEq src o l nameOff nameLen then found <- i
+        i <- i + 1
+    found
+
+// =========================================================================
+// Tier 1: Dimensions (free Abelian group D over base-dimension slots)
+// =========================================================================
+
+/// Allocates a fresh base-dimension slot for entry `id` (unit D-vector); `MG_ERR_CAPACITY` when all slots are used.
+let mgAllocBaseDim (g: MeasureGraphStore) (id: int) : int =
+    require (mgStoreShape g && 0 <= id && id < MG_DIM_CAP)
+    let slot = g.Meta.[MG_META_BASE_DIM_CNT]
+    if slot < 0 || slot >= MS_VEC_STRIDE then MG_ERR_CAPACITY
+    else
+        g.Meta.[MG_META_BASE_DIM_CNT] <- slot + 1
+        mgVecClear g.DimVec (id * MS_VEC_STRIDE)
+        g.DimVec.[id * MS_VEC_STRIDE + slot] <- 1
+        g.DimBaseSlot.[id] <- slot
+        g.DimState.[id] <- MG_DIM_ST_RESOLVED
+        MG_OK
+
+/// Appends a new dimension entry with the given name span and state; `-1` on store exhaustion.
+let mgNewDimEntry (g: MeasureGraphStore) (nameOff: int) (nameLen: int) (implicitDim: int) (state: int) : int =
+    require (mgStoreShape g)
+    ensure (fun r -> r >= -1 && r < MG_DIM_CAP)
+    let id = g.Meta.[MG_META_DIM_CNT]
+    if id < 0 || id >= MG_DIM_CAP then -1
+    else
+        g.Meta.[MG_META_DIM_CNT] <- id + 1
+        g.DimNameOff.[id] <- nameOff
+        g.DimNameLen.[id] <- nameLen
+        g.DimImplicit.[id] <- implicitDim
+        g.DimState.[id] <- state
+        g.DimBaseSlot.[id] <- -1
+        g.DimTermStart.[id] <- 0
+        g.DimTermCnt.[id] <- 0
+        id
+
+/// Finds or reserves (forward reference) a dimension by name; returns its id, or `-1` on store exhaustion.
+let mgReserveDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) : int =
+    require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length)
+    ensure (fun r -> r >= -1)
+    let existing = mgFindDimension g src nameOff nameLen
+    if existing >= 0 then existing
+    else mgNewDimEntry g nameOff nameLen 0 MG_DIM_ST_RESERVED
+
+/// Resolves entry `id` to its D-vector by expanding its RHS terms with gray-mark cycle detection.
+/// `depth` counts distinct entries currently RESOLVING on the stack, so `depth < dimCnt` by pigeonhole unless a cycle exists.
+let rec mgResolveDimRec (g: MeasureGraphStore) (id: int) (depth: int) (dimCnt: int) : int =
+    require (mgStoreShape g && 0 <= depth && depth <= dimCnt && dimCnt <= MG_DIM_CAP && 0 <= id && id < dimCnt)
+    decreases (dimCnt - depth)
+    let st = g.DimState.[id]
+    if st = MG_DIM_ST_RESOLVED then MG_OK
+    elif st = MG_DIM_ST_RESERVED then MG_PENDING
+    elif st = MG_DIM_ST_RESOLVING then MG_ERR_DIM_CYCLE
+    elif depth >= dimCnt then MG_ERR_DIM_CYCLE
+    else
+        g.DimState.[id] <- MG_DIM_ST_RESOLVING
+        let tStart = g.DimTermStart.[id]
+        let tCnt = g.DimTermCnt.[id]
+        // Establish 0 <= tStart and tStart + tCnt <= MG_TERM_CAP before either loop.
+        if tStart < 0 || tCnt < 0 || tStart > MG_TERM_CAP || tCnt > MG_TERM_CAP - tStart then
+            g.DimState.[id] <- MG_DIM_ST_UNRESOLVED
+            MG_ERR_BAD_ID
+        else
+            let mutable res = MG_OK
+            let mutable t = 0
+            while res = MG_OK && t < tCnt do
+                invariant (0 <= t && t <= tCnt && 0 <= tStart && tStart + tCnt <= MG_TERM_CAP)
+                decreases (tCnt - t)
+                let dep = g.TermDim.[tStart + t]
+                if dep < 0 || dep >= dimCnt || dimCnt > MG_DIM_CAP then res <- MG_ERR_BAD_ID
+                else res <- mgResolveDimRec g dep (depth + 1) dimCnt
+                t <- t + 1
+            if res = MG_OK then
+                let row = id * MS_VEC_STRIDE
+                mgVecClear g.DimVec row
+                let mutable u = 0
+                while res = MG_OK && u < tCnt do
+                    invariant (0 <= u && u <= tCnt && 0 <= tStart && tStart + tCnt <= MG_TERM_CAP)
+                    decreases (tCnt - u)
+                    let dep = g.TermDim.[tStart + u]
+                    let e = g.TermExp.[tStart + u]
+                    if e < 0 - MS_EXP_LIM || e > MS_EXP_LIM then res <- MG_ERR_OVERFLOW
+                    elif not (mgVecAxpy e g.DimVec (dep * MS_VEC_STRIDE) g.DimVec row) then res <- MG_ERR_OVERFLOW
+                    u <- u + 1
+            if res = MG_OK then g.DimState.[id] <- MG_DIM_ST_RESOLVED
+            else g.DimState.[id] <- MG_DIM_ST_UNRESOLVED
+            res
+
+/// Registers `dimension Name` (`isDerived = false`) or `dimension Name = Π termIds.[i]^termExps.[i]` over `[termStart, termStart + termCnt)`.
+/// Term ids come from `mgFindDimension` / `mgReserveDimension` (forward references allowed). Returns `MG_OK`, `MG_PENDING`
+/// (a forward reference is still undefined; settle with `mgSealDimensions`), `MG_ERR_DIM_CYCLE`, `MG_ERR_DIM_MISMATCH`
+/// (incompatible redeclaration), `MG_ERR_CAPACITY`, `MG_ERR_BAD_ID`, or `MG_ERR_OVERFLOW`.
+let mgRegisterDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) (isDerived: bool) (termIds: int array) (termExps: int array) (termStart: int) (termCnt: int) : int =
+    require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= termStart && 0 <= termCnt && termStart + termCnt <= termIds.Length && termStart + termCnt <= termExps.Length)
+    let found = mgFindDimension g src nameOff nameLen
+    if found >= 0 && g.DimState.[found] <> MG_DIM_ST_RESERVED then
+        // Redeclaration (e.g. transparent signature restatement): accept only an identical definition.
+        if not isDerived then
+            if g.DimBaseSlot.[found] >= 0 then MG_OK else MG_ERR_DIM_MISMATCH
+        elif g.DimBaseSlot.[found] >= 0 then MG_ERR_DIM_MISMATCH
+        else
+            let dimCnt = g.Meta.[MG_META_DIM_CNT]
+            let r0 = if dimCnt > MG_DIM_CAP || found >= dimCnt then MG_ERR_BAD_ID else mgResolveDimRec g found 0 dimCnt
+            if r0 <> MG_OK then r0
+            else
+                mgVecClear g.ScrD1 0
+                let mutable res = MG_OK
+                let mutable t = 0
+                while res = MG_OK && t < termCnt do
+                    invariant (0 <= t && t <= termCnt)
+                    decreases (termCnt - t)
+                    let dep = termIds.[termStart + t]
+                    let e = termExps.[termStart + t]
+                    if dep < 0 || dep >= dimCnt || dimCnt > MG_DIM_CAP then res <- MG_ERR_BAD_ID
+                    elif e < 0 - MS_EXP_LIM || e > MS_EXP_LIM then res <- MG_ERR_OVERFLOW
+                    else
+                        let rd = mgResolveDimRec g dep 0 dimCnt
+                        if rd <> MG_OK then res <- rd
+                        elif not (mgVecAxpy e g.DimVec (dep * MS_VEC_STRIDE) g.ScrD1 0) then res <- MG_ERR_OVERFLOW
+                    t <- t + 1
+                if res <> MG_OK then res
+                elif mgVecEq g.ScrD1 0 g.DimVec (found * MS_VEC_STRIDE) then MG_OK
+                else MG_ERR_DIM_MISMATCH
+    else
+        let id = if found >= 0 then found else mgNewDimEntry g nameOff nameLen 0 MG_DIM_ST_RESERVED
+        if id < 0 || id >= MG_DIM_CAP then MG_ERR_CAPACITY
+        elif not isDerived then mgAllocBaseDim g id
+        else
+            let tBase = g.Meta.[MG_META_TERM_CNT]
+            if tBase < 0 || tBase + termCnt > MG_TERM_CAP then MG_ERR_CAPACITY
+            else
+                let mutable t = 0
+                while t < termCnt do
+                    invariant (0 <= t && t <= termCnt)
+                    decreases (termCnt - t)
+                    g.TermDim.[tBase + t] <- termIds.[termStart + t]
+                    g.TermExp.[tBase + t] <- termExps.[termStart + t]
+                    t <- t + 1
+                g.Meta.[MG_META_TERM_CNT] <- tBase + termCnt
+                g.DimTermStart.[id] <- tBase
+                g.DimTermCnt.[id] <- termCnt
+                g.DimState.[id] <- MG_DIM_ST_UNRESOLVED
+                let dimCnt = g.Meta.[MG_META_DIM_CNT]
+                if dimCnt <= id || dimCnt > MG_DIM_CAP then MG_ERR_BAD_ID else mgResolveDimRec g id 0 dimCnt
+
+/// Settles every deferred derived dimension at end of scope; first failure wins (`MG_ERR_DIM_UNDEFINED` for a still-reserved forward reference).
+let mgSealDimensions (g: MeasureGraphStore) : int =
+    require (mgStoreShape g)
+    let dimCntRaw = g.Meta.[MG_META_DIM_CNT]
+    let mutable res = if dimCntRaw < 0 || dimCntRaw > MG_DIM_CAP then MG_ERR_BAD_ID else MG_OK
+    let dimCnt = mgClampCount dimCntRaw MG_DIM_CAP
+    let mutable i = 0
+    while res = MG_OK && i < dimCnt do
+        invariant (0 <= i && i <= dimCnt && dimCnt <= MG_DIM_CAP)
+        decreases (dimCnt - i)
+        let st = g.DimState.[i]
+        if st = MG_DIM_ST_RESERVED then res <- MG_ERR_DIM_UNDEFINED
+        elif st <> MG_DIM_ST_RESOLVED then
+            let r = mgResolveDimRec g i 0 dimCnt
+            res <- if r = MG_PENDING then MG_ERR_DIM_UNDEFINED else r
+        i <- i + 1
+    res
+
+/// Accumulates `out.[oOff ..] += exp * DimVec(dimId)` (building a `dimension-expr`); `false` if unresolved, invalid, or overflowing.
+let mgAccumDimension (g: MeasureGraphStore) (dimId: int) (exp: int) (out: int array) (oOff: int) : bool =
+    require (mgStoreShape g && 0 <= oOff && oOff + MS_VEC_STRIDE <= out.Length)
+    if dimId < 0 || dimId >= MG_DIM_CAP || dimId >= g.Meta.[MG_META_DIM_CNT] then false
+    elif g.DimState.[dimId] <> MG_DIM_ST_RESOLVED then false
+    elif exp < 0 - MS_EXP_LIM || exp > MS_EXP_LIM then false
+    else mgVecAxpy exp g.DimVec (dimId * MS_VEC_STRIDE) out oOff
+
+// =========================================================================
+// Tier 2: Measures (free Abelian group M over generators) and dim : M -> D
+// =========================================================================
+
+/// Computes `dim(u)` into `outD.[dOff ..]` as `Σ u[g] * dim(g)` (homomorphism: `dim(u*v) = dim(u) + dim(v)`); `false` on overflow.
+let mgEvalDimOfMeasVec (g: MeasureGraphStore) (u: int array) (uOff: int) (outD: int array) (dOff: int) : bool =
+    require (mgStoreShape g && 0 <= uOff && uOff + MS_VEC_STRIDE <= u.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= outD.Length)
+    mgVecClear outD dOff
+    let genCnt = g.Meta.[MG_META_GEN_CNT]
+    let mutable ok = true
+    let mutable k = 0
+    while ok && k < MS_VEC_STRIDE do
+        invariant (0 <= k && k <= MS_VEC_STRIDE)
+        decreases (MS_VEC_STRIDE - k)
+        let e = u.[uOff + k]
+        if e <> 0 then
+            if k >= genCnt || e < 0 - MS_EXP_LIM || e > MS_EXP_LIM then ok <- false
+            elif not (mgVecAxpy e g.GenDimVec (k * MS_VEC_STRIDE) outD dOff) then ok <- false
+        k <- k + 1
+    ok
+
+/// Accumulates `out.[oOff ..] += exp * MeasVec(measId)` (building a `measure-expr`; scale-1 abbreviations arrive pre-expanded).
+let mgAccumMeasure (g: MeasureGraphStore) (measId: int) (exp: int) (out: int array) (oOff: int) : bool =
+    require (mgStoreShape g && 0 <= oOff && oOff + MS_VEC_STRIDE <= out.Length)
+    if measId < 0 || measId >= MG_MEAS_CAP || measId >= g.Meta.[MG_META_MEAS_CNT] then false
+    elif exp < 0 - MS_EXP_LIM || exp > MS_EXP_LIM then false
+    else mgVecAxpy exp g.MeasVec (measId * MS_VEC_STRIDE) out oOff
+
+/// Copies `dim(measId)` into `outD.[dOff ..]`; `false` for an invalid id.
+let mgDimOfMeasure (g: MeasureGraphStore) (measId: int) (outD: int array) (dOff: int) : bool =
+    require (mgStoreShape g && 0 <= dOff && dOff + MS_VEC_STRIDE <= outD.Length)
+    if measId < 0 || measId >= MG_MEAS_CAP || measId >= g.Meta.[MG_META_MEAS_CNT] then false
+    else mgEvalDimOfMeasVec g g.MeasVec (measId * MS_VEC_STRIDE) outD dOff
+
+/// Rewrites `q.[qOff ..]` in place to its root normal form, accumulating the exact scale into `outRat.[0..1]` so that `q_in = outRat * q_out`.
+/// One linear pass suffices because every stored edge target is already over roots (path-compressed G_S).
+let mgReduceToRoots (g: MeasureGraphStore) (q: int array) (qOff: int) (outRat: int array) : int =
+    require (mgStoreShape g && 0 <= qOff && qOff + MS_VEC_STRIDE <= q.Length && outRat.Length >= 2)
+    if g.Meta.[MG_META_POISON] <> 0 then MG_ERR_OVERFLOW
+    else
+        let genCnt = g.Meta.[MG_META_GEN_CNT]
+        let mutable an = 1
+        let mutable ad = 1
+        let mutable res = MG_OK
+        let mutable k = 0
+        while res = MG_OK && k < MS_VEC_STRIDE do
+            invariant (0 <= k && k <= MS_VEC_STRIDE && an > 0 && ad > 0)
+            decreases (MS_VEC_STRIDE - k)
+            let e = q.[qOff + k]
+            if e <> 0 then
+                if k >= genCnt || e < 0 - MS_EXP_LIM || e > MS_EXP_LIM then res <- MG_ERR_OVERFLOW
+                elif g.GenScaled.[k] <> 0 then
+                    if not (msRatPow g.GenScaleNum.[k] g.GenScaleDen.[k] e g.ScrRat) then res <- MG_ERR_OVERFLOW
+                    elif not (msRatMul an ad g.ScrRat.[0] g.ScrRat.[1] g.ScrRat) then res <- MG_ERR_OVERFLOW
+                    elif g.ScrRat.[0] <= 0 || g.ScrRat.[1] <= 0 then res <- MG_ERR_OVERFLOW
+                    else
+                        an <- g.ScrRat.[0]
+                        ad <- g.ScrRat.[1]
+                        q.[qOff + k] <- 0
+                        if not (mgVecAxpy e g.GenScaleTgt (k * MS_VEC_STRIDE) q qOff) then res <- MG_ERR_OVERFLOW
+            k <- k + 1
+        outRat.[0] <- an
+        outRat.[1] <- ad
+        res
+
+/// Asserts the relation `lhs = (num/den) * rhs` in G_S. Coherent restatements are accepted, an inconsistent cycle product
+/// returns `MG_ERR_SCALE_CYCLE` (CCS8052), and a new connection eliminates the newest root with a unit coefficient
+/// (re-compressing every edge that mentioned it). A relation needing root extraction fails closed with `MG_ERR_NON_RATIONAL`.
+let mgRelate (g: MeasureGraphStore) (lhs: int array) (lOff: int) (num: int) (den: int) (rhs: int array) (rOff: int) : int =
+    require (mgStoreShape g && 0 <= lOff && lOff + MS_VEC_STRIDE <= lhs.Length && 0 <= rOff && rOff + MS_VEC_STRIDE <= rhs.Length)
+    if g.Meta.[MG_META_POISON] <> 0 then MG_ERR_OVERFLOW
+    elif num <= 0 || den <= 0 then MG_ERR_NON_RATIONAL
+    elif not (mgEvalDimOfMeasVec g lhs lOff g.ScrD1 0) || not (mgEvalDimOfMeasVec g rhs rOff g.ScrD2 0) then MG_ERR_OVERFLOW
+    elif not (mgVecEq g.ScrD1 0 g.ScrD2 0) then MG_ERR_DIM_MISMATCH
+    else
+        mgVecCopy lhs lOff g.ScrA 0
+        mgVecCopy rhs rOff g.ScrB 0
+        let rl = mgReduceToRoots g g.ScrA 0 g.ScrRat
+        let ln = g.ScrRat.[0]
+        let ld = g.ScrRat.[1]
+        let rr = mgReduceToRoots g g.ScrB 0 g.ScrRat
+        let rn = g.ScrRat.[0]
+        let rd = g.ScrRat.[1]
+        if rl <> MG_OK then rl
+        elif rr <> MG_OK then rr
+        // lhs = ln/ld * A and rhs = rn/rd * B, so A - B (over roots) = rho := num * rn * ld / (den * rd * ln).
+        elif not (msRatMul num den rn rd g.ScrRat) then MG_ERR_OVERFLOW
+        elif not (msRatDiv g.ScrRat.[0] g.ScrRat.[1] ln ld g.ScrRat) then MG_ERR_OVERFLOW
+        elif not (mgVecAxpy (0 - 1) g.ScrB 0 g.ScrA 0) then MG_ERR_OVERFLOW
+        else
+            let rhoN = g.ScrRat.[0]
+            let rhoD = g.ScrRat.[1]
+            if mgVecIsZero g.ScrA 0 then
+                // Both sides already connected: the cycle product must be exactly 1.
+                if msRatIsOne rhoN rhoD then MG_OK else MG_ERR_SCALE_CYCLE
+            else
+                let genCnt = mgClampCount g.Meta.[MG_META_GEN_CNT] MS_VEC_STRIDE
+                let mutable w = -1
+                let mutable k = genCnt - 1
+                while w < 0 && k >= 0 do
+                    invariant (-1 <= k && k < genCnt && genCnt <= MS_VEC_STRIDE && -1 <= w && w < MS_VEC_STRIDE)
+                    decreases (k + 1)
+                    let c = g.ScrA.[k]
+                    if g.GenScaled.[k] = 0 && (c = 1 || c = -1) then w <- k
+                    k <- k - 1
+                if w < 0 || w >= MS_VEC_STRIDE then MG_ERR_NON_RATIONAL
+                else
+                    // A - B = 0 at w (coefficient s = ±1): w = rho^s * Π_{j<>w} root_j^(-s * d_j).
+                    let s = g.ScrA.[w]
+                    if not (msRatPow rhoN rhoD s g.ScrRat) then MG_ERR_OVERFLOW
+                    else
+                        let wn = g.ScrRat.[0]
+                        let wd = g.ScrRat.[1]
+                        let wRow = w * MS_VEC_STRIDE
+                        mgVecClear g.GenScaleTgt wRow
+                        g.ScrA.[w] <- 0
+                        if not (mgVecAxpy (0 - s) g.ScrA 0 g.GenScaleTgt wRow) then
+                            g.Meta.[MG_META_POISON] <- 1
+                            MG_ERR_OVERFLOW
+                        else
+                            g.GenScaleNum.[w] <- wn
+                            g.GenScaleDen.[w] <- wd
+                            g.GenScaled.[w] <- 1
+                            // Path compression: substitute w out of every existing edge target.
+                            let mutable res = MG_OK
+                            let mutable h = 0
+                            while res = MG_OK && h < genCnt do
+                                invariant (0 <= h && h <= genCnt && genCnt <= MS_VEC_STRIDE)
+                                decreases (genCnt - h)
+                                let hRow = h * MS_VEC_STRIDE
+                                let kw = if h <> w && g.GenScaled.[h] <> 0 then g.GenScaleTgt.[hRow + w] else 0
+                                if kw <> 0 then
+                                    if kw < 0 - MS_EXP_LIM || kw > MS_EXP_LIM then res <- MG_ERR_OVERFLOW
+                                    elif not (msRatPow wn wd kw g.ScrRat) then res <- MG_ERR_OVERFLOW
+                                    elif not (msRatMul g.GenScaleNum.[h] g.GenScaleDen.[h] g.ScrRat.[0] g.ScrRat.[1] g.ScrRat) then res <- MG_ERR_OVERFLOW
+                                    else
+                                        g.GenScaleNum.[h] <- g.ScrRat.[0]
+                                        g.GenScaleDen.[h] <- g.ScrRat.[1]
+                                        g.GenScaleTgt.[hRow + w] <- 0
+                                        if not (mgVecAxpy kw g.GenScaleTgt wRow g.GenScaleTgt hRow) then res <- MG_ERR_OVERFLOW
+                                h <- h + 1
+                            if res <> MG_OK then g.Meta.[MG_META_POISON] <- 1
+                            res
+
+/// Allocates a fresh root generator slot owned by `measId` with dimension `dimVec.[dOff ..]`; `-1` on exhaustion.
+let mgNewGenerator (g: MeasureGraphStore) (measId: int) (dimVec: int array) (dOff: int) : int =
+    require (mgStoreShape g && 0 <= dOff && dOff + MS_VEC_STRIDE <= dimVec.Length)
+    ensure (fun r -> r >= -1 && r < MS_VEC_STRIDE)
+    let k = g.Meta.[MG_META_GEN_CNT]
+    if k < 0 || k >= MS_VEC_STRIDE then -1
+    else
+        g.Meta.[MG_META_GEN_CNT] <- k + 1
+        g.GenMeas.[k] <- measId
+        mgVecCopy dimVec dOff g.GenDimVec (k * MS_VEC_STRIDE)
+        g.GenScaled.[k] <- 0
+        g.GenScaleNum.[k] <- 1
+        g.GenScaleDen.[k] <- 1
+        mgVecClear g.GenScaleTgt (k * MS_VEC_STRIDE)
+        k
+
+/// Registers a `measure` declaration (RFC 0011 §3.2.2 / §3.3.2–§3.3.3):
+///   * `measure u`                    (`hasDim = false`, `hasRhs = false`): fresh implicit base dimension, fresh generator.
+///   * `measure u : D`                (`hasDim = true`,  `hasRhs = false`): fresh generator with `dim(u) = D`.
+///   * `measure u : D = e`            (`num = den`): scale-1 abbreviation, `MeasVec(u) = e` (not a generator).
+///   * `measure u : D = r * e`        (`num/den <> 1`): fresh generator plus scale edge `u = r * e`.
+/// `dimVec` is the D-vector of the `: D` annotation; `rhs` is the M-vector of `e` (built with `mgAccumMeasure`).
+/// A repeated name is treated as a relation on the existing measure (coherent restatement or CCS8052 cycle).
+/// Returns `MG_OK`, `MG_ERR_DIM_MISMATCH` (CCS8051), `MG_ERR_SCALE_CYCLE` (CCS8052), `MG_ERR_NON_RATIONAL` (CCS8055),
+/// `MG_ERR_OVERFLOW`, or `MG_ERR_CAPACITY`.
+let mgRegisterMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) (hasDim: bool) (dimVec: int array) (dOff: int) (hasRhs: bool) (num: int) (den: int) (rhs: int array) (rOff: int) : int =
+    require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= dimVec.Length && 0 <= rOff && rOff + MS_VEC_STRIDE <= rhs.Length)
+    if g.Meta.[MG_META_POISON] <> 0 then MG_ERR_OVERFLOW
+    elif hasRhs && (num <= 0 || den <= 0) then MG_ERR_NON_RATIONAL
+    elif hasRhs && not (msRatReduce num den g.ScrRat) then MG_ERR_OVERFLOW
+    else
+        let sn = if hasRhs then g.ScrRat.[0] else 1
+        let sd = if hasRhs then g.ScrRat.[1] else 1
+        let existing = mgFindMeasure g src nameOff nameLen
+        if existing >= MG_MEAS_CAP then MG_ERR_BAD_ID
+        elif existing >= 0 then
+            let eRow = existing * MS_VEC_STRIDE
+            if not (mgEvalDimOfMeasVec g g.MeasVec eRow g.ScrD1 0) then MG_ERR_OVERFLOW
+            elif hasDim && not (mgVecEq g.ScrD1 0 dimVec dOff) then MG_ERR_DIM_MISMATCH
+            elif hasRhs then mgRelate g g.MeasVec eRow sn sd rhs rOff
+            else MG_OK
+        else
+            let measId = g.Meta.[MG_META_MEAS_CNT]
+            if measId < 0 || measId >= MG_MEAS_CAP then MG_ERR_CAPACITY
+            elif hasRhs && not (mgEvalDimOfMeasVec g rhs rOff g.ScrD2 0) then MG_ERR_OVERFLOW
+            elif hasRhs && hasDim && not (mgVecEq g.ScrD2 0 dimVec dOff) then MG_ERR_DIM_MISMATCH
+            else
+                // Resolve dim(u) into ScrD1 and the owning dimension entry (`-1` for an anonymous dimension-expr).
+                let mutable res = MG_OK
+                let mutable dimId = -1
+                if hasDim then mgVecCopy dimVec dOff g.ScrD1 0
+                elif hasRhs then mgVecCopy g.ScrD2 0 g.ScrD1 0
+                else
+                    let nid = mgNewDimEntry g nameOff nameLen 1 MG_DIM_ST_RESERVED
+                    if nid < 0 then res <- MG_ERR_CAPACITY
+                    else
+                        let ra = mgAllocBaseDim g nid
+                        if ra <> MG_OK then res <- ra
+                        else
+                            dimId <- nid
+                            mgVecCopy g.DimVec (nid * MS_VEC_STRIDE) g.ScrD1 0
+                if res <> MG_OK then res
+                else
+                    let mRow = measId * MS_VEC_STRIDE
+                    g.MeasNameOff.[measId] <- nameOff
+                    g.MeasNameLen.[measId] <- nameLen
+                    g.MeasDimId.[measId] <- dimId
+                    mgVecClear g.MeasVec mRow
+                    if hasRhs && msRatIsOne sn sd then
+                        // Scale-1 abbreviation: expands directly to its RHS measure vector (not a generator).
+                        g.MeasGen.[measId] <- -1
+                        mgVecCopy rhs rOff g.MeasVec mRow
+                        g.Meta.[MG_META_MEAS_CNT] <- measId + 1
+                        MG_OK
+                    else
+                        let gen = mgNewGenerator g measId g.ScrD1 0
+                        if gen < 0 then MG_ERR_CAPACITY
+                        else
+                            g.MeasGen.[measId] <- gen
+                            g.MeasVec.[mRow + gen] <- 1
+                            g.Meta.[MG_META_MEAS_CNT] <- measId + 1
+                            if hasRhs then mgRelate g g.MeasVec mRow sn sd rhs rOff
+                            else MG_OK
+
+/// Resolves the exact scale `r = scale(u -> v)` with `1 u = r v` (a value `x : float<u>` converts to `r * x : float<v>`), RFC 0011 §3.5:
+///   1. `dim(u) <> dim(v)` -> `MG_ERR_DIM_MISMATCH` (CCS8040).
+///   2. Reduces `q = u - v` through G_S, accumulating the exact rational.
+///   3. Zero residual -> `MG_OK` with `outRes = [num; den; flags]` (`MG_FLAG_IDENTITY`, `MG_FLAG_POW2`, `MG_FLAG_EXACT_INT`).
+///   4. Non-zero residual (disconnected scale components) -> `MG_ERR_DISCONNECTED` (CCS8053).
+let mgResolveScaleRatio (g: MeasureGraphStore) (u: int array) (uOff: int) (v: int array) (vOff: int) (outRes: int array) : int =
+    require (mgStoreShape g && 0 <= uOff && uOff + MS_VEC_STRIDE <= u.Length && 0 <= vOff && vOff + MS_VEC_STRIDE <= v.Length && outRes.Length >= MG_RES_LEN)
+    if g.Meta.[MG_META_POISON] <> 0 then MG_ERR_OVERFLOW
+    elif not (mgEvalDimOfMeasVec g u uOff g.ScrD1 0) || not (mgEvalDimOfMeasVec g v vOff g.ScrD2 0) then MG_ERR_OVERFLOW
+    elif not (mgVecEq g.ScrD1 0 g.ScrD2 0) then MG_ERR_DIM_MISMATCH
+    else
+        mgVecCopy u uOff g.ScrA 0
+        if not (mgVecAxpy (0 - 1) v vOff g.ScrA 0) then MG_ERR_OVERFLOW
+        else
+            let rr = mgReduceToRoots g g.ScrA 0 g.ScrRat
+            if rr <> MG_OK then rr
+            elif not (mgVecIsZero g.ScrA 0) then MG_ERR_DISCONNECTED
+            else
+                let n = g.ScrRat.[0]
+                let d = g.ScrRat.[1]
+                let fId = if msRatIsOne n d then MG_FLAG_IDENTITY else 0
+                let fP2 = if msRatIsPow2 n d then MG_FLAG_POW2 else 0
+                let fInt = if msRatIsInt n d then MG_FLAG_EXACT_INT else 0
+                outRes.[MG_RES_NUM] <- n
+                outRes.[MG_RES_DEN] <- d
+                outRes.[MG_RES_FLAGS] <- fId ||| fP2 ||| fInt
+                MG_OK
+
+/// CCS8054 gate for `int<'U> -> int<'V>`: `MG_OK` iff the settled scale is an exact positive integer, else `MG_ERR_NON_INTEGER`.
+let mgCheckIntConversion (outRes: int array) : int =
+    require (outRes.Length >= MG_RES_LEN)
+    if (outRes.[MG_RES_FLAGS] &&& MG_FLAG_EXACT_INT) <> 0 then MG_OK else MG_ERR_NON_INTEGER
