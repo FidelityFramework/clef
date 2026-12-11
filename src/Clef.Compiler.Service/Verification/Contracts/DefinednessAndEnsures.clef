@@ -35,8 +35,9 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let fv = fEnv.Var
     if nid < 0 then ()
-    elif depth > 32 then
-        ccReportDiagAt "CCS8488 [KernelProofRejected]: contract definedness check depth budget exceeded" tok ast nid (int DiagKind.KernelRejected) sym st
+    elif nid >= ast.Kind.Length || depth > ast.Kind.Length then
+        // Only reachable on malformed ids or a cyclic substitution: a path through a finite acyclic AST never exceeds its node count.
+        ccReportDiagAt "CCS8488 [KernelProofRejected]: contract definedness check traversal exceeded finite AST size (malformed or cyclic)" tok ast nid (int DiagKind.KernelRejected) sym st
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -342,7 +343,7 @@ let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
 
 /// Collect all `Contract.old expr` argument AST nodes inside `nid` into `outNodes.[0..cntBox.[0]-1]`.
 let rec ccCollectOldTargets (nid: int) (ast: AstSoA) (ex: int array) (outNodes: int array) (cntBox: int array) (depth: int) : unit =
-    if nid >= 0 && depth <= 24 && cntBox.[0] < 16 then
+    if nid >= 0 && nid < ast.Kind.Length && depth <= ast.Kind.Length && cntBox.[0] < 16 then
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Call ->
@@ -412,7 +413,7 @@ let ccSnapshotOldTargets (ensList: int array) (ensCnt: int) (src: int array) (to
 /// Check whether `nid` performs a runtime integer arithmetic operation (`+`, `-`, `*`, unary `-`).
 let rec ccExprHasArithOp (nid: int) (ast: AstSoA) (depth: int) : bool =
     require (depth >= 0)
-    if nid < 0 || depth > 16 then false
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then false
     elif isFloatTy ast.Ty.[nid].Idx then false
     else
         let o = nid
@@ -515,7 +516,7 @@ let ccLinHasScaledUpper (varH: int) (c: int) (relEnv: RelEnvStore) (fMeta: int a
 let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (depth: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (depth >= 0 && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    if nid < 0 || depth > 16 then false
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -1780,7 +1781,7 @@ let rec ccCollectComposeLeaves (rawN: int) (src: int array) (tok: TokenSoA) (ast
 /// Flatten additive budget terms `e1 + e2 + ... + ek` into up to 8 leaf AST nodes.
 let rec ccCollectAddTerms (nid: int) (ast: AstSoA) (terms: int array) (cntBox: int array) (depth: int) : bool =
     require (depth >= 0 && terms.Length >= 8 && cntBox.Length >= 1)
-    if nid < 0 || depth > 8 then false
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then false
     elif (int ast.Kind.[nid]) = (int NodeKind.Binop) && ast.F1.[nid].Idx = (int TokenKind.Plus) then
         ccCollectAddTerms ast.F2.[nid].Idx ast terms cntBox (depth + 1) &&
         ccCollectAddTerms ast.F3.[nid].Idx ast terms cntBox (depth + 1)
@@ -1933,14 +1934,14 @@ let ccVerifyRenyiGaussianPair (alphaN: int) (epsN: int) (rawPairN: int) (src: in
                                 else (int ProofOutcome.Unsettled)
 
 /// Evaluate arithmetic interval bounds across arbitrarily deep `if / elif / else` chains with branch narrowing.
-/// Fails closed to `⊤` on depth exhaustion (`depth >= 12`), pool exhaustion (`spJ < 0`), or 1-armed `if`.
+/// Depth is bounded by the finite AST size (`ast.Kind.Length`). Fails closed to `⊤` on malformed ids, pool exhaustion (`spJ < 0`), or 1-armed `if`.
 let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outB: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 12 && outB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
-    decreases (12 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && outB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    decreases (ast.Kind.Length - depth)
     let _sDu = sym.Core.Du
     let emptyP = ccPool.Raw
     let emptyA = ccPool.Raw
-    if nid < 0 || depth >= 12 then
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then
         ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
     elif (int ast.Kind.[nid]) = (int NodeKind.If) && ast.F3.[nid].Idx >= 0 then
         let ifCond = ast.F1.[nid].Idx
@@ -2112,11 +2113,11 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 
 /// Evaluate floating-point (`float` / `float<'u>`) open/closed interval bounds across `if / elif / else` chains with branch narrowing.
 let rec ccEvalFloatJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (outB: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 12 && outB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
-    decreases (12 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && outB.Length >= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    decreases (ast.Kind.Length - depth)
     let emptyP = ccPool.Raw
     let emptyA = ccPool.Raw
-    if nid < 0 || depth >= 12 then
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then
         ccEvalFloat nid src tok ast ex fEnv fMeta emptyP emptyA 0 outB 0
     elif (int ast.Kind.[nid]) = (int NodeKind.If) && ast.F3.[nid].Idx >= 0 then
         let ifCond = ast.F1.[nid].Idx
@@ -2192,9 +2193,9 @@ let rec ccEvalFloatJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
 /// into synthetic call-node key `ck`, handling `&&` conjunctions and both operand orders (`r op c` & `c op r`).
 let rec ccRecordCallRetEnsure (ePred: int) (rh: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fMeta: int array) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (0 <= depth && depth <= 12)
-    decreases (12 - depth)
-    if ePred >= 0 && depth < 12 && (int ast.Kind.[ePred]) = (int NodeKind.Binop) then
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if ePred >= 0 && ePred < ast.Kind.Length && depth < ast.Kind.Length && (int ast.Kind.[ePred]) = (int NodeKind.Binop) then
         let eOp = ast.F1.[ePred].Idx
         let eL = ast.F2.[ePred].Idx
         let eR = ast.F3.[ePred].Idx
@@ -2292,9 +2293,9 @@ let rec ccRecordCallRetEnsure (ePred: int) (rh: int) (ck: int) (src: int array) 
 /// record exact constant intervals AND affine `(EqBase, EqOff)` onto `ck`.
 let rec ccRecordCallRetEnsureSub (ePred: int) (rh: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (0 <= depth && depth <= CC_KEY_DEPTH_LIM && subCnt >= 0)
-    decreases (CC_KEY_DEPTH_LIM - depth)
-    if ePred >= 0 && depth < CC_KEY_DEPTH_LIM && (int ast.Kind.[ePred]) = (int NodeKind.Binop) then
+    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0)
+    decreases (ast.Kind.Length - depth)
+    if ePred >= 0 && ePred < ast.Kind.Length && depth < ast.Kind.Length && (int ast.Kind.[ePred]) = (int NodeKind.Binop) then
         let eOp = ast.F1.[ePred].Idx
         let eL = ast.F2.[ePred].Idx
         let eR = ast.F3.[ePred].Idx
@@ -2335,14 +2336,14 @@ let rec ccRecordCallRetEnsureSub (ePred: int) (rh: int) (ck: int) (src: int arra
                     feAddHi fEnv fMeta ck (oB.[abSlot ArithBoundSlot.Hi] - 1)
 
 /// Collect outer scalar `NK_ASSIGN_VAR` targets inside an `if` branch (cap 16), tracking branch-local `NK_LET` bindings (cap 16).
-/// Fail-closed: returns `false` if depth >= 24, target/local cap exceeded, ANY branch-local `let` shadows a live outer variable in
+/// Depth is bounded by the finite AST size (`ast.Kind.Length`). Fail-closed: returns `false` on malformed ids, target/local cap exceeded, ANY branch-local `let` shadows a live outer variable in
 /// `fEnv`/`relEnv`/`mutOut`, branch invokes indirect/nested closures, or encounters any unhandled compound expression!
 let rec ccCollectIfScalarMut (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (mutOut: int array) (mutCnt: int array) (locOut: int array) (locCnt: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 24 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && mutOut.Length >= 16 && mutCnt.Length >= 1 && locOut.Length >= 16 && locCnt.Length >= 1)
-    decreases (24 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && mutOut.Length >= 16 && mutCnt.Length >= 1 && locOut.Length >= 16 && locCnt.Length >= 1)
+    decreases (ast.Kind.Length - depth)
     let rEdge = relEnv.Edge
     if nid < 0 then true
-    elif depth >= 24 then false
+    elif nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -2629,9 +2630,9 @@ let ccSnapMutVarsStateAt (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int arr
 
 /// Fast AST scan: returns true iff `nid` contains any contract/proof/invariant/decreases/check node.
 let rec ccExprHasContractNode (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 48)
-    decreases (48 - depth)
-    if nid < 0 || depth >= 48 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -2691,9 +2692,9 @@ let rec ccExprHasContractNode (nid: int) (ast: AstSoA) (ex: int array) (depth: i
 /// Sound fast check: `nid` is a pure side-effect-free, obligation-free, call-free leaf predicate (e.g. `x >= 0`, `a < b && c <> 0`).
 /// When true on RHS of `&&`/`||`, `ccCheckExpr` can skip `ccPoolPush`/`ccAssumePred`/`ccPoolPop` completely!
 let rec ccIsPureLeafPred (nid: int) (ast: AstSoA) (depth: int) : bool =
-    require (0 <= depth && depth <= 12)
-    decreases (12 - depth)
-    if nid < 0 || depth >= 12 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -2708,9 +2709,9 @@ let rec ccIsPureLeafPred (nid: int) (ast: AstSoA) (depth: int) : bool =
 
 /// Fast Stage-1 dead-entry check for `while` conditions on ordinary contract-free functions (zero solver waterfall!).
 let rec ccIsCondFastRefuted (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (emptyP: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 8 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
-    decreases (8 - depth)
-    if nid < 0 || depth >= 8 then false
+    require (0 <= depth && depth <= ast.Kind.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -2807,11 +2808,11 @@ let ccMergeWhileMutDir (vh: int) (dir: int) (step: int) (varH: int array) (varDi
         false
 
 /// Sound AST scanner classifying every `NK_ASSIGN_VAR` inside a `while` loop body as inc-only (1), dec-only (2), or unsafe (3).
-/// Fails closed (`false`) on depth exhaustion (`> 32`), `NK_LAMBDA` (potential capture mutation), or `> 16` mutated variables.
+/// Depth is bounded by the finite AST size (`ast.Kind.Length`). Fails closed (`false`) on malformed ids, `NK_LAMBDA` (potential capture mutation), or `> 16` mutated variables.
 let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (varH: int array) (varDir: int array) (varMaxStep: int array) (varCnt: int array) (depth: int) : bool =
     require (depth >= 0 && varH.Length >= 16 && varDir.Length >= 16 && varMaxStep.Length >= 16 && varCnt.Length >= 1)
     if nid < 0 then true
-    elif depth > 32 then false
+    elif nid >= ast.Kind.Length || depth > ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -2901,7 +2902,7 @@ let rec ccScanWhileMutMonotonicity (nid: int) (src: int array) (tok: TokenSoA) (
 let rec ccWhileCondUpperBoundsStep (condN: int) (vh: int) (maxStep: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : bool =
     require (maxStep >= 0 && depth >= 0)
     if maxStep = 0 then true
-    elif condN < 0 || depth > 12 then false
+    elif condN < 0 || condN >= ast.Kind.Length || depth > ast.Kind.Length then false
     else
         let o = condN
         if (int ast.Kind.[o]) = (int NodeKind.Binop) then
@@ -2946,7 +2947,7 @@ let rec ccWhileCondUpperBoundsStep (condN: int) (vh: int) (maxStep: int) (src: i
 let rec ccWhileCondLowerBoundsStep (condN: int) (vh: int) (maxStep: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : bool =
     require (maxStep >= 0 && depth >= 0)
     if maxStep = 0 then true
-    elif condN < 0 || depth > 12 then false
+    elif condN < 0 || condN >= ast.Kind.Length || depth > ast.Kind.Length then false
     else
         let o = condN
         if (int ast.Kind.[o]) = (int NodeKind.Binop) then

@@ -40,8 +40,6 @@ let literal CC_SLAB_CAP = 131072
 let literal CC_FRAME_HDR_LEN = 32
 let literal CC_AUTO_CAP = 32
 let literal CC_AUTO_STRIDE = 6
-let literal CC_AUTO_MAX_DEPTH = 2
-let literal CC_AUTO_MAX_STEPS = 16
 let literal CC_POOL_IF_STRIDE = 1184
 let literal COND_EDGE_CAP = 8192
 let literal COND_EDGE_STRIDE = 4
@@ -1338,7 +1336,6 @@ let literal CC_CALL_RET_TAG = 1371783000000
 let literal CC_HASH_LBRACK = 91
 let literal CC_HASH_RBRACK = 93
 let literal CC_HASH_PLUS = 43
-let literal CC_KEY_DEPTH_LIM = 12
 let literal CC_BYTE_MASK = 255
 
 type IdxKeyKind =
@@ -1370,9 +1367,9 @@ prove cc_idx_hash_64bit_and_zero_off_sound =
 
 /// Return the underlying `NodeKind.Index` node inside a field/enum-cast chain (`xs.[i].Val` -> `xs.[i]`), or `-1` if none.
 let rec ccFindIdxRoot (nid: int) (ast: AstSoA) (depth: int) : int =
-    require (0 <= depth && depth <= CC_KEY_DEPTH_LIM)
-    decreases (CC_KEY_DEPTH_LIM - depth)
-    if nid < 0 || depth >= CC_KEY_DEPTH_LIM || nid >= ast.Kind.Length then -1
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || depth >= ast.Kind.Length || nid >= ast.Kind.Length then -1
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -3025,7 +3022,7 @@ let ccSymMulHash (aH: int) (bH: int) : int =
 
 let rec ccSymKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || depth > 10 then 0
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then 0
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with

@@ -35,6 +35,7 @@ open Clef.Compiler.Service.Verification.Contracts.FloatGappa
 
 let literal CC_FQUAD_COEFF_LIM = 10000000
 let literal CC_POLYBOX_FLT_LIM = 10000000
+/// Exact bisection convergence bound, not a compute cap: interval widths are <= 2 * 10^7 and `log2(2 * 10^7) < 26`.
 let literal CC_POLYBOX_BISECT_STEPS = 26
 
 /// Closed-form quadratic/SOS checker for `float` degree-<=2 inequalities (`<=`, `<`, `>=`, `>`) over exact `LRA_SCALE`.
@@ -591,7 +592,7 @@ let ccCheckPolyBoxExact (lN: int) (rN: int) (op: int) (isFloat: bool) (src: int 
 let rec ccBitCollect (nid: int) (bitOp: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (atoms: int array) (cntBox: int array) (constBox: int array) (depth: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || depth > 12 then false
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -750,7 +751,6 @@ let ccCheckExactDivMul (divN: int) (targetN: int) (src: int array) (tok: TokenSo
 
 let literal CC_GB_MAX_RULES = 8
 let literal CC_GB_MAX_VARS = 6
-let literal CC_GB_MAX_STEPS = 16
 
 let ccMaskPolyHash (hRaw: int) : int =
     ensure fun r -> r >= 0
@@ -818,8 +818,9 @@ let ccGbAddRuleTerm (r: int) (hPos: int) (coeff: int) (gbVCnt: int array) (gbH: 
         else false
 
 /// Degree-<=3 polynomial ideal membership modulo linear equality hypotheses (Groebner-lite).
-/// Builds a confluent row-echelon reduced basis (<= 8 rules) from exact `relEnv`/`linEnv` equalities
-/// and reduces `lN - rN` in <= 16 steps; fails closed (`false`) on degree > 3 or budget exhaustion.
+/// Builds a fully reduced Gauss-Jordan linear basis (<= 8 rules) from exact `relEnv`/`linEnv` equalities
+/// and reduces `lN - rN` to normal form (terminating, uncapped); fails closed (`false`) on degree > 3,
+/// coefficient overflow, or polynomial buffer capacity.
 let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : bool =
     require (subCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let rEdge = relEnv.Edge
@@ -961,62 +962,79 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                     li <- li + 1
                 if ruleCnt = 0 then false
                 else
-                    // 2. Inter-reduce linear rules into confluent row-echelon reduced Groebner basis (S-polynomial elimination!)
-                    let mutable interSteps = 0
-                    let mutable interChanged = true
-                    while interSteps < CC_GB_MAX_STEPS && interChanged do
-                        invariant (0 <= interSteps && interSteps <= CC_GB_MAX_STEPS)
-                        decreases (CC_GB_MAX_STEPS - interSteps)
-                        interChanged <- false
-                        let mutable a = 0
-                        while a < ruleCnt && not interChanged do
-                            invariant (0 <= a && a <= ruleCnt)
-                            decreases (ruleCnt - a)
-                            let pa = gbPivot.[a]
-                            if pa > 0 then
-                                let mutable b = 0
-                                while b < ruleCnt && not interChanged do
-                                    invariant (0 <= b && b <= ruleCnt)
-                                    decreases (ruleCnt - b)
-                                    if b <> a && gbPivot.[b] > 0 then
-                                        let baseB = b * CC_GB_MAX_VARS
-                                        let vcB = if gbVCnt.[b] < 0 then 0 elif gbVCnt.[b] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[b]
-                                        let mutable coeffInB = 0
-                                        let mutable kb = 0
-                                        while kb < vcB && coeffInB = 0 do
-                                            invariant (0 <= kb && kb <= vcB)
-                                            decreases (vcB - kb)
-                                            if gbH.[baseB + kb] = pa && gbC.[baseB + kb] <> 0 then
-                                                coeffInB <- gbC.[baseB + kb]
-                                            kb <- kb + 1
-                                        if coeffInB <> 0 && pkAbs coeffInB <= 100 && (gbPivot.[b] <> pa || a < b) then
-                                            // Eliminate `pa` from rule `b`: `rule_b <- rule_b - coeffInB * rule_a`
-                                            let baseA = a * CC_GB_MAX_VARS
-                                            let vcA = if gbVCnt.[a] < 0 then 0 elif gbVCnt.[a] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[a]
-                                            let nr = gbRhs.[b] - coeffInB * gbRhs.[a]
-                                            if pkAbs nr <= PK_SAFE_LIM then
-                                                let mutable okSub = true
-                                                let mutable ka = 0
-                                                while ka < vcA && okSub do
-                                                    invariant (0 <= ka && ka <= vcA)
-                                                    decreases (vcA - ka)
-                                                    let ca = gbC.[baseA + ka]
-                                                    if ca <> 0 then
-                                                        okSub <- ccGbAddRuleTerm b gbH.[baseA + ka] (0 - coeffInB * ca) gbVCnt gbH gbC
-                                                    ka <- ka + 1
-                                                if okSub then
-                                                    gbRhs.[b] <- nr
-                                                    ccGbOrientRule b gbVCnt gbRhs gbH gbC gbPivot
-                                                    interChanged <- true
-                                    b <- b + 1
-                            a <- a + 1
-                        interSteps <- interSteps + 1
-                    // 3. Reduce polynomial `lT` modulo the reduced linear basis (<= 16 reduction steps)
-                    let mutable pSteps = 0
+                    // 2. Ordered Gauss-Jordan inter-reduction into a fully reduced row-echelon linear basis.
+                    //    Rule `a` picks its unit pivot after all earlier pivots were eliminated from it, then its pivot
+                    //    is eliminated from EVERY other rule, so earlier pivots stay unit and distinct. One pass over
+                    //    `ruleCnt` rules is complete; any arithmetic/width failure fails closed (no partially rewritten rule is kept).
+                    let mutable a = 0
+                    while a < ruleCnt && ok do
+                        invariant (0 <= a && a <= ruleCnt)
+                        decreases (ruleCnt - a)
+                        ccGbOrientRule a gbVCnt gbRhs gbH gbC gbPivot
+                        let pa = gbPivot.[a]
+                        if pa > 0 then
+                            let baseA = a * CC_GB_MAX_VARS
+                            let vcA = if gbVCnt.[a] < 0 then 0 elif gbVCnt.[a] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[a]
+                            let mutable b = 0
+                            while b < ruleCnt && ok do
+                                invariant (0 <= b && b <= ruleCnt)
+                                decreases (ruleCnt - b)
+                                if b <> a then
+                                    let baseB = b * CC_GB_MAX_VARS
+                                    let vcB = if gbVCnt.[b] < 0 then 0 elif gbVCnt.[b] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[b]
+                                    let mutable coeffInB = 0
+                                    let mutable kb = 0
+                                    while kb < vcB && coeffInB = 0 do
+                                        invariant (0 <= kb && kb <= vcB)
+                                        decreases (vcB - kb)
+                                        if gbH.[baseB + kb] = pa && gbC.[baseB + kb] <> 0 then
+                                            coeffInB <- gbC.[baseB + kb]
+                                        kb <- kb + 1
+                                    if coeffInB <> 0 then
+                                        // Eliminate `pa` from rule `b`: `rule_b <- rule_b - coeffInB * rule_a`
+                                        let nr = gbRhs.[b] - coeffInB * gbRhs.[a]
+                                        if pkAbs coeffInB > PK_SAFE_LIM || pkAbs nr > PK_SAFE_LIM then ok <- false
+                                        else
+                                            let mutable ka = 0
+                                            while ka < vcA && ok do
+                                                invariant (0 <= ka && ka <= vcA)
+                                                decreases (vcA - ka)
+                                                let ca = gbC.[baseA + ka]
+                                                if ca <> 0 then
+                                                    ok <- ccGbAddRuleTerm b gbH.[baseA + ka] (0 - coeffInB * ca) gbVCnt gbH gbC
+                                                ka <- ka + 1
+                                            if ok then gbRhs.[b] <- nr
+                                b <- b + 1
+                        a <- a + 1
+                    // 2b. Certify the basis is fully reduced: pivots are distinct, unit (`+1`), and absent from every other
+                    //     rule. This makes step 3 terminate (each rewrite strictly lowers `sum (CC_GB_MAX_VARS + 2)^pivotOcc`).
+                    let mutable rA = 0
+                    while rA < ruleCnt && ok do
+                        invariant (0 <= rA && rA <= ruleCnt)
+                        decreases (ruleCnt - rA)
+                        let pA = gbPivot.[rA]
+                        if pA > 0 then
+                            let mutable rB = 0
+                            while rB < ruleCnt && ok do
+                                invariant (0 <= rB && rB <= ruleCnt)
+                                decreases (ruleCnt - rB)
+                                let baseB = rB * CC_GB_MAX_VARS
+                                let vcB = if gbVCnt.[rB] < 0 then 0 elif gbVCnt.[rB] > CC_GB_MAX_VARS then CC_GB_MAX_VARS else gbVCnt.[rB]
+                                let mutable kb = 0
+                                while kb < vcB && ok do
+                                    invariant (0 <= kb && kb <= vcB)
+                                    decreases (vcB - kb)
+                                    if gbH.[baseB + kb] = pA && gbC.[baseB + kb] <> 0 then
+                                        if rB <> rA then ok <- false
+                                        elif gbC.[baseB + kb] <> 1 then ok <- false
+                                    kb <- kb + 1
+                                rB <- rB + 1
+                        rA <- rA + 1
+                    // 3. Reduce polynomial `lT` modulo the fully reduced linear basis. No step cap: every rewrite replaces
+                    //    one pivot occurrence by non-pivot terms (basis certified reduced in 2b), so the weighted pivot-occurrence
+                    //    measure strictly decreases; fails closed only on `PK_SAFE_LIM` overflow or `CC_POLY_MAX` capacity.
                     let mutable pChanged = true
-                    while pSteps < CC_GB_MAX_STEPS && pChanged && ok do
-                        invariant (0 <= pSteps && pSteps <= CC_GB_MAX_STEPS)
-                        decreases (CC_GB_MAX_STEPS - pSteps)
+                    while pChanged && ok do
                         pChanged <- false
                         let curCnt = lC.[0]
                         let mutable ti = 0
@@ -1071,7 +1089,6 @@ let ccCheckGroebnerLite (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (as
                                             rk <- rk + 1
                                         pChanged <- true
                             ti <- ti + 1
-                        pSteps <- pSteps + 1
                     if not ok then false
                     else
                         let mutable allZero = true
@@ -1269,17 +1286,17 @@ let ccPolyAddScaledMul (dstT: int array) (dstC: int array) (srcT: int array) (sr
             i <- i + 1
         ok
 
-/// Exact integer pseudo-reduction of polynomial `p` modulo nonlinear basis `gbTerms.[0..basisCnt-1]` (up to 32 steps).
+/// Exact integer pseudo-reduction of polynomial `p` modulo nonlinear basis `gbTerms.[0..basisCnt-1]` to normal form.
+/// No step cap: each step cancels a term `t` divisible by some leading monomial and adds only `grevlex`-smaller terms
+/// (graded monomial order, Dickson's Lemma), so the term multiset strictly decreases. Fails closed only on
+/// `PK_SAFE_LIM` coefficient overflow, degree > 3, or `CC_POLY_MAX` buffer capacity.
 let ccGbReducePoly (pT: int array) (pC: int array) (gbTerms: int array) (gbLen: int array) (gbLt: int array) (basisCnt: int) : bool =
     require (pT.Length >= CC_POLY_MAX * 4 && pC.Length >= 1 && gbTerms.Length >= CC_NLGB_MAX_BASIS * CC_POLY_MAX * 4 && gbLen.Length >= CC_NLGB_MAX_BASIS && gbLt.Length >= CC_NLGB_MAX_BASIS * 4 && 0 <= basisCnt && basisCnt <= CC_NLGB_MAX_BASIS)
     let qBuf : int array = Array.zeroCreate 3
     let ltTmp : int array = Array.zeroCreate 4
     let mutable ok = true
     let mutable changed = true
-    let mutable steps = 0
-    while steps < 32 && changed && ok do
-        invariant (0 <= steps && steps <= 32)
-        decreases (32 - steps)
+    while changed && ok do
         changed <- false
         if ccPolyNormalizeGrevlex pT pC ltTmp then
             let curCnt = ccClampCnt pC.[0] CC_POLY_MAX
@@ -1340,7 +1357,6 @@ let ccGbReducePoly (pT: int array) (pC: int array) (gbTerms: int array) (gbLen: 
                         let gCnt = ccClampCnt gbLen.[bestB] CC_POLY_MAX
                         ok <- ccPolyAddScaledMul pT pC gbTerms (bestB * CC_POLY_MAX * 4) gCnt (0 - beta) bestQ0 bestQ1 bestQ2
                         if ok then changed <- true
-        steps <- steps + 1
     if ok then
         let _ = ccPolyNormalizeGrevlex pT pC ltTmp
         true
@@ -2128,7 +2144,7 @@ let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
     require (subCnt >= 0 && depth >= 0 && keys.Length >= 16 && kCnt.Length >= 2 && hAcc.Length >= 2)
     let _sFn = sym.Core.Fn
     let _sDuCase = sym.Core.DuCase
-    if nid < 0 || depth > 10 then false
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -2252,7 +2268,7 @@ let rec ccThmHashExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
 /// Check whether predicate AST `nid` contains an equality/disequality operator (`=` / `<>`) that may query the e-graph.
 let rec ccPredHasEqOp (nid: int) (ast: AstSoA) (depth: int) : bool =
     require (depth >= 0)
-    if nid < 0 || depth > 12 then true
+    if nid < 0 || depth > ast.Kind.Length then true
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -2268,7 +2284,7 @@ let rec ccPredHasEqOp (nid: int) (ast: AstSoA) (depth: int) : bool =
 /// Check whether predicate AST `nid` contains an array index (`NK_INDEX`) that may trigger `qFacts` materialization.
 let rec ccPredHasIndexOp (nid: int) (ast: AstSoA) (depth: int) : bool =
     require (depth >= 0)
-    if nid < 0 || depth > 12 then true
+    if nid < 0 || depth > ast.Kind.Length then true
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -2534,9 +2550,9 @@ let ccThmCollectRelComponent (goalKeys: int array) (goalCnt: int) (fEnv: FEnvSto
 
 /// Returns `true` iff predicate `nid` contains any 1-arg `CallKind.User` call (so general-trigger quantifiers never get stale cache hits).
 let rec ccPredHasUserCall (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
-    if nid < 0 || depth >= 16 then false
+    require (0 <= depth && depth <= ast.Kind.Length + 1)
+    decreases (ast.Kind.Length + 1 - depth)
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])

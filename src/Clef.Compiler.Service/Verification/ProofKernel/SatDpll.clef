@@ -211,7 +211,8 @@ let literal PK_CDCL_MAX_LITS = 512
 let literal PK_CDCL_MAX_CLAUSES = 1024
 let literal PK_CDCL_ARENA_CAP = 8192
 let literal PK_CDCL_WATCH_CAP = 4096
-let literal PK_CDCL_MAX_CONFLICTS = 256
+/// Legacy conflict budget passed by older callers; `0` means unlimited (CDCL is a complete decision procedure).
+let literal PK_CDCL_MAX_CONFLICTS = 0
 
 let literal CDCL_NVARS = 0
 let literal CDCL_NCL = 1
@@ -225,6 +226,10 @@ let literal CDCL_CONFLICTS = 8
 let literal CDCL_SEEN_STAMP = 9
 let literal CDCL_ACT_INC = 10
 let literal CDCL_HIT_CAP = 11
+/// Number of learnt-clause compactions performed (`pkCdclReduceLearnts`); clause IDs are renumbered whenever this increases.
+let literal CDCL_REDUCTIONS = 12
+/// Non-zero when proof-auditing (`--audit-proofs`) is active: disables clause compaction so original clause indices stay valid for RUP checking.
+let literal CDCL_NO_REDUCE = 13
 
 let literal CDCL_CL_START = 16
 let literal CDCL_CL_LEN = 1040
@@ -242,7 +247,9 @@ let literal CDCL_PHASE = 24356
 let literal CDCL_ACT = 24616
 let literal CDCL_SEEN = 24876
 let literal CDCL_LEARNT = 25136
-let literal PK_CDCL_ALLOC_LEN = 25400
+/// Per-clause redundancy flag: `1` = deletable 1-UIP learnt clause, `0` = irredundant (original or theory lemma).
+let literal CDCL_CL_RED = 25400
+let literal PK_CDCL_ALLOC_LEN = 26424
 
 prove pk_cdcl_layout_valid =
     ensure (CDCL_CL_START + PK_CDCL_MAX_CLAUSES = CDCL_CL_LEN &&
@@ -260,7 +267,8 @@ prove pk_cdcl_layout_valid =
             CDCL_PHASE + 260 = CDCL_ACT &&
             CDCL_ACT + 260 = CDCL_SEEN &&
             CDCL_SEEN + 260 = CDCL_LEARNT &&
-            CDCL_LEARNT + 260 <= PK_CDCL_ALLOC_LEN)
+            CDCL_LEARNT + 260 <= CDCL_CL_RED &&
+            CDCL_CL_RED + PK_CDCL_MAX_CLAUSES <= PK_CDCL_ALLOC_LEN)
 
 /// Convert 1-based signed literal (`+v` / `-v`) to unsigned literal code `0..511` (`(v-1)*2 + (0|1)`).
 let pkCdclEncLit (sLit: int) : int =
@@ -291,6 +299,8 @@ let pkCdclInit (cdcl: int array) (numVars: int) : unit =
     cdcl.[CDCL_SEEN_STAMP] <- 0
     cdcl.[CDCL_ACT_INC] <- 64
     cdcl.[CDCL_HIT_CAP] <- 0
+    cdcl.[CDCL_REDUCTIONS] <- 0
+    cdcl.[CDCL_NO_REDUCE] <- 0
     let maxL = numVars * 2
     let mutable li = 0
     while li < maxL && li < PK_CDCL_MAX_LITS do
@@ -387,6 +397,7 @@ let pkCdclAddClauseCodes (cdcl: int array) (codes: int array) (litCnt: int) (isL
         else
             cdcl.[CDCL_CL_START + clId] <- aTop
             cdcl.[CDCL_CL_LEN + clId] <- litCnt
+            cdcl.[CDCL_CL_RED + clId] <- if isLearned then 1 else 0
             let mutable i = 0
             while i < litCnt do
                 cdcl.[CDCL_CL_LITS + aTop + i] <- codes.[i]
@@ -635,58 +646,158 @@ let pkCdclAnalyzeAndBackjump (cdcl: int array) (conflCl: int) : bool =
                     cdcl.[CDCL_CONFLICTS] <- cdcl.[CDCL_CONFLICTS] + 1
                     true
 
-/// Run CDCL until either: `1` = UNSAT, `0` = full propositional model in `CDCL_VAL[1..numVars]`, `-1` = conflict/arena cap (fail-closed).
+/// `true` once the clause table, literal arena, or watch pool crosses 75% capacity (learnt-clause compaction trigger).
+let pkCdclNeedsReduce (cdcl: int array) : bool =
+    require (cdcl.Length >= PK_CDCL_ALLOC_LEN)
+    cdcl.[CDCL_NCL] * 4 >= PK_CDCL_MAX_CLAUSES * 3 ||
+    cdcl.[CDCL_ARENA_TOP] * 4 >= PK_CDCL_ARENA_CAP * 3 ||
+    cdcl.[CDCL_WTOP] * 4 >= PK_CDCL_WATCH_CAP * 3
+
+/// Kissat-style learnt-clause compaction ("Forget" in Abstract DPLL). Keeps every irredundant clause
+/// (`CDCL_CL_RED = 0`: originals and theory lemmas), every clause that is the current `Reason` of an
+/// assigned variable, and every unit/binary clause (`len <= 2`); forgets the older half of the remaining
+/// deletable learnt clauses. Survivors keep their relative order, `CDCL_CL_LITS` is compacted in place,
+/// `CDCL_REASON` is remapped, and all 2WL watch lists are rebuilt on the unchanged watched positions `[0]`/`[1]`.
+/// Must be called with no pending conflict. Returns the number of clauses forgotten (`0` = nothing deletable).
+let pkCdclReduceLearnts (cdcl: int array) : int =
+    require (cdcl.Length >= PK_CDCL_ALLOC_LEN)
+    ensure fun r -> r >= 0
+    let nCl = cdcl.[CDCL_NCL]
+    let nVars = cdcl.[CDCL_NVARS]
+    if nCl <= 0 || nCl > PK_CDCL_MAX_CLAUSES || nVars < 0 || nVars > PK_CDCL_MAX_VARS then 0
+    else
+        // 1. Mark clauses locked as reasons of current trail assignments.
+        let locked : int array = Array.zeroCreate nCl
+        let mutable vi = 1
+        while vi <= nVars do
+            if cdcl.[CDCL_VAL + vi] <> 0 then
+                let rc = cdcl.[CDCL_REASON + vi]
+                if rc >= 0 && rc < nCl then locked.[rc] <- 1
+            vi <- vi + 1
+        // 2. Count deletable candidates and forget the older half (deterministic, age-based).
+        let mutable candCnt = 0
+        let mutable ci = 0
+        while ci < nCl do
+            if cdcl.[CDCL_CL_RED + ci] <> 0 && locked.[ci] = 0 && cdcl.[CDCL_CL_LEN + ci] > 2 then
+                candCnt <- candCnt + 1
+            ci <- ci + 1
+        let toDrop = candCnt / 2
+        if toDrop <= 0 then 0
+        else
+            // 3. Compact clause table + literal arena in ID order (new slots never overtake old ones).
+            let remap : int array = Array.zeroCreate nCl
+            let mutable dropped = 0
+            let mutable newId = 0
+            let mutable newTop = 0
+            ci <- 0
+            while ci < nCl do
+                invariant (0 <= ci && ci <= nCl && 0 <= dropped && dropped <= toDrop)
+                decreases (nCl - ci)
+                let cLen = cdcl.[CDCL_CL_LEN + ci]
+                let isCand = cdcl.[CDCL_CL_RED + ci] <> 0 && locked.[ci] = 0 && cLen > 2
+                if isCand && dropped < toDrop then
+                    remap.[ci] <- -1
+                    dropped <- dropped + 1
+                else
+                    let oldStart = cdcl.[CDCL_CL_START + ci]
+                    let mutable k = 0
+                    while k < cLen do
+                        cdcl.[CDCL_CL_LITS + newTop + k] <- cdcl.[CDCL_CL_LITS + oldStart + k]
+                        k <- k + 1
+                    cdcl.[CDCL_CL_START + newId] <- newTop
+                    cdcl.[CDCL_CL_LEN + newId] <- cLen
+                    cdcl.[CDCL_CL_RED + newId] <- cdcl.[CDCL_CL_RED + ci]
+                    remap.[ci] <- newId
+                    newTop <- newTop + cLen
+                    newId <- newId + 1
+                ci <- ci + 1
+            cdcl.[CDCL_NCL] <- newId
+            cdcl.[CDCL_ARENA_TOP] <- newTop
+            // 4. Remap reasons (locked clauses always survive, so `remap >= 0` for every live reason).
+            vi <- 1
+            while vi <= nVars do
+                let rc = cdcl.[CDCL_REASON + vi]
+                if rc >= 0 && rc < nCl then cdcl.[CDCL_REASON + vi] <- remap.[rc]
+                vi <- vi + 1
+            // 5. Rebuild all 2WL watch lists from scratch on the surviving clauses.
+            let maxL = nVars * 2
+            let mutable li = 0
+            while li < maxL && li < PK_CDCL_MAX_LITS do
+                cdcl.[CDCL_WHEAD + li] <- -1
+                li <- li + 1
+            cdcl.[CDCL_WTOP] <- 0
+            let mutable okW = true
+            let mutable cj = 0
+            while cj < newId && okW do
+                let st = cdcl.[CDCL_CL_START + cj]
+                let ln = cdcl.[CDCL_CL_LEN + cj]
+                if ln >= 2 then
+                    let l0 = cdcl.[CDCL_CL_LITS + st]
+                    let l1 = cdcl.[CDCL_CL_LITS + st + 1]
+                    let wTag = if ln = 2 then 0 - (cj + 1) else cj
+                    okW <- pkCdclAttachWatch cdcl (l0 ^^^ 1) wTag l1 && pkCdclAttachWatch cdcl (l1 ^^^ 1) wTag l0
+                cj <- cj + 1
+            cdcl.[CDCL_REDUCTIONS] <- cdcl.[CDCL_REDUCTIONS] + 1
+            dropped
+
+/// Run CDCL until either: `1` = UNSAT, `0` = full propositional model in `CDCL_VAL[1..numVars]`,
+/// `-1` = conflict budget reached or genuine clause-arena exhaustion (fail-closed).
+/// `maxConflicts = 0` means unlimited: 1-UIP CDCL without restarts terminates on finite `nVars`
+/// (Abstract DPLL Backjump + Forget), so no artificial iteration counter is needed.
 let pkCdclStepToModel (cdcl: int array) (maxConflicts: int) : int =
-    require (cdcl.Length >= PK_CDCL_ALLOC_LEN && maxConflicts >= 1)
+    require (cdcl.Length >= PK_CDCL_ALLOC_LEN && maxConflicts >= 0)
     ensure fun r -> r = -1 || r = 0 || r = 1
     if cdcl.[CDCL_UNSAT] <> 0 then 1
     elif cdcl.[CDCL_HIT_CAP] <> 0 then -1
     else
         let nVars = cdcl.[CDCL_NVARS]
         let mutable res = -2
-        let mutable guard = 0
-        while res = -2 && guard < 2048 do
-            invariant (0 <= guard && guard <= 2048)
-            decreases (2048 - guard)
-            guard <- guard + 1
+        while res = -2 do
             let confl = pkCdclPropagate cdcl
             if confl >= 0 then
-                if cdcl.[CDCL_CONFLICTS] >= maxConflicts then
+                if maxConflicts > 0 && cdcl.[CDCL_CONFLICTS] >= maxConflicts then
                     cdcl.[CDCL_HIT_CAP] <- 1
                     res <- -1
                 elif not (pkCdclAnalyzeAndBackjump cdcl confl) then
                     res <- if cdcl.[CDCL_UNSAT] <> 0 then 1 else -1
+            elif cdcl.[CDCL_HIT_CAP] <> 0 then
+                res <- -1
             else
-                // Pick unassigned variable maximizing deterministic EVSIDS `Activity` (lowest var-ID tie-break)
-                let mutable bestV = 0
-                let mutable bestAct = -1
-                let mutable vi = 1
-                while vi <= nVars do
-                    if cdcl.[CDCL_VAL + vi] = 0 then
-                        let a = cdcl.[CDCL_ACT + vi]
-                        if bestV = 0 || a > bestAct then
-                            bestV <- vi
-                            bestAct <- a
-                    vi <- vi + 1
-                if bestV = 0 then
-                    res <- 0 // Full propositional model found!
+                // Forget learnt clauses before the clause table / arena / watch pool hits its physical cap (disabled during `--audit-proofs`).
+                if cdcl.[CDCL_NO_REDUCE] = 0 && pkCdclNeedsReduce cdcl then
+                    let _ = pkCdclReduceLearnts cdcl
+                    ()
+                if cdcl.[CDCL_HIT_CAP] <> 0 then
+                    res <- -1
                 else
-                    let dl = cdcl.[CDCL_DLVL]
-                    if dl >= PK_CDCL_MAX_VARS - 1 then
-                        cdcl.[CDCL_HIT_CAP] <- 1
-                        res <- -1
+                    // Pick unassigned variable maximizing deterministic EVSIDS `Activity` (lowest var-ID tie-break)
+                    let mutable bestV = 0
+                    let mutable bestAct = -1
+                    let mutable vi = 1
+                    while vi <= nVars do
+                        if cdcl.[CDCL_VAL + vi] = 0 then
+                            let a = cdcl.[CDCL_ACT + vi]
+                            if bestV = 0 || a > bestAct then
+                                bestV <- vi
+                                bestAct <- a
+                        vi <- vi + 1
+                    if bestV = 0 then
+                        res <- 0 // Full propositional model found!
                     else
-                        cdcl.[CDCL_TRAIL_LIM + dl] <- cdcl.[CDCL_TR_TOP]
-                        cdcl.[CDCL_DLVL] <- dl + 1
-                        let ph = cdcl.[CDCL_PHASE + bestV]
-                        let decLit = if ph >= 0 then (bestV - 1) * 2 else (bestV - 1) * 2 + 1
-                        let _ = pkCdclEnqueue cdcl decLit (-1)
-                        ()
+                        let dl = cdcl.[CDCL_DLVL]
+                        if dl >= PK_CDCL_MAX_VARS then
+                            cdcl.[CDCL_HIT_CAP] <- 1
+                            res <- -1
+                        else
+                            cdcl.[CDCL_TRAIL_LIM + dl] <- cdcl.[CDCL_TR_TOP]
+                            cdcl.[CDCL_DLVL] <- dl + 1
+                            let ph = cdcl.[CDCL_PHASE + bestV]
+                            let decLit = if ph >= 0 then (bestV - 1) * 2 else (bestV - 1) * 2 + 1
+                            let _ = pkCdclEnqueue cdcl decLit (-1)
+                            ()
         if res = 1 then 1
         elif res = 0 then 0
-        else
-            if res = -2 then cdcl.[CDCL_HIT_CAP] <- 1
-            -1
+        else -1
 
 /// Inject a certified theory-conflict clause of 1-based signed literals `sLits.[0..litCnt-1]` (all currently FALSE under `Val`)
 /// into the running CDCL solver and backjump cleanly.
@@ -761,6 +872,8 @@ let pkCdclInjectTheoryConflict (cdcl: int array) (sLits: int array) (litCnt: int
                 -1
             else
                 let newCl = pkCdclAddClauseCodes cdcl codes outC true
+                // Certified theory lemmas are irredundant: `pkCdclReduceLearnts` must never forget them.
+                if newCl >= 0 then cdcl.[CDCL_CL_RED + newCl] <- 0
                 if newCl < 0 then -1
                 elif lvl0 > lvl1 then
                     // Clause is immediately asserting at level `lvl1`!
@@ -777,7 +890,7 @@ let pkCdclInjectTheoryConflict (cdcl: int array) (sLits: int array) (litCnt: int
 /// Fast check whether an expression subtree contains at least one bit-lane bitwise op (`&&&`, `|||`, `^^^`, `~~~`).
 let rec pkExprHasPureBitwiseOp (nid: int) (ast: AstSoA) (depth: int) : bool =
     require (depth >= 0)
-    if nid < 0 || depth > 12 then false
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -791,7 +904,7 @@ let rec pkExprHasPureBitwiseOp (nid: int) (ast: AstSoA) (depth: int) : bool =
 /// Structural hash for a leaf sub-expression inside `pkBitwiseBoolEquiv64` (commutativity-aware on `+`/`*`).
 let rec pkBvLeafHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || depth > 8 then 0
+    if nid < 0 || depth > ast.Kind.Length then 0
     else
         let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
         if kh <> 0 then kh
@@ -840,7 +953,7 @@ let rec pkBvLeafHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
 /// Extract an exact integer constant (literals, `-c`, `~~~c`, or exact `fEnv` `[c,c]`) into `outVal.[0]`.
 let rec pkBvTryConst (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outVal: int array) (depth: int) : bool =
     require (fCnt >= 0 && subCnt >= 0 && depth >= 0 && outVal.Length >= 1)
-    if nid < 0 || depth > 6 then false
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -931,7 +1044,7 @@ let pkExprHasPureBitwiseOpDef (nid: int) (src: int array) (tok: TokenSoA) (ast: 
 /// Collect up to 6 distinct symbolic leaves and up to 16 distinct integer constants in a pure bit-lane expression.
 let rec pkBvCollect (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leafH: int array) (leafCnt: int array) (consts: int array) (constCnt: int array) (depth: int) : bool =
     require (fCnt >= 0 && defCnt >= 0 && subCnt >= 0 && depth >= 0 && leafH.Length >= 6 && leafCnt.Length >= 1 && consts.Length >= 16 && constCnt.Length >= 1)
-    if nid < 0 || depth > 14 then false
+    if nid < 0 || depth > ast.Kind.Length then false
     else
         let cBox : int array = Array.zeroCreate 1
         if pkBvTryConst nid src tok ast fEnv fCnt subParamH subArgNode subCnt cBox 0 then
@@ -988,7 +1101,7 @@ let rec pkBvCollect (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
 /// Evaluate a pure bit-lane expression over all 64 leaf truth-table assignments at constant bit position `bitPos` (`0..63`).
 let rec pkBvEvalBit (nid: int) (bitPos: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (leafH: int array) (leafCnt: int) (depth: int) : int =
     require (0 <= bitPos && bitPos <= 63 && fCnt >= 0 && defCnt >= 0 && subCnt >= 0 && depth >= 0 && leafH.Length >= 6 && 0 <= leafCnt && leafCnt <= 6)
-    if nid < 0 || depth > 14 then 0
+    if nid < 0 || depth > ast.Kind.Length then 0
     else
         let cBox : int array = Array.zeroCreate 1
         if pkBvTryConst nid src tok ast fEnv fCnt subParamH subArgNode subCnt cBox 0 then

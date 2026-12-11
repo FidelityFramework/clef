@@ -56,7 +56,7 @@ let pkVerifyAbsBound (innerN: int) (boundN: int) (isStrict: bool) (src: int arra
 
 /// Syntactic equality of two argument expressions (used to distinguish public vs secret parameters in `Trace.of`).
 let rec pkArgsIdentical (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (depth: int) : bool =
-    if aN < 0 || bN < 0 || depth > 8 then false
+    if aN < 0 || bN < 0 || aN >= ast.Kind.Length || bN >= ast.Kind.Length || depth > ast.Kind.Length then false
     elif aN = bN then true
     else
         let oa = aN
@@ -152,7 +152,7 @@ let pkFnBodyNode (fi: int) (ast: AstSoA) (sym: SymStore) : int =
 /// Returns `true` if `nid` depends on any secret-tainted variable in `tArr` (or if depth/construct is unknown).
 let rec pkExprTainted (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (tArr: int array) (tCnt: int array) (depth: int) : bool =
     if nid < 0 then false
-    elif depth > 32 then true
+    elif nid >= ast.Kind.Length || depth > ast.Kind.Length then true
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -283,16 +283,29 @@ let pkResolveCtFnArg (argN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             else -1
         else -1
 
+/// True iff function `fi` is already on the active const-time call path `active.[0..callDepth-1]` (recursive cycle).
+/// A cycle-free call path visits each function at most once, so `callDepth` never exceeds the function count.
+let pkCtCalleeActive (active: int array) (callDepth: int) (fi: int) : bool =
+    require (0 <= callDepth && callDepth <= active.Length)
+    let mutable hit = false
+    let mutable i = 0
+    while i < callDepth && not hit do
+        invariant (0 <= i && i <= callDepth)
+        decreases (callDepth - i)
+        if active.[i] = fi then hit <- true
+        i <- i + 1
+    hit
+
 /// Interprocedural fail-closed constant-time non-interference checker:
 ///   checkMode = 1 -> `Trace.ensureSameBranches` (forbids secret-tainted `if`/`while`/`for`/`match`/`&&`/`||`/`/`/`%` & callee leaks)
 ///   checkMode = 2 -> `Trace.ensureSameMemoryAddresses` (forbids secret-tainted `arr.[idx]` index & callee leaks)
 /// Returns `PK_PROVED` iff zero leaks found, `PK_REFUTED` iff a secret-dependent observation is detected, `PK_UNSETTLED` if opaque/deep.
-let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) (callDepth: int) (depth: int) : int =
+let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) (active: int array) (callDepth: int) (depth: int) : int =
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     if nid < 0 then (int ProofOutcome.Proved)
-    elif depth > 48 || callDepth > 8 then (int ProofOutcome.Unsettled)
+    elif nid >= ast.Kind.Length || depth > ast.Kind.Length || callDepth < 0 || callDepth >= active.Length then (int ProofOutcome.Unsettled)
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -303,13 +316,13 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let mutable v = (int ProofOutcome.Proved)
             let mutable i = 0
             while i < bCnt && v = (int ProofOutcome.Proved) do
-                v <- pkCheckConstTimeBody ex.[bStart + i] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                v <- pkCheckConstTimeBody ex.[bStart + i] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 i <- i + 1
             v
         | NodeKind.Let ->
             let vTok = ast.F1.[o].Idx
             let rhsN = ast.F4.[o].Idx
-            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
             if v = (int ProofOutcome.Proved) && vTok >= 0 then
                 let vh = pkHashSlice src (tokStart tok vTok) (tokLen tok vTok)
                 if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Var) then
@@ -324,7 +337,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let nStart = ast.F1.[o].Idx
             let arity = ast.F2.[o].Idx
             let rhsN = ast.F3.[o].Idx
-            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
             if v = (int ProofOutcome.Proved) && pkExprTainted rhsN src tok ast ex tArr tCnt 0 then
                 let mutable ti = 0
                 while ti < arity do
@@ -336,7 +349,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
         | NodeKind.AssignVar ->
             let vTok = ast.F1.[o].Idx
             let rhsN = ast.F2.[o].Idx
-            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            let v = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
             if v = (int ProofOutcome.Proved) && vTok >= 0 then
                 let vh = pkHashSlice src (tokStart tok vTok) (tokLen tok vTok)
                 if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Var) then
@@ -348,10 +361,10 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
         | NodeKind.AssignField ->
             let recN = ast.F1.[o].Idx
             let rhsN = ast.F3.[o].Idx
-            let v1 = pkCheckConstTimeBody recN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            let v1 = pkCheckConstTimeBody recN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
             if v1 <> (int ProofOutcome.Proved) then v1
             else
-                let v2 = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                let v2 = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v2 = (int ProofOutcome.Proved) && pkExprTainted rhsN src tok ast ex tArr tCnt 0 && recN >= 0 && (int ast.Kind.[recN]) = (int NodeKind.Var) then
                     let rt = ast.F1.[recN].Idx
                     if rt >= 0 then pkTaintAddWithAliases tArr tCnt (pkHashSlice src (tokStart tok rt) (tokLen tok rt))
@@ -361,18 +374,18 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             if checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
                 (int ProofOutcome.Refuted)
             else
-                let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
                 else
-                    let v2 = pkCheckConstTimeBody ast.F2.[o].Idx checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                    let v2 = pkCheckConstTimeBody ast.F2.[o].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                     if v2 <> (int ProofOutcome.Proved) then v2
-                    else pkCheckConstTimeBody ast.F3.[o].Idx checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                    else pkCheckConstTimeBody ast.F3.[o].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
         | NodeKind.While ->
             let condN = ast.F1.[o].Idx
             if checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
                 (int ProofOutcome.Refuted)
             else
-                let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                let v1 = pkCheckConstTimeBody condN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
                 else
                     // Least-fixpoint loop taint propagation (runs until taint set stabilizes, <= 64 rounds)!
@@ -381,7 +394,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                     let mutable iter = 0
                     while changed && v = (int ProofOutcome.Proved) && iter < 64 do
                         let prevCnt = tCnt.[0]
-                        v <- pkCheckConstTimeBody ast.F2.[o].Idx checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                        v <- pkCheckConstTimeBody ast.F2.[o].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                         if v = (int ProofOutcome.Proved) && checkMode = 1 && pkExprTainted condN src tok ast ex tArr tCnt 0 then
                             v <- (int ProofOutcome.Refuted)
                         changed <- tCnt.[0] > prevCnt
@@ -393,10 +406,10 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             if checkMode = 1 && (pkExprTainted loN src tok ast ex tArr tCnt 0 || pkExprTainted hiN src tok ast ex tArr tCnt 0) then
                 (int ProofOutcome.Refuted)
             else
-                let v1 = pkCheckConstTimeBody loN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                let v1 = pkCheckConstTimeBody loN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
                 else
-                    let v2 = pkCheckConstTimeBody hiN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                    let v2 = pkCheckConstTimeBody hiN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                     if v2 <> (int ProofOutcome.Proved) then v2
                     else
                         let mutable v = (int ProofOutcome.Proved)
@@ -404,7 +417,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                         let mutable iter = 0
                         while changed && v = (int ProofOutcome.Proved) && iter < 64 do
                             let prevCnt = tCnt.[0]
-                            v <- pkCheckConstTimeBody ast.F5.[o] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                            v <- pkCheckConstTimeBody ast.F5.[o] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                             changed <- tCnt.[0] > prevCnt
                             iter <- iter + 1
                         v
@@ -413,7 +426,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             if checkMode = 1 && pkExprTainted scrutN src tok ast ex tArr tCnt 0 then
                 (int ProofOutcome.Refuted)
             else
-                let v0 = pkCheckConstTimeBody scrutN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                let v0 = pkCheckConstTimeBody scrutN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v0 <> (int ProofOutcome.Proved) then v0
                 else
                     let aStart = ast.F2.[o].Idx
@@ -426,9 +439,9 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                         if gN >= 0 && checkMode = 1 && pkExprTainted gN src tok ast ex tArr tCnt 0 then
                             v <- (int ProofOutcome.Refuted)
                         else
-                            if gN >= 0 then v <- pkCheckConstTimeBody gN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                            if gN >= 0 then v <- pkCheckConstTimeBody gN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                             if v = (int ProofOutcome.Proved) then
-                                v <- pkCheckConstTimeBody ast.F3.[armN].Idx checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                                v <- pkCheckConstTimeBody ast.F3.[armN].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                         i <- i + 1
                     v
         | NodeKind.Index | NodeKind.AssignIdx ->
@@ -437,14 +450,14 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             if checkMode = 2 && pkExprTainted idxN src tok ast ex tArr tCnt 0 then
                 (int ProofOutcome.Refuted)
             else
-                let v1 = pkCheckConstTimeBody arrN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                let v1 = pkCheckConstTimeBody arrN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
                 else
-                    let v2 = pkCheckConstTimeBody idxN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                    let v2 = pkCheckConstTimeBody idxN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                     if v2 <> (int ProofOutcome.Proved) || k = (int NodeKind.Index) then v2
                     else
                         let rhsN = ast.F3.[o].Idx
-                        let v3 = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                        let v3 = pkCheckConstTimeBody rhsN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                         if v3 = (int ProofOutcome.Proved) && pkExprTainted rhsN src tok ast ex tArr tCnt 0 && arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var) then
                             let at = ast.F1.[arrN].Idx
                             if at >= 0 then pkTaintAddWithAliases tArr tCnt (pkHashSlice src (tokStart tok at) (tokLen tok at))
@@ -458,28 +471,28 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             elif checkMode = 1 && (op = (int TokenKind.Slash) || op = (int TokenKind.Mod)) && (pkExprTainted lN src tok ast ex tArr tCnt 0 || pkExprTainted rN src tok ast ex tArr tCnt 0) then
                 (int ProofOutcome.Refuted)
             else
-                let v1 = pkCheckConstTimeBody lN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                let v1 = pkCheckConstTimeBody lN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 if v1 <> (int ProofOutcome.Proved) then v1
-                else pkCheckConstTimeBody rN checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                else pkCheckConstTimeBody rN checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
         | NodeKind.Unary ->
-            pkCheckConstTimeBody ast.F2.[o].Idx checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+            pkCheckConstTimeBody ast.F2.[o].Idx checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
         | NodeKind.Tuple | NodeKind.ArrLit ->
             let eStart = ast.F1.[o].Idx
             let eCnt = ast.F2.[o].Idx
             let mutable v = (int ProofOutcome.Proved)
             let mutable i = 0
             while i < eCnt && v = (int ProofOutcome.Proved) do
-                v <- pkCheckConstTimeBody ex.[eStart + i] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                v <- pkCheckConstTimeBody ex.[eStart + i] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 i <- i + 1
             v
         | NodeKind.Record ->
             let baseE = ast.F1.[o].Idx
-            let mutable v = if baseE >= 0 then pkCheckConstTimeBody baseE checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1) else (int ProofOutcome.Proved)
+            let mutable v = if baseE >= 0 then pkCheckConstTimeBody baseE checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1) else (int ProofOutcome.Proved)
             let fStart = ast.F2.[o].Idx
             let fCnt = ast.F3.[o].Idx
             let mutable i = 0
             while i < fCnt && v = (int ProofOutcome.Proved) do
-                v <- pkCheckConstTimeBody ex.[fStart + i * 2 + 1] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                v <- pkCheckConstTimeBody ex.[fStart + i * 2 + 1] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 i <- i + 1
             v
         | NodeKind.Call ->
@@ -488,7 +501,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
             let mutable v = (int ProofOutcome.Proved)
             let mutable i = 0
             while i < aCnt && v = (int ProofOutcome.Proved) do
-                v <- pkCheckConstTimeBody ex.[aStart + i] checkMode src tok ast ex sym tArr tCnt callDepth (depth + 1)
+                v <- pkCheckConstTimeBody ex.[aStart + i] checkMode src tok ast ex sym tArr tCnt active callDepth (depth + 1)
                 i <- i + 1
             if v = (int ProofOutcome.Proved) && (ast.F4.[o].Idx = (int CallKind.User) || ast.F4.[o].Idx = (int CallKind.FnLambda)) then
                 let cfi = ast.F5.[o]
@@ -537,8 +550,13 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                             if pkTaintHas tArr tCnt ch then
                                 pkTaintAdd cTArr cTCnt ch
                             ci <- ci + 1
-                    if cTCnt.[0] > 0 && cBodyN >= 0 then
-                        v <- pkCheckConstTimeBody cBodyN checkMode src tok ast ex sym cTArr cTCnt (callDepth + 1) 0
+                    let cCyc = pkCtCalleeActive active callDepth cfi
+                    if cCyc && cTCnt.[0] > 0 && cBodyN >= 0 then
+                        // Recursive cycle on the active call path: fail closed instead of unfolding to an arbitrary depth.
+                        v <- (int ProofOutcome.Unsettled)
+                    if not cCyc && cTCnt.[0] > 0 && cBodyN >= 0 then
+                        active.[callDepth] <- cfi
+                        v <- pkCheckConstTimeBody cBodyN checkMode src tok ast ex sym cTArr cTCnt active (callDepth + 1) 0
                         // Propagate out-parameter & mutable-capture taint back to caller + aliases!
                         if v = (int ProofOutcome.Proved) then
                             let mutable bi = 0
@@ -615,7 +633,11 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                                     if pkTaintHas tArr tCnt chR then pkTaintAdd rTArr rTCnt chR
                                     ciR <- ciR + 1
                             if rTCnt.[0] > 0 then
-                                v <- pkCheckConstTimeBody rBodyN checkMode src tok ast ex sym rTArr rTCnt (callDepth + 1) 0
+                                if pkCtCalleeActive active callDepth resFi then
+                                    v <- (int ProofOutcome.Unsettled)
+                                else
+                                    active.[callDepth] <- resFi
+                                    v <- pkCheckConstTimeBody rBodyN checkMode src tok ast ex sym rTArr rTCnt active (callDepth + 1) 0
                         else
                             v <- (int ProofOutcome.Unsettled)
                     else
@@ -646,7 +668,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                         pkTaintAdd lTArr lTCnt ch
                     ci <- ci + 1
             if lTCnt.[0] > 0 then
-                pkCheckConstTimeBody ast.F3.[o].Idx checkMode src tok ast ex sym lTArr lTCnt callDepth (depth + 1)
+                pkCheckConstTimeBody ast.F3.[o].Idx checkMode src tok ast ex sym lTArr lTCnt active callDepth (depth + 1)
             else
                 (int ProofOutcome.Proved)
         | NodeKind.Int | NodeKind.Bool | NodeKind.Unit | NodeKind.Str | NodeKind.Var | NodeKind.Field | NodeKind.ArrLength | NodeKind.Qname | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
@@ -656,7 +678,7 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
 
 /// Unwrap a `Trace.*` pipeline argument back to its root `(Trace.of callA, Trace.of callB)` tuple node.
 let rec pkUnwrapTracePair (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : int =
-    if nid < 0 || depth > 12 then -1
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then -1
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -705,7 +727,7 @@ let pkExtractLinearSensitivity (fi: int) (src: int array) (tok: TokenSoA) (ast: 
 /// Populates `outIdx.[0..cnt-1]` (element indices), `outCoeff.[0..cnt-1]` (|coeff|), `outCnt.[0] = cnt` (up to 16).
 let rec pkCollectArrQueryExpr (nid: int) (arrH: int) (scale: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (outIdx: int array) (outCoeff: int array) (outCnt: int array) (depth: int) : bool =
     require (depth >= 0 && outIdx.Length >= 16 && outCoeff.Length >= 16 && outCnt.Length >= 1)
-    if nid < 0 || depth > 12 then false
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then false
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -885,7 +907,7 @@ let pkMatchIvPlusConst (exprN: int) (ivH: int) (src: int array) (tok: TokenSoA) 
 ///   arrSumSt.[0]=ok(1/0), arrSumSt.[1]=accSeenCnt, arrSumSt.[2]=arrParamIdx(-1 unset),
 ///   arrSumSt.[3]=offsetBitmask, arrSumSt.[4]=arrTermCnt
 let rec pkCollectArrSumTerms (nid: int) (ivH: int) (retH: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (arrSumSt: int array) (depth: int) : unit =
-    if arrSumSt.[0] = 0 || nid < 0 || depth > 16 then
+    if arrSumSt.[0] = 0 || nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then
         arrSumSt.[0] <- 0
     else
         let o = nid
@@ -1354,7 +1376,7 @@ let pkClassifyAlignTerm (nid: int) (hA: int) (hB: int) (src: int array) (tok: To
 
 /// Accumulate linear form over the 4 relational loop-state slots `[0]=ok, [1]=c0, [2]=cIdxA, [3]=cIdxB, [4]=cAccA, [5]=cAccB`.
 let rec pkAccumAlignInv (nid: int) (scale: int) (hA: int) (hB: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (outM: int array) (depth: int) : unit =
-    if outM.[0] = 0 || nid < 0 || depth > 12 then
+    if outM.[0] = 0 || nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then
         outM.[0] <- 0
     else
         let cls = pkClassifyAlignTerm nid hA hB src tok ast
@@ -1391,7 +1413,7 @@ let rec pkAccumAlignInv (nid: int) (scale: int) (hA: int) (hB: int) (src: int ar
             else outM.[0] <- 0
 
 let rec pkVerifyAlignInvBody (invN: int) (hA: int) (hB: int) (sA: int) (sB: int) (dA: int array) (dB: int array) (callA: int) (callB: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
-    if invN < 0 || depth > 8 || (int ast.Kind.[invN]) <> (int NodeKind.Binop) then (int ProofOutcome.Unsettled)
+    if invN < 0 || invN >= ast.Kind.Length || depth > ast.Kind.Length || (int ast.Kind.[invN]) <> (int NodeKind.Binop) then (int ProofOutcome.Unsettled)
     else
         let op = ast.F1.[invN].Idx
         let lN = ast.F2.[invN].Idx
@@ -1690,5 +1712,7 @@ let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) 
                                         pkTaintAdd tArr tCnt (pkHashSlice src (tokStart tok pnt) (tokLen tok pnt))
                                 pi <- pi + 1
                             let checkMode = if ck = (int CallKind.TraceSameBranches) then 1 else 2
-                            pkCheckConstTimeBody ast.F5.[dn] checkMode src tok ast ex sym tArr tCnt 0 0
+                            let fnCntCt = st.[(stSlotIdx StateSlot.FnCnt)]
+                            let ctActive : int array = Array.zeroCreate (if fnCntCt > 0 then fnCntCt + 1 else 1)
+                            pkCheckConstTimeBody ast.F5.[dn] checkMode src tok ast ex sym tArr tCnt ctActive 0 0
 

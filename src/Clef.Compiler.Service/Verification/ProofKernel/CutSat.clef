@@ -23,7 +23,6 @@ open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 let literal PK_CS_MAX_VARS = 64
 let literal PK_CS_MAX_CONSTRS = 256
 let literal PK_CS_MAX_NEQ = 32
-let literal PK_CS_MAX_STEPS = 512
 let literal PK_CS_ROW_STRIDE = 68
 let literal PK_CS_LE_BASE = 16
 let literal PK_CS_NEQ_BASE = 17424
@@ -880,11 +879,10 @@ let pkCutSatSolveCore (cs: int array) (numVars: int) (outCoreMask: int array) : 
                     let remLim = remCnt
                     let tryOff : int array = Array.zeroCreate PK_CS_MAX_VARS
                     let mutable lvl = 0
-                    let mutable steps = 0
-                    while lvl < remLim && not foundUnsat && steps < PK_CS_MAX_STEPS do
-                        invariant (0 <= lvl && lvl <= remLim && 0 <= steps && steps <= PK_CS_MAX_STEPS)
-                        decreases (PK_CS_MAX_STEPS - steps)
-                        steps <- steps + 1
+                    // No artificial step cap: every backjump commits a strictly new or strictly tightened `Le` row,
+                    // so the search ends on UNSAT, a full model, `PK_CS_MAX_CONSTRS` saturation, or a
+                    // `PK_SAFE_LIM` / `PK_SAFE_SUM` overflow (all fail-closed via `-1`).
+                    while lvl < remLim && not foundUnsat do
                         let rLvl = pkCutSatSearchStep cs nVars remLim lvl tryOff outCoreMask
                         if rLvl = -2 then foundUnsat <- true
                         elif rLvl < 0 || rLvl > remLim then lvl <- remLim
@@ -893,7 +891,7 @@ let pkCutSatSolveCore (cs: int array) (numVars: int) (outCoreMask: int array) : 
 
 /// Top-level Pure-Integer `CutSAT` UNSAT solver with exact bounded disequality splitting (up to depth 2).
 /// Returns `1` iff provably UNSAT over $\mathbb{Z}$ (with `outCoreMask.[0]` holding the exact OR of participating `originMask`s),
-/// or `0` on SAT / budget / overflow (strict fail-closed).
+/// or `0` on SAT / table capacity / overflow (strict fail-closed).
 let rec pkCutSatSolveDepth (cs: int array) (numVars: int) (outCoreMask: int array) (splitDepth: int) : int =
     require (cs.Length >= PK_CS_ALLOC_LEN && numVars >= 0 && numVars <= PK_CS_MAX_VARS && outCoreMask.Length >= 1 && splitDepth >= 0 && splitDepth <= 2)
     ensure fun r -> r = 0 || r = 1

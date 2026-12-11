@@ -664,7 +664,7 @@ let rec pkTnumEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     let _sRecBitFld = sym.Ext.RecBitFld
-    if nid < 0 || depth > 16 then { Val = 0; Mask = -1 }
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then { Val = 0; Mask = -1 }
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -832,7 +832,7 @@ let pkHashBvSlice (vh: int) (effMask: int) (shiftR: int) : int =
 /// a canonical `(vh, effMask, shiftR)` sub-mask slice key, `-1` if it reduces to constant 0, or `0` if unsettled.
 let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     let _sFn = sym.Core.Fn
-    if nid < 0 || depth > 14 || shiftR < 0 || shiftR >= 63 then 0
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || shiftR < 0 || shiftR >= 63 then 0
     else
         let tB : int array = Array.zeroCreate 2
         pkTnumEval nid src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode subCnt tB 0

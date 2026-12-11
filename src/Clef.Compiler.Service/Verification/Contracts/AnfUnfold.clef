@@ -53,7 +53,6 @@ type ReqLetTrackSlot =
 
 let literal RL_TRACK_CAP = 64
 let literal RL_TRACK_STRIDE = 10
-let literal CHK_UNFOLD_NODE_BUDGET = 2048
 
 let rlTrackIdx (entry: int) (slot: ReqLetTrackSlot) : int =
     require (entry >= 0 && entry < RL_TRACK_CAP && (int slot) >= 0 && (int slot) < RL_TRACK_STRIDE)
@@ -65,11 +64,11 @@ prove phg_rfc0006_rl_track_layout =
     ()
 
 let rec ccExprUsesMutHash (nid: int) (mutH: int array) (mutCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
-    require (0 <= depth && depth <= 32 && mutCnt >= 0 && mutCnt <= mutH.Length)
-    decreases (32 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && mutCnt >= 0 && mutCnt <= mutH.Length)
+    decreases (ast.Kind.Length - depth)
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
-    if nid < 0 || depth >= 32 then false
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -166,9 +165,9 @@ let rec ccExprUsesMutHash (nid: int) (mutH: int array) (mutCnt: int) (src: int a
         | _ -> false
 
 let rec ccExprHasFieldRead (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 32)
-    decreases (32 - depth)
-    if nid < 0 || depth >= 32 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -206,9 +205,9 @@ let rec ccExprHasFieldRead (nid: int) (ast: AstSoA) (ex: int array) (depth: int)
         | _ -> false
 
 let rec ccExprCallsFi (nid: int) (targetFi: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 32)
-    decreases (32 - depth)
-    if nid < 0 || targetFi < 0 || depth >= 32 then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || targetFi < 0 || depth >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -314,9 +313,9 @@ let ccTaintByVarHash (vh: int) (isShadow: bool) (rlTbl: ReqLetTrackSoA) (rlCnt: 
 
 let rec ccPreTaintLoopMuts (nid: int) (rlTbl: ReqLetTrackSoA) (rlCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
-    require (0 <= depth && depth <= 32 && rlCnt >= 0 && rlCnt <= RL_TRACK_CAP && fMeta.Length >= FMETA_LEN)
-    decreases (32 - depth)
-    if nid >= 0 && depth < 32 then
+    require (0 <= depth && depth <= ast.Kind.Length && rlCnt >= 0 && rlCnt <= RL_TRACK_CAP && fMeta.Length >= FMETA_LEN)
+    decreases (ast.Kind.Length - depth)
+    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.AssignVar ->
@@ -1301,11 +1300,14 @@ let rec ccAnfWalkFn
                 let curRl = if rlCntBox.[0] >= 0 && rlCntBox.[0] <= RL_TRACK_CAP then rlCntBox.[0] else RL_TRACK_CAP
                 if ccExprNeedsAnf predN rlTbl curRl src tok ast ex sym 0 then
                     let budget : int array = Array.zeroCreate 1
-                    budget.[0] <- CHK_UNFOLD_NODE_BUDGET
+                    // No artificial node cap: the only budget is the physical AST arena headroom (acyclic `require let`
+                    // chains are well-founded via `rlCnt := rlHit`; recursive callee inlining is bounded by the depth guard).
+                    let astUsed = st.[(stSlotIdx StateSlot.AstCnt)]
+                    budget.[0] <- (if astUsed >= 0 && astUsed < ast.Kind.Length then ast.Kind.Length - astUsed else 0)
                     let emptyH : int array = Array.zeroCreate 1
                     let unfoldedN = ccAnfUnfoldExpr predN emptyH emptyH 0 rlTbl curRl src tok ast ex sym st synthCtr budget 0
                     if budget.[0] < 0 || unfoldedN < 0 then
-                        ccReportDiagAt "CCS8488 [KernelProofRejected]: dynamic check ANF unfolding exceeded node budget" tok ast nid (int DiagKind.KernelRejected) sym st
+                        ccReportDiagAt "CCS8488 [KernelProofRejected]: dynamic check ANF unfolding exhausted AST arena capacity or recursive inlining depth" tok ast nid (int DiagKind.KernelRejected) sym st
                     else
                         ast.F5.[o] <- unfoldedN + 1
             ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
@@ -1509,9 +1511,9 @@ let ccVerifyAllTypeInvariants (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
 
 /// Fast AST check: does expression `nid` touch any type carrying a direct or transitive type `invariant`?
 let rec ccExprTouchesInvType (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
-    require (0 <= depth && depth <= 32)
-    decreases (32 - depth)
-    if nid < 0 || depth >= 32 || nid >= ast.Kind.Length then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         let ty = ast.Ty.[o].Idx
@@ -1594,9 +1596,9 @@ let rec ccExprTouchesInvType (nid: int) (ast: AstSoA) (ex: int array) (sym: SymS
 /// Narrow e-graph gate for type invariants: only enable `Eg` when the function constructs, mutates, or directly
 /// accepts a value carrying a type invariant (not merely passing an SoA wrapper containing `View<NodeIndex>`).
 let rec ccExprNeedsInvEg (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
-    require (0 <= depth && depth <= 32)
-    decreases (32 - depth)
-    if nid < 0 || depth >= 32 || nid >= ast.Kind.Length then false
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with

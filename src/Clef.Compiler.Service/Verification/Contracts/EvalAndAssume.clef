@@ -1954,8 +1954,8 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
     outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 0
     outB.[outOff + abSlot ArithBoundSlot.BaseH] <- 0
     outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- 0
-    if nid >= 0 && depth <= 16 then
-        let useStk = fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && fEnv.ArithStk.Length >= 320
+    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
+        let useStk = depth < 16 && fEnv.FoldMask.Length >= 1 && (fEnv.FoldMask.[0] &&& FOLD_BIT_ARITH_STK) <> 0 && fEnv.ArithStk.Length >= 320
         let o = nid
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Int) then
@@ -1977,7 +1977,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         elif k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CastInt) && ast.F5.[o] >= 0 then
             ccEvalArithInto ast.F5.[o] src tok ast fEnv fMeta subParamH subArgNode subCnt outB outOff (depth + 1)
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
-            if useStk && fEnv.ArithStk.Length >= 320 then
+            if useStk && depth < 16 && fEnv.ArithStk.Length >= 320 then
                 let sOff = (depth + 1) * 16
                 ccEvalArithInto ast.F2.[o].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt fEnv.ArithStk sOff (depth + 1)
                 if fEnv.ArithStk.[sOff + abSlot ArithBoundSlot.HasHi] <> 0 then
@@ -1998,7 +1998,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     outB.[outOff + abSlot ArithBoundSlot.Hi] <- -(sub.[abSlot ArithBoundSlot.Lo])
                 outB.[outOff + abSlot ArithBoundSlot.Neq0] <- sub.[abSlot ArithBoundSlot.Neq0]
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Bnot) then
-            if useStk && fEnv.ArithStk.Length >= 320 then
+            if useStk && depth < 16 && fEnv.ArithStk.Length >= 320 then
                 let sOff = (depth + 1) * 16
                 ccEvalArithInto ast.F2.[o].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt fEnv.ArithStk sOff (depth + 1)
                 if fEnv.ArithStk.[sOff + abSlot ArithBoundSlot.HasLo] <> 0 && fEnv.ArithStk.[sOff + abSlot ArithBoundSlot.HasHi] <> 0 && fEnv.ArithStk.[sOff + abSlot ArithBoundSlot.Lo] = fEnv.ArithStk.[sOff + abSlot ArithBoundSlot.Hi] then
@@ -2040,7 +2040,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             elif not didSubstExpr then
                 let mutable kh = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
                 if kh = 0 && k = (int NodeKind.Field) && toFieldKind ast.F4.[o].Idx <> FieldKind.EnumMember then
-                    if useStk && fEnv.ArithStk.Length >= 320 then
+                    if useStk && depth < 16 && fEnv.ArithStk.Length >= 320 then
                         let bOff = (depth + 1) * 16
                         ccEvalArithInto ast.F1.[o].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt fEnv.ArithStk bOff (depth + 1)
                         if fEnv.ArithStk.[bOff + abSlot ArithBoundSlot.BaseH] <> 0 && fEnv.ArithStk.[bOff + abSlot ArithBoundSlot.BaseOff] = 0 then
@@ -2063,7 +2063,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         let mutable iHi = 0
                         let mutable iBaseH = 0
                         let mutable iBaseOff = 0
-                        if useStk && fEnv.ArithStk.Length >= 320 then
+                        if useStk && depth < 16 && fEnv.ArithStk.Length >= 320 then
                             let iOff = (depth + 1) * 16
                             ccEvalArithInto ast.F2.[o].Idx src tok ast fEnv fMeta subParamH subArgNode subCnt fEnv.ArithStk iOff (depth + 1)
                             iHasLo <- fEnv.ArithStk.[iOff + abSlot ArithBoundSlot.HasLo]
@@ -2210,7 +2210,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 if outB.[outOff + abSlot ArithBoundSlot.HasLo] <> 0 && outB.[outOff + abSlot ArithBoundSlot.Lo] > 0 then outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 1
                 elif outB.[outOff + abSlot ArithBoundSlot.HasHi] <> 0 && outB.[outOff + abSlot ArithBoundSlot.Hi] < 0 then outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 1
             else
-                if useStk && fEnv.ArithStk.Length >= 320 then
+                if useStk && depth < 16 && fEnv.ArithStk.Length >= 320 then
                     let lOff = (depth + 1) * 16
                     let rOff = lOff + 8
                     ccEvalArithInto lNode src tok ast fEnv fMeta subParamH subArgNode subCnt fEnv.ArithStk lOff (depth + 1)
@@ -2276,8 +2276,8 @@ let ccEvalArith (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv:
 /// Evaluate a floating-point / unit-of-measure (`float<'u>`) expression into exact scaled `LRA_SCALE` (10^6) open/closed intervals:
 /// `outB.[0]=hasLo(0=none,1=>=,2=>)`, `outB.[1]=lo`, `outB.[2]=hasHi(0=none,1=<=,2=<)`, `outB.[3]=hi`, `outB.[4]=neq0`, `outB.[5]=baseH`, `outB.[6]=off`.
 let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 16 && subCnt >= 0 && outB.Length >= 8)
-    decreases (16 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outB.Length >= 8)
+    decreases (ast.Kind.Length - depth)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     let fDef = fEnv.Def
     let fv = fEnv.Var
@@ -2288,7 +2288,7 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
     outB.[abSlot ArithBoundSlot.Neq0] <- 0
     outB.[abSlot ArithBoundSlot.BaseH] <- 0
     outB.[abSlot ArithBoundSlot.BaseOff] <- 0
-    if nid >= 0 && depth < 16 then
+    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
         let o = nid
         let k = (int ast.Kind.[o])
         match toNodeKind (k) with
@@ -3365,7 +3365,7 @@ let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (
     let _sFn = sym.Core.Fn
     let fDef = fEnv.Def
     let fv = fEnv.Var
-    if nid < 0 || depth > 16 then ()
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then ()
     else
         // Stage 3b: Also mirror assumption into the SoA e-graph ONLY when function needs E-graph (contracts/proofs)!
         if depth = 0 && fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 then

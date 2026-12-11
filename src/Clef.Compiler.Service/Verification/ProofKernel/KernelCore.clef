@@ -86,7 +86,6 @@ let literal PK_HASH_LBRACK = 91
 let literal PK_HASH_RBRACK = 93
 let literal PK_HASH_PLUS = 43
 let literal PK_BYTE_MASK = 255
-let literal PK_KEY_DEPTH_LIM = 12
 
 let pkHashIdxConst (arrH: int) (iv: int) : int =
     ensure fun r -> r <> 0
@@ -126,9 +125,9 @@ let pkHashIdxSymOff (arrH: int) (baseH: int) (offV: int) : int =
 
 /// Pure declaration-local constant integer evaluator for canonical index keys (shared across ProofKernel & ContractChecker).
 let rec pkTryConstIndex (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outVal: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= PK_KEY_DEPTH_LIM && subCnt >= 0 && outVal.Length >= 1)
-    decreases (PK_KEY_DEPTH_LIM - depth)
-    if nid < 0 || depth >= PK_KEY_DEPTH_LIM || nid >= ast.Kind.Length then false
+    require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outVal.Length >= 1)
+    decreases (ast.Kind.Length - depth)
+    if nid < 0 || depth >= ast.Kind.Length || nid >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -192,7 +191,7 @@ let rec pkTryConstIndex (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 /// Single source of truth shared between ProofKernel and ContractChecker (zero T2/T3 key-hash drift!).
 let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0)
-    if nid < 0 || depth > PK_KEY_DEPTH_LIM then 0
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length then 0
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -765,7 +764,7 @@ let pkCheckLexStepExact (e1: int) (e2: int) (arity: int) (src: int array) (tok: 
 /// (`check_forall_nat_sound` in `ClefSpec.Semantics.ErasableContracts`).
 let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (okOut: int array) (depth: int) : int =
     let _sConst = sym.Core.Const
-    if nid < 0 || depth > 24 || okOut.[0] = 0 then
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || okOut.[0] = 0 then
         okOut.[0] <- 0
         0
     else
@@ -904,7 +903,7 @@ let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCn
             0
 
 let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (okOut: int array) (depth: int) : bool =
-    if nid < 0 || depth > 24 || okOut.[0] = 0 then
+    if nid < 0 || nid >= ast.Kind.Length || depth > ast.Kind.Length || okOut.[0] = 0 then
         okOut.[0] <- 0
         false
     else

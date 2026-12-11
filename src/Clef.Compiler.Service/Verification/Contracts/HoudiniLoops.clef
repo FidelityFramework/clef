@@ -37,20 +37,20 @@ open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
 // body preservation (silently dropping any non-inductive candidate).
 // =========================================================================
 
-let literal CC_SYNTH_MAX_VARS = 16
-let literal CC_SYNTH_MAX_CANDS = 64
-let literal CC_SYNTH_MAX_ROUNDS = 12
+let literal CC_SYNTH_MAX_VARS = 64
+let literal CC_SYNTH_MAX_CANDS = 512
 
 prove cc_synth_cap_sanity () =
-    ensure (CC_SYNTH_MAX_VARS = 16 && CC_SYNTH_MAX_CANDS = 64 && CC_SYNTH_MAX_ROUNDS = 12)
+    ensure (CC_SYNTH_MAX_VARS = 64 && CC_SYNTH_MAX_CANDS = 512 && CC_SYNTH_MAX_VARS <= CC_SYNTH_MAX_CANDS)
 
-/// Collect up to 16 distinct scalar mutable variable hashes assigned via `NK_ASSIGN_VAR` inside `nid`.
-/// Returns `false` (fail-closed, Sin #5) if AST depth cap (20), block cap (16), nested loop/match (unsupported by `ccSynthStepBody`), or variable table cap (16) is exceeded.
+/// Collect up to `CC_SYNTH_MAX_VARS` distinct scalar mutable variable hashes assigned via `NK_ASSIGN_VAR` inside `nid`.
+/// Depth is bounded by the finite AST size (`ast.Kind.Length`), so any block length and nesting depth is scanned completely.
+/// Returns `false` (fail-closed, Sin #5) on nested loop/match (unsupported by `ccSynthStepBody`) or variable table overflow.
 let rec ccCollectAssignedScalarVars (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (outV: int array) (outCnt: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 20 && outV.Length >= CC_SYNTH_MAX_VARS && outCnt.Length >= 1)
-    decreases (20 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && outV.Length >= CC_SYNTH_MAX_VARS && outCnt.Length >= 1)
+    decreases (ast.Kind.Length - depth)
     if nid < 0 then true
-    elif depth = 20 then false
+    elif nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -79,14 +79,12 @@ let rec ccCollectAssignedScalarVars (nid: int) (src: int array) (tok: TokenSoA) 
         | NodeKind.Block ->
             let bS = ast.F1.[o].Idx
             let bC = ast.F2.[o].Idx
-            if bC > 16 then false
-            else
-                let mutable ok = true
-                let mutable i = 0
-                while i < bC && ok do
-                    if not (ccCollectAssignedScalarVars ex.[bS + i] src tok ast ex outV outCnt (depth + 1)) then ok <- false
-                    i <- i + 1
-                ok
+            let mutable ok = true
+            let mutable i = 0
+            while i < bC && ok do
+                if not (ccCollectAssignedScalarVars ex.[bS + i] src tok ast ex outV outCnt (depth + 1)) then ok <- false
+                i <- i + 1
+            ok
         | NodeKind.If ->
             ccCollectAssignedScalarVars ast.F2.[o].Idx src tok ast ex outV outCnt (depth + 1) &&
             ccCollectAssignedScalarVars ast.F3.[o].Idx src tok ast ex outV outCnt (depth + 1)
@@ -96,12 +94,12 @@ let rec ccCollectAssignedScalarVars (nid: int) (src: int array) (tok: TokenSoA) 
             false
         | _ -> true
 
-/// Fast read-only check whether `nid` contains any `NK_ASSIGN_VAR` (fail-closed `true` at depth cap).
+/// Fast read-only check whether `nid` contains any `NK_ASSIGN_VAR` (depth bounded by finite AST size; fail-closed `true` on malformed ids).
 let rec ccSynthHasAssignVar (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
-    require (0 <= depth && depth <= 20)
-    decreases (20 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
     if nid < 0 then false
-    elif depth = 20 then true
+    elif nid >= ast.Kind.Length || depth >= ast.Kind.Length then true
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -155,9 +153,9 @@ let ccSynthAddCand (cVarH: int array) (cKind: int array) (cVal: int array) (cOff
 
 /// Extract loop-guard counter candidate bounds from `condN` (`v < bound`, `bound > v`, `v > c`, `c < v`) verified at entry!
 let rec ccSynthCollectCondCands (condN: int) (asgnV: int array) (asgnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (cCnt: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 8 && asgnCnt >= 0 && asgnCnt <= asgnV.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && cCnt.Length >= 1)
-    decreases (8 - depth)
-    if condN >= 0 && depth < 8 && (int ast.Kind.[condN]) = (int NodeKind.Binop) then
+    require (0 <= depth && depth <= ast.Kind.Length && asgnCnt >= 0 && asgnCnt <= asgnV.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && cCnt.Length >= 1)
+    decreases (ast.Kind.Length - depth)
+    if condN >= 0 && condN < ast.Kind.Length && depth < ast.Kind.Length && (int ast.Kind.[condN]) = (int NodeKind.Binop) then
         let op = ast.F1.[condN].Idx
         let lN = ast.F2.[condN].Idx
         let rN = ast.F3.[condN].Idx
@@ -214,10 +212,10 @@ let rec ccSynthCollectCondCands (condN: int) (asgnV: int array) (asgnCnt: int) (
 
 /// Scan `bodyN` for conditional clamp assignments (`if cond then ... v <- rhs ...`) to propose `[minLo, maxHi]` box candidates.
 let rec ccSynthCollectClampCands (nid: int) (asgnV: int array) (asgnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (cCnt: int array) (depth: int) : unit =
-    require (0 <= depth && depth <= 16 && asgnCnt >= 0 && asgnCnt <= asgnV.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && cCnt.Length >= 1)
-    decreases (16 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && asgnCnt >= 0 && asgnCnt <= asgnV.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && cCnt.Length >= 1)
+    decreases (ast.Kind.Length - depth)
     let fv = fEnv.Var
-    if nid >= 0 && depth < 16 then
+    if nid >= 0 && nid < ast.Kind.Length && depth < ast.Kind.Length then
         let o = nid
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Block) then
@@ -263,14 +261,15 @@ let rec ccSynthCollectClampCands (nid: int) (asgnV: int array) (asgnCnt: int) (s
 
 /// Silent, side-effect-free symbolic body abstract interpreter for inductive-step verification of synthesized loop invariants.
 /// Never touches `st`, `phgHdr`, `phgObs`, or `phgCts`.
-/// Returns `false` (fail-closed, Sin #5) on depth cap (20), pool exhaustion, or nested loops so synthesis aborts cleanly.
+/// Depth is bounded by the finite AST size (`ast.Kind.Length`), so bodies of any block length and nesting depth are stepped completely.
+/// Returns `false` (fail-closed, Sin #5) on malformed node ids, pool exhaustion, or nested loops so synthesis aborts cleanly.
 let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (depth: int) : bool =
-    require (0 <= depth && depth <= 20 && asgnCnt >= 0 && asgnCnt <= asgnV.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
-    decreases (20 - depth)
+    require (0 <= depth && depth <= ast.Kind.Length && asgnCnt >= 0 && asgnCnt <= asgnV.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    decreases (ast.Kind.Length - depth)
     let rEdge = relEnv.Edge
     let fv = fEnv.Var
     if nid < 0 then true
-    elif depth = 20 then false
+    elif nid >= ast.Kind.Length || depth >= ast.Kind.Length then false
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
@@ -279,14 +278,12 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (src: int a
         | NodeKind.Block ->
             let bS = ast.F1.[o].Idx
             let bC = ast.F2.[o].Idx
-            if bC > 16 then false
-            else
-                let mutable ok = true
-                let mutable i = 0
-                while i < bC && ok do
-                    if not (ccSynthStepBody ex.[bS + i] asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then ok <- false
-                    i <- i + 1
-                ok
+            let mutable ok = true
+            let mutable i = 0
+            while i < bC && ok do
+                if not (ccSynthStepBody ex.[bS + i] asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool (depth + 1)) then ok <- false
+                i <- i + 1
+            ok
         | NodeKind.Let ->
             let vt = ast.F1.[o].Idx
             let rhsN = ast.F4.[o].Idx
@@ -554,7 +551,7 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt
             // 3. Propose conditional clamp box bounds (`if v >= a && v <= b then m <- v`)
             ccSynthCollectClampCands bodyN asgnV asgnCnt src tok ast ex sym st fEnv relEnv fMeta ccPool cVarH cKind cVal cOff cAct cCntBox 0
             // 4. Propose pairwise-mutable (`acc <= i`) candidates after unary/guard/clamp bounds
-            if asgnCnt <= 6 then
+            if asgnCnt >= 2 then
                 let mutable pvi = 0
                 while pvi < asgnCnt do
                     invariant (0 <= pvi && pvi <= asgnCnt)
@@ -576,8 +573,8 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt
             let totC = if cCntBox.[0] < 0 then 0 elif cCntBox.[0] > CC_SYNTH_MAX_CANDS then CC_SYNTH_MAX_CANDS else cCntBox.[0]
             if totC = 0 then 0
             else
-                // 4. Houdini fixed-point inductive-step verification (max 3 rounds; 100% sound by construction!)
-                // Havoc loop body ONCE directly into `(fEnv, relEnv, fMeta)` and snapshot `spPostHav` so rounds 1..2
+                // 4. Houdini fixed-point inductive-step verification (<= totC + 1 rounds; 100% sound by construction!)
+                // Havoc loop body ONCE directly into `(fEnv, relEnv, fMeta)` and snapshot `spPostHav` so rounds 1..n
                 // reuse it and `ccPoolPop spPostHav` leaves the caller ALREADY in the exact post-havoc state!
                 ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
                 didHavoc.[0] <- 1
@@ -589,9 +586,11 @@ let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt
                     let mutable anyDropped = true
                     let mutable anyActive = true
                     let mutable stepFailed = false
-                    while round < CC_SYNTH_MAX_ROUNDS && anyDropped && anyActive && not stepFailed do
-                        invariant (0 <= round && round <= CC_SYNTH_MAX_ROUNDS)
-                        decreases (CC_SYNTH_MAX_ROUNDS - round)
+                    // Each continuing round drops >= 1 active candidate (else `anyDropped = false` exits), so the
+                    // fixed point is reached structurally within `totC + 1` rounds — no artificial round cap.
+                    while round <= totC && anyDropped && anyActive && not stepFailed do
+                        invariant (0 <= round && round <= totC + 1)
+                        decreases (totC + 1 - round)
                         anyDropped <- false
                         anyActive <- false
                         if round > 0 then ccPoolRestore ccPool spPostHav fEnv relEnv fMeta
