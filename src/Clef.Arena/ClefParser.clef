@@ -3971,7 +3971,7 @@ let parseStructLayoutAttr (src: int array) (tok: TokenSoA) (st: int array) (outW
     outW.[3] <- invA
     outW.[4] <- bp
 
-let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
+let rec parseDeclList (minCol: int) (isNested: bool) (coreAttrLimit: int) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
     let declBase = st.[(stSlotIdx StateSlot.StkTop)]
     let mutable pendingSig = -1
     let mutable keepDecls = true
@@ -4002,7 +4002,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                             0
                         else
                             let subCol = if curIsLineStart tok st then curCol tok st else modCol + 1
-                            parseDeclList subCol true allowCoreAttrs fileSpans trustedRt fileCnt src tok ast ex stk st
+                            parseDeclList subCol true coreAttrLimit fileSpans trustedRt fileCnt src tok ast ex stk st
                     let subCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let md = allocAst ast st (int NodeKind.DeclMod) mNameTok subStart subCnt pendingSig 0
                     ast.Ty.[md] <- nodeIndex (packModTraitTyWord modW.[1] modW.[3] modW.[2])
@@ -4413,12 +4413,12 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                             let _ = recordParseErrAst ast (tokStart tok atok) (tokLen tok atok) (int DiagKind.ForbiddenAttr) st
                             skipAttrArgs tok ast st
                         elif tokEqLit src tok atok "ClefCorePrelude" then
-                            if not allowCoreAttrs then
+                            if tokStart tok atok >= coreAttrLimit then
                                 let _ = recordParseErrAst ast (tokStart tok atok) (tokLen tok atok) (int DiagKind.CoreRestrictedAttr) st
                                 ()
                             skipAttrArgs tok ast st
                         elif tokEqLit src tok atok "ClefIntrinsic" then
-                            if not allowCoreAttrs then
+                            if tokStart tok atok >= coreAttrLimit then
                                 let _ = recordParseErrAst ast (tokStart tok atok) (tokLen tok atok) (int DiagKind.CoreRestrictedAttr) st
                                 skipAttrArgs tok ast st
                             else
@@ -4432,7 +4432,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                                     let _ = expectAst tok ast st (int TokenKind.Rparen)
                                     ()
                         elif tokEqLit src tok atok "ClefAttribute" then
-                            if not allowCoreAttrs then
+                            if tokStart tok atok >= coreAttrLimit then
                                 let _ = recordParseErrAst ast (tokStart tok atok) (tokLen tok atok) (int DiagKind.CoreRestrictedAttr) st
                                 skipAttrArgs tok ast st
                             else
@@ -4487,7 +4487,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                             0
                         else
                             let subCol = if curIsLineStart tok st then curCol tok st else modCol + 1
-                            parseDeclList subCol true allowCoreAttrs fileSpans trustedRt fileCnt src tok ast ex stk st
+                            parseDeclList subCol true coreAttrLimit fileSpans trustedRt fileCnt src tok ast ex stk st
                     let subCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let md = allocAst ast st (int NodeKind.DeclMod) mNameTok subStart subCnt inlineSig 0
                     ast.Ty.[md] <- nodeIndex (packModTraitTyWord ceModFlags ceExtCnt ceExtStart)
@@ -4823,12 +4823,24 @@ let resolveRefinedTypePredsFrom (startNi: int) (src: int array) (tok: TokenSoA) 
 let resolveRefinedTypePreds (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     resolveRefinedTypePredsFrom 0 src tok ast ex stk st
 
-let parseFileWithSpans (allowCoreAttrs: bool) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+/// Parses a file with per-file trusted-runtime spans and a byte-prefix `coreAttrLimit`
+/// (the byte length of an auto-prepended standard-prelude slice; `0` admits none).
+let parseFileWithSpansCoreSlice (coreAttrLimit: int) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
         compactLexErrors tok ast st
-    let dStart = parseDeclList 0 false allowCoreAttrs fileSpans trustedRt fileCnt src tok ast ex stk st
+    let dStart = parseDeclList 0 false coreAttrLimit fileSpans trustedRt fileCnt src tok ast ex stk st
     resolveRefinedTypePredsFrom 0 src tok ast ex stk st
     st.[(stSlotIdx StateSlot.DeclStart)] <- dStart
+
+let parseFileWithSpans (allowCoreAttrs: bool) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+    parseFileWithSpansCoreSlice (if allowCoreAttrs then src.Length + 1 else 0) fileSpans trustedRt fileCnt src tok ast ex stk st
+
+/// Parses a file whose reserved `Clef.Core` attributes are admitted only for tokens starting before `coreAttrLimit`
+/// (the byte length of an auto-prepended standard-prelude slice; `0` admits none).
+let parseFileCoreSlice (coreAttrLimit: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+    let emptySpans = fileSpanSoaCreate 1
+    let emptyTrust : int array = Array.zeroCreate 1
+    parseFileWithSpansCoreSlice coreAttrLimit emptySpans emptyTrust 0 src tok ast ex stk st
 
 let parseFileEx (allowCoreAttrs: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     let emptySpans = fileSpanSoaCreate 1
@@ -4844,7 +4856,7 @@ let parseFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st
 let parseFileSuffixWithSpans (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (prefixDecls: int array) (prefixDeclCnt: int) (startAst: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
         compactLexErrors tok ast st
-    let suffixDStart = parseDeclList 0 false false fileSpans trustedRt fileCnt src tok ast ex stk st
+    let suffixDStart = parseDeclList 0 false 0 fileSpans trustedRt fileCnt src tok ast ex stk st
     let suffixDCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
     let declBase = st.[(stSlotIdx StateSlot.StkTop)]
     let pLim = if prefixDeclCnt < prefixDecls.Length then prefixDeclCnt else prefixDecls.Length

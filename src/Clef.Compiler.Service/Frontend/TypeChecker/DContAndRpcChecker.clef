@@ -977,6 +977,162 @@ let acSeenInsert (tbl: int array) (key: int) : bool =
         probes <- probes + 1
     inserted
 
+// =========================================================================
+// Interprocedural self-wait cycles (`CCS8361`)
+//
+// A blocking wait (`Actor.postAndReply` / `postAndReplyWithPriority`) whose target is the calling actor
+// deadlocks whether the wait is written in the handler or in a function the handler calls synchronously:
+// the turn blocks its own slot. `waitMask.[fi]` over-approximates nothing: bit `p` is set only when a
+// chain of direct calls from function `fi` reaches a blocking wait whose target IS parameter `p` (passed
+// through unchanged). The masks are a monotone fixpoint over the call graph, so recursive strongly
+// connected components converge; a call that passes the caller's own `Actor.self ()` into such a
+// parameter has established simultaneous blocking and is `CCS8361` (synchronous-rpc-liveness.md).
+// Cross-actor cycles need a sound actor-reference summary (which handler runs at which slot); Phase A
+// declares none, so those candidates stay `CCS8360` supervised findings and are never reported here.
+// =========================================================================
+
+/// Number of leading parameters whose wait flow is tracked (bits of one `int` mask).
+let literal AC_WAIT_PARAM_BITS = 30
+
+/// Index of the parameter of declaration `dn` that Var `n` names (not shadowed by a `let` in `fnBody`), or `-1`.
+let acParamIndexOf (n: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Var) || ast.F1.[n].Idx < 0 || dn < 0 || dn >= ast.Kind.Length then -1
+    else
+        let t = ast.F1.[n].Idx
+        let nOff = tokStart tok t
+        let nLen = tokLen tok t
+        if acFindLetRhs fnBody nOff nLen src tok ast ex >= 0 then -1
+        else
+            let pStart = ast.F2.[dn].Idx
+            let pCntRaw = ast.F3.[dn].Idx
+            let pCnt = if pCntRaw > AC_WAIT_PARAM_BITS then AC_WAIT_PARAM_BITS elif pCntRaw > 0 then pCntRaw else 0
+            let mutable found = -1
+            let mutable pi = 0
+            while pi < pCnt && found < 0 do
+                invariant (0 <= pi && pi <= pCnt)
+                decreases (pCnt - pi)
+                let pn = ex.[pStart + pi]
+                if pn >= 0 && pn < ast.Kind.Length then
+                    let pt = ast.F1.[pn].Idx
+                    if pt >= 0 && bytesEq src (tokStart tok pt) (tokLen tok pt) src nOff nLen then found <- pi
+                pi <- pi + 1
+            found
+
+/// Bit for parameter index `p` (`0` when `p` is untracked).
+let acParamBit (p: int) : int =
+    if p >= 0 && p < AC_WAIT_PARAM_BITS then 1 <<< p else 0
+
+/// Wait mask of subtree `nid` of function `dn` / `fnBody` under the current per-function masks.
+let rec acWaitMaskAt (nid: int) (dn: int) (fnBody: int) (waitMask: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (nid >= 0)
+    decreases nid
+    if nid >= ast.Kind.Length then 0
+    else
+        let mutable m = 0
+        if (int ast.Kind.[nid]) = (int NodeKind.Call) then
+            let code = acCallCode nid src tok ast sym st
+            if code = AC_IN_PAR || code = AC_IN_PAR_PRIO then
+                let target = acArg nid (if code = AC_IN_PAR then 0 else 1) ast ex
+                m <- m ||| acParamBit (acParamIndexOf target dn fnBody src tok ast ex)
+            elif code = AC_IN_NONE then
+                let g = acCallTargetFn nid src tok ast sym st
+                if g >= 0 && g < waitMask.Length && waitMask.[g] <> 0 then
+                    let gm = waitMask.[g]
+                    let aCntRaw = ast.F3.[nid].Idx
+                    let aCnt = if aCntRaw > AC_WAIT_PARAM_BITS then AC_WAIT_PARAM_BITS elif aCntRaw > 0 then aCntRaw else 0
+                    let mutable ai = 0
+                    while ai < aCnt do
+                        invariant (0 <= ai && ai <= aCnt)
+                        decreases (aCnt - ai)
+                        if (gm &&& acParamBit ai) <> 0 then
+                            m <- m ||| acParamBit (acParamIndexOf (acArg nid ai ast ex) dn fnBody src tok ast ex)
+                        ai <- ai + 1
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then m <- m ||| acWaitMaskAt c dn fnBody waitMask src tok ast ex sym st
+            i <- i + 1
+        m
+
+/// Report every direct call in subtree `nid` that passes the caller's own slot into a waiting parameter.
+let rec acReportSelfWaitCallsAt (nid: int) (fnBody: int) (waitMask: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0)
+    decreases nid
+    if nid < ast.Kind.Length then
+        if (int ast.Kind.[nid]) = (int NodeKind.Call) && acCallCode nid src tok ast sym st = AC_IN_NONE then
+            let g = acCallTargetFn nid src tok ast sym st
+            if g >= 0 && g < waitMask.Length && waitMask.[g] <> 0 then
+                let gm = waitMask.[g]
+                let aCntRaw = ast.F3.[nid].Idx
+                let aCnt = if aCntRaw > AC_WAIT_PARAM_BITS then AC_WAIT_PARAM_BITS elif aCntRaw > 0 then aCntRaw else 0
+                let mutable hit = false
+                let mutable ai = 0
+                while ai < aCnt && not hit do
+                    invariant (0 <= ai && ai <= aCnt)
+                    decreases (aCnt - ai)
+                    if (gm &&& acParamBit ai) <> 0 && acIsSelfRef (acArg nid ai ast ex) fnBody src tok ast ex sym st then hit <- true
+                    ai <- ai + 1
+                if hit then
+                    acReport "CCS8361 [RpcFeasibleDeadlockCycle]: the calling actor is passed to a function that synchronously waits on it, forming a feasible deadlock cycle" (acCallTok nid ast) DiagKind.RpcFeasibleDeadlockCycle tok sym st
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then acReportSelfWaitCallsAt c fnBody waitMask src tok ast ex sym st
+            i <- i + 1
+
+/// Body node of function `fi` when it is a concrete, checked function declaration (the per-function scan's filter), else `-1`.
+let acCheckedFnBody (fi: int) (ast: AstSoA) (sym: SymStore) : int =
+    if fi < 0 || fi >= sym.Core.Fn.Flags.Length || fi >= sym.Core.Fn.DeclNode.Length then -1
+    else
+        let flags = sym.Core.Fn.Flags.[fi]
+        let dn = sym.Core.Fn.DeclNode.[fi]
+        if hasFnFlag flags FnFlag.Extern || hasFnFlag flags FnFlag.Lambda || hasFnFlag flags FnFlag.Erased || hasFnFlag flags FnFlag.GenericTmpl then -1
+        elif dn < 0 || dn >= ast.Kind.Length || (int ast.Kind.[dn]) <> (int NodeKind.DeclFn) then -1
+        else
+            let body = ast.F5.[dn]
+            if body >= 0 && body < ast.Kind.Length then body else -1
+
+/// Interprocedural `CCS8361`: fixpoint of per-function wait masks, then the self-passing call sites.
+let acCheckSelfWaitCycles (fnCntIn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let fnCnt = if fnCntIn < 0 then 0 else fnCntIn
+    let waitMask : int array = Array.zeroCreate (fnCnt + 1)
+    // Each round only sets bits; `AC_WAIT_PARAM_BITS + 1` rounds per function bound the total work.
+    let maxRounds = AC_WAIT_PARAM_BITS + 2
+    let mutable changed = true
+    let mutable rounds = 0
+    while changed && rounds < maxRounds do
+        invariant (0 <= rounds && rounds <= maxRounds)
+        decreases (maxRounds - rounds)
+        changed <- false
+        let mutable fi = 0
+        while fi < fnCnt do
+            invariant (0 <= fi && fi <= fnCnt)
+            decreases (fnCnt - fi)
+            let body = acCheckedFnBody fi ast sym
+            if body >= 0 then
+                let dn = sym.Core.Fn.DeclNode.[fi]
+                let m = waitMask.[fi] ||| acWaitMaskAt body dn body waitMask src tok ast ex sym st
+                if m <> waitMask.[fi] then
+                    waitMask.[fi] <- m
+                    changed <- true
+            fi <- fi + 1
+        rounds <- rounds + 1
+    let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
+    let mutable fi = 0
+    while fi < fnCnt do
+        invariant (0 <= fi && fi <= fnCnt)
+        decreases (fnCnt - fi)
+        let body = acCheckedFnBody fi ast sym
+        if body >= 0 && fi < sym.Core.Fn.NameOff.Length && acSeenInsert seen sym.Core.Fn.NameOff.[fi] then
+            acReportSelfWaitCallsAt body body waitMask src tok ast ex sym st
+        fi <- fi + 1
+
 /// Phase A actor / continuation / supervision checks over every concrete function body (`CCS8360`-`CCS8375`).
 /// Generic templates are checked through their specializations; specializations of one template share the
 /// template's name token and are checked once.
@@ -1001,3 +1157,4 @@ let acCheckActorPhaseA (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     acCheckFrameLets body body src tok ast ex sym st
                     acScanCalls body dn body src tok ast ex sym st
             fi <- fi + 1
+        acCheckSelfWaitCycles fnCnt src tok ast ex sym st

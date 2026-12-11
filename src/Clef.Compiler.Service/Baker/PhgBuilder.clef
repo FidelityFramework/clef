@@ -14,6 +14,7 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Clef.Compiler.Service.Baker.DContAndActorElaborator
 
 // =========================================================================
 // Zone A AST -> Immutable SoA PHG Revision Builder (Clef.Compiler.Service)
@@ -117,6 +118,50 @@ let rec phgCollectDuCtors (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStor
             else false
         elif k = (int NodeKind.Block) && ast.F2.[o].Idx = 1 then
             phgCollectDuCtors ex.[ast.F1.[o].Idx] ast ex sym outIds outCnt (depth + 1)
+        else false
+
+/// Marks payload-DU constructor sites that flow directly into a module-level value binding's initializer
+/// (through `if`/`check` arms, single-expression blocks, and list/array/tuple literal elements). Module-level
+/// values have static lifetime and no stack frame, so their by-value `: struct` payloads cannot escape one.
+/// Fail-closed: returns `false` on any other leaf or depth >= 16; unmarked sites keep `CCS8023`.
+let rec phgMarkModuleValueDuCtors (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (marks: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if nid < 0 || depth >= 16 then false
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if (k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CtorDu)) || (k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu && phgIsPayloadDuTy sym ast.Ty.[o].Idx) then
+            if (nid >>> 6) < marks.Length then
+                phgBitsetSet marks nid
+                true
+            else false
+        elif k = (int NodeKind.If) && ast.F3.[o].Idx >= 0 then
+            if phgMarkModuleValueDuCtors ast.F2.[o].Idx ast ex sym marks (depth + 1) then
+                phgMarkModuleValueDuCtors ast.F3.[o].Idx ast ex sym marks (depth + 1)
+            else false
+        elif k = (int NodeKind.Check) && ast.F4.[o].Idx >= 0 then
+            if phgMarkModuleValueDuCtors ast.F3.[o].Idx ast ex sym marks (depth + 1) then
+                phgMarkModuleValueDuCtors ast.F4.[o].Idx ast ex sym marks (depth + 1)
+            else false
+        elif k = (int NodeKind.Block) && ast.F2.[o].Idx = 1 then
+            phgMarkModuleValueDuCtors ex.[ast.F1.[o].Idx] ast ex sym marks (depth + 1)
+        elif k = (int NodeKind.ArrLit) || k = (int NodeKind.Tuple) then
+            let eStart = ast.F1.[o].Idx
+            let eCnt = if ast.F2.[o].Idx > 0 then ast.F2.[o].Idx else 0
+            let mutable ok = true
+            let mutable i = 0
+            while i < eCnt do
+                invariant (0 <= i && i <= eCnt)
+                decreases (eCnt - i)
+                let en = ex.[eStart + i]
+                let ek = (int ast.Kind.[en])
+                let isDu = isStructDuTy sym ast.Ty.[en].Idx && not (isTagOnlyDuTy sym ast.Ty.[en].Idx)
+                // Only payload-DU elements need marking; scalar / tag-only elements are copied trivially.
+                if isDu || ek = (int NodeKind.ArrLit) || ek = (int NodeKind.Tuple) then
+                    if not (phgMarkModuleValueDuCtors en ast ex sym marks (depth + 1)) then ok <- false
+                i <- i + 1
+            ok
         else false
 
 /// Fail-closed escape predicate: returns `true` if variable `varHash` appears in ANY non-scrutinee
@@ -1240,6 +1285,10 @@ let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: i
 
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
 let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
+    // Baker: settle actor / continuation intrinsics into ordinary nodes before the node count is fixed.
+    // Nodes at or above `userAstCnt` are Baker-synthesized carriers, never user-written escapes (`CCS8023`).
+    let userAstCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    bakeDContAndActors src tok ast ex sym st
     let _sFn = sym.Core.Fn
     let _sDu = sym.Core.Du
     let _sEnum = sym.Ext.Enum
@@ -1629,6 +1678,17 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 if bN >= 0 then
                     phgScanFnStackDus bN bN src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt 0
             fni <- fni + 1
+        // Module-level value initializers (zero-parameter, non-lambda bindings) have static lifetime: exempt their
+        // directly-constructed `: struct` payload DUs from the stack-frame escape rule below.
+        let modValMarks : int array = Array.zeroCreate (phgBitsetWords (astCnt + 1) + 1)
+        let mutable mvi = if isSuffix && startFn > 0 then startFn else 0
+        while mvi < fnCntAll do
+            let mflags = _sFn.Flags.[mvi]
+            let mdn = _sFn.DeclNode.[mvi]
+            if _sFn.ParamCnt.[mvi] = 0 && not (hasFnFlag mflags FnFlag.Extern) && not (hasFnFlag mflags FnFlag.GenericTmpl) && not (hasFnFlag mflags FnFlag.Lambda) && mdn >= 0 && mdn < astCnt then
+                let _ = phgMarkModuleValueDuCtors ast.F5.[mdn] ast ex sym modValMarks 0
+                ()
+            mvi <- mvi + 1
         // Reject escaping `struct` payload DUs (scan only collected `duCtorSites` unless overflowed!)
         if not duCtorOverflow then
             let mutable dci = 0
@@ -1637,7 +1697,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 let sty = ast.Ty.[si].Idx
                 if isStructDuTy sym sty && not (isTagOnlyDuTy sym sty) then
                     let snid = si + 1
-                    if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack then
+                    if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack && si < userAstCnt && (si < 0 || phgBitsetTest modValMarks si = 0) then
                         let stok = tcAstTok ast si 0
                         reportOblDiagAt "CCS8023 [StructDuEscape]: `struct` payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
                 dci <- dci + 1
@@ -1650,7 +1710,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 if isStructDuTy sym sty && not (isTagOnlyDuTy sym sty) &&
                    ((sk = (int NodeKind.Call) && ast.F4.[so].Idx = (int CallKind.CtorDu)) || (sk = (int NodeKind.Var) && toVarKind ast.F4.[so].Idx = VarKind.NullaryDu)) then
                     let snid = si + 1
-                    if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack then
+                    if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack && si < userAstCnt && (si < 0 || phgBitsetTest modValMarks si = 0) then
                         let stok = tcAstTok ast si 0
                         reportOblDiagAt "CCS8023 [StructDuEscape]: `struct` payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
                 si <- si + 1

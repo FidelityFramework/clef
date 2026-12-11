@@ -1,0 +1,268 @@
+module Clef.Compiler.Service.Baker.DContAndActorElaborator
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+open Clef.Compiler.Service.Verification.Contracts.DContContractVerifier
+
+// =========================================================================
+// Baker elaboration of the `Clef.Core.Actors` intrinsics (`Actor.*`, `ReplyToken.*`, `DCont.*`,
+// `Prospero.*`, `PlatformAsync.*`) into ordinary Clef nodes, before the PHG is built.
+//
+// Every intrinsic is an erased `[<ClefIntrinsic>] val` with no body. Each checked call node is
+// rewritten in place into constructs Alex already witnesses with baseline `func`/`scf`/`arith`/`memref`:
+// `CallKind.Id` pass-throughs, `CallKind.FnIndirect` applications, `Ok`/`Error` constructors over
+// nullary or payload `: struct` cases, and unit literals. No continuation or actor operation crosses
+// the witness boundary.
+//
+// Static checks (`CCS8360`-`CCS8375`) have already run over the unelaborated calls in
+// `DContAndRpcChecker`; these rewrites assume a checked program.
+//
+// Single-image realization (no scheduler linked into the image):
+//   * a send has no receiver credit, so it is refused at reservation (prospero-supervision.md §8):
+//     `Error RpcAdmissionRefused`, or `Error (RpcOwnedAdmissionRefused request)` returning ownership;
+//   * a frame runs to completion synchronously: `DCont.frame` is its body, `DCont.suspend` passes its
+//     value through, `DCont.resume` applies the frame, `DCont.cloneFrame` shares the pure frame;
+//   * `Actor.self ()` is the root slot of the first boot epoch, `{ BootEpoch = 1; Slot = 0 }`;
+//   * `Prospero.resetFrame` lands in `SlotDown` (§7 stage 2, step 5) and `PlatformAsync.cancel` is
+//     `QuiescedNow`; the remaining checks and effects are unit.
+//   * `Actor.turnStrictFuel budget turn` becomes `Ok (turn ())` when `ccTryElideTurnFuel` proves every
+//     back-edge within `budget` (zero fuel instructions). A turn whose fuel cannot be elided is left
+//     unelaborated and reported, never silently lowered without its checks.
+// =========================================================================
+
+/// The DU case of `duId` spelled `name`, or `-1`.
+let dkFindCase (duId: int) (name: string) (src: int array) (sym: SymStore) (st: int array) : int =
+    let cases = sym.Core.DuCase
+    let lim = st.[(stSlotIdx StateSlot.DuCaseCnt)]
+    let n = if lim < 0 then 0 elif lim > cases.DuId.Length then cases.DuId.Length else lim
+    let mutable found = -1
+    let mutable c = 0
+    while c < n && found < 0 do
+        invariant (0 <= c && c <= n)
+        decreases (n - c)
+        if cases.DuId.[c] = duId && bytesEqLit src cases.NameOff.[c] cases.NameLen.[c] name then found <- c
+        c <- c + 1
+    found
+
+/// The DU id of DU type `ty`, or `-1` when `ty` is not a DU type.
+let dkDuIdOf (ty: int) : int =
+    if ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then ty - (int TypeRange.DuBase) else -1
+
+/// Allocates a nullary-case value of case `caseId` with DU type `ty`; `-1` when the arena is exhausted.
+let dkNullaryCase (caseId: int) (ty: int) (anchorTok: int) (ast: AstSoA) (st: int array) : int =
+    let v = allocAst ast st (int NodeKind.Var) anchorTok 0 0 (int VarKind.NullaryDu) caseId
+    if v >= 0 then ast.Ty.[v] <- nodeIndex (ty)
+    v
+
+/// Rewrites call `o` into the pass-through of its `argIdx`-th argument.
+let dkSetId (o: int) (argIdx: int) (ast: AstSoA) (ex: int array) : bool =
+    let a = ast.F2.[o].Idx
+    if argIdx < 0 || argIdx >= ast.F3.[o].Idx then false
+    else
+        ex.[a] <- ex.[a + argIdx]
+        ast.F3.[o] <- nodeIndex (1)
+        ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+        ast.F5.[o] <- 0
+        true
+
+/// Rewrites call `o` into the unit literal.
+let dkSetUnit (o: int) (ast: AstSoA) : bool =
+    ast.Kind.[o] <- toNodeKind ((int NodeKind.Unit))
+    ast.F1.[o] <- nodeIndex (-1)
+    ast.F2.[o] <- nodeIndex (0)
+    ast.F3.[o] <- nodeIndex (0)
+    ast.F4.[o] <- nodeIndex (0)
+    ast.F5.[o] <- 0
+    ast.Ty.[o] <- nodeIndex ((int PrimType.Unit))
+    true
+
+/// Rewrites call `o` into a nullary-case value of its own DU result type.
+let dkSetNullary (o: int) (caseName: string) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    let ty = ast.Ty.[o].Idx
+    let ci = dkFindCase (dkDuIdOf ty) caseName src sym st
+    if ci < 0 then false
+    else
+        let anchor = acCallTok o ast
+        ast.Kind.[o] <- toNodeKind ((int NodeKind.Var))
+        ast.F1.[o] <- nodeIndex (anchor)
+        ast.F2.[o] <- nodeIndex (0)
+        ast.F3.[o] <- nodeIndex (0)
+        ast.F4.[o] <- nodeIndex ((int VarKind.NullaryDu))
+        ast.F5.[o] <- ci
+        true
+
+/// Rewrites call `o` (result type `Result<_, E>`) into `Ok payload` (`isOk`) or `Error payload`.
+let dkSetResult (o: int) (isOk: bool) (payload: int) (ast: AstSoA) (ex: int array) : bool =
+    if payload < 0 || ast.F3.[o].Idx < 1 then false
+    else
+        ex.[ast.F2.[o].Idx] <- payload
+        ast.F3.[o] <- nodeIndex (1)
+        ast.F4.[o] <- nodeIndex (if isOk then (int CallKind.CtorOk) else (int CallKind.CtorErr))
+        ast.F5.[o] <- 0
+        true
+
+/// The error type of `Result` type `ty`, or `-1`.
+let dkResErrTy (ty: int) (sym: SymStore) : int =
+    if ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then sym.Core.Res.ErrTy.[ty - (int TypeRange.ResBase)] else -1
+
+/// The ok type of `Result` type `ty`, or `-1`.
+let dkResOkTy (ty: int) (sym: SymStore) : int =
+    if ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then sym.Core.Res.OkTy.[ty - (int TypeRange.ResBase)] else -1
+
+/// `Error RpcAdmissionRefused` for a refused send whose result type is `Result<_, RpcFault>`.
+let dkRefuseSend (o: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let errTy = dkResErrTy ast.Ty.[o].Idx sym
+    let ci = dkFindCase (dkDuIdOf errTy) "RpcAdmissionRefused" src sym st
+    if ci < 0 then false
+    else dkSetResult o false (dkNullaryCase ci errTy (acCallTok o ast) ast st) ast ex
+
+/// `Error (RpcOwnedAdmissionRefused request)`: the refused request's ownership returns to the caller.
+let dkRefuseOwnedSend (o: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let errTy = dkResErrTy ast.Ty.[o].Idx sym
+    let ci = dkFindCase (dkDuIdOf errTy) "RpcOwnedAdmissionRefused" src sym st
+    let req = if ast.F3.[o].Idx >= 3 then ex.[ast.F2.[o].Idx + 2] else -1
+    let at = st.[(stSlotIdx StateSlot.ExCnt)]
+    if ci < 0 || req < 0 || at < 0 || at >= ex.Length then false
+    else
+        ex.[at] <- req
+        st.[(stSlotIdx StateSlot.ExCnt)] <- at + 1
+        let c = allocAst ast st (int NodeKind.Call) (-1) at 1 (int CallKind.CtorDu) ci
+        if c < 0 then false
+        else
+            ast.Ty.[c] <- nodeIndex (errTy)
+            dkSetResult o false c ast ex
+
+/// Applies function value `fnNode` to `argNode` through its signature (`CallKind.FnIndirect`); `-1` on exhaustion.
+let dkApply (fnNode: int) (argNode: int) (retTy: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let fTy = ast.Ty.[fnNode].Idx
+    let at = st.[(stSlotIdx StateSlot.ExCnt)]
+    if fTy < (int TypeRange.FnBase) || fTy >= (int TypeRange.TvarBase) || at < 0 || at >= ex.Length then -1
+    else
+        let sigId = fTy - (int TypeRange.FnBase)
+        sym.Core.FnSig.Flags.[sigId] <- 1
+        ex.[at] <- argNode
+        st.[(stSlotIdx StateSlot.ExCnt)] <- at + 1
+        let c = allocAst ast st (int NodeKind.Call) fnNode at 1 (int CallKind.FnIndirect) sigId
+        if c >= 0 then ast.Ty.[c] <- nodeIndex (retTy)
+        c
+
+/// `DCont.resume frame value` -> `frame value`.
+let dkSetResume (o: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let a = ast.F2.[o].Idx
+    if ast.F3.[o].Idx < 2 then false
+    else
+        let frame = ex.[a]
+        let fTy = ast.Ty.[frame].Idx
+        if fTy < (int TypeRange.FnBase) || fTy >= (int TypeRange.TvarBase) then false
+        else
+            let sigId = fTy - (int TypeRange.FnBase)
+            sym.Core.FnSig.Flags.[sigId] <- 1
+            ex.[a] <- ex.[a + 1]
+            ast.F1.[o] <- nodeIndex (frame)
+            ast.F3.[o] <- nodeIndex (1)
+            ast.F4.[o] <- nodeIndex ((int CallKind.FnIndirect))
+            ast.F5.[o] <- sigId
+            true
+
+/// `Actor.turnStrictFuel budget turn` with an elided fuel check -> `Ok (turn ())`.
+let dkSetElidedTurn (o: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let turn = acArg o 1 ast ex
+    let okTy = dkResOkTy ast.Ty.[o].Idx sym
+    if turn < 0 || okTy < 0 then false
+    else
+        let u = allocAst ast st (int NodeKind.Unit) (-1) 0 0 0 0
+        if u < 0 then false
+        else
+            ast.Ty.[u] <- nodeIndex ((int PrimType.Unit))
+            dkSetResult o true (dkApply turn u okTy ast ex sym st) ast ex
+
+/// First identifier token spelling `name` (the `Clef.Core.Actors` prelude declares every field it needs), or `-1`.
+let dkFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int array) : int =
+    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
+    let mutable found = -1
+    let mutable t = 0
+    while t < n && found < 0 do
+        invariant (0 <= t && t <= n)
+        decreases (n - t)
+        if tok.Kind.[t] = TokenKind.Ident && tokEqLit src tok t name then found <- t
+        t <- t + 1
+    found
+
+/// `Actor.self ()` -> `{ BootEpoch = 1; Slot = 0 }`: the single image's root slot in the first boot epoch.
+/// `fieldToks` holds the `BootEpoch` and `Slot` field-name tokens.
+let dkSetSelfRef (o: int) (fieldToks: int array) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    require (fieldToks.Length >= 2)
+    let ty = ast.Ty.[o].Idx
+    let at = st.[(stSlotIdx StateSlot.ExCnt)]
+    if ty < (int TypeRange.RecBase) || ty >= (int TypeRange.DuBase) || fieldToks.[0] < 0 || fieldToks.[1] < 0 || at < 0 || at + 4 > ex.Length then false
+    else
+        let epoch = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) 0
+        let slot = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) 0
+        if epoch < 0 || slot < 0 then false
+        else
+            ast.Aux.[epoch] <- 1
+            ast.Ty.[epoch] <- nodeIndex ((int PrimType.Int))
+            ast.Aux.[slot] <- 0
+            ast.Ty.[slot] <- nodeIndex ((int PrimType.Int))
+            st.[(stSlotIdx StateSlot.ExCnt)] <- at + 4
+            ex.[at] <- fieldToks.[0]
+            ex.[at + 1] <- epoch
+            ex.[at + 2] <- fieldToks.[1]
+            ex.[at + 3] <- slot
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Record))
+            ast.F1.[o] <- nodeIndex (-1)
+            ast.F2.[o] <- nodeIndex (at)
+            ast.F3.[o] <- nodeIndex (2)
+            ast.F4.[o] <- nodeIndex (ty - (int TypeRange.RecBase))
+            ast.F5.[o] <- 0
+            true
+
+/// Elaborates intrinsic call `o` with checker code `code`; `false` when it could not be elaborated.
+let dkElabOne (o: int) (code: int) (fieldToks: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (fieldToks.Length >= 2)
+    if code = AC_IN_SELF then dkSetSelfRef o fieldToks ast ex st
+    elif code = AC_IN_TURN_FUEL then
+        if ccTryElideTurnFuel o src tok ast ex sym st then dkSetElidedTurn o ast ex sym st else false
+    elif code = AC_IN_TELL || code = AC_IN_SEND_TOKEN || code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP then
+        dkRefuseSend o src ast ex sym st
+    elif code = AC_IN_PAR_OWNED then dkRefuseOwnedSend o src ast ex sym st
+    elif code = AC_IN_DC_FRAME || code = AC_IN_DC_SUSPEND || code = AC_IN_DC_STATE then dkSetId o 1 ast ex
+    elif code = AC_IN_DC_CLONE then dkSetId o 0 ast ex
+    elif code = AC_IN_DC_RESUME then dkSetResume o ast ex sym st
+    elif code = AC_IN_PR_RESET then dkSetNullary o "SlotDown" src ast sym st
+    elif code = AC_IN_PA_CANCEL then dkSetNullary o "QuiescedNow" src ast sym st
+    elif code = AC_IN_REPLY || code = AC_IN_DC_ABORT_DROP || code = AC_IN_PR_GEN_WRAP || code = AC_IN_PR_XFER || code = AC_IN_PR_RETIRE || code = AC_IN_PR_DISPATCH || code = AC_IN_PA_SUBMIT || code = AC_IN_PA_COMPLETE then
+        dkSetUnit o ast
+    else false
+
+/// Elaborates every checked `Clef.Core.Actors` intrinsic call in the AST arena. Runs once per PHG build;
+/// rewritten nodes are no longer intrinsic calls, so a repeated run is a no-op on them. A call left
+/// unelaborated (a non-elidable turn fuel check) is reported when the program is otherwise clean.
+let bakeDContAndActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
+    let fieldToks : int array = Array.create 2 (-1)
+    let mutable o = 0
+    while o < lim do
+        invariant (0 <= o && o <= lim)
+        decreases (lim - o)
+        if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Ty.[o].Idx <> (int PrimType.Unknown) then
+            let code = acCallCode o src tok ast sym st
+            if code <> AC_IN_NONE then
+                if code = AC_IN_SELF && fieldToks.[0] < 0 then
+                    fieldToks.[0] <- dkFindIdentTok "BootEpoch" src tok st
+                    fieldToks.[1] <- dkFindIdentTok "Slot" src tok st
+                if not (dkElabOne o code fieldToks src tok ast ex sym st) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    let t = acCallTok o ast
+                    acReport "CCS0001 [TypeMismatch]: actor/continuation intrinsic has no single-image native elaboration (a turn whose fuel check cannot be elided)" t DiagKind.TypeMismatch tok sym st
+        o <- o + 1
