@@ -68,6 +68,8 @@ let pmIsGhostRef (a: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: A
         pmHasProveLetAt fnBody ast.Kind.Length (tokStart tok t) (tokLen tok t) src tok ast ex
 
 /// The protocol-valued expression `p` resolved through `let` aliases to a `Pat.protocol` / `Pat.step` call, or `-1`.
+/// Each hop follows the lexical binder in scope at the current variable (`acVarBinder`), so a same-named `let` in a
+/// sibling or nested scope is never mistaken for the binding that the step actually advances.
 let pmResolveProto (p: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let mutable cur = acPeel p ast
     let mutable hops = 0
@@ -78,9 +80,9 @@ let pmResolveProto (p: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast:
         let code = acCallCode cur src tok ast sym st
         if code = AC_IN_PAT_PROTOCOL || code = AC_IN_PAT_STEP then settled <- true
         elif cur >= 0 && cur < ast.Kind.Length && (int ast.Kind.[cur]) = (int NodeKind.Var) && ast.F1.[cur].Idx >= 0 then
-            let t = ast.F1.[cur].Idx
-            let rhs = acFindLetRhs fnBody (tokStart tok t) (tokLen tok t) src tok ast ex
-            // A `let` right-hand side precedes its use; anything else is not a traceable alias.
+            let b = acVarBinder cur fnBody src tok ast ex
+            let rhs = if b >= 0 && (int ast.Kind.[b]) = (int NodeKind.Let) then acPeel ast.F4.[b].Idx ast else -1
+            // A `let` right-hand side precedes its use; a parameter or a non-`let` binder is not a traceable alias.
             if rhs >= 0 && rhs < cur then cur <- rhs
             else
                 cur <- -1
@@ -184,8 +186,9 @@ let pmCheckSelect (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast
 /// by at most one `Pat.step` on any execution path. Stepping one session twice (`let p1 = Pat.step p0 ...` and
 /// `let p2 = Pat.step p0 ...`, or one step inside a loop) forks the protocol state and admits each fork the full
 /// remaining multiset, so the declared bound would no longer cover the sum. Branches that each step once are fine.
-let pmCheckAffineSession (t: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    if t >= 0 && acUseCnt fnBody fnBody AC_USE_PAT_STEP true (tokStart tok t) (tokLen tok t) src tok ast ex sym st > 1 then
+/// `rootB` is the session's binder (the declaring `let` node, or `-1` for a parameter) so the alias class is canonical.
+let pmCheckAffineSession (t: int) (rootB: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if t >= 0 && acUseCnt fnBody fnBody AC_USE_PAT_STEP true rootB (tokStart tok t) (tokLen tok t) src tok ast ex sym st > 1 then
         acReport "CCS8377 [PatProtocolMultisetViolation]: one protocol session is advanced more than once on a path, forking its bounded `!`/`?` multiset" t DiagKind.PatProtocolMultisetViolation tok sym st
 
 /// `pmCheckAffineSession` for every `PatSession` parameter of declaration `dn`.
@@ -202,7 +205,7 @@ let pmCheckSessionParams (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA
             if pn >= 0 && pn < ast.Kind.Length then
                 let tyN = ast.F2.[pn].Idx
                 if tyN >= 0 && tyN < ast.Kind.Length && (int ast.Kind.[tyN]) = (int NodeKind.TyNamed) && tokEqLit src tok ast.F1.[tyN].Idx "PatSession" then
-                    pmCheckAffineSession ast.F1.[pn].Idx fnBody src tok ast ex sym st
+                    pmCheckAffineSession ast.F1.[pn].Idx (-1) fnBody src tok ast ex sym st
             pi <- pi + 1
 
 /// Visit every Pat call in `nid` (function body `fnBody`) and run the per-site checks.
@@ -214,7 +217,7 @@ let rec pmScanAt (nid: int) (rem: int) (fnBody: int) (acc: int array) (bounds: i
             let rhsCode = acCallCode (acPeel ast.F4.[nid].Idx ast) src tok ast sym st
             if rhsCode = AC_IN_PAT_PROTOCOL || rhsCode = AC_IN_PAT_STEP then
                 let t = ast.F1.[nid].Idx
-                pmCheckAffineSession t fnBody src tok ast ex sym st
+                pmCheckAffineSession t nid fnBody src tok ast ex sym st
         if (int ast.Kind.[nid]) = (int NodeKind.Call) then
             let code = acCallCode nid src tok ast sym st
             if code = AC_IN_PAT_PROTOCOL then pmCheckProtocol nid ok src tok ast ex sym st
