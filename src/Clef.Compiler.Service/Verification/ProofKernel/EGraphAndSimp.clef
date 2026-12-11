@@ -26,17 +26,17 @@ open Clef.Compiler.Service.Verification.ProofKernel.CutSat
 //           + T2<->T3 Nelson-Oppen Combination (embedded in `relEnv.[9216..30719]`)
 // =========================================================================
 
-let [<Literal>] EG_BASE = 11264
-let [<Literal>] EG_CAP = 2048
-let [<Literal>] EG_WORDS = 32
-let [<Literal>] EG_HYP_CAP = 64
-let [<Literal>] EG_WL_CAP = 256
-let [<Literal>] EG_TRAIL_CAP = 4096
-let [<Literal>] EG_HASH_CAP = 4096
-let [<Literal>] EG_HASH_BUCKETS = 1024
-let [<Literal>] EG_USE_CAP = 8192
-let [<Literal>] EG_VARGEN_CAP = 128
-let [<Literal>] EG_TOTAL_LEN = 92048
+let literal EG_BASE = 11264
+let literal EG_CAP = 2048
+let literal EG_WORDS = 32
+let literal EG_HYP_CAP = 64
+let literal EG_WL_CAP = 256
+let literal EG_TRAIL_CAP = 4096
+let literal EG_HASH_CAP = 4096
+let literal EG_HASH_BUCKETS = 1024
+let literal EG_USE_CAP = 8192
+let literal EG_VARGEN_CAP = 128
+let literal EG_TOTAL_LEN = 92048
 
 type EgHeaderSlot =
     | Cnt = 0
@@ -116,8 +116,7 @@ let egColIdx (col: EgCol) (id: int) : int =
 
 /// RFC 0007 Dogfooding (T09): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned)
 /// over the 16 contiguous E-Graph node columns (split into 8 Core + 8 Union/Metadata columns, zero-copy sliced from `relEnv`).
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgNodeCoreSoA = {
+type EgNodeCoreSoA : struct(alignment = CacheLine) = {
     Kind  : View<int>
     Sym   : View<int>
     Arity : View<int>
@@ -137,8 +136,7 @@ type EgNodeCoreSoA = {
     View.disjoint Arg2 Arg3 && View.disjoint Arg2 Hash && View.disjoint Arg3 Hash
 )
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgNodeUnionSoA = {
+type EgNodeUnionSoA : struct(alignment = CacheLine) = {
     Parent   : View<int>
     Rank     : View<int>
     CtorTag  : View<int>
@@ -185,8 +183,7 @@ let egUnionSoaOfRelEnv (eg: int array) : EgNodeUnionSoA =
     { Parent = c0; Rank = c1; CtorTag = c2; CtorNode = c3; BoolVal = c4; IntHas = c5; IntVal = c6; Ast = c7 }
 
 /// RFC 0007 Dogfooding (T09): Tier-2 Inferred `StructOfArrays` for bounded E-Graph `simp` rewrite rules (10 cols = 6 Head + 4 Params).
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgRewriteHeadSoA = {
+type EgRewriteHeadSoA : struct(alignment = CacheLine) = {
     LhsN  : View<int>
     RhsN  : View<int>
     PCnt  : View<int>
@@ -202,8 +199,7 @@ type EgRewriteHeadSoA = {
     View.disjoint WantK WantS && View.disjoint WantK WantA && View.disjoint WantS WantA
 )
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgRewriteParamSoA = {
+type EgRewriteParamSoA : struct(alignment = CacheLine) = {
     P0 : View<int>
     P1 : View<int>
     P2 : View<int>
@@ -214,8 +210,7 @@ type EgRewriteParamSoA = {
     View.disjoint P1 P2 && View.disjoint P1 P3 && View.disjoint P2 P3
 )
 
-[<Struct>]
-type EgRewriteSoA = {
+type EgRewriteSoA : struct = {
     Head   : EgRewriteHeadSoA
     Params : EgRewriteParamSoA
 }
@@ -285,20 +280,17 @@ prove eg_layout_columns =
             int EgRegion.PfDst + EG_CAP = int EgRegion.PfKind &&
             int EgRegion.PfKind + EG_CAP <= EG_TOTAL_LEN)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgTrailSoA =
+type EgTrailSoA : struct(alignment = CacheLine) =
     { Slot: View<int>
       OldVal: View<int> }
     invariant (OldVal.Length = Slot.Length && View.disjoint Slot OldVal)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgWlSoA =
+type EgWlSoA : struct(alignment = CacheLine) =
     { U: View<int>
       V: View<int> }
     invariant (V.Length = U.Length && View.disjoint U V)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgHashSoA =
+type EgHashSoA : struct(alignment = CacheLine) =
     { HashKey: View<int>
       HashNode: View<int>
       HashSlot: View<int> }
@@ -307,8 +299,7 @@ type EgHashSoA =
         View.disjoint HashKey HashNode && View.disjoint HashKey HashSlot && View.disjoint HashNode HashSlot
     )
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgIdxSoA =
+type EgIdxSoA : struct(alignment = CacheLine) =
     { UseHead: View<int>
       UseNode: View<int>
       UseNext: View<int>
@@ -355,8 +346,7 @@ let egIdxSoaOfRelEnv (eg: int array) : EgIdxSoA =
     let ds = View.slice (int EgRegion.DirtySnap) ((int EgRegion.DirtySnap) + EG_WORDS - 1) eg
     { UseHead = uh; UseNode = un; UseNext = ux; ClassNext = cn; ClassSize = cs; DirtySnap = ds }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgVarGenSoA =
+type EgVarGenSoA : struct(alignment = CacheLine) =
     { Key: View<int>
       Val: View<int> }
     invariant (Key.Length = EG_VARGEN_CAP && Val.Length = EG_VARGEN_CAP && View.disjoint Key Val)
@@ -370,8 +360,7 @@ let egVarGenSoaOfRelEnv (eg: int array) : EgVarGenSoA =
 /// Wave 5 (Opt 7b-core): Flatt FMCAD 2022 non-compressed congruence proof forest columns (`PfSrc`, `PfDst`, `PfKind`).
 /// For every union `lose -> win`, `PfSrc.[lose]` is the merged node in `lose`'s subtree, `PfDst.[lose]` in `win`'s subtree,
 /// and `PfKind.[lose]` is `1=Direct`, `2=Congruence`, `3=CtorInj`, `4=RewriteSimp`, `5=ZeroScc`.
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type EgProofSoA =
+type EgProofSoA : struct(alignment = CacheLine) =
     { PfSrc: View<int>
       PfDst: View<int>
       PfKind: View<int> }
@@ -387,21 +376,21 @@ let egProofSoaOfRelEnv (eg: int array) : EgProofSoA =
     let c2 = View.slice (int EgRegion.PfKind) ((int EgRegion.PfKind) + EG_CAP - 1) eg
     { PfSrc = c0; PfDst = c1; PfKind = c2 }
 
-let [<Literal>] REL_STRIDE = 4
-let [<Literal>] REL_MAX = 768
-let [<Literal>] REL_SUB_MAX = 384
-let [<Literal>] LIN_STRIDE = 48
-let [<Literal>] LIN_MAX = 96
-let [<Literal>] NEQ_STRIDE = 4
-let [<Literal>] NEQ_MAX = 192
-let [<Literal>] REL_DISJ_MAX = 128
-let [<Literal>] REL_VPROV_MAX = 128
-let [<Literal>] REL_VPROV_STRIDE = 6
-let [<Literal>] REL_GRAPH_VMAX = 512
-let [<Literal>] REL_GRAPH_HT_CAP = 1024
-let [<Literal>] REL_GRAPH_EMAX = 2048
-let [<Literal>] REL_ENV_LEN = 106896
-let [<Literal>] REL_LIA_ALLOC_LEN = 108944
+let literal REL_STRIDE = 4
+let literal REL_MAX = 768
+let literal REL_SUB_MAX = 384
+let literal LIN_STRIDE = 48
+let literal LIN_MAX = 96
+let literal NEQ_STRIDE = 4
+let literal NEQ_MAX = 192
+let literal REL_DISJ_MAX = 128
+let literal REL_VPROV_MAX = 128
+let literal REL_VPROV_STRIDE = 6
+let literal REL_GRAPH_VMAX = 512
+let literal REL_GRAPH_HT_CAP = 1024
+let literal REL_GRAPH_EMAX = 2048
+let literal REL_ENV_LEN = 106896
+let literal REL_LIA_ALLOC_LEN = 108944
 
 type RelRegion =
     | Sub = 3072
@@ -479,8 +468,7 @@ prove rel_graph_layout_valid =
             REL_ENV_LEN = int RelRegion.LiaBaseRows &&
             REL_ENV_LEN + 2048 = REL_LIA_ALLOC_LEN)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type RelEdgeSoA = {
+type RelEdgeSoA : struct(alignment = CacheLine) = {
     Lhs   : View<int>
     Rhs   : View<int>
     Delta : View<int>
@@ -500,8 +488,7 @@ let relEdgeSoaOfRelEnv (relEnv: int array) : RelEdgeSoA =
     let c3 = View.slice (3 * REL_MAX) (4 * REL_MAX - 1) relEnv
     { Lhs = c0; Rhs = c1; Delta = c2; Tag = c3 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type RelSubSoA = {
+type RelSubSoA : struct(alignment = CacheLine) = {
     KeyH  : View<int>
     BaseH : View<int>
 } invariant (
@@ -515,8 +502,7 @@ let relSubSoaOfRelEnv (relEnv: int array) : RelSubSoA =
     let c1 = View.slice ((int RelRegion.Sub) + 1 * REL_SUB_MAX) ((int RelRegion.Sub) + 2 * REL_SUB_MAX - 1) relEnv
     { KeyH = c0; BaseH = c1 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type RelNeqSoA = {
+type RelNeqSoA : struct(alignment = CacheLine) = {
     Active   : View<int>
     LhsH     : View<int>
     RhsH     : View<int>
@@ -536,8 +522,7 @@ let relNeqSoaOfRelEnv (relEnv: int array) : RelNeqSoA =
     let c3 = View.slice ((int RelRegion.Neq) + 3 * NEQ_MAX) ((int RelRegion.Neq) + 4 * NEQ_MAX - 1) relEnv
     { Active = c0; LhsH = c1; RhsH = c2; ConstOff = c3 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type RelDisjSoA = {
+type RelDisjSoA : struct(alignment = CacheLine) = {
     H1 : View<int>
     H2 : View<int>
 } invariant (
@@ -551,8 +536,7 @@ let relDisjSoaOfRelEnv (relEnv: int array) : RelDisjSoA =
     let c1 = View.slice ((int RelRegion.DisjBase) + 1 * REL_DISJ_MAX) ((int RelRegion.DisjBase) + 2 * REL_DISJ_MAX - 1) relEnv
     { H1 = c0; H2 = c1 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type RelVProvSoA = {
+type RelVProvSoA : struct(alignment = CacheLine) = {
     KeyH       : View<int>
     RootId     : View<int>
     AllocSeq   : View<int>
@@ -579,8 +563,7 @@ let relVProvSoaOfRelEnv (relEnv: int array) : RelVProvSoA =
     let c5 = View.slice ((int RelRegion.VProvBase) + 5 * REL_VPROV_MAX) ((int RelRegion.VProvBase) + 6 * REL_VPROV_MAX - 1) relEnv
     { KeyH = c0; RootId = c1; AllocSeq = c2; SliceBaseH = c3; SliceOffN = c4; SliceLenN = c5 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type RelGraphNodeSoA = {
+type RelGraphNodeSoA : struct(alignment = CacheLine) = {
     NodeHash : View<int>
     HashSlot : View<int>
     OutHead  : View<int>
@@ -606,8 +589,7 @@ let relGraphNodeSoaOfRelEnv (relEnv: int array) : RelGraphNodeSoA =
     let c5 = View.slice (int RelRegion.RgHashTab) ((int RelRegion.RgHashTab) + REL_GRAPH_HT_CAP - 1) relEnv
     { NodeHash = c0; HashSlot = c1; OutHead = c2; Pi = c3; PiStrict = c4; HashTab = c5 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type RelGraphWorkSoA = {
+type RelGraphWorkSoA : struct(alignment = CacheLine) = {
     Dist       : View<int>
     DistStrict : View<int>
     Stamp      : View<int>
@@ -633,8 +615,7 @@ let relGraphWorkSoaOfRelEnv (relEnv: int array) : RelGraphWorkSoA =
     let c5 = View.slice (int RelRegion.RgRelaxCnt) ((int RelRegion.RgRelaxCnt) + REL_GRAPH_VMAX - 1) relEnv
     { Dist = c0; DistStrict = c1; Stamp = c2; Queue = c3; InQueue = c4; RelaxCnt = c5 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type RelGraphEdgeSoA = {
+type RelGraphEdgeSoA : struct(alignment = CacheLine) = {
     EdgeNext : View<int>
     EdgeDstV : View<int>
     EdgeW    : View<int>
@@ -653,8 +634,7 @@ let relGraphEdgeSoaOfRelEnv (relEnv: int array) : RelGraphEdgeSoA =
     let c3 = View.slice (int RelRegion.RgEdgeTag) ((int RelRegion.RgEdgeTag) + REL_GRAPH_EMAX - 1) relEnv
     { EdgeNext = c0; EdgeDstV = c1; EdgeW = c2; EdgeTag = c3 }
 
-[<Struct>]
-type RelEnvStore =
+type RelEnvStore : struct =
     { Raw: int array
       Edge: RelEdgeSoA
       Sub: RelSubSoA
@@ -2635,10 +2615,10 @@ let rec egAssumeBoolExpr (nid: int) (truth: bool) (eg: RelEnvStore) (src: int ar
 // Hard cap: 3 saturation rounds, +64 e-nodes growth, 4-wide SIMD op probing.
 // =========================================================================
 
-let [<Literal>] EG_SIMP_MAX_ROUNDS = 6
-let [<Literal>] EG_SIMP_MAX_GROWTH = 96
-let [<Literal>] EG_RW_CAP = 32
-let [<Literal>] EG_RW_STRIDE = 10
+let literal EG_SIMP_MAX_ROUNDS = 6
+let literal EG_SIMP_MAX_GROWTH = 96
+let literal EG_RW_CAP = 32
+let literal EG_RW_STRIDE = 10
 
 prove eg_simp_bounds_sanity () =
     ensure (EG_SIMP_MAX_ROUNDS = 6 && EG_SIMP_MAX_GROWTH = 96 && EG_RW_CAP = 32 && EG_RW_STRIDE = 10 && EG_SIMP_MAX_GROWTH < EG_CAP)

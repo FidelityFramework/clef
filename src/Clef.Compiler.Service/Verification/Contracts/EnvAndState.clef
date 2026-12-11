@@ -29,27 +29,27 @@ open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 
 // Scalable SoA FactEnv capacities & strides (slot/region enums in ProofKernel: FeVarSlot, FeOvfBit, FeRegion)
 // QF_LRA exact scaled rational constants (10^6 ticks per 1.0; strictness tracked in BoundStrictness)
-let [<Literal>] LRA_SCALE = 1000000
-let [<Literal>] LRA_SAFE_VAL = 1000000000000000
-let [<Literal>] LRA_MUL_LIM = 1000000000
+let literal LRA_SCALE = 1000000
+let literal LRA_SAFE_VAL = 1000000000000000
+let literal LRA_MUL_LIM = 1000000000
 
 // Relational pair & pooled table capacities/strides (region/slot enums + proved indexers below)
-let [<Literal>] FMETA_LEN = 8
-let [<Literal>] CC_POOL_MAX = 128
-let [<Literal>] CC_SLAB_CAP = 131072
-let [<Literal>] CC_FRAME_HDR_LEN = 32
-let [<Literal>] CC_AUTO_CAP = 32
-let [<Literal>] CC_AUTO_STRIDE = 6
-let [<Literal>] CC_AUTO_MAX_DEPTH = 2
-let [<Literal>] CC_AUTO_MAX_STEPS = 16
-let [<Literal>] CC_POOL_IF_STRIDE = 1184
-let [<Literal>] COND_EDGE_CAP = 8192
-let [<Literal>] COND_EDGE_STRIDE = 4
-let [<Literal>] COND_CACHE_STRIDE = 24
-let [<Literal>] COND_EDGE_CACHE_CAP = 8192
-let [<Literal>] COND_EDGE_CACHE_STRIDE = 3
-let [<Literal>] CC_OWNER_STACK_CAP = 32
-let [<Literal>] CC_POOL_LEN = 651964
+let literal FMETA_LEN = 8
+let literal CC_POOL_MAX = 128
+let literal CC_SLAB_CAP = 131072
+let literal CC_FRAME_HDR_LEN = 32
+let literal CC_AUTO_CAP = 32
+let literal CC_AUTO_STRIDE = 6
+let literal CC_AUTO_MAX_DEPTH = 2
+let literal CC_AUTO_MAX_STEPS = 16
+let literal CC_POOL_IF_STRIDE = 1184
+let literal COND_EDGE_CAP = 8192
+let literal COND_EDGE_STRIDE = 4
+let literal COND_CACHE_STRIDE = 24
+let literal COND_EDGE_CACHE_CAP = 8192
+let literal COND_EDGE_CACHE_STRIDE = 3
+let literal CC_OWNER_STACK_CAP = 32
+let literal CC_POOL_LEN = 651964
 
 type ArithBoundSlot =
     | HasLo = 0
@@ -506,8 +506,7 @@ let ccRwSoaOfPool (ccPool: int array) : EgRewriteSoA =
     }
 
 /// RFC 0007 Dogfooding (T11): Tier-2 Inferred `StructOfArrays` for AutoLemma, CondFnMeta, CondPrem, CondEdge, ReqLetTrack, IncCacheMeta, IncCacheCts.
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type AutoLemmaSoA = {
+type AutoLemmaSoA : struct(alignment = CacheLine) = {
     FnIdx  : View<int>
     HeadFn : View<int>
     ReqN   : View<int>
@@ -534,8 +533,7 @@ let ccAutoSoaOfPool (ccPool: int array) : AutoLemmaSoA =
     let c5 = View.slice ((int CcPoolRegion.AutoBase) + 5 * CC_AUTO_CAP) ((int CcPoolRegion.AutoBase) + 6 * CC_AUTO_CAP - 1) ccPool
     { FnIdx = c0; HeadFn = c1; ReqN = c2; EnsN = c3; ParamH = c4; Flags = c5 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type CondFnMetaSoA = {
+type CondFnMetaSoA : struct(alignment = CacheLine) = {
     PremCnt           : View<int>
     CovLeafCnt        : View<int>
     ModeShift         : View<int>
@@ -568,10 +566,9 @@ let ccCondFnMetaSoaOfPool (ccPool: int array) : CondFnMetaSoA =
     let c7 = View.slice ((int CcPoolRegion.CondFnMeta) + 7 * COND_FN_CAP) ((int CcPoolRegion.CondFnMeta) + 8 * COND_FN_CAP - 1) ccPool
     { PremCnt = c0; CovLeafCnt = c1; ModeShift = c2; ClosedCallCnt = c3; DischargedCallCnt = c4; FirstFailSite = c5; FirstFailPrem = c6; Flags = c7 }
 
-let [<Literal>] COND_PREM_TOT = 16384
+let literal COND_PREM_TOT = 16384
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type CondPremSoA = {
+type CondPremSoA : struct(alignment = CacheLine) = {
     Kind     : View<int>
     ArrParam : View<int>
     ParamA   : View<int>
@@ -594,8 +591,7 @@ let ccCondPremSoaOfPool (ccPool: int array) : CondPremSoA =
     let c4 = View.slice ((int CcPoolRegion.CondPrems) + 4 * COND_PREM_TOT) ((int CcPoolRegion.CondPrems) + 5 * COND_PREM_TOT - 1) ccPool
     { Kind = c0; ArrParam = c1; ParamA = c2; ParamB = c3; ConstOff = c4 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type CondEdgeSoA = {
+type CondEdgeSoA : struct(alignment = CacheLine) = {
     CallerFi    : View<int>
     CalleeFi    : View<int>
     CallSiteNid : View<int>
@@ -629,8 +625,7 @@ let ccThmSoaOfPool (ccPool: int array) : PhgTheoremSoA =
     let c7 = View.slice ((int CcPoolRegion.ThmBase) + 7 * THM_CAP) ((int CcPoolRegion.ThmBase) + 8 * THM_CAP - 1) ccPool
     { Id = c0; PremiseFp = c1; BodyFp = c2; Verdict = c3; Kind = c4; Owner = c5; Flags = c6; Hits = c7 }
 
-[<Struct>]
-type CcPoolStore =
+type CcPoolStore : struct =
     { Raw: int array
       Thm: PhgTheoremSoA
       Rw: EgRewriteSoA
@@ -709,8 +704,7 @@ let ccFlushSat (ccPool: CcPoolStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) : u
         relEnv.Raw.[(relSlot RelRegion.SatMask)] <- 0
         relEnv.Raw.[(egHdrIdx EgHeaderSlot.SatCnt)] <- 0
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type ReqLetTrackHeadSoA = {
+type ReqLetTrackHeadSoA : struct(alignment = CacheLine) = {
     NameH    : View<int>
     RhsN     : View<int>
     DeclN    : View<int>
@@ -726,8 +720,7 @@ type ReqLetTrackHeadSoA = {
     View.disjoint Kind Tainted && View.disjoint Kind ReadsMut && View.disjoint Tainted ReadsMut
 )
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type ReqLetTrackMetaSoA = {
+type ReqLetTrackMetaSoA : struct(alignment = CacheLine) = {
     FromOuter : View<int>
     TupIdx    : View<int>
     Fi        : View<int>
@@ -738,8 +731,7 @@ type ReqLetTrackMetaSoA = {
     View.disjoint TupIdx Fi && View.disjoint TupIdx Active && View.disjoint Fi Active
 )
 
-[<Struct>]
-type ReqLetTrackSoA = {
+type ReqLetTrackSoA : struct = {
     Head : ReqLetTrackHeadSoA
     Meta : ReqLetTrackMetaSoA
 }
@@ -761,8 +753,7 @@ let rlTrackSoaCreate () : ReqLetTrackSoA =
         Meta = { FromOuter = m0; TupIdx = m1; Fi = m2; Active = m3 }
     }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type IncCacheMetaSoA = {
+type IncCacheMetaSoA : struct(alignment = CacheLine) = {
     FnKey      : View<int>
     BodyDigest : View<int>
     ObsStart   : View<NodeIndex>
@@ -794,8 +785,7 @@ let incCacheMetaSoaCreate () : IncCacheMetaSoA =
     let c7 : View<SmallCount> = Arena.alloc ar CC_INC_FN_CAP
     { FnKey = c0; BodyDigest = c1; ObsStart = c2; ObCnt = c3; CtsStart = c4; CtsCnt = c5; T4Flags = c6; ExpFlags = c7 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type IncCacheCtsSoA = {
+type IncCacheCtsSoA : struct(alignment = CacheLine) = {
     Packed : View<PhgCtPacked>
     RelCl  : View<NodeIndex>
     RelPr  : View<NodeIndex>
@@ -1343,13 +1333,13 @@ let ccHashAppendSlice (baseH: int) (src: int array) (off: int) (len: int) : int 
         i <- i + 1
     if h = 0 then 1 else h
 
-let [<Literal>] CC_FNV_PRIME = 1099511628211
-let [<Literal>] CC_CALL_RET_TAG = 1371783000000
-let [<Literal>] CC_HASH_LBRACK = 91
-let [<Literal>] CC_HASH_RBRACK = 93
-let [<Literal>] CC_HASH_PLUS = 43
-let [<Literal>] CC_KEY_DEPTH_LIM = 12
-let [<Literal>] CC_BYTE_MASK = 255
+let literal CC_FNV_PRIME = 1099511628211
+let literal CC_CALL_RET_TAG = 1371783000000
+let literal CC_HASH_LBRACK = 91
+let literal CC_HASH_RBRACK = 93
+let literal CC_HASH_PLUS = 43
+let literal CC_KEY_DEPTH_LIM = 12
+let literal CC_BYTE_MASK = 255
 
 type IdxKeyKind =
     | Unknown = 0
@@ -2863,7 +2853,7 @@ let feSetArrEgId (fEnv: FEnvStore) (arrH: int) (egId: int) : unit =
         else
             feRecordSat fEnv (int SatMaskBit.Aux)
 
-let [<Literal>] CC_EG_SUB_BUF_LEN = 144
+let literal CC_EG_SUB_BUF_LEN = 144
 
 let ccEgBuildSubWithArr (fEnv: FEnvStore) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outH: int array) (outEg: int array) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)

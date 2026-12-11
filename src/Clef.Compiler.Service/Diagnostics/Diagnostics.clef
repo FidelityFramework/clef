@@ -494,8 +494,7 @@ let diagAstSpan (tok: TokenSoA) (ast: AstSoA) (aid: int) : int * int =
 // -------------------------------------------------------------------------
 
 /// RFC 0007 Dogfooding (T08): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned) for collected diagnostics.
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type DiagTableSoA = {
+type DiagTableSoA : struct(alignment = CacheLine) = {
     Off : View<SourceOffset>
     Len : View<SourceOffset>
     Id  : View<SmallCount>

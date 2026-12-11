@@ -3,8 +3,7 @@ module Ce26RanvierCeFixes
 // 1. FlatYield Init runs ONCE (tracked by counter array) + 0-arg Init ()
 type AccBuf = { mutable sum: int }
 
-[<CeBuilder; CeFlatYield>]
-module AccumCe =
+module AccumCe : ceBuilder, ceFlatYield =
     let Init (initCnt: int array) : AccBuf =
         initCnt.[0] <- initCnt.[0] + 1
         { sum = 0 }
@@ -15,15 +14,13 @@ module AccumCe =
 // 2. Outer FlatYield overloaded on nested InnerCe return type (int vs string) + 0-arg TagCe.Init ()
 type OuterAcc = { mutable total: int; mutable tag: string }
 
-[<CeBuilder; CeFlatYield>]
-module OuterCe =
+module OuterCe : ceBuilder, ceFlatYield =
     let Init (seed: int) : OuterAcc = { total = seed; tag = "" }
     let YieldInto (acc: OuterAcc) (v: int) : unit = acc.total <- acc.total + v
     let YieldInto (acc: OuterAcc) (s: string) : unit = acc.tag <- String.concat2 acc.tag s
     let Run (acc: OuterAcc) : string = String.concat2 (Format.int acc.total) (String.concat2 ":" acc.tag)
 
-[<CeBuilder; CeFlatYield>]
-module TagCe =
+module TagCe : ceBuilder, ceFlatYield =
     let Init () : string array =
         let a : string array = Array.zeroCreate 1
         a.[0] <- ""
@@ -33,8 +30,7 @@ module TagCe =
     let Run (acc: string array) : string = acc.[0]
 
 // 3. Deep 16-step typestate builder (must compile cleanly on BOTH Native & JSIR with O(1) depth!)
-[<CeBuilder>]
-module Step16Ce =
+module Step16Ce : ceBuilder =
     let Init (v: int) : int = v
     [<CustomOperation("add")>]
     let Add (st: int) (d: int) : int = st + d

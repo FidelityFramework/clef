@@ -29,8 +29,8 @@ open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
 // Exact overflow-free discriminant & SOS discharge for degree-<=2 polynomials.
 // =========================================================================
 
-let [<Literal>] CC_QUAD_COEFF_LIM = 1000000
-let [<Literal>] CC_QUAD_SCHUR_LIM = 1000
+let literal CC_QUAD_COEFF_LIM = 1000000
+let literal CC_QUAD_SCHUR_LIM = 1000
 
 // Live soundness lemmas (zero runtime MLIR)
 prove cc_quad_coeff_envelope (a: int) (b: int) (c: int) =

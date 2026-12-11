@@ -1,7 +1,6 @@
 module CE_22_TupleLetBangAndMultiArgCustomOp
 
-[<CeBuilder>]
-module PairResCe =
+module PairResCe : ceBuilder =
     let Bind (m: Result<int * int, int>) (f: int * int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok p -> f p
@@ -22,8 +21,7 @@ let runTuple () : int =
 
 type Dom = { mutable hash: int }
 
-[<CeBuilder; CeFlatYield>]
-module DomCe =
+module DomCe : ceBuilder, ceFlatYield =
     let Init (d: Dom) : Dom = d
     [<CustomOperation("attr")>]
     let Attr (d: Dom) (k: string) (v: string) : unit =

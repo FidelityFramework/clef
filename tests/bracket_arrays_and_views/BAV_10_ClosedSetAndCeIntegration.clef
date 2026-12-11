@@ -39,11 +39,10 @@ module MultiMod =
         | array<int> -> v.Length * 10
         | array<string> -> v.Length * 100
 
-// Non-generic [<CeImplicitYield>] builder accepting arrays, views, and lists
+// Non-generic ceImplicitYield builder accepting arrays, views, and lists
 type Item = { Id: int }
 
-[<CeBuilder; CeImplicitYield>]
-module BagBuilder =
+module BagBuilder : ceBuilder, ceImplicitYield =
     let Zero () : int = 0
     let Combine (a: int) (b: int) : int = a + b
     [<CeOp("Yield")>]

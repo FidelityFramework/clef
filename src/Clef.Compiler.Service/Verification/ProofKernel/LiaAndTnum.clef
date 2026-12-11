@@ -272,8 +272,7 @@ prove fe_flags_pack_roundtrip =
 /// RFC 0007 Dogfooding (T10): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned)
 /// over the 6 packed columnar FactEnv variable columns (`0..3071`, `FE_VAR_MAX = 512` slots each).
 /// `Flags.[i]` packs `HasLo` (bits 0..1), `HasHi` (bits 2..3), and `Neq0` (bit 4).
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FeVarSoA = {
+type FeVarSoA : struct(alignment = CacheLine) = {
     Hash   : View<int>
     Flags  : View<int>
     Lo     : View<int>
@@ -325,8 +324,7 @@ let feVarSoaOfFEnv (fEnv: int array) : FeVarSoA =
     { Hash = c0; Flags = c1; Lo = c2; Hi = c3; EqBase = c4; EqOff = c5 }
 
 /// RFC 0007 Dogfooding (T10): Tier-2 Inferred `StructOfArrays` for FactEnv immutable `let` definitions (`FeRegion.Def`, 2 cols x 256).
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FeDefSoA = {
+type FeDefSoA : struct(alignment = CacheLine) = {
     KeyH : View<int>
     AstN : View<int>
 } invariant (
@@ -371,20 +369,20 @@ let feSlot (r: FeRegion) : int =
     ensure fun idx -> idx >= 3072 && idx < 7296 && idx = int r
     int r
 
-let [<Literal>] FE_DEF_MAX = 384
-let [<Literal>] FE_MUT_MAX = 192
-let [<Literal>] FE_FLD_MAX = 384
-let [<Literal>] FE_BMEQ_MAX = 32
-let [<Literal>] FE_BMEQ_STRIDE = 4
-let [<Literal>] FE_FRESH_MAX = 128
-let [<Literal>] FE_IDX_MAX = 256
-let [<Literal>] FE_IDX_STRIDE = 6
-let [<Literal>] FE_QBND_STRIDE = 8
-let [<Literal>] FE_ARR_EG_MAX = 128
-let [<Literal>] FE_OR_MAX = 16
-let [<Literal>] QF_STRIDE = 16
-let [<Literal>] QF_MAX = 48
-let [<Literal>] CC_POOL_FENV_LEN = 7296
+let literal FE_DEF_MAX = 384
+let literal FE_MUT_MAX = 192
+let literal FE_FLD_MAX = 384
+let literal FE_BMEQ_MAX = 32
+let literal FE_BMEQ_STRIDE = 4
+let literal FE_FRESH_MAX = 128
+let literal FE_IDX_MAX = 256
+let literal FE_IDX_STRIDE = 6
+let literal FE_QBND_STRIDE = 8
+let literal FE_ARR_EG_MAX = 128
+let literal FE_OR_MAX = 16
+let literal QF_STRIDE = 16
+let literal QF_MAX = 48
+let literal CC_POOL_FENV_LEN = 7296
 
 let feDefSoaOfFEnv (fEnv: int array) : FeDefSoA =
     require (fEnv.Length >= CC_POOL_FENV_LEN)
@@ -393,8 +391,7 @@ let feDefSoaOfFEnv (fEnv: int array) : FeDefSoA =
     let c1 = View.slice ((int FeRegion.Def) + 1 * FE_DEF_MAX) ((int FeRegion.Def) + 2 * FE_DEF_MAX - 1) fEnv
     { KeyH = c0; AstN = c1 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FeBmEqSoA = {
+type FeBmEqSoA : struct(alignment = CacheLine) = {
     PKey  : View<int>
     Mask  : View<int>
     WKey  : View<int>
@@ -414,8 +411,7 @@ let feBmEqSoaOfFEnv (fEnv: int array) : FeBmEqSoA =
     let c3 = View.slice ((int FeRegion.BmEq) + 3 * FE_BMEQ_MAX) ((int FeRegion.BmEq) + 4 * FE_BMEQ_MAX - 1) fEnv
     { PKey = c0; Mask = c1; WKey = c2; PVarH = c3 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FeIdxSoA = {
+type FeIdxSoA : struct(alignment = CacheLine) = {
     Active   : View<int>
     ElemKeyH : View<int>
     ArrH     : View<int>
@@ -442,8 +438,7 @@ let feIdxSoaOfFEnv (fEnv: int array) : FeIdxSoA =
     let c5 = View.slice ((int FeRegion.Idx) + 5 * FE_IDX_MAX) ((int FeRegion.Idx) + 6 * FE_IDX_MAX - 1) fEnv
     { Active = c0; ElemKeyH = c1; ArrH = c2; IdxKind = c3; IdxVal = c4; IdxOff = c5 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FeQBndSoA = {
+type FeQBndSoA : struct(alignment = CacheLine) = {
     LoKind : View<int>
     LoVal  : View<int>
     LoOff  : View<int>
@@ -476,8 +471,7 @@ let feQBndSoaOfFEnv (fEnv: int array) : FeQBndSoA =
     let c7 = View.slice ((int FeRegion.QBnd) + 7 * QF_MAX) ((int FeRegion.QBnd) + 8 * QF_MAX - 1) fEnv
     { LoKind = c0; LoVal = c1; LoOff = c2; HiKind = c3; HiVal = c4; HiOff = c5; Arr2H = c6; Flags = c7 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FeArrEgSoA = {
+type FeArrEgSoA : struct(alignment = CacheLine) = {
     ArrH : View<int>
     EgId : View<int>
 } invariant (
@@ -491,8 +485,7 @@ let feArrEgSoaOfFEnv (fEnv: int array) : FeArrEgSoA =
     let c1 = View.slice ((int FeRegion.ArrEg) + 1 * FE_ARR_EG_MAX) ((int FeRegion.ArrEg) + 2 * FE_ARR_EG_MAX - 1) fEnv
     { ArrH = c0; EgId = c1 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FieldTrackSoA = {
+type FieldTrackSoA : struct(alignment = CacheLine) = {
     Keys  : View<int>
     Names : View<int>
 } invariant (Names.Length = Keys.Length && View.disjoint Keys Names)
@@ -503,8 +496,7 @@ let feFieldTrackSoaOfFEnv (fEnv: int array) : FieldTrackSoA =
     let nCol = View.slice (int FeRegion.FldName) ((int FeRegion.FldName) + FE_FLD_MAX - 1) fEnv
     { Keys = kCol; Names = nCol }
 
-[<Struct>]
-type FEnvStore =
+type FEnvStore : struct =
     { Raw: int array
       Var: FeVarSoA
       Def: FeDefSoA
@@ -548,8 +540,7 @@ let pkFillBitsBelow (x0: int) : int =
     x <- x ||| (Bits.shrUnsigned x 32)
     x
 
-[<Struct>]
-type TnumVal =
+type TnumVal : struct =
     { Val: int
       Mask: int }
 

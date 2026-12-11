@@ -2,8 +2,7 @@ module CE28MixedMonadicCustomOpAndYield
 
 type Step = { Trace: string; Val: int }
 
-[<CeBuilder>]
-module CommandBuilder =
+module CommandBuilder : ceBuilder =
     let Init (name: string) : Step = { Trace = String.concat2 "cmd:" name; Val = 0 }
     let Return (x: int) : Step = { Trace = "ret"; Val = x }
     let Yield (s: string) : Step = { Trace = String.concat2 "y:" s; Val = 1 }

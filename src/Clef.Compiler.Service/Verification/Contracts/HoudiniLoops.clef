@@ -37,9 +37,9 @@ open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
 // body preservation (silently dropping any non-inductive candidate).
 // =========================================================================
 
-let [<Literal>] CC_SYNTH_MAX_VARS = 16
-let [<Literal>] CC_SYNTH_MAX_CANDS = 64
-let [<Literal>] CC_SYNTH_MAX_ROUNDS = 12
+let literal CC_SYNTH_MAX_VARS = 16
+let literal CC_SYNTH_MAX_CANDS = 64
+let literal CC_SYNTH_MAX_ROUNDS = 12
 
 prove cc_synth_cap_sanity () =
     ensure (CC_SYNTH_MAX_VARS = 16 && CC_SYNTH_MAX_CANDS = 64 && CC_SYNTH_MAX_ROUNDS = 12)

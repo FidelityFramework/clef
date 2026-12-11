@@ -823,7 +823,7 @@ let csOwnerConstrHash (ownerKind: CsOwnerKind) (ownerId: int) (src: int array) (
     h
 
 /// Push all value-pattern bound variable names in `pid` onto `SYM_LOC_BASE` so def-site static `when` guard checking
-/// rejects any pattern binder shadowing a `[<Literal>]` or `Platform` (`CCS8503`)!
+/// rejects any pattern binder shadowing a `literal` or `Platform` (`CCS8503`)!
 let rec csPushPatVars (pid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)

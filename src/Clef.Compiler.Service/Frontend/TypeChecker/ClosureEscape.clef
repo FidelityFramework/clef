@@ -706,7 +706,7 @@ let tcGetDocAttrFlags (itemKind: int) (itemId: int) (sym: SymStore) : int =
         i <- i + 1
     res
 
-/// Propagate discovery/lifecycle/safety attributes (`[<MustUse>]`, `[<Obsolete>]`, etc.) from generic template `(srcKind, srcId)` to monomorphized `(dstKind, dstId)`.
+/// Propagate discovery/lifecycle/safety attributes (`[<MustUse>]`, `@deprecated`, etc.) from generic template `(srcKind, srcId)` to monomorphized `(dstKind, dstId)`.
 let tcCopyDocAttrs (srcKind: int) (srcId: int) (dstKind: int) (dstId: int) (sym: SymStore) : unit =
     let _sDocAttr = sym.Ext.DocAttr
     let cnt = sym.Raw.[(symSlot SymRegion.DocAttrCnt)]
@@ -997,7 +997,7 @@ let tcTypeHasMustUse (ty: int) (sym: SymStore) : bool =
         (tcGetDocAttrFlags 5 (ty - (int TypeRange.EnumBase)) sym &&& (int DocFlag.MustUse)) <> 0
     else false
 
-/// Emit non-fatal `CCS8901` / `CCS8902` lifecycle warning when calling a function marked `[<Experimental>]` or `[<Obsolete>]`.
+/// Emit non-fatal `CCS8901` / `CCS8902` lifecycle warning when calling a function marked `@experimental` or `@deprecated`.
 let tcWarnFnLifecycle (fi: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
     if fi >= 0 && fi <> st.[(stSlotIdx StateSlot.CurFn)] && sym.Raw.[(symSlot SymRegion.DocAttrCnt)] > 0 then
         let df = tcGetDocAttrFlags 1 fi sym

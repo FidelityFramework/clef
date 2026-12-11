@@ -3,8 +3,8 @@ module CE30RanvierBuildEndToEnd
 // Combines ALL 4 ergonomics features in one Ranvier.Build-style command definition:
 // 1. Generic Input<'T> with closure field + direct `input.Read ctx`
 // 2. Mixed `description` custom op + `let!`/`and!` + `cmd` custom op in ONE monadic builder
-// 3. `[<CeImplicitYield>]` for bare `CmdSpec` steps
-// 4. Pure-NTU `[<InterpolatedHandler>]` shell-safe `cmd $"dotnet build {project} {flags}"`
+// 3. `ceImplicitYield` for bare `CmdSpec` steps
+// 4. Pure-NTU `interpolatedHandler` shell-safe `cmd $"dotnet build {project} {flags}"`
 
 type CliCtx = { Project: string; Strict: bool }
 type Input<'T> = { Read: CliCtx -> 'T }
@@ -12,8 +12,7 @@ type Input<'T> = { Read: CliCtx -> 'T }
 type CmdBuilderAcc = { mutable Argv: string; mutable Holes: int }
 type CmdSpec = { Argv: string; Holes: int }
 
-[<InterpolatedHandler>]
-module CmdTemplate =
+module CmdTemplate : interpolatedHandler =
     let Init (litCnt: int) (holeCnt: int) : CmdBuilderAcc =
         require (litCnt >= 1 && holeCnt >= 0)
         { Argv = ""; Holes = holeCnt }
@@ -32,8 +31,7 @@ module CmdTemplate =
 
 type Plan = { Desc: string; RunFn: CliCtx -> string }
 
-[<CeBuilder; CeImplicitYield>]
-module Command =
+module Command : ceBuilder, ceImplicitYield =
     let Return (s: string) : Plan = { Desc = ""; RunFn = fun _ -> s }
     let Yield (spec: CmdSpec) : Plan = { Desc = ""; RunFn = fun _ -> spec.Argv }
     let Combine (a: Plan) (b: Plan) : Plan =

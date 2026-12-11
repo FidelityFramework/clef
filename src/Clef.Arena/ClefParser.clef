@@ -105,6 +105,8 @@ let isKnownExtraDeclAttr (src: int array) (tok: TokenSoA) (t: int) : bool =
     || tokEqLit src tok t "StructuralComparison"
     || tokEqLit src tok t "CustomEquality"
     || tokEqLit src tok t "CustomComparison"
+    || tokEqLit src tok t "CountedBy"
+    || tokEqLit src tok t "Callback"
 
 let isCoreRestrictedAttr (src: int array) (tok: TokenSoA) (t: int) : bool =
     tokEqLit src tok t "ClefCorePrelude"
@@ -117,23 +119,23 @@ let isCoreRestrictedAttr (src: int array) (tok: TokenSoA) (t: int) : bool =
 
 /// RFC 0008 bootstrap switch. `0` (Stage-1a): legacy `[<...>]` forms parse alongside the new trait syntax.
 /// `1` (hard cutover): moved and pruned attributes are rejected with `CCS0040`, and `module M : signature ... end =` is retired.
-let [<Literal>] RFC0008_HARD_CUTOVER = 0
+let literal RFC0008_HARD_CUTOVER = 1
 
 /// Bit offset of the `TypeTraitFlag` word inside the parse-time `F4` slot of `DeclRec` / `DeclDu` / `DeclEnum`.
 /// Bits 0..7 hold the `packDeclRecAttrWord` layout word (`DeclDu` reads bit 0, `DeclEnum` reads bit 1).
-let [<Literal>] TYPE_TRAIT_F4_SHIFT = 9
+let literal TYPE_TRAIT_F4_SHIFT = 9
 
 /// Mask of the nine `TypeTraitFlag` bits (`Struct` .. `RequireQualifiedAccess`).
-let [<Literal>] TYPE_TRAIT_MASK = 511
+let literal TYPE_TRAIT_MASK = 511
 
 /// `ModFlag` bits that do not fit the 8-bit CE flag field of the packed `DeclMod`/`DeclModHdr` `Ty` word; stored in parse-time `F5`.
-let [<Literal>] MOD_TRAIT_EXT_MASK = 1536
+let literal MOD_TRAIT_EXT_MASK = 1536
 
 /// Upper bound on items in one `:` trait list or `with` field-modifier list.
-let [<Literal>] TRAIT_LIST_MAX = 32
+let literal TRAIT_LIST_MAX = 32
 
 /// Upper bound on tokens consumed by one balanced `( ... )` skip or one header lookahead scan.
-let [<Literal>] TRAIT_SCAN_MAX = 4096
+let literal TRAIT_SCAN_MAX = 4096
 
 /// RFC 0008 §3.7–3.8: attributes moved to native syntax plus the 18 pruned vestigial F#/CLR/OOP attributes.
 /// `Measure` (RFC 0009) and the retained FFI/JSIR/CE-op/safety/core attributes are deliberately absent.
@@ -986,7 +988,7 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                                 let _ = advance tok st
                             if curKind tok st = (int TokenKind.Rparen) then
                                 let _ = advance tok st
-                    elif tokEqLit src tok atok "InlineIfLambda" || tokEqLit src tok atok "NoCopy" || tokEqLit src tok atok "Out" || tokEqLit src tok atok "In" then
+                    elif tokEqLit src tok atok "InlineIfLambda" || tokEqLit src tok atok "NoCopy" || tokEqLit src tok atok "Out" || tokEqLit src tok atok "In" || tokEqLit src tok atok "CountedBy" || tokEqLit src tok atok "Callback" then
                         skipAttrArgs tok ast st
                     elif tokEqLit src tok atok "AutoOpen" then
                         let _ = recordParseErrAst ast (tokStart tok atok) (tokLen tok atok) (int DiagKind.ForbiddenAttr) st
@@ -2532,7 +2534,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     an
 
 /// Mask of the trailing `with` field-modifier bits (`FieldModFlag.HasOffset ||| FieldModFlag.DefaultValue`).
-let [<Literal>] FIELD_MOD_TRAILING_MASK = 12
+let literal FIELD_MOD_TRAILING_MASK = 12
 
 /// Read a trait-argument enum value written bare (`BitPacked`) or qualified (`LayoutKind.BitPacked`).
 /// Returns the value-name token, or `-1` when no identifier is present.
@@ -3152,7 +3154,7 @@ let applyTopModuleTraits (ast: AstSoA) (mh: int) (outM: int array) : unit =
         ast.Ty.[mh] <- nodeIndex (packModTraitTyWord outM.[1] outM.[3] outM.[2])
         ast.F5.[mh] <- outM.[1] &&& MOD_TRAIT_EXT_MASK
 
-/// Parse `NAME [: type] = expr` of a compile-time literal (`let literal NAME = ...` or bootstrap `let [<Literal>] NAME = ...`)
+/// Parse `NAME [: type] = expr` of a compile-time literal (`let literal NAME = ...` or bootstrap `let literal NAME = ...`)
 /// into a `DeclLit` node.
 let parseLitDeclTail (letCol: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
     let nameTok = advance tok st
@@ -4097,7 +4099,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                         let _ = recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExtern) st
                         ()
                     if curKind tok st = (int TokenKind.Lattr) then
-                        // let [<Literal>] NAME = expr
+                        // let literal NAME = expr
                         let _ = advance tok st
                         let mutable moreLetAttrs = true
                         while moreLetAttrs && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do

@@ -11,8 +11,8 @@ if (-not (Test-Path -LiteralPath $LspExe)) {
 $sampleLines = @(
     'module ClefCoreLspSample',
     '',
-    '[<Struct; StructLayout(LayoutKind.BitPacked)>]',
-    'type PackedFlag = { Val: int }',
+    'type PackedFlag : struct(layout = LayoutKind.BitPacked) = { Val: int }',
+    '',
     '',
     '[<EntryPoint>]',
     'let main (_argv: string array) : int =',
@@ -138,7 +138,6 @@ try {
         @{ Name = 'Platform.wordSize'; Line = 12; Token = 'wordSize'; ExpectFile = 'Verification.clef'; ExpectLineText = 'val wordSize' },
         @{ Name = 'StructOfArrays.fillColumn'; Line = 14; Token = 'fillColumn'; ExpectFile = 'StructOfArrays.clef'; ExpectLineText = 'let inline fillColumn' },
         @{ Name = 'EntryPoint attr'; Line = 5; Token = 'EntryPoint'; ExpectFile = 'Attributes.clef'; ExpectLineText = 'val EntryPoint' },
-        @{ Name = 'StructLayout attr'; Line = 2; Token = 'StructLayout'; ExpectFile = 'Attributes.clef'; ExpectLineText = 'val StructLayout' },
         @{ Name = 'LayoutKind enum'; Line = 2; Token = 'LayoutKind'; ExpectFile = 'Attributes.clef'; ExpectLineText = 'type LayoutKind' },
         @{ Name = 'LayoutKind.BitPacked'; Line = 2; Token = 'BitPacked'; ExpectFile = 'Attributes.clef'; ExpectLineText = 'BitPacked = 2' }
     )
@@ -430,7 +429,7 @@ try {
         position = @{ line = 2; character = 2 }
     }
     $attrLabels = @($attrComp.result | ForEach-Object { $_.label })
-    if (($attrLabels -contains 'EntryPoint') -and ($attrLabels -contains 'StructLayout') -and ($attrLabels -contains 'FidelityExtern')) {
+    if (($attrLabels -contains 'EntryPoint') -and ($attrLabels -contains 'MustUse') -and -not ($attrLabels -contains 'StructLayout') -and -not ($attrLabels -contains 'Struct') -and ($attrLabels -contains 'FidelityExtern')) {
         Write-Host "PASS [< attribute completion ($($attrLabels.Count) items)"
     } else {
         Write-Host "FAIL [< attribute completion: labels=$($attrLabels -join ',')" -ForegroundColor Red

@@ -2,19 +2,16 @@ module CE_18_Neg_Collision
 
 type Elem = { mutable score: int }
 
-[<CeBuilder; CeFlatYield>]
-module ElemCe =
+module ElemCe : ceBuilder, ceFlatYield =
     let Init (e: Elem) : Elem = e
     let YieldInto (e: Elem) (n: int) : unit = e.score <- e.score + n
     let Run (e: Elem) : int = e.score
 
-[<CeExtension(ElemCe)>]
-module ExtCssA =
+module ExtCssA : ceExtension(ElemCe) =
     [<CustomOperation("css")>]
     let cssA (e: Elem) (cls: string) : unit = e.score <- e.score + cls.Length
 
-[<CeExtension(ElemCe)>]
-module ExtCssB =
+module ExtCssB : ceExtension(ElemCe) =
     [<CustomOperation("css")>]
     let cssB (e: Elem) (cls: string) : unit = e.score <- e.score + cls.Length * 2
 

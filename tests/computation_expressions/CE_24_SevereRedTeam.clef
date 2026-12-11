@@ -1,20 +1,18 @@
 module CE_24_SevereRedTeam
 
 // Severe adversarial stress test:
-// - 3-level transitive [<CeExtends>] (L0 -> L1 -> L2)
-// - Mutual cycle guard ([<CeExtends(CycB)>] / [<CeExtends(CycA)>]) must terminate cleanly!
+// - 3-level transitive ceExtends (L0 -> L1 -> L2)
+// - Mutual cycle guard (ceExtends(CycB) / ceExtends(CycA)) must terminate cleanly!
 // - 3-level nested CEs + outer `and!` + inner `match!` + `use!` LIFO + `if/elif/else` + `prove`
 
-[<CeBuilder>]
-module L0 =
+module L0 : ceBuilder =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v
         | Error e -> Error e
     let Return (x: int) : Result<int, int> = Ok x
 
-[<CeBuilder; CeExtends(L0)>]
-module L1 =
+module L1 : ceBuilder, ceExtends(L0) =
     let MergeSources (a: Result<int, int>) (b: Result<int, int>) : Result<int * int, int> =
         match a with
         | Ok x ->
@@ -27,8 +25,7 @@ module L1 =
         | Ok p -> Ok (f p)
         | Error e -> Error e
 
-[<CeBuilder; CeExtends(L1)>]
-module L2 =
+module L2 : ceBuilder, ceExtends(L1) =
     [<CeOp("Source")>]
     let fromOpt (o: Option<int>) : Result<int, int> =
         match o with
@@ -36,12 +33,10 @@ module L2 =
         | None -> Error (-1)
 
 // Mutual inheritance cycle must NOT hang!
-[<CeBuilder; CeExtends(CycB)>]
-module CycA =
+module CycA : ceBuilder, ceExtends(CycB) =
     let Return (x: int) : Result<int, int> = Ok x
 
-[<CeBuilder; CeExtends(CycA)>]
-module CycB =
+module CycB : ceBuilder, ceExtends(CycA) =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v

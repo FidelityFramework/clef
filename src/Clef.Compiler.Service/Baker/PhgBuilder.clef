@@ -1617,7 +1617,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 if bN >= 0 then
                     phgScanFnStackDus bN bN src tok ast ex sym phgHdr phgNodes ctorIds ctorCnt 0
             fni <- fni + 1
-        // Reject escaping [<Struct>] payload DUs (scan only collected `duCtorSites` unless overflowed!)
+        // Reject escaping `struct` payload DUs (scan only collected `duCtorSites` unless overflowed!)
         if not duCtorOverflow then
             let mutable dci = 0
             while dci < duCtorCnt do
@@ -1627,7 +1627,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                     let snid = si + 1
                     if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack then
                         let stok = tcAstTok ast si 0
-                        reportOblDiagAt "CCS8023 [StructDuEscape]: [<Struct>] payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
+                        reportOblDiagAt "CCS8023 [StructDuEscape]: `struct` payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
                 dci <- dci + 1
         else
             let mutable si = 0
@@ -1640,7 +1640,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                     let snid = si + 1
                     if snid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[snid] <> PlacementKind.Stack then
                         let stok = tcAstTok ast si 0
-                        reportOblDiagAt "CCS8023 [StructDuEscape]: [<Struct>] payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
+                        reportOblDiagAt "CCS8023 [StructDuEscape]: `struct` payload DU cannot escape its stack frame" (if stok >= 0 then tokStart tok stok else 0) (if stok >= 0 then tokLen tok stok else 1) (int DiagKind.StructEscape) sym st
                 si <- si + 1
 
     // 4-Point Lifetime Lattice escape & placement pass (`spec/memory-regions.md`):

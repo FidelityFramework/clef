@@ -1,8 +1,9 @@
 module ME_02_Neg_PrivateMemberBlocked
 
-module Secret : signature
+signature
     val pubFn : int -> int
-end =
+end
+module Secret =
     let secretHelper (x: int) : int = x + 10
     let pubFn (x: int) : int = secretHelper x
 

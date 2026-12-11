@@ -23,7 +23,7 @@ open Clef.LSP.Protocol
 //     and compiler [<Attributes>] directly from installed Clef.Core files.
 // =========================================================================
 
-let [<Literal>] CORE_IDX_CAP = 512
+let literal CORE_IDX_CAP = 512
 
 type CoreSymKind =
     | Fn = 0
@@ -584,7 +584,8 @@ let lspCoreEmitModCompletions (resp: int array) (rpos: int array) (cntRef: int a
                         bufEmitStr resp rpos ",\"documentation\":{\"kind\":\"markdown\",\"value\":\""
                         docEmitFormattedMarkdown resp rpos tbl
                         bufEmitStr resp rpos "\"}"
-                        lspCoreEmitClefDoc resp rpos coreIdx i
+                    bufEmitStr resp rpos ",\"data\":{\"source\":\"clef-core\""
+                    lspCoreEmitClefDoc resp rpos coreIdx i
                     bufEmitStr resp rpos "}}"
                     cntRef.[0] <- cntRef.[0] + 1
             i <- i + 1

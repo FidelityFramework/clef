@@ -1,9 +1,14 @@
 [CmdletBinding()]
 param(
     [string]$ClefExe = (Join-Path $env:LOCALAPPDATA 'Clef\bin\clef.exe'),
-    [string]$LspExe = (Join-Path $env:LOCALAPPDATA 'Clef\bin\clef-lsp.exe')
+    [string]$LspExe = ''
 )
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrEmpty($LspExe)) {
+    # Prefer the clef-lsp that ships beside the compiler under test, falling back to the installed one.
+    $sibling = Join-Path (Split-Path -Parent $ClefExe) 'clef-lsp.exe'
+    $LspExe = if (Test-Path -LiteralPath $sibling) { $sibling } else { Join-Path $env:LOCALAPPDATA 'Clef\bin\clef-lsp.exe' }
+}
 
 $clefRepo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $coreDir = Join-Path $clefRepo 'src\Clef.Core'
@@ -89,6 +94,38 @@ foreach ($line in $pLines) {
         }
     }
 }
+# RFC 0008: names in isRfc0008RemovedOrVestigialAttr are still matched by the parser only to reject them (CCS0040).
+$removedAttrs = [System.Collections.Generic.HashSet[string]]::new()
+$inRemoved = $false
+foreach ($line in $pLines) {
+    if ($line -match '^let isRfc0008RemovedOrVestigialAttr\b') { $inRemoved = $true; continue }
+    if ($inRemoved -and $line -match '^let ') { $inRemoved = $false }
+    if ($inRemoved) {
+        foreach ($m in [regex]::Matches($line, 'tokEqLit src tok t "([^"]+)"')) { $null = $removedAttrs.Add($m.Groups[1].Value) }
+    }
+}
+if ($removedAttrs.Count -lt 40) {
+    Write-Host "FAIL could not read isRfc0008RemovedOrVestigialAttr from ClefParser.clef ($($removedAttrs.Count) names)" -ForegroundColor Red
+    $fail++
+}
+$compilerAttrs.ExceptWith($removedAttrs)
+$leakedCore = @($coreAttributes | Where-Object { $removedAttrs.Contains($_) } | Sort-Object)
+if ($leakedCore.Count -gt 0) {
+    Write-Host "FAIL Clef.Core still declares removed/vestigial RFC 0008 attributes: [$($leakedCore -join ', ')]" -ForegroundColor Red
+    $fail++
+}
+# The RFC 0008 attribute table: 14 user attributes + [<Measure>] (RFC 0009) + 3 Clef.Core-reserved markers.
+$rfc0008Attrs = @('MustUse', 'EntryPoint', 'FidelityExtern', 'Abi', 'NullTerminated', 'CountedBy', 'Callback',
+    'JsExtern', 'JsAsync', 'JsExportDefault', 'JsHostClass', 'JsBridge', 'CeOp', 'CustomOperation',
+    'Measure', 'ClefCorePrelude', 'ClefIntrinsic', 'ClefAttribute')
+$tableMissing = @($rfc0008Attrs | Where-Object { -not $coreAttributes.Contains($_) })
+$tableExtra = @($coreAttributes | Where-Object { $rfc0008Attrs -notcontains $_ } | Sort-Object)
+if ($coreAttributes.Count -ne 18 -or $tableMissing.Count -gt 0 -or $tableExtra.Count -gt 0) {
+    Write-Host "FAIL RFC 0008 attribute table: Clef.Core declares $($coreAttributes.Count) (expected 18) missing=[$($tableMissing -join ', ')] extra=[$($tableExtra -join ', ')]" -ForegroundColor Red
+    $fail++
+} else {
+    Write-Host "PASS RFC 0008 attribute table: 18 = 14 user + Measure + 3 Clef.Core-reserved"
+}
 if ($compilerAttrs.Contains('CLIMutable') -or $compilerAttrs.Contains('AllowNullLiteral')) {
     Write-Host "FAIL Retired attributes CLIMutable/AllowNullLiteral still present in ClefParser.clef" -ForegroundColor Red
     $fail++
@@ -154,7 +191,8 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $docTmp)) {
     $dj = Get-Content -LiteralPath $docTmp -Raw | ConvertFrom-Json
     $itemCnt = $dj.modules[0].items.Count
     $diagCnt = $dj.diagnostics.Count
-    if ($diagCnt -ne 0 -or $itemCnt -lt 180) {
+    # RFC 0008 prunes 37 moved/vestigial attribute declarations from Clef.Core/Attributes.clef (148 items remain).
+    if ($diagCnt -ne 0 -or $itemCnt -lt 145) {
         Write-Host "FAIL Clef.Core doc JSON: items=$itemCnt diagnostics=$diagCnt" -ForegroundColor Red
         $fail++
     } else {
@@ -163,10 +201,16 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $docTmp)) {
     Remove-Item $docTmp -ErrorAction SilentlyContinue
 }
 
-$instCoreDir = Join-Path (Split-Path -Parent (Split-Path -Parent $ClefExe)) 'core'
-if (-not (Test-Path -LiteralPath (Join-Path $instCoreDir 'Clef.Core.fidproj'))) {
-    Write-Host "FAIL installed Clef.Core missing at $instCoreDir" -ForegroundColor Red
+# Mirror hostResolveClefCoreDir: CLEF_CORE_DIR, <exe>\..\core, <exe>\core, then the source tree beside the workspace.
+$exeDir = Split-Path -Parent (Get-Item -LiteralPath $ClefExe).FullName
+$instCoreDir = @($env:CLEF_CORE_DIR, (Join-Path (Split-Path -Parent $exeDir) 'core'), (Join-Path $exeDir 'core'),
+    (Join-Path (Split-Path -Parent (Split-Path -Parent $exeDir)) 'clef\src\Clef.Core')) |
+    Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'Clef.Core.fidproj')) } | Select-Object -First 1
+if (-not $instCoreDir) {
+    Write-Host "FAIL Clef.Core not resolvable for $ClefExe" -ForegroundColor Red
     $fail++
+} elseif ((Get-Item -LiteralPath $instCoreDir).FullName.TrimEnd('\') -eq (Get-Item -LiteralPath $coreDir).FullName.TrimEnd('\')) {
+    Write-Host "PASS Clef.Core resolves to the source tree ($instCoreDir)"
 } else {
     $srcCount = (Get-ChildItem -LiteralPath $coreDir -Filter '*.clef').Count
     $instCount = (Get-ChildItem -LiteralPath $instCoreDir -Filter '*.clef').Count

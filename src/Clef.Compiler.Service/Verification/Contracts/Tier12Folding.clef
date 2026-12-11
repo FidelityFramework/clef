@@ -30,15 +30,15 @@ open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 // for exact A/B ablation telemetry and clean surgical removal if low-ROI.
 // =========================================================================
 
-let [<Literal>] FOLD_BIT_ARITH_STK        = 1   // 0x01: Task 1 - Zero-alloc ArithStk + per-fn Arena.reset
-let [<Literal>] FOLD_BIT_TOK_HASH         = 2   // 0x02: Task 2 - Pre-interned TokHash + O(1) feFind
-let [<Literal>] FOLD_BIT_DEMAND_BRANCH    = 4   // 0x04: Task 3 - 2-bit AST summary + epoch dead-branch
-let [<Literal>] FOLD_BIT_LEAF_CONJ        = 8   // 0x08: Task 4 - Leaf-first && conjunction sweeper
-let [<Literal>] FOLD_BIT_BOUNDS_ENV       = 16  // 0x10: Task 5 - Bounds envelope + endpoint + SoA folding
-let [<Literal>] FOLD_BIT_CALL_SUMMARY     = 32  // 0x20: Task 6 - Pre-compiled FnContractSummary + call fold
-let [<Literal>] FOLD_BIT_TRANSFER_SUBSUME = 64  // 0x40: Task 7 - Linear transfer + eBPF join subsumption
-let [<Literal>] FOLD_BIT_PARALLEL         = 128 // 0x80: Task 8 - Zone-B sharded parallel (--jobs N)
-let [<Literal>] FOLD_MASK_ALL             = 255
+let literal FOLD_BIT_ARITH_STK        = 1   // 0x01: Task 1 - Zero-alloc ArithStk + per-fn Arena.reset
+let literal FOLD_BIT_TOK_HASH         = 2   // 0x02: Task 2 - Pre-interned TokHash + O(1) feFind
+let literal FOLD_BIT_DEMAND_BRANCH    = 4   // 0x04: Task 3 - 2-bit AST summary + epoch dead-branch
+let literal FOLD_BIT_LEAF_CONJ        = 8   // 0x08: Task 4 - Leaf-first && conjunction sweeper
+let literal FOLD_BIT_BOUNDS_ENV       = 16  // 0x10: Task 5 - Bounds envelope + endpoint + SoA folding
+let literal FOLD_BIT_CALL_SUMMARY     = 32  // 0x20: Task 6 - Pre-compiled FnContractSummary + call fold
+let literal FOLD_BIT_TRANSFER_SUBSUME = 64  // 0x40: Task 7 - Linear transfer + eBPF join subsumption
+let literal FOLD_BIT_PARALLEL         = 128 // 0x80: Task 8 - Zone-B sharded parallel (--jobs N)
+let literal FOLD_MASK_ALL             = 255
 
 prove fold_bits_disjoint =
     ensure (

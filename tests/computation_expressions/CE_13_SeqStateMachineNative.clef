@@ -1,7 +1,6 @@
 module CE_13_SeqStateMachineNative
 
-[<CeBuilder; CeSeq>]
-module SeqCe =
+module SeqCe : ceBuilder, ceSeq =
     let Yield (x: int) : int = x
 
 let sumEvenSquares (n: int) : int =

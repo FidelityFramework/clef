@@ -31,9 +31,9 @@ open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
 // Scoped to `abs(a - b) <= eps` / `Proof.atMost` error budgets; stamps PHG_T4_NO_FASTMATH.
 // =========================================================================
 
-let [<Literal>] CC_ATTO_CAP = 1000000000000000
-let [<Literal>] CC_ATTO_SCALE_PER_LRA = 1000000000000
-let [<Literal>] CC_FLOAT_ERR_MAG_CAP = 1000000000000
+let literal CC_ATTO_CAP = 1000000000000000
+let literal CC_ATTO_SCALE_PER_LRA = 1000000000000
+let literal CC_FLOAT_ERR_MAG_CAP = 1000000000000
 
 prove cc_ieee754_half_ulp_envelope () =
     ensure (CC_ATTO_CAP = 1000000000000000 && CC_ATTO_SCALE_PER_LRA = 1000000000000 && CC_FLOAT_ERR_MAG_CAP = 1000000000000 && 112 * 1048576 < CC_ATTO_CAP)
@@ -468,8 +468,8 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
 ///   [6..13]  = symH.[0..7]   (structural subexpression hash of rounding site)
 ///   [14..21] = coeff.[0..7]  (signed integer multiplicity; cancels to 0 on correlated subtraction!)
 ///   [22..29] = bnd.[0..7]    (upper bound in atto-units >= 0 for |delta_sym|)
-let [<Literal>] CC_AFF_LEN = 30
-let [<Literal>] CC_AFF_MAX_TERMS = 8
+let literal CC_AFF_LEN = 30
+let literal CC_AFF_MAX_TERMS = 8
 
 let ccAffAddTerm (aff: int array) (symH: int) (coeff: int) (bndAtto: int) : bool =
     require (aff.Length >= CC_AFF_LEN)

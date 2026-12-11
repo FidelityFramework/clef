@@ -161,13 +161,13 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     if hasPack1 then lFlags <- lFlags ||| (int RecLayoutFlag.HasPack1)
                     if declRecHasInvalidArg rawAttrW then
                         lFlags <- lFlags ||| (int RecLayoutFlag.InvalidArg)
-                        reportOblDiagAt "CCS8535 [StructLayoutInvalidArg]: invalid LayoutKind, Pack, or Alignment argument on [<StructLayout(...)>]" rNs rNl (int DiagKind.StructLayoutInvalidArg) sym st
+                        reportOblDiagAt "CCS8535 [StructLayoutInvalidArg]: invalid LayoutKind, Pack, or Alignment argument on `struct(...)`" rNs rNl (int DiagKind.StructLayoutInvalidArg) sym st
                     if declRecHasBadPack rawAttrW then
                         lFlags <- lFlags ||| (int RecLayoutFlag.BadPack)
                         reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: Pack = 1 is only valid on LayoutKind.Sequential" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
                     if lk = LayoutKind.BitPacked && not isStructRec then
                         lFlags <- lFlags ||| (int RecLayoutFlag.NonStructBitPacked)
-                        reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: LayoutKind.BitPacked requires a [<Struct>] record" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
+                        reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: `layout = BitPacked` requires a `struct` record" rNs rNl (int DiagKind.BitPackedInvalidTarget) sym st
                     let packVal = if hasPack1 then 1 else 0
                     let flagMask = lFlags &&& 15
                     _sRecLayout.LayoutKind.[lo] <- int lk

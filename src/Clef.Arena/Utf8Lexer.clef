@@ -134,8 +134,7 @@ let emitLexErr (tok: TokenSoA) (off: int) (len: int) (codeId: int) (st: int arra
     recordParseErr safeOff safeLen codeId st
     pushTok tok st (int TokenKind.LexErr) safeOff safeLen codeId 0
 
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type InterpEntryPacked = {
+type InterpEntryPacked : struct(layout = BitPacked) = {
     StartOff : int
     Brace    : int
     Kind     : int
@@ -147,8 +146,7 @@ let interpEntryPacked (mode: int) (brace: int) (startOff: int) : InterpEntryPack
     let s = if startOff >= 0 && startOff <= 1073741823 then startOff else 0
     { StartOff = s; Brace = b; Kind = k }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type InterpStackSoA =
+type InterpStackSoA : struct(alignment = CacheLine) =
     { Entries: View<InterpEntryPacked> }
 
 let interpStackSoaCreate () : InterpStackSoA =

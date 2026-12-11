@@ -5,8 +5,7 @@ type Node =
     | Text of string
     | Num of int
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module BaseHtml =
+module BaseHtml : ceBuilder, ceFlatYield, ceImplicitYield =
     let Init () : HtmlBuf = { Out = "" }
     let YieldInto (b: HtmlBuf) (s: string) : unit =
         b.Out <- String.concat2 b.Out (String.concat2 "S(" (String.concat2 s ")"))
@@ -20,16 +19,14 @@ module BaseHtml =
         b.Out <- String.concat2 b.Out "<br>"
     let Run (b: HtmlBuf) : string = b.Out
 
-// Inherit `[<CeImplicitYield>]` through `[<CeExtends>]`!
-[<CeBuilder; CeExtends(BaseHtml)>]
-module RichHtml =
+// Inherit `ceImplicitYield` through `ceExtends`!
+module RichHtml : ceBuilder, ceExtends(BaseHtml) =
     [<CeOp("YieldInto")>]
     let YieldIntInto (b: HtmlBuf) (n: int) : unit =
         b.Out <- String.concat2 b.Out (String.concat2 "I(" (String.concat2 (Format.int n) ")"))
 
-// Monadic `[<CeImplicitYield>]` builder with wildcard `'T` overload that MUST NOT capture unmatched bool!
-[<CeBuilder; CeImplicitYield>]
-module MonadicList =
+// Monadic `ceImplicitYield` builder with wildcard `'T` overload that MUST NOT capture unmatched bool!
+module MonadicList : ceBuilder, ceImplicitYield =
     let Yield (x: int) : int = x
     let Combine (a: int) (b: int) : int = a + b
     let Zero () : int = 0

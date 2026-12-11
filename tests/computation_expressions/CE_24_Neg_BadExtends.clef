@@ -1,7 +1,6 @@
 module CE_24_Neg_BadExtends
 
-[<CeBuilder; CeExtends(DoesNotExist)>]
-module BadDerived =
+module BadDerived : ceBuilder, ceExtends(DoesNotExist) =
     let Return (x: int) : int = x
 
 [<EntryPoint>]

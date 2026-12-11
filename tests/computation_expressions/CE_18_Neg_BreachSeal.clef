@@ -1,9 +1,10 @@
 module CE_18_Neg_BreachSeal
 
-module SealedCe : signature
+signature
     val Bind : Result<int, int> -> (int -> Result<int, int>) -> Result<int, int>
     val Return : int -> Result<int, int>
-end =
+end
+module SealedCe =
     let hiddenSecret (x: int) : int = x + 99
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
@@ -11,8 +12,7 @@ end =
         | Error e -> Error e
     let Return (x: int) : Result<int, int> = Ok (hiddenSecret x)
 
-[<CeExtension(SealedCe)>]
-module BadExt =
+module BadExt : ceExtension(SealedCe) =
     [<CeOp("Source")>]
     let stealSecret (x: int) : Result<int, int> =
         Ok (SealedCe.hiddenSecret x)

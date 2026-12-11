@@ -4,7 +4,7 @@ module ReactiveLedger.SqliteStore
 type sqlite3 = struct end
 
 [<FidelityExtern("sqlite3", "sqlite3_open_v2", Ret = Sint32)>]
-val sqlite3_open_v2 (filename: string) ([<ByRef(WriteOnly)>] ppDb: option<CHandle<sqlite3>> array) ([<Abi(Sint32)>] flags: int) (zVfs: option<CHandle<unit>>) : int
+val sqlite3_open_v2 (filename: string) (ppDb: outref<option<CHandle<sqlite3>> array>) ([<Abi(Sint32)>] flags: int) (zVfs: option<CHandle<unit>>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_exec", Ret = Sint32)>]
 val sqlite3_exec

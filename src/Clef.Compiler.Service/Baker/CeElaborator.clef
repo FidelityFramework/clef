@@ -13,7 +13,7 @@ open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetTypeMatch
 // Pure-NTU User-Defined Computation Expression Elaborator Helpers
 // Spec: `spec/expressions.md` (§T(e,V,C,q)), `spec/native-type-mappings.md`
 //       (§2.7 zero-overhead CEs), `spec/fractional-permissions.md` (`and!`),
-//       `spec/dcont-representation.md` (`[<CeAsync>]`, `[<CeSeq>]`).
+//       `spec/dcont-representation.md` (`ceAsync`, `ceSeq`).
 //
 // Zero OOP classes, zero compiler-hardcoded stdlib builders (`result`/`option`
 // are pure user/library Clef modules), zero heap closures for transparent
@@ -142,7 +142,7 @@ let ceRegisterModOps (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     ceAddOp modId ok fi (-1) sym st
         fi <- fi + 1
 
-/// True iff `ownerMod` is a lexically opened `[<CeExtension(targetMod)>]` active at `siteOff`.
+/// True iff `ownerMod` is a lexically opened `ceExtension(targetMod)` active at `siteOff`.
 let ceIsOpenedExtFor (ownerMod: int) (targetMod: int) (sym: SymStore) : bool =
     let _sCeExt = sym.Ext.CeExt
     let _sCeOpen = sym.Ext.CeOpen
@@ -167,7 +167,7 @@ let ceIsOpenedExtFor (ownerMod: int) (targetMod: int) (sym: SymStore) : bool =
         isOpen
 
 /// Visibility relation between op owner `ownerMod` and builder `targetMod` at `siteOff`:
-/// `0` = not visible, `1` = direct or opened `[<CeExtension(targetMod)>]`, `2` = inherited via `[<CeExtends>]` ancestry.
+/// `0` = not visible, `1` = direct or opened `ceExtension(targetMod)`, `2` = inherited via `ceExtends` ancestry.
 let ceOwnerRelation (ownerMod: int) (targetMod: int) (sym: SymStore) : int =
     if ownerMod = targetMod then 1
     elif ceIsOpenedExtFor ownerMod targetMod sym then 1
@@ -204,11 +204,11 @@ let ceOwnerRelation (ownerMod: int) (targetMod: int) (sym: SymStore) : int =
             if found then 2 else 0
 
 /// True iff CE operation row owned by `ownerMod` is visible on builder `targetMod` at source byte offset `siteOff`:
-/// directly on `targetMod`, via an active `[<CeExtension(targetMod)>]` module, or inherited via `[<CeExtends>]`.
+/// directly on `targetMod`, via an active `ceExtension(targetMod)` module, or inherited via `ceExtends`.
 let ceIsOwnerActiveFor (ownerMod: int) (targetMod: int) (sym: SymStore) : bool =
     ceOwnerRelation ownerMod targetMod sym <> 0
 
-/// True iff module `modId` (or an active opened `[<CeExtension(modId)>]`) has at least one registered CE op of kind `opKind`.
+/// True iff module `modId` (or an active opened `ceExtension(modId)`) has at least one registered CE op of kind `opKind`.
 let ceModHasOp (modId: int) (opKind: int) (sym: SymStore) : bool =
     let _sCeOp = sym.Ext.CeOp
     let cnt = sym.Raw.[(symSlot SymRegion.CeOpCnt)]
@@ -221,7 +221,7 @@ let ceModHasOp (modId: int) (opKind: int) (sym: SymStore) : bool =
         i <- i + 1
     found
 
-/// True iff module `modId` (or an active opened `[<CeExtension(modId)>]`) has a registered `[<CustomOperation(name)>]` matching `src.[ns .. ns+nl-1]`.
+/// True iff module `modId` (or an active opened `ceExtension(modId)`) has a registered `[<CustomOperation(name)>]` matching `src.[ns .. ns+nl-1]`.
 let ceModHasCustomOp (modId: int) (ns: int) (nl: int) (src: int array) (tok: TokenSoA) (sym: SymStore) : bool =
     let _sCeOp = sym.Ext.CeOp
     let cnt = sym.Raw.[(symSlot SymRegion.CeOpCnt)]
@@ -1058,7 +1058,7 @@ let ceScoreCandidateOp (fi: int) (rawOp: int) (pSkip: int) (arg0Ty: int) (arg1Ty
             let isInh = (rawOp &&& (int ModFlag.CeOpInheritedBit)) <> 0
             if isInh then typeScore * 5 else typeScore * 5 + 1
 
-/// Core overload resolver supporting optional exact arity (`exactArity`) and minimum per-parameter specificity (`minParamScore`: `Unconstrained` = any, `ClosedSet` = closed-set/parametric/concrete for `[<CeImplicitYield>]`).
+/// Core overload resolver supporting optional exact arity (`exactArity`) and minimum per-parameter specificity (`minParamScore`: `Unconstrained` = any, `ClosedSet` = closed-set/parametric/concrete for `ceImplicitYield`).
 let ceResolveOpEx (modId: int) (opKind: int) (cOff: int) (cLen: int) (pSkip: int) (arg0Ty: int) (arg1Ty: int) (arg2Ty: int) (matchCnt: int) (exactArity: bool) (minParamScore: CeScore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
     ensure (fun r -> r >= -2)
     let _sCeOp = sym.Ext.CeOp
@@ -1098,12 +1098,12 @@ let ceResolveOpEx (modId: int) (opKind: int) (cOff: int) (cLen: int) (pSkip: int
         i <- i + 1
     if ties > 1 then -2 else bestFi
 
-/// Resolve a builder operation overload on `modId` (including `[<CeExtends>]` inherited ops and lexically opened `[<CeExtension>]` ops).
+/// Resolve a builder operation overload on `modId` (including `ceExtends` inherited ops and lexically opened `ceExtension` ops).
 /// Direct/extension ops beat inherited ops of identical type specificity (+1 override), while diamond inherited ops or colliding extensions tie -> `-2` (`CCS8493`).
 let ceResolveOp (modId: int) (opKind: int) (cOff: int) (cLen: int) (pSkip: int) (arg0Ty: int) (arg1Ty: int) (arg2Ty: int) (matchCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
     ceResolveOpEx modId opKind cOff cLen pSkip arg0Ty arg1Ty arg2Ty matchCnt false CeScore.Unconstrained src tok ast ex sym
 
-/// Find a unique `[<CeOp("Source")>]` lift on `modId` (or active opened `[<CeExtension(modId)>]`) accepting `argTy` whose return type matches `targetOpKind`.
+/// Find a unique `[<CeOp("Source")>]` lift on `modId` (or active opened `ceExtension(modId)`) accepting `argTy` whose return type matches `targetOpKind`.
 let ceFindSourceLift (modId: int) (argTy: int) (targetOpKind: int) (pSkip: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int * int =
     let _sFn = sym.Core.Fn
     let _sCeOp = sym.Ext.CeOp
@@ -2281,8 +2281,7 @@ let ceEmitOpCallOrInline (fi: int) (valArgs: int array) (valCnt: int) (hasCont: 
             allArgs.[valCnt] <- lamN
         ceMakeFnCall fi allArgs totalArgs ast ex sym st
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type CeWriteSoA =
+type CeWriteSoA : struct(alignment = CacheLine) =
     { Start: View<SourceOffset>
       Len: View<SourceOffset>
       Tok: View<NodeIndex> }
@@ -3061,7 +3060,7 @@ let ceMakeRecFieldCall (builderVarN: int) (opTok: int) (args: int array) (argCnt
     st.[(stSlotIdx StateSlot.ExCnt)] <- ns + argCnt
     allocAst ast st (int NodeKind.Call) callee ns argCnt 0 0
 
-/// Find a unique `[<InterpolatedHandler>]` module whose `Run` return type matches `expectedTy`.
+/// Find a unique `interpolatedHandler` module whose `Run` return type matches `expectedTy`.
 /// Returns `modId >= 0` on unique match, `-1` on no match, or `-2` on ambiguity (`CCS8493`).
 let ceFindInterpHandlerForTarget (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sFn = sym.Core.Fn
@@ -3084,7 +3083,7 @@ let ceFindInterpHandlerForTarget (expectedTy: int) (src: int array) (tok: TokenS
             m <- m + 1
         if ties > 1 then -2 else found
 
-/// Find a `Yield`/`YieldInto` overload on `modId` whose payload parameter accepts a unique `[<InterpolatedHandler>]` target type.
+/// Find a `Yield`/`YieldInto` overload on `modId` whose payload parameter accepts a unique `interpolatedHandler` target type.
 let ceResolveInterpYieldOp (modId: int) (opKind: int) (pSkip: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sFn = sym.Core.Fn
     let _sCeOp = sym.Ext.CeOp
@@ -3108,11 +3107,11 @@ let ceResolveInterpYieldOp (modId: int) (opKind: int) (pSkip: int) (src: int arr
         i <- i + 1
     if ties > 1 then -2 else found
 
-/// True iff `modId` carries `[<CeImplicitYield>]`.
+/// True iff `modId` carries `ceImplicitYield`.
 let ceModHasImplicitYield (modId: int) (sym: SymStore) : bool =
     modId >= 0 && modId < SYM_CE_MOD_FLAGS_CAP && ((sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + modId] &&& (int ModFlag.CeImplicitYield)) <> 0)
 
-/// Attempt opt-in implicit `YieldInto(acc, nid)` under `[<CeImplicitYield>]` with specificity >= 2 (never matching `'T` wildcard).
+/// Attempt opt-in implicit `YieldInto(acc, nid)` under `ceImplicitYield` with specificity >= 2 (never matching `'T` wildcard).
 /// Returns `(handled, resultNode)` where `handled = false` leaves `nid` untouched so `[<MustUse>]` (`CCS8900`) still fires.
 let ceTryImplicitYieldFlat (nid: int) (modId: int) (accExprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool * int =
     if not (ceModHasImplicitYield modId sym) || nid < 0 then (false, nid)
@@ -3144,7 +3143,7 @@ let ceTryImplicitYieldFlat (nid: int) (modId: int) (accExprN: int) (src: int arr
                     (true, ceEmitOpCallOrInline fi args 2 false emptyP 0 (-1) src tok ast ex sym st)
                 else (false, nid)
 
-/// Attempt opt-in implicit `Yield(nid)` inside a monadic/applicative builder under `[<CeImplicitYield>]` (specificity >= 2).
+/// Attempt opt-in implicit `Yield(nid)` inside a monadic/applicative builder under `ceImplicitYield` (specificity >= 2).
 let ceTryImplicitYieldMonadic (nid: int) (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool * int =
     if not (ceModHasImplicitYield modId sym) || nid < 0 then (false, nid)
     else
@@ -3172,7 +3171,7 @@ let ceTryImplicitYieldMonadic (nid: int) (modId: int) (src: int array) (tok: Tok
                     (true, ceEmitOpCallOrInline fi args 1 false emptyP 0 (-1) src tok ast ex sym st)
                 else (false, nid)
 
-/// Elaborate a `[<CeFlatYield>]` statement/block recursively into flat accumulator calls (`YieldInto`, `YieldFromInto`, `[<CustomOperation>]`) with ZERO closures!
+/// Elaborate a `ceFlatYield` statement/block recursively into flat accumulator calls (`YieldInto`, `YieldFromInto`, `[<CustomOperation>]`) with ZERO closures!
 let rec ceElabFlatStmt (nid: int) (modId: int) (accExprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     let _sTup = sym.Core.Tup
     if nid < 0 || depth > 24 then allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
@@ -3223,7 +3222,7 @@ let rec ceElabFlatStmt (nid: int) (modId: int) (accExprN: int) (src: int array) 
             st.[(stSlotIdx StateSlot.ExCnt)] <- ns + c
             allocAst ast st (int NodeKind.Block) ns c 0 0 0
         | NodeKind.CeLetBang | NodeKind.CeDoBang | NodeKind.CeUse | NodeKind.CeMatchBang ->
-            // `[<CeFlatYield>]` forbids continuation-capturing bindings to preserve stack-accumulator lifetime soundness (`CCS8491`).
+            // `ceFlatYield` forbids continuation-capturing bindings to preserve stack-accumulator lifetime soundness (`CCS8491`).
             let kwTok =
                 if (int ast.Kind.[o]) = (int NodeKind.CeLetBang) then ast.F5.[o]
                 elif (int ast.Kind.[o]) = (int NodeKind.CeDoBang) then ast.F2.[o].Idx
@@ -3484,7 +3483,7 @@ let ceElabTypestate (modId: int) (stateArgN: int) (bodyN: int) (src: int array) 
         st.[(stSlotIdx StateSlot.ExCnt)] <- bs + flatCnt + 1
         allocAst ast st (int NodeKind.Block) bs (flatCnt + 1) 0 0 0
 
-/// Elaborate a `[<CeAsync>]` suspension builder (`PromiseCe { let! a = ...; and! b = ...; return ... }`) directly into native JSIR `await` / `Promise.all`.
+/// Elaborate a `ceAsync` suspension builder (`PromiseCe { let! a = ...; and! b = ...; return ... }`) directly into native JSIR `await` / `Promise.all`.
 let ceElabAsync (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let stmts : int array = Array.zeroCreate 64
     let cnt = ceFlattenStmts bodyN ast ex stmts
@@ -3565,7 +3564,7 @@ let ceElabAsync (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
         st.[(stSlotIdx StateSlot.ExCnt)] <- bs + oc
         allocAst ast st (int NodeKind.Block) bs oc 0 0 0
 
-/// Elaborate a `[<CeSeq>]` pull state-machine builder (`for i in lo .. hi do [if cond then] yield expr`) into `NK_CE_SEQ_FOR`.
+/// Elaborate a `ceSeq` pull state-machine builder (`for i in lo .. hi do [if cond then] yield expr`) into `NK_CE_SEQ_FOR`.
 let ceElabSeq (bodyN: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sCeSeq = sym.Ext.CeSeq
     let mutable forN = bodyN
@@ -4313,7 +4312,7 @@ let rec ceElabMonadicSeq (stmts: int array) (idx: int) (cnt: int) (modId: int) (
                 st.[(stSlotIdx StateSlot.ExCnt)] <- bs + 2
                 allocAst ast st (int NodeKind.Block) bs 2 0 0 0
 
-/// Register lexical `open Mod` declarations in `SYM_CE_OPEN_BASE` for scoped `[<CeExtension(Target)>]` resolution.
+/// Register lexical `open Mod` declarations in `SYM_CE_OPEN_BASE` for scoped `ceExtension(Target)` resolution.
 /// Clamps each top-level `open` to the byte offset of the next top-level `module A.B` header (`NK_DECL_MOD_HDR`) so
 /// multi-file `.fidproj` builds never leak `open` directives across file boundaries!
 let ceRegisterOpenDecls (dStart: int) (dCnt: int) (scopeEndOff: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
@@ -4347,14 +4346,14 @@ let ceRegisterOpenDecls (dStart: int) (dCnt: int) (scopeEndOff: int) (src: int a
                     sym.Raw.[(symSlot SymRegion.CeOpenCnt)] <- cnt + 1
         i <- i + 1
 
-/// Resolve `[<CeExtends(B1, ...)>]` builder inheritance (copying base flavor flags & ops with `CE_OP_INHERITED_BIT`)
-/// and `[<CeExtension(Target)>]` plugin registrations into `SYM_CE_EXT_BASE`.
+/// Resolve `ceExtends(B1, ...)` builder inheritance (copying base flavor flags & ops with `CE_OP_INHERITED_BIT`)
+/// and `ceExtension(Target)` plugin registrations into `SYM_CE_EXT_BASE`.
 let ceApplyInheritanceAndExtensions (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sCeOp = sym.Ext.CeOp
     let _sCeExt = sym.Ext.CeExt
     let modCnt = st.[(stSlotIdx StateSlot.ModCnt)]
     let lim = if modCnt < SYM_CE_MOD_FLAGS_CAP then modCnt else SYM_CE_MOD_FLAGS_CAP
-    // 1. Register `[<CeExtension(Target)>]` targets
+    // 1. Register `ceExtension(Target)` targets
     let mutable m = 0
     while m < lim do
         let packed = sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + m]
@@ -4375,7 +4374,7 @@ let ceApplyInheritanceAndExtensions (src: int array) (tok: TokenSoA) (ex: int ar
                         _sCeExt.TargetModId.[eo] <- targetId
                         sym.Raw.[(symSlot SymRegion.CeExtCnt)] <- ec + 1
         m <- m + 1
-    // 2. Transitive `[<CeExtends(B1, B2, ...)>]` inheritance (bounded fixed-point up to 8 hops)
+    // 2. Transitive `ceExtends(B1, B2, ...)` inheritance (bounded fixed-point up to 8 hops)
     let mutable pass = 0
     let mutable changed = true
     while pass < 8 && changed do
@@ -4401,7 +4400,7 @@ let ceApplyInheritanceAndExtensions (src: int array) (tok: TokenSoA) (ex: int ar
                             if (packed &&& bFlags) <> bFlags then
                                 sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + mi] <- packed ||| bFlags
                                 changed <- true
-                            // Record direct `[<CeExtends>]` parent edge once (walked at lookup time; zero O(M*Ops) row duplication!)
+                            // Record direct `ceExtends` parent edge once (walked at lookup time; zero O(M*Ops) row duplication!)
                             if pass = 0 then
                                 let extBase = symSlot SymRegion.CeExtendsBase
                                 let curExtCnt = sym.Raw.[(symSlot SymRegion.CeExtendsCnt)]

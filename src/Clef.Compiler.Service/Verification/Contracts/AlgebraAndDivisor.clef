@@ -111,7 +111,7 @@ let rec ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: A
         | _ -> true
 
 // Degree <= 3 polynomial ring accumulator: stride 4 per term (coeff, h1, h2, h3 with 0 <= h1 <= h2 <= h3).
-let [<Literal>] CC_POLY_MAX = 48
+let literal CC_POLY_MAX = 48
 
 let ccPolyAddTerm (terms: int array) (cntBox: int array) (coeff: int) (rawH1: int) (rawH2: int) (rawH3: int) : bool =
     if coeff = 0 then true

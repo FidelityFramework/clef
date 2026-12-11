@@ -25,7 +25,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
 //   - Zero external proof-checker subprocesses
 // =========================================================================
 
-let [<Literal>] PK_MAX_TERMS = 16
+let literal PK_MAX_TERMS = 16
 
 type LinTermMetaSlot =
     | Valid = 0
@@ -81,12 +81,12 @@ let pkSkolemHash (nid: int) (vTok: int) (src: int array) (tok: TokenSoA) : int =
     let baseH = if vTok >= 0 then pkHashSlice src (tokStart tok vTok) (tokLen tok vTok) else 1469598103934665603
     pkHashAppendLit (pkHashStep baseH (nid + 1)) "#sk"
 
-let [<Literal>] PK_FNV_PRIME = 1099511628211
-let [<Literal>] PK_HASH_LBRACK = 91
-let [<Literal>] PK_HASH_RBRACK = 93
-let [<Literal>] PK_HASH_PLUS = 43
-let [<Literal>] PK_BYTE_MASK = 255
-let [<Literal>] PK_KEY_DEPTH_LIM = 12
+let literal PK_FNV_PRIME = 1099511628211
+let literal PK_HASH_LBRACK = 91
+let literal PK_HASH_RBRACK = 93
+let literal PK_HASH_PLUS = 43
+let literal PK_BYTE_MASK = 255
+let literal PK_KEY_DEPTH_LIM = 12
 
 let pkHashIdxConst (arrH: int) (iv: int) : int =
     ensure fun r -> r <> 0
@@ -307,9 +307,9 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
 //   meta.[2] = term count (0..PK_MAX_TERMS)
 //   vHash.[i], vCoeff.[i] = variable hash and exact integer coefficient
 
-let [<Literal>] PK_SAFE_LIM = 1000000000
-let [<Literal>] PK_SAFE_SUM = 1000000000000000
-let [<Literal>] PK_FM_MAX_COEFF = 1000000
+let literal PK_SAFE_LIM = 1000000000
+let literal PK_SAFE_SUM = 1000000000000000
+let literal PK_FM_MAX_COEFF = 1000000
 
 // Phase 1.5 R3: Solver Arithmetic Envelope Theorem (zero runtime MLIR ops)
 // Guarantees Fourier-Motzkin coefficient scaling (`FM_MAX_COEFF * PK_SAFE_LIM = PK_SAFE_SUM`)

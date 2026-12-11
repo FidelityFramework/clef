@@ -3533,7 +3533,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
                 let atok = tcAstTok ast arrN 0
                 reportOblDiagAt "CCS8480 [ContractImpureExpression]: array mutation is forbidden inside erased contracts" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.ContractImpure) sym st
-            let at = checkExpr arrN (int PrimType.Unknown) src tok ast ex sym strBuf st
+            // An element store through an `outref<'T array>` buffer is a write, not a load of the outref.
+            let baseHint =
+                if arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var) && ast.F1.[arrN].Idx >= 0 then
+                    let bnt = ast.F1.[arrN].Idx
+                    let bli = findLocal src sym st (tokStart tok bnt) (tokLen tok bnt)
+                    if bli >= 0 && isOutRefTy _sLoc.Ty.[bli] && isAnyArrTy (accessElemTy sym _sLoc.Ty.[bli]) then _sLoc.Ty.[bli] else (int PrimType.Unknown)
+                else (int PrimType.Unknown)
+            let at0 = checkExpr arrN baseHint src tok ast ex sym strBuf st
+            let at = if isOutRefTy at0 then accessElemTy sym at0 else at0
+            if at <> at0 then ast.Ty.[arrN] <- nodeIndex at
             let idxTy = checkExpr idxN (int PrimType.Int) src tok ast ex sym strBuf st
             let itokAI = tcAstTok ast idxN 0
             checkAccessCompat (int PrimType.Int) idxTy (if itokAI >= 0 then tokStart tok itokAI else 0) (if itokAI >= 0 then tokLen tok itokAI else 1) sym st
@@ -4477,7 +4486,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 ceReplaceNodeInPlace nid emptyN ast
                 ty <- expectedTy
             elif hMod >= 0 then
-                // Pure-NTU structured `[<InterpolatedHandler>]` lowering:
+                // Pure-NTU structured `interpolatedHandler` lowering:
                 // `let __h = Init litCnt holeCnt; AppendLiteral __h s0; AppendHole __h h0; ...; Run __h`
                 let initFi = ceResolveOp hMod (int CeOpKind.Init) 0 0 0 (int PrimType.Int) (int PrimType.Int) (int PrimType.Unknown) 2 src tok ast ex sym
                 let litFi = ceResolveOp hMod (int CeOpKind.AppendLit) 0 0 1 (int PrimType.Str) (int PrimType.Unknown) (int PrimType.Unknown) 1 src tok ast ex sym
@@ -4608,7 +4617,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             partN <- cN
                         else
                             let ht = tcAstTok ast holeN 0
-                            reportOblDiagAt "CCS0001 [TypeMismatch]: interpolated string hole must have a formattable NTU type (string, int, float, bool, char) or target a [<InterpolatedHandler>]" (if ht >= 0 then tokStart tok ht else t0Off) (if ht >= 0 then tokLen tok ht else t0Len) (int DiagKind.TypeMismatch) sym st
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: interpolated string hole must have a formattable NTU type (string, int, float, bool, char) or target an `interpolatedHandler` module" (if ht >= 0 then tokStart tok ht else t0Off) (if ht >= 0 then tokLen tok ht else t0Len) (int DiagKind.TypeMismatch) sym st
                             let emptySid = internConstStrLit "" sym strBuf st
                             let eNode = allocAst ast st (int NodeKind.Str) (-1) 0 0 0 0
                             ast.Aux.[eNode] <- emptySid

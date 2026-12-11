@@ -3,8 +3,7 @@ module Interp05StructuredCmdHandler
 type SafeBuf = { mutable Log: string; mutable Holes: int }
 type SafeCmd = { Log: string; Holes: int }
 
-[<InterpolatedHandler>]
-module SafeCmdHandler =
+module SafeCmdHandler : interpolatedHandler =
     let Init (litCnt: int) (holeCnt: int) : SafeBuf =
         require (litCnt >= 1 && holeCnt >= 0 && litCnt + holeCnt <= 64)
         { Log = String.concat2 (Format.int litCnt) (String.concat2 "/" (String.concat2 (Format.int holeCnt) ":")); Holes = holeCnt }

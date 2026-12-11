@@ -119,8 +119,7 @@ let lspRefreshWorkspace (wsRoots: string array) (wsRootCnt: int) (extraProjs: st
             wsProjIfaceDigests.[pi] <- 0
         pi <- pi + 1
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type LspTokCacheSoA =
+type LspTokCacheSoA : struct(alignment = CacheLine) =
     { Hash: View<int>
       EndOff: View<SourceOffset>
       TokEnd: View<NodeIndex> }
@@ -723,8 +722,8 @@ let lspIsDocQueryMethod (meth: string) : bool =
     meth = "textDocument/codeLens" || meth = "textDocument/codeAction" ||
     meth = "clef/obligations" || meth = "clef/gutter" || meth = "clef/hypergraph" || meth = "clef/nodeDetail" || meth = "clef/dossier"
 
-let [<Literal>] LSP_FNC3_MAGIC = 0x33434E4646454C43 // "CLEFFNC3"
-let [<Literal>] LSP_FNC3_HDR_WORDS = 8
+let literal LSP_FNC3_MAGIC = 0x33434E4646454C43 // "CLEFFNC3"
+let literal LSP_FNC3_HDR_WORDS = 8
 
 let lspTryLoadFnProofFile (fnProofPath: string) (compilerHash: int) (appendMode: bool) (overwriteOnMatch: bool) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
     require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)

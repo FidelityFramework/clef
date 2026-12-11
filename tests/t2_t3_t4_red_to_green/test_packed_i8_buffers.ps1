@@ -124,12 +124,12 @@ let main (_: string array) : int =
     if xs.[0] + xs.[1] = 455 then 55 else 5
 "@ 55 '@clef_makeBytes\(%v[0-9]+:\s*i64\)\s*->\s*memref<\?xi8>'
 
-# 6. Zero-copy [<ByRef(ReadOnly); Abi(Uint8)>] extern receives physically packed memref<?xi8> directly!
+# 6. Zero-copy `[<Abi(Uint8)>] a: inref<int array>` extern receives physically packed memref<?xi8> directly!
 # strlen([10, 200, 255, 0]) == 3 is ONLY possible if elements are physically packed 1-byte i8 in memory!
 Run-Test "P2A_06_ZeroCopyUint8Extern" @"
 module T
 [<FidelityExtern("c", "strlen", Ret = Sint64)>]
-val c_strlen ([<ByRef(ReadOnly); Abi(Uint8)>] a: int array) : int
+val c_strlen ([<Abi(Uint8)>] a: inref<int array>) : int
 
 [<EntryPoint>]
 let main (_: string array) : int =

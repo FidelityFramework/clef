@@ -2,8 +2,7 @@ module CE_24_Neg_RecFieldRace
 
 type Box = { mutable x: int }
 
-[<CeBuilder>]
-module ParCe =
+module ParCe : ceBuilder =
     let MergeSources (a: Result<int, int>) (b: Result<int, int>) : Result<int * int, int> =
         match a with
         | Ok u ->

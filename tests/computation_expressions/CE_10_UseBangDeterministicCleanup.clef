@@ -12,8 +12,7 @@ let acquire (id: int) (log: int array) (pos: int array) : Result<Handle, int> =
     pushLog log pos id
     Ok { id = id; log = log; pos = pos }
 
-[<CeBuilder>]
-module ResourceCe =
+module ResourceCe : ceBuilder =
     let Bind (m: Result<Handle, int>) (f: Handle -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v

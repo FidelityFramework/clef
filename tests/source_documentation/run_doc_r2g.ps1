@@ -69,7 +69,7 @@ let x = 1
     }
 
     # =========================================================================
-    # DOC_02: [<MustUse>], [<Experimental>], [<Obsolete>] non-fatal warnings
+    # DOC_02: [<MustUse>], @experimental, @deprecated non-fatal warnings
     #         (CCS8900, CCS8901, CCS8902) + suppression via `let _ =` / `ignore`
     # =========================================================================
     Assert-Case 'DOC_02_MustUseExperimentalObsoleteWarnings' {
@@ -80,10 +80,10 @@ module Doc02
 [<MustUse("Check this handle before discarding")>]
 let openHandle (n: int) : int = n + 1
 
-[<Experimental("API may change before 1.0")>]
+/// @experimental: API may change before 1.0
 let betaOp (x: int) : int = x * 2
 
-[<Obsolete("Use addNew instead")>]
+/// @deprecated: Use addNew instead
 let oldAdd (a: int) (b: int) : int = a + b
 
 let demo () : int =
@@ -121,8 +121,7 @@ let main (_argv: string array) : int =
         @'
 module Doc03
 
-[<CeBuilder>]
-module IdCe =
+module IdCe : ceBuilder =
     let Return (x: int) : int = x
     let Bind (x: int) (f: int -> int) : int = f x
 
@@ -132,7 +131,7 @@ module IdCe =
 /// @param a: First non-negative operand.
 /// @param b: Second non-negative operand.
 /// @hardware: Executes in 1 cycle on x86-64.
-[<DocGroup("Arithmetic")>]
+/// @group: Arithmetic
 [<MustUse("Result should not be discarded")>]
 let safeAdd (a: int) (b: int) : int =
     require (a >= 0 && b >= 0)
@@ -140,11 +139,11 @@ let safeAdd (a: int) (b: int) : int =
     a + b
 
 ///{ Returns a helper constant.
+@advanced
 }///
-[<Advanced>]
 let helperVal () : int = 42
 
-[<Unlisted>]
+/// @unlisted
 let internalSecret () : int = 99
 
 prove safe_add_comm (x: int) (y: int) =
@@ -175,7 +174,7 @@ prove safe_add_comm (x: int) (y: int) =
     }
 
     # =========================================================================
-    # DOC_04: `clef doc --llms` & `--html` ([<Unlisted>] omitted, [<Advanced>] grouped)
+    # DOC_04: `clef doc --llms` & `--html` (@unlisted omitted, @advanced grouped)
     # =========================================================================
     Assert-Case 'DOC_04_LlmsTxtAndHtmlGeneration' {
         $f = Join-Path $tmpRoot 'doc03.clef'
@@ -187,9 +186,9 @@ prove safe_add_comm (x: int) (y: int) =
         $html = Get-Content $htmlPath -Raw
         if ($llms -notmatch 'safeAdd') { throw "llms.txt missing safeAdd" }
         if ($llms -notmatch '## Advanced API' -or $llms -notmatch 'helperVal') { throw "llms.txt missing Advanced API section" }
-        if ($llms -match 'internalSecret') { throw "llms.txt leaked [<Unlisted>] internalSecret!" }
+        if ($llms -match 'internalSecret') { throw "llms.txt leaked @unlisted internalSecret!" }
         if ($html -notmatch 'Contracts, Permissions &amp; Proofs:') { throw "HTML missing Contracts & Proofs panel" }
-        if ($html -match 'internalSecret') { throw "HTML leaked [<Unlisted>] internalSecret!" }
+        if ($html -match 'internalSecret') { throw "HTML leaked @unlisted internalSecret!" }
     }
 
     # =========================================================================
@@ -316,8 +315,8 @@ let doublePos (n: int) : int =
     }
 
     # =========================================================================
-    # DOC_08: `clef-lsp` live hover (`///` + badges), completion (`[<Unlisted>]`
-    #         omitted, `[<Advanced>]` demoted `sortText: "z_..."`), warning severity 2
+    # DOC_08: `clef-lsp` live hover (`///` + badges), completion (`@unlisted`
+    #         omitted, `@advanced` demoted `sortText: "z_..."`), warning severity 2
     # =========================================================================
     Assert-Case 'DOC_08_LspHoverCompletionAndWarningSeverity' {
         $f = Join-Path $tmpRoot 'doc08_lsp.clef'
@@ -325,14 +324,14 @@ let doublePos (n: int) : int =
 module Doc08Lsp
 
 /// Computes the magic sum of two numbers.
-[<Experimental("Preview API")>]
+/// @experimental: Preview API
 [<MustUse("Bind the sum")>]
 let magicSum (a: int) (b: int) : int = a + b
 
-[<Unlisted>]
+/// @unlisted
 let hiddenInternal () : int = 0
 
-[<Advanced>]
+/// @advanced
 let expertHook () : int = 1
 
 let caller () : int =
@@ -382,8 +381,8 @@ let caller () : int =
         if ($lspOut -notmatch 'Experimental') { throw "LSP hover missing Experimental banner: $lspOut" }
         if ($lspOut -notmatch 'MustUse') { throw "LSP hover missing MustUse banner: $lspOut" }
         if ($lspOut -notmatch '"severity":2') { throw "LSP diagnostics missing warning severity 2 (CCS8900/CCS8901): $lspOut" }
-        if ($lspOut -match 'hiddenInternal') { throw "LSP completion leaked [<Unlisted>] hiddenInternal!" }
-        if ($lspOut -notmatch '"label":"expertHook"[^}]*"sortText":"z_expertHook"') { throw "LSP completion did not demote [<Advanced>] expertHook with sortText z_*: $lspOut" }
+        if ($lspOut -match 'hiddenInternal') { throw "LSP completion leaked @unlisted hiddenInternal!" }
+        if ($lspOut -notmatch '"label":"expertHook"[^}]*"sortText":"z_expertHook"') { throw "LSP completion did not demote @advanced expertHook with sortText z_*: $lspOut" }
     }
 }
 finally {

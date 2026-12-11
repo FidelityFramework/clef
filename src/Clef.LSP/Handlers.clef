@@ -948,7 +948,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 formatTypeToBuf cTy workBuf sym tbuf tpos
                 let sigBuf : int array = Array.zeroCreate 512
                 let spos : int array = Array.zeroCreate 1
-                bufEmitStr sigBuf spos "val [<Literal>] "
+                bufEmitStr sigBuf spos "val literal "
                 fdEmitSlice sigBuf spos workBuf ns nl
                 bufEmitStr sigBuf spos " : "
                 fdEmitSlice sigBuf spos tbuf 0 tpos.[0]
@@ -1029,7 +1029,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                 if di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.TagOnly)) <> 0 then
                     bufEmitStr resp rpos "\\n\\n**Representation:** unboxed scalar tag (0 heap alloc)"
                 elif di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.Struct)) <> 0 then
-                    bufEmitStr resp rpos "\\n\\n**Representation:** `[<Struct>]` stack-only value DU"
+                    bufEmitStr resp rpos "\\n\\n**Representation:** `struct` stack-only value DU"
                 let srcLenH = st.[(stSlotIdx StateSlot.SrcLen)]
                 lspEmitHoverMeta resp rpos workBuf activeStart activeEnd targetLine tok ast phgHdr phgNodes phgObs phgCts hitPhgG
                 docEmitLspHover resp rpos 4 di _sDu.NameOff.[doo] workBuf srcLenH tok sym

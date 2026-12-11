@@ -24,9 +24,9 @@ open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 //     4. Binary resolution & CDCL RUP refutation witnesses (`pkAuditResolutionWitness`, `pkAuditCdclRup`)
 // =========================================================================
 
-let [<Literal>] PK_AUDIT_MAX_EDGES = 128
-let [<Literal>] PK_AUDIT_UF_CAP = 256
-let [<Literal>] PK_AUDIT_CP_CAP = 2048
+let literal PK_AUDIT_MAX_EDGES = 128
+let literal PK_AUDIT_UF_CAP = 256
+let literal PK_AUDIT_CP_CAP = 2048
 
 /// Local union-find helper: intern an e-graph node ID into `nodeIds.[0..cnt-1]` (cap 128).
 let pkAuditUfIntern (nodeIds: int array) (par: int array) (cntBox: int array) (nid: int) : int =

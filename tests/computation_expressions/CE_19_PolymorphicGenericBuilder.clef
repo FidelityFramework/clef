@@ -1,7 +1,6 @@
 module CE_19_PolymorphicGenericBuilder
 
-[<CeBuilder>]
-module PolyResultCe =
+module PolyResultCe : ceBuilder =
     let Bind (m: Result<'A, 'E>) (f: 'A -> Result<'B, 'E>) : Result<'B, 'E> =
         match m with
         | Ok v -> f v

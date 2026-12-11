@@ -1,9 +1,10 @@
 module CE_09_SignatureSealedBuilderAndLaws
 
-module SealedCe : signature
+signature
     val Bind : Result<int, int> -> (int -> Result<int, int>) -> Result<int, int>
     val Return : int -> Result<int, int>
-end =
+end
+module SealedCe =
     let secretScale (x: int) : int = x + 5
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with

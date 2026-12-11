@@ -110,7 +110,7 @@ module StructOfArrays =
     /// Applies `f` in place to every element of `col`.
     /// @param col: Mutable target column view.
     /// @param f: Inlined element transformation.
-    let inline mapColumnInPlace<'T> (col: View<'T>) ([<InlineIfLambda>] f: 'T -> 'T) : unit =
+    let inline mapColumnInPlace<'T> (col: View<'T>) (f: inline 'T -> 'T) : unit =
         let n = col.Length
         let mutable i = 0
         while i < n do
@@ -124,7 +124,7 @@ module StructOfArrays =
     /// @param src: Read-only source column.
     /// @param dst: Disjoint mutable destination column.
     /// @param f: Inlined element transformation.
-    let inline mapColumn<'A, 'B> (src: ReadOnlyView<'A>) (dst: View<'B>) ([<InlineIfLambda>] f: 'A -> 'B) : unit =
+    let inline mapColumn<'A, 'B> (src: ReadOnlyView<'A>) (dst: View<'B>) (f: inline 'A -> 'B) : unit =
         require (src.Length = dst.Length && View.disjoint src dst)
         let n = src.Length
         let mutable i = 0
@@ -140,7 +140,7 @@ module StructOfArrays =
     /// @param b: Second read-only source column.
     /// @param dst: Disjoint mutable destination column.
     /// @param f: Inlined binary element combiner.
-    let inline zipMapColumns<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (dst: View<'C>) ([<InlineIfLambda>] f: 'A -> 'B -> 'C) : unit =
+    let inline zipMapColumns<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (dst: View<'C>) (f: inline 'A -> 'B -> 'C) : unit =
         require (b.Length = a.Length && dst.Length = a.Length && View.disjoint a b && View.disjoint a dst && View.disjoint b dst)
         let n = a.Length
         let mutable i = 0
@@ -171,7 +171,7 @@ module StructOfArrays =
     /// @param targetCol: Disjoint mutable target column of equal length.
     /// @param pred: Inlined mask predicate.
     /// @param update: Inlined element updater applied where `pred` holds.
-    let inline updateWhere<'M, 'T> (maskCol: ReadOnlyView<'M>) (targetCol: View<'T>) ([<InlineIfLambda>] pred: 'M -> bool) ([<InlineIfLambda>] update: 'T -> 'T) : unit =
+    let inline updateWhere<'M, 'T> (maskCol: ReadOnlyView<'M>) (targetCol: View<'T>) (pred: inline 'M -> bool) (update: inline 'T -> 'T) : unit =
         require (maskCol.Length = targetCol.Length && View.disjoint maskCol targetCol)
         let n = maskCol.Length
         let mutable i = 0

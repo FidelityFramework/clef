@@ -1,15 +1,13 @@
 module CE_15_CeExtendsDerivedBuilder
 
-[<CeBuilder>]
-module BaseResCe =
+module BaseResCe : ceBuilder =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v
         | Error e -> Error e
     let Return (x: int) : Result<int, int> = Ok x
 
-[<CeBuilder; CeExtends(BaseResCe)>]
-module ResOptCe =
+module ResOptCe : ceBuilder, ceExtends(BaseResCe) =
     [<CeOp("Source")>]
     let sourceOpt (o: Option<int>) : Result<int, int> =
         match o with
@@ -18,19 +16,16 @@ module ResOptCe =
 
 type Acc = { mutable sum: int }
 
-[<CeBuilder; CeFlatYield>]
-module BaseAccCe =
+module BaseAccCe : ceBuilder, ceFlatYield =
     let Init (a: Acc) : Acc = a
     let YieldInto (a: Acc) (v: int) : unit = a.sum <- a.sum + v
     let Run (a: Acc) : int = a.sum
 
-[<CeBuilder>]
-module ScaleMixinCe =
+module ScaleMixinCe : ceBuilder =
     [<CustomOperation("scale")>]
     let Scale (a: Acc) (k: int) : unit = a.sum <- a.sum * k
 
-[<CeBuilder; CeExtends(BaseAccCe, ScaleMixinCe)>]
-module ComposedAccCe =
+module ComposedAccCe : ceBuilder, ceExtends(BaseAccCe, ScaleMixinCe) =
     [<CustomOperation("bonus")>]
     let Bonus (a: Acc) (b: int) : unit = a.sum <- a.sum + b
 

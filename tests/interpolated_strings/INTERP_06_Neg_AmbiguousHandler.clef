@@ -2,15 +2,13 @@ module Interp06NegAmbiguousHandler
 
 type Target = { V: string }
 
-[<InterpolatedHandler>]
-module HandlerA =
+module HandlerA : interpolatedHandler =
     let Init (l: int) (h: int) : Target = { V = "" }
     let AppendLiteral (b: Target) (s: string) : unit = ()
     let AppendHole (b: Target) (s: string) : unit = ()
     let Run (b: Target) : Target = b
 
-[<InterpolatedHandler>]
-module HandlerB =
+module HandlerB : interpolatedHandler =
     let Init (l: int) (h: int) : Target = { V = "" }
     let AppendLiteral (b: Target) (s: string) : unit = ()
     let AppendHole (b: Target) (s: string) : unit = ()

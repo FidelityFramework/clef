@@ -45,16 +45,16 @@ open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
 //   - Zero stale replay: erroring functions are never cached; capacity overflow fails closed by resetting cache
 // =========================================================================
 
-let [<Literal>] CC_INC_FN_CAP = 4096
-let [<Literal>] CC_INC_HASH_CAP = 8192
-let [<Literal>] CC_INC_META_STRIDE = 8
-let [<Literal>] CC_INC_OBS_CAP = 131072
-let [<Literal>] CC_INC_CTS_CAP = 65536
+let literal CC_INC_FN_CAP = 4096
+let literal CC_INC_HASH_CAP = 8192
+let literal CC_INC_META_STRIDE = 8
+let literal CC_INC_OBS_CAP = 131072
+let literal CC_INC_CTS_CAP = 65536
 
-let [<Literal>] CC_INC_TYDIG_REC = 0
-let [<Literal>] CC_INC_TYDIG_DU = 1000
-let [<Literal>] CC_INC_TYDIG_ENUM = 2000
-let [<Literal>] CC_INC_TYDIG_LEN = 2256
+let literal CC_INC_TYDIG_REC = 0
+let literal CC_INC_TYDIG_DU = 1000
+let literal CC_INC_TYDIG_ENUM = 2000
+let literal CC_INC_TYDIG_LEN = 2256
 
 /// Package-position-independent type digest (`CUTOFF-SOUNDNESS-D2`):
 /// Maps primitive types to themselves in O(1), and Rec/Du/Enum/Arr/View/List types to structural digests

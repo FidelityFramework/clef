@@ -1585,7 +1585,7 @@ let rec evalConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             0
 
 /// Compiler-derived `ZeroInhabited('T)` structural predicate memoized in `ZiSettledBase`/`ZiValBase` (RFC 0007 §4.2).
-/// Checks logical zero inhabitance across primitives, closed enums (0 enumerator or `[<Flags>]`), records, tuples, and DUs.
+/// Checks logical zero inhabitance across primitives, closed enums (0 enumerator or `flags`), records, tuples, and DUs.
 let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
@@ -1690,7 +1690,7 @@ let tcTrackLetArenaBinding (nameTok: int) (rhsN: int) (src: int array) (tok: Tok
                 if rootIdx < sym.Raw.Length then
                     sym.Raw.[rootIdx] <- aSlot + 1
 
-/// Propagate `[<StructLayout(Alignment = ...)>]` alignment demand from a record construction back to backing arenas.
+/// Propagate `struct` alignment demand from a record construction back to backing arenas.
 let tcPropagateRecArenaAlign (recId: int) (fStart: int) (fCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let ak = recLayoutAlignKind sym recId
     if ak = AlignmentKind.CacheLine || ak = AlignmentKind.Page then

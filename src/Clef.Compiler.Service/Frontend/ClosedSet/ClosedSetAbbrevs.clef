@@ -1647,7 +1647,7 @@ let rec csTypeDepth (ty: int) (sym: SymStore) (depth: int) : int =
         if md >= 25 then 25 else 1 + md
     else 0
 
-/// True iff `[<Literal>]` constant `ci` is defined inside a sealed module `mId <> curMod` without being exported as `val` in its signature (§6.4).
+/// True iff `literal` constant `ci` is defined inside a sealed module `mId <> curMod` without being exported as `val` in its signature (§6.4).
 let csConstIsHiddenBySealedMod (ci: int) (curMod: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (ci >= 0)
     let _sConst = sym.Core.Const
@@ -1723,7 +1723,7 @@ let csFindConstInMod (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             di <- di + 1
     foundCi
 
-/// Resolve `[<Literal>]` constant `(ns, nl)` respecting module-local shadowing in `SYM_CS_CUR_SCOPE`, active `DeclOpen` modules, and sealed-module privacy (§5.3, §6.4).
+/// Resolve `literal` constant `(ns, nl)` respecting module-local shadowing in `SYM_CS_CUR_SCOPE`, active `DeclOpen` modules, and sealed-module privacy (§5.3, §6.4).
 let csFindScopedConst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
     let _sConst = sym.Core.Const
     let curSc = csAbbrevLexScope sym.Raw.[(symSlot SymRegion.CsCurScope)]
@@ -1764,7 +1764,7 @@ let csFindScopedConst (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int ar
             visCi
 
 /// Verify whether an expression AST node is a valid specialization-invariant static `when` guard (§5.3).
-/// True iff `Platform` is shadowed by a local variable, `[<Literal>]` constant, top-level/in-scope `let Platform` binding, or user module `module Platform` (§5.3).
+/// True iff `Platform` is shadowed by a local variable, `literal` constant, top-level/in-scope `let Platform` binding, or user module `module Platform` (§5.3).
 let csPlatformIsShadowed (pt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod

@@ -82,22 +82,22 @@ let rec tcAstSimpleWitnessOk (nid: int) (ast: AstSoA) (ex: int array) (depth: in
 // `SemanticRealizationDigest` nor `CanonicalProofSupportDigest` can observe documentation text.
 // =========================================================================
 
-let [<Literal>] DOC_MSG_SRC_BASE = -2
-let [<Literal>] DOC_MSG_SRC_OFF_MAX = 1073741823
+let literal DOC_MSG_SRC_BASE = -2
+let literal DOC_MSG_SRC_OFF_MAX = 1073741823
 /// Scan-local bit: `@group:` seen. Never stored in `DocFlags` (bits 1..16 are `DocFlag`).
-let [<Literal>] DOC_SCAN_GROUP_BIT = 32
-let [<Literal>] DOC_SCAN_FLAG_MASK = 31
-let [<Literal>] DOC_SCAN_BLOCK_WINDOW = 65536
-let [<Literal>] DOC_SCAN_MODE_FLAGS = 0
-let [<Literal>] DOC_SCAN_MODE_GROUP = 1
-let [<Literal>] DOC_SCAN_MODE_DEPRECATED = 2
-let [<Literal>] DOC_SCAN_MODE_EXPERIMENTAL = 3
-let [<Literal>] DOC_TAG_NONE = 0
-let [<Literal>] DOC_TAG_GROUP = 1
-let [<Literal>] DOC_TAG_DEPRECATED = 2
-let [<Literal>] DOC_TAG_EXPERIMENTAL = 3
-let [<Literal>] DOC_TAG_UNLISTED = 4
-let [<Literal>] DOC_TAG_ADVANCED = 5
+let literal DOC_SCAN_GROUP_BIT = 32
+let literal DOC_SCAN_FLAG_MASK = 31
+let literal DOC_SCAN_BLOCK_WINDOW = 65536
+let literal DOC_SCAN_MODE_FLAGS = 0
+let literal DOC_SCAN_MODE_GROUP = 1
+let literal DOC_SCAN_MODE_DEPRECATED = 2
+let literal DOC_SCAN_MODE_EXPERIMENTAL = 3
+let literal DOC_TAG_NONE = 0
+let literal DOC_TAG_GROUP = 1
+let literal DOC_TAG_DEPRECATED = 2
+let literal DOC_TAG_EXPERIMENTAL = 3
+let literal DOC_TAG_UNLISTED = 4
+let literal DOC_TAG_ADVANCED = 5
 
 /// Encode a `///` message start byte offset into a `DocAttr` message slot.
 let tcDocMsgEncode (off: int) : int =
@@ -1085,7 +1085,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                             csCheckSigWidening ei sigTpStartL sigTpCntL fi implTpStartL implTpCntL ens enl src tok ast ex sym st
                 ei <- ei + 1
         m1 <- m1 + 1
-    // Pass 1a-ce: register lexical `open` scopes (clamped to module/file boundaries) and apply `[<CeExtends>]` & `[<CeExtension>]`
+    // Pass 1a-ce: register lexical `open` scopes (clamped to module/file boundaries) and apply `ceExtends` & `ceExtension`
     ceRegisterOpenDecls dSufStart dSufCnt st.[(stSlotIdx StateSlot.SrcLen)] src tok ast ex sym st
     if modCnt > mSkip then
         let modEnds : int array = Array.create modCnt st.[(stSlotIdx StateSlot.SrcLen)]
@@ -1107,7 +1107,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             mExt <- mExt + 1
     if not isSuffix || modCnt > mSkip then
         ceApplyInheritanceAndExtensions src tok ex sym st
-    // Pass 1a-doc: register `[<MustUse>]` (and transitional bootstrap `[<Unlisted>]`/`[<Advanced>]`/`[<DocGroup>]`/`[<Experimental>]`/`[<Obsolete>]`)
+    // Pass 1a-doc: register `[<MustUse>]` (and transitional bootstrap `@unlisted`/`@advanced`/`@group`/`@experimental`/`@deprecated`)
     // attributes, then merge the `/// @group:` / `@deprecated:` / `@experimental:` / `@unlisted` / `@advanced` side channel (§1.4).
     let docSrcLen = st.[(stSlotIdx StateSlot.SrcLen)]
     tcRegisterDocAttrDecls dSufStart dSufCnt ast ex sym st

@@ -495,7 +495,7 @@ let rec tcDesugarBareRecInvExpr (nid: int) (recRi: int) (selfTok: int) (src: int
                 bi <- bi + 1
         | _ -> ()
 
-/// RFC 0007 §4.4 / `erasable-contracts.md` §2.9: `[<Struct>]` record whose fields are all immutable handles
+/// RFC 0007 §4.4 / `erasable-contracts.md` §2.9: `struct` record whose fields are all immutable handles
 /// (deeply immutable values or immutable `View`/`ReadOnlyView`/`array` handles) may carry header-only invariants
 /// (`.Length`, `View.disjoint`; element reads are still rejected by `tcInvExprHeapIndependent` -> `CCS8489`).
 let tcIsHeaderOnlyViewStructRec (ty: int) (sym: SymStore) : bool =
@@ -851,7 +851,7 @@ let tcCheckForeignInvBoundaries (ast: AstSoA) (ex: int array) (sym: SymStore) (s
 
 /// Extract declaration-local finite bounds `[lo, hi]` for field `(fnOff, fnLen)` from a record's own `invariant` clauses.
 /// Cardinal Sin #9-safe: handles all equivalent spellings (`a <= F`, `F >= a`, `a < F`, `F > a`, `F <= b`, `b >= F`, `F < b`, `b > F`, `F = c`, `c = F`,
-/// both `self.F` and bare `F`, negative constants, and `[<Literal>]` constants).
+/// both `self.F` and bare `F`, negative constants, and `literal` constants).
 /// `outB.[0]=hasLo, [1]=lo, [2]=hasHi, [3]=hi`.
 let tcExtractInvFieldBounds (invBlk: int) (fnOff: int) (fnLen: int) (ownerMod: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (outB: int array) : unit =
     require (outB.Length >= 4)

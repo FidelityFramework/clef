@@ -2,10 +2,9 @@ module BenchCeZeroOverhead
 
 // Zero-overhead changeover benchmark:
 // 1. Hand-written nested `match` vs User-Defined `ResultCe` (with `Source` lift)
-// 2. Imperative accumulator vs `[<CeFlatYield>]` `AccCe` DSL
+// 2. Imperative accumulator vs `ceFlatYield` `AccCe` DSL
 
-[<CeBuilder>]
-module ResultCe =
+module ResultCe : ceBuilder =
     [<CeOp("Source")>]
     let sourceOpt (o: Option<int>) : Result<int, int> =
         match o with
@@ -36,8 +35,7 @@ let stepCe (x: int) : Result<int, int> =
 
 type Acc = { mutable sum: int }
 
-[<CeBuilder; CeFlatYield>]
-module AccCe =
+module AccCe : ceBuilder, ceFlatYield =
     let Init (a: Acc) : Acc = a
     let YieldInto (a: Acc) (v: int) : unit = a.sum <- a.sum + v
     [<CustomOperation("scale")>]

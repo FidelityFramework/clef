@@ -143,12 +143,12 @@ $c11p = Run-Check 'CE_11_AndBangFractionalPermissions.clef'
 $c11n = Run-Check 'CE_11_Neg_ConflictingWrite.clef'
 Assert-Test 'CE_11_AndBangFractionalPermissions' ($c11p.Code -eq 0 -and $c11p.Violated -eq 0 -and $c11n.Code -ne 0 -and $c11n.Raw -match 'CCS8470') "pos=$($c11p.Code) neg=$($c11n.Code) has8470=$($c11n.Raw -match 'CCS8470')"
 
-# CE_12: User-defined [<CeAsync>] PromiseCe -> JSIR native async/await/Promise.all
+# CE_12: User-defined ceAsync PromiseCe -> JSIR native async/await/Promise.all
 $j12 = Run-Jsir 'CE_12_PromiseCeZeroGlueWorker.clef' 'ce12' "import * as m from '__MOD__'; const r = await m.runDemo(); console.log('PROMISE=' + r);"
 $hasAsync12 = ($j12.Js -match 'async\s+function') -and ($j12.Js -match 'await\s+') -and ($j12.Js -match 'Promise\.all')
 Assert-Test 'CE_12_PromiseCeZeroGlueWorker' ($j12.CompileCode -eq 0 -and $j12.RunCode -eq 0 -and $j12.Stdout -eq 'PROMISE=42' -and $hasAsync12) "js=$($j12.CompileCode)/'$($j12.Stdout)' asyncAwaitAll=$hasAsync12"
 
-# CE_13: User-defined [<CeSeq>] pull state machine (Native scf.index_switch zero-heap + JSIR function*)
+# CE_13: User-defined ceSeq pull state machine (Native scf.index_switch zero-heap + JSIR function*)
 $n13 = Run-Native 'CE_13_SeqStateMachineNative.clef' 'ce13'
 $m13 = Run-Mlir 'CE_13_SeqStateMachineNative.clef' 'ce13'
 $j13 = Run-Jsir 'CE_13_SeqStateMachineNative.clef' 'ce13'
@@ -160,25 +160,25 @@ Assert-Test 'CE_13_SeqStateMachineNative' ($n13.CompileCode -eq 0 -and $n13.RunC
 $c14 = Run-Check 'CE_14_NoExceptionsInvariant.clef'
 Assert-Test 'CE_14_NoExceptionsInvariant' ($c14.Code -ne 0 -and $c14.Raw -match 'CCS8300') "exit=$($c14.Code) has8300=$($c14.Raw -match 'CCS8300')"
 
-# CE_15: [<CeExtends(...)>] derived & multi-base composed builders (Native + JSIR, zero closures)
+# CE_15: ceExtends(...) derived & multi-base composed builders (Native + JSIR, zero closures)
 $n15 = Run-Native 'CE_15_CeExtendsDerivedBuilder.clef' 'ce15'
 $j15 = Run-Jsir 'CE_15_CeExtendsDerivedBuilder.clef' 'ce15'
 $m15 = Run-Mlir 'CE_15_CeExtendsDerivedBuilder.clef' 'ce15'
 $noClo15 = ($m15.Code -eq 0) -and ($m15.Text -notmatch '@__clef_lam_')
 Assert-Test 'CE_15_CeExtendsDerivedBuilder' ($n15.CompileCode -eq 0 -and $n15.RunCode -eq 0 -and $n15.Stdout -eq 'EXT=42;COMP=35' -and $j15.CompileCode -eq 0 -and $j15.RunCode -eq 0 -and $j15.Stdout -eq 'EXT=42;COMP=35' -and $noClo15) "nat=$($n15.CompileCode)/'$($n15.Stdout)' js=$($j15.CompileCode)/'$($j15.Stdout)' noClosure=$noClo15"
 
-# CE_16: [<CeExtends>] explicit override vs diamond ambiguity (CCS8493)
+# CE_16: ceExtends explicit override vs diamond ambiguity (CCS8493)
 $n16 = Run-Native 'CE_16_CeExtendsOverride.clef' 'ce16'
 $c16n = Run-Check 'CE_16_Neg_DiamondAmbiguity.clef'
 Assert-Test 'CE_16_CeExtendsOverrideAndDiamondAmbiguity' ($n16.CompileCode -eq 0 -and $n16.RunCode -eq 0 -and $n16.Stdout -eq 'OVR=42' -and $c16n.Code -ne 0 -and $c16n.Raw -match 'CCS8493') "nat=$($n16.CompileCode)/'$($n16.Stdout)' neg=$($c16n.Code) has8493=$($c16n.Raw -match 'CCS8493')"
 
-# CE_17: [<CeExtension(Target)>] lexically scoped via `open` (active when opened, rejected when unopened)
+# CE_17: ceExtension(Target) lexically scoped via `open` (active when opened, rejected when unopened)
 $n17 = Run-Native 'CE_17_CeExtensionScopedOpen.clef' 'ce17'
 $j17 = Run-Jsir 'CE_17_CeExtensionScopedOpen.clef' 'ce17'
 $c17n = Run-Check 'CE_17_Neg_UnopenedExtension.clef'
 Assert-Test 'CE_17_CeExtensionScopedOpen' ($n17.CompileCode -eq 0 -and $n17.RunCode -eq 0 -and $n17.Stdout -eq 'SCOPED=415' -and $j17.CompileCode -eq 0 -and $j17.RunCode -eq 0 -and $j17.Stdout -eq 'SCOPED=415' -and $c17n.Code -ne 0) "nat=$($n17.CompileCode)/'$($n17.Stdout)' js=$($j17.CompileCode)/'$($j17.Stdout)' unopenedExit=$($c17n.Code)"
 
-# CE_18: [<CeExtension>] collision fires CCS8493 + cannot breach signature...end seal (CCS8460)
+# CE_18: ceExtension collision fires CCS8493 + cannot breach signature...end seal (CCS8460)
 $c18a = Run-Check 'CE_18_Neg_Collision.clef'
 $c18b = Run-Check 'CE_18_Neg_BreachSeal.clef'
 Assert-Test 'CE_18_CeExtensionCollisionAndSeal' ($c18a.Code -ne 0 -and $c18a.Raw -match 'CCS8493' -and $c18b.Code -ne 0 -and $c18b.Raw -match 'CCS8460') "collExit=$($c18a.Code)/has8493=$($c18a.Raw -match 'CCS8493') sealExit=$($c18b.Code)/has8460=$($c18b.Raw -match 'CCS8460')"
@@ -190,7 +190,7 @@ $m19 = Run-Mlir 'CE_19_PolymorphicGenericBuilder.clef' 'ce19'
 $noClo19 = ($m19.Code -eq 0) -and ($m19.Text -notmatch '@__clef_lam_')
 Assert-Test 'CE_19_PolymorphicGenericBuilder' ($n19.CompileCode -eq 0 -and $n19.RunCode -eq 0 -and $n19.Stdout -eq 'POLY=42;ERR=missing' -and $j19.CompileCode -eq 0 -and $j19.RunCode -eq 0 -and $j19.Stdout -eq 'POLY=42;ERR=missing' -and $noClo19) "nat=$($n19.CompileCode)/'$($n19.Stdout)' js=$($j19.CompileCode)/'$($j19.Stdout)' noClosure=$noClo19"
 
-# CE_20: Multi-file .fidproj lexical `open` isolation for [<CeExtension>] (File2 opened succeeds; File3 unopened MUST NOT inherit File2's `open`!)
+# CE_20: Multi-file .fidproj lexical `open` isolation for ceExtension (File2 opened succeeds; File3 unopened MUST NOT inherit File2's `open`!)
 $n20 = Run-Native 'ce20_multifile\CE20_Good.fidproj' 'ce20_good'
 $c20Bad = Run-Check 'ce20_multifile\CE20_Bad.fidproj'
 Assert-Test 'CE_20_MultiFileExtensionOpenIsolation' ($n20.CompileCode -eq 0 -and $n20.RunCode -eq 0 -and $n20.Stdout -eq 'MF=342' -and $c20Bad.Code -ne 0) "good=$($n20.CompileCode)/'$($n20.Stdout)' badExit=$($c20Bad.Code)"
@@ -300,14 +300,14 @@ $j28 = Run-Jsir 'CE_28_MixedMonadicCustomOpAndYield.clef' 'ce28'
 $c28n = Run-Check 'CE_28_Neg_FlatYieldLetBang.clef'
 Assert-Test 'CE_28_MixedMonadicCustomOpAndYield' ($n28.CompileCode -eq 0 -and $n28.RunCode -eq 0 -and $n28.Stdout -eq 'cmd:check|desc:verify|[ci]y:prep|a&b=43' -and $j28.CompileCode -eq 0 -and $j28.RunCode -eq 0 -and $j28.Stdout -eq 'cmd:check|desc:verify|[ci]y:prep|a&b=43' -and $c28n.Code -ne 0 -and $c28n.Raw -match 'CCS8491') "nat=$($n28.CompileCode)/'$($n28.Stdout)' js=$($j28.CompileCode)/'$($j28.Stdout)' flatLetBang=$($c28n.Code)/$($c28n.Raw -match 'CCS8491')"
 
-# CE_29: Opt-in [<CeImplicitYield>] (FlatYield + CeExtends inheritance + Monadic) + CCS8493 tie negative + [<MustUse>] CCS8900 preserved
+# CE_29: Opt-in ceImplicitYield (FlatYield + CeExtends inheritance + Monadic) + CCS8493 tie negative + [<MustUse>] CCS8900 preserved
 $n29 = Run-Native 'CE_29_CeImplicitYield.clef' 'ce29'
 $j29 = Run-Jsir 'CE_29_CeImplicitYield.clef' 'ce29'
 $c29a = Run-Check 'CE_29_Neg_ImplicitYieldTie.clef'
 $c29b = Run-Check 'CE_29_Neg_MustUsePreserved.clef'
 Assert-Test 'CE_29_CeImplicitYieldAndSafetyGates' ($n29.CompileCode -eq 0 -and $n29.RunCode -eq 0 -and $n29.Stdout -eq 'S(hi)T(world)N(7)<br>I(42);42' -and $j29.CompileCode -eq 0 -and $j29.RunCode -eq 0 -and $j29.Stdout -eq 'S(hi)T(world)N(7)<br>I(42);42' -and $c29a.Code -ne 0 -and $c29a.Raw -match 'CCS8493' -and $c29b.Raw -match 'CCS8900') "nat=$($n29.CompileCode)/'$($n29.Stdout)' js=$($j29.CompileCode)/'$($j29.Stdout)' tie8493=$($c29a.Raw -match 'CCS8493') mustUse8900=$($c29b.Raw -match 'CCS8900')"
 
-# CE_30: End-to-end Ranvier.Build command combining generic Input<'T> closures + mixed let!/and!/custom ops + [<CeImplicitYield>] + [<InterpolatedHandler>]
+# CE_30: End-to-end Ranvier.Build command combining generic Input<'T> closures + mixed let!/and!/custom ops + ceImplicitYield + interpolatedHandler
 $n30 = Run-Native 'CE_30_RanvierBuildEndToEnd.clef' 'ce30'
 $j30 = Run-Jsir 'CE_30_RanvierBuildEndToEnd.clef' 'ce30'
 $exp30 = 'check:Build and verify=>L[dotnet build ]S(my app; rm -rf /)L[ ]A(-c)A(Release);L[dotnet test ]S(my app; rm -rf /)'

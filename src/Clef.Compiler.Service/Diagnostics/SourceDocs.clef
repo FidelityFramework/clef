@@ -34,10 +34,10 @@ open Fidelity.Data.Json
 //     discovery & lifecycle banners (Pass 1a-doc `DocAttr` side channel, `FileChecker.tcScanDeclDocTags`)
 // =========================================================================
 
-let [<Literal>] DOC_MAX_ENTRIES = 1024
-let [<Literal>] DOC_ENTRY_STRIDE = 6
-let [<Literal>] DOC_MAX_DOCTESTS = 256
-let [<Literal>] DOC_DOCTEST_STRIDE = 6
+let literal DOC_MAX_ENTRIES = 1024
+let literal DOC_ENTRY_STRIDE = 6
+let literal DOC_MAX_DOCTESTS = 256
+let literal DOC_DOCTEST_STRIDE = 6
 
 type DocTestMode =
     | None = 0
@@ -51,8 +51,7 @@ let toDocTestMode (raw: int) : DocTestMode =
     if raw >= 1 && raw <= 5 then enum<DocTestMode>(raw) else DocTestMode.None
 
 /// RFC 0007 Dogfooding (T07): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned) for FileDocs entries.
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type DocEntrySoA = {
+type DocEntrySoA : struct(alignment = CacheLine) = {
     TextOff    : View<SourceOffset>
     TextLen    : View<SourceOffset>
     TargetOff  : View<SourceOffset>
@@ -80,8 +79,7 @@ let docEntrySoaCreate () : DocEntrySoA =
     { TextOff = c0; TextLen = c1; TargetOff = c2; IsDetached = c3; RawOff = c4; HasXmlTag = c5 }
 
 /// RFC 0007 Dogfooding (T07): Tier-2 Inferred `StructOfArrays` (`DisjointColumns`, `CacheLine`-aligned) for extracted doctests.
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type DocTestSoA = {
+type DocTestSoA : struct(alignment = CacheLine) = {
     Mode    : View<DocTestMode>
     CodeOff : View<SourceOffset>
     CodeLen : View<SourceOffset>
@@ -699,7 +697,7 @@ let docExtractDoctests (entries: DocEntrySoA) (eCnt: int) (textBuf: int array) (
         ei <- ei + 1
     dtCnt
 
-let [<Literal>] DOC_TAG_CAP = 32
+let literal DOC_TAG_CAP = 32
 
 type DocTagTable =
     { ProseBuf : int array
@@ -1894,7 +1892,7 @@ let docEmitJson (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int
     lintOut.[0] <- diagCnt
     pos.[0]
 
-/// Emit token-minimal `llms.txt` Markdown API summary (`clef doc --llms`) omitting `[<Unlisted>]` items.
+/// Emit token-minimal `llms.txt` Markdown API summary (`clef doc --llms`) omitting `@unlisted` items.
 let docEmitLlms (pkgName: string) (pkgVer: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgCts: PhgCtsSoA) (outBuf: int array) : int =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
