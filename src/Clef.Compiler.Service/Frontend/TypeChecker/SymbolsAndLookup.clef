@@ -1886,12 +1886,6 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
         elif isBuiltinListTy t1 || isBuiltinListTy t2 then
             if not (isBuiltinListTy t1 && isBuiltinListTy t2) then false
             else tcTypesTupleCompat (builtinListElemTy sym t1) (builtinListElemTy sym t2) true sym (depth + 1)
-        elif isCHandleTy t1 || isCHandleTy t2 then
-            if not (isCHandleTy t1 && isCHandleTy t2) then false
-            else tcTypesTupleCompat (chandleElemTy sym t1) (chandleElemTy sym t2) true sym (depth + 1)
-        elif isFnPtrTy t1 || isFnPtrTy t2 then
-            if not (isFnPtrTy t1 && isFnPtrTy t2) then false
-            else tcTypesTupleCompat (fnPtrSigTy sym t1) (fnPtrSigTy sym t2) true sym (depth + 1)
         elif t1 = (int PrimType.Arena) || t2 = (int PrimType.Arena) then
             t1 = (int PrimType.Arena) && t2 = (int PrimType.Arena)
         elif (t1 >= (int TypeRange.FnBase) && t1 < (int TypeRange.TvarBase)) || (t2 >= (int TypeRange.FnBase) && t2 < (int TypeRange.TvarBase)) then

@@ -1935,14 +1935,14 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                     else
                         octScanExpr an 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     ai <- ai + 1
-            elif tailRet >= 0 && (ck = (int CallKind.ArrZero) || ck = (int CallKind.StrTobytes)) then
+            elif tailRet > 0 && (ck = (int CallKind.ArrZero) || ck = (int CallKind.StrTobytes)) then
                 let mutable ai = 0
                 while ai < aCnt do
                     octScanExpr ex.[aStart + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     ai <- ai + 1
                 octAddRw octRw meta nid 6 tailRet
             else
-                if tailRet >= 0 then eligible.[tailRet] <- 0
+                if tailRet > 0 then eligible.[tailRet] <- 0
                 if ck = (int CallKind.FnIndirect) then
                     octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 let mutable ai = 0
@@ -1950,23 +1950,23 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                     octScanExpr ex.[aStart + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     ai <- ai + 1
         | NodeKind.Block ->
-            if tailRet >= 0 then octAddRw octRw meta nid 6 tailRet
+            if tailRet > 0 then octAddRw octRw meta nid 6 tailRet
             let savedTop = scTopArr.[0]
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
             let mutable bi = 0
             while bi < bCnt do
                 let sn = ex.[bStart + bi]
-                let subMode = if bi = bCnt - 1 && tailRet >= 0 then ctxMode else 0
+                let subMode = if bi = bCnt - 1 && tailRet > 0 then ctxMode else 0
                 octScanExpr sn subMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 bi <- bi + 1
             scTopArr.[0] <- savedTop
         | NodeKind.If ->
-            if tailRet >= 0 then
+            if tailRet > 0 then
                 octAddRw octRw meta nid 6 tailRet
                 if ast.F3.[o].Idx < 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            let brMode = if tailRet >= 0 then ctxMode else 0
+            let brMode = if tailRet > 0 then ctxMode else 0
             let st1 = scTopArr.[0]
             octScanExpr ast.F2.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             scTopArr.[0] <- st1
@@ -1974,9 +1974,9 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 octScanExpr ast.F3.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 scTopArr.[0] <- st1
         | NodeKind.Check ->
-            if tailRet >= 0 then
+            if tailRet > 0 then
                 octAddRw octRw meta nid 6 tailRet
-            let brMode = if tailRet >= 0 then ctxMode else 0
+            let brMode = if tailRet > 0 then ctxMode else 0
             let st1 = scTopArr.[0]
             if ast.Aux.[o] <> 0 then
                 if ast.F3.[o].Idx >= 0 then
@@ -1992,13 +1992,13 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                     octScanExpr ast.F4.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     scTopArr.[0] <- st1
         | NodeKind.While ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let st1 = scTopArr.[0]
             octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             scTopArr.[0] <- st1
         | NodeKind.For ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let st1 = scTopArr.[0]
@@ -2026,14 +2026,14 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 scTopArr.[0] <- st1
                 ai <- ai + 1
         | NodeKind.Unary ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Binop ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Record ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             if ast.F1.[o].Idx >= 0 then
                 octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let fStart = ast.F2.[o].Idx
@@ -2084,7 +2084,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                     octScanExpr vExpr 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 fi2 <- fi2 + 1
         | NodeKind.Tuple | NodeKind.ArrLit ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             let eStart = ast.F1.[o].Idx
             let eCnt = ast.F2.[o].Idx
             let mutable ei = 0
@@ -2092,7 +2092,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 octScanExpr ex.[eStart + ei] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 ei <- ei + 1
         | NodeKind.AssignField ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             let recN = ast.F1.[o].Idx
             let rhsN = ast.F3.[o].Idx
             octScanExpr recN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
@@ -2140,12 +2140,12 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             else
                 octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Slice ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.ArrComp ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F5.[o] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let st1 = scTopArr.[0]
             let s = ast.F1.[o].Idx
@@ -2156,7 +2156,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 ei <- ei + 1
             scTopArr.[0] <- st1
         | NodeKind.CeYield ->
-            if tailRet >= 0 then eligible.[tailRet] <- 0
+            if tailRet > 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | _ ->
             if tailRet > 0 then eligible.[tailRet] <- 0
