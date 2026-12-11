@@ -1736,7 +1736,9 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
             let mutable pi = 0
             while pi < pCnt && pi < OCT_MAX_PARAMS do
                 let pn = ex.[pStart + pi]
-                if ast.Ty.[pn].Idx = (int PrimType.IntArr) then
+                let ptyRaw = ast.Ty.[pn].Idx
+                let ptyEff = if isExt && isPassingRefTy ptyRaw then passingRefElemTy sym ptyRaw else ptyRaw
+                if ptyEff = (int PrimType.IntArr) then
                     let pAttr = ast.F3.[pn].Idx
                     let extU8Ok = (not isExt) || (((pAttr &&& 2) <> 0) && (((pAttr >>> 4) &&& 15) = 5))
                     if extU8Ok && meta.[0] < OCT_MAX_ARR then
