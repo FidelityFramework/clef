@@ -144,6 +144,10 @@ let rec tcTypeContainsTvar (ty: int) (sym: SymStore) (depth: int) : bool =
         tcTypeContainsTvar sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] sym (depth + 1)
     elif ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax) then
         tcTypeContainsTvar sym.Raw.[(symSlot SymRegion.JsRefBase) + (ty - (int TypeRange.JsRefBase))] sym (depth + 1)
+    elif isCHandleTy ty then
+        tcTypeContainsTvar (chandleInnerTy sym ty) sym (depth + 1)
+    elif isFnPtrTy ty then
+        tcTypeContainsTvar (fnptrInnerTy sym ty) sym (depth + 1)
     elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
         let toff = ty - (int TypeRange.TupBase)
         let tc = _sTup.Arity.[toff]
@@ -656,6 +660,15 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
             elif tokEqLit src tok nt "JsRef" && aCnt >= 1 then
                 let inner = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internJsRefType sym inner
+            elif tokEqLit src tok nt "CHandle" && aCnt = 1 then
+                let inner = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
+                internCHandleType sym inner
+            elif tokEqLit src tok nt "FnPtr" && aCnt = 1 then
+                let inner = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
+                internFnPtrType sym inner
+            elif tokEqLit src tok nt "CHandle" || tokEqLit src tok nt "FnPtr" then
+                reportOblDiagAt "CCS0001 [TypeMismatch]: CHandle<'T> and FnPtr<'F> require exactly one type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
+                (int PrimType.Unknown)
             elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then
                 let et = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internOptType sym st et
@@ -1180,6 +1193,10 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                 tcUnifyTypePattern ex.[aStart] (accessElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "JsRef" && aCnt >= 1 && actTy >= (int TypeRange.JsRefBase) && actTy <= (int TypeRangeMax.JsRefMax) then
                 tcUnifyTypePattern ex.[aStart] sym.Raw.[(symSlot SymRegion.JsRefBase) + (actTy - (int TypeRange.JsRefBase))] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "CHandle" && aCnt = 1 && isCHandleTy actTy then
+                tcUnifyTypePattern ex.[aStart] (chandleInnerTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "FnPtr" && aCnt = 1 && isFnPtrTy actTy then
+                tcUnifyTypePattern ex.[aStart] (fnptrInnerTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "array" && aCnt >= 1 && isAnyArrTy actTy then
                 tcUnifyTypePattern ex.[aStart] (arrElemTy actTy sym) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "View" && aCnt >= 1 && isViewTy actTy then

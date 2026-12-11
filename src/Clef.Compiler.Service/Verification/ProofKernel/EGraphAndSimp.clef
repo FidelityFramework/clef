@@ -1565,7 +1565,8 @@ let egReindexUse (eg: RelEnvStore) (node: int) (child: int) (row: int) : int =
 /// from live `(EgCore, EgU, Cnt)` after `ccPoolRestore` or `ccCopyEnvSparse` (zero trail writes).
 let egReindex (eg: RelEnvStore) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
-    let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
+    let rawCnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
+    let cnt = if rawCnt < 0 then 0 else rawCnt
     if cnt <= 0 && eg.Raw.[(egHdrIdx EgHeaderSlot.HashDirty)] = 0 && eg.Raw.[(egHdrIdx EgHeaderSlot.HashCap)] >= 4096 then
         eg.Raw.[(egHdrIdx EgHeaderSlot.UseCnt)] <- 0
         eg.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <- 0

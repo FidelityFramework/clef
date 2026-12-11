@@ -2625,6 +2625,7 @@ let feDropAllEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) 
     relEnv.Raw.[(relSlot RelRegion.VProvCnt)] <- 0
     relEnv.Raw.[(relSlot RelRegion.VProvSeq)] <- 0
     fEnv.Raw.[(feSlot FeRegion.BmEqCnt)] <- 0
+    fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- 0
     ccResetEg fEnv relEnv
 
 /// Soundly invalidate all facts about every active mutable local variable (used on closure entry & opaque indirect calls).

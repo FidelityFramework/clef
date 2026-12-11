@@ -503,6 +503,74 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             feAddRelLe relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] vh (-rB.[abSlot ArithBoundSlot.BaseOff])
                         elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Binop) && (ast.F1.[rhsN].Idx = (int TokenKind.Plus) || ast.F1.[rhsN].Idx = (int TokenKind.Minus)) then
                             ccRecordAddSubMonotonicity vh rhsN src tok ast fEnv relEnv fMeta
+                            // BUG-089: For immutable `let vh = a +/- b`, when active `relEnv.Lin` constraints mention both `a` and `b`,
+                            // project dominated bounds directly into O(1) `relEnv.Edge`/`fEnv.Var` and link `vh - (a +/- b) = 0` in `relEnv.Lin`.
+                            // Zero cost and zero `relEnv.Lin` growth when `LinCnt = 0` or no linear constraint touches `(a, b)`.
+                            if isMut = 0 && not rhsReadsIdx && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 then
+                                let opLin = ast.F1.[rhsN].Idx
+                                let lLinB : int array = Array.zeroCreate 8
+                                let rLinB : int array = Array.zeroCreate 8
+                                ccEvalArith ast.F2.[rhsN].Idx src tok ast fEnv fMeta emptyP emptyA 0 lLinB 0
+                                ccEvalArith ast.F3.[rhsN].Idx src tok ast fEnv fMeta emptyP emptyA 0 rLinB 0
+                                let aH = lLinB.[abSlot ArithBoundSlot.BaseH]
+                                let bH = rLinB.[abSlot ArithBoundSlot.BaseH]
+                                let aOff = lLinB.[abSlot ArithBoundSlot.BaseOff]
+                                let bOff = rLinB.[abSlot ArithBoundSlot.BaseOff]
+                                if aH <> 0 && bH <> 0 && aH <> vh && bH <> vh && aH <> bH && pkAbs aOff <= PK_SAFE_SUM && pkAbs bOff <= PK_SAFE_SUM then
+                                    let cOff = if opLin = (int TokenKind.Plus) then aOff + bOff else aOff - bOff
+                                    let abMask = feVarBit aH ||| feVarBit bH
+                                    let linLim = fmGetClamped fMeta FMetaSlot.LinCnt (feTblCap relEnv.LinTbl / LIN_STRIDE)
+                                    let mutable hasMatchLin = false
+                                    let mutable li = 0
+                                    while li < linLim do
+                                        invariant (0 <= li && li <= linLim)
+                                        decreases (linLim - li)
+                                        let lo = li * LIN_STRIDE
+                                        if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 && (relEnv.Lin.[lo + linSlot LinSlot.VarMask64] &&& abMask) = abMask then
+                                            let lvc = relEnv.Lin.[lo]
+                                            let lrhs = relEnv.Lin.[lo + linSlot LinSlot.Rhs]
+                                            if lvc >= 2 && lvc <= 8 && pkAbs lrhs <= PK_SAFE_SUM then
+                                                let mutable cA = 0
+                                                let mutable cB = 0
+                                                let mutable uH = 0
+                                                let mutable cU = 0
+                                                let mutable oth = 0
+                                                let mutable ti = 0
+                                                while ti < lvc do
+                                                    invariant (0 <= ti && ti <= lvc)
+                                                    decreases (lvc - ti)
+                                                    let th = relEnv.Lin.[lo + 4 + ti]
+                                                    let tc = relEnv.Lin.[lo + 12 + ti]
+                                                    if th = aH then cA <- tc
+                                                    elif th = bH then cB <- tc
+                                                    else
+                                                        uH <- th
+                                                        cU <- tc
+                                                        oth <- oth + 1
+                                                    ti <- ti + 1
+                                                if cA <> 0 && cB <> 0 then
+                                                    hasMatchLin <- true
+                                                    if opLin = (int TokenKind.Plus) && cA = 1 && cB = 1 then
+                                                        if lvc = 3 && oth = 1 && cU = -1 && uH <> 0 && uH <> vh then
+                                                            feAddRelLe relEnv fMeta vh uH (lrhs + cOff)
+                                                        elif lvc = 2 && oth = 0 then
+                                                            feAddHi fEnv fMeta vh (lrhs + cOff)
+                                        li <- li + 1
+                                    if hasMatchLin then
+                                        let eqH : int array = Array.zeroCreate 3
+                                        let eqC1 : int array = Array.zeroCreate 3
+                                        let eqC2 : int array = Array.zeroCreate 3
+                                        eqH.[0] <- vh
+                                        eqH.[1] <- aH
+                                        eqH.[2] <- bH
+                                        eqC1.[0] <- 1
+                                        eqC1.[1] <- -1
+                                        eqC1.[2] <- if opLin = (int TokenKind.Plus) then -1 else 1
+                                        eqC2.[0] <- -1
+                                        eqC2.[1] <- 1
+                                        eqC2.[2] <- if opLin = (int TokenKind.Plus) then 1 else -1
+                                        feAddLinLe relEnv fMeta eqH eqC1 3 cOff
+                                        feAddLinLe relEnv fMeta eqH eqC2 3 (0 - cOff)
                         if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.If) && ast.F3.[rhsN].Idx >= 0 then
                             ccRecordLetIfRelUpper vh rhsN rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool 0
                             let letIfU : int array = Array.zeroCreate 8
@@ -1175,6 +1243,62 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             // Before dropping `vh`, soundly preserve loop-pre quantifier bounds & indexed facts under `preH`!
             if not isFltAsg && hasPre && (rB.[abSlot ArithBoundSlot.BaseH] = vh || rB.[abSlot ArithBoundSlot.BaseH] = preH) then
                 feRewriteQAndIdxVar fEnv relEnv fMeta vh preH
+            // BUG-089: Sound 1-step Fourier-Motzkin projection of `relEnv.Edge` across `vh` to `dstH = rB.BaseH` before `feDropVar vh`
+            // (preserves `u <= vh + d1 /\ vh <= dstH + d2 => u <= dstH + d1 + d2`, e.g. `off <= i /\ i <= safeEnd - 1 => off <= safeEnd - 1`!).
+            if not isFltAsg && rhsArithOkA && rB.[abSlot ArithBoundSlot.BaseH] <> 0 && rB.[abSlot ArithBoundSlot.BaseH] <> vh then
+                let dstH = rB.[abSlot ArithBoundSlot.BaseH]
+                let rCntFm = fMeta.[fmSlot FMetaSlot.RelCnt]
+                let rLimFm = ccClampCnt rCntFm (feTblCap relEnv.EdgeTbl)
+                let fmInU : int array = Array.zeroCreate 8
+                let fmInD : int array = Array.zeroCreate 8
+                let mutable fmInCnt = 0
+                let fmOutW : int array = Array.zeroCreate 8
+                let fmOutD : int array = Array.zeroCreate 8
+                let mutable fmOutCnt = 0
+                let mutable hasVhToDst = false
+                let mutable vhToDstD = 0
+                let mutable hasDstToVh = false
+                let mutable dstToVhD = 0
+                let mutable rfi = 0
+                while rfi < rLimFm do
+                    invariant (0 <= rfi && rfi <= rLimFm && 0 <= fmInCnt && fmInCnt <= 8 && 0 <= fmOutCnt && fmOutCnt <= 8)
+                    decreases (rLimFm - rfi)
+                    if rEdge.Tag.[rfi] = 1 || rEdge.Tag.[rfi] = 3 then
+                        let dE = if rEdge.Tag.[rfi] = 3 then rEdge.Delta.[rfi] - 1 else rEdge.Delta.[rfi]
+                        if pkAbs dE <= PK_SAFE_SUM then
+                            let eL = rEdge.Lhs.[rfi]
+                            let eR = rEdge.Rhs.[rfi]
+                            if eL = vh && eR = dstH then
+                                if not hasVhToDst || dE < vhToDstD then
+                                    hasVhToDst <- true
+                                    vhToDstD <- dE
+                            elif eL = dstH && eR = vh then
+                                if not hasDstToVh || dE < dstToVhD then
+                                    hasDstToVh <- true
+                                    dstToVhD <- dE
+                            elif eR = vh && eL <> 0 && eL <> vh && eL <> dstH && fmInCnt < 8 then
+                                fmInU.[fmInCnt] <- eL
+                                fmInD.[fmInCnt] <- dE
+                                fmInCnt <- fmInCnt + 1
+                            elif eL = vh && eR <> 0 && eR <> vh && eR <> dstH && fmOutCnt < 8 then
+                                fmOutW.[fmOutCnt] <- eR
+                                fmOutD.[fmOutCnt] <- dE
+                                fmOutCnt <- fmOutCnt + 1
+                    rfi <- rfi + 1
+                if hasVhToDst then
+                    let mutable fi2 = 0
+                    while fi2 < fmInCnt do
+                        invariant (0 <= fi2 && fi2 <= fmInCnt)
+                        decreases (fmInCnt - fi2)
+                        feAddRelLe relEnv fMeta fmInU.[fi2] dstH (fmInD.[fi2] + vhToDstD)
+                        fi2 <- fi2 + 1
+                if hasDstToVh then
+                    let mutable fo2 = 0
+                    while fo2 < fmOutCnt do
+                        invariant (0 <= fo2 && fo2 <= fmOutCnt)
+                        decreases (fmOutCnt - fo2)
+                        feAddRelLe relEnv fMeta dstH fmOutW.[fo2] (dstToVhD + fmOutD.[fo2])
+                        fo2 <- fo2 + 1
             feDropVar fEnv relEnv fMeta vh
             feClearFreshArr fEnv vh
             let rhsReadsIdxA = not rhsIsSimpleLeafA && rhsN >= 0 && ccFindFirstIndexNode rhsN ast ex 0 >= 0
@@ -1727,7 +1851,50 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ii <- 0
                     while ii < invCnt do
                         let predN = ast.F2.[invList.[ii]].Idx
-                        let stepOutc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                        let mutable stepOutc = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                        // BUG-088: On Unsettled inductive step, try sound silent path-sensitive `if`-splitting (up to 3 splits = 8 paths)
+                        // from the exact pre-body loop state `spW` before reporting `CCS8483` (zero cost when direct proof succeeds!).
+                        if stepOutc = (int ProofOutcome.Unsettled) && spW >= 0 then
+                            let spSave = ccPoolPush ccPool fEnv relEnv fMeta
+                            if spSave >= 0 then
+                                ccPoolRestore ccPool spW fEnv relEnv fMeta
+                                ccAssumePred condN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                                let mutable lli2 = 0
+                                let mutable okPre = true
+                                while lli2 < loopLetCnt && okPre do
+                                    invariant (0 <= lli2 && lli2 <= loopLetCnt)
+                                    decreases (loopLetCnt - lli2)
+                                    if not (ccSynthStepBody loopLetList.[lli2] emptyP 0 0 src tok ast ex sym st fEnv relEnv fMeta ccPool 0) then
+                                        okPre <- false
+                                    lli2 <- lli2 + 1
+                                if okPre && loopLetCnt >= 0 && loopLetCnt <= loopLetList.Length then
+                                    let mutable ii2 = 0
+                                    while ii2 < invCnt do
+                                        invariant (0 <= ii2 && ii2 <= invCnt)
+                                        decreases (invCnt - ii2)
+                                        ccAssumePred ast.F2.[invList.[ii2]].Idx true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                                        ii2 <- ii2 + 1
+                                    let mutable splitOk = false
+                                    if hdrCnt > 0 && bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Block) then
+                                        let wbStartS = ast.F1.[bodyN].Idx
+                                        let wbCntS = ast.F2.[bodyN].Idx
+                                        let stmtLen = if wbCntS > hdrCnt then wbCntS - hdrCnt else 0
+                                        if stmtLen > 0 && wbStartS >= 0 && wbStartS + wbCntS <= ex.Length then
+                                            let stmts : int array = Array.zeroCreate stmtLen
+                                            let mutable si2 = 0
+                                            while si2 < stmtLen do
+                                                invariant (0 <= si2 && si2 <= stmtLen)
+                                                decreases (stmtLen - si2)
+                                                stmts.[si2] <- ex.[wbStartS + hdrCnt + si2]
+                                                si2 <- si2 + 1
+                                            splitOk <- ccVerifyWhileInvPathSplit predN stmts 0 stmtLen loopLetList loopLetCnt 3 src tok ast ex sym st fEnv relEnv fMeta ccPool
+                                    elif hdrCnt = 0 && bodyN >= 0 then
+                                        let stmts : int array = Array.zeroCreate 1
+                                        stmts.[0] <- bodyN
+                                        splitOk <- ccVerifyWhileInvPathSplit predN stmts 0 1 loopLetList loopLetCnt 3 src tok ast ex sym st fEnv relEnv fMeta ccPool
+                                    if splitOk then
+                                        stepOutc <- (int ProofOutcome.Proved)
+                                ccPoolPop ccPool spSave fEnv relEnv fMeta
                         if stepOutc = (int ProofOutcome.Refuted) then
                             ccUpdateContractDischarge phgCts invCtIdx.[ii] (int ContractDischarge.Refuted)
                             ccReportDiag "CCS8482 [InvariantRefuted]: loop invariant refuted on inductive step" st
@@ -1819,15 +1986,42 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ccReportDiag "CCS8483 [ContractUnsettled]: for-loop invariant unsettled at entry" st
                         ii <- ii + 1
                     ccPoolPop ccPool spEntry fEnv relEnv fMeta
-                // 2. Sound loop abstraction: havoc all variables mutated inside the `for` body!
-                ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                // 2. Sound loop abstraction: synthesize Houdini invariants when `invCnt = 0` (BUG-090), then havoc mutated variables!
+                let forSynVarH : int array = if invCnt = 0 then Array.zeroCreate CC_SYNTH_MAX_CANDS else emptyP
+                let forSynKind : int array = if invCnt = 0 then Array.zeroCreate CC_SYNTH_MAX_CANDS else emptyP
+                let forSynVal : int array = if invCnt = 0 then Array.zeroCreate CC_SYNTH_MAX_CANDS else emptyP
+                let forSynOff : int array = if invCnt = 0 then Array.zeroCreate CC_SYNTH_MAX_CANDS else emptyP
+                let forSynAct : int array = if invCnt = 0 then Array.zeroCreate CC_SYNTH_MAX_CANDS else emptyP
+                let forDidHav : int array = Array.zeroCreate 1
+                let forSynCnt =
+                    if invCnt = 0 && forSynVarH.Length >= CC_SYNTH_MAX_CANDS && forSynKind.Length >= CC_SYNTH_MAX_CANDS && forSynVal.Length >= CC_SYNTH_MAX_CANDS && forSynOff.Length >= CC_SYNTH_MAX_CANDS && forSynAct.Length >= CC_SYNTH_MAX_CANDS then
+                        ccSynthForLoopInvariants vh loN hiN loB hiB bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool forSynVarH forSynKind forSynVal forSynOff forSynAct forDidHav
+                    else 0
+                if forDidHav.[0] = 0 then
+                    ccHavocAssigned bodyN src tok ast ex sym fEnv relEnv fMeta ccPool 0
+                // Restore verified `vh`-independent synthesized invariants directly into post-havoc env (holds for 0+ iterations!)
+                if forSynCnt > 0 && forSynVarH.Length >= CC_SYNTH_MAX_CANDS && forSynKind.Length >= CC_SYNTH_MAX_CANDS && forSynVal.Length >= CC_SYNTH_MAX_CANDS && forSynOff.Length >= CC_SYNTH_MAX_CANDS && forSynAct.Length >= CC_SYNTH_MAX_CANDS then
+                    let mutable syi = 0
+                    while syi < forSynCnt do
+                        invariant (0 <= syi && syi <= forSynCnt)
+                        decreases (forSynCnt - syi)
+                        if forSynAct.[syi] <> 0 then
+                            let sk = forSynKind.[syi]
+                            if sk = 1 && forSynVarH.[syi] <> vh then feAddLo fEnv fMeta forSynVarH.[syi] forSynVal.[syi]
+                            elif sk = 2 && forSynVarH.[syi] <> vh then feAddHi fEnv fMeta forSynVarH.[syi] forSynVal.[syi]
+                            elif sk = 3 && forSynVarH.[syi] <> vh && forSynVal.[syi] <> vh then feAddRelLe relEnv fMeta forSynVarH.[syi] forSynVal.[syi] forSynOff.[syi]
+                        syi <- syi + 1
                 let spFor = ccPoolPush ccPool fEnv relEnv fMeta
-                if vh <> 0 then
-                    feDropVar fEnv relEnv fMeta vh
-                    if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then feAddLo fEnv fMeta vh loB.[abSlot ArithBoundSlot.Lo]
-                    if hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then feAddHi fEnv fMeta vh hiB.[abSlot ArithBoundSlot.Hi]
-                    if loB.[abSlot ArithBoundSlot.BaseH] <> 0 then feAddRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] vh (-loB.[abSlot ArithBoundSlot.BaseOff])
-                    if hiB.[abSlot ArithBoundSlot.BaseH] <> 0 then feAddRelLe relEnv fMeta vh hiB.[abSlot ArithBoundSlot.BaseH] hiB.[abSlot ArithBoundSlot.BaseOff]
+                ccApplyForLoopBounds vh loN hiN loB hiB src tok ast ex sym st fEnv relEnv fMeta
+                // Inside `for` body, also assume synthesized `vh`-dependent invariants (`acc <= vh + off`)!
+                if forSynCnt > 0 && forSynVarH.Length >= CC_SYNTH_MAX_CANDS && forSynKind.Length >= CC_SYNTH_MAX_CANDS && forSynVal.Length >= CC_SYNTH_MAX_CANDS && forSynOff.Length >= CC_SYNTH_MAX_CANDS && forSynAct.Length >= CC_SYNTH_MAX_CANDS then
+                    let mutable syi = 0
+                    while syi < forSynCnt do
+                        invariant (0 <= syi && syi <= forSynCnt)
+                        decreases (forSynCnt - syi)
+                        if forSynAct.[syi] <> 0 && forSynKind.[syi] = 3 && (forSynVarH.[syi] = vh || forSynVal.[syi] = vh) then
+                            feAddRelLe relEnv fMeta forSynVarH.[syi] forSynVal.[syi] forSynOff.[syi]
+                        syi <- syi + 1
                 if invAllOk && invCnt > 0 then
                     let mutable ii = 0
                     while ii < invCnt do
@@ -1908,6 +2102,28 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             ccReportDiag "CCS8483 [InvariantUnsettled]: for-loop invariant unsettled on inductive step" st
                         ii <- ii + 1
                 ccPoolPop ccPool spFor fEnv relEnv fMeta
+                // 4a. BUG-090: Project synthesized `for`-loop invariants `v <= i + off` to loop exit (`v <= max(lo, hi + 1) + off`,
+                // and `v <= hiB.BaseH + hiB.BaseOff + 1 + off` when `lo <= hi + 1` holds)!
+                if invCnt = 0 && forSynCnt > 0 && forSynVarH.Length >= CC_SYNTH_MAX_CANDS && forSynKind.Length >= CC_SYNTH_MAX_CANDS && forSynVal.Length >= CC_SYNTH_MAX_CANDS && forSynOff.Length >= CC_SYNTH_MAX_CANDS && forSynAct.Length >= CC_SYNTH_MAX_CANDS then
+                    let loLeHiPlus1S =
+                        (loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo] + 1) ||
+                        (loB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && ((loB.[abSlot ArithBoundSlot.BaseH] = hiB.[abSlot ArithBoundSlot.BaseH] && loB.[abSlot ArithBoundSlot.BaseOff] <= hiB.[abSlot ArithBoundSlot.BaseOff] + 1) || feCheckRelLe relEnv fMeta loB.[abSlot ArithBoundSlot.BaseH] hiB.[abSlot ArithBoundSlot.BaseH] (hiB.[abSlot ArithBoundSlot.BaseOff] - loB.[abSlot ArithBoundSlot.BaseOff] + 1)))
+                    let mutable syi = 0
+                    while syi < forSynCnt do
+                        invariant (0 <= syi && syi <= forSynCnt)
+                        decreases (forSynCnt - syi)
+                        if forSynAct.[syi] <> 0 && forSynKind.[syi] = 3 && forSynVal.[syi] = vh && forSynVarH.[syi] <> vh then
+                            let sv = forSynVarH.[syi]
+                            let soff = forSynOff.[syi]
+                            if pkAbs soff <= PK_SAFE_SUM then
+                                if loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 && pkAbs loB.[abSlot ArithBoundSlot.Hi] <= PK_SAFE_SUM && pkAbs hiB.[abSlot ArithBoundSlot.Hi] <= PK_SAFE_SUM then
+                                    let loHi = loB.[abSlot ArithBoundSlot.Hi]
+                                    let hiPlus1 = hiB.[abSlot ArithBoundSlot.Hi] + 1
+                                    let exitHi = if loHi >= hiPlus1 then loHi else hiPlus1
+                                    feAddHi fEnv fMeta sv (exitHi + soff)
+                                if loLeHiPlus1S && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> sv && pkAbs hiB.[abSlot ArithBoundSlot.BaseOff] <= PK_SAFE_SUM then
+                                    feAddRelLe relEnv fMeta sv hiB.[abSlot ArithBoundSlot.BaseH] (hiB.[abSlot ArithBoundSlot.BaseOff] + 1 + soff)
+                        syi <- syi + 1
                 // 4. Exit fact: retain verified invariants after the `for` loop (`i`-independent directly; `i`-dependent instantiated at `i = hi + 1` when `lo <= hi + 1`!)
                 if invAllOk && invCnt > 0 then
                     let loLeHiPlus1 =

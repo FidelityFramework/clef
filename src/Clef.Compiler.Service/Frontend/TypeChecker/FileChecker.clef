@@ -2573,6 +2573,16 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
             let et = sym.Raw.[(symSlot SymRegion.RoJsRefBase) + (ty - (int TypeRange.RoJsRefBase))]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
             bufEmitStr buf pos ">"
+        elif isCHandleTy ty then
+            bufEmitStr buf pos "CHandle<"
+            let et = chandleInnerTy sym ty
+            if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T" else formatTypeToBuf et src sym buf pos
+            bufEmitStr buf pos ">"
+        elif isFnPtrTy ty then
+            bufEmitStr buf pos "FnPtr<"
+            let et = fnptrInnerTy sym ty
+            if et = (int PrimType.Unknown) then bufEmitStr buf pos "'F" else formatTypeToBuf et src sym buf pos
+            bufEmitStr buf pos ">"
         elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
             let et = sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))]
             if et = (int PrimType.Unknown) then bufEmitStr buf pos "'T list"

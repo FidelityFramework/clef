@@ -513,6 +513,60 @@ let ccLinHasScaledUpper (varH: int) (c: int) (relEnv: RelEnvStore) (fMeta: int a
             li <- li + 1
         ok
 
+/// Sound 64-bit dominated non-negative sum theorem (BUG-089):
+/// Given `l = lH + lOff >= 0` and `r = rH + rOff >= 0`, check whether `relEnv.Lin` proves
+/// `cL * lH + cR * rH <= uH + rhs` (with `rhs + lOff + rOff <= 0`, so `0 <= l + r <= uH <= Int64.MaxValue`)
+/// or `cL * lH + cR * rH <= rhs` (with `rhs + lOff + rOff <= PK_SAFE_LIM`).
+/// When `cL > 1` or `cR > 1`, requires `lH >= 0` and `rH >= 0` individually in `fEnv` so scaling is monotone.
+let ccLinHasNonNegSumUpper (lH: int) (lOff: int) (rH: int) (rOff: int) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let lim = fmGetClamped fMeta FMetaSlot.LinCnt (feTblCap relEnv.LinTbl / LIN_STRIDE)
+    if lH = 0 || rH = 0 || lim <= 0 || pkAbs lOff > PK_SAFE_SUM || pkAbs rOff > PK_SAFE_SUM then false
+    elif lH = rH then
+        (lOff + rOff <= 0) && ccLinHasScaledUpper lH 2 relEnv fMeta
+    else
+        let fv = fEnv.Var
+        let liV = feFind fEnv fMeta lH
+        let riV = feFind fEnv fMeta rH
+        let baseNonNeg =
+            liV >= 0 && feHasLo fv liV <> 0 && fv.Lo.[liV] >= 0 &&
+            riV >= 0 && feHasLo fv riV <> 0 && fv.Lo.[riV] >= 0
+        let sumOff = lOff + rOff
+        let mutable li = 0
+        let mutable ok = false
+        while li < lim && not ok do
+            invariant (0 <= li && li <= lim)
+            decreases (lim - li)
+            let lo = li * LIN_STRIDE
+            if relEnv.Lin.[lo + linSlot LinSlot.Active] <> 0 then
+                let vc = relEnv.Lin.[lo]
+                let rhs = relEnv.Lin.[lo + linSlot LinSlot.Rhs]
+                if (vc = 2 || vc = 3) && pkAbs rhs <= PK_SAFE_SUM then
+                    let mutable cL = 0
+                    let mutable cR = 0
+                    let mutable cU = 0
+                    let mutable otherCnt = 0
+                    let mutable ti = 0
+                    while ti < vc do
+                        invariant (0 <= ti && ti <= vc)
+                        decreases (vc - ti)
+                        let th = relEnv.Lin.[lo + 4 + ti]
+                        let tc = relEnv.Lin.[lo + 12 + ti]
+                        if th = lH then cL <- tc
+                        elif th = rH then cR <- tc
+                        else
+                            cU <- tc
+                            otherCnt <- otherCnt + 1
+                        ti <- ti + 1
+                    let coeffsOk = cL >= 1 && cR >= 1 && ((cL = 1 && cR = 1) || baseNonNeg)
+                    if coeffsOk then
+                        if vc = 3 && otherCnt = 1 && cU = -1 && rhs + sumOff <= 0 then
+                            ok <- true
+                        elif vc = 2 && otherCnt = 0 && rhs + sumOff <= PK_SAFE_LIM then
+                            ok <- true
+            li <- li + 1
+        ok
+
 let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (depth: int) : bool =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (depth >= 0 && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
@@ -586,6 +640,7 @@ let rec ccIsRuntimeArithSafe (nid: int) (src: int array) (tok: TokenSoA) (ast: A
                 elif lNonNeg && lHiFast && (rHiFast || (rB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelUpperGap relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] (lB.[abSlot ArithBoundSlot.Hi] + rB.[abSlot ArithBoundSlot.BaseOff]))) then true
                 elif rNonPos && rLoFast && (lLoFast || (lB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelLowerGap relEnv fMeta lB.[abSlot ArithBoundSlot.BaseH] ((0 - rB.[abSlot ArithBoundSlot.Lo]) - lB.[abSlot ArithBoundSlot.BaseOff]))) then true
                 elif lNonPos && lLoFast && (rLoFast || (rB.[abSlot ArithBoundSlot.BaseH] <> 0 && ccHasRelLowerGap relEnv fMeta rB.[abSlot ArithBoundSlot.BaseH] ((0 - lB.[abSlot ArithBoundSlot.Lo]) - rB.[abSlot ArithBoundSlot.BaseOff]))) then true
+                elif lNonNeg && rNonNeg && ccLinHasNonNegSumUpper lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] rB.[abSlot ArithBoundSlot.BaseH] rB.[abSlot ArithBoundSlot.BaseOff] fEnv relEnv fMeta then true
                 else
                     // Lazy LIA fallback only when fast interval + relational gap checks were insufficient
                     let lLoSafe = lLoFast || ccLiaVarSafeBound lB.[abSlot ArithBoundSlot.BaseH] lB.[abSlot ArithBoundSlot.BaseOff] PK_SAFE_LIM false fEnv relEnv fMeta

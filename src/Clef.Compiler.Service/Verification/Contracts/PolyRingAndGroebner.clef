@@ -2599,11 +2599,11 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
     let fBm = fEnv.BmEq
     let fv = fEnv.Var
     // Skip caching on ANY contradictory state (prevents disconnected `ex falso` cache poisoning!) or unsupported theory mix.
-    if relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || fEnv.Raw.[(feSlot FeRegion.OrCnt)] <> 0 then false
+    if relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 then false
     elif fMeta.[fmSlot FMetaSlot.QFactCnt] <> 0 && (ccPredHasIndexOp nid ast 0 || ccPredHasUserCall nid ast ex 0) then false
     elif relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] <> 0 && ccPredHasEqOp nid ast 0 then false
     elif feHasIntervalContradiction fEnv fMeta || feHasNeqContradiction fEnv relEnv fMeta || feHasOctagonNegCycle relEnv fMeta then false
-    elif fMeta.[fmSlot FMetaSlot.LinCnt] >= 2 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta then false
+    elif fMeta.[fmSlot FMetaSlot.LinCnt] >= 1 && ccCheckLiaUnsatCurrent fEnv relEnv fMeta then false
     else
         let keys : int array = Array.zeroCreate 16
         let kCnt : int array = Array.zeroCreate 2
@@ -2639,6 +2639,19 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     if cCnt > 0 && (Simd.findEq4 comp 0 cCnt fBm.PKey.[bmi] >= 0 || Simd.findEq4 comp 0 cCnt fBm.WKey.[bmi] >= 0 || Simd.findEq4 comp 0 cCnt fBm.PVarH.[bmi] >= 0) then
                         hasKeyDef <- true
                     bmi <- bmi + 1
+                // Bypass theorem cache if any active `fEnv.Or` disjunction mentions a variable in `comp.[0..cCnt-1]`!
+                if not hasKeyDef && fEnv.Raw.[(feSlot FeRegion.OrCnt)] > 0 then
+                    let orColK = fEnv.Or
+                    let orCapK = feTblCap fEnv.OrTbl
+                    let rawOrK = fEnv.Raw.[(feSlot FeRegion.OrCnt)]
+                    let orLimK = if rawOrK < 0 then 0 elif rawOrK > orCapK then orCapK else rawOrK
+                    let mutable oik = 0
+                    while oik < orLimK && not hasKeyDef do
+                        invariant (0 <= oik && oik <= orLimK)
+                        decreases (orLimK - oik)
+                        if cCnt = 0 || ccExprMentionsAny orColK.[oik] src tok ast ex comp cCnt 0 then
+                            hasKeyDef <- true
+                        oik <- oik + 1
                 if not hasKeyDef && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
                     let hasIdx = relEnv.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <> 0
                     let egIdx = relEnv.EgIdx
@@ -2661,6 +2674,7 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     ivCoreFp <- (ivCoreFp ^^^ (nKeys * 31 + 91374519)) * 1099511628211
                     let mutable anyIvBound = false
                     let mutable anyCompScalar = false
+                    let mutable anyEqBase = false
                     let mutable compMask = 0
                     let mutable ki = 0
                     while ki < cCnt do
@@ -2676,6 +2690,7 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                             let n0 = feNeq0 fv (idx)
                             let eqB = fv.EqBase.[idx]
                             if hLo <> 0 || hHi <> 0 || n0 <> 0 || eqB <> 0 then anyCompScalar <- true
+                            if eqB <> 0 then anyEqBase <- true
                             pfp <- (pfp ^^^ hLo) * 1099511628211
                             pfp <- (pfp ^^^ fv.Lo.[idx]) * 1099511628211
                             pfp <- (pfp ^^^ hHi) * 1099511628211
@@ -2764,7 +2779,7 @@ let ccThmComputeKey (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     outKey.[4] <- relCore
                     outKey.[5] <- ivCore
                     outKey.[6] <- if relXor <> 0 && linXor = 0 && neqXor = 0 && not anyCompScalar then 1 else 0
-                    outKey.[7] <- if anyIvBound && relXor = 0 && linXor = 0 && neqXor = 0 then 1 else 0
+                    outKey.[7] <- if anyIvBound && cCnt = nKeys && not anyEqBase && relXor = 0 && linXor = 0 && neqXor = 0 then 1 else 0
                     true
 
 /// Opt 7b-core: Insert a `Proved`-ONLY unsat-core theorem cache entry (compile-time impossible to call for `Refuted`!).

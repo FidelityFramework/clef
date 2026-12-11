@@ -1597,6 +1597,12 @@ let rec csTypeDepth (ty: int) (sym: SymStore) (depth: int) : int =
         let elemTy = sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))]
         let d = csTypeDepth elemTy sym (depth + 1)
         if d >= 25 then 25 else 1 + d
+    elif isCHandleTy ty then
+        let d = csTypeDepth (chandleInnerTy sym ty) sym (depth + 1)
+        if d >= 25 then 25 else 1 + d
+    elif isFnPtrTy ty then
+        let d = csTypeDepth (fnptrInnerTy sym ty) sym (depth + 1)
+        if d >= 25 then 25 else 1 + d
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let ro = ty - (int TypeRange.ResBase)
         let d0 = csTypeDepth _sRes.OkTy.[ro] sym (depth + 1)

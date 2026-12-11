@@ -1104,10 +1104,12 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                                 elif tokEqLit src tok abiTok "Uint8" then abiTag <- 5
                                 elif tokEqLit src tok abiTok "Sint8" then abiTag <- 6
                                 attrFlags <- attrFlags ||| (abiTag <<< 4)
-                            while curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
+                            let mutable abiPDepth = 1
+                            while abiPDepth > 0 && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
+                                if curKind tok st = (int TokenKind.Lparen) then abiPDepth <- abiPDepth + 1
+                                elif curKind tok st = (int TokenKind.Rparen) then abiPDepth <- abiPDepth - 1
                                 let _ = advance tok st
-                            if curKind tok st = (int TokenKind.Rparen) then
-                                let _ = advance tok st
+                                ()
                     elif tokEqLit src tok atok "InlineIfLambda" || tokEqLit src tok atok "NoCopy" || tokEqLit src tok atok "Out" || tokEqLit src tok atok "In" || tokEqLit src tok atok "CountedBy" || tokEqLit src tok atok "Callback" then
                         skipAttrArgs tok ast st
                     elif tokEqLit src tok atok "AutoOpen" then
@@ -4173,8 +4175,18 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                                 if curKind tok st = (int TokenKind.Comma) then
                                     let _ = advance tok st
                                     cSymTok <- advance tok st
-                                while curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) do
-                                    if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "Ret" then
+                                let mutable extPDepth = 1
+                                while extPDepth > 0 && curKind tok st <> (int TokenKind.Eof) do
+                                    if curKind tok st = (int TokenKind.Lparen) then
+                                        extPDepth <- extPDepth + 1
+                                        let _ = advance tok st
+                                        ()
+                                    elif curKind tok st = (int TokenKind.Rparen) then
+                                        extPDepth <- extPDepth - 1
+                                        if extPDepth > 0 then
+                                            let _ = advance tok st
+                                            ()
+                                    elif extPDepth = 1 && curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "Ret" then
                                         let _ = advance tok st
                                         let _ = expect tok st (int TokenKind.Eq)
                                         let rt = advance tok st
@@ -4188,6 +4200,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                                         elif tokEqLit src tok rt "Uint32" then externRetAbi <- (int AbiRetKind.U32)
                                     else
                                         let _ = advance tok st
+                                        ()
                                 let _ = expectAst tok ast st (int TokenKind.Rparen)
                                 ()
                         elif tokEqLit src tok atok "AutoOpen" then

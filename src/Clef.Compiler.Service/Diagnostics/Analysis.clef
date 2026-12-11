@@ -1382,9 +1382,84 @@ let rec octBindPat (pn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
             octBindPat ast.F2.[o].Idx src tok ast ex octSc scTopArr meta (depth + 1)
         | _ -> ()
 
+let octContainerKind (sym: SymStore) (ty: int) : int =
+    if ty = (int PrimType.IntArr) then 1
+    elif isViewTy ty && ty <> (int PrimType.OctetView) && contiguousElemTy sym ty = (int PrimType.Int) then 2
+    elif isRoViewTy ty && ty <> (int PrimType.OctetRoView) && contiguousElemTy sym ty = (int PrimType.Int) then 3
+    else 0
+
+let octPromotedTyOf (sym: SymStore) (ty: int) : int =
+    let ck = octContainerKind sym ty
+    if ck = 1 then (int PrimType.OctetArr)
+    elif ck = 2 then (int PrimType.OctetView)
+    elif ck = 3 then (int PrimType.OctetRoView)
+    elif isPassingRefTy ty && octContainerKind sym (passingRefElemTy sym ty) = 1 then (int PrimType.OctetArr)
+    else ty
+
+let octGetAstSlot (ast: AstSoA) (nid: int) (slot: int) : int =
+    if nid >= 0 && nid < ast.Kind.Length then
+        if slot = 5 then ast.F5.[nid]
+        elif slot = 6 then ast.Ty.[nid].Idx
+        else (int PrimType.Unknown)
+    else (int PrimType.Unknown)
+
+/// Resolve any promotable `int array` / `View<int>` / `ReadOnlyView<int>` expression (`Var`, `Field`,
+/// `Call User`, `View.ofArray`, `View.asReadOnly`, `View.slice`) to its octet equivalence-graph id (`-1` if none).
+let rec octResolveContainerId (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnRetArr: int array) (recFldArr: int array) (octSc: OctScopeSoA) (scTop: int) (depth: int) : int =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then -1
+    else
+        let _sRec = sym.Core.Rec
+        match toNodeKind ((int ast.Kind.[nid])) with
+        | NodeKind.Var ->
+            let vk = toVarKind ast.F4.[nid].Idx
+            if vk = VarKind.ZeroArgFn then
+                let zfi = ast.F5.[nid]
+                if zfi >= 0 && zfi < OCT_MAX_FN then fnRetArr.[zfi] else -1
+            elif vk = VarKind.FnRef then -1
+            else
+                let nt = ast.F1.[nid].Idx
+                if nt <> -1 && scTop > 0 && octContainerKind sym ast.Ty.[nid].Idx <> 0 then
+                    let idx = octFindSc octSc scTop (tokHashSynth src tok nt)
+                    if idx >= 0 then octSc.Arr.[idx].Idx else -1
+                else -1
+        | NodeKind.Field ->
+            let fk = toFieldKind ast.F4.[nid].Idx
+            if fk = FieldKind.ModZeroArgFn then
+                let zfi = ast.F5.[nid]
+                if zfi >= 0 && zfi < OCT_MAX_FN then fnRetArr.[zfi] else -1
+            elif fk = FieldKind.RecordField then
+                let lhsN = ast.F1.[nid].Idx
+                let fIdx = ast.F5.[nid]
+                if lhsN >= 0 && lhsN < ast.Kind.Length && fIdx >= 0 then
+                    let lhsTy = ast.Ty.[lhsN].Idx
+                    if lhsTy >= (int TypeRange.RecBase) && lhsTy < (int TypeRange.DuBase) then
+                        let recId = lhsTy - (int TypeRange.RecBase)
+                        if recId >= 0 && recId < _sRec.FldStart.Length then
+                            let fldSlot = _sRec.FldStart.[recId] + fIdx
+                            if fldSlot >= 0 && fldSlot < recFldArr.Length then recFldArr.[fldSlot] else -1
+                        else -1
+                    else -1
+                else -1
+            else -1
+        | NodeKind.Call ->
+            let ck = ast.F4.[nid].Idx
+            let aStart = ast.F2.[nid].Idx
+            let aCnt = ast.F3.[nid].Idx
+            if ck = (int CallKind.User) then
+                let fi = ast.F5.[nid]
+                if fi >= 0 && fi < OCT_MAX_FN then fnRetArr.[fi] else -1
+            elif (ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo)) && aCnt >= 1 && aStart >= 0 && aStart < ex.Length then
+                octResolveContainerId ex.[aStart] src tok ast ex sym fnRetArr recFldArr octSc scTop (depth + 1)
+            elif ck = (int CallKind.ViewSlice) && aCnt >= 3 && aStart >= 0 && aStart + 2 < ex.Length then
+                octResolveContainerId ex.[aStart + 2] src tok ast ex sym fnRetArr recFldArr octSc scTop (depth + 1)
+            else -1
+        | _ -> -1
+
 /// Classify whether `nid` is statically guaranteed to produce an integer in `[0, 255]`.
 /// Returns `0` = always in `[0, 255]`, `id + 1` = in `[0, 255]` if `arrId = id` is octet-only, `-1` = unsafe.
-let rec octEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (octSc: OctScopeSoA) (scTop: int) (depth: int) : int =
+let rec octEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnRetArr: int array) (recFldArr: int array) (octSc: OctScopeSoA) (scTop: int) (depth: int) : int =
     if nid < 0 || depth > 24 then -1
     else
         let o = nid
@@ -1406,18 +1481,13 @@ let rec octEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
             let arrN = ast.F1.[o].Idx
             if arrN >= 0 then
                 if ast.Ty.[arrN].Idx = (int PrimType.Str) then 0
-                elif (int ast.Kind.[arrN]) = (int NodeKind.Var) then
-                    let ant = ast.F1.[arrN].Idx
-                    if ant <> -1 then
-                        let idx = octFindSc octSc scTop (tokHashSynth src tok ant)
-                        if idx >= 0 && octSc.Arr.[idx].Idx >= 0 then octSc.Arr.[idx].Idx + 1
-                        else -1
-                    else -1
-                else -1
+                else
+                    let aid = octResolveContainerId arrN src tok ast ex sym fnRetArr recFldArr octSc scTop 0
+                    if aid >= 0 then aid + 1 else -1
             else -1
         | NodeKind.Call ->
             if ast.F4.[o].Idx = (int CallKind.CastInt) && ast.F3.[o].Idx = 1 then
-                octEvalVal ex.[ast.F2.[o].Idx] src tok ast ex octSc scTop (depth + 1)
+                octEvalVal ex.[ast.F2.[o].Idx] src tok ast ex sym fnRetArr recFldArr octSc scTop (depth + 1)
             else -1
         | NodeKind.Binop ->
             let lN = ast.F2.[o].Idx
@@ -1428,11 +1498,11 @@ let rec octEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
                 let rOk = rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Int) && (let rv = parseIntVal src tok ast.F1.[rN].Idx in rv >= 0 && rv <= 255)
                 if lOk || rOk then 0 else -1
             | TokenKind.Bor | TokenKind.Bxor ->
-                if octEvalVal lN src tok ast ex octSc scTop (depth + 1) = 0
-                   && octEvalVal rN src tok ast ex octSc scTop (depth + 1) = 0 then 0
+                if octEvalVal lN src tok ast ex sym fnRetArr recFldArr octSc scTop (depth + 1) = 0
+                   && octEvalVal rN src tok ast ex sym fnRetArr recFldArr octSc scTop (depth + 1) = 0 then 0
                 else -1
             | TokenKind.Shr ->
-                if octEvalVal lN src tok ast ex octSc scTop (depth + 1) = 0
+                if octEvalVal lN src tok ast ex sym fnRetArr recFldArr octSc scTop (depth + 1) = 0
                    && rN >= 0 && (int ast.Kind.[rN]) = (int NodeKind.Int) && (let rv = parseIntVal src tok ast.F1.[rN].Idx in rv >= 0 && rv <= 63) then 0
                 else -1
             | TokenKind.Plus ->
@@ -1450,8 +1520,8 @@ let rec octEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
             let tN = ast.F2.[o].Idx
             let eN = ast.F3.[o].Idx
             if eN >= 0 then
-                let evT = octEvalVal tN src tok ast ex octSc scTop (depth + 1)
-                let evE = octEvalVal eN src tok ast ex octSc scTop (depth + 1)
+                let evT = octEvalVal tN src tok ast ex sym fnRetArr recFldArr octSc scTop (depth + 1)
+                let evE = octEvalVal eN src tok ast ex sym fnRetArr recFldArr octSc scTop (depth + 1)
                 if evT = 0 && evE = 0 then 0
                 elif evT = 0 && evE > 0 then evE
                 elif evT > 0 && evE = 0 then evT
@@ -1461,8 +1531,9 @@ let rec octEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
         | _ -> -1
 
 /// `ctxMode`: 0 = unsafe position, 1 = safe non-tail position, >= 2 = tail position returning `retId = ctxMode - 2`.
-let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnParamArr: int array) (fnRetArr: int array) (eligible: int array) (octE: OctEdgeSoA) (octRw: OctRwSoA) (meta: int array) (octSc: OctScopeSoA) (scTopArr: int array) (depth: int) : unit =
+let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fnParamArr: int array) (fnRetArr: int array) (recFldArr: int array) (eligible: int array) (octE: OctEdgeSoA) (octRw: OctRwSoA) (meta: int array) (octSc: OctScopeSoA) (scTopArr: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
+    let _sRec = sym.Core.Rec
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     if nid >= 0 && depth > 96 then meta.[3] <- 1
@@ -1490,7 +1561,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             else
                 let nt = ast.F1.[o].Idx
                 let mutable matchedArr = -1
-                if ast.Ty.[o].Idx = (int PrimType.IntArr) && nt <> -1 && scTopArr.[0] > 0 then
+                if octContainerKind sym ast.Ty.[o].Idx <> 0 && nt <> -1 && scTopArr.[0] > 0 then
                     let idx = octFindSc octSc scTopArr.[0] (tokHashSynth src tok nt)
                     if idx >= 0 && octSc.Arr.[idx].Idx >= 0 then
                         matchedArr <- octSc.Arr.[idx].Idx
@@ -1517,9 +1588,20 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                         octAddEdge octE meta tailRet zRetId
                 elif tailRet >= 0 then
                     eligible.[tailRet] <- 0
+            elif fkO = FieldKind.RecordField then
+                octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                let fid = octResolveContainerId nid src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                if fid >= 0 then
+                    octAddRw octRw meta nid 6 fid
+                    if not safePos then eligible.[fid] <- 0
+                    if tailRet >= 0 then
+                        octAddEdge octE meta fid tailRet
+                        octAddEdge octE meta tailRet fid
+                elif tailRet >= 0 then
+                    eligible.[tailRet] <- 0
             else
                 if tailRet >= 0 then eligible.[tailRet] <- 0
-                octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Lambda ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
             let lfi = ast.F5.[o]
@@ -1540,114 +1622,81 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
         | NodeKind.Index ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
             let arrN = ast.F1.[o].Idx
-            let arrMode = if arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var) then 1 else 0
-            octScanExpr arrN arrMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            let arrMode = if octResolveContainerId arrN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0 >= 0 then 1 else 0
+            octScanExpr arrN arrMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.ArrLength ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
             let tgtN = ast.F1.[o].Idx
-            let tgtMode = if tgtN >= 0 && (int ast.Kind.[tgtN]) = (int NodeKind.Var) then 1 else 0
-            octScanExpr tgtN tgtMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            let tgtMode = if octResolveContainerId tgtN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0 >= 0 then 1 else 0
+            octScanExpr tgtN tgtMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.AssignIdx ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
             let arrN = ast.F1.[o].Idx
             let idxN = ast.F2.[o].Idx
             let valN = ast.F3.[o].Idx
-            let arrSafe = arrN >= 0 && (int ast.Kind.[arrN]) = (int NodeKind.Var)
-            octScanExpr arrN (if arrSafe then 1 else 0) src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            octScanExpr idxN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            if arrSafe then
-                let ant = ast.F1.[arrN].Idx
-                if ant <> -1 then
-                    let idx = octFindSc octSc scTopArr.[0] (tokHashSynth src tok ant)
-                    if idx >= 0 && octSc.Arr.[idx].Idx >= 0 then
-                        let aid = octSc.Arr.[idx].Idx
-                        let ev = octEvalVal valN src tok ast ex octSc scTopArr.[0] 0
-                        if ev < 0 then eligible.[aid] <- 0
-                        elif ev > 0 then octAddEdge octE meta (ev - 1) aid
+            let aid = octResolveContainerId arrN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+            octScanExpr arrN (if aid >= 0 then 1 else 0) src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr idxN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            if aid >= 0 then
+                let ev = octEvalVal valN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                if ev < 0 then eligible.[aid] <- 0
+                elif ev > 0 then octAddEdge octE meta (ev - 1) aid
         | NodeKind.Let ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
             let nameTok = ast.F1.[o].Idx
             let isMut = ast.F2.[o].Idx
             let rhsN = ast.F4.[o].Idx
             let varTy = ast.F5.[o]
-            if varTy = (int PrimType.IntArr) && nameTok <> -1 then
+            let ckVar = octContainerKind sym varTy
+            if ckVar <> 0 && nameTok <> -1 then
                 let aid = meta.[0]
                 if aid < OCT_MAX_ARR then
                     meta.[0] <- aid + 1
                     eligible.[aid] <- 1
                     octAddRw octRw meta nid 5 aid
-                    if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
+                    let rhsId = octResolveContainerId rhsN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                    if rhsId >= 0 then
+                        octScanExpr rhsN 1 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                        octAddEdge octE meta rhsId aid
+                        octAddEdge octE meta aid rhsId
+                    elif ckVar = 1 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
                         let rck = ast.F4.[rhsN].Idx
                         let ras = ast.F2.[rhsN].Idx
                         let rac = ast.F3.[rhsN].Idx
                         if rck = (int CallKind.ArrZero) || rck = (int CallKind.StrTobytes) then
                             let mutable ai = 0
                             while ai < rac do
-                                octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                                octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                                 ai <- ai + 1
                             octAddRw octRw meta rhsN 6 aid
                         elif rck = (int CallKind.ArrCreate) && rac >= 2 then
                             let mutable ai = 0
                             while ai < rac do
-                                octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                                octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                                 ai <- ai + 1
                             octAddRw octRw meta rhsN 6 aid
-                            let ev = octEvalVal ex.[ras + 1] src tok ast ex octSc scTopArr.[0] 0
+                            let ev = octEvalVal ex.[ras + 1] src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
                             if ev < 0 then eligible.[aid] <- 0
                             elif ev > 0 then octAddEdge octE meta (ev - 1) aid
-                        elif rck = (int CallKind.User) then
-                            let rfi = ast.F5.[rhsN]
-                            let rRetId = if rfi >= 0 && rfi < OCT_MAX_FN then fnRetArr.[rfi] else -1
-                            if rRetId >= 0 then
-                                octScanExpr rhsN 1 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                                octAddEdge octE meta rRetId aid
-                                octAddEdge octE meta aid rRetId
-                            else
-                                octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                                eligible.[aid] <- 0
                         else
-                            octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                            octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                             eligible.[aid] <- 0
-                    elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Var) then
-                        octScanExpr rhsN 1 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                        if toVarKind ast.F4.[rhsN].Idx = VarKind.ZeroArgFn then
-                            let zfiL = ast.F5.[rhsN]
-                            let zRetL = if zfiL >= 0 && zfiL < OCT_MAX_FN then fnRetArr.[zfiL] else -1
-                            if zRetL >= 0 then
-                                octAddEdge octE meta zRetL aid
-                                octAddEdge octE meta aid zRetL
-                            else eligible.[aid] <- 0
-                        else
-                            let rnt = ast.F1.[rhsN].Idx
-                            let ridx = if rnt <> -1 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok rnt) else -1
-                            if ridx >= 0 && octSc.Arr.[ridx].Idx >= 0 then
-                                octAddEdge octE meta octSc.Arr.[ridx].Idx aid
-                                octAddEdge octE meta aid octSc.Arr.[ridx].Idx
-                            else
-                                eligible.[aid] <- 0
-                    elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Field) && toFieldKind ast.F4.[rhsN].Idx = FieldKind.ModZeroArgFn then
-                        let zfiM = ast.F5.[rhsN]
-                        let zRetM = if zfiM >= 0 && zfiM < OCT_MAX_FN then fnRetArr.[zfiM] else -1
-                        if zRetM >= 0 then
-                            octAddEdge octE meta zRetM aid
-                            octAddEdge octE meta aid zRetM
-                        else eligible.[aid] <- 0
                     else
-                        octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                        octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                         eligible.[aid] <- 0
                     let h = tokHashSynth src tok nameTok
                     octPushSc octSc scTopArr meta h aid 0 (-1)
                 else
                     meta.[3] <- 1
-                    octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             else
-                octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 if nameTok <> -1 then
                     if isMut = 0 && varTy = (int PrimType.Int) then
                         let h = tokHashSynth src tok nameTok
-                        let ev = octEvalVal rhsN src tok ast ex octSc scTopArr.[0] 0
+                        let ev = octEvalVal rhsN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
                         if ev = 0 then octPushSc octSc scTopArr meta h (-1) 1 (-1)
                         elif ev > 0 then octPushSc octSc scTopArr meta h (-1) 2 (ev - 1)
                         elif scTopArr.[0] > 0 then octPushSc octSc scTopArr meta h (-1) 0 (-1)
@@ -1656,7 +1705,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                         octPushSc octSc scTopArr meta h (-1) 0 (-1)
         | NodeKind.LetTup ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let vStart = ast.F1.[o].Idx
             let vCnt = ast.F2.[o].Idx
             let mutable vi = 0
@@ -1670,90 +1719,96 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             if tailRet >= 0 then eligible.[tailRet] <- 0
             let vTok = ast.F1.[o].Idx
             let valN = ast.F2.[o].Idx
-            let vidx = if valN >= 0 && ast.Ty.[valN].Idx = (int PrimType.IntArr) && vTok <> -1 && scTopArr.[0] > 0 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok vTok) else -1
+            let ckVal = if valN >= 0 then octContainerKind sym ast.Ty.[valN].Idx else 0
+            let vidx = if ckVal <> 0 && vTok <> -1 && scTopArr.[0] > 0 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok vTok) else -1
             if vidx >= 0 && octSc.Arr.[vidx].Idx >= 0 then
                 let aid = octSc.Arr.[vidx].Idx
-                if valN >= 0 && (int ast.Kind.[valN]) = (int NodeKind.Call) then
+                let rhsId = octResolveContainerId valN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                if rhsId >= 0 then
+                    octScanExpr valN 1 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octAddEdge octE meta rhsId aid
+                    octAddEdge octE meta aid rhsId
+                elif ckVal = 1 && valN >= 0 && (int ast.Kind.[valN]) = (int NodeKind.Call) then
                     let rck = ast.F4.[valN].Idx
                     let ras = ast.F2.[valN].Idx
                     let rac = ast.F3.[valN].Idx
                     if rck = (int CallKind.ArrZero) || rck = (int CallKind.StrTobytes) then
                         let mutable ai = 0
                         while ai < rac do
-                            octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                            octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                             ai <- ai + 1
                         octAddRw octRw meta valN 6 aid
                     elif rck = (int CallKind.ArrCreate) && rac >= 2 then
                         let mutable ai = 0
                         while ai < rac do
-                            octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                            octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                             ai <- ai + 1
                         octAddRw octRw meta valN 6 aid
-                        let ev = octEvalVal ex.[ras + 1] src tok ast ex octSc scTopArr.[0] 0
+                        let ev = octEvalVal ex.[ras + 1] src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
                         if ev < 0 then eligible.[aid] <- 0
                         elif ev > 0 then octAddEdge octE meta (ev - 1) aid
-                    elif rck = (int CallKind.User) then
-                        let rfi = ast.F5.[valN]
-                        let rRetId = if rfi >= 0 && rfi < OCT_MAX_FN then fnRetArr.[rfi] else -1
-                        if rRetId >= 0 then
-                            octScanExpr valN 1 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                            octAddEdge octE meta rRetId aid
-                            octAddEdge octE meta aid rRetId
-                        else
-                            octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                            eligible.[aid] <- 0
                     else
-                        octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                        eligible.[aid] <- 0
-                elif valN >= 0 && (int ast.Kind.[valN]) = (int NodeKind.Var) then
-                    octScanExpr valN 1 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                    let rnt = ast.F1.[valN].Idx
-                    let ridx = if rnt <> -1 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok rnt) else -1
-                    if ridx >= 0 && octSc.Arr.[ridx].Idx >= 0 then
-                        octAddEdge octE meta octSc.Arr.[ridx].Idx aid
-                        octAddEdge octE meta aid octSc.Arr.[ridx].Idx
-                    else
+                        octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                         eligible.[aid] <- 0
                 else
-                    octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     eligible.[aid] <- 0
             else
-                octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr valN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Call ->
             let ck = ast.F4.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            if ck = (int CallKind.ArrLen) || ck = (int CallKind.StrFrombytes) || ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) then
+            if ck = (int CallKind.ArrLen) || ck = (int CallKind.ViewLength) || ck = (int CallKind.StrFrombytes) || ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) then
                 if tailRet >= 0 then eligible.[tailRet] <- 0
                 let mutable ai = 0
                 while ai < aCnt do
                     let an = ex.[aStart + ai]
-                    let isS = if ai = 0 && an >= 0 && (int ast.Kind.[an]) = (int NodeKind.Var) then 1 else 0
-                    octScanExpr an isS src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    let isS = if ai = 0 && octResolveContainerId an src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0 >= 0 then 1 else 0
+                    octScanExpr an isS src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     ai <- ai + 1
+            elif (ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo)) && aCnt >= 1 then
+                let srcN = ex.[aStart]
+                let srcId = octResolveContainerId srcN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                octScanExpr srcN (if srcId >= 0 then 1 else 0) src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                if srcId >= 0 && octContainerKind sym ast.Ty.[o].Idx <> 0 then
+                    octAddRw octRw meta nid 6 srcId
+                    if not safePos then eligible.[srcId] <- 0
+                    if tailRet >= 0 then
+                        octAddEdge octE meta srcId tailRet
+                        octAddEdge octE meta tailRet srcId
+                else
+                    if srcId >= 0 then eligible.[srcId] <- 0
+                    if tailRet >= 0 then eligible.[tailRet] <- 0
+            elif ck = (int CallKind.ViewSlice) && aCnt >= 3 then
+                octScanExpr ex.[aStart] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ex.[aStart + 1] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                let srcN = ex.[aStart + 2]
+                let srcId = octResolveContainerId srcN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                octScanExpr srcN (if srcId >= 0 then 1 else 0) src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                if srcId >= 0 && octContainerKind sym ast.Ty.[o].Idx <> 0 then
+                    octAddRw octRw meta nid 6 srcId
+                    if not safePos then eligible.[srcId] <- 0
+                    if tailRet >= 0 then
+                        octAddEdge octE meta srcId tailRet
+                        octAddEdge octE meta tailRet srcId
+                else
+                    if srcId >= 0 then eligible.[srcId] <- 0
+                    if tailRet >= 0 then eligible.[tailRet] <- 0
             elif ck = (int CallKind.ArrBlit) && aCnt >= 5 then
                 if tailRet >= 0 then eligible.[tailRet] <- 0
                 let srcN = ex.[aStart]
                 let dstN = ex.[aStart + 2]
-                let srcSafe = srcN >= 0 && (int ast.Kind.[srcN]) = (int NodeKind.Var)
-                let dstSafe = dstN >= 0 && (int ast.Kind.[dstN]) = (int NodeKind.Var)
-                octScanExpr srcN (if srcSafe then 1 else 0) src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                octScanExpr ex.[aStart + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                octScanExpr dstN (if dstSafe then 1 else 0) src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                octScanExpr ex.[aStart + 3] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                octScanExpr ex.[aStart + 4] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                if dstSafe then
-                    let dnt = ast.F1.[dstN].Idx
-                    let didx = if dnt <> -1 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok dnt) else -1
-                    if didx >= 0 && octSc.Arr.[didx].Idx >= 0 then
-                        let did = octSc.Arr.[didx].Idx
-                        if srcSafe then
-                            let snt = ast.F1.[srcN].Idx
-                            let sidx = if snt <> -1 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok snt) else -1
-                            if sidx >= 0 && octSc.Arr.[sidx].Idx >= 0 then octAddEdge octE meta octSc.Arr.[sidx].Idx did
-                            else eligible.[did] <- 0
-                        else
-                            eligible.[did] <- 0
+                let sid = octResolveContainerId srcN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                let did = octResolveContainerId dstN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                octScanExpr srcN (if sid >= 0 then 1 else 0) src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ex.[aStart + 1] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr dstN (if did >= 0 then 1 else 0) src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ex.[aStart + 3] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ex.[aStart + 4] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                if did >= 0 then
+                    if sid >= 0 then octAddEdge octE meta sid did
+                    else eligible.[did] <- 0
             elif ck = (int CallKind.User) then
                 let fi = ast.F5.[o]
                 let rRetId = if fi >= 0 && fi < OCT_MAX_FN then fnRetArr.[fi] else -1
@@ -1770,39 +1825,30 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                     let an = ex.[aStart + ai]
                     let pid = if fi >= 0 && fi < OCT_MAX_FN && ai < OCT_MAX_PARAMS then fnParamArr.[fi * OCT_MAX_PARAMS + ai] else -1
                     if pid >= 0 then
-                        if an >= 0 && (int ast.Kind.[an]) = (int NodeKind.Var) then
-                            octScanExpr an 1 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                            let ant = ast.F1.[an].Idx
-                            let aidx = if ant <> -1 then octFindSc octSc scTopArr.[0] (tokHashSynth src tok ant) else -1
-                            if aidx >= 0 && octSc.Arr.[aidx].Idx >= 0 then
-                                octAddEdge octE meta octSc.Arr.[aidx].Idx pid
-                                octAddEdge octE meta pid octSc.Arr.[aidx].Idx
-                            else
-                                eligible.[pid] <- 0
-                        elif an >= 0 && (int ast.Kind.[an]) = (int NodeKind.Call) && ast.F4.[an].Idx = (int CallKind.User) && ast.F5.[an] >= 0 && ast.F5.[an] < OCT_MAX_FN && fnRetArr.[ast.F5.[an]] >= 0 then
-                            let aRetId = fnRetArr.[ast.F5.[an]]
-                            octScanExpr an 1 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                            octAddEdge octE meta aRetId pid
-                            octAddEdge octE meta pid aRetId
+                        let aId = octResolveContainerId an src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                        if aId >= 0 then
+                            octScanExpr an 1 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                            octAddEdge octE meta aId pid
+                            octAddEdge octE meta pid aId
                         else
-                            octScanExpr an 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                            octScanExpr an 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                             eligible.[pid] <- 0
                     else
-                        octScanExpr an 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                        octScanExpr an 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     ai <- ai + 1
             elif tailRet >= 0 && (ck = (int CallKind.ArrZero) || ck = (int CallKind.StrTobytes)) then
                 let mutable ai = 0
                 while ai < aCnt do
-                    octScanExpr ex.[aStart + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr ex.[aStart + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     ai <- ai + 1
                 octAddRw octRw meta nid 6 tailRet
             else
                 if tailRet >= 0 then eligible.[tailRet] <- 0
                 if ck = (int CallKind.FnIndirect) then
-                    octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 let mutable ai = 0
                 while ai < aCnt do
-                    octScanExpr ex.[aStart + ai] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr ex.[aStart + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     ai <- ai + 1
         | NodeKind.Block ->
             if tailRet >= 0 then octAddRw octRw meta nid 6 tailRet
@@ -1813,20 +1859,20 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             while bi < bCnt do
                 let sn = ex.[bStart + bi]
                 let subMode = if bi = bCnt - 1 && tailRet >= 0 then ctxMode else 0
-                octScanExpr sn subMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr sn subMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 bi <- bi + 1
             scTopArr.[0] <- savedTop
         | NodeKind.If ->
             if tailRet >= 0 then
                 octAddRw octRw meta nid 6 tailRet
                 if ast.F3.[o].Idx < 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let brMode = if tailRet >= 0 then ctxMode else 0
             let st1 = scTopArr.[0]
-            octScanExpr ast.F2.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F2.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             scTopArr.[0] <- st1
             if ast.F3.[o].Idx >= 0 then
-                octScanExpr ast.F3.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ast.F3.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 scTopArr.[0] <- st1
         | NodeKind.Check ->
             if tailRet >= 0 then
@@ -1835,36 +1881,36 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             let st1 = scTopArr.[0]
             if ast.Aux.[o] <> 0 then
                 if ast.F3.[o].Idx >= 0 then
-                    octScanExpr ast.F3.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr ast.F3.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     scTopArr.[0] <- st1
             else
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
-                octScanExpr effPred 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr effPred 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 if ast.F3.[o].Idx >= 0 then
-                    octScanExpr ast.F3.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr ast.F3.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     scTopArr.[0] <- st1
                 if ast.F4.[o].Idx >= 0 then
-                    octScanExpr ast.F4.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr ast.F4.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                     scTopArr.[0] <- st1
         | NodeKind.While ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let st1 = scTopArr.[0]
-            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             scTopArr.[0] <- st1
         | NodeKind.For ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let st1 = scTopArr.[0]
             let vt = ast.F1.[o].Idx
             if vt >= 0 then
                 octPushSc octSc scTopArr meta (ccHashSlice src (tokStart tok vt) (tokLen tok vt)) (-1) 0 (-1)
-            octScanExpr ast.F5.[o] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F5.[o] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             scTopArr.[0] <- st1
         | NodeKind.Match ->
             if tailRet >= 0 then octAddRw octRw meta nid 6 tailRet
-            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let brMode = if tailRet >= 0 then ctxMode else 0
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
@@ -1874,26 +1920,67 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 let st1 = scTopArr.[0]
                 octBindPat ast.F1.[arm].Idx src tok ast ex octSc scTopArr meta 0
                 if ast.F2.[arm].Idx >= 0 then
-                    octScanExpr ast.F2.[arm].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-                octScanExpr ast.F3.[arm].Idx brMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octScanExpr ast.F2.[arm].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ast.F3.[arm].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 scTopArr.[0] <- st1
                 ai <- ai + 1
         | NodeKind.Unary ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Binop ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Record ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
             if ast.F1.[o].Idx >= 0 then
-                octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let fStart = ast.F2.[o].Idx
             let fCnt = ast.F3.[o].Idx
+            let recId = ast.F4.[o].Idx
+            let rfStart = if recId >= 0 && recId < _sRec.FldStart.Length then _sRec.FldStart.[recId] else -1
             let mutable fi2 = 0
             while fi2 < fCnt do
-                octScanExpr ex.[fStart + fi2 * 2 + 1] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                let fTok = ex.[fStart + fi2 * 2]
+                let vExpr = ex.[fStart + fi2 * 2 + 1]
+                let mutable fid = -1
+                if rfStart >= 0 && fTok >= 0 then
+                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    if fIdx >= 0 && rfStart + fIdx < recFldArr.Length then
+                        fid <- recFldArr.[rfStart + fIdx]
+                if fid >= 0 then
+                    let vId = octResolveContainerId vExpr src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                    if vId >= 0 then
+                        octScanExpr vExpr 1 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                        octAddEdge octE meta vId fid
+                        octAddEdge octE meta fid vId
+                    elif vExpr >= 0 && (int ast.Kind.[vExpr]) = (int NodeKind.Call) && octContainerKind sym ast.Ty.[vExpr].Idx = 1 then
+                        let rck = ast.F4.[vExpr].Idx
+                        let ras = ast.F2.[vExpr].Idx
+                        let rac = ast.F3.[vExpr].Idx
+                        if rck = (int CallKind.ArrZero) || rck = (int CallKind.StrTobytes) then
+                            let mutable ai = 0
+                            while ai < rac do
+                                octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                                ai <- ai + 1
+                            octAddRw octRw meta vExpr 6 fid
+                        elif rck = (int CallKind.ArrCreate) && rac >= 2 then
+                            let mutable ai = 0
+                            while ai < rac do
+                                octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                                ai <- ai + 1
+                            octAddRw octRw meta vExpr 6 fid
+                            let ev = octEvalVal ex.[ras + 1] src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                            if ev < 0 then eligible.[fid] <- 0
+                            elif ev > 0 then octAddEdge octE meta (ev - 1) fid
+                        else
+                            octScanExpr vExpr 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                            eligible.[fid] <- 0
+                    else
+                        octScanExpr vExpr 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                        eligible.[fid] <- 0
+                else
+                    octScanExpr vExpr 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 fi2 <- fi2 + 1
         | NodeKind.Tuple | NodeKind.ArrLit ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
@@ -1901,42 +1988,93 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             let eCnt = ast.F2.[o].Idx
             let mutable ei = 0
             while ei < eCnt do
-                octScanExpr ex.[eStart + ei] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ex.[eStart + ei] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 ei <- ei + 1
         | NodeKind.AssignField ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            let recN = ast.F1.[o].Idx
+            let rhsN = ast.F3.[o].Idx
+            octScanExpr recN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            let mutable fid = -1
+            if recN >= 0 && recN < ast.Kind.Length then
+                let rTy = ast.Ty.[recN].Idx
+                let fIdx = ast.F4.[o].Idx
+                if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) && fIdx >= 0 then
+                    let recId = rTy - (int TypeRange.RecBase)
+                    if recId >= 0 && recId < _sRec.FldStart.Length then
+                        let fldSlot = _sRec.FldStart.[recId] + fIdx
+                        if fldSlot >= 0 && fldSlot < recFldArr.Length then fid <- recFldArr.[fldSlot]
+            if fid >= 0 then
+                octAddRw octRw meta nid 5 fid
+                let vId = octResolveContainerId rhsN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                if vId >= 0 then
+                    octScanExpr rhsN 1 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    octAddEdge octE meta vId fid
+                    octAddEdge octE meta fid vId
+                elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && octContainerKind sym ast.Ty.[rhsN].Idx = 1 then
+                    let rck = ast.F4.[rhsN].Idx
+                    let ras = ast.F2.[rhsN].Idx
+                    let rac = ast.F3.[rhsN].Idx
+                    if rck = (int CallKind.ArrZero) || rck = (int CallKind.StrTobytes) then
+                        let mutable ai = 0
+                        while ai < rac do
+                            octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                            ai <- ai + 1
+                        octAddRw octRw meta rhsN 6 fid
+                    elif rck = (int CallKind.ArrCreate) && rac >= 2 then
+                        let mutable ai = 0
+                        while ai < rac do
+                            octScanExpr ex.[ras + ai] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                            ai <- ai + 1
+                        octAddRw octRw meta rhsN 6 fid
+                        let ev = octEvalVal ex.[ras + 1] src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
+                        if ev < 0 then eligible.[fid] <- 0
+                        elif ev > 0 then octAddEdge octE meta (ev - 1) fid
+                    else
+                        octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                        eligible.[fid] <- 0
+                else
+                    octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                    eligible.[fid] <- 0
+            else
+                octScanExpr rhsN 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.Slice ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F2.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F3.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | NodeKind.ArrComp ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F5.[o] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F5.[o] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             let st1 = scTopArr.[0]
             let s = ast.F1.[o].Idx
             let c = csArrCompExCount ast.F2.[o].Idx ast.F4.[o].Idx
             let mutable ei = 0
             while ei < c do
-                octScanExpr ex.[s + ei] 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+                octScanExpr ex.[s + ei] 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
                 ei <- ei + 1
             scTopArr.[0] <- st1
         | NodeKind.CeYield ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
-            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr (depth + 1)
+            octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
         | _ ->
             if tailRet >= 0 then eligible.[tailRet] <- 0
 
 
-/// Promote sound `[0, 255]` `TY_INT_ARR` locals, parameters, and return values to packed `TY_OCTET_ARR` (`memref<?xi8>`).
+/// Promote sound `[0, 255]` `TY_INT_ARR`, `View<int>`, and `ReadOnlyView<int>` locals, parameters,
+/// return values, and record fields to packed `TY_OCTET_ARR` (`memref<?xi8>`) / `TY_OCTET_VIEW` / `TY_OCTET_ROVIEW` (BUG-091).
 let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) : unit =
     let _sFn = sym.Core.Fn
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let fnLimit = if fnCnt < OCT_MAX_FN then fnCnt else OCT_MAX_FN
+    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let recFldCnt = st.[(stSlotIdx StateSlot.RecFldCnt)]
+    let recFldLimit = if recFldCnt < 0 then 0 elif recFldCnt > SYM_REC_FLD_CAP then SYM_REC_FLD_CAP else recFldCnt
     let fnParamArr : int array = Array.create (OCT_MAX_FN * OCT_MAX_PARAMS) (-1)
     let fnRetArr : int array = Array.create OCT_MAX_FN (-1)
+    let recFldArr : int array = Array.create (if recFldLimit > 0 then recFldLimit else 1) (-1)
     let eligible : int array = Array.zeroCreate OCT_MAX_ARR
     let octE = octEdgeSoaCreate ()
     let octRw = octRwSoaCreate ()
@@ -1944,7 +2082,25 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
     let octSc = octScopeSoaCreate ()
     let scTopArr : int array = Array.zeroCreate 1
 
-    // Pass 1: register `TY_INT_ARR` parameters & return types of regular functions and `Uint8` `ByRef` externs
+    // Pass 1a: register promotable record fields (`int array`, `View<int>`, `ReadOnlyView<int>`) of non-BitPacked records
+    let mutable rci = 0
+    while rci < recCnt && rci < SYM_REC_CAP do
+        if not (isBitPackedRec sym rci) then
+            let fStart = _sRec.FldStart.[rci]
+            let fCnt = _sRec.FldCnt.[rci]
+            let mutable fiR = 0
+            while fiR < fCnt do
+                let slot = fStart + fiR
+                if slot >= 0 && slot < recFldLimit && octContainerKind sym _sRecFld.Ty.[slot] <> 0 && meta.[0] < OCT_MAX_ARR then
+                    let fid = meta.[0]
+                    meta.[0] <- fid + 1
+                    eligible.[fid] <- 1
+                    recFldArr.[slot] <- fid
+                fiR <- fiR + 1
+        rci <- rci + 1
+
+    // Pass 1b: register `TY_INT_ARR` / `View<int>` / `ReadOnlyView<int>` parameters & return types of regular functions
+    // and `Uint8` `ByRef` externs; poison any record fields whose record crosses an `Extern` boundary.
     let mutable fi = 0
     while fi < fnLimit do
         let fo = fi
@@ -1960,21 +2116,44 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                 let pn = ex.[pStart + pi]
                 let ptyRaw = ast.Ty.[pn].Idx
                 let ptyEff = if isExt && isPassingRefTy ptyRaw then passingRefElemTy sym ptyRaw else ptyRaw
-                if ptyEff = (int PrimType.IntArr) then
+                let pck = octContainerKind sym ptyEff
+                if pck <> 0 then
                     let pAttr = ast.F3.[pn].Idx
-                    let extU8Ok = (not isExt) || (((pAttr &&& 2) <> 0) && (((pAttr >>> 4) &&& 15) = 5))
+                    let extU8Ok = (not isExt) || (pck = 1 && ((pAttr &&& 2) <> 0) && (((pAttr >>> 4) &&& 15) = 5))
                     if extU8Ok && meta.[0] < OCT_MAX_ARR then
                         let pid = meta.[0]
                         meta.[0] <- pid + 1
                         eligible.[pid] <- 1
                         fnParamArr.[fi * OCT_MAX_PARAMS + pi] <- pid
                         octAddRw octRw meta pn 6 pid
+                elif isExt && ptyEff >= (int TypeRange.RecBase) && ptyEff < (int TypeRange.DuBase) then
+                    let eRecId = ptyEff - (int TypeRange.RecBase)
+                    if eRecId >= 0 && eRecId < SYM_REC_CAP then
+                        let efStart = _sRec.FldStart.[eRecId]
+                        let efCnt = _sRec.FldCnt.[eRecId]
+                        let mutable efi = 0
+                        while efi < efCnt do
+                            let es = efStart + efi
+                            if es >= 0 && es < recFldLimit && recFldArr.[es] >= 0 then
+                                eligible.[recFldArr.[es]] <- 0
+                            efi <- efi + 1
                 pi <- pi + 1
-            if not isExt && _sFn.RetTy.[fo] = (int PrimType.IntArr) && meta.[0] < OCT_MAX_ARR then
+            if not isExt && octContainerKind sym _sFn.RetTy.[fo] <> 0 && meta.[0] < OCT_MAX_ARR then
                 let rid = meta.[0]
                 meta.[0] <- rid + 1
                 eligible.[rid] <- 1
                 fnRetArr.[fi] <- rid
+            elif isExt && _sFn.RetTy.[fo] >= (int TypeRange.RecBase) && _sFn.RetTy.[fo] < (int TypeRange.DuBase) then
+                let eRecId = _sFn.RetTy.[fo] - (int TypeRange.RecBase)
+                if eRecId >= 0 && eRecId < SYM_REC_CAP then
+                    let efStart = _sRec.FldStart.[eRecId]
+                    let efCnt = _sRec.FldCnt.[eRecId]
+                    let mutable efi = 0
+                    while efi < efCnt do
+                        let es = efStart + efi
+                        if es >= 0 && es < recFldLimit && recFldArr.[es] >= 0 then
+                            eligible.[recFldArr.[es]] <- 0
+                        efi <- efi + 1
         fi <- fi + 1
 
     // Pass 2: scan every non-extern, non-erased function body
@@ -2007,7 +2186,7 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                 pi <- pi + 1
             let retMode = if fi2 < OCT_MAX_FN && fnRetArr.[fi2] >= 0 then fnRetArr.[fi2] + 2 else 0
             let bodyN2 = if hasFnFlag flags FnFlag.Lambda then ast.F3.[dn].Idx else ast.F5.[dn]
-            octScanExpr bodyN2 retMode src tok ast ex sym fnParamArr fnRetArr eligible octE octRw meta octSc scTopArr 0
+            octScanExpr bodyN2 retMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr 0
         fi2 <- fi2 + 1
 
     // Pass 3: monotonic fixpoint poison propagation (fail-closed on table overflow)
@@ -2031,14 +2210,30 @@ let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
             let mutable ri = 0
             while ri < nRw do
                 if eligible.[octRw.Id.[ri].Idx] <> 0 then
-                    astSetSlot ast octRw.Node.[ri].Idx octRw.Slot.[ri].N (int PrimType.OctetArr)
+                    let rwNode = octRw.Node.[ri].Idx
+                    let rwSlot = octRw.Slot.[ri].N
+                    let curTy = octGetAstSlot ast rwNode rwSlot
+                    let newTy = octPromotedTyOf sym curTy
+                    if newTy <> curTy then
+                        astSetSlot ast rwNode rwSlot newTy
                 ri <- ri + 1
             let mutable fi3 = 0
             while fi3 < fnLimit do
                 let rid = fnRetArr.[fi3]
                 if rid >= 0 && eligible.[rid] <> 0 then
-                    _sFn.RetTy.[fi3] <- (int PrimType.OctetArr)
+                    _sFn.RetTy.[fi3] <- octPromotedTyOf sym _sFn.RetTy.[fi3]
                 fi3 <- fi3 + 1
+            let mutable rfi = 0
+            while rfi < recFldLimit do
+                let fid = recFldArr.[rfi]
+                if fid >= 0 && eligible.[fid] <> 0 then
+                    let newFTy = octPromotedTyOf sym _sRecFld.Ty.[rfi]
+                    _sRecFld.Ty.[rfi] <- newFTy
+                    if newFTy = (int PrimType.OctetArr) then
+                        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
+                    elif isOctetViewTy newFTy then
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <- 1
+                rfi <- rfi + 1
 
 // =========================================================================
 // Soft-Delete Reachability Closure (`PhgBitset`, dense SoA indices preserved)

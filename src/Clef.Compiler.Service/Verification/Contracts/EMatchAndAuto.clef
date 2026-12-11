@@ -2373,6 +2373,57 @@ let ccAutoArgSlot (memo: AutoSearchMemo) (node: int) (key: int) : int =
         i
     else -1
 
+/// Collect up to 16 variable hashes mentioned in `nid` (applying `subParamH -> subArgNode`) so PK-04 `fEnv.Or`
+/// case-splitting only branches on disjunctions relevant to the goal (avoiding combinatorial blowup on unrelated callee `ensure`s).
+let rec ccCollectGoalVars (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outV: int array) (outCnt: int array) (depth: int) : unit =
+    require (subCnt >= 0 && 0 <= depth && depth <= 32 && outV.Length >= 16 && outCnt.Length >= 1)
+    decreases (32 - depth)
+    if nid >= 0 && nid < ast.Kind.Length && depth < 32 && outCnt.[0] < 16 then
+        let k = (int ast.Kind.[nid])
+        if k = (int NodeKind.Var) then
+            let vt = ast.F1.[nid].Idx
+            if vt >= 0 then
+                let vh = ccHashSlice src (tokStart tok vt) (tokLen tok vt)
+                let mutable hitSub = -1
+                let mutable si = 0
+                while si < subCnt && si < subParamH.Length && si < subArgNode.Length && hitSub < 0 do
+                    invariant (0 <= si && si <= subCnt)
+                    decreases (subCnt - si)
+                    if subParamH.[si] = vh then hitSub <- si
+                    si <- si + 1
+                if hitSub >= 0 then
+                    ccCollectGoalVars subArgNode.[hitSub] src tok ast ex subParamH subArgNode 0 outV outCnt (depth + 1)
+                else
+                    let c = outCnt.[0]
+                    let lim = if c < 0 then 0 elif c > 16 then 16 else c
+                    let mutable dup = false
+                    let mutable i = 0
+                    while i < lim && not dup do
+                        invariant (0 <= i && i <= lim)
+                        decreases (lim - i)
+                        if outV.[i] = vh then dup <- true
+                        i <- i + 1
+                    if not dup && lim < 16 then
+                        outV.[lim] <- vh
+                        outCnt.[0] <- lim + 1
+        elif k = (int NodeKind.Binop) then
+            ccCollectGoalVars ast.F2.[nid].Idx src tok ast ex subParamH subArgNode subCnt outV outCnt (depth + 1)
+            ccCollectGoalVars ast.F3.[nid].Idx src tok ast ex subParamH subArgNode subCnt outV outCnt (depth + 1)
+        elif k = (int NodeKind.Unary) then
+            ccCollectGoalVars ast.F2.[nid].Idx src tok ast ex subParamH subArgNode subCnt outV outCnt (depth + 1)
+        elif k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) then
+            ccCollectGoalVars ast.F1.[nid].Idx src tok ast ex subParamH subArgNode subCnt outV outCnt (depth + 1)
+        elif k = (int NodeKind.Index) then
+            ccCollectGoalVars ast.F1.[nid].Idx src tok ast ex subParamH subArgNode subCnt outV outCnt (depth + 1)
+            ccCollectGoalVars ast.F2.[nid].Idx src tok ast ex subParamH subArgNode subCnt outV outCnt (depth + 1)
+        elif k = (int NodeKind.Call) then
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            let mutable ai = 0
+            while ai < aC && aS >= 0 && aS + ai < ex.Length && outCnt.[0] < 16 do
+                ccCollectGoalVars ex.[aS + ai] src tok ast ex subParamH subArgNode subCnt outV outCnt (depth + 1)
+                ai <- ai + 1
+
 let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (memo.Counts.Length >= 2 && subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let aLem = ccPool.Auto
@@ -2454,47 +2505,66 @@ let rec ccEvalPredSearch (memo: AutoSearchMemo) (nid: int) (src: int array) (tok
             res <- ccEvalBoolSat nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
             if res = (int ProofOutcome.Unsettled) && ccTryProveByContra nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt then
                 res <- (int ProofOutcome.Proved)
-        // PK-04: Sound case-splitting over active disjunctive assumptions `A || B` in `fEnv.Or` (depth <= 4, fan-out <= `CC_OR_SPLIT_MAX`)
+        // PK-04: Sound case-splitting over active disjunctive assumptions `A || B` in `fEnv.Or` (depth <= 4, fan-out <= `CC_OR_SPLIT_MAX`).
+        // Filter by variable relevance to `nid` so unrelated callee `ensure` disjunctions never trigger combinatorial search blowup.
         let rawOrCnt = fEnv.Raw.[feSlot FeRegion.OrCnt]
         if res = (int ProofOutcome.Unsettled) && depth <= 4 && rawOrCnt > 0 then
             let orCol = fEnv.Or
             let orCap = feTblCap fEnv.OrTbl
             let orCnt = if rawOrCnt > orCap then orCap else rawOrCnt
             let orLim = if orCnt > CC_OR_SPLIT_MAX then CC_OR_SPLIT_MAX else orCnt
+            let gVars : int array = Array.zeroCreate 16
+            let gCntArr : int array = Array.zeroCreate 1
+            ccCollectGoalVars nid src tok ast ex subParamH subArgNode subCnt gVars gCntArr 0
+            let gCnt = if gCntArr.[0] < 0 then 0 elif gCntArr.[0] > 16 then 16 else gCntArr.[0]
+            let filterByGoal = gCnt > 0 && gCnt < 16
             let mutable oi = 0
             while oi < orLim && res = (int ProofOutcome.Unsettled) do
                 invariant (0 <= oi && oi <= orLim)
                 decreases (orLim - oi)
                 let orN = orCol.[oi]
-                if orN >= 0 && (int ast.Kind.[orN]) = (int NodeKind.Binop) && ast.F1.[orN].Idx = (int TokenKind.Or) then
+                if orN >= 0 && (int ast.Kind.[orN]) = (int NodeKind.Binop) && ast.F1.[orN].Idx = (int TokenKind.Or) &&
+                   (not filterByGoal || ccExprMentionsAny orN src tok ast ex gVars gCnt 0) then
                     let spOr = ccPoolPush ccPool fEnv relEnv fMeta
                     if spOr >= 0 then
                         let lastIdx = orCnt - 1
+                        let rawL = ast.F2.[orN].Idx
+                        let rawR = ast.F3.[orN].Idx
+                        // Fast-fail leaf-first ordering: in left-nested `((A || B) || C)`, test the non-`Or` leaf `C` first
+                        // and short-circuit immediately if it is `Unsettled` (avoids O(2^d) recursion on unprovable obligations!).
+                        let lIsOr = rawL >= 0 && rawL < ast.Kind.Length && (int ast.Kind.[rawL]) = (int NodeKind.Binop) && ast.F1.[rawL].Idx = (int TokenKind.Or)
+                        let rIsOr = rawR >= 0 && rawR < ast.Kind.Length && (int ast.Kind.[rawR]) = (int NodeKind.Binop) && ast.F1.[rawR].Idx = (int TokenKind.Or)
+                        let firstN = if lIsOr && not rIsOr then rawR else rawL
+                        let secondN = if lIsOr && not rIsOr then rawL else rawR
                         orCol.[oi] <- orCol.[lastIdx]
                         fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- lastIdx
                         let emptyOr = ccPool.Raw
-                        ccAssumePred ast.F2.[orN].Idx true src tok ast ex sym st fEnv relEnv fMeta emptyOr emptyOr 0 0
+                        ccAssumePred firstN true src tok ast ex sym st fEnv relEnv fMeta emptyOr emptyOr 0 0
                         let lDead = feHasIntervalContradiction fEnv fMeta || relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasOctagonNegCycle relEnv fMeta
                         ccClearAutoFailures memo
                         let rL =
                             if lDead then (int ProofOutcome.Proved)
                             else ccEvalPredSearch memo nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
-                        ccPoolRestore ccPool spOr fEnv relEnv fMeta
-                        orCol.[oi] <- orCol.[lastIdx]
-                        fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- lastIdx
-                        ccAssumePred ast.F3.[orN].Idx true src tok ast ex sym st fEnv relEnv fMeta emptyOr emptyOr 0 0
-                        let rDead = feHasIntervalContradiction fEnv fMeta || relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasOctagonNegCycle relEnv fMeta
-                        ccClearAutoFailures memo
-                        let rR =
-                            if rDead then (int ProofOutcome.Proved)
-                            else ccEvalPredSearch memo nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
-                        ccClearAutoFailures memo
-                        ccPoolPop ccPool spOr fEnv relEnv fMeta
-                        if lDead && rDead then res <- (int ProofOutcome.Proved)
-                        elif lDead then res <- rR
-                        elif rDead then res <- rL
-                        elif rL = (int ProofOutcome.Proved) && rR = (int ProofOutcome.Proved) then res <- (int ProofOutcome.Proved)
-                        elif rL = (int ProofOutcome.Refuted) && rR = (int ProofOutcome.Refuted) then res <- (int ProofOutcome.Refuted)
+                        if not lDead && rL = (int ProofOutcome.Unsettled) then
+                            ccClearAutoFailures memo
+                            ccPoolPop ccPool spOr fEnv relEnv fMeta
+                        else
+                            ccPoolRestore ccPool spOr fEnv relEnv fMeta
+                            orCol.[oi] <- orCol.[lastIdx]
+                            fEnv.Raw.[(feSlot FeRegion.OrCnt)] <- lastIdx
+                            ccAssumePred secondN true src tok ast ex sym st fEnv relEnv fMeta emptyOr emptyOr 0 0
+                            let rDead = feHasIntervalContradiction fEnv fMeta || relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasOctagonNegCycle relEnv fMeta
+                            ccClearAutoFailures memo
+                            let rR =
+                                if rDead then (int ProofOutcome.Proved)
+                                else ccEvalPredSearch memo nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                            ccClearAutoFailures memo
+                            ccPoolPop ccPool spOr fEnv relEnv fMeta
+                            if lDead && rDead then res <- (int ProofOutcome.Proved)
+                            elif lDead then res <- rR
+                            elif rDead then res <- rL
+                            elif rL = (int ProofOutcome.Proved) && rR = (int ProofOutcome.Proved) then res <- (int ProofOutcome.Proved)
+                            elif rL = (int ProofOutcome.Refuted) && rR = (int ProofOutcome.Refuted) then res <- (int ProofOutcome.Refuted)
                 oi <- oi + 1
         // Only lemmas with a matching conclusion head can discharge this goal.
         let autoMask = ccPool.Raw.[(ccPoolSlot CcPoolRegion.AutoHeadMask)]

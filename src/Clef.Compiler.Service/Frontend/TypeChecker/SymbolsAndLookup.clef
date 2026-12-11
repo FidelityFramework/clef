@@ -1421,9 +1421,65 @@ let internJsRefType (sym: SymStore) (innerTy: int) : int =
     else
         (int TypeRange.JsRefBase)
 
+/// Intern first-class `CHandle<'T>` (`spec/ffi-boundary.md` §2.1) into `SymRegion.CHandleBase` (`TypeRange.CHandleBase + slot`).
+let internCHandleType (sym: SymStore) (innerTy: int) : int =
+    ensure fun r -> r >= (int TypeRange.CHandleBase) && r <= (int TypeRangeMax.CHandleMax)
+    let it = if innerTy = (int PrimType.Unknown) then (int PrimType.Unit) else innerTy
+    let rawCnt = sym.Raw.[(symSlot SymRegion.CHandleCnt)]
+    let cnt = if rawCnt < 0 then 0 elif rawCnt > SYM_CHANDLE_CAP then SYM_CHANDLE_CAP else rawCnt
+    let mutable found = -1
+    let mutable i = 0
+    while i + 4 <= cnt && found < 0 do
+        invariant (0 <= i && i <= cnt)
+        decreases (cnt - i)
+        let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.CHandleBase) + i) it
+        if m <> 0 then found <- i + Bits.ctz m
+        i <- i + 4
+    while i < cnt && found < 0 do
+        invariant (0 <= i && i <= cnt)
+        decreases (cnt - i)
+        if sym.Raw.[(symSlot SymRegion.CHandleBase) + i] = it then found <- i
+        i <- i + 1
+    if found >= 0 && found < SYM_CHANDLE_CAP then
+        (int TypeRange.CHandleBase) + found
+    elif cnt < SYM_CHANDLE_CAP then
+        sym.Raw.[(symSlot SymRegion.CHandleBase) + cnt] <- it
+        sym.Raw.[(symSlot SymRegion.CHandleCnt)] <- cnt + 1
+        (int TypeRange.CHandleBase) + cnt
+    else
+        (int TypeRange.CHandleBase)
+
+/// Intern first-class `FnPtr<'F>` (`spec/ffi-boundary.md` §3.1) into `SymRegion.FnPtrBase` (`TypeRange.FnPtrBase + slot`).
+let internFnPtrType (sym: SymStore) (innerTy: int) : int =
+    ensure fun r -> r >= (int TypeRange.FnPtrBase) && r <= (int TypeRangeMax.FnPtrMax)
+    let it = if innerTy = (int PrimType.Unknown) then (int PrimType.Unit) else innerTy
+    let rawCnt = sym.Raw.[(symSlot SymRegion.FnPtrCnt)]
+    let cnt = if rawCnt < 0 then 0 elif rawCnt > SYM_FNPTR_CAP then SYM_FNPTR_CAP else rawCnt
+    let mutable found = -1
+    let mutable i = 0
+    while i + 4 <= cnt && found < 0 do
+        invariant (0 <= i && i <= cnt)
+        decreases (cnt - i)
+        let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.FnPtrBase) + i) it
+        if m <> 0 then found <- i + Bits.ctz m
+        i <- i + 4
+    while i < cnt && found < 0 do
+        invariant (0 <= i && i <= cnt)
+        decreases (cnt - i)
+        if sym.Raw.[(symSlot SymRegion.FnPtrBase) + i] = it then found <- i
+        i <- i + 1
+    if found >= 0 && found < SYM_FNPTR_CAP then
+        (int TypeRange.FnPtrBase) + found
+    elif cnt < SYM_FNPTR_CAP then
+        sym.Raw.[(symSlot SymRegion.FnPtrBase) + cnt] <- it
+        sym.Raw.[(symSlot SymRegion.FnPtrCnt)] <- cnt + 1
+        (int TypeRange.FnPtrBase) + cnt
+    else
+        (int TypeRange.FnPtrBase)
+
 // `internArrType`, `internViewType`, `internRoViewType`, `internListType` live in `ClosedSetEngine.clef`.
 
-/// True iff `t` is a non-numeric, non-orderable NTU type tag (bool, unit, string, arrays, records/opaque witnesses, DUs, tuples, options, results, closures).
+/// True iff `t` is a non-numeric, non-orderable NTU type tag (bool, unit, string, arrays, records/opaque witnesses, DUs, tuples, options, results, closures, CHandle, FnPtr).
 let tcIsNonNumericTy (t: int) : bool =
     ensure (fun r ->
         (t < (int TypeRange.RecBase) || t >= (int TypeRange.TvarBase) || r = true) &&
@@ -1432,7 +1488,8 @@ let tcIsNonNumericTy (t: int) : bool =
         (t <> (int PrimType.Int) || r = false) &&
         (t <> (int PrimType.Char) || r = false) &&
         (t <> (int PrimType.Float) || r = false) &&
-        (t <> (int TypeRange.EnumBase) || r = false))
+        (t <> (int TypeRange.EnumBase) || r = false) &&
+        (t < (int TypeRange.CHandleBase) || t > (int TypeRangeMax.FnPtrMax) || r = true))
     if t < (int PrimType.Bool) then false
     elif t <= (int PrimType.Unit) then true
     elif t < (int PrimType.Str) then false
@@ -1442,6 +1499,8 @@ let tcIsNonNumericTy (t: int) : bool =
     elif t < (int TypeRange.ArrBase) then false
     elif t <= (int TypeRangeMax.ArrMax) then true
     elif t >= (int TypeRange.ViewBase) && t <= (int TypeRangeMax.ListMax) then true
+    elif t < (int TypeRange.CHandleBase) then false
+    elif t <= (int TypeRangeMax.FnPtrMax) then true
     else false
 
 /// True iff `lt` and `rt` are compatible operand types for equality/ordering comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`).
@@ -1472,6 +1531,7 @@ let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
     elif ty <= (int TypeRangeMax.FloatDimMax) then true
     elif ty < (int TypeRange.EnumBase) then false
     elif ty <= (int TypeRangeMax.EnumMax) then true
+    elif isCHandleTy ty || isFnPtrTy ty then true
     else isIntDimType ty
 
 prove tc_binop_type_guards_sound =
@@ -1621,6 +1681,10 @@ let rec tcTyContainsOpaqueOutsideRec (ty: int) (sym: SymStore) (st: int array) (
                 tcTyContainsOpaqueOutsideRec _sRes.OkTy.[ro] sym st visited (depth + 1) || tcTyContainsOpaqueOutsideRec _sRes.ErrTy.[ro] sym st visited (depth + 1)
             elif ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax) then
                 tcTyContainsOpaqueOutsideRec sym.Raw.[(symSlot SymRegion.JsRefBase) + (ty - (int TypeRange.JsRefBase))] sym st visited (depth + 1)
+            elif isCHandleTy ty then
+                tcTyContainsOpaqueOutsideRec (chandleInnerTy sym ty) sym st visited (depth + 1)
+            elif isFnPtrTy ty then
+                tcTyContainsOpaqueOutsideRec (fnptrInnerTy sym ty) sym st visited (depth + 1)
             elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
                 tcTyContainsOpaqueOutsideRec sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym st visited (depth + 1)
             elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
@@ -1780,6 +1844,12 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
         elif (t1 >= (int TypeRange.OptBase) && t1 < (int TypeRange.ResBase)) || (t2 >= (int TypeRange.OptBase) && t2 < (int TypeRange.ResBase)) then
             if not (t1 >= (int TypeRange.OptBase) && t1 < (int TypeRange.ResBase) && t2 >= (int TypeRange.OptBase) && t2 < (int TypeRange.ResBase)) then false
             else tcTypesTupleCompat sym.Raw.[(symSlot SymRegion.OptBase) + (t1 - (int TypeRange.OptBase))] sym.Raw.[(symSlot SymRegion.OptBase) + (t2 - (int TypeRange.OptBase))] true sym (depth + 1)
+        elif isCHandleTy t1 || isCHandleTy t2 then
+            if not (isCHandleTy t1 && isCHandleTy t2) then false
+            else tcTypesTupleCompat (chandleInnerTy sym t1) (chandleInnerTy sym t2) true sym (depth + 1)
+        elif isFnPtrTy t1 || isFnPtrTy t2 then
+            if not (isFnPtrTy t1 && isFnPtrTy t2) then false
+            else tcTypesTupleCompat (fnptrInnerTy sym t1) (fnptrInnerTy sym t2) true sym (depth + 1)
         elif (t1 >= (int TypeRange.ResBase) && t1 < (int TypeRange.FnBase)) || (t2 >= (int TypeRange.ResBase) && t2 < (int TypeRange.FnBase)) then
             if not (t1 >= (int TypeRange.ResBase) && t1 < (int TypeRange.FnBase) && t2 >= (int TypeRange.ResBase) && t2 < (int TypeRange.FnBase)) then false
             else
