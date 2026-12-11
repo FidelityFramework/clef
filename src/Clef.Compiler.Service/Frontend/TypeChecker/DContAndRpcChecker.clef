@@ -1153,8 +1153,10 @@ let acAliasRootVar (n: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast:
 /// True iff variable `(aOff, aLen)` bound in pattern `p1` (further projected by `pKind/pA/pB/pC[0 .. pDepth - 1]`
 /// from top `pDepth - 1` down to `0`) structurally overlaps variable `(bOff, bLen)` bound in pattern `p2` matching
 /// the same runtime value. When `allowAWhole` is true, a `PatVar` for `A` at a shallower prefix enclosing `B` counts
-/// as overlapping (a wholesale carrier of `B`); symmetrically for `allowBWhole`.
-let rec acPatPairOverlapAt (p1: int) (p2: int) (rem: int) (aOff: int) (aLen: int) (bOff: int) (bLen: int) (allowAWhole: bool) (allowBWhole: bool) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+/// as overlapping (a wholesale carrier of `B`); symmetrically for `allowBWhole`. When `mustAlias` is true (best-case
+/// / min counting), `PatOr` requires BOTH disjuncts to overlap (`&&`), while `PatAnd` still allows either conjunct
+/// (`||`, since both conjuncts match simultaneously).
+let rec acPatPairOverlapAt (p1: int) (p2: int) (rem: int) (aOff: int) (aLen: int) (bOff: int) (bLen: int) (allowAWhole: bool) (allowBWhole: bool) (mustAlias: bool) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
     require (rem >= 0 && pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX
         && pKind.Length >= AC_FLD_PATH_MAX && pA.Length >= AC_FLD_PATH_MAX
         && pB.Length >= AC_FLD_PATH_MAX && pC.Length >= AC_FLD_PATH_MAX)
@@ -1165,12 +1167,20 @@ let rec acPatPairOverlapAt (p1: int) (p2: int) (rem: int) (aOff: int) (aLen: int
     else
         let k1 = if p1 = -2 then (int NodeKind.PatVar) else (int ast.Kind.[p1])
         let k2 = (int ast.Kind.[p2])
-        if p1 <> -2 && (k1 = (int NodeKind.PatAnd) || k1 = (int NodeKind.PatOr)) then
-            acPatPairOverlapAt ast.F1.[p1].Idx p2 (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole pDepth pKind pA pB pC src tok ast ex
-            || acPatPairOverlapAt ast.F2.[p1].Idx p2 (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole pDepth pKind pA pB pC src tok ast ex
-        elif k2 = (int NodeKind.PatAnd) || k2 = (int NodeKind.PatOr) then
-            acPatPairOverlapAt p1 ast.F1.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole pDepth pKind pA pB pC src tok ast ex
-            || acPatPairOverlapAt p1 ast.F2.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole pDepth pKind pA pB pC src tok ast ex
+        if p1 <> -2 && k1 = (int NodeKind.PatAnd) then
+            acPatPairOverlapAt ast.F1.[p1].Idx p2 (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+            || acPatPairOverlapAt ast.F2.[p1].Idx p2 (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+        elif p1 <> -2 && k1 = (int NodeKind.PatOr) then
+            let h1 = acPatPairOverlapAt ast.F1.[p1].Idx p2 (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+            let h2 = acPatPairOverlapAt ast.F2.[p1].Idx p2 (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+            if mustAlias then h1 && h2 else h1 || h2
+        elif k2 = (int NodeKind.PatAnd) then
+            acPatPairOverlapAt p1 ast.F1.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+            || acPatPairOverlapAt p1 ast.F2.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+        elif k2 = (int NodeKind.PatOr) then
+            let h1 = acPatPairOverlapAt p1 ast.F1.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+            let h2 = acPatPairOverlapAt p1 ast.F2.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+            if mustAlias then h1 && h2 else h1 || h2
         elif k1 = (int NodeKind.PatVar) then
             if pDepth = 0 then
                 if k2 = (int NodeKind.PatVar) then true else allowAWhole
@@ -1181,10 +1191,10 @@ let rec acPatPairOverlapAt (p1: int) (p2: int) (rem: int) (aOff: int) (aLen: int
                 let sB = pB.[top]
                 let sC = pC.[top]
                 if sK = AC_PROJ_PAT && sA >= 0 && sA < lim then
-                    acPatPairOverlapAt sA p2 (rem - 1) sB sC bOff bLen allowAWhole allowBWhole (pDepth - 1) pKind pA pB pC src tok ast ex
+                    acPatPairOverlapAt sA p2 (rem - 1) sB sC bOff bLen allowAWhole allowBWhole mustAlias (pDepth - 1) pKind pA pB pC src tok ast ex
                 elif sK = AC_PROJ_TUP then
                     if k2 = (int NodeKind.PatTup) && ast.F2.[p2].Idx = sB && sA >= 0 && sA < sB then
-                        acPatPairOverlapAt p1 (acExAt ex (ast.F1.[p2].Idx + sA)) (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole (pDepth - 1) pKind pA pB pC src tok ast ex
+                        acPatPairOverlapAt p1 (acExAt ex (ast.F1.[p2].Idx + sA)) (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias (pDepth - 1) pKind pA pB pC src tok ast ex
                     elif k2 = (int NodeKind.PatVar) then allowBWhole
                     else false
                 elif sK = AC_PROJ_FIELD then
@@ -1200,7 +1210,7 @@ let rec acPatPairOverlapAt (p1: int) (p2: int) (rem: int) (aOff: int) (aLen: int
             while i < pc && not hit do
                 invariant (0 <= i && i <= pc)
                 decreases (pc - i)
-                hit <- acPatPairOverlapAt (acExAt ex (ast.F1.[p1].Idx + i)) (acExAt ex (ast.F1.[p2].Idx + i)) (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole pDepth pKind pA pB pC src tok ast ex
+                hit <- acPatPairOverlapAt (acExAt ex (ast.F1.[p1].Idx + i)) (acExAt ex (ast.F1.[p2].Idx + i)) (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
                 i <- i + 1
             hit
         elif k1 = (int NodeKind.PatCtor) && k2 = (int NodeKind.PatCtor) && ast.F3.[p1].Idx = ast.F3.[p2].Idx
@@ -1213,12 +1223,12 @@ let rec acPatPairOverlapAt (p1: int) (p2: int) (rem: int) (aOff: int) (aLen: int
             while i < pc && not hit do
                 invariant (0 <= i && i <= pc)
                 decreases (pc - i)
-                hit <- acPatPairOverlapAt (acExAt ex (ast.F2.[p1].Idx + i)) (acExAt ex (ast.F2.[p2].Idx + i)) (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole pDepth pKind pA pB pC src tok ast ex
+                hit <- acPatPairOverlapAt (acExAt ex (ast.F2.[p1].Idx + i)) (acExAt ex (ast.F2.[p2].Idx + i)) (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
                 i <- i + 1
             hit
         elif k1 = (int NodeKind.PatCons) && k2 = (int NodeKind.PatCons) then
-            acPatPairOverlapAt ast.F1.[p1].Idx ast.F1.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole pDepth pKind pA pB pC src tok ast ex
-            || acPatPairOverlapAt ast.F2.[p1].Idx ast.F2.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole pDepth pKind pA pB pC src tok ast ex
+            acPatPairOverlapAt ast.F1.[p1].Idx ast.F1.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
+            || acPatPairOverlapAt ast.F2.[p1].Idx ast.F2.[p2].Idx (rem - 1) aOff aLen bOff bLen allowAWhole allowBWhole mustAlias pDepth pKind pA pB pC src tok ast ex
         else false
 
 /// True iff already-resolved expressions `a` and `b` denote the same binding or field projection chain.
@@ -1243,7 +1253,7 @@ let rec acSameExprAt (a: int) (b: int) (rem: int) (fnBody: int) (src: int array)
 /// True iff the resolved value `r` belongs to the binding `(rootB, rOff, rLen)`: both resolve to the same statically
 /// known expression, or (when the root's value is not statically known) `r` is a variable naming that same binding,
 /// or a `PatAnd`-overlapping variable / whole scrutinee carrier inside the same `MatchArm` `rootB`.
-let acSameOrigin (r: int) (rootB: int) (rOff: int) (rLen: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+let acSameOrigin (r: int) (rootB: int) (rOff: int) (rLen: int) (mustAlias: bool) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
     require (pKind.Length >= AC_FLD_PATH_MAX && pA.Length >= AC_FLD_PATH_MAX
         && pB.Length >= AC_FLD_PATH_MAX && pC.Length >= AC_FLD_PATH_MAX)
     let lim = ast.Kind.Length
@@ -1258,7 +1268,7 @@ let acSameOrigin (r: int) (rootB: int) (rOff: int) (rLen: int) (pKind: int array
                 if rIsVar && acVarBinder r fnBody src tok ast ex = rootB then
                     let pat = ast.F1.[rootB].Idx
                     let rt = ast.F1.[r].Idx
-                    acPatPairOverlapAt pat pat lim (tokStart tok rt) (tokLen tok rt) rOff rLen true false 0 pKind pA pB pC src tok ast ex
+                    acPatPairOverlapAt pat pat lim (tokStart tok rt) (tokLen tok rt) rOff rLen true false mustAlias 0 pKind pA pB pC src tok ast ex
                 else
                     // Whole scrutinee carrier (`(Ask1 t & x)` where `x` resolved to `scr`, or direct `scr` inside the arm).
                     let m = acMatchOfArm rootB ast ex
@@ -1271,7 +1281,7 @@ let acSameOrigin (r: int) (rootB: int) (rOff: int) (rLen: int) (pKind: int array
 
 /// True iff resolved value `r` under pending projection stack `pKind/pA/pB/pC[0 .. pDepth - 1]` overlaps binding
 /// `(rootB, rOff, rLen)` of `MatchArm` `rootB` (either `r` is bound in the same `MatchArm`, or `r` is its scrutinee).
-let acSameArmStackHit (r: int) (rootB: int) (rOff: int) (rLen: int) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+let acSameArmStackHit (r: int) (rootB: int) (rOff: int) (rLen: int) (mustAlias: bool) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
     require (pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX
         && pKind.Length >= AC_FLD_PATH_MAX && pA.Length >= AC_FLD_PATH_MAX
         && pB.Length >= AC_FLD_PATH_MAX && pC.Length >= AC_FLD_PATH_MAX)
@@ -1281,12 +1291,12 @@ let acSameArmStackHit (r: int) (rootB: int) (rOff: int) (rLen: int) (pDepth: int
         let rPat = ast.F1.[rootB].Idx
         if (int ast.Kind.[r]) = (int NodeKind.Var) && ast.F1.[r].Idx >= 0 && acVarBinder r fnBody src tok ast ex = rootB then
             let rt = ast.F1.[r].Idx
-            acPatPairOverlapAt rPat rPat lim (tokStart tok rt) (tokLen tok rt) rOff rLen true false pDepth pKind pA pB pC src tok ast ex
+            acPatPairOverlapAt rPat rPat lim (tokStart tok rt) (tokLen tok rt) rOff rLen true false mustAlias pDepth pKind pA pB pC src tok ast ex
         else
             let rm = acMatchOfArm rootB ast ex
             let rScr = if rm >= 0 then acResolveExpr ast.F1.[rm].Idx fnBody src tok ast ex else -1
             rScr >= 0 && acSameExprAt r rScr lim fnBody src tok ast ex
-            && acPatPairOverlapAt (-2) rPat lim 0 0 rOff rLen true false pDepth pKind pA pB pC src tok ast ex
+            && acPatPairOverlapAt (-2) rPat lim 0 0 rOff rLen true false mustAlias pDepth pKind pA pB pC src tok ast ex
 
 /// True iff call `n` applies a union / option / result constructor (`Some x`, `Ok x`, `C x`): its value is a
 /// composite literal of its arguments.
@@ -1346,35 +1356,38 @@ let rec acInAliasClassAt (n: int) (rem: int) (mayMut: bool) (pDepth: int) (pKind
     let lim = ast.Kind.Length
     let r = acResolveExpr n fnBody src tok ast ex
     if r < 0 || r >= lim then false
-    elif pDepth = 0 && acSameOrigin r rootB rOff rLen pKind pA pB pC fnBody src tok ast ex then true
-    elif not mayMut then false
-    elif rem = 0 then true
-    elif pDepth > 0 && acSameArmStackHit r rootB rOff rLen pDepth pKind pA pB pC fnBody src tok ast ex then true
+    elif pDepth = 0 && acSameOrigin r rootB rOff rLen (not mayMut) pKind pA pB pC fnBody src tok ast ex then true
+    elif rem = 0 then mayMut
+    elif pDepth > 0 && acSameArmStackHit r rootB rOff rLen (not mayMut) pDepth pKind pA pB pC fnBody src tok ast ex then true
     else
         let rk = (int ast.Kind.[r])
         if rk = (int NodeKind.If) then
-            (ast.F2.[r].Idx >= 0 && acInAliasClassAt ast.F2.[r].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex)
-            || (ast.F3.[r].Idx >= 0 && acInAliasClassAt ast.F3.[r].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex)
+            if not mayMut then false
+            else
+                (ast.F2.[r].Idx >= 0 && acInAliasClassAt ast.F2.[r].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex)
+                || (ast.F3.[r].Idx >= 0 && acInAliasClassAt ast.F3.[r].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex)
         elif rk = (int NodeKind.Match) then
-            let aStart = ast.F2.[r].Idx
-            let aCntRaw = ast.F3.[r].Idx
-            let aCnt = if aCntRaw > 0 then aCntRaw else 0
-            let mutable hit = false
-            let mutable ai = 0
-            while ai < aCnt && not hit do
-                invariant (0 <= ai && ai <= aCnt)
-                decreases (aCnt - ai)
-                let arm = acExAt ex (aStart + ai)
-                if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) && ast.F3.[arm].Idx >= 0 then
-                    hit <- acInAliasClassAt ast.F3.[arm].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex
-                ai <- ai + 1
-            hit
+            if not mayMut then false
+            else
+                let aStart = ast.F2.[r].Idx
+                let aCntRaw = ast.F3.[r].Idx
+                let aCnt = if aCntRaw > 0 then aCntRaw else 0
+                let mutable hit = false
+                let mutable ai = 0
+                while ai < aCnt && not hit do
+                    invariant (0 <= ai && ai <= aCnt)
+                    decreases (aCnt - ai)
+                    let arm = acExAt ex (aStart + ai)
+                    if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) && ast.F3.[arm].Idx >= 0 then
+                        hit <- acInAliasClassAt ast.F3.[arm].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex
+                    ai <- ai + 1
+                hit
         elif rk = (int NodeKind.Block) then
             let bcRaw = ast.F2.[r].Idx
             let last = if bcRaw > 0 then acExAt ex (ast.F1.[r].Idx + bcRaw - 1) else -1
             last >= 0 && acInAliasClassAt last (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex
         elif rk = (int NodeKind.Field) && ast.F2.[r].Idx >= 0 then
-            if pDepth >= AC_FLD_PATH_MAX then true
+            if pDepth >= AC_FLD_PATH_MAX then mayMut
             else
                 let ft = ast.F2.[r].Idx
                 pKind.[pDepth] <- AC_PROJ_FIELD
@@ -1387,7 +1400,8 @@ let rec acInAliasClassAt (n: int) (rem: int) (mayMut: bool) (pDepth: int) (pKind
             let mb = acVarBinder r fnBody src tok ast ex
             let mbk = if mb < lim then (int ast.Kind.[mb]) else -1
             if mbk = (int NodeKind.Let) && ast.F2.[mb].Idx <> 0 then
-                if acInAliasClassAt ast.F4.[mb].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex then true
+                if not mayMut then false
+                elif acInAliasClassAt ast.F4.[mb].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex then true
                 else
                     let mutable hit = false
                     let mutable a = 0
@@ -1403,7 +1417,7 @@ let rec acInAliasClassAt (n: int) (rem: int) (mayMut: bool) (pDepth: int) (pKind
             elif mbk = (int NodeKind.LetTup) then
                 let slot = acLetTupSlot mb (tokStart tok t) (tokLen tok t) src tok ast ex
                 if slot < 0 then false
-                elif pDepth >= AC_FLD_PATH_MAX then true
+                elif pDepth >= AC_FLD_PATH_MAX then mayMut
                 else
                     pKind.[pDepth] <- AC_PROJ_TUP
                     pA.[pDepth] <- slot
@@ -1416,7 +1430,7 @@ let rec acInAliasClassAt (n: int) (rem: int) (mayMut: bool) (pDepth: int) (pKind
                 if m < 0 || pat < 0 || pat >= lim then false
                 elif (int ast.Kind.[pat]) = (int NodeKind.PatVar) then
                     acInAliasClassAt ast.F1.[m].Idx (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex
-                elif pDepth >= AC_FLD_PATH_MAX then true
+                elif pDepth >= AC_FLD_PATH_MAX then mayMut
                 else
                     pKind.[pDepth] <- AC_PROJ_PAT
                     pA.[pDepth] <- pat
@@ -1506,7 +1520,22 @@ let rec acInAliasClassAt (n: int) (rem: int) (mayMut: bool) (pDepth: int) (pKind
                             pA.[top] <- sA
                             hit
                     else false
-                elif pk = (int NodeKind.PatOr) || pk = (int NodeKind.PatAnd) then
+                elif pk = (int NodeKind.PatOr) then
+                    if not mayMut then false
+                    else
+                        let sp1 = ast.F1.[sA].Idx
+                        let sp2 = ast.F2.[sA].Idx
+                        let mutable hit = false
+                        if sp1 >= 0 && sp1 < lim && acPatBindsAt sp1 lim sB sC src tok ast ex then
+                            pA.[top] <- sp1
+                            hit <- acInAliasClassAt r (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex
+                            pA.[top] <- sA
+                        if not hit && sp2 >= 0 && sp2 < lim && acPatBindsAt sp2 lim sB sC src tok ast ex then
+                            pA.[top] <- sp2
+                            hit <- acInAliasClassAt r (rem - 1) mayMut pDepth pKind pA pB pC rootB rOff rLen fnBody src tok ast ex
+                            pA.[top] <- sA
+                        hit
+                elif pk = (int NodeKind.PatAnd) then
                     let sp1 = ast.F1.[sA].Idx
                     let sp2 = ast.F2.[sA].Idx
                     let mutable hit = false
@@ -1770,6 +1799,7 @@ let rec acCollectFrameBodiesAt (e: int) (rem: int) (wantMax: bool) (pDepth: int)
         hasUnknown.[0] <- 1
     elif rem = 0 then
         hasUnknown.[0] <- 1
+        overflow.[0] <- 1
     else
         let rk = (int ast.Kind.[r])
         if rk = (int NodeKind.If) then
@@ -1801,7 +1831,9 @@ let rec acCollectFrameBodiesAt (e: int) (rem: int) (wantMax: bool) (pDepth: int)
                 acCollectFrameBodiesAt last (rem - 1) wantMax pDepth pKind pA pB pC outBodies outCnt hasUnknown overflow fnBody src tok ast ex sym st
             else hasUnknown.[0] <- 1
         elif rk = (int NodeKind.Field) && ast.F2.[r].Idx >= 0 then
-            if pDepth >= AC_FLD_PATH_MAX then hasUnknown.[0] <- 1
+            if pDepth >= AC_FLD_PATH_MAX then
+                hasUnknown.[0] <- 1
+                overflow.[0] <- 1
             else
                 let ft = ast.F2.[r].Idx
                 pKind.[pDepth] <- AC_PROJ_FIELD
@@ -1829,7 +1861,10 @@ let rec acCollectFrameBodiesAt (e: int) (rem: int) (wantMax: bool) (pDepth: int)
                         a <- a + 1
             elif mbk = (int NodeKind.LetTup) then
                 let slot = acLetTupSlot mb (tokStart tok t) (tokLen tok t) src tok ast ex
-                if slot < 0 || pDepth >= AC_FLD_PATH_MAX then hasUnknown.[0] <- 1
+                if slot < 0 then hasUnknown.[0] <- 1
+                elif pDepth >= AC_FLD_PATH_MAX then
+                    hasUnknown.[0] <- 1
+                    overflow.[0] <- 1
                 else
                     pKind.[pDepth] <- AC_PROJ_TUP
                     pA.[pDepth] <- slot
@@ -1842,7 +1877,9 @@ let rec acCollectFrameBodiesAt (e: int) (rem: int) (wantMax: bool) (pDepth: int)
                 if m < 0 || pat < 0 || pat >= lim then hasUnknown.[0] <- 1
                 elif (int ast.Kind.[pat]) = (int NodeKind.PatVar) then
                     acCollectFrameBodiesAt ast.F1.[m].Idx (rem - 1) wantMax pDepth pKind pA pB pC outBodies outCnt hasUnknown overflow fnBody src tok ast ex sym st
-                elif pDepth >= AC_FLD_PATH_MAX then hasUnknown.[0] <- 1
+                elif pDepth >= AC_FLD_PATH_MAX then
+                    hasUnknown.[0] <- 1
+                    overflow.[0] <- 1
                 else
                     pKind.[pDepth] <- AC_PROJ_PAT
                     pA.[pDepth] <- pat
@@ -2466,7 +2503,7 @@ let rec acMatchPathAt (n: int) (rem: int) (mayMut: bool) (hop: int) (nextFld: in
                 else settled <- true
                 steps <- steps + 1
             cur >= 0 && acMatchPathAt cur (rem - 1) mayMut hop (-1) 0 pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym
-    elif pDepth = 0 && hop = 0 && acSameOrigin r rootB rOff rLen pKind pA pB pC fnBody src tok ast ex then true
+    elif pDepth = 0 && hop = 0 && acSameOrigin r rootB rOff rLen (not mayMut) pKind pA pB pC fnBody src tok ast ex then true
     else
         let rk = (int ast.Kind.[r])
         let matchedHop =
@@ -2478,32 +2515,35 @@ let rec acMatchPathAt (n: int) (rem: int) (mayMut: bool) (hop: int) (nextFld: in
                 else false
             else false
         if matchedHop then true
-        elif not mayMut then false
-        elif rem = 0 then true
-        elif hop = 0 && pDepth > 0 && acSameArmStackHit r rootB rOff rLen pDepth pKind pA pB pC fnBody src tok ast ex then true
+        elif rem = 0 then mayMut
+        elif hop = 0 && pDepth > 0 && acSameArmStackHit r rootB rOff rLen (not mayMut) pDepth pKind pA pB pC fnBody src tok ast ex then true
         elif rk = (int NodeKind.If) then
-            (ast.F2.[r].Idx >= 0 && acMatchPathAt ast.F2.[r].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym)
-            || (ast.F3.[r].Idx >= 0 && acMatchPathAt ast.F3.[r].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym)
+            if not mayMut then false
+            else
+                (ast.F2.[r].Idx >= 0 && acMatchPathAt ast.F2.[r].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym)
+                || (ast.F3.[r].Idx >= 0 && acMatchPathAt ast.F3.[r].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym)
         elif rk = (int NodeKind.Match) then
-            let aStart = ast.F2.[r].Idx
-            let aCntRaw = ast.F3.[r].Idx
-            let aCnt = if aCntRaw > 0 then aCntRaw else 0
-            let mutable hit = false
-            let mutable ai = 0
-            while ai < aCnt && not hit do
-                invariant (0 <= ai && ai <= aCnt)
-                decreases (aCnt - ai)
-                let arm = acExAt ex (aStart + ai)
-                if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) && ast.F3.[arm].Idx >= 0 then
-                    hit <- acMatchPathAt ast.F3.[arm].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym
-                ai <- ai + 1
-            hit
+            if not mayMut then false
+            else
+                let aStart = ast.F2.[r].Idx
+                let aCntRaw = ast.F3.[r].Idx
+                let aCnt = if aCntRaw > 0 then aCntRaw else 0
+                let mutable hit = false
+                let mutable ai = 0
+                while ai < aCnt && not hit do
+                    invariant (0 <= ai && ai <= aCnt)
+                    decreases (aCnt - ai)
+                    let arm = acExAt ex (aStart + ai)
+                    if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) && ast.F3.[arm].Idx >= 0 then
+                        hit <- acMatchPathAt ast.F3.[arm].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym
+                    ai <- ai + 1
+                hit
         elif rk = (int NodeKind.Block) then
             let bcRaw = ast.F2.[r].Idx
             let last = if bcRaw > 0 then acExAt ex (ast.F1.[r].Idx + bcRaw - 1) else -1
             last >= 0 && acMatchPathAt last (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym
         elif rk = (int NodeKind.Field) && ast.F2.[r].Idx >= 0 then
-            if pDepth >= AC_FLD_PATH_MAX then true
+            if pDepth >= AC_FLD_PATH_MAX then mayMut
             else
                 let ft = ast.F2.[r].Idx
                 pKind.[pDepth] <- AC_PROJ_FIELD
@@ -2516,7 +2556,8 @@ let rec acMatchPathAt (n: int) (rem: int) (mayMut: bool) (hop: int) (nextFld: in
             let mb = acVarBinder r fnBody src tok ast ex
             let mbk = if mb < lim then (int ast.Kind.[mb]) else -1
             if mbk = (int NodeKind.Let) && ast.F2.[mb].Idx <> 0 then
-                if acMatchPathAt ast.F4.[mb].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym then true
+                if not mayMut then false
+                elif acMatchPathAt ast.F4.[mb].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym then true
                 else
                     let mutable hit = false
                     let mutable a = 0
@@ -2532,7 +2573,7 @@ let rec acMatchPathAt (n: int) (rem: int) (mayMut: bool) (hop: int) (nextFld: in
             elif mbk = (int NodeKind.LetTup) then
                 let slot = acLetTupSlot mb (tokStart tok t) (tokLen tok t) src tok ast ex
                 if slot < 0 then false
-                elif pDepth >= AC_FLD_PATH_MAX then true
+                elif pDepth >= AC_FLD_PATH_MAX then mayMut
                 else
                     pKind.[pDepth] <- AC_PROJ_TUP
                     pA.[pDepth] <- slot
@@ -2545,7 +2586,7 @@ let rec acMatchPathAt (n: int) (rem: int) (mayMut: bool) (hop: int) (nextFld: in
                 if m < 0 || pat < 0 || pat >= lim then false
                 elif (int ast.Kind.[pat]) = (int NodeKind.PatVar) then
                     acMatchPathAt ast.F1.[m].Idx (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym
-                elif pDepth >= AC_FLD_PATH_MAX then true
+                elif pDepth >= AC_FLD_PATH_MAX then mayMut
                 else
                     pKind.[pDepth] <- AC_PROJ_PAT
                     pA.[pDepth] <- pat
@@ -2635,7 +2676,22 @@ let rec acMatchPathAt (n: int) (rem: int) (mayMut: bool) (hop: int) (nextFld: in
                             pA.[top] <- sA
                             hit
                     else false
-                elif pk = (int NodeKind.PatOr) || pk = (int NodeKind.PatAnd) then
+                elif pk = (int NodeKind.PatOr) then
+                    if not mayMut then false
+                    else
+                        let sp1 = ast.F1.[sA].Idx
+                        let sp2 = ast.F2.[sA].Idx
+                        let mutable hit = false
+                        if sp1 >= 0 && sp1 < lim && acPatBindsAt sp1 lim sB sC src tok ast ex then
+                            pA.[top] <- sp1
+                            hit <- acMatchPathAt r (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym
+                            pA.[top] <- sA
+                        if not hit && sp2 >= 0 && sp2 < lim && acPatBindsAt sp2 lim sB sC src tok ast ex then
+                            pA.[top] <- sp2
+                            hit <- acMatchPathAt r (rem - 1) mayMut hop nextFld pDepth pKind pA pB pC fldPath rootB rOff rLen fnBody src tok ast ex sym
+                            pA.[top] <- sA
+                        hit
+                elif pk = (int NodeKind.PatAnd) then
                     let sp1 = ast.F1.[sA].Idx
                     let sp2 = ast.F2.[sA].Idx
                     let mutable hit = false
@@ -2746,53 +2802,266 @@ let acHasCallBefore (nid: int) (code: int) (fldPath: int array) (fldDepth: int) 
     require (fldDepth >= 0 && fldDepth <= fldPath.Length)
     if nid >= 0 then acHasCallBeforeAt nid ast.Kind.Length nid code fldPath fldDepth rootB nOff nLen limit src tok ast ex sym st else false
 
-/// Number of effective components of argument `n` in the class rooted at `(rootB, nOff, nLen)` (multi-hop field path
-/// `fldPath.[0 .. fldDepth - 1]` when `fldDepth > 0`) under masked `with`-overrides `ovOff/ovLen[ovBase .. ovCnt - 1]`:
-/// a direct member (`acInClassM`) is `1`; a tuple / array literal or constructor application sums its components
-/// (`(1, tok)` -> `1`, `(tok, tok)` -> `2`, `Some tok` -> `1`); a record literal sums its non-masked explicit
-/// initializers (resetting the override window for each field RHS) plus its `with`-base with explicit fields pushed onto
-/// `ov` (propagating across `If` / `Match` / `Block` / `let mutable` bases and skipping masked inherited fields); a
-/// `Block` evaluates its final statement, and `If` / `Match` take the `max` (`wantMax`) or `min` (`not wantMax`) over
-/// branches. Preserves `ov[0 .. ovCnt - 1]` on return.
-let rec acArgClassCountAt (n: int) (rem: int) (wantMax: bool) (ovBase: int) (ovCnt: int) (ovOff: int array) (ovLen: int array) (fldPath: int array) (fldDepth: int) (rootB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+/// Combine two branch counts (`-1` = unreachable mismatched pattern branch, `0..AC_USE_SAT` = effective count):
+/// `wantMax` takes the maximum; `not wantMax` takes the minimum.
+let acCombineCount (a: int) (b: int) (wantMax: bool) : int =
+    if a < 0 then b
+    elif b < 0 then a
+    elif wantMax then (if a > b then a else b)
+    else (if a < b then a else b)
+
+/// True iff `r` under pending all-field projection stack `pKind/pA/pB/pC[0 .. pDepth - 1]` matches `fldPath.[0 .. fldDepth - 1]`
+/// (either the exact leaf path or an unmasked wholesale carrier prefix under `ovOff/ovLen[ovBase .. ovCnt - 1]`).
+let acFieldStackMatches (r: int) (wantMax: bool) (ovBase: int) (ovCnt: int) (ovOff: int array) (ovLen: int array) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fldPath: int array) (fldDepth: int) (rootB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    require (pDepth > 0 && pDepth <= AC_FLD_PATH_MAX && fldDepth > 0 && fldDepth <= fldPath.Length
+        && ovBase >= 0 && ovBase <= ovCnt && ovCnt <= ovOff.Length && ovCnt <= ovLen.Length
+        && pKind.Length >= AC_FLD_PATH_MAX && pA.Length >= AC_FLD_PATH_MAX
+        && pB.Length >= AC_FLD_PATH_MAX && pC.Length >= AC_FLD_PATH_MAX)
+    let mutable allFld = true
+    let mutable pi = 0
+    while pi < pDepth && allFld do
+        invariant (0 <= pi && pi <= pDepth)
+        decreases (pDepth - pi)
+        if pKind.[pi] <> AC_PROJ_FIELD then allFld <- false
+        pi <- pi + 1
+    if not allFld then false
+    else
+        let _sRecFld = sym.Core.RecFld
+        let k = acFieldPathMatchAt r ast.Kind.Length wantMax true fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym
+        if k < 0 || k + pDepth > fldDepth then false
+        else
+            let mutable ok = true
+            let mutable j = 0
+            while j < pDepth && ok do
+                invariant (0 <= j && j <= pDepth)
+                decreases (pDepth - j)
+                let f = fldPath.[k + j]
+                let si = pDepth - 1 - j
+                if f < 0 || f >= _sRecFld.NameOff.Length || f >= _sRecFld.NameLen.Length
+                    || not (bytesEq src _sRecFld.NameOff.[f] _sRecFld.NameLen.[f] src pA.[si] pB.[si]) then
+                    ok <- false
+                j <- j + 1
+            if not ok then false
+            elif k + pDepth = fldDepth then true
+            else
+                let f = fldPath.[k + pDepth]
+                f >= 0 && f < _sRecFld.NameOff.Length && f < _sRecFld.NameLen.Length
+                && not (acOvHasField ovOff ovLen ovBase ovCnt src _sRecFld.NameOff.[f] _sRecFld.NameLen.[f])
+
+/// Number of effective components of argument `n` (under pending projections `pKind/pA/pB/pC[0 .. pDepth - 1]`) in the
+/// class rooted at `(rootB, nOff, nLen)` (multi-hop field path `fldPath.[0 .. fldDepth - 1]` when `fldDepth > 0`) under
+/// masked `with`-overrides `ovOff/ovLen[ovBase .. ovCnt - 1]` (applied once `pDepth = 0`):
+/// pushes `Field` / `LetTup` / `MatchArm` projections and reduces through `Record` / `Tuple` / `ArrLit` / `PatCtor` /
+/// `PatOr` / `PatAnd` across `If` / `Match` / `Block` / `let mutable`; once `pDepth = 0`, a direct member is `1`, a
+/// tuple / array literal or constructor sums its components, and a record literal sums its non-masked explicit
+/// initializers plus its `with`-base with explicit fields pushed onto `ov`. Fails closed on `rem = 0` or
+/// `pDepth >= AC_FLD_PATH_MAX` (`AC_USE_SAT` when `wantMax`, `0` otherwise); returns `-1` for a statically unreachable
+/// mismatched pattern branch. Preserves `ov[0 .. ovCnt - 1]` and `p[0 .. pDepth - 1]` on return.
+let rec acArgClassCountAt (n: int) (rem: int) (wantMax: bool) (ovBase: int) (ovCnt: int) (ovOff: int array) (ovLen: int array) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fldPath: int array) (fldDepth: int) (rootB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0 && fldDepth >= 0 && fldDepth <= fldPath.Length
-        && ovBase >= 0 && ovBase <= ovCnt && ovCnt <= ovOff.Length && ovCnt <= ovLen.Length)
+        && ovBase >= 0 && ovBase <= ovCnt && ovCnt <= ovOff.Length && ovCnt <= ovLen.Length
+        && pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX
+        && pKind.Length >= AC_FLD_PATH_MAX && pA.Length >= AC_FLD_PATH_MAX
+        && pB.Length >= AC_FLD_PATH_MAX && pC.Length >= AC_FLD_PATH_MAX)
     decreases rem
     let lim = ast.Kind.Length
     let _sRecFld = sym.Core.RecFld
     let r = acResolveExpr n fnBody src tok ast ex
     if n < 0 || r < 0 || r >= lim then 0
-    elif rem = 0 then (if acInClassM n wantMax true fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym then 1 else 0)
+    elif rem = 0 then (if wantMax then AC_USE_SAT else 0)
+    elif pDepth = 0 && acSameOrigin r rootB nOff nLen (not wantMax) pKind pA pB pC fnBody src tok ast ex then
+        if fldDepth = 0 then 1
+        else
+            let f = fldPath.[0]
+            if f >= 0 && f < _sRecFld.NameOff.Length && f < _sRecFld.NameLen.Length
+                && not (acOvHasField ovOff ovLen ovBase ovCnt src _sRecFld.NameOff.[f] _sRecFld.NameLen.[f]) then 1
+            else 0
+    elif pDepth > 0 && fldDepth = 0 && acSameArmStackHit r rootB nOff nLen (not wantMax) pDepth pKind pA pB pC fnBody src tok ast ex then 1
+    elif pDepth > 0 && fldDepth > 0 && acFieldStackMatches r wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym then 1
     else
         let rk = (int ast.Kind.[r])
         if rk = (int NodeKind.Block) then
             let bcRaw = ast.F2.[r].Idx
             let last = if bcRaw > 0 then acExAt ex (ast.F1.[r].Idx + bcRaw - 1) else -1
-            if last >= 0 then acArgClassCountAt last (rem - 1) wantMax ovBase ovCnt ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
+            if last >= 0 then acArgClassCountAt last (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
         elif rk = (int NodeKind.If) then
             let c1 = ast.F2.[r].Idx
             let c2 = ast.F3.[r].Idx
-            let u1 = if c1 >= 0 then acArgClassCountAt c1 (rem - 1) wantMax ovBase ovCnt ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
-            let u2 = if c2 >= 0 then acArgClassCountAt c2 (rem - 1) wantMax ovBase ovCnt ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
-            if wantMax then (if u1 > u2 then u1 else u2) else (if u1 < u2 then u1 else u2)
+            let u1 = if c1 >= 0 then acArgClassCountAt c1 (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
+            let u2 = if c2 >= 0 then acArgClassCountAt c2 (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
+            acCombineCount u1 u2 wantMax
         elif rk = (int NodeKind.Match) then
             let aStart = ast.F2.[r].Idx
             let aCntRaw = ast.F3.[r].Idx
             let aCnt = if aCntRaw > 0 then aCntRaw else 0
             if aCnt = 0 then 0
             else
-                let mutable best = if wantMax then 0 else AC_USE_SAT
+                let mutable best = -1
                 let mutable ai = 0
                 while ai < aCnt do
                     invariant (0 <= ai && ai <= aCnt)
                     decreases (aCnt - ai)
                     let arm = acExAt ex (aStart + ai)
                     let body = if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) then ast.F3.[arm].Idx else -1
-                    let ua = if body >= 0 then acArgClassCountAt body (rem - 1) wantMax ovBase ovCnt ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
-                    if wantMax && ua > best then best <- ua
-                    if not wantMax && ua < best then best <- ua
+                    let ua = if body >= 0 then acArgClassCountAt body (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
+                    best <- acCombineCount best ua wantMax
                     ai <- ai + 1
                 best
+        elif rk = (int NodeKind.Field) && ast.F2.[r].Idx >= 0 then
+            if pDepth >= AC_FLD_PATH_MAX then (if wantMax then AC_USE_SAT else 0)
+            else
+                let ft = ast.F2.[r].Idx
+                pKind.[pDepth] <- AC_PROJ_FIELD
+                pA.[pDepth] <- tokStart tok ft
+                pB.[pDepth] <- tokLen tok ft
+                pC.[pDepth] <- 0
+                acArgClassCountAt ast.F1.[r].Idx (rem - 1) wantMax ovBase ovCnt ovOff ovLen (pDepth + 1) pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+        elif rk = (int NodeKind.Var) && ast.F1.[r].Idx >= 0 && acVarBinder r fnBody src tok ast ex >= 0 then
+            let t = ast.F1.[r].Idx
+            let mb = acVarBinder r fnBody src tok ast ex
+            let mbk = if mb < lim then (int ast.Kind.[mb]) else -1
+            if mbk = (int NodeKind.Let) && ast.F2.[mb].Idx <> 0 then
+                if not wantMax then 0
+                else
+                    let mutable best =
+                        if ast.F4.[mb].Idx >= 0 then acArgClassCountAt ast.F4.[mb].Idx (rem - 1) true ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
+                    let mutable a = 0
+                    while a < lim do
+                        invariant (0 <= a && a <= lim)
+                        decreases (lim - a)
+                        if (int ast.Kind.[a]) = (int NodeKind.AssignVar) && ast.F1.[a].Idx >= 0
+                            && bytesEq src (tokStart tok ast.F1.[a].Idx) (tokLen tok ast.F1.[a].Idx) src (tokStart tok t) (tokLen tok t)
+                            && fnBody >= 0 && acBinderAt fnBody lim a (tokStart tok t) (tokLen tok t) src tok ast ex = mb then
+                            let ua = acArgClassCountAt ast.F2.[a].Idx (rem - 1) true ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                            best <- acCombineCount best ua true
+                        a <- a + 1
+                    best
+            elif mbk = (int NodeKind.LetTup) then
+                let slot = acLetTupSlot mb (tokStart tok t) (tokLen tok t) src tok ast ex
+                if slot < 0 then 0
+                elif pDepth >= AC_FLD_PATH_MAX then (if wantMax then AC_USE_SAT else 0)
+                else
+                    pKind.[pDepth] <- AC_PROJ_TUP
+                    pA.[pDepth] <- slot
+                    pB.[pDepth] <- ast.F2.[mb].Idx
+                    pC.[pDepth] <- 0
+                    acArgClassCountAt ast.F3.[mb].Idx (rem - 1) wantMax ovBase ovCnt ovOff ovLen (pDepth + 1) pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+            elif mbk = (int NodeKind.MatchArm) then
+                let m = acMatchOfArm mb ast ex
+                let pat = ast.F1.[mb].Idx
+                if m < 0 || pat < 0 || pat >= lim then 0
+                elif (int ast.Kind.[pat]) = (int NodeKind.PatVar) then
+                    acArgClassCountAt ast.F1.[m].Idx (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                elif pDepth >= AC_FLD_PATH_MAX then (if wantMax then AC_USE_SAT else 0)
+                else
+                    pKind.[pDepth] <- AC_PROJ_PAT
+                    pA.[pDepth] <- pat
+                    pB.[pDepth] <- tokStart tok t
+                    pC.[pDepth] <- tokLen tok t
+                    acArgClassCountAt ast.F1.[m].Idx (rem - 1) wantMax ovBase ovCnt ovOff ovLen (pDepth + 1) pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+            else 0
+        elif pDepth > 0 then
+            let top = pDepth - 1
+            let sK = pKind.[top]
+            let sA = pA.[top]
+            let sB = pB.[top]
+            let sC = pC.[top]
+            if sK = AC_PROJ_FIELD then
+                if rk = (int NodeKind.Record) then
+                    let fi = acRecordFieldInit r sA sB src tok ast ex
+                    if fi >= 0 then
+                        let res = acArgClassCountAt fi (rem - 1) wantMax ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                        pKind.[top] <- sK
+                        pA.[top] <- sA
+                        pB.[top] <- sB
+                        pC.[top] <- sC
+                        res
+                    elif ast.F1.[r].Idx >= 0 then
+                        acArgClassCountAt ast.F1.[r].Idx (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                    else 0
+                else 0
+            elif sK = AC_PROJ_TUP then
+                if rk = (int NodeKind.Tuple) && ast.F2.[r].Idx = sB && sA >= 0 && sA < sB then
+                    let elem = acExAt ex (ast.F1.[r].Idx + sA)
+                    if elem < 0 then 0
+                    else
+                        let res = acArgClassCountAt elem (rem - 1) wantMax ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                        pKind.[top] <- sK
+                        pA.[top] <- sA
+                        pB.[top] <- sB
+                        pC.[top] <- sC
+                        res
+                else 0
+            elif sK = AC_PROJ_PAT && sA >= 0 && sA < lim then
+                let pk = (int ast.Kind.[sA])
+                if pk = (int NodeKind.PatVar) then
+                    let res = acArgClassCountAt r (rem - 1) wantMax ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                    pKind.[top] <- sK
+                    pA.[top] <- sA
+                    pB.[top] <- sB
+                    pC.[top] <- sC
+                    res
+                elif pk = (int NodeKind.PatTup) || pk = (int NodeKind.PatArr) then
+                    let i = acPatSubIndex sA sB sC src tok ast ex
+                    let expectRk = if pk = (int NodeKind.PatTup) then (int NodeKind.Tuple) else (int NodeKind.ArrLit)
+                    if i >= 0 && rk = expectRk && ast.F2.[r].Idx = ast.F2.[sA].Idx then
+                        let sub = acExAt ex (ast.F1.[sA].Idx + i)
+                        let elem = acExAt ex (ast.F1.[r].Idx + i)
+                        if sub < 0 || sub >= lim || elem < 0 then 0
+                        elif (int ast.Kind.[sub]) = (int NodeKind.PatVar) then
+                            let res = acArgClassCountAt elem (rem - 1) wantMax ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                            pKind.[top] <- sK
+                            pA.[top] <- sA
+                            pB.[top] <- sB
+                            pC.[top] <- sC
+                            res
+                        else
+                            pA.[top] <- sub
+                            let res = acArgClassCountAt elem (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                            pA.[top] <- sA
+                            res
+                    elif pk = (int NodeKind.PatArr) && rk = (int NodeKind.ArrLit) && ast.F2.[r].Idx <> ast.F2.[sA].Idx then -1
+                    else 0
+                elif pk = (int NodeKind.PatCtor) then
+                    let i = acPatSubIndex sA sB sC src tok ast ex
+                    let pcRaw = ast.F3.[sA].Idx
+                    let pc = if pcRaw > 0 then pcRaw else 0
+                    if i >= 0 && acPatCtorSame sA r src tok ast then
+                        let arg = acPatCtorArgAt r pc i fnBody src tok ast ex
+                        let sub = acExAt ex (ast.F2.[sA].Idx + i)
+                        if sub < 0 || sub >= lim || arg < 0 then 0
+                        elif (int ast.Kind.[sub]) = (int NodeKind.PatVar) then
+                            let res = acArgClassCountAt arg (rem - 1) wantMax ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                            pKind.[top] <- sK
+                            pA.[top] <- sA
+                            pB.[top] <- sB
+                            pC.[top] <- sC
+                            res
+                        else
+                            pA.[top] <- sub
+                            let res = acArgClassCountAt arg (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                            pA.[top] <- sA
+                            res
+                    elif acIsCtorApp r src tok ast sym st || acIsNullaryCtor r src tok ast sym st then -1
+                    else 0
+                elif pk = (int NodeKind.PatOr) || pk = (int NodeKind.PatAnd) then
+                    let sp1 = ast.F1.[sA].Idx
+                    let sp2 = ast.F2.[sA].Idx
+                    let mutable acc = -1
+                    let mutable matchedAny = false
+                    if sp1 >= 0 && sp1 < lim && acPatBindsAt sp1 lim sB sC src tok ast ex then
+                        matchedAny <- true
+                        pA.[top] <- sp1
+                        acc <- acCombineCount acc (acArgClassCountAt r (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st) wantMax
+                        pA.[top] <- sA
+                    if sp2 >= 0 && sp2 < lim && acPatBindsAt sp2 lim sB sC src tok ast ex then
+                        matchedAny <- true
+                        pA.[top] <- sp2
+                        acc <- acCombineCount acc (acArgClassCountAt r (rem - 1) wantMax ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st) wantMax
+                        pA.[top] <- sA
+                    if matchedAny then acc else 0
+                else 0
+            else 0
         elif rk = (int NodeKind.Tuple) || rk = (int NodeKind.ArrLit) || acIsCtorApp r src tok ast sym st then
             let cc = acChildCnt r ast
             let mutable total = 0
@@ -2803,7 +3072,9 @@ let rec acArgClassCountAt (n: int) (rem: int) (wantMax: bool) (ovBase: int) (ovC
                 let c = acChildAt r i ast ex
                 // The constructor name of an application is not a component.
                 let isCtorName = rk = (int NodeKind.Call) && i = 0
-                if c >= 0 && not isCtorName then total <- acSat (total + acArgClassCountAt c (rem - 1) wantMax ovCnt ovCnt ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st)
+                if c >= 0 && not isCtorName then
+                    let cu = acArgClassCountAt c (rem - 1) wantMax ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                    if cu > 0 then total <- acSat (total + cu)
                 i <- i + 1
             total
         elif rk = (int NodeKind.Record) then
@@ -2819,60 +3090,27 @@ let rec acArgClassCountAt (n: int) (rem: int) (wantMax: bool) (ovBase: int) (ovC
                 let init = acExAt ex (fs + fi * 2 + 1)
                 if fTok >= 0 && init >= 0
                     && not (acOvHasField ovOff ovLen ovBase ovCnt src (tokStart tok fTok) (tokLen tok fTok)) then
-                    total <- acSat (total + acArgClassCountAt init (rem - 1) wantMax ovCnt ovCnt ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st)
+                    let cu = acArgClassCountAt init (rem - 1) wantMax ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                    if cu > 0 then total <- acSat (total + cu)
                 fi <- fi + 1
             let baseN = ast.F1.[r].Idx
             if baseN >= 0 then
                 let newOv = acOvPushRecord r ovOff ovLen ovCnt tok ast ex
-                total <- acSat (total + acArgClassCountAt baseN (rem - 1) wantMax ovBase newOv ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st)
+                let bu = acArgClassCountAt baseN (rem - 1) wantMax ovBase newOv ovOff ovLen 0 pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+                if bu > 0 then total <- acSat (total + bu)
             total
-        elif wantMax && rk = (int NodeKind.Var) && ast.F1.[r].Idx >= 0 && acVarBinder r fnBody src tok ast ex >= 0
-            && acVarBinder r fnBody src tok ast ex < lim
-            && (int ast.Kind.[(acVarBinder r fnBody src tok ast ex)]) = (int NodeKind.Let)
-            && ast.F2.[(acVarBinder r fnBody src tok ast ex)].Idx <> 0 then
-            let t = ast.F1.[r].Idx
-            let mb = acVarBinder r fnBody src tok ast ex
-            let mutable best =
-                if fldDepth = 0 then (if acInAliasClassM n true rootB nOff nLen fnBody src tok ast ex then 1 else 0)
-                else
-                    let m = acFieldPathMatchAt n lim true true fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym
-                    if m < 0 then 0
-                    elif m >= fldDepth then 1
-                    else
-                        let f = fldPath.[m]
-                        if f >= 0 && f < _sRecFld.NameOff.Length && f < _sRecFld.NameLen.Length
-                            && not (acOvHasField ovOff ovLen ovBase ovCnt src _sRecFld.NameOff.[f] _sRecFld.NameLen.[f]) then 1
-                        else 0
-            let uInit = if ast.F4.[mb].Idx >= 0 then acArgClassCountAt ast.F4.[mb].Idx (rem - 1) true ovBase ovCnt ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st else 0
-            if uInit > best then best <- uInit
-            let mutable a = 0
-            while a < lim do
-                invariant (0 <= a && a <= lim)
-                decreases (lim - a)
-                if (int ast.Kind.[a]) = (int NodeKind.AssignVar) && ast.F1.[a].Idx >= 0
-                    && bytesEq src (tokStart tok ast.F1.[a].Idx) (tokLen tok ast.F1.[a].Idx) src (tokStart tok t) (tokLen tok t)
-                    && fnBody >= 0 && acBinderAt fnBody lim a (tokStart tok t) (tokLen tok t) src tok ast ex = mb then
-                    let ua = acArgClassCountAt ast.F2.[a].Idx (rem - 1) true ovBase ovCnt ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
-                    if ua > best then best <- ua
-                a <- a + 1
-            best
-        elif fldDepth = 0 then
-            if acInAliasClassM n wantMax rootB nOff nLen fnBody src tok ast ex then 1 else 0
-        else
-            let m = acFieldPathMatchAt n lim wantMax true fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym
-            if m < 0 then 0
-            elif m >= fldDepth then 1
-            else
-                let f = fldPath.[m]
-                if f >= 0 && f < _sRecFld.NameOff.Length && f < _sRecFld.NameLen.Length
-                    && not (acOvHasField ovOff ovLen ovBase ovCnt src _sRecFld.NameOff.[f] _sRecFld.NameLen.[f]) then 1
-                else 0
+        else 0
 
 let acArgClassCount (n: int) (wantMax: bool) (fldPath: int array) (fldDepth: int) (rootB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (fldDepth >= 0 && fldDepth <= fldPath.Length)
     let ovOff : int array = Array.zeroCreate AC_OV_MAX
     let ovLen : int array = Array.zeroCreate AC_OV_MAX
-    acArgClassCountAt n ast.Kind.Length wantMax 0 0 ovOff ovLen fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+    let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+    let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+    let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+    let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+    let res = acArgClassCountAt n ast.Kind.Length wantMax 0 0 ovOff ovLen 0 pKind pA pB pC fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym st
+    if res > 0 then res else 0
 
 /// Claims made by node `n` itself on the class rooted at binding `(rootB, nOff, nLen)` of `fnBody` (multi-hop field path
 /// `fldPath.[0 .. fldDepth - 1]` when `fldDepth > 0`): `AC_USE_MOVE` counts every call argument in the class that the
@@ -2980,132 +3218,319 @@ let rec acClosureEscapesAt (nid: int) (rem: int) (fnBody: int) (letB: int) (nOff
 ///     `let b = { F = f }`) is no event; a frame that escapes into a `let mutable` / `AssignVar` saturates (max) and is
 ///     never guaranteed to run (min `0`).
 /// Binding a token (`let _ = tok`, `let alias = tok`) is not a claim; claims through an alias count against the root.
-let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int) (ovCnt: int) (ovOff: int array) (ovLen: int array) (fnBody: int) (mode: int) (wantMax: bool) (fldPath: int array) (fldDepth: int) (rootB: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int) (ovCnt: int) (ovOff: int array) (ovLen: int array) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fnBody: int) (mode: int) (wantMax: bool) (fldPath: int array) (fldDepth: int) (rootB: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (nid >= 0 && rem >= 0 && fldDepth >= 0 && fldDepth <= fldPath.Length
-        && ovBase >= 0 && ovBase <= ovCnt && ovCnt <= ovOff.Length && ovCnt <= ovLen.Length)
+        && ovBase >= 0 && ovBase <= ovCnt && ovCnt <= ovOff.Length && ovCnt <= ovLen.Length
+        && pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX
+        && pKind.Length >= AC_FLD_PATH_MAX && pA.Length >= AC_FLD_PATH_MAX
+        && pB.Length >= AC_FLD_PATH_MAX && pC.Length >= AC_FLD_PATH_MAX)
     decreases rem
     let lim = ast.Kind.Length
-    if nid < 0 || nid >= lim || rem = 0 then 0
+    if nid < 0 || nid >= lim then 0
+    elif rem = 0 then (if how = AC_EV_ESCAPE && wantMax then AC_USE_SAT else 0)
     elif how = AC_EV_ESCAPE then
-        // A value bound earlier escapes now: the frames it denotes or binds may run at its receiver.
+        // Projection-stack-aware escape walker: pushes `Field` / `LetTup` / `MatchArm` projections regardless of
+        // `ovBase <> ovCnt`, reduces through `If` / `Match` / `Block` / `let mutable` / `Record` / `Tuple` / `ArrLit` /
+        // `PatCtor` / `PatOr` / `PatAnd`, and once `pDepth = 0` walks into `Record` (respecting `ovBase..ovCnt`),
+        // `Tuple`, `ArrLit`, ctors, and `DCont.frame` / `DCont.cloneFrame` leaves. Fails closed on `rem = 0` or
+        // `pDepth >= AC_FLD_PATH_MAX`. Returns `-1` for a statically unreachable mismatched pattern branch.
         let p = acPeel nid ast
-        let fb = if ovBase = ovCnt then acFrameBodyOf p fnBody src tok ast ex sym st else -1
-        if fb >= 0 then
-            if wantMax then
-                // Every escape of a single-shot frame (returned, passed, or carried by a composite) hands its receiver a
-                // claimable handle that may be resumed, so the max charges a resumption at each one.
-                let handOver = if mode = AC_USE_RESUME && acInClassM p true false fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym then 1 else 0
-                acSat (handOver + acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
-            elif isTail then acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
-            else 0
+        let r = acResolveExpr p fnBody src tok ast ex
+        if r < 0 || r >= lim then 0
         else
-            let r = acResolveExpr p fnBody src tok ast ex
-            if r >= 0 && r < lim then
-                let rk = (int ast.Kind.[r])
-                if rk = (int NodeKind.If) then
-                    let c1 = ast.F2.[r].Idx
-                    let c2 = ast.F3.[r].Idx
-                    let u1 = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                    let u2 = if c2 >= 0 then acUseCntAt c2 (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                    if wantMax then (if u1 > u2 then u1 else u2) else (if u1 < u2 then u1 else u2)
-                elif rk = (int NodeKind.Match) then
-                    let aStart = ast.F2.[r].Idx
-                    let aCntRaw = ast.F3.[r].Idx
-                    let aCnt = if aCntRaw > 0 then aCntRaw else 0
-                    if aCnt = 0 then 0
+            let rk = (int ast.Kind.[r])
+            if rk = (int NodeKind.If) then
+                let c1 = ast.F2.[r].Idx
+                let c2 = ast.F3.[r].Idx
+                let u1 = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let u2 = if c2 >= 0 then acUseCntAt c2 (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                acCombineCount u1 u2 wantMax
+            elif rk = (int NodeKind.Match) then
+                let aStart = ast.F2.[r].Idx
+                let aCntRaw = ast.F3.[r].Idx
+                let aCnt = if aCntRaw > 0 then aCntRaw else 0
+                if aCnt = 0 then 0
+                else
+                    let mutable best = -1
+                    let mutable ai = 0
+                    while ai < aCnt do
+                        invariant (0 <= ai && ai <= aCnt)
+                        decreases (aCnt - ai)
+                        let arm = acExAt ex (aStart + ai)
+                        let body = if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) then ast.F3.[arm].Idx else -1
+                        let ua = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                        best <- acCombineCount best ua wantMax
+                        ai <- ai + 1
+                    best
+            elif rk = (int NodeKind.Block) then
+                let bcRaw = ast.F2.[r].Idx
+                let last = if bcRaw > 0 then acExAt ex (ast.F1.[r].Idx + bcRaw - 1) else -1
+                if last >= 0 then acUseCntAt last (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            elif rk = (int NodeKind.Field) && ast.F2.[r].Idx >= 0 then
+                if pDepth >= AC_FLD_PATH_MAX then (if wantMax then AC_USE_SAT else 0)
+                else
+                    let ft = ast.F2.[r].Idx
+                    let recv = ast.F1.[r].Idx
+                    if recv < 0 then 0
                     else
-                        let mutable best = if wantMax then 0 else AC_USE_SAT
-                        let mutable ai = 0
-                        while ai < aCnt do
-                            invariant (0 <= ai && ai <= aCnt)
-                            decreases (aCnt - ai)
-                            let arm = acExAt ex (aStart + ai)
-                            let body = if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) then ast.F3.[arm].Idx else -1
-                            let ua = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                            if wantMax && ua > best then best <- ua
-                            if not wantMax && ua < best then best <- ua
-                            ai <- ai + 1
+                        pKind.[pDepth] <- AC_PROJ_FIELD
+                        pA.[pDepth] <- tokStart tok ft
+                        pB.[pDepth] <- tokLen tok ft
+                        pC.[pDepth] <- 0
+                        acUseCntAt recv (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth + 1) pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+            elif rk = (int NodeKind.Var) && ast.F1.[r].Idx >= 0 && acVarBinder r fnBody src tok ast ex >= 0 then
+                let t = ast.F1.[r].Idx
+                let mb = acVarBinder r fnBody src tok ast ex
+                let mbk = if mb < lim then (int ast.Kind.[mb]) else -1
+                if mbk = (int NodeKind.Let) && ast.F2.[mb].Idx <> 0 then
+                    if not wantMax then 0
+                    else
+                        let mutable best =
+                            if ast.F4.[mb].Idx >= 0 then acUseCntAt ast.F4.[mb].Idx (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                        let mutable a = 0
+                        while a < lim do
+                            invariant (0 <= a && a <= lim)
+                            decreases (lim - a)
+                            if (int ast.Kind.[a]) = (int NodeKind.AssignVar) && ast.F1.[a].Idx >= 0 && ast.F2.[a].Idx >= 0
+                                && bytesEq src (tokStart tok ast.F1.[a].Idx) (tokLen tok ast.F1.[a].Idx) src (tokStart tok t) (tokLen tok t)
+                                && fnBody >= 0 && acBinderAt fnBody lim a (tokStart tok t) (tokLen tok t) src tok ast ex = mb then
+                                let ua = acUseCntAt ast.F2.[a].Idx (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                                best <- acCombineCount best ua true
+                            a <- a + 1
                         best
-                elif rk = (int NodeKind.Block) then
-                    let bcRaw = ast.F2.[r].Idx
-                    let last = if bcRaw > 0 then acExAt ex (ast.F1.[r].Idx + bcRaw - 1) else -1
-                    if last >= 0 then acUseCntAt last (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                elif rk = (int NodeKind.Record) then
-                    // Record literal or copy-and-update `{ b with F = .. }`: only non-masked fields escape.
-                    let fs = ast.F2.[r].Idx
-                    let fcRaw = ast.F3.[r].Idx
-                    let fc = if fcRaw > 0 then fcRaw else 0
-                    let mutable total = 0
-                    let mutable fi = 0
-                    while fi < fc do
-                        invariant (0 <= fi && fi <= fc)
-                        decreases (fc - fi)
-                        let fTok = acExAt ex (fs + fi * 2)
-                        let init = acExAt ex (fs + fi * 2 + 1)
-                        if fTok >= 0 && init >= 0
-                            && not (acOvHasField ovOff ovLen ovBase ovCnt src (tokStart tok fTok) (tokLen tok fTok))
-                            && acIsBoundComponent init src tok ast sym st then
-                            total <- acSat (total + acUseCntAt init (rem - 1) AC_EV_ESCAPE isTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
-                        fi <- fi + 1
-                    let baseN = ast.F1.[r].Idx
-                    if baseN >= 0 then
-                        let newOv = acOvPushRecord r ovOff ovLen ovCnt tok ast ex
-                        if acIsBoundComponent baseN src tok ast sym st then
-                            total <- acSat (total + acUseCntAt baseN (rem - 1) AC_EV_ESCAPE isTail ovBase newOv ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
-                    total
-                elif acIsCompositeLit r src tok ast sym st then
-                    let cc = acChildCnt r ast
-                    let mutable total = 0
-                    let mutable i = 0
-                    while i < cc do
-                        invariant (0 <= i && i <= cc)
-                        decreases (cc - i)
-                        let c = acChildAt r i ast ex
-                        // The constructor name of an application is not a component; evaluated components ran at binding.
-                        let isCtorName = rk = (int NodeKind.Call) && i = 0
-                        if c >= 0 && not isCtorName && acIsBoundComponent c src tok ast sym st then
-                            total <- acSat (total + acUseCntAt c (rem - 1) AC_EV_ESCAPE isTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
-                        i <- i + 1
-                    total
-                elif ovBase = ovCnt && (rk = (int NodeKind.Field) || rk = (int NodeKind.Var)) then
-                    // Projection (`b.F`) or variable bound across branches (`let (g, _) = if ...`): collect reachable frames.
-                    let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                    let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                    let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                    let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                    let bodies : int array = Array.zeroCreate AC_FRAME_BODIES_MAX
-                    let bCnt : int array = Array.zeroCreate 1
-                    let hasUnk : int array = Array.zeroCreate 1
-                    let bOv : int array = Array.zeroCreate 1
-                    acCollectFrameBodiesAt p lim wantMax 0 pKind pA pB pC bodies bCnt hasUnk bOv fnBody src tok ast ex sym st
-                    let cnt = if bCnt.[0] < 0 then 0 elif bCnt.[0] > bodies.Length then bodies.Length else bCnt.[0]
-                    if cnt = 0 then 0
-                    elif wantMax then
-                        let handOver = if mode = AC_USE_RESUME && acInClassM p true false fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym then 1 else 0
-                        let mutable best = if bOv.[0] <> 0 then AC_USE_SAT else 0
-                        let mutable bi = 0
-                        while bi < cnt && best < AC_USE_SAT do
-                            invariant (0 <= bi && bi <= cnt)
-                            decreases (cnt - bi)
-                            let fbI = bodies.[bi]
-                            let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                            if u > best then best <- u
-                            bi <- bi + 1
-                        acSat (handOver + best)
-                    elif isTail && hasUnk.[0] = 0 then
-                        let mutable best = AC_USE_SAT
-                        let mutable bi = 0
-                        while bi < cnt do
-                            invariant (0 <= bi && bi <= cnt)
-                            decreases (cnt - bi)
-                            let fbI = bodies.[bi]
-                            let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode false fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                            if u < best then best <- u
-                            bi <- bi + 1
-                        best
+                elif mbk = (int NodeKind.LetTup) then
+                    let slot = acLetTupSlot mb (tokStart tok t) (tokLen tok t) src tok ast ex
+                    let rhsT = ast.F3.[mb].Idx
+                    if slot < 0 || rhsT < 0 then 0
+                    elif pDepth >= AC_FLD_PATH_MAX then (if wantMax then AC_USE_SAT else 0)
+                    else
+                        pKind.[pDepth] <- AC_PROJ_TUP
+                        pA.[pDepth] <- slot
+                        pB.[pDepth] <- ast.F2.[mb].Idx
+                        pC.[pDepth] <- 0
+                        acUseCntAt rhsT (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth + 1) pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                elif mbk = (int NodeKind.MatchArm) then
+                    let m = acMatchOfArm mb ast ex
+                    let pat = ast.F1.[mb].Idx
+                    let scrM = if m >= 0 && m < lim then ast.F1.[m].Idx else -1
+                    if scrM < 0 || pat < 0 || pat >= lim then 0
+                    elif (int ast.Kind.[pat]) = (int NodeKind.PatVar) then
+                        acUseCntAt scrM (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                    elif pDepth >= AC_FLD_PATH_MAX then (if wantMax then AC_USE_SAT else 0)
+                    else
+                        pKind.[pDepth] <- AC_PROJ_PAT
+                        pA.[pDepth] <- pat
+                        pB.[pDepth] <- tokStart tok t
+                        pC.[pDepth] <- tokLen tok t
+                        acUseCntAt scrM (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth + 1) pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                else 0
+            elif pDepth > 0 then
+                let top = pDepth - 1
+                let sK = pKind.[top]
+                let sA = pA.[top]
+                let sB = pB.[top]
+                let sC = pC.[top]
+                if sK = AC_PROJ_FIELD then
+                    if rk = (int NodeKind.Record) then
+                        let fi = acRecordFieldInit r sA sB src tok ast ex
+                        if fi >= 0 then
+                            if acIsBoundComponent fi src tok ast sym st then
+                                let res = acUseCntAt fi (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                                pKind.[top] <- sK
+                                pA.[top] <- sA
+                                pB.[top] <- sB
+                                pC.[top] <- sC
+                                res
+                            else 0
+                        elif ast.F1.[r].Idx >= 0 && acIsBoundComponent ast.F1.[r].Idx src tok ast sym st then
+                            acUseCntAt ast.F1.[r].Idx (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                        else 0
+                    else 0
+                elif sK = AC_PROJ_TUP then
+                    if rk = (int NodeKind.Tuple) && ast.F2.[r].Idx = sB && sA >= 0 && sA < sB then
+                        let elem = acExAt ex (ast.F1.[r].Idx + sA)
+                        if elem >= 0 && acIsBoundComponent elem src tok ast sym st then
+                            let res = acUseCntAt elem (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                            pKind.[top] <- sK
+                            pA.[top] <- sA
+                            pB.[top] <- sB
+                            pC.[top] <- sC
+                            res
+                        else 0
+                    else 0
+                elif sK = AC_PROJ_PAT && sA >= 0 && sA < lim then
+                    let pk = (int ast.Kind.[sA])
+                    if pk = (int NodeKind.PatVar) then
+                        let res = acUseCntAt r (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                        pKind.[top] <- sK
+                        pA.[top] <- sA
+                        pB.[top] <- sB
+                        pC.[top] <- sC
+                        res
+                    elif pk = (int NodeKind.PatTup) || pk = (int NodeKind.PatArr) then
+                        let i = acPatSubIndex sA sB sC src tok ast ex
+                        let expectRk = if pk = (int NodeKind.PatTup) then (int NodeKind.Tuple) else (int NodeKind.ArrLit)
+                        if i >= 0 && rk = expectRk && ast.F2.[r].Idx = ast.F2.[sA].Idx then
+                            let sub = acExAt ex (ast.F1.[sA].Idx + i)
+                            let elem = acExAt ex (ast.F1.[r].Idx + i)
+                            if sub < 0 || sub >= lim || elem < 0 || not (acIsBoundComponent elem src tok ast sym st) then 0
+                            elif (int ast.Kind.[sub]) = (int NodeKind.PatVar) then
+                                let res = acUseCntAt elem (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                                pKind.[top] <- sK
+                                pA.[top] <- sA
+                                pB.[top] <- sB
+                                pC.[top] <- sC
+                                res
+                            else
+                                pA.[top] <- sub
+                                let res = acUseCntAt elem (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                                pA.[top] <- sA
+                                res
+                        elif pk = (int NodeKind.PatArr) && rk = (int NodeKind.ArrLit) && ast.F2.[r].Idx <> ast.F2.[sA].Idx then -1
+                        else 0
+                    elif pk = (int NodeKind.PatCtor) then
+                        let i = acPatSubIndex sA sB sC src tok ast ex
+                        let pcRaw = ast.F3.[sA].Idx
+                        let pc = if pcRaw > 0 then pcRaw else 0
+                        if i >= 0 && acPatCtorSame sA r src tok ast then
+                            let arg = acPatCtorArgAt r pc i fnBody src tok ast ex
+                            let sub = acExAt ex (ast.F2.[sA].Idx + i)
+                            if sub < 0 || sub >= lim || arg < 0 || not (acIsBoundComponent arg src tok ast sym st) then 0
+                            elif (int ast.Kind.[sub]) = (int NodeKind.PatVar) then
+                                let res = acUseCntAt arg (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen (pDepth - 1) pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                                pKind.[top] <- sK
+                                pA.[top] <- sA
+                                pB.[top] <- sB
+                                pC.[top] <- sC
+                                res
+                            else
+                                pA.[top] <- sub
+                                let res = acUseCntAt arg (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                                pA.[top] <- sA
+                                res
+                        elif acIsCtorApp r src tok ast sym st || acIsNullaryCtor r src tok ast sym st then -1
+                        else 0
+                    elif pk = (int NodeKind.PatOr) || pk = (int NodeKind.PatAnd) then
+                        let sp1 = ast.F1.[sA].Idx
+                        let sp2 = ast.F2.[sA].Idx
+                        let mutable acc = -1
+                        let mutable matchedAny = false
+                        if sp1 >= 0 && sp1 < lim && acPatBindsAt sp1 lim sB sC src tok ast ex then
+                            matchedAny <- true
+                            pA.[top] <- sp1
+                            acc <- acCombineCount acc (acUseCntAt r (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st) wantMax
+                            pA.[top] <- sA
+                        if sp2 >= 0 && sp2 < lim && acPatBindsAt sp2 lim sB sC src tok ast ex then
+                            matchedAny <- true
+                            pA.[top] <- sp2
+                            acc <- acCombineCount acc (acUseCntAt r (rem - 1) AC_EV_ESCAPE isTail ovBase ovCnt ovOff ovLen pDepth pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st) wantMax
+                            pA.[top] <- sA
+                        if matchedAny then acc else 0
                     else 0
                 else 0
-            else 0
+            elif rk = (int NodeKind.Record) then
+                // Record literal or copy-and-update `{ b with F = .. }` at `pDepth = 0`: only non-masked fields escape.
+                let fs = ast.F2.[r].Idx
+                let fcRaw = ast.F3.[r].Idx
+                let fc = if fcRaw > 0 then fcRaw else 0
+                let mutable total = 0
+                let mutable fi = 0
+                while fi < fc do
+                    invariant (0 <= fi && fi <= fc)
+                    decreases (fc - fi)
+                    let fTok = acExAt ex (fs + fi * 2)
+                    let init = acExAt ex (fs + fi * 2 + 1)
+                    if fTok >= 0 && init >= 0
+                        && not (acOvHasField ovOff ovLen ovBase ovCnt src (tokStart tok fTok) (tokLen tok fTok))
+                        && acIsBoundComponent init src tok ast sym st then
+                        let cu = acUseCntAt init (rem - 1) AC_EV_ESCAPE isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                        if cu > 0 then total <- acSat (total + cu)
+                    fi <- fi + 1
+                let baseN = ast.F1.[r].Idx
+                if baseN >= 0 then
+                    let newOv = acOvPushRecord r ovOff ovLen ovCnt tok ast ex
+                    if acIsBoundComponent baseN src tok ast sym st then
+                        let bu = acUseCntAt baseN (rem - 1) AC_EV_ESCAPE isTail ovBase newOv ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                        if bu > 0 then total <- acSat (total + bu)
+                total
+            elif acIsCompositeLit r src tok ast sym st then
+                let cc = acChildCnt r ast
+                let mutable total = 0
+                let mutable i = 0
+                while i < cc do
+                    invariant (0 <= i && i <= cc)
+                    decreases (cc - i)
+                    let c = acChildAt r i ast ex
+                    // The constructor name of an application is not a component; evaluated components ran at binding.
+                    let isCtorName = rk = (int NodeKind.Call) && i = 0
+                    if c >= 0 && not isCtorName && acIsBoundComponent c src tok ast sym st then
+                        let cu = acUseCntAt c (rem - 1) AC_EV_ESCAPE isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                        if cu > 0 then total <- acSat (total + cu)
+                    i <- i + 1
+                total
+            else
+                let cc = acCallCode r src tok ast sym st
+                if cc = AC_IN_DC_FRAME then
+                    let lam = acArg r 1 ast ex
+                    let fb = if lam >= 0 && lam < lim && (int ast.Kind.[lam]) = (int NodeKind.Lambda) then ast.F3.[lam].Idx else -1
+                    if wantMax then
+                        // Every escape of a single-shot frame (returned, passed, or carried by a composite) hands its
+                        // receiver a claimable handle that may be resumed, so the max charges a resumption at each one.
+                        let handOver = if mode = AC_USE_RESUME && acInClassM r true false fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym then 1 else 0
+                        let bodyU = if fb >= 0 then acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                        acSat (handOver + bodyU)
+                    elif isTail && fb >= 0 then
+                        acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                    else 0
+                elif cc = AC_IN_DC_CLONE then
+                    let handOver = if wantMax && mode = AC_USE_RESUME && acInClassM r true false fldPath fldDepth rootB nOff nLen fnBody src tok ast ex sym then 1 else 0
+                    let fb = acFrameBodyOf r fnBody src tok ast ex sym st
+                    if fb >= 0 then
+                        if wantMax then
+                            acSat (handOver + acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                        elif isTail then
+                            acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                        else 0
+                    else
+                        let inner = acArg r 0 ast ex
+                        if inner < 0 then handOver
+                        else
+                            let cKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                            let cA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                            let cB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                            let cC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                            let bodies : int array = Array.zeroCreate AC_FRAME_BODIES_MAX
+                            let bCnt : int array = Array.zeroCreate 1
+                            let hasUnk : int array = Array.zeroCreate 1
+                            let bOv : int array = Array.zeroCreate 1
+                            acCollectFrameBodiesAt inner lim wantMax 0 cKind cA cB cC bodies bCnt hasUnk bOv fnBody src tok ast ex sym st
+                            let cnt = if bCnt.[0] < 0 then 0 elif bCnt.[0] > bodies.Length then bodies.Length else bCnt.[0]
+                            if wantMax && bOv.[0] <> 0 then (if mode = AC_USE_RESUME then handOver else AC_USE_SAT)
+                            elif cnt = 0 then handOver
+                            elif wantMax then
+                                let mutable best = 0
+                                let mutable bi = 0
+                                while bi < cnt && best < AC_USE_SAT do
+                                    invariant (0 <= bi && bi <= cnt)
+                                    decreases (cnt - bi)
+                                    let fbI = bodies.[bi]
+                                    let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                                    if u > best then best <- u
+                                    bi <- bi + 1
+                                acSat (handOver + best)
+                            elif isTail && hasUnk.[0] = 0 then
+                                let mutable best = AC_USE_SAT
+                                let mutable bi = 0
+                                while bi < cnt do
+                                    invariant (0 <= bi && bi <= cnt)
+                                    decreases (cnt - bi)
+                                    let fbI = bodies.[bi]
+                                    let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode false fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                                    if u < best then best <- u
+                                    bi <- bi + 1
+                                best
+                            else 0
+                else 0
     elif how = AC_EV_BIND then
         // Binding position: variables, projections, frame-producing calls and composite literals of them are bound;
         // `If` / `Match` / `Block` evaluate their conditions / guards / leading statements and bind their result value;
@@ -3119,13 +3544,13 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 let c0 = ast.F1.[p].Idx
                 let c1 = ast.F2.[p].Idx
                 let c2 = ast.F3.[p].Idx
-                let uc = if c0 >= 0 then acUseCntAt c0 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                let ut = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                let ue = if c2 >= 0 then acUseCntAt c2 (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let uc = if c0 >= 0 then acUseCntAt c0 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let ut = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let ue = if c2 >= 0 then acUseCntAt c2 (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                 acSat (uc + (if wantMax then (if ut > ue then ut else ue) else (if ut < ue then ut else ue)))
             elif pk = (int NodeKind.Match) then
                 let scr = ast.F1.[p].Idx
-                let us = if scr >= 0 then acUseCntAt scr (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let us = if scr >= 0 then acUseCntAt scr (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                 let um = acCallClaims p fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
                 let aStart = ast.F2.[p].Idx
                 let aCntRaw = ast.F3.[p].Idx
@@ -3140,8 +3565,8 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                     let isArm = arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm)
                     let guard = if isArm then ast.F2.[arm].Idx else -1
                     let body = if isArm then ast.F3.[arm].Idx else -1
-                    let gMax = if guard >= 0 then acUseCntAt guard (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                    let bU = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                    let gMax = if guard >= 0 then acUseCntAt guard (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                    let bU = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                     let ua = if wantMax then acSat (priorGuards + gMax + bU) else bU
                     if wantMax && ua > best then best <- ua
                     if not wantMax && ua < best then best <- ua
@@ -3163,9 +3588,9 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                     let pcFrame = pc >= 0 && acIsFrameCall pc src tok ast sym st
                     if c >= 0 then
                         if i = bc - 1 then
-                            total <- acSat (total + acUseCntAt c (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                            total <- acSat (total + acUseCntAt c (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                         elif not (pcBound || pcFrame) then
-                            total <- acSat (total + acUseCntAt c (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                            total <- acSat (total + acUseCntAt c (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                     i <- i + 1
                 total
             elif acIsCompositeLit p src tok ast sym st then
@@ -3178,17 +3603,18 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                     let c = acChildAt p i ast ex
                     let isCtorName = pk = (int NodeKind.Call) && i = 0
                     if c >= 0 && not isCtorName then
-                        total <- acSat (total + acUseCntAt c (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                        total <- acSat (total + acUseCntAt c (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                     i <- i + 1
                 total
-            else acUseCntAt p (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+            else acUseCntAt p (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
     else
         let k = (int ast.Kind.[nid])
         if k = (int NodeKind.Var) || (k = (int NodeKind.Field) && acIsProjection nid ast) then
             // A value used as a plain value escapes. Positions that are not escapes (callee, resume / clone argument,
             // binding, discarded statement) never reach here.
-            acSat (acCallClaims nid fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
-                + acUseCntAt nid (rem - 1) AC_EV_ESCAPE isTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+            let escRaw = acUseCntAt nid (rem - 1) AC_EV_ESCAPE isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+            let escU = if escRaw > 0 then escRaw else 0
+            acSat (acCallClaims nid fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st + escU)
         elif k = (int NodeKind.Record) && ast.F1.[nid].Idx >= 0 then
             // Inline copy-and-update `{ baseN with F = .. }`: evaluate explicit fields, evaluate side effects in
             // `baseN`, and escape only `baseN`'s non-overridden bound fields.
@@ -3202,27 +3628,28 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 decreases (fc - fi)
                 let init = acExAt ex (fs + fi * 2 + 1)
                 if init >= 0 then
-                    total <- acSat (total + acUseCntAt init (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                    total <- acSat (total + acUseCntAt init (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                 fi <- fi + 1
             let baseN = ast.F1.[nid].Idx
             if baseN >= 0 then
-                total <- acSat (total + acUseCntAt baseN (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                total <- acSat (total + acUseCntAt baseN (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                 let newOv = acOvPushRecord nid ovOff ovLen ovCnt tok ast ex
                 if acIsBoundComponent baseN src tok ast sym st then
-                    total <- acSat (total + acUseCntAt baseN (rem - 1) AC_EV_ESCAPE isTail ovCnt newOv ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                    let buRaw = acUseCntAt baseN (rem - 1) AC_EV_ESCAPE isTail ovCnt newOv ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                    if buRaw > 0 then total <- acSat (total + buRaw)
             total
         elif k = (int NodeKind.If) then
             let c0 = ast.F1.[nid].Idx
             let c1 = ast.F2.[nid].Idx
             let c2 = ast.F3.[nid].Idx
-            let uc = if c0 >= 0 then acUseCntAt c0 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-            let ut = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-            let ue = if c2 >= 0 then acUseCntAt c2 (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let uc = if c0 >= 0 then acUseCntAt c0 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let ut = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let ue = if c2 >= 0 then acUseCntAt c2 (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
             acSat (uc + (if wantMax then (if ut > ue then ut else ue) else (if ut < ue then ut else ue)))
         elif k = (int NodeKind.Match) then
             let scr = ast.F1.[nid].Idx
             // The scrutinee is in binding position: the arms' patterns project its components.
-            let us = if scr >= 0 then acUseCntAt scr (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let us = if scr >= 0 then acUseCntAt scr (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
             let um = acCallClaims nid fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
             let aStart = ast.F2.[nid].Idx
             let aCntRaw = ast.F3.[nid].Idx
@@ -3238,8 +3665,8 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 let isArm = arm >= 0 && arm < ast.Kind.Length && (int ast.Kind.[arm]) = (int NodeKind.MatchArm)
                 let guard = if isArm then ast.F2.[arm].Idx else -1
                 let body = if isArm then ast.F3.[arm].Idx else -1
-                let gMax = if guard >= 0 then acUseCntAt guard (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                let bU = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let gMax = if guard >= 0 then acUseCntAt guard (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let bU = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                 let ua = if wantMax then acSat (priorGuards + gMax + bU) else bU
                 if wantMax && ua > best then best <- ua
                 if not wantMax && ua < best then best <- ua
@@ -3250,30 +3677,30 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
         elif k = (int NodeKind.While) then
             let c0 = ast.F1.[nid].Idx
             let c1 = ast.F2.[nid].Idx
-            let uc = if c0 >= 0 then acUseCntAt c0 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-            let ub = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let uc = if c0 >= 0 then acUseCntAt c0 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let ub = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
             acSat (if wantMax then uc + ub + ub else uc)
         elif k = (int NodeKind.For) then
             let c0 = ast.F2.[nid].Idx
             let c1 = ast.F3.[nid].Idx
             let c2 = ast.F5.[nid]
-            let ul = if c0 >= 0 then acUseCntAt c0 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-            let uh = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-            let ub = if c2 >= 0 then acUseCntAt c2 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let ul = if c0 >= 0 then acUseCntAt c0 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let uh = if c1 >= 0 then acUseCntAt c1 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let ub = if c2 >= 0 then acUseCntAt c2 (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
             acSat (ul + uh + (if wantMax then ub + ub else 0))
         elif k = (int NodeKind.Binop) && (ast.F1.[nid].Idx = (int TokenKind.And) || ast.F1.[nid].Idx = (int TokenKind.Or)) then
             // Short-circuit: the right operand runs on some paths only.
             let l = ast.F2.[nid].Idx
             let r = ast.F3.[nid].Idx
-            let ul = if l >= 0 then acUseCntAt l (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-            let ur = if r >= 0 then acUseCntAt r (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let ul = if l >= 0 then acUseCntAt l (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let ur = if r >= 0 then acUseCntAt r (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
             if wantMax then acSat (ul + ur) else ul
         elif k = (int NodeKind.Lambda) then
             // A closure may run zero times or many times: a claim inside it is guaranteed nowhere (min `0`) and
             // repeatable everywhere (max saturates). The run-once body of `Actor.turnStrictFuel` is counted at its call
             // site below and never reaches here.
             let body = ast.F3.[nid].Idx
-            let bc = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let bc = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
             if wantMax && bc > 0 then AC_USE_SAT else 0
         elif k = (int NodeKind.Let) then
             let rhs = acPeel ast.F4.[nid].Idx ast
@@ -3283,7 +3710,7 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 // `Call` case below). One that escapes, is reassignable (`let mutable`), re-enters itself (`let rec`) or
                 // is unnamed (`let _ = fun ..`) falls back to the conservative lambda rule.
                 let body = ast.F3.[rhs].Idx
-                let bcMax = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let bcMax = if body >= 0 then acUseCntAt body (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                 let gt = ast.F1.[nid].Idx
                 let isRec = (ast.Aux.[rhs] &&& 1) <> 0
                 if bcMax = 0 then 0
@@ -3293,21 +3720,21 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 else 0
             elif isMut then
                 // A value stored into a `let mutable`: the frames it holds may later run any number of times, invisibly.
-                let ev = if rhs >= 0 then acUseCntAt rhs (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                let em = if rhs >= 0 && wantMax then acUseCntAt rhs (rem - 1) AC_EV_ESCAPE false ovCnt ovCnt ovOff ovLen fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-                if wantMax && em > 0 then AC_USE_SAT else ev
-            elif rhs >= 0 then acUseCntAt rhs (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+                let ev = if rhs >= 0 then acUseCntAt rhs (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                let emRaw = if rhs >= 0 && wantMax then acUseCntAt rhs (rem - 1) AC_EV_ESCAPE false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                if wantMax && emRaw > 0 then AC_USE_SAT else ev
+            elif rhs >= 0 then acUseCntAt rhs (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
             else 0
         elif k = (int NodeKind.AssignVar) then
             let rhs = ast.F2.[nid].Idx
-            let ev = if rhs >= 0 then acUseCntAt rhs (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-            let em = if rhs >= 0 && wantMax then acUseCntAt rhs (rem - 1) AC_EV_ESCAPE false ovCnt ovCnt ovOff ovLen fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
-            if wantMax && em > 0 then AC_USE_SAT else ev
+            let ev = if rhs >= 0 then acUseCntAt rhs (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let emRaw = if rhs >= 0 && wantMax then acUseCntAt rhs (rem - 1) AC_EV_ESCAPE false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            if wantMax && emRaw > 0 then AC_USE_SAT else ev
         elif k = (int NodeKind.LetTup) then
             // `let (a, b) = rhs`: the right-hand side is in binding position, and the statement destructures it.
             let ud = acCallClaims nid fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
             let rhs = ast.F3.[nid].Idx
-            let ub = if rhs >= 0 then acUseCntAt rhs (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+            let ub = if rhs >= 0 then acUseCntAt rhs (rem - 1) AC_EV_BIND false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
             acSat (ud + ub)
         else
             let cc = acChildCnt nid ast
@@ -3321,32 +3748,34 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 let callee = acPeel ast.F1.[nid].Idx ast
                 let lam = acLocalClosureOf callee fnBody src tok ast ex
                 if lam >= 0 && ast.F3.[lam].Idx >= 0 then
-                    total <- acSat (total + acUseCntAt ast.F3.[lam].Idx (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                    total <- acSat (total + acUseCntAt ast.F3.[lam].Idx (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                 elif callee >= 0 && callee < lim && not (acIsFrameCall callee src tok ast sym st) then
                     let fb = acFrameBodyOf callee fnBody src tok ast ex sym st
                     if fb >= 0 then
-                        total <- acSat (total + acUseCntAt fb (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                        total <- acSat (total + acUseCntAt fb (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                     else
-                        let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                        let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                        let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                        let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                        let cKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                        let cA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                        let cB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                        let cC : int array = Array.zeroCreate AC_FLD_PATH_MAX
                         let bodies : int array = Array.zeroCreate AC_FRAME_BODIES_MAX
                         let bCnt : int array = Array.zeroCreate 1
                         let hasUnk : int array = Array.zeroCreate 1
                         let bOv : int array = Array.zeroCreate 1
-                        acCollectFrameBodiesAt callee lim wantMax 0 pKind pA pB pC bodies bCnt hasUnk bOv fnBody src tok ast ex sym st
+                        acCollectFrameBodiesAt callee lim wantMax 0 cKind cA cB cC bodies bCnt hasUnk bOv fnBody src tok ast ex sym st
                         let cnt = if bCnt.[0] < 0 then 0 elif bCnt.[0] > bodies.Length then bodies.Length else bCnt.[0]
-                        if cnt > 0 then
+                        if wantMax && bOv.[0] <> 0 && mode <> AC_USE_RESUME then
+                            total <- AC_USE_SAT
+                        elif cnt > 0 then
                             let bu =
                                 if wantMax then
-                                    let mutable best = if bOv.[0] <> 0 then AC_USE_SAT else 0
+                                    let mutable best = 0
                                     let mutable bi = 0
                                     while bi < cnt && best < AC_USE_SAT do
                                         invariant (0 <= bi && bi <= cnt)
                                         decreases (cnt - bi)
                                         let fbI = bodies.[bi]
-                                        let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                                        let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                                         if u > best then best <- u
                                         bi <- bi + 1
                                     best
@@ -3357,7 +3786,7 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                                         invariant (0 <= bi && bi <= cnt)
                                         decreases (cnt - bi)
                                         let fbI = bodies.[bi]
-                                        let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen fnBody mode false fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                                        let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL isTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode false fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                                         if u < best then best <- u
                                         bi <- bi + 1
                                     best
@@ -3373,28 +3802,30 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                     let fTail = code = AC_IN_DC_RESUME && isTail
                     let fb = acFrameBodyOf a0 fnBody src tok ast ex sym st
                     if fb >= 0 then
-                        total <- acSat (total + acUseCntAt fb (rem - 1) AC_EV_EVAL fTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                        total <- acSat (total + acUseCntAt fb (rem - 1) AC_EV_EVAL fTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                     else
-                        let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                        let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                        let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
-                        let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                        let cKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                        let cA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                        let cB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+                        let cC : int array = Array.zeroCreate AC_FLD_PATH_MAX
                         let bodies : int array = Array.zeroCreate AC_FRAME_BODIES_MAX
                         let bCnt : int array = Array.zeroCreate 1
                         let hasUnk : int array = Array.zeroCreate 1
                         let bOv : int array = Array.zeroCreate 1
-                        acCollectFrameBodiesAt a0 lim wantMax 0 pKind pA pB pC bodies bCnt hasUnk bOv fnBody src tok ast ex sym st
+                        acCollectFrameBodiesAt a0 lim wantMax 0 cKind cA cB cC bodies bCnt hasUnk bOv fnBody src tok ast ex sym st
                         let cnt = if bCnt.[0] < 0 then 0 elif bCnt.[0] > bodies.Length then bodies.Length else bCnt.[0]
-                        if cnt > 0 then
+                        if wantMax && bOv.[0] <> 0 && mode <> AC_USE_RESUME then
+                            total <- AC_USE_SAT
+                        elif cnt > 0 then
                             let bu =
                                 if wantMax then
-                                    let mutable best = if bOv.[0] <> 0 then AC_USE_SAT else 0
+                                    let mutable best = 0
                                     let mutable bi = 0
                                     while bi < cnt && best < AC_USE_SAT do
                                         invariant (0 <= bi && bi <= cnt)
                                         decreases (cnt - bi)
                                         let fbI = bodies.[bi]
-                                        let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL fTail ovCnt ovCnt ovOff ovLen fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                                        let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL fTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode true fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                                         if u > best then best <- u
                                         bi <- bi + 1
                                     best
@@ -3405,7 +3836,7 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                                         invariant (0 <= bi && bi <= cnt)
                                         decreases (cnt - bi)
                                         let fbI = bodies.[bi]
-                                        let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL fTail ovCnt ovCnt ovOff ovLen fnBody mode false fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
+                                        let u = if fbI >= 0 then acUseCntAt fbI (rem - 1) AC_EV_EVAL fTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode false fldPath fldDepth rootB nOff nLen src tok ast ex sym st else 0
                                         if u < best then best <- u
                                         bi <- bi + 1
                                     best
@@ -3417,7 +3848,7 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 let lam = acArg nid 1 ast ex
                 let fb = if lam >= 0 && (int ast.Kind.[lam]) = (int NodeKind.Lambda) then ast.F3.[lam].Idx else -1
                 if fb >= 0 && (wantMax || isTail) then
-                    total <- acSat (total + acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                    total <- acSat (total + acUseCntAt fb (rem - 1) AC_EV_EVAL false ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
             let mutable i = 0
             while i < cc do
                 invariant (0 <= i && i <= cc)
@@ -3449,7 +3880,7 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (ovBase: int)
                 let c2 = if runOnce && i > 0 && pc >= 0 && (int ast.Kind.[pc]) = (int NodeKind.Lambda) then ast.F3.[pc].Idx else c
                 if c2 >= 0 && not skip then
                     let cHow = if cBind then AC_EV_BIND else AC_EV_EVAL
-                    total <- acSat (total + acUseCntAt c2 (rem - 1) cHow cTail ovCnt ovCnt ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
+                    total <- acSat (total + acUseCntAt c2 (rem - 1) cHow cTail ovCnt ovCnt ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st)
                 i <- i + 1
             total
 
@@ -3460,7 +3891,11 @@ let acUseCntPath (nid: int) (fnBody: int) (mode: int) (wantMax: bool) (fldPath: 
     if nid >= 0 then
         let ovOff : int array = Array.zeroCreate AC_OV_MAX
         let ovLen : int array = Array.zeroCreate AC_OV_MAX
-        acUseCntAt nid ast.Kind.Length AC_EV_EVAL true 0 0 ovOff ovLen fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
+        let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        acUseCntAt nid ast.Kind.Length AC_EV_EVAL true 0 0 ovOff ovLen 0 pKind pA pB pC fnBody mode wantMax fldPath fldDepth rootB nOff nLen src tok ast ex sym st
     else 0
 
 let acUseCnt (nid: int) (fnBody: int) (mode: int) (wantMax: bool) (rootB: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
@@ -5332,90 +5767,321 @@ let acCheckParamTokens (pStart: int) (pCntRaw: int) (scope: int) (rootB: int) (f
 let acCheckReplyParams (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     acCheckParamTokens ast.F2.[dn].Idx ast.F3.[dn].Idx fnBody (-1) fnBody src tok ast ex sym st
 
-/// True iff expression `n` statically denotes an alias of an outer variable or a record field path rooted at one
-/// (including through `with`-chains, `if` / `match` / `block` whose branches are all such aliases): such a local
-/// binding is already tracked on the outer binding's obligation and creates no duplicate obligation.
-let rec acIsAliasExprAt (n: int) (rem: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
-    require (rem >= 0)
+/// Combine two 3-state known-value verdicts (`0 = unknown/fresh`, `1 = known alias/literal`, `2 = unreachable
+/// mismatched pattern branch`): every reachable branch must be known (`1`).
+let acCombineKnown (a: int) (b: int) : int =
+    if a = 2 then b
+    elif b = 2 then a
+    elif a = 1 && b = 1 then 1
+    else 0
+
+/// True iff every entry of `pKind.[0 .. pDepth - 1]` is `AC_PROJ_FIELD` (vacuously true when `pDepth = 0`).
+let acStackAllFields (pDepth: int) (pKind: int array) : bool =
+    require (pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX && pKind.Length >= AC_FLD_PATH_MAX)
+    let mutable allFld = true
+    let mutable i = 0
+    while i < pDepth && allFld do
+        invariant (0 <= i && i <= pDepth)
+        decreases (pDepth - i)
+        if pKind.[i] <> AC_PROJ_FIELD then allFld <- false
+        i <- i + 1
+    allFld
+
+/// 3-state known-value evaluator (`0 = unknown/fresh`, `1 = known alias or composite literal of known components`,
+/// `2 = unreachable mismatched pattern branch`) for expression `n` under pending projections
+/// `pKind/pA/pB/pC[0 .. pDepth - 1]`. When `pKind.[0 .. pDepth - 1]` is empty or all `AC_PROJ_FIELD`, a bare `Var`
+/// is already tracked on its own binding (returns `1` without chasing through a `let x = makePair ()` initializer);
+/// otherwise projections push `Field` / `LetTup` / `MatchArm` and reduce through `If` / `Match` / `Block` / `Record` /
+/// `Tuple` / `ArrLit` / `PatCtor` / `PatOr` / `PatAnd`. When `allowLit` is true and `pDepth = 0`, a nullary
+/// constructor returns `1` and a composite literal returns `1` iff every token-carrying component (and `with`-base)
+/// returns `1`. Fails closed (`0`) on fresh calls, `let mutable` under non-field projections, `rem = 0`, or
+/// `pDepth >= AC_FLD_PATH_MAX`. Preserves `p[0 .. pDepth - 1]` on return.
+let rec acIsKnownTokenValAt (n: int) (rem: int) (allowLit: bool) (pDepth: int) (pKind: int array) (pA: int array) (pB: int array) (pC: int array) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0 && pDepth >= 0 && pDepth <= AC_FLD_PATH_MAX
+        && pKind.Length >= AC_FLD_PATH_MAX && pA.Length >= AC_FLD_PATH_MAX
+        && pB.Length >= AC_FLD_PATH_MAX && pC.Length >= AC_FLD_PATH_MAX)
     decreases rem
     let lim = ast.Kind.Length
-    let r = acResolveExpr n fnBody src tok ast ex
-    if r < 0 || r >= lim then false
+    let p = acPeel n ast
+    if p < 0 || p >= lim then 0
+    elif (int ast.Kind.[p]) = (int NodeKind.Var) && acStackAllFields pDepth pKind then
+        if acIsNullaryCtor p src tok ast sym st then (if pDepth = 0 && allowLit then 1 else 0)
+        else 1
+    elif rem = 0 then 0
     else
-        let rk = (int ast.Kind.[r])
-        if rk = (int NodeKind.Var) then true
-        elif rk = (int NodeKind.Field) then
-            if rem = 0 then false
-            else
-                let ft = ast.F2.[r].Idx
-                let mutable b = acResolveExpr ast.F1.[r].Idx fnBody src tok ast ex
-                let mutable settled = false
-                let mutable steps = 0
-                while not settled && steps < lim do
-                    invariant (0 <= steps && steps <= lim)
-                    decreases (lim - steps)
-                    if b >= 0 && b < lim && (int ast.Kind.[b]) = (int NodeKind.Record) then
-                        let fi = if ft >= 0 then acRecordFieldInit b (tokStart tok ft) (tokLen tok ft) src tok ast ex else -1
+        let r = acResolveExpr p fnBody src tok ast ex
+        if r < 0 || r >= lim then 0
+        else
+            let rk = (int ast.Kind.[r])
+            if rk = (int NodeKind.Var) && acStackAllFields pDepth pKind then
+                if acIsNullaryCtor r src tok ast sym st then (if pDepth = 0 && allowLit then 1 else 0)
+                else 1
+            elif rk = (int NodeKind.Block) then
+                let bcRaw = ast.F2.[r].Idx
+                let last = if bcRaw > 0 then acExAt ex (ast.F1.[r].Idx + bcRaw - 1) else -1
+                if last >= 0 then acIsKnownTokenValAt last (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st else 0
+            elif rk = (int NodeKind.If) then
+                let c1 = ast.F2.[r].Idx
+                let c2 = ast.F3.[r].Idx
+                let u1 = if c1 >= 0 then acIsKnownTokenValAt c1 (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st else 0
+                let u2 = if c2 >= 0 then acIsKnownTokenValAt c2 (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st else 0
+                acCombineKnown u1 u2
+            elif rk = (int NodeKind.Match) then
+                let aStart = ast.F2.[r].Idx
+                let aCntRaw = ast.F3.[r].Idx
+                let aCnt = if aCntRaw > 0 then aCntRaw else 0
+                if aCnt = 0 then 0
+                else
+                    let mutable acc = 2
+                    let mutable ai = 0
+                    while ai < aCnt && acc <> 0 do
+                        invariant (0 <= ai && ai <= aCnt)
+                        decreases (aCnt - ai)
+                        let arm = acExAt ex (aStart + ai)
+                        let body = if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) then ast.F3.[arm].Idx else -1
+                        let ua = if body >= 0 then acIsKnownTokenValAt body (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st else 0
+                        acc <- acCombineKnown acc ua
+                        ai <- ai + 1
+                    acc
+            elif rk = (int NodeKind.Field) && ast.F2.[r].Idx >= 0 then
+                if pDepth >= AC_FLD_PATH_MAX then 0
+                else
+                    let ft = ast.F2.[r].Idx
+                    pKind.[pDepth] <- AC_PROJ_FIELD
+                    pA.[pDepth] <- tokStart tok ft
+                    pB.[pDepth] <- tokLen tok ft
+                    pC.[pDepth] <- 0
+                    acIsKnownTokenValAt ast.F1.[r].Idx (rem - 1) allowLit (pDepth + 1) pKind pA pB pC fnBody src tok ast ex sym st
+            elif rk = (int NodeKind.Var) && ast.F1.[r].Idx >= 0 && acVarBinder r fnBody src tok ast ex >= 0 then
+                let t = ast.F1.[r].Idx
+                let mb = acVarBinder r fnBody src tok ast ex
+                let mbk = if mb < lim then (int ast.Kind.[mb]) else -1
+                if mbk = (int NodeKind.LetTup) then
+                    let slot = acLetTupSlot mb (tokStart tok t) (tokLen tok t) src tok ast ex
+                    if slot < 0 || pDepth >= AC_FLD_PATH_MAX then 0
+                    else
+                        pKind.[pDepth] <- AC_PROJ_TUP
+                        pA.[pDepth] <- slot
+                        pB.[pDepth] <- ast.F2.[mb].Idx
+                        pC.[pDepth] <- 0
+                        acIsKnownTokenValAt ast.F3.[mb].Idx (rem - 1) allowLit (pDepth + 1) pKind pA pB pC fnBody src tok ast ex sym st
+                elif mbk = (int NodeKind.MatchArm) then
+                    let m = acMatchOfArm mb ast ex
+                    let pat = ast.F1.[mb].Idx
+                    if m < 0 || pat < 0 || pat >= lim then 0
+                    elif (int ast.Kind.[pat]) = (int NodeKind.PatVar) then
+                        acIsKnownTokenValAt ast.F1.[m].Idx (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st
+                    elif pDepth >= AC_FLD_PATH_MAX then 0
+                    else
+                        pKind.[pDepth] <- AC_PROJ_PAT
+                        pA.[pDepth] <- pat
+                        pB.[pDepth] <- tokStart tok t
+                        pC.[pDepth] <- tokLen tok t
+                        acIsKnownTokenValAt ast.F1.[m].Idx (rem - 1) allowLit (pDepth + 1) pKind pA pB pC fnBody src tok ast ex sym st
+                else 0
+            elif pDepth > 0 then
+                let top = pDepth - 1
+                let sK = pKind.[top]
+                let sA = pA.[top]
+                let sB = pB.[top]
+                let sC = pC.[top]
+                if sK = AC_PROJ_FIELD then
+                    if rk = (int NodeKind.Record) then
+                        let fi = acRecordFieldInit r sA sB src tok ast ex
                         if fi >= 0 then
-                            b <- acResolveExpr fi fnBody src tok ast ex
-                            settled <- true
-                        elif ast.F1.[b].Idx >= 0 then b <- acResolveExpr ast.F1.[b].Idx fnBody src tok ast ex
+                            let res = acIsKnownTokenValAt fi (rem - 1) allowLit (pDepth - 1) pKind pA pB pC fnBody src tok ast ex sym st
+                            pKind.[top] <- sK
+                            pA.[top] <- sA
+                            pB.[top] <- sB
+                            pC.[top] <- sC
+                            res
+                        elif ast.F1.[r].Idx >= 0 then
+                            acIsKnownTokenValAt ast.F1.[r].Idx (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st
+                        else 0
+                    else 0
+                elif sK = AC_PROJ_TUP then
+                    if rk = (int NodeKind.Tuple) && ast.F2.[r].Idx = sB && sA >= 0 && sA < sB then
+                        let elem = acExAt ex (ast.F1.[r].Idx + sA)
+                        if elem < 0 then 0
                         else
-                            b <- -1
-                            settled <- true
-                    else settled <- true
-                    steps <- steps + 1
-                b >= 0 && acIsAliasExprAt b (rem - 1) fnBody src tok ast ex
-        elif rk = (int NodeKind.If) then
-            rem > 0 && ast.F2.[r].Idx >= 0 && ast.F3.[r].Idx >= 0
-            && acIsAliasExprAt ast.F2.[r].Idx (rem - 1) fnBody src tok ast ex
-            && acIsAliasExprAt ast.F3.[r].Idx (rem - 1) fnBody src tok ast ex
-        elif rk = (int NodeKind.Match) then
-            let aStart = ast.F2.[r].Idx
-            let aCntRaw = ast.F3.[r].Idx
-            let aCnt = if aCntRaw > 0 then aCntRaw else 0
-            if rem = 0 || aCnt = 0 then false
+                            let res = acIsKnownTokenValAt elem (rem - 1) allowLit (pDepth - 1) pKind pA pB pC fnBody src tok ast ex sym st
+                            pKind.[top] <- sK
+                            pA.[top] <- sA
+                            pB.[top] <- sB
+                            pC.[top] <- sC
+                            res
+                    else 0
+                elif sK = AC_PROJ_PAT && sA >= 0 && sA < lim then
+                    let pk = (int ast.Kind.[sA])
+                    if pk = (int NodeKind.PatVar) then
+                        let res = acIsKnownTokenValAt r (rem - 1) allowLit (pDepth - 1) pKind pA pB pC fnBody src tok ast ex sym st
+                        pKind.[top] <- sK
+                        pA.[top] <- sA
+                        pB.[top] <- sB
+                        pC.[top] <- sC
+                        res
+                    elif pk = (int NodeKind.PatTup) || pk = (int NodeKind.PatArr) then
+                        let i = acPatSubIndex sA sB sC src tok ast ex
+                        let expectRk = if pk = (int NodeKind.PatTup) then (int NodeKind.Tuple) else (int NodeKind.ArrLit)
+                        if i >= 0 && rk = expectRk && ast.F2.[r].Idx = ast.F2.[sA].Idx then
+                            let sub = acExAt ex (ast.F1.[sA].Idx + i)
+                            let elem = acExAt ex (ast.F1.[r].Idx + i)
+                            if sub < 0 || sub >= lim || elem < 0 then 0
+                            elif (int ast.Kind.[sub]) = (int NodeKind.PatVar) then
+                                let res = acIsKnownTokenValAt elem (rem - 1) allowLit (pDepth - 1) pKind pA pB pC fnBody src tok ast ex sym st
+                                pKind.[top] <- sK
+                                pA.[top] <- sA
+                                pB.[top] <- sB
+                                pC.[top] <- sC
+                                res
+                            else
+                                pA.[top] <- sub
+                                let res = acIsKnownTokenValAt elem (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st
+                                pA.[top] <- sA
+                                res
+                        elif pk = (int NodeKind.PatArr) && rk = (int NodeKind.ArrLit) && ast.F2.[r].Idx <> ast.F2.[sA].Idx then 2
+                        else 0
+                    elif pk = (int NodeKind.PatCtor) then
+                        let i = acPatSubIndex sA sB sC src tok ast ex
+                        let pcRaw = ast.F3.[sA].Idx
+                        let pc = if pcRaw > 0 then pcRaw else 0
+                        if i >= 0 && acPatCtorSame sA r src tok ast then
+                            let arg = acPatCtorArgAt r pc i fnBody src tok ast ex
+                            let sub = acExAt ex (ast.F2.[sA].Idx + i)
+                            if sub < 0 || sub >= lim || arg < 0 then 0
+                            elif (int ast.Kind.[sub]) = (int NodeKind.PatVar) then
+                                let res = acIsKnownTokenValAt arg (rem - 1) allowLit (pDepth - 1) pKind pA pB pC fnBody src tok ast ex sym st
+                                pKind.[top] <- sK
+                                pA.[top] <- sA
+                                pB.[top] <- sB
+                                pC.[top] <- sC
+                                res
+                            else
+                                pA.[top] <- sub
+                                let res = acIsKnownTokenValAt arg (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st
+                                pA.[top] <- sA
+                                res
+                        elif acIsCtorApp r src tok ast sym st || acIsNullaryCtor r src tok ast sym st then 2
+                        else 0
+                    elif pk = (int NodeKind.PatOr) || pk = (int NodeKind.PatAnd) then
+                        let sp1 = ast.F1.[sA].Idx
+                        let sp2 = ast.F2.[sA].Idx
+                        let mutable acc = 2
+                        if sp1 >= 0 && sp1 < lim && acPatBindsAt sp1 lim sB sC src tok ast ex then
+                            pA.[top] <- sp1
+                            acc <- acCombineKnown acc (acIsKnownTokenValAt r (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st)
+                            pA.[top] <- sA
+                        if acc <> 0 && sp2 >= 0 && sp2 < lim && acPatBindsAt sp2 lim sB sC src tok ast ex then
+                            pA.[top] <- sp2
+                            acc <- acCombineKnown acc (acIsKnownTokenValAt r (rem - 1) allowLit pDepth pKind pA pB pC fnBody src tok ast ex sym st)
+                            pA.[top] <- sA
+                        acc
+                    else 0
+                else 0
+            elif not allowLit then 0
+            elif acIsNullaryCtor r src tok ast sym st then 1
+            elif rk = (int NodeKind.Record) then
+                let fs = ast.F2.[r].Idx
+                let fcRaw = ast.F3.[r].Idx
+                let fc = if fcRaw > 0 then fcRaw else 0
+                let mutable allOk = true
+                let mutable fi = 0
+                while fi < fc && allOk do
+                    invariant (0 <= fi && fi <= fc)
+                    decreases (fc - fi)
+                    let init = acExAt ex (fs + fi * 2 + 1)
+                    if init >= 0 && init < lim then
+                        let ity = ast.Ty.[init].Idx
+                        if ity <= 0 || acTyReaches ity AC_TY_REPLY_TOKEN src sym st then
+                            if acIsKnownTokenValAt init (rem - 1) true 0 pKind pA pB pC fnBody src tok ast ex sym st <> 1 then allOk <- false
+                    fi <- fi + 1
+                let baseN = ast.F1.[r].Idx
+                if allOk && baseN >= 0 && baseN < lim then
+                    let bty = ast.Ty.[baseN].Idx
+                    if bty <= 0 || acTyReaches bty AC_TY_REPLY_TOKEN src sym st then
+                        if acIsKnownTokenValAt baseN (rem - 1) true 0 pKind pA pB pC fnBody src tok ast ex sym st <> 1 then allOk <- false
+                if allOk then 1 else 0
+            elif rk = (int NodeKind.Tuple) || rk = (int NodeKind.ArrLit) || acIsCtorApp r src tok ast sym st then
+                let cc = acChildCnt r ast
+                let mutable allOk = true
+                let mutable i = 0
+                while i < cc && allOk do
+                    invariant (0 <= i && i <= cc)
+                    decreases (cc - i)
+                    let c = acChildAt r i ast ex
+                    let isCtorName = rk = (int NodeKind.Call) && i = 0
+                    if c >= 0 && c < lim && not isCtorName then
+                        let cty = ast.Ty.[c].Idx
+                        if cty <= 0 || acTyReaches cty AC_TY_REPLY_TOKEN src sym st then
+                            if acIsKnownTokenValAt c (rem - 1) true 0 pKind pA pB pC fnBody src tok ast ex sym st <> 1 then allOk <- false
+                    i <- i + 1
+                if allOk then 1 else 0
+            else 0
+
+/// True iff expression `n` statically denotes an alias of an outer binding (or, when `allowLit`, a composite literal
+/// whose token-carrying components are all such aliases/literals) across branches and projections.
+let acIsKnownTokenVal (n: int) (allowLit: bool) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+    let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+    let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+    let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+    acIsKnownTokenValAt n ast.Kind.Length allowLit 0 pKind pA pB pC fnBody src tok ast ex sym st = 1
+
+/// True iff the value introduced for `(nameTok)` by binder `rootB` (`Let` / `LetTup` / `MatchArm`) is already tracked
+/// on outer bindings (`acIsKnownTokenValAt` starting from `rootB`'s RHS under its binding projection).
+let acBinderValKnown (rootB: int) (nameTok: int) (allowLit: bool) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let lim = ast.Kind.Length
+    if rootB < 0 || rootB >= lim || nameTok < 0 then false
+    else
+        let pKind : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pA : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pB : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let pC : int array = Array.zeroCreate AC_FLD_PATH_MAX
+        let bk = (int ast.Kind.[rootB])
+        if bk = (int NodeKind.Let) then
+            let rhs = ast.F4.[rootB].Idx
+            rhs >= 0 && acIsKnownTokenValAt rhs lim allowLit 0 pKind pA pB pC fnBody src tok ast ex sym st = 1
+        elif bk = (int NodeKind.LetTup) then
+            let slot = acLetTupSlot rootB (tokStart tok nameTok) (tokLen tok nameTok) src tok ast ex
+            if slot < 0 then false
             else
-                let mutable allAlias = true
-                let mutable ai = 0
-                while ai < aCnt && allAlias do
-                    invariant (0 <= ai && ai <= aCnt)
-                    decreases (aCnt - ai)
-                    let arm = acExAt ex (aStart + ai)
-                    if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) && ast.F3.[arm].Idx >= 0 then
-                        allAlias <- acIsAliasExprAt ast.F3.[arm].Idx (rem - 1) fnBody src tok ast ex
-                    else allAlias <- false
-                    ai <- ai + 1
-                allAlias
-        elif rk = (int NodeKind.Block) then
-            let bcRaw = ast.F2.[r].Idx
-            let last = if bcRaw > 0 then acExAt ex (ast.F1.[r].Idx + bcRaw - 1) else -1
-            rem > 0 && last >= 0 && acIsAliasExprAt last (rem - 1) fnBody src tok ast ex
+                pKind.[0] <- AC_PROJ_TUP
+                pA.[0] <- slot
+                pB.[0] <- ast.F2.[rootB].Idx
+                pC.[0] <- 0
+                acIsKnownTokenValAt ast.F3.[rootB].Idx lim allowLit 1 pKind pA pB pC fnBody src tok ast ex sym st = 1
+        elif bk = (int NodeKind.MatchArm) then
+            let m = acMatchOfArm rootB ast ex
+            let pat = ast.F1.[rootB].Idx
+            if m < 0 || pat < 0 || pat >= lim then false
+            elif (int ast.Kind.[pat]) = (int NodeKind.PatVar) then
+                acIsKnownTokenValAt ast.F1.[m].Idx lim allowLit 0 pKind pA pB pC fnBody src tok ast ex sym st = 1
+            else
+                pKind.[0] <- AC_PROJ_PAT
+                pA.[0] <- pat
+                pB.[0] <- tokStart tok nameTok
+                pC.[0] <- tokLen tok nameTok
+                acIsKnownTokenValAt ast.F1.[m].Idx lim allowLit 1 pKind pA pB pC fnBody src tok ast ex sym st = 1
         else false
 
 /// Reply-token linearity for a locally introduced reply-token binding `(rootB, nameTok)` whose value is not statically
-/// an alias of another binding or its record field path (`acIsAliasExprAt`): a token projected out of a composite
+/// an alias of another binding or its record field path (`acBinderValKnown`): a token projected out of a composite
 /// parameter (`match optTok with | Some t -> ..`), out of a non-literal tuple, or returned by a call. An alias of an
 /// outer token (or `o.Inner.Tok`) is already charged to that outer binding's own obligation and creates no second one.
 let acCheckLocalTokenBinding (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if nameTok >= 0 && rootB >= 0 then
-        let o = acBinderOrigin rootB (tokStart tok nameTok) (tokLen tok nameTok) fnBody src tok ast ex
-        let aliasOfBinding = o >= 0 && acIsAliasExprAt o ast.Kind.Length fnBody src tok ast ex
-        // A `let mutable` is never resolved; its initializer decides whether it aliases an outer token.
-        let isMutLet = (int ast.Kind.[rootB]) = (int NodeKind.Let) && ast.F2.[rootB].Idx <> 0
-        let mutAlias = isMutLet && ast.F4.[rootB].Idx >= 0 && acIsAliasExprAt ast.F4.[rootB].Idx ast.Kind.Length fnBody src tok ast ex
-        if not aliasOfBinding && not mutAlias then
+        if not (acBinderValKnown rootB nameTok false fnBody src tok ast ex sym st) then
             acCheckTokenObligation scope rootB nameTok fnBody src tok ast ex sym st
 
 /// Composite reply-token linearity (`acCheckCompositeTokenTy`) for a locally introduced binding `(rootB, nameTok)` of
-/// type `ty` that carries reply tokens inside a composite (a `LetTup` slot, a match pattern variable) and whose value is
-/// statically opaque: an alias of another binding or its record field path (`acIsAliasExprAt`) is charged to that
-/// binding, and a composite literal's components are charged to their own bindings.
+/// type `ty` that carries reply tokens inside a composite (a `Let`, `LetTup` slot, or match pattern variable) and whose
+/// value is statically opaque: an alias of another binding or its record field path (`acBinderValKnown`) is charged to
+/// that binding, and a composite literal (even projected across branches) whose token-carrying components are all known
+/// aliases/literals is charged to those bindings without spawning a spurious duplicate obligation.
 let acCheckLocalCompositeBinding (ty: int) (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     if nameTok >= 0 && rootB >= 0 && not (acTyIsReplyToken ty src sym st) && acTyReaches ty AC_TY_REPLY_TOKEN src sym st then
-        let o = acBinderOrigin rootB (tokStart tok nameTok) (tokLen tok nameTok) fnBody src tok ast ex
-        let known = o >= 0 && o < ast.Kind.Length && (acIsAliasExprAt o ast.Kind.Length fnBody src tok ast ex || acIsCompositeLit o src tok ast sym st)
-        if not known then acCheckCompositeTokenTy ty scope rootB nameTok fnBody src tok ast ex sym st
+        if not (acBinderValKnown rootB nameTok true fnBody src tok ast ex sym st) then
+            acCheckCompositeTokenTy ty scope rootB nameTok fnBody src tok ast ex sym st
 
 /// True iff pattern node `pat` is a wildcard: `_` (`PatWild`, or a binding `PatVar` spelled `_`).
 let acPatIsWild (pat: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
@@ -5550,216 +6216,330 @@ let acPatIsBindVar (pat: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : b
     && ast.F1.[pat].Idx >= 0 && toPatVarKind ast.F4.[pat].Idx = PatVarKind.Bind
     && not (acPatIsWild pat src tok ast)
 
-/// Walk pattern `pat` (or conjunction `pat & pat2` when `pat2 >= 0`) matched against a value of resolved type `ty` and
-/// run `acCheckLocalTokenBinding` (scope: match arm `arm`) for every distinct pattern variable whose projected type is
-/// a `ReplyToken<...>`, and `acCheckLocalCompositeBinding` for one whose projected type carries reply tokens inside a
-/// composite. Recurses through `PatOr`, `PatAnd`, `PatCons`, `PatTup`, `PatArr`, and `PatCtor`, checking only one
-/// canonical obligation for overlapping `PatAnd` positions (preferring the deeper/destructured side while same-arm
-/// `PatAnd` aliasing charges sibling and wholesale bindings against it), deduplicating repeated bound names across
-/// `PatOr` branches via `seenOff/seenLen/seenCnt`, and flagging any nested wildcard `_` over a token-carrying type.
-let rec acPatTokenBindersAt (pat: int) (pat2: int) (ty: int) (rem: int) (nested: bool) (scrLit: bool) (anchor: int) (arm: int) (fnBody: int) (seenOff: int array) (seenLen: int array) (seenCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    require (rem >= 0 && seenCnt.Length >= 1 && seenOff.Length = seenLen.Length)
+// Stack buffer capacity for N-way flattened `PatAnd` pattern conjunctions.
+let literal AC_PAT_CONJ_CAP = 512
+
+/// Flatten nested `PatAnd` nodes rooted at `pat` into `buf.[cur ..]`, setting `ovFlag.[0] <- 1` if `buf` overflows
+/// and returning the new end index `>= cur`.
+let rec acPatFlattenAndAt (pat: int) (rem: int) (buf: int array) (cur: int) (ovFlag: int array) (ast: AstSoA) : int =
+    require (rem >= 0 && cur >= 0 && cur <= buf.Length && ovFlag.Length >= 1)
+    ensure fun r -> cur <= r && r <= buf.Length
+    decreases rem
+    if pat < 0 || pat >= ast.Kind.Length then cur
+    elif (int ast.Kind.[pat]) = (int NodeKind.PatAnd) then
+        if rem = 0 then
+            ovFlag.[0] <- 1
+            cur
+        else
+            let mid = acPatFlattenAndAt ast.F1.[pat].Idx (rem - 1) buf cur ovFlag ast
+            acPatFlattenAndAt ast.F2.[pat].Idx (rem - 1) buf mid ovFlag ast
+    elif cur < buf.Length then
+        buf.[cur] <- pat
+        cur + 1
+    else
+        ovFlag.[0] <- 1
+        cur
+
+/// Walk the active N-way `PatAnd` conjunction `conjBuf.[cStart .. cEnd - 1]` (already flattened of top-level
+/// `PatAnd`s) matched against a value of resolved type `ty`, checking at most one canonical obligation per slot
+/// (preferring deeper structural conjuncts over wholesale `PatVar`/`PatWild` bindings, and descending slot-by-slot
+/// across all matching structural conjuncts together so `((a, _) & (_, b) & (c, _))` checks `a` and `b` once each
+/// without spurious wildcard drops, while `((a, _) & (b, _))` flags the slot-1 wildcard drop as `CCS8368`).
+let rec acPatTokenBindersConjAt (conjBuf: int array) (cStart: int) (cEnd: int) (ovFlag: int array) (ty: int) (rem: int) (nested: bool) (scrLit: bool) (anchor: int) (arm: int) (fnBody: int) (seenOff: int array) (seenLen: int array) (seenCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (rem >= 0 && 0 <= cStart && cStart <= cEnd && cEnd <= conjBuf.Length
+        && ovFlag.Length >= 1 && seenCnt.Length >= 1 && seenOff.Length = seenLen.Length)
     decreases rem
     let lim = ast.Kind.Length
-    if pat >= 0 && pat < lim && ty > 0 && rem > 0 then
-        if pat2 >= 0 && pat2 < lim then
-            let w1 = acPatIsWild pat src tok ast
-            let w2 = acPatIsWild pat2 src tok ast
-            let k1 = (int ast.Kind.[pat])
-            let k2 = (int ast.Kind.[pat2])
-            if w1 && not w2 then
-                acPatTokenBindersAt pat2 (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif w2 then
-                acPatTokenBindersAt pat (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif acPatIsBindVar pat2 src tok ast then
-                acPatTokenBindersAt pat (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif acPatIsBindVar pat src tok ast then
-                acPatTokenBindersAt pat2 (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k1 = (int NodeKind.PatOr) then
-                acPatTokenBindersAt ast.F1.[pat].Idx pat2 ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                acPatTokenBindersAt ast.F2.[pat].Idx pat2 ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k2 = (int NodeKind.PatOr) then
-                acPatTokenBindersAt pat ast.F1.[pat2].Idx ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                acPatTokenBindersAt pat ast.F2.[pat2].Idx ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k1 = (int NodeKind.PatAnd) then
-                let l1 = ast.F1.[pat].Idx
-                let r1 = ast.F2.[pat].Idx
-                if acPatIsWild r1 src tok ast || acPatIsBindVar r1 src tok ast then
-                    acPatTokenBindersAt l1 pat2 ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                elif acPatIsWild l1 src tok ast || acPatIsBindVar l1 src tok ast then
-                    acPatTokenBindersAt r1 pat2 ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                else
-                    acPatTokenBindersAt l1 r1 ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                    acPatTokenBindersAt pat2 (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k2 = (int NodeKind.PatAnd) then
-                let l2 = ast.F1.[pat2].Idx
-                let r2 = ast.F2.[pat2].Idx
-                if acPatIsWild r2 src tok ast || acPatIsBindVar r2 src tok ast then
-                    acPatTokenBindersAt pat l2 ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                elif acPatIsWild l2 src tok ast || acPatIsBindVar l2 src tok ast then
-                    acPatTokenBindersAt pat r2 ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                else
-                    acPatTokenBindersAt pat (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                    acPatTokenBindersAt l2 r2 ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k1 = (int NodeKind.PatTup) && k2 = (int NodeKind.PatTup) && ast.F2.[pat].Idx = ast.F2.[pat2].Idx then
-                let tk = classifyType ty
-                let ti = ty - (int TypeRange.TupBase)
-                let pcRaw = ast.F2.[pat].Idx
-                let pc = if pcRaw > 0 then pcRaw else 0
-                if tk = TypeKind.Tuple && ti >= 0 && ti < st.[(stSlotIdx StateSlot.TupCnt)] && ti < sym.Core.Tup.Arity.Length && sym.Core.Tup.Arity.[ti] = pc then
-                    let mutable i = 0
-                    while i < pc do
-                        invariant (0 <= i && i <= pc)
-                        decreases (pc - i)
-                        acPatTokenBindersAt (acExAt ex (ast.F1.[pat].Idx + i)) (acExAt ex (ast.F1.[pat2].Idx + i)) (phgTupElemTy sym ti i) (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                        i <- i + 1
-            elif k1 = (int NodeKind.PatArr) && k2 = (int NodeKind.PatArr) && ast.F2.[pat].Idx = ast.F2.[pat2].Idx then
-                if isContiguousTy ty then
-                    let elTy = accessElemTy sym ty
-                    let pcRaw = ast.F2.[pat].Idx
-                    let pc = if pcRaw > 0 then pcRaw else 0
-                    let at = if ast.F3.[pat].Idx >= 0 then ast.F3.[pat].Idx else anchor
-                    let mutable i = 0
-                    while i < pc do
-                        invariant (0 <= i && i <= pc)
-                        decreases (pc - i)
-                        acPatTokenBindersAt (acExAt ex (ast.F1.[pat].Idx + i)) (acExAt ex (ast.F1.[pat2].Idx + i)) elTy (rem - 1) true scrLit at arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                        i <- i + 1
-            elif k1 = (int NodeKind.PatCons) && k2 = (int NodeKind.PatCons) then
-                if classifyType ty = TypeKind.List then
-                    acPatTokenBindersAt ast.F1.[pat].Idx ast.F1.[pat2].Idx (builtinListElemTy sym ty) (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                    acPatTokenBindersAt ast.F2.[pat].Idx ast.F2.[pat2].Idx ty (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                elif isContiguousTy ty then
-                    acPatTokenBindersAt ast.F1.[pat].Idx ast.F1.[pat2].Idx (accessElemTy sym ty) (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                    acPatTokenBindersAt ast.F2.[pat].Idx ast.F2.[pat2].Idx ty (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k1 = (int NodeKind.PatCtor) && k2 = (int NodeKind.PatCtor) then
-                let nt1 = ast.F1.[pat].Idx
-                let nt2 = ast.F1.[pat2].Idx
-                let pcRaw = ast.F3.[pat].Idx
-                let pc = if pcRaw > 0 then pcRaw else 0
-                if nt1 >= 0 && nt2 >= 0 && ast.F3.[pat2].Idx = ast.F3.[pat].Idx
-                    && bytesEq src (tokStart tok nt1) (tokLen tok nt1) src (tokStart tok nt2) (tokLen tok nt2) then
-                    let ps1 = ast.F2.[pat].Idx
-                    let ps2 = ast.F2.[pat2].Idx
-                    let tk = classifyType ty
-                    if tk = TypeKind.Option && tokEqLit src tok nt1 "Some" && pc = 1 then
-                        let oi = ty - (int TypeRange.OptBase)
-                        let slot = (symSlot SymRegion.OptBase) + oi
-                        if oi >= 0 && oi < st.[(stSlotIdx StateSlot.OptCnt)] && slot < sym.Raw.Length then
-                            acPatTokenBindersAt (acExAt ex ps1) (acExAt ex ps2) sym.Raw.[slot] (rem - 1) true scrLit nt1 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                    elif tk = TypeKind.Result && (tokEqLit src tok nt1 "Ok" || tokEqLit src tok nt1 "Error") && pc = 1 then
-                        let ro = ty - (int TypeRange.ResBase)
-                        if ro >= 0 && ro < st.[(stSlotIdx StateSlot.ResCnt)] && ro < sym.Core.Res.OkTy.Length then
-                            let pty = if tokEqLit src tok nt1 "Ok" then sym.Core.Res.OkTy.[ro] else sym.Core.Res.ErrTy.[ro]
-                            acPatTokenBindersAt (acExAt ex ps1) (acExAt ex ps2) pty (rem - 1) true scrLit nt1 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                    elif tk = TypeKind.Union then
-                        let di = ty - (int TypeRange.DuBase)
-                        let co = if di >= 0 && di < st.[(stSlotIdx StateSlot.DuCnt)] then findDuCaseForDu src sym di (tokStart tok nt1) (tokLen tok nt1) else -1
-                        if co >= 0 && co < sym.Core.DuCase.PayCnt.Length && sym.Core.DuCase.PayCnt.[co] = pc then
-                            let mutable i = 0
-                            while i < pc do
-                                invariant (0 <= i && i <= pc)
-                                decreases (pc - i)
-                                acPatTokenBindersAt (acExAt ex (ps1 + i)) (acExAt ex (ps2 + i)) (phgDuCasePayloadTy sym co i) (rem - 1) true scrLit nt1 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                                i <- i + 1
-            else
-                acPatTokenBindersAt pat (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+    if cStart < cEnd && ty > 0 then
+        if rem = 0 || ovFlag.[0] <> 0 then
+            if nested && not scrLit && acTyReaches ty AC_TY_REPLY_TOKEN src sym st then
+                acReport "CCS8368 [ReplyTokenNotConsumed]: a conjunction pattern exceeds checking capacity over a reply token" anchor DiagKind.ReplyTokenNotConsumed tok sym st
         else
-            let k = (int ast.Kind.[pat])
-            if acPatIsWild pat src tok ast then
-                if nested && not scrLit && acTyReaches ty AC_TY_REPLY_TOKEN src sym st then
-                    let at = if k = (int NodeKind.PatVar) then ast.F1.[pat].Idx else anchor
-                    acReport "CCS8368 [ReplyTokenNotConsumed]: a wildcard pattern discards a reply token" at DiagKind.ReplyTokenNotConsumed tok sym st
-            elif k = (int NodeKind.PatVar) then
-                let t = ast.F1.[pat].Idx
-                if t >= 0 && toPatVarKind ast.F4.[pat].Idx = PatVarKind.Bind
-                    && acPatSeenAdd seenOff seenLen seenCnt src (tokStart tok t) (tokLen tok t) then
-                    if acTyIsReplyToken ty src sym st then acCheckLocalTokenBinding arm arm t fnBody src tok ast ex sym st
-                    else acCheckLocalCompositeBinding ty arm arm t fnBody src tok ast ex sym st
-            elif k = (int NodeKind.PatOr) then
-                acPatTokenBindersAt ast.F1.[pat].Idx (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                acPatTokenBindersAt ast.F2.[pat].Idx (-1) ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k = (int NodeKind.PatAnd) then
-                acPatTokenBindersAt ast.F1.[pat].Idx ast.F2.[pat].Idx ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k = (int NodeKind.PatCons) then
-                if classifyType ty = TypeKind.List then
-                    acPatTokenBindersAt ast.F1.[pat].Idx (-1) (builtinListElemTy sym ty) (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                    acPatTokenBindersAt ast.F2.[pat].Idx (-1) ty (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                elif isContiguousTy ty then
-                    acPatTokenBindersAt ast.F1.[pat].Idx (-1) (accessElemTy sym ty) (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                    acPatTokenBindersAt ast.F2.[pat].Idx (-1) ty (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-            elif k = (int NodeKind.PatTup) then
-                let tk = classifyType ty
-                let ti = ty - (int TypeRange.TupBase)
-                let pcRaw = ast.F2.[pat].Idx
-                let pc = if pcRaw > 0 then pcRaw else 0
-                if tk = TypeKind.Tuple && ti >= 0 && ti < st.[(stSlotIdx StateSlot.TupCnt)] && ti < sym.Core.Tup.Arity.Length && sym.Core.Tup.Arity.[ti] = pc then
-                    let mutable i = 0
-                    while i < pc do
-                        invariant (0 <= i && i <= pc)
-                        decreases (pc - i)
-                        acPatTokenBindersAt (acExAt ex (ast.F1.[pat].Idx + i)) (-1) (phgTupElemTy sym ti i) (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                        i <- i + 1
-            elif k = (int NodeKind.PatArr) then
-                if isContiguousTy ty then
-                    let elTy = accessElemTy sym ty
-                    let ps = ast.F1.[pat].Idx
-                    let pcRaw = ast.F2.[pat].Idx
+            // 1. Distribute any `PatOr` conjunct across the rest of the conjunction.
+            let mutable orIdx = -1
+            let mutable oi = cStart
+            while oi < cEnd && orIdx < 0 do
+                invariant (cStart <= oi && oi <= cEnd)
+                decreases (cEnd - oi)
+                let pj = conjBuf.[oi]
+                if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatOr) then orIdx <- oi
+                oi <- oi + 1
+            if orIdx >= 0 then
+                let orPat = conjBuf.[orIdx]
+                // Branch 1: replace `orPat` with its left disjunct.
+                let mutable end1 = cEnd
+                let mutable j = cStart
+                while j < cEnd do
+                    invariant (cStart <= j && j <= cEnd && 0 <= end1 && cEnd <= end1 && end1 <= conjBuf.Length)
+                    decreases (cEnd - j)
+                    if j = orIdx then
+                        let ne = acPatFlattenAndAt ast.F1.[orPat].Idx lim conjBuf end1 ovFlag ast
+                        end1 <- ne
+                    elif end1 < conjBuf.Length then
+                        conjBuf.[end1] <- conjBuf.[j]
+                        end1 <- end1 + 1
+                    else ovFlag.[0] <- 1
+                    j <- j + 1
+                acPatTokenBindersConjAt conjBuf cEnd end1 ovFlag ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                // Branch 2: replace `orPat` with its right disjunct.
+                let mutable end2 = cEnd
+                let mutable j2 = cStart
+                while j2 < cEnd do
+                    invariant (cStart <= j2 && j2 <= cEnd && 0 <= end2 && cEnd <= end2 && end2 <= conjBuf.Length)
+                    decreases (cEnd - j2)
+                    if j2 = orIdx then
+                        let ne = acPatFlattenAndAt ast.F2.[orPat].Idx lim conjBuf end2 ovFlag ast
+                        end2 <- ne
+                    elif end2 < conjBuf.Length then
+                        conjBuf.[end2] <- conjBuf.[j2]
+                        end2 <- end2 + 1
+                    else ovFlag.[0] <- 1
+                    j2 <- j2 + 1
+                acPatTokenBindersConjAt conjBuf cEnd end2 ovFlag ty (rem - 1) nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+            else
+                // 2. Classify the flattened conjuncts: structural vs binding var vs wildcard.
+                let mutable firstTup = -1
+                let mutable firstArr = -1
+                let mutable firstCons = -1
+                let mutable firstCtor = -1
+                let mutable firstVar = -1
+                let mutable allWild = true
+                let mutable firstWildTok = anchor
+                let mutable ci = cStart
+                while ci < cEnd do
+                    invariant (cStart <= ci && ci <= cEnd)
+                    decreases (cEnd - ci)
+                    let pj = conjBuf.[ci]
+                    if pj >= 0 && pj < lim then
+                        let pk = (int ast.Kind.[pj])
+                        if acPatIsWild pj src tok ast then
+                            if pk = (int NodeKind.PatVar) && ast.F1.[pj].Idx >= 0 then firstWildTok <- ast.F1.[pj].Idx
+                        else
+                            allWild <- false
+                            if pk = (int NodeKind.PatTup) then (if firstTup < 0 then firstTup <- pj)
+                            elif pk = (int NodeKind.PatArr) then (if firstArr < 0 then firstArr <- pj)
+                            elif pk = (int NodeKind.PatCons) then (if firstCons < 0 then firstCons <- pj)
+                            elif pk = (int NodeKind.PatCtor) then (if firstCtor < 0 then firstCtor <- pj)
+                            elif acPatIsBindVar pj src tok ast then (if firstVar < 0 then firstVar <- pj)
+                    ci <- ci + 1
+                if firstTup >= 0 then
+                    let tk = classifyType ty
+                    let ti = ty - (int TypeRange.TupBase)
+                    let pcRaw = ast.F2.[firstTup].Idx
                     let pc = if pcRaw > 0 then pcRaw else 0
-                    let at = if ast.F3.[pat].Idx >= 0 then ast.F3.[pat].Idx else anchor
-                    let mutable i = 0
-                    while i < pc do
-                        invariant (0 <= i && i <= pc)
-                        decreases (pc - i)
-                        acPatTokenBindersAt (acExAt ex (ps + i)) (-1) elTy (rem - 1) true scrLit at arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                        i <- i + 1
-            elif k = (int NodeKind.PatCtor) then
-                let nt = ast.F1.[pat].Idx
-                let ps = ast.F2.[pat].Idx
-                let pcRaw = ast.F3.[pat].Idx
-                let pc = if pcRaw > 0 then pcRaw else 0
-                let tk = classifyType ty
-                if nt >= 0 && tk = TypeKind.Option && tokEqLit src tok nt "Some" && pc = 1 then
-                    let oi = ty - (int TypeRange.OptBase)
-                    let slot = (symSlot SymRegion.OptBase) + oi
-                    if oi >= 0 && oi < st.[(stSlotIdx StateSlot.OptCnt)] && slot < sym.Raw.Length then
-                        acPatTokenBindersAt (acExAt ex ps) (-1) sym.Raw.[slot] (rem - 1) true scrLit nt arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                elif nt >= 0 && tk = TypeKind.Result && (tokEqLit src tok nt "Ok" || tokEqLit src tok nt "Error") && pc = 1 then
-                    let ro = ty - (int TypeRange.ResBase)
-                    if ro >= 0 && ro < st.[(stSlotIdx StateSlot.ResCnt)] && ro < sym.Core.Res.OkTy.Length then
-                        let pty = if tokEqLit src tok nt "Ok" then sym.Core.Res.OkTy.[ro] else sym.Core.Res.ErrTy.[ro]
-                        acPatTokenBindersAt (acExAt ex ps) (-1) pty (rem - 1) true scrLit nt arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                elif nt >= 0 && tk = TypeKind.Union then
-                    let di = ty - (int TypeRange.DuBase)
-                    let co = if di >= 0 && di < st.[(stSlotIdx StateSlot.DuCnt)] then findDuCaseForDu src sym di (tokStart tok nt) (tokLen tok nt) else -1
-                    if co >= 0 && co < sym.Core.DuCase.PayCnt.Length && sym.Core.DuCase.PayCnt.[co] = pc then
-                        let mutable i = 0
-                        while i < pc do
-                            invariant (0 <= i && i <= pc)
-                            decreases (pc - i)
-                            acPatTokenBindersAt (acExAt ex (ps + i)) (-1) (phgDuCasePayloadTy sym co i) (rem - 1) true scrLit nt arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
-                            i <- i + 1
+                    if tk = TypeKind.Tuple && ti >= 0 && ti < st.[(stSlotIdx StateSlot.TupCnt)] && ti < sym.Core.Tup.Arity.Length && sym.Core.Tup.Arity.[ti] = pc then
+                        let mutable si = 0
+                        while si < pc do
+                            invariant (0 <= si && si <= pc)
+                            decreases (pc - si)
+                            let mutable endI = cEnd
+                            let mutable j = cStart
+                            while j < cEnd do
+                                invariant (cStart <= j && j <= cEnd && 0 <= endI && cEnd <= endI && endI <= conjBuf.Length)
+                                decreases (cEnd - j)
+                                let pj = conjBuf.[j]
+                                if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatTup) && ast.F2.[pj].Idx = pc then
+                                    let ne = acPatFlattenAndAt (acExAt ex (ast.F1.[pj].Idx + si)) lim conjBuf endI ovFlag ast
+                                    endI <- ne
+                                j <- j + 1
+                            acPatTokenBindersConjAt conjBuf cEnd endI ovFlag (phgTupElemTy sym ti si) (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                            si <- si + 1
+                elif firstArr >= 0 then
+                    if isContiguousTy ty then
+                        let elTy = accessElemTy sym ty
+                        let pcRaw = ast.F2.[firstArr].Idx
+                        let pc = if pcRaw > 0 then pcRaw else 0
+                        let at = if ast.F3.[firstArr].Idx >= 0 then ast.F3.[firstArr].Idx else anchor
+                        let mutable consistent = true
+                        let mutable cj = cStart
+                        while cj < cEnd && consistent do
+                            invariant (cStart <= cj && cj <= cEnd)
+                            decreases (cEnd - cj)
+                            let pj = conjBuf.[cj]
+                            if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatArr) && ast.F2.[pj].Idx <> pc then consistent <- false
+                            cj <- cj + 1
+                        if consistent then
+                            let mutable si = 0
+                            while si < pc do
+                                invariant (0 <= si && si <= pc)
+                                decreases (pc - si)
+                                let mutable endI = cEnd
+                                let mutable j = cStart
+                                while j < cEnd do
+                                    invariant (cStart <= j && j <= cEnd && 0 <= endI && cEnd <= endI && endI <= conjBuf.Length)
+                                    decreases (cEnd - j)
+                                    let pj = conjBuf.[j]
+                                    if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatArr) && ast.F2.[pj].Idx = pc then
+                                        let ne = acPatFlattenAndAt (acExAt ex (ast.F1.[pj].Idx + si)) lim conjBuf endI ovFlag ast
+                                        endI <- ne
+                                    j <- j + 1
+                                acPatTokenBindersConjAt conjBuf cEnd endI ovFlag elTy (rem - 1) true scrLit at arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                                si <- si + 1
+                elif firstCons >= 0 then
+                    let elemTy =
+                        if classifyType ty = TypeKind.List then builtinListElemTy sym ty
+                        elif isContiguousTy ty then accessElemTy sym ty
+                        else 0
+                    if elemTy > 0 then
+                        let mutable endH = cEnd
+                        let mutable jh = cStart
+                        while jh < cEnd do
+                            invariant (cStart <= jh && jh <= cEnd && 0 <= endH && cEnd <= endH && endH <= conjBuf.Length)
+                            decreases (cEnd - jh)
+                            let pj = conjBuf.[jh]
+                            if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatCons) then
+                                let ne = acPatFlattenAndAt ast.F1.[pj].Idx lim conjBuf endH ovFlag ast
+                                endH <- ne
+                            jh <- jh + 1
+                        acPatTokenBindersConjAt conjBuf cEnd endH ovFlag elemTy (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                        let mutable endT = cEnd
+                        let mutable jt = cStart
+                        while jt < cEnd do
+                            invariant (cStart <= jt && jt <= cEnd && 0 <= endT && cEnd <= endT && endT <= conjBuf.Length)
+                            decreases (cEnd - jt)
+                            let pj = conjBuf.[jt]
+                            if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatCons) then
+                                let ne = acPatFlattenAndAt ast.F2.[pj].Idx lim conjBuf endT ovFlag ast
+                                endT <- ne
+                            jt <- jt + 1
+                        acPatTokenBindersConjAt conjBuf cEnd endT ovFlag ty (rem - 1) true scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                elif firstCtor >= 0 then
+                    let nt0 = ast.F1.[firstCtor].Idx
+                    let pcRaw = ast.F3.[firstCtor].Idx
+                    let pc = if pcRaw > 0 then pcRaw else 0
+                    if nt0 >= 0 then
+                        let mutable consistent = true
+                        let mutable cj = cStart
+                        while cj < cEnd && consistent do
+                            invariant (cStart <= cj && cj <= cEnd)
+                            decreases (cEnd - cj)
+                            let pj = conjBuf.[cj]
+                            if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatCtor) then
+                                let ntj = ast.F1.[pj].Idx
+                                if ntj < 0 || ast.F3.[pj].Idx <> pc
+                                    || not (bytesEq src (tokStart tok nt0) (tokLen tok nt0) src (tokStart tok ntj) (tokLen tok ntj)) then
+                                    consistent <- false
+                            cj <- cj + 1
+                        if consistent then
+                            let tk = classifyType ty
+                            if tk = TypeKind.Option && tokEqLit src tok nt0 "Some" && pc = 1 then
+                                let oi2 = ty - (int TypeRange.OptBase)
+                                let slot = (symSlot SymRegion.OptBase) + oi2
+                                if oi2 >= 0 && oi2 < st.[(stSlotIdx StateSlot.OptCnt)] && slot < sym.Raw.Length then
+                                    let mutable endI = cEnd
+                                    let mutable j = cStart
+                                    while j < cEnd do
+                                        invariant (cStart <= j && j <= cEnd && 0 <= endI && cEnd <= endI && endI <= conjBuf.Length)
+                                        decreases (cEnd - j)
+                                        let pj = conjBuf.[j]
+                                        if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatCtor) then
+                                            let ne = acPatFlattenAndAt (acExAt ex ast.F2.[pj].Idx) lim conjBuf endI ovFlag ast
+                                            endI <- ne
+                                        j <- j + 1
+                                    acPatTokenBindersConjAt conjBuf cEnd endI ovFlag sym.Raw.[slot] (rem - 1) true scrLit nt0 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                            elif tk = TypeKind.Result && (tokEqLit src tok nt0 "Ok" || tokEqLit src tok nt0 "Error") && pc = 1 then
+                                let ro = ty - (int TypeRange.ResBase)
+                                if ro >= 0 && ro < st.[(stSlotIdx StateSlot.ResCnt)] && ro < sym.Core.Res.OkTy.Length then
+                                    let pty = if tokEqLit src tok nt0 "Ok" then sym.Core.Res.OkTy.[ro] else sym.Core.Res.ErrTy.[ro]
+                                    let mutable endI = cEnd
+                                    let mutable j = cStart
+                                    while j < cEnd do
+                                        invariant (cStart <= j && j <= cEnd && 0 <= endI && cEnd <= endI && endI <= conjBuf.Length)
+                                        decreases (cEnd - j)
+                                        let pj = conjBuf.[j]
+                                        if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatCtor) then
+                                            let ne = acPatFlattenAndAt (acExAt ex ast.F2.[pj].Idx) lim conjBuf endI ovFlag ast
+                                            endI <- ne
+                                        j <- j + 1
+                                    acPatTokenBindersConjAt conjBuf cEnd endI ovFlag pty (rem - 1) true scrLit nt0 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                            elif tk = TypeKind.Union then
+                                let di = ty - (int TypeRange.DuBase)
+                                let co = if di >= 0 && di < st.[(stSlotIdx StateSlot.DuCnt)] then findDuCaseForDu src sym di (tokStart tok nt0) (tokLen tok nt0) else -1
+                                if co >= 0 && co < sym.Core.DuCase.PayCnt.Length && sym.Core.DuCase.PayCnt.[co] = pc then
+                                    let mutable si = 0
+                                    while si < pc do
+                                        invariant (0 <= si && si <= pc)
+                                        decreases (pc - si)
+                                        let mutable endI = cEnd
+                                        let mutable j = cStart
+                                        while j < cEnd do
+                                            invariant (cStart <= j && j <= cEnd && 0 <= endI && cEnd <= endI && endI <= conjBuf.Length)
+                                            decreases (cEnd - j)
+                                            let pj = conjBuf.[j]
+                                            if pj >= 0 && pj < lim && (int ast.Kind.[pj]) = (int NodeKind.PatCtor) then
+                                                let ne = acPatFlattenAndAt (acExAt ex (ast.F2.[pj].Idx + si)) lim conjBuf endI ovFlag ast
+                                                endI <- ne
+                                            j <- j + 1
+                                        acPatTokenBindersConjAt conjBuf cEnd endI ovFlag (phgDuCasePayloadTy sym co si) (rem - 1) true scrLit nt0 arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                                        si <- si + 1
+                elif firstVar >= 0 then
+                    let t = ast.F1.[firstVar].Idx
+                    if t >= 0 && acPatSeenAdd seenOff seenLen seenCnt src (tokStart tok t) (tokLen tok t) then
+                        if acTyIsReplyToken ty src sym st then acCheckLocalTokenBinding arm arm t fnBody src tok ast ex sym st
+                        else acCheckLocalCompositeBinding ty arm arm t fnBody src tok ast ex sym st
+                elif allWild then
+                    if nested && not scrLit && acTyReaches ty AC_TY_REPLY_TOKEN src sym st then
+                        acReport "CCS8368 [ReplyTokenNotConsumed]: a wildcard pattern discards a reply token" firstWildTok DiagKind.ReplyTokenNotConsumed tok sym st
+
+/// Entry wrapper for `acPatTokenBindersConjAt` starting from a single arm pattern `pat`.
+let acPatTokenBinders (pat: int) (ty: int) (nested: bool) (scrLit: bool) (anchor: int) (arm: int) (fnBody: int) (seenOff: int array) (seenLen: int array) (seenCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (seenCnt.Length >= 1 && seenOff.Length = seenLen.Length)
+    let conjBuf : int array = Array.zeroCreate AC_PAT_CONJ_CAP
+    let ovFlag : int array = Array.zeroCreate 1
+    let cEnd = acPatFlattenAndAt pat ast.Kind.Length conjBuf 0 ovFlag ast
+    acPatTokenBindersConjAt conjBuf 0 cEnd ovFlag ty ast.Kind.Length nested scrLit anchor arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
 
 /// Reply-token linearity for every reply token introduced inside `nid` by a binder other than a parameter: `match` arm
 /// pattern variables (scoped to their arm) and `let` / `let (..)` bindings (scoped to their enclosing block) whose
 /// value is a `ReplyToken<...>` that does not alias an outer binding (see `acCheckLocalTokenBinding`), or a composite
-/// carrying one (see `acCheckLocalCompositeBinding`). A wildcard (`let (a, _) = p`, `(a, _)`, `Some _`, `Ask _`,
-/// `None | _`) over a token-carrying position of an opaque value drops the token: `CCS8368`.
+/// carrying one (see `acCheckLocalCompositeBinding`). A wildcard (`let _ = makeTok ()`, `let (a, _) = p`, `(a, _)`,
+/// `Some _`, `Ask _`, `None | _`), discarded block statement, or non-consuming call (`ignore (makeTok ())`) over a
+/// fresh token-carrying value drops the token: `CCS8368`.
 let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (nid >= 0 && rem >= 0)
     decreases rem
-    if nid >= 0 && nid < ast.Kind.Length then
+    let lim = ast.Kind.Length
+    if nid >= 0 && nid < lim then
         let k = (int ast.Kind.[nid])
         if k = (int NodeKind.Lambda) then
             // A closure's own reply-token parameters are linear over its body (`fun (t: ReplyToken<_>) -> ..`, a local
             // `let g (t: ReplyToken<_>) = ..`): every invocation must consume each exactly once, which is what lets a
             // direct call `g tok` count as consuming `tok` (`acCallConsumesArg`).
             acCheckParamTokens ast.F1.[nid].Idx ast.F2.[nid].Idx ast.F3.[nid].Idx nid fnBody src tok ast ex sym st
+        elif k = (int NodeKind.Call) then
+            // Check fresh token-carrying arguments handed to `ignore` or any non-ctor, non-consuming call whose result
+            // does not carry reply tokens (e.g. `ignore (makeTok ())`, `sink (makePair ())`).
+            if not (acIsCtorApp nid src tok ast sym st) then
+                let callee = acPeel ast.F1.[nid].Idx ast
+                let isIgnore =
+                    callee >= 0 && callee < lim && (int ast.Kind.[callee]) = (int NodeKind.Var)
+                    && ast.F1.[callee].Idx >= 0 && tokEqLit src tok ast.F1.[callee].Idx "ignore"
+                    && acVarBinder callee fnBody src tok ast ex < 0
+                let retTy = ast.Ty.[nid].Idx
+                let retCarriesTok = retTy > 0 && acTyReaches retTy AC_TY_REPLY_TOKEN src sym st
+                if isIgnore || not retCarriesTok then
+                    let aCntRaw = ast.F3.[nid].Idx
+                    let aCnt = if aCntRaw > 0 then aCntRaw else 0
+                    let mutable ai = 0
+                    while ai < aCnt do
+                        invariant (0 <= ai && ai <= aCnt)
+                        decreases (aCnt - ai)
+                        let arg = acArg nid ai ast ex
+                        if arg >= 0 && arg < lim then
+                            let aty = ast.Ty.[arg].Idx
+                            if aty > 0 && acTyReaches aty AC_TY_REPLY_TOKEN src sym st
+                                && (isIgnore || not (acCallConsumesArg nid ai false fnBody src tok ast ex sym st))
+                                && not (acIsKnownTokenVal arg true fnBody src tok ast ex sym st) then
+                                acReport "CCS8368 [ReplyTokenNotConsumed]: a call discards a fresh reply token" (acNodeAnchorTok arg ast) DiagKind.ReplyTokenNotConsumed tok sym st
+                        ai <- ai + 1
         elif k = (int NodeKind.Match) then
             let scr = ast.F1.[nid].Idx
-            let scrTy = if scr >= 0 && scr < ast.Kind.Length then ast.Ty.[scr].Idx else 0
-            // A composite-literal scrutinee's components are charged to their own bindings: a wildcard drops no token.
-            let scrLit = acIsCompositeLit (acResolveExpr scr fnBody src tok ast ex) src tok ast sym st
+            let scrTy = if scr >= 0 && scr < lim then ast.Ty.[scr].Idx else 0
+            // A composite-literal scrutinee whose token-carrying components are all known aliases/literals has its
+            // components charged to their own bindings: a wildcard drops no token.
+            let scrLit =
+                acIsCompositeLit (acResolveExpr scr fnBody src tok ast ex) src tok ast sym st
+                && acIsKnownTokenVal scr true fnBody src tok ast ex sym st
             let scrHasTok = scrTy > 0 && not scrLit && acTyReaches scrTy AC_TY_REPLY_TOKEN src sym st
             let scrTk = if scrHasTok then classifyType scrTy else TypeKind.Unknown
             let duDi = if scrHasTok && scrTk = TypeKind.Union then scrTy - (int TypeRange.DuBase) else -1
@@ -5780,13 +6560,13 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                 invariant (0 <= ai && ai <= aCnt)
                 decreases (aCnt - ai)
                 let arm = acExAt ex (aStart + ai)
-                if arm >= 0 && arm < ast.Kind.Length && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) then
+                if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) then
                     let pat = ast.F1.[arm].Idx
                     let guard = ast.F2.[arm].Idx
                     seenCnt.[0] <- 0
-                    acPatTokenBindersAt pat (-1) scrTy ast.Kind.Length false scrLit (acNodeAnchorTok scr ast) arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
+                    acPatTokenBinders pat scrTy false scrLit (acNodeAnchorTok scr ast) arm fnBody seenOff seenLen seenCnt src tok ast ex sym st
                     if scrHasTok then
-                        if acPatContainsTopWildAt pat ast.Kind.Length src tok ast then
+                        if acPatContainsTopWildAt pat lim src tok ast then
                             let mutable dropped = false
                             if scrTk = TypeKind.Option then
                                 dropped <- covered.[0] = 0
@@ -5820,10 +6600,10 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                                 // Tuple, Record, ReplyToken, or any other token-carrying type: top-level `_` always drops it.
                                 dropped <- true
                             if dropped then
-                                let at = if pat >= 0 && pat < ast.Kind.Length && (int ast.Kind.[pat]) = (int NodeKind.PatVar) then ast.F1.[pat].Idx else acNodeAnchorTok scr ast
+                                let at = if pat >= 0 && pat < lim && (int ast.Kind.[pat]) = (int NodeKind.PatVar) then ast.F1.[pat].Idx else acNodeAnchorTok scr ast
                                 acReport "CCS8368 [ReplyTokenNotConsumed]: a wildcard arm discards a reply token" at DiagKind.ReplyTokenNotConsumed tok sym st
                         elif guard < 0 then
-                            acMarkCoveredPatAt pat scrTy ast.Kind.Length covered src tok ast ex sym st
+                            acMarkCoveredPatAt pat scrTy lim covered src tok ast ex sym st
                 ai <- ai + 1
         elif k = (int NodeKind.Block) then
             let bcRaw = ast.F2.[nid].Idx
@@ -5833,16 +6613,29 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                 invariant (0 <= si && si <= bc)
                 decreases (bc - si)
                 let s = acExAt ex (ast.F1.[nid].Idx + si)
-                if s >= 0 && s < ast.Kind.Length then
+                if s >= 0 && s < lim then
                     let sk = (int ast.Kind.[s])
-                    if sk = (int NodeKind.Let) && ast.F1.[s].Idx >= 0 then
+                    if sk = (int NodeKind.Let) then
+                        let nt = ast.F1.[s].Idx
+                        let isWild = nt < 0 || tokEqLit src tok nt "_"
                         let rhs = acPeel ast.F4.[s].Idx ast
-                        if rhs >= 0 && rhs < ast.Kind.Length && acTyIsReplyToken ast.Ty.[rhs].Idx src sym st then
-                            acCheckLocalTokenBinding nid s ast.F1.[s].Idx fnBody src tok ast ex sym st
+                        let rty = if rhs >= 0 && rhs < lim then ast.Ty.[rhs].Idx else 0
+                        if isWild then
+                            if rty > 0 && acTyReaches rty AC_TY_REPLY_TOKEN src sym st
+                                && not (acIsKnownTokenVal rhs true fnBody src tok ast ex sym st) then
+                                let at = if nt >= 0 then nt else acNodeAnchorTok rhs ast
+                                acReport "CCS8368 [ReplyTokenNotConsumed]: a wildcard binding discards a fresh reply token" at DiagKind.ReplyTokenNotConsumed tok sym st
+                        elif rty > 0 then
+                            if acTyIsReplyToken rty src sym st then
+                                acCheckLocalTokenBinding nid s nt fnBody src tok ast ex sym st
+                            else
+                                acCheckLocalCompositeBinding rty nid s nt fnBody src tok ast ex sym st
                     elif sk = (int NodeKind.LetTup) then
                         let rhs = acPeel ast.F3.[s].Idx ast
-                        let rty = if rhs >= 0 && rhs < ast.Kind.Length then ast.Ty.[rhs].Idx else 0
-                        let rhsLit = acIsCompositeLit (acResolveExpr rhs fnBody src tok ast ex) src tok ast sym st
+                        let rty = if rhs >= 0 && rhs < lim then ast.Ty.[rhs].Idx else 0
+                        let rhsLit =
+                            acIsCompositeLit (acResolveExpr rhs fnBody src tok ast ex) src tok ast sym st
+                            && acIsKnownTokenVal rhs true fnBody src tok ast ex sym st
                         let ti = rty - (int TypeRange.TupBase)
                         let arRaw = ast.F2.[s].Idx
                         let ar = if arRaw > 0 then arRaw else 0
@@ -5863,6 +6656,16 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                                     acCheckLocalTokenBinding nid s nt fnBody src tok ast ex sym st
                                 elif nt >= 0 then acCheckLocalCompositeBinding ety nid s nt fnBody src tok ast ex sym st
                                 ei <- ei + 1
+                    elif si < bc - 1
+                        && sk <> (int NodeKind.ProveLet) && sk <> (int NodeKind.ProveLetTup)
+                        && sk <> (int NodeKind.Require) && sk <> (int NodeKind.Ensure)
+                        && sk <> (int NodeKind.Invariant) && sk <> (int NodeKind.Decreases)
+                        && sk <> (int NodeKind.Prove) then
+                        let ps = acPeel s ast
+                        let sty = if ps >= 0 && ps < lim then ast.Ty.[ps].Idx else 0
+                        if sty > 0 && acTyReaches sty AC_TY_REPLY_TOKEN src sym st
+                            && not (acIsKnownTokenVal ps true fnBody src tok ast ex sym st) then
+                            acReport "CCS8368 [ReplyTokenNotConsumed]: a discarded statement drops a fresh reply token" (acNodeAnchorTok ps ast) DiagKind.ReplyTokenNotConsumed tok sym st
                 si <- si + 1
         let cc = acChildCnt nid ast
         let mutable i = 0
