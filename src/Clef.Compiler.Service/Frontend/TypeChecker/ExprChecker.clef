@@ -20,6 +20,7 @@ open Clef.Compiler.Service.Baker.GeometricFrameElaborator
 open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
 open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
 
 /// Resolve a callee AST (`NodeKind.Var` or `NodeKind.Field`) to a generic template function ID (`>= 0`), or `-1` if not a generic template call with zero explicit type args.
 let tcFindPhantomCallTemplateFi (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
@@ -1390,6 +1391,35 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if argCnt <> 1 || not hasSpan || ty = (int PrimType.Unknown) then
                     reportOblDiagAt "CCS0001 [TypeMismatch]: Measure.convert<'V> expects an explicit target measure and one measured int or float argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                     ty <- aTy
+            elif acIntrinsicFnOf callee src tok ast sym st >= 0 then
+                // `Clef.Core.Actors` intrinsics: bodiless generic vals, so the declared signature is instantiated in
+                // place (return-first, then argument-by-argument) instead of specialized. Phase A wait, continuation
+                // and supervision checks run after typing (`acCheckActorPhaseA`); Baker saturates the frames.
+                let fiA = acIntrinsicFnOf callee src tok ast sym st
+                let dnA = _sFn.DeclNode.[fiA]
+                let pStartA = _sFn.ParamStart.[fiA]
+                let pCntA = if _sFn.ParamCnt.[fiA] > 0 then _sFn.ParamCnt.[fiA] else 0
+                let retNA = if dnA >= 0 then ast.F4.[dnA].Idx else -1
+                let inferredA : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                if expectedTy <> (int PrimType.Unknown) then
+                    acUnifyType retNA expectedTy fiA inferredA src tok ast ex sym
+                let mutable aiA = 0
+                while aiA < argCnt do
+                    let argNA = ex.[argStart + aiA]
+                    let pTyNA = if aiA < pCntA then ast.F2.[ex.[pStartA + aiA]].Idx else -1
+                    let expA = acInstType pTyNA fiA inferredA false src tok ast ex sym st
+                    let atA = checkExpr argNA expA src tok ast ex sym strBuf st
+                    acUnifyType pTyNA atA fiA inferredA src tok ast ex sym
+                    if expA <> (int PrimType.Unknown) && atA <> (int PrimType.Unknown) && atA <> expA && not (tcTypesTupleCompat atA expA false sym 0) then
+                        let atTokA = tcAstTok ast argNA 0
+                        let tmAuxA = ((expA &&& 65535) <<< 16) ||| (atA &&& 65535)
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: intrinsic argument type mismatch" (if atTokA >= 0 then tokStart tok atTokA else 0) (if atTokA >= 0 then tokLen tok atTokA else 1) (int DiagKind.TypeMismatch) tmAuxA sym st
+                    if atA >= (int TypeRange.FnBase) && atA < (int TypeRange.TvarBase) then
+                        tcMarkEscapeExpr argNA ast ex sym st 0
+                    aiA <- aiA + 1
+                ast.F4.[o] <- nodeIndex ((int CallKind.User))
+                ast.F5.[o] <- fiA
+                ty <- acInstType retNA fiA inferredA true src tok ast ex sym st
             elif naIntrinsicOf callee src tok ast sym st > 0 then
                 // RFC 0014 signal / named tensor intrinsics: typed and layout-checked here, elaborated by Baker (`bakeNamedTensors`).
                 let nCode = naIntrinsicOf callee src tok ast sym st

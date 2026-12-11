@@ -1,0 +1,1003 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetAbbrevs
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetTypeMatch
+open Clef.Compiler.Service.Baker.CeElaborator
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+
+// =========================================================================
+// Phase A static checking of the `Clef.Core.Actors` intrinsic surface
+// (`Actor.*`, `ReplyToken.*`, `DCont.*`, `Prospero.*`, `PlatformAsync.*`).
+//
+// Governing chapters: synchronous-rpc-liveness.md (CCS8360-CCS8363),
+// dcont-representation.md §6 (VC-STATE / VC-ONE / VC-MULTI / VC-ABORT-DROP),
+// prospero-supervision.md §3, §5-§10 (CCS8364-CCS8375).
+//
+// Two halves:
+//   * Typing support (`acIntrinsicFnOf`, `acIntrinsicTpCollect`): the intrinsic
+//     vals are declared generic in the prelude but carry no body, so ExprChecker
+//     instantiates their declared signature in place instead of monomorphizing.
+//   * The post-typecheck pass `acCheckActorPhaseA`, run once per compilation from
+//     FileChecker. It is a pure AST analysis: no PHG mutation, no allocation inside
+//     the walkers. Every walker recurses only into children whose node id is
+//     strictly smaller than the parent's (the arena parser allocates children
+//     first), so `decreases nid` is a real structural measure.
+//
+// `DCont.*` is a frontend surface only: Baker saturates frames into PHG `Frame`
+// structure (`memref<Exi8>` + `scf.index_switch`); nothing here emits MLIR.
+// =========================================================================
+
+// ---- Actor-family module tags --------------------------------------------
+let literal AC_MOD_NONE = 0
+let literal AC_MOD_ACTOR = 1
+let literal AC_MOD_REPLY = 2
+let literal AC_MOD_DCONT = 3
+let literal AC_MOD_PROSPERO = 4
+let literal AC_MOD_PLATFORM = 5
+
+// ---- Intrinsic codes -------------------------------------------------------
+let literal AC_IN_NONE = 0
+let literal AC_IN_SELF = 1
+let literal AC_IN_TELL = 2
+let literal AC_IN_SEND_TOKEN = 3
+let literal AC_IN_PAR = 4
+let literal AC_IN_PAR_PRIO = 5
+let literal AC_IN_PAR_SUP = 6
+let literal AC_IN_PAR_OWNED = 7
+let literal AC_IN_TURN_FUEL = 8
+let literal AC_IN_REPLY = 9
+let literal AC_IN_DC_FRAME = 10
+let literal AC_IN_DC_SUSPEND = 11
+let literal AC_IN_DC_RESUME = 12
+let literal AC_IN_DC_CLONE = 13
+let literal AC_IN_DC_ABORT_DROP = 14
+let literal AC_IN_DC_STATE = 15
+let literal AC_IN_PR_RESET = 16
+let literal AC_IN_PR_GEN_WRAP = 17
+let literal AC_IN_PR_XFER = 18
+let literal AC_IN_PR_RETIRE = 19
+let literal AC_IN_PR_DISPATCH = 20
+let literal AC_IN_PA_SUBMIT = 21
+let literal AC_IN_PA_CANCEL = 22
+let literal AC_IN_PA_COMPLETE = 23
+
+// ---- Affine use-count modes -------------------------------------------------
+let literal AC_USE_MOVE = 0      // every by-value occurrence of the name is a move (ReplyToken linearity)
+let literal AC_USE_RESUME = 1    // only `DCont.resume name ...` claims the frame (VC-ONE)
+
+// Counts saturate here: linearity only distinguishes 0, 1 and "more than one".
+let literal AC_USE_SAT = 3
+
+// `CCS8360` aux: the `WaitReason` discriminant `RequestedSupervision` renders as info.
+let literal AC_WAIT_REQUESTED_SUPERVISION = 2
+
+// Bit width beyond which `2^genBits` exceeds every representable restart count.
+let literal AC_GEN_BITS_SATURATED = 30
+
+let literal AC_NO_BOUND = -2147483647
+
+prove ac_codes_ordered =
+    ensure (AC_IN_NONE < AC_IN_SELF && AC_IN_SELF < AC_IN_TELL && AC_IN_TELL < AC_IN_SEND_TOKEN && AC_IN_SEND_TOKEN < AC_IN_PAR
+        && AC_IN_PAR < AC_IN_PAR_PRIO && AC_IN_PAR_PRIO < AC_IN_PAR_SUP && AC_IN_PAR_SUP < AC_IN_PAR_OWNED && AC_IN_PAR_OWNED < AC_IN_TURN_FUEL
+        && AC_IN_TURN_FUEL < AC_IN_REPLY && AC_IN_REPLY < AC_IN_DC_FRAME && AC_IN_DC_FRAME < AC_IN_DC_SUSPEND && AC_IN_DC_SUSPEND < AC_IN_DC_RESUME
+        && AC_IN_DC_RESUME < AC_IN_DC_CLONE && AC_IN_DC_CLONE < AC_IN_DC_ABORT_DROP && AC_IN_DC_ABORT_DROP < AC_IN_DC_STATE
+        && AC_IN_DC_STATE < AC_IN_PR_RESET && AC_IN_PR_RESET < AC_IN_PR_GEN_WRAP && AC_IN_PR_GEN_WRAP < AC_IN_PR_XFER
+        && AC_IN_PR_XFER < AC_IN_PR_RETIRE && AC_IN_PR_RETIRE < AC_IN_PR_DISPATCH && AC_IN_PR_DISPATCH < AC_IN_PA_SUBMIT
+        && AC_IN_PA_SUBMIT < AC_IN_PA_CANCEL && AC_IN_PA_CANCEL < AC_IN_PA_COMPLETE)
+
+prove ac_use_modes_distinct =
+    ensure (AC_USE_MOVE <> AC_USE_RESUME && AC_USE_SAT > 1 && AC_NO_BOUND < 0 && AC_GEN_BITS_SATURATED < 31)
+
+// =========================================================================
+// Intrinsic recognition
+// =========================================================================
+
+/// Actor-family tag of the module named by token `t`.
+let acModTag (src: int array) (tok: TokenSoA) (t: int) : int =
+    if t < 0 then AC_MOD_NONE
+    elif tokEqLit src tok t "Actor" then AC_MOD_ACTOR
+    elif tokEqLit src tok t "ReplyToken" then AC_MOD_REPLY
+    elif tokEqLit src tok t "DCont" then AC_MOD_DCONT
+    elif tokEqLit src tok t "Prospero" then AC_MOD_PROSPERO
+    elif tokEqLit src tok t "PlatformAsync" then AC_MOD_PLATFORM
+    else AC_MOD_NONE
+
+/// Intrinsic code of member token `m` inside actor-family module `modTag`.
+let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
+    if m < 0 then AC_IN_NONE
+    elif modTag = AC_MOD_ACTOR then
+        if tokEqLit src tok m "self" then AC_IN_SELF
+        elif tokEqLit src tok m "tell" then AC_IN_TELL
+        elif tokEqLit src tok m "sendWithToken" then AC_IN_SEND_TOKEN
+        elif tokEqLit src tok m "postAndReply" then AC_IN_PAR
+        elif tokEqLit src tok m "postAndReplyWithPriority" then AC_IN_PAR_PRIO
+        elif tokEqLit src tok m "postAndReplySupervised" then AC_IN_PAR_SUP
+        elif tokEqLit src tok m "tryPostAndReplyOwned" then AC_IN_PAR_OWNED
+        elif tokEqLit src tok m "turnStrictFuel" then AC_IN_TURN_FUEL
+        else AC_IN_NONE
+    elif modTag = AC_MOD_REPLY then
+        if tokEqLit src tok m "reply" then AC_IN_REPLY else AC_IN_NONE
+    elif modTag = AC_MOD_DCONT then
+        if tokEqLit src tok m "frame" then AC_IN_DC_FRAME
+        elif tokEqLit src tok m "suspend" then AC_IN_DC_SUSPEND
+        elif tokEqLit src tok m "resume" then AC_IN_DC_RESUME
+        elif tokEqLit src tok m "cloneFrame" then AC_IN_DC_CLONE
+        elif tokEqLit src tok m "registerAbortDrop" then AC_IN_DC_ABORT_DROP
+        elif tokEqLit src tok m "checkStateRange" then AC_IN_DC_STATE
+        else AC_IN_NONE
+    elif modTag = AC_MOD_PROSPERO then
+        if tokEqLit src tok m "resetFrame" then AC_IN_PR_RESET
+        elif tokEqLit src tok m "checkGenWrap" then AC_IN_PR_GEN_WRAP
+        elif tokEqLit src tok m "transferForeignHandle" then AC_IN_PR_XFER
+        elif tokEqLit src tok m "retireToken" then AC_IN_PR_RETIRE
+        elif tokEqLit src tok m "dispatchControlViaMailbox" then AC_IN_PR_DISPATCH
+        else AC_IN_NONE
+    elif modTag = AC_MOD_PLATFORM then
+        if tokEqLit src tok m "submit" then AC_IN_PA_SUBMIT
+        elif tokEqLit src tok m "cancel" then AC_IN_PA_CANCEL
+        elif tokEqLit src tok m "onComplete" then AC_IN_PA_COMPLETE
+        else AC_IN_NONE
+    else AC_IN_NONE
+
+/// Function index of the trusted `[<ClefIntrinsic>]` val named by the `Mod.member` callee, else `-1`.
+/// A local binding that shadows the module name, a user module of the same name, or a non-intrinsic
+/// member never resolves here.
+let acIntrinsicFnOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    if callee < 0 || callee >= ast.Kind.Length || (int ast.Kind.[callee]) <> (int NodeKind.Field) then -1
+    else
+        let lhs = ast.F1.[callee].Idx
+        let mTok = ast.F2.[callee].Idx
+        if lhs < 0 || lhs >= ast.Kind.Length || mTok < 0 || (int ast.Kind.[lhs]) <> (int NodeKind.Var) then -1
+        else
+            let modTok = ast.F1.[lhs].Idx
+            let tag = acModTag src tok modTok
+            if tag = AC_MOD_NONE || acMemberCode tag src tok mTok = AC_IN_NONE then -1
+            else
+                let ns = tokStart tok modTok
+                let nl = tokLen tok modTok
+                if findLocal src sym st ns nl >= 0 then -1
+                else
+                    let modId = findMod src sym st ns nl
+                    if modId < 0 then -1
+                    else
+                        let fi = findFnInMod src sym st modId (tokStart tok mTok) (tokLen tok mTok)
+                        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+                        if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.CoreIntrinsic then fi
+                        else -1
+
+/// Intrinsic code of a `Mod.member` callee (`AC_IN_NONE` unless it resolves to a trusted intrinsic val).
+let acCalleeCode (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    if acIntrinsicFnOf callee src tok ast sym st < 0 then AC_IN_NONE
+    else
+        let lhs = ast.F1.[callee].Idx
+        acMemberCode (acModTag src tok ast.F1.[lhs].Idx) src tok ast.F2.[callee].Idx
+
+/// Intrinsic code of call node `n` (`AC_IN_NONE` for any other node).
+let acCallCode (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Call) then AC_IN_NONE
+    else acCalleeCode ast.F1.[n].Idx src tok ast sym st
+
+/// Collect the type variables of intrinsic val `fi`'s declared signature into the scratch
+/// `TParam` rows starting at the current `TParamCnt` (not committed). Re-run before each use:
+/// nested argument checking may overwrite the scratch rows. Returns the type-variable count.
+let acIntrinsicTpCollect (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : int =
+    let _sFn = sym.Core.Fn
+    let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
+    let cnt : int array = Array.zeroCreate 1
+    if fi >= 0 && fi < _sFn.DeclNode.Length && tpStart >= 0 && tpStart < SYM_TPARAM_CAP then
+        let dn = _sFn.DeclNode.[fi]
+        let pStart = _sFn.ParamStart.[fi]
+        let pCntRaw = _sFn.ParamCnt.[fi]
+        let pCnt = if pCntRaw > 0 then pCntRaw else 0
+        let mutable pi = 0
+        while pi < pCnt do
+            invariant (0 <= pi && pi <= pCnt)
+            decreases (pCnt - pi)
+            let pn = ex.[pStart + pi]
+            if pn >= 0 && pn < ast.Kind.Length then
+                tcCollectTypeVarsInNode ast.F2.[pn].Idx tpStart cnt src tok ast ex sym 0
+            pi <- pi + 1
+        if dn >= 0 && dn < ast.Kind.Length then
+            tcCollectTypeVarsInNode ast.F4.[dn].Idx tpStart cnt src tok ast ex sym 0
+    cnt.[0]
+
+/// Resolve declared type node `tyNode` of intrinsic `fi` under the call-site substitution `inferred`
+/// (index-aligned with `acIntrinsicTpCollect`). With `defaultInt`, uninferred variables default to
+/// `int` (the generic-call convention); otherwise a node mentioning an uninferred variable is `Unknown`.
+let acInstType (tyNode: int) (fi: int) (inferred: int array) (defaultInt: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let _sFn = sym.Core.Fn
+    let _sTParam = sym.Ext.TParam
+    let _sTSub = sym.Ext.TSub
+    if tyNode < 0 || tyNode >= ast.Kind.Length then (if tyNode = -2 then (int PrimType.Unit) else (int PrimType.Unknown))
+    else
+        let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
+        let tpCnt = acIntrinsicTpCollect fi src tok ast ex sym
+        // The node's own variables go in the scratch rows just past the signature's.
+        let own : int array = Array.zeroCreate 1
+        let ownStart = tpStart + tpCnt
+        if ownStart < SYM_TPARAM_CAP then
+            tcCollectTypeVarsInNode tyNode ownStart own src tok ast ex sym 0
+        let ownCnt = if own.[0] > 0 then own.[0] else 0
+        let mutable allKnown = true
+        let mutable oi = 0
+        while oi < ownCnt do
+            invariant (0 <= oi && oi <= ownCnt)
+            decreases (ownCnt - oi)
+            let oOff = _sTParam.Off.[ownStart + oi]
+            let oLen = _sTParam.Len.[ownStart + oi]
+            let mutable j = 0
+            while j < tpCnt && j < inferred.Length do
+                invariant (0 <= j && j <= inferred.Length)
+                decreases (inferred.Length - j)
+                if bytesEq src _sTParam.Off.[tpStart + j] _sTParam.Len.[tpStart + j] src oOff oLen && inferred.[j] = (int PrimType.Unknown) then
+                    allKnown <- false
+                j <- j + 1
+            oi <- oi + 1
+        if ownCnt > 0 && not allKnown && not defaultInt then (int PrimType.Unknown)
+        else
+            let savedSub = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            let savedSc = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if fi >= 0 && fi < _sFn.Flags.Length then (_sFn.Flags.[fi] >>> 16) &&& 4095 else savedSc
+            let mutable ti = 0
+            while ti < tpCnt && ti < inferred.Length && sym.Raw.[(symSlot SymRegion.TSubCnt)] < SYM_TSUB_CAP do
+                invariant (0 <= ti && ti <= inferred.Length)
+                decreases (inferred.Length - ti)
+                let so = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                _sTSub.Off.[so] <- _sTParam.Off.[tpStart + ti]
+                _sTSub.Len.[so] <- _sTParam.Len.[tpStart + ti]
+                _sTSub.ConcreteTy.[so] <- if inferred.[ti] <> (int PrimType.Unknown) then inferred.[ti] else (int PrimType.Int)
+                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- so + 1
+                ti <- ti + 1
+            let r = resolveTypeNode tyNode src tok ast ex sym st
+            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
+            sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedSc
+            r
+
+/// Unify declared type node `tyNode` of intrinsic `fi` against concrete `actTy`, refining `inferred`.
+let acUnifyType (tyNode: int) (actTy: int) (fi: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) : unit =
+    let _sFn = sym.Core.Fn
+    if tyNode >= 0 && tyNode < ast.Kind.Length then
+        let tpStart = sym.Raw.[(symSlot SymRegion.TParamCnt)]
+        let tpCnt = acIntrinsicTpCollect fi src tok ast ex sym
+        let savedSc = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if fi >= 0 && fi < _sFn.Flags.Length then (_sFn.Flags.[fi] >>> 16) &&& 4095 else savedSc
+        tcUnifyTypePattern tyNode actTy tpStart tpCnt inferred src tok ast ex sym 0
+        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedSc
+
+// =========================================================================
+// Structural AST children (children always precede their parent)
+// =========================================================================
+
+/// Number of expression children of node `nid` traversed by the Phase A walkers.
+let acChildCnt (nid: int) (ast: AstSoA) : int =
+    ensure fun r -> r >= 0
+    if nid < 0 || nid >= ast.Kind.Length then 0
+    else
+        let k = (int ast.Kind.[nid])
+        let f2Raw = ast.F2.[nid].Idx
+        let f3Raw = ast.F3.[nid].Idx
+        let f2 = if f2Raw > 0 then f2Raw else 0
+        let f3 = if f3Raw > 0 then f3Raw else 0
+        if k = (int NodeKind.Call) then 1 + f3
+        elif k = (int NodeKind.Field) || k = (int NodeKind.Unary) || k = (int NodeKind.Let) || k = (int NodeKind.Lambda) || k = (int NodeKind.TyAnnot) then 1
+        elif k = (int NodeKind.Require) || k = (int NodeKind.Invariant) || k = (int NodeKind.Decreases) || k = (int NodeKind.Prove) then 1
+        elif k = (int NodeKind.Binop) || k = (int NodeKind.While) || k = (int NodeKind.Index) || k = (int NodeKind.MatchArm) then 2
+        elif k = (int NodeKind.If) || k = (int NodeKind.For) then 3
+        elif k = (int NodeKind.Block) || k = (int NodeKind.Tuple) || k = (int NodeKind.ArrLit) then f2
+        elif k = (int NodeKind.Match) then 1 + f3
+        else 0
+
+/// The `i`-th child of `nid` (see `acChildCnt`), or `-1`.
+let acChildAt (nid: int) (i: int) (ast: AstSoA) (ex: int array) : int =
+    if nid < 0 || nid >= ast.Kind.Length || i < 0 then -1
+    else
+        let k = (int ast.Kind.[nid])
+        let r =
+            if k = (int NodeKind.Call) then (if i = 0 then ast.F1.[nid].Idx else ex.[ast.F2.[nid].Idx + i - 1])
+            elif k = (int NodeKind.Field) || k = (int NodeKind.TyAnnot) then ast.F1.[nid].Idx
+            elif k = (int NodeKind.Unary) || k = (int NodeKind.Require) || k = (int NodeKind.Invariant) || k = (int NodeKind.Decreases) || k = (int NodeKind.Prove) then ast.F2.[nid].Idx
+            elif k = (int NodeKind.Let) then ast.F4.[nid].Idx
+            elif k = (int NodeKind.Lambda) then ast.F3.[nid].Idx
+            elif k = (int NodeKind.Binop) then (if i = 0 then ast.F2.[nid].Idx else ast.F3.[nid].Idx)
+            elif k = (int NodeKind.While) || k = (int NodeKind.Index) then (if i = 0 then ast.F1.[nid].Idx else ast.F2.[nid].Idx)
+            elif k = (int NodeKind.MatchArm) then (if i = 0 then ast.F2.[nid].Idx else ast.F3.[nid].Idx)
+            elif k = (int NodeKind.If) then (if i = 0 then ast.F1.[nid].Idx elif i = 1 then ast.F2.[nid].Idx else ast.F3.[nid].Idx)
+            elif k = (int NodeKind.For) then (if i = 0 then ast.F2.[nid].Idx elif i = 1 then ast.F3.[nid].Idx else ast.F5.[nid])
+            elif k = (int NodeKind.Block) || k = (int NodeKind.Tuple) || k = (int NodeKind.ArrLit) then ex.[ast.F1.[nid].Idx + i]
+            elif k = (int NodeKind.Match) then (if i = 0 then ast.F1.[nid].Idx else ex.[ast.F2.[nid].Idx + i - 1])
+            else -1
+        if r >= 0 && r < nid then r else -1
+
+/// Strip type ascriptions: `(e : T)` -> `e`.
+let rec acPeelAt (nid: int) (ast: AstSoA) : int =
+    require (nid >= 0)
+    decreases nid
+    if nid >= 0 && nid < ast.Kind.Length && (int ast.Kind.[nid]) = (int NodeKind.TyAnnot) then
+        let inner = ast.F1.[nid].Idx
+        if inner >= 0 && inner < nid then acPeelAt inner ast else nid
+    else nid
+
+let acPeel (nid: int) (ast: AstSoA) : int =
+    if nid >= 0 then acPeelAt nid ast else nid
+
+/// The `i`-th argument of call node `n`, or `-1`.
+let acArg (n: int) (i: int) (ast: AstSoA) (ex: int array) : int =
+    if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Call) || i < 0 || i >= ast.F3.[n].Idx then -1
+    else acPeel ex.[ast.F2.[n].Idx + i] ast
+
+/// True iff `n` is a `Var` naming `(nOff, nLen)`.
+let acIsVarNamed (n: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Var) then false
+    else
+        let t = ast.F1.[n].Idx
+        t >= 0 && bytesEq src (tokStart tok t) (tokLen tok t) src nOff nLen
+
+/// Diagnostic anchor token of call node `n`: the intrinsic member name, else the callee token.
+let acCallTok (n: int) (ast: AstSoA) : int =
+    if n < 0 || n >= ast.Kind.Length then -1
+    else
+        let c = ast.F1.[n].Idx
+        if c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Field) then ast.F2.[c].Idx
+        elif c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Var) then ast.F1.[c].Idx
+        else -1
+
+let acReport (msg: string) (t: int) (diag: DiagKind) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
+    reportOblDiagAt msg (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int diag) sym st
+
+/// Compile-time integer value of `n` (`ok.[0] = 1` on success).
+let acConst (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (ok.Length >= 1)
+    if n < 0 then
+        ok.[0] <- 0
+        0
+    else
+        let v = evalConstIntScoped n src tok ast ex sym st
+        ok.[0] <- if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then 1 else 0
+        v
+
+// =========================================================================
+// Function-local facts
+// =========================================================================
+
+/// Name of parameter `(nOff, nLen)` of declaration `dn` has a declared type named one of the
+/// non-`PureCopyable` linear / resource handles (VC-MULTI whitelist complement).
+let acParamTyIsLinear (dn: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    if dn < 0 || dn >= ast.Kind.Length then false
+    else
+        let pStart = ast.F2.[dn].Idx
+        let pCntRaw = ast.F3.[dn].Idx
+        let pCnt = if pCntRaw > 0 then pCntRaw else 0
+        let mutable hit = false
+        let mutable pi = 0
+        while pi < pCnt && not hit do
+            invariant (0 <= pi && pi <= pCnt)
+            decreases (pCnt - pi)
+            let pn = ex.[pStart + pi]
+            if pn >= 0 && pn < ast.Kind.Length then
+                let pt = ast.F1.[pn].Idx
+                let tyN = ast.F2.[pn].Idx
+                if pt >= 0 && bytesEq src (tokStart tok pt) (tokLen tok pt) src nOff nLen && tyN >= 0 && tyN < ast.Kind.Length && (int ast.Kind.[tyN]) = (int NodeKind.TyNamed) then
+                    let tn = ast.F1.[tyN].Idx
+                    if tokEqLit src tok tn "ReplyToken" || tokEqLit src tok tn "IncarnationToken" || tokEqLit src tok tn "View"
+                        || tokEqLit src tok tn "ReadOnlyView" || tokEqLit src tok tn "CHandle" || tokEqLit src tok tn "JsRef"
+                        || tokEqLit src tok tn "JsValue" || tokEqLit src tok tn "Arena" then
+                        hit <- true
+            pi <- pi + 1
+        hit
+
+/// True iff parameter `(nOff, nLen)` of `dn` is declared as a foreign `CHandle`.
+let acParamTyIsForeignHandle (dn: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    if dn < 0 || dn >= ast.Kind.Length then false
+    else
+        let pStart = ast.F2.[dn].Idx
+        let pCntRaw = ast.F3.[dn].Idx
+        let pCnt = if pCntRaw > 0 then pCntRaw else 0
+        let mutable hit = false
+        let mutable pi = 0
+        while pi < pCnt && not hit do
+            invariant (0 <= pi && pi <= pCnt)
+            decreases (pCnt - pi)
+            let pn = ex.[pStart + pi]
+            if pn >= 0 && pn < ast.Kind.Length then
+                let pt = ast.F1.[pn].Idx
+                let tyN = ast.F2.[pn].Idx
+                if pt >= 0 && bytesEq src (tokStart tok pt) (tokLen tok pt) src nOff nLen && tyN >= 0 && tyN < ast.Kind.Length
+                    && (int ast.Kind.[tyN]) = (int NodeKind.TyNamed) && tokEqLit src tok ast.F1.[tyN].Idx "CHandle" then
+                    hit <- true
+            pi <- pi + 1
+        hit
+
+/// Right-hand side of the first `let (nOff, nLen) = rhs` inside `nid` (type ascriptions stripped), else `-1`.
+let rec acFindLetRhsAt (nid: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    require (nid >= 0)
+    decreases nid
+    if nid < 0 || nid >= ast.Kind.Length then -1
+    elif (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0
+        && bytesEq src (tokStart tok ast.F1.[nid].Idx) (tokLen tok ast.F1.[nid].Idx) src nOff nLen then
+        acPeel ast.F4.[nid].Idx ast
+    else
+        let cc = acChildCnt nid ast
+        let mutable found = -1
+        let mutable i = 0
+        while i < cc && found < 0 do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then found <- acFindLetRhsAt c nOff nLen src tok ast ex
+            i <- i + 1
+        found
+
+let acFindLetRhs (nid: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    if nid >= 0 then acFindLetRhsAt nid nOff nLen src tok ast ex else -1
+
+/// True iff `nid` contains a `let mutable (nOff, nLen)` binding.
+let rec acHasMutableLetAt (nid: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    require (nid >= 0)
+    decreases nid
+    if nid < 0 || nid >= ast.Kind.Length then false
+    elif (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F2.[nid].Idx <> 0 && ast.F1.[nid].Idx >= 0
+        && bytesEq src (tokStart tok ast.F1.[nid].Idx) (tokLen tok ast.F1.[nid].Idx) src nOff nLen then true
+    else
+        let cc = acChildCnt nid ast
+        let mutable hit = false
+        let mutable i = 0
+        while i < cc && not hit do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then hit <- acHasMutableLetAt c nOff nLen src tok ast ex
+            i <- i + 1
+        hit
+
+let acHasMutableLet (nid: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    if nid >= 0 then acHasMutableLetAt nid nOff nLen src tok ast ex else false
+
+/// True iff `nid` contains a call with intrinsic code `code` whose node id precedes `limit`
+/// and, when `nLen > 0`, whose first argument is the variable `(nOff, nLen)`.
+let rec acHasCallBeforeAt (nid: int) (code: int) (nOff: int) (nLen: int) (limit: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (nid >= 0)
+    decreases nid
+    if nid < 0 || nid >= ast.Kind.Length then false
+    elif nid < limit && acCallCode nid src tok ast sym st = code && (nLen <= 0 || acIsVarNamed (acArg nid 0 ast ex) nOff nLen src tok ast) then true
+    else
+        let cc = acChildCnt nid ast
+        let mutable hit = false
+        let mutable i = 0
+        while i < cc && not hit do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then hit <- acHasCallBeforeAt c code nOff nLen limit src tok ast ex sym st
+            i <- i + 1
+        hit
+
+let acHasCallBefore (nid: int) (code: int) (nOff: int) (nLen: int) (limit: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    if nid >= 0 then acHasCallBeforeAt nid code nOff nLen limit src tok ast ex sym st else false
+
+/// Strongest constant lower bound on parameter `(nOff, nLen)` stated by a conjunct of predicate `p`
+/// (`v > c`, `v >= c`, `c < v`, `c <= v`, `v = c`); `AC_NO_BOUND` when none.
+let rec acPredLowerBoundAt (p: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (p >= 0)
+    decreases p
+    if p < 0 || p >= ast.Kind.Length || (int ast.Kind.[p]) <> (int NodeKind.Binop) then AC_NO_BOUND
+    else
+        let op = ast.F1.[p].Idx
+        let l = ast.F2.[p].Idx
+        let r = ast.F3.[p].Idx
+        let ok : int array = Array.zeroCreate 1
+        if op = (int TokenKind.And) then
+            let bl = if l >= 0 && l < p then acPredLowerBoundAt l nOff nLen src tok ast ex sym st else AC_NO_BOUND
+            let br = if r >= 0 && r < p then acPredLowerBoundAt r nOff nLen src tok ast ex sym st else AC_NO_BOUND
+            if bl > br then bl else br
+        elif acIsVarNamed (acPeel l ast) nOff nLen src tok ast then
+            let c = acConst r ok src tok ast ex sym st
+            if ok.[0] = 0 then AC_NO_BOUND
+            elif op = (int TokenKind.Gt) then c + 1
+            elif op = (int TokenKind.Ge) || op = (int TokenKind.Eq) then c
+            else AC_NO_BOUND
+        elif acIsVarNamed (acPeel r ast) nOff nLen src tok ast then
+            let c = acConst l ok src tok ast ex sym st
+            if ok.[0] = 0 then AC_NO_BOUND
+            elif op = (int TokenKind.Lt) then c + 1
+            elif op = (int TokenKind.Le) || op = (int TokenKind.Eq) then c
+            else AC_NO_BOUND
+        else AC_NO_BOUND
+
+let acPredLowerBound (p: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if p >= 0 then acPredLowerBoundAt p nOff nLen src tok ast ex sym st else AC_NO_BOUND
+
+/// Strongest lower bound on `(nOff, nLen)` from the top-level `require` clauses of function body `body`.
+let acRequireLowerBound (body: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let mutable best = AC_NO_BOUND
+    if body >= 0 && body < ast.Kind.Length && (int ast.Kind.[body]) = (int NodeKind.Block) then
+        let bs = ast.F1.[body].Idx
+        let bcRaw = ast.F2.[body].Idx
+        let bc = if bcRaw > 0 then bcRaw else 0
+        let mutable i = 0
+        while i < bc do
+            invariant (0 <= i && i <= bc)
+            decreases (bc - i)
+            let s = ex.[bs + i]
+            if s >= 0 && s < ast.Kind.Length && (int ast.Kind.[s]) = (int NodeKind.Require) then
+                let b = acPredLowerBound ast.F2.[s].Idx nOff nLen src tok ast ex sym st
+                if b > best then best <- b
+            i <- i + 1
+    best
+
+// =========================================================================
+// Affine / linear use counting (VC-ONE, reply-token linearity)
+// =========================================================================
+
+let acSat (v: int) : int = if v > AC_USE_SAT then AC_USE_SAT elif v < 0 then 0 else v
+
+/// Uses of `(nOff, nLen)` along the worst (`wantMax`) or best (`not wantMax`) normally returning path of `nid`.
+/// Sequencing adds, `if` / `match` take the max (resp. min) over branches, a loop body that uses the name
+/// counts as repeatable for the max and as possibly-skipped for the min. A lambda body counts on both
+/// sides: capturing a linear value moves it into the closure.
+let rec acUseCntAt (nid: int) (mode: int) (wantMax: bool) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (nid >= 0)
+    decreases nid
+    if nid < 0 || nid >= ast.Kind.Length then 0
+    else
+        let k = (int ast.Kind.[nid])
+        if k = (int NodeKind.Var) then
+            if mode = AC_USE_MOVE && acIsVarNamed nid nOff nLen src tok ast then 1 else 0
+        elif k = (int NodeKind.Field) then
+            // `tok.Sequence` reads a field; it never moves the value.
+            let lhs = ast.F1.[nid].Idx
+            if lhs >= 0 && lhs < nid && not (acIsVarNamed lhs nOff nLen src tok ast) then acUseCntAt lhs mode wantMax nOff nLen src tok ast ex sym st
+            else 0
+        elif k = (int NodeKind.If) then
+            let c0 = ast.F1.[nid].Idx
+            let c1 = ast.F2.[nid].Idx
+            let c2 = ast.F3.[nid].Idx
+            let uc = if c0 >= 0 && c0 < nid then acUseCntAt c0 mode wantMax nOff nLen src tok ast ex sym st else 0
+            let ut = if c1 >= 0 && c1 < nid then acUseCntAt c1 mode wantMax nOff nLen src tok ast ex sym st else 0
+            let ue = if c2 >= 0 && c2 < nid then acUseCntAt c2 mode wantMax nOff nLen src tok ast ex sym st else 0
+            acSat (uc + (if wantMax then (if ut > ue then ut else ue) else (if ut < ue then ut else ue)))
+        elif k = (int NodeKind.Match) then
+            let scr = ast.F1.[nid].Idx
+            let us = if scr >= 0 && scr < nid then acUseCntAt scr mode wantMax nOff nLen src tok ast ex sym st else 0
+            let aStart = ast.F2.[nid].Idx
+            let aCntRaw = ast.F3.[nid].Idx
+            let aCnt = if aCntRaw > 0 then aCntRaw else 0
+            let mutable best = if wantMax then 0 else AC_USE_SAT
+            let mutable ai = 0
+            while ai < aCnt do
+                invariant (0 <= ai && ai <= aCnt)
+                decreases (aCnt - ai)
+                let arm = ex.[aStart + ai]
+                let ua = if arm >= 0 && arm < nid then acUseCntAt arm mode wantMax nOff nLen src tok ast ex sym st else 0
+                if wantMax && ua > best then best <- ua
+                if not wantMax && ua < best then best <- ua
+                ai <- ai + 1
+            if aCnt = 0 then best <- 0
+            acSat (us + best)
+        elif k = (int NodeKind.While) then
+            let c0 = ast.F1.[nid].Idx
+            let c1 = ast.F2.[nid].Idx
+            let uc = if c0 >= 0 && c0 < nid then acUseCntAt c0 mode wantMax nOff nLen src tok ast ex sym st else 0
+            let ub = if c1 >= 0 && c1 < nid then acUseCntAt c1 mode wantMax nOff nLen src tok ast ex sym st else 0
+            acSat (if wantMax then uc + ub + ub else uc)
+        elif k = (int NodeKind.For) then
+            let c0 = ast.F2.[nid].Idx
+            let c1 = ast.F3.[nid].Idx
+            let c2 = ast.F5.[nid]
+            let ul = if c0 >= 0 && c0 < nid then acUseCntAt c0 mode wantMax nOff nLen src tok ast ex sym st else 0
+            let uh = if c1 >= 0 && c1 < nid then acUseCntAt c1 mode wantMax nOff nLen src tok ast ex sym st else 0
+            let ub = if c2 >= 0 && c2 < nid then acUseCntAt c2 mode wantMax nOff nLen src tok ast ex sym st else 0
+            acSat (ul + uh + (if wantMax then ub + ub else 0))
+        else
+            let self =
+                if mode = AC_USE_RESUME && k = (int NodeKind.Call) && acCallCode nid src tok ast sym st = AC_IN_DC_RESUME
+                    && acIsVarNamed (acArg nid 0 ast ex) nOff nLen src tok ast then 1
+                else 0
+            let cc = acChildCnt nid ast
+            let mutable total = self
+            let mutable i = 0
+            while i < cc do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                let c = acChildAt nid i ast ex
+                if c >= 0 && c < nid then total <- acSat (total + acUseCntAt c mode wantMax nOff nLen src tok ast ex sym st)
+                i <- i + 1
+            total
+
+// =========================================================================
+// VC-MULTI (`CCS8366`): multi-shot frame eligibility
+// =========================================================================
+
+let acUseCnt (nid: int) (mode: int) (wantMax: bool) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if nid >= 0 then acUseCntAt nid mode wantMax nOff nLen src tok ast ex sym st else 0
+
+/// Token of the first capture in frame body `nid` that disqualifies a multi-shot copy: a variable bound
+/// to a linear/resource parameter or a mutable local of the enclosing function `dn`/`fnBody`, or an
+/// actor-plane intrinsic call (which makes it an actor frame). `-1` when the frame is `PureCopyable`.
+let rec acFrameBadCaptureAt (nid: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (nid >= 0)
+    decreases nid
+    if nid < 0 || nid >= ast.Kind.Length then -1
+    else
+        let k = (int ast.Kind.[nid])
+        if k = (int NodeKind.Var) then
+            let t = ast.F1.[nid].Idx
+            if t >= 0 && (acParamTyIsLinear dn (tokStart tok t) (tokLen tok t) src tok ast ex || acHasMutableLet fnBody (tokStart tok t) (tokLen tok t) src tok ast ex) then t
+            else -1
+        else
+            let code = if k = (int NodeKind.Call) then acCallCode nid src tok ast sym st else AC_IN_NONE
+            if code <> AC_IN_NONE && code <= AC_IN_REPLY then acCallTok nid ast
+            else
+                let cc = acChildCnt nid ast
+                let mutable found = -1
+                let mutable i = 0
+                while i < cc && found < 0 do
+                    invariant (0 <= i && i <= cc)
+                    decreases (cc - i)
+                    let c = acChildAt nid i ast ex
+                    // A callee name (`Mod.fn` / `fn`) is not a capture.
+                    let isCallee = k = (int NodeKind.Call) && i = 0
+                    if c >= 0 && c < nid && not isCallee then found <- acFrameBadCaptureAt c dn fnBody src tok ast ex sym st
+                    i <- i + 1
+                found
+
+// =========================================================================
+// Turn fuel (`CCS8372`): opaque foreign calls reachable from a strict-fuel turn
+// =========================================================================
+
+let acFrameBadCapture (nid: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if nid >= 0 then acFrameBadCaptureAt nid dn fnBody src tok ast ex sym st else -1
+
+/// Callee function index of call node `n` (user or foreign), else `-1`. Local closures never resolve.
+let acCallTargetFn (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Call) then -1
+    else
+        let c = ast.F1.[n].Idx
+        if c < 0 || c >= ast.Kind.Length then -1
+        elif (int ast.Kind.[c]) = (int NodeKind.Var) then
+            let t = ast.F1.[c].Idx
+            if t < 0 || findLocal src sym st (tokStart tok t) (tokLen tok t) >= 0 then -1
+            else findFn src sym st (tokStart tok t) (tokLen tok t)
+        elif (int ast.Kind.[c]) = (int NodeKind.Field) then
+            let lhs = ast.F1.[c].Idx
+            let mt = ast.F2.[c].Idx
+            if lhs < 0 || lhs >= ast.Kind.Length || (int ast.Kind.[lhs]) <> (int NodeKind.Var) || mt < 0 then -1
+            else
+                let modT = ast.F1.[lhs].Idx
+                let modId = if modT >= 0 then findMod src sym st (tokStart tok modT) (tokLen tok modT) else -1
+                if modId < 0 then -1 else findFnInMod src sym st modId (tokStart tok mt) (tokLen tok mt)
+        else -1
+
+/// Opaque foreign code: a C or JS import whose fuel the ProofKernel cannot count. Trusted
+/// `[<ClefIntrinsic>]` vals are compiler-owned and settle their own fuel on the PHG.
+let acIsOpaqueForeign (flags: int) : bool =
+    let trustedIntrinsic = hasFnFlag flags FnFlag.CoreIntrinsic && hasFnFlag flags FnFlag.Erased
+    (hasFnFlag flags FnFlag.Extern && not trustedIntrinsic) || hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.JsBridge || hasFnFlag flags FnFlag.JsAsync
+
+/// First opaque foreign call token inside `nid`; user callees not yet visited are appended to `work`.
+let rec acScanOpaqueAt (nid: int) (work: int array) (workCnt: int array) (visited: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (workCnt.Length >= 1)
+    require (nid >= 0)
+    decreases nid
+    if nid < 0 || nid >= ast.Kind.Length then -1
+    else
+        let mutable found = -1
+        if (int ast.Kind.[nid]) = (int NodeKind.Call) then
+            let fi = acCallTargetFn nid src tok ast sym st
+            if fi >= 0 && fi < visited.Length then
+                let flags = sym.Core.Fn.Flags.[fi]
+                if acIsOpaqueForeign flags then found <- acCallTok nid ast
+                elif visited.[fi] = 0 && not (hasFnFlag flags FnFlag.Extern) && workCnt.[0] < work.Length then
+                    visited.[fi] <- 1
+                    work.[workCnt.[0]] <- fi
+                    workCnt.[0] <- workCnt.[0] + 1
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc && found < 0 do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then found <- acScanOpaqueAt c work workCnt visited src tok ast ex sym st
+            i <- i + 1
+        found
+
+let acScanOpaque (nid: int) (work: int array) (workCnt: int array) (visited: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (workCnt.Length >= 1)
+    if nid >= 0 then acScanOpaqueAt nid work workCnt visited src tok ast ex sym st else -1
+
+/// Token of the first opaque foreign call reachable from turn body `body` (transitively through user
+/// functions, each visited once), else `-1`.
+let acTurnOpaqueCall (body: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
+    let visited : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+    let work : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+    let workCnt : int array = Array.zeroCreate 1
+    let mutable found = acScanOpaque body work workCnt visited src tok ast ex sym st
+    let mutable wi = 0
+    // `acScanOpaque` appends to `work`; each function is enqueued at most once, so the queue is bounded by its length.
+    while found < 0 && wi < work.Length && wi < workCnt.[0] do
+        invariant (0 <= wi && wi <= work.Length)
+        decreases (work.Length - wi)
+        let fi = work.[wi]
+        let dn = sym.Core.Fn.DeclNode.[fi]
+        if dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
+            found <- acScanOpaque ast.F5.[dn] work workCnt visited src tok ast ex sym st
+        wi <- wi + 1
+    found
+
+// =========================================================================
+// Per-call-site checks
+// =========================================================================
+
+/// True iff `target` names the calling actor: `Actor.self ()` or a local bound to it.
+let acIsSelfRef (target: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    if target < 0 || target >= ast.Kind.Length then false
+    elif acCallCode target src tok ast sym st = AC_IN_SELF then true
+    elif (int ast.Kind.[target]) = (int NodeKind.Var) && ast.F1.[target].Idx >= 0 then
+        let t = ast.F1.[target].Idx
+        let rhs = acFindLetRhs fnBody (tokStart tok t) (tokLen tok t) src tok ast ex
+        rhs >= 0 && acCallCode rhs src tok ast sym st = AC_IN_SELF
+    else false
+
+/// `CCS8371` on a message argument that is a foreign `CHandle` parameter.
+let acCheckMessageHandle (msgArg: int) (dn: int) (anchor: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if msgArg >= 0 && msgArg < ast.Kind.Length && (int ast.Kind.[msgArg]) = (int NodeKind.Var) && ast.F1.[msgArg].Idx >= 0 then
+        let t = ast.F1.[msgArg].Idx
+        if acParamTyIsForeignHandle dn (tokStart tok t) (tokLen tok t) src tok ast ex then
+            acReport "CCS8371 [ForeignHandleEscapesActor]: a foreign handle escapes its owning actor" anchor DiagKind.ForeignHandleEscapesActor tok sym st
+
+/// Check one call site `n` with intrinsic code `code` inside function declaration `dn` / body `fnBody`.
+let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let anchor = acCallTok n ast
+    let ok : int array = Array.zeroCreate 1
+    if code = AC_IN_PAR || code = AC_IN_PAR_PRIO then
+        // Statically guaranteed blocking waits: a wait on the caller's own slot is a feasible cycle.
+        let target = acArg n (if code = AC_IN_PAR then 0 else 1) ast ex
+        if acIsSelfRef target fnBody src tok ast ex sym st then
+            acReport "CCS8361 [RpcFeasibleDeadlockCycle]: synchronous wait on the calling actor forms a feasible deadlock cycle" anchor DiagKind.RpcFeasibleDeadlockCycle tok sym st
+        elif code = AC_IN_PAR_PRIO then
+            let prioN = acArg n 0 ast ex
+            let _ = acConst prioN ok src tok ast ex sym st
+            if ok.[0] = 0 then
+                let lb =
+                    if prioN >= 0 && (int ast.Kind.[prioN]) = (int NodeKind.Var) && ast.F1.[prioN].Idx >= 0 then
+                        acRequireLowerBound fnBody (tokStart tok ast.F1.[prioN].Idx) (tokLen tok ast.F1.[prioN].Idx) src tok ast ex sym st
+                    else AC_NO_BOUND
+                if lb = AC_NO_BOUND then
+                    acReport "CCS8362 [RpcPriorityContradicted]: the priority ordering of this blocking call is unproved" anchor DiagKind.RpcPriorityContradicted tok sym st
+        acCheckMessageHandle (acArg n (if code = AC_IN_PAR then 1 else 2) ast ex) dn anchor src tok ast ex sym st
+    elif code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED then
+        let tN = acArg n 0 ast ex
+        let tv = acConst tN ok src tok ast ex sym st
+        let proved =
+            if ok.[0] <> 0 then tv > 0
+            elif tN >= 0 && (int ast.Kind.[tN]) = (int NodeKind.Var) && ast.F1.[tN].Idx >= 0 then
+                acRequireLowerBound fnBody (tokStart tok ast.F1.[tN].Idx) (tokLen tok ast.F1.[tN].Idx) src tok ast ex sym st > 0
+            else false
+        if proved then
+            recordWarnDiag (if anchor >= 0 then tokStart tok anchor else 0) (if anchor >= 0 then tokLen tok anchor else 1) (int DiagKind.RpcSupervisedTimeoutInfo) AC_WAIT_REQUESTED_SUPERVISION sym st
+        else
+            acReport "CCS8363 [RpcInvalidTimeout]: the supervised RPC timeout is not provably positive" anchor DiagKind.RpcInvalidTimeout tok sym st
+        acCheckMessageHandle (acArg n 2 ast ex) dn anchor src tok ast ex sym st
+    elif code = AC_IN_TELL then
+        acCheckMessageHandle (acArg n 1 ast ex) dn anchor src tok ast ex sym st
+    elif code = AC_IN_SEND_TOKEN || code = AC_IN_PA_SUBMIT || code = AC_IN_PA_CANCEL || code = AC_IN_PA_COMPLETE then
+        let tk = acArg n 0 ast ex
+        if tk >= 0 && (int ast.Kind.[tk]) = (int NodeKind.Var) && ast.F1.[tk].Idx >= 0 then
+            let t = ast.F1.[tk].Idx
+            if acHasCallBefore fnBody AC_IN_PR_RETIRE (tokStart tok t) (tokLen tok t) n src tok ast ex sym st then
+                acReport "CCS8374 [ActorRefStaleIncarnation]: the operation targets an incarnation retired earlier on this path" anchor DiagKind.ActorRefStaleIncarnation tok sym st
+        if code = AC_IN_SEND_TOKEN then
+            acCheckMessageHandle (acArg n 1 ast ex) dn anchor src tok ast ex sym st
+    elif code = AC_IN_TURN_FUEL then
+        let body = acArg n 1 ast ex
+        let opq = acTurnOpaqueCall body src tok ast ex sym st
+        if opq >= 0 then
+            acReport "CCS8372 [TurnFuelUnprovedOpaqueFfi]: opaque foreign call inside a strict-fuel turn has unproved fuel and no watchdog backstop" opq DiagKind.TurnFuelUnprovedOpaqueFfi tok sym st
+    elif code = AC_IN_DC_STATE then
+        // VC-STATE: the discriminant literal lies in [0, cuts + 1].
+        let cuts = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        let cOk = ok.[0] <> 0
+        let s = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+        if not (cOk && ok.[0] <> 0 && cuts >= 0 && s >= 0 && s <= cuts + 1) then
+            acReport "CCS8364 [DContStateOutOfRange]: the frame state literal lies outside [0, cuts + 1]" anchor DiagKind.DContStateOutOfRange tok sym st
+    elif code = AC_IN_DC_ABORT_DROP then
+        // VC-ABORT-DROP: the drop-map region and the teardown ledger are strictly disjoint.
+        let rgn = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        let rOk = ok.[0] <> 0
+        let ldg = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+        if not (rOk && ok.[0] <> 0 && rgn >= 0 && ldg >= 0 && rgn <> ldg) then
+            acReport "CCS8367 [DContAbortDropOverlap]: the abort-drop region overlaps the teardown ledger" anchor DiagKind.DContAbortDropOverlap tok sym st
+    elif code = AC_IN_PR_GEN_WRAP then
+        // wrapHorizon = 2^genBits * T / R must cover the restart window T: 2^genBits >= R (QF_LIA over literals).
+        let g = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
+        let gOk = ok.[0] <> 0
+        let r = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+        let rOk = ok.[0] <> 0
+        let w = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
+        let wOk = ok.[0] <> 0
+        let bounded =
+            if not (gOk && rOk && wOk) || g <= 0 || r <= 0 || w <= 0 then false
+            elif g >= AC_GEN_BITS_SATURATED then true
+            else (1 <<< g) >= r
+        if not bounded then
+            acReport "CCS8370 [ActorGenWrapUnbounded]: neither the generation wrap horizon nor saturation is established" anchor DiagKind.ActorGenWrapUnbounded tok sym st
+    elif code = AC_IN_PR_XFER then
+        acReport "CCS8371 [ForeignHandleEscapesActor]: a foreign handle escapes its owning actor" anchor DiagKind.ForeignHandleEscapesActor tok sym st
+    elif code = AC_IN_PR_DISPATCH then
+        acReport "CCS8375 [ControlPlaneDataPlaneContention]: a control-plane step contends for bounded mailbox capacity" anchor DiagKind.ControlPlaneDataPlaneContention tok sym st
+    elif code = AC_IN_PR_RESET then
+        let cN = acArg n 0 ast ex
+        let quiesced =
+            cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Var) && ast.F1.[cN].Idx >= 0
+            && tokEqLit src tok ast.F1.[cN].Idx "QuiescedNow"
+            && findLocal src sym st (tokStart tok ast.F1.[cN].Idx) (tokLen tok ast.F1.[cN].Idx) < 0
+        let drained = quiesced || acHasCallBefore fnBody AC_IN_PA_COMPLETE 0 0 n src tok ast ex sym st
+        let td = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
+        if ok.[0] = 0 || td <> 0 || not drained then
+            acReport "CCS8373 [PlatformAsyncQuiescenceViolation]: the frame reset precedes platform completion quiescence" anchor DiagKind.PlatformAsyncQuiescenceViolation tok sym st
+    elif code = AC_IN_DC_CLONE then
+        // VC-MULTI: clone only a frame whose captures are all PureCopyable and which is not an actor frame.
+        let fArg = acArg n 0 ast ex
+        let mutable frameCall = -1
+        if fArg >= 0 && (int ast.Kind.[fArg]) = (int NodeKind.Var) && ast.F1.[fArg].Idx >= 0 then
+            let ft = ast.F1.[fArg].Idx
+            let rhs = acFindLetRhs fnBody (tokStart tok ft) (tokLen tok ft) src tok ast ex
+            if acCallCode rhs src tok ast sym st = AC_IN_DC_FRAME then frameCall <- rhs
+            elif acCallCode rhs src tok ast sym st = AC_IN_DC_CLONE then
+                let inner = acArg rhs 0 ast ex
+                if inner >= 0 && (int ast.Kind.[inner]) = (int NodeKind.Var) && ast.F1.[inner].Idx >= 0 then
+                    let it = ast.F1.[inner].Idx
+                    let rhs2 = acFindLetRhs fnBody (tokStart tok it) (tokLen tok it) src tok ast ex
+                    if acCallCode rhs2 src tok ast sym st = AC_IN_DC_FRAME then frameCall <- rhs2
+        elif acCallCode fArg src tok ast sym st = AC_IN_DC_FRAME then frameCall <- fArg
+        let bad =
+            if frameCall < 0 then anchor
+            else
+                let b = acFrameBadCapture (acArg frameCall 1 ast ex) dn fnBody src tok ast ex sym st
+                if b >= 0 then anchor else -1
+        if bad >= 0 then
+            acReport "CCS8366 [DContNonCopyableMultiShot]: the frame is ineligible for multi-shot resumption" bad DiagKind.DContNonCopyableMultiShot tok sym st
+
+/// Visit every call in `nid` and run the per-site checks.
+let rec acScanCallsAt (nid: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0)
+    decreases nid
+    if nid >= 0 && nid < ast.Kind.Length then
+        if (int ast.Kind.[nid]) = (int NodeKind.Call) then
+            let code = acCallCode nid src tok ast sym st
+            if code <> AC_IN_NONE then acCheckCallSite nid code dn fnBody src tok ast ex sym st
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then acScanCallsAt c dn fnBody src tok ast ex sym st
+            i <- i + 1
+
+let acScanCalls (nid: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if nid >= 0 then acScanCallsAt nid dn fnBody src tok ast ex sym st else ()
+
+/// VC-ONE (`CCS8365`): every `let f = DCont.frame ...` / `DCont.cloneFrame ...` is resumed at most once per path.
+let rec acCheckFrameLetsAt (nid: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0)
+    decreases nid
+    if nid >= 0 && nid < ast.Kind.Length then
+        if (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 then
+            let rhsCode = acCallCode (acPeel ast.F4.[nid].Idx ast) src tok ast sym st
+            if rhsCode = AC_IN_DC_FRAME || rhsCode = AC_IN_DC_CLONE then
+                let t = ast.F1.[nid].Idx
+                if acUseCnt fnBody AC_USE_RESUME true (tokStart tok t) (tokLen tok t) src tok ast ex sym st > 1 then
+                    acReport "CCS8365 [DContDoubleResume]: a single-shot frame can be claimed more than once" t DiagKind.DContDoubleResume tok sym st
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && c < nid then acCheckFrameLetsAt c fnBody src tok ast ex sym st
+            i <- i + 1
+
+let acCheckFrameLets (nid: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if nid >= 0 then acCheckFrameLetsAt nid fnBody src tok ast ex sym st else ()
+
+/// Reply-token linearity (`CCS8368` / `CCS8369`) for every `ReplyToken<'Reply>` parameter of `dn`.
+let acCheckReplyParams (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let pStart = ast.F2.[dn].Idx
+    let pCntRaw = ast.F3.[dn].Idx
+    let pCnt = if pCntRaw > 0 then pCntRaw else 0
+    let mutable pi = 0
+    while pi < pCnt do
+        invariant (0 <= pi && pi <= pCnt)
+        decreases (pCnt - pi)
+        let pn = ex.[pStart + pi]
+        if pn >= 0 && pn < ast.Kind.Length then
+            let pt = ast.F1.[pn].Idx
+            let tyN = ast.F2.[pn].Idx
+            if pt >= 0 && tyN >= 0 && tyN < ast.Kind.Length && (int ast.Kind.[tyN]) = (int NodeKind.TyNamed) && tokEqLit src tok ast.F1.[tyN].Idx "ReplyToken" then
+                let nOff = tokStart tok pt
+                let nLen = tokLen tok pt
+                let maxU = acUseCnt fnBody AC_USE_MOVE true nOff nLen src tok ast ex sym st
+                let minU = acUseCnt fnBody AC_USE_MOVE false nOff nLen src tok ast ex sym st
+                if maxU > 1 then
+                    acReport "CCS8369 [ReplyTokenDoubleUse]: a handler path consumes its reply token more than once" pt DiagKind.ReplyTokenDoubleUse tok sym st
+                elif minU < 1 then
+                    acReport "CCS8368 [ReplyTokenNotConsumed]: a handler path leaves its reply token outstanding" pt DiagKind.ReplyTokenNotConsumed tok sym st
+        pi <- pi + 1
+
+/// True iff the compilation declares the `Clef.Core.Actors` intrinsic modules at all.
+let acActorSurfacePresent (src: int array) (sym: SymStore) (st: int array) : bool =
+    let _sMod = sym.Core.Mod
+    let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+    let mc = if mcRaw > 0 && mcRaw <= _sMod.NameOff.Length then mcRaw else 0
+    let mutable hit = false
+    let mutable mi = 0
+    while mi < mc && not hit do
+        invariant (0 <= mi && mi <= mc)
+        decreases (mc - mi)
+        let off = _sMod.NameOff.[mi]
+        let len = _sMod.NameLen.[mi]
+        if bytesEqLit src off len "Actor" || bytesEqLit src off len "DCont" || bytesEqLit src off len "Prospero"
+            || bytesEqLit src off len "ReplyToken" || bytesEqLit src off len "PlatformAsync" then
+            hit <- true
+        mi <- mi + 1
+    hit
+
+/// Insert `key >= 0` into the open-addressed set `tbl` (`0` = empty, stores `key + 1`); `false` if present.
+let acSeenInsert (tbl: int array) (key: int) : bool =
+    require (tbl.Length >= 1)
+    let n = tbl.Length
+    let mutable slot = (if key >= 0 then key else -key) % n
+    let mutable inserted = false
+    let mutable doneScan = false
+    let mutable probes = 0
+    while probes < n && not doneScan do
+        invariant (0 <= probes && probes <= n)
+        decreases (n - probes)
+        if tbl.[slot] = 0 then
+            tbl.[slot] <- key + 1
+            inserted <- true
+            doneScan <- true
+        elif tbl.[slot] = key + 1 then doneScan <- true
+        else slot <- (slot + 1) % n
+        probes <- probes + 1
+    inserted
+
+/// Phase A actor / continuation / supervision checks over every concrete function body (`CCS8360`-`CCS8375`).
+/// Generic templates are checked through their specializations; specializations of one template share the
+/// template's name token and are checked once.
+let acCheckActorPhaseA (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if acActorSurfacePresent src sym st then
+        let _sFn = sym.Core.Fn
+        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = if fnCntRaw > 0 && fnCntRaw <= _sFn.Flags.Length then fnCntRaw else 0
+        let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
+        let mutable fi = 0
+        while fi < fnCnt do
+            invariant (0 <= fi && fi <= fnCnt)
+            decreases (fnCnt - fi)
+            let flags = _sFn.Flags.[fi]
+            let dn = _sFn.DeclNode.[fi]
+            let skip =
+                hasFnFlag flags FnFlag.Extern || hasFnFlag flags FnFlag.Lambda || hasFnFlag flags FnFlag.Erased || hasFnFlag flags FnFlag.GenericTmpl
+            if not skip && dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
+                let body = ast.F5.[dn]
+                if body >= 0 && body < ast.Kind.Length && acSeenInsert seen _sFn.NameOff.[fi] then
+                    acCheckReplyParams dn body src tok ast ex sym st
+                    acCheckFrameLets body body src tok ast ex sym st
+                    acScanCalls body dn body src tok ast ex sym st
+            fi <- fi + 1

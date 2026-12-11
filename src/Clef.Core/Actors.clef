@@ -1,0 +1,273 @@
+/// Actor messaging, continuation frames, and supervision contracts.
+[<ClefCorePrelude>]
+module Clef.Core.Actors
+
+open Clef.SI
+
+/// Lifecycle state of a supervised slot.
+type SlotState : struct =
+    | SlotVacant          // no incarnation; zero state
+    | SlotInitializing    // incarnation constructed, first turn not yet admitted
+    | SlotActive          // admitting and dispatching turns
+    | SlotQuarantined     // two-stage quiescence in progress (§7)
+    | SlotDown            // quiesced; awaiting a supervisor directive
+    | SlotRetired         // permanent; never reused in this boot epoch
+
+/// Requested stop severity. A monotone lattice:
+/// StopUnrequested < StopGraceful < StopBudgetFault < StopEscalatedKill.
+type StopSeverity : struct =
+    | StopUnrequested
+    | StopGraceful
+    | StopBudgetFault
+    | StopEscalatedKill
+
+/// The terminal outcome of one incarnation. Write-once and exclusive.
+type IncarnationFate : struct =
+    | FatePending
+    | FateCompleted
+    | FateCrashed
+    | FateBudgetFault
+    | FateStopped
+
+/// Why a synchronous call returned no reply.
+type RpcFault : struct =
+    | RpcTimeout
+    | RpcCalleeCrashed
+    | RpcCalleeStopped
+    | RpcBudgetFault
+    | RpcAdmissionRefused
+
+/// As RpcFault, returning ownership of the unconsumed request to the caller.
+type RpcOwnedFault<'Req> : struct =
+    | RpcOwnedTimeout of 'Req
+    | RpcOwnedCalleeCrashed of 'Req
+    | RpcOwnedCalleeStopped of 'Req
+    | RpcOwnedBudgetFault of 'Req
+    | RpcOwnedAdmissionRefused of 'Req
+
+/// Scope of a restart directive.
+type RestartStrategy : struct =
+    | OneForOne
+    | OneForAll
+    | RestForOne
+    | Temporary
+
+/// Action selected by the supervisor after a fate claim.
+type SupervisorDirective : struct =
+    | DirRestart
+    | DirStop
+    | DirEscalate
+    | DirRetire
+
+/// Kinds recorded in the bounded control-plane event record (Scheduler Contract §9).
+type ControlEventKind : struct =
+    | EvtTurnFault
+    | EvtBudgetFault
+    | EvtRestart
+    | EvtRetire
+    | EvtEscalate
+    | EvtQuarantine
+    | EvtAdmissionRefused
+    | EvtBootReset
+
+/// Result of PlatformAsync.cancel (Platform Bindings).
+type CancelResult : struct =
+    | QuiescedNow
+    | CancelPending
+
+/// Slot-stable: names a supervised position. Survives restarts.
+/// Non-ZeroInhabited (`BootEpoch >= 1`): `Array.zeroCreate` is rejected with `CCS8530`.
+type ActorRef<'Msg> : struct = {
+    BootEpoch : int
+    Slot      : int
+} invariant (BootEpoch >= 1 && Slot >= 0)
+
+/// Incarnation-pinned: names one incarnation of a slot. Invalidated by restart.
+/// Non-ZeroInhabited (`BootEpoch >= 1`): `Array.zeroCreate` is rejected with `CCS8530`.
+type IncarnationToken : struct = {
+    BootEpoch : int
+    Slot      : int
+    Gen       : int
+} invariant (BootEpoch >= 1 && Slot >= 0 && Gen >= 0)
+
+/// A single reply-table entry owned by the callee until reply or fault.
+type ReplyToken<'Reply> : struct, noCopy = {
+    Caller : IncarnationToken
+    Sequence : int
+} invariant (Sequence >= 0)
+
+/// Packed lifecycle state and generation of a supervised slot.
+type SlotHeader : struct(layout = BitPacked) = {
+    State : SlotState
+    Severity : StopSeverity
+    Fate : IncarnationFate
+    Gen : int
+} invariant (0 <= Gen && Gen <= 65535)
+
+/// Slot-addressed messaging and fuel-bounded turns.
+[<ClefCorePrelude>]
+module Actor =
+    /// Obtains the current actor slot.
+    /// @returns: Slot-stable reference to the caller.
+    [<ClefIntrinsic("Actor.self")>]
+    val self<'Msg> () : ActorRef<'Msg>
+
+    /// Reserves mailbox credit and commits a message.
+    /// @param target: Receiving actor slot.
+    /// @param message: Message to deliver.
+    /// @returns: Admission outcome.
+    [<ClefIntrinsic("Actor.tell")>]
+    val tell<'Msg> (target: ActorRef<'Msg>) (message: 'Msg) : Result<unit, RpcFault>
+
+    /// Reserves mailbox credit and commits a message.
+    /// @param token: Pinned actor incarnation.
+    /// @param message: Message to deliver.
+    /// @returns: Admission outcome.
+    [<ClefIntrinsic("Actor.sendWithToken")>]
+    val sendWithToken<'Msg> (token: IncarnationToken) (message: 'Msg) : Result<unit, RpcFault>
+
+    /// Calls an actor and waits for its reply.
+    /// @param target: Receiving actor slot.
+    /// @param request: Request passed to the callee.
+    /// @returns: Reply or typed call fault.
+    [<ClefIntrinsic("Actor.postAndReply")>]
+    val postAndReply<'Msg, 'Req, 'Reply> (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcFault>
+
+    /// Calls an actor under a checked priority ordering.
+    /// @param priority: Proposed ordering of the blocking call.
+    /// @param target: Receiving actor slot.
+    /// @param request: Request passed to the callee.
+    /// @returns: Reply or typed call fault.
+    [<ClefIntrinsic("Actor.postAndReplyWithPriority")>]
+    val postAndReplyWithPriority<'Msg, 'Req, 'Reply> (priority: int) (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcFault>
+
+    /// Calls an actor with a supervised timeout.
+    /// @param timeout: Positive timeout in milliseconds.
+    /// @param target: Receiving actor slot.
+    /// @param request: Request passed to the callee.
+    /// @returns: Reply or typed call fault.
+    [<ClefIntrinsic("Actor.postAndReplySupervised")>]
+    val postAndReplySupervised<'Msg, 'Req, 'Reply> (timeout: int<ms>) (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcFault>
+
+    /// Calls an actor and recovers request ownership on failure.
+    /// @param timeout: Positive timeout in milliseconds.
+    /// @param target: Receiving actor slot.
+    /// @param request: Request passed to the callee.
+    /// @returns: Reply or typed call fault.
+    [<ClefIntrinsic("Actor.tryPostAndReplyOwned")>]
+    val tryPostAndReplyOwned<'Msg, 'Req, 'Reply> (timeout: int<ms>) (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcOwnedFault<'Req>>
+
+    /// Runs a turn with a strict logical fuel budget.
+    /// @param fuel: Logical turn budget.
+    /// @param turn: Turn body.
+    /// @returns: Turn result or budget fault.
+    [<ClefIntrinsic("Actor.turnStrictFuel")>]
+    val turnStrictFuel<'T> (fuel: int) (turn: unit -> 'T) : Result<'T, RpcFault>
+
+/// Linear reply-table operations.
+[<ClefCorePrelude>]
+module ReplyToken =
+    /// Consumes a reply token and completes the call.
+    /// @param token: Outstanding reply obligation.
+    /// @param value: Reply delivered to the caller.
+    [<ClefIntrinsic("ReplyToken.reply")>]
+    val reply<'Reply> (token: ReplyToken<'Reply>) (value: 'Reply) : unit
+
+/// Delimited continuation frame and cut operations.
+[<ClefCorePrelude>]
+module DCont =
+    /// Creates a single-shot continuation frame.
+    /// @param cuts: Number of suspension cuts in the frame.
+    /// @param body: Resumable turn body.
+    /// @returns: Frame for the first claim.
+    [<ClefIntrinsic("DCont.frame")>]
+    val frame<'Input, 'Result> (cuts: int) (body: 'Input -> 'Result) : ('Input -> 'Result)
+
+    /// Suspends the active frame at a cut.
+    /// @param cut: Suspension cut index.
+    /// @param value: Value carried across the cut.
+    /// @returns: Value at resumption.
+    [<ClefIntrinsic("DCont.suspend")>]
+    val suspend<'T> (cut: int) (value: 'T) : 'T
+
+    /// Claims and resumes the frame.
+    /// @param frame: Frame to claim or copy.
+    /// @param value: Resumption input.
+    /// @returns: Result of the resumed computation.
+    [<ClefIntrinsic("DCont.resume")>]
+    val resume<'Input, 'Result> (frame: 'Input -> 'Result) (value: 'Input) : 'Result
+
+    /// Copies an eligible multi-shot frame.
+    /// @param frame: Frame to claim or copy.
+    /// @returns: Independent frame with its own claim.
+    [<ClefIntrinsic("DCont.cloneFrame")>]
+    val cloneFrame<'Input, 'Result> (frame: 'Input -> 'Result) : ('Input -> 'Result)
+
+    /// Registers disjoint abort-drop and teardown ownership.
+    /// @param region: Drop-map region.
+    /// @param ledger: Ledger-owned region.
+    [<ClefIntrinsic("DCont.registerAbortDrop")>]
+    val registerAbortDrop (region: int) (ledger: int) : unit
+
+    /// Checks the frame state against the cut count.
+    /// @param cuts: Number of suspension cuts in the frame.
+    /// @param state: State tag to check.
+    /// @returns: Checked state tag.
+    [<ClefIntrinsic("DCont.checkStateRange")>]
+    val checkStateRange (cuts: int) (state: int) : int
+
+/// Non-blocking supervision and retirement operations.
+[<ClefCorePrelude>]
+module Prospero =
+    /// Resets a quiescent frame.
+    /// @param cancel: External cancellation outcome.
+    /// @param outstanding: Remaining teardown count.
+    /// @returns: Slot state following reset.
+    [<ClefIntrinsic("Prospero.resetFrame")>]
+    val resetFrame (cancel: CancelResult) (outstanding: int) : SlotState
+
+    /// Checks the generation horizon or saturation policy.
+    /// @param genBits: Generation width in bits.
+    /// @param restarts: Maximum restarts per window.
+    /// @param window: Restart window duration.
+    [<ClefIntrinsic("Prospero.checkGenWrap")>]
+    val checkGenWrap (genBits: int) (restarts: int) (window: int<ms>) : unit
+
+    /// Checks actor confinement of a foreign handle transfer.
+    /// @param handle: Foreign handle in the owning ledger.
+    /// @param target: Receiving actor slot.
+    [<ClefIntrinsic("Prospero.transferForeignHandle")>]
+    val transferForeignHandle<'Msg> (handle: int) (target: ActorRef<'Msg>) : unit
+
+    /// Retires a pinned incarnation.
+    /// @param token: Pinned actor incarnation.
+    [<ClefIntrinsic("Prospero.retireToken")>]
+    val retireToken (token: IncarnationToken) : unit
+
+    /// Checks a control dispatch for data-plane contention.
+    /// @param mailbox: Mailbox under contention.
+    /// @param event: Control-plane event.
+    [<ClefIntrinsic("Prospero.dispatchControlViaMailbox")>]
+    val dispatchControlViaMailbox (mailbox: int) (event: ControlEventKind) : unit
+
+/// Incarnation-bound asynchronous platform operations.
+[<ClefCorePrelude>]
+module PlatformAsync =
+    /// Arms an operation and increments the incarnation teardown count.
+    /// @param token: Pinned actor incarnation.
+    /// @param operation: Platform operation identifier.
+    [<ClefIntrinsic("PlatformAsync.submit")>]
+    val submit (token: IncarnationToken) (operation: int) : unit
+
+    /// Requests cancellation without blocking.
+    /// @param token: Pinned actor incarnation.
+    /// @param operation: Platform operation identifier.
+    /// @returns: Immediate quiescence or a pending completion.
+    [<ClefIntrinsic("PlatformAsync.cancel")>]
+    val cancel (token: IncarnationToken) (operation: int) : CancelResult
+
+    /// Delivers one completion and decrements the incarnation teardown count.
+    /// @param token: Pinned actor incarnation.
+    /// @param operation: Platform operation identifier.
+    [<ClefIntrinsic("PlatformAsync.onComplete")>]
+    val onComplete (token: IncarnationToken) (operation: int) : unit

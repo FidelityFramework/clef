@@ -818,8 +818,14 @@ let tcCheckForeignInvBoundaries (ast: AstSoA) (ex: int array) (sym: SymStore) (s
         let fo = fi
         let flags = _sFn.Flags.[fo]
         if not (hasFnFlag flags FnFlag.GenericTmpl) then
+            // `[<ClefIntrinsic>]` prelude vals carry `Extern ||| Erased ||| CoreIntrinsic` (parser-only, core-path gated):
+            // they are compiler-owned trusted surfaces, not untrusted C imports. JS boundary flags still count as foreign.
+            let isJsBoundary =
+                hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.JsBridge || hasFnFlag flags FnFlag.JsHostClass
+            let isTrustedCoreIntrinsic =
+                hasFnFlag flags FnFlag.CoreIntrinsic && hasFnFlag flags FnFlag.Erased && not isJsBoundary
             let isForeignImport =
-                hasFnFlag flags FnFlag.Extern || hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.JsBridge || hasFnFlag flags FnFlag.JsHostClass
+                (hasFnFlag flags FnFlag.Extern && not isTrustedCoreIntrinsic) || isJsBoundary
             let isForeignExport =
                 hasFnFlag flags FnFlag.JsExportDefault || hasFnFlag flags FnFlag.JsHostClass
             if isForeignImport || isForeignExport then
@@ -1001,6 +1007,8 @@ let rec tcSettleBitPackedRec (ri: int) (src: int array) (tok: TokenSoA) (ast: As
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sEnum = sym.Ext.Enum
+    let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
     let _sRecLayout = sym.Ext.RecLayout
     let _sRecBitFld = sym.Ext.RecBitFld
     if ri >= 0 && ri < SYM_REC_FLAGS_CAP && depth < 8 && recLayoutKindOf sym ri = LayoutKind.BitPacked then
@@ -1043,6 +1051,33 @@ let rec tcSettleBitPackedRec (ri: int) (src: int array) (tok: TokenSoA) (ast: As
                         bnd.[0] <- 1; bnd.[1] <- minV; bnd.[2] <- 1; bnd.[3] <- maxV
                         flg <- flg ||| (int RecBitFldFlag.EnumField)
                         if not (tcComputeZeroInhabited fTy sym 0) then fZi <- false
+                elif isStructDuTy sym fTy && isTagOnlyDuTy sym fTy then
+                    // Closed payload-free `: struct` DU: the case tag is the whole value, so its
+                    // declaration-local finite bounds are exactly the case-tag range.
+                    let di = fTy - (int TypeRange.DuBase)
+                    if di >= 0 && di < _sDu.NameOff.Length && di < SYM_DU_FLAGS_CAP
+                        && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.Abstract)) = 0 then
+                        let cStart = _sDu.CaseStart.[di]
+                        let cCntRaw = _sDu.CaseCnt.[di]
+                        let cCnt = if cCntRaw > 0 then cCntRaw else 0
+                        let mutable payFree = cCnt > 0
+                        let mutable tagLo = 0
+                        let mutable tagHi = -1
+                        let mutable ci = 0
+                        while ci < cCnt && payFree do
+                            invariant (0 <= ci && ci <= cCnt)
+                            decreases (cCnt - ci)
+                            let co = cStart + ci
+                            if co < 0 || co >= _sDuCase.NameOff.Length || _sDuCase.PayCnt.[co] <> 0 then payFree <- false
+                            else
+                                let tg = _sDuCase.Tag.[co]
+                                if ci = 0 || tg < tagLo then tagLo <- tg
+                                if ci = 0 || tg > tagHi then tagHi <- tg
+                            ci <- ci + 1
+                        if payFree && tagLo <= tagHi then
+                            bnd.[0] <- 1; bnd.[1] <- tagLo; bnd.[2] <- 1; bnd.[3] <- tagHi
+                            flg <- flg ||| (int RecBitFldFlag.EnumField)
+                            if not (tcComputeZeroInhabited fTy sym 0) then fZi <- false
                 elif classifyType fTy = TypeKind.Record then
                     let subRi = fTy - (int TypeRange.RecBase)
                     if subRi >= 0 && subRi < SYM_REC_FLAGS_CAP && subRi <> ri then
@@ -1118,6 +1153,43 @@ let rec tcSettleBitPackedRec (ri: int) (src: int array) (tok: TokenSoA) (ast: As
                             tcZiBitsetMark zi wi bm allZeroInhab
                         else ()
 
+/// Settle `ZeroInhabited(R) = false` for an invariant-bearing multi-field struct record `ri` whose own
+/// invariant gives some `int` field declaration-local bounds excluding `0` (RFC 0007 §4.2): the all-zero
+/// value violates the invariant, so `Array.zeroCreate` / `Arena.alloc` must reject it (`CCS8530`).
+/// Records whose zero value is not refuted by a field bound are left to the structural derivation.
+let tcSettleInvRecNonZi (ri: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bnd: int array) : unit =
+    require (bnd.Length >= 4 && 0 <= ri && ri < SYM_REC_FLAGS_CAP)
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    // A generic instance (`ActorRef<int>`) still points at its template's invariant block (`-(blk + 2)`) until
+    // Pass 2b-inv clones it; the field names are shared, so the template block bounds the instance fields.
+    let rawInv = if ri < SYM_REC_INV_CAP && (symSlot SymRegion.RecInvBase) + ri < sym.Raw.Length then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] else 0
+    let invBlk = if rawInv <= -2 then -rawInv - 2 else recInvBlk sym ri
+    if invBlk >= 0 && invBlk < ast.Kind.Length && ri >= 0 && ri < _sRec.FldCnt.Length then
+        let fStart = _sRec.FldStart.[ri]
+        let fCntRaw = _sRec.FldCnt.[ri]
+        let fCnt = if fCntRaw > 0 then fCntRaw else 0
+        let mutable zeroRefuted = false
+        let mutable fi = 0
+        while fi < fCnt && not zeroRefuted do
+            invariant (0 <= fi && fi <= fCnt)
+            decreases (fCnt - fi)
+            let fo = fStart + fi
+            if fo >= 0 && fo < _sRecFld.Ty.Length && _sRecFld.Ty.[fo] = (int PrimType.Int) then
+                bnd.[0] <- 0; bnd.[1] <- 0; bnd.[2] <- 0; bnd.[3] <- 0
+                tcExtractInvFieldBounds invBlk _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo] _sRec.DeclNode.[ri] src tok ast ex sym st bnd
+                if (bnd.[0] <> 0 && bnd.[1] > 0) || (bnd.[2] <> 0 && bnd.[3] < 0) then zeroRefuted <- true
+            fi <- fi + 1
+        if zeroRefuted then
+            let rTy = makeTypeId TypeRange.RecBase ri
+            if rTy >= 0 && rTy < SYM_ZI_WORDS * SYM_ZI_BITS_PER_WORD && (int SymRegion.ZiValBase) + SYM_ZI_WORDS <= sym.Raw.Length then
+                let wi = ziWordIdx rTy
+                let bm = ziBitMask rTy
+                let zi = sym.Zi
+                check (ziWordInRange zi wi) then
+                    tcZiBitsetMark zi wi bm false
+                else ()
+
 let tcSettleAllBitPackedRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -1153,5 +1225,7 @@ let tcSettleAllBitPackedRecs (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
                         check (ziWordInRange zi wi) then
                             tcZiBitsetMark zi wi bm (loV <= 0 && 0 <= hiV)
                         else ()
+        elif hasRecFlag sym ri RecFlag.Struct && ri < _sRec.FldCnt.Length && _sRec.FldCnt.[ri] > 1 then
+            tcSettleInvRecNonZi ri src tok ast ex sym st bndS
         ri <- ri + 1
 

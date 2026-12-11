@@ -1,0 +1,223 @@
+module Clef.Compiler.Service.Verification.Contracts.DContContractVerifier
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+
+// =========================================================================
+// Turn-fuel elision for `Actor.turnStrictFuel budget (fun () -> ...)`
+// (erasable-contracts.md §5 "Logical-fuel elision", scheduler-contract.md §4).
+//
+// A fuel check sits at every loop back-edge and recursive SCC entry of a turn.
+// It is elided to zero instructions only when the turn's total back-edge count
+// is bounded by `budget`:
+//   * every `while` carries an `invariant` and a `decreases E` clause (both are
+//     discharged by the ProofKernel as ordinary loop obligations), and `E`
+//     evaluates at loop entry to a literal `e0 >= 0`, so the loop runs at most
+//     `e0 + 1` iterations;
+//   * every `for` has literal bounds;
+//   * the turn reaches no recursion (a recursive SCC needs its own measure,
+//     which this phase does not bound) and no loop inside a called function;
+//   * the turn reaches no opaque foreign call (`CCS8372` already rejects one
+//     with no watchdog backstop).
+// Otherwise the check is retained as a structured `scf` fuel test whose
+// exhaustion returns `Error RpcBudgetFault` and reports `TurnBudgetFault`
+// (`FateBudgetFault`). The decision is pure and consumed by Baker's `FuelCheck`
+// elaboration; it never weakens a check, it only proves one redundant.
+// =========================================================================
+
+/// Cost sentinel: no bound could be established.
+let literal CC_FUEL_UNBOUNDED = -1
+
+prove cc_fuel_sentinel_negative =
+    ensure (CC_FUEL_UNBOUNDED < 0)
+
+/// First statement of kind `kind` (`Invariant` / `Decreases`) directly inside loop body `body`, else `-1`.
+let ccLoopClause (body: int) (kind: NodeKind) (ast: AstSoA) (ex: int array) : int =
+    if body < 0 || body >= ast.Kind.Length then -1
+    elif (int ast.Kind.[body]) = (int kind) then body
+    elif (int ast.Kind.[body]) <> (int NodeKind.Block) then -1
+    else
+        let bs = ast.F1.[body].Idx
+        let bcRaw = ast.F2.[body].Idx
+        let bc = if bcRaw > 0 then bcRaw else 0
+        let mutable found = -1
+        let mutable i = 0
+        while i < bc && found < 0 do
+            invariant (0 <= i && i <= bc)
+            decreases (bc - i)
+            let s = ex.[bs + i]
+            if s >= 0 && s < ast.Kind.Length && (int ast.Kind.[s]) = (int kind) then found <- s
+            i <- i + 1
+        found
+
+/// Value of measure expression `n` at loop entry inside turn body `scope`: literals, `let` bindings whose
+/// right-hand side is itself entry-evaluable (bindings precede their uses in node order), `+`, `-`, `*`.
+/// `ok.[0] = 0` when the value is not a compile-time constant.
+let rec ccEntryValueAt (n: int) (scope: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (n >= 0 && ok.Length >= 1)
+    decreases n
+    if n >= ast.Kind.Length then
+        ok.[0] <- 0
+        0
+    else
+        let k = (int ast.Kind.[n])
+        if k = (int NodeKind.Int) then
+            ok.[0] <- 1
+            evalConstIntScoped n src tok ast ex sym st
+        elif k = (int NodeKind.Var) then
+            let t = ast.F1.[n].Idx
+            let rhs = if t >= 0 then acFindLetRhs scope (tokStart tok t) (tokLen tok t) src tok ast ex else -1
+            if rhs >= 0 && rhs < n then ccEntryValueAt rhs scope ok src tok ast ex sym st
+            else
+                let v = evalConstIntScoped n src tok ast ex sym st
+                ok.[0] <- if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then 1 else 0
+                v
+        elif k = (int NodeKind.TyAnnot) then
+            let inner = ast.F1.[n].Idx
+            if inner >= 0 && inner < n then ccEntryValueAt inner scope ok src tok ast ex sym st
+            else
+                ok.[0] <- 0
+                0
+        elif k = (int NodeKind.Binop) then
+            let op = ast.F1.[n].Idx
+            let l = ast.F2.[n].Idx
+            let r = ast.F3.[n].Idx
+            if l >= 0 && l < n && r >= 0 && r < n && (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star)) then
+                let lv = ccEntryValueAt l scope ok src tok ast ex sym st
+                let lOk = ok.[0] <> 0
+                let rv = ccEntryValueAt r scope ok src tok ast ex sym st
+                if lOk && ok.[0] <> 0 then
+                    if op = (int TokenKind.Plus) then lv + rv
+                    elif op = (int TokenKind.Minus) then lv - rv
+                    else lv * rv
+                else
+                    ok.[0] <- 0
+                    0
+            else
+                ok.[0] <- 0
+                0
+        else
+            ok.[0] <- 0
+            0
+
+/// `iters * (1 + inner)` saturated to `budget + 1` (any value above the budget is equally "not elidable").
+let ccFuelMul (iters: int) (inner: int) (budget: int) : int =
+    require (iters >= 0 && inner >= 0 && budget >= 0)
+    let per = inner + 1
+    if per <= 0 || iters > budget / per then budget + 1
+    else
+        let p = iters * per
+        if p > budget then budget + 1 else p
+
+/// `a + b` saturated to `budget + 1`.
+let ccFuelAdd (a: int) (b: int) (budget: int) : int =
+    require (a >= 0 && b >= 0 && budget >= 0)
+    if a > budget || b > budget || a + b > budget then budget + 1 else a + b
+
+/// True iff function `fi` is recursive or its body contains a loop (its back-edges would count against the turn).
+let rec ccHasLoopAt (n: int) (ast: AstSoA) (ex: int array) : bool =
+    require (n >= 0)
+    decreases n
+    if n >= ast.Kind.Length then false
+    elif (int ast.Kind.[n]) = (int NodeKind.While) || (int ast.Kind.[n]) = (int NodeKind.For) then true
+    else
+        let cc = acChildCnt n ast
+        let mutable hit = false
+        let mutable i = 0
+        while i < cc && not hit do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt n i ast ex
+            if c >= 0 && c < n then hit <- ccHasLoopAt c ast ex
+            i <- i + 1
+        hit
+
+/// Upper bound on fuel units (loop back-edges) consumed by turn sub-expression `n` within turn body `scope`,
+/// saturated at `budget + 1`; `CC_FUEL_UNBOUNDED` when no bound is established.
+let rec ccTurnFuelCostAt (n: int) (scope: int) (budget: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (n >= 0 && budget >= 0)
+    decreases n
+    if n >= ast.Kind.Length then 0
+    else
+        let k = (int ast.Kind.[n])
+        let ok : int array = Array.zeroCreate 1
+        if k = (int NodeKind.While) then
+            let body = ast.F2.[n].Idx
+            let inv = ccLoopClause body NodeKind.Invariant ast ex
+            let dec = ccLoopClause body NodeKind.Decreases ast ex
+            let measure = if dec >= 0 then ast.F2.[dec].Idx else -1
+            if inv < 0 || measure < 0 || measure >= n || body < 0 || body >= n then CC_FUEL_UNBOUNDED
+            else
+                let e0 = ccEntryValueAt measure scope ok src tok ast ex sym st
+                if ok.[0] = 0 || e0 < 0 then CC_FUEL_UNBOUNDED
+                else
+                    let inner = ccTurnFuelCostAt body scope budget src tok ast ex sym st
+                    if inner < 0 then CC_FUEL_UNBOUNDED
+                    elif e0 >= budget then budget + 1
+                    else ccFuelMul (e0 + 1) inner budget
+        elif k = (int NodeKind.For) then
+            let lo = ast.F2.[n].Idx
+            let hi = ast.F3.[n].Idx
+            let body = ast.F5.[n]
+            if lo < 0 || lo >= n || hi < 0 || hi >= n || body < 0 || body >= n then CC_FUEL_UNBOUNDED
+            else
+                let lv = ccEntryValueAt lo scope ok src tok ast ex sym st
+                let lOk = ok.[0] <> 0
+                let hv = ccEntryValueAt hi scope ok src tok ast ex sym st
+                if not lOk || ok.[0] = 0 then CC_FUEL_UNBOUNDED
+                else
+                    let inner = ccTurnFuelCostAt body scope budget src tok ast ex sym st
+                    if inner < 0 then CC_FUEL_UNBOUNDED
+                    elif hv < lv then 0
+                    elif hv - lv >= budget then budget + 1
+                    else ccFuelMul (hv - lv + 1) inner budget
+        else
+            let mutable total = 0
+            if k = (int NodeKind.Call) && acCallCode n src tok ast sym st = AC_IN_NONE then
+                let fi = acCallTargetFn n src tok ast sym st
+                if fi >= 0 && fi < sym.Core.Fn.Flags.Length then
+                    let flags = sym.Core.Fn.Flags.[fi]
+                    let dn = sym.Core.Fn.DeclNode.[fi]
+                    if hasFnFlag flags FnFlag.Rec then total <- CC_FUEL_UNBOUNDED
+                    elif not (hasFnFlag flags FnFlag.Extern) && dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) then
+                        let fb = ast.F5.[dn]
+                        if fb >= 0 && ccHasLoopAt fb ast ex then total <- CC_FUEL_UNBOUNDED
+            let cc = acChildCnt n ast
+            let mutable i = 0
+            while i < cc && total >= 0 do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                let c = acChildAt n i ast ex
+                if c >= 0 && c < n then
+                    let cv = ccTurnFuelCostAt c scope budget src tok ast ex sym st
+                    if cv < 0 then total <- CC_FUEL_UNBOUNDED
+                    else total <- ccFuelAdd total cv budget
+                i <- i + 1
+            total
+
+/// Fuel-elision decision for one `Actor.turnStrictFuel budget turn` call node: `true` STRICTLY when the turn's
+/// loop/recursion back-edge count is proved within the literal `budget` and the turn makes no opaque foreign call.
+/// `false` keeps the structured `scf` fuel check (`Error RpcBudgetFault` / `TurnBudgetFault` -> `FateBudgetFault`).
+let ccTryElideTurnFuel (turnCall: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    if acCallCode turnCall src tok ast sym st <> AC_IN_TURN_FUEL then false
+    else
+        let ok : int array = Array.zeroCreate 1
+        let budget = acConst (acArg turnCall 0 ast ex) ok src tok ast ex sym st
+        let lam = acArg turnCall 1 ast ex
+        if ok.[0] = 0 || budget <= 0 || lam < 0 || lam >= ast.Kind.Length || (int ast.Kind.[lam]) <> (int NodeKind.Lambda) then false
+        else
+            let body = ast.F3.[lam].Idx
+            if body < 0 || body >= ast.Kind.Length then false
+            elif acTurnOpaqueCall body src tok ast ex sym st >= 0 then false
+            else
+                let cost = ccTurnFuelCostAt body body budget src tok ast ex sym st
+                cost >= 0 && cost <= budget

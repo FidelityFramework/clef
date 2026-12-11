@@ -21,6 +21,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
@@ -2261,6 +2262,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         invFixIter <- invFixIter + 1
     // Enforce polarized untrusted foreign/JS boundary checks on invariant-bearing types (RFC 0006 §3.2 #6, CCS8489)
     tcCheckForeignInvBoundaries ast ex sym st
+    // Phase A actor / continuation / supervision checks (CCS8360-CCS8375) over the typed bodies.
+    if not isSuffix then
+        acCheckActorPhaseA src tok ast ex sym st
     // Pass 2c: interprocedural closure-escape fixed-point propagation
     // Promotes function-valued arguments (lambdas & top-level fn refs) passed into callees
     // whose parameter escapes (array store, record/tuple/DU ctor, return, mutable assign, or

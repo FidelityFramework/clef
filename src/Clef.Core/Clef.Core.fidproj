@@ -19,5 +19,7 @@ sources = [
     "TextAndIO.clef",
     "BitsAndSimd.clef",
     "Verification.clef",
-    "JsInterop.clef"
+    "JsInterop.clef",
+    "SI.clef",
+    "Actors.clef"
 ]

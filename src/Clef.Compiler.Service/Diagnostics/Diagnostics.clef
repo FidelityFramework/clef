@@ -97,10 +97,32 @@ let diagTokName (tk: int) : string =
 
 let diagIsWarning (diagId: int) : bool =
     diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe) || diagId = (int DiagKind.NonUnitDiscarded)
-        || diagId = (int DiagKind.TighterTensorSupport)
+        || diagId = (int DiagKind.TighterTensorSupport) || diagId = (int DiagKind.RpcSupervisedTimeoutInfo)
+
+/// For CCS8360, aux is the WaitReason discriminant (RequestedSupervision = 2).
+let diagSeverityStr (diagId: int) (aux: int) : string =
+    if diagId = int DiagKind.RpcSupervisedTimeoutInfo && aux = 2 then "info"
+    elif diagIsWarning diagId then "warning"
+    else "error"
 
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
+    | DiagKind.RpcSupervisedTimeoutInfo -> "CCS8360"
+    | DiagKind.RpcFeasibleDeadlockCycle -> "CCS8361"
+    | DiagKind.RpcPriorityContradicted -> "CCS8362"
+    | DiagKind.RpcInvalidTimeout -> "CCS8363"
+    | DiagKind.DContStateOutOfRange -> "CCS8364"
+    | DiagKind.DContDoubleResume -> "CCS8365"
+    | DiagKind.DContNonCopyableMultiShot -> "CCS8366"
+    | DiagKind.DContAbortDropOverlap -> "CCS8367"
+    | DiagKind.ReplyTokenNotConsumed -> "CCS8368"
+    | DiagKind.ReplyTokenDoubleUse -> "CCS8369"
+    | DiagKind.ActorGenWrapUnbounded -> "CCS8370"
+    | DiagKind.ForeignHandleEscapesActor -> "CCS8371"
+    | DiagKind.TurnFuelUnprovedOpaqueFfi -> "CCS8372"
+    | DiagKind.PlatformAsyncQuiescenceViolation -> "CCS8373"
+    | DiagKind.ActorRefStaleIncarnation -> "CCS8374"
+    | DiagKind.ControlPlaneDataPlaneContention -> "CCS8375"
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
     | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength | DiagKind.UnknownAttr | DiagKind.ForbiddenAttr | DiagKind.CoreRestrictedAttr -> "CCS0039"
     | DiagKind.NonUnitDiscarded -> "CCS0020"
@@ -200,6 +222,22 @@ let diagCodeStr (diagId: int) (aux: int) : string =
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
+    | DiagKind.RpcSupervisedTimeoutInfo -> "RpcSupervisedTimeoutInfo"
+    | DiagKind.RpcFeasibleDeadlockCycle -> "RpcFeasibleDeadlockCycle"
+    | DiagKind.RpcPriorityContradicted -> "RpcPriorityContradicted"
+    | DiagKind.RpcInvalidTimeout -> "RpcInvalidTimeout"
+    | DiagKind.DContStateOutOfRange -> "DContStateOutOfRange"
+    | DiagKind.DContDoubleResume -> "DContDoubleResume"
+    | DiagKind.DContNonCopyableMultiShot -> "DContNonCopyableMultiShot"
+    | DiagKind.DContAbortDropOverlap -> "DContAbortDropOverlap"
+    | DiagKind.ReplyTokenNotConsumed -> "ReplyTokenNotConsumed"
+    | DiagKind.ReplyTokenDoubleUse -> "ReplyTokenDoubleUse"
+    | DiagKind.ActorGenWrapUnbounded -> "ActorGenWrapUnbounded"
+    | DiagKind.ForeignHandleEscapesActor -> "ForeignHandleEscapesActor"
+    | DiagKind.TurnFuelUnprovedOpaqueFfi -> "TurnFuelUnprovedOpaqueFfi"
+    | DiagKind.PlatformAsyncQuiescenceViolation -> "PlatformAsyncQuiescenceViolation"
+    | DiagKind.ActorRefStaleIncarnation -> "ActorRefStaleIncarnation"
+    | DiagKind.ControlPlaneDataPlaneContention -> "ControlPlaneDataPlaneContention"
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "SyntaxError"
     | DiagKind.UndefType | DiagKind.UndefIdent | DiagKind.UndefFn | DiagKind.UndefField | DiagKind.NotRecord | DiagKind.UndefBuiltin | DiagKind.BadLength -> "UndefinedIdent"
     | DiagKind.NonUnitDiscarded -> "NonUnitResultDiscarded"
@@ -320,6 +358,22 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
 
 let diagMessageStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
+    | DiagKind.RpcSupervisedTimeoutInfo -> "The synchronous call uses supervised timeout handling"
+    | DiagKind.RpcFeasibleDeadlockCycle -> "Synchronous waits form a feasible deadlock cycle"
+    | DiagKind.RpcPriorityContradicted -> "The RPC priority ordering is contradicted or unproved"
+    | DiagKind.RpcInvalidTimeout -> "The RPC timeout is not provably positive"
+    | DiagKind.DContStateOutOfRange -> "The continuation state falls outside the frame state range"
+    | DiagKind.DContDoubleResume -> "A single-shot frame can be claimed more than once"
+    | DiagKind.DContNonCopyableMultiShot -> "The frame is ineligible for multi-shot resumption"
+    | DiagKind.DContAbortDropOverlap -> "The abort-drop map misses a live region or overlaps the teardown ledger"
+    | DiagKind.ReplyTokenNotConsumed -> "A handler path leaves its reply token outstanding"
+    | DiagKind.ReplyTokenDoubleUse -> "A handler path consumes its reply token more than once"
+    | DiagKind.ActorGenWrapUnbounded -> "Generation wrap can occur within the deployment horizon"
+    | DiagKind.ForeignHandleEscapesActor -> "A foreign handle escapes its owning actor"
+    | DiagKind.TurnFuelUnprovedOpaqueFfi -> "The fuel cost of an opaque foreign call is unproved"
+    | DiagKind.PlatformAsyncQuiescenceViolation -> "An operation violates the platform completion or quiescence contract"
+    | DiagKind.ActorRefStaleIncarnation -> "The operation targets an incarnation that has ended"
+    | DiagKind.ControlPlaneDataPlaneContention -> "A control-plane step depends on bounded data-plane capacity"
     | DiagKind.SyntaxChar -> "Unexpected character in Clef source"
     | DiagKind.SyntaxExpect -> "Syntax error: unexpected token"
     | DiagKind.SyntaxAssign -> "Invalid assignment target (left-hand side must be a mutable binding, array element, or field)"
@@ -465,6 +519,22 @@ let diagMessageStr (diagId: int) (aux: int) : string =
 
 let diagHintStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
+    | DiagKind.RpcSupervisedTimeoutInfo -> "Handle RpcTimeout and the other fault cases in the call result"
+    | DiagKind.RpcFeasibleDeadlockCycle -> "Break the cycle by moving one dependency to an asynchronous send"
+    | DiagKind.RpcPriorityContradicted -> "Choose a priority consistent with every feasible blocking edge and prove the ordering"
+    | DiagKind.RpcInvalidTimeout -> "Supply a duration in milliseconds and establish that it exceeds zero"
+    | DiagKind.DContStateOutOfRange -> "Use a state from zero through the cut count plus one"
+    | DiagKind.DContDoubleResume -> "Give each frame one claim shared by resumption and retirement"
+    | DiagKind.DContNonCopyableMultiShot -> "Use a single-shot frame or clone only a non-actor frame with PureCopyable captures"
+    | DiagKind.DContAbortDropOverlap -> "Assign each live resource to exactly one finalizer"
+    | DiagKind.ReplyTokenNotConsumed -> "Reply exactly once on every normally returning path"
+    | DiagKind.ReplyTokenDoubleUse -> "Return after replying or make reply branches mutually exclusive"
+    | DiagKind.ActorGenWrapUnbounded -> "Prove a sufficient generation horizon or retire the slot at saturation"
+    | DiagKind.ForeignHandleEscapesActor -> "Keep the handle in its owning teardown ledger and send a message to the owner"
+    | DiagKind.TurnFuelUnprovedOpaqueFfi -> "Prove a fuel bound, declare a watchdog backstop, or move the call outside the turn"
+    | DiagKind.PlatformAsyncQuiescenceViolation -> "Deliver at most one completion and wait for outstanding cancellations before reset"
+    | DiagKind.ActorRefStaleIncarnation -> "Acquire a token for the live incarnation before issuing the operation"
+    | DiagKind.ControlPlaneDataPlaneContention -> "Dispatch the control event directly on the control plane"
     | DiagKind.WidthNamedType -> "Use Pure-NTU `int` or `float` with `require` range bounds instead of fixed-width names"
     | DiagKind.ForeignOp -> "Pass JsRef<'T> handles only to Farscape [<JsExtern>] boundary functions; eliminate JsValue via narrowing"
     | DiagKind.ForeignSubsumption -> "Use an explicit Farscape boundary conversion or schema narrower returning Result<'T, JsValue>"
@@ -953,6 +1023,10 @@ let diagFormatRichHint (src: int array) (sym: SymStore) (st: int array) (off: in
     let baseHint = diagHintStr diagId aux
     if diagId = (int DiagKind.RemovedAttr) && off >= 0 && len > 0 && off <= src.Length - len && bytesEqLit src off len "Measure" then
         "[<Measure>] was replaced by `measure Name` or `<measure 'U>`"
+    elif diagId = (int DiagKind.RemovedAttr) && off >= 0 && len > 0 && off <= src.Length - len then
+        if bytesEqLit src off len "RpcPriority" then "Pass the priority to Actor.postAndReplyWithPriority"
+        elif bytesEqLit src off len "SupervisedRpc" then "Pass a positive duration to Actor.postAndReplySupervised"
+        else baseHint
     elif baseHint.Length > 0 then baseHint
     elif diagId = (int DiagKind.UndefIdent) || diagId = (int DiagKind.UndefFn) || diagId = (int DiagKind.UndefType) || diagId = (int DiagKind.UndefField) then
         let matchSpan : int array = Array.zeroCreate 2
@@ -1089,7 +1163,8 @@ let diagRenderCli (src: int array) (sym: SymStore) (st: int array) (filePaths: s
         lpos.[0] <- 0
         let isWarn = diagIsWarning cid
         diagBufEmitAnsi lineBuf lpos useColor (if isWarn then "[1;33m" else "[1;31m")
-        bufEmitStr lineBuf lpos (if isWarn then "warning[" else "error[")
+        bufEmitStr lineBuf lpos (diagSeverityStr cid aux)
+        bufEmitOctet lineBuf lpos 91
         bufEmitStr lineBuf lpos codeStr
         bufEmitStr lineBuf lpos "] ["
         bufEmitStr lineBuf lpos catStr
@@ -1234,7 +1309,7 @@ let diagRenderJson (ok: bool) (src: int array) (sym: SymStore) (st: int array) (
         bufEmitStr outBuf pos "\",\"category\":\""
         bufEmitJsonEscStr outBuf pos (diagCategoryStr cid aux)
         bufEmitStr outBuf pos "\",\"severity\":\""
-        bufEmitStr outBuf pos (if diagIsWarning cid then "warning" else "error")
+        bufEmitStr outBuf pos (diagSeverityStr cid aux)
         bufEmitStr outBuf pos "\",\"file\":\""
         bufEmitJsonEscStr outBuf pos fPath
         bufEmitStr outBuf pos "\",\"line\":"
