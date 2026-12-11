@@ -448,6 +448,16 @@ let acCallTok (n: int) (ast: AstSoA) : int =
         elif c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Var) then ast.F1.[c].Idx
         else -1
 
+/// Diagnostic anchor token of expression `n`: a variable's name, a field read's field name, a call's `acCallTok`;
+/// `-1` for any other shape.
+let acNodeAnchorTok (n: int) (ast: AstSoA) : int =
+    let p = acPeel n ast
+    if p < 0 || p >= ast.Kind.Length then -1
+    elif (int ast.Kind.[p]) = (int NodeKind.Var) then ast.F1.[p].Idx
+    elif (int ast.Kind.[p]) = (int NodeKind.Field) then ast.F2.[p].Idx
+    elif (int ast.Kind.[p]) = (int NodeKind.Call) then acCallTok p ast
+    else -1
+
 let acReport (msg: string) (t: int) (diag: DiagKind) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
     reportOblDiagAt msg (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int diag) sym st
 
@@ -1155,50 +1165,6 @@ let rec acSubtreeHasAt (nid: int) (rem: int) (x: int) (ast: AstSoA) (ex: int arr
             i <- i + 1
         hit
 
-/// True iff `nid` contains a call with intrinsic code `code` whose node id precedes `limit` and, when `nLen > 0`,
-/// whose first argument may lie in the alias class rooted at binding `(rootB, nOff, nLen)` of `fnBody` (so retiring or
-/// sending through any alias of one token, a `let mutable` that may hold it included, is the same event, and a
-/// same-named binding in another scope is not). The search is path-aware: when `limit` lies inside one branch of an
-/// `if` / one arm of a `match`, only the condition / scrutinee and that same branch / arm can precede it on its path.
-let rec acHasCallBeforeAt (nid: int) (rem: int) (fnBody: int) (code: int) (rootB: int) (nOff: int) (nLen: int) (limit: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    require (nid >= 0 && rem >= 0)
-    decreases rem
-    if nid < 0 || nid >= ast.Kind.Length then false
-    elif nid < limit && acCallCode nid src tok ast sym st = code && (nLen <= 0 || acInAliasClassM (acArg nid 0 ast ex) true rootB nOff nLen fnBody src tok ast ex) then true
-    elif rem = 0 then false
-    else
-        let k = (int ast.Kind.[nid])
-        let cc = acChildCnt nid ast
-        // The child holding `limit` on a branching node (`-1` when `limit` is not under a branch of `nid`).
-        let mutable onPath = -1
-        if k = (int NodeKind.If) then
-            let c1 = ast.F2.[nid].Idx
-            let c2 = ast.F3.[nid].Idx
-            if c1 >= 0 && acSubtreeHasAt c1 (rem - 1) limit ast ex then onPath <- c1
-            elif c2 >= 0 && acSubtreeHasAt c2 (rem - 1) limit ast ex then onPath <- c2
-        elif k = (int NodeKind.Match) then
-            let mutable ai = 1
-            while ai < cc && onPath < 0 do
-                invariant (1 <= ai)
-                decreases (cc - ai)
-                let arm = acChildAt nid ai ast ex
-                if arm >= 0 && acSubtreeHasAt arm (rem - 1) limit ast ex then onPath <- arm
-                ai <- ai + 1
-        let mutable hit = false
-        let mutable i = 0
-        while i < cc && not hit do
-            invariant (0 <= i && i <= cc)
-            decreases (cc - i)
-            let c = acChildAt nid i ast ex
-            // Off-path sibling branches / arms never run before `limit`; the condition / scrutinee (child 0) always does.
-            let offPath = onPath >= 0 && i > 0 && c <> onPath
-            if c >= 0 && not offPath then hit <- acHasCallBeforeAt c (rem - 1) fnBody code rootB nOff nLen limit src tok ast ex sym st
-            i <- i + 1
-        hit
-
-let acHasCallBefore (nid: int) (code: int) (rootB: int) (nOff: int) (nLen: int) (limit: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    if nid >= 0 then acHasCallBeforeAt nid ast.Kind.Length nid code rootB nOff nLen limit src tok ast ex sym st else false
-
 /// Strongest constant lower bound on parameter `(nOff, nLen)` stated by a conjunct of predicate `p`
 /// (`v > c`, `v >= c`, `c < v`, `c <= v`, `v = c`); `AC_NO_BOUND` when none.
 let rec acPredLowerBoundAt (p: int) (nOff: int) (nLen: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
@@ -1304,17 +1270,15 @@ let acParamCarriesReplyToken (pn: int) (src: int array) (tok: TokenSoA) (ast: As
     pn >= 0 && pn < ast.Kind.Length && ast.F1.[pn].Idx >= 0 && not (acParamIsReplyToken pn src tok ast sym st)
     && acTyReaches ast.Ty.[pn].Idx AC_TY_REPLY_TOKEN src sym st
 
-/// The lambda bound by local closure `let g = fun ... -> ...` (or `let g x = ...`) when `Var` node `v` names `g` (its
-/// lexical binder is that `let`), else `-1`. A `let mutable` closure (it may be reassigned) and a `let rec` closure (its
+/// The local closure lambda that callee expression `v` statically denotes (`acResolveExpr`: `let g = fun ... -> ...` /
+/// `let g x = ...`, any alias chain `let h = g`, a `LetTup` slot, a record field `b.F` of a literal holding `g`, a match
+/// projection), else `-1`. A `let mutable` closure (it may be reassigned; never resolved) and a `let rec` closure (its
 /// body re-enters itself) are never statically expanded.
 let acLocalClosureOf (v: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
-    if v < 0 || v >= ast.Kind.Length || (int ast.Kind.[v]) <> (int NodeKind.Var) then -1
+    if v < 0 || v >= ast.Kind.Length then -1
     else
-        let b = acVarBinder v fnBody src tok ast ex
-        if b < 0 || (int ast.Kind.[b]) <> (int NodeKind.Let) || ast.F2.[b].Idx <> 0 then -1
-        else
-            let rhs = acPeel ast.F4.[b].Idx ast
-            if rhs >= 0 && rhs < ast.Kind.Length && (int ast.Kind.[rhs]) = (int NodeKind.Lambda) && (ast.Aux.[rhs] &&& 1) = 0 then rhs else -1
+        let r = acResolveExpr v fnBody src tok ast ex
+        if r >= 0 && r < ast.Kind.Length && (int ast.Kind.[r]) = (int NodeKind.Lambda) && (ast.Aux.[r] &&& 1) = 0 then r else -1
 
 /// True iff argument position `ai` of call `n` (inside `fnBody`) hands a reply token over to a consumer that is itself
 /// bound by reply-token linearity: `ReplyToken.reply tok v` (position 0); a direct call of a concrete user function, or
@@ -1439,6 +1403,173 @@ let acInClassM (n: int) (wantMax: bool) (whole: bool) (fld: int) (rootB: int) (n
     if fld >= 0 then acFieldPathIs n whole fld rootB nOff nLen fnBody src tok ast ex sym
     else acInAliasClassM n wantMax rootB nOff nLen fnBody src tok ast ex
 
+/// True iff `nid` contains a call with intrinsic code `code` that may run before node `limit` and, when `nLen > 0`,
+/// whose first argument may lie in the alias class rooted at binding `(rootB, nOff, nLen)` of `fnBody` (so retiring or
+/// sending through any alias of one token, a `let mutable` that may hold it included, is the same event, and a
+/// same-named binding in another scope is not), or, when `fld >= 0`, may denote that binding's field path `fld`
+/// (`b.T` through any alias of `b`, see `acFieldPathIs`). A call may run before `limit` when its node id precedes it.
+/// The search is path-aware: when `limit` lies inside one branch of an `if` / one arm of a `match`, only the condition /
+/// scrutinee, the `when` guards of every earlier arm (each evaluated, and failed, first) and that same branch / arm can
+/// precede it on its path. Inside a loop whose body (or `while` condition) holds `limit`, every call of the repeating
+/// part may precede it on a later iteration (the loop back-edge), so there the id bound is lifted.
+let rec acHasCallBeforeAt (nid: int) (rem: int) (fnBody: int) (code: int) (fld: int) (rootB: int) (nOff: int) (nLen: int) (limit: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (nid >= 0 && rem >= 0)
+    decreases rem
+    let lim = ast.Kind.Length
+    if nid < 0 || nid >= lim then false
+    elif nid < limit && acCallCode nid src tok ast sym st = code && (nLen <= 0 || acInClassM (acArg nid 0 ast ex) true false fld rootB nOff nLen fnBody src tok ast ex sym) then true
+    elif rem = 0 then false
+    else
+        let k = (int ast.Kind.[nid])
+        let cc = acChildCnt nid ast
+        // A loop whose repeating part holds `limit`: a later iteration may follow any call of an earlier one.
+        let loopBack =
+            limit < lim
+            && ((k = (int NodeKind.While) && ((ast.F1.[nid].Idx >= 0 && acSubtreeHasAt ast.F1.[nid].Idx (rem - 1) limit ast ex)
+                                             || (ast.F2.[nid].Idx >= 0 && acSubtreeHasAt ast.F2.[nid].Idx (rem - 1) limit ast ex)))
+                || (k = (int NodeKind.For) && ast.F5.[nid] >= 0 && acSubtreeHasAt ast.F5.[nid] (rem - 1) limit ast ex))
+        let lim2 = if loopBack then lim else limit
+        // The child holding `limit` on a branching node (`-1` when `limit` is not under a branch of `nid`), and its index.
+        let mutable onPath = -1
+        let mutable onIdx = -1
+        if not loopBack && k = (int NodeKind.If) then
+            let c1 = ast.F2.[nid].Idx
+            let c2 = ast.F3.[nid].Idx
+            if c1 >= 0 && acSubtreeHasAt c1 (rem - 1) limit ast ex then onPath <- c1
+            elif c2 >= 0 && acSubtreeHasAt c2 (rem - 1) limit ast ex then onPath <- c2
+        elif not loopBack && k = (int NodeKind.Match) then
+            let mutable ai = 1
+            while ai < cc && onPath < 0 do
+                invariant (1 <= ai)
+                decreases (cc - ai)
+                let arm = acChildAt nid ai ast ex
+                if arm >= 0 && acSubtreeHasAt arm (rem - 1) limit ast ex then
+                    onPath <- arm
+                    onIdx <- ai
+                ai <- ai + 1
+        let mutable hit = false
+        let mutable i = 0
+        while i < cc && not hit do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            // Off-path sibling branches / arms never run before `limit`; the condition / scrutinee (child 0) always does.
+            let offPath = onPath >= 0 && i > 0 && c <> onPath
+            if c >= 0 && not offPath then hit <- acHasCallBeforeAt c (rem - 1) fnBody code fld rootB nOff nLen lim2 src tok ast ex sym st
+            elif c >= 0 && k = (int NodeKind.Match) && onIdx > 0 && i < onIdx && (int ast.Kind.[c]) = (int NodeKind.MatchArm) && ast.F2.[c].Idx >= 0 then
+                // An earlier arm's `when` guard ran (and failed) before the arm holding `limit` was selected.
+                hit <- acHasCallBeforeAt ast.F2.[c].Idx (rem - 1) fnBody code fld rootB nOff nLen lim src tok ast ex sym st
+            i <- i + 1
+        hit
+
+let acHasCallBefore (nid: int) (code: int) (fld: int) (rootB: int) (nOff: int) (nLen: int) (limit: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    if nid >= 0 then acHasCallBeforeAt nid ast.Kind.Length nid code fld rootB nOff nLen limit src tok ast ex sym st else false
+
+/// True iff some copy-and-update layer of the record-literal chain from `outer` down to (excluding) `layer` explicitly
+/// sets the field `(fOff, fLen)`: an outer initializer overrides the one `layer` (or its `with` base) would contribute.
+/// Each hop resolves the `with` base (`acResolveExpr`); the chain is bounded by the arena size.
+let acFieldOverriddenAbove (outer: int) (layer: int) (fOff: int) (fLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    let lim = ast.Kind.Length
+    let mutable cur = outer
+    let mutable hit = false
+    let mutable steps = 0
+    while not hit && cur <> layer && cur >= 0 && cur < lim && (int ast.Kind.[cur]) = (int NodeKind.Record) && steps < lim do
+        invariant (0 <= steps && steps <= lim)
+        decreases (lim - steps)
+        if acRecordFieldInit cur fOff fLen src tok ast ex >= 0 then hit <- true
+        else cur <- (if ast.F1.[cur].Idx >= 0 then acResolveExpr ast.F1.[cur].Idx fnBody src tok ast ex else -1)
+        steps <- steps + 1
+    hit
+
+/// Number of effective components of argument `n` in the class rooted at `(rootB, nOff, nLen)` (field path `fld` when
+/// `fld >= 0`): a direct member (`acInClassM`) is `1`; a tuple / array literal or a constructor application sums its
+/// components (`(1, tok)` -> `1`, `(tok, tok)` -> `2`, `Some tok` -> `1`); a record literal sums its explicit
+/// initializers plus every field it inherits, not overridden, along its `with` chain (`{ b with Tok1 = b.Tok2 }` holds
+/// `b.Tok2` twice: explicitly in `Tok1` and inherited in `Tok2`). Arguments resolve first (`acResolveExpr`), so a
+/// variable bound to such a literal counts alike. Every recursive call spends one unit of `rem`; the count saturates.
+let rec acArgClassCountAt (n: int) (rem: int) (wantMax: bool) (fld: int) (rootB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0)
+    decreases rem
+    let lim = ast.Kind.Length
+    let _sRecFld = sym.Core.RecFld
+    let r = acResolveExpr n fnBody src tok ast ex
+    if n < 0 || r < 0 || r >= lim then 0
+    elif rem = 0 then (if acInClassM n wantMax true fld rootB nOff nLen fnBody src tok ast ex sym then 1 else 0)
+    else
+        let rk = (int ast.Kind.[r])
+        if rk = (int NodeKind.Tuple) || rk = (int NodeKind.ArrLit) || acIsCtorApp r src tok ast sym st then
+            let cc = acChildCnt r ast
+            let mutable total = 0
+            let mutable i = 0
+            while i < cc do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                let c = acChildAt r i ast ex
+                // The constructor name of an application is not a component.
+                let isCtorName = rk = (int NodeKind.Call) && i = 0
+                if c >= 0 && not isCtorName then total <- acSat (total + acArgClassCountAt c (rem - 1) wantMax fld rootB nOff nLen fnBody src tok ast ex sym st)
+                i <- i + 1
+            total
+        elif rk = (int NodeKind.Record) then
+            // Walk the `with` chain: each layer contributes the initializers no outer layer overrides; the final
+            // non-literal base contributes the tracked field path itself when no layer overrides it.
+            let mutable total = 0
+            let mutable layer = r
+            let mutable steps = 0
+            while layer >= 0 && layer < lim && (int ast.Kind.[layer]) = (int NodeKind.Record) && steps < lim do
+                invariant (0 <= steps && steps <= lim)
+                decreases (lim - steps)
+                let fs = ast.F2.[layer].Idx
+                let fcRaw = ast.F3.[layer].Idx
+                let fc = if fcRaw > 0 then fcRaw else 0
+                let mutable fi = 0
+                while fi < fc do
+                    invariant (0 <= fi && fi <= fc)
+                    decreases (fc - fi)
+                    let fTok = acExAt ex (fs + fi * 2)
+                    let init = acExAt ex (fs + fi * 2 + 1)
+                    if fTok >= 0 && init >= 0 && not (acFieldOverriddenAbove r layer (tokStart tok fTok) (tokLen tok fTok) fnBody src tok ast ex) then
+                        total <- acSat (total + acArgClassCountAt init (rem - 1) wantMax fld rootB nOff nLen fnBody src tok ast ex sym st)
+                    fi <- fi + 1
+                let baseN = ast.F1.[layer].Idx
+                let nextL = if baseN >= 0 then acResolveExpr baseN fnBody src tok ast ex else -1
+                if baseN >= 0 && (nextL < 0 || nextL >= lim || (int ast.Kind.[nextL]) <> (int NodeKind.Record)) then
+                    // A non-literal base carries the tracked field wholesale unless some layer re-sets that field.
+                    let inherits =
+                        if fld < 0 then true
+                        elif fld >= _sRecFld.NameOff.Length then false
+                        else not (acFieldOverriddenAbove r (-1) _sRecFld.NameOff.[fld] _sRecFld.NameLen.[fld] fnBody src tok ast ex)
+                    if inherits && acInClassM baseN wantMax true fld rootB nOff nLen fnBody src tok ast ex sym then total <- acSat (total + 1)
+                    layer <- -1
+                else layer <- nextL
+                steps <- steps + 1
+            total
+        elif acInClassM n wantMax true fld rootB nOff nLen fnBody src tok ast ex sym then 1
+        else 0
+
+let acArgClassCount (n: int) (wantMax: bool) (fld: int) (rootB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    acArgClassCountAt n ast.Kind.Length wantMax fld rootB nOff nLen fnBody src tok ast ex sym st
+
+/// True iff field read `n` (`x.F1 .. .Fk`) projects a reply token out of the class rooted at `(rootB, nOff, nLen)`: the
+/// value read is (or carries) a `ReplyToken<...>`, and some hop of the projection path reads, off the class, the tracked
+/// field `fld` (`fld >= 0`, see `acFieldPathIs`) or any field (`fld < 0`). Reading an unrelated field (`o.Tag`) or a
+/// token-free component (`o.Inner.N`) projects no token and discharges nothing. The path walk is bounded by the arena.
+let acFieldReadReachesToken (n: int) (wantMax: bool) (fld: int) (rootB: int) (nOff: int) (nLen: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let lim = ast.Kind.Length
+    if n < 0 || n >= lim || (int ast.Kind.[n]) <> (int NodeKind.Field) || not (acTyReaches ast.Ty.[n].Idx AC_TY_REPLY_TOKEN src sym st) then false
+    else
+        let mutable cur = n
+        let mutable hit = false
+        let mutable steps = 0
+        while not hit && cur >= 0 && cur < lim && (int ast.Kind.[cur]) = (int NodeKind.Field) && steps < lim do
+            invariant (0 <= steps && steps <= lim)
+            decreases (lim - steps)
+            if fld >= 0 then hit <- acFieldPathIs cur false fld rootB nOff nLen fnBody src tok ast ex sym
+            else hit <- acInAliasClassM ast.F1.[cur].Idx wantMax rootB nOff nLen fnBody src tok ast ex
+            cur <- acPeel ast.F1.[cur].Idx ast
+            steps <- steps + 1
+        hit
+
 /// Claims made by node `n` itself on the class rooted at binding `(rootB, nOff, nLen)` of `fnBody` (field path `fld`
 /// when `fld >= 0`): `AC_USE_MOVE` counts every call argument in the class that the call hands over to a linear
 /// consumer (`acCallConsumesArg`); `AC_USE_RESUME` counts a `DCont.resume` whose first argument is in the class and a
@@ -1451,9 +1582,11 @@ let acCallClaims (n: int) (fnBody: int) (mode: int) (wantMax: bool) (fld: int) (
     else
         let k = (int ast.Kind.[n])
         if mode = AC_USE_DESTRUCT then
-            if k = (int NodeKind.LetTup) then (if acInAliasClassM ast.F3.[n].Idx wantMax rootB nOff nLen fnBody src tok ast ex then 1 else 0)
-            elif k = (int NodeKind.Match) then (if acInAliasClassM ast.F1.[n].Idx wantMax rootB nOff nLen fnBody src tok ast ex then 1 else 0)
-            elif k = (int NodeKind.Field) then (if acInAliasClassM ast.F1.[n].Idx wantMax rootB nOff nLen fnBody src tok ast ex then 1 else 0)
+            // With a field path `fld`, destructuring / matching must project that field (`whole = false`); a hand-off to a
+            // linear consumer may carry it wholesale (`whole = true`).
+            if k = (int NodeKind.LetTup) then (if acInClassM ast.F3.[n].Idx wantMax false fld rootB nOff nLen fnBody src tok ast ex sym then 1 else 0)
+            elif k = (int NodeKind.Match) then (if acInClassM ast.F1.[n].Idx wantMax false fld rootB nOff nLen fnBody src tok ast ex sym then 1 else 0)
+            elif k = (int NodeKind.Field) then (if acFieldReadReachesToken n wantMax fld rootB nOff nLen fnBody src tok ast ex sym st then 1 else 0)
             elif k = (int NodeKind.Call) then
                 let aCntRaw = ast.F3.[n].Idx
                 let aCnt = if aCntRaw > 0 then aCntRaw else 0
@@ -1462,7 +1595,7 @@ let acCallClaims (n: int) (fnBody: int) (mode: int) (wantMax: bool) (fld: int) (
                 while ai < aCnt do
                     invariant (0 <= ai && ai <= aCnt)
                     decreases (aCnt - ai)
-                    if acCallConsumesArg n ai fnBody src tok ast ex sym st && acInAliasClassM (acArg n ai ast ex) wantMax rootB nOff nLen fnBody src tok ast ex then
+                    if acCallConsumesArg n ai fnBody src tok ast ex sym st && acArgClassCount (acArg n ai ast ex) wantMax fld rootB nOff nLen fnBody src tok ast ex sym st > 0 then
                         cnt <- acSat (cnt + 1)
                     ai <- ai + 1
                 cnt
@@ -1476,8 +1609,8 @@ let acCallClaims (n: int) (fnBody: int) (mode: int) (wantMax: bool) (fld: int) (
             while ai < aCnt do
                 invariant (0 <= ai && ai <= aCnt)
                 decreases (aCnt - ai)
-                if acCallConsumesArg n ai fnBody src tok ast ex sym st && acInClassM (acArg n ai ast ex) wantMax true fld rootB nOff nLen fnBody src tok ast ex sym then
-                    cnt <- acSat (cnt + 1)
+                if acCallConsumesArg n ai fnBody src tok ast ex sym st then
+                    cnt <- acSat (cnt + acArgClassCount (acArg n ai ast ex) wantMax fld rootB nOff nLen fnBody src tok ast ex sym st)
                 ai <- ai + 1
             cnt
         elif mode = AC_USE_RESUME then
@@ -1537,8 +1670,8 @@ let rec acClosureEscapesAt (nid: int) (rem: int) (fnBody: int) (letB: int) (nOff
 ///     `DCont.resume`, a direct invocation `f x` / `b.F x`, or an escape (the frame, or a composite binding it, used as a
 ///     plain value: returned, passed, captured, discarded through `ignore`). An escape may run the body at its receiver,
 ///     so the max charges it; only a returned frame (`isTail`) is guaranteed to reach a receiver, so the min credits only
-///     that one, and in `AC_USE_RESUME` mode returning a frame hands over its single resumption (a returned spent frame
-///     is a second claim). Binding a frame (`let f = DCont.frame ..`, `let g = f`, `let (g, _) = (f, 0)`,
+///     that one. In `AC_USE_RESUME` mode every escape hands over a resumption (the max charges it): a spent frame that
+///     escapes, or a frame escaping twice (`(f, f)`, `sink f; sink f`), is a second claim. Binding a frame (`let f = DCont.frame ..`, `let g = f`, `let (g, _) = (f, 0)`,
 ///     `let b = { F = f }`) is no event; a frame that escapes into a `let mutable` / `AssignVar` saturates (max) and is
 ///     never guaranteed to run (min `0`).
 /// Binding a token (`let _ = tok`, `let alias = tok`) is not a claim; claims through an alias count against the root.
@@ -1553,7 +1686,9 @@ let rec acUseCntAt (nid: int) (rem: int) (how: int) (isTail: bool) (fnBody: int)
         let fb = acFrameBodyOf p fnBody src tok ast ex sym st
         if fb >= 0 then
             if wantMax then
-                let handOver = if mode = AC_USE_RESUME && isTail && acInClassM p true false fld rootB nOff nLen fnBody src tok ast ex sym then 1 else 0
+                // Every escape of a single-shot frame (returned, passed, or carried by a composite) hands its receiver a
+                // claimable handle that may be resumed, so the max charges a resumption at each one.
+                let handOver = if mode = AC_USE_RESUME && acInClassM p true false fld rootB nOff nLen fnBody src tok ast ex sym then 1 else 0
                 acSat (handOver + acUseCntAt fb (rem - 1) AC_EV_EVAL false fnBody mode wantMax fld rootB nOff nLen src tok ast ex sym st)
             elif isTail then acUseCntAt fb (rem - 1) AC_EV_EVAL false fnBody mode wantMax fld rootB nOff nLen src tok ast ex sym st
             else 0
@@ -1840,6 +1975,65 @@ let acDeclHasParam (dn: int) (nOff: int) (nLen: int) (src: int array) (tok: Toke
             pi <- pi + 1
         hit
 
+/// True iff intrinsic code `code` is an actor-plane operation: one that makes a frame running it an actor frame,
+/// ineligible for multi-shot copying (messaging, waits, replies, self, fuel, spawn, timers).
+let acIsActorPlaneCode (code: int) : bool =
+    code <> AC_IN_NONE && (code <= AC_IN_REPLY || code = AC_IN_SPAWN || code = AC_IN_ARM_TIMER)
+
+/// Token of the first actor-plane intrinsic call (`acIsActorPlaneCode`) inside `nid`; user callees not yet visited are
+/// appended to `work` (each at most once, see `acTurnOpaqueCall`).
+let rec acScanActorPlaneAt (nid: int) (rem: int) (work: int array) (workCnt: int array) (visited: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (workCnt.Length >= 1)
+    require (nid >= 0 && rem >= 0)
+    decreases rem
+    if nid < 0 || nid >= ast.Kind.Length then -1
+    else
+        let mutable found = -1
+        if (int ast.Kind.[nid]) = (int NodeKind.Call) then
+            let code = acCallCode nid src tok ast sym st
+            if acIsActorPlaneCode code then found <- acCallTok nid ast
+            elif code = AC_IN_NONE then
+                let fi = acCallTargetFn nid src tok ast sym st
+                if fi >= 0 && fi < visited.Length && fi < sym.Core.Fn.Flags.Length && visited.[fi] = 0
+                    && not (hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.Extern) && workCnt.[0] >= 0 && workCnt.[0] < work.Length then
+                    visited.[fi] <- 1
+                    work.[workCnt.[0]] <- fi
+                    workCnt.[0] <- workCnt.[0] + 1
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc && found < 0 do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            if c >= 0 && rem > 0 then found <- acScanActorPlaneAt c (rem - 1) work workCnt visited src tok ast ex sym st
+            i <- i + 1
+        found
+
+/// True iff module-level user function `fi` reaches an actor-plane intrinsic call, transitively through the user
+/// functions it calls (each visited once; the worklist is bounded by the function count).
+let acFnReachesActorPlane (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.Flags.Length then fnCntRaw else 0
+    if fi < 0 || fi >= fnCnt then false
+    else
+        let visited : int array = Array.zeroCreate (fnCnt + 1)
+        let work : int array = Array.zeroCreate (fnCnt + 1)
+        let workCnt : int array = Array.zeroCreate 1
+        visited.[fi] <- 1
+        work.[0] <- fi
+        workCnt.[0] <- 1
+        let mutable found = -1
+        let mutable wi = 0
+        while found < 0 && wi < work.Length && wi < workCnt.[0] do
+            invariant (0 <= wi && wi <= work.Length)
+            decreases (work.Length - wi)
+            let g = work.[wi]
+            let dn = if g >= 0 && g < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[g] else -1
+            if dn >= 0 && dn < ast.Kind.Length && (int ast.Kind.[dn]) = (int NodeKind.DeclFn) && ast.F5.[dn] >= 0 then
+                found <- acScanActorPlaneAt ast.F5.[dn] ast.Kind.Length work workCnt visited src tok ast ex sym st
+            wi <- wi + 1
+        found >= 0
+
 /// Token of the first capture in the body of closure `lam` that disqualifies a multi-shot copy, searched in subtree
 /// `nid` (`lam` is the frame lambda at the top level, and a captured local closure while recursing into one): a free
 /// variable (one not bound by `lam`'s own parameters or by a binder inside `lam`) whose value is not `PureCopyable`
@@ -1847,8 +2041,10 @@ let acDeclHasParam (dn: int) (nOff: int) (nLen: int) (src: int array) (tok: Toke
 /// captured `let mutable` cell (every copy would share it); or a captured function value whose behaviour cannot be
 /// shown copyable: a local closure (or a tuple / record / constructor literal holding one) is scanned in turn, while an
 /// opaque function value (a parameter of the declaration or of an enclosing lambda, a frame, a call result) fails
-/// closed. Callees are captures like any other variable; a module-level function is not. `-1` when the frame is
-/// `PureCopyable`. Every hop into a captured closure spends one unit of `rem`.
+/// closed. Callees are captures like any other variable; a module-level function is not, but a call of one that
+/// transitively reaches an actor-plane intrinsic (`acFnReachesActorPlane`) disqualifies the frame. A lambda reached
+/// outside the scanned closure (inside a captured composite literal) is scanned as its own closure. `-1` when the frame
+/// is `PureCopyable`. Every hop into a captured closure spends one unit of `rem`.
 let rec acFrameBadCaptureAt (nid: int) (rem: int) (lam: int) (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (nid >= 0 && rem >= 0)
     decreases rem
@@ -1903,7 +2099,14 @@ let rec acFrameBadCaptureAt (nid: int) (rem: int) (lam: int) (dn: int) (fnBody: 
                 k = (int NodeKind.AssignVar) && at >= 0
                 && (lam < 0 || acBinderAt lam lim nid (tokStart tok at) (tokLen tok at) src tok ast ex < 0)
             if mutBad then at
-            elif code <> AC_IN_NONE && (code <= AC_IN_REPLY || code = AC_IN_SPAWN || code = AC_IN_ARM_TIMER) then acCallTok nid ast
+            elif acIsActorPlaneCode code then acCallTok nid ast
+            elif k = (int NodeKind.Call) && code = AC_IN_NONE && acFnReachesActorPlane (acCallTargetFn nid src tok ast sym st) src tok ast ex sym st then
+                // A module-level helper that (transitively) performs an actor-plane operation makes this an actor frame.
+                acCallTok nid ast
+            elif k = (int NodeKind.Lambda) && nid <> lam && (lam < 0 || not (acSubtreeHasAt lam lim nid ast ex)) then
+                // A lambda outside the scanned closure (a component of a captured composite literal): scan it as its own
+                // closure, so its parameters and inner binders are not mistaken for captures.
+                if rem > 0 && ast.F3.[nid].Idx >= 0 then acFrameBadCaptureAt ast.F3.[nid].Idx (rem - 1) nid dn fnBody src tok ast ex sym st else -1
             else
                 let cc = acChildCnt nid ast
                 let mutable found = -1
@@ -2110,6 +2313,59 @@ let rec acForeignAt (n: int) (rem: int) (scan: bool) (lam: int) (dn: int) (fnBod
                 let rk = (int ast.Kind.[r])
                 if rk = (int NodeKind.Lambda) then ast.F3.[r].Idx >= 0 && acForeignAt ast.F3.[r].Idx (rem - 1) true r dn fnBody src tok ast ex sym st
                 elif r <> p && acValueCarriesForeignHandle r dn fnBody src tok ast ex sym st then true
+                elif rk = (int NodeKind.If) then
+                    // Either branch may be the value.
+                    (ast.F2.[r].Idx >= 0 && acForeignAt ast.F2.[r].Idx (rem - 1) false (-1) dn fnBody src tok ast ex sym st)
+                    || (ast.F3.[r].Idx >= 0 && acForeignAt ast.F3.[r].Idx (rem - 1) false (-1) dn fnBody src tok ast ex sym st)
+                elif rk = (int NodeKind.Match) then
+                    // Any arm body may be the value.
+                    let aStart = ast.F2.[r].Idx
+                    let aCntRaw = ast.F3.[r].Idx
+                    let aCnt = if aCntRaw > 0 then aCntRaw else 0
+                    let mutable hit = false
+                    let mutable ai = 0
+                    while ai < aCnt && not hit do
+                        invariant (0 <= ai && ai <= aCnt)
+                        decreases (aCnt - ai)
+                        let arm = acExAt ex (aStart + ai)
+                        if arm >= 0 && arm < lim && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) && ast.F3.[arm].Idx >= 0 then
+                            hit <- acForeignAt ast.F3.[arm].Idx (rem - 1) false (-1) dn fnBody src tok ast ex sym st
+                        ai <- ai + 1
+                    hit
+                elif rk = (int NodeKind.Block) then
+                    // The block's value is its final statement.
+                    let bcRaw = ast.F2.[r].Idx
+                    let last = if bcRaw > 0 then acExAt ex (ast.F1.[r].Idx + bcRaw - 1) else -1
+                    last >= 0 && acForeignAt last (rem - 1) false (-1) dn fnBody src tok ast ex sym st
+                elif rk = (int NodeKind.Record) && ast.F1.[r].Idx >= 0 then
+                    // Copy-and-update `{ r1 with F = .. }`: only the effective fields travel. Walk the `with` chain, each
+                    // layer contributing the initializers no outer layer overrides; a non-literal base is scanned whole.
+                    let mutable hit = false
+                    let mutable layer = r
+                    let mutable steps = 0
+                    while not hit && layer >= 0 && layer < lim && (int ast.Kind.[layer]) = (int NodeKind.Record) && steps < lim do
+                        invariant (0 <= steps && steps <= lim)
+                        decreases (lim - steps)
+                        let fs = ast.F2.[layer].Idx
+                        let fcRaw = ast.F3.[layer].Idx
+                        let fc = if fcRaw > 0 then fcRaw else 0
+                        let mutable fi = 0
+                        while fi < fc && not hit do
+                            invariant (0 <= fi && fi <= fc)
+                            decreases (fc - fi)
+                            let fTok = acExAt ex (fs + fi * 2)
+                            let init = acExAt ex (fs + fi * 2 + 1)
+                            if fTok >= 0 && init >= 0 && not (acFieldOverriddenAbove r layer (tokStart tok fTok) (tokLen tok fTok) fnBody src tok ast ex) then
+                                hit <- acForeignAt init (rem - 1) false (-1) dn fnBody src tok ast ex sym st
+                            fi <- fi + 1
+                        let baseN = ast.F1.[layer].Idx
+                        let nextL = if baseN >= 0 then acResolveExpr baseN fnBody src tok ast ex else -1
+                        if baseN >= 0 && (nextL < 0 || nextL >= lim || (int ast.Kind.[nextL]) <> (int NodeKind.Record)) then
+                            if not hit then hit <- acForeignAt baseN (rem - 1) false (-1) dn fnBody src tok ast ex sym st
+                            layer <- -1
+                        else layer <- nextL
+                        steps <- steps + 1
+                    hit
                 elif rk = (int NodeKind.Tuple) || rk = (int NodeKind.Record) || rk = (int NodeKind.ArrLit) || acIsCtorApp r src tok ast sym st then
                     let cc = acChildCnt r ast
                     let mutable hit = false
@@ -2173,15 +2429,64 @@ let acRootRetiredBefore (tk: int) (n: int) (fnBody: int) (src: int array) (tok: 
     if tk < 0 || tk >= ast.Kind.Length || ast.F1.[tk].Idx < 0 then false
     else
         let t = ast.F1.[tk].Idx
-        acHasCallBefore fnBody AC_IN_PR_RETIRE (acVarBinder tk fnBody src tok ast ex) (tokStart tok t) (tokLen tok t) n src tok ast ex sym st
+        acHasCallBefore fnBody AC_IN_PR_RETIRE (-1) (acVarBinder tk fnBody src tok ast ex) (tokStart tok t) (tokLen tok t) n src tok ast ex sym st
+
+/// The `RecFld` row of the field read by `Field` node `fr`: looked up by name in the record type of the value read
+/// (its resolved type), else in any record declaring a field of that name (`acFieldPathIs` compares by name). `-1` when
+/// no record declares it.
+let acFieldRowOf (fr: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    if fr < 0 || fr >= ast.Kind.Length || (int ast.Kind.[fr]) <> (int NodeKind.Field) || ast.F2.[fr].Idx < 0 || ast.F1.[fr].Idx < 0 || ast.F1.[fr].Idx >= ast.Kind.Length then -1
+    else
+        let ft = ast.F2.[fr].Idx
+        let bty = ast.Ty.[ast.F1.[fr].Idx].Idx
+        let recCntRaw = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCnt = if recCntRaw < 0 then 0 elif recCntRaw > _sRec.FldStart.Length then _sRec.FldStart.Length else recCntRaw
+        let ownRi = if bty > 0 && classifyType bty = TypeKind.Record then bty - (int TypeRange.RecBase) else -1
+        let mutable found = -1
+        // Pass 0 searches the read value's own record type; pass 1 any record declaring the name.
+        let mutable pass = 0
+        while pass < 2 && found < 0 do
+            invariant (0 <= pass && pass <= 2)
+            decreases (2 - pass)
+            let mutable ri = 0
+            while ri < recCnt && found < 0 do
+                invariant (0 <= ri && ri <= recCnt)
+                decreases (recCnt - ri)
+                if pass = 1 || ri = ownRi then
+                    let fStart = _sRec.FldStart.[ri]
+                    let fCntRaw = _sRec.FldCnt.[ri]
+                    let fCnt = if fCntRaw > 0 then fCntRaw else 0
+                    let mutable fi = 0
+                    while fi < fCnt && found < 0 do
+                        invariant (0 <= fi && fi <= fCnt)
+                        decreases (fCnt - fi)
+                        let fo = fStart + fi
+                        if fo >= 0 && fo < _sRecFld.NameOff.Length && bytesEq src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo] src (tokStart tok ft) (tokLen tok ft) then found <- fo
+                        fi <- fi + 1
+                ri <- ri + 1
+            pass <- pass + 1
+        found
 
 /// True iff the incarnation token expression `e` used by call `n` may name a token retired earlier on `n`'s path: its
 /// root (`acTokenRootVar`) was retired through any alias, or the root is a `let mutable` that may hold (through its
-/// initializer or any `AssignVar` to that binder) a token so retired.
+/// initializer or any `AssignVar` to that binder) a token so retired. A token read off a record binding with no
+/// statically known value (`b.T` on a parameter `b`) is tracked on that binding's field path: retiring `b.T`, or `c.T`
+/// for any alias `c` of `b`, retires it.
 let acRetiredBefore (e: int) (n: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     let lim = ast.Kind.Length
     let tk = acTokenRootVar e fnBody src tok ast ex
-    if tk < 0 then false
+    if tk < 0 then
+        let r = acResolveExpr e fnBody src tok ast ex
+        if r < 0 || r >= lim || (int ast.Kind.[r]) <> (int NodeKind.Field) then false
+        else
+            let rv = acAliasRootVar ast.F1.[r].Idx fnBody src tok ast ex
+            let fo = acFieldRowOf r src tok ast sym st
+            if rv < 0 || fo < 0 || ast.F1.[rv].Idx < 0 then false
+            else
+                let t = ast.F1.[rv].Idx
+                acHasCallBefore fnBody AC_IN_PR_RETIRE fo (acVarBinder rv fnBody src tok ast ex) (tokStart tok t) (tokLen tok t) n src tok ast ex sym st
     elif acRootRetiredBefore tk n fnBody src tok ast ex sym st then true
     else
         let mb = acVarBinder tk fnBody src tok ast ex
@@ -2283,7 +2588,7 @@ let acCheckCallSite (n: int) (code: int) (dn: int) (fnBody: int) (ok: int array)
             cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Var) && ast.F1.[cN].Idx >= 0
             && tokEqLit src tok ast.F1.[cN].Idx "QuiescedNow"
             && findLocal src sym st (tokStart tok ast.F1.[cN].Idx) (tokLen tok ast.F1.[cN].Idx) < 0
-        let drained = quiesced || acHasCallBefore fnBody AC_IN_PA_COMPLETE (-1) 0 0 n src tok ast ex sym st
+        let drained = quiesced || acHasCallBefore fnBody AC_IN_PA_COMPLETE (-1) (-1) 0 0 n src tok ast ex sym st
         let td = acConst (acArg n 1 ast ex) ok src tok ast ex sym st
         if ok.[0] = 0 || td <> 0 || not drained then
             acReport "CCS8373 [PlatformAsyncQuiescenceViolation]: the frame reset precedes platform completion quiescence" anchor DiagKind.PlatformAsyncQuiescenceViolation tok sym st
@@ -2381,37 +2686,45 @@ let acCheckTokenObligationF (scope: int) (fld: int) (rootB: int) (nameTok: int) 
 let acCheckTokenObligation (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     acCheckTokenObligationF scope (-1) rootB nameTok fnBody src tok ast ex sym st
 
-/// Reply-token linearity of a parameter `(rootB, nameTok)` whose type carries reply tokens inside a composite
-/// (`acParamCarriesReplyToken`), over `scope`. A record whose fields are reply tokens is checked per field path
-/// (`b.F`, through aliases and copy-and-update, or `b` handed wholesale to a linear consumer: see `acFieldPathIs`).
-/// Any other carrier (a tuple, option, result, union, a record holding tokens only inside nested composites, a
-/// collection) must, on every normally returning path, be handed to a checked linear consumer, destructured
-/// (`let (..) =`), matched, or read through a field (`AC_USE_DESTRUCT`); the projected tokens then carry their own
+/// Reply-token linearity of a binding `(rootB, nameTok)` of resolved type `ty` that carries reply tokens inside a
+/// composite, over `scope`. A record is checked field by field, every field: a field that is itself a reply token on
+/// its field path (`b.F`, through aliases and copy-and-update, or `b` handed wholesale to a linear consumer: see
+/// `acFieldPathIs`) by `acCheckTokenObligationF`; a field carrying tokens inside a nested composite (`OptTok: ReplyToken<_>
+/// option`, `Inner: TokBox`) must, on every normally returning path, have that same field path handed to a checked linear
+/// consumer (wholesale or projected), destructured, matched, or read through a token-carrying projection
+/// (`AC_USE_DESTRUCT` on field `fo`); reading an unrelated field never discharges it. Any other carrier (a tuple,
+/// option, result, union, collection) must be so handled as a whole. The projected tokens then carry their own
 /// obligations (`acCheckReplyBindersAt`). `CCS8368` otherwise.
-let acCheckCompositeTokenParam (pn: int) (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    let ty = ast.Ty.[pn].Idx
+let acCheckCompositeTokenTy (ty: int) (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let ri = ty - (int TypeRange.RecBase)
     let isRec = ty > 0 && classifyType ty = TypeKind.Record && ri >= 0 && ri < st.[(stSlotIdx StateSlot.RecCnt)] && ri < _sRec.FldStart.Length
-    let mutable direct = 0
-    if isRec then
-        let fStart = _sRec.FldStart.[ri]
-        let fCntRaw = _sRec.FldCnt.[ri]
-        let fCnt = if fCntRaw > 0 then fCntRaw else 0
-        let mutable fi = 0
-        while fi < fCnt do
-            invariant (0 <= fi && fi <= fCnt)
-            decreases (fCnt - fi)
-            let fo = fStart + fi
-            if fo >= 0 && fo < _sRecFld.Ty.Length && acTyIsReplyToken _sRecFld.Ty.[fo] src sym st then
-                direct <- direct + 1
-                acCheckTokenObligationF scope fo rootB nameTok fnBody src tok ast ex sym st
-            fi <- fi + 1
-    if direct = 0 && nameTok >= 0 && scope >= 0 then
-        let minU = acUseCnt scope fnBody AC_USE_DESTRUCT false rootB (tokStart tok nameTok) (tokLen tok nameTok) src tok ast ex sym st
-        if minU < 1 then
+    if nameTok >= 0 && scope >= 0 then
+        let nOff = tokStart tok nameTok
+        let nLen = tokLen tok nameTok
+        if isRec then
+            let fStart = _sRec.FldStart.[ri]
+            let fCntRaw = _sRec.FldCnt.[ri]
+            let fCnt = if fCntRaw > 0 then fCntRaw else 0
+            let mutable fi = 0
+            while fi < fCnt do
+                invariant (0 <= fi && fi <= fCnt)
+                decreases (fCnt - fi)
+                let fo = fStart + fi
+                if fo >= 0 && fo < _sRecFld.Ty.Length then
+                    let fty = _sRecFld.Ty.[fo]
+                    if acTyIsReplyToken fty src sym st then acCheckTokenObligationF scope fo rootB nameTok fnBody src tok ast ex sym st
+                    elif acTyReaches fty AC_TY_REPLY_TOKEN src sym st then
+                        if acUseCntF scope fnBody AC_USE_DESTRUCT false fo rootB nOff nLen src tok ast ex sym st < 1 then
+                            acReport "CCS8368 [ReplyTokenNotConsumed]: a handler path neither consumes nor destructures a record field carrying its reply token" nameTok DiagKind.ReplyTokenNotConsumed tok sym st
+                fi <- fi + 1
+        elif acUseCnt scope fnBody AC_USE_DESTRUCT false rootB nOff nLen src tok ast ex sym st < 1 then
             acReport "CCS8368 [ReplyTokenNotConsumed]: a handler path neither consumes nor destructures a composite carrying its reply token" nameTok DiagKind.ReplyTokenNotConsumed tok sym st
+
+/// `acCheckCompositeTokenTy` for a parameter node `pn` carrying reply tokens (`acParamCarriesReplyToken`).
+let acCheckCompositeTokenParam (pn: int) (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    acCheckCompositeTokenTy ast.Ty.[pn].Idx scope rootB nameTok fnBody src tok ast ex sym st
 
 /// Reply-token linearity (`CCS8368` / `CCS8369`) for every parameter of the list `ex.[pStart .. pStart + pCnt - 1]`
 /// (of a declaration, `rootB = -1`, or of lambda `rootB`) over `scope` (the body): a reply-token parameter
@@ -2454,18 +2767,43 @@ let acCheckLocalTokenBinding (scope: int) (rootB: int) (nameTok: int) (fnBody: i
         if not aliasOfBinding && not mutAlias then
             acCheckTokenObligation scope rootB nameTok fnBody src tok ast ex sym st
 
+/// Composite reply-token linearity (`acCheckCompositeTokenTy`) for a locally introduced binding `(rootB, nameTok)` of
+/// type `ty` that carries reply tokens inside a composite (a `LetTup` slot, a match pattern variable) and whose value is
+/// statically opaque: an alias of another binding (`acBinderOrigin` a variable) is charged to that binding, and a
+/// composite literal's components are charged to their own bindings.
+let acCheckLocalCompositeBinding (ty: int) (scope: int) (rootB: int) (nameTok: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if nameTok >= 0 && rootB >= 0 && not (acTyIsReplyToken ty src sym st) && acTyReaches ty AC_TY_REPLY_TOKEN src sym st then
+        let o = acBinderOrigin rootB (tokStart tok nameTok) (tokLen tok nameTok) fnBody src tok ast ex
+        let known = o >= 0 && o < ast.Kind.Length && ((int ast.Kind.[o]) = (int NodeKind.Var) || acIsCompositeLit o src tok ast sym st)
+        if not known then acCheckCompositeTokenTy ty scope rootB nameTok fnBody src tok ast ex sym st
+
+/// True iff pattern node `pat` is a wildcard: `_` (`PatWild`, or a binding `PatVar` spelled `_`).
+let acPatIsWild (pat: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    if pat < 0 || pat >= ast.Kind.Length then false
+    elif (int ast.Kind.[pat]) = (int NodeKind.PatWild) then true
+    else (int ast.Kind.[pat]) = (int NodeKind.PatVar) && ast.F1.[pat].Idx >= 0 && tokEqLit src tok ast.F1.[pat].Idx "_"
+
 /// Walk pattern `pat` matched against a value of resolved type `ty` and run `acCheckLocalTokenBinding` (scope: match
-/// arm `arm`) for every pattern variable whose projected type is a `ReplyToken<...>`. Types are projected along tuple
-/// slots, the `Option` payload of `Some`, both `Result` sides, and the payloads of a union case.
-let rec acPatTokenBindersAt (pat: int) (ty: int) (rem: int) (arm: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+/// arm `arm`) for every pattern variable whose projected type is a `ReplyToken<...>`, and `acCheckLocalCompositeBinding`
+/// for one whose projected type carries reply tokens inside a composite. Types are projected along tuple slots, the
+/// `Option` payload of `Some`, both `Result` sides, and the payloads of a union case. A wildcard `_` in a projected
+/// (`nested`) position whose type carries a reply token drops it: `CCS8368` at `anchor` (the scrutinee, or the
+/// innermost enclosing constructor name), unless the scrutinee is a composite literal (`scrLit`: its components are
+/// charged to their own bindings). A top-level wildcard arm only catches the cases earlier arms left over.
+let rec acPatTokenBindersAt (pat: int) (ty: int) (rem: int) (nested: bool) (scrLit: bool) (anchor: int) (arm: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0)
     decreases rem
     if pat >= 0 && pat < ast.Kind.Length && ty > 0 && rem > 0 then
         let k = (int ast.Kind.[pat])
-        if k = (int NodeKind.PatVar) then
+        if acPatIsWild pat src tok ast then
+            if nested && not scrLit && acTyReaches ty AC_TY_REPLY_TOKEN src sym st then
+                let at = if k = (int NodeKind.PatVar) then ast.F1.[pat].Idx else anchor
+                acReport "CCS8368 [ReplyTokenNotConsumed]: a wildcard pattern discards a reply token" at DiagKind.ReplyTokenNotConsumed tok sym st
+        elif k = (int NodeKind.PatVar) then
             let t = ast.F1.[pat].Idx
-            if t >= 0 && toPatVarKind ast.F4.[pat].Idx = PatVarKind.Bind && acTyIsReplyToken ty src sym st then
-                acCheckLocalTokenBinding arm arm t fnBody src tok ast ex sym st
+            if t >= 0 && toPatVarKind ast.F4.[pat].Idx = PatVarKind.Bind then
+                if acTyIsReplyToken ty src sym st then acCheckLocalTokenBinding arm arm t fnBody src tok ast ex sym st
+                else acCheckLocalCompositeBinding ty arm arm t fnBody src tok ast ex sym st
         elif k = (int NodeKind.PatTup) then
             let tk = classifyType ty
             let ti = ty - (int TypeRange.TupBase)
@@ -2476,7 +2814,7 @@ let rec acPatTokenBindersAt (pat: int) (ty: int) (rem: int) (arm: int) (fnBody: 
                 while i < pc do
                     invariant (0 <= i && i <= pc)
                     decreases (pc - i)
-                    acPatTokenBindersAt (acExAt ex (ast.F1.[pat].Idx + i)) (phgTupElemTy sym ti i) (rem - 1) arm fnBody src tok ast ex sym st
+                    acPatTokenBindersAt (acExAt ex (ast.F1.[pat].Idx + i)) (phgTupElemTy sym ti i) (rem - 1) true scrLit anchor arm fnBody src tok ast ex sym st
                     i <- i + 1
         elif k = (int NodeKind.PatCtor) then
             let nt = ast.F1.[pat].Idx
@@ -2488,12 +2826,12 @@ let rec acPatTokenBindersAt (pat: int) (ty: int) (rem: int) (arm: int) (fnBody: 
                 let oi = ty - (int TypeRange.OptBase)
                 let slot = (symSlot SymRegion.OptBase) + oi
                 if oi >= 0 && oi < st.[(stSlotIdx StateSlot.OptCnt)] && slot < sym.Raw.Length then
-                    acPatTokenBindersAt (acExAt ex ps) sym.Raw.[slot] (rem - 1) arm fnBody src tok ast ex sym st
+                    acPatTokenBindersAt (acExAt ex ps) sym.Raw.[slot] (rem - 1) true scrLit nt arm fnBody src tok ast ex sym st
             elif nt >= 0 && tk = TypeKind.Result && (tokEqLit src tok nt "Ok" || tokEqLit src tok nt "Error") && pc = 1 then
                 let ro = ty - (int TypeRange.ResBase)
                 if ro >= 0 && ro < st.[(stSlotIdx StateSlot.ResCnt)] && ro < sym.Core.Res.OkTy.Length then
                     let pty = if tokEqLit src tok nt "Ok" then sym.Core.Res.OkTy.[ro] else sym.Core.Res.ErrTy.[ro]
-                    acPatTokenBindersAt (acExAt ex ps) pty (rem - 1) arm fnBody src tok ast ex sym st
+                    acPatTokenBindersAt (acExAt ex ps) pty (rem - 1) true scrLit nt arm fnBody src tok ast ex sym st
             elif nt >= 0 && tk = TypeKind.Union then
                 let di = ty - (int TypeRange.DuBase)
                 let co = if di >= 0 && di < st.[(stSlotIdx StateSlot.DuCnt)] then findDuCaseForDu src sym di (tokStart tok nt) (tokLen tok nt) else -1
@@ -2502,12 +2840,14 @@ let rec acPatTokenBindersAt (pat: int) (ty: int) (rem: int) (arm: int) (fnBody: 
                     while i < pc do
                         invariant (0 <= i && i <= pc)
                         decreases (pc - i)
-                        acPatTokenBindersAt (acExAt ex (ps + i)) (phgDuCasePayloadTy sym co i) (rem - 1) arm fnBody src tok ast ex sym st
+                        acPatTokenBindersAt (acExAt ex (ps + i)) (phgDuCasePayloadTy sym co i) (rem - 1) true scrLit nt arm fnBody src tok ast ex sym st
                         i <- i + 1
 
 /// Reply-token linearity for every reply token introduced inside `nid` by a binder other than a parameter: `match` arm
 /// pattern variables (scoped to their arm) and `let` / `let (..)` bindings (scoped to their enclosing block) whose
-/// value is a `ReplyToken<...>` that does not alias an outer binding (see `acCheckLocalTokenBinding`).
+/// value is a `ReplyToken<...>` that does not alias an outer binding (see `acCheckLocalTokenBinding`), or a composite
+/// carrying one (see `acCheckLocalCompositeBinding`). A wildcard (`let (a, _) = p`, `(a, _)`, `Some _`, `Ask _`) over a
+/// token-carrying position of an opaque value drops the token: `CCS8368`.
 let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (nid >= 0 && rem >= 0)
     decreases rem
@@ -2521,6 +2861,8 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
         elif k = (int NodeKind.Match) then
             let scr = ast.F1.[nid].Idx
             let scrTy = if scr >= 0 && scr < ast.Kind.Length then ast.Ty.[scr].Idx else 0
+            // A composite-literal scrutinee's components are charged to their own bindings: a wildcard drops no token.
+            let scrLit = acIsCompositeLit (acResolveExpr scr fnBody src tok ast ex) src tok ast sym st
             let aStart = ast.F2.[nid].Idx
             let aCntRaw = ast.F3.[nid].Idx
             let aCnt = if aCntRaw > 0 then aCntRaw else 0
@@ -2530,7 +2872,7 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                 decreases (aCnt - ai)
                 let arm = acExAt ex (aStart + ai)
                 if arm >= 0 && arm < ast.Kind.Length && (int ast.Kind.[arm]) = (int NodeKind.MatchArm) then
-                    acPatTokenBindersAt ast.F1.[arm].Idx scrTy ast.Kind.Length arm fnBody src tok ast ex sym st
+                    acPatTokenBindersAt ast.F1.[arm].Idx scrTy ast.Kind.Length false scrLit (acNodeAnchorTok scr ast) arm fnBody src tok ast ex sym st
                 ai <- ai + 1
         elif k = (int NodeKind.Block) then
             let bcRaw = ast.F2.[nid].Idx
@@ -2549,6 +2891,7 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                     elif sk = (int NodeKind.LetTup) then
                         let rhs = acPeel ast.F3.[s].Idx ast
                         let rty = if rhs >= 0 && rhs < ast.Kind.Length then ast.Ty.[rhs].Idx else 0
+                        let rhsLit = acIsCompositeLit (acResolveExpr rhs fnBody src tok ast ex) src tok ast sym st
                         let ti = rty - (int TypeRange.TupBase)
                         let arRaw = ast.F2.[s].Idx
                         let ar = if arRaw > 0 then arRaw else 0
@@ -2558,8 +2901,16 @@ let rec acCheckReplyBindersAt (nid: int) (rem: int) (fnBody: int) (src: int arra
                                 invariant (0 <= ei && ei <= ar)
                                 decreases (ar - ei)
                                 let nt = acExAt ex (ast.F1.[s].Idx + ei)
-                                if nt >= 0 && not (tokEqLit src tok nt "_") && acTyIsReplyToken (phgTupElemTy sym ti ei) src sym st then
+                                let ety = phgTupElemTy sym ti ei
+                                if nt < 0 then
+                                    // `let (a, _) = p` (the parser stores a `_` slot as `-1`): on a statically opaque
+                                    // right-hand side the wildcard slot drops whatever reply token it holds. A tuple
+                                    // literal's components are charged to their own bindings.
+                                    if not rhsLit && acTyReaches ety AC_TY_REPLY_TOKEN src sym st then
+                                        acReport "CCS8368 [ReplyTokenNotConsumed]: a wildcard pattern discards a reply token" (acNodeAnchorTok rhs ast) DiagKind.ReplyTokenNotConsumed tok sym st
+                                elif nt >= 0 && acTyIsReplyToken ety src sym st then
                                     acCheckLocalTokenBinding nid s nt fnBody src tok ast ex sym st
+                                elif nt >= 0 then acCheckLocalCompositeBinding ety nid s nt fnBody src tok ast ex sym st
                                 ei <- ei + 1
                 si <- si + 1
         let cc = acChildCnt nid ast
