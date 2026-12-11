@@ -1,0 +1,1109 @@
+module Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Compiler.Service.Frontend.TypeChecker.StaticBasisSparsity
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.MeasureScaleGraph
+open Clef.Compiler.Service.Frontend.TypeChecker.GeometricFrameAlgebra
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Baker.MeasureConvertElaborator
+open Clef.Compiler.Service.Baker.GeometricFrameElaborator
+
+// =========================================================================
+// RFC 0013 (Regime 1): packed static-basis rank-2 tensors over an RFC 0012
+// `frame` of arity `1 <= k <= SB_MAX_ARITY` — `Diagonal<'F>`, `UpperTriangular<'F>`,
+// `LowerTriangular<'F>`, `Symmetric<'F>`, `Antisymmetric<'F>` and `Matrix<'R, 'C>`.
+//
+// Carriers are synthetic mono `: struct` records tagged `RecFlag.Geo` (kind
+// `SB_KIND_BASE + symCls`, row / column frame tags), holding exactly
+// `sbPackedSlotCount k symCls` float slots in canonical BAREWire order (up to 64).
+// Baker builds carriers as positional `Tuple` literals typed with the carrier
+// record — the same i64-slot layout Alex emits for a record literal — and reads
+// slots by field index, so no field-name spelling is ever looked up and Alex
+// stays passive for any slot count.
+//
+// The checker types the intrinsics, binary operators and 2D index reads and
+// settles every coercion on the symmetry lattice (`sbSettleFlags`): a strictly
+// tighter carrier is repacked in place into the declared layout (advisory
+// CCS8552). Baker (`bakeStaticBasis`, before RFC 0012 Baker) then elaborates each
+// pending node bottom-up into a record literal of scalar slot expressions,
+// fusing nested operations by reading slot expressions straight out of already
+// elaborated literals; structurally zero entries are never read or computed.
+// =========================================================================
+
+let literal SB_IN_SYM_OFUPPER = 1
+let literal SB_IN_SYM_OFDIAG = 2
+let literal SB_IN_GET = 3
+let literal SB_IN_DIAG_OF = 4
+let literal SB_IN_DIAG_MULVEC = 5
+let literal SB_IN_UP_OF = 6
+let literal SB_IN_LO_OF = 7
+let literal SB_IN_ANTI_OF = 8
+let literal SB_IN_MAT_IDENTITY = 9
+let literal SB_IN_MAT_OF = 10
+let literal SB_IN_MAT_TRANSPOSE = 11
+let literal SB_IN_MAT_GRAM = 12
+let literal SB_IN_MAT_CONGRUENCE = 13
+let literal SB_IN_MAT_DCONTRACT = 14
+
+// ---- Carrier type tags ---------------------------------------------------
+
+/// Symmetry class (`SB_SYM_*`) of packed tensor type `ty`, or `-1` for any other type.
+let sbSymClsOf (sym: SymStore) (ty: int) : int = sbFlagsSymCls (gfRecFlags sym ty)
+
+let sbIsPackedTy (sym: SymStore) (ty: int) : bool = sbSymClsOf sym ty >= 0
+
+let sbRowTagOf (sym: SymStore) (ty: int) : int = sbFlagsRowTag (gfRecFlags sym ty)
+
+let sbColTagOf (sym: SymStore) (ty: int) : int = sbFlagsColTag (gfRecFlags sym ty)
+
+/// True iff packed type `ty` is square (row frame = column frame).
+let sbIsSquareTy (sym: SymStore) (ty: int) : bool = sbIsPackedTy sym ty && sbRowTagOf sym ty = sbColTagOf sym ty
+
+/// Arity of the concrete `frame` declared at node `tag - 1` (counted up to `SB_MAX_ARITY + 1`), or `-1`.
+let sbFrameArity (tag: int) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int =
+    let bound = gfAstBound ast st
+    let fd = tag - 1
+    if fd < 0 || fd >= bound then -1
+    elif (int ast.Kind.[fd]) <> (int NodeKind.DeclFrame) || ast.F3.[fd].Idx <= 0 then -1
+    else
+        let nt : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
+        let qt : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
+        let sg : int array = Array.zeroCreate (SB_MAX_ARITY + 2)
+        gfFrameRowToks fd ast tok nt qt sg
+
+/// Packed slot count of a `k1 × k2` tensor of class `cls` (`0` when not representable in Regime 1).
+let sbSlotCountOf (cls: int) (k1: int) (k2: int) : int =
+    if k1 < 1 || k2 < 1 || k1 > SB_MAX_ARITY || k2 > SB_MAX_ARITY then 0
+    elif cls = SB_SYM_DENSE then k1 * k2
+    elif k1 <> k2 || cls < SB_SYM_ZERO || cls > SB_SYM_DENSE then 0
+    else sbPackedSlotCount k1 cls
+
+/// True iff `(r, c)` is the canonical (stored) representative of its equivalence class under `cls`.
+let sbIsCanon (cls: int) (r: int) (c: int) : bool =
+    if cls = SB_SYM_DIAG then r = c
+    elif cls = SB_SYM_UPPER || cls = SB_SYM_SYMMETRIC then r <= c
+    elif cls = SB_SYM_LOWER then r >= c
+    elif cls = SB_SYM_ANTI then r < c
+    else cls = SB_SYM_DENSE
+
+/// Packed slot of entry `(r, c)` of a `k1 × k2` tensor of class `cls`, or `-1` when structurally zero / out of range.
+let sbSlotAt (cls: int) (k1: int) (k2: int) (r: int) (c: int) : int =
+    if r < 0 || c < 0 || r >= k1 || c >= k2 then -1
+    elif cls = SB_SYM_DENSE then r * k2 + c
+    elif k1 <> k2 || k1 > SB_MAX_ARITY || cls < SB_SYM_ZERO || cls > SB_SYM_DENSE then -1
+    else sbSlotIndex k1 cls r c
+
+// ---- Field-name tokens ---------------------------------------------------
+
+/// Picks up to `out.Length` tokens of pairwise distinct spellings, non-identifier tokens first, so that no
+/// user-written record literal can name every field of a packed carrier. Returns the number picked.
+let sbPickFieldToks (src: int array) (tok: TokenSoA) (st: int array) (out: int array) : int =
+    let tokCnt0 = st.[(stSlotIdx StateSlot.TokCnt)]
+    let tokCnt = if tokCnt0 > tok.Kind.Length then tok.Kind.Length else tokCnt0
+    let mutable n = 0
+    let mutable pass = 0
+    while pass < 2 && n < out.Length do
+        let mutable t = 0
+        while t < tokCnt && n < out.Length do
+            let l = tokLen tok t
+            let s0 = tokStart tok t
+            let kd = tokKind tok t
+            let isId = kd = (int TokenKind.Ident) || kd = (int TokenKind.Typar)
+            if l > 0 && s0 >= 0 && s0 + l <= src.Length && (if pass = 0 then not isId else isId) then
+                let mutable clash = false
+                let mutable j = 0
+                while not clash && j < n do
+                    let p = out.[j]
+                    if bytesEq src (tokStart tok p) (tokLen tok p) src s0 l then clash <- true
+                    j <- j + 1
+                if not clash then
+                    out.[n] <- t
+                    n <- n + 1
+            t <- t + 1
+        pass <- pass + 1
+    n
+
+/// Token spelled like field `f` of record type `ty` (`hint` first, then a scan), or `-1`.
+let sbFieldTok (ty: int) (f: int) (hint: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let ri = ty - (int TypeRange.RecBase)
+    if ri < 0 || ty >= (int TypeRange.DuBase) || f < 0 || f >= _sRec.FldCnt.[ri] then -1
+    else
+        let fo = _sRec.FldStart.[ri] + f
+        let nOff = _sRecFld.NameOff.[fo]
+        let nLen = _sRecFld.NameLen.[fo]
+        if hint >= 0 && tokLen tok hint = nLen && bytesEq src (tokStart tok hint) nLen src nOff nLen then hint
+        else
+            let tokCnt0 = st.[(stSlotIdx StateSlot.TokCnt)]
+            let tokCnt = if tokCnt0 > tok.Kind.Length then tok.Kind.Length else tokCnt0
+            let mutable found = -1
+            let mutable t = 0
+            while found < 0 && t < tokCnt do
+                if tokLen tok t = nLen && nLen > 0 && bytesEq src (tokStart tok t) nLen src nOff nLen then found <- t
+                t <- t + 1
+            found
+
+// ---- Carrier interning ---------------------------------------------------
+
+/// Finds or creates the synthetic record with flag word `flags` and `fCnt` fields of type `compTy`; `Unknown` on exhaustion.
+let sbInternRec (flags: int) (fCnt: int) (compTy: int) (headTok: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
+        if sym.Raw.[(symSlot SymRegion.RecFlagsBase) + i] = flags && _sRec.FldCnt.[i] = fCnt && fCnt > 0 && _sRecFld.Ty.[_sRec.FldStart.[i]] = compTy then found <- i
+        i <- i + 1
+    if found >= 0 then (int TypeRange.RecBase) + found
+    else
+        let names : int array = Array.create SB_MAX_ENTRIES (-1)
+        let picked = sbPickFieldToks src tok st names
+        let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
+        if cnt < 0 || cnt >= 1000 || cnt >= SYM_REC_FLAGS_CAP || fCnt < 1 || fCnt > SB_MAX_ENTRIES || fldStart < 0 || fldStart + fCnt > SYM_REC_FLD_CAP then (int PrimType.Unknown)
+        else
+            let ri = cnt
+            st.[(stSlotIdx StateSlot.RecCnt)] <- ri + 1
+            st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + fCnt
+            _sRec.NameOff.[ri] <- if headTok >= 0 then tokStart tok headTok else 0
+            _sRec.NameLen.[ri] <- if headTok >= 0 then tokLen tok headTok else 0
+            _sRec.FldStart.[ri] <- fldStart
+            _sRec.FldCnt.[ri] <- fCnt
+            _sRec.DeclNode.[ri] <- -1
+            _sRec.OwnerMod.[ri] <- 0
+            sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- flags
+            if ri < SYM_REC_INV_CAP then sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- 0
+            let mutable f = 0
+            while f < fCnt do
+                // Distinct token spellings while they last, then empty names (slots are only ever addressed by index).
+                let nt = if f < picked then names.[f] else -1
+                let fo = fldStart + f
+                _sRecFld.NameOff.[fo] <- if nt >= 0 then tokStart tok nt else 0
+                _sRecFld.NameLen.[fo] <- if nt >= 0 then tokLen tok nt else 0
+                _sRecFld.Ty.[fo] <- compTy
+                _sRecFld.Flags.[fo] <- ri
+                f <- f + 1
+            (int TypeRange.RecBase) + ri
+
+/// Existing record with flag word `flags`, or `-1` (a packed tensor type is identified by its flag word alone).
+let sbFindByFlags (flags: int) (sym: SymStore) (st: int array) : int =
+    let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < cnt && i < SYM_REC_FLAGS_CAP do
+        if sym.Raw.[(symSlot SymRegion.RecFlagsBase) + i] = flags then found <- i
+        i <- i + 1
+    found
+
+/// Packed carrier of class `cls` over row / column frame tags; `Unknown` when the frames are not Regime 1.
+/// Always flat: one float field per stored slot.
+let sbPackedTy (cls: int) (rowTag: int) (colTag: int) (headTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    let k1 = sbFrameArity rowTag tok ast st
+    let k2 = sbFrameArity colTag tok ast st
+    let n = sbSlotCountOf cls k1 k2
+    let flags = gfPackFlags (SB_KIND_BASE + cls) rowTag colTag
+    let existing = if n > 0 then sbFindByFlags flags sym st else -1
+    if n <= 0 then (int PrimType.Unknown)
+    elif existing >= 0 then (int TypeRange.RecBase) + existing
+    else sbInternRec flags n (int PrimType.Float) headTok src tok sym st
+
+/// Row / column arities of packed type `ty`.
+let sbRowArity (sym: SymStore) (ty: int) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int = sbFrameArity (sbRowTagOf sym ty) tok ast st
+
+let sbColArity (sym: SymStore) (ty: int) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int = sbFrameArity (sbColTagOf sym ty) tok ast st
+
+// ---- Type resolution -----------------------------------------------------
+
+/// Symmetry class named by a packed tensor type constructor with `aCnt` type arguments, or `-1`.
+let sbTensorClsOfName (nt: int) (aCnt: int) (src: int array) (tok: TokenSoA) : int =
+    if aCnt = 1 then
+        if tokEqLit src tok nt "Symmetric" then SB_SYM_SYMMETRIC
+        elif tokEqLit src tok nt "Diagonal" then SB_SYM_DIAG
+        elif tokEqLit src tok nt "UpperTriangular" then SB_SYM_UPPER
+        elif tokEqLit src tok nt "LowerTriangular" then SB_SYM_LOWER
+        elif tokEqLit src tok nt "Antisymmetric" then SB_SYM_ANTI
+        else -1
+    elif aCnt = 2 && tokEqLit src tok nt "Matrix" then SB_SYM_DENSE
+    else -1
+
+/// Resolves `Symmetric<F>` ... `Matrix<R, C>` (CCS8551 unresolvable frame, CCS8554 cardinality); `Unknown` on failure.
+let sbResolveTensorTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let nt = ast.F1.[tn].Idx
+    let aStart = ast.F2.[tn].Idx
+    let aCnt = ast.F3.[tn].Idx
+    let cls = if nt >= 0 && ast.F4.[tn].Idx <> 1 then sbTensorClsOfName nt aCnt src tok else -1
+    if cls < 0 then (int PrimType.Unknown)
+    else
+        let rowTag = gfResolveFrameArg ex.[aStart] src tok ast ex sym st
+        let colTag = if aCnt = 2 then gfResolveFrameArg ex.[aStart + 1] src tok ast ex sym st else rowTag
+        if rowTag < 0 || colTag < 0 then (int PrimType.Unknown)
+        else
+            let k1 = if rowTag > 0 then sbFrameArity rowTag tok ast st else -1
+            let k2 = if colTag > 0 then sbFrameArity colTag tok ast st else -1
+            if k1 < 0 || k2 < 0 then
+                reportOblDiagAt "CCS8551 [UnresolvableTensorSupport]: a packed tensor needs a concrete, transparent `frame` (Regime 1)" (tokStart tok nt) (tokLen tok nt) (int DiagKind.UnresolvableTensorSupport) sym st
+                (int PrimType.Unknown)
+            elif sbCheckCardinality k1 <> SB_OK || sbCheckCardinality k2 <> SB_OK then
+                reportOblDiagAt "CCS8554 [StaticBasisCardinalityExceeded]: static tensor packing supports frames of 1 to 8 basis elements" (tokStart tok nt) (tokLen tok nt) (int DiagKind.StaticBasisCardExceeded) sym st
+                (int PrimType.Unknown)
+            else sbPackedTy cls rowTag colTag nt src tok ast sym st
+
+// ---- Intrinsics ----------------------------------------------------------
+
+/// Intrinsic code (`SB_IN_*`) of callee `Field (Var Head) member`, or `0`; a local or module named like the head shadows it.
+let sbIntrinsicOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    if callee < 0 || (int ast.Kind.[callee]) <> (int NodeKind.Field) then 0
+    else
+        let recv = ast.F1.[callee].Idx
+        let memT = ast.F2.[callee].Idx
+        if recv < 0 || memT < 0 || (int ast.Kind.[recv]) <> (int NodeKind.Var) then 0
+        else
+            let ht = ast.F1.[recv].Idx
+            if ht < 0 then 0
+            else
+                let code =
+                    if tokEqLit src tok ht "Symmetric" then
+                        if tokEqLit src tok memT "ofUpper" then SB_IN_SYM_OFUPPER
+                        elif tokEqLit src tok memT "ofDiag" then SB_IN_SYM_OFDIAG
+                        elif tokEqLit src tok memT "get" then SB_IN_GET
+                        else 0
+                    elif tokEqLit src tok ht "Diagonal" then
+                        if tokEqLit src tok memT "of3" || tokEqLit src tok memT "ofDiag" then SB_IN_DIAG_OF
+                        elif tokEqLit src tok memT "get" then SB_IN_GET
+                        elif tokEqLit src tok memT "mulVec" then SB_IN_DIAG_MULVEC
+                        else 0
+                    elif tokEqLit src tok ht "UpperTriangular" then
+                        if tokEqLit src tok memT "ofUpper" then SB_IN_UP_OF
+                        elif tokEqLit src tok memT "get" then SB_IN_GET
+                        else 0
+                    elif tokEqLit src tok ht "LowerTriangular" then
+                        if tokEqLit src tok memT "ofLower" then SB_IN_LO_OF
+                        elif tokEqLit src tok memT "get" then SB_IN_GET
+                        else 0
+                    elif tokEqLit src tok ht "Antisymmetric" then
+                        if tokEqLit src tok memT "ofStrictUpper" then SB_IN_ANTI_OF
+                        elif tokEqLit src tok memT "get" then SB_IN_GET
+                        else 0
+                    elif tokEqLit src tok ht "Matrix" then
+                        if tokEqLit src tok memT "identity" then SB_IN_MAT_IDENTITY
+                        elif tokEqLit src tok memT "ofDense" || tokEqLit src tok memT "ofRows" then SB_IN_MAT_OF
+                        elif tokEqLit src tok memT "get" then SB_IN_GET
+                        elif tokEqLit src tok memT "transpose" then SB_IN_MAT_TRANSPOSE
+                        elif tokEqLit src tok memT "gram" then SB_IN_MAT_GRAM
+                        elif tokEqLit src tok memT "congruence" then SB_IN_MAT_CONGRUENCE
+                        elif tokEqLit src tok memT "doubleContract" then SB_IN_MAT_DCONTRACT
+                        else 0
+                    else 0
+                if code = 0 then 0
+                elif findLocal src sym st (tokStart tok ht) (tokLen tok ht) >= 0 || findMod src sym st (tokStart tok ht) (tokLen tok ht) >= 0 then 0
+                else code
+
+/// Symmetry class built by constructor intrinsic `code`, or `-1`.
+let sbCtorCls (code: int) : int =
+    if code = SB_IN_SYM_OFUPPER || code = SB_IN_SYM_OFDIAG then SB_SYM_SYMMETRIC
+    elif code = SB_IN_DIAG_OF then SB_SYM_DIAG
+    elif code = SB_IN_UP_OF then SB_SYM_UPPER
+    elif code = SB_IN_LO_OF then SB_SYM_LOWER
+    elif code = SB_IN_ANTI_OF then SB_SYM_ANTI
+    elif code = SB_IN_MAT_OF then SB_SYM_DENSE
+    else -1
+
+/// Value of a non-negative integer literal node, or `-1`.
+let sbConstIdx (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
+    if n >= 0 && (int ast.Kind.[n]) = (int NodeKind.Int) && ast.F1.[n].Idx >= 0 then
+        let v = parseIntVal src tok ast.F1.[n].Idx
+        if v >= 0 then v else -1
+    else -1
+
+/// True iff `(iN, jN)` are integer literals inside the `k1 × k2` index space (else CCS8551 at `iN`).
+let sbCheckConstIdx (iN: int) (jN: int) (k1: int) (k2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    let i = sbConstIdx iN src tok ast
+    let j = sbConstIdx jN src tok ast
+    if i < 0 || j < 0 || i >= k1 || j >= k2 then
+        gfDiagAtNode "CCS8551 [UnresolvableTensorSupport]: packed tensor indices must be integer literals inside the frame" (if i < 0 || i >= k1 then iN else jN) (int DiagKind.UnresolvableTensorSupport) tok ast sym st
+        false
+    else true
+
+let sbIsScalarTy (ty: int) : bool = isFloatTy ty || gfIsPolyComp ty
+
+/// Type of packed intrinsic call `o` (`argTys.[0 .. argCnt)` already checked) against `expectedTy`.
+let sbCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) (argCnt: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let memT = ast.F2.[callee].Idx
+    let argStart = ast.F2.[o].Idx
+    let a0 = if argCnt >= 1 then argTys.[0] else (int PrimType.Unknown)
+    let a1 = if argCnt >= 2 then argTys.[1] else (int PrimType.Unknown)
+    let ctorCls = sbCtorCls code
+    if ctorCls >= 0 then
+        if not (sbIsPackedTy sym expectedTy) then
+            reportOblDiagAt "CCS8551 [UnresolvableTensorSupport]: annotate the expected tensor type so its frame is known" (tokStart tok memT) (tokLen tok memT) (int DiagKind.UnresolvableTensorSupport) sym st
+            (int PrimType.Unknown)
+        elif ctorCls <> SB_SYM_DENSE && not (sbIsSquareTy sym expectedTy) then
+            reportOblDiagAt "CCS8555 [IncompatibleBasisTensorDimensions]: a structured tensor is indexed by one frame on both slots" (tokStart tok memT) (tokLen tok memT) (int DiagKind.IncompatibleBasisTensorDim) sym st
+            (int PrimType.Unknown)
+        else
+            let rowTag = sbRowTagOf sym expectedTy
+            let colTag = sbColTagOf sym expectedTy
+            let ty = sbPackedTy ctorCls rowTag colTag memT src tok ast sym st
+            let k1 = sbFrameArity rowTag tok ast st
+            let k2 = sbFrameArity colTag tok ast st
+            let want = if code = SB_IN_SYM_OFDIAG || code = SB_IN_DIAG_OF then k1 else sbSlotCountOf ctorCls k1 k2
+            if ty = (int PrimType.Unknown) then ty
+            elif argCnt <> want then
+                reportOblDiagAt "CCS0001 [TypeMismatch]: wrong number of packed tensor components for this frame" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                (int PrimType.Unknown)
+            else
+                let mutable ok = true
+                let mutable i = 0
+                while ok && i < argCnt do
+                    let ai = argTys.[i]
+                    if not (sbIsScalarTy ai) && ai <> (int PrimType.Unknown) then
+                        gfDiagAtNode "CCS0001 [TypeMismatch]: packed tensor components must be floats" ex.[argStart + i] (int DiagKind.TypeMismatch) tok ast sym st
+                        ok <- false
+                    i <- i + 1
+                if ok then ty else (int PrimType.Unknown)
+    elif code = SB_IN_GET then
+        if argCnt <> 3 || not (sbIsPackedTy sym a0) then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: get expects a packed tensor and two integer literal indices" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        elif sbCheckConstIdx ex.[argStart + 1] ex.[argStart + 2] (sbRowArity sym a0 tok ast st) (sbColArity sym a0 tok ast st) src tok ast sym st then (int PrimType.Float)
+        else (int PrimType.Unknown)
+    elif code = SB_IN_DIAG_MULVEC then
+        if argCnt <> 2 || sbSymClsOf sym a0 <> SB_SYM_DIAG || gfGeoKind sym a1 <> GF_KIND_VEC then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Diagonal.mulVec expects Diagonal<'F> and Vector<'F, 'U>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        elif sbRowArity sym a0 tok ast st <> 3 || not (gfTagsUnify (gfTagA sym a1) (sbRowTagOf sym a0)) then
+            gfDiagAtNode "CCS8555 [IncompatibleBasisTensorDimensions]: the vector's frame differs from the diagonal tensor's frame" ex.[argStart + 1] (int DiagKind.IncompatibleBasisTensorDim) tok ast sym st
+            (int PrimType.Unknown)
+        elif gfTagA sym a1 = 0 then gfVecTy (sbRowTagOf sym a0) (gfCompTy sym a1) memT src tok sym st
+        else a1
+    elif code = SB_IN_MAT_TRANSPOSE then
+        if argCnt <> 1 || not (sbIsPackedTy sym a0) then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Matrix.transpose expects one packed tensor" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        else sbPackedTy (sbSymTranspose (sbSymClsOf sym a0)) (sbColTagOf sym a0) (sbRowTagOf sym a0) memT src tok ast sym st
+    elif code = SB_IN_MAT_GRAM then
+        if argCnt <> 1 || not (sbIsPackedTy sym a0) then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Matrix.gram expects one packed tensor" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        else sbPackedTy SB_SYM_SYMMETRIC (sbColTagOf sym a0) (sbColTagOf sym a0) memT src tok ast sym st
+    elif code = SB_IN_MAT_CONGRUENCE then
+        let pc = sbSymClsOf sym a1
+        if argCnt <> 2 || not (sbIsPackedTy sym a0) || not (sbIsPackedTy sym a1) then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Matrix.congruence expects Matrix<'R, 'C> and Symmetric<'C>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        elif pc <> SB_SYM_SYMMETRIC && pc <> SB_SYM_DIAG then
+            gfDiagAtNode "CCS8550 [SymmetryRequirementNotEstablished]: Matrix.congruence requires a symmetric middle factor" ex.[argStart + 1] (int DiagKind.SymmetryNotEstablished) tok ast sym st
+            (int PrimType.Unknown)
+        elif sbColTagOf sym a0 <> sbRowTagOf sym a1 then
+            gfDiagAtNode "CCS8555 [IncompatibleBasisTensorDimensions]: the outer factor's column frame differs from the middle factor's frame" ex.[argStart + 1] (int DiagKind.IncompatibleBasisTensorDim) tok ast sym st
+            (int PrimType.Unknown)
+        else sbPackedTy SB_SYM_SYMMETRIC (sbRowTagOf sym a0) (sbRowTagOf sym a0) memT src tok ast sym st
+    elif code = SB_IN_MAT_DCONTRACT then
+        if argCnt <> 2 || not (sbIsPackedTy sym a0) || not (sbIsPackedTy sym a1) then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: Matrix.doubleContract expects two packed tensors" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+            (int PrimType.Unknown)
+        elif sbRowTagOf sym a0 <> sbRowTagOf sym a1 || sbColTagOf sym a0 <> sbColTagOf sym a1 then
+            gfDiagAtNode "CCS8555 [IncompatibleBasisTensorDimensions]: double contraction of tensors over different frames" ex.[argStart + 1] (int DiagKind.IncompatibleBasisTensorDim) tok ast sym st
+            (int PrimType.Unknown)
+        else (int PrimType.Float)
+    else
+        reportOblDiagAt "CCS0001 [TypeMismatch]: this packed tensor intrinsic is a value, not a function" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+        (int PrimType.Unknown)
+
+/// Type of the unapplied `Matrix.identity` value against `expectedTy` (CCS8551 without a square expected carrier).
+let sbCheckIdentityValue (fTok: int) (expectedTy: int) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    let cls = sbSymClsOf sym expectedTy
+    if sbIsSquareTy sym expectedTy && cls <> SB_SYM_ANTI then expectedTy
+    else
+        reportOblDiagAt "CCS8551 [UnresolvableTensorSupport]: Matrix.identity needs an expected square tensor type" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UnresolvableTensorSupport) sym st
+        (int PrimType.Unknown)
+
+/// Type of `Frame.reorient<'To> s` / `Frame.reflect<'To> s` on a square packed tensor `s` of type `sTy`.
+let sbCheckReorient (callee: int) (sTy: int) (argCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let memT = ast.F2.[callee].Idx
+    let taStart = ast.F3.[callee].Idx
+    let taCnt = ast.Aux.[callee]
+    if argCnt <> 1 || taCnt < 1 || not (sbIsSquareTy sym sTy) then
+        reportOblDiagAt "CCS0001 [TypeMismatch]: Frame.reorient<'To> expects an explicit target frame and one square packed tensor" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+        (int PrimType.Unknown)
+    else
+        let toTag = gfResolveFrameArg ex.[taStart] src tok ast ex sym st
+        let cls = sbSymClsOf sym sTy
+        // A slot permutation preserves Diag / Symmetric / Anti / Dense; triangular supports are not preserved.
+        let outCls = if cls = SB_SYM_UPPER || cls = SB_SYM_LOWER then SB_SYM_DENSE else cls
+        if toTag <= 0 then (int PrimType.Unknown)
+        else sbPackedTy outCls toTag toTag memT src tok ast sym st
+
+/// True iff node `t` is a (checked) `Matrix.transpose` call whose argument is the variable spelled like `vN`.
+let sbIsTransposeOfVar (t: int) (vN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    if t < 0 || vN < 0 || (int ast.Kind.[t]) <> (int NodeKind.Call) || (int ast.Kind.[vN]) <> (int NodeKind.Var) || ast.F3.[t].Idx <> 1 then false
+    elif sbIntrinsicOf ast.F1.[t].Idx src tok ast sym st <> SB_IN_MAT_TRANSPOSE then false
+    else
+        let a = ex.[ast.F2.[t].Idx]
+        a >= 0 && (int ast.Kind.[a]) = (int NodeKind.Var) && gfTokSame src tok ast.F1.[a].Idx ast.F1.[vN].Idx
+
+/// Type of `lhs op rhs` where at least one operand is a packed tensor (CCS8555 frames, CCS0001 otherwise).
+let sbCheckBinop (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let lp = sbIsPackedTy sym lt
+    let rp = sbIsPackedTy sym rt
+    let isAdd = op = (int TokenKind.Plus) || op = (int TokenKind.Minus)
+    let headTok = tcAstTok ast lhsN 0
+    if lp && rp && isAdd then
+        if sbRowTagOf sym lt <> sbRowTagOf sym rt || sbColTagOf sym lt <> sbColTagOf sym rt then
+            gfDiagAtNode "CCS8555 [IncompatibleBasisTensorDimensions]: tensors over different frames cannot be added or subtracted" lhsN (int DiagKind.IncompatibleBasisTensorDim) tok ast sym st
+            (int PrimType.Unknown)
+        else
+            let cl = sbSymClsOf sym lt
+            let cr = sbSymClsOf sym rt
+            // RFC 0013 §3.3: `A + Aᵀ` is symmetric and `A - Aᵀ` antisymmetric by construction.
+            let selfT = sbIsSquareTy sym lt && (sbIsTransposeOfVar rhsN lhsN src tok ast ex sym st || sbIsTransposeOfVar lhsN rhsN src tok ast ex sym st)
+            let cls =
+                if selfT then (if op = (int TokenKind.Plus) then SB_SYM_SYMMETRIC else SB_SYM_ANTI)
+                else sbSymJoin cl cr
+            sbPackedTy cls (sbRowTagOf sym lt) (sbColTagOf sym lt) headTok src tok ast sym st
+    elif lp && rp && op = (int TokenKind.Star) then
+        if sbColTagOf sym lt <> sbRowTagOf sym rt then
+            gfDiagAtNode "CCS8555 [IncompatibleBasisTensorDimensions]: matrix product inner frames differ" lhsN (int DiagKind.IncompatibleBasisTensorDim) tok ast sym st
+            (int PrimType.Unknown)
+        else
+            let rowTag = sbRowTagOf sym lt
+            let colTag = sbColTagOf sym rt
+            let cls = if rowTag = colTag && sbIsSquareTy sym lt && sbIsSquareTy sym rt then sbSymMul (sbSymClsOf sym lt) (sbSymClsOf sym rt) else SB_SYM_DENSE
+            sbPackedTy (if cls = SB_SYM_ZERO then SB_SYM_DIAG else cls) rowTag colTag headTok src tok ast sym st
+    elif lp && not rp && (op = (int TokenKind.Star) || op = (int TokenKind.Slash)) && (sbIsScalarTy rt || rt = (int PrimType.Unknown)) then lt
+    elif rp && not lp && op = (int TokenKind.Star) && (sbIsScalarTy lt || lt = (int PrimType.Unknown)) then rt
+    else
+        gfDiagAtNode "CCS0001 [TypeMismatch]: invalid operands to a packed tensor operator" lhsN (int DiagKind.TypeMismatch) tok ast sym st
+        (int PrimType.Unknown)
+
+/// Type of the 2D index read `s.[i, j]` on packed receiver type `at` (index node `idxN`): `float`, or `Unknown` after CCS8551.
+let sbCheckIndexRead (at: int) (idxN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if idxN < 0 || (int ast.Kind.[idxN]) <> (int NodeKind.Tuple) || ast.F2.[idxN].Idx <> 2 then
+        gfDiagAtNode "CCS8551 [UnresolvableTensorSupport]: a packed tensor is indexed as `s.[i, j]` with integer literals" idxN (int DiagKind.UnresolvableTensorSupport) tok ast sym st
+        (int PrimType.Unknown)
+    else
+        let e0 = ast.F1.[idxN].Idx
+        if sbCheckConstIdx ex.[e0] ex.[e0 + 1] (sbRowArity sym at tok ast st) (sbColArity sym at tok ast st) src tok ast sym st then (int PrimType.Float)
+        else (int PrimType.Unknown)
+
+// =========================================================================
+// Slot expressions and packed literals (shared by the checker and Baker)
+// =========================================================================
+
+/// True iff node `n` is an elaborated packed literal: a positional `Tuple` typed with its carrier (slot `s` at `ex.[F1 + s]`).
+let sbIsElabLit (n: int) (ast: AstSoA) (sym: SymStore) : bool =
+    let _sRec = sym.Core.Rec
+    if n < 0 || (int ast.Kind.[n]) <> (int NodeKind.Tuple) then false
+    else
+        let ty = ast.Ty.[n].Idx
+        sbIsPackedTy sym ty && ast.F2.[n].Idx = _sRec.FldCnt.[ty - (int TypeRange.RecBase)]
+
+/// Field-name token for slot `s` of carrier `ty` (any valid token when the slot has an empty name).
+let sbSlotTok (ty: int) (s: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    let t = sbFieldTok ty s (-1) src tok sym st
+    if t >= 0 then t else 0
+
+/// Scalar expression of slot `s` of packed node `n` (type `ty`): the fused slot value of an elaborated literal,
+/// else a field read by index. `-1` when `s` is outside the carrier.
+let sbReadSlot (n: int) (s: int) (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let _sRec = sym.Core.Rec
+    let ri = ty - (int TypeRange.RecBase)
+    if s < 0 || ri < 0 || s >= _sRec.FldCnt.[ri] then -1
+    elif sbIsElabLit n ast sym then ex.[ast.F1.[n].Idx + s]
+    else gfFieldRead n s (sbSlotTok ty s src tok sym st) (int PrimType.Float) ast st
+
+/// Raw slot expression of entry `(r, c)` of packed node `n` (type `ty`), with the class sign written to `sgn.[0]`
+/// (`0` and result `-1` when the entry is structurally zero).
+let sbEntry (n: int) (ty: int) (r: int) (c: int) (sgn: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (sgn.Length >= 1)
+    let cls = sbSymClsOf sym ty
+    let k1 = sbRowArity sym ty tok ast st
+    let k2 = sbColArity sym ty tok ast st
+    let slot = sbSlotAt cls k1 k2 r c
+    if slot < 0 then
+        sgn.[0] <- 0
+        -1
+    else
+        let e = sbReadSlot n slot ty src tok ast ex sym st
+        sgn.[0] <- if e < 0 then 0 else sbSlotSign cls r c
+        e
+
+/// `-x` (one `arith.negf`) of scalar type `ty`.
+let sbNeg (x: int) (ty: int) (ast: AstSoA) (st: int array) : int =
+    let u = allocAst ast st (int NodeKind.Unary) (int TokenKind.Minus) x 0 0 0
+    ast.Ty.[u] <- nodeIndex (ty)
+    u
+
+/// Applies sign `s` (`±1`) to expression `x`; `-1` for a zero sign or missing expression.
+let sbSigned (x: int) (s: int) (ty: int) (ast: AstSoA) (st: int array) : int =
+    if x < 0 || s = 0 then -1
+    elif s < 0 then sbNeg x ty ast st
+    else x
+
+/// `acc ± term` with sign `s`; skips structural zeros (`term < 0` or `s = 0`), starts the sum when `acc < 0`.
+let sbAccum (acc: int) (term: int) (s: int) (ty: int) (ast: AstSoA) (st: int array) : int =
+    if term < 0 || s = 0 then acc
+    elif acc < 0 then sbSigned term s ty ast st
+    else gfBin (if s < 0 then (int TokenKind.Minus) else (int TokenKind.Plus)) acc term ty ast st
+
+/// Rewrites node `o` in place as the positional packed literal of carrier `ty` with slot values `vals.[0 .. n)`
+/// (`-1` = exact `0.0`). `false` when the arenas are exhausted or `n` does not match the carrier.
+let sbSetPackedLit (o: int) (ty: int) (vals: int array) (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let _sRec = sym.Core.Rec
+    let ri = ty - (int TypeRange.RecBase)
+    let fCnt = if ri >= 0 && ty < (int TypeRange.DuBase) then _sRec.FldCnt.[ri] else 0
+    if fCnt <= 0 || fCnt > SB_MAX_ENTRIES || fCnt <> n then false
+    else
+        let at = gfReserveEx fCnt ex st
+        if at < 0 then false
+        else
+            let mutable ok = true
+            let mutable f = 0
+            while ok && f < fCnt do
+                let v0 = if f < vals.Length then vals.[f] else -1
+                let v = if v0 >= 0 then v0 else mbConstFloat 0 ast ex st
+                if v < 0 then ok <- false
+                ex.[at + f] <- v
+                f <- f + 1
+            if ok then
+                ast.Kind.[o] <- toNodeKind ((int NodeKind.Tuple))
+                ast.F1.[o] <- nodeIndex (at)
+                ast.F2.[o] <- nodeIndex (fCnt)
+                ast.F3.[o] <- nodeIndex (0)
+                ast.F4.[o] <- nodeIndex (0)
+                ast.F5.[o] <- 0
+                ast.Aux.[o] <- 0
+                ast.Ty.[o] <- nodeIndex (ty)
+            ok
+
+/// Copies node `n` over node `o` (shallow: children are shared).
+let sbBecome (o: int) (n: int) (ast: AstSoA) : unit =
+    ast.Kind.[o] <- ast.Kind.[n]
+    ast.F1.[o] <- ast.F1.[n]
+    ast.F2.[o] <- ast.F2.[n]
+    ast.F3.[o] <- ast.F3.[n]
+    ast.F4.[o] <- ast.F4.[n]
+    ast.F5.[o] <- ast.F5.[n]
+    ast.Aux.[o] <- ast.Aux.[n]
+    ast.Ty.[o] <- ast.Ty.[n]
+
+/// Fresh shallow copy of node `n`.
+let sbClone (n: int) (ast: AstSoA) (st: int array) : int =
+    let c = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+    sbBecome c n ast
+    c
+
+/// Fills `vals.[slot]` for every canonical entry of carrier `outTy` with `entry(srcN, rowMap r, colMap c) * sign`
+/// (`rowMap` / `colMap` = identity when `perm` is empty), where the source is packed node `srcN` of type `srcTy`.
+/// Signs multiply `rowSign.[r] * colSign.[c] * classSign`, so only `arith.negf` is ever emitted.
+let sbFillPermuted (outTy: int) (srcN: int) (srcTy: int) (transpose: bool) (perm: int array) (sign: int array) (vals: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let cls = sbSymClsOf sym outTy
+    let k1 = sbRowArity sym outTy tok ast st
+    let k2 = sbColArity sym outTy tok ast st
+    let sg : int array = Array.zeroCreate 1
+    let usePerm = perm.Length > 0
+    let mutable r = 0
+    while r < k1 do
+        let mutable c = 0
+        while c < k2 do
+            if sbIsCanon cls r c then
+                let slot = sbSlotAt cls k1 k2 r c
+                let sr = if usePerm && r < perm.Length then perm.[r] else r
+                let sc = if usePerm && c < perm.Length then perm.[c] else c
+                let srcR = if transpose then sc else sr
+                let srcC = if transpose then sr else sc
+                let e = sbEntry srcN srcTy srcR srcC sg src tok ast ex sym st
+                let ps = if usePerm && r < sign.Length && c < sign.Length then sign.[r] * sign.[c] else 1
+                if slot >= 0 && slot < vals.Length then vals.[slot] <- sbSigned e (sg.[0] * ps) (int PrimType.Float) ast st
+            c <- c + 1
+        r <- r + 1
+
+// =========================================================================
+// Baker: bottom-up elaboration before PHG publication
+// =========================================================================
+
+/// True iff `o` is a checked packed intrinsic call not yet elaborated (`User` with `F5 = -1`).
+let sbIsPendingIntrinsic (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    o >= 0 && (int ast.Kind.[o]) = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.User) && ast.F5.[o] = -1 &&
+    sbIntrinsicOf ast.F1.[o].Idx src tok ast sym st > 0 && ast.Ty.[o].Idx <> (int PrimType.Unknown)
+
+/// True iff `o` is a pending `Frame.reorient` / `Frame.reflect` of a packed tensor.
+let sbIsPendingReorient (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    gfIsPendingReorient o src tok ast sym st && ast.F3.[o].Idx = 1 && sbIsPackedTy sym ast.Ty.[ex.[ast.F2.[o].Idx]].Idx && sbIsPackedTy sym ast.Ty.[o].Idx
+
+/// True iff node `o` still needs packed elaboration.
+let sbIsPendingNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    if o < 0 then false
+    else
+        let k = (int ast.Kind.[o])
+        let ty = ast.Ty.[o].Idx
+        if k = (int NodeKind.Call) then sbIsPendingIntrinsic o src tok ast sym st || sbIsPendingReorient o src tok ast ex sym st
+        elif k = (int NodeKind.Field) then sbIsPackedTy sym ty && sbIntrinsicOf o src tok ast sym st = SB_IN_MAT_IDENTITY
+        elif k = (int NodeKind.Binop) then sbIsPackedTy sym ty
+        elif k = (int NodeKind.Index) then
+            let r = ast.F1.[o].Idx
+            r >= 0 && sbIsPackedTy sym ast.Ty.[r].Idx && ty = (int PrimType.Float)
+        else false
+
+// ---- Scoped temporaries ---------------------------------------------------
+// An operand read once per output slot is evaluated once: Baker binds it with `let` to a local spelled like a
+// punctuation / keyword token (never a user identifier, so nothing is captured or shadowed) and wraps the result
+// as `Block [let t0 = a; let t1 = b; result]`. Alex resolves locals by spelling and restores them at block end.
+
+let literal SB_TMP_ROLES = 3
+let literal SB_ROLE_LHS = 0
+let literal SB_ROLE_RHS = 1
+let literal SB_ROLE_FP = 2
+
+/// Temporary names per role (`-1` when the file has too few non-identifier token spellings).
+let sbTmpToks (src: int array) (tok: TokenSoA) (st: int array) (out: int array) : unit =
+    require (out.Length >= SB_TMP_ROLES)
+    let picks : int array = Array.create SB_TMP_ROLES (-1)
+    let n = sbPickFieldToks src tok st picks
+    let mutable i = 0
+    while i < SB_TMP_ROLES do
+        let t = picks.[i]
+        let kd = if t >= 0 then tokKind tok t else -1
+        out.[i] <- if i < n && t >= 0 && kd <> (int TokenKind.Ident) && kd <> (int TokenKind.Typar) then t else -1
+        i <- i + 1
+
+/// True iff reading node `n` repeatedly costs no re-evaluation (variables, literals, elaborated packed literals, field chains thereof).
+let rec sbIsCheap (n: int) (ast: AstSoA) (sym: SymStore) (depth: int) : bool =
+    if n < 0 || depth > 4 then false
+    else
+        let k = (int ast.Kind.[n])
+        if k = (int NodeKind.Var) || k = (int NodeKind.Int) || k = (int NodeKind.Float) then true
+        elif k = (int NodeKind.Field) then sbIsCheap ast.F1.[n].Idx ast sym (depth + 1)
+        else sbIsElabLit n ast sym
+
+/// Returns a cheap node reading the value of `n` (type `ty`): `n` itself when cheap or no temporary is free,
+/// else a variable bound by a fresh `let` appended to `lets` (count in `cnt.[0]`).
+let sbBindOperandEx (force: bool) (n: int) (ty: int) (tmpTok: int) (lets: int array) (cnt: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    require (cnt.Length >= 1)
+    if (not force && sbIsCheap n ast sym 0) || tmpTok < 0 || cnt.[0] < 0 || cnt.[0] >= lets.Length then n
+    else
+        let l = allocAst ast st (int NodeKind.Let) tmpTok 0 (-1) n ty
+        ast.Ty.[l] <- nodeIndex ((int PrimType.Unit))
+        lets.[cnt.[0]] <- l
+        cnt.[0] <- cnt.[0] + 1
+        let v = allocAst ast st (int NodeKind.Var) tmpTok 0 0 0 0
+        ast.Ty.[v] <- nodeIndex (ty)
+        v
+
+let sbBindOperand (n: int) (ty: int) (tmpTok: int) (lets: int array) (cnt: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    require (cnt.Length >= 1)
+    sbBindOperandEx false n ty tmpTok lets cnt ast sym st
+
+/// Replaces node `o` by `res` (type `ty`), wrapped as `Block [lets...; res]` when temporaries were bound.
+let sbFinish (o: int) (res: int) (ty: int) (lets: int array) (cnt: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    if res < 0 then false
+    elif cnt <= 0 then
+        sbBecome o res ast
+        true
+    else
+        let at = gfReserveEx (cnt + 1) ex st
+        if at < 0 || cnt > lets.Length then false
+        else
+            let mutable i = 0
+            while i < cnt do
+                ex.[at + i] <- lets.[i]
+                i <- i + 1
+            ex.[at + cnt] <- res
+            ast.Kind.[o] <- toNodeKind ((int NodeKind.Block))
+            ast.F1.[o] <- nodeIndex (at)
+            ast.F2.[o] <- nodeIndex (cnt + 1)
+            ast.F3.[o] <- nodeIndex (0)
+            ast.F4.[o] <- nodeIndex (0)
+            ast.F5.[o] <- 0
+            ast.Aux.[o] <- 0
+            ast.Ty.[o] <- nodeIndex (ty)
+            true
+
+/// Builds the packed literal of carrier `ty` from `vals` into a fresh node, then finishes `o` with it.
+let sbFinishLit (o: int) (ty: int) (vals: int array) (n: int) (lets: int array) (cnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    if cnt <= 0 then sbSetPackedLit o ty vals n src tok ast ex sym st
+    else
+        let litN = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+        sbSetPackedLit litN ty vals n src tok ast ex sym st && sbFinish o litN ty lets cnt ast ex st
+
+/// RFC 0013 §3.4 widening: repacks checked node `o` (carrier `actTy`) in place into the strictly looser declared
+/// carrier `expTy` (structural zeros become exact `0.0`), advising CCS8552. A non-trivial source expression is
+/// bound once (`Block [let t = e; literal]`) so it is evaluated exactly once. Returns the node's new type.
+let sbWidenAt (o: int) (expTy: int) (actTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if sbSettleFlags (gfRecFlags sym expTy) (gfRecFlags sym actTy) <> SB_INFO_TIGHTER then actTy
+    else
+        let n = sbSlotCountOf (sbSymClsOf sym expTy) (sbRowArity sym expTy tok ast st) (sbColArity sym expTy tok ast st)
+        let vals : int array = Array.create SB_MAX_ENTRIES (-1)
+        let t = tcAstTok ast o 0
+        let tmp : int array = Array.create SB_TMP_ROLES (-1)
+        sbTmpToks src tok st tmp
+        let lets : int array = Array.create SB_TMP_ROLES (-1)
+        let cnt : int array = Array.zeroCreate 1
+        let c = sbClone o ast st
+        let cB = sbBindOperand c actTy tmp.[SB_ROLE_LHS] lets cnt ast sym st
+        sbFillPermuted expTy cB actTy false (Array.zeroCreate 0) (Array.zeroCreate 0) vals src tok ast ex sym st
+        if sbFinishLit o expTy vals n lets cnt.[0] src tok ast ex sym st then
+            recordWarnDiag (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TighterTensorSupport) 0 sym st
+            expTy
+        else actTy
+
+/// Elaborates the matrix product / gram / congruence entry sums for node `o` of carrier `ty`.
+/// `mode` 0: `L * R`; 1: `Aᵀ A` (L = R = A); 2: `F P Fᵀ` (L = F, R = P).
+let sbElabProducts (o: int) (ty: int) (mode: int) (lN0: int) (lTy: int) (rN0: int) (rTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let tmp : int array = Array.create SB_TMP_ROLES (-1)
+    sbTmpToks src tok st tmp
+    let lets : int array = Array.create SB_TMP_ROLES (-1)
+    let cnt : int array = Array.zeroCreate 1
+    let lN = sbBindOperand lN0 lTy tmp.[SB_ROLE_LHS] lets cnt ast sym st
+    let rN = if mode = 1 then lN else sbBindOperand rN0 rTy tmp.[SB_ROLE_RHS] lets cnt ast sym st
+    let cls = sbSymClsOf sym ty
+    let k1 = sbRowArity sym ty tok ast st
+    let k2 = sbColArity sym ty tok ast st
+    let kIn = if mode = 1 then sbRowArity sym lTy tok ast st else sbColArity sym lTy tok ast st
+    let n = sbSlotCountOf cls k1 k2
+    let vals : int array = Array.create SB_MAX_ENTRIES (-1)
+    let ga : int array = Array.zeroCreate 1
+    let gb : int array = Array.zeroCreate 1
+    let fTy = (int PrimType.Float)
+    // Congruence: FP[i, m] = Σ_l F[i, l] P[l, m], built once per (i, m): O(k³) multiply-adds instead of O(k⁴).
+    let fp : int array = Array.create SB_MAX_ENTRIES (-1)
+    if mode = 2 then
+        let mutable i = 0
+        while i < k1 do
+            let mutable m = 0
+            while m < kIn do
+                let mutable acc = -1
+                let mutable l = 0
+                while l < kIn do
+                    let a = sbEntry lN lTy i l ga src tok ast ex sym st
+                    let b = sbEntry rN rTy l m gb src tok ast ex sym st
+                    if a >= 0 && b >= 0 && ga.[0] <> 0 && gb.[0] <> 0 then
+                        acc <- sbAccum acc (gfBin (int TokenKind.Star) a b fTy ast st) (ga.[0] * gb.[0]) fTy ast st
+                    l <- l + 1
+                fp.[i * SB_MAX_ARITY + m] <- acc
+                m <- m + 1
+            i <- i + 1
+        // Materialize FP once as a dense temporary so every output entry reads it instead of re-evaluating it.
+        let fpTy = sbPackedTy SB_SYM_DENSE (sbRowTagOf sym lTy) (sbColTagOf sym lTy) (tcAstTok ast o 0) src tok ast sym st
+        let fpTok = tmp.[SB_ROLE_FP]
+        if fpTok >= 0 && fpTy <> (int PrimType.Unknown) && cnt.[0] < lets.Length then
+            let fpVals : int array = Array.create SB_MAX_ENTRIES (-1)
+            let mutable q = 0
+            while q < k1 do
+                let mutable m = 0
+                while m < kIn do
+                    fpVals.[q * kIn + m] <- fp.[q * SB_MAX_ARITY + m]
+                    m <- m + 1
+                q <- q + 1
+            let fpN = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+            if sbSetPackedLit fpN fpTy fpVals (k1 * kIn) src tok ast ex sym st then
+                let fpV = sbBindOperandEx true fpN fpTy fpTok lets cnt ast sym st
+                let mutable q2 = 0
+                while q2 < k1 do
+                    let mutable m = 0
+                    while m < kIn do
+                        fp.[q2 * SB_MAX_ARITY + m] <- if fp.[q2 * SB_MAX_ARITY + m] >= 0 then sbReadSlot fpV (q2 * kIn + m) fpTy src tok ast ex sym st else -1
+                        m <- m + 1
+                    q2 <- q2 + 1
+    let mutable r = 0
+    while r < k1 do
+        let mutable c = 0
+        while c < k2 do
+            if sbIsCanon cls r c then
+                let slot = sbSlotAt cls k1 k2 r c
+                let mutable acc = -1
+                let mutable m = 0
+                while m < kIn do
+                    if mode = 2 then
+                        let a = fp.[r * SB_MAX_ARITY + m]
+                        let b = sbEntry lN lTy c m gb src tok ast ex sym st
+                        if a >= 0 && b >= 0 && gb.[0] <> 0 then
+                            acc <- sbAccum acc (gfBin (int TokenKind.Star) a b fTy ast st) gb.[0] fTy ast st
+                    else
+                        let a = if mode = 1 then sbEntry lN lTy m r ga src tok ast ex sym st else sbEntry lN lTy r m ga src tok ast ex sym st
+                        let b = if mode = 1 then sbEntry lN lTy m c gb src tok ast ex sym st else sbEntry rN rTy m c gb src tok ast ex sym st
+                        if a >= 0 && b >= 0 && ga.[0] <> 0 && gb.[0] <> 0 then
+                            acc <- sbAccum acc (gfBin (int TokenKind.Star) a b fTy ast st) (ga.[0] * gb.[0]) fTy ast st
+                    m <- m + 1
+                if slot >= 0 && slot < vals.Length then vals.[slot] <- acc
+            c <- c + 1
+        r <- r + 1
+    sbFinishLit o ty vals n lets cnt.[0] src tok ast ex sym st
+
+/// True iff `(p, s)` is the identity signed permutation on `k` slots (`false` for an arity outside the arrays).
+let sbIsIdentityReorient (k: int) (p: int array) (s: int array) : bool =
+    if k < 0 || k > p.Length || k > s.Length then false
+    else gfIsIdentityPerm k p s
+
+/// Elaborates pending node `o` in place; `false` on arena exhaustion or an unresolvable reorientation (reported).
+let sbElabNode (o: int) (g: GeometricFrameStore) (frameNode: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (gfStoreShape g && frameNode.Length >= GF_FRAME_CAP)
+    let k = (int ast.Kind.[o])
+    let ty = ast.Ty.[o].Idx
+    let fTy = (int PrimType.Float)
+    let vals : int array = Array.create SB_MAX_ENTRIES (-1)
+    let sg : int array = Array.zeroCreate 1
+    let sg2 : int array = Array.zeroCreate 1
+    let noPerm : int array = Array.zeroCreate 0
+    let tmp : int array = Array.create SB_TMP_ROLES (-1)
+    sbTmpToks src tok st tmp
+    let lets : int array = Array.create SB_TMP_ROLES (-1)
+    let cnt : int array = Array.zeroCreate 1
+    if k = (int NodeKind.Field) then
+        // `Matrix.identity`: ones on the diagonal, exact zeros elsewhere.
+        let cls = sbSymClsOf sym ty
+        let k1 = sbRowArity sym ty tok ast st
+        let mutable i = 0
+        while i < k1 do
+            let slot = sbSlotAt cls k1 k1 i i
+            if slot >= 0 then vals.[slot] <- mbConstFloat 1 ast ex st
+            i <- i + 1
+        sbSetPackedLit o ty vals (sbSlotCountOf cls k1 k1) src tok ast ex sym st
+    elif k = (int NodeKind.Index) then
+        let recv = ast.F1.[o].Idx
+        let idxN = ast.F2.[o].Idx
+        let e0 = ast.F1.[idxN].Idx
+        let i = sbConstIdx ex.[e0] src tok ast
+        let j = sbConstIdx ex.[e0 + 1] src tok ast
+        let e = sbEntry recv ast.Ty.[recv].Idx i j sg src tok ast ex sym st
+        let v = if e >= 0 then sbSigned e sg.[0] fTy ast st else mbConstFloat 0 ast ex st
+        if v < 0 then false
+        else
+            sbBecome o v ast
+            true
+    elif k = (int NodeKind.Binop) then
+        let op = ast.F1.[o].Idx
+        let lN0 = ast.F2.[o].Idx
+        let rN0 = ast.F3.[o].Idx
+        let lt = ast.Ty.[lN0].Idx
+        let rt = ast.Ty.[rN0].Idx
+        let lp = sbIsPackedTy sym lt
+        let rp = sbIsPackedTy sym rt
+        let cls = sbSymClsOf sym ty
+        let k1 = sbRowArity sym ty tok ast st
+        let k2 = sbColArity sym ty tok ast st
+        let n = sbSlotCountOf cls k1 k2
+        let isProd = lp && rp && not (op = (int TokenKind.Plus) || op = (int TokenKind.Minus))
+        let lN = if isProd then lN0 else sbBindOperand lN0 lt tmp.[SB_ROLE_LHS] lets cnt ast sym st
+        let rN = if isProd then rN0 else sbBindOperand rN0 rt tmp.[SB_ROLE_RHS] lets cnt ast sym st
+        if lp && rp && (op = (int TokenKind.Plus) || op = (int TokenKind.Minus)) then
+            let mutable r = 0
+            while r < k1 do
+                let mutable c = 0
+                while c < k2 do
+                    if sbIsCanon cls r c then
+                        let a = sbEntry lN lt r c sg src tok ast ex sym st
+                        let b = sbEntry rN rt r c sg2 src tok ast ex sym st
+                        let bSign = if op = (int TokenKind.Minus) then 0 - sg2.[0] else sg2.[0]
+                        let acc = sbAccum (sbAccum (-1) a sg.[0] fTy ast st) b bSign fTy ast st
+                        let slot = sbSlotAt cls k1 k2 r c
+                        if slot >= 0 then vals.[slot] <- acc
+                    c <- c + 1
+                r <- r + 1
+            sbFinishLit o ty vals n lets cnt.[0] src tok ast ex sym st
+        elif lp && rp then
+            sbElabProducts o ty 0 lN0 lt rN0 rt src tok ast ex sym st
+        else
+            // Scaling: one scalar op per stored slot, symmetry class unchanged.
+            let pN = if lp then lN else rN
+            let pTy = if lp then lt else rt
+            let sN = if lp then rN else lN
+            let mutable s = 0
+            while s < n do
+                let e = sbReadSlot pN s pTy src tok ast ex sym st
+                if e >= 0 then vals.[s] <- (if lp then gfBin op e sN fTy ast st else gfBin op sN e fTy ast st)
+                s <- s + 1
+            sbFinishLit o ty vals n lets cnt.[0] src tok ast ex sym st
+    elif sbIsPendingReorient o src tok ast ex sym st then
+        let callee = ast.F1.[o].Idx
+        let memT = ast.F2.[callee].Idx
+        let allowReflect = gfIntrinsicOf callee src tok ast sym st = GF_IN_REFLECT
+        let xN0 = ex.[ast.F2.[o].Idx]
+        let xTy = ast.Ty.[xN0].Idx
+        let fromId = gfIdOfNode frameNode (gfFrameCount g) (sbRowTagOf sym xTy - 1)
+        let toId = gfIdOfNode frameNode (gfFrameCount g) (sbRowTagOf sym ty - 1)
+        let p : int array = Array.zeroCreate GF_FRAME_MAX_ARITY
+        let s : int array = Array.zeroCreate GF_FRAME_MAX_ARITY
+        let det : int array = Array.zeroCreate 1
+        let rc = gfComputeReorient g fromId toId allowReflect p s det
+        if rc = GF_ERR_NOT_REORIENTABLE then
+            reportOblDiagAt "CCS8542 [FramesNotReorientable]: the frames do not span the same transparent basis set; use an explicit Transform" (tokStart tok memT) (tokLen tok memT) (int DiagKind.FramesNotReorientable) sym st
+            false
+        elif rc = GF_ERR_IMPROPER then
+            reportOblDiagAt "CCS8543 [ImproperFrameReorientation]: this reorientation reverses handedness (det = -1); use Frame.reflect" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ImproperFrameReorient) sym st
+            false
+        elif sbIsIdentityReorient (sbRowArity sym ty tok ast st) p s && sbSymClsOf sym ty = sbSymClsOf sym xTy then
+            // Zero-FLOP identity elision.
+            ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+            ast.F5.[o] <- 0
+            true
+        else
+            // out[r', c'] = σ(r') σ(c') x[π(r'), π(c')]: slot moves and `arith.negf` only.
+            let k1 = sbRowArity sym ty tok ast st
+            let xN = sbBindOperand xN0 xTy tmp.[SB_ROLE_LHS] lets cnt ast sym st
+            sbFillPermuted ty xN xTy false p s vals src tok ast ex sym st
+            sbFinishLit o ty vals (sbSlotCountOf (sbSymClsOf sym ty) k1 k1) lets cnt.[0] src tok ast ex sym st
+    else
+        let code = sbIntrinsicOf ast.F1.[o].Idx src tok ast sym st
+        let a = ast.F2.[o].Idx
+        let argCnt = ast.F3.[o].Idx
+        let ctorCls = sbCtorCls code
+        let cls = sbSymClsOf sym ty
+        let k1 = if sbIsPackedTy sym ty then sbRowArity sym ty tok ast st else 0
+        let k2 = if sbIsPackedTy sym ty then sbColArity sym ty tok ast st else 0
+        let n = sbSlotCountOf cls k1 k2
+        if ctorCls >= 0 then
+            if code = SB_IN_SYM_OFDIAG || code = SB_IN_DIAG_OF then
+                let mutable i = 0
+                while i < k1 && i < argCnt do
+                    let slot = sbSlotAt cls k1 k1 i i
+                    if slot >= 0 then vals.[slot] <- ex.[a + i]
+                    i <- i + 1
+            else
+                // Arguments enumerate the stored entries row-major (Lower: row-major lower triangle).
+                let mutable q = 0
+                let mutable r = 0
+                while r < k1 do
+                    let mutable c = 0
+                    while c < k2 do
+                        if sbIsCanon cls r c && q < argCnt then
+                            let slot = sbSlotAt cls k1 k2 r c
+                            if slot >= 0 then vals.[slot] <- ex.[a + q]
+                            q <- q + 1
+                        c <- c + 1
+                    r <- r + 1
+            sbSetPackedLit o ty vals n src tok ast ex sym st
+        elif code = SB_IN_GET then
+            let xN = ex.[a]
+            let i = sbConstIdx ex.[a + 1] src tok ast
+            let j = sbConstIdx ex.[a + 2] src tok ast
+            let e = sbEntry xN ast.Ty.[xN].Idx i j sg src tok ast ex sym st
+            let v = if e >= 0 then sbSigned e sg.[0] fTy ast st else mbConstFloat 0 ast ex st
+            if v < 0 then false
+            else
+                sbBecome o v ast
+                true
+        elif code = SB_IN_DIAG_MULVEC then
+            let dTy = ast.Ty.[ex.[a]].Idx
+            let vTy = ast.Ty.[ex.[a + 1]].Idx
+            let dN = sbBindOperand ex.[a] dTy tmp.[SB_ROLE_LHS] lets cnt ast sym st
+            let vN = sbBindOperand ex.[a + 1] vTy tmp.[SB_ROLE_RHS] lets cnt ast sym st
+            let cTy = gfCompTy sym ty
+            let names : int array = Array.zeroCreate 3
+            gfPickFieldToks src tok st names
+            let vv : int array = Array.zeroCreate 3
+            let mutable j = 0
+            while j < 3 do
+                let d = sbEntry dN dTy j j sg src tok ast ex sym st
+                let x = gfFieldRead vN j names.[j] (gfCompTy sym vTy) ast st
+                vv.[j] <- gfBin (int TokenKind.Star) (if d >= 0 then d else mbConstFloat 0 ast ex st) x cTy ast st
+                j <- j + 1
+            if cnt.[0] = 0 then gfSetRecordLit o ty vv names ast ex st
+            else
+                let vl = gfNewRecordLit ty vv names ast ex st
+                sbFinish o vl ty lets cnt.[0] ast ex st
+        elif code = SB_IN_MAT_TRANSPOSE then
+            let xN = ex.[a]
+            let xCls = sbSymClsOf sym ast.Ty.[xN].Idx
+            if xCls = SB_SYM_SYMMETRIC || xCls = SB_SYM_DIAG || xCls = SB_SYM_UPPER || xCls = SB_SYM_LOWER then
+                // Zero-FLOP: Sym / Diag are their own transpose; Upper <-> Lower share one slot layout (retag).
+                ast.F4.[o] <- nodeIndex ((int CallKind.Id))
+                ast.F5.[o] <- 0
+                true
+            else
+                let xB = sbBindOperand xN ast.Ty.[xN].Idx tmp.[SB_ROLE_LHS] lets cnt ast sym st
+                sbFillPermuted ty xB ast.Ty.[xN].Idx true noPerm noPerm vals src tok ast ex sym st
+                sbFinishLit o ty vals n lets cnt.[0] src tok ast ex sym st
+        elif code = SB_IN_MAT_GRAM then
+            let xN = ex.[a]
+            sbElabProducts o ty 1 xN ast.Ty.[xN].Idx xN ast.Ty.[xN].Idx src tok ast ex sym st
+        elif code = SB_IN_MAT_CONGRUENCE then
+            let fN = ex.[a]
+            let pN = ex.[a + 1]
+            sbElabProducts o ty 2 fN ast.Ty.[fN].Idx pN ast.Ty.[pN].Idx src tok ast ex sym st
+        elif code = SB_IN_MAT_DCONTRACT then
+            let aTy = ast.Ty.[ex.[a]].Idx
+            let bTy = ast.Ty.[ex.[a + 1]].Idx
+            if sbDoubleContractIsZero (sbSymClsOf sym aTy) (sbSymClsOf sym bTy) then
+                // Empty output support: an exact literal `0.0`, zero runtime FLOPs.
+                let z = mbConstFloat 0 ast ex st
+                if z < 0 then false
+                else
+                    sbBecome o z ast
+                    true
+            else
+                let aN = sbBindOperand ex.[a] aTy tmp.[SB_ROLE_LHS] lets cnt ast sym st
+                let bN = sbBindOperand ex.[a + 1] bTy tmp.[SB_ROLE_RHS] lets cnt ast sym st
+                let ka = sbRowArity sym aTy tok ast st
+                let kb = sbColArity sym aTy tok ast st
+                let mutable acc = -1
+                let mutable r = 0
+                while r < ka do
+                    let mutable c = 0
+                    while c < kb do
+                        let x = sbEntry aN aTy r c sg src tok ast ex sym st
+                        let y = sbEntry bN bTy r c sg2 src tok ast ex sym st
+                        if x >= 0 && y >= 0 && sg.[0] <> 0 && sg2.[0] <> 0 then
+                            acc <- sbAccum acc (gfBin (int TokenKind.Star) x y fTy ast st) (sg.[0] * sg2.[0]) fTy ast st
+                        c <- c + 1
+                    r <- r + 1
+                let v = if acc >= 0 then acc else mbConstFloat 0 ast ex st
+                sbFinish o v (int PrimType.Float) lets cnt.[0] ast ex st
+        else true
+
+/// Elaborates `o` after its packed operands (bottom-up), structurally bounded by the AST size.
+let rec sbElabRec (o: int) (g: GeometricFrameStore) (frameNode: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bound: int) (depth: int) : unit =
+    require (gfStoreShape g && frameNode.Length >= GF_FRAME_CAP)
+    if depth < bound && o >= 0 && o < bound && sbIsPendingNode o src tok ast ex sym st then
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Call) then
+            let a = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < ast.F3.[o].Idx do
+                sbElabRec ex.[a + i] g frameNode src tok ast ex sym st bound (depth + 1)
+                i <- i + 1
+        elif k = (int NodeKind.Binop) then
+            sbElabRec ast.F2.[o].Idx g frameNode src tok ast ex sym st bound (depth + 1)
+            sbElabRec ast.F3.[o].Idx g frameNode src tok ast ex sym st bound (depth + 1)
+        elif k = (int NodeKind.Index) then
+            sbElabRec ast.F1.[o].Idx g frameNode src tok ast ex sym st bound (depth + 1)
+        if sbIsPendingNode o src tok ast ex sym st then
+            if not (sbElabNode o g frameNode src tok ast ex sym st) then
+                if (int ast.Kind.[o]) = (int NodeKind.Call) then ast.F5.[o] <- 0
+                if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: AST arena exhausted while elaborating a packed tensor" 0 1 (int DiagKind.TypeMismatch) sym st
+
+/// RFC 0013 Baker pass: elaborates packed constructors, reads, algebra, transposes, contractions and
+/// reorientations into slot literals, then collapses residual field reads of elaborated literals.
+let bakeStaticBasis (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let astCnt = gfAstBound ast st
+    if gfHasGeoDecls dStart dCnt ast ex astCnt 0 then
+        let mg = mcBuildScaleGraph dStart dCnt false src tok ast ex sym st
+        let g = gfCreate ()
+        let basisNode : int array = Array.create GF_BASIS_CAP (-1)
+        let frameNode : int array = Array.create GF_FRAME_CAP (-1)
+        let frameHide : int array = Array.create GF_FRAME_CAP (-1)
+        let algNode : int array = Array.create GF_ALG_CAP (-1)
+        gfReplay g basisNode frameNode frameHide algNode mg false src tok ast ex sym st
+        let mutable o = 0
+        while o < astCnt do
+            sbElabRec o g frameNode src tok ast ex sym st astCnt 0
+            o <- o + 1
+        // Fusion clean-up: `lit.f` of an elaborated packed literal is the stored slot expression.
+        let lim = gfAstBound ast st
+        let mutable f = 0
+        while f < lim do
+            if (int ast.Kind.[f]) = (int NodeKind.Field) && toFieldKind ast.F4.[f].Idx = FieldKind.RecordField then
+                let r = ast.F1.[f].Idx
+                let idx = ast.F5.[f]
+                if r >= 0 && r < lim && sbIsElabLit r ast sym && idx >= 0 && idx < ast.F2.[r].Idx then
+                    sbBecome f ex.[ast.F1.[r].Idx + idx] ast
+            f <- f + 1

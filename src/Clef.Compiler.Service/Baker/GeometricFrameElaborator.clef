@@ -491,7 +491,8 @@ let rec gfReplayFrames (g: GeometricFrameStore) (frameNode: int array) (frameHid
                     if bad >= 0 then
                         gfReport report "CCS8546 [BasisSortMismatch]: frame slots must name `basis` generators" bad (int DiagKind.BasisSortMismatch) tok sym st
                     elif arity > GF_FRAME_MAX_ARITY || arity < 0 then
-                        gfReport report "CCS8546 [BasisSortMismatch]: frame arity exceeds the supported basis count" fnTok (int DiagKind.BasisSortMismatch) tok sym st
+                        // Oversized frames stay unregistered; RFC 0013 rejects their packed tensors with CCS8554 at the use site.
+                        ()
                     elif 0 <= fOff && 0 <= fLen && fOff + fLen <= src.Length then
                         let rc = gfRegisterFrame g src fOff fLen modId isAbs ids signs 0 arity outId
                         if rc = GF_OK then

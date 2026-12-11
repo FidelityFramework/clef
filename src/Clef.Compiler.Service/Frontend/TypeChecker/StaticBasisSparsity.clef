@@ -1,0 +1,400 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.StaticBasisSparsity
+
+// =========================================================================
+// RFC 0013 §3.1–§3.5: Static-basis (Regime 1) rank-2 tensor symmetry lattice,
+// `QF_BV` symmetry-quotient propagation, and canonical packed-slot indexing.
+//
+// Scope (§3.1): rank-2 tensors over an RFC 0012 `frame` of cardinality
+// `1 <= k <= SB_MAX_ARITY`, so the dense element-support mask `β ⊆ {0..k-1}²`
+// fits in one 64-bit `QF_BV` word (`k² <= SB_MAX_ENTRIES`). Larger spaces are
+// rejected with `CCS8554` (standard-library structured matrices instead).
+//
+// Symmetry quotient `~` is a small closed tag (`SB_SYM_*`) on the bounded lattice
+//   Zero < Diag < {Upper, Lower, Symmetric} < Dense,   Zero < Anti < Dense
+// (`Diag` is NOT below `Anti`: an antisymmetric tensor has a zero diagonal).
+// Every lattice operation is a pure tag function; dimensions (`QF_LIA`) never
+// enter this module (solver separation, grade-discipline §4.1).
+//
+// Canonical packing (BAREWire order, §6): `Diag` = diagonal vector; `Upper` and
+// `Symmetric` = row-major upper triangle (`r <= c`); `Lower` = the transposed
+// upper layout (so `Matrix.transpose` Upper <-> Lower is a zero-copy retag);
+// `Anti` = row-major strict upper triangle (`r < c`) with sign `-1` on `r > c`;
+// `Dense` = row-major `k * k`.
+//
+// Fail-closed: unknown symmetry tags propagate to `SB_SYM_DENSE` (never to a
+// tighter class) and are never reported as subsuming a requirement.
+// =========================================================================
+
+// ---- Regime 1 cardinality ceiling (one 64-bit QF_BV word) ---------------
+let literal SB_MAX_ARITY = 8
+let literal SB_MAX_ENTRIES = 64
+
+// ---- Symmetry lattice tags ---------------------------------------------
+let literal SB_SYM_ZERO = 0
+let literal SB_SYM_DIAG = 1
+let literal SB_SYM_UPPER = 2
+let literal SB_SYM_LOWER = 3
+let literal SB_SYM_SYMMETRIC = 4
+let literal SB_SYM_ANTI = 5
+let literal SB_SYM_DENSE = 6
+
+// ---- Result codes (diagnostic mapping in comments) ----------------------
+let literal SB_OK = 0
+let literal SB_ERR_NOT_ESTABLISHED = 1    // CCS8550 SymmetryRequirementNotEstablished
+let literal SB_ERR_UNRESOLVABLE = 2       // CCS8551 UnresolvableTensorSupport
+let literal SB_INFO_TIGHTER = 3           // CCS8552 TighterTensorSupportDerived (info)
+let literal SB_ERR_MUTATION = 4           // CCS8553 AsymmetricPackedMutationDisallowed
+let literal SB_ERR_CARD_EXCEEDED = 5      // CCS8554 StaticBasisCardinalityExceeded
+let literal SB_ERR_DIM_MISMATCH = 6       // CCS8555 IncompatibleBasisTensorDimensions
+
+// Live Clef proof guards (zero runtime MLIR ops).
+
+prove sb_codes_distinct =
+    ensure (SB_OK <> SB_ERR_NOT_ESTABLISHED && SB_ERR_NOT_ESTABLISHED <> SB_ERR_UNRESOLVABLE && SB_ERR_UNRESOLVABLE <> SB_INFO_TIGHTER && SB_INFO_TIGHTER <> SB_ERR_MUTATION && SB_ERR_MUTATION <> SB_ERR_CARD_EXCEEDED && SB_ERR_CARD_EXCEEDED <> SB_ERR_DIM_MISMATCH)
+
+prove sb_sym_tags_ordered =
+    ensure (SB_SYM_ZERO < SB_SYM_DIAG && SB_SYM_DIAG < SB_SYM_UPPER && SB_SYM_UPPER < SB_SYM_LOWER && SB_SYM_LOWER < SB_SYM_SYMMETRIC && SB_SYM_SYMMETRIC < SB_SYM_ANTI && SB_SYM_ANTI < SB_SYM_DENSE)
+
+// =========================================================================
+// Erased specifications (contract-only, RFC erasable-contracts §8)
+// =========================================================================
+
+/// True iff `s` is one of the seven `SB_SYM_*` tags.
+require let sbIsSymSpec (s: int) : bool = SB_SYM_ZERO <= s && s <= SB_SYM_DENSE
+
+/// Lattice order `actual <= required`: a tensor of class `actual` also satisfies `required`.
+require let sbSubsumesSpec (actual: int) (required: int) : bool =
+    if not (sbIsSymSpec actual && sbIsSymSpec required) then false
+    elif actual = required then true
+    elif actual = SB_SYM_ZERO then true
+    elif required = SB_SYM_DENSE then true
+    elif actual = SB_SYM_DIAG then (required = SB_SYM_UPPER || required = SB_SYM_LOWER || required = SB_SYM_SYMMETRIC)
+    else false
+
+/// Least upper bound of two classes (`A + B`); incomparable pairs and unknown tags join to `Dense`.
+require let sbJoinSpec (a: int) (b: int) : int =
+    if not (sbIsSymSpec a && sbIsSymSpec b) then SB_SYM_DENSE
+    elif sbSubsumesSpec a b then b
+    elif sbSubsumesSpec b a then a
+    else SB_SYM_DENSE
+
+/// Class of `Matrix.transpose A` from the class of `A`.
+require let sbTransposeSpec (s: int) : int =
+    if s = SB_SYM_UPPER then SB_SYM_LOWER
+    elif s = SB_SYM_LOWER then SB_SYM_UPPER
+    elif sbIsSymSpec s then s
+    else SB_SYM_DENSE
+
+/// Class of the matrix product `A * B` (sound over-approximation; `Sym * Sym` is `Dense`).
+require let sbMulSpec (a: int) (b: int) : int =
+    if not (sbIsSymSpec a && sbIsSymSpec b) then SB_SYM_DENSE
+    elif a = SB_SYM_ZERO || b = SB_SYM_ZERO then SB_SYM_ZERO
+    elif a = SB_SYM_DIAG && b = SB_SYM_DIAG then SB_SYM_DIAG
+    elif a = SB_SYM_UPPER && b = SB_SYM_UPPER then SB_SYM_UPPER
+    elif a = SB_SYM_LOWER && b = SB_SYM_LOWER then SB_SYM_LOWER
+    else SB_SYM_DENSE
+
+/// True iff `A : B` (double contraction) is identically zero by symmetry alone.
+require let sbDoubleContractZeroSpec (a: int) (b: int) : bool =
+    a = SB_SYM_ZERO || b = SB_SYM_ZERO || (a = SB_SYM_SYMMETRIC && b = SB_SYM_ANTI) || (a = SB_SYM_ANTI && b = SB_SYM_SYMMETRIC) || (a = SB_SYM_DIAG && b = SB_SYM_ANTI) || (a = SB_SYM_ANTI && b = SB_SYM_DIAG)
+
+/// Packed slot count `|β / ~|` of a full-support `k × k` tensor of class `s` (`0` for unknown tags).
+require let sbSlotCountSpec (k: int) (s: int) : int =
+    if s = SB_SYM_ZERO then 0
+    elif s = SB_SYM_DIAG then k
+    elif s = SB_SYM_UPPER || s = SB_SYM_LOWER || s = SB_SYM_SYMMETRIC then (k * (k + 1)) / 2
+    elif s = SB_SYM_ANTI then (k * (k - 1)) / 2
+    elif s = SB_SYM_DENSE then k * k
+    else 0
+
+/// True iff entry `(row, col)` is identically zero by the equivalence invariant of class `s` (unknown tags: all zero).
+require let sbStructZeroSpec (s: int) (row: int) (col: int) : bool =
+    if s = SB_SYM_ZERO then true
+    elif s = SB_SYM_DIAG then row <> col
+    elif s = SB_SYM_UPPER then row > col
+    elif s = SB_SYM_LOWER then row < col
+    elif s = SB_SYM_ANTI then row = col
+    elif s = SB_SYM_SYMMETRIC || s = SB_SYM_DENSE then false
+    else true
+
+// =========================================================================
+// Symmetry lattice and algebraic propagation (§3.2, §3.3)
+// =========================================================================
+
+/// True iff `s` is one of the seven `SB_SYM_*` tags.
+let sbIsSymClass (s: int) : bool =
+    ensure (fun r -> r = (SB_SYM_ZERO <= s && s <= SB_SYM_DENSE))
+    SB_SYM_ZERO <= s && s <= SB_SYM_DENSE
+
+/// Lattice order: `true` iff every tensor of class `actual` satisfies a declared `required` class.
+/// `Zero` is bottom, `Dense` is top, `Diag <= Upper / Lower / Symmetric` (not `Anti`); `Upper` / `Lower` are not `<= Symmetric`.
+let sbSymSubsumes (actual: int) (required: int) : bool =
+    ensure (fun r -> r = (SB_SYM_ZERO <= actual && actual <= SB_SYM_DENSE && SB_SYM_ZERO <= required && required <= SB_SYM_DENSE && (actual = required || actual = SB_SYM_ZERO || required = SB_SYM_DENSE || (actual = SB_SYM_DIAG && (required = SB_SYM_UPPER || required = SB_SYM_LOWER || required = SB_SYM_SYMMETRIC)))))
+    SB_SYM_ZERO <= actual && actual <= SB_SYM_DENSE && SB_SYM_ZERO <= required && required <= SB_SYM_DENSE && (actual = required || actual = SB_SYM_ZERO || required = SB_SYM_DENSE || (actual = SB_SYM_DIAG && (required = SB_SYM_UPPER || required = SB_SYM_LOWER || required = SB_SYM_SYMMETRIC)))
+
+/// `true` iff analysis derived a class strictly tighter than the declared one (advisory `CCS8552`).
+let sbSymIsStrictlyTighter (actual: int) (declared: int) : bool =
+    ensure (fun r -> r = (actual <> declared && (SB_SYM_ZERO <= actual && actual <= SB_SYM_DENSE && SB_SYM_ZERO <= declared && declared <= SB_SYM_DENSE && (actual = SB_SYM_ZERO || declared = SB_SYM_DENSE || (actual = SB_SYM_DIAG && (declared = SB_SYM_UPPER || declared = SB_SYM_LOWER || declared = SB_SYM_SYMMETRIC))))))
+    actual <> declared && (SB_SYM_ZERO <= actual && actual <= SB_SYM_DENSE && SB_SYM_ZERO <= declared && declared <= SB_SYM_DENSE && (actual = SB_SYM_ZERO || declared = SB_SYM_DENSE || (actual = SB_SYM_DIAG && (declared = SB_SYM_UPPER || declared = SB_SYM_LOWER || declared = SB_SYM_SYMMETRIC))))
+
+/// Exact lattice join for `A + B`: comparable pairs yield the larger class, incomparable pairs
+/// (`Upper + Lower`, `Sym + Anti`, `Diag + Anti`, ...) and unknown tags yield `Dense`.
+let sbSymJoin (a: int) (b: int) : int =
+    ensure (fun r -> r = a || r = b || r = SB_SYM_DENSE)
+    if not (sbIsSymClass a && sbIsSymClass b) then SB_SYM_DENSE
+    elif sbSymSubsumes a b then b
+    elif sbSymSubsumes b a then a
+    else SB_SYM_DENSE
+
+/// Class of `Matrix.transpose A`: swaps `Upper` and `Lower`, fixes every other class (`Anti` flips slot signs only).
+let sbSymTranspose (s: int) : int =
+    ensure (fun r -> SB_SYM_ZERO <= r && r <= SB_SYM_DENSE)
+    if s = SB_SYM_UPPER then SB_SYM_LOWER
+    elif s = SB_SYM_LOWER then SB_SYM_UPPER
+    elif SB_SYM_ZERO <= s && s <= SB_SYM_DENSE then s
+    else SB_SYM_DENSE
+
+/// Class of the matrix product `A * B`: `Zero` absorbs, `Diag`, `Upper`, `Lower` are closed under
+/// self-multiplication, everything else (including `Sym * Sym`) is `Dense`.
+let sbSymMul (a: int) (b: int) : int =
+    ensure (fun r -> r = SB_SYM_ZERO || r = SB_SYM_DIAG || r = SB_SYM_UPPER || r = SB_SYM_LOWER || r = SB_SYM_DENSE)
+    if not (sbIsSymClass a && sbIsSymClass b) then SB_SYM_DENSE
+    elif a = SB_SYM_ZERO || b = SB_SYM_ZERO then SB_SYM_ZERO
+    elif a = SB_SYM_DIAG && b = SB_SYM_DIAG then SB_SYM_DIAG
+    elif a = SB_SYM_UPPER && b = SB_SYM_UPPER then SB_SYM_UPPER
+    elif a = SB_SYM_LOWER && b = SB_SYM_LOWER then SB_SYM_LOWER
+    else SB_SYM_DENSE
+
+/// `true` iff `Matrix.doubleContract A B` is identically `0` (empty output support, zero runtime instructions).
+let sbDoubleContractIsZero (a: int) (b: int) : bool =
+    ensure (fun r -> r = (a = SB_SYM_ZERO || b = SB_SYM_ZERO || (a = SB_SYM_SYMMETRIC && b = SB_SYM_ANTI) || (a = SB_SYM_ANTI && b = SB_SYM_SYMMETRIC) || (a = SB_SYM_DIAG && b = SB_SYM_ANTI) || (a = SB_SYM_ANTI && b = SB_SYM_DIAG)))
+    a = SB_SYM_ZERO || b = SB_SYM_ZERO || (a = SB_SYM_SYMMETRIC && b = SB_SYM_ANTI) || (a = SB_SYM_ANTI && b = SB_SYM_SYMMETRIC) || (a = SB_SYM_DIAG && b = SB_SYM_ANTI) || (a = SB_SYM_ANTI && b = SB_SYM_DIAG)
+
+// =========================================================================
+// Canonical packed-slot indexing (§3.2 packed slot formula, BAREWire order)
+// =========================================================================
+
+/// Triangular number `k(k+1)/2` for `0 <= k <= SB_MAX_ARITY` (closed table: no division or nonlinear terms in the proof).
+let sbTriangular (k: int) : int =
+    require (0 <= k && k <= SB_MAX_ARITY)
+    ensure (fun r -> k <= r && r <= 36)
+    if k = 0 then 0
+    elif k = 1 then 1
+    elif k = 2 then 3
+    elif k = 3 then 6
+    elif k = 4 then 10
+    elif k = 5 then 15
+    elif k = 6 then 21
+    elif k = 7 then 28
+    else 36
+
+/// Packed slot count `|β / ~|` of a full-support `k × k` tensor of class `symCls`:
+/// `Zero` 0, `Diag` k, `Upper` / `Lower` / `Symmetric` k(k+1)/2, `Anti` k(k-1)/2, `Dense` k².
+let sbPackedSlotCount (k: int) (symCls: int) : int =
+    require (0 <= k && k <= SB_MAX_ARITY && sbIsSymSpec symCls)
+    ensure (fun r -> 0 <= r && r <= SB_MAX_ENTRIES)
+    let tri = sbTriangular k
+    if symCls = SB_SYM_ZERO then 0
+    elif symCls = SB_SYM_DIAG then k
+    elif symCls = SB_SYM_UPPER || symCls = SB_SYM_LOWER || symCls = SB_SYM_SYMMETRIC then tri
+    elif symCls = SB_SYM_ANTI then tri - k
+    else k * k
+
+/// Row-major upper-triangle slot of `(r, c)` with `0 <= r <= c < k`: rows `0 .. r-1` hold
+/// `r(2k - r + 1)/2` entries, then `c - r` within row `r`.
+let sbUpperSlot (k: int) (r: int) (c: int) : int =
+    require (0 <= r && r <= c && c < k && k <= SB_MAX_ARITY)
+    ensure (fun s -> 0 <= s && s < SB_MAX_ENTRIES)
+    // Slot = r*k - r(r-1)/2 + (c - r), one linear arm per row (r <= 7).
+    if r = 0 then c
+    elif r = 1 then k + c - 1
+    elif r = 2 then 2 * k + c - 3
+    elif r = 3 then 3 * k + c - 6
+    elif r = 4 then 4 * k + c - 10
+    elif r = 5 then 5 * k + c - 15
+    elif r = 6 then 6 * k + c - 21
+    else 7 * k + c - 28
+
+/// Row-major strict-upper-triangle slot of `(r, c)` with `0 <= r < c < k`: rows `0 .. r-1` hold
+/// `r(2k - r - 1)/2` entries, then `c - r - 1` within row `r`.
+let sbStrictUpperSlot (k: int) (r: int) (c: int) : int =
+    require (0 <= r && r < c && c < k && k <= SB_MAX_ARITY)
+    ensure (fun s -> 0 <= s && s < SB_MAX_ENTRIES)
+    // Slot = r*k - r(r+1)/2 + (c - r - 1), one linear arm per row (r <= 6).
+    if r = 0 then c - 1
+    elif r = 1 then k + c - 3
+    elif r = 2 then 2 * k + c - 6
+    elif r = 3 then 3 * k + c - 10
+    elif r = 4 then 4 * k + c - 15
+    elif r = 5 then 5 * k + c - 21
+    else 6 * k + c - 28
+
+/// True iff entry `(row, col)` is identically zero by the equivalence invariant of `symCls`.
+let sbIsStructuralZero (symCls: int) (row: int) (col: int) : bool =
+    ensure (fun r -> r = (symCls = SB_SYM_ZERO || (symCls = SB_SYM_DIAG && row <> col) || (symCls = SB_SYM_UPPER && row > col) || (symCls = SB_SYM_LOWER && row < col) || (symCls = SB_SYM_ANTI && row = col) || symCls < SB_SYM_ZERO || symCls > SB_SYM_DENSE))
+    symCls = SB_SYM_ZERO || (symCls = SB_SYM_DIAG && row <> col) || (symCls = SB_SYM_UPPER && row > col) || (symCls = SB_SYM_LOWER && row < col) || (symCls = SB_SYM_ANTI && row = col) || symCls < SB_SYM_ZERO || symCls > SB_SYM_DENSE
+
+/// Canonical packed slot of entry `(row, col)` of a `k × k` tensor of class `symCls`, in
+/// `[0, sbPackedSlotCount k symCls)`, or `-1` iff the entry is structurally zero. Equivalent entries
+/// (`(i, j) ~ ±(j, i)` for `Symmetric` / `Anti`) share one slot, so each class is evaluated exactly once.
+let sbSlotIndex (k: int) (symCls: int) (row: int) (col: int) : int =
+    require (0 <= k && k <= SB_MAX_ARITY && sbIsSymSpec symCls && 0 <= row && row < k && 0 <= col && col < k)
+    ensure (fun r -> -1 <= r && r < SB_MAX_ENTRIES && (symCls <> SB_SYM_ZERO || r = -1))
+    if symCls = SB_SYM_ZERO then -1
+    elif symCls = SB_SYM_DIAG then (if row = col then row else -1)
+    elif symCls = SB_SYM_UPPER then (if row <= col then sbUpperSlot k row col else -1)
+    elif symCls = SB_SYM_LOWER then (if row >= col then sbUpperSlot k col row else -1)
+    elif symCls = SB_SYM_SYMMETRIC then (if row <= col then sbUpperSlot k row col else sbUpperSlot k col row)
+    elif symCls = SB_SYM_ANTI then
+        if row < col then sbStrictUpperSlot k row col
+        elif row > col then sbStrictUpperSlot k col row
+        else -1
+    else row * k + col
+
+/// Sign applied when reading entry `(row, col)` from its canonical slot: `0` if structurally zero,
+/// `-1` for the mirrored half of an `Anti` tensor (`row > col`), else `+1`.
+let sbSlotSign (symCls: int) (row: int) (col: int) : int =
+    ensure (fun r -> r = 0 || r = 1 || r = -1)
+    if sbIsStructuralZero symCls row col then 0
+    elif symCls = SB_SYM_ANTI && row > col then -1
+    else 1
+
+// =========================================================================
+// Fail-closed settlement checks (§3.4, §3.5)
+// =========================================================================
+
+/// Regime 1 cardinality gate: `SB_OK` iff `1 <= k <= SB_MAX_ARITY`, else `SB_ERR_CARD_EXCEEDED` (CCS8554).
+let sbCheckCardinality (k: int) : int =
+    ensure (fun r -> r = SB_OK || r = SB_ERR_CARD_EXCEEDED)
+    if k >= 1 && k <= SB_MAX_ARITY then SB_OK else SB_ERR_CARD_EXCEEDED
+
+/// Settles a derived class `actual` against a declared requirement: `SB_OK` on exact match,
+/// `SB_INFO_TIGHTER` (CCS8552; pack to `actual`) when strictly tighter, else `SB_ERR_NOT_ESTABLISHED` (CCS8550).
+let sbCheckRequirement (actual: int) (required: int) : int =
+    ensure (fun r -> (r = SB_OK || r = SB_INFO_TIGHTER || r = SB_ERR_NOT_ESTABLISHED) && (r = SB_OK) = (actual = required))
+    if actual = required then SB_OK
+    elif sbSymIsStrictlyTighter actual required then SB_INFO_TIGHTER
+    else SB_ERR_NOT_ESTABLISHED
+
+// =========================================================================
+// Compile-time laws (pure `require let` specifications only)
+//
+// Each composite law is preceded by its atomic `sb_lemma_*` steps so the proof
+// kernel can discharge it by rewriting with previously proved ground facts.
+// =========================================================================
+
+prove sb_lemma_count_sym3 =
+    ensure (sbSlotCountSpec 3 SB_SYM_SYMMETRIC = 6)
+
+prove sb_lemma_count_diag3 =
+    ensure (sbSlotCountSpec 3 SB_SYM_DIAG = 3)
+
+prove sb_lemma_count_anti3 =
+    ensure (sbSlotCountSpec 3 SB_SYM_ANTI = 3)
+
+prove sb_lemma_count_sym4 =
+    ensure (sbSlotCountSpec 4 SB_SYM_SYMMETRIC = 10)
+
+prove sb_lemma_count_sym6 =
+    ensure (sbSlotCountSpec 6 SB_SYM_SYMMETRIC = 21)
+
+prove sb_lemma_count_dense6 =
+    ensure (sbSlotCountSpec 6 SB_SYM_DENSE = 36)
+
+// 3×3 stress (6), 3×3 inertia (3), 3×3 spin (3), 4×4 metric (10), 6×6 EKF covariance (21 of 36).
+prove sb_slot_counts_exact =
+    ensure (sbSlotCountSpec 3 SB_SYM_SYMMETRIC = 6 && sbSlotCountSpec 3 SB_SYM_DIAG = 3 && sbSlotCountSpec 3 SB_SYM_ANTI = 3 && sbSlotCountSpec 4 SB_SYM_SYMMETRIC = 10 && sbSlotCountSpec 6 SB_SYM_SYMMETRIC = 21 && sbSlotCountSpec 6 SB_SYM_DENSE = 36)
+
+prove sb_lemma_diag_le_sym =
+    ensure (sbSubsumesSpec SB_SYM_DIAG SB_SYM_SYMMETRIC = true)
+
+prove sb_lemma_sym_not_le_diag =
+    ensure (sbSubsumesSpec SB_SYM_SYMMETRIC SB_SYM_DIAG = false)
+
+prove sb_lemma_sym_anti_contract_zero =
+    ensure (sbDoubleContractZeroSpec SB_SYM_SYMMETRIC SB_SYM_ANTI = true)
+
+prove sb_lemma_sym_mul_sym_dense =
+    ensure (sbMulSpec SB_SYM_SYMMETRIC SB_SYM_SYMMETRIC = SB_SYM_DENSE)
+
+prove sb_lemma_upper_transpose_lower =
+    ensure (sbTransposeSpec SB_SYM_UPPER = SB_SYM_LOWER)
+
+prove sb_lemma_join_diag_sym =
+    ensure (sbJoinSpec SB_SYM_DIAG SB_SYM_SYMMETRIC = SB_SYM_SYMMETRIC)
+
+prove sb_lemma_join_diag_upper =
+    ensure (sbJoinSpec SB_SYM_DIAG SB_SYM_UPPER = SB_SYM_UPPER)
+
+prove sb_lemma_join_diag_lower =
+    ensure (sbJoinSpec SB_SYM_DIAG SB_SYM_LOWER = SB_SYM_LOWER)
+
+prove sb_lemma_join_upper_lower =
+    ensure (sbJoinSpec SB_SYM_UPPER SB_SYM_LOWER = SB_SYM_DENSE)
+
+prove sb_lemma_join_sym_anti =
+    ensure (sbJoinSpec SB_SYM_SYMMETRIC SB_SYM_ANTI = SB_SYM_DENSE)
+
+prove sb_lemma_join_diag_anti =
+    ensure (sbJoinSpec SB_SYM_DIAG SB_SYM_ANTI = SB_SYM_DENSE)
+
+prove sb_lemma_join_zero_anti =
+    ensure (sbJoinSpec SB_SYM_ZERO SB_SYM_ANTI = SB_SYM_ANTI)
+
+// `A + B` join table: Zero is bottom, incomparable pairs (Upper/Lower, Sym/Anti, Diag/Anti) go to Dense.
+prove sb_join_table =
+    ensure (sbJoinSpec SB_SYM_DIAG SB_SYM_SYMMETRIC = SB_SYM_SYMMETRIC && sbJoinSpec SB_SYM_DIAG SB_SYM_UPPER = SB_SYM_UPPER && sbJoinSpec SB_SYM_DIAG SB_SYM_LOWER = SB_SYM_LOWER && sbJoinSpec SB_SYM_UPPER SB_SYM_LOWER = SB_SYM_DENSE && sbJoinSpec SB_SYM_SYMMETRIC SB_SYM_ANTI = SB_SYM_DENSE && sbJoinSpec SB_SYM_DIAG SB_SYM_ANTI = SB_SYM_DENSE && sbJoinSpec SB_SYM_ZERO SB_SYM_ANTI = SB_SYM_ANTI)
+
+// Antisymmetric diagonal is structurally zero (why Diag </= Anti); Symmetric has no structural zeros.
+prove sb_struct_zero_laws =
+    ensure (sbStructZeroSpec SB_SYM_ANTI 1 1 && not (sbStructZeroSpec SB_SYM_ANTI 0 1) && not (sbStructZeroSpec SB_SYM_SYMMETRIC 2 0) && sbStructZeroSpec SB_SYM_UPPER 2 0 && not (sbSubsumesSpec SB_SYM_DIAG SB_SYM_ANTI))
+
+// Diag <= Sym, Sym </= Diag, Sym : Anti = 0, Sym * Sym = Dense, Upper^T = Lower.
+prove sb_lattice_laws =
+    ensure (sbSubsumesSpec SB_SYM_DIAG SB_SYM_SYMMETRIC && not (sbSubsumesSpec SB_SYM_SYMMETRIC SB_SYM_DIAG) && sbDoubleContractZeroSpec SB_SYM_SYMMETRIC SB_SYM_ANTI && sbMulSpec SB_SYM_SYMMETRIC SB_SYM_SYMMETRIC = SB_SYM_DENSE && sbTransposeSpec SB_SYM_UPPER = SB_SYM_LOWER)
+
+// Regime 1: the full k × k element-support mask fits one 64-bit QF_BV word.
+prove sb_cap_within_64bit =
+    ensure (SB_MAX_ARITY * SB_MAX_ARITY = 64 && SB_MAX_ARITY * SB_MAX_ARITY = SB_MAX_ENTRIES && SB_MAX_ENTRIES <= 64)
+
+// =========================================================================
+// Packed carrier tags (§6): RFC 0012 `RecFlag.Geo` flag-word encoding
+//
+// A packed `Diagonal` / `UpperTriangular` / `LowerTriangular` / `Symmetric` /
+// `Antisymmetric` / `Matrix` value is a synthetic mono `: struct` record whose
+// flag word carries `RecFlag.Geo` (bit 2), kind `SB_KIND_BASE + symCls` in bits
+// 4..7, row frame tag (declaration node + 1) in bits 8..31 and column frame tag
+// in bits 32..55 — the same layout as RFC 0012 vectors, so Alex stays passive.
+// Field `s` of the carrier holds packed slot `s` (at most `SB_MAX_ENTRIES` fields).
+// =========================================================================
+
+let literal SB_KIND_BASE = 4
+let literal SB_GEO_BIT = 4
+let literal SB_TAG_MASK = 16777215
+
+prove sb_kind_layout_fits =
+    ensure (SB_KIND_BASE + SB_SYM_DENSE < 16 && SB_KIND_BASE > 3)
+
+/// Symmetry class carried by a record flag word, or `-1` when the record is not a packed static-basis tensor.
+let sbFlagsSymCls (flags: int) : int =
+    ensure (fun r -> r = -1 || (SB_SYM_DIAG <= r && r <= SB_SYM_DENSE))
+    if (flags &&& SB_GEO_BIT) = 0 then -1
+    else
+        let kind = (flags >>> 4) &&& 15
+        if kind >= SB_KIND_BASE + SB_SYM_DIAG && kind <= SB_KIND_BASE + SB_SYM_DENSE then kind - SB_KIND_BASE else -1
+
+/// Row frame tag (`frame` declaration node `+ 1`) of a packed tensor flag word.
+let sbFlagsRowTag (flags: int) : int = (flags >>> 8) &&& SB_TAG_MASK
+
+/// Column frame tag (`frame` declaration node `+ 1`) of a packed tensor flag word.
+let sbFlagsColTag (flags: int) : int = (flags >>> 32) &&& SB_TAG_MASK
+
+/// Settles a value of packed flag word `act` where packed flag word `exp` is required:
+/// `-1` (not both packed tensors), `SB_ERR_DIM_MISMATCH` (CCS8555, different row / column frames),
+/// else `sbCheckRequirement` (`SB_OK`, `SB_INFO_TIGHTER` CCS8552, `SB_ERR_NOT_ESTABLISHED` CCS8550).
+let sbSettleFlags (exp: int) (act: int) : int =
+    let ce = sbFlagsSymCls exp
+    let ca = sbFlagsSymCls act
+    if ce < 0 || ca < 0 then -1
+    elif sbFlagsRowTag exp <> sbFlagsRowTag act || sbFlagsColTag exp <> sbFlagsColTag act then SB_ERR_DIM_MISMATCH
+    else sbCheckRequirement ca ce

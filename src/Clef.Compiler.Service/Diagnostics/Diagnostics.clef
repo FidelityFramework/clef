@@ -97,6 +97,7 @@ let diagTokName (tk: int) : string =
 
 let diagIsWarning (diagId: int) : bool =
     diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe) || diagId = (int DiagKind.NonUnitDiscarded)
+        || diagId = (int DiagKind.TighterTensorSupport)
 
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
@@ -179,6 +180,12 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.BladeDimMismatch -> "CCS8544"
     | DiagKind.MissingBasisMetric -> "CCS8545"
     | DiagKind.BasisSortMismatch -> "CCS8546"
+    | DiagKind.SymmetryNotEstablished -> "CCS8550"
+    | DiagKind.UnresolvableTensorSupport -> "CCS8551"
+    | DiagKind.TighterTensorSupport -> "CCS8552"
+    | DiagKind.AsymmetricPackedMutation -> "CCS8553"
+    | DiagKind.StaticBasisCardExceeded -> "CCS8554"
+    | DiagKind.IncompatibleBasisTensorDim -> "CCS8555"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -204,6 +211,12 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.BladeDimMismatch -> "BladeDimensionMismatch"
     | DiagKind.MissingBasisMetric -> "MissingBasisMetric"
     | DiagKind.BasisSortMismatch -> "BasisSortMismatch"
+    | DiagKind.SymmetryNotEstablished -> "SymmetryRequirementNotEstablished"
+    | DiagKind.UnresolvableTensorSupport -> "UnresolvableTensorSupport"
+    | DiagKind.TighterTensorSupport -> "TighterTensorSupportDerived"
+    | DiagKind.AsymmetricPackedMutation -> "AsymmetricPackedMutationDisallowed"
+    | DiagKind.StaticBasisCardExceeded -> "StaticBasisCardinalityExceeded"
+    | DiagKind.IncompatibleBasisTensorDim -> "IncompatibleBasisTensorDimensions"
     | DiagKind.WrongArity -> "ArityMismatch"
     | DiagKind.MissingRecField -> "MissingRecordField"
     | DiagKind.DuplicateDecl -> "DuplicateDeclaration"
@@ -402,6 +415,12 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.BladeDimMismatch -> "Blade dimensions do not match"
     | DiagKind.MissingBasisMetric -> "An algebra basis generator requires a metric"
     | DiagKind.BasisSortMismatch -> "Expected a basis or frame of the required sort"
+    | DiagKind.SymmetryNotEstablished -> "The required tensor symmetry or sparsity could not be established"
+    | DiagKind.UnresolvableTensorSupport -> "The tensor support mask could not be bounded statically"
+    | DiagKind.TighterTensorSupport -> "The derived tensor support is tighter than declared"
+    | DiagKind.AsymmetricPackedMutation -> "Cannot mutate a single cell of an immutable packed tensor"
+    | DiagKind.StaticBasisCardExceeded -> "The basis exceeds the cardinality limit for static tensor packing"
+    | DiagKind.IncompatibleBasisTensorDim -> "Tensor slot dimensions are incompatible"
     | DiagKind.WrongArity -> "Too many arguments passed to function"
     | DiagKind.MissingRecField -> "Record expression is missing one or more required fields"
     | DiagKind.DuplicateDecl -> "Duplicate declaration or parameter name"

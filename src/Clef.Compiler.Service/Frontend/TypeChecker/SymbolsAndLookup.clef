@@ -13,6 +13,7 @@ open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
 open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetAbbrevs
 open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetTypeMatch
 open Clef.Compiler.Service.Baker.CeElaborator
+open Clef.Compiler.Service.Frontend.TypeChecker.StaticBasisSparsity
 
 // =========================================================================
 // 6. Phase 3: Literal Decoding, Symbol Tables & Type Checking
@@ -1847,8 +1848,22 @@ let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: Sym
                     let tmAux = ((expTy &&& 65535) <<< 16) ||| (actTy &&& 65535)
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible view element type" off len (int DiagKind.TypeMismatch) tmAux sym st
             elif expTy >= (int TypeRange.RecBase) && expTy < (int TypeRange.TupBase) && actTy >= (int TypeRange.RecBase) && actTy < (int TypeRange.TupBase) then
-                let tmAux = ((expTy &&& 65535) <<< 16) ||| (actTy &&& 65535)
-                reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible record or discriminated union type (generic types are invariant)" off len (int DiagKind.TypeMismatch) tmAux sym st
+                // RFC 0013 §3.4: packed static-basis tensors settle on the symmetry lattice instead of nominal identity.
+                let eRi = expTy - (int TypeRange.RecBase)
+                let aRi = actTy - (int TypeRange.RecBase)
+                let eFl = if expTy < (int TypeRange.DuBase) && eRi >= 0 && eRi < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + eRi] else 0
+                let aFl = if actTy < (int TypeRange.DuBase) && aRi >= 0 && aRi < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + aRi] else 0
+                let sc = sbSettleFlags eFl aFl
+                if sc = SB_ERR_DIM_MISMATCH then
+                    reportOblDiagAt "CCS8555 [IncompatibleBasisTensorDimensions]: the tensor is indexed by a different frame than required" off len (int DiagKind.IncompatibleBasisTensorDim) sym st
+                elif sc = SB_ERR_NOT_ESTABLISHED then
+                    reportOblDiagAt "CCS8550 [SymmetryRequirementNotEstablished]: the tensor's derived symmetry class does not satisfy the declared one" off len (int DiagKind.SymmetryNotEstablished) sym st
+                elif sc = SB_INFO_TIGHTER then
+                    // Expression sites are widened (and advised CCS8552) by the checker; a tighter carrier reaching here was not repacked.
+                    reportOblDiagAt "CCS8550 [SymmetryRequirementNotEstablished]: a tighter packed tensor cannot be widened implicitly at this site" off len (int DiagKind.SymmetryNotEstablished) sym st
+                elif sc <> SB_OK then
+                    let tmAux = ((expTy &&& 65535) <<< 16) ||| (actTy &&& 65535)
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible record or discriminated union type (generic types are invariant)" off len (int DiagKind.TypeMismatch) tmAux sym st
             elif not (tcTypesTupleCompat expTy actTy false sym 0) then
                 let tmAux = ((expTy &&& 65535) <<< 16) ||| (actTy &&& 65535)
                 reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible tuple, container, or view type" off len (int DiagKind.TypeMismatch) tmAux sym st

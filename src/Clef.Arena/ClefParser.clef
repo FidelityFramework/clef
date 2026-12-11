@@ -2347,6 +2347,18 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                 else
                                     let _ = expect tok st (int TokenKind.Rbrack)
                                     node <- allocAst ast st (int NodeKind.Slice) node firstExpr hiExpr 0 openTok
+                        elif curKind tok st = (int TokenKind.Comma) then
+                            let _ = advance tok st
+                            let secondExpr = parseRec ParserMode.Infix 0 1 src tok ast ex stk st
+                            let _ = expect tok st (int TokenKind.Rbrack)
+                            let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
+                            pushStk stk st firstExpr
+                            pushStk stk st secondExpr
+                            let start = flushStkToEx stk ex st baseTop
+                            // Index and AssignIdx share F1=receiver and F2=Tuple(ex[start..start+1]).
+                            // Assignment stores the value in F3.
+                            let pair = allocAst ast st (int NodeKind.Tuple) start 2 0 0 0
+                            node <- allocAst ast st (int NodeKind.Index) node pair 0 0 0
                         elif curKind tok st <> (int TokenKind.Rbrack) && isCol0DeclStart tok st then
                             node <- recordParseErrAst ast (tokStart tok openTok) (tokLen tok openTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rbrack) <<< 8)) st
                             keepPost <- false

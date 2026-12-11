@@ -17,6 +17,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 open Clef.Compiler.Service.Baker.GeometricFrameElaborator
+open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 
 /// Resolve a callee AST (`NodeKind.Var` or `NodeKind.Field`) to a generic template function ID (`>= 0`), or `-1` if not a generic template call with zero explicit type args.
@@ -528,7 +529,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let lhsN = ast.F1.[o].Idx
             let fTok = ast.F2.[o].Idx
             let mutable handled = false
-            let geoIn = gfIntrinsicOf o src tok ast sym st
+            let sbIn = sbIntrinsicOf o src tok ast sym st
+            if sbIn > 0 then
+                // RFC 0013: an unapplied packed-tensor intrinsic; only `Matrix.identity` is a value.
+                handled <- true
+                if sbIn = SB_IN_MAT_IDENTITY then
+                    ty <- sbCheckIdentityValue fTok expectedTy tok sym st
+                else
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: this packed tensor intrinsic must be applied to its arguments" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.TypeMismatch) sym st
+                    ty <- (int PrimType.Unknown)
+            let geoIn = if handled then 0 else gfIntrinsicOf o src tok ast sym st
             if geoIn > 0 then
                 // RFC 0012: an unapplied geometric intrinsic; only `Transform.identity` is a value.
                 handled <- true
@@ -1017,7 +1027,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 lt <- checkExpr lhsN lhsExpB src tok ast ex sym strBuf st
             else
                 lt <- checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
-                let rhsExpB = if isUnresolvedEmptyContainer lt sym then (int PrimType.Unknown) else lt
+                let rhsExpB = if isUnresolvedEmptyContainer lt sym || sbIsPackedTy sym lt then (int PrimType.Unknown) else lt
                 rt <- checkExpr rhsN rhsExpB src tok ast ex sym strBuf st
             if isForeignHandleTy lt || isForeignHandleTy rt then
                 let bt = tcAstTok ast lhsN 0
@@ -1085,6 +1095,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let tmAux = (((int PrimType.Bool) &&& 65535) <<< 16) ||| (actL &&& 65535)
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: logical `&&`/`||` requires bool operands" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
                 ty <- (int PrimType.Bool)
+            elif sbIsPackedTy sym lt || sbIsPackedTy sym rt then
+                // RFC 0013 packed tensor algebra (CCS8555 frames; class propagation on the symmetry lattice).
+                ty <- sbCheckBinop op lt rt lhsN rhsN src tok ast ex sym st
             elif gfIsGeoTy sym lt || gfIsGeoTy sym rt then
                 // RFC 0012 vector / multivector arithmetic (CCS8540 frame, CCS8040 measure, CCS8544 blade dimension).
                 ty <- gfCheckGeoBinop op lt rt lhsN src tok ast ex sym st
@@ -1125,11 +1138,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let arrN = ast.F1.[o].Idx
             let idxN = ast.F2.[o].Idx
             let at = checkExpr arrN (int PrimType.Unknown) src tok ast ex sym strBuf st
-            let idxTy = checkExpr idxN (int PrimType.Int) src tok ast ex sym strBuf st
+            let isPk = sbIsPackedTy sym at
+            let idxTy = if isPk then (int PrimType.Int) else checkExpr idxN (int PrimType.Int) src tok ast ex sym strBuf st
             let itokI = tcAstTok ast idxN 0
             checkAccessCompat (int PrimType.Int) idxTy (if itokI >= 0 then tokStart tok itokI else 0) (if itokI >= 0 then tokLen tok itokI else 1) sym st
-            checkStaticArrBounds arrN idxN at src tok ast ex sym st
-            if isWoViewTy at then
+            if not isPk then checkStaticArrBounds arrN idxN at src tok ast ex sym st
+            if isPk then
+                // RFC 0013 2D read `s.[i, j]` of a packed tensor (Baker reads the canonical slot).
+                ty <- sbCheckIndexRead at idxN src tok ast ex sym st
+            elif isWoViewTy at then
                 let atok = tcAstTok ast arrN 0
                 checkViewLoad at (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) sym st
                 ty <- accessElemTy sym at
@@ -1309,6 +1326,18 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if argCnt <> 1 || not hasSpan || ty = (int PrimType.Unknown) then
                     reportOblDiagAt "CCS0001 [TypeMismatch]: Measure.convert<'V> expects an explicit target measure and one measured int or float argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                     ty <- aTy
+            elif sbIntrinsicOf callee src tok ast sym st > 0 then
+                // RFC 0013 packed static-basis tensor intrinsics: typed here, elaborated by Baker (`bakeStaticBasis`).
+                let sCode = sbIntrinsicOf callee src tok ast sym st
+                let sArgCnt = if argCnt > 0 then argCnt else 0
+                let sArgTys : int array = Array.zeroCreate (if sArgCnt > 0 then sArgCnt else 1)
+                let mutable sai = 0
+                while sai < sArgCnt do
+                    sArgTys.[sai] <- checkExpr ex.[argStart + sai] (int PrimType.Unknown) src tok ast ex sym strBuf st
+                    sai <- sai + 1
+                ast.F4.[o] <- nodeIndex ((int CallKind.User))
+                ast.F5.[o] <- -1
+                ty <- sbCheckIntrinsicCall sCode o callee sArgTys sArgCnt expectedTy src tok ast ex sym st
             elif gfIntrinsicOf callee src tok ast sym st > 0 then
                 // RFC 0012 geometric intrinsics (`Vector.of3`, `Frame.reorient<'To>`, `Transform.*`, `Multivector.*`):
                 // typed here; frame-permutation checks and Baker elaboration run after checking.
@@ -1321,7 +1350,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     gai <- gai + 1
                 ast.F4.[o] <- nodeIndex ((int CallKind.User))
                 ast.F5.[o] <- -1
-                ty <- gfCheckIntrinsicCall gCode o callee gArgTys gArgCnt expectedTy src tok ast ex sym st
+                ty <-
+                    if (gCode = GF_IN_REORIENT || gCode = GF_IN_REFLECT) && gArgCnt >= 1 && sbIsPackedTy sym gArgTys.[0] then
+                        // RFC 0013: reorienting a packed tensor permutes (and sign-flips) its slots.
+                        sbCheckReorient callee gArgTys.[0] gArgCnt src tok ast ex sym st
+                    else gfCheckIntrinsicCall gCode o callee gArgTys gArgCnt expectedTy src tok ast ex sym st
             elif ck = (int NodeKind.Lambda) then
                 // Direct call to lambda literal (e.g. `(fun x -> x + 1) 5` or `5 |> (fun x -> x + 1)`)
                 let acSafe = if argCnt > 0 then argCnt else 0
@@ -3634,12 +3667,18 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let at0 = checkExpr arrN baseHint src tok ast ex sym strBuf st
             let at = if isOutRefTy at0 then accessElemTy sym at0 else at0
             if at <> at0 then ast.Ty.[arrN] <- nodeIndex at
-            let idxTy = checkExpr idxN (int PrimType.Int) src tok ast ex sym strBuf st
+            let isPkA = sbIsPackedTy sym at
+            if isPkA then
+                // RFC 0013 §3.5: packed carriers are immutable values; a single-cell store would break the slot invariant.
+                let atok = tcAstTok ast arrN 0
+                reportOblDiagAt "CCS8553 [AsymmetricPackedMutationDisallowed]: cannot mutate a single cell of a packed tensor; build a new tensor" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.AsymmetricPackedMutation) sym st
+            let idxTy = if isPkA then (int PrimType.Int) else checkExpr idxN (int PrimType.Int) src tok ast ex sym strBuf st
             let itokAI = tcAstTok ast idxN 0
             checkAccessCompat (int PrimType.Int) idxTy (if itokAI >= 0 then tokStart tok itokAI else 0) (if itokAI >= 0 then tokLen tok itokAI else 1) sym st
-            checkStaticArrBounds arrN idxN at src tok ast ex sym st
+            if not isPkA then checkStaticArrBounds arrN idxN at src tok ast ex sym st
             let elemTy =
-                if isRoViewTy at || isRoJsRefTy at then
+                if isPkA then (int PrimType.Float)
+                elif isRoViewTy at || isRoJsRefTy at then
                     let atok = tcAstTok ast arrN 0
                     reportOblDiagAt "CCS8020 [AccessImmutable]: cannot write through a read-only view or handle" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.AccessImmut) sym st
                     accessElemTy sym at
@@ -4854,6 +4893,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 i <- i + 1
             ty <- internTupType sym st armCnt t0 t1 t2 t3
         | _ -> ()
+        if expectedTy <> ty && sbIsPackedTy sym expectedTy && sbIsPackedTy sym ty then
+            // RFC 0013 §3.4: a strictly tighter packed carrier is repacked into the declared one (advisory CCS8552).
+            ast.Ty.[o] <- nodeIndex (ty)
+            ty <- sbWidenAt o expectedTy ty src tok ast ex sym st
         ast.Ty.[o] <- nodeIndex (ty)
         let fi = st.[(stSlotIdx StateSlot.CurFn)]
         if expectedTy <> ty && (isPassingRefTy expectedTy || isAnyViewTy expectedTy || isRoJsRefTy expectedTy || isRoJsRefTy ty) && fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] && _sFn.DeclNode.[fi] >= 0 && ast.F5.[_sFn.DeclNode.[fi]] = nid then
