@@ -554,10 +554,24 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ast.F5.[o] <- fi
                                 ty <- tcExternalSigValType fi false src tok ast ex sym st
                             handled <- true
-                        elif findFn src sym st mns mnl < 0 && findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl < 0 then
-                            reportOblDiagAt "CCS0039 [UndefinedIdent]: module does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefFn) sym st
-                            ty <- (int PrimType.Unknown)
-                            handled <- true
+                        else
+                            let lci = csFindConstInMod modId src tok ast ex sym st (tokStart tok fTok) (tokLen tok fTok)
+                            if lci >= 0 then
+                                if csConstIsHiddenBySealedMod lci st.[(stSlotIdx StateSlot.CurMod)] src tok ast ex sym st then
+                                    reportOblDiagAt "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SigConform) sym st
+                                ast.Kind.[o] <- NodeKind.Var
+                                ast.F1.[o] <- nodeIndex fTok
+                                ast.F2.[o] <- nodeIndex 0
+                                ast.F3.[o] <- nodeIndex 0
+                                ast.F4.[o] <- nodeIndex (int VarKind.ConstLit)
+                                ast.F5.[o] <- lci
+                                ast.Aux.[o] <- _sConst.Val.[lci]
+                                ty <- _sConst.Ty.[lci]
+                                handled <- true
+                            elif findFn src sym st mns mnl < 0 && findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl < 0 then
+                                reportOblDiagAt "CCS0039 [UndefinedIdent]: module does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefFn) sym st
+                                ty <- (int PrimType.Unknown)
+                                handled <- true
                     if not handled then
                         let ei = findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl
                         if ei >= 0 then
@@ -1279,6 +1293,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         if argCnt >= 2 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 4 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 3]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 5 then checkForeignCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 4]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 1 then
+                            let srcTyB = ast.Ty.[ex.[argStart]].Idx
+                            if isContiguousTy srcTyB then
+                                let etB = contiguousElemTy sym srcTyB
+                                if etB = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
+                                elif etB <> (int PrimType.Int) && etB <> (int PrimType.Unknown) then noteBoxNeed sym etB st
                         ty <- (int PrimType.Unit)
                     | CallKind.ArrLen ->
                         if argCnt >= 1 then
