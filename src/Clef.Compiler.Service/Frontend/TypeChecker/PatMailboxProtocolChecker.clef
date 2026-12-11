@@ -171,18 +171,29 @@ let pmCheckSessionParams (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA
                     pmCheckAffineSession ast.F1.[pn].Idx (-1) fnBody src tok ast ex sym st
             pi <- pi + 1
 
-/// Visit every Pat call in `nid` (function body `fnBody`) and run the per-site checks.
-let rec pmScanAt (nid: int) (rem: int) (fnBody: int) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+/// Visit every Pat call in `nid` (function body `fnBody`) and run the per-site checks. Every session-producing call
+/// (`Pat.protocol` / `Pat.step`) carries the affine obligation: one bound directly by `let p = ...` is keyed on that
+/// binding (reported at `p`); any other (bound through a `LetTup` slot, a record field, a match projection, or used
+/// inline) is keyed on the call node itself (reported at the call), its uses matched by resolution to that node.
+/// `skipCall` is the producing call already covered by its enclosing `let`.
+let rec pmScanAt (nid: int) (rem: int) (skipCall: int) (fnBody: int) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (nid >= 0 && rem >= 0 && acc.Length >= 4 && bounds.Length >= 2 && ok.Length >= 1)
     decreases rem
     if nid < ast.Kind.Length then
+        let mutable covered = skipCall
         if (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 then
-            let rhsCode = acCallCode (acPeel ast.F4.[nid].Idx ast) src tok ast sym st
+            let rhs = acPeel ast.F4.[nid].Idx ast
+            let rhsCode = acCallCode rhs src tok ast sym st
             if rhsCode = AC_IN_PAT_PROTOCOL || rhsCode = AC_IN_PAT_STEP then
+                covered <- rhs
                 let t = ast.F1.[nid].Idx
                 pmCheckAffineSession t nid fnBody src tok ast ex sym st
         if (int ast.Kind.[nid]) = (int NodeKind.Call) then
             let code = acCallCode nid src tok ast sym st
+            if (code = AC_IN_PAT_PROTOCOL || code = AC_IN_PAT_STEP) && nid <> skipCall then
+                let t = acCallTok nid ast
+                if t >= 0 && acUseCnt fnBody fnBody AC_USE_PAT_STEP true nid 0 0 src tok ast ex sym st > 1 then
+                    acReport "CCS8377 [PatProtocolMultisetViolation]: one protocol session is advanced more than once on a path, forking its bounded `!`/`?` multiset" t DiagKind.PatProtocolMultisetViolation tok sym st
             if code = AC_IN_PAT_PROTOCOL then pmCheckProtocol nid ok src tok ast ex sym st
             elif code = AC_IN_PAT_STEP then pmCheckStep nid fnBody acc bounds ok src tok ast ex sym st
             elif code = AC_IN_PAT_SELECT then pmCheckSelect nid ok src tok ast ex sym st
@@ -192,7 +203,7 @@ let rec pmScanAt (nid: int) (rem: int) (fnBody: int) (acc: int array) (bounds: i
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt nid i ast ex
-            if c >= 0 && rem > 0 then pmScanAt c (rem - 1) fnBody acc bounds ok src tok ast ex sym st
+            if c >= 0 && rem > 0 then pmScanAt c (rem - 1) covered fnBody acc bounds ok src tok ast ex sym st
             i <- i + 1
 
 /// Pat mailbox protocol checks (`CCS8376`-`CCS8378`) over every concrete function body; specializations of one
@@ -214,5 +225,5 @@ let pmCheckPatProtocols (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int 
             if body >= 0 && fi < _sFn.NameOff.Length && acSeenInsert seen _sFn.NameOff.[fi] then
                 let dn = _sFn.DeclNode.[fi]
                 pmCheckSessionParams dn body src tok ast ex sym st
-                pmScanAt body ast.Kind.Length body acc bounds ok src tok ast ex sym st
+                pmScanAt body ast.Kind.Length (-1) body acc bounds ok src tok ast ex sym st
             fi <- fi + 1
