@@ -869,8 +869,12 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
             checkAccessAndLinearExpr ast.F3.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.Unary ->
             checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
-        | NodeKind.Field | NodeKind.ArrLength | NodeKind.CeYield ->
+        | NodeKind.Field | NodeKind.CeYield ->
             checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
+        | NodeKind.ArrLength ->
+            let tgtN = ast.F1.[o].Idx
+            if tgtN >= 0 && (int ast.Kind.[tgtN]) <> (int NodeKind.Var) then
+                checkAccessAndLinearExpr tgtN inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
         | NodeKind.Index ->
             checkAccessAndLinearExpr ast.F1.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)
             checkAccessAndLinearExpr ast.F2.[o].Idx inLoop src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt (depth + 1)

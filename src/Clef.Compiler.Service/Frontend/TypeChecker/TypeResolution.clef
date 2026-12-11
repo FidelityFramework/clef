@@ -100,10 +100,13 @@ let checkAccessCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: SymS
             if (src &&& dst) <> dst then
                 reportOblDiagAt "CCS8022 [AccessWiden]: destination requires access denied by the source" off len (int DiagKind.AccessWiden) sym st
             elif elem = (int PrimType.Unknown) || elem <> accessElemTy sym actTy || (isViewTy expTy && isAnyArrTy actTy) then
-                reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible access type or element type" off len (int DiagKind.TypeMismatch) sym st
+                if isForeignTy expTy || isForeignTy actTy then
+                    checkForeignCompat expTy actTy off len sym st
+                else
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible access type or element type" off len (int DiagKind.TypeMismatch) sym st
         elif isTyVarTy expTy || isTyVarTy actTy then ()
         elif isPassingRefTy expTy && isAnyArrTy actTy && accessElemTy sym expTy = actTy then ()
-        elif isPassingRefTy expTy || isPassingRefTy actTy || isWoViewTy expTy || isWoViewTy actTy || isRoJsRefTy expTy || isRoJsRefTy actTy then
+        elif isPassingRefTy expTy || isPassingRefTy actTy || isWoViewTy expTy || isWoViewTy actTy then
             reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible access types" off len (int DiagKind.TypeMismatch) sym st
         else checkForeignCompat expTy actTy off len sym st
 

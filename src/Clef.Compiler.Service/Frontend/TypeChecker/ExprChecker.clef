@@ -1111,15 +1111,24 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 recordTypeDiag (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.NotIndexable) sym st
                 ty <- (int PrimType.Int)
         | NodeKind.ArrLength ->
-            let tgtTy = checkExpr ast.F1.[o].Idx (int PrimType.Unknown) src tok ast ex sym strBuf st
+            let tgtN = ast.F1.[o].Idx
+            let lenHint =
+                if tgtN >= 0 && (int ast.Kind.[tgtN]) = (int NodeKind.Var) then
+                    let lti = ast.F1.[tgtN].Idx
+                    let bli = if lti >= 0 then findLocal src sym st (tokStart tok lti) (tokLen tok lti) else -1
+                    if bli >= 0 && isOutRefTy _sLoc.Ty.[bli] && isContiguousTy (accessElemTy sym _sLoc.Ty.[bli]) then _sLoc.Ty.[bli] else (int PrimType.Unknown)
+                else (int PrimType.Unknown)
+            let tgtTy0 = checkExpr tgtN lenHint src tok ast ex sym strBuf st
+            let tgtTy = if isOutRefTy tgtTy0 then accessElemTy sym tgtTy0 else tgtTy0
+            if tgtTy <> tgtTy0 then ast.Ty.[tgtN] <- nodeIndex tgtTy
             if isForeignHandleTy tgtTy then
-                let atok = tcAstTok ast ast.F1.[o].Idx 0
+                let atok = tcAstTok ast tgtN 0
                 reportOblDiagAt "CCS8091 [ForeignOpForbidden]: .Length is forbidden on foreign JsValue/JsRef<'T>" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.ForeignOp) sym st
             elif tcIsAbsAbbrevTy tgtTy sym then
-                let atok = tcAstTok ast ast.F1.[o].Idx 0
+                let atok = tcAstTok ast tgtN 0
                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: .Length is forbidden on opaque abstract type outside its defining sealed module" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.OpaqueType) sym st
             elif not (isContiguousTy tgtTy) && tgtTy <> (int PrimType.Str) then
-                let atok = tcAstTok ast ast.F1.[o].Idx 0
+                let atok = tcAstTok ast tgtN 0
                 reportOblDiagAt "CCS0039 [UndefinedIdent]: .Length is only defined on array, view, or string types" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.BadLength) sym st
             ty <- (int PrimType.Int)
         | NodeKind.Lambda ->

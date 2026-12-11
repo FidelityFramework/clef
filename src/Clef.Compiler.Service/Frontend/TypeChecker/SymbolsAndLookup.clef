@@ -1374,7 +1374,7 @@ let internResType (sym: SymStore) (st: int array) (okTy: int) (errTy: int) : int
         (int TypeRange.ResBase) + cnt
 
 let isForeignTy (ty: int) : bool =
-    ty = (int PrimType.JsValue) || (ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax))
+    ty = (int PrimType.JsValue) || (ty >= (int TypeRange.JsRefBase) && ty <= (int TypeRangeMax.JsRefMax)) || isRoJsRefTy ty
 
 let isAnyArrTy (ty: int) : bool =
     ty = (int PrimType.IntArr) || ty = (int PrimType.StrArr) || ty = (int PrimType.OctetArr) || isGenericArrTy ty

@@ -386,10 +386,12 @@ let tcDocScanAbove (src: int array) (srcLen: int) (anchorOff: int) (mode: int) :
                                 decreases (closePos - le)
                                 le <- le + 1
                             let ce = if le > ls && src.[le - 1] = 13 then le - 1 else le
-                            if tcDocIsFenceLine src ls ce then inFence <- not inFence
+                            let d0 = tcDocSkipWs src ls ce
+                            let cs = if 0 <= d0 && d0 + 3 <= ce && ce <= srcLen && tcDocIsLineDocAt src d0 ce then d0 + 3 else ls
+                            if tcDocIsFenceLine src cs ce then inFence <- not inFence
                             elif not inFence then
-                                let tag = tcDocLineTag src ls ce
-                                let at = tcDocSkipWs src ls ce
+                                let tag = tcDocLineTag src cs ce
+                                let at = tcDocSkipWs src cs ce
                                 if tag <> DOC_TAG_NONE && 0 <= at && at < ce then
                                     acc <- tcDocAccumTag mode acc tag src at ce
                             ls <- if le < closePos then le + 1 else closePos
