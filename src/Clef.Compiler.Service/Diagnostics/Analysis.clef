@@ -1375,6 +1375,15 @@ let octIsAlreadyOctet (sym: SymStore) (t: int) : bool =
         isOctetViewTy sym.Raw.[(symSlot SymRegion.OptBase) + (t - (int TypeRange.OptBase))]
     else false
 
+/// Strictly immutable octet view carriers (`ReadOnlyView` / `Option<ReadOnlyView>`).
+/// Mutable octet carriers (`OctetArr` / `OctetView`) must NOT forward `ctxMode = 1` across control-flow joins,
+/// because out-of-range writes (`v.[0] <- 999`) through the joined `aid = 0` alias would skip poisoning branch sources.
+let octIsReadOnlyOctet (sym: SymStore) (t: int) : bool =
+    if t = (int PrimType.OctetRoView) then true
+    elif t >= (int TypeRange.OptBase) && t < (int TypeRange.ResBase) then
+        sym.Raw.[(symSlot SymRegion.OptBase) + (t - (int TypeRange.OptBase))] = (int PrimType.OctetRoView)
+    else false
+
 let octPromoteType (sym: SymStore) (st: int array) (ty: int) : int =
     let ck = octContainerKind sym ty
     if ck = 1 then
@@ -1966,7 +1975,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
                 octAddRw octRw meta nid 6 tailRet
                 if ast.F3.[o].Idx < 0 then eligible.[tailRet] <- 0
             octScanExpr ast.F1.[o].Idx 0 src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            let brMode = if tailRet > 0 then ctxMode else 0
+            let brMode = if ast.F3.[o].Idx >= 0 && (tailRet > 0 || (ctxMode = 1 && octIsReadOnlyOctet sym ast.Ty.[o].Idx)) then ctxMode else 0
             let st1 = scTopArr.[0]
             octScanExpr ast.F2.[o].Idx brMode src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
             scTopArr.[0] <- st1
@@ -1976,7 +1985,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
         | NodeKind.Check ->
             if tailRet > 0 then
                 octAddRw octRw meta nid 6 tailRet
-            let brMode = if tailRet > 0 then ctxMode else 0
+            let brMode = if tailRet > 0 || (ctxMode = 1 && octIsReadOnlyOctet sym ast.Ty.[o].Idx) then ctxMode else 0
             let st1 = scTopArr.[0]
             if ast.Aux.[o] <> 0 then
                 if ast.F3.[o].Idx >= 0 then
@@ -2012,7 +2021,7 @@ let rec octScanExpr (nid: int) (ctxMode: int) (src: int array) (tok: TokenSoA) (
             let scrutN = ast.F1.[o].Idx
             let scrutAid = octResolveContainerId scrutN src tok ast ex sym fnRetArr recFldArr octSc scTopArr.[0] 0
             octScanExpr scrutN (if scrutAid >= 0 then 1 else 0) src tok ast ex sym fnParamArr fnRetArr recFldArr eligible octE octRw meta octSc scTopArr (depth + 1)
-            let brMode = if tailRet > 0 then ctxMode else 0
+            let brMode = if tailRet > 0 || (ctxMode = 1 && octIsReadOnlyOctet sym ast.Ty.[o].Idx) then ctxMode else 0
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
             let mutable ai = 0
