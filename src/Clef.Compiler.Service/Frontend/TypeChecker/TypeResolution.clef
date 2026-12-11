@@ -100,9 +100,13 @@ let checkAccessCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: SymS
             let src = permittedAccess actTy
             let dst = permittedAccess expTy
             let elem = accessElemTy sym expTy
+            let bothIntView =
+                isAnyViewTy expTy && isAnyViewTy actTy
+                && accessElemTy sym expTy = (int PrimType.Int)
+                && accessElemTy sym actTy = (int PrimType.Int)
             if (src &&& dst) <> dst then
                 reportOblDiagAt "CCS8022 [AccessWiden]: destination requires access denied by the source" off len (int DiagKind.AccessWiden) sym st
-            elif elem = (int PrimType.Unknown) || elem <> accessElemTy sym actTy || (isViewTy expTy && isAnyArrTy actTy) then
+            elif elem = (int PrimType.Unknown) || elem <> accessElemTy sym actTy || (isViewTy expTy && isAnyArrTy actTy) || (isAnyViewTy expTy && not bothIntView && containerStorageBits sym expTy <> containerStorageBits sym actTy) then
                 if isForeignTy expTy || isForeignTy actTy then
                     checkForeignCompat expTy actTy off len sym st
                 else
@@ -111,6 +115,8 @@ let checkAccessCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: SymS
         elif isPassingRefTy expTy && isAnyArrTy actTy && accessElemTy sym expTy = actTy then ()
         elif isPassingRefTy expTy || isPassingRefTy actTy || isWoViewTy expTy || isWoViewTy actTy then
             reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible access types" off len (int DiagKind.TypeMismatch) sym st
+        elif isCHandleTy expTy || isCHandleTy actTy || isFnPtrTy expTy || isFnPtrTy actTy || isNicheOptCHandleTy sym expTy || isNicheOptCHandleTy sym actTy then
+            reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible CHandle<'T> or FnPtr<'F> type (no implicit int or cross-handle coercion)" off len (int DiagKind.TypeMismatch) sym st
         else checkForeignCompat expTy actTy off len sym st
 
 /// Check whether a resolved NTU type `ty` is or recursively contains an unresolved `TY_TVAR`
@@ -221,13 +227,23 @@ let rec tcRefineEmptyContainerNode (nid: int) (targetTy: int) (ast: AstSoA) (ex:
                 if toVarKind ast.F4.[o].Idx = VarKind.ListEmpty && isBuiltinListTy targetTy then
                     ast.Ty.[o] <- nodeIndex (targetTy)
                     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 1
+                elif toVarKind ast.F4.[o].Idx = VarKind.OptionNone && targetTy >= (int TypeRange.OptBase) && targetTy < (int TypeRange.ResBase) then
+                    ast.Ty.[o] <- nodeIndex (targetTy)
             | NodeKind.If ->
-                if (isAnyArrTy curTy && isAnyArrTy targetTy) || (isBuiltinListTy curTy && isBuiltinListTy targetTy) then
+                let isOptPair = curTy >= (int TypeRange.OptBase) && curTy < (int TypeRange.ResBase) && targetTy >= (int TypeRange.OptBase) && targetTy < (int TypeRange.ResBase)
+                if (isAnyArrTy curTy && isAnyArrTy targetTy) || (isBuiltinListTy curTy && isBuiltinListTy targetTy) || isOptPair then
                     ast.Ty.[o] <- nodeIndex (targetTy)
                     tcRefineEmptyContainerNode ast.F2.[o].Idx targetTy ast ex sym (depth + 1)
                     tcRefineEmptyContainerNode ast.F3.[o].Idx targetTy ast ex sym (depth + 1)
+            | NodeKind.Check ->
+                let isOptPair = curTy >= (int TypeRange.OptBase) && curTy < (int TypeRange.ResBase) && targetTy >= (int TypeRange.OptBase) && targetTy < (int TypeRange.ResBase)
+                if (isAnyArrTy curTy && isAnyArrTy targetTy) || (isBuiltinListTy curTy && isBuiltinListTy targetTy) || isOptPair then
+                    ast.Ty.[o] <- nodeIndex (targetTy)
+                    tcRefineEmptyContainerNode ast.F3.[o].Idx targetTy ast ex sym (depth + 1)
+                    tcRefineEmptyContainerNode ast.F4.[o].Idx targetTy ast ex sym (depth + 1)
             | NodeKind.Match ->
-                if (isAnyArrTy curTy && isAnyArrTy targetTy) || (isBuiltinListTy curTy && isBuiltinListTy targetTy) then
+                let isOptPair = curTy >= (int TypeRange.OptBase) && curTy < (int TypeRange.ResBase) && targetTy >= (int TypeRange.OptBase) && targetTy < (int TypeRange.ResBase)
+                if (isAnyArrTy curTy && isAnyArrTy targetTy) || (isBuiltinListTy curTy && isBuiltinListTy targetTy) || isOptPair then
                     ast.Ty.[o] <- nodeIndex (targetTy)
                     let aStart = ast.F2.[o].Idx
                     let aCnt = ast.F3.[o].Idx
@@ -240,7 +256,8 @@ let rec tcRefineEmptyContainerNode (nid: int) (targetTy: int) (ast: AstSoA) (ex:
                             tcRefineEmptyContainerNode ast.F3.[armN].Idx targetTy ast ex sym (depth + 1)
                         i <- i + 1
             | NodeKind.Block ->
-                if (isAnyArrTy curTy && isAnyArrTy targetTy) || (isBuiltinListTy curTy && isBuiltinListTy targetTy) then
+                let isOptPair = curTy >= (int TypeRange.OptBase) && curTy < (int TypeRange.ResBase) && targetTy >= (int TypeRange.OptBase) && targetTy < (int TypeRange.ResBase)
+                if (isAnyArrTy curTy && isAnyArrTy targetTy) || (isBuiltinListTy curTy && isBuiltinListTy targetTy) || isOptPair then
                     ast.Ty.[o] <- nodeIndex (targetTy)
                     let c = ast.F2.[o].Idx
                     if c > 0 then
@@ -662,12 +679,19 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 internJsRefType sym inner
             elif tokEqLit src tok nt "CHandle" && aCnt = 1 then
                 let inner = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
-                internCHandleType sym inner
+                internCHandleType sym st inner
+            elif tokEqLit src tok nt "CHandle" then
+                reportOblDiagAt "CCS0001 [TypeMismatch]: CHandle<'T> requires exactly one phantom type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
+                (int PrimType.Unknown)
             elif tokEqLit src tok nt "FnPtr" && aCnt = 1 then
                 let inner = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
-                internFnPtrType sym inner
-            elif tokEqLit src tok nt "CHandle" || tokEqLit src tok nt "FnPtr" then
-                reportOblDiagAt "CCS0001 [TypeMismatch]: CHandle<'T> and FnPtr<'F> require exactly one type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
+                if (inner >= (int TypeRange.FnBase) && inner < (int TypeRange.TvarBase)) || isTyVarTy inner then
+                    internFnPtrType sym st inner
+                else
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: FnPtr<'F> requires a function type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
+                    (int PrimType.Unknown)
+            elif tokEqLit src tok nt "FnPtr" then
+                reportOblDiagAt "CCS0001 [TypeMismatch]: FnPtr<'F> requires exactly one function type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
                 (int PrimType.Unknown)
             elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then
                 let et = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
@@ -1649,6 +1673,9 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
     decreases (16 - depth)
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
+    let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
+    let _sRes = sym.Core.Res
     let _sTup = sym.Core.Tup
     let _sEnum = sym.Ext.Enum
     let _sEnumCase = sym.Ext.EnumCase
@@ -1657,9 +1684,12 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
          (sym.Raw.[(symSlot SymRegion.ZiSettledBase) + ziWordIdx ty] &&& ziBitMask ty) <> 0 then
         (sym.Raw.[(symSlot SymRegion.ZiValBase) + ziWordIdx ty] &&& ziBitMask ty) <> 0
     else
+        let rty = phgRepTy sym ty
         let res =
-            if isEnumTy ty then
-                let ei = ty - (int TypeRange.EnumBase)
+            if isCHandleTy rty || isFnPtrTy rty then
+                false
+            elif isEnumTy rty then
+                let ei = rty - (int TypeRange.EnumBase)
                 let eo = ei
                 if ei < 0 || ei >= SYM_ENUM_CAP || eo >= _sEnum.NameOff.Length then false
                 elif enumMetaIsFlags _sEnum.MetaWord.[eo] then true
@@ -1675,8 +1705,8 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
                         if co < _sEnumCase.NameOff.Length && _sEnumCase.ConstVal.[co] = 0 then hasZero <- true
                         ci <- ci + 1
                     hasZero
-            elif classifyType ty = TypeKind.Record then
-                let ri = ty - (int TypeRange.RecBase)
+            elif classifyType rty = TypeKind.Record then
+                let ri = rty - (int TypeRange.RecBase)
                 let ro = ri
                 if ri < 0 || ro >= _sRec.NameOff.Length then false
                 else
@@ -1688,16 +1718,37 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
                         invariant (0 <= fi && fi <= fCnt)
                         decreases (fCnt - fi)
                         let fo = fStart + fi
-                        if fo < _sRecFld.NameOff.Length && _sRecFld.Ty.[fo] <> ty then
+                        if fo < _sRecFld.NameOff.Length && _sRecFld.Ty.[fo] <> ty && _sRecFld.Ty.[fo] <> rty then
                             if not (tcComputeZeroInhabited _sRecFld.Ty.[fo] sym (depth + 1)) then ok <- false
                         fi <- fi + 1
                     ok
-            elif classifyType ty = TypeKind.Tuple then
-                let ti = ty - (int TypeRange.TupBase)
+            elif classifyType rty = TypeKind.Union then
+                let di = rty - (int TypeRange.DuBase)
+                if di < 0 || di >= _sDu.CaseCnt.Length || _sDu.CaseCnt.[di] <= 0 then false
+                else
+                    let co = _sDu.CaseStart.[di]
+                    if co < 0 || co >= _sDuCase.PayCnt.Length then false
+                    else
+                        let pc = if _sDuCase.PayCnt.[co] > 64 then 64 elif _sDuCase.PayCnt.[co] < 0 then 0 else _sDuCase.PayCnt.[co]
+                        let mutable ok = true
+                        let mutable pi = 0
+                        while pi < pc && ok do
+                            invariant (0 <= pi && pi <= pc)
+                            decreases (pc - pi)
+                            let pt = phgDuCasePayloadTy sym co pi
+                            if pt <> ty && pt <> rty && not (tcComputeZeroInhabited pt sym (depth + 1)) then ok <- false
+                            pi <- pi + 1
+                        ok
+            elif classifyType rty = TypeKind.Result then
+                let ro = rty - (int TypeRange.ResBase)
+                if ro < 0 || ro >= _sRes.OkTy.Length then false
+                else tcComputeZeroInhabited _sRes.OkTy.[ro] sym (depth + 1)
+            elif classifyType rty = TypeKind.Tuple then
+                let ti = rty - (int TypeRange.TupBase)
                 let toff = ti
                 if ti < 0 || toff >= _sTup.Arity.Length then false
                 else
-                    let cnt = if _sTup.Arity.[toff] > 6 then 6 elif _sTup.Arity.[toff] < 0 then 0 else _sTup.Arity.[toff]
+                    let cnt = if _sTup.Arity.[toff] > 64 then 64 elif _sTup.Arity.[toff] < 0 then 0 else _sTup.Arity.[toff]
                     let mutable ok = true
                     let mutable i = 0
                     while i < cnt && ok do
@@ -1906,7 +1957,57 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         elif tokEqLit src tok memT "narrowBool" then (int CallKind.JsNarrowBool)
         elif tokEqLit src tok memT "nowMs" then (int CallKind.JsNowMs)
         else -1
+    elif tokEqLit src tok modT "Atomic" then
+        if tokEqLit src tok memT "fenceAcquire" || tokEqLit src tok memT "fenceRelease" || tokEqLit src tok memT "fenceSeqCst" then
+            (int CallKind.AtomicFence)
+        else -1
+    elif tokEqLit src tok modT "FnPtr" then
+        if tokEqLit src tok memT "ofFunction" then (int CallKind.FnPtrOfFunction)
+        else -1
     else -1
+
+/// Classify 3-segment builtin calls (`Atomic.<Ordering>.<op>`, `spec/atomic-operations.md`).
+/// Returns `CallKind` (>= 0) or `-1` if unknown/invalid ordering-operation pair.
+let classifyBuiltinQName3 (src: int array) (tok: TokenSoA) (modT: int) (subT: int) (memT: int) : int =
+    if tokEqLit src tok modT "Atomic" then
+        if tokEqLit src tok subT "Relaxed" then
+            if tokEqLit src tok memT "load" then (int CallKind.AtomicLoad)
+            elif tokEqLit src tok memT "store" then (int CallKind.AtomicStore)
+            elif tokEqLit src tok memT "fetchAdd" then (int CallKind.AtomicFetchAdd)
+            elif tokEqLit src tok memT "exchange" then (int CallKind.AtomicExchange)
+            elif tokEqLit src tok memT "loadAt" then (int CallKind.AtomicLoadAt)
+            elif tokEqLit src tok memT "storeAt" then (int CallKind.AtomicStoreAt)
+            else -1
+        elif tokEqLit src tok subT "Acquire" then
+            if tokEqLit src tok memT "load" then (int CallKind.AtomicLoad)
+            elif tokEqLit src tok memT "loadAt" then (int CallKind.AtomicLoadAt)
+            else -1
+        elif tokEqLit src tok subT "Release" then
+            if tokEqLit src tok memT "store" then (int CallKind.AtomicStore)
+            elif tokEqLit src tok memT "storeAt" then (int CallKind.AtomicStoreAt)
+            else -1
+        elif tokEqLit src tok subT "AcquireRelease" then
+            if tokEqLit src tok memT "fetchAdd" then (int CallKind.AtomicFetchAdd)
+            elif tokEqLit src tok memT "exchange" then (int CallKind.AtomicExchange)
+            else -1
+        elif tokEqLit src tok subT "SeqCst" then
+            if tokEqLit src tok memT "load" then (int CallKind.AtomicLoad)
+            elif tokEqLit src tok memT "store" then (int CallKind.AtomicStore)
+            elif tokEqLit src tok memT "fetchAdd" then (int CallKind.AtomicFetchAdd)
+            elif tokEqLit src tok memT "exchange" then (int CallKind.AtomicExchange)
+            elif tokEqLit src tok memT "loadAt" then (int CallKind.AtomicLoadAt)
+            elif tokEqLit src tok memT "storeAt" then (int CallKind.AtomicStoreAt)
+            else -1
+        else -1
+    else -1
+
+let classifyAtomicOrderTok (src: int array) (tok: TokenSoA) (subT: int) : int =
+    if tokEqLit src tok subT "Relaxed" then (int AtomicOrder.Relaxed)
+    elif tokEqLit src tok subT "Acquire" then (int AtomicOrder.Acquire)
+    elif tokEqLit src tok subT "Release" then (int AtomicOrder.Release)
+    elif tokEqLit src tok subT "AcquireRelease" then (int AtomicOrder.AcquireRelease)
+    elif tokEqLit src tok subT "SeqCst" then (int AtomicOrder.SeqCst)
+    else (int AtomicOrder.SeqCst)
 
 /// Check whether a function body begins with a leading `NK_DECREASES` clause (`erasable-contracts.md` Â§2.6).
 let tcBodyHasDecreases (bodyN: int) (ast: AstSoA) (ex: int array) : bool =

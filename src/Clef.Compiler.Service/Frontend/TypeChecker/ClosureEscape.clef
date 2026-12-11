@@ -858,11 +858,11 @@ let rec tcUnwrapModAbsAbbrevTy (ty: int) (ownerMod: int) (src: int array) (tok: 
     elif isCHandleTy ty then
         let inner = chandleInnerTy sym ty
         let u = tcUnwrapModAbsAbbrevTy inner ownerMod src tok ast ex sym st (depth + 1)
-        if u <> inner then internCHandleType sym u else ty
+        if u <> inner then internCHandleType sym st u else ty
     elif isFnPtrTy ty then
         let inner = fnptrInnerTy sym ty
         let u = tcUnwrapModAbsAbbrevTy inner ownerMod src tok ast ex sym st (depth + 1)
-        if u <> inner then internFnPtrType sym u else ty
+        if u <> inner then internFnPtrType sym st u else ty
     elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
         let ro = ty - (int TypeRange.ResBase)
         let u0 = tcUnwrapModAbsAbbrevTy _sRes.OkTy.[ro] ownerMod src tok ast ex sym st (depth + 1)

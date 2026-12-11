@@ -322,6 +322,8 @@ let isBuiltinModName (src: int array) (ns: int) (nl: int) : bool =
     || bytesEqLit src ns nl "Js"
     || bytesEqLit src ns nl "Math"
     || bytesEqLit src ns nl "Platform"
+    || bytesEqLit src ns nl "Atomic"
+    || bytesEqLit src ns nl "FnPtr"
 
 let rec tcPatCoversDuCase (patN: int) (duId: int) (covered: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     if patN < 0 || depth > 16 then false
@@ -1368,6 +1370,21 @@ let internOptType (sym: SymStore) (st: int array) (elemTy: int) : int =
         st.[(stSlotIdx StateSlot.OptCnt)] <- cnt + 1
         (int TypeRange.OptBase) + cnt
 
+/// Interns `Option<TY_UNKNOWN>` for a bare `None` without an expected type so enclosing `if`/`match`/array/`Option.defaultValue` can refine it (e.g. to niche `Option<CHandle<'T>>`).
+let internUnresolvedOptType (sym: SymStore) (st: int array) : int =
+    let cnt = st.[(stSlotIdx StateSlot.OptCnt)]
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if sym.Raw.[(symSlot SymRegion.OptBase) + i] = (int PrimType.Unknown) then found <- i
+        i <- i + 1
+    if found >= 0 then
+        (int TypeRange.OptBase) + found
+    else
+        sym.Raw.[(symSlot SymRegion.OptBase) + cnt] <- (int PrimType.Unknown)
+        st.[(stSlotIdx StateSlot.OptCnt)] <- cnt + 1
+        (int TypeRange.OptBase) + cnt
+
 let internResType (sym: SymStore) (st: int array) (okTy: int) (errTy: int) : int =
     let _sRes = sym.Core.Res
     let ot = if okTy = (int PrimType.Unknown) then (int PrimType.Int) else okTy
@@ -1422,8 +1439,7 @@ let internJsRefType (sym: SymStore) (innerTy: int) : int =
         (int TypeRange.JsRefBase)
 
 /// Intern first-class `CHandle<'T>` (`spec/ffi-boundary.md` §2.1) into `SymRegion.CHandleBase` (`TypeRange.CHandleBase + slot`).
-let internCHandleType (sym: SymStore) (innerTy: int) : int =
-    ensure fun r -> r >= (int TypeRange.CHandleBase) && r <= (int TypeRangeMax.CHandleMax)
+let internCHandleType (sym: SymStore) (st: int array) (innerTy: int) : int =
     let it = if innerTy = (int PrimType.Unknown) then (int PrimType.Unit) else innerTy
     let rawCnt = sym.Raw.[(symSlot SymRegion.CHandleCnt)]
     let cnt = if rawCnt < 0 then 0 elif rawCnt > SYM_CHANDLE_CAP then SYM_CHANDLE_CAP else rawCnt
@@ -1447,12 +1463,12 @@ let internCHandleType (sym: SymStore) (innerTy: int) : int =
         sym.Raw.[(symSlot SymRegion.CHandleCnt)] <- cnt + 1
         (int TypeRange.CHandleBase) + cnt
     else
-        (int TypeRange.CHandleBase)
+        csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+        (int PrimType.Unknown)
 
 /// Intern first-class `FnPtr<'F>` (`spec/ffi-boundary.md` §3.1) into `SymRegion.FnPtrBase` (`TypeRange.FnPtrBase + slot`).
-let internFnPtrType (sym: SymStore) (innerTy: int) : int =
-    ensure fun r -> r >= (int TypeRange.FnPtrBase) && r <= (int TypeRangeMax.FnPtrMax)
-    let it = if innerTy = (int PrimType.Unknown) then (int PrimType.Unit) else innerTy
+let internFnPtrType (sym: SymStore) (st: int array) (sigTy: int) : int =
+    let st0 = if sigTy = (int PrimType.Unknown) then (int PrimType.Unit) else sigTy
     let rawCnt = sym.Raw.[(symSlot SymRegion.FnPtrCnt)]
     let cnt = if rawCnt < 0 then 0 elif rawCnt > SYM_FNPTR_CAP then SYM_FNPTR_CAP else rawCnt
     let mutable found = -1
@@ -1460,22 +1476,23 @@ let internFnPtrType (sym: SymStore) (innerTy: int) : int =
     while i + 4 <= cnt && found < 0 do
         invariant (0 <= i && i <= cnt)
         decreases (cnt - i)
-        let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.FnPtrBase) + i) it
+        let m = Simd.matchEq4 sym.Raw ((symSlot SymRegion.FnPtrBase) + i) st0
         if m <> 0 then found <- i + Bits.ctz m
         i <- i + 4
     while i < cnt && found < 0 do
         invariant (0 <= i && i <= cnt)
         decreases (cnt - i)
-        if sym.Raw.[(symSlot SymRegion.FnPtrBase) + i] = it then found <- i
+        if sym.Raw.[(symSlot SymRegion.FnPtrBase) + i] = st0 then found <- i
         i <- i + 1
     if found >= 0 && found < SYM_FNPTR_CAP then
         (int TypeRange.FnPtrBase) + found
     elif cnt < SYM_FNPTR_CAP then
-        sym.Raw.[(symSlot SymRegion.FnPtrBase) + cnt] <- it
+        sym.Raw.[(symSlot SymRegion.FnPtrBase) + cnt] <- st0
         sym.Raw.[(symSlot SymRegion.FnPtrCnt)] <- cnt + 1
         (int TypeRange.FnPtrBase) + cnt
     else
-        (int TypeRange.FnPtrBase)
+        csRecordDiag 0 1 (int DiagKind.CsResourceBudget) sym st
+        (int PrimType.Unknown)
 
 // `internArrType`, `internViewType`, `internRoViewType`, `internListType` live in `ClosedSetEngine.clef`.
 
@@ -1869,6 +1886,12 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
         elif isBuiltinListTy t1 || isBuiltinListTy t2 then
             if not (isBuiltinListTy t1 && isBuiltinListTy t2) then false
             else tcTypesTupleCompat (builtinListElemTy sym t1) (builtinListElemTy sym t2) true sym (depth + 1)
+        elif isCHandleTy t1 || isCHandleTy t2 then
+            if not (isCHandleTy t1 && isCHandleTy t2) then false
+            else tcTypesTupleCompat (chandleElemTy sym t1) (chandleElemTy sym t2) true sym (depth + 1)
+        elif isFnPtrTy t1 || isFnPtrTy t2 then
+            if not (isFnPtrTy t1 && isFnPtrTy t2) then false
+            else tcTypesTupleCompat (fnPtrSigTy sym t1) (fnPtrSigTy sym t2) true sym (depth + 1)
         elif t1 = (int PrimType.Arena) || t2 = (int PrimType.Arena) then
             t1 = (int PrimType.Arena) && t2 = (int PrimType.Arena)
         elif (t1 >= (int TypeRange.FnBase) && t1 < (int TypeRange.TvarBase)) || (t2 >= (int TypeRange.FnBase) && t2 < (int TypeRange.TvarBase)) then
@@ -1906,6 +1929,8 @@ let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: Sym
             let actF = tyContainsForeign actTy sym 0
             if isForeignTy expTy || isForeignTy actTy || expF <> actF then
                 reportOblDiagAt "CCS8092 [ForeignSubsumptionForbidden]: JsValue and JsRef<'T> admit no implicit subsumption or cross-handle coercion" off len (int DiagKind.ForeignSubsumption) sym st
+            elif isCHandleTy expTy || isCHandleTy actTy || isFnPtrTy expTy || isFnPtrTy actTy || isNicheOptCHandleTy sym expTy || isNicheOptCHandleTy sym actTy then
+                reportOblDiagAt "CCS0001 [TypeMismatch]: incompatible CHandle<'T> or FnPtr<'F> type (no implicit int or cross-handle coercion)" off len (int DiagKind.TypeMismatch) sym st
             elif tcIsOpaqueNominalOutside expTy sym st || tcIsOpaqueNominalOutside actTy sym st then
                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: abstract type is opaque outside its defining sealed module" off len (int DiagKind.OpaqueType) sym st
             elif tcTyContainsOpaqueOutside expTy sym st 0 || tcTyContainsOpaqueOutside actTy sym st 0 then

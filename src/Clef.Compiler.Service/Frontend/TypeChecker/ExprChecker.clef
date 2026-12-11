@@ -448,7 +448,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     ast.F4.[o] <- nodeIndex (int VarKind.OptionNone)
                     ast.F5.[o] <- 0
                     if expectedTy >= (int TypeRange.OptBase) && expectedTy < (int TypeRange.ResBase) then ty <- expectedTy
-                    else ty <- internOptType sym st (int PrimType.Int)
+                    else ty <- internUnresolvedOptType sym st
                 else
                     let isEmptyIdent = tokEqLit src tok ti "Empty"
                     let mutable dci =
@@ -1395,19 +1395,38 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let lhsN = ast.F1.[callee].Idx
                 let memT = ast.F2.[callee].Idx
                 let mutable bi = -1
+                let mutable atomicOrd = (int AtomicOrder.SeqCst)
                 if (int ast.Kind.[lhsN]) = (int NodeKind.Var) then
                     let modT = ast.F1.[lhsN].Idx
                     if findLocal src sym st (tokStart tok modT) (tokLen tok modT) < 0 then
                         bi <- classifyBuiltinQName src tok modT memT
+                        if bi = (int CallKind.AtomicFence) then
+                            if tokEqLit src tok memT "fenceAcquire" then atomicOrd <- (int AtomicOrder.Acquire)
+                            elif tokEqLit src tok memT "fenceRelease" then atomicOrd <- (int AtomicOrder.Release)
+                            else atomicOrd <- (int AtomicOrder.SeqCst)
+                elif (int ast.Kind.[lhsN]) = (int NodeKind.Field) then
+                    let rootN = ast.F1.[lhsN].Idx
+                    let subT = ast.F2.[lhsN].Idx
+                    if rootN >= 0 && (int ast.Kind.[rootN]) = (int NodeKind.Var) then
+                        let modT = ast.F1.[rootN].Idx
+                        if findLocal src sym st (tokStart tok modT) (tokLen tok modT) < 0 then
+                            bi <- classifyBuiltinQName3 src tok modT subT memT
+                            if bi >= 0 then atomicOrd <- classifyAtomicOrderTok src tok subT
                 if bi >= 0 then
                     ast.F4.[o] <- nodeIndex (bi)
                     let prevTraceTgt = sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget]
                     if bi = (int CallKind.TraceOf) || bi = (int CallKind.DistOf) then sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] <- 1
                     let isCollHof = isCollHofCall bi
                     if not isCollHof then
+                        let isAtomicRefArg0 =
+                            bi = (int CallKind.AtomicLoad) || bi = (int CallKind.AtomicStore)
+                            || bi = (int CallKind.AtomicFetchAdd) || bi = (int CallKind.AtomicExchange)
                         let mutable i = 0
                         while i < argCnt do
-                            let _ = checkExpr ex.[argStart + i] (int PrimType.Unknown) src tok ast ex sym strBuf st
+                            let argExp =
+                                if i = 0 && isAtomicRefArg0 then internByRefType sym st (int PrimType.Int)
+                                else (int PrimType.Unknown)
+                            let _ = checkExpr ex.[argStart + i] argExp src tok ast ex sym strBuf st
                             i <- i + 1
                     sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] <- prevTraceTgt
                     match toCallKind (bi) with
@@ -2032,11 +2051,21 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + biChk]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                             biChk <- biChk + 1
                         ty <- (int PrimType.Bool)
-                    | CallKind.BitsCtz | CallKind.BitsPopcount | CallKind.BitsSelect | CallKind.SimdMatchEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 | CallKind.SimdAnyNz4 | CallKind.SimdFindEq4 ->
+                    | CallKind.BitsCtz | CallKind.BitsPopcount | CallKind.BitsSelect ->
+                        let mutable biChk = 0
+                        while biChk < argCnt do
+                            let bArgT = ast.Ty.[ex.[argStart + biChk]].Idx
+                            if tcIsOpaqueNominalOutside bArgT sym st then
+                                reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Bits builtin cannot inspect opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
+                            else
+                                checkAccessCompat (int PrimType.Int) bArgT (tokStart tok memT) (tokLen tok memT) sym st
+                            biChk <- biChk + 1
+                        ty <- (int PrimType.Int)
+                    | CallKind.SimdMatchEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 | CallKind.SimdAnyNz4 | CallKind.SimdFindEq4 ->
                         let mutable biChk = 0
                         while biChk < argCnt do
                             if tcIsOpaqueNominalOutside ast.Ty.[ex.[argStart + biChk]].Idx sym st then
-                                reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Bits/Simd builtin cannot inspect opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
+                                reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Simd builtin cannot inspect opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             biChk <- biChk + 1
                         ty <- (int PrimType.Int)
                     | CallKind.SimdOr4 | CallKind.SimdAnd4 ->
@@ -2050,11 +2079,17 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ty <- (int PrimType.Unit)
                     | CallKind.OptDefault ->
                         if argCnt >= 2 then
-                            let optArgT = ast.Ty.[ex.[argStart + 1]].Idx
+                            let optN = ex.[argStart + 1]
+                            let defT = ast.Ty.[ex.[argStart]].Idx
+                            let mutable optArgT = ast.Ty.[optN].Idx
+                            if isUnresolvedEmptyContainer optArgT sym && optArgT >= (int TypeRange.OptBase) && optArgT < (int TypeRange.ResBase) && defT <> (int PrimType.Unknown) then
+                                let refinedOptT = internOptType sym st defT
+                                tcRefineEmptyContainerNode optN refinedOptT ast ex sym 0
+                                optArgT <- refinedOptT
                             if tcIsOpaqueNominalOutside optArgT sym st then
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Option.defaultValue cannot unwrap opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             elif optArgT >= (int TypeRange.OptBase) && optArgT < (int TypeRange.ResBase) then
-                                checkAccessCompat sym.Raw.[(symSlot SymRegion.OptBase) + (optArgT - (int TypeRange.OptBase))] ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                                checkAccessCompat sym.Raw.[(symSlot SymRegion.OptBase) + (optArgT - (int TypeRange.OptBase))] defT (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 1 then ty <- ast.Ty.[ex.[argStart]].Idx
                         else ty <- (int PrimType.Int)
                     | CallKind.OptIssome | CallKind.OptIsnone | CallKind.ResIsok | CallKind.ResIserr ->
@@ -2093,6 +2128,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         else
                             if tcTyContainsOpaqueOutside expectedTy sym st 0 then
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract type with NativeDefault.zeroed" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
+                            elif not (tcComputeZeroInhabited expectedTy sym 0) then
+                                reportOblDiagAt "CCS8530 [NonZeroInhabited]: NativeDefault.zeroed requires ZeroInhabited('T) (forbidden for non-null CHandle<'T>/FnPtr<'F>)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.NonZeroInhabited) sym st
                             ty <- expectedTy
                     | CallKind.ProofEquals | CallKind.ProofAtmost ->
                         if st.[(stSlotIdx StateSlot.InContract)] <> 1 then
@@ -2118,6 +2155,191 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let _ = checkExpr ex.[argStart + ei] (int PrimType.Unknown) src tok ast ex sym strBuf st
                             ei <- ei + 1
                         ty <- gTy
+                    | CallKind.AtomicLoad ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: Atomic.load is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        ast.F5.[o] <- atomicOrd
+                        let bit =
+                            if atomicOrd = (int AtomicOrder.Relaxed) then 1
+                            elif atomicOrd = (int AtomicOrder.Acquire) then 2
+                            else 4
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] ||| bit
+                        if argCnt <> 1 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: Atomic.load requires exactly 1 byref/inref argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        else
+                            let cTy = ast.Ty.[ex.[argStart]].Idx
+                            if isOutRefTy cTy then
+                                reportOblDiagAt "CCS8021 [AccessWriteOnly]: Atomic.load cannot read from WriteOnly outref" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessWriteOnly) sym st
+                            elif not (isByRefTy cTy || isInRefTy cTy) || passingRefElemTy sym cTy <> (int PrimType.Int) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: Atomic.load requires byref<int> or inref<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                        ty <- (int PrimType.Int)
+                    | CallKind.AtomicStore ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: Atomic.store is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        ast.F5.[o] <- atomicOrd
+                        let bit =
+                            if atomicOrd = (int AtomicOrder.Relaxed) then 8
+                            elif atomicOrd = (int AtomicOrder.Release) then 16
+                            else 32
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] ||| bit
+                        if argCnt <> 2 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: Atomic.store requires (cell: byref<int>) (value: int)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        else
+                            let cTy = ast.Ty.[ex.[argStart]].Idx
+                            let vTy = ast.Ty.[ex.[argStart + 1]].Idx
+                            if isInRefTy cTy then
+                                reportOblDiagAt "CCS8020 [ImmutableMutation]: Atomic.store requires writable byref<int> (cannot mutate ReadOnly inref)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            elif not (isByRefTy cTy) || passingRefElemTy sym cTy <> (int PrimType.Int) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: Atomic.store requires byref<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                            checkAccessCompat (int PrimType.Int) vTy (tokStart tok memT) (tokLen tok memT) sym st
+                        ty <- (int PrimType.Unit)
+                    | CallKind.AtomicFetchAdd | CallKind.AtomicExchange ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: Atomic read-modify-write is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        ast.F5.[o] <- atomicOrd
+                        let isAdd = bi = (int CallKind.AtomicFetchAdd)
+                        let bit =
+                            if isAdd then
+                                if atomicOrd = (int AtomicOrder.Relaxed) then 64
+                                elif atomicOrd = (int AtomicOrder.AcquireRelease) then 128
+                                else 256
+                            else
+                                if atomicOrd = (int AtomicOrder.Relaxed) then 512
+                                elif atomicOrd = (int AtomicOrder.AcquireRelease) then 1024
+                                else 2048
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] ||| bit
+                        if argCnt <> 2 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: Atomic RMW requires (cell: byref<int>) (value: int)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        else
+                            let cTy = ast.Ty.[ex.[argStart]].Idx
+                            let vTy = ast.Ty.[ex.[argStart + 1]].Idx
+                            if isInRefTy cTy then
+                                reportOblDiagAt "CCS8020 [ImmutableMutation]: Atomic RMW requires writable byref<int> (cannot mutate ReadOnly inref)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            elif isOutRefTy cTy then
+                                reportOblDiagAt "CCS8021 [AccessWriteOnly]: Atomic RMW cannot read from WriteOnly outref" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessWriteOnly) sym st
+                            elif not (isByRefTy cTy) || passingRefElemTy sym cTy <> (int PrimType.Int) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: Atomic RMW requires byref<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                            checkAccessCompat (int PrimType.Int) vTy (tokStart tok memT) (tokLen tok memT) sym st
+                        ty <- (int PrimType.Int)
+                    | CallKind.AtomicFence ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: Atomic fence is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        if argCnt > 1 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: Atomic.fence* expects unit ()" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        elif argCnt = 1 then
+                            let fArgTy = ast.Ty.[ex.[argStart]].Idx
+                            if fArgTy <> (int PrimType.Unit) && fArgTy <> (int PrimType.Unknown) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: Atomic.fence* expects unit ()" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                        ast.F5.[o] <- atomicOrd
+                        let bit =
+                            if atomicOrd = (int AtomicOrder.Acquire) then 4096
+                            elif atomicOrd = (int AtomicOrder.Release) then 8192
+                            else 16384
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] ||| bit
+                        ty <- (int PrimType.Unit)
+                    | CallKind.AtomicLoadAt ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: Atomic.loadAt is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        ast.F5.[o] <- atomicOrd
+                        let bit64 =
+                            if atomicOrd = (int AtomicOrder.Relaxed) then 32768
+                            elif atomicOrd = (int AtomicOrder.Acquire) then 65536
+                            else 131072
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] ||| bit64
+                        if argCnt <> 2 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: Atomic.loadAt requires (buf: ReadOnlyView<int>|View<int>|int array) (idx: int)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        else
+                            let bTy = ast.Ty.[ex.[argStart]].Idx
+                            let iTy = ast.Ty.[ex.[argStart + 1]].Idx
+                            checkViewLoad bTy (tokStart tok memT) (tokLen tok memT) sym st
+                            if not (isContiguousTy bTy) || (contiguousElemTy sym bTy <> (int PrimType.Int) && contiguousElemTy sym bTy <> (int PrimType.Unknown)) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: Atomic.loadAt requires an int array or View<int>/ReadOnlyView<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                            checkAccessCompat (int PrimType.Int) iTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkStaticArrBounds ex.[argStart] ex.[argStart + 1] bTy src tok ast ex sym st
+                        ty <- (int PrimType.Int)
+                    | CallKind.AtomicStoreAt ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: Atomic.storeAt is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        ast.F5.[o] <- atomicOrd
+                        let bit64 =
+                            if atomicOrd = (int AtomicOrder.Relaxed) then 262144
+                            elif atomicOrd = (int AtomicOrder.Release) then 524288
+                            else 1048576
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] ||| bit64
+                        if argCnt <> 3 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: Atomic.storeAt requires (buf: View<int>|int array) (idx: int) (value: int)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        else
+                            let bTy = ast.Ty.[ex.[argStart]].Idx
+                            let iTy = ast.Ty.[ex.[argStart + 1]].Idx
+                            let vTy = ast.Ty.[ex.[argStart + 2]].Idx
+                            if isRoViewTy bTy then
+                                reportOblDiagAt "CCS8020 [ImmutableMutation]: Atomic.storeAt cannot mutate ReadOnlyView<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            elif not (isContiguousTy bTy) || (contiguousElemTy sym bTy <> (int PrimType.Int) && contiguousElemTy sym bTy <> (int PrimType.Unknown)) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: Atomic.storeAt requires a writable int array or View<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                            checkAccessCompat (int PrimType.Int) iTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) vTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkStaticArrBounds ex.[argStart] ex.[argStart + 1] bTy src tok ast ex sym st
+                        ty <- (int PrimType.Unit)
+                    | CallKind.FnPtrOfFunction ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: FnPtr.ofFunction is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        if argCnt <> 1 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: FnPtr.ofFunction requires exactly one top-level function argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                            ty <- (int PrimType.Unknown)
+                        else
+                            let argN = ex.[argStart]
+                            let targetFi =
+                                if (int ast.Kind.[argN]) = (int NodeKind.Var) && toVarKind ast.F4.[argN].Idx = VarKind.FnRef then
+                                    ast.F5.[argN]
+                                elif (int ast.Kind.[argN]) = (int NodeKind.Field) && toFieldKind ast.F4.[argN].Idx = FieldKind.ModFnRef then
+                                    ast.F5.[argN]
+                                else -1
+                            if targetFi < 0 || targetFi >= st.[(stSlotIdx StateSlot.FnCnt)] then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: FnPtr.ofFunction requires a top-level named Clef function (lambdas, closures, local functions, and values are forbidden)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                                ast.F5.[o] <- -1
+                                ty <- (int PrimType.Unknown)
+                            else
+                                let tfl = _sFn.Flags.[targetFi]
+                                let tPCnt = _sFn.ParamCnt.[targetFi]
+                                if hasAnyForeignFnFlag tfl || hasFnFlag tfl FnFlag.Erased || hasFnFlag tfl FnFlag.GenericTmpl || ((tfl >>> 3) &&& 1) <> 0 || tPCnt <= 0 then
+                                    reportOblDiagAt "CCS0001 [TypeMismatch]: FnPtr.ofFunction requires a concrete, non-extern, non-erased, non-generic top-level Clef function" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                                    ast.F5.[o] <- -1
+                                    ty <- (int PrimType.Unknown)
+                                else
+                                    let argSigTy = ast.Ty.[argN].Idx
+                                    let sigTy =
+                                        if argSigTy >= (int TypeRange.FnBase) && argSigTy < (int TypeRange.TvarBase) then argSigTy
+                                        else getFnTypeTag targetFi ast ex sym st
+                                    let sigOff = sigTy - (int TypeRange.FnBase)
+                                    let sigPCnt = if sigOff >= 0 && sigOff < _sFnSig.ParamCnt.Length then _sFnSig.ParamCnt.[sigOff] else 0
+                                    let tRetRaw = if sigOff >= 0 && sigOff < _sFnSig.RetTy.Length then _sFnSig.RetTy.[sigOff] else _sFn.RetTy.[targetFi]
+                                    let tRetTy = phgRepTy sym tRetRaw
+                                    let retOk =
+                                        sigPCnt = tPCnt
+                                        && (tRetTy = (int PrimType.Int) || tRetTy = (int PrimType.Float) || isCHandleTy tRetTy || isFnPtrTy tRetTy || isNicheOptCHandleTy sym tRetTy)
+                                        && not (tcTypeContainsTvar tRetRaw sym 0)
+                                    let mutable paramsOk = retOk
+                                    let mutable piF = 0
+                                    while piF < tPCnt && paramsOk do
+                                        let pTyRaw = phgFnParamTy sym sigOff piF
+                                        let pTy = phgRepTy sym pTyRaw
+                                        if isPassingRefTy pTyRaw || tcTypeContainsTvar pTyRaw sym 0 || not (pTy = (int PrimType.Int) || pTy = (int PrimType.Float) || isCHandleTy pTy || isFnPtrTy pTy || isNicheOptCHandleTy sym pTy) then
+                                            paramsOk <- false
+                                        piF <- piF + 1
+                                    if not paramsOk then
+                                        reportOblDiagAt "CCS0001 [TypeMismatch]: FnPtr.ofFunction target must use only non-unit C-ABI unboxed scalar/handle parameter and return types (int, float, CHandle<'T>, FnPtr<'F>, Option<CHandle<'T>>)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                                        ast.F5.[o] <- -1
+                                        ty <- (int PrimType.Unknown)
+                                    else
+                                        ast.F5.[o] <- targetFi
+                                        let fpTy = internFnPtrType sym st sigTy
+                                        if isFnPtrTy fpTy then
+                                            let fpId = fpTy - (int TypeRange.FnPtrBase)
+                                            sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFnPtr] <- 1
+                                            if fpId >= 0 && fpId < SYM_FNPTR_CAP then
+                                                let wIdx = (symSlot SymRegion.FnPtrUsedBase) + (fpId >>> 5)
+                                                sym.Raw.[wIdx] <- sym.Raw.[wIdx] ||| (1 <<< (fpId &&& 31))
+                                        ty <- fpTy
                     | _ ->
                         if (bi >= (int CallKind.TraceOf) && bi <= (int CallKind.DistDivergence)) || bi = (int CallKind.DistCompose) then
                             if st.[(stSlotIdx StateSlot.InContract)] <> 1 then
@@ -2497,8 +2719,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                                         if rtP <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtP sym 0) then rtP
                                                         else ast.Ty.[ex.[cpStart + ci3]].Idx
                                                     else ast.Ty.[ex.[cpStart + ci3]].Idx
+                                                let isOptPairP = argTys.[ci3] >= (int TypeRange.OptBase) && argTys.[ci3] < (int TypeRange.ResBase) && expArgTy >= (int TypeRange.OptBase) && expArgTy < (int TypeRange.ResBase)
                                                 if isUnresolvedEmptyContainer argTys.[ci3] sym && not (isUnresolvedEmptyContainer expArgTy sym) &&
-                                                   ((isAnyArrTy argTys.[ci3] && isAnyArrTy expArgTy) || (isBuiltinListTy argTys.[ci3] && isBuiltinListTy expArgTy)) then
+                                                   ((isAnyArrTy argTys.[ci3] && isAnyArrTy expArgTy) || (isBuiltinListTy argTys.[ci3] && isBuiltinListTy expArgTy) || isOptPairP) then
                                                     tcRefineEmptyContainerNode ex.[argStart + ci3] expArgTy ast ex sym 0
                                                     argTys.[ci3] <- expArgTy
                                                 else
@@ -2515,8 +2738,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                             let mutable ci3 = 0
                                             while ci3 < argCnt && ci3 < cpCnt do
                                                 let expArgTy = ast.Ty.[ex.[cpStart + ci3]].Idx
+                                                let isOptPairP = argTys.[ci3] >= (int TypeRange.OptBase) && argTys.[ci3] < (int TypeRange.ResBase) && expArgTy >= (int TypeRange.OptBase) && expArgTy < (int TypeRange.ResBase)
                                                 if isUnresolvedEmptyContainer argTys.[ci3] sym && not (isUnresolvedEmptyContainer expArgTy sym) &&
-                                                   ((isAnyArrTy argTys.[ci3] && isAnyArrTy expArgTy) || (isBuiltinListTy argTys.[ci3] && isBuiltinListTy expArgTy)) then
+                                                   ((isAnyArrTy argTys.[ci3] && isAnyArrTy expArgTy) || (isBuiltinListTy argTys.[ci3] && isBuiltinListTy expArgTy) || isOptPairP) then
                                                     tcRefineEmptyContainerNode ex.[argStart + ci3] expArgTy ast ex sym 0
                                                     argTys.[ci3] <- expArgTy
                                                 else
@@ -2813,6 +3037,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             if castKind <> (int CallKind.Ignore) && castKind <> (int CallKind.Id) && tcIsOpaqueNominalOutside aiTy sym st then
                                 let atCst = tcAstTok ast ex.[argStart + i] 0
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot apply cast or primitive operation to opaque abstract type outside its defining sealed module" (if atCst >= 0 then tokStart tok atCst else nns) (if atCst >= 0 then tokLen tok atCst else nnl) (int DiagKind.OpaqueType) sym st
+                            elif castKind <> (int CallKind.Ignore) && castKind <> (int CallKind.Id) && castKind <> (int CallKind.Fst) && castKind <> (int CallKind.Snd) && (isCHandleTy aiTy || isFnPtrTy aiTy || isNicheOptCHandleTy sym aiTy) then
+                                let atCst = tcAstTok ast ex.[argStart + i] 0
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: cannot cast or apply numeric operation to opaque CHandle<'T>, FnPtr<'F>, or Option<CHandle<'T>/FnPtr<'F>>" (if atCst >= 0 then tokStart tok atCst else nns) (if atCst >= 0 then tokLen tok atCst else nnl) (int DiagKind.TypeMismatch) sym st
                             i <- i + 1
                         match toCallKind (castKind) with
                         | CallKind.CastInt ->
@@ -3353,8 +3580,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                                             if rtPU <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtPU sym 0) then rtPU
                                                             else ast.Ty.[ex.[cpStart + ci3]].Idx
                                                         else ast.Ty.[ex.[cpStart + ci3]].Idx
+                                                    let isOptPairPU = argTys.[ci3] >= (int TypeRange.OptBase) && argTys.[ci3] < (int TypeRange.ResBase) && expArgTy >= (int TypeRange.OptBase) && expArgTy < (int TypeRange.ResBase)
                                                     if isUnresolvedEmptyContainer argTys.[ci3] sym && not (isUnresolvedEmptyContainer expArgTy sym) &&
-                                                       ((isAnyArrTy argTys.[ci3] && isAnyArrTy expArgTy) || (isBuiltinListTy argTys.[ci3] && isBuiltinListTy expArgTy)) then
+                                                       ((isAnyArrTy argTys.[ci3] && isAnyArrTy expArgTy) || (isBuiltinListTy argTys.[ci3] && isBuiltinListTy expArgTy) || isOptPairPU) then
                                                         tcRefineEmptyContainerNode ex.[argStart + ci3] expArgTy ast ex sym 0
                                                         argTys.[ci3] <- expArgTy
                                                     else
@@ -3371,8 +3599,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                                 let mutable ci3 = 0
                                                 while ci3 < argCnt && ci3 < cpCnt do
                                                     let expArgTy = ast.Ty.[ex.[cpStart + ci3]].Idx
+                                                    let isOptPairPU = argTys.[ci3] >= (int TypeRange.OptBase) && argTys.[ci3] < (int TypeRange.ResBase) && expArgTy >= (int TypeRange.OptBase) && expArgTy < (int TypeRange.ResBase)
                                                     if isUnresolvedEmptyContainer argTys.[ci3] sym && not (isUnresolvedEmptyContainer expArgTy sym) &&
-                                                       ((isAnyArrTy argTys.[ci3] && isAnyArrTy expArgTy) || (isBuiltinListTy argTys.[ci3] && isBuiltinListTy expArgTy)) then
+                                                       ((isAnyArrTy argTys.[ci3] && isAnyArrTy expArgTy) || (isBuiltinListTy argTys.[ci3] && isBuiltinListTy expArgTy) || isOptPairPU) then
                                                         tcRefineEmptyContainerNode ex.[argStart + ci3] expArgTy ast ex sym 0
                                                         argTys.[ci3] <- expArgTy
                                                     else
@@ -3756,7 +3985,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let et = checkExpr elseN elseExp src tok ast ex sym strBuf st
                 if expectedTy = (int PrimType.Unit) || tt = (int PrimType.Unit) || et = (int PrimType.Unit) then ty <- (int PrimType.Unit)
                 elif isUnresolvedEmptyContainer tt sym && not (isUnresolvedEmptyContainer et sym) then
-                    if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) then
+                    let isOptPairIf = tt >= (int TypeRange.OptBase) && tt < (int TypeRange.ResBase) && et >= (int TypeRange.OptBase) && et < (int TypeRange.ResBase)
+                    if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) || isOptPairIf then
                         tcRefineEmptyContainerNode thenN et ast ex sym 0
                         ty <- et
                     else
@@ -3764,7 +3994,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                         ty <- et
                 elif isUnresolvedEmptyContainer et sym && not (isUnresolvedEmptyContainer tt sym) then
-                    if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) then
+                    let isOptPairIf = tt >= (int TypeRange.OptBase) && tt < (int TypeRange.ResBase) && et >= (int TypeRange.OptBase) && et < (int TypeRange.ResBase)
+                    if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) || isOptPairIf then
                         tcRefineEmptyContainerNode elseN tt ast ex sym 0
                         ty <- tt
                     else
@@ -3813,7 +4044,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let armTy = checkExpr bodyN armExp src tok ast ex sym strBuf st
                 if resTy = (int PrimType.Unknown) then resTy <- armTy
                 elif isUnresolvedEmptyContainer resTy sym && not (isUnresolvedEmptyContainer armTy sym) && armTy <> (int PrimType.Unit) then
-                    if (isAnyArrTy resTy && isAnyArrTy armTy) || (isBuiltinListTy resTy && isBuiltinListTy armTy) then
+                    let isOptPairM = resTy >= (int TypeRange.OptBase) && resTy < (int TypeRange.ResBase) && armTy >= (int TypeRange.OptBase) && armTy < (int TypeRange.ResBase)
+                    if (isAnyArrTy resTy && isAnyArrTy armTy) || (isBuiltinListTy resTy && isBuiltinListTy armTy) || isOptPairM then
                         let mutable bi = 0
                         while bi < ai do
                             let prevArmN = ex.[armStart + bi]
@@ -3825,7 +4057,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let btok = tcAstTok ast bodyN 0
                         checkAccessCompat resTy armTy (if btok >= 0 then tokStart tok btok else 0) (if btok >= 0 then tokLen tok btok else 1) sym st
                 elif isUnresolvedEmptyContainer armTy sym && not (isUnresolvedEmptyContainer resTy sym) && resTy <> (int PrimType.Unit) then
-                    if (isAnyArrTy resTy && isAnyArrTy armTy) || (isBuiltinListTy resTy && isBuiltinListTy armTy) then
+                    let isOptPairM = resTy >= (int TypeRange.OptBase) && resTy < (int TypeRange.ResBase) && armTy >= (int TypeRange.OptBase) && armTy < (int TypeRange.ResBase)
+                    if (isAnyArrTy resTy && isAnyArrTy armTy) || (isBuiltinListTy resTy && isBuiltinListTy armTy) || isOptPairM then
                         tcRefineEmptyContainerNode bodyN resTy ast ex sym 0
                     else
                         let btok = tcAstTok ast bodyN 0
@@ -3958,7 +4191,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let mutable allPureConstInt = (arrAux &&& 3) = 0 && cnt > 0
             let mutable i = 0
             while i < cnt do
-                let elExp = if elemTy <> (int PrimType.Unknown) then elemTy else elemHint
+                let elExp = if elemTy <> (int PrimType.Unknown) && not (isUnresolvedEmptyContainer elemTy sym) then elemTy else elemHint
                 let elN = ex.[eStart + i]
                 let et = checkExpr elN elExp src tok ast ex sym strBuf st
                 if et >= (int TypeRange.FnBase) && et < (int TypeRange.TvarBase) then
@@ -3966,10 +4199,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if allPureConstInt && not (tcExprIsPureConstInt elN ast 0) then
                     allPureConstInt <- false
                 if elemTy = (int PrimType.Unknown) then
-                    if not (isUnresolvedEmptyContainer et sym) then
-                        elemTy <- et
+                    elemTy <- et
                 elif isUnresolvedEmptyContainer elemTy sym && not (isUnresolvedEmptyContainer et sym) then
-                    if (isAnyArrTy elemTy && isAnyArrTy et) || (isBuiltinListTy elemTy && isBuiltinListTy et) then
+                    let isOptPairA = elemTy >= (int TypeRange.OptBase) && elemTy < (int TypeRange.ResBase) && et >= (int TypeRange.OptBase) && et < (int TypeRange.ResBase)
+                    if (isAnyArrTy elemTy && isAnyArrTy et) || (isBuiltinListTy elemTy && isBuiltinListTy et) || isOptPairA then
                         let mutable bi = 0
                         while bi < i do
                             tcRefineEmptyContainerNode ex.[eStart + bi] et ast ex sym 0
@@ -3979,7 +4212,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let etok = tcAstTok ast elN 0
                         checkAccessCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                 elif isUnresolvedEmptyContainer et sym && not (isUnresolvedEmptyContainer elemTy sym) then
-                    if (isAnyArrTy elemTy && isAnyArrTy et) || (isBuiltinListTy elemTy && isBuiltinListTy et) then
+                    let isOptPairA = elemTy >= (int TypeRange.OptBase) && elemTy < (int TypeRange.ResBase) && et >= (int TypeRange.OptBase) && et < (int TypeRange.ResBase)
+                    if (isAnyArrTy elemTy && isAnyArrTy et) || (isBuiltinListTy elemTy && isBuiltinListTy et) || isOptPairA then
                         tcRefineEmptyContainerNode elN elemTy ast ex sym 0
                     else
                         let etok = tcAstTok ast elN 0
@@ -4345,7 +4579,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let et = checkExpr elseN elseExp src tok ast ex sym strBuf st
                 if expectedTy = (int PrimType.Unit) || tt = (int PrimType.Unit) || et = (int PrimType.Unit) then ty <- (int PrimType.Unit)
                 elif isUnresolvedEmptyContainer tt sym && not (isUnresolvedEmptyContainer et sym) then
-                    if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) then
+                    let isOptPairChk = tt >= (int TypeRange.OptBase) && tt < (int TypeRange.ResBase) && et >= (int TypeRange.OptBase) && et < (int TypeRange.ResBase)
+                    if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) || isOptPairChk then
                         tcRefineEmptyContainerNode thenN et ast ex sym 0
                         ty <- et
                     else
@@ -4353,7 +4588,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else kwOffK) (if etok >= 0 then tokLen tok etok else kwLenK) sym st
                         ty <- et
                 elif isUnresolvedEmptyContainer et sym && not (isUnresolvedEmptyContainer tt sym) then
-                    if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) then
+                    let isOptPairChk = tt >= (int TypeRange.OptBase) && tt < (int TypeRange.ResBase) && et >= (int TypeRange.OptBase) && et < (int TypeRange.ResBase)
+                    if (isAnyArrTy tt && isAnyArrTy et) || (isBuiltinListTy tt && isBuiltinListTy et) || isOptPairChk then
                         tcRefineEmptyContainerNode elseN tt ast ex sym 0
                         ty <- tt
                     else
@@ -4929,7 +5165,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             ty <- sbWidenAt o expectedTy ty src tok ast ex sym st
         ast.Ty.[o] <- nodeIndex (ty)
         let fi = st.[(stSlotIdx StateSlot.CurFn)]
-        if expectedTy <> ty && (isPassingRefTy expectedTy || isAnyViewTy expectedTy || isRoJsRefTy expectedTy || isRoJsRefTy ty) && fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] && _sFn.DeclNode.[fi] >= 0 && ast.F5.[_sFn.DeclNode.[fi]] = nid then
+        if expectedTy <> ty && (isPassingRefTy expectedTy || isAnyViewTy expectedTy || isRoJsRefTy expectedTy || isRoJsRefTy ty || isCHandleTy expectedTy || isCHandleTy ty || isFnPtrTy expectedTy || isFnPtrTy ty || isNicheOptCHandleTy sym expectedTy || isNicheOptCHandleTy sym ty) && fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] && _sFn.DeclNode.[fi] >= 0 && ast.F5.[_sFn.DeclNode.[fi]] = nid then
             checkAccessCompat expectedTy ty _sFn.NameOff.[fi] _sFn.NameLen.[fi] sym st
             if expectedTy <> (int PrimType.Unknown) then expectedTy else ty
         else ty

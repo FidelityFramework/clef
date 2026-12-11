@@ -2303,6 +2303,39 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ai <- ai + 1
             if spGhost >= 0 then
                 ccPoolPop ccPool spGhost fEnv relEnv fMeta
+            if (ck = (int CallKind.AtomicStore) || ck = (int CallKind.AtomicFetchAdd) || ck = (int CallKind.AtomicExchange)) && aCnt >= 1 then
+                let rawArg0 = ex.[aStart]
+                let tgtN = if rawArg0 >= 0 && (int ast.Kind.[rawArg0]) = (int NodeKind.Unary) && ast.F1.[rawArg0].Idx = (int TokenKind.Amp) then ast.F2.[rawArg0].Idx else rawArg0
+                let th = ccKeyHash tgtN src tok ast emptyP emptyA 0 0
+                if th <> 0 then feDropVar fEnv relEnv fMeta th
+            elif (ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt)) && aCnt >= 2 then
+                let arrN = ex.[aStart]
+                let idxN = ex.[aStart + 1]
+                let arrH = ccKeyHash arrN src tok ast emptyP emptyA 0 0
+                if ck = (int CallKind.AtomicStoreAt) && arrH <> 0 then
+                    feInvalidateArrayWrite arrH idxN src tok ast fEnv relEnv fMeta
+                    if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
+                        let wArrEgH = pkKeyHash arrN src tok ast emptyP emptyA 0 0
+                        let skW = egFreshSkolem relEnv
+                        if skW < 0 || wArrEgH = 0 || not (feSetArrEgId fEnv wArrEgH skW) then ccResetEg fEnv relEnv
+                let iB : int array = Array.zeroCreate 8
+                ccEvalArith idxN src tok ast fEnv fMeta emptyP emptyA 0 iB 0
+                let lenH = if arrH <> 0 then ccHashAppendLit arrH ".Length" else 0
+                let ge0 = iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
+                let ltLen = if ge0 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
+                if ge0 && ltLen then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    let negIdx = iB.[abSlot ArithBoundSlot.HasHi] <> 0 && iB.[abSlot ArithBoundSlot.Hi] < 0
+                    let geLen =
+                        if negIdx then false
+                        else
+                            let lenIdxO = if lenH <> 0 then feFind fEnv fMeta lenH else -1
+                            let geLenConst = lenIdxO >= 0 && (feHasHi fv (lenIdxO)) <> 0 && iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= fv.Hi.[lenIdxO]
+                            geLenConst || (lenH <> 0 && iB.[abSlot ArithBoundSlot.BaseH] <> 0 && ((iB.[abSlot ArithBoundSlot.BaseH] = lenH && iB.[abSlot ArithBoundSlot.BaseOff] >= 0) || feCheckRelLe relEnv fMeta lenH iB.[abSlot ArithBoundSlot.BaseH] iB.[abSlot ArithBoundSlot.BaseOff]))
+                    if negIdx || geLen then
+                        ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
+                        ccReportDiag "CCS8350 [ArrayIndexBounds]: atomic buffer index is statically out of bounds" st
             if ck = (int CallKind.ArrInit) && aCnt >= 2 then
                 let nArg = ex.[aStart]
                 let fArg = ex.[aStart + 1]
@@ -2976,9 +3009,15 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     if calleeMayWrite then
                         let mutable hasMutArg = false
                         let mutable rai = 0
-                        while rai < aCnt && not hasMutArg do
-                            let aty = ast.Ty.[ex.[aStart + rai]].Idx
-                            if (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || isAnyArrTy aty || isViewTy aty || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then hasMutArg <- true
+                        while rai < aCnt do
+                            let argN = ex.[aStart + rai]
+                            let aty = ast.Ty.[argN].Idx
+                            if isByRefTy aty || isOutRefTy aty then
+                                hasMutArg <- true
+                                let tgtN = if argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp) then ast.F2.[argN].Idx else argN
+                                let th = ccKeyHash tgtN src tok ast emptyP emptyA 0 0
+                                if th <> 0 then feDropVar fEnv relEnv fMeta th
+                            elif (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || isAnyArrTy aty || isViewTy aty || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then hasMutArg <- true
                             rai <- rai + 1
                         if hasMutArg then
                             ccHavocCalleeByEff fi ast.F5.[dn] src tok ast ex sym fEnv relEnv fMeta ccPool

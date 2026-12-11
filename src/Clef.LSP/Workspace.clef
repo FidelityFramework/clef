@@ -620,7 +620,10 @@ let lspCheckOneProject (fidprojPath: string) (projIdx: int) (wsProjNames: string
         let strBuf : int array = Array.zeroCreate strCap
         pSt.[(stSlotIdx StateSlot.SilentDiags)] <- 1
         lexAll combined tok pSt
-        parseFileEx (hostIsClefCorePath fidprojPath) combined tok ast ex stk pSt
+        let rtTrust : int array = Array.zeroCreate (if dagCnt > 0 then dagCnt else 1)
+        if dagCnt > 0 && dagCnt <= dagFiles.Length && dagCnt <= rtTrust.Length then
+            hostFillRuntimeTrust dagFiles dagCnt rtTrust
+        parseFileWithSpans (hostIsClefCorePath fidprojPath) fileSpans rtTrust dagCnt combined tok ast ex stk pSt
         checkFile combined tok ast ex sym strBuf pSt
         let phgN = pSt.[(stSlotIdx StateSlot.AstCnt)] + 1
         let obsCap = if phgN > 2048 then phgN else 2048

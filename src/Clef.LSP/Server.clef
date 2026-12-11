@@ -226,7 +226,8 @@ type LspPrefixSnap =
       SymRaw: int array      // SYM_CAP ints
       Decls: int array       // 16384 ints
       FnRetAcc: int array    // CC_INC_FN_CAP ints
-      FnParamWr: int array } // CC_INC_FN_CAP ints
+      FnParamWr: int array   // CC_INC_FN_CAP ints
+      RtTrust: int array }   // 512 ints: per-file runtime extern trust level
 
 let lspPrefixSnapCreate () : LspPrefixSnap =
     { Meta = Array.zeroCreate 10
@@ -236,7 +237,8 @@ let lspPrefixSnapCreate () : LspPrefixSnap =
       SymRaw = Array.zeroCreate SYM_CAP
       Decls = Array.zeroCreate 16384
       FnRetAcc = Array.zeroCreate CC_INC_FN_CAP
-      FnParamWr = Array.zeroCreate CC_INC_FN_CAP }
+      FnParamWr = Array.zeroCreate CC_INC_FN_CAP
+      RtTrust = Array.zeroCreate 512 }
 
 let lspCopyIntArr4 (dst: int array) (src: int array) (n: int) : unit =
     let lim = if n < dst.Length then (if n < src.Length then n else src.Length) else (if dst.Length < src.Length then dst.Length else src.Length)
@@ -473,7 +475,7 @@ let lspAnalyzeWorkBuf
                     lexRange workBuf 0 splitOff tok st
                     let tokBeforeEof = st.[(stSlotIdx StateSlot.TokCnt)]
                     pushTok tok st (int TokenKind.Eof) splitOff 0 0 1
-                    parseFile workBuf tok ast ex stk st
+                    parseFileWithSpans isCoreDoc fileSpans prefixSnap.RtTrust fileCnt workBuf tok ast ex stk st
                     let pDeclStart = st.[(stSlotIdx StateSlot.DeclStart)]
                     let pDeclCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let pExBeforeDecls = pDeclStart
@@ -533,7 +535,7 @@ let lspAnalyzeWorkBuf
                     st.[(stSlotIdx StateSlot.ErrCnt)] <- 0
                     lexRange workBuf splitOff workLen tok st
                     pushTok tok st (int TokenKind.Eof) workLen 0 0 1
-                    parseFileSuffix prefixSnap.Decls prefixSnap.Meta.[8] prefixSnap.Meta.[6] workBuf tok ast ex stk st
+                    parseFileSuffixWithSpans fileSpans prefixSnap.RtTrust fileCnt prefixSnap.Decls prefixSnap.Meta.[8] prefixSnap.Meta.[6] workBuf tok ast ex stk st
                     if lspPollSuperseded pq then aborted <- true
                     if not aborted then
                         checkFileSuffix prefixSnap.Pfx workBuf tok ast ex sym strBuf st
@@ -558,7 +560,7 @@ let lspAnalyzeWorkBuf
         st.[(stSlotIdx StateSlot.SrcLen)] <- workLen
         st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
         lspLexIncremental workBuf workLen fileSpans tok st tokCache tokCacheMeta
-        parseFileEx isCoreDoc workBuf tok ast ex stk st
+        parseFileWithSpans isCoreDoc fileSpans prefixSnap.RtTrust fileCnt workBuf tok ast ex stk st
         if lspPollSuperseded pq then aborted <- true
         if not aborted then
             checkFile workBuf tok ast ex sym strBuf st
@@ -824,7 +826,10 @@ let lspRecomputeDownstreamProject
             pSt.[(stSlotIdx StateSlot.SrcLen)] <- pos
             pSt.[(stSlotIdx StateSlot.SilentDiags)] <- 1
             lexAll pBuf pTok pSt
-            parseFileEx (hostIsClefCorePath wsProjPaths.[projIdx]) pBuf pTok pAst pEx pStk pSt
+            let pRtTrust : int array = Array.zeroCreate (if dagCnt > 0 then dagCnt else 1)
+            if dagCnt > 0 && dagCnt <= pFiles.Length && dagCnt <= pRtTrust.Length then
+                hostFillRuntimeTrust pFiles dagCnt pRtTrust
+            parseFileWithSpans (hostIsClefCorePath wsProjPaths.[projIdx]) pSpans pRtTrust dagCnt pBuf pTok pAst pEx pStk pSt
             checkFile pBuf pTok pAst pEx pSym pStr pSt
             let phgN = pSt.[(stSlotIdx StateSlot.AstCnt)] + 1
             let obsCap = if phgN > 2048 then phgN else 2048
@@ -1359,7 +1364,13 @@ let cmdLsp () : int =
         tokCacheMeta.[2] <- ownerIdx
         tokCacheMeta.[3] <- activeMeta.[3]
         tokCacheMeta.[4] <- activeMeta.[1]
-        let isCoreDoc = hostIsClefCorePath (lspUriToPath targetUri)
+        let targetPath = lspUriToPath targetUri
+        let isCoreDoc = hostIsClefCorePath targetPath
+        let rtCnt = activeMeta.[3]
+        if ownerIdx >= 0 && rtCnt > 0 && rtCnt <= dagFiles.Length && rtCnt <= prefixSnap.RtTrust.Length then
+            hostFillRuntimeTrust dagFiles rtCnt prefixSnap.RtTrust
+        elif prefixSnap.RtTrust.Length >= 1 then
+            prefixSnap.RtTrust.[0] <- hostRuntimeTrustLevel targetPath
         pq.Meta.[5] <- if allowCancel then 1 else 0
         let ok = lspAnalyzeWorkBuf isCoreDoc pq workBuf activeMeta.[0] fileSpans tok ast ex stk sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr tokCache tokCacheMeta prefixSnap
         pq.Meta.[5] <- 0

@@ -143,6 +143,8 @@ let isUnresolvedEmptyContainer (ty: int) (sym: SymStore) : bool =
         sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] = (int PrimType.Unknown)
     elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
         sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] = (int PrimType.Unknown)
+    elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+        sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] = (int PrimType.Unknown)
     else false
 
 /// Normalize octet containers to their canonical `int` container equivalents strictly for closed-set equality checks.

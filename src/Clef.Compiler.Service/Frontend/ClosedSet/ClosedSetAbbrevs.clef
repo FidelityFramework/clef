@@ -677,7 +677,7 @@ let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast:
                         tokEqLit src tok nt "int" || tokEqLit src tok nt "bool" || tokEqLit src tok nt "unit" ||
                         tokEqLit src tok nt "char" || tokEqLit src tok nt "string" || tokEqLit src tok nt "float" ||
                         tokEqLit src tok nt "Option" || tokEqLit src tok nt "option" || tokEqLit src tok nt "Result" || tokEqLit src tok nt "result" ||
-                        tokEqLit src tok nt "JsValue" || tokEqLit src tok nt "JsRef" || tokEqLit src tok nt "_" ||
+                        tokEqLit src tok nt "JsValue" || tokEqLit src tok nt "JsRef" || tokEqLit src tok nt "CHandle" || tokEqLit src tok nt "FnPtr" || tokEqLit src tok nt "_" ||
                         tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac" || tokEqLit src tok nt "Promise"
                     let sealFlag = if isTyparOrPrim then 0 else 1
                     let canonOwner =
@@ -2725,6 +2725,10 @@ let rec csConcreteTyMatchesMemberAstRec (argTy: int) (memTyN: int) (useTsub: boo
                 else csConcreteTyMatchesMemberAstRec et ex.[aStart] useTsub ownerFi envOffs envLens envArgs envPrevS envPrevE envScope fStart fEnd envTop src tok ast ex sym (depth + 1)
             elif tokEqLit src tok nt "Arena" && aCnt = 0 && argTy = (int PrimType.Arena) then
                 true
+            elif tokEqLit src tok nt "CHandle" && aCnt >= 1 && isCHandleTy argTy then
+                csConcreteTyMatchesMemberAstRec (chandleElemTy sym argTy) ex.[aStart] useTsub ownerFi envOffs envLens envArgs envPrevS envPrevE envScope fStart fEnd envTop src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "FnPtr" && aCnt >= 1 && isFnPtrTy argTy then
+                csConcreteTyMatchesMemberAstRec (fnPtrSigTy sym argTy) ex.[aStart] useTsub ownerFi envOffs envLens envArgs envPrevS envPrevE envScope fStart fEnd envTop src tok ast ex sym (depth + 1)
             elif argTy >= (int TypeRange.RecBase) && argTy < (int TypeRange.DuBase) then
                 let ri = argTy - (int TypeRange.RecBase)
                 let ro = ri

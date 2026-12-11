@@ -535,6 +535,14 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         clearSymHashTables sym
         openModInitAll sym
         sym.Raw.[(symSlot SymRegion.JsRefCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.CHandleCnt)] <- 0
+        sym.Raw.[(symSlot SymRegion.FnPtrCnt)] <- 0
+        let mutable fpu = 0
+        while fpu < 16 do
+            invariant (0 <= fpu && fpu <= 16)
+            decreases (16 - fpu)
+            sym.Raw.[(symSlot SymRegion.FnPtrUsedBase) + fpu] <- 0
+            fpu <- fpu + 1
         sym.Raw.[(symSlot SymRegion.CapCnt)] <- 0
         sym.Raw.[(symSlot SymRegion.ArrCnt)] <- 0
         sym.Raw.[(symSlot SymRegion.ViewCnt)] <- 0
@@ -545,6 +553,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <- 0
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 0
         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 0
+        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- 0
+        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFfiViewMask] <- 0
+        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFnPtr] <- 0
         sym.Raw.[(symSlot SymRegion.GTypeCnt)] <- 0
         sym.Raw.[(symSlot SymRegion.TParamCnt)] <- 0
         sym.Raw.[(symSlot SymRegion.MonoTypeCnt)] <- 0
@@ -1287,32 +1298,132 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 st.[(stSlotIdx StateSlot.CurMod)] <- -1
                 sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0
                 openModReset sym
-            elif p2Sweep = 1 && hasFnFlag flags FnFlag.Extern && fi < SYM_FN_CAP && sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] > 0 then
-                // Type-check declared `require`/`ensure` boundary contracts on `[<FidelityExtern>] val` (`erasable-contracts.md` §2.2)
-                openModLoadFn fi sym
-                let pStart = _sFn.ParamStart.[fo]
-                let pCnt = _sFn.ParamCnt.[fo]
-                st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-                st.[(stSlotIdx StateSlot.LocFloor)] <- 0
-                st.[(stSlotIdx StateSlot.CurFn)] <- fi
-                let mutable pi = 0
-                while pi < pCnt do
-                    let pn = ex.[pStart + pi]
-                    let pnt = ast.F1.[pn].Idx
-                    let pty = ast.Ty.[pn].Idx
-                    if pnt >= 0 then
-                        if ast.F2.[pn].Idx < 0 then
-                            pushLocalEx sym st (tokStart tok pnt) (tokLen tok pnt) pty 0 (int LocKind.UnannotatedParam) 0
+            elif p2Sweep = 1 && hasFnFlag flags FnFlag.Extern then
+                let extRetAbi = externRetAbiOf flags
+                let extRetTy = phgRepTy sym _sFn.RetTy.[fo]
+                let extPStart = _sFn.ParamStart.[fo]
+                let extPCnt = _sFn.ParamCnt.[fo]
+                // Validate extern parameter ABI widths against view/scalar storage carriers (fail-closed B3 / m3)
+                let mutable piExt = 0
+                while piExt < extPCnt do
+                    let pnExt = ex.[extPStart + piExt]
+                    let ptyRawE = ast.Ty.[pnExt].Idx
+                    let ptyUnwE = if isPassingRefTy ptyRawE then passingRefElemTy sym ptyRawE else ptyRawE
+                    let ptyRepE = phgRepTy sym ptyUnwE
+                    let abiTagE = (ast.F3.[pnExt].Idx >>> 4) &&& 15
+                    if isAnyViewTy ptyRepE && abiTagE <> 0 then
+                        let expBitsE = if abiTagE = 5 || abiTagE = 6 then 8 elif abiTagE = 1 || abiTagE = 2 then 32 elif abiTagE = 3 || abiTagE = 4 then 64 else 0
+                        if expBitsE = 0 || containerStorageBits sym ptyRepE <> expBitsE then
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: extern View parameter storage width does not match [<Abi(...)>] carrier width" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.TypeMismatch) sym st
+                    elif isPassingRefTy ptyRawE && ptyRepE = (int PrimType.Int) && (abiTagE = 5 || abiTagE = 6) then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: [<Abi(Uint8|Sint8)>] is unsupported on scalar inref/outref/byref<int>; use Sint32/Uint32 or 64-bit" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.TypeMismatch) sym st
+                    piExt <- piExt + 1
+                // Validate aliased C symbol return ABI compatibility across declarations (fail-closed B4)
+                let myCSymTok = _sFn.Aux.[fo]
+                if myCSymTok >= 0 && tokLen tok myCSymTok >= 2 then
+                    let myCOff = tokStart tok myCSymTok + 1
+                    let myCLen = tokLen tok myCSymTok - 2
+                    let myIsMemRet =
+                        (extRetAbi = (int AbiRetKind.None) || extRetAbi = (int AbiRetKind.I64))
+                        && ((isAnyViewTy extRetTy && containerStorageBits sym extRetTy = 64) || extRetTy = (int PrimType.IntArr))
+                    let myRetClass =
+                        if extRetAbi = (int AbiRetKind.Void) then 0
+                        elif extRetAbi = (int AbiRetKind.U8) || extRetAbi = (int AbiRetKind.I8) then 1
+                        elif extRetAbi = (int AbiRetKind.U16) || extRetAbi = (int AbiRetKind.I16) then 2
+                        elif extRetAbi = (int AbiRetKind.U32) || extRetAbi = (int AbiRetKind.I32) then 3
+                        elif myIsMemRet then 4
+                        else 5
+                    let mutable ej = 0
+                    let mutable aliasConflict = false
+                    while ej < fi && not aliasConflict do
+                        let ef = _sFn.Flags.[ej]
+                        if hasFnFlag ef FnFlag.Extern && not (hasFnFlag ef FnFlag.Erased) then
+                            let otherTok = _sFn.Aux.[ej]
+                            if otherTok >= 0 && tokLen tok otherTok - 2 = myCLen && bytesEq src myCOff myCLen src (tokStart tok otherTok + 1) myCLen then
+                                let oAbi = externRetAbiOf ef
+                                let oRetTy = phgRepTy sym _sFn.RetTy.[ej]
+                                let oIsMemRet =
+                                    (oAbi = (int AbiRetKind.None) || oAbi = (int AbiRetKind.I64))
+                                    && ((isAnyViewTy oRetTy && containerStorageBits sym oRetTy = 64) || oRetTy = (int PrimType.IntArr))
+                                let oRetClass =
+                                    if oAbi = (int AbiRetKind.Void) then 0
+                                    elif oAbi = (int AbiRetKind.U8) || oAbi = (int AbiRetKind.I8) then 1
+                                    elif oAbi = (int AbiRetKind.U16) || oAbi = (int AbiRetKind.I16) then 2
+                                    elif oAbi = (int AbiRetKind.U32) || oAbi = (int AbiRetKind.I32) then 3
+                                    elif oIsMemRet then 4
+                                    else 5
+                                if oRetClass <> myRetClass then aliasConflict <- true
+                        ej <- ej + 1
+                    if aliasConflict then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: conflicting C ABI return carrier across aliased extern declarations for the same symbol" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.TypeMismatch) sym st
+                if extRetAbi = (int AbiRetKind.NullTerminated) then
+                    let isOptR = extRetTy >= (int TypeRange.OptBase) && extRetTy < (int TypeRange.ResBase)
+                    let innerR = if isOptR then sym.Raw.[(symSlot SymRegion.OptBase) + (extRetTy - (int TypeRange.OptBase))] else extRetTy
+                    let innerRep = phgRepTy sym innerR
+                    let okNt = innerRep = (int PrimType.Str) || innerRep = (int PrimType.OctetRoView)
+                    if not okNt then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: Ret = NullTerminated requires string, Option<string>, ReadOnlyView<int> (8-bit), or Option<ReadOnlyView<int>>" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.TypeMismatch) sym st
+                    else
+                        let fBit = if innerRep = (int PrimType.Str) then 4 else 2
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFfiViewMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFfiViewMask] ||| fBit
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
+                        if isOptR then noteBoxNeed sym innerR st
+                elif extRetAbi = (int AbiRetKind.LenParam) || extRetAbi = (int AbiRetKind.MmapLenParam) || extRetAbi = (int AbiRetKind.BytesLenParam) then
+                    let lenIdx = externRetLenParamOf flags
+                    let isOptR = extRetTy >= (int TypeRange.OptBase) && extRetTy < (int TypeRange.ResBase)
+                    let innerR = if isOptR then sym.Raw.[(symSlot SymRegion.OptBase) + (extRetTy - (int TypeRange.OptBase))] else extRetTy
+                    let innerRep = phgRepTy sym innerR
+                    if lenIdx < 0 || lenIdx >= extPCnt then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: RetLenParam/RetMmapLenParam/RetBytesLenParam parameter index is out of range" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.TypeMismatch) sym st
+                    else
+                        let lpTy = ast.Ty.[ex.[extPStart + lenIdx]].Idx
+                        let lpOk = lpTy = (int PrimType.Int) || (isPassingRefTy lpTy && passingRefElemTy sym lpTy = (int PrimType.Int))
+                        let isByteCounted = extRetAbi = (int AbiRetKind.BytesLenParam) || extRetAbi = (int AbiRetKind.MmapLenParam)
+                        let elemRep = phgRepTy sym (contiguousElemTy sym innerRep)
+                        let viewCarrierOk =
+                            if isByteCounted then innerRep = (int PrimType.OctetRoView) || innerRep = (int PrimType.OctetView)
+                            else
+                                (isViewTy innerRep || isRoViewTy innerRep)
+                                && (elemRep = (int PrimType.Int) || elemRep = (int PrimType.Float) || isCHandleTy elemRep || isFnPtrTy elemRep || isNicheOptCHandleTy sym elemRep)
+                        if not lpOk then
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: Ret*LenParam must reference an int or outref/byref/inref<int> parameter" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.TypeMismatch) sym st
+                        elif not viewCarrierOk then
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: invalid inbound foreign view element carrier (bytes modes require 8-bit View<int>/ReadOnlyView<int>; RetLenParam requires unboxed scalar/handle view)" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.TypeMismatch) sym st
                         else
-                            pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
-                    pi <- pi + 1
-                let ctBlk = sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] - 1
-                let prevInC = st.[(stSlotIdx StateSlot.InContract)]
-                st.[(stSlotIdx StateSlot.InContract)] <- 1
-                let _ = checkExpr ctBlk (int PrimType.Unit) src tok ast ex sym strBuf st
-                st.[(stSlotIdx StateSlot.InContract)] <- prevInC
-                st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-                openModReset sym
+                            let cb = containerStorageBits sym innerRep
+                            let fBit = if cb = 8 then 1 elif cb = 16 then 8 elif cb = 32 then 16 else 32
+                            sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFfiViewMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFfiViewMask] ||| fBit
+                            if cb = 8 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <- 1
+                            elif cb = 16 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI16Global] <- 1
+                            elif cb = 32 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI32Global] <- 1
+                            else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
+                            if isOptR then noteBoxNeed sym innerR st
+                if fi < SYM_FN_CAP && sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] > 0 then
+                    // Type-check declared `require`/`ensure` boundary contracts on `[<FidelityExtern>] val` (`erasable-contracts.md` §2.2)
+                    openModLoadFn fi sym
+                    let pStart = _sFn.ParamStart.[fo]
+                    let pCnt = _sFn.ParamCnt.[fo]
+                    st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+                    st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+                    st.[(stSlotIdx StateSlot.CurFn)] <- fi
+                    let mutable pi = 0
+                    while pi < pCnt do
+                        let pn = ex.[pStart + pi]
+                        let pnt = ast.F1.[pn].Idx
+                        let pty = ast.Ty.[pn].Idx
+                        if pnt >= 0 then
+                            if ast.F2.[pn].Idx < 0 then
+                                pushLocalEx sym st (tokStart tok pnt) (tokLen tok pnt) pty 0 (int LocKind.UnannotatedParam) 0
+                            else
+                                pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty 0
+                        pi <- pi + 1
+                    let ctBlk = sym.Raw.[(symSlot SymRegion.ExternCtBase) + fi] - 1
+                    let prevInC = st.[(stSlotIdx StateSlot.InContract)]
+                    st.[(stSlotIdx StateSlot.InContract)] <- 1
+                    let _ = checkExpr ctBlk (int PrimType.Unit) src tok ast ex sym strBuf st
+                    st.[(stSlotIdx StateSlot.InContract)] <- prevInC
+                    st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+                    openModReset sym
             fi <- fi + 1
         p2Sweep <- p2Sweep + 1
     // Pass 2a-sig: type-check `require`/`ensure` contract blocks on `signature ... end` `val` and `prove` elements

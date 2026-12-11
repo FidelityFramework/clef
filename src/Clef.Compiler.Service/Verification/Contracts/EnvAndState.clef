@@ -3211,6 +3211,9 @@ let rec ccHavocCalleeFieldWritesBounded (nid: int) (src: int array) (tok: TokenS
                                     feInvalidateAllQFacts relEnv fMeta
                                     feDropIndexedEntries fEnv relEnv fMeta
                                     budget.[0] <- 0
+                | CallKind.AtomicStoreAt ->
+                    feInvalidateAllQFacts relEnv fMeta
+                    feDropIndexedEntries fEnv relEnv fMeta
                 | CallKind.FnIndirect ->
                     feDropAllFlds fEnv relEnv fMeta
                     feInvalidateAllQFacts relEnv fMeta
@@ -3338,6 +3341,10 @@ let rec ccScanLocalWriteEff (nid: int) (fi: int) (src: int array) (tok: TokenSoA
                                     fnEff.[fi] <- fnEff.[fi] ||| 4
                         else
                             fnEff.[fi] <- fnEff.[fi] ||| 4
+                    | CallKind.AtomicStoreAt ->
+                        fnEff.[fi] <- fnEff.[fi] ||| 1
+                    | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange ->
+                        fnEff.[fi] <- fnEff.[fi] ||| 4
                     | CallKind.FnIndirect ->
                         fnEff.[fi] <- fnEff.[fi] ||| 4
                     | _ -> ()
@@ -3678,13 +3685,67 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         if calleeWrites then
                             let mutable hasMutArg = false
                             let mutable ai = 0
-                            while ai < aCnt && not hasMutArg do
-                                let aty = ast.Ty.[ex.[aStart + ai]].Idx
-                                if (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || isAnyArrTy aty || isViewTy aty || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then
+                            while ai < aCnt do
+                                let argN = ex.[aStart + ai]
+                                let aty = ast.Ty.[argN].Idx
+                                if isByRefTy aty || isOutRefTy aty then
+                                    hasMutArg <- true
+                                    let tgtN = if argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp) then ast.F2.[argN].Idx else argN
+                                    let th = ccKeyHash tgtN src tok ast fMeta fMeta 0 0
+                                    if th <> 0 then feDropVar fEnv relEnv fMeta th
+                                elif (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || isAnyArrTy aty || isViewTy aty || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then
                                     hasMutArg <- true
                                 ai <- ai + 1
                             if hasMutArg then
                                 ccHavocCalleeByEff cfi ast.F5.[cdn] src tok ast ex sym fEnv relEnv fMeta ccPool
+                | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange ->
+                    if aCnt >= 1 then
+                        let rawArg0 = ex.[aStart]
+                        let tgtN = if rawArg0 >= 0 && (int ast.Kind.[rawArg0]) = (int NodeKind.Unary) && ast.F1.[rawArg0].Idx = (int TokenKind.Amp) then ast.F2.[rawArg0].Idx else rawArg0
+                        let th = ccKeyHash tgtN src tok ast fMeta fMeta 0 0
+                        if th <> 0 then feDropVar fEnv relEnv fMeta th
+                | CallKind.AtomicStoreAt ->
+                    if aCnt >= 2 then
+                        let arrN = ex.[aStart]
+                        let wArrH = ccKeyHash arrN src tok ast fMeta fMeta 0 0
+                        let idxOvf = (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Idx)) <> 0
+                        if wArrH = 0 || idxOvf then
+                            feInvalidateAllQFacts relEnv fMeta
+                            feDropIndexedEntries fEnv relEnv fMeta
+                        else
+                            let ixCnt = fEnv.Raw.[(feSlot FeRegion.IdxCnt)]
+                            let mutable ii = 0
+                            while ii < ixCnt do
+                                if fIdx.Active.[ii] <> 0 && not (ccArraysDisjoint fEnv wArrH fIdx.ArrH.[ii]) then
+                                    let ek = fIdx.ElemKeyH.[ii]
+                                    feDropKeyRelations relEnv fMeta ek
+                                    let eIdx = feFind fEnv fMeta ek
+                                    if eIdx >= 0 then
+                                        feSetHasLo fv (eIdx) (0)
+                                        feSetHasHi fv (eIdx) (0)
+                                        feSetNeq0 fv (eIdx) (0)
+                                        fv.EqBase.[eIdx] <- 0
+                                        fv.EqOff.[eIdx] <- 0
+                                    fIdx.Active.[ii] <- 0
+                                ii <- ii + 1
+                            let qc = fMeta.[fmSlot FMetaSlot.QFactCnt]
+                            let mutable qi = 0
+                            while qi < qc do
+                                let qo = qi * QF_STRIDE
+                                if relEnv.QFact.[qo] <> 0 then
+                                    let qArrH = relEnv.QFact.[qo + qfSlot QFactSlot.ArrH]
+                                    let qArr2H = fQb.Arr2H.[qi]
+                                    let disjoint =
+                                        ccArraysDisjoint fEnv wArrH qArrH &&
+                                        (qArr2H = 0 || ccArraysDisjoint fEnv wArrH qArr2H)
+                                    if not disjoint then
+                                        relEnv.QFact.[qo] <- 0
+                                        relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] <- relEnv.Raw.[(relSlot RelRegion.QfMutSeq)] + 1
+                                qi <- qi + 1
+                            if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
+                                let wArrEgH = pkKeyHash arrN src tok ast fMeta fMeta 0 0
+                                let skW = egFreshSkolem relEnv
+                                if skW < 0 || wArrEgH = 0 || not (feSetArrEgId fEnv wArrEgH skW) then ccResetEg fEnv relEnv
                 | CallKind.FnLambda ->
                     let cfi = ast.F5.[o]
                     let cfo = cfi

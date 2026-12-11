@@ -113,6 +113,114 @@ let isCoreRestrictedAttr (src: int array) (tok: TokenSoA) (t: int) : bool =
     || tokEqLit src tok t "ClefIntrinsic"
     || tokEqLit src tok t "ClefAttribute"
 
+let rtAsciiLower (c: int) : int =
+    if c >= 65 && c <= 90 then c + 32 else c
+
+let rtTokInnerStart (src: int array) (tok: TokenSoA) (t: int) (isStr: bool) : int =
+    let s = tokStart tok t
+    let l = tokLen tok t
+    if not isStr || s < 0 || s + l > src.Length then s
+    elif l >= 6 && src.[s] = 34 && src.[s + 1] = 34 && src.[s + 2] = 34 && src.[s + l - 1] = 34 && src.[s + l - 2] = 34 && src.[s + l - 3] = 34 then s + 3
+    elif l >= 2 && src.[s] = 34 && src.[s + l - 1] = 34 then s + 1
+    else s
+
+let rtTokInnerLen (src: int array) (tok: TokenSoA) (t: int) (isStr: bool) : int =
+    let s = tokStart tok t
+    let l = tokLen tok t
+    if not isStr || s < 0 || s + l > src.Length then l
+    elif l >= 6 && src.[s] = 34 && src.[s + 1] = 34 && src.[s + 2] = 34 && src.[s + l - 1] = 34 && src.[s + l - 2] = 34 && src.[s + l - 3] = 34 then l - 6
+    elif l >= 2 && src.[s] = 34 && src.[s + l - 1] = 34 then l - 2
+    else l
+
+let rtSliceEqExact (src: int array) (off: int) (len: int) (lit: string) : bool =
+    if len <> lit.Length || off < 0 || off + len > src.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < len && eq do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            if src.[off + i] <> int lit.[i] then eq <- false
+            i <- i + 1
+        eq
+
+let rtSliceEqLower (src: int array) (off: int) (len: int) (lit: string) : bool =
+    if len <> lit.Length || off < 0 || off + len > src.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < len && eq do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            if rtAsciiLower src.[off + i] <> int lit.[i] then eq <- false
+            i <- i + 1
+        eq
+
+let rtSlicePrefixLower (src: int array) (off: int) (len: int) (pfx: string) : bool =
+    let pl = pfx.Length
+    if len < pl || off < 0 || off + pl > src.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < pl && eq do
+            invariant (0 <= i && i <= pl)
+            decreases (pl - i)
+            if rtAsciiLower src.[off + i] <> int pfx.[i] then eq <- false
+            i <- i + 1
+        eq
+
+let isReservedRuntimeLib (src: int array) (tok: TokenSoA) (t: int) : bool =
+    if t < 0 || tokKind tok t <> (int TokenKind.Str) then false
+    else
+        let off = rtTokInnerStart src tok t true
+        let len = rtTokInnerLen src tok t true
+        rtSliceEqLower src off len "clef_rt"
+
+let isReservedRuntimeSym (src: int array) (tok: TokenSoA) (t: int) (isStr: bool) : bool =
+    if t < 0 then false
+    else
+        let treatAsStr = isStr && tokKind tok t = (int TokenKind.Str)
+        let off = rtTokInnerStart src tok t treatAsStr
+        let len = rtTokInnerLen src tok t treatAsStr
+        rtSlicePrefixLower src off len "__clef_"
+        || rtSlicePrefixLower src off len "_clef_"
+        || rtSlicePrefixLower src off len "__phg_"
+
+/// Allowlist of compiler-internal runtime hooks:
+///   trust = 1 (`Clef.Arena/VmSoaArena.clef`): virtual-memory SoA reservation hooks only
+///   trust = 2 (`Composer.Hosting/HostPlatform.clef`): LLVM-C object emission hook only
+let isAllowlistedRuntimeSym (src: int array) (tok: TokenSoA) (t: int) (trust: int) : bool =
+    if t < 0 || tokKind tok t <> (int TokenKind.Str) then false
+    else
+        let off = rtTokInnerStart src tok t true
+        let len = rtTokInnerLen src tok t true
+        if trust = 1 then
+            rtSliceEqExact src off len "__clef_vm_reserve_i64"
+            || rtSliceEqExact src off len "__clef_vm_commit_i64"
+            || rtSliceEqExact src off len "__clef_vm_decommit_i64"
+            || rtSliceEqExact src off len "__clef_vm_release_i64"
+        elif trust = 2 then
+            rtSliceEqExact src off len "__clef_llvm_emit_obj"
+        else false
+
+let getOffsetRuntimeTrust (off: int) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) : int =
+    if fileCnt <= 0 || trustedRt.Length = 0 then 0
+    else
+        let l1 = if fileCnt < fileSpans.Start.Length then fileCnt else fileSpans.Start.Length
+        let l2 = if l1 < fileSpans.End.Length then l1 else fileSpans.End.Length
+        let lim = if l2 < trustedRt.Length then l2 else trustedRt.Length
+        let mutable i = 0
+        let mutable trust = 0
+        let mutable found = false
+        while i < lim && not found do
+            invariant (0 <= i && i <= lim)
+            decreases (lim - i)
+            if off >= fileSpans.Start.[i].Pos && off < fileSpans.End.[i].Pos then
+                trust <- trustedRt.[i]
+                found <- true
+            i <- i + 1
+        trust
+
 // =========================================================================
 // RFC 0008: Attribute Rationalization (native traits, field modifiers, contextual modifiers)
 // =========================================================================
@@ -3835,7 +3943,7 @@ let parseStructLayoutAttr (src: int array) (tok: TokenSoA) (st: int array) (outW
     outW.[3] <- invA
     outW.[4] <- bp
 
-let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
+let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : int =
     let declBase = st.[(stSlotIdx StateSlot.StkTop)]
     let mutable pendingSig = -1
     let mutable keepDecls = true
@@ -3866,7 +3974,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                             0
                         else
                             let subCol = if curIsLineStart tok st then curCol tok st else modCol + 1
-                            parseDeclList subCol true allowCoreAttrs src tok ast ex stk st
+                            parseDeclList subCol true allowCoreAttrs fileSpans trustedRt fileCnt src tok ast ex stk st
                     let subCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let md = allocAst ast st (int NodeKind.DeclMod) mNameTok subStart subCnt pendingSig 0
                     ast.Ty.[md] <- nodeIndex (packModTraitTyWord modW.[1] modW.[3] modW.[2])
@@ -3967,7 +4075,10 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                 let mutable docMustUseTok = -1
                 let mutable jsMetaTok = -1
                 let mutable externRetAbi = (int AbiRetKind.I64)
+                let mutable externRetLenIdx = 0
                 let mutable cSymTok = -1
+                let mutable externLibTok = -1
+                let mutable sawReservedLib = false
                 while curKind tok st = (int TokenKind.Lattr) do
                     let _ = advance tok st
                     let mutable moreAttrs = true
@@ -4171,10 +4282,23 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                             isExtern <- 1
                             if curKind tok st = (int TokenKind.Lparen) then
                                 let _ = advance tok st
-                                let _ = advance tok st
+                                let libTok = advance tok st
+                                if tokKind tok libTok <> (int TokenKind.Str) then
+                                    let _ = recordParseErrAst ast (tokStart tok libTok) (tokLen tok libTok) (int DiagKind.SyntaxExtern) st
+                                    ()
+                                else
+                                    externLibTok <- libTok
+                                    if isReservedRuntimeLib src tok libTok then
+                                        sawReservedLib <- true
                                 if curKind tok st = (int TokenKind.Comma) then
                                     let _ = advance tok st
-                                    cSymTok <- advance tok st
+                                    let symTok = advance tok st
+                                    if tokKind tok symTok <> (int TokenKind.Str) then
+                                        let _ = recordParseErrAst ast (tokStart tok symTok) (tokLen tok symTok) (int DiagKind.SyntaxExtern) st
+                                        ()
+                                    else
+                                        cSymTok <- symTok
+                                let mutable sawRetSpec = false
                                 let mutable extPDepth = 1
                                 while extPDepth > 0 && curKind tok st <> (int TokenKind.Eof) do
                                     if curKind tok st = (int TokenKind.Lparen) then
@@ -4186,21 +4310,75 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                                         if extPDepth > 0 then
                                             let _ = advance tok st
                                             ()
-                                    elif extPDepth = 1 && curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "Ret" then
-                                        let _ = advance tok st
-                                        let _ = expect tok st (int TokenKind.Eq)
-                                        let rt = advance tok st
-                                        if tokEqLit src tok rt "Sint32" then externRetAbi <- (int AbiRetKind.I32)
-                                        elif tokEqLit src tok rt "Sint64" || tokEqLit src tok rt "Uint64" then externRetAbi <- (int AbiRetKind.I64)
-                                        elif tokEqLit src tok rt "Void" then externRetAbi <- (int AbiRetKind.Void)
-                                        elif tokEqLit src tok rt "Uint8" then externRetAbi <- (int AbiRetKind.U8)
-                                        elif tokEqLit src tok rt "Sint8" then externRetAbi <- (int AbiRetKind.I8)
-                                        elif tokEqLit src tok rt "Uint16" then externRetAbi <- (int AbiRetKind.U16)
-                                        elif tokEqLit src tok rt "Sint16" then externRetAbi <- (int AbiRetKind.I16)
-                                        elif tokEqLit src tok rt "Uint32" then externRetAbi <- (int AbiRetKind.U32)
-                                    else
+                                    elif extPDepth > 1 then
                                         let _ = advance tok st
                                         ()
+                                    elif curKind tok st = (int TokenKind.Comma) then
+                                        let _ = advance tok st
+                                        ()
+                                    elif curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "Ret" then
+                                        let kwT = advance tok st
+                                        if sawRetSpec then
+                                            let _ = recordParseErrAst ast (tokStart tok kwT) (tokLen tok kwT) (int DiagKind.SyntaxExtern) st
+                                            ()
+                                        sawRetSpec <- true
+                                        if curKind tok st = (int TokenKind.Eq) then
+                                            let _ = advance tok st
+                                            if curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) then
+                                                let rt = advance tok st
+                                                if tokEqLit src tok rt "Sint32" then externRetAbi <- (int AbiRetKind.I32)
+                                                elif tokEqLit src tok rt "Sint64" || tokEqLit src tok rt "Uint64" then externRetAbi <- (int AbiRetKind.I64)
+                                                elif tokEqLit src tok rt "Void" then externRetAbi <- (int AbiRetKind.Void)
+                                                elif tokEqLit src tok rt "Uint8" then externRetAbi <- (int AbiRetKind.U8)
+                                                elif tokEqLit src tok rt "Sint8" then externRetAbi <- (int AbiRetKind.I8)
+                                                elif tokEqLit src tok rt "Uint16" then externRetAbi <- (int AbiRetKind.U16)
+                                                elif tokEqLit src tok rt "Sint16" then externRetAbi <- (int AbiRetKind.I16)
+                                                elif tokEqLit src tok rt "Uint32" then externRetAbi <- (int AbiRetKind.U32)
+                                                elif tokEqLit src tok rt "NullTerminated" then externRetAbi <- (int AbiRetKind.NullTerminated)
+                                                else
+                                                    let _ = recordParseErrAst ast (tokStart tok rt) (tokLen tok rt) (int DiagKind.SyntaxExtern) st
+                                                    ()
+                                            else
+                                                let _ = recordParseErrAst ast (tokStart tok kwT) (tokLen tok kwT) (int DiagKind.SyntaxExtern) st
+                                                ()
+                                        else
+                                            let _ = recordParseErrAst ast (tokStart tok kwT) (tokLen tok kwT) (int DiagKind.SyntaxExtern) st
+                                            ()
+                                    elif curKind tok st = (int TokenKind.Ident) && (tokEqLit src tok (curTok st) "RetLenParam" || tokEqLit src tok (curTok st) "RetMmapLenParam" || tokEqLit src tok (curTok st) "RetBytesLenParam") then
+                                        let isMmapRet = tokEqLit src tok (curTok st) "RetMmapLenParam"
+                                        let isBytesRet = tokEqLit src tok (curTok st) "RetBytesLenParam"
+                                        let kwT = advance tok st
+                                        if sawRetSpec then
+                                            let _ = recordParseErrAst ast (tokStart tok kwT) (tokLen tok kwT) (int DiagKind.SyntaxExtern) st
+                                            ()
+                                        sawRetSpec <- true
+                                        if curKind tok st = (int TokenKind.Eq) then
+                                            let _ = advance tok st
+                                            if curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) then
+                                                let lt = advance tok st
+                                                if tokKind tok lt = (int TokenKind.Int) then
+                                                    let lv = parseIntVal src tok lt
+                                                    if lv >= 0 && lv <= 15 then
+                                                        externRetAbi <- if isBytesRet then (int AbiRetKind.BytesLenParam) elif isMmapRet then (int AbiRetKind.MmapLenParam) else (int AbiRetKind.LenParam)
+                                                        externRetLenIdx <- lv
+                                                    else
+                                                        let _ = recordParseErrAst ast (tokStart tok lt) (tokLen tok lt) (int DiagKind.SyntaxExtern) st
+                                                        ()
+                                                else
+                                                    let _ = recordParseErrAst ast (tokStart tok lt) (tokLen tok lt) (int DiagKind.SyntaxExtern) st
+                                                    ()
+                                            else
+                                                let _ = recordParseErrAst ast (tokStart tok kwT) (tokLen tok kwT) (int DiagKind.SyntaxExtern) st
+                                                ()
+                                        else
+                                            let _ = recordParseErrAst ast (tokStart tok kwT) (tokLen tok kwT) (int DiagKind.SyntaxExtern) st
+                                            ()
+                                    else
+                                        let badT = advance tok st
+                                        let _ = recordParseErrAst ast (tokStart tok badT) (tokLen tok badT) (int DiagKind.SyntaxExtern) st
+                                        while curKind tok st <> (int TokenKind.Comma) && curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) do
+                                            let _ = advance tok st
+                                            ()
                                 let _ = expectAst tok ast st (int TokenKind.Rparen)
                                 ()
                         elif tokEqLit src tok atok "AutoOpen" then
@@ -4281,7 +4459,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                             0
                         else
                             let subCol = if curIsLineStart tok st then curCol tok st else modCol + 1
-                            parseDeclList subCol true allowCoreAttrs src tok ast ex stk st
+                            parseDeclList subCol true allowCoreAttrs fileSpans trustedRt fileCnt src tok ast ex stk st
                     let subCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let md = allocAst ast st (int NodeKind.DeclMod) mNameTok subStart subCnt inlineSig 0
                     ast.Ty.[md] <- nodeIndex (packModTraitTyWord ceModFlags ceExtCnt ceExtStart)
@@ -4334,6 +4512,26 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                         let _ = advance tok st
                         isGradeZero <- 1
                     let nameTok = advance tok st
+                    if isExtern = 1 then
+                        let finalSymTok = if cSymTok >= 0 then cSymTok else nameTok
+                        let badSym = isReservedRuntimeSym src tok finalSymTok (cSymTok >= 0)
+                        if sawReservedLib || badSym then
+                            let rtTrust = getOffsetRuntimeTrust (tokStart tok nameTok) fileSpans trustedRt fileCnt
+                            let allowed =
+                                isJsExtern = 0
+                                && isJsBridge = 0
+                                && sawReservedLib
+                                && rtTrust > 0
+                                && cSymTok >= 0
+                                && tokKind tok cSymTok = (int TokenKind.Str)
+                                && isAllowlistedRuntimeSym src tok cSymTok rtTrust
+                            if not allowed then
+                                let errTok =
+                                    if badSym then finalSymTok
+                                    elif externLibTok >= 0 then externLibTok
+                                    else nameTok
+                                let _ = recordParseErrAst ast (tokStart tok errTok) (tokLen tok errTok) (int DiagKind.ReservedRuntimeExtern) st
+                                ()
                     let hdrOut = Array.zeroCreate 4
                     if curKind tok st = (int TokenKind.Lt) then
                         parseGenericHeader src tok ast ex stk st hdrOut
@@ -4355,7 +4553,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                         1
                         ||| (isEntry <<< 1)
                         ||| (if isCoreIntrinsic <> 0 || isCoreAttr <> 0 then (int FnFlag.Erased) else 0)
-                        ||| (externRetAbi <<< 8)
+                        ||| ((externRetAbi &&& 15) <<< 8)
+                        ||| (packExternRetLenParam externRetLenIdx)
                         ||| (if isGradeZero <> 0 then (int FnFlag.GradeZero) else 0)
                         ||| (if isJsExtern <> 0 then (int FnFlag.JsExtern) else 0)
                         ||| (if isJsExtern <> 0 && isJsTier0 <> 0 then (int FnFlag.JsTier0) else 0)
@@ -4533,7 +4732,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (src
                             (isEntry <<< 1)
                             ||| (isRec <<< 2)
                             ||| (if isReadOnly <> 0 then (int DeclAttrFlag.ReadOnly) else 0)
-                            ||| (externRetAbi <<< 8)
+                            ||| ((externRetAbi &&& 15) <<< 8)
+                            ||| (packExternRetLenParam externRetLenIdx)
                             ||| (if isGradeZero <> 0 then (int FnFlag.GradeZero) else 0)
                             ||| (if isJsExtern <> 0 then (int FnFlag.JsExtern) else 0)
                             ||| (if isJsAsync <> 0 then (int FnFlag.JsAsync) else 0)
@@ -4595,12 +4795,17 @@ let resolveRefinedTypePredsFrom (startNi: int) (src: int array) (tok: TokenSoA) 
 let resolveRefinedTypePreds (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     resolveRefinedTypePredsFrom 0 src tok ast ex stk st
 
-let parseFileEx (allowCoreAttrs: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+let parseFileWithSpans (allowCoreAttrs: bool) (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
         compactLexErrors tok ast st
-    let dStart = parseDeclList 0 false allowCoreAttrs src tok ast ex stk st
+    let dStart = parseDeclList 0 false allowCoreAttrs fileSpans trustedRt fileCnt src tok ast ex stk st
     resolveRefinedTypePredsFrom 0 src tok ast ex stk st
     st.[(stSlotIdx StateSlot.DeclStart)] <- dStart
+
+let parseFileEx (allowCoreAttrs: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+    let emptySpans = fileSpanSoaCreate 1
+    let emptyTrust : int array = Array.zeroCreate 1
+    parseFileWithSpans allowCoreAttrs emptySpans emptyTrust 0 src tok ast ex stk st
 
 let parseFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     parseFileEx false src tok ast ex stk st
@@ -4608,10 +4813,10 @@ let parseFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st
 /// Incremental file-suffix parse for LSP prefix checkpoints:
 /// parses tokens from current `st.[Pos]` (after prefix files), merges `prefixDecls.[0 .. prefixDeclCnt-1]`
 /// with newly parsed suffix declarations into one contiguous `ex.[DeclStart ..]` slice, and resolves refined preds >= `startAst`.
-let parseFileSuffix (prefixDecls: int array) (prefixDeclCnt: int) (startAst: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+let parseFileSuffixWithSpans (fileSpans: FileSpanSoA) (trustedRt: int array) (fileCnt: int) (prefixDecls: int array) (prefixDeclCnt: int) (startAst: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
     if st.[(stSlotIdx StateSlot.ErrCnt)] > 0 then
         compactLexErrors tok ast st
-    let suffixDStart = parseDeclList 0 false false src tok ast ex stk st
+    let suffixDStart = parseDeclList 0 false false fileSpans trustedRt fileCnt src tok ast ex stk st
     let suffixDCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
     let declBase = st.[(stSlotIdx StateSlot.StkTop)]
     let pLim = if prefixDeclCnt < prefixDecls.Length then prefixDeclCnt else prefixDecls.Length
@@ -4628,3 +4833,8 @@ let parseFileSuffix (prefixDecls: int array) (prefixDeclCnt: int) (startAst: int
     resolveRefinedTypePredsFrom startAst src tok ast ex stk st
     st.[(stSlotIdx StateSlot.DeclStart)] <- dStart
     st.[(stSlotIdx StateSlot.DeclCnt)] <- totDeclCnt
+
+let parseFileSuffix (prefixDecls: int array) (prefixDeclCnt: int) (startAst: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+    let emptySpans = fileSpanSoaCreate 1
+    let emptyTrust : int array = Array.zeroCreate 1
+    parseFileSuffixWithSpans emptySpans emptyTrust 0 prefixDecls prefixDeclCnt startAst src tok ast ex stk st

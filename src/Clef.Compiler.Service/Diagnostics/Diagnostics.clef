@@ -195,6 +195,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.InvalidHardwareAxisPin -> "CCS8565"
     | DiagKind.ImplicitLayoutCopyDisallowed -> "CCS8566"
     | DiagKind.BareWireAxisStrideMismatch -> "CCS8567"
+    | DiagKind.ReservedRuntimeExtern -> "CCS8428"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -205,6 +206,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.UnknownAttr -> "UnknownAttribute"
     | DiagKind.ForbiddenAttr -> "ForbiddenAttribute"
     | DiagKind.CoreRestrictedAttr -> "CoreRestrictedAttribute"
+    | DiagKind.ReservedRuntimeExtern -> "ReservedRuntimeExtern"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -419,6 +421,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.UnknownAttr -> "Unknown attribute"
     | DiagKind.ForbiddenAttr -> "[<AutoOpen>] is forbidden in Clef"
     | DiagKind.CoreRestrictedAttr -> "Compiler-reserved Clef.Core attribute is forbidden in user code"
+    | DiagKind.ReservedRuntimeExtern -> "Reserved compiler runtime library or symbol ('clef_rt', '__clef_*', '_clef_*', '__phg_*') is forbidden in user [<FidelityExtern>] declarations"
     | DiagKind.RemovedAttr -> "This attribute has been removed"
     | DiagKind.UnknownTrait -> "Unknown type or module trait"
     | DiagKind.MeasureSortMismatch -> "Expected a different generic parameter sort"
@@ -515,6 +518,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.NonUnitDiscarded -> "Bind the value with `let _ = ...` or pass it explicitly to `ignore (...)`"
     | DiagKind.ForbiddenAttr -> "Use explicit `open ModuleName` declarations instead of `[<AutoOpen>]`"
     | DiagKind.CoreRestrictedAttr -> "ClefCorePrelude, ClefIntrinsic, and ClefAttribute are reserved exclusively for the Clef.Core standard prelude"
+    | DiagKind.ReservedRuntimeExtern -> "Use Clef.Core primitives or Farscape/Fidelity.Platform native library bindings instead of compiler-internal runtime externs"
     | DiagKind.RemovedAttr -> "Replace with native RFC 0008 syntax (type/module traits, field modifiers, let literal/gradeZero, inline arrow types, inref/outref/byref/ReadOnlyView/ReadOnlyJsRef, or /// @tag:)"
     | DiagKind.UnknownTrait -> "Use a built-in camelCase RFC 0008 trait name"
     | DiagKind.ImmutBinding -> "Declare the binding with `let mutable` if mutation is intended"

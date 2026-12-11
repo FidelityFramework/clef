@@ -40,7 +40,7 @@ let rec tcTyDeeplyImmutable (ty: int) (sym: SymStore) (depth: int) : bool =
         | TypeKind.Prim ->
             let pt = toPrimType ty
             pt <> PrimType.JsValue && pt <> PrimType.OctetView && pt <> PrimType.Arena
-        | TypeKind.View | TypeKind.JsRef -> false
+        | TypeKind.View | TypeKind.JsRef | TypeKind.CHandle | TypeKind.FnPtr -> false
         | TypeKind.Array | TypeKind.RoView ->
             let et = contiguousElemTy sym ty
             if et = (int PrimType.Unknown) then true else tcTyDeeplyImmutable et sym (depth + 1)
@@ -306,6 +306,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                     | CallKind.FnIndirect | CallKind.JsNarrowInt | CallKind.JsNarrowString | CallKind.JsNarrowBool | CallKind.JsNowMs -> true
                     | CallKind.PromiseAwait | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll -> true
                     | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite -> true
+                    | CallKind.AtomicLoad | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange | CallKind.AtomicFence | CallKind.AtomicLoadAt | CallKind.AtomicStoreAt | CallKind.FnPtrOfFunction -> true
                     | _ -> false
                 if ckBad then false
                 else
@@ -714,7 +715,8 @@ let rec tcPolarizedInvBoundaryForbidden (ty: int) (posForeignToClef: bool) (sym:
         | TypeKind.Array | TypeKind.View ->
             let et = contiguousElemTy sym ty
             et <> (int PrimType.Unknown) && tcTyContainsInvariant et sym 0
-        | TypeKind.JsRef -> false
+        | TypeKind.JsRef | TypeKind.CHandle -> false
+        | TypeKind.FnPtr -> tcPolarizedInvBoundaryForbidden (fnPtrSigTy sym ty) posForeignToClef sym (depth + 1)
         | TypeKind.Fn ->
             let fi = ty - (int TypeRange.FnBase)
             let fo = fi

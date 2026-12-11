@@ -636,7 +636,36 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                         let pn = ex.[pStart + pi2]
                         if (ast.F3.[pn].Idx &&& 1) <> 0 then
                             st.[(stSlotIdx StateSlot.UseCStr)] <- 1
+                        let pAbi = (ast.F3.[pn].Idx >>> 4) &&& 15
+                        let pTyRawE = ast.Ty.[pn].Idx
+                        let pTyE = phgRepTy sym pTyRawE
+                        if (pAbi = 5 || pAbi = 6) then
+                            if contiguousElemTy sym pTyE = (int PrimType.Int) then
+                                if isRoViewTy pTyE then ast.Ty.[pn] <- nodeIndex (int PrimType.OctetRoView)
+                                elif isViewTy pTyE then ast.Ty.[pn] <- nodeIndex (int PrimType.OctetView)
+                            elif isPassingRefTy pTyE then
+                                let pElemE = phgRepTy sym (passingRefElemTy sym pTyE)
+                                if contiguousElemTy sym pElemE = (int PrimType.Int) then
+                                    if isRoViewTy pElemE then
+                                        let settled = if isInRefTy pTyE then internInRefType sym st (int PrimType.OctetRoView) elif isOutRefTy pTyE then internOutRefType sym st (int PrimType.OctetRoView) else internByRefType sym st (int PrimType.OctetRoView)
+                                        ast.Ty.[pn] <- nodeIndex settled
+                                    elif isViewTy pElemE then
+                                        let settled = if isInRefTy pTyE then internInRefType sym st (int PrimType.OctetView) elif isOutRefTy pTyE then internOutRefType sym st (int PrimType.OctetView) else internByRefType sym st (int PrimType.OctetView)
+                                        ast.Ty.[pn] <- nodeIndex settled
                         pi2 <- pi2 + 1
+                    let extRetAbi1 = externRetAbiOf flags
+                    let isByteRetView =
+                        extRetAbi1 = (int AbiRetKind.NullTerminated)
+                        || extRetAbi1 = (int AbiRetKind.MmapLenParam)
+                        || extRetAbi1 = (int AbiRetKind.BytesLenParam)
+                    if isByteRetView then
+                        let retRep1 = phgRepTy sym retTy
+                        let isOptR1 = retRep1 >= (int TypeRange.OptBase) && retRep1 < (int TypeRange.ResBase)
+                        let innerR1 = phgRepTy sym (if isOptR1 then sym.Raw.[(symSlot SymRegion.OptBase) + (retRep1 - (int TypeRange.OptBase))] else retRep1)
+                        if isRoViewTy innerR1 && contiguousElemTy sym innerR1 = (int PrimType.Int) then
+                            _sFn.RetTy.[fo] <- if isOptR1 then internOptType sym st (int PrimType.OctetRoView) else (int PrimType.OctetRoView)
+                        elif isViewTy innerR1 && contiguousElemTy sym innerR1 = (int PrimType.Int) && extRetAbi1 <> (int AbiRetKind.NullTerminated) then
+                            _sFn.RetTy.[fo] <- if isOptR1 then internOptType sym st (int PrimType.OctetView) else (int PrimType.OctetView)
                 if ownerModId < 0 && (isEntry = 1 || tokEqLit src tok nt "main") then
                     st.[(stSlotIdx StateSlot.EntryFn)] <- fi
                     if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.StrArr) then
