@@ -478,24 +478,48 @@ let acTyNodeIsLinear (tyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) :
         let tn = ast.F1.[tyN].Idx
         tn >= 0 && acNameIsLinear src (tokStart tok tn) (tokLen tok tn)
 
-/// True iff resolved type `ty` is not `PureCopyable`: a view, a by-reference cell, a JS reference or value, an arena,
-/// a linear token / foreign-handle record, or a record / tuple with such a component. Composite components are followed
-/// with a structural budget `rem` seeded with the size of the finite record + tuple tables.
-let rec acTyIsNonCopyableAt (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int array) : bool =
+// Leaf predicates of `acTyReachesAt`.
+let literal AC_TY_NON_COPYABLE = 0   // a view, by-reference cell, JS reference / value, arena or linear handle record
+let literal AC_TY_FOREIGN_HANDLE = 1 // a foreign `CHandle` record
+
+// Structural budget of `acTyReachesAt`: every nominal (record / union) type is expanded at most once per query, so a
+// path only needs to cover the structural (tuple / option / result / array / list / view) nesting between them.
+let literal AC_TY_WALK_BUDGET = 4096
+
+/// Mark nominal type slot `slot` of the per-query scratch `seen` (`SYM_REC_CAP` record slots, then `SYM_DU_CAP` union
+/// slots); `false` when it was already expanded (or out of range), so each nominal type is expanded once per query.
+let acTySeenMark (seen: int array) (slot: int) : bool =
+    if slot < 0 || slot >= seen.Length || seen.[slot] <> 0 then false
+    else
+        seen.[slot] <- 1
+        true
+
+/// True iff resolved type `ty` is, or structurally contains, a leaf satisfying predicate `want` (`AC_TY_NON_COPYABLE`
+/// or `AC_TY_FOREIGN_HANDLE`). Components followed: record fields, every tuple element, the `Option` payload, both
+/// `Result` sides, every payload of every union case, and the element of an array, list or view. Records and unions
+/// are expanded at most once per query (`seen`), so recursive types terminate in time linear in the type tables;
+/// `rem` additionally bounds the depth.
+let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: int array) (sym: SymStore) (st: int array) : bool =
     require (rem >= 0)
     decreases rem
-    if ty <= 0 then false
-    elif isAnyViewTy ty || isRoJsRefTy ty || ty = (int PrimType.JsValue) || ty = (int PrimType.Arena) then true
+    if ty <= 0 || rem = 0 then false
     else
         let tk = classifyType ty
-        if tk = TypeKind.View || tk = TypeKind.RoView || tk = TypeKind.InRef || tk = TypeKind.OutRef || tk = TypeKind.ByRef || tk = TypeKind.JsRef then true
+        let leafNonCopy =
+            want = AC_TY_NON_COPYABLE
+            && (isAnyViewTy ty || isRoJsRefTy ty || ty = (int PrimType.JsValue) || ty = (int PrimType.Arena)
+                || tk = TypeKind.View || tk = TypeKind.RoView || tk = TypeKind.WoView || tk = TypeKind.InRef || tk = TypeKind.OutRef
+                || tk = TypeKind.ByRef || tk = TypeKind.JsRef)
+        if leafNonCopy then true
         elif tk = TypeKind.Record then
             let _sRec = sym.Core.Rec
             let _sRecFld = sym.Core.RecFld
             let ri = ty - (int TypeRange.RecBase)
             let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
             if ri < 0 || ri >= recCnt || ri >= _sRec.NameOff.Length then false
-            elif acNameIsLinear src _sRec.NameOff.[ri] _sRec.NameLen.[ri] then true
+            elif want = AC_TY_FOREIGN_HANDLE && acNameIsTy src _sRec.NameOff.[ri] _sRec.NameLen.[ri] "CHandle" then true
+            elif want = AC_TY_NON_COPYABLE && acNameIsLinear src _sRec.NameOff.[ri] _sRec.NameLen.[ri] then true
+            elif not (acTySeenMark seen ri) then false
             else
                 let fStart = _sRec.FldStart.[ri]
                 let fCntRaw = _sRec.FldCnt.[ri]
@@ -506,29 +530,78 @@ let rec acTyIsNonCopyableAt (ty: int) (rem: int) (src: int array) (sym: SymStore
                     invariant (0 <= fi && fi <= fCnt)
                     decreases (fCnt - fi)
                     let fo = fStart + fi
-                    if rem > 0 && fo >= 0 && fo < _sRecFld.Ty.Length then hit <- acTyIsNonCopyableAt _sRecFld.Ty.[fo] (rem - 1) src sym st
+                    if fo >= 0 && fo < _sRecFld.Ty.Length then hit <- acTyReachesAt _sRecFld.Ty.[fo] (rem - 1) want seen src sym st
                     fi <- fi + 1
                 hit
+        elif tk = TypeKind.Union then
+            let _sDu = sym.Core.Du
+            let di = ty - (int TypeRange.DuBase)
+            let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
+            if di < 0 || di >= duCnt || di >= _sDu.CaseCnt.Length || not (acTySeenMark seen (SYM_REC_CAP + di)) then false
+            else
+                let cStart = _sDu.CaseStart.[di]
+                let cCntRaw = _sDu.CaseCnt.[di]
+                let cCnt = if cCntRaw > 0 then cCntRaw else 0
+                let mutable hit = false
+                let mutable ci = 0
+                while ci < cCnt && not hit do
+                    invariant (0 <= ci && ci <= cCnt)
+                    decreases (cCnt - ci)
+                    let co = cStart + ci
+                    if co >= 0 && co < sym.Core.DuCase.PayCnt.Length then
+                        let pcRaw = sym.Core.DuCase.PayCnt.[co]
+                        let pc = if pcRaw > 0 then pcRaw else 0
+                        let mutable pi = 0
+                        while pi < pc && not hit do
+                            invariant (0 <= pi && pi <= pc)
+                            decreases (pc - pi)
+                            hit <- acTyReachesAt (phgDuCasePayloadTy sym co pi) (rem - 1) want seen src sym st
+                            pi <- pi + 1
+                    ci <- ci + 1
+                hit
         elif tk = TypeKind.Tuple then
-            let _sTup = sym.Core.Tup
             let ti = ty - (int TypeRange.TupBase)
             let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
-            if ti < 0 || ti >= tupCnt || ti >= _sTup.Arity.Length || rem <= 0 then false
+            if ti < 0 || ti >= tupCnt || ti >= sym.Core.Tup.Arity.Length then false
             else
-                let ar = _sTup.Arity.[ti]
-                (ar > 0 && acTyIsNonCopyableAt _sTup.E0.[ti] (rem - 1) src sym st)
-                || (ar > 1 && acTyIsNonCopyableAt _sTup.E1.[ti] (rem - 1) src sym st)
-                || (ar > 2 && acTyIsNonCopyableAt _sTup.E2.[ti] (rem - 1) src sym st)
-                || (ar > 3 && acTyIsNonCopyableAt _sTup.E3.[ti] (rem - 1) src sym st)
+                let arRaw = sym.Core.Tup.Arity.[ti]
+                let ar = if arRaw > 0 then arRaw else 0
+                let mutable hit = false
+                let mutable ei = 0
+                while ei < ar && not hit do
+                    invariant (0 <= ei && ei <= ar)
+                    decreases (ar - ei)
+                    hit <- acTyReachesAt (phgTupElemTy sym ti ei) (rem - 1) want seen src sym st
+                    ei <- ei + 1
+                hit
+        elif tk = TypeKind.Option then
+            let oi = ty - (int TypeRange.OptBase)
+            let optCnt = st.[(stSlotIdx StateSlot.OptCnt)]
+            let slot = (symSlot SymRegion.OptBase) + oi
+            oi >= 0 && oi < optCnt && slot < sym.Raw.Length && acTyReachesAt sym.Raw.[slot] (rem - 1) want seen src sym st
+        elif tk = TypeKind.Result then
+            let _sRes = sym.Core.Res
+            let ro = ty - (int TypeRange.ResBase)
+            let resCnt = st.[(stSlotIdx StateSlot.ResCnt)]
+            ro >= 0 && ro < resCnt && ro < _sRes.OkTy.Length
+            && (acTyReachesAt _sRes.OkTy.[ro] (rem - 1) want seen src sym st || acTyReachesAt _sRes.ErrTy.[ro] (rem - 1) want seen src sym st)
+        elif tk = TypeKind.Array then acTyReachesAt (arrElemTy ty sym) (rem - 1) want seen src sym st
+        elif tk = TypeKind.List then acTyReachesAt (builtinListElemTy sym ty) (rem - 1) want seen src sym st
+        elif tk = TypeKind.View || tk = TypeKind.RoView || tk = TypeKind.WoView then acTyReachesAt (contiguousElemTy sym ty) (rem - 1) want seen src sym st
         else false
 
+/// `acTyReachesAt` with fresh per-query scratch.
+let acTyReaches (ty: int) (want: int) (src: int array) (sym: SymStore) (st: int array) : bool =
+    if ty <= 0 then false
+    else
+        let seen : int array = Array.zeroCreate (SYM_REC_CAP + SYM_DU_CAP)
+        acTyReachesAt ty AC_TY_WALK_BUDGET want seen src sym st
+
+/// True iff resolved type `ty` is not `PureCopyable`: a view, a by-reference cell, a JS reference or value, an arena,
+/// a linear token / foreign-handle record, or any composite (record, tuple, union, option, result, array, list) with
+/// such a component (see `acTyReachesAt`).
 let acTyIsNonCopyable (ty: int) (src: int array) (sym: SymStore) (st: int array) : bool =
-    // Record and tuple ids are payloads of 1000-wide `TypeRange` slices, so each table holds at most 1000 types.
-    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-    let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
-    let r = if recCnt < 0 then 0 elif recCnt > 1000 then 1000 else recCnt
-    let t = if tupCnt < 0 then 0 elif tupCnt > 1000 then 1000 else tupCnt
-    acTyIsNonCopyableAt ty (r + t + 1) src sym st
+    acTyReaches ty AC_TY_NON_COPYABLE src sym st
 
 /// True iff parameter list `ex.[pStart .. pStart + pCnt - 1]` declares `(nOff, nLen)` with a linear handle type.
 let acParamListTyIsLinear (pStart: int) (pCntRaw: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
@@ -597,11 +670,41 @@ let rec acFindLetRhsAt (nid: int) (rem: int) (nOff: int) (nLen: int) (src: int a
 let acFindLetRhs (nid: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
     if nid >= 0 then acFindLetRhsAt nid ast.Kind.Length nOff nLen src tok ast ex else -1
 
+/// True iff value pattern `pat` binds the name `(nOff, nLen)`: a binding `PatVar` (not a nullary case, `None` or a
+/// constant), or any sub-pattern of a tuple / array / constructor / or / and / cons pattern that does.
+let rec acPatBindsAt (pat: int) (rem: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    require (rem >= 0)
+    decreases rem
+    if pat < 0 || pat >= ast.Kind.Length || rem = 0 then false
+    else
+        let k = (int ast.Kind.[pat])
+        if k = (int NodeKind.PatVar) then
+            let t = ast.F1.[pat].Idx
+            t >= 0 && toPatVarKind ast.F4.[pat].Idx = PatVarKind.Bind && bytesEq src (tokStart tok t) (tokLen tok t) src nOff nLen
+        elif k = (int NodeKind.PatOr) || k = (int NodeKind.PatAnd) || k = (int NodeKind.PatCons) then
+            acPatBindsAt ast.F1.[pat].Idx (rem - 1) nOff nLen src tok ast ex || acPatBindsAt ast.F2.[pat].Idx (rem - 1) nOff nLen src tok ast ex
+        elif k = (int NodeKind.PatTup) || k = (int NodeKind.PatArr) || k = (int NodeKind.PatCtor) then
+            // Sub-pattern list: `(F1 start, F2 count)` for tuples / arrays, `(F2 start, F3 count)` for constructors.
+            let isCtor = k = (int NodeKind.PatCtor)
+            let ps = if isCtor then ast.F2.[pat].Idx else ast.F1.[pat].Idx
+            let pcRaw = if isCtor then ast.F3.[pat].Idx else ast.F2.[pat].Idx
+            let pc = if pcRaw > 0 then pcRaw else 0
+            let mutable hit = false
+            let mutable i = 0
+            while i < pc && not hit do
+                invariant (0 <= i && i <= pc)
+                decreases (pc - i)
+                hit <- acPatBindsAt (acExAt ex (ps + i)) (rem - 1) nOff nLen src tok ast ex
+                i <- i + 1
+            hit
+        else false
+
 /// Lexical binder of the name `(nOff, nLen)` visible at node `target`, searched from subtree root `nid`:
 /// `-2` when `target` is not inside `nid`; `-1` when it is but no binder inside `nid` is in scope (a function
 /// parameter or a module-level name); otherwise the innermost binder in scope: a `Let` / `LetTup` statement that
 /// precedes the target's statement in an enclosing block (a non-recursive `let` is not visible in its own
-/// right-hand side), a `Lambda` whose parameter list names it, or a `For` whose loop variable it is.
+/// right-hand side), a `Lambda` whose parameter list names it, a `For` whose loop variable it is, or a `MatchArm`
+/// whose pattern binds it (scoping over the arm's guard and body).
 let rec acBinderAt (nid: int) (rem: int) (target: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
     require (nid >= 0 && rem >= 0)
     decreases rem
@@ -653,7 +756,28 @@ let rec acBinderAt (nid: int) (rem: int) (target: int) (nOff: int) (nLen: int) (
             if bound then nid else -1
         elif k = (int NodeKind.For) && ast.F1.[nid].Idx >= 0
             && bytesEq src (tokStart tok ast.F1.[nid].Idx) (tokLen tok ast.F1.[nid].Idx) src nOff nLen then nid
+        elif k = (int NodeKind.MatchArm) && acPatBindsAt ast.F1.[nid].Idx rem nOff nLen src tok ast ex then nid
         else -1
+
+/// For a `LetTup` binder `b` (`let (x0, .., xn) = rhs`) declaring `(nOff, nLen)` in slot `i`: element `i` of `rhs`
+/// (ascriptions stripped) when `rhs` is a tuple literal of the same arity, else `-1`.
+let acLetTupElem (b: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    if b < 0 || b >= ast.Kind.Length || (int ast.Kind.[b]) <> (int NodeKind.LetTup) then -1
+    else
+        let arRaw = ast.F2.[b].Idx
+        let ar = if arRaw > 0 then arRaw else 0
+        let mutable slot = -1
+        let mutable ti = 0
+        while ti < ar do
+            invariant (0 <= ti && ti <= ar)
+            decreases (ar - ti)
+            let nt = acExAt ex (ast.F1.[b].Idx + ti)
+            // The last matching slot wins, as the innermost of duplicate names would.
+            if nt >= 0 && bytesEq src (tokStart tok nt) (tokLen tok nt) src nOff nLen then slot <- ti
+            ti <- ti + 1
+        let rhs = acPeel ast.F3.[b].Idx ast
+        if slot < 0 || rhs < 0 || rhs >= ast.Kind.Length || (int ast.Kind.[rhs]) <> (int NodeKind.Tuple) || ast.F2.[rhs].Idx <> ar then -1
+        else acPeel (acExAt ex (ast.F1.[rhs].Idx + slot)) ast
 
 /// Lexical binder (see `acBinderAt`) of the variable `Var` node `v` inside `fnBody`: a binder node id `>= 0`, or `-1`
 /// for a parameter of the enclosing declaration (or a module-level name). Together with the variable's name this is the
@@ -666,16 +790,26 @@ let acVarBinder (v: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: As
         let b = acBinderAt fnBody ast.Kind.Length v (tokStart tok t) (tokLen tok t) src tok ast ex
         if b >= 0 then b else -1
 
-/// Alias-chain walk from `Var` node `cur` (see `acAliasRootVar`): while the lexical binder of `cur` is a `let` whose
-/// right-hand side is a plain variable that precedes `cur`, step to that variable. A parameter, a non-`Let` binder
-/// (`Lambda` / `For` / `LetTup`) or a non-variable right-hand side ends the chain at `cur`.
+/// Value bound to `Var` node `cur` by its lexical binder `b`: the right-hand side of a `Let`, or the matching element
+/// of a tuple-literal right-hand side of a `LetTup` (`let (a, _) = (tok, 1)` binds `a` to `tok`); else `-1`.
+let acBoundValue (cur: int) (b: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    if b < 0 || b >= ast.Kind.Length || cur < 0 || cur >= ast.Kind.Length || ast.F1.[cur].Idx < 0 then -1
+    elif (int ast.Kind.[b]) = (int NodeKind.Let) then acPeel ast.F4.[b].Idx ast
+    elif (int ast.Kind.[b]) = (int NodeKind.LetTup) then
+        let t = ast.F1.[cur].Idx
+        acLetTupElem b (tokStart tok t) (tokLen tok t) src tok ast ex
+    else -1
+
+/// Alias-chain walk from `Var` node `cur` (see `acAliasRootVar`): while the lexical binder of `cur` binds it to a
+/// plain variable that precedes `cur` (a `let` right-hand side, or the matching element of a `LetTup` tuple literal),
+/// step to that variable. A parameter, a `Lambda` / `For` / `MatchArm` binder or a non-variable value ends the chain.
 let rec acAliasRootAt (cur: int) (rem: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
     require (rem >= 0)
     decreases rem
     let b = acVarBinder cur fnBody src tok ast ex
-    if b < 0 || rem = 0 || (int ast.Kind.[b]) <> (int NodeKind.Let) then cur
+    if b < 0 || rem = 0 then cur
     else
-        let rhs = acPeel ast.F4.[b].Idx ast
+        let rhs = acBoundValue cur b src tok ast ex
         if rhs >= 0 && rhs < cur && (int ast.Kind.[rhs]) = (int NodeKind.Var) && ast.F1.[rhs].Idx >= 0 then
             acAliasRootAt rhs (rem - 1) fnBody src tok ast ex
         else cur
@@ -699,14 +833,12 @@ let acInAliasClass (n: int) (rootB: int) (rOff: int) (rLen: int) (fnBody: int) (
 
 /// The non-variable origin expression of the alias chain of `n` (`let s2 = s1; let s1 = Actor.self ()` -> the
 /// `Actor.self ()` call), `n` itself when it is not a variable, or `-1` for a chain rooted at a parameter or at a
-/// non-`let` binder. The origin is the right-hand side of the root's lexical `let` binder.
+/// binder that binds no known value. The origin is the value the root's lexical binder binds (see `acBoundValue`).
 let acAliasOrigin (n: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
     let p = acPeel n ast
     let r = acAliasRootVar p fnBody src tok ast ex
     if r < 0 then p
-    else
-        let b = acVarBinder r fnBody src tok ast ex
-        if b >= 0 && (int ast.Kind.[b]) = (int NodeKind.Let) then acPeel ast.F4.[b].Idx ast else -1
+    else acBoundValue r (acVarBinder r fnBody src tok ast ex) src tok ast ex
 
 /// True iff node `x` lies inside the subtree rooted at `nid`.
 let rec acSubtreeHasAt (nid: int) (rem: int) (x: int) (ast: AstSoA) (ex: int array) : bool =
@@ -888,11 +1020,48 @@ let acCallClaims (n: int) (fnBody: int) (mode: int) (rootB: int) (nOff: int) (nL
         let want = if mode = AC_USE_RESUME then AC_IN_DC_RESUME else AC_IN_PAT_STEP
         if acCallCode n src tok ast sym st = want && acInAliasClass (acArg n 0 ast ex) rootB nOff nLen fnBody src tok ast ex then 1 else 0
 
+/// The lambda bound by local closure `let g = fun ... -> ...` when `Var` node `v` names `g` (its lexical binder is that
+/// `let`), else `-1`.
+let acLocalClosureOf (v: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    if v < 0 || v >= ast.Kind.Length || (int ast.Kind.[v]) <> (int NodeKind.Var) then -1
+    else
+        let b = acVarBinder v fnBody src tok ast ex
+        if b < 0 || (int ast.Kind.[b]) <> (int NodeKind.Let) then -1
+        else
+            let rhs = acPeel ast.F4.[b].Idx ast
+            if rhs >= 0 && rhs < ast.Kind.Length && (int ast.Kind.[rhs]) = (int NodeKind.Lambda) then rhs else -1
+
+/// True iff local closure binding `letB` (declaring `(nOff, nLen)`) is used anywhere in `nid` other than as the direct
+/// callee of a call (`g x`): passed, returned, stored or aliased, after which its invocations are no longer visible.
+let rec acClosureEscapesAt (nid: int) (rem: int) (fnBody: int) (letB: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    require (nid >= 0 && rem >= 0)
+    decreases rem
+    if nid < 0 || nid >= ast.Kind.Length then false
+    elif (int ast.Kind.[nid]) = (int NodeKind.Var) then
+        acIsVarNamed nid nOff nLen src tok ast && acVarBinder nid fnBody src tok ast ex = letB
+    else
+        let isCall = (int ast.Kind.[nid]) = (int NodeKind.Call)
+        let cc = acChildCnt nid ast
+        let mutable hit = false
+        let mutable i = 0
+        while i < cc && not hit do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acChildAt nid i ast ex
+            // A plain-variable callee is an invocation, not an escape.
+            let directCallee = isCall && i = 0 && c >= 0 && (int ast.Kind.[c]) = (int NodeKind.Var)
+            if c >= 0 && rem > 0 && not directCallee then hit <- acClosureEscapesAt c (rem - 1) fnBody letB nOff nLen src tok ast ex
+            i <- i + 1
+        hit
+
 /// Claims on the alias class rooted at `(rootB, nOff, nLen)` (see `acCallClaims`) along the worst (`wantMax`) or best
 /// (`not wantMax`) normally returning path of `nid`. Sequencing adds, `if` / `match` take the max (resp. min) over
 /// branches, a loop body counts as repeatable for the max and as possibly-skipped for the min. A lambda body counts
-/// on both sides: a claim captured in a closure is a claim. Binding the value (`let _ = tok`, `let alias = tok`) is
-/// not a claim; claims through an alias count against the class root.
+/// as possibly never run (min `0`) and possibly run many times (max saturates on any claim), except: the body lambda
+/// of `Actor.turnStrictFuel` / `DCont.frame` runs once; and a local closure `let g = fun ...` that is only ever invoked
+/// directly (`g x`, see `acClosureEscapesAt`) claims nothing where it is defined and its body's claims at every
+/// invocation. Binding the value (`let _ = tok`, `let alias = tok`) is not a claim; claims through an alias count
+/// against the class root.
 let rec acUseCntAt (nid: int) (rem: int) (fnBody: int) (mode: int) (wantMax: bool) (rootB: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (nid >= 0 && rem >= 0)
     decreases rem
@@ -940,15 +1109,44 @@ let rec acUseCntAt (nid: int) (rem: int) (fnBody: int) (mode: int) (wantMax: boo
             let uh = if c1 >= 0 then acUseCntAt c1 (rem - 1) fnBody mode wantMax rootB nOff nLen src tok ast ex sym st else 0
             let ub = if c2 >= 0 then acUseCntAt c2 (rem - 1) fnBody mode wantMax rootB nOff nLen src tok ast ex sym st else 0
             acSat (ul + uh + (if wantMax then ub + ub else 0))
+        elif k = (int NodeKind.Lambda) then
+            // A closure may run zero times or many times: a claim inside it is guaranteed nowhere (min `0`) and
+            // repeatable everywhere (max saturates). Run-once bodies of `Actor.turnStrictFuel` / `DCont.frame` are
+            // counted at their call site below and never reach here.
+            let body = ast.F3.[nid].Idx
+            let bc = if body >= 0 then acUseCntAt body (rem - 1) fnBody mode wantMax rootB nOff nLen src tok ast ex sym st else 0
+            if wantMax && bc > 0 then AC_USE_SAT else 0
+        elif k = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 && acPeel ast.F4.[nid].Idx ast >= 0
+            && (int ast.Kind.[acPeel ast.F4.[nid].Idx ast]) = (int NodeKind.Lambda) then
+            // `let g = fun ... -> body`: a closure that is only invoked directly is counted at its invocations (the
+            // `Call` case below); one that escapes falls back to the conservative lambda rule.
+            let lam = acPeel ast.F4.[nid].Idx ast
+            let body = ast.F3.[lam].Idx
+            let bcMax = if body >= 0 then acUseCntAt body (rem - 1) fnBody mode true rootB nOff nLen src tok ast ex sym st else 0
+            let gt = ast.F1.[nid].Idx
+            if bcMax = 0 then 0
+            elif fnBody < 0 || acClosureEscapesAt fnBody ast.Kind.Length fnBody nid (tokStart tok gt) (tokLen tok gt) src tok ast ex then
+                (if wantMax then AC_USE_SAT else 0)
+            else 0
         else
             let cc = acChildCnt nid ast
             let mutable total = acCallClaims nid fnBody mode rootB nOff nLen src tok ast ex sym st
+            // The body lambda of a strict-fuel turn / continuation frame runs exactly once: count its body inline.
+            let code = if k = (int NodeKind.Call) then acCallCode nid src tok ast sym st else AC_IN_NONE
+            let runOnce = code = AC_IN_TURN_FUEL || code = AC_IN_DC_FRAME
+            // A direct invocation `g x` of a local closure runs its body once more.
+            if k = (int NodeKind.Call) && code = AC_IN_NONE then
+                let lam = acLocalClosureOf ast.F1.[nid].Idx fnBody src tok ast ex
+                let body = if lam >= 0 then ast.F3.[lam].Idx else -1
+                if body >= 0 then total <- acSat (total + acUseCntAt body (rem - 1) fnBody mode wantMax rootB nOff nLen src tok ast ex sym st)
             let mutable i = 0
             while i < cc do
                 invariant (0 <= i && i <= cc)
                 decreases (cc - i)
                 let c = acChildAt nid i ast ex
-                if c >= 0 then total <- acSat (total + acUseCntAt c (rem - 1) fnBody mode wantMax rootB nOff nLen src tok ast ex sym st)
+                let pc = acPeel c ast
+                let c2 = if runOnce && i > 0 && pc >= 0 && (int ast.Kind.[pc]) = (int NodeKind.Lambda) then ast.F3.[pc].Idx else c
+                if c2 >= 0 then total <- acSat (total + acUseCntAt c2 (rem - 1) fnBody mode wantMax rootB nOff nLen src tok ast ex sym st)
                 i <- i + 1
             total
 
@@ -997,6 +1195,12 @@ let acCaptureIsNonCopyable (u: int) (dn: int) (fnBody: int) (src: int array) (to
                         if rhs >= 0 && rhs < cur && rhs < lim && acTyIsNonCopyable ast.Ty.[rhs].Idx src sym st then bad <- true
                         elif rhs >= 0 && rhs < cur then cur <- rhs
                         else settled <- true
+                elif (int ast.Kind.[b]) = (int NodeKind.LetTup) then
+                    // `let (a, _) = (v, ..)`: follow the matching tuple-literal element.
+                    let e = acBoundValue cur b src tok ast ex
+                    if e >= 0 && e < cur && acTyIsNonCopyable ast.Ty.[e].Idx src sym st then bad <- true
+                    elif e >= 0 && e < cur then cur <- e
+                    else settled <- true
                 else settled <- true
         hops <- hops + 1
     bad
@@ -1118,53 +1322,10 @@ let acIsSelfRef (target: int) (fnBody: int) (src: int array) (tok: TokenSoA) (as
     if target < 0 || target >= ast.Kind.Length then false
     else acCallCode (acAliasOrigin target fnBody src tok ast ex) src tok ast sym st = AC_IN_SELF
 
-/// True iff resolved type `ty` is a foreign `CHandle` record (any instantiation) or a record / tuple with such a
-/// component, followed with the structural budget `rem` (see `acTyIsNonCopyableAt`).
-let rec acTyHasForeignHandleAt (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int array) : bool =
-    require (rem >= 0)
-    decreases rem
-    if ty <= 0 then false
-    else
-        let tk = classifyType ty
-        if tk = TypeKind.Record then
-            let _sRec = sym.Core.Rec
-            let _sRecFld = sym.Core.RecFld
-            let ri = ty - (int TypeRange.RecBase)
-            let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-            if ri < 0 || ri >= recCnt || ri >= _sRec.NameOff.Length then false
-            elif acNameIsTy src _sRec.NameOff.[ri] _sRec.NameLen.[ri] "CHandle" then true
-            else
-                let fStart = _sRec.FldStart.[ri]
-                let fCntRaw = _sRec.FldCnt.[ri]
-                let fCnt = if fCntRaw > 0 then fCntRaw else 0
-                let mutable hit = false
-                let mutable fi = 0
-                while fi < fCnt && not hit do
-                    invariant (0 <= fi && fi <= fCnt)
-                    decreases (fCnt - fi)
-                    let fo = fStart + fi
-                    if rem > 0 && fo >= 0 && fo < _sRecFld.Ty.Length then hit <- acTyHasForeignHandleAt _sRecFld.Ty.[fo] (rem - 1) src sym st
-                    fi <- fi + 1
-                hit
-        elif tk = TypeKind.Tuple then
-            let _sTup = sym.Core.Tup
-            let ti = ty - (int TypeRange.TupBase)
-            let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
-            if ti < 0 || ti >= tupCnt || ti >= _sTup.Arity.Length || rem <= 0 then false
-            else
-                let ar = _sTup.Arity.[ti]
-                (ar > 0 && acTyHasForeignHandleAt _sTup.E0.[ti] (rem - 1) src sym st)
-                || (ar > 1 && acTyHasForeignHandleAt _sTup.E1.[ti] (rem - 1) src sym st)
-                || (ar > 2 && acTyHasForeignHandleAt _sTup.E2.[ti] (rem - 1) src sym st)
-                || (ar > 3 && acTyHasForeignHandleAt _sTup.E3.[ti] (rem - 1) src sym st)
-        else false
-
+/// True iff resolved type `ty` is a foreign `CHandle` record (any instantiation) or any composite (record, tuple,
+/// union, option, result, array, list, view) with such a component (see `acTyReachesAt`).
 let acTyHasForeignHandle (ty: int) (src: int array) (sym: SymStore) (st: int array) : bool =
-    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
-    let tupCnt = st.[(stSlotIdx StateSlot.TupCnt)]
-    let r = if recCnt < 0 then 0 elif recCnt > 1000 then 1000 else recCnt
-    let t = if tupCnt < 0 then 0 elif tupCnt > 1000 then 1000 else tupCnt
-    acTyHasForeignHandleAt ty (r + t + 1) src sym st
+    acTyReaches ty AC_TY_FOREIGN_HANDLE src sym st
 
 /// True iff declared type node `tyN` names `CHandle` (any instantiation).
 let acTyNodeIsForeignHandle (tyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
@@ -1220,6 +1381,10 @@ let acCarriesForeignHandle (msgArg: int) (dn: int) (fnBody: int) (src: int array
                 else
                     let rhs = acPeel ast.F4.[b].Idx ast
                     if rhs >= 0 && rhs < cur then cur <- rhs else settled <- true
+            elif (int ast.Kind.[b]) = (int NodeKind.LetTup) then
+                // `let (a, _) = (h, ..)`: follow the matching tuple-literal element.
+                let e = acBoundValue cur b src tok ast ex
+                if e >= 0 && e < cur then cur <- e else settled <- true
             else settled <- true
         hops <- hops + 1
     bad
