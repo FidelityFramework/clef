@@ -120,9 +120,9 @@ let ccTokIs (t: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) : 
     t >= 0 && bytesEq src (tokStart tok t) (tokLen tok t) src nOff nLen
 
 /// Smallest node id of the subtree rooted at `n` (for a turn lambda body, the lowest node of the body).
-let rec ccSubtreeMinAt (n: int) (ast: AstSoA) (ex: int array) : int =
-    require (n >= 0)
-    decreases n
+let rec ccSubtreeMinAt (n: int) (rem: int) (ast: AstSoA) (ex: int array) : int =
+    require (n >= 0 && rem >= 0)
+    decreases rem
     if n >= ast.Kind.Length then n
     else
         let cc = acChildCnt n ast
@@ -132,16 +132,16 @@ let rec ccSubtreeMinAt (n: int) (ast: AstSoA) (ex: int array) : int =
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt n i ast ex
-            if c >= 0 && c < n then
-                let cm = ccSubtreeMinAt c ast ex
+            if c >= 0 && rem > 0 then
+                let cm = ccSubtreeMinAt c (rem - 1) ast ex
                 if cm < m then m <- cm
             i <- i + 1
         m
 
 /// Number of `name <- ...` reassignments of `(nOff, nLen)` inside the subtree rooted at `n`.
-let rec ccAssignsInAt (n: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
-    require (n >= 0)
-    decreases n
+let rec ccAssignsInAt (n: int) (rem: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    require (n >= 0 && rem >= 0)
+    decreases rem
     if n >= ast.Kind.Length then 0
     else
         let cc = acChildCnt n ast
@@ -151,7 +151,7 @@ let rec ccAssignsInAt (n: int) (nOff: int) (nLen: int) (src: int array) (tok: To
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt n i ast ex
-            if c >= 0 && c < n then total <- total + ccAssignsInAt c nOff nLen src tok ast ex
+            if c >= 0 && rem > 0 then total <- total + ccAssignsInAt c (rem - 1) nOff nLen src tok ast ex
             i <- i + 1
         total
 
@@ -216,14 +216,14 @@ let rec ccEntryValueAt (n: int) (scope: int) (lo: int) (loop: int) (ok: int arra
                 let nLen = tokLen tok t
                 let assigns = ccNameBinders lo scope nOff nLen ok src tok ast ex
                 let binders = ok.[0]
-                let inLoop = if assigns > 0 && loop >= 0 then ccAssignsInAt loop nOff nLen src tok ast ex else 0
+                let inLoop = if assigns > 0 && loop >= 0 then ccAssignsInAt loop ast.Kind.Length nOff nLen src tok ast ex else 0
                 if binders > 1 || assigns > inLoop then
                     // Shadowed, or reassigned outside the measured loop: no single entry value.
                     ok.[0] <- 0
                     0
                 elif binders = 1 then
                     let rhs = acFindLetRhs scope nOff nLen src tok ast ex
-                    let before = if assigns = 0 || loop < 0 then n else ccSubtreeMinAt loop ast ex
+                    let before = if assigns = 0 || loop < 0 then n else ccSubtreeMinAt loop ast.Kind.Length ast ex
                     if rhs >= 0 && rhs < n && rhs < before then ccEntryValueAt rhs scope lo loop ok src tok ast ex sym st
                     else
                         // Bound by a parameter, pattern or loop variable: a run-time value.
@@ -284,9 +284,9 @@ let ccIsUnboundedLoopKind (k: int) : bool =
     k = (int NodeKind.ArrComp) || k = (int NodeKind.CeSeqFor) || k = (int NodeKind.CeAsyncAll)
 
 /// True iff subtree `n` contains a loop (its back-edges would count against the turn).
-let rec ccHasLoopAt (n: int) (ast: AstSoA) (ex: int array) : bool =
-    require (n >= 0)
-    decreases n
+let rec ccHasLoopAt (n: int) (rem: int) (ast: AstSoA) (ex: int array) : bool =
+    require (n >= 0 && rem >= 0)
+    decreases rem
     if n >= ast.Kind.Length then false
     else
         let k = (int ast.Kind.[n])
@@ -299,7 +299,7 @@ let rec ccHasLoopAt (n: int) (ast: AstSoA) (ex: int array) : bool =
                 invariant (0 <= i && i <= cc)
                 decreases (cc - i)
                 let c = acChildAt n i ast ex
-                if c >= 0 && c < n then hit <- ccHasLoopAt c ast ex
+                if c >= 0 && rem > 0 then hit <- ccHasLoopAt c (rem - 1) ast ex
                 i <- i + 1
             hit
 
@@ -347,10 +347,12 @@ let ccEnqueue (fi: int) (visited: int array) (work: int array) (workCnt: int arr
 /// Upper bound on fuel units (loop back-edges) consumed by turn sub-expression `n` within turn body `scope`
 /// (node range `[lo, scope]`), saturated at `budget + 1`; `CC_FUEL_UNBOUNDED` when no bound is established.
 /// Direct user callees are enqueued for the transitive scan in `ccTryElideTurnFuel`.
-let rec ccTurnFuelCostAt (n: int) (scope: int) (lo: int) (budget: int) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    require (n >= 0 && budget >= 0 && budget <= CC_BUDGET_CAP && ok.Length >= 1 && workCnt.Length >= 1)
-    decreases n
+let rec ccTurnFuelCostAt (n: int) (rem: int) (scope: int) (lo: int) (budget: int) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (n >= 0 && rem >= 0 && budget >= 0 && budget <= CC_BUDGET_CAP && ok.Length >= 1 && workCnt.Length >= 1)
+    decreases rem
+    // An exhausted depth budget (unreachable for a well-formed AST) establishes no bound.
     if n >= ast.Kind.Length then 0
+    elif rem = 0 then CC_FUEL_UNBOUNDED
     else
         let k = (int ast.Kind.[n])
         if k = (int NodeKind.While) then
@@ -364,8 +366,8 @@ let rec ccTurnFuelCostAt (n: int) (scope: int) (lo: int) (budget: int) (ok: int 
                 let e0 = ccEntryValueAt measure scope lo n ok src tok ast ex sym st
                 if ok.[0] = 0 || e0 < 0 then CC_FUEL_UNBOUNDED
                 else
-                    let inner = ccTurnFuelCostAt body scope lo budget ok visited work workCnt src tok ast ex sym st
-                    let condC = ccTurnFuelCostAt cond scope lo budget ok visited work workCnt src tok ast ex sym st
+                    let inner = ccTurnFuelCostAt body (rem - 1) scope lo budget ok visited work workCnt src tok ast ex sym st
+                    let condC = ccTurnFuelCostAt cond (rem - 1) scope lo budget ok visited work workCnt src tok ast ex sym st
                     if inner < 0 || condC < 0 then CC_FUEL_UNBOUNDED
                     elif e0 >= budget then budget + 1
                     else
@@ -384,7 +386,7 @@ let rec ccTurnFuelCostAt (n: int) (scope: int) (lo: int) (budget: int) (ok: int 
                 let hv = ccEntryValueAt hi scope lo (-1) ok src tok ast ex sym st
                 if not lOk || ok.[0] = 0 then CC_FUEL_UNBOUNDED
                 else
-                    let inner = ccTurnFuelCostAt body scope lo budget ok visited work workCnt src tok ast ex sym st
+                    let inner = ccTurnFuelCostAt body (rem - 1) scope lo budget ok visited work workCnt src tok ast ex sym st
                     if inner < 0 then CC_FUEL_UNBOUNDED
                     elif hv < lv then 0
                     else
@@ -406,17 +408,17 @@ let rec ccTurnFuelCostAt (n: int) (scope: int) (lo: int) (budget: int) (ok: int 
                 invariant (0 <= i && i <= cc)
                 decreases (cc - i)
                 let c = acChildAt n i ast ex
-                if c >= 0 && c < n then
-                    let cv = ccTurnFuelCostAt c scope lo budget ok visited work workCnt src tok ast ex sym st
+                if c >= 0 then
+                    let cv = ccTurnFuelCostAt c (rem - 1) scope lo budget ok visited work workCnt src tok ast ex sym st
                     if cv < 0 then total <- CC_FUEL_UNBOUNDED
                     else total <- ccFuelAdd total cv budget
                 i <- i + 1
             total
 
 /// `true` iff every call in callee body subtree `n` is free or a direct call (enqueued); `false` on any opaque call.
-let rec ccScanCalleeCallsAt (n: int) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    require (n >= 0 && workCnt.Length >= 1)
-    decreases n
+let rec ccScanCalleeCallsAt (n: int) (rem: int) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (n >= 0 && rem >= 0 && workCnt.Length >= 1)
+    decreases rem
     if n >= ast.Kind.Length then true
     else
         let mutable ok = true
@@ -430,7 +432,7 @@ let rec ccScanCalleeCallsAt (n: int) (visited: int array) (work: int array) (wor
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt n i ast ex
-            if c >= 0 && c < n then ok <- ccScanCalleeCallsAt c visited work workCnt src tok ast ex sym st
+            if c >= 0 && rem > 0 then ok <- ccScanCalleeCallsAt c (rem - 1) visited work workCnt src tok ast ex sym st
             i <- i + 1
         ok
 
@@ -454,10 +456,10 @@ let ccTryElideTurnFuel (turnCall: int) (ok: int array) (visited: int array) (wor
             else
                 let pStart = ast.F1.[lam].Idx
                 let p0 = if ast.F2.[lam].Idx > 0 then acExAt ex pStart else -1
-                let bMin = ccSubtreeMinAt body ast ex
+                let bMin = ccSubtreeMinAt body ast.Kind.Length ast ex
                 let lo = if p0 >= 0 && p0 < bMin then p0 else bMin
                 workCnt.[0] <- 0
-                let cost = ccTurnFuelCostAt body body lo budget ok visited work workCnt src tok ast ex sym st
+                let cost = ccTurnFuelCostAt body ast.Kind.Length body lo budget ok visited work workCnt src tok ast ex sym st
                 let mutable elidable = cost >= 0 && cost <= budget
                 // Transitive callee closure: each reachable function once, bounded by the function table.
                 let mutable wi = 0
@@ -468,8 +470,8 @@ let ccTryElideTurnFuel (turnCall: int) (ok: int array) (visited: int array) (wor
                     let dn = if fi >= 0 && fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
                     let fb = if dn >= 0 && dn < ast.Kind.Length then ast.F5.[dn] else -1
                     if fb < 0 then elidable <- false
-                    elif ccHasLoopAt fb ast ex then elidable <- false
-                    elif not (ccScanCalleeCallsAt fb visited work workCnt src tok ast ex sym st) then elidable <- false
+                    elif ccHasLoopAt fb ast.Kind.Length ast ex then elidable <- false
+                    elif not (ccScanCalleeCallsAt fb ast.Kind.Length visited work workCnt src tok ast ex sym st) then elidable <- false
                     wi <- wi + 1
                 let enq = if workCnt.[0] < 0 then 0 elif workCnt.[0] < work.Length then workCnt.[0] else work.Length
                 let mutable ri = 0

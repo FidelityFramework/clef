@@ -42,9 +42,9 @@ prove pm_chain_bounded =
 
 /// True iff `nid` contains a `prove let (nOff, nLen)` ghost binding (searched through runtime children only:
 /// a ghost binding is a block statement, which is itself a child).
-let rec pmHasProveLetAt (nid: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
-    require (nid >= 0)
-    decreases nid
+let rec pmHasProveLetAt (nid: int) (rem: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    require (nid >= 0 && rem >= 0)
+    decreases rem
     if nid >= ast.Kind.Length then false
     elif (int ast.Kind.[nid]) = (int NodeKind.ProveLet) && ast.F1.[nid].Idx >= 0
         && bytesEq src (tokStart tok ast.F1.[nid].Idx) (tokLen tok ast.F1.[nid].Idx) src nOff nLen then true
@@ -56,7 +56,7 @@ let rec pmHasProveLetAt (nid: int) (nOff: int) (nLen: int) (src: int array) (tok
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt nid i ast ex
-            if c >= 0 && c < nid then hit <- pmHasProveLetAt c nOff nLen src tok ast ex
+            if c >= 0 && rem > 0 then hit <- pmHasProveLetAt c (rem - 1) nOff nLen src tok ast ex
             i <- i + 1
         hit
 
@@ -65,7 +65,7 @@ let pmIsGhostRef (a: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: A
     if a < 0 || a >= ast.Kind.Length || (int ast.Kind.[a]) <> (int NodeKind.Var) || ast.F1.[a].Idx < 0 || fnBody < 0 then false
     else
         let t = ast.F1.[a].Idx
-        pmHasProveLetAt fnBody (tokStart tok t) (tokLen tok t) src tok ast ex
+        pmHasProveLetAt fnBody ast.Kind.Length (tokStart tok t) (tokLen tok t) src tok ast ex
 
 /// The protocol-valued expression `p` resolved through `let` aliases to a `Pat.protocol` / `Pat.step` call, or `-1`.
 let pmResolveProto (p: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
@@ -135,6 +135,9 @@ let pmCheckStep (n: int) (fnBody: int) (acc: int array) (bounds: int array) (ok:
         let code = acCallCode cur src tok ast sym st
         if code = AC_IN_PAT_PROTOCOL then root <- cur
         elif code = AC_IN_PAT_STEP then
+            // A `prove let` ghost session as the advanced protocol is `CCS8485` (reported by the expression
+            // checker); the chain through it carries no runtime multiset to cost here.
+            if pmIsGhostRef (acArg cur 0 ast ex) fnBody src tok ast ex then acc.[3] <- 1
             let sArg = acArg cur 1 ast ex
             let rArg = acArg cur 2 ast ex
             let adm = acConst (acArg cur 3 ast ex) ok src tok ast ex sym st
@@ -164,7 +167,8 @@ let pmCheckStep (n: int) (fnBody: int) (acc: int array) (bounds: int array) (ok:
             elif acc.[0] > bounds.[0] || acc.[1] > bounds.[1] then
                 acReport "CCS8377 [PatProtocolMultisetViolation]: the sends or receives exceed the declared bounded `!`/`?` multiset protocol" anchor DiagKind.PatProtocolMultisetViolation tok sym st
 
-/// `CCS8378` for `Pat.selectiveReceive tag0 tag1 msgTag`: distinct non-negative literal table tags.
+/// `CCS8378` for `Pat.selectiveReceive tag0 tag1 msgTag`: distinct non-negative literal table tags, and a literal
+/// message tag that is one of the two table entries (any other literal tag has no dispatch slot).
 let pmCheckSelect (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (ok.Length >= 1)
     let t0 = acConst (acArg n 0 ast ex) ok src tok ast ex sym st
@@ -173,14 +177,44 @@ let pmCheckSelect (n: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast
     let ok1 = ok.[0] <> 0
     let m = acConst (acArg n 2 ast ex) ok src tok ast ex sym st
     let mOk = ok.[0] <> 0
-    if not (ok0 && ok1) || t0 < 0 || t1 < 0 || t0 = t1 || (mOk && m < 0) then
+    if not (ok0 && ok1) || t0 < 0 || t1 < 0 || t0 = t1 || (mOk && (m < 0 || (m <> t0 && m <> t1))) then
         acReport "CCS8378 [PatSelectiveReceiveDuplicateTag]: the selective-receive tag table has a duplicate, non-literal or out-of-range tag" (acCallTok n ast) DiagKind.PatSelectiveReceiveDuplicateTag tok sym st
 
+/// Affine session state (`CCS8377`): a `PatSession` value, through all of its local aliases (`let q = p`), is advanced
+/// by at most one `Pat.step` on any execution path. Stepping one session twice (`let p1 = Pat.step p0 ...` and
+/// `let p2 = Pat.step p0 ...`, or one step inside a loop) forks the protocol state and admits each fork the full
+/// remaining multiset, so the declared bound would no longer cover the sum. Branches that each step once are fine.
+let pmCheckAffineSession (t: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if t >= 0 && acUseCnt fnBody fnBody AC_USE_PAT_STEP true (tokStart tok t) (tokLen tok t) src tok ast ex sym st > 1 then
+        acReport "CCS8377 [PatProtocolMultisetViolation]: one protocol session is advanced more than once on a path, forking its bounded `!`/`?` multiset" t DiagKind.PatProtocolMultisetViolation tok sym st
+
+/// `pmCheckAffineSession` for every `PatSession` parameter of declaration `dn`.
+let pmCheckSessionParams (dn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if dn >= 0 && dn < ast.Kind.Length then
+        let pStart = ast.F2.[dn].Idx
+        let pCntRaw = ast.F3.[dn].Idx
+        let pCnt = if pCntRaw > 0 then pCntRaw else 0
+        let mutable pi = 0
+        while pi < pCnt do
+            invariant (0 <= pi && pi <= pCnt)
+            decreases (pCnt - pi)
+            let pn = acExAt ex (pStart + pi)
+            if pn >= 0 && pn < ast.Kind.Length then
+                let tyN = ast.F2.[pn].Idx
+                if tyN >= 0 && tyN < ast.Kind.Length && (int ast.Kind.[tyN]) = (int NodeKind.TyNamed) && tokEqLit src tok ast.F1.[tyN].Idx "PatSession" then
+                    pmCheckAffineSession ast.F1.[pn].Idx fnBody src tok ast ex sym st
+            pi <- pi + 1
+
 /// Visit every Pat call in `nid` (function body `fnBody`) and run the per-site checks.
-let rec pmScanAt (nid: int) (fnBody: int) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    require (nid >= 0 && acc.Length >= 4 && bounds.Length >= 2 && ok.Length >= 1)
-    decreases nid
+let rec pmScanAt (nid: int) (rem: int) (fnBody: int) (acc: int array) (bounds: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (nid >= 0 && rem >= 0 && acc.Length >= 4 && bounds.Length >= 2 && ok.Length >= 1)
+    decreases rem
     if nid < ast.Kind.Length then
+        if (int ast.Kind.[nid]) = (int NodeKind.Let) && ast.F1.[nid].Idx >= 0 then
+            let rhsCode = acCallCode (acPeel ast.F4.[nid].Idx ast) src tok ast sym st
+            if rhsCode = AC_IN_PAT_PROTOCOL || rhsCode = AC_IN_PAT_STEP then
+                let t = ast.F1.[nid].Idx
+                pmCheckAffineSession t fnBody src tok ast ex sym st
         if (int ast.Kind.[nid]) = (int NodeKind.Call) then
             let code = acCallCode nid src tok ast sym st
             if code = AC_IN_PAT_PROTOCOL then pmCheckProtocol nid ok src tok ast ex sym st
@@ -192,7 +226,7 @@ let rec pmScanAt (nid: int) (fnBody: int) (acc: int array) (bounds: int array) (
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             let c = acChildAt nid i ast ex
-            if c >= 0 && c < nid then pmScanAt c fnBody acc bounds ok src tok ast ex sym st
+            if c >= 0 && rem > 0 then pmScanAt c (rem - 1) fnBody acc bounds ok src tok ast ex sym st
             i <- i + 1
 
 /// Pat mailbox protocol checks (`CCS8376`-`CCS8378`) over every concrete function body; specializations of one
@@ -212,5 +246,7 @@ let pmCheckPatProtocols (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int 
             decreases (fnCnt - fi)
             let body = acCheckedFnBody fi ast sym
             if body >= 0 && fi < _sFn.NameOff.Length && acSeenInsert seen _sFn.NameOff.[fi] then
-                pmScanAt body body acc bounds ok src tok ast ex sym st
+                let dn = _sFn.DeclNode.[fi]
+                pmCheckSessionParams dn body src tok ast ex sym st
+                pmScanAt body ast.Kind.Length body acc bounds ok src tok ast ex sym st
             fi <- fi + 1
