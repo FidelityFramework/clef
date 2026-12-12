@@ -27,18 +27,19 @@ open Clef.Compiler.Service.Baker.NamedTensorElaborator
 //   * value intrinsics (`self`, `tell`, `sendWithToken`, `reply`, `armTimer`, `PlatformAsync.*`, `Prospero.*`,
 //     `runSystem`, `Incremental.var/returnVal/set/observe/unobserve/stabilize/read`) become a closed helper lambda over
 //     the call's own arguments;
-//   * `Actor.spawn` and `Incremental.map*/zipWith/bind` become an in-place block over fresh copies of the arguments: the
-//     behavior or node function is inlined into a turn / recompute closure, and composite values it captures from
-//     the spawning scope are carried as scalar binders, so the stored closure never points into a dead frame;
+//   * `Actor.spawn` and `Incremental.map*/zipWith/bind` become an in-place block over fresh copies of the arguments:
+//     `Actor.spawn` inlines the behavior into a turn closure and hoists captured composites from the spawning scope
+//     as scalar binders; `Incremental.map*/zipWith/bind` inlines lambda node functions via hygienic `laApply`
+//     temporaries and marks escaping closures via `laMarkEscapes`;
 //   * a behavior whose body calls `Actor.postAndReply*` is split at those calls by the real delimited-continuation
 //     splitter: its body becomes `DCont.create n (fun () -> ...)` where each call is a cut
 //     (`let seq = DCont.yieldCut k (ActorRuntime.rtPost ...)`), and the slot drives the frame with `DCont.step`.
 //
 // Messages, requests, replies and node values cross the runtime as words: an encoder stages the scalar leaves of a
 // value (records in field order, tuples left to right) and a decoder rebuilds the value from them. Node values
-// additionally carry floats, and the buffers of RFC 0014 `Signal` / `Tensor` values by handle. A message
-// component used after a cut is re-decoded from the envelope, which stays at the head of the slot's ring until the
-// turn completes, so no composite value is live across a suspension.
+// additionally carry floats, and the buffers of RFC 0014 `Signal` / `Tensor` values by handle. Delivered message
+// words are bound once into immutable scalar `let` locals at the top of the lowered behavior so every decoded use
+// shares one SSA local (enabling ProofKernel congruence and clean spilling across suspension cuts).
 //
 // Outside a live domain every runtime operation keeps the single-image semantics of the Phase A / B elaboration.
 // Programs without `Actor.runSystem` keep the Phase A / B elaboration unchanged.
@@ -408,6 +409,17 @@ let laIsRunSystem (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool
                 && ast.F1.[lhs].Idx >= 0 && m >= 0
                 && tokEqLit src tok ast.F1.[lhs].Idx "Actor" && tokEqLit src tok m "runSystem"
 
+/// True iff node `n` is a syntactic field access `Incremental.observe` or `Incremental.unobserve`.
+let laIsObserverField (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    if n < 0 || n >= ast.Kind.Length || (int ast.Kind.[n]) <> (int NodeKind.Field) then false
+    else
+        let lhs = ast.F1.[n].Idx
+        let m = ast.F2.[n].Idx
+        lhs >= 0 && lhs < ast.Kind.Length && (int ast.Kind.[lhs]) = (int NodeKind.Var)
+            && ast.F1.[lhs].Idx >= 0 && m >= 0
+            && tokEqLit src tok ast.F1.[lhs].Idx "Incremental"
+            && (tokEqLit src tok m "observe" || tokEqLit src tok m "unobserve")
+
 /// Enqueues any unvisited non-erased, non-extern user function in `[fnSkip, fnCnt)` named like token `t`.
 let laEnqByTok (t: int) (src: int array) (tok: TokenSoA) (fnMask: int array) (work: int array) (workTail: int array) (fnSkip: int) (fnCnt: int) (sym: SymStore) : unit =
     require (workTail.Length >= 1 && 0 <= fnSkip && fnSkip <= fnCnt && fnCnt <= fnMask.Length && fnCnt <= work.Length)
@@ -430,103 +442,98 @@ let laEnqByTok (t: int) (src: int array) (tok: TokenSoA) (fnMask: int array) (wo
                         workTail.[0] <- wt + 1
             fi <- fi + 1
 
-/// Walks runtime AST subtree `n`, enqueuing referenced user functions and returning `true` on an unshadowed `Actor.runSystem` call.
-let rec laHasRunSystemIn (n: int) (actorShadowed: bool) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fnMask: int array) (work: int array) (workTail: int array) (fnSkip: int) (fnCnt: int) (sym: SymStore) : bool =
-    require (rem >= 0 && workTail.Length >= 1 && 0 <= fnSkip && fnSkip <= fnCnt && fnCnt <= fnMask.Length && fnCnt <= work.Length)
-    decreases rem
-    if n < 0 || n >= ast.Kind.Length || rem = 0 then false
+/// Shadow bitmask update for a single bound identifier token `t` (bit 0 = `Actor`, bit 1 = `Incremental`).
+let laShadowAddTok (mask: int) (t: int) (src: int array) (tok: TokenSoA) : int =
+    if t < 0 then mask
     else
-        let k = (int ast.Kind.[n])
-        if laIsErasedNode k then false
-        elif not actorShadowed && laIsRunSystem n src tok ast then true
-        elif k = (int NodeKind.Block) then
-            let bs = ast.F1.[n].Idx
-            let bc0 = ast.F2.[n].Idx
-            let bc = if bc0 < 0 then 0 else bc0
-            let mutable sh = actorShadowed
-            let mutable hit = false
-            let mutable j = 0
-            while j < bc && not hit do
-                invariant (0 <= j && j <= bc)
-                decreases (bc - j)
-                let s = if bs + j >= 0 && bs + j < ex.Length then ex.[bs + j] else -1
-                hit <- laHasRunSystemIn s sh (rem - 1) src tok ast ex fnMask work workTail fnSkip fnCnt sym
-                if not hit && s >= 0 && s < ast.Kind.Length then
-                    let sk = (int ast.Kind.[s])
-                    if sk = (int NodeKind.Let) then
-                        let nt = ast.F1.[s].Idx
-                        if nt >= 0 && tokEqLit src tok nt "Actor" then sh <- true
-                    elif sk = (int NodeKind.LetTup) then
-                        let ts = ast.F1.[s].Idx
-                        let ta0 = ast.F2.[s].Idx
-                        let ta = if ta0 < 0 then 0 else ta0
-                        let mutable tj = 0
-                        while tj < ta do
-                            invariant (0 <= tj && tj <= ta)
-                            decreases (ta - tj)
-                            if ts + tj >= 0 && ts + tj < ex.Length && ex.[ts + tj] >= 0 && tokEqLit src tok ex.[ts + tj] "Actor" then sh <- true
-                            tj <- tj + 1
-                j <- j + 1
-            hit
-        elif k = (int NodeKind.Lambda) then
-            let ps = ast.F1.[n].Idx
-            let pc0 = ast.F2.[n].Idx
-            let pc = if pc0 < 0 then 0 else pc0
-            let mutable sh = actorShadowed
-            let mutable j = 0
-            while j < pc do
-                invariant (0 <= j && j <= pc)
-                decreases (pc - j)
-                let p = if ps + j >= 0 && ps + j < ex.Length then ex.[ps + j] else -1
-                if p >= 0 && p < ast.Kind.Length && ast.F1.[p].Idx >= 0 && tokEqLit src tok ast.F1.[p].Idx "Actor" then sh <- true
-                j <- j + 1
-            laHasRunSystemIn ast.F3.[n].Idx sh (rem - 1) src tok ast ex fnMask work workTail fnSkip fnCnt sym
-        elif k = (int NodeKind.MatchArm) then
-            let sh = actorShadowed || laPatBindsLit ast.F1.[n].Idx "Actor" (rem - 1) src tok ast ex
-            laHasRunSystemIn ast.F2.[n].Idx sh (rem - 1) src tok ast ex fnMask work workTail fnSkip fnCnt sym
-                || laHasRunSystemIn ast.F3.[n].Idx sh (rem - 1) src tok ast ex fnMask work workTail fnSkip fnCnt sym
-        elif k = (int NodeKind.For) then
-            let sh = actorShadowed || (ast.F1.[n].Idx >= 0 && tokEqLit src tok ast.F1.[n].Idx "Actor")
-            laHasRunSystemIn ast.F2.[n].Idx actorShadowed (rem - 1) src tok ast ex fnMask work workTail fnSkip fnCnt sym
-                || laHasRunSystemIn ast.F3.[n].Idx actorShadowed (rem - 1) src tok ast ex fnMask work workTail fnSkip fnCnt sym
-                || laHasRunSystemIn ast.F5.[n] sh (rem - 1) src tok ast ex fnMask work workTail fnSkip fnCnt sym
-        else
-            if k = (int NodeKind.Var) then
-                laEnqByTok ast.F1.[n].Idx src tok fnMask work workTail fnSkip fnCnt sym
-            elif k = (int NodeKind.Field) then
-                laEnqByTok ast.F2.[n].Idx src tok fnMask work workTail fnSkip fnCnt sym
-            let cc = acChildCnt n ast
-            let mutable hit = false
-            let mutable i = 0
-            while i < cc && not hit do
-                invariant (0 <= i && i <= cc)
-                decreases (cc - i)
-                hit <- laHasRunSystemIn (acChildAt n i ast ex) actorShadowed (rem - 1) src tok ast ex fnMask work workTail fnSkip fnCnt sym
-                i <- i + 1
-            hit
+        let m1 = if tokEqLit src tok t "Actor" then (mask ||| 1) else mask
+        if tokEqLit src tok t "Incremental" then (m1 ||| 2) else m1
 
-// `SymRegion.LiveFlag`: `1` / `2` (low bits) without / with a reachable `Actor.runSystem`, plus this flag.
+/// Walks runtime AST subtree `n`, enqueuing referenced user functions and setting bits in `flagsOut.[0]`
+/// (bit 0 = unshadowed `Actor.runSystem`, bit 1 = unshadowed `Incremental.observe` / `Incremental.unobserve`).
+let rec laScanReachable (n: int) (shadowMask: int) (rem: int) (flagsOut: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fnMask: int array) (work: int array) (workTail: int array) (fnSkip: int) (fnCnt: int) (sym: SymStore) : unit =
+    require (rem >= 0 && flagsOut.Length >= 1 && workTail.Length >= 1 && 0 <= fnSkip && fnSkip <= fnCnt && fnCnt <= fnMask.Length && fnCnt <= work.Length)
+    decreases rem
+    if n >= 0 && n < ast.Kind.Length && rem > 0 && (flagsOut.[0] &&& 3) <> 3 then
+        let k = (int ast.Kind.[n])
+        if not (laIsErasedNode k) then
+            if (shadowMask &&& 1) = 0 && laIsRunSystem n src tok ast then
+                flagsOut.[0] <- flagsOut.[0] ||| 1
+            if (shadowMask &&& 2) = 0 && laIsObserverField n src tok ast then
+                flagsOut.[0] <- flagsOut.[0] ||| 2
+            if (flagsOut.[0] &&& 3) <> 3 then
+                if k = (int NodeKind.Block) then
+                    let bs = ast.F1.[n].Idx
+                    let bc0 = ast.F2.[n].Idx
+                    let bc = if bc0 < 0 then 0 else bc0
+                    let mutable sh = shadowMask
+                    let mutable j = 0
+                    while j < bc && (flagsOut.[0] &&& 3) <> 3 do
+                        invariant (0 <= j && j <= bc)
+                        decreases (bc - j)
+                        let s = if bs + j >= 0 && bs + j < ex.Length then ex.[bs + j] else -1
+                        laScanReachable s sh (rem - 1) flagsOut src tok ast ex fnMask work workTail fnSkip fnCnt sym
+                        if (flagsOut.[0] &&& 3) <> 3 && s >= 0 && s < ast.Kind.Length then
+                            let sk = (int ast.Kind.[s])
+                            if sk = (int NodeKind.Let) then
+                                sh <- laShadowAddTok sh ast.F1.[s].Idx src tok
+                            elif sk = (int NodeKind.LetTup) then
+                                let ts = ast.F1.[s].Idx
+                                let ta0 = ast.F2.[s].Idx
+                                let ta = if ta0 < 0 then 0 else ta0
+                                let mutable tj = 0
+                                while tj < ta do
+                                    invariant (0 <= tj && tj <= ta)
+                                    decreases (ta - tj)
+                                    if ts + tj >= 0 && ts + tj < ex.Length then
+                                        sh <- laShadowAddTok sh ex.[ts + tj] src tok
+                                    tj <- tj + 1
+                        j <- j + 1
+                elif k = (int NodeKind.Lambda) then
+                    let ps = ast.F1.[n].Idx
+                    let pc0 = ast.F2.[n].Idx
+                    let pc = if pc0 < 0 then 0 else pc0
+                    let mutable sh = shadowMask
+                    let mutable j = 0
+                    while j < pc do
+                        invariant (0 <= j && j <= pc)
+                        decreases (pc - j)
+                        let p = if ps + j >= 0 && ps + j < ex.Length then ex.[ps + j] else -1
+                        if p >= 0 && p < ast.Kind.Length then
+                            sh <- laShadowAddTok sh ast.F1.[p].Idx src tok
+                        j <- j + 1
+                    laScanReachable ast.F3.[n].Idx sh (rem - 1) flagsOut src tok ast ex fnMask work workTail fnSkip fnCnt sym
+                elif k = (int NodeKind.MatchArm) then
+                    let sh1 = if (shadowMask &&& 1) <> 0 || laPatBindsLit ast.F1.[n].Idx "Actor" (rem - 1) src tok ast ex then (shadowMask ||| 1) else shadowMask
+                    let sh = if (sh1 &&& 2) <> 0 || laPatBindsLit ast.F1.[n].Idx "Incremental" (rem - 1) src tok ast ex then (sh1 ||| 2) else sh1
+                    laScanReachable ast.F2.[n].Idx sh (rem - 1) flagsOut src tok ast ex fnMask work workTail fnSkip fnCnt sym
+                    laScanReachable ast.F3.[n].Idx sh (rem - 1) flagsOut src tok ast ex fnMask work workTail fnSkip fnCnt sym
+                elif k = (int NodeKind.For) then
+                    let sh = laShadowAddTok shadowMask ast.F1.[n].Idx src tok
+                    laScanReachable ast.F2.[n].Idx shadowMask (rem - 1) flagsOut src tok ast ex fnMask work workTail fnSkip fnCnt sym
+                    laScanReachable ast.F3.[n].Idx shadowMask (rem - 1) flagsOut src tok ast ex fnMask work workTail fnSkip fnCnt sym
+                    laScanReachable ast.F5.[n] sh (rem - 1) flagsOut src tok ast ex fnMask work workTail fnSkip fnCnt sym
+                else
+                    if k = (int NodeKind.Var) then
+                        laEnqByTok ast.F1.[n].Idx src tok fnMask work workTail fnSkip fnCnt sym
+                    elif k = (int NodeKind.Field) then
+                        laEnqByTok ast.F2.[n].Idx src tok fnMask work workTail fnSkip fnCnt sym
+                    let cc = acChildCnt n ast
+                    let mutable i = 0
+                    while i < cc && (flagsOut.[0] &&& 3) <> 3 do
+                        invariant (0 <= i && i <= cc)
+                        decreases (cc - i)
+                        laScanReachable (acChildAt n i ast ex) shadowMask (rem - 1) flagsOut src tok ast ex fnMask work workTail fnSkip fnCnt sym
+                        i <- i + 1
+
+// `SymRegion.LiveFlag`: bits 0..1 (`1` / `2`) = non-live / live (`Actor.runSystem`), bit 2 (`LA_LIVE_DYN_DEMAND`) =
+// reachable `Incremental.observe`/`unobserve`, bits 3.. = `(ceTok + 1) <<< 3` for the active `incremental { ... }` CE.
 let literal LA_LIVE_MASK = 3
 let literal LA_LIVE_DYN_DEMAND = 4
 
-/// True iff the program names `Incremental.observe` or `Incremental.unobserve`: its observers decide which nodes are
-/// demanded. Any other program demands every derived node it uses statically.
-let laNamesObservers (src: int array) (tok: TokenSoA) (st: int array) : bool =
-    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
-    let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
-    let mutable found = false
-    let mutable t = 2
-    while t < n && not found do
-        invariant (2 <= t && (t <= n || n < 2))
-        decreases (n - t)
-        if tok.Kind.[t] = TokenKind.Ident && tok.Kind.[t - 1] = TokenKind.Dot && tok.Kind.[t - 2] = TokenKind.Ident
-            && tokEqLit src tok (t - 2) "Incremental" && (tokEqLit src tok t "observe" || tokEqLit src tok t "unobserve") then found <- true
-        t <- t + 1
-    found
-
-/// Computes structural reachability of `Actor.runSystem` from `[<EntryPoint>]` / `main` / top-level `do` and 0-arg
-/// init bindings (ignoring dead uncalled functions and erased contracts) and caches it in `SymRegion.LiveFlag`,
-/// together with `LA_LIVE_DYN_DEMAND` for programs that register observers.
+/// Computes structural reachability of `Actor.runSystem` and `Incremental.observe` / `Incremental.unobserve` from
+/// `[<EntryPoint>]` / `main` / top-level `do` and 0-arg init bindings (ignoring dead uncalled functions and erased
+/// contracts) and caches it in `SymRegion.LiveFlag`.
 let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let fnLim0 = if fnCntRaw < 0 then 0 else fnCntRaw
@@ -555,7 +562,7 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
             let dn = _sFn.DeclNode.[sfi]
             if dn >= 0 && dn < ast.Kind.Length then
                 let dk = (int ast.Kind.[dn])
-                let dBody = ast.F5.[dn]
+                let dBody = acPeel ast.F5.[dn] ast
                 let isMain = entryFi < 0 && _sFn.NameLen.[sfi] = 4 && bytesEqLit src _sFn.NameOff.[sfi] 4 "main"
                 let isDo = dk = (int NodeKind.DeclDo)
                 let isZeroInit = dk = (int NodeKind.DeclFn) && _sFn.ParamCnt.[sfi] = 0
@@ -581,9 +588,9 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
                     work.[wt] <- afi
                     workTail.[0] <- wt + 1
             afi <- afi + 1
-    let mutable found = false
+    let flagsOut : int array = Array.zeroCreate 1
     let mutable head = 0
-    while head < workTail.[0] && head < fnCnt && not found do
+    while head < workTail.[0] && head < fnCnt && (flagsOut.[0] &&& 3) <> 3 do
         invariant (0 <= head && head <= fnCnt)
         decreases (fnCnt - head)
         let fi = work.[head]
@@ -592,34 +599,109 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
             let dn = _sFn.DeclNode.[fi]
             if dn >= 0 && dn < ast.Kind.Length then
                 let body = ast.F5.[dn]
-                if body >= 0 && laHasRunSystemIn body false LA_DEPTH src tok ast ex fnMask work workTail fnSkip0 fnCnt sym then
-                    found <- true
-    sym.Raw.[symSlot SymRegion.LiveFlag] <- (if found then 2 else 1) + (if laNamesObservers src tok st then LA_LIVE_DYN_DEMAND else 0)
+                if body >= 0 then
+                    laScanReachable body 0 LA_DEPTH flagsOut src tok ast ex fnMask work workTail fnSkip0 fnCnt sym
+    let foundRun = (flagsOut.[0] &&& 1) <> 0
+    let foundObs = (flagsOut.[0] &&& 2) <> 0
+    sym.Raw.[symSlot SymRegion.LiveFlag] <- (if foundRun then 2 else 1) + (if foundObs then LA_LIVE_DYN_DEMAND else 0)
 
 /// True iff the program calls `Actor.runSystem` in reachable runtime code (cached in `SymRegion.LiveFlag`).
 let laLiveProgram (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
     (sym.Raw.[symSlot SymRegion.LiveFlag] &&& LA_LIVE_MASK) = 2
 
+/// True iff token kind `tk` cannot appear inside a `let name [: type] =` type annotation.
+let laStaticStopTok (tk: TokenKind) : bool =
+    tk = TokenKind.Let || tk = TokenKind.Eq || tk = TokenKind.Semi
+        || tk = TokenKind.Lbrace || tk = TokenKind.Rbrace
+        || tk = TokenKind.In || tk = TokenKind.Then || tk = TokenKind.Else
+        || tk = TokenKind.Do || tk = TokenKind.Match || tk = TokenKind.With
+        || tk = TokenKind.Fun || tk = TokenKind.Module || tk = TokenKind.Type
+
 /// `1` iff the node created by the `Incremental` call whose module token is `t` is demanded statically
-/// (`incremental-computation.md` §6.3): the program registers no observers, and the node is not bound by a
-/// `let name = Incremental...` whose name never occurs again.
+/// (`incremental-computation.md` §6.3): the program registers no reachable observers, and the node is not bound by
+/// an unused `let [mutable] name [: type] = Incremental...` or `let [mutable] name [: type] = incremental { ... }`.
 let laStaticRoot (t: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
     ensure fun r -> r = 0 || r = 1
     let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
     let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
-    if (sym.Raw.[symSlot SymRegion.LiveFlag] &&& LA_LIVE_DYN_DEMAND) <> 0 then 0
-    elif t < 3 || t >= n || tok.Kind.[t - 1] <> TokenKind.Eq || tok.Kind.[t - 2] <> TokenKind.Ident || tok.Kind.[t - 3] <> TokenKind.Let then 1
+    let liveWord = sym.Raw.[symSlot SymRegion.LiveFlag]
+    if (liveWord &&& LA_LIVE_DYN_DEMAND) <> 0 then 0
     else
-        let off = tokStart tok (t - 2)
-        let len = tokLen tok (t - 2)
-        let mutable used = 0
-        let mutable u = t + 1
-        while u < n && used = 0 do
-            invariant (t < u && u <= n && (used = 0 || used = 1))
-            decreases (n - u)
-            if tok.Kind.[u] = TokenKind.Ident && tokLen tok u = len && bytesEq src (tokStart tok u) len src off len then used <- 1
-            u <- u + 1
-        used
+        let ceTok = (liveWord >>> 3) - 1
+        let mutable inIncPrelude = false
+        if ceTok >= 0 && ceTok < n && t >= 0 && t < n && t < ceTok then
+            let _sMod = sym.Core.Mod
+            let mcRaw = st.[(stSlotIdx StateSlot.ModCnt)]
+            let mc = if mcRaw > 0 && mcRaw <= _sMod.NameOff.Length && mcRaw <= _sMod.NameLen.Length then mcRaw else 0
+            let mutable incMod = -1
+            let mutable mi = 0
+            while mi < mc && incMod < 0 do
+                invariant (0 <= mi && mi <= mc)
+                decreases (mc - mi)
+                let off = _sMod.NameOff.[mi]
+                let len = _sMod.NameLen.[mi]
+                if len = 11 && bytesEqLit src off 11 "incremental" then incMod <- mi
+                elif len > 11 && off + len - 12 >= 0 && off + len - 12 < src.Length && src.[off + len - 12] = 46 && bytesEqLit src (off + len - 11) 11 "incremental" then incMod <- mi
+                mi <- mi + 1
+            if incMod >= 0 then
+                let incStartOff = _sMod.NameOff.[incMod]
+                let mutable incEndOff =
+                    if incMod + 1 < mc then _sMod.NameOff.[incMod + 1]
+                    else tokStart tok ceTok
+                if incMod + 1 >= mc then
+                    let _sFn = sym.Core.Fn
+                    let fcRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+                    let fc0 = if fcRaw < 0 then 0 elif fcRaw > _sFn.Flags.Length then _sFn.Flags.Length else fcRaw
+                    let fc = if fc0 > _sFn.NameOff.Length then _sFn.NameOff.Length else fc0
+                    let wantOwner = incMod + 1
+                    let mutable fi = 0
+                    while fi < fc do
+                        invariant (0 <= fi && fi <= fc)
+                        decreases (fc - fi)
+                        let fl = _sFn.Flags.[fi]
+                        if not (hasFnFlag fl FnFlag.Lambda) && ((fl >>> 16) &&& 4095) <> wantOwner then
+                            let fOff = _sFn.NameOff.[fi]
+                            if fOff > incStartOff && fOff < incEndOff then incEndOff <- fOff
+                        fi <- fi + 1
+                let tOff = tokStart tok t
+                if tOff >= incStartOff && tOff < incEndOff then inIncPrelude <- true
+        let siteTok = if inIncPrelude then ceTok else t
+        if siteTok < 3 || siteTok >= n || tok.Kind.[siteTok - 1] <> TokenKind.Eq then 1
+        else
+            let minP = if siteTok > 66 then siteTok - 66 else 0
+            let mutable p = siteTok - 2
+            while p > minP && not (laStaticStopTok tok.Kind.[p]) do
+                invariant (minP <= p && p <= siteTok - 2)
+                decreases (p - minP)
+                p <- p - 1
+            if tok.Kind.[p] <> TokenKind.Let then 1
+            else
+                let nm = if p + 1 < siteTok - 1 && tok.Kind.[p + 1] = TokenKind.Mutable then p + 2 else p + 1
+                if nm >= siteTok - 1 || tok.Kind.[nm] <> TokenKind.Ident || (nm + 1 <> siteTok - 1 && tok.Kind.[nm + 1] <> TokenKind.Colon) then 1
+                else
+                    let scanStart =
+                        if inIncPrelude && siteTok + 1 < n && tok.Kind.[siteTok + 1] = TokenKind.Lbrace then
+                            let mutable depth = 1
+                            let mutable q = siteTok + 2
+                            while q < n && depth > 0 do
+                                invariant (siteTok + 2 <= q && q <= n)
+                                decreases (n - q)
+                                if tok.Kind.[q] = TokenKind.Lbrace then depth <- depth + 1
+                                elif tok.Kind.[q] = TokenKind.Rbrace then depth <- depth - 1
+                                q <- q + 1
+                            q
+                        else siteTok + 1
+                    let u0 = if scanStart <= n then scanStart else n
+                    let off = tokStart tok nm
+                    let len = tokLen tok nm
+                    let mutable used = 0
+                    let mutable u = u0
+                    while u < n && used = 0 do
+                        invariant (u0 <= u && u <= n && (used = 0 || used = 1))
+                        decreases (n - u)
+                        if tok.Kind.[u] = TokenKind.Ident && tokLen tok u = len && bytesEq src (tokStart tok u) len src off len then used <- 1
+                        u <- u + 1
+                    used
 
 /// True iff callee node `c` is a suspension cut: `Actor.<postAndReply family>` or `Actor.receive` (syntactically).
 let laIsPostCallee (c: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
@@ -972,7 +1054,9 @@ let laIsRec (ty: int) : bool =
 
 /// True iff a field of type `fldTy` is a float buffer of the `Signal` / named `Tensor` carrier `recTy`.
 let laIsBuffer (recTy: int) (fldTy: int) (sym: SymStore) : bool =
-    naIsNamedTy sym recTy && fldTy = naFloatArrTy sym
+    ensure fun r -> (recTy >= (int TypeRange.RecBase) && recTy < (int TypeRange.DuBase)) || r = false
+    if recTy < (int TypeRange.RecBase) || recTy >= (int TypeRange.DuBase) then false
+    else naIsNamedTy sym recTy && fldTy = naFloatArrTy sym
 
 let laIsTup (ty: int) : bool =
     ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase)
@@ -1020,6 +1104,7 @@ let laFieldTok (ty: int) (fi: int) (src: int array) (tok: TokenSoA) (sym: SymSto
 /// hold the buffers of `Signal` and named `Tensor` carriers, which are immutable, by handle.
 let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0)
+    ensure fun r -> r >= -1
     decreases rem
     if laIsUnit ty then 0
     elif laLeafIn inc ty <> LA_LEAF_NONE || laIsTagDu ty sym st then 1
@@ -1035,7 +1120,7 @@ let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore
             let mutable total = 0
             let mutable i = 0
             while i < fc && total >= 0 do
-                invariant (0 <= i && i <= fc)
+                invariant (0 <= i && i <= fc && total >= -1)
                 decreases (fc - i)
                 let fo = fStart + i
                 let w =
@@ -1055,7 +1140,7 @@ let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore
             let mutable total = 0
             let mutable i = 0
             while i < ar && total >= 0 do
-                invariant (0 <= i && i <= ar)
+                invariant (0 <= i && i <= ar && total >= -1)
                 decreases (ar - i)
                 let w = laSlots inc (phgTupElemTy sym ti i) (rem - 1) src sym st
                 total <- if w < 0 || total > 4096 then -1 else total + w
@@ -1066,10 +1151,12 @@ let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore
 /// Number of scalar words of type `ty` in a message, or `-1` when it is not word-encodable.
 let laWords (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0)
+    ensure fun r -> r >= -1
     laSlots false ty rem src sym st
 
 /// Number of slots of type `ty` in a node value, or `-1` when it is not encodable.
 let laIncWords (ty: int) (src: int array) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1
     laSlots true ty LA_TY_DEPTH src sym st
 
 /// Ok / Error types of result type `ty` into `out.[0..1]`; `false` when `ty` is not a result.
@@ -1186,6 +1273,7 @@ let laDecTagDu (c: LaCtx) (ty: int) (wExpr: int) (src: int array) (tok: TokenSoA
 
 /// `float <v>` with result type `ty`: drops (`ty = float`) or restores a unit of measure.
 let laToFloat (c: LaCtx) (ty: int) (v: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    ensure fun r -> r = v || r >= -1
     let a : int array = Array.create 1 v
     let at = dsmExList a 1 ex st
     if at < 0 then
@@ -1193,8 +1281,12 @@ let laToFloat (c: LaCtx) (ty: int) (v: int) (ast: AstSoA) (ex: int array) (st: i
         v
     else
         let n = allocAst ast st (int NodeKind.Call) (laVar c LA_TK_FLOAT ast st) at 1 0 0
-        ast.Aux.[n] <- 0 - ty - 100
-        n
+        if n >= 0 && n < ast.Aux.Length then
+            ast.Aux.[n] <- 0 - ty - 100
+            n
+        else
+            laFail c
+            -1
 
 /// Appends the leaves of the value at path `(rootTok, steps, depth)` of type `ty` to the put chain `at`, staging
 /// tuple destructurings into `stmts` (count in `stmtCnt.[0]`). Returns the extended chain.
@@ -1419,9 +1511,10 @@ let laDecodeFromToks (c: LaCtx) (toks: int array) (tokCnt: int) (ty: int) (src: 
     let off : int array = Array.zeroCreate 1
     laDec c LA_FN_RPC_WORD (-1) (-1) toks tokCnt ty off LA_TY_DEPTH src tok ast ex sym st
 
-/// Component of type `ty` at word `k0` of the delivered message: from the saved word binders of a behavior that
-/// retires its message early (`laSaveMsg`), else from envelope `rtEnv`.
+/// Component of type `ty` at word `k0` of the delivered message: reads from the saved scalar word binders
+/// (`c.MsgTk`, bound once at the top of the behavior by `laSaveWords`) when populated, else from envelope `rtEnv`.
 let laDecodeMsg (c: LaCtx) (ty: int) (k0: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (k0 >= 0)
     let off : int array = Array.create 1 k0
     laDec c LA_FN_ENV_WORD (laTk c LA_TK_ENV) (-1) c.MsgTk c.W.[LA_W_MSG_CNT] ty off LA_TY_DEPTH src tok ast ex sym st
 
@@ -2521,7 +2614,7 @@ let rec laSplitMsgTuples (c: LaCtx) (n: int) (msgTok: int) (msgTy: int) (rem: in
                 let mutable off = 0
                 let mutable j = 0
                 while j < ar do
-                    invariant (0 <= j && j <= ar)
+                    invariant (0 <= j && j <= ar && off >= 0)
                     decreases (ar - j)
                     let ety = phgTupElemTy sym ti j
                     let nm = if s + j >= 0 && s + j < ex.Length then ex.[s + j] else -1
@@ -2629,10 +2722,18 @@ let laWrapBehavior (o: int) (beh: int) (checkedBeh: int) (msgTy: int) (src: int 
         else
             let ri = laFindPristineByDecl (laResolvedDeclNode checkedBeh ast sym st) sym
             let d = if ri >= 0 then sym.Raw.[(symSlot SymRegion.LiveBodyBase) + ri * 3 + 1] else -1
+            let pr = if ri >= 0 then sym.Raw.[(symSlot SymRegion.LiveBodyBase) + ri * 3 + 2] else -1
+            let prPeeled = if pr >= 0 && pr < ast.Kind.Length then acPeel pr ast else -1
             if ri >= 0 && laParamCnt d ast = 1 then
-                let cp = tcCloneAstSubtree sym.Raw.[(symSlot SymRegion.LiveBodyBase) + ri * 3 + 2] ast ex st 0
+                let cp = tcCloneAstSubtree pr ast ex st 0
                 msgP <- laParam (laParamTok d 0 ast ex) msgTy ast st
                 turn <- if (int ast.Kind.[d]) = (int NodeKind.Lambda) then (if cp >= 0 then ast.F3.[cp].Idx else -1) else cp
+            elif ri >= 0 && d >= 0 && d < ast.Kind.Length && (int ast.Kind.[d]) = (int NodeKind.DeclFn) && laParamCnt d ast = 0
+                && prPeeled >= 0 && prPeeled < ast.Kind.Length && (int ast.Kind.[prPeeled]) = (int NodeKind.Lambda) && laParamCnt prPeeled ast = 1 then
+                let cp = tcCloneAstSubtree prPeeled ast ex st 0
+                if cp >= 0 && cp < ast.Kind.Length && (int ast.Kind.[cp]) = (int NodeKind.Lambda) then
+                    msgP <- laParam (laParamTok cp 0 ast ex) msgTy ast st
+                    turn <- ast.F3.[cp].Idx
             else
                 let named = (int ast.Kind.[beh]) = (int NodeKind.Var) || (int ast.Kind.[beh]) = (int NodeKind.Field)
                 if not named then bound <- laLet behTk (int PrimType.Unknown) beh ast st
@@ -2748,11 +2849,13 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
             else
                 decl <- behP
                 declBody <- lb
-        // A behavior that parks on `Actor.receive ()` retires its first message there, so the words are saved up front.
+        // Bind delivered message words once into immutable scalar `let` locals at the top of the lowered behavior so
+        // every decoded use of `msg` / tuple components shares one SSA local (enabling ProofKernel congruence on
+        // `req` / `msg` and preserving words across `Actor.receive ()` and `postAndReply*` suspension cuts).
         c.W.[LA_W_MSG_TY] <- msgTy
         let saved : int array = Array.create (LA_ENV_WORDS + 1) (-1)
         let savedCnt : int array = Array.zeroCreate 1
-        if laHasReceive (if wrap >= 0 then wrap else -1) LA_DEPTH src tok ast ex || laHasReceive declBody LA_DEPTH src tok ast ex then
+        if msgW > 0 then
             laSaveWords c envTk msgW c.MsgTk saved savedCnt ast ex st
             c.W.[LA_W_MSG_CNT] <- msgW
         let msgTpl = laDecodeMsg c msgTy 0 src tok ast ex sym st
@@ -3012,20 +3115,37 @@ let laBind (c: LaCtx) (srcA: int) (chooseP: int) (fnTy: int) (root: int) (src: i
 
 // ---- Entry points --------------------------------------------------------------------------------------
 
-/// Marks every lambda of the checked lowering `n` escaping: the runtime stores behavior, frame and recompute
-/// closures in its slot tables, so their environments must outlive the spawning frame.
+/// Marks every lambda and captured/called local function in the checked lowering `n` escaping: the runtime stores
+/// behavior, frame and recompute closures in its slot tables, so their environments must outlive the spawning frame.
 let rec laMarkEscapes (n: int) (rem: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0)
     decreases rem
     if n >= 0 && n < ast.Kind.Length && rem > 0 then
-        if (int ast.Kind.[n]) = (int NodeKind.Lambda) then tcMarkEscapeExpr n ast ex sym st 0
-        let cc = acChildCnt n ast
-        let mutable i = 0
-        while i < cc do
-            invariant (0 <= i && i <= cc)
-            decreases (cc - i)
-            laMarkEscapes (acChildAt n i ast ex) (rem - 1) ast ex sym st
-            i <- i + 1
+        let k = (int ast.Kind.[n])
+        if not (laIsErasedNode k) then
+            if k = (int NodeKind.Lambda) then
+                tcMarkEscapeExpr n ast ex sym st 0
+            elif k = (int NodeKind.Var) && toVarKind ast.F4.[n].Idx = VarKind.Local && ast.Aux.[n] > 0 then
+                tcMarkEscapeExpr n ast ex sym st 0
+            elif k = (int NodeKind.Call) && ast.F4.[n].Idx = (int CallKind.FnLambda) && ast.F5.[n] >= 0 then
+                let fi = ast.F5.[n]
+                let _sFn = sym.Core.Fn
+                let _sLamMeta = sym.Ext.LamMeta
+                if fi < st.[(stSlotIdx StateSlot.FnCnt)] && fi < _sFn.Flags.Length && fi < _sFn.Aux.Length && (_sFn.Flags.[fi] &&& (int FnFlag.Lambda)) <> 0 then
+                    let lamId = _sFn.Aux.[fi]
+                    if lamId >= 0 && lamId < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 && _sLamMeta.CapCnt.[lamId] > 0 then
+                        tcStampCapCells lamId true ast sym st
+                    else
+                        tcDemoteLocalFn fi true ast sym st
+                else
+                    tcDemoteLocalFn fi true ast sym st
+            let cc = acChildCnt n ast
+            let mutable i = 0
+            while i < cc do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                laMarkEscapes (acChildAt n i ast ex) (rem - 1) ast ex sym st
+                i <- i + 1
 
 /// True iff intrinsic code `code` is lowered onto the live runtimes (`live`: the program calls `Actor.runSystem`).
 let laLowers (code: int) (live: bool) : bool =
@@ -3110,8 +3230,8 @@ let laEnqFn (fi: int) (visited: int array) (work: int array) (workTail: int arra
             work.[wt] <- fi
             workTail.[0] <- wt + 1
 
-/// Walks post-swap AST subtree `n`, enqueuing called/referenced functions and reporting `aux = -7` on any
-/// remaining unlowered `Actor.receive`, and in a `live` program on any remaining `Actor.postAndReply*` call. The
+/// Walks post-swap AST subtree `n`, enqueuing called/referenced functions and reporting `aux = -9` on any
+/// remaining unlowered `Actor.receive`, and in a `live` program `aux = -7` on any remaining `Actor.postAndReply*` call. The
 /// behavior argument of a remaining `Actor.spawn` never runs (a program that is not live delivers no message).
 let rec laScanUnloweredPosts (n: int) (rem: int) (live: bool) (visited: int array) (work: int array) (workTail: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0 && workTail.Length >= 1 && fnCnt >= 0 && fnCnt <= visited.Length && fnCnt <= work.Length)
@@ -3123,7 +3243,7 @@ let rec laScanUnloweredPosts (n: int) (rem: int) (live: bool) (visited: int arra
                 let code = acCallCode n src tok ast sym st
                 if code = AC_IN_RECEIVE then
                     let t = acCallTok n ast
-                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: Actor.receive outside a spawned actor behavior parks forever" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-7) sym st
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: Actor.receive outside a spawned actor behavior parks forever" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-9) sym st
                 elif live && (code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED || code = AC_IN_PAR_CONTRACT) then
                     let t = acCallTok n ast
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: live actor runtime cannot lower postAndReply* outside a lowered actor behavior" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-7) sym st
@@ -3142,7 +3262,7 @@ let rec laScanUnloweredPosts (n: int) (rem: int) (live: bool) (visited: int arra
             let cc = acChildCnt n ast
             let skipLetLam =
                 if k = (int NodeKind.Let) then
-                    let rhs = ast.F4.[n].Idx
+                    let rhs = acPeel ast.F4.[n].Idx ast
                     rhs >= 0 && rhs < ast.Kind.Length && (int ast.Kind.[rhs]) = (int NodeKind.Lambda) && ast.F5.[rhs] >= 0
                 else false
             let spawnBeh = if k = (int NodeKind.Call) && acCallCode n src tok ast sym st = AC_IN_SPAWN then acArg n 0 ast ex else -1
@@ -3187,8 +3307,11 @@ let laRejectUnloweredPosts (hasReceive: bool) (src: int array) (tok: TokenSoA) (
                 let dn = _sFn.DeclNode.[sfi]
                 if dn >= 0 && dn < ast.Kind.Length then
                     let dk = (int ast.Kind.[dn])
+                    let dBody = acPeel ast.F5.[dn] ast
                     let isMain = entryFi < 0 && _sFn.NameLen.[sfi] = 4 && bytesEqLit src _sFn.NameOff.[sfi] 4 "main"
-                    if isMain || dk = (int NodeKind.DeclDo) || (dk = (int NodeKind.DeclFn) && _sFn.ParamCnt.[sfi] = 0) then
+                    let isZeroInit = dk = (int NodeKind.DeclFn) && _sFn.ParamCnt.[sfi] = 0
+                        && not (dBody >= 0 && dBody < ast.Kind.Length && (int ast.Kind.[dBody]) = (int NodeKind.Lambda))
+                    if isMain || dk = (int NodeKind.DeclDo) || isZeroInit then
                         laEnqFn sfi visited work workTail fnCnt
             sfi <- sfi + 1
         let mutable head = 0

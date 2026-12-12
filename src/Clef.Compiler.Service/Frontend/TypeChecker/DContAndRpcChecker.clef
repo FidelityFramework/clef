@@ -8038,6 +8038,31 @@ let rec acFrameHasLinearCaptureAt (nid: int) (rem: int) (lam: int) (dn: int) (fn
                 i <- i + 1
         hit
 
+/// True iff priority expression `prioN` inside `fnBody` is statically proved non-negative (a non-negative
+/// constant, an immutable alias of one, or a parameter guarded by `require (p >= 0)`). When proved, sets
+/// `ok.[0] <- 1` and returns the constant priority (`>= 0`), or `-1` when proved non-negative without a constant value.
+let acProvedPriority (prioN: int) (fnBody: int) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (ok.Length >= 1)
+    ensure fun r -> r >= -1
+    let pv = acConst prioN ok src tok ast ex sym st
+    if ok.[0] <> 0 && pv >= 0 then
+        ok.[0] <- 1
+        pv
+    else
+        let prioR = acResolveExpr prioN fnBody src tok ast ex
+        let pv2 = if prioR >= 0 && prioR <> prioN then acConst prioR ok src tok ast ex sym st else -1
+        if prioR >= 0 && prioR <> prioN && ok.[0] <> 0 && pv2 >= 0 then
+            ok.[0] <- 1
+            pv2
+        elif prioR >= 0 && prioR < ast.Kind.Length && (int ast.Kind.[prioR]) = (int NodeKind.Var) && ast.F1.[prioR].Idx >= 0
+            && acVarBinder prioR fnBody src tok ast ex < 0
+            && acRequireLowerBound fnBody (tokStart tok ast.F1.[prioR].Idx) (tokLen tok ast.F1.[prioR].Idx) ok src tok ast ex sym st >= 0 then
+            ok.[0] <- 1
+            -1
+        else
+            ok.[0] <- 0
+            -1
+
 /// Check one call site `n` with intrinsic code `code` inside function declaration `dn` / body `fnBody`.
 let acCheckCallSite(n: int) (code: int) (frameCuts: int) (dn: int) (fnBody: int) (retireMask: int array) (ok: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (ok.Length >= 1 && workCnt.Length >= 1)
@@ -8048,19 +8073,8 @@ let acCheckCallSite(n: int) (code: int) (frameCuts: int) (dn: int) (fnBody: int)
         if acIsSelfRef target fnBody src tok ast ex sym st then
             acReport "CCS8361 [RpcFeasibleDeadlockCycle]: synchronous wait on the calling actor forms a feasible deadlock cycle" anchor DiagKind.RpcFeasibleDeadlockCycle tok sym st
         elif code = AC_IN_PAR_PRIO then
-            let prioN = acArg n 0 ast ex
-            let pv = acConst prioN ok src tok ast ex sym st
-            let prioOk =
-                if ok.[0] <> 0 then pv >= 0
-                else
-                    let prioR = acResolveExpr prioN fnBody src tok ast ex
-                    let pv2 = if prioR >= 0 && prioR <> prioN then acConst prioR ok src tok ast ex sym st else 0
-                    if prioR >= 0 && prioR <> prioN && ok.[0] <> 0 then pv2 >= 0
-                    elif prioR >= 0 && prioR < ast.Kind.Length && (int ast.Kind.[prioR]) = (int NodeKind.Var) && ast.F1.[prioR].Idx >= 0
-                        && acVarBinder prioR fnBody src tok ast ex < 0 then
-                        acRequireLowerBound fnBody (tokStart tok ast.F1.[prioR].Idx) (tokLen tok ast.F1.[prioR].Idx) ok src tok ast ex sym st >= 0
-                    else false
-            if not prioOk then
+            let _ = acProvedPriority (acArg n 0 ast ex) fnBody ok src tok ast ex sym st
+            if ok.[0] = 0 then
                 acReport "CCS8362 [RpcPriorityContradicted]: the priority ordering of this blocking call is unproved" anchor DiagKind.RpcPriorityContradicted tok sym st
         acCheckMessageHandle (acArg n (if code = AC_IN_PAR then 1 else 2) ast ex) dn fnBody anchor src tok ast ex sym st
     elif code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED then

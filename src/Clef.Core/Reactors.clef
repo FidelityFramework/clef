@@ -239,6 +239,7 @@ module IncrementalRuntime =
     let incFloat : float array = Array.create (IncCap * IncWords) 0.0
     let incBuffer : (float array) array = Array.create (IncCap * IncWords) (Array.create 1 0.0)
     let incStore : int array = Array.create (IncCap * IncWords) 0
+    let incLen : int array = Array.zeroCreate IncCap
     let incStage : int array = Array.create IncWords 0
     let incStageF : float array = Array.create IncWords 0.0
     let incStageB : (float array) array = Array.create IncWords (Array.create 1 0.0)
@@ -329,6 +330,21 @@ module IncrementalRuntime =
         ensure fun r -> 0 <= r && r <= IncWords
         if len < 0 then 0 elif len > IncWords then IncWords else len
 
+    /// Clears stored value words, floats, store tags and length of node `n`.
+    let incClearSlots (n: int) : unit =
+        if n >= 1 && n < IncCap then
+            incLen.[n] <- 0
+            let baseIdx = n * IncWords
+            let mutable k = 0
+            while k < IncWords do
+                invariant (0 <= k && k <= IncWords)
+                decreases (IncWords - k)
+                let i = baseIdx + k
+                incVal.[i] <- 0
+                incFloat.[i] <- 0.0
+                incStore.[i] <- IncStInt
+                k <- k + 1
+
     /// Commits the `len` staged slots as node `n`'s value and bumps its version.
     let incCommit (n: int) (len: int) : bool =
         if n >= 1 && n < IncCap && incValid n then
@@ -344,6 +360,7 @@ module IncrementalRuntime =
                 elif store = IncStBuffer then incBuffer.[i] <- incStageB.[k]
                 else incVal.[i] <- incStage.[k]
                 k <- k + 1
+            incLen.[n] <- lim
             incHasVal.[n] <- 1
             incVersion.[n] <- incVersion.[n] + 1
             true
@@ -359,27 +376,30 @@ module IncrementalRuntime =
             while i < lim && same do
                 invariant (0 <= i && i <= lim)
                 decreases (lim - i)
-                if i < b.Length && a.[i] <> b.[i] then same <- false
+                if i < b.Length && not (a.[i] = b.[i]) then same <- false
                 i <- i + 1
             same
 
     /// Structural equality of node `n`'s value and the `len` staged slots (the default cutoff).
     let incSame (n: int) (len: int) : bool =
         let lim = incStaged len
-        let mutable same = true
-        let mutable k = 0
-        while k < lim && same do
-            invariant (0 <= k && k <= lim && lim <= IncWords)
-            decreases (lim - k)
-            let i = incCell n k
-            let store = incStageSt.[k]
-            if store = IncStFloat then
-                if incFloat.[i] <> incStageF.[k] then same <- false
-            elif store = IncStBuffer then
-                if not (incSameBuffer incBuffer.[i] incStageB.[k]) then same <- false
-            elif incVal.[i] <> incStage.[k] then same <- false
-            k <- k + 1
-        same
+        if n < 1 || n >= IncCap || not (incValid n) || incLen.[n] <> lim then false
+        else
+            let mutable same = true
+            let mutable k = 0
+            while k < lim && same do
+                invariant (0 <= k && k <= lim && lim <= IncWords)
+                decreases (lim - k)
+                let i = incCell n k
+                let store = incStageSt.[k]
+                if incStore.[i] <> store then same <- false
+                elif store = IncStFloat then
+                    if not (incFloat.[i] = incStageF.[k]) then same <- false
+                elif store = IncStBuffer then
+                    if not (incSameBuffer incBuffer.[i] incStageB.[k]) then same <- false
+                elif incVal.[i] <> incStage.[k] then same <- false
+                k <- k + 1
+            same
 
     /// True iff node `n` has never been computed (its first recompute bypasses the cutoff).
     let incFresh (n: int) : bool =
@@ -510,6 +530,8 @@ module IncrementalRuntime =
                 decreases (cnt - i)
                 incOrphan i n
                 i <- i + 1
+            incClearSlots n
+            incHasVal.[n] <- 0
             incDemanded.[n] <- 0
             incObsCount.[n] <- 0
             incKind.[n] <- IncKindInput
@@ -569,6 +591,7 @@ module IncrementalRuntime =
             incLive.[n] <- 1
             incKind.[n] <- kind
             incHasVal.[n] <- 0
+            incClearSlots n
             incBirth.[n] <- incVersion.[n]
             incSrc.[n * IncSrcCap] <- a
             incSrc.[n * IncSrcCap + 1] <- b
@@ -637,10 +660,11 @@ module IncrementalRuntime =
         let c = incDep n 2
         if c < 1 || incHasVal.[c] = 0 then false
         else
+            let lim = incStaged incLen.[c]
             let mutable k = 0
-            while k < IncWords do
-                invariant (0 <= k && k <= IncWords)
-                decreases (IncWords - k)
+            while k < lim do
+                invariant (0 <= k && k <= lim && lim <= IncWords)
+                decreases (lim - k)
                 let i = incCell c k
                 let store = incStore.[i]
                 incStageSt.[k] <- store
@@ -648,7 +672,7 @@ module IncrementalRuntime =
                 elif store = IncStBuffer then incStageB.[k] <- incBuffer.[i]
                 else incStage.[k] <- incVal.[i]
                 k <- k + 1
-            incCommitNew n IncWords
+            incCommitNew n lim
 
     /// `Incremental.bind`: a selector over source `a` running `choose`, and the result node (returned) that follows the
     /// child the selector picks.

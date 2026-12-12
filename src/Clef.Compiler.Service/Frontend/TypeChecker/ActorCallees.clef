@@ -52,10 +52,10 @@ let acySpawnOf (target: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast
     let scr = acyOkScrutinee target fnBody src tok ast ex
     if acCallCode scr src tok ast sym st = AC_IN_SPAWN then scr else -1
 
-/// True iff `code` is a call that blocks its caller until a reply.
+/// True iff `code` is a call that blocks its caller until a reply or parked message.
 let acyIsRpc (code: int) : bool =
-    ensure fun r -> r = (code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED || code = AC_IN_PAR_CONTRACT)
-    code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED || code = AC_IN_PAR_CONTRACT
+    ensure fun r -> r = (code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED || code = AC_IN_PAR_CONTRACT || code = AC_IN_RECEIVE)
+    code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED || code = AC_IN_PAR_CONTRACT || code = AC_IN_RECEIVE
 
 /// Argument position of the target of synchronous call `code`.
 let acyTargetIdx (code: int) : int =
@@ -117,29 +117,33 @@ let rec acyMayWaitAt (nid: int) (rem: int) (fnBody: int) (lamVis: int array) (vi
 
 /// True unless the handler of the actor started by spawn call `spawn` provably never waits for a reply itself.
 let acyCalleeMayWait (spawn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let fnCnt = sym.Core.Fn.DeclNode.Length
-    let lamVis : int array = Array.zeroCreate AC_LAM_VIS_MAX
-    let visited : int array = Array.zeroCreate fnCnt
-    let work : int array = Array.zeroCreate fnCnt
-    let workCnt : int array = Array.zeroCreate 1
-    let beh = acArg spawn 0 ast ex
-    let r = acResolveExpr beh fnBody src tok ast ex
-    let fi = acModuleFnOfNode r fnBody src tok ast ex sym st
-    let mutable waits = r < 0 || r >= ast.Kind.Length
-    if not waits && fi >= 0 then acyEnqueue fi visited work workCnt
-    elif not waits && r < ast.Kind.Length && (int ast.Kind.[r]) = (int NodeKind.Lambda) then
-        waits <- acyMayWaitAt ast.F3.[r].Idx ast.Kind.Length fnBody lamVis visited work workCnt src tok ast ex sym st
-    else waits <- true
-    let mutable wi = 0
-    while not waits && wi < work.Length && wi < workCnt.[0] do
-        invariant (0 <= wi && wi <= work.Length)
-        decreases (work.Length - wi)
-        let body = acCheckedFnBody work.[wi] ast sym
-        if body >= 0 then
-            lamVis.[0] <- 0
-            waits <- acyMayWaitAt body ast.Kind.Length body lamVis visited work workCnt src tok ast ex sym st
-        wi <- wi + 1
-    waits
+    require (spawn >= 0 && fnBody >= 0)
+    ensure fun r -> spawn < ast.Kind.Length || r = true
+    if spawn >= ast.Kind.Length then true
+    else
+        let fnCnt = sym.Core.Fn.DeclNode.Length
+        let lamVis : int array = Array.zeroCreate AC_LAM_VIS_MAX
+        let visited : int array = Array.zeroCreate fnCnt
+        let work : int array = Array.zeroCreate fnCnt
+        let workCnt : int array = Array.zeroCreate 1
+        let beh = acArg spawn 0 ast ex
+        let r = acResolveExpr beh fnBody src tok ast ex
+        let fi = acModuleFnOfNode r fnBody src tok ast ex sym st
+        let mutable waits = r < 0 || r >= ast.Kind.Length
+        if not waits && fi >= 0 then acyEnqueue fi visited work workCnt
+        elif not waits && r < ast.Kind.Length && (int ast.Kind.[r]) = (int NodeKind.Lambda) then
+            waits <- acyMayWaitAt ast.F3.[r].Idx ast.Kind.Length fnBody lamVis visited work workCnt src tok ast ex sym st
+        else waits <- true
+        let mutable wi = 0
+        while not waits && wi < work.Length && wi < workCnt.[0] do
+            invariant (0 <= wi && wi <= work.Length)
+            decreases (work.Length - wi)
+            let body = acCheckedFnBody work.[wi] ast sym
+            if body >= 0 then
+                lamVis.[0] <- 0
+                waits <- acyMayWaitAt body ast.Kind.Length body lamVis visited work workCnt src tok ast ex sym st
+            wi <- wi + 1
+        waits
 
 /// True iff the closure bound by `Let` node `b` is used inside `nid` other than by calling it or spawning it.
 let rec acyClosureEscapesAt (nid: int) (rem: int) (b: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
@@ -170,20 +174,23 @@ let rec acyClosureEscapesAt (nid: int) (rem: int) (b: int) (fnBody: int) (src: i
 /// `open_.[0]` becomes 1 when the call adds a wait edge whose endpoints are not both known.
 let acySettleSite (n: int) (code: int) (stray: bool) (fnBody: int) (spawnOf: int array) (bodyOf: int array) (open_: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (open_.Length >= 1 && ok.Length >= 1)
-    let spawn = acySpawnOf (acArg n (acyTargetIdx code) ast ex) fnBody src tok ast ex sym st
-    if spawn < 0 || stray then open_.[0] <- 1
+    let spawn = if code = AC_IN_RECEIVE then -1 else acySpawnOf (acArg n (acyTargetIdx code) ast ex) fnBody src tok ast ex sym st
     let supervised = code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED
+    let prioVal = if code = AC_IN_PAR_PRIO then acProvedPriority (acArg n 0 ast ex) fnBody ok src tok ast ex sym st else -1
+    let prioOk = code = AC_IN_PAR_PRIO && ok.[0] <> 0
+    if (spawn < 0 && not prioOk) || stray || (code = AC_IN_PAR_PRIO && not prioOk) then open_.[0] <- 1
     let cls =
-        if supervised || spawn < 0 || stray then RpcWaitClass.Unresolved
-        elif code = AC_IN_PAR_PRIO then RpcWaitClass.OrderedCyclic
+        if supervised || stray then RpcWaitClass.Unresolved
+        elif code = AC_IN_PAR_PRIO then
+            if prioOk then RpcWaitClass.OrderedCyclic else RpcWaitClass.Unresolved
+        elif spawn < 0 then RpcWaitClass.Unresolved
         else RpcWaitClass.AcyclicStatic
     let payload =
         if supervised then (int RpcWaitReason.RequestedSupervision)
-        elif spawn < 0 then (int RpcWaitReason.DynamicHandle)
         elif stray then (int RpcWaitReason.UnprovedWaitOrder)
         elif code = AC_IN_PAR_PRIO then
-            let p = acConst (acResolveExpr (acArg n 0 ast ex) fnBody src tok ast ex) ok src tok ast ex sym st
-            if ok.[0] <> 0 && p >= 0 then p else -1
+            if prioOk then prioVal else (int RpcWaitReason.UnprovedWaitOrder)
+        elif spawn < 0 then (int RpcWaitReason.DynamicHandle)
         else 0
     let row = rpcWaitAdd sym n cls payload (acCallTok n ast)
     if row >= 0 && row < spawnOf.Length && row < bodyOf.Length then
@@ -239,7 +246,20 @@ let acySettleRpcWaits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int ar
         while r < rows && open_.[0] <> 0 do
             invariant (0 <= r && r <= rows)
             decreases (rows - r)
-            if rpcWaitClassAt sym r <> RpcWaitClass.Unresolved && r < spawnOf.Length && r < bodyOf.Length
-                && acyCalleeMayWait spawnOf.[r] bodyOf.[r] src tok ast ex sym st then
-                rpcWaitDemote sym r RpcWaitReason.UnprovedWaitOrder
+            if rpcWaitClassAt sym r = RpcWaitClass.AcyclicStatic && r < spawnOf.Length && r < bodyOf.Length then
+                let sp = spawnOf.[r]
+                let bd = bodyOf.[r]
+                if sp < 0 || bd < 0 || acyCalleeMayWait sp bd src tok ast ex sym st then
+                    rpcWaitDemote sym r RpcWaitReason.UnprovedWaitOrder
             r <- r + 1
+        // Emit CCS8360 warning for every unsupervised unresolved synchronous wait (synchronous-rpc-liveness.md).
+        let mutable w = 0
+        while w < rows do
+            invariant (0 <= w && w <= rows)
+            decreases (rows - w)
+            if rpcWaitClassAt sym w = RpcWaitClass.Unresolved then
+                let reason = rpcWaitPayloadAt sym w
+                if reason <> (int RpcWaitReason.RequestedSupervision) then
+                    let anchor = rpcWaitAnchorAt sym w
+                    recordWarnDiag (if anchor >= 0 then tokStart tok anchor else 0) (if anchor >= 0 then tokLen tok anchor else 1) (int DiagKind.RpcSupervisedTimeoutInfo) reason sym st
+            w <- w + 1

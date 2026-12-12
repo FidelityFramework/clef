@@ -530,33 +530,55 @@ let tcPreludeEndTok (tkCnt: int) (src: int array) (tok: TokenSoA) : int =
             t <- t + 1
         t
 
-/// Whether ident token `t` roots a qualified access (`M.x`) or is a segment of an `open` path.
-let tcIsModuleUseTok (tkCnt: int) (tok: TokenSoA) (t: int) : bool =
-    if t <= 0 || t >= tkCnt then false
+/// First token segment of user `DeclOpen` node `dn` that names a prelude internal runtime module, or `-1`.
+let tcDeclOpenBadTok (dn: int) (userOff: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1
+    if userOff <= 0 || dn < 0 || dn >= ast.Kind.Length || (int ast.Kind.[dn]) <> (int NodeKind.DeclOpen) then -1
     else
-        let mutable p = t - 1
-        while p > 0 && (tok.Kind.[p] = TokenKind.Dot || tok.Kind.[p] = TokenKind.Ident) do
-            invariant (0 <= p)
-            decreases p
-            p <- p - 1
-        tok.Kind.[p] = TokenKind.Open || (tok.Kind.[t - 1] <> TokenKind.Dot && t + 1 < tkCnt && tok.Kind.[t + 1] = TokenKind.Dot)
+        let lastTok = ast.F1.[dn].Idx
+        let firstTok = ast.F2.[dn].Idx
+        let tkCnt = st.[(stSlotIdx StateSlot.TokCnt)]
+        let tkLim = if tkCnt < 0 then 0 elif tkCnt > tok.Kind.Length then tok.Kind.Length else tkCnt
+        if lastTok < 0 || lastTok >= tkLim || tokStart tok lastTok < userOff then -1
+        else
+            let lo = if firstTok >= 0 && firstTok <= lastTok then firstTok else lastTok
+            let _sMod = sym.Core.Mod
+            let mutable hit = -1
+            let mutable t = lo
+            while t <= lastTok && hit < 0 do
+                invariant (lo <= t && t <= lastTok + 1 && hit >= -1)
+                decreases (lastTok + 1 - t)
+                if tok.Kind.[t] = TokenKind.Ident && tcIsRuntimeModuleTok src tok t then
+                    let m = findMod src sym st (tokStart tok t) (tokLen tok t)
+                    if m >= 0 && m < _sMod.NameOff.Length && _sMod.NameOff.[m] < userOff then hit <- t
+                t <- t + 1
+            hit
 
-/// Rejects user references to the prelude's internal runtime modules. Compiler-synthesized nodes name them through
-/// prelude tokens, so only tokens after the prelude are inspected.
-let tcFenceRuntimeModules (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
-    let _sMod = sym.Core.Mod
-    let tkCnt = st.[(stSlotIdx StateSlot.TokCnt)]
-    let userTok = tcPreludeEndTok tkCnt src tok
-    if userTok > 0 then
-        let mutable t = userTok
-        while t < tkCnt do
-            invariant (0 <= t)
-            decreases (tkCnt - t)
-            if tok.Kind.[t] = TokenKind.Ident && tcIsRuntimeModuleTok src tok t && tcIsModuleUseTok tkCnt tok t then
-                let m = findMod src sym st (tokStart tok t) (tokLen tok t)
-                if m >= 0 && m < _sMod.NameOff.Length && _sMod.NameOff.[m] < tokStart tok userTok then
-                    reportOblDiagAtAux "CCS0039 [InaccessibleModule]: module is internal to the Clef.Core runtime and is not accessible from user code" (tokStart tok t) (tokLen tok t) (int DiagKind.UndefIdent) DIAG_AUX_INTERNAL_MODULE sym st
-            t <- t + 1
+/// Rejects user `open` declarations targeting prelude internal runtime modules across top-level and nested modules.
+let rec tcFenceOpenDecls (dStart: int) (dCnt: int) (userOff: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (rem >= 0)
+    decreases rem
+    if userOff > 0 && dStart >= 0 && dCnt > 0 && dStart + dCnt <= ex.Length then
+        let mutable i = 0
+        while i < dCnt do
+            invariant (0 <= i && i <= dCnt)
+            decreases (dCnt - i)
+            let dn = ex.[dStart + i]
+            if dn >= 0 && dn < ast.Kind.Length then
+                let dk = (int ast.Kind.[dn])
+                if dk = (int NodeKind.DeclOpen) then
+                    let bt = tcDeclOpenBadTok dn userOff src tok ast sym st
+                    if bt >= 0 && bt < tok.Kind.Length then
+                        reportOblDiagAtAux "CCS0039 [InaccessibleModule]: module is internal to the Clef.Core runtime and is not accessible from user code" (tokStart tok bt) (tokLen tok bt) (int DiagKind.UndefIdent) DIAG_AUX_INTERNAL_MODULE sym st
+                elif dk = (int NodeKind.DeclMod) && rem > 0 then
+                    tcFenceOpenDecls ast.F2.[dn].Idx ast.F3.[dn].Idx userOff (rem - 1) src tok ast ex sym st
+            i <- i + 1
+
+/// Rejects user `open` directives referencing the prelude's internal runtime modules. Expression-level accesses
+/// (including parenthesized forms) are enforced semantically during type checking (`ExprChecker`).
+let tcFenceRuntimeModules (dStart: int) (dCnt: int) (userOff: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if userOff > 0 then
+        tcFenceOpenDecls dStart dCnt userOff 8 src tok ast ex sym st
 
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
@@ -641,6 +663,12 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     sym.Raw.[tcFlagIdx TcFlagSlot.InEnsure] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.CurSynthRetTy] <- (int PrimType.Int)
+    let tkCntPre = st.[(stSlotIdx StateSlot.TokCnt)]
+    let userTokPre = tcPreludeEndTok tkCntPre src tok
+    let userOffPre = if userTokPre > 0 && userTokPre < tok.Kind.Length then tokStart tok userTokPre else 0
+    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_PRELUDE_END_OFF] <- userOffPre
+    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_ACTOR_MSG_TY] <- (int PrimType.Unknown)
+    sym.Raw.[(symSlot SymRegion.TcFlags) + TC_FLAG_MONO_SITE_TOK] <- -1
     let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
     let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
     let dSufStart = dStart + dSkip
@@ -703,7 +731,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             openModReset sym
             pass0aSnap <- 0
         elif dk = (int NodeKind.DeclOpen) then
-            pass0aSnap <- openModApplyAndCapture dn pass0aSnap src tok ast sym st
+            if tcDeclOpenBadTok dn userOffPre src tok ast sym st < 0 then
+                pass0aSnap <- openModApplyAndCapture dn pass0aSnap src tok ast sym st
         elif dk = (int NodeKind.DeclSig) then
             if ast.F1.[dn].Idx < 0 then
                 let st0 = if ast.F3.[dn].Idx > 0 then ast.F2.[ex.[ast.F2.[dn].Idx]].Idx else -1
@@ -1237,7 +1266,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         rfi <- rfi + 1
     // Pass 1b (RFC 0007): settle declaration-local LayoutKind.BitPacked bit maps, carriers, and logical-zero ZeroInhabited BEFORE function bodies!
     tcSettleAllBitPackedRecs src tok ast ex sym st
-    tcFenceRuntimeModules src tok sym st
+    tcFenceRuntimeModules dSufStart dSufCnt userOffPre src tok ast ex sym st
     // Pass 2: type-check every non-extern, non-lambda, non-template function body (lambdas are checked inline when lifted)
     // Sweep 0 checks unannotated non-entry functions and 0-arg module/top-level bindings in declaration order so both helper
     // return types (e.g. `computeForce` before `let f = computeForce ...`) and cross-module globals (`Config.tbl`) are settled before `main`!
@@ -2253,8 +2282,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         if dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.DeclModHdr) then
             openModReset sym
         elif dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.DeclOpen) then
-            let _ = openModApplyDecl dn2 src tok ast sym st
-            ()
+            if tcDeclOpenBadTok dn2 userOffPre src tok ast sym st < 0 then
+                let _ = openModApplyDecl dn2 src tok ast sym st
+                ()
         elif dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.Prove) then
             st.[(stSlotIdx StateSlot.LocCnt)] <- 0
             st.[(stSlotIdx StateSlot.LocFloor)] <- 0

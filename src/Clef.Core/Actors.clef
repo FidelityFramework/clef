@@ -1487,7 +1487,8 @@ module ActorRuntime =
             let g = rtGenOf s
             if g >= RtMaxGen then
                 let sev = rtSeverityJoin rtHeader.[s].Severity StopEscalatedKill
-                rtHeader.[s] <- { State = SlotRetired; Severity = sev; Fate = FateCrashed; Gen = g }
+                let fate = if faultCode = RtFtBudget then FateBudgetFault else FateCrashed
+                rtHeader.[s] <- { State = SlotRetired; Severity = sev; Fate = fate; Gen = g }
             else rtHeader.[s] <- { State = SlotActive; Severity = StopUnrequested; Fate = FatePending; Gen = g + 1 }
 
     /// Restarts crashed slot `s` as a fresh incarnation (`Gen + 1`), faulting waiting callers with `RpcCalleeCrashed`.
@@ -1507,77 +1508,93 @@ module ActorRuntime =
             let sev = rtSeverityJoin rtHeader.[s].Severity StopGraceful
             rtHeader.[s] <- { State = SlotRetired; Severity = sev; Fate = fate; Gen = g }
 
-    /// `Prospero.superviseFault`: records a crash of `slot` and applies `strategy` while the slot's restart count in
-    /// the current `window` stays within `maxRestarts`; past it the fault escalates into `SlotDown` without mutating
-    /// the window counters. `Temporary` stops immediately before consulting restart intensity; `OneForOne` restarts
-    /// the slot; `OneForAll` every active slot; `RestForOne` the slot and every active slot spawned after it.
+    /// `Prospero.superviseFault`: records a crash or budget fault of `slot` and applies `strategy` while the slot's
+    /// restart count in the current `window` stays within `maxRestarts`; past it the fault escalates into `SlotDown`
+    /// without mutating the window counters. `Temporary` stops immediately before consulting restart intensity;
+    /// `OneForOne` restarts the slot; `OneForAll` every active slot; `RestForOne` the slot and every active slot
+    /// spawned after it.
     let rtSuperviseFault (epoch: int) (slot: int) (strategy: RestartStrategy) (maxRestarts: int) (window: int<ms>) : SupervisorDirective =
         if not (rtLive ()) then DirRestart
-        elif epoch <> rtEpoch () || not (rtIsActive slot) then DirStop
+        elif epoch <> rtEpoch () || not (rtValidSlot slot) then DirStop
         else
             let curH = rtHeader.[slot]
-            rtHeader.[slot] <- { curH with State = SlotQuarantined; Severity = rtSeverityJoin curH.Severity StopBudgetFault; Fate = FateCrashed }
-            match strategy with
-            | Temporary ->
-                rtStop slot FateCrashed
-                DirStop
-            | _ ->
-                let now = rtNow.[0]
-                let prevCnt = rtRestartCount.[slot]
-                let prevStart = rtWindowStart.[slot]
-                let elapsed = now - prevStart
-                let mutable admit = false
-                let mutable nextCnt = prevCnt
-                let mutable nextStart = prevStart
-                if window <= 0<ms> || maxRestarts < 1 then
-                    admit <- false
-                elif prevCnt = 0 then
-                    admit <- true
-                    nextStart <- now
-                    nextCnt <- 1
-                elif elapsed < 0<ms> then
-                    admit <- false
-                elif elapsed >= window then
-                    admit <- true
-                    nextStart <- now
-                    nextCnt <- 1
-                elif prevCnt < maxRestarts then
-                    admit <- true
-                    nextCnt <- prevCnt + 1
-                else
-                    admit <- false
-                if not admit then
-                    rtQuiesce slot RtFtCrashed
-                    let hDown = rtHeader.[slot]
-                    rtHeader.[slot] <- { hDown with State = SlotDown; Severity = rtSeverityJoin hDown.Severity StopBudgetFault; Fate = FateCrashed }
-                    DirEscalate
-                else
-                    rtWindowStart.[slot] <- nextStart
-                    rtRestartCount.[slot] <- nextCnt
-                    match strategy with
-                    | OneForOne ->
-                        rtRestartWith slot RtFtCrashed
-                        match rtHeader.[slot].State with
-                        | SlotRetired -> DirRetire
-                        | _ -> DirRestart
-                    | _ ->
-                        let pivot = rtSpawnOrder.[slot]
-                        let isAll =
-                            match strategy with
-                            | OneForAll -> true
-                            | _ -> false
-                        let n = rtRegs.[RgSlotCnt]
-                        let lim = if n < 0 then 0 elif n > RtSlotCap then RtSlotCap else n
-                        let mutable i = 0
-                        while i < lim do
-                            invariant (0 <= i && i <= lim)
-                            decreases (lim - i)
-                            if i = slot then rtRestartWith i RtFtCrashed
-                            elif (isAll || rtSpawnOrder.[i] > pivot) && rtIsActive i then rtRestartWith i RtFtStopped
-                            i <- i + 1
-                        match rtHeader.[slot].State with
-                        | SlotRetired -> DirRetire
-                        | _ -> DirRestart
+            let isBudgetFault =
+                match curH.State with
+                | SlotDown ->
+                    match curH.Fate with
+                    | FateBudgetFault -> true
+                    | _ -> false
+                | _ -> false
+            let isActive =
+                match curH.State with
+                | SlotActive -> true
+                | _ -> false
+            if not isActive && not isBudgetFault then DirStop
+            else
+                let faultFate = if isBudgetFault then FateBudgetFault else FateCrashed
+                let faultCode = if isBudgetFault then RtFtBudget else RtFtCrashed
+                rtHeader.[slot] <- { curH with State = SlotQuarantined; Severity = rtSeverityJoin curH.Severity StopBudgetFault; Fate = faultFate }
+                match strategy with
+                | Temporary ->
+                    rtStop slot faultFate
+                    DirStop
+                | _ ->
+                    let now = rtNow.[0]
+                    let prevCnt = rtRestartCount.[slot]
+                    let prevStart = rtWindowStart.[slot]
+                    let elapsed = now - prevStart
+                    let mutable admit = false
+                    let mutable nextCnt = prevCnt
+                    let mutable nextStart = prevStart
+                    if window <= 0<ms> || maxRestarts < 1 then
+                        admit <- false
+                    elif prevCnt = 0 then
+                        admit <- true
+                        nextStart <- now
+                        nextCnt <- 1
+                    elif elapsed < 0<ms> then
+                        admit <- false
+                    elif elapsed >= window then
+                        admit <- true
+                        nextStart <- now
+                        nextCnt <- 1
+                    elif prevCnt < maxRestarts then
+                        admit <- true
+                        nextCnt <- prevCnt + 1
+                    else
+                        admit <- false
+                    if not admit then
+                        rtQuiesce slot faultCode
+                        let hDown = rtHeader.[slot]
+                        rtHeader.[slot] <- { hDown with State = SlotDown; Severity = rtSeverityJoin hDown.Severity StopBudgetFault; Fate = faultFate }
+                        DirEscalate
+                    else
+                        rtWindowStart.[slot] <- nextStart
+                        rtRestartCount.[slot] <- nextCnt
+                        match strategy with
+                        | OneForOne ->
+                            rtRestartWith slot faultCode
+                            match rtHeader.[slot].State with
+                            | SlotRetired -> DirRetire
+                            | _ -> DirRestart
+                        | _ ->
+                            let pivot = rtSpawnOrder.[slot]
+                            let isAll =
+                                match strategy with
+                                | OneForAll -> true
+                                | _ -> false
+                            let n = rtRegs.[RgSlotCnt]
+                            let lim = if n < 0 then 0 elif n > RtSlotCap then RtSlotCap else n
+                            let mutable i = 0
+                            while i < lim do
+                                invariant (0 <= i && i <= lim)
+                                decreases (lim - i)
+                                if i = slot then rtRestartWith i faultCode
+                                elif (isAll || rtSpawnOrder.[i] > pivot) && rtIsActive i then rtRestartWith i RtFtStopped
+                                i <- i + 1
+                            match rtHeader.[slot].State with
+                            | SlotRetired -> DirRetire
+                            | _ -> DirRestart
 
     /// `Prospero.retireToken`: retires the pinned incarnation when it is still the slot's live generation.
     let rtRetire (epoch: int) (slot: int) (gen: int) : unit =
@@ -1600,6 +1617,10 @@ module ActorRuntime =
     /// Binder names of instrumented turns, resolved by spelling (never called).
     let rtFuelBinders (rtFb: int) (rtFs: int) (rtFr: int) (rtFv0: int) (rtFv1: int) (rtFv2: int) (rtFv3: int) : int =
         rtFb + rtFs + rtFr + rtFv0 + rtFv1 + rtFv2 + rtFv3
+
+    /// Loop binder names of instrumented `for x in arr` loops, resolved by spelling (never called).
+    let rtFuelLoopBinders (rtFa: int) (rtFl: int) (rtFi: int) : int =
+        rtFa + rtFl + rtFi
 
     /// Claims `FateBudgetFault` on the executing slot and quiesces it into `SlotDown`: callers awaiting its replies
     /// fault with `RpcBudgetFault`. No-op outside a live turn and on a slot whose fate is already claimed.
@@ -1634,18 +1655,33 @@ module ActorRuntime =
                 rtFuel.[RfHit] <- 1
                 false
 
+    /// Charges `cost` units for a metered bulk operation; `false` once the turn is exhausted. Free outside a turn.
+    let rtFuelCharge (cost: int) : bool =
+        if rtFuel.[RfActive] <> 1 then true
+        elif rtFuel.[RfHit] = 1 then false
+        elif cost <= 0 then true
+        else
+            let l = rtFuelLeft ()
+            if l >= cost then
+                rtFuel.[RfLeft] <- l - cost
+                true
+            else
+                rtFuel.[RfLeft] <- 0
+                rtFuel.[RfHit] <- 1
+                false
+
     /// Last index of an ascending `for lo to hi` that the remaining fuel can reach (one past it trips the check).
     let rtFuelUp (lo: int) (hi: int) : int =
         ensure fun r -> r <= hi
         let l = rtFuelLeft ()
-        let reach = if lo >= 0 - RfMaxFuel && lo <= RfMaxFuel then lo + l else hi
+        let reach = if lo <= 9223372036854775807 - l then lo + l else hi
         if rtFuel.[RfActive] = 1 && reach < hi then reach else hi
 
     /// Last index of a descending `for hi downto lo` that the remaining fuel can reach.
     let rtFuelDown (hi: int) (lo: int) : int =
         ensure fun r -> r >= lo
         let l = rtFuelLeft ()
-        let reach = if hi >= 0 - RfMaxFuel && hi <= RfMaxFuel then hi - l else lo
+        let reach = if hi >= -9223372036854775807 + l then hi - l else lo
         if rtFuel.[RfActive] = 1 && reach > lo then reach else lo
 
     /// Fuel granted to a turn entered with `budget`: never more than an enclosing turn (`saved`) has left.
@@ -1666,7 +1702,8 @@ module ActorRuntime =
         saved
 
     /// Closes a turn opened with `budget` / `saved`; returns whether it exhausted its fuel, after reporting the fault to
-    /// Prospero. An enclosing turn is charged for the fuel used, and is itself exhausted when its own fuel was the limit.
+    /// Prospero when the outermost turn exhausted. An enclosing turn is charged for the fuel used, and is itself
+    /// exhausted when its own fuel was the limit.
     let rtFuelExit (budget: int) (saved: int) : bool =
         let hit = rtFuelHit ()
         if saved <= 0 then
@@ -1678,7 +1715,7 @@ module ActorRuntime =
             let used = rtFuelGrant budget saved - rtFuelLeft ()
             rtFuel.[RfLeft] <- if used >= 0 && outer >= used then outer - used else 0
             rtFuel.[RfHit] <- if saved % 4 = 3 || (hit && budget > outer) then 1 else 0
-        if hit then rtBudgetFaultSelf ()
+        if hit && saved <= 0 then rtBudgetFaultSelf ()
         hit
 
     /// Empty-string result of a function skipped by fuel exhaustion (its value is discarded with the turn).

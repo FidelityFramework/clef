@@ -451,16 +451,47 @@ let rxCheckReactorPhaseB (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int
 
 // ---- Elaboration -------------------------------------------------------------
 
-/// True iff `n` is a pure, side-effect-free trivial expression (literal, lambda value, or non-ZeroArgFn var)
-/// that needs no evaluation when dropped by a Phase B intrinsic rewrite.
-let rxIsTrivialArg (n: int) (ast: AstSoA) : bool =
+/// True iff subtree `nid` contains a contract/proof clause, call, array index, or integer division/remainder
+/// that must remain reachable in the AST so `ContractChecker` verifies it (fail-closed on depth exhaustion).
+let rec rxHasProofOrCheck (nid: int) (rem: int) (ast: AstSoA) (ex: int array) : bool =
+    require (rem >= 0)
+    decreases rem
+    let lim = ast.Kind.Length
+    if nid < 0 || nid >= lim then false
+    elif rem = 0 then true
+    else
+        let k = (int ast.Kind.[nid])
+        let isProofOrCheck =
+            k = (int NodeKind.Prove) || k = (int NodeKind.Require) || k = (int NodeKind.Ensure)
+            || k = (int NodeKind.Invariant) || k = (int NodeKind.Decreases) || k = (int NodeKind.Check)
+            || k = (int NodeKind.Forall) || k = (int NodeKind.ProveLet) || k = (int NodeKind.ProveLetTup)
+            || k = (int NodeKind.RequireLet) || k = (int NodeKind.RequireLetTup)
+            || k = (int NodeKind.DeclProve) || k = (int NodeKind.DeclRequire)
+            || k = (int NodeKind.DeclProveLet) || k = (int NodeKind.DeclRequireLet)
+            || k = (int NodeKind.Call) || k = (int NodeKind.Index)
+            || (k = (int NodeKind.Binop) && (ast.F1.[nid].Idx = (int TokenKind.Slash) || ast.F1.[nid].Idx = (int TokenKind.Mod)))
+        if isProofOrCheck then true
+        else
+            let cc = acChildCnt nid ast
+            let mutable hit = false
+            let mutable i = 0
+            while i < cc && not hit do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                hit <- rxHasProofOrCheck (acChildAt nid i ast ex) (rem - 1) ast ex
+                i <- i + 1
+            hit
+
+/// True iff `n` is a pure, side-effect-free trivial expression (literal, proof-free lambda value, or
+/// non-ZeroArgFn var) that needs no evaluation or contract verification when dropped by a Phase B rewrite.
+let rxIsTrivialArg (n: int) (ast: AstSoA) (ex: int array) : bool =
     let p = acPeel n ast
     if p < 0 || p >= ast.Kind.Length then true
     else
         let k = (int ast.Kind.[p])
         k = (int NodeKind.Int) || k = (int NodeKind.Bool) || k = (int NodeKind.Float)
         || k = (int NodeKind.Str) || k = (int NodeKind.Unit)
-        || k = (int NodeKind.Lambda)
+        || (k = (int NodeKind.Lambda) && not (rxHasProofOrCheck p ast.Kind.Length ast ex))
         || (k = (int NodeKind.Var) && toVarKind ast.F4.[p].Idx <> VarKind.ZeroArgFn)
 
 /// Wrap non-unit dropped argument `argN` in `CallKind.Ignore` for sequenced evaluation inside a `NodeKind.Block`.
@@ -491,7 +522,7 @@ let rxCollectDrops (o: int) (keepMask: int) (drops: int array) (ast: AstSoA) (ex
         decreases (ac - i)
         if (keepMask &&& (1 <<< i)) = 0 && a >= 0 && a + i < ex.Length then
             let argN = ex.[a + i]
-            if not (rxIsTrivialArg argN ast) then
+            if not (rxIsTrivialArg argN ast ex) then
                 drops.[cnt] <- argN
                 cnt <- cnt + 1
         i <- i + 1

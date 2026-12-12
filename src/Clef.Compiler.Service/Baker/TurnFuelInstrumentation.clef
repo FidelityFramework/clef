@@ -47,7 +47,11 @@ let literal TF_W_DOWN = 13
 let literal TF_W_ENTER = 14
 let literal TF_W_EXIT = 15
 let literal TF_W_TEXT = 16
-let literal TF_W_CNT = 17
+let literal TF_W_CHARGE = 17
+let literal TF_W_FA = 18
+let literal TF_W_FL = 19
+let literal TF_W_FI = 20
+let literal TF_W_CNT = 21
 
 /// Operands one expression may spill ahead of itself (binders `rtFv0` .. `rtFv3`).
 let literal TF_SPILL_CAP = 4
@@ -63,7 +67,7 @@ let literal TF_FN_DONE = 8
 let literal TF_FN_ACYCLIC = 16
 
 prove tf_slots_fit =
-    ensure (TF_W_V0 + TF_SPILL_CAP = TF_W_TICK && TF_W_TEXT < TF_W_CNT && (TF_FN_SEEN ||| TF_FN_VALUE ||| TF_FN_FUEL ||| TF_FN_DONE ||| TF_FN_ACYCLIC) = 31)
+    ensure (TF_W_V0 + TF_SPILL_CAP = TF_W_TICK && TF_W_FI < TF_W_CNT && (TF_FN_SEEN ||| TF_FN_VALUE ||| TF_FN_FUEL ||| TF_FN_DONE ||| TF_FN_ACYCLIC) = 31)
 
 /// Instrumentation state: resolved prelude symbols, per-function flags and the reachable-function queue.
 type TfCtx =
@@ -152,6 +156,16 @@ let tfBlock2 (c: TfCtx) (a: int) (b: int) (ty: int) (ast: AstSoA) (ex: int array
 let tfAnd (c: TfCtx) (a: int) (b: int) (ast: AstSoA) (st: int array) : int =
     tfNode c (int NodeKind.Binop) (int TokenKind.And) a b 0 0 (int PrimType.Bool) ast st
 
+/// Clones an integer literal or `VarKind.ConstLit` node (preserving `ast.Aux`), so the cost operand is not shared.
+let tfCloneLit (c: TfCtx) (a: int) (ast: AstSoA) (st: int array) : int =
+    if a < 0 || a >= ast.Kind.Length then
+        tfFail c
+        0
+    else
+        let copy = tfNode c (int ast.Kind.[a]) ast.F1.[a].Idx ast.F2.[a].Idx ast.F3.[a].Idx ast.F4.[a].Idx ast.F5.[a] ast.Ty.[a].Idx ast st
+        if copy >= 0 && copy < ast.Aux.Length && a < ast.Aux.Length then ast.Aux.[copy] <- ast.Aux.[a]
+        copy
+
 /// A nullary case of DU `du`, or `-1`.
 let tfNullaryCase (du: int) (sym: SymStore) (st: int array) : int =
     let cases = sym.Core.DuCase
@@ -228,9 +242,26 @@ let tfGuard (c: TfCtx) (rest: int) (ty: int) (src: int array) (tok: TokenSoA) (a
 
 // ---- Reachability and fuel classification -------------------------------------------------------------
 
+/// Function index of a named function reference (`VarKind.FnRef` or `FieldKind.ModFnRef`), or `-1`.
+let tfFnRefOf (n: int) (ast: AstSoA) : int =
+    let f = acPeel n ast
+    if f < 0 || f >= ast.Kind.Length then -1
+    else
+        let k = (int ast.Kind.[f])
+        if k = (int NodeKind.Var) && toVarKind ast.F4.[f].Idx = VarKind.FnRef then ast.F5.[f]
+        elif k = (int NodeKind.Field) && toFieldKind ast.F4.[f].Idx = FieldKind.ModFnRef then ast.F5.[f]
+        else -1
+
 /// Function index called by `User` call `n`, or `-1` for a local closure.
 let tfCallee (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if ast.F5.[n] >= 0 then ast.F5.[n] else acCallTargetFn n src tok ast sym st
+
+/// Direct user callee function index of call `n` (`CallKind.User`, or `CallKind.FnIndirect` of a named `FnRef`/`ModFnRef`), or `-1`.
+let tfDirectCallee (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    let ck = ast.F4.[n].Idx
+    if ck = (int CallKind.User) then tfCallee n src tok ast sym st
+    elif ck = (int CallKind.FnIndirect) then tfFnRefOf ast.F1.[n].Idx ast
+    else -1
 
 /// Whether function `fi` is declared by the trusted `Clef.Core` prelude: its loops are bounded and charge no fuel.
 let tfIsPreludeFn (c: TfCtx) (fi: int) (sym: SymStore) : bool =
@@ -281,7 +312,13 @@ let tfReachCall (c: TfCtx) (n: int) (src: int array) (tok: TokenSoA) (ast: AstSo
     let code = acCallCode n src tok ast sym st
     if code = AC_IN_TURN_FUEL then ()
     elif code <> AC_IN_NONE || isCollHofCall ck then tfFail c
-    elif ck = (int CallKind.FnIndirect) || ck = (int CallKind.FnLambda) then
+    elif ck = (int CallKind.FnIndirect) then
+        let fnRef = tfFnRefOf ast.F1.[n].Idx ast
+        if fnRef >= 0 then
+            if tfIsPreludeFn c fnRef sym && tfHasFnArg n ast ex then tfFail c
+            else tfReachFn c fnRef 0 ast sym st
+        elif tfInlineLam n ast < 0 || tfHasFnArg n ast ex then tfFail c
+    elif ck = (int CallKind.FnLambda) then
         if tfInlineLam n ast < 0 || tfHasFnArg n ast ex then tfFail c
     elif ccIsBulkBuiltin ck then
         if not (tfIsFixedBulk n ast ex) then tfFail c
@@ -323,7 +360,8 @@ let rec tfBurnsAt (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
         if laIsErasedNode k || k = (int NodeKind.Lambda) then false
         elif k = (int NodeKind.While) || k = (int NodeKind.For) then true
         elif isCall && acCallCode n src tok ast sym st = AC_IN_TURN_FUEL then true
-        elif isCall && ast.F4.[n].Idx = (int CallKind.User) && (tfFnFlags c (tfCallee n src tok ast sym st) &&& TF_FN_FUEL) <> 0 then true
+        elif isCall && ccIsBulkBuiltin ast.F4.[n].Idx && tfIsFixedBulk n ast ex then true
+        elif isCall && (tfFnFlags c (tfDirectCallee n src tok ast sym st) &&& TF_FN_FUEL) <> 0 then true
         elif lam >= 0 && tfBurnsAt c ast.F3.[lam].Idx (rem - 1) src tok ast ex sym st then true
         else
             let cc = acChildCnt n ast
@@ -516,12 +554,9 @@ let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
             let hi = ast.F3.[n].Idx
             let loBurns = tfBurns c lo src tok ast ex sym st
             let hiBurns = tfBurns c hi src tok ast ex sym st
-            ast.F5.[n] <- tfGate c (tfRewrite c ast.F5.[n] (rem - 1) src tok ast ex sym st) (int PrimType.Unit) src tok ast ex sym st
-            if mode <> (int ForLoopMode.RangeUp) && mode <> (int ForLoopMode.RangeDown) then
-                if hiBurns || loBurns then tfFail c
-                n
-            else
+            if mode = (int ForLoopMode.RangeUp) || mode = (int ForLoopMode.RangeDown) then
                 // Clamp the last index to the remaining fuel, so an exhausted loop cannot idle through a huge range.
+                ast.F5.[n] <- tfGate c (tfRewrite c ast.F5.[n] (rem - 1) src tok ast ex sym st) (int PrimType.Unit) src tok ast ex sym st
                 vals.[0] <- tfRewrite c lo (rem - 1) src tok ast ex sym st
                 vals.[1] <- tfRewrite c hi (rem - 1) src tok ast ex sym st
                 burns.[0] <- if loBurns then 1 else 0
@@ -531,6 +566,58 @@ let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
                 ast.F2.[n] <- nodeIndex (tfVar c TF_W_V0 intTy ast st)
                 ast.F3.[n] <- nodeIndex (tfRt c (if mode = (int ForLoopMode.RangeUp) then TF_W_UP else TF_W_DOWN) (tfVar c TF_W_V0 intTy ast st) hiRef intTy ast ex st)
                 tfSpill c vals burns (if hiBurns then 2 else 1) n ty src tok ast ex sym st
+            elif forLoopMode mode = ForLoopMode.ContigIn && forLoopSeqIdxPlus1 mode = 0 && lo >= 0 && lo < ast.Ty.Length && isAnyArrTy ast.Ty.[lo].Idx then
+                // Rewrite `for x in arr` to an indexed `while` gated on `rtFuelTick ()` so exhaustion exits immediately.
+                let colTy = ast.Ty.[lo].Idx
+                let elemTy = arrElemTy colTy sym
+                if elemTy = (int PrimType.Unknown) then
+                    tfFail c
+                    n
+                else
+                    let intTy = (int PrimType.Int)
+                    let unitTy = (int PrimType.Unit)
+                    let boolTy = (int PrimType.Bool)
+                    let varTok = ast.F1.[n].Idx
+                    let col2 = tfRewrite c lo (rem - 1) src tok ast ex sym st
+                    let body2 = tfRewrite c ast.F5.[n] (rem - 1) src tok ast ex sym st
+                    let letArr = tfLet c TF_W_FA col2 colTy ast st
+                    let lenExpr = tfNode c (int NodeKind.ArrLength) (tfVar c TF_W_FA colTy ast st) 0 0 0 0 intTy ast st
+                    let letLen = tfLet c TF_W_FL lenExpr intTy ast st
+                    let letIdx = tfNode c (int NodeKind.Let) (tfW c TF_W_FI) 1 (-1) (dkMakeConstInt 0 ast st) intTy unitTy ast st
+                    let ltExpr = tfNode c (int NodeKind.Binop) (int TokenKind.Lt) (tfVar c TF_W_FI intTy ast st) (tfVar c TF_W_FL intTy ast st) 0 0 boolTy ast st
+                    let cond = tfAnd c ltExpr (tfRt0 c TF_W_TICK boolTy ast ex st) ast st
+                    let incRhs = tfNode c (int NodeKind.Binop) (int TokenKind.Plus) (tfVar c TF_W_FI intTy ast st) (dkMakeConstInt 1 ast st) 0 0 intTy ast st
+                    let incStmt = tfNode c (int NodeKind.AssignVar) (tfW c TF_W_FI) incRhs 0 0 0 unitTy ast st
+                    let wBody =
+                        if varTok >= 0 then
+                            let elemExpr = tfNode c (int NodeKind.Index) (tfVar c TF_W_FA colTy ast st) (tfVar c TF_W_FI intTy ast st) 0 0 0 elemTy ast st
+                            let letElem = tfNode c (int NodeKind.Let) varTok 0 (-1) elemExpr elemTy unitTy ast st
+                            let ws : int array = Array.zeroCreate 3
+                            ws.[0] <- letElem
+                            ws.[1] <- body2
+                            ws.[2] <- incStmt
+                            tfNode c (int NodeKind.Block) (tfList c ws 3 ex st) 3 0 0 0 unitTy ast st
+                        else
+                            tfBlock2 c body2 incStmt unitTy ast ex st
+                    let wLoop = tfNode c (int NodeKind.While) cond wBody 0 0 0 unitTy ast st
+                    if loBurns then
+                        let ls : int array = Array.zeroCreate 3
+                        ls.[0] <- letLen
+                        ls.[1] <- letIdx
+                        ls.[2] <- wLoop
+                        let loopBlk = tfNode c (int NodeKind.Block) (tfList c ls 3 ex st) 3 0 0 0 unitTy ast st
+                        tfBlock2 c letArr (tfGuard c loopBlk unitTy src tok ast ex sym st) unitTy ast ex st
+                    else
+                        let bs : int array = Array.zeroCreate 4
+                        bs.[0] <- letArr
+                        bs.[1] <- letLen
+                        bs.[2] <- letIdx
+                        bs.[3] <- wLoop
+                        tfNode c (int NodeKind.Block) (tfList c bs 4 ex st) 4 0 0 0 unitTy ast st
+            else
+                ast.F5.[n] <- tfGate c (tfRewrite c ast.F5.[n] (rem - 1) src tok ast ex sym st) (int PrimType.Unit) src tok ast ex sym st
+                if hiBurns || loBurns then tfFail c
+                n
         elif k = (int NodeKind.If) || k = (int NodeKind.Match) then
             if k = (int NodeKind.If) then
                 ast.F2.[n] <- nodeIndex (tfRewrite c ast.F2.[n].Idx (rem - 1) src tok ast ex sym st)
@@ -597,7 +684,17 @@ let rec tfRewrite (c: TfCtx) (n: int) (rem: int) (src: int array) (tok: TokenSoA
                         tfSetChild c n j (tfVar c (TF_W_V0 + cnt) ast.Ty.[ch].Idx ast st) ast ex
                         cnt <- cnt + 1
                 j <- j + 1
-            if cnt = 0 then n else tfSpill c vals burns cnt n ty src tok ast ex sym st
+            let isFixedBulk = k = (int NodeKind.Call) && ccIsBulkBuiltin ast.F4.[n].Idx && tfIsFixedBulk n ast ex
+            let bodyN =
+                if isFixedBulk then
+                    let li = ccBulkLenArgIdx ast.F4.[n].Idx
+                    let lenArg = if li >= 0 then acArg n li ast ex else -1
+                    let costNode = tfCloneLit c lenArg ast st
+                    let charge = tfRt c TF_W_CHARGE costNode (-1) (int PrimType.Bool) ast ex st
+                    let zero = tfZero c ty TF_ZERO_DEPTH src tok ast ex sym st
+                    tfIf c charge n zero ty ast st
+                else n
+            if cnt = 0 then bodyN else tfSpill c vals burns cnt bodyN ty src tok ast ex sym st
 
 /// Number of queued functions.
 let tfQueued (c: TfCtx) : int =
@@ -611,7 +708,7 @@ let rec tfCallsCyclic (c: TfCtx) (n: int) (target: int) (rem: int) (src: int arr
     decreases rem
     if n < 0 || n >= ast.Kind.Length || rem = 0 then false
     else
-        let callee = if (int ast.Kind.[n]) = (int NodeKind.Call) && ast.F4.[n].Idx = (int CallKind.User) then tfCallee n src tok ast sym st else -1
+        let callee = if (int ast.Kind.[n]) = (int NodeKind.Call) then tfDirectCallee n src tok ast sym st else -1
         if callee >= 0 && (target < 0 || callee = target) && (tfFnFlags c callee &&& (TF_FN_SEEN ||| TF_FN_ACYCLIC)) = TF_FN_SEEN then true
         else
             let cc = acChildCnt n ast
@@ -737,11 +834,14 @@ let tfWrapTurn (c: TfCtx) (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 
 /// Instruments turn call `o`; `false` when the turn is refused.
 let tfInstrumentTurn (c: TfCtx) (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
-    let lam = acArg o 1 ast ex
-    if lam < 0 || lam >= ast.Kind.Length || (int ast.Kind.[lam]) <> (int NodeKind.Lambda) then tfFail c
+    let lam = acPeel (acArg o 1 ast ex) ast
+    let isLam = lam >= 0 && lam < ast.Kind.Length && (int ast.Kind.[lam]) = (int NodeKind.Lambda)
+    let fnRef = if isLam then -1 else tfFnRefOf lam ast
+    if not isLam && fnRef < 0 then tfFail c
     else
         let from = tfQueued c
-        tfReach c ast.F3.[lam].Idx ast.Kind.Length src tok ast ex sym st
+        if isLam then tfReach c ast.F3.[lam].Idx ast.Kind.Length src tok ast ex sym st
+        else tfReachFn c fnRef 0 ast sym st
         let mutable wi = from
         while wi < c.Work.Length && wi < tfW c TF_W_WORK do
             invariant (0 <= wi && wi <= c.Work.Length)
@@ -752,7 +852,7 @@ let tfInstrumentTurn (c: TfCtx) (o: int) (src: int array) (tok: TokenSoA) (ast: 
             tfSettleCycles c src tok ast ex sym st
             tfSettle c src tok ast ex sym st
             tfRewriteFns c src tok ast ex sym st
-            ast.F3.[lam] <- nodeIndex (tfRewrite c ast.F3.[lam].Idx ast.Kind.Length src tok ast ex sym st)
+            if isLam then ast.F3.[lam] <- nodeIndex (tfRewrite c ast.F3.[lam].Idx ast.Kind.Length src tok ast ex sym st)
             tfWrapTurn c o src tok ast ex sym st
     tfW c TF_W_FAIL = 0
 
@@ -776,6 +876,10 @@ let tfResolve (c: TfCtx) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: i
     c.W.[TF_W_ENTER] <- dsmModFn m "rtFuelEnter" src sym st
     c.W.[TF_W_EXIT] <- dsmModFn m "rtFuelExit" src sym st
     c.W.[TF_W_TEXT] <- dsmModFn m "rtFuelNoText" src sym st
+    c.W.[TF_W_CHARGE] <- dsmModFn m "rtFuelCharge" src sym st
+    c.W.[TF_W_FA] <- dkFindIdentTok "rtFa" src tok st
+    c.W.[TF_W_FL] <- dkFindIdentTok "rtFl" src tok st
+    c.W.[TF_W_FI] <- dkFindIdentTok "rtFi" src tok st
     let mutable ok = m >= 0
     let mutable i = TF_W_PRELUDE
     while i < TF_W_CNT do

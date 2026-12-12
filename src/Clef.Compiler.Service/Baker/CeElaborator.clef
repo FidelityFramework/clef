@@ -3796,90 +3796,258 @@ let ceEmitCombine (firstN: int) (contN: int) (modId: int) (recLitN: int) (src: i
         st.[(stSlotIdx StateSlot.ExCnt)] <- bs + 2
         allocAst ast st (int NodeKind.Block) bs 2 0 0 0
 
+let literal CE_STATIC_MAP_CAP = 16
+let literal CE_STATIC_TMP_CAP = 32
+
 /// First token of CE statement `n` past its keyword (binding name, else `return` keyword), or `-1`.
 let ceStmtTok (n: int) (ast: AstSoA) (ex: int array) : int =
+    ensure fun r -> (n >= 0 && n < ast.Kind.Length) || r = -1
     if n < 0 || n >= ast.Kind.Length then -1
     else
         let k = (int ast.Kind.[n])
         if k = (int NodeKind.CeLetBang) then ast.F5.[n]
         elif k = (int NodeKind.CeReturn) then ast.F3.[n].Idx
         elif k = (int NodeKind.Let) then ast.F1.[n].Idx
+        elif k = (int NodeKind.LetTup) && ast.F2.[n].Idx > 0 && ast.F1.[n].Idx >= 0 && ast.F1.[n].Idx < ex.Length then ex.[ast.F1.[n].Idx]
         else -1
 
-/// True iff an identifier token in `[lo, hi)` is spelled like one of `names.[0 .. cnt - 1]`.
-let ceSpanNames (lo: int) (hi: int) (names: int array) (cnt: int) (src: int array) (tok: TokenSoA) : bool =
+/// True iff identifier token `t` is spelled like one of `names.[0 .. cnt - 1]`.
+let ceTokInArr (t: int) (names: int array) (cnt: int) (src: int array) (tok: TokenSoA) : bool =
+    require (0 <= cnt && cnt <= names.Length)
+    if t < 0 then false
+    else
+        let mutable hit = false
+        let mutable i = 0
+        while i < cnt && not hit do
+            invariant (0 <= i && i <= cnt && cnt <= names.Length)
+            decreases (cnt - i)
+            let u = names.[i]
+            if u >= 0 && bytesEq src (tokStart tok u) (tokLen tok u) src (tokStart tok t) (tokLen tok t) then hit <- true
+            i <- i + 1
+        hit
+
+/// True iff AST expression `exprN` has a free variable reference to any of `names.[0 .. cnt - 1]`
+/// (skips `NodeKind.Field` member tokens `.a`, record field labels, and lexically shadowed binders).
+let ceExprUsesAny (exprN: int) (names: int array) (cnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
     require (0 <= cnt && cnt <= names.Length)
     let mutable hit = false
-    let lim = if hi < tok.Kind.Length then hi else tok.Kind.Length
-    let mutable t = if lo < 0 then 0 else lo
-    while t < lim && not hit do
-        invariant (0 <= t)
-        decreases (lim - t)
-        if tok.Kind.[t] = TokenKind.Ident then
-            let mutable i = 0
-            while i < cnt && not hit do
-                invariant (0 <= i && i <= cnt && cnt <= names.Length)
-                decreases (cnt - i)
-                let u = names.[i]
-                if u >= 0 && bytesEq src (tokStart tok u) (tokLen tok u) src (tokStart tok t) (tokLen tok t) then hit <- true
-                i <- i + 1
-        t <- t + 1
+    let mutable i = 0
+    while i < cnt && not hit do
+        invariant (0 <= i && i <= cnt && cnt <= names.Length)
+        decreases (cnt - i)
+        let u = names.[i]
+        if u >= 0 && ceExprUsesIdent exprN (tokStart tok u) (tokLen tok u) src tok ast ex 0 then hit <- true
+        i <- i + 1
     hit
 
-/// Static lowering of the tail `let! x1 = e1 .. let! xk = ek; [let ..]; return e` (`1 <= k <= 3`) of an `incremental`
-/// expression in which no `e<i>` mentions an earlier binding (`incremental-computation.md` §7): one `BindReturn`,
-/// `Bind2Return` or `Bind3Return` node. Returns `-1` for any other tail, whose dependencies are dynamic.
+/// Prelude scratch identifier name `rtK<i>` for static applicative pair-unpacking temporaries.
+let ceStaticTmpName (i: int) : string =
+    if i = 0 then "rtK0"
+    elif i = 1 then "rtK1"
+    elif i = 2 then "rtK2"
+    elif i = 3 then "rtK3"
+    elif i = 4 then "rtK4"
+    elif i = 5 then "rtK5"
+    elif i = 6 then "rtK6"
+    elif i = 7 then "rtK7"
+    elif i = 8 then "rtK8"
+    elif i = 9 then "rtK9"
+    elif i = 10 then "rtK10"
+    elif i = 11 then "rtK11"
+    elif i = 12 then "rtK12"
+    elif i = 13 then "rtK13"
+    elif i = 14 then "rtK14"
+    elif i = 15 then "rtK15"
+    elif i = 16 then "rtK16"
+    elif i = 17 then "rtK17"
+    elif i = 18 then "rtK18"
+    elif i = 19 then "rtK19"
+    elif i = 20 then "rtK20"
+    elif i = 21 then "rtK21"
+    elif i = 22 then "rtK22"
+    elif i = 23 then "rtK23"
+    elif i = 24 then "rtK24"
+    elif i = 25 then "rtK25"
+    elif i = 26 then "rtK26"
+    elif i = 27 then "rtK27"
+    elif i = 28 then "rtK28"
+    elif i = 29 then "rtK29"
+    elif i = 30 then "rtK30"
+    elif i = 31 then "rtK31"
+    else ""
+
+/// First identifier token spelling `name` in `tok.[0 .. tokCnt - 1]`, or `-1`.
+let ceFindIdentTok (name: string) (src: int array) (tok: TokenSoA) (st: int array) : int =
+    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
+    let mutable found = -1
+    let mutable t = 0
+    while t < n && found < 0 do
+        invariant (0 <= t && t <= n)
+        decreases (n - t)
+        if tok.Kind.[t] = TokenKind.Ident && tokEqLit src tok t name then found <- t
+        t <- t + 1
+    found
+
+/// Picks a fresh `rtK*` token not in `used.[0 .. usedCnt.[0] - 1]`, not in `pats.[0 .. patCnt - 1]`, and not free in `body`.
+let cePickStaticTmp (used: int array) (usedCnt: int array) (pats: int array) (patCnt: int) (body: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (usedCnt.Length >= 1 && 0 <= patCnt && patCnt <= pats.Length)
+    let uc = usedCnt.[0]
+    if uc < 0 || uc >= used.Length then -1
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while i < CE_STATIC_TMP_CAP && found < 0 do
+            invariant (0 <= i && i <= CE_STATIC_TMP_CAP)
+            decreases (CE_STATIC_TMP_CAP - i)
+            let cand = ceFindIdentTok (ceStaticTmpName i) src tok st
+            if cand >= 0 && not (ceTokInArr cand used uc src tok) && not (ceTokInArr cand pats patCnt src tok)
+                && not (ceExprUsesIdent body (tokStart tok cand) (tokLen tok cand) src tok ast ex 0) then
+                found <- cand
+            i <- i + 1
+        if found >= 0 then
+            used.[uc] <- found
+            usedCnt.[0] <- uc + 1
+        found
+
+/// Folds `args.[lo .. hi - 1]` into a balanced binary tree of `MergeSources` calls and emits top-down
+/// `let (leftTok, rightTok) = targetTok` tuple unpackings into `unpackStmts`.
+let rec ceBuildMergeTree (lo: int) (hi: int) (targetTok: int) (mrgFi: int) (args: int array) (pats: int array) (patCnt: int) (body: int) (used: int array) (usedCnt: int array) (unpackStmts: int array) (unpackCnt: int array) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (0 <= lo && lo < hi && hi <= args.Length && hi <= pats.Length && 0 <= patCnt && patCnt <= pats.Length && usedCnt.Length >= 1 && unpackCnt.Length >= 1 && rem >= 0)
+    decreases rem
+    let len = hi - lo
+    if len = 1 then args.[lo]
+    elif rem = 0 || targetTok < 0 then -1
+    else
+        let mid = lo + len / 2
+        if mid <= lo || mid >= hi then -1
+        else
+            let leftTok = if mid - lo = 1 then pats.[lo] else cePickStaticTmp used usedCnt pats patCnt body src tok ast ex st
+            let rightTok = if hi - mid = 1 then pats.[mid] else cePickStaticTmp used usedCnt pats patCnt body src tok ast ex st
+            let uc = unpackCnt.[0]
+            let exAt = st.[(stSlotIdx StateSlot.ExCnt)]
+            if leftTok < 0 || rightTok < 0 || uc < 0 || uc >= unpackStmts.Length || exAt < 0 || exAt + 2 > ex.Length then -1
+            else
+                ex.[exAt] <- leftTok
+                ex.[exAt + 1] <- rightTok
+                st.[(stSlotIdx StateSlot.ExCnt)] <- exAt + 2
+                let rhsVar = allocAst ast st (int NodeKind.Var) targetTok 0 0 0 0
+                unpackStmts.[uc] <- allocAst ast st (int NodeKind.LetTup) exAt 2 rhsVar (-1) 0
+                unpackCnt.[0] <- uc + 1
+                let leftN = ceBuildMergeTree lo mid leftTok mrgFi args pats patCnt body used usedCnt unpackStmts unpackCnt (rem - 1) src tok ast ex sym st
+                let rightN = ceBuildMergeTree mid hi rightTok mrgFi args pats patCnt body used usedCnt unpackStmts unpackCnt (rem - 1) src tok ast ex sym st
+                if leftN < 0 || rightN < 0 then -1
+                else
+                    let mArgs : int array = Array.zeroCreate 2
+                    mArgs.[0] <- leftN
+                    mArgs.[1] <- rightN
+                    let emptyP : int array = Array.zeroCreate 1
+                    ceEmitOpCallOrInline mrgFi mArgs 2 false emptyP 0 (-1) src tok ast ex sym st
+
+/// Static lowering of the tail `let! x1 = e1 .. let! xk = ek; [non-CE stmts]; return e` (`1 <= k <= CE_STATIC_MAP_CAP`)
+/// of an `incremental` expression in which no `e<i>` has a free variable reference to an earlier binding
+/// (`incremental-computation.md` §7): `BindReturn`/`Bind2Return`/`Bind3Return` for `1 <= k <= 3`, or a balanced
+/// `MergeSources` applicative tree finished by `Bind2Return` for `k >= 4`. Returns `-1` for any other tail.
 let ceElabStaticMap (stmts: int array) (idx: int) (cnt: int) (modId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> (idx >= 0 && idx < cnt && cnt <= stmts.Length && modId >= 0) || r = -1
     let _sMod = sym.Core.Mod
     if idx < 0 || idx >= cnt || cnt > stmts.Length || modId < 0 || modId >= _sMod.NameOff.Length || not (bytesEqLit src _sMod.NameOff.[modId] _sMod.NameLen.[modId] "incremental") then -1
     else
-        let pats : int array = Array.create 3 (-1)
-        let args : int array = Array.create 3 (-1)
+        let pats : int array = Array.create CE_STATIC_MAP_CAP (-1)
+        let args : int array = Array.create CE_STATIC_MAP_CAP (-1)
         let mutable k = 0
         let mutable ok = true
         let mutable i = idx
         while ok && i < cnt && stmts.[i] >= 0 && (int ast.Kind.[stmts.[i]]) = (int NodeKind.CeLetBang) do
-            invariant (idx <= i && i <= cnt && 0 <= k && k <= 3)
+            invariant (idx <= i && i <= cnt && 0 <= k && k <= CE_STATIC_MAP_CAP)
             decreases (cnt - i)
             let s = stmts.[i]
             let pTok = ast.F1.[s].Idx
-            let hi = if i + 1 < cnt then ceStmtTok stmts.[i + 1] ast ex else -1
-            if k >= 3 || ast.F4.[s].Idx <> 1 || pTok < 0 || hi < 0 || ceSpanNames (pTok + 1) hi pats k src tok || ceSpanNames pTok (pTok + 1) pats k src tok then ok <- false
+            let rhs = ast.F2.[s].Idx
+            if k >= CE_STATIC_MAP_CAP || ast.F4.[s].Idx <> 1 || pTok < 0 || rhs < 0
+                || ceExprUsesAny rhs pats k src tok ast ex || ceTokInArr pTok pats k src tok then ok <- false
             else
                 pats.[k] <- pTok
-                args.[k] <- ast.F2.[s].Idx
+                args.[k] <- rhs
                 k <- k + 1
             i <- i + 1
         let lets = i
-        while i < cnt && stmts.[i] >= 0 && (int ast.Kind.[stmts.[i]]) = (int NodeKind.Let) do
+        while ok && i < cnt - 1 && stmts.[i] >= 0 && not (ceHasCeSyntax stmts.[i] modId src tok ast ex sym 0) do
             invariant (lets <= i && i <= cnt)
             decreases (cnt - i)
             i <- i + 1
         let ret = if ok && k >= 1 && i = cnt - 1 then stmts.[i] else -1
         if ret < 0 || (int ast.Kind.[ret]) <> (int NodeKind.CeReturn) || ast.F2.[ret].Idx <> 0 then -1
         else
-            let op = if k = 1 then (int CeOpKind.BindReturn) elif k = 2 then (int CeOpKind.Bind2Return) else (int CeOpKind.Bind3Return)
-            let fi = ceResolveOp modId op 0 0 0 (int PrimType.Unknown) (int PrimType.Unknown) (int PrimType.Unknown) 0 src tok ast ex sym
-            if fi < 0 then -1
-            else
-                let n = i - lets
-                let expr = ast.F1.[ret].Idx
-                let body =
-                    if n = 0 then expr
+            let n = i - lets
+            let expr = ast.F1.[ret].Idx
+            let userBody =
+                if n = 0 then expr
+                else
+                    let bs = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if bs < 0 || bs + n + 1 > ex.Length then -1
                     else
-                        let bs = st.[(stSlotIdx StateSlot.ExCnt)]
-                        if bs < 0 || bs + n + 1 > ex.Length then -1
+                        let mutable j = 0
+                        while j < n do
+                            invariant (0 <= j && j <= n)
+                            decreases (n - j)
+                            ex.[bs + j] <- stmts.[lets + j]
+                            j <- j + 1
+                        ex.[bs + n] <- expr
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- bs + n + 1
+                        allocAst ast st (int NodeKind.Block) bs (n + 1) 0 0 0
+            if userBody < 0 then -1
+            elif k <= 3 then
+                let op = if k = 1 then (int CeOpKind.BindReturn) elif k = 2 then (int CeOpKind.Bind2Return) else (int CeOpKind.Bind3Return)
+                let fi = ceResolveOp modId op 0 0 0 (int PrimType.Unknown) (int PrimType.Unknown) (int PrimType.Unknown) 0 src tok ast ex sym
+                if fi < 0 then -1
+                else ceEmitOpCallOrInline fi args k true pats k userBody src tok ast ex sym st
+            else
+                let mrgFi = ceResolveOp modId (int CeOpKind.MergeSources) 0 0 0 (int PrimType.Unknown) (int PrimType.Unknown) (int PrimType.Unknown) 0 src tok ast ex sym
+                let b2rFi = ceResolveOp modId (int CeOpKind.Bind2Return) 0 0 0 (int PrimType.Unknown) (int PrimType.Unknown) (int PrimType.Unknown) 0 src tok ast ex sym
+                if mrgFi < 0 || b2rFi < 0 then -1
+                else
+                    let used : int array = Array.create CE_STATIC_TMP_CAP (-1)
+                    let usedCnt : int array = Array.zeroCreate 1
+                    let unpackStmts : int array = Array.create CE_STATIC_MAP_CAP (-1)
+                    let unpackCnt : int array = Array.zeroCreate 1
+                    let mid = k / 2
+                    let leftTopTok = if mid = 1 then pats.[0] else cePickStaticTmp used usedCnt pats k userBody src tok ast ex st
+                    let rightTopTok = if k - mid = 1 then pats.[mid] else cePickStaticTmp used usedCnt pats k userBody src tok ast ex st
+                    if leftTopTok < 0 || rightTopTok < 0 then -1
+                    else
+                        let leftN = ceBuildMergeTree 0 mid leftTopTok mrgFi args pats k userBody used usedCnt unpackStmts unpackCnt 8 src tok ast ex sym st
+                        let rightN = ceBuildMergeTree mid k rightTopTok mrgFi args pats k userBody used usedCnt unpackStmts unpackCnt 8 src tok ast ex sym st
+                        let uCnt = unpackCnt.[0]
+                        if leftN < 0 || rightN < 0 || uCnt <= 0 || uCnt > unpackStmts.Length then -1
                         else
-                            let mutable j = 0
-                            while j < n do
-                                invariant (0 <= j && j <= n)
-                                decreases (n - j)
-                                ex.[bs + j] <- stmts.[lets + j]
-                                j <- j + 1
-                            ex.[bs + n] <- expr
-                            st.[(stSlotIdx StateSlot.ExCnt)] <- bs + n + 1
-                            allocAst ast st (int NodeKind.Block) bs (n + 1) 0 0 0
-                if body < 0 then -1 else ceEmitOpCallOrInline fi args k true pats k body src tok ast ex sym st
+                            let bs = st.[(stSlotIdx StateSlot.ExCnt)]
+                            if bs < 0 || bs + uCnt + n + 1 > ex.Length then -1
+                            else
+                                let mutable uj = 0
+                                while uj < uCnt do
+                                    invariant (0 <= uj && uj <= uCnt && uCnt <= unpackStmts.Length)
+                                    decreases (uCnt - uj)
+                                    ex.[bs + uj] <- unpackStmts.[uj]
+                                    uj <- uj + 1
+                                let mutable sj = 0
+                                while sj < n do
+                                    invariant (0 <= sj && sj <= n)
+                                    decreases (n - sj)
+                                    ex.[bs + uCnt + sj] <- stmts.[lets + sj]
+                                    sj <- sj + 1
+                                ex.[bs + uCnt + n] <- expr
+                                st.[(stSlotIdx StateSlot.ExCnt)] <- bs + uCnt + n + 1
+                                let fullBody = allocAst ast st (int NodeKind.Block) bs (uCnt + n + 1) 0 0 0
+                                if fullBody < 0 then -1
+                                else
+                                    let topArgs : int array = Array.zeroCreate 2
+                                    topArgs.[0] <- leftN
+                                    topArgs.[1] <- rightN
+                                    let topPats : int array = Array.zeroCreate 2
+                                    topPats.[0] <- leftTopTok
+                                    topPats.[1] <- rightTopTok
+                                    ceEmitOpCallOrInline b2rFi topArgs 2 true topPats 2 fullBody src tok ast ex sym st
 
 /// Elaborate a general monadic/applicative statement sequence `stmts.[idx .. cnt-1]` for module builder `modId` (or record builder `recLitN`).
 let rec ceElabMonadicSeq (stmts: int array) (idx: int) (cnt: int) (modId: int) (recLitN: int) (recVarN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
@@ -4692,6 +4860,12 @@ let ceElaborateExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
         elif ceModHasOp modId (int CeOpKind.Init) sym && not (ceModHasOp modId (int CeOpKind.Bind) sym) then
             outNode <- ceElabTypestate modId stateArgN bodyN src tok ast ex sym st
         else
+            let _sMod = sym.Core.Mod
+            if modId < _sMod.NameOff.Length && modId < _sMod.NameLen.Length
+                && bytesEqLit src _sMod.NameOff.[modId] _sMod.NameLen.[modId] "incremental"
+                && bExpr >= 0 && (int ast.Kind.[bExpr]) = (int NodeKind.Var) && ast.F1.[bExpr].Idx >= 0 then
+                let liveSlot = symSlot SymRegion.LiveFlag
+                sym.Raw.[liveSlot] <- (sym.Raw.[liveSlot] &&& 7) ||| ((ast.F1.[bExpr].Idx + 1) <<< 3)
             let stmts : int array = Array.zeroCreate 64
             let cnt = ceFlattenStmts bodyN ast ex stmts
             let mutable coreElab = ceElabMonadicSeq stmts 0 cnt modId (-1) (-1) src tok ast ex sym st 0

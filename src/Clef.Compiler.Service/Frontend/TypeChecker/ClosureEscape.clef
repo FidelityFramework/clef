@@ -21,27 +21,56 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 // Flat Closure Capture & Escape Analysis (`spec/closure-representation.md`)
 // =========================================================================
 
-let tcStampCapCells (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+let rec tcStampCapCellsRec (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    let _sFn = sym.Core.Fn
+    let _sFnSig = sym.Core.FnSig
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
-    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+    if lamId >= 0 && lamId < SYM_LAM_META_CAP && lamId < _sLamMeta.CapStart.Length && lamId < _sLamMeta.CapCnt.Length && depth < 32 then
         let mo = lamId
         let cStart = _sLamMeta.CapStart.[mo]
         let cCnt = _sLamMeta.CapCnt.[mo]
+        let lim = if cStart >= 0 && cCnt > 0 && cStart + cCnt <= _sCap.Ty.Length && cStart + cCnt <= _sCap.Flags.Length then cCnt else 0
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let mutable ci = 0
-        while ci < cCnt do
+        while ci < lim do
+            invariant (0 <= ci && ci <= lim)
+            decreases (lim - ci)
             let co = cStart + ci
             let cTy = _sCap.Ty.[co]
             let cFl = _sCap.Flags.[co]
             if (cFl &&& 1) <> 0 then
                 st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
                 let letN = (cFl >>> 1) - 1
-                if letN >= 0 then
+                if letN >= 0 && letN < ast.Aux.Length then
                     let bits = if markEscaping then 3 else 1
                     ast.Aux.[letN] <- ast.Aux.[letN] ||| bits
             else
                 noteBoxNeed sym cTy st
+                let capFi = (cFl >>> 1) - 1
+                if markEscaping && capFi >= 0 && capFi < fnCnt && capFi < _sFn.Flags.Length && capFi < _sFn.Aux.Length && capFi < _sFn.DeclNode.Length then
+                    let fFlags = _sFn.Flags.[capFi]
+                    if (fFlags &&& (int FnFlag.Lambda)) <> 0 then
+                        let cLamId = _sFn.Aux.[capFi]
+                        if cLamId >= 0 && cLamId < SYM_LAM_META_CAP && cLamId < _sLamMeta.Flags.Length then
+                            let prevFl = _sLamMeta.Flags.[cLamId]
+                            let nextFl = (prevFl &&& (~~~(int LamFlag.Direct))) ||| (int LamFlag.Escapes)
+                            if nextFl <> prevFl then
+                                _sLamMeta.Flags.[cLamId] <- nextFl
+                                tcStampCapCellsRec cLamId true ast sym st (depth + 1)
+                    let dn = _sFn.DeclNode.[capFi]
+                    if dn >= 0 && dn < ast.Ty.Length then
+                        let fnTy = ast.Ty.[dn].Idx
+                        if fnTy >= (int TypeRange.FnBase) && fnTy < (int TypeRange.TvarBase) then
+                            let sigIdx = fnTy - (int TypeRange.FnBase)
+                            if sigIdx >= 0 && sigIdx < _sFnSig.Flags.Length then
+                                _sFnSig.Flags.[sigIdx] <- 1
             ci <- ci + 1
+
+let tcStampCapCells (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    tcStampCapCellsRec lamId markEscaping ast sym st 0
 
 let tcDemoteLocalFn (fi: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
@@ -173,8 +202,13 @@ let tcAddOuterLocCap (li: int) (src: int array) (sym: SymStore) (capStart: int) 
         // Skip erased `prove let` (bit 29) & `require let` (bit 30) bindings from direct closure packing
         if not (isErasedLocSlot _sLoc.SlotInfo.[lo]) then
             let isMut = _sLoc.SlotInfo.[lo] &&& 1
-            let letN = if isMut <> 0 && toLocKind _sLoc.Kind.[lo] = LocKind.MutLocal then _sLoc.AuxVal.[lo] else -1
-            let capFlags = (if isMut <> 0 then 1 else 0) ||| (if letN >= 0 then ((letN + 1) <<< 1) else 0)
+            let capFlags =
+                if isMut <> 0 then
+                    let letN = if toLocKind _sLoc.Kind.[lo] = LocKind.MutLocal then _sLoc.AuxVal.[lo] else -1
+                    1 ||| (if letN >= 0 then ((letN + 1) <<< 1) else 0)
+                elif toLocKind _sLoc.Kind.[lo] = LocKind.LocalFn && _sLoc.AuxVal.[lo] >= 0 then
+                    (_sLoc.AuxVal.[lo] + 1) <<< 1
+                else 0
             tcAddCapDedup src sym capStart capCntRef _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] _sLoc.Ty.[lo] capFlags
 
 let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (capStart: int) (capCntRef: int array) (depth: int) : unit =

@@ -135,7 +135,7 @@ type RcFn =
       Fi: int }
 
 let rcNoFn () : RcFn =
-    ensure fun r -> r.PCnt < 0
+    ensure fun r -> r.PCnt = -1
     { PStart = 0; PCnt = -1; Body = -1; Lam = -1; Root = -1; Dn = -1; Fi = -1 }
 
 /// Declaration `fi` as the scope of its own body.
@@ -145,11 +145,13 @@ let rcDeclScope (fi: int) (dn: int) (body: int) : RcFn =
 
 /// The lambda or module-level function that expression `e` of `scope` denotes.
 let rcResolveFn (e: int) (scope: RcFn) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : RcFn =
+    ensure fun r -> r.PCnt >= -1
     let r = acResolveExpr e scope.Root src tok ast ex
     if r < 0 || r >= ast.Kind.Length then rcNoFn ()
     elif (int ast.Kind.[r]) = (int NodeKind.Lambda) then
-        if (ast.Aux.[r] &&& 1) <> 0 then rcNoFn ()
-        else { PStart = ast.F1.[r].Idx; PCnt = ast.F2.[r].Idx; Body = ast.F3.[r].Idx; Lam = r; Root = scope.Root; Dn = scope.Dn; Fi = scope.Fi }
+        let pc = ast.F2.[r].Idx
+        if (ast.Aux.[r] &&& 1) <> 0 || pc < 0 then rcNoFn ()
+        else { PStart = ast.F1.[r].Idx; PCnt = pc; Body = ast.F3.[r].Idx; Lam = r; Root = scope.Root; Dn = scope.Dn; Fi = scope.Fi }
     else
         let nameN = if (int ast.Kind.[r]) = (int NodeKind.Field) then ast.F1.[r].Idx else r
         let isVar = nameN >= 0 && nameN < ast.Kind.Length && (int ast.Kind.[nameN]) = (int NodeKind.Var)
@@ -159,7 +161,10 @@ let rcResolveFn (e: int) (scope: RcFn) (src: int array) (tok: TokenSoA) (ast: As
         let body = if g >= 0 then acCheckedFnBody g ast sym else -1
         let d = if body >= 0 && g >= 0 && g < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[g] else -1
         if d < 0 || d >= ast.Kind.Length || (int ast.Kind.[d]) <> (int NodeKind.DeclFn) then rcNoFn ()
-        else { PStart = ast.F2.[d].Idx; PCnt = ast.F3.[d].Idx; Body = body; Lam = -1; Root = body; Dn = d; Fi = g }
+        else
+            let pc = ast.F3.[d].Idx
+            if pc < 0 then rcNoFn ()
+            else { PStart = ast.F2.[d].Idx; PCnt = pc; Body = body; Lam = -1; Root = body; Dn = d; Fi = g }
 
 // ---- Immutable expressions --------------------------------------------------------
 
@@ -249,11 +254,32 @@ let rcCopy (n: int) (f1: int) (f2: int) (f3: int) (ast: AstSoA) (st: int array) 
     if n < 0 || n >= ast.Kind.Length then -1
     else allocAst ast st (int ast.Kind.[n]) f1 f2 f3 0 0
 
+/// Explicit type-annotation AST node of parameter `pi` of `pred`, or `-1` when unannotated.
+let rcParamTyNode (pred: RcFn) (pi: int) (ast: AstSoA) (ex: int array) : int =
+    require (pi >= 0)
+    ensure fun r -> r >= -1
+    if pi >= pred.PCnt then -1
+    else
+        let p = acExAt ex (pred.PStart + pi)
+        if p >= 0 && p < ast.Kind.Length && ast.F2.[p].Idx >= 0 then ast.F2.[p].Idx else -1
+
+/// Wrap `arg` in `NodeKind.TyAnnot` using parameter `pi`'s explicit type annotation on `pred` when present.
+let rcWrapParamAnnot (pred: RcFn) (pi: int) (arg: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (pi >= 0)
+    ensure fun r -> r >= -1
+    if arg < 0 then -1
+    else
+        let tn = rcParamTyNode pred pi ast ex
+        if tn >= 0 then
+            let w = allocAst ast st (int NodeKind.TyAnnot) arg tn 0 0 0
+            if w >= 0 then w else -1
+        else arg
+
 /// Body `n` of function `f` with its parameters replaced by copies of `args` (`-1` = no such value), for use at node
 /// `at` of `dst`. Calls of known functions are reduced the same way. `-1` unless the result is built from literals,
 /// operators, conditionals, unassigned fields, `args`, and module-level names that mean the same at `at`.
-let rec rcInst (n: int) (f: RcFn) (args: int array) (at: int) (dst: RcFn) (budget: int array) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
-    require (rem >= 0 && budget.Length >= 1)
+let rec rcInst (n: int) (f: RcFn) (args: int array) (used: int array) (at: int) (dst: RcFn) (budget: int array) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0 && budget.Length >= 1 && used.Length >= RC_PARAM_CAP)
     decreases rem
     let p = rcCore n 4 ast ex
     budget.[0] <- budget.[0] - 1
@@ -266,26 +292,30 @@ let rec rcInst (n: int) (f: RcFn) (args: int array) (at: int) (dst: RcFn) (budge
         let f3 = ast.F3.[p].Idx
         if k = (int NodeKind.Var) then
             let pi = rcParamIdx f.PStart f.PCnt f1 src tok ast ex
-            if pi >= 0 then (if pi < args.Length && args.[pi] >= 0 then tcCloneAstSubtree args.[pi] ast ex st 0 else -1)
+            if pi >= 0 then
+                if pi < args.Length && args.[pi] >= 0 then
+                    if pi < RC_PARAM_CAP then used.[pi] <- 1
+                    tcCloneAstSubtree args.[pi] ast ex st 0
+                else -1
             elif rcIsLocal f1 p f.Root f.Dn src tok ast ex then
                 let v = acResolveExpr p f.Root src tok ast ex
                 if rcIsLiteral v ast then tcCloneAstSubtree v ast ex st 0 else -1
             elif rcIsAssigned f1 src tok ast || not (rcSameScope f.Fi dst.Fi sym) || rcIsLocal f1 at dst.Root dst.Dn src tok ast ex then -1
             else dsmVar f1 ast st
         elif k = (int NodeKind.Field) && rcFieldFixed p src tok ast then
-            let a = rcInst f1 f args at dst budget (rem - 1) src tok ast ex sym st
+            let a = rcInst f1 f args used at dst budget (rem - 1) src tok ast ex sym st
             if a < 0 then -1 else rcCopy p a f2 f3 ast st
         elif k = (int NodeKind.Unary) then
-            let a = rcInst f2 f args at dst budget (rem - 1) src tok ast ex sym st
+            let a = rcInst f2 f args used at dst budget (rem - 1) src tok ast ex sym st
             if a < 0 then -1 else rcCopy p f1 a f3 ast st
         elif k = (int NodeKind.Binop) then
-            let a = rcInst f2 f args at dst budget (rem - 1) src tok ast ex sym st
-            let b = if a < 0 then -1 else rcInst f3 f args at dst budget (rem - 1) src tok ast ex sym st
+            let a = rcInst f2 f args used at dst budget (rem - 1) src tok ast ex sym st
+            let b = if a < 0 then -1 else rcInst f3 f args used at dst budget (rem - 1) src tok ast ex sym st
             if b < 0 then -1 else rcCopy p f1 a b ast st
         elif k = (int NodeKind.If) then
-            let a = rcInst f1 f args at dst budget (rem - 1) src tok ast ex sym st
-            let b = if a < 0 then -1 else rcInst f2 f args at dst budget (rem - 1) src tok ast ex sym st
-            let c = if b < 0 then -1 else rcInst f3 f args at dst budget (rem - 1) src tok ast ex sym st
+            let a = rcInst f1 f args used at dst budget (rem - 1) src tok ast ex sym st
+            let b = if a < 0 then -1 else rcInst f2 f args used at dst budget (rem - 1) src tok ast ex sym st
+            let c = if b < 0 then -1 else rcInst f3 f args used at dst budget (rem - 1) src tok ast ex sym st
             if c < 0 then -1 else rcCopy p a b c ast st
         elif k = (int NodeKind.Call) && f3 >= 1 && f3 <= RC_PARAM_CAP then
             if f.Fi >= 0 then rcEnter f.Fi sym st
@@ -293,26 +323,42 @@ let rec rcInst (n: int) (f: RcFn) (args: int array) (at: int) (dst: RcFn) (budge
             if g.PCnt <> f3 then -1
             else
                 let inner : int array = Array.create RC_PARAM_CAP (-1)
+                let innerUsed : int array = Array.zeroCreate RC_PARAM_CAP
                 let mutable good = true
                 let mutable i = 0
                 while i < f3 && i < RC_PARAM_CAP && good do
                     invariant (0 <= i && i <= RC_PARAM_CAP)
                     decreases (RC_PARAM_CAP - i)
-                    let a = rcInst (acExAt ex (f2 + i)) f args at dst budget (rem - 1) src tok ast ex sym st
-                    inner.[i] <- a
-                    good <- a >= 0
+                    let a = rcInst (acExAt ex (f2 + i)) f args used at dst budget (rem - 1) src tok ast ex sym st
+                    let wa = if a >= 0 then rcWrapParamAnnot g i a ast ex st else -1
+                    inner.[i] <- wa
+                    good <- wa >= 0
                     i <- i + 1
-                if good then rcInst g.Body g inner at dst budget (rem - 1) src tok ast ex sym st else -1
+                if good then rcInst g.Body g inner innerUsed at dst budget (rem - 1) src tok ast ex sym st else -1
         else -1
+
+/// Predicate `pred` applied to `a` (and `b` when it takes two arguments) at node `at` of `dst`, recording
+/// substituted parameter indices in `used`, or `-1`.
+let rcApplyTrack (pred: RcFn) (a: int) (b: int) (at: int) (dst: RcFn) (used: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    require (at >= 0 && used.Length >= RC_PARAM_CAP)
+    ensure fun r -> r >= -1
+    let args : int array = Array.create RC_PARAM_CAP (-1)
+    let wa = if a >= 0 then rcWrapParamAnnot pred 0 a ast ex st else -1
+    let wb = if b >= 0 then rcWrapParamAnnot pred 1 b ast ex st else -1
+    if (a >= 0 && wa < 0) || (b >= 0 && wb < 0) then -1
+    else
+        args.[0] <- wa
+        args.[1] <- wb
+        let budget : int array = Array.create 1 RC_NODE_BUDGET
+        let res = rcInst pred.Body pred args used at dst budget RC_DEPTH src tok ast ex sym st
+        if res >= 0 then res else -1
 
 /// Predicate `pred` applied to `a` (and `b` when it takes two arguments) at node `at` of `dst`, or `-1`.
 let rcApply (pred: RcFn) (a: int) (b: int) (at: int) (dst: RcFn) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (at >= 0)
-    let args : int array = Array.create RC_PARAM_CAP (-1)
-    args.[0] <- a
-    args.[1] <- b
-    let budget : int array = Array.create 1 RC_NODE_BUDGET
-    rcInst pred.Body pred args at dst budget RC_DEPTH src tok ast ex sym st
+    ensure fun r -> r >= -1
+    let used : int array = Array.zeroCreate RC_PARAM_CAP
+    rcApplyTrack pred a b at dst used src tok ast ex sym st
 
 // ---- Statement insertion --------------------------------------------------------------
 
@@ -324,8 +370,29 @@ let rcSeq (first: int) (second: int) (ast: AstSoA) (ex: int array) (st: int arra
     let b = dsmBlock two 2 ast ex st
     if b >= 0 then b else second
 
+/// Prepend erased wildcard `prove let _ : T = arg` statements for any explicitly annotated parameter of `pred`
+/// that was unused in `pred.Body` (`used.[pi] = 0`), so type mismatches like `fun (r: string) -> true` on `int` fail.
+let rcAnnotChecks (pred: RcFn) (a: int) (b: int) (used: int array) (t: int) (tail: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    require (used.Length >= RC_PARAM_CAP)
+    let mutable cur = tail
+    if b >= 0 && used.[1] = 0 then
+        let tn1 = rcParamTyNode pred 1 ast ex
+        if tn1 >= 0 then
+            let cl1 = tcCloneAstSubtree b ast ex st 0
+            let pl1 = if cl1 >= 0 then allocAst ast st (int NodeKind.ProveLet) (-1) tn1 cl1 t 0 else -1
+            if pl1 >= 0 then cur <- rcSeq pl1 cur ast ex st
+    if a >= 0 && used.[0] = 0 then
+        let tn0 = rcParamTyNode pred 0 ast ex
+        if tn0 >= 0 then
+            let cl0 = tcCloneAstSubtree a ast ex st 0
+            let pl0 = if cl0 >= 0 then allocAst ast st (int NodeKind.ProveLet) (-1) tn0 cl0 t 0 else -1
+            if pl0 >= 0 then cur <- rcSeq pl0 cur ast ex st
+    cur
+
 /// Insert `ghost` in front of statement `i` of block `b`. False when the arena is full.
 let rcInsertStmt (b: int) (i: int) (ghost: int) (ast: AstSoA) (ex: int array) (st: int array) : bool =
+    require (i >= 0)
+    ensure fun r -> (b >= 0 && b < ast.Kind.Length) || r = false
     if b < 0 || b >= ast.Kind.Length then false
     else
         let start = ast.F1.[b].Idx
@@ -430,10 +497,27 @@ let rec rcCollectReplies (nid: int) (rem: int) (h: RcFn) (msgTok: int) (sites: i
     else
         let k = (int ast.Kind.[nid])
         let code = rcCallCode nid h.Root h.Dn src tok ast ex sym st
+        let isNamedLetMsg = k = (int NodeKind.Let) && ast.F2.[nid].Idx = 0 && ast.F1.[nid].Idx >= 0 && not (tokEqLit src tok ast.F1.[nid].Idx "_") && rcIsMessage ast.F4.[nid].Idx h msgTok src tok ast ex sym st
+        let isLetTupMsg = k = (int NodeKind.LetTup) && rcIsMessage ast.F3.[nid].Idx h msgTok src tok ast ex sym st
         if k = (int NodeKind.Var) then
             not (rcIsMessage nid h msgTok src tok ast ex sym st) && rcMessagePart nid 1 h msgTok src tok ast ex sym st < 0
-        elif k = (int NodeKind.Let) && ast.F2.[nid].Idx = 0 && rcIsMessage ast.F4.[nid].Idx h msgTok src tok ast ex sym st then true
-        elif k = (int NodeKind.LetTup) && rcIsMessage ast.F3.[nid].Idx h msgTok src tok ast ex sym st then ast.F2.[nid].Idx = 2
+        elif isNamedLetMsg || isLetTupMsg then
+            let shapeOk = if isLetTupMsg then ast.F2.[nid].Idx = 2 else true
+            let msgE = if isLetTupMsg then ast.F3.[nid].Idx else ast.F4.[nid].Idx
+            let p = acPeel msgE ast
+            if not shapeOk then false
+            elif rcCallCode p h.Root h.Dn src tok ast ex sym st = AC_IN_RECEIVE then
+                let ccR = acChildCnt p ast
+                let limR = if ccR > 1 then ccR else 1
+                let mutable okR = true
+                let mutable jR = 1
+                while jR < limR && okR do
+                    invariant (1 <= jR && jR <= limR)
+                    decreases (limR - jR)
+                    okR <- rcCollectReplies (acChildAt p jR ast ex) (rem - 1) h msgTok sites cnt src tok ast ex sym st
+                    jR <- jR + 1
+                okR
+            else true
         elif code = AC_IN_RECEIVE then false
         elif code = AC_IN_REPLY then
             let n = cnt.[0]
@@ -446,6 +530,17 @@ let rec rcCollectReplies (nid: int) (rem: int) (h: RcFn) (msgTok: int) (sites: i
             let overMsg = k = (int NodeKind.Match) && rcIsMessage ast.F1.[nid].Idx h msgTok src tok ast ex sym st
             let cc = acChildCnt nid ast
             let mutable good = true
+            if overMsg then
+                let pM = acPeel ast.F1.[nid].Idx ast
+                if rcCallCode pM h.Root h.Dn src tok ast ex sym st = AC_IN_RECEIVE then
+                    let ccR = acChildCnt pM ast
+                    let limR = if ccR > 1 then ccR else 1
+                    let mutable jR = 1
+                    while jR < limR && good do
+                        invariant (1 <= jR && jR <= limR)
+                        decreases (limR - jR)
+                        good <- rcCollectReplies (acChildAt pM jR ast ex) (rem - 1) h msgTok sites cnt src tok ast ex sym st
+                        jR <- jR + 1
             let mutable i = 0
             while i < cc && good do
                 invariant (0 <= i && i <= cc)
@@ -460,6 +555,7 @@ let rec rcCollectReplies (nid: int) (rem: int) (h: RcFn) (msgTok: int) (sites: i
 /// Variable naming the request that reply call `n` answers, when it has a name visible at `n`, else `-1`.
 let rcRequestVar (n: int) (h: RcFn) (msgTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (msgTok >= 0)
+    ensure fun r -> r >= -1
     let lim = ast.Kind.Length
     let b = rcMessagePart (acArg n 0 ast ex) 1 h msgTok src tok ast ex sym st
     if b < 0 || b >= lim || h.Root < 0 || n < 0 then -1
@@ -473,7 +569,9 @@ let rcRequestVar (n: int) (h: RcFn) (msgTok: int) (src: int array) (tok: TokenSo
             else -1
         if t < 0 || tokEqLit src tok t "_" || rcIsAssigned t src tok ast then -1
         elif acBinderAt h.Root lim n (tokStart tok t) (tokLen tok t) src tok ast ex <> b then -1
-        else dsmVar t ast st
+        else
+            let v = dsmVar t ast st
+            if v >= 0 then v else -1
 
 /// Make reply call `n` of handler `h` prove `not (reqPred req) || repPred req reply` first. A reply value that is not
 /// fixed is bound to `repTok`, so the proof and the reply see one evaluation. False when the goal cannot be stated.
@@ -487,9 +585,11 @@ let rcGuardReply (n: int) (h: RcFn) (msgTok: int) (repTok: int) (reqPred: RcFn) 
         let isFixed = rcIsFixed v RC_DEPTH src tok ast ex
         let reqVar = rcRequestVar n h msgTok src tok ast ex sym st
         let repVar = if isFixed then v else dsmVar repTok ast st
-        let concl = rcApply repPred reqVar repVar n h src tok ast ex sym st
+        let repUsed : int array = Array.zeroCreate RC_PARAM_CAP
+        let reqUsed : int array = Array.zeroCreate RC_PARAM_CAP
+        let concl = rcApplyTrack repPred reqVar repVar n h repUsed src tok ast ex sym st
         // Without a nameable request the hypothesis is dropped: the bare conclusion is stronger.
-        let hyp = rcApply reqPred reqVar (-1) n h src tok ast ex sym st
+        let hyp = rcApplyTrack reqPred reqVar (-1) n h reqUsed src tok ast ex sym st
         let notHyp = if hyp < 0 then -1 else allocAst ast st (int NodeKind.Unary) (int TokenKind.Not) hyp 0 0 0
         let goal = if concl < 0 || notHyp < 0 then concl else dsmBinop (int TokenKind.Or) notHyp concl ast st
         let args : int array = Array.create 2 (acExAt ex ast.F2.[n].Idx)
@@ -498,7 +598,9 @@ let rcGuardReply (n: int) (h: RcFn) (msgTok: int) (repTok: int) (reqPred: RcFn) 
         if at < 0 then false
         else
             let call = allocAst ast st (int NodeKind.Call) ast.F1.[n].Idx at 2 0 0
-            let proof = rcProve goal (RC_MARK_BASE - RC_AUX_REP_OBLIGATION) t ast st
+            let proof0 = rcProve goal (RC_MARK_BASE - RC_AUX_REP_OBLIGATION) t ast st
+            let proof1 = rcAnnotChecks repPred reqVar repVar repUsed t proof0 ast ex st
+            let proof = rcAnnotChecks reqPred reqVar (-1) reqUsed t proof1 ast ex st
             let stmts : int array = Array.create 3 call
             stmts.[0] <- if isFixed then proof else allocAst ast st (int NodeKind.Let) repTok 0 (-1) v 0
             if not isFixed then stmts.[1] <- proof
@@ -512,13 +614,13 @@ let rcGuardReply (n: int) (h: RcFn) (msgTok: int) (repTok: int) (reqPred: RcFn) 
             list >= 0
 
 /// Put the reply obligation in front of every reply of the actor started by `spawn`. Returns `0`, or the aux code of
-/// the reason it cannot be stated. A handler below `fnSkip` was typed and checked by an earlier pass.
+/// the reason it cannot be stated. Handlers below `fnSkip` (already typed in an earlier pass) fail closed.
 let rcGuardHandler (spawn: int) (caller: RcFn) (reqPred: RcFn) (repPred: RcFn) (fnSkip: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     ensure fun r -> r = 0 || (RC_AUX_TARGET <= r && r <= RC_AUX_UNSETTLED)
     let h = rcResolveFn (acArg spawn 0 ast ex) caller src tok ast ex sym st
     let spawnArgs = if spawn >= 0 && spawn < ast.Kind.Length then ast.F3.[spawn].Idx else 0
     if h.PCnt < 1 || h.PCnt <> spawnArgs || h.Fi < 0 then RC_AUX_TARGET
-    elif h.Fi < fnSkip then 0
+    elif h.Fi < fnSkip then RC_AUX_TARGET
     else
         let msgP = acExAt ex (h.PStart + h.PCnt - 1)
         let msgTok = if msgP >= 0 && msgP < ast.Kind.Length then ast.F1.[msgP].Idx else -1
@@ -572,9 +674,12 @@ let rec rcAssumeReplies (nid: int) (rem: int) (site: int) (request: int) (repPre
                 let body = ast.F3.[c].Idx
                 if ansTok >= 0 && body >= 0 && caller.Root >= 0 && not (rcIsAssigned ansTok src tok ast)
                     && rcSameBindings request RC_DEPTH site body caller.Root src tok ast ex then
-                    let fact = rcApply repPred request (dsmVar ansTok ast st) body caller src tok ast ex sym st
+                    let ansVar = dsmVar ansTok ast st
+                    let ansUsed : int array = Array.zeroCreate RC_PARAM_CAP
+                    let fact = rcApplyTrack repPred request ansVar body caller ansUsed src tok ast ex sym st
                     if fact >= 0 then
-                        ast.F3.[c] <- nodeIndex (rcSeq (rcProve fact RC_MARK_BASE ansTok ast st) body ast ex st)
+                        let assumed = rcAnnotChecks repPred request ansVar ansUsed ansTok (rcProve fact RC_MARK_BASE ansTok ast st) ast ex st
+                        ast.F3.[c] <- nodeIndex (rcSeq assumed body ast ex st)
             i <- i + 1
 
 /// Settle contract call `site` of `caller`: returns `0`, or the aux code of the reason it cannot be.
@@ -588,13 +693,18 @@ let rcSettle (site: int) (caller: RcFn) (fnSkip: int) (src: int array) (tok: Tok
     elif not (rcIsFixed request RC_DEPTH src tok ast ex) then RC_AUX_REQUEST
     elif rcCallCode scr caller.Root caller.Dn src tok ast ex sym st <> AC_IN_SPAWN then RC_AUX_TARGET
     else
-        let need = if site < 0 then -1 else rcApply reqPred request (-1) site caller src tok ast ex sym st
+        let reqUsed : int array = Array.zeroCreate RC_PARAM_CAP
+        let need = if site < 0 then -1 else rcApplyTrack reqPred request (-1) site caller reqUsed src tok ast ex sym st
         let calleeAux = if need < 0 then RC_AUX_PREDICATE else rcGuardHandler scr caller reqPred repPred fnSkip src tok ast ex sym st
         if caller.Fi >= 0 then rcEnter caller.Fi sym st
         if calleeAux >= RC_AUX_TARGET && calleeAux <= RC_AUX_UNSETTLED then calleeAux
         else
             rcAssumeReplies caller.Root ast.Kind.Length site request repPred caller src tok ast ex sym st
-            let proof = rcProve need (RC_MARK_BASE - RC_AUX_REQ_OBLIGATION) (acCallTok site ast) ast st
+            let callTok = acCallTok site ast
+            let proof0 = rcProve need (RC_MARK_BASE - RC_AUX_REQ_OBLIGATION) callTok ast st
+            let emptyUsed : int array = Array.zeroCreate RC_PARAM_CAP
+            let proof1 = rcAnnotChecks repPred request (-1) emptyUsed callTok proof0 ast ex st
+            let proof = rcAnnotChecks reqPred request (-1) reqUsed callTok proof1 ast ex st
             let placed = rcInsertBefore caller.Root ast.Kind.Length site proof ast ex st
             if placed = 2 then 0
             elif placed = 1 && caller.Dn >= 0 && caller.Dn < ast.Kind.Length then
@@ -610,9 +720,11 @@ let rcToPlainCall (site: int) (parTok: int) (ast: AstSoA) (st: int array) : unit
     if site < ast.Kind.Length && parTok >= 0 then
         let callee = ast.F1.[site].Idx
         if callee >= 0 && callee < ast.Kind.Length then
-            ast.F1.[site] <- nodeIndex (allocAst ast st (int NodeKind.Field) ast.F1.[callee].Idx parTok 0 0 0)
-            ast.F2.[site] <- nodeIndex (ast.F2.[site].Idx + 2)
-            ast.F3.[site] <- nodeIndex 2
+            let fld = allocAst ast st (int NodeKind.Field) ast.F1.[callee].Idx parTok 0 0 0
+            if fld >= 0 then
+                ast.F1.[site] <- nodeIndex fld
+                ast.F2.[site] <- nodeIndex (ast.F2.[site].Idx + 2)
+                ast.F3.[site] <- nodeIndex 2
 
 /// Collect the contract calls of `nid`, outermost first.
 let rec rcCollectCalls (nid: int) (rem: int) (caller: RcFn) (sites: int array) (cnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
