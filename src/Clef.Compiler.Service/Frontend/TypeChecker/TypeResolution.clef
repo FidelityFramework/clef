@@ -1982,6 +1982,7 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         else -1
     // Actor, protocol and reactor prelude intrinsics. Typed by the `acIntrinsicFnOf` branch of ExprChecker
     // (which runs first and stamps these kinds only on trusted `[<ClefIntrinsic>]` vals) and elaborated by Baker.
+    elif tokIsTellOp tok modT then (int CallKind.ActorTell)
     elif tokEqLit src tok modT "Actor" then
         if tokEqLit src tok memT "self" then (int CallKind.ActorSelf)
         elif tokEqLit src tok memT "tell" then (int CallKind.ActorTell)
@@ -1994,6 +1995,9 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         elif tokEqLit src tok memT "spawn" then (int CallKind.ActorSpawn)
         elif tokEqLit src tok memT "armTimer" then (int CallKind.ActorArmTimer)
         elif tokEqLit src tok memT "runSystem" then (int CallKind.ActorRunSystem)
+        elif tokEqLit src tok memT "receive" then (int CallKind.ActorReceive)
+        elif tokEqLit src tok memT "spawnState" then (int CallKind.ActorSpawnState)
+        elif tokEqLit src tok memT "postAndReplyContract" then (int CallKind.ActorPostAndReplyContract)
         else -1
     elif tokEqLit src tok modT "ReplyToken" then
         if tokEqLit src tok memT "reply" then (int CallKind.ReplyTokenReply)

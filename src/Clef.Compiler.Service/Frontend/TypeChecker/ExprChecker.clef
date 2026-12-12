@@ -23,6 +23,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
 open Clef.Compiler.Service.Baker.DContStateMachineElaborator
 open Clef.Compiler.Service.Baker.LiveActorLowering
+open Clef.Compiler.Service.Baker.ReplyContractElaborator
 
 /// True iff nominal type name `(rOff, rLen)` matches base token `nt` (exact or generic-instantiation suffix).
 let tcNominalNameMatchesTok (src: int array) (rOff: int) (rLen: int) (tok: TokenSoA) (nt: int) : bool =
@@ -1458,6 +1459,28 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if argCnt <> 1 || not hasSpan || ty = (int PrimType.Unknown) then
                     reportOblDiagAt "CCS0001 [TypeMismatch]: Measure.convert<'V> expects an explicit target measure and one measured int or float argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                     ty <- aTy
+            elif laIsBehaviorSpawn o callee src tok ast sym st then
+                // `Actor.spawn behavior` of an `ActorBehavior<'Msg>`: checked here, then typed as the state-passing spawn.
+                let behB = ex.[argStart]
+                let isLamB = behB >= 0 && (int ast.Kind.[behB]) = (int NodeKind.Lambda)
+                let copyB = if isLamB then behB else tcCloneAstSubtree behB ast ex st 0
+                let errB = st.[(stSlotIdx StateSlot.ErrCnt)]
+                let tyB = if isLamB then (int PrimType.Unknown) else checkExpr behB (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let sigB = if tyB >= (int TypeRange.FnBase) && tyB < (int TypeRange.TvarBase) then tyB - (int TypeRange.FnBase) else -1
+                let okB = if isLamB then ast.F2.[behB].Idx = 1 else sigB >= 0 && _sFnSig.ParamCnt.[sigB] = 1 && _sFnSig.RetTy.[sigB] = (int PrimType.Unit)
+                let lastB = if okB then laWrapBehavior o copyB (if isLamB then -1 else behB) (if isLamB then (int PrimType.Unknown) else laFnParam tyB 0 sym) src tok ast ex sym st else -1
+                if lastB >= 0 then ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                let badB = lastB < 0 || (isLamB && ast.Ty.[lastB].Idx <> (int PrimType.Unit) && ast.Ty.[lastB].Idx <> (int PrimType.Unknown))
+                if badB && st.[(stSlotIdx StateSlot.ErrCnt)] = errB then
+                    let tokB = acCallTok o ast
+                    let rTokB = if tokB >= 0 then tokB else tcAstTok ast behB 0
+                    // Name the mismatch: the behavior's result against `unit`, else the argument count.
+                    let isArity1 = isLamB || (sigB >= 0 && _sFnSig.ParamCnt.[sigB] = 1)
+                    let gotB = if isLamB && lastB >= 0 then ast.Ty.[lastB].Idx else tyB
+                    let wantP : int array = Array.create 1 (laFnParam tyB 0 sym)
+                    let wantB = if isLamB then (int PrimType.Unit) elif isArity1 then internFnSigArr sym st 1 (int PrimType.Unit) wantP else (int PrimType.Unknown)
+                    let auxB = if isArity1 && lastB >= 0 || (isArity1 && sigB >= 0) then ((wantB &&& 65535) <<< 16) ||| (gotB &&& 65535) else -5
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: Actor.spawn with one argument expects an ActorBehavior<'Msg> ('Msg -> unit)" (if rTokB >= 0 then tokStart tok rTokB else 0) (if rTokB >= 0 then tokLen tok rTokB else 1) (int DiagKind.TypeMismatch) auxB sym st
             elif acIntrinsicFnOf callee src tok ast sym st >= 0 then
                 // `Clef.Core.Actors` intrinsics: bodiless generic vals, so the declared signature is instantiated in
                 // place (return-first, then argument-by-argument) instead of specialized. Phase A wait, continuation
@@ -1485,6 +1508,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let dcErrBeforeA = st.[(stSlotIdx StateSlot.ErrCnt)]
                 // Live runtime lowering: in-place codes keep unchecked copies of their arguments.
                 let laCodeA = acCallKindToCode ckPreA
+                // `elaborateReplyContracts` turns every contract call it can settle into a plain one.
+                if laCodeA = AC_IN_PAR_CONTRACT && argCnt = pCntA then rcReport RC_AUX_UNSETTLED (acCallTok o ast) tok sym st
                 let laOnA = laLowers laCodeA (laLiveProgram src tok sym st)
                 let laPrisA : int array = Array.create LA_ARG_CAP (-1)
                 if laOnA && laInPlace laCodeA then

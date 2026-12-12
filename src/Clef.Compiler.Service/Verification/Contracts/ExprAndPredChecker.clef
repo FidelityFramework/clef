@@ -1,5 +1,6 @@
 module Clef.Compiler.Service.Verification.Contracts.ExprAndPredChecker
 
+open Clef.Compiler.Service.Baker.ReplyContractElaborator
 open Clef.Arena.SyntaxKinds
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgCompilerSlots
@@ -139,7 +140,13 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             ()
         | NodeKind.Prove ->
             let predN = ast.F2.[o].Idx
-            if predN >= 0 && (int ast.Kind.[predN]) = (int NodeKind.Call) && ast.F4.[predN].Idx = (int CallKind.User) &&
+            let rcAux = rcObligationAux ast.F3.[o].Idx
+            if rcIsAssumed ast.F3.[o].Idx then
+                // `Ok ans` arm of a contract call: the callee proves this fact at every reply (`rcGuardHandler`).
+                ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+                ()
+            elif predN >= 0 && (int ast.Kind.[predN]) = (int NodeKind.Call) && ast.F4.[predN].Idx = (int CallKind.User) &&
                ast.F5.[predN] >= 0 && (_sFn.Flags.[ast.F5.[predN]] &&& 32) <> 0 &&
                _sFn.DeclNode.[ast.F5.[predN]] >= 0 &&
                (int ast.Kind.[_sFn.DeclNode.[ast.F5.[predN]]]) = (int NodeKind.DeclProve) then
@@ -241,6 +248,9 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if outc = (int ProofOutcome.Proved) then
                     let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
                     ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
+                elif rcAux > 0 then
+                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
+                    ccReportDiagAtAux "CCS8483 [ContractUnsettled]: reply contract obligation could not be discharged statically" tok ast nid (int DiagKind.ProofUnsettled) rcAux sym st
                 elif outc = (int ProofOutcome.Refuted) then
                     let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
                     ccReportDiag "CCS8482 [ContractRefuted]: prove predicate is statically false" st

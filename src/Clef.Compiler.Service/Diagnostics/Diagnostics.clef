@@ -8,6 +8,7 @@ open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Baker.ReplyContractElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
@@ -45,7 +46,7 @@ prove diag_stats_tier_sum (t2: int) (t3: int) (t4: int) =
     ensure (t2 + t3 + t4 >= t2 && t2 + t3 + t4 >= t3 && t2 + t3 + t4 >= t4)
 
 prove diag_parse_err_pack_roundtrip (baseCode: int) (tk: int) =
-    require (0 <= baseCode && baseCode <= 255 && 0 <= tk && tk <= 103)
+    require (0 <= baseCode && baseCode <= 255 && 0 <= tk && tk <= int TokenKind.TellOp)
     let packed = baseCode ||| (tk <<< 8)
     ensure ((packed &&& 255) = baseCode && ((packed >>> 8) &&& 255) = tk && 0 <= int DiagKind.SyntaxExpect && int DiagKind.SyntaxExpect <= 255)
 
@@ -85,6 +86,7 @@ let diagTokName (tk: int) : string =
     | TokenKind.Amp -> "'&'"
     | TokenKind.Rarrow -> "'->'"
     | TokenKind.Larrow -> "'<-'"
+    | TokenKind.TellOp -> "'<!'"
     | TokenKind.Eq -> "'='"
     | TokenKind.Lbarr -> "'[|'"
     | TokenKind.Rbarr -> "'|]'"
@@ -433,6 +435,14 @@ let diagMessageStr (diagId: int) (aux: int) : string =
         | ContractKind.Decreases -> "Termination measure (decreases) refuted statically"
         | ContractKind.TypeInvariant -> "Type invariant refuted statically"
         | _ -> "Contract / prove predicate refuted statically"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_TARGET -> "Reply contract target is not the `Ok` result of an Actor.spawn whose behavior is known statically"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_REPLY_SHAPE -> "Reply contract callee must take each message apart as `let (request, token) = message` and use the token only in ReplyToken.reply"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_NO_REPLY -> "Reply contract callee never replies"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_PREDICATE -> "Reply contract predicate is not a function of its parameters and constants alone"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_REQUEST -> "Reply contract request must be an immutable value without calls"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_REQ_OBLIGATION -> "Request does not provably satisfy the request predicate of Actor.postAndReplyContract"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_REP_OBLIGATION -> "Reply does not provably satisfy the reply predicate of Actor.postAndReplyContract"
+    | DiagKind.ProofUnsettled when aux = RC_AUX_UNSETTLED -> "Actor.postAndReplyContract call could not be settled statically"
     | DiagKind.ProofUnsettled ->
         match toContractKind aux with
         | ContractKind.Require -> "Precondition (require) could not be discharged statically"

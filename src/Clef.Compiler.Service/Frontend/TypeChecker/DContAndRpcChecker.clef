@@ -113,6 +113,10 @@ let literal AC_IN_INC_MAP1 = 44
 let literal AC_IN_INC_MAP2 = 45
 let literal AC_IN_INC_STABILIZE = 46
 let literal AC_IN_INC_READ = 47
+// Parked receive (`Actor.receive ()`), a suspension cut of the enclosing behavior like the `postAndReply` family.
+let literal AC_IN_RECEIVE = 48
+// `Actor.postAndReplyContract`: settled into `AC_IN_PAR` plus erased proof obligations by `ReplyContracts`.
+let literal AC_IN_PAR_CONTRACT = 49
 
 // ---- Affine use-count modes -------------------------------------------------
 let literal AC_USE_MOVE = 0      // passing the token (or an alias) as a call argument consumes it (ReplyToken linearity)
@@ -186,7 +190,8 @@ prove ac_codes_ordered =
         && AC_IN_DC_STEP < AC_IN_DC_CLONE_REAL && AC_IN_DC_CLONE_REAL < AC_IN_DC_ABORT
         && AC_IN_DC_ABORT < AC_IN_RUN_SYSTEM && AC_IN_RUN_SYSTEM < AC_IN_PR_CUR_TOKEN && AC_IN_PR_CUR_TOKEN < AC_IN_PR_SUPERVISE
         && AC_IN_PR_SUPERVISE < AC_IN_INC_VAR && AC_IN_INC_VAR < AC_IN_INC_SET && AC_IN_INC_SET < AC_IN_INC_MAP1
-        && AC_IN_INC_MAP1 < AC_IN_INC_MAP2 && AC_IN_INC_MAP2 < AC_IN_INC_STABILIZE && AC_IN_INC_STABILIZE < AC_IN_INC_READ)
+        && AC_IN_INC_MAP1 < AC_IN_INC_MAP2 && AC_IN_INC_MAP2 < AC_IN_INC_STABILIZE && AC_IN_INC_STABILIZE < AC_IN_INC_READ
+        && AC_IN_INC_READ < AC_IN_RECEIVE && AC_IN_RECEIVE < AC_IN_PAR_CONTRACT)
 
 prove ac_use_modes_distinct =
     ensure (AC_USE_MOVE <> AC_USE_RESUME && AC_USE_RESUME <> AC_USE_PAT_STEP && AC_USE_MOVE <> AC_USE_PAT_STEP
@@ -204,8 +209,9 @@ prove ac_use_modes_distinct =
 
 /// Actor-family tag of the module named by token `t`.
 let acModTag (src: int array) (tok: TokenSoA) (t: int) : int =
+    ensure fun r -> r = AC_MOD_NONE || t >= 0
     if t < 0 then AC_MOD_NONE
-    elif tokEqLit src tok t "Actor" then AC_MOD_ACTOR
+    elif tokIsTellOp tok t || tokEqLit src tok t "Actor" then AC_MOD_ACTOR
     elif tokEqLit src tok t "ReplyToken" then AC_MOD_REPLY
     elif tokEqLit src tok t "DCont" then AC_MOD_DCONT
     elif tokEqLit src tok t "Prospero" then AC_MOD_PROSPERO
@@ -217,17 +223,20 @@ let acModTag (src: int array) (tok: TokenSoA) (t: int) : int =
 
 /// Intrinsic code of member token `m` inside actor-family module `modTag`.
 let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
+    ensure fun r -> r = AC_IN_NONE || m >= 0
     if m < 0 then AC_IN_NONE
     elif modTag = AC_MOD_ACTOR then
         if tokEqLit src tok m "self" then AC_IN_SELF
-        elif tokEqLit src tok m "tell" then AC_IN_TELL
+        elif tokIsTellOp tok m || tokEqLit src tok m "tell" then AC_IN_TELL
         elif tokEqLit src tok m "sendWithToken" then AC_IN_SEND_TOKEN
         elif tokEqLit src tok m "postAndReply" then AC_IN_PAR
         elif tokEqLit src tok m "postAndReplyWithPriority" then AC_IN_PAR_PRIO
         elif tokEqLit src tok m "postAndReplySupervised" then AC_IN_PAR_SUP
         elif tokEqLit src tok m "tryPostAndReplyOwned" then AC_IN_PAR_OWNED
         elif tokEqLit src tok m "turnStrictFuel" then AC_IN_TURN_FUEL
-        elif tokEqLit src tok m "spawn" then AC_IN_SPAWN
+        elif tokEqLit src tok m "spawn" || tokEqLit src tok m "spawnState" then AC_IN_SPAWN
+        elif tokEqLit src tok m "receive" then AC_IN_RECEIVE
+        elif tokEqLit src tok m "postAndReplyContract" then AC_IN_PAR_CONTRACT
         elif tokEqLit src tok m "armTimer" then AC_IN_ARM_TIMER
         elif tokEqLit src tok m "runSystem" then AC_IN_RUN_SYSTEM
         else AC_IN_NONE
@@ -282,10 +291,26 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
         else AC_IN_NONE
     else AC_IN_NONE
 
+/// Function index of the prelude val `Actor.tell` named by the infix `<!`, or `-1` without the actor prelude.
+let acTellOpFn (src: int array) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1
+    let _sFn = sym.Core.Fn
+    let cntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+    let cnt = if cntRaw < 0 then 0 elif cntRaw > _sFn.Flags.Length then _sFn.Flags.Length else cntRaw
+    let mutable found = -1
+    let mutable i = 0
+    while i < cnt && found < 0 do
+        invariant (0 <= i && i <= cnt && found >= -1)
+        decreases (cnt - i)
+        if hasFnFlag _sFn.Flags.[i] FnFlag.CoreIntrinsic && bytesEqLit src _sFn.NameOff.[i] _sFn.NameLen.[i] "tell" then found <- i
+        i <- i + 1
+    found
+
 /// Function index of the trusted `[<ClefIntrinsic>]` val named by the `Mod.member` callee, else `-1`.
 /// A local binding that shadows the module name, a user module of the same name, or a non-intrinsic
 /// member never resolves here.
 let acIntrinsicFnOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1
     if callee < 0 || callee >= ast.Kind.Length || (int ast.Kind.[callee]) <> (int NodeKind.Field) then -1
     else
         let lhs = ast.F1.[callee].Idx
@@ -295,6 +320,7 @@ let acIntrinsicFnOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             let modTok = ast.F1.[lhs].Idx
             let tag = acModTag src tok modTok
             if tag = AC_MOD_NONE || acMemberCode tag src tok mTok = AC_IN_NONE then -1
+            elif tokIsTellOp tok modTok then acTellOpFn src sym st
             else
                 let ns = tokStart tok modTok
                 let nl = tokLen tok modTok
@@ -308,9 +334,10 @@ let acIntrinsicFnOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.CoreIntrinsic then fi
                         else -1
 
-/// Map a post-typecheck stamped `CallKind` (`122..168`, stamped by `ExprChecker` only on verified `[<ClefIntrinsic>]`
+/// Map a post-typecheck stamped `CallKind` (`122..171`, stamped by `ExprChecker` only on verified `[<ClefIntrinsic>]`
 /// actor/protocol/reactor calls) to its `AC_IN_*` code (`AC_IN_NONE` for any other call kind).
 let acCallKindToCode (ck: int) : int =
+    ensure fun r -> r >= 0
     if ck = (int CallKind.ActorSelf) then AC_IN_SELF
     elif ck = (int CallKind.ActorTell) then AC_IN_TELL
     elif ck = (int CallKind.ActorSendWithToken) then AC_IN_SEND_TOKEN
@@ -319,7 +346,9 @@ let acCallKindToCode (ck: int) : int =
     elif ck = (int CallKind.ActorPostAndReplySupervised) then AC_IN_PAR_SUP
     elif ck = (int CallKind.ActorTryPostAndReplyOwned) then AC_IN_PAR_OWNED
     elif ck = (int CallKind.ActorTurnStrictFuel) then AC_IN_TURN_FUEL
-    elif ck = (int CallKind.ActorSpawn) then AC_IN_SPAWN
+    elif ck = (int CallKind.ActorSpawn) || ck = (int CallKind.ActorSpawnState) then AC_IN_SPAWN
+    elif ck = (int CallKind.ActorReceive) then AC_IN_RECEIVE
+    elif ck = (int CallKind.ActorPostAndReplyContract) then AC_IN_PAR_CONTRACT
     elif ck = (int CallKind.ActorArmTimer) then AC_IN_ARM_TIMER
     elif ck = (int CallKind.ReplyTokenReply) then AC_IN_REPLY
     elif ck = (int CallKind.DContFrame) then AC_IN_DC_FRAME
@@ -624,12 +653,17 @@ let acIsVarNamed (n: int) (nOff: int) (nLen: int) (src: int array) (tok: TokenSo
         let t = ast.F1.[n].Idx
         t >= 0 && bytesEq src (tokStart tok t) (tokLen tok t) src nOff nLen
 
-/// Diagnostic anchor token of call node `n`: the intrinsic member name, else the callee token.
+/// Diagnostic anchor token of call node `n`: the intrinsic member name, else the callee token. A member token that
+/// precedes its module token was substituted from the prelude by an elaborator; the module token is the user's.
 let acCallTok (n: int) (ast: AstSoA) : int =
+    ensure fun r -> r = -1 || (n >= 0 && n < ast.Kind.Length)
     if n < 0 || n >= ast.Kind.Length then -1
     else
         let c = ast.F1.[n].Idx
-        if c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Field) then ast.F2.[c].Idx
+        if c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Field) then
+            let m = ast.F1.[c].Idx
+            let modTok = if m >= 0 && m < ast.Kind.Length && (int ast.Kind.[m]) = (int NodeKind.Var) then ast.F1.[m].Idx else -1
+            if modTok > ast.F2.[c].Idx then modTok else ast.F2.[c].Idx
         elif c >= 0 && c < ast.Kind.Length && (int ast.Kind.[c]) = (int NodeKind.Var) then ast.F1.[c].Idx
         else -1
 

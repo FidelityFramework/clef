@@ -122,6 +122,9 @@ type DContHandle<'Yield, 'Resume, 'Result> : struct = {
     CutClaim : int
 }
 
+/// A stateless actor behavior: one turn per message (prospero-supervision.md §8.1).
+type ActorBehavior<'Msg> = 'Msg -> unit
+
 /// Slot-addressed messaging and fuel-bounded turns.
 [<ClefCorePrelude>]
 module Actor =
@@ -130,7 +133,7 @@ module Actor =
     [<ClefIntrinsic("Actor.self")>]
     val self<'Msg> () : ActorRef<'Msg>
 
-    /// Reserves mailbox credit and commits a message.
+    /// Reserves mailbox credit and commits a message. The infix form is `target <! message`.
     /// @param target: Receiving actor slot.
     /// @param message: Message to deliver.
     /// @returns: Admission outcome.
@@ -150,6 +153,21 @@ module Actor =
     /// @returns: Reply or typed call fault.
     [<ClefIntrinsic("Actor.postAndReply")>]
     val postAndReply<'Msg, 'Req, 'Reply> (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcFault>
+
+    /// Parks the calling behavior until its next message, releasing the one it is handling.
+    /// @returns: The next message of the behavior's own mailbox.
+    [<ClefIntrinsic("Actor.receive")>]
+    val receive<'Msg> () : 'Msg
+
+    /// Calls an actor under an erased dependent contract: `reqPred request` is proved here, `repPred request reply` is
+    /// proved at every reply of the callee, and is assumed in this call's `Ok` arm. Runs as `postAndReply`.
+    /// @param reqPred: Proposition required of the request.
+    /// @param repPred: Proposition relating the request to its reply.
+    /// @param target: Receiving actor slot, spawned in the calling scope.
+    /// @param request: Request passed to the callee.
+    /// @returns: Reply or typed call fault.
+    [<ClefIntrinsic("Actor.postAndReplyContract")>]
+    val postAndReplyContract<'Msg, 'Req, 'Reply> (reqPred: 'Req -> bool) (repPred: 'Req -> 'Reply -> bool) (target: ActorRef<'Msg>) (request: 'Req) : Result<'Reply, RpcFault>
 
     /// Calls an actor under a checked priority ordering.
     /// @param priority: Proposed ordering of the blocking call.
@@ -182,12 +200,20 @@ module Actor =
     [<ClefIntrinsic("Actor.turnStrictFuel")>]
     val turnStrictFuel<'T> (fuel: int) (turn: unit -> 'T) : Result<'T, RpcFault>
 
-    /// Spawns a supervised actor into a vacant slot of the caller's supervision domain.
+    /// Spawns a supervised actor into a vacant slot of the caller's supervision domain. A stateless
+    /// `ActorBehavior<'Msg>` is spawned with one argument: `Actor.spawn behavior`.
     /// @param behavior: Turn function folding one message into the actor state.
     /// @param initial: Initial actor state.
     /// @returns: Slot-stable reference to the new actor, or `RpcAdmissionRefused` when no slot is vacant.
     [<ClefIntrinsic("Actor.spawn")>]
     val spawn<'State, 'Msg> (behavior: 'State -> 'Msg -> 'State) (initial: 'State) : Result<ActorRef<'Msg>, RpcFault>
+
+    /// Spawns a supervised actor folding each message into its state: `Actor.spawn` with both arguments, by name.
+    /// @param behavior: Turn function folding one message into the actor state.
+    /// @param initial: Initial actor state.
+    /// @returns: Slot-stable reference to the new actor, or `RpcAdmissionRefused` when no slot is vacant.
+    [<ClefIntrinsic("Actor.spawnState")>]
+    val spawnState<'State, 'Msg> (behavior: 'State -> 'Msg -> 'State) (initial: 'State) : Result<ActorRef<'Msg>, RpcFault>
 
     /// Arms a standalone timer bound to the calling incarnation.
     /// @param delay: Expiry delay in milliseconds.
@@ -716,6 +742,8 @@ module ActorRuntime =
     let literal RtSusNone = 0
     let literal RtSusAwaiting = 1
     let literal RtSusResumeReady = 2
+    /// Parked by `Actor.receive ()` until the slot's next message.
+    let literal RtSusAwaitingMsg = 3
 
     /// First-claim word of a slot's suspended cut.
     let literal RtCutNone = 0
@@ -743,7 +771,7 @@ module ActorRuntime =
 
     prove rt_layout =
         ensure (RtSlotCap >= 1 && RtMboxCap >= 1 && RtEnvWords >= 8 && RtTimerCap >= 1 && RgRefused < RgRegs
-            && RtOpDeliver < RtOpResume && RtOpResume < RtOpReset && RtSusNone < RtSusAwaiting && RtSusAwaiting < RtSusResumeReady
+            && RtOpDeliver < RtOpResume && RtOpResume < RtOpReset && RtSusNone < RtSusAwaiting && RtSusAwaiting < RtSusResumeReady && RtSusResumeReady < RtSusAwaitingMsg
             && RtCutNone < RtCutOpen && RtCutOpen < RtCutClaimed && RtRpVacant < RtRpPending && RtRpPending < RtRpReplied && RtRpReplied < RtRpFaulted)
 
     /// No-op turn closure used to clear retired/shutdown slots without retaining user closures.
@@ -799,6 +827,11 @@ module ActorRuntime =
             + rtK8 + rtK9 + rtK10 + rtK11 + rtK12 + rtK13 + rtK14 + rtK15 + rtSeq1 + rtSeq2 + rtSeq3 + rtSeq4 + rtSeq5 + rtSeq6
             + rtSeq7 + rtSeq8 + rtRpc1 + rtRpc2 + rtRpc3 + rtRpc4 + rtRpc5 + rtRpc6 + rtRpc7 + rtRpc8 + rtReq1 + rtReq2 + rtReq3
             + rtReq4 + rtReq5 + rtReq6 + rtReq7 + rtReq8
+
+    /// Further word binders (a split behavior holding several decoded messages), resolved as `rtBinders`.
+    let rtWordBinders (rtK16: int) (rtK17: int) (rtK18: int) (rtK19: int) (rtK20: int) (rtK21: int) (rtK22: int) (rtK23: int)
+                      (rtK24: int) (rtK25: int) (rtK26: int) (rtK27: int) (rtK28: int) (rtK29: int) (rtK30: int) (rtK31: int) (rtKeep: int) (rtMsg: int) (rtBeh: int) (rtRep: int) : int =
+        rtKeep + rtMsg + rtBeh + rtRep + rtK16 + rtK17 + rtK18 + rtK19 + rtK20 + rtK21 + rtK22 + rtK23 + rtK24 + rtK25 + rtK26 + rtK27 + rtK28 + rtK29 + rtK30 + rtK31
 
     // ---- Registers and slot predicates -------------------------------------------------------
 
@@ -934,6 +967,11 @@ module ActorRuntime =
 
     // ---- Olivier mailbox rings and control-plane timer queues --------------------------------------
 
+    /// True iff a new message readies slot `s`: it is idle, or parked by `Actor.receive ()`.
+    let rtWakesOnMsg (s: int) : bool =
+        ensure fun r -> (s >= 0 && s < RtSlotCap) || r = false
+        if s < 0 || s >= RtSlotCap then false else rtSuspend.[s] = RtSusNone || rtSuspend.[s] = RtSusAwaitingMsg
+
     /// Commits the `len` staged words into slot `s`'s ring (zeroing unused envelope words); `false` when the pool
     /// is exhausted (admission refused).
     let rtPush (s: int) (len: int) : bool =
@@ -961,7 +999,7 @@ module ActorRuntime =
                         if b + k < rtMbWords.Length then rtMbWords.[b + k] <- 0
                         k <- k + 1
                     rtMbCount.[s] <- cnt + 1
-                    if rtSuspend.[s] = RtSusNone && rtIsActive s then rtEnqueue s
+                    if rtWakesOnMsg s && rtIsActive s then rtEnqueue s
                     true
 
     /// Retires the head envelope of slot `s` once its turn completed.
@@ -980,6 +1018,7 @@ module ActorRuntime =
 
     /// Enqueues an expired timer `tag` onto slot `s`'s control-plane timer ring, bypassing `RtMboxCap`.
     let rtPushCtrlTimer (s: int) (tag: int) : bool =
+        ensure fun r -> (s >= 0 && s < RtSlotCap) || r = false
         if s < 0 || s >= RtSlotCap || not (rtIsActive s) then false
         else
             let cnt = rtCtrlTmCount.[s]
@@ -992,7 +1031,7 @@ module ActorRuntime =
                 else
                     rtCtrlTmTags.[pos] <- tag
                     rtCtrlTmCount.[s] <- cnt + 1
-                    if rtSuspend.[s] = RtSusNone then rtEnqueue s
+                    if rtWakesOnMsg s then rtEnqueue s
                     true
 
     /// Retires the head control-plane timer delivery of slot `s` once its turn completed.
@@ -1009,6 +1048,31 @@ module ActorRuntime =
             rtCtrlTmHead.[s] <- 0
             rtCtrlTmCount.[s] <- 0
             rtInCtrlTurn.[s] <- 0
+
+    /// Retires the message slot `s` is handling: its head control-plane timer in a control turn, else its head envelope.
+    let rtRetireCurrent (s: int) : unit =
+        require (0 <= s && s < RtSlotCap)
+        if rtInCtrlTurn.[s] = 1 then
+            rtPopCtrlTimer s
+            rtInCtrlTurn.[s] <- 0
+        else
+            rtPop s
+
+    /// `Actor.receive ()` before its cut: retires the executing turn's message and parks the slot on its next one. The
+    /// cut resumes with that message's envelope handle. The result carries no information.
+    let rtAwaitMsg () : int =
+        ensure fun r -> r = 0
+        let me = rtActive ()
+        if rtLive () && me >= 0 then
+            rtRetireCurrent me
+            rtSuspend.[me] <- RtSusAwaitingMsg
+        0
+
+    /// Envelope handle of no message (every word reads `0`): the `Actor.receive ()` of a behavior's erased original
+    /// body, which only its split frame replaces.
+    let rtNoMsg () : int =
+        ensure fun r -> r < 0
+        0 - (RtSlotCap + 1)
 
     // ---- Sends --------------------------------------------------------------------------------------
 
@@ -1615,9 +1679,14 @@ module ActorRuntime =
     /// behind an open cut (or resumes at once when its reply entry already settled) and a completion retires the
     /// serviced control-plane timer or data-plane head envelope.
     let rtAfterTurnCore (s: int) (r: int) (genBefore: int) : unit =
-        if s >= 0 && s < RtSlotCap && rtGenOf s = genBefore && rtIsActive s then
+        require (0 <= s && s < RtSlotCap)
+        if rtGenOf s = genBefore && rtIsActive s then
             if r = RtTurnSuspended then
-                if rtRpState.[s] = RtRpReplied || rtRpState.[s] = RtRpFaulted then
+                if rtSuspend.[s] = RtSusAwaitingMsg then
+                    // Parked by `Actor.receive ()`: the reply entry of an earlier call is already consumed and is not consulted.
+                    rtCutClaim.[s] <- RtCutOpen
+                    if rtCtrlTmCount.[s] > 0 || rtMbCount.[s] > 0 then rtEnqueue s
+                elif rtRpState.[s] = RtRpReplied || rtRpState.[s] = RtRpFaulted then
                     rtCutClaim.[s] <- RtCutClaimed
                     rtSuspend.[s] <- RtSusResumeReady
                     rtEnqueue s
@@ -1625,23 +1694,38 @@ module ActorRuntime =
                     rtCutClaim.[s] <- RtCutOpen
                     rtSuspend.[s] <- RtSusAwaiting
             else
-                if rtInCtrlTurn.[s] = 1 then
-                    rtPopCtrlTimer s
-                    rtInCtrlTurn.[s] <- 0
-                else
-                    rtPop s
+                rtRetireCurrent s
                 rtSuspend.[s] <- RtSusNone
                 rtCutClaim.[s] <- RtCutNone
                 if rtCtrlTmCount.[s] > 0 || rtMbCount.[s] > 0 then rtEnqueue s
 
     /// Completes a turn of slot `s` with outcome `r`.
     let rtAfterTurn (s: int) (r: int) : unit =
+        require (0 <= s && s < RtSlotCap)
         rtAfterTurnCore s r (rtGenOf s)
 
-    /// Runs one non-preemptive turn of slot `s`: resumes its claimed frame, else delivers its head control-plane
+    /// Claims the cut of slot `s`, parked by `Actor.receive ()`, and resumes its frame with the next message: the head
+    /// control-plane timer ahead of data-plane envelopes. Stays parked while neither is queued.
+    let rtResumeOnMsg (s: int) (genBefore: int) : unit =
+        require (0 <= s && s < RtSlotCap)
+        if rtSuspend.[s] = RtSusAwaitingMsg then
+            let ctrl = rtCtrlTmCount.[s] > 0 && rtCtrlTmHead.[s] >= 0 && rtCtrlTmHead.[s] < RtTimerCap
+            let data = rtMbCount.[s] > 0 && rtMbHead.[s] >= 0 && rtMbHead.[s] < RtMboxCap
+            if ctrl || data then
+                let env = if ctrl then 0 - (s + 1) else rtMbHead.[s] * RtEnvWords + s * RtMboxCap * RtEnvWords
+                rtInCtrlTurn.[s] <- if ctrl then 1 else 0
+                rtCutClaim.[s] <- RtCutClaimed
+                rtSuspend.[s] <- RtSusNone
+                rtRegs.[RgActive] <- s
+                let r = rtTurn.[s] RtOpResume env
+                rtRegs.[RgActive] <- -1
+                rtAfterTurnCore s r genBefore
+
+    /// Runs one non-preemptive turn of slot `s`: resumes its claimed frame (or its parked receive), else delivers its head control-plane
     /// timer (ahead of data-plane envelopes), else delivers its head mailbox envelope.
     let rtRunTurn (s: int) : unit =
-        if s >= 0 && s < RtSlotCap && rtIsActive s then
+        require (0 <= s && s < RtSlotCap)
+        if rtIsActive s then
             let genBefore = rtGenOf s
             if rtSuspend.[s] = RtSusResumeReady then
                 rtSuspend.[s] <- RtSusNone
@@ -1649,6 +1733,7 @@ module ActorRuntime =
                 let r = rtTurn.[s] RtOpResume rtRpSeq.[s]
                 rtRegs.[RgActive] <- -1
                 rtAfterTurnCore s r genBefore
+            elif rtSuspend.[s] = RtSusAwaitingMsg then rtResumeOnMsg s genBefore
             elif rtSuspend.[s] = RtSusNone && rtCtrlTmCount.[s] > 0 && rtCtrlTmHead.[s] >= 0 && rtCtrlTmHead.[s] < RtTimerCap then
                 rtInCtrlTurn.[s] <- 1
                 rtRegs.[RgActive] <- s
@@ -1720,7 +1805,7 @@ module ActorRuntime =
             invariant (0 <= turns && turns <= budget)
             decreases (budget - turns)
             let s = rtDequeue ()
-            if s >= 0 then rtRunTurn s
+            if s >= 0 && s < RtSlotCap then rtRunTurn s
             else
                 let d = rtNextDeadline ()
                 if d < 0<ms> then go <- false
@@ -1772,6 +1857,15 @@ module ActorRuntime =
         rtRegs.[RgActive] <- -1
         rtRegs.[RgLive] <- 1
 
+    /// Returns the frame of a slot still parked at shutdown to the continuation pool.
+    let rtReleaseParked (s: int) : unit =
+        require (0 <= s && s < RtSlotCap)
+        if rtSuspend.[s] <> RtSusNone then
+            rtSuspend.[s] <- RtSusNone
+            rtCutClaim.[s] <- RtCutNone
+            let _ = rtTurn.[s] RtOpReset 0
+            ()
+
     /// `Actor.runSystem`: boots the domain (or runs nested inside an already-live domain without rebooting or
     /// clearing `RgLive`), runs `entry` as its root, drains it within `maxTurns` steps, and on outer exit shuts
     /// the domain down and clears stored turn closures.
@@ -1792,6 +1886,7 @@ module ActorRuntime =
             while s < RtSlotCap do
                 invariant (0 <= s && s <= RtSlotCap)
                 decreases (RtSlotCap - s)
+                rtReleaseParked s
                 rtTurn.[s] <- rtNoopTurn
                 s <- s + 1
             r

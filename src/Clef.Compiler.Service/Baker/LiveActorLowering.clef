@@ -64,17 +64,17 @@ let literal LA_TK_X = 26
 let literal LA_TK_N = 27
 let literal LA_TK_NEW = 28
 let literal LA_TK_OLD = 29
-let literal LA_TK_K0 = 30        // rtK0 .. rtK15 at 30..45
-let literal LA_TK_SEQ1 = 46      // rtSeq1 .. rtSeq8 at 46..53
-let literal LA_TK_RPC1 = 54      // rtRpc1 .. rtRpc8 at 54..61
-let literal LA_TK_REQ1 = 62      // rtReq1 .. rtReq8 at 62..69
-let literal LA_TK_CNT = 70
+let literal LA_TK_K0 = 30        // rtK0 .. rtK31 at 30..61
+let literal LA_TK_SEQ1 = 62      // rtSeq1 .. rtSeq8 at 62..69
+let literal LA_TK_RPC1 = 70      // rtRpc1 .. rtRpc8 at 70..77
+let literal LA_TK_REQ1 = 78      // rtReq1 .. rtReq8 at 78..85
+let literal LA_TK_CNT = 86
 
-let literal LA_K_CAP = 16
+let literal LA_K_CAP = 32
 let literal LA_CUT_CAP = 8
 let literal LA_ARG_CAP = 4
 
-// Runtime functions (`ActorRuntime` 0..28, `IncrementalRuntime` 29..39).
+// Runtime functions (`ActorRuntime` 0..30, `IncrementalRuntime` 31..41).
 let literal LA_FN_BEGIN = 0
 let literal LA_FN_PUT = 1
 let literal LA_FN_ENV_WORD = 2
@@ -104,19 +104,21 @@ let literal LA_FN_MK_REPLY = 25
 let literal LA_FN_POST_TIMED = 26
 let literal LA_FN_FAULT_OF = 27
 let literal LA_FN_RESET_FRAME = 28
-let literal LA_FN_INC_BEGIN = 29
-let literal LA_FN_INC_PUT = 30
-let literal LA_FN_INC_WORD = 31
-let literal LA_FN_INC_VAR = 32
-let literal LA_FN_INC_SET = 33
-let literal LA_FN_INC_MAP = 34
-let literal LA_FN_INC_FRESH = 35
-let literal LA_FN_INC_COMMIT = 36
-let literal LA_FN_INC_STABILIZE = 37
-let literal LA_FN_INC_VERSION = 38
-let literal LA_FN_INC_MK = 39
-let literal LA_FN_CNT = 40
-let literal LA_FN_ACTOR_CNT = 29
+let literal LA_FN_AWAIT_MSG = 29
+let literal LA_FN_NO_MSG = 30
+let literal LA_FN_INC_BEGIN = 31
+let literal LA_FN_INC_PUT = 32
+let literal LA_FN_INC_WORD = 33
+let literal LA_FN_INC_VAR = 34
+let literal LA_FN_INC_SET = 35
+let literal LA_FN_INC_MAP = 36
+let literal LA_FN_INC_FRESH = 37
+let literal LA_FN_INC_COMMIT = 38
+let literal LA_FN_INC_STABILIZE = 39
+let literal LA_FN_INC_VERSION = 40
+let literal LA_FN_INC_MK = 41
+let literal LA_FN_CNT = 42
+let literal LA_FN_ACTOR_CNT = 31
 
 // Payload word limits matching `ActorRuntime.RtEnvWords` (16, with 4 reserved for `ReplyToken`) and `IncrementalRuntime.IncWords` (16).
 let literal LA_ENV_WORDS = 16
@@ -141,6 +143,8 @@ let literal LA_W_FAIL = 0
 let literal LA_W_KCNT = 1       // rtK binders handed out
 let literal LA_W_CUTS = 2       // cuts emitted in the current behavior
 let literal LA_W_SUB_CNT = 3    // substitution entries
+let literal LA_W_MSG_TY = 4     // message type of the behavior being split (`0` outside one)
+let literal LA_W_MSG_CNT = 5    // message words saved in `MsgTk`
 let literal LA_W_WORDS = 8
 
 let literal LA_SUB_CAP = 48
@@ -151,7 +155,8 @@ prove la_layout =
     ensure (LA_TK_OWNED0 + 4 < LA_TK_F_EPOCH && LA_TK_A0 + LA_ARG_CAP <= LA_TK_ENV && LA_TK_K0 + LA_K_CAP <= LA_TK_SEQ1
         && LA_TK_SEQ1 + LA_CUT_CAP <= LA_TK_RPC1 && LA_TK_RPC1 + LA_CUT_CAP <= LA_TK_REQ1 && LA_TK_REQ1 + LA_CUT_CAP <= LA_TK_CNT
         && LA_FN_ACTOR_CNT = LA_FN_INC_BEGIN && LA_FN_INC_MK + 1 = LA_FN_CNT && LA_CUT_CAP < DSM_LIT_CAP
-        && LA_SUB_CAP < 63 && LA_POST_REQ_WORDS + 4 <= LA_ENV_WORDS && LA_INC_WORDS = 16 && LA_POST_STMTS >= 23)
+        && LA_SUB_CAP < 63 && LA_POST_REQ_WORDS + 4 <= LA_ENV_WORDS && LA_INC_WORDS = 16 && LA_POST_STMTS >= 23
+        && LA_W_SUB_CNT < LA_W_MSG_TY && LA_W_MSG_TY < LA_W_MSG_CNT && LA_W_MSG_CNT < LA_W_WORDS)
 
 /// Lowering context of one intrinsic call.
 type LaCtx =
@@ -161,7 +166,8 @@ type LaCtx =
       Fn: int array
       FnTk: int array
       SubKey: int array
-      SubTpl: int array }
+      SubTpl: int array
+      MsgTk: int array }
 
 /// Token names resolved by spelling.
 let laTkName (i: int) : string =
@@ -211,6 +217,22 @@ let laTkName (i: int) : string =
     elif i = LA_TK_K0 + 13 then "rtK13"
     elif i = LA_TK_K0 + 14 then "rtK14"
     elif i = LA_TK_K0 + 15 then "rtK15"
+    elif i = LA_TK_K0 + 16 then "rtK16"
+    elif i = LA_TK_K0 + 17 then "rtK17"
+    elif i = LA_TK_K0 + 18 then "rtK18"
+    elif i = LA_TK_K0 + 19 then "rtK19"
+    elif i = LA_TK_K0 + 20 then "rtK20"
+    elif i = LA_TK_K0 + 21 then "rtK21"
+    elif i = LA_TK_K0 + 22 then "rtK22"
+    elif i = LA_TK_K0 + 23 then "rtK23"
+    elif i = LA_TK_K0 + 24 then "rtK24"
+    elif i = LA_TK_K0 + 25 then "rtK25"
+    elif i = LA_TK_K0 + 26 then "rtK26"
+    elif i = LA_TK_K0 + 27 then "rtK27"
+    elif i = LA_TK_K0 + 28 then "rtK28"
+    elif i = LA_TK_K0 + 29 then "rtK29"
+    elif i = LA_TK_K0 + 30 then "rtK30"
+    elif i = LA_TK_K0 + 31 then "rtK31"
     elif i = LA_TK_SEQ1 + 0 then "rtSeq1"
     elif i = LA_TK_SEQ1 + 1 then "rtSeq2"
     elif i = LA_TK_SEQ1 + 2 then "rtSeq3"
@@ -268,6 +290,8 @@ let laFnName (i: int) : string =
     elif i = LA_FN_POST_TIMED then "rtPostTimed"
     elif i = LA_FN_FAULT_OF then "rtFaultOf"
     elif i = LA_FN_RESET_FRAME then "rtResetFrame"
+    elif i = LA_FN_AWAIT_MSG then "rtAwaitMsg"
+    elif i = LA_FN_NO_MSG then "rtNoMsg"
     elif i = LA_FN_INC_BEGIN then "incBegin"
     elif i = LA_FN_INC_PUT then "incPut"
     elif i = LA_FN_INC_WORD then "incWord"
@@ -517,8 +541,9 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
 let laLiveProgram (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
     sym.Raw.[symSlot SymRegion.LiveFlag] = 2
 
-/// True iff callee node `c` is `Actor.<postAndReply family>` (syntactically).
+/// True iff callee node `c` is a suspension cut: `Actor.<postAndReply family>` or `Actor.receive` (syntactically).
 let laIsPostCallee (c: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    ensure fun r -> (c >= 0 && c < ast.Kind.Length) || r = false
     if c < 0 || c >= ast.Kind.Length || (int ast.Kind.[c]) <> (int NodeKind.Field) then false
     else
         let lhs = ast.F1.[c].Idx
@@ -530,12 +555,15 @@ let laIsPostCallee (c: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : boo
             else
                 let code = acMemberCode AC_MOD_ACTOR src tok m
                 code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED
+                    || code = AC_IN_PAR_CONTRACT || code = AC_IN_RECEIVE
 
-/// True iff node `n` is a call of the `postAndReply` family.
+/// True iff node `n` is a suspension cut call.
 let laIsPost (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
-    n >= 0 && n < ast.Kind.Length && (int ast.Kind.[n]) = (int NodeKind.Call) && laIsPostCallee ast.F1.[n].Idx src tok ast
+    ensure fun r -> (n >= 0 && n < ast.Kind.Length) || r = false
+    if n < 0 || n >= ast.Kind.Length then false
+    else (int ast.Kind.[n]) = (int NodeKind.Call) && laIsPostCallee ast.F1.[n].Idx src tok ast
 
-/// True iff subtree `n` calls the `postAndReply` family anywhere (closures included).
+/// True iff subtree `n` contains a suspension cut call anywhere (closures included).
 let rec laHasPost (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
     require (rem >= 0)
     decreases rem
@@ -549,6 +577,29 @@ let rec laHasPost (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: Ast
             invariant (0 <= i && i <= cc)
             decreases (cc - i)
             hit <- laHasPost (acChildAt n i ast ex) (rem - 1) src tok ast ex
+            i <- i + 1
+        hit
+
+/// True iff node `n` is a call `Actor.receive ()` (syntactically).
+let laIsReceive (n: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
+    ensure fun r -> (n >= 0 && n < ast.Kind.Length) || r = false
+    if n < 0 || n >= ast.Kind.Length then false
+    else laIsPost n src tok ast && acMemberCode AC_MOD_ACTOR src tok ast.F2.[ast.F1.[n].Idx].Idx = AC_IN_RECEIVE
+
+/// True iff subtree `n` calls `Actor.receive ()` anywhere (closures included).
+let rec laHasReceive (n: int) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : bool =
+    require (rem >= 0)
+    decreases rem
+    if n < 0 || n >= ast.Kind.Length || rem = 0 then false
+    elif laIsReceive n src tok ast then true
+    else
+        let cc = acChildCnt n ast
+        let mutable hit = false
+        let mutable i = 0
+        while i < cc && not hit do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            hit <- laHasReceive (acChildAt n i ast ex) (rem - 1) src tok ast ex
             i <- i + 1
         hit
 
@@ -650,7 +701,8 @@ let laNewCtx (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : 
           Fn = Array.create LA_FN_CNT (-1)
           FnTk = Array.create LA_FN_CNT (-1)
           SubKey = Array.create LA_SUB_CAP (-1)
-          SubTpl = Array.create LA_SUB_CAP (-1) }
+          SubTpl = Array.create LA_SUB_CAP (-1)
+          MsgTk = Array.create LA_ENV_WORDS (-1) }
     dsmFindLits c.D src tok st
     let mutable i = 0
     while i < LA_TK_CNT do
@@ -672,6 +724,7 @@ let laNewCtx (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : 
     c
 
 /// True iff every token, literal and runtime function the lowering of family `inc` (Incremental) needs resolved.
+/// `rtK16` and up exist only in the actor prelude: an incremental lowering must hold its words in `LA_INC_WORDS` binders.
 let laReady (c: LaCtx) (inc: bool) : bool =
     let mutable ok = true
     let mutable i = 0
@@ -679,7 +732,7 @@ let laReady (c: LaCtx) (inc: bool) : bool =
         invariant (0 <= i && i <= LA_TK_CNT)
         decreases (LA_TK_CNT - i)
         let needed =
-            if inc then i = LA_TK_INC_RT || i = LA_TK_F_ID || (i >= LA_TK_A0 && i < LA_TK_A0 + LA_ARG_CAP) || (i >= LA_TK_X && i <= LA_TK_OLD) || (i >= LA_TK_K0 && i < LA_TK_K0 + LA_K_CAP)
+            if inc then i = LA_TK_INC_RT || i = LA_TK_F_ID || (i >= LA_TK_A0 && i < LA_TK_A0 + LA_ARG_CAP) || (i >= LA_TK_X && i <= LA_TK_OLD) || (i >= LA_TK_K0 && i < LA_TK_K0 + LA_INC_WORDS)
             else i <> LA_TK_INC_RT
         if c.Tk.[i] < 0 && needed then ok <- false
         i <- i + 1
@@ -792,13 +845,18 @@ let laIf (cond: int) (a: int) (b: int) (ast: AstSoA) (st: int array) : int =
 
 /// Hands out the next `rtK` binder token, or `-1` when the pool is exhausted.
 let laFreshK (c: LaCtx) : int =
+    ensure fun r -> r >= -1
     let k = c.W.[LA_W_KCNT]
     if k < 0 || k >= LA_K_CAP then
         laFail c
         -1
     else
         c.W.[LA_W_KCNT] <- k + 1
-        laTk c (LA_TK_K0 + k)
+        let t = laTk c (LA_TK_K0 + k)
+        if t >= 0 then t
+        else
+            laFail c
+            -1
 
 /// First identifier token spelled like source bytes `[off, off + len)`, or `-1`.
 let laFindTokBytes (off: int) (len: int) (src: int array) (tok: TokenSoA) (st: int array) : int =
@@ -1222,6 +1280,28 @@ let laDecode (c: LaCtx) (readFn: int) (baseTok: int) (baseFld: int) (ty: int) (k
 let laDecodeFromToks (c: LaCtx) (toks: int array) (tokCnt: int) (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let off : int array = Array.zeroCreate 1
     laDec c LA_FN_RPC_WORD (-1) (-1) toks tokCnt ty off LA_TY_DEPTH src tok ast ex sym st
+
+/// Component of type `ty` at word `k0` of the delivered message: from the saved word binders of a behavior that
+/// retires its message early (`laSaveMsg`), else from envelope `rtEnv`.
+let laDecodeMsg (c: LaCtx) (ty: int) (k0: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let off : int array = Array.create 1 k0
+    laDec c LA_FN_ENV_WORD (laTk c LA_TK_ENV) (-1) c.MsgTk c.W.[LA_W_MSG_CNT] ty off LA_TY_DEPTH src tok ast ex sym st
+
+/// `let rtK<j> = rtEnvWord <base> j` for each of the `w` words of a message, appended to `stmts`; binders go to `toks`.
+let laSaveWords (c: LaCtx) (baseTok: int) (w: int) (toks: int array) (stmts: int array) (stmtCnt: int array) (ast: AstSoA) (ex: int array) (st: int array) : unit =
+    require (stmtCnt.Length >= 1)
+    let at = stmtCnt.[0]
+    if w < 0 || w > toks.Length || at < 0 || at + w > stmts.Length then laFail c
+    else
+        let mutable j = 0
+        while j < w do
+            invariant (0 <= j && j <= w)
+            decreases (w - j)
+            let t = laFreshK c
+            toks.[j] <- t
+            stmts.[at + j] <- laLet t (int PrimType.Int) (laRead c LA_FN_ENV_WORD baseTok (-1) j ast ex st) ast st
+            j <- j + 1
+        stmtCnt.[0] <- at + w
 
 /// Composite value of type `ty` rebuilt from the scalar leaf binder tokens `leafToks.[0 .. leafCnt - 1]`; the next
 /// leaf index is left in `idx.[0]`.
@@ -1787,7 +1867,8 @@ let laLowerPost (c: LaCtx) (p: int) (k: int) (deferResult: bool) (stmts: int arr
     let code = acMemberCode AC_MOD_ACTOR src tok m
     let a = ast.F2.[p].Idx
     let argCnt = ast.F3.[p].Idx
-    let want = if code = AC_IN_PAR then 2 else 3
+    // The contract predicates of `postAndReplyContract` are erased: its target and request are its last two arguments.
+    let want = if code = AC_IN_PAR then 2 elif code = AC_IN_PAR_CONTRACT then 4 else 3
     let checkedP = laCheckedPost m src tok ast st
     let resTy = if checkedP >= 0 then ast.Ty.[checkedP].Idx else (int PrimType.Unknown)
     let reqTy =
@@ -1903,6 +1984,26 @@ let laLowerPost (c: LaCtx) (p: int) (k: int) (deferResult: bool) (stmts: int arr
             rb.[1] <- dsmVar rpcTk ast st
             dsmBecome p (dsmBlock rb 2 ast ex st) ast
 
+/// Lowers `Actor.receive ()` call `p` into cut `k`: `let rtSeqK = DCont.yieldCut k (ActorRuntime.rtAwaitMsg ())` resumes
+/// with the next message's envelope, whose words are saved at once (the envelope is retired by a later receive), and
+/// `p` becomes the message rebuilt from them. Fails unless the received type is the behavior's message type.
+let laLowerReceive (c: LaCtx) (p: int) (k: int) (stmts: int array) (stmtCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (stmtCnt.Length >= 1)
+    let m = ast.F2.[ast.F1.[p].Idx].Idx
+    let checkedP = laCheckedPost m src tok ast st
+    let ty = if checkedP >= 0 then ast.Ty.[checkedP].Idx else (int PrimType.Unknown)
+    let w = laWords ty LA_TY_DEPTH src sym st
+    let at = stmtCnt.[0]
+    if k < 1 || k > LA_CUT_CAP || ty = (int PrimType.Unknown) || ty <> c.W.[LA_W_MSG_TY] || w < 0 || w > LA_ENV_WORDS || at < 0 || at >= stmts.Length then
+        laFail c
+    else
+        let seqTk = laTk c (LA_TK_SEQ1 + k - 1)
+        stmts.[at] <- laLet seqTk (int PrimType.Unknown) (laDContCall c LA_TK_YIELD (dsmInt c.D k ast st) (laCall0 c LA_FN_AWAIT_MSG ast ex st) ast ex st) ast st
+        stmtCnt.[0] <- at + 1
+        let toks : int array = Array.create LA_ENV_WORDS (-1)
+        laSaveWords c seqTk w toks stmts stmtCnt ast ex st
+        dsmBecome p (laDecodeFromToks c toks w ty src tok ast ex sym st) ast
+
 /// Hoists the cuts evaluated with statement `n` (in order) into `stmts`, numbering them from `c.W.[LA_W_CUTS] + 1`.
 let laHoistPosts (c: LaCtx) (n: int) (stmts: int array) (stmtCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (stmtCnt.Length >= 1)
@@ -1916,7 +2017,8 @@ let laHoistPosts (c: LaCtx) (n: int) (stmts: int array) (stmtCnt: int array) (sr
         decreases (cnt - i)
         let k = c.W.[LA_W_CUTS] + 1
         c.W.[LA_W_CUTS] <- k
-        laLowerPost c posts.[i] k (i + 1 < cnt) stmts stmtCnt src tok ast ex sym st
+        if laIsReceive posts.[i] src tok ast then laLowerReceive c posts.[i] k stmts stmtCnt src tok ast ex sym st
+        else laLowerPost c posts.[i] k (i + 1 < cnt) stmts stmtCnt src tok ast ex sym st
         i <- i + 1
 
 /// Splits every statement sequence of subtree `n` at its `postAndReply*` calls (bottom-up): each call becomes a
@@ -1995,7 +2097,15 @@ let laHelperBody (c: LaCtx) (code: int) (argTys: int array) (argCnt: int) (retTy
     require (argTys.Length >= LA_ARG_CAP)
     let nTk = laTk c LA_TK_N
     let xTk = laTk c LA_TK_X
-    if code = AC_IN_SELF then laCall2 c LA_FN_MK_REF (laCall0 c LA_FN_EPOCH ast ex st) (laCall0 c LA_FN_SELF_SLOT ast ex st) ast ex st
+    if code = AC_IN_RECEIVE then
+        let w = laWords retTy LA_TY_DEPTH src sym st
+        if w < 0 || w > LA_ENV_WORDS then -1
+        else
+            let items : int array = Array.zeroCreate 2
+            items.[0] <- laLet nTk (int PrimType.Int) (laCall0 c LA_FN_NO_MSG ast ex st) ast st
+            items.[1] <- laDecode c LA_FN_ENV_WORD nTk (-1) retTy 0 src tok ast ex sym st
+            dsmBlock items 2 ast ex st
+    elif code = AC_IN_SELF then laCall2 c LA_FN_MK_REF (laCall0 c LA_FN_EPOCH ast ex st) (laCall0 c LA_FN_SELF_SLOT ast ex st) ast ex st
     elif (code = AC_IN_TELL || code = AC_IN_SEND_TOKEN || code = AC_IN_REPLY) && argCnt = 2 then
         let w = laWords argTys.[1] LA_TY_DEPTH src sym st
         if w < 0 || w > LA_ENV_WORDS then -1
@@ -2261,7 +2371,7 @@ let rec laSplitMsgTuples (c: LaCtx) (n: int) (msgTok: int) (msgTy: int) (rem: in
                     decreases (ar - j)
                     let ety = phgTupElemTy sym ti j
                     let nm = if s + j >= 0 && s + j < ex.Length then ex.[s + j] else -1
-                    if nm >= 0 then laSubAdd c nm (laDecode c LA_FN_ENV_WORD (laTk c LA_TK_ENV) (-1) ety off src tok ast ex sym st)
+                    if nm >= 0 then laSubAdd c nm (laDecodeMsg c ety off src tok ast ex sym st)
                     let w = laWords ety LA_TY_DEPTH src sym st
                     off <- if w > 0 then off + w else off
                     j <- j + 1
@@ -2329,6 +2439,84 @@ let laShadowedInPrefix (nameTok: int) (preStart: int) (preCnt: int) (src: int ar
                         tj <- tj + 1
             j <- j + 1
         hit
+
+/// True iff call `o` (callee `callee`) is the one-argument `Actor.spawn behavior` of a stateless `ActorBehavior<'Msg>`.
+let laIsBehaviorSpawn (o: int) (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+    ensure fun r -> (o >= 0 && o < ast.Kind.Length) || r = false
+    if o < 0 || o >= ast.Kind.Length then false
+    else
+        ast.F3.[o].Idx = 1 && callee >= 0 && callee < ast.Kind.Length
+        && (int ast.Kind.[callee]) = (int NodeKind.Field) && ast.F2.[callee].Idx >= 0 && tokEqLit src tok ast.F2.[callee].Idx "spawn"
+        && acCalleeCode callee src tok ast sym st = AC_IN_SPAWN
+
+/// Rewrites the unchecked call `o` = `Actor.spawn behavior` into the state-passing `Actor.spawn turn 0`, whose turn
+/// `fun (rtKeep: int) msg -> behavior msg; rtKeep` ignores its state, so every check and lowering of `Actor.spawn`
+/// applies. `beh` is an unchecked copy of the behavior. A lambda literal, and a named behavior with suspension cuts
+/// (`checkedBeh`: its checked reference, of message type `msgTy`), are inlined into the turn; any other behavior
+/// expression is bound once in front of the call. Returns the node whose value is the behavior's result, or `-1`.
+let laWrapBehavior (o: int) (beh: int) (checkedBeh: int) (msgTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let keepTk = dsmFindIdentTok "rtKeep" src tok st
+    let msgTk = dsmFindIdentTok "rtMsg" src tok st
+    let behTk = dsmFindIdentTok "rtBeh" src tok st
+    let c = dsmNewCtx ()
+    dsmFindLits c src tok st
+    let zero = dsmInt c 0 ast st
+    let isLam = beh >= 0 && beh < ast.Kind.Length && (int ast.Kind.[beh]) = (int NodeKind.Lambda)
+    let mutable msgP = -1
+    let mutable turn = -1
+    let mutable bound = -1
+    if beh < 0 || beh >= ast.Kind.Length || keepTk < 0 || msgTk < 0 || behTk < 0 || zero < 0 || o < 0 || o >= ast.Kind.Length then -1
+    else
+        if isLam then
+            let ps = ast.F1.[beh].Idx
+            if ast.F2.[beh].Idx = 1 && ps >= 0 && ps < ex.Length then
+                msgP <- ex.[ps]
+                turn <- ast.F3.[beh].Idx
+        else
+            let ri = laFindPristineByDecl (laResolvedDeclNode checkedBeh ast sym st) sym
+            let d = if ri >= 0 then sym.Raw.[(symSlot SymRegion.LiveBodyBase) + ri * 3 + 1] else -1
+            if ri >= 0 && laParamCnt d ast = 1 then
+                let cp = tcCloneAstSubtree sym.Raw.[(symSlot SymRegion.LiveBodyBase) + ri * 3 + 2] ast ex st 0
+                msgP <- laParam (laParamTok d 0 ast ex) msgTy ast st
+                turn <- if (int ast.Kind.[d]) = (int NodeKind.Lambda) then (if cp >= 0 then ast.F3.[cp].Idx else -1) else cp
+            else
+                let named = (int ast.Kind.[beh]) = (int NodeKind.Var) || (int ast.Kind.[beh]) = (int NodeKind.Field)
+                if not named then bound <- laLet behTk (int PrimType.Unknown) beh ast st
+                let one : int array = Array.create 1 (dsmVar msgTk ast st)
+                msgP <- laParam msgTk msgTy ast st
+                turn <- allocAst ast st (int NodeKind.Call) (if named then beh else dsmVar behTk ast st) (dsmExList one 1 ex st) 1 0 0
+        if msgP < 0 || turn < 0 || turn >= ast.Kind.Length then -1
+        else
+            // The state is appended to the behavior's own statement sequence, so its cuts stay in statement position.
+            let isBlk = (int ast.Kind.[turn]) = (int NodeKind.Block) && ast.F2.[turn].Idx > 0
+            let bs = if isBlk then ast.F1.[turn].Idx else -1
+            let bc = if isBlk then ast.F2.[turn].Idx else 1
+            let items : int array = Array.create (bc + 1) (-1)
+            items.[0] <- turn
+            if isBlk then
+                let mutable i = 0
+                while i < bc do
+                    invariant (0 <= i && i <= bc)
+                    decreases (bc - i)
+                    items.[i] <- if bs + i >= 0 && bs + i < ex.Length then ex.[bs + i] else -1
+                    i <- i + 1
+            let last = items.[bc - 1]
+            items.[bc] <- dsmVar keepTk ast st
+            let ps : int array = Array.create 2 msgP
+            ps.[0] <- laParam keepTk (int PrimType.Int) ast st
+            let args : int array = Array.create 2 zero
+            args.[0] <- dsmLambda ps 2 (dsmBlock items (bc + 1) ast ex st) ast ex st
+            let at = dsmExList args 2 ex st
+            if args.[0] < 0 || at < 0 then -1
+            else
+                if bound < 0 then
+                    ast.F2.[o] <- nodeIndex (at)
+                    ast.F3.[o] <- nodeIndex (2)
+                else
+                    let stmts : int array = Array.create 2 bound
+                    stmts.[1] <- allocAst ast st (int NodeKind.Call) ast.F1.[o].Idx at 2 0 0
+                    dsmBecome o (dsmBlock stmts 2 ast ex st) ast
+                last
 
 /// `Actor.spawn behavior initial` (pristine argument copies `behP`, `initP`, checked `checkedBeh`; behavior type `behTy`):
 /// the in-place block that claims a slot with a turn closure (or, for a behavior calling `postAndReply*`, a split frame).
@@ -2406,7 +2594,14 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
             else
                 decl <- behP
                 declBody <- lb
-        let msgTpl = laDecode c LA_FN_ENV_WORD envTk (-1) msgTy 0 src tok ast ex sym st
+        // A behavior that parks on `Actor.receive ()` retires its first message there, so the words are saved up front.
+        c.W.[LA_W_MSG_TY] <- msgTy
+        let saved : int array = Array.create (LA_ENV_WORDS + 1) (-1)
+        let savedCnt : int array = Array.zeroCreate 1
+        if laHasReceive (if wrap >= 0 then wrap else -1) LA_DEPTH src tok ast ex || laHasReceive declBody LA_DEPTH src tok ast ex then
+            laSaveWords c envTk msgW c.MsgTk saved savedCnt ast ex st
+            c.W.[LA_W_MSG_CNT] <- msgW
+        let msgTpl = laDecodeMsg c msgTy 0 src tok ast ex sym st
         if decl < 0 || declBody < 0 then
             // A behavior that is not inlined is called from the turn closure.
             let args : int array = Array.zeroCreate 2
@@ -2519,6 +2714,9 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
                 laSubAdd c (laParamTok decl 1 ast ex) msgTpl
                 laSubst c declBody LA_DEPTH src tok ast ex st
                 body <- declBody
+        if savedCnt.[0] > 0 && savedCnt.[0] < saved.Length then
+            saved.[savedCnt.[0]] <- body
+            body <- dsmBlock saved (savedCnt.[0] + 1) ast ex st
         let split = laHasPost body LA_DEPTH src tok ast ex
         if split then
             if body >= 0 && body < ast.Kind.Length && (int ast.Kind.[body]) <> (int NodeKind.Block) then
@@ -2638,7 +2836,7 @@ let rec laMarkEscapes (n: int) (rem: int) (ast: AstSoA) (ex: int array) (sym: Sy
 
 /// True iff intrinsic code `code` is lowered onto the live runtimes (`live`: the program calls `Actor.runSystem`).
 let laLowers (code: int) (live: bool) : bool =
-    code = AC_IN_RUN_SYSTEM || code = AC_IN_PR_CUR_TOKEN || code = AC_IN_PR_SUPERVISE
+    code = AC_IN_RUN_SYSTEM || code = AC_IN_RECEIVE || code = AC_IN_PR_CUR_TOKEN || code = AC_IN_PR_SUPERVISE
         || (code >= AC_IN_INC_VAR && code <= AC_IN_INC_READ)
         || (live && (code = AC_IN_SELF || code = AC_IN_TELL || code = AC_IN_SEND_TOKEN || code = AC_IN_REPLY || code = AC_IN_SPAWN
                      || code = AC_IN_ARM_TIMER || code = AC_IN_PR_RESET || code = AC_IN_PR_RETIRE
@@ -2716,8 +2914,9 @@ let laEnqFn (fi: int) (visited: int array) (work: int array) (workTail: int arra
             workTail.[0] <- wt + 1
 
 /// Walks post-swap AST subtree `n`, enqueuing called/referenced functions and reporting `aux = -7` on any
-/// remaining unlowered `Actor.postAndReply*` / `tryPostAndReplyOwned` call in a live program.
-let rec laScanUnloweredPosts (n: int) (rem: int) (visited: int array) (work: int array) (workTail: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+/// remaining unlowered `Actor.receive`, and in a `live` program on any remaining `Actor.postAndReply*` call. The
+/// behavior argument of a remaining `Actor.spawn` never runs (a program that is not live delivers no message).
+let rec laScanUnloweredPosts (n: int) (rem: int) (live: bool) (visited: int array) (work: int array) (workTail: int array) (fnCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (rem >= 0 && workTail.Length >= 1 && fnCnt >= 0 && fnCnt <= visited.Length && fnCnt <= work.Length)
     decreases rem
     if n >= 0 && n < ast.Kind.Length && rem > 0 then
@@ -2725,7 +2924,10 @@ let rec laScanUnloweredPosts (n: int) (rem: int) (visited: int array) (work: int
         if not (laIsErasedNode k) then
             if k = (int NodeKind.Call) then
                 let code = acCallCode n src tok ast sym st
-                if code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED then
+                if code = AC_IN_RECEIVE then
+                    let t = acCallTok n ast
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: Actor.receive outside a spawned actor behavior parks forever" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-7) sym st
+                elif live && (code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED || code = AC_IN_PAR_CONTRACT) then
                     let t = acCallTok n ast
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: live actor runtime cannot lower postAndReply* outside a lowered actor behavior" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-7) sym st
                 let ck = ast.F4.[n].Idx
@@ -2746,20 +2948,23 @@ let rec laScanUnloweredPosts (n: int) (rem: int) (visited: int array) (work: int
                     let rhs = ast.F4.[n].Idx
                     rhs >= 0 && rhs < ast.Kind.Length && (int ast.Kind.[rhs]) = (int NodeKind.Lambda) && ast.F5.[rhs] >= 0
                 else false
+            let spawnBeh = if k = (int NodeKind.Call) && acCallCode n src tok ast sym st = AC_IN_SPAWN then acArg n 0 ast ex else -1
             let mutable i = 0
             while i < cc do
                 invariant (0 <= i && i <= cc)
                 decreases (cc - i)
                 let ch = acChildAt n i ast ex
-                if not (skipLetLam && ch = ast.F4.[n].Idx) then
-                    laScanUnloweredPosts ch (rem - 1) visited work workTail fnCnt src tok ast ex sym st
+                if not (ch >= 0 && ch = spawnBeh) && not (skipLetLam && ch = ast.F4.[n].Idx) then
+                    laScanUnloweredPosts ch (rem - 1) live visited work workTail fnCnt src tok ast ex sym st
                 i <- i + 1
 
 /// Fail-closed check run after `bakeLiveActors` swaps every lowered `Actor.spawn`: any `Actor.postAndReply*`
 /// still reachable from entry / `do` / top-level init in a live program is rejected with `aux = -7` instead of
-/// falling through to single-image `Error RpcAdmissionRefused`.
-let laRejectUnloweredPosts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
-    if laLiveProgram src tok sym st && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+/// falling through to single-image `Error RpcAdmissionRefused`. A reachable `Actor.receive` (`hasReceive`: the
+/// program contains one) is rejected in every program.
+let laRejectUnloweredPosts (hasReceive: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let live = laLiveProgram src tok sym st
+    if (live || hasReceive) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         let _sFn = sym.Core.Fn
         let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
         let fnLim0 = if fnCntRaw < 0 then 0 else fnCntRaw
@@ -2800,20 +3005,23 @@ let laRejectUnloweredPosts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: i
                 if dn >= 0 && dn < ast.Kind.Length then
                     let body = if (int ast.Kind.[dn]) = (int NodeKind.Lambda) then ast.F3.[dn].Idx else ast.F5.[dn]
                     if body >= 0 then
-                        laScanUnloweredPosts body LA_DEPTH visited work workTail fnCnt src tok ast ex sym st
+                        laScanUnloweredPosts body LA_DEPTH live visited work workTail fnCnt src tok ast ex sym st
 
 /// Swaps every lowered live intrinsic call (`Aux = -1`, lowering stashed at `ex.[F2 + F3]`) for its lowering: a
-/// closed helper is called over the call's own arguments; an in-place lowering replaces the call.
-let bakeLiveActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+/// closed helper is called over the call's own arguments; an in-place lowering replaces the call. `receives` selects
+/// the `Actor.receive` calls or all others. Returns whether the program contains an `Actor.receive`.
+let laSwapLowered (receives: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     let rawCnt = st.[(stSlotIdx StateSlot.AstCnt)]
     let lim = if rawCnt > ast.Kind.Length then ast.Kind.Length elif rawCnt < 0 then 0 else rawCnt
+    let mutable hasReceive = false
     let mutable o = 0
     while o < lim do
         invariant (0 <= o && o <= lim)
         decreases (lim - o)
         if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.Aux.[o] = -1 && ast.Ty.[o].Idx <> (int PrimType.Unknown) then
             let code = acCallCode o src tok ast sym st
-            if laLowers code true then
+            if code = AC_IN_RECEIVE then hasReceive <- true
+            if laLowers code true && (code = AC_IN_RECEIVE) = receives then
                 let a = ast.F2.[o].Idx
                 let argCnt = ast.F3.[o].Idx
                 let r = if a >= 0 && argCnt >= 0 && a + argCnt < ex.Length then ex.[a + argCnt] else -1
@@ -2828,5 +3036,14 @@ let bakeLiveActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array
                         ast.F5.[o] <- ast.F5.[r]
                         ast.Aux.[o] <- 0
         o <- o + 1
+    hasReceive
+
+/// Swaps every lowered intrinsic call of the checked program for its lowering (`laSwapLowered`). The receives left in
+/// the original bodies of split behaviors are swapped last, once no reachable code contains one.
+let bakeLiveActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let hasReceive = laSwapLowered false src tok ast ex sym st
     laRehomeOwnedCtors src tok ast ex sym st
-    laRejectUnloweredPosts src tok ast ex sym st
+    laRejectUnloweredPosts hasReceive src tok ast ex sym st
+    if hasReceive then
+        let _ = laSwapLowered true src tok ast ex sym st
+        ()

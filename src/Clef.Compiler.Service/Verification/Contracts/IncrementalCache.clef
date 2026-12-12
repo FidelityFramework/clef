@@ -280,6 +280,9 @@ let rec ccIncHashAst (nid: int) (useCalleeDigests: bool) (fnIface: int array) (f
                 let rt = ast.F3.[o].Idx
                 let rh = if rt >= 0 then ccHashSlice src (tokStart tok rt) (tokLen tok rt) else 29
                 acc.[0] <- (acc.[0] ^^^ rh) * 1099511628211
+            elif k = (int NodeKind.Prove) && ast.F3.[o].Idx <> -1 then
+                // A generated reply-contract mark decides whether the predicate is proved or assumed.
+                acc.[0] <- (acc.[0] ^^^ ast.F3.[o].Idx) * 1099511628211
             elif k = (int NodeKind.Check) || (k = (int NodeKind.Invariant) && ast.F3.[o].Idx >= 0) then
                 ccIncHashAst ast.F3.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
             if k = (int NodeKind.Check) then

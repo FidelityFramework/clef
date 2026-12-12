@@ -367,10 +367,11 @@ let rejectUnknownTrait (tok: TokenSoA) (ast: AstSoA) (st: int array) (t: int) : 
     skipBalancedTraitArgs tok ast st
 
 let opPrec (k: int) : int =
+    ensure fun r -> 0 <= r && r <= 8
     match toTokenKind (k) with
     | TokenKind.Or -> 2
     | TokenKind.And -> 3
-    | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Shl | TokenKind.Shr | TokenKind.Pipe -> 4
+    | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Shl | TokenKind.Shr | TokenKind.Pipe | TokenKind.TellOp -> 4
     | TokenKind.Bxor -> 5
     | TokenKind.Coloncolon -> 6
     | TokenKind.Plus | TokenKind.Minus -> 7
@@ -2205,6 +2206,16 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                                 pushStk stk st lhs
                                 let newStart = flushStkToEx stk ex st newBase
                                 lhs <- allocAst ast st (int NodeKind.Call) rhs newStart 1 0 0
+                        elif k = (int TokenKind.TellOp) then
+                            // `target <! message` is `Actor.tell target message`: the operator token names both the
+                            // module and the member, so no user binding of `Actor` captures it.
+                            let newBase = st.[(stSlotIdx StateSlot.StkTop)]
+                            pushStk stk st lhs
+                            pushStk stk st rhs
+                            let newStart = flushStkToEx stk ex st newBase
+                            let opMod = allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
+                            let opFn = allocAst ast st (int NodeKind.Field) opMod opTok 0 0 0
+                            lhs <- allocAst ast st (int NodeKind.Call) opFn newStart 2 0 0
                         else
                             lhs <- allocAst ast st (int NodeKind.Binop) k lhs rhs 0 0
                 else

@@ -19,10 +19,12 @@ open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
 open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Baker.LiveActorLowering
+open Clef.Compiler.Service.Baker.ReplyContractElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.ActorCallees
 open Clef.Compiler.Service.Frontend.TypeChecker.PatMailboxProtocolChecker
 open Clef.Compiler.Service.Baker.ReactorIncrementalElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
@@ -1240,6 +1242,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     // Sweep 0 checks unannotated non-entry functions and 0-arg module/top-level bindings in declaration order so both helper
     // return types (e.g. `computeForce` before `let f = computeForce ...`) and cross-module globals (`Config.tbl`) are settled before `main`!
     let origFnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    elaborateReplyContracts fnSkip origFnCnt src tok ast ex sym st
     laInitLiveProgram fnSkip origFnCnt src tok ast ex sym st
     let checkedP2 : int array = Array.zeroCreate (if origFnCnt > 0 then origFnCnt else 1)
     let mutable p2Sweep = 0
@@ -2324,6 +2327,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
     tcCheckForeignInvBoundaries ast ex sym st
     // Phase A actor / continuation / supervision checks (CCS8360-CCS8375) over the typed bodies.
     if not isSuffix then
+        acySettleRpcWaits src tok ast ex sym st
         acCheckActorPhaseA src tok ast ex sym st
         // Phase B mailbox protocols (CCS8376-CCS8378) and reactor joins / port shares (CCS8379).
         pmCheckPatProtocols src tok ast ex sym st

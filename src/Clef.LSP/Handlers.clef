@@ -2176,7 +2176,7 @@ let lspFixedTokSemKind (k: int) : SemTokKind =
     | TokenKind.Let | TokenKind.Rec | TokenKind.Mutable | TokenKind.If | TokenKind.Then | TokenKind.Elif | TokenKind.Else | TokenKind.While | TokenKind.For | TokenKind.To | TokenKind.Downto | TokenKind.Do | TokenKind.In | TokenKind.Match | TokenKind.With | TokenKind.When | TokenKind.Module | TokenKind.Open | TokenKind.Type | TokenKind.Of | TokenKind.Fun | TokenKind.Val | TokenKind.Begin | TokenKind.End | TokenKind.True | TokenKind.False | TokenKind.Not -> SemTokKind.Keyword
     | TokenKind.Int | TokenKind.Float -> SemTokKind.Number
     | TokenKind.Str | TokenKind.Char -> SemTokKind.String
-    | TokenKind.Larrow | TokenKind.Or | TokenKind.And | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Bxor | TokenKind.Shl | TokenKind.Shr | TokenKind.Plus | TokenKind.Minus | TokenKind.Star | TokenKind.Slash | TokenKind.Mod | TokenKind.Bnot | TokenKind.Rarrow | TokenKind.Pipe | TokenKind.Bar | TokenKind.Dotdot -> SemTokKind.Operator
+    | TokenKind.Larrow | TokenKind.Or | TokenKind.And | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Bxor | TokenKind.Shl | TokenKind.Shr | TokenKind.Plus | TokenKind.Minus | TokenKind.Star | TokenKind.Slash | TokenKind.Mod | TokenKind.Bnot | TokenKind.Rarrow | TokenKind.Pipe | TokenKind.TellOp | TokenKind.Bar | TokenKind.Dotdot -> SemTokKind.Operator
     | _ -> SemTokKind.None
 
 let lspHandleSemanticTokens (idRaw: string) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =

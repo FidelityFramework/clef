@@ -1,0 +1,245 @@
+module Clef.Compiler.Service.Frontend.TypeChecker.ActorCallees
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
+
+// =========================================================================
+// Callee resolution and wait classes of synchronous calls
+// (synchronous-rpc-liveness.md).
+//
+// A target has a statically known callee only when it is the variable bound by
+// the `Ok h` arm of a match on `Actor.spawn` / `Actor.spawnState`. Every other
+// target (a parameter, message content, a `let mutable`, `Actor.self ()`) is
+// routed at run time.
+//
+// Why lexical targets wait acyclically: the handler text of the actor named by
+// `h` ends before the arm that binds `h`. A wait on `h` therefore either leads to
+// strictly earlier text, or to an actor the waiting turn spawned itself, which
+// can reach its spawner only through a handle passed as data, i.e. through a
+// target that does not resolve here. A call inside a closure that escapes into a
+// value can run on any actor, so it is not a lexical wait either.
+// =========================================================================
+
+/// The value matched by the `match .. with Ok h` arm that binds the variable `target` denotes inside `fnBody`, else `-1`.
+let acyOkScrutinee (target: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) : int =
+    ensure fun r -> r >= -1
+    let lim = ast.Kind.Length
+    let v = acResolveExpr target fnBody src tok ast ex
+    let arm = acVarBinder v fnBody src tok ast ex
+    if arm < 0 || arm >= lim || (int ast.Kind.[arm]) <> (int NodeKind.MatchArm) then -1
+    else
+        let pat = ast.F1.[arm].Idx
+        if pat < 0 || pat >= lim || (int ast.Kind.[pat]) <> (int NodeKind.PatCtor) || ast.F3.[pat].Idx <> 1
+            || ast.F1.[pat].Idx < 0 || not (tokEqLit src tok ast.F1.[pat].Idx "Ok") then -1
+        else
+            let sub = acExAt ex ast.F2.[pat].Idx
+            let m = acMatchOfArm arm ast ex
+            if sub < 0 || sub >= lim || (int ast.Kind.[sub]) <> (int NodeKind.PatVar) || m < 0 || m >= lim then -1
+            else
+                let scr = acResolveExpr ast.F1.[m].Idx fnBody src tok ast ex
+                if scr >= 0 then scr else -1
+
+/// The spawn call whose `Ok h` arm binds the variable that `target` denotes inside `fnBody`, else `-1`.
+let acySpawnOf (target: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r >= -1
+    let scr = acyOkScrutinee target fnBody src tok ast ex
+    if acCallCode scr src tok ast sym st = AC_IN_SPAWN then scr else -1
+
+/// True iff `code` is a call that blocks its caller until a reply.
+let acyIsRpc (code: int) : bool =
+    ensure fun r -> r = (code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED || code = AC_IN_PAR_CONTRACT)
+    code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED || code = AC_IN_PAR_CONTRACT
+
+/// Argument position of the target of synchronous call `code`.
+let acyTargetIdx (code: int) : int =
+    ensure fun r -> 0 <= r && r <= 2
+    if code = AC_IN_PAR then 0 elif code = AC_IN_PAR_CONTRACT then 2 else 1
+
+/// Queue module-level function `fi` for a later scan, once.
+let acyEnqueue (fi: int) (visited: int array) (work: int array) (workCnt: int array) : unit =
+    require (workCnt.Length >= 1)
+    let n = workCnt.[0]
+    if fi >= 0 && fi < visited.Length && visited.[fi] = 0 && n >= 0 && n < work.Length then
+        visited.[fi] <- 1
+        work.[n] <- fi
+        workCnt.[0] <- n + 1
+
+/// True unless subtree `nid` provably never waits for a reply: it contains no synchronous call, and every function
+/// value it mentions or calls is a module-level function (queued in `work`) or a known local closure (scanned in
+/// place; `lamVis` holds the closures already entered).
+let rec acyMayWaitAt (nid: int) (rem: int) (fnBody: int) (lamVis: int array) (visited: int array) (work: int array) (workCnt: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (rem >= 0 && lamVis.Length >= AC_LAM_VIS_MAX && workCnt.Length >= 1)
+    decreases rem
+    let lim = ast.Kind.Length
+    if nid < 0 || nid >= lim then false
+    elif rem = 0 then true
+    else
+        let k = (int ast.Kind.[nid])
+        let isCall = k = (int NodeKind.Call)
+        let isName = k = (int NodeKind.Var) || k = (int NodeKind.Field)
+        let ck = if isCall then ast.F4.[nid].Idx else -1
+        let dynCall = ck = (int CallKind.User) || ck = (int CallKind.FnIndirect) || ck = (int CallKind.FnLambda)
+        let stamped = acStampedCallFn nid ast sym st
+        // The function value this node uses: the callee of a call, or a name of function type.
+        let fnNode =
+            if stamped >= 0 then -1
+            elif dynCall then ast.F1.[nid].Idx
+            elif isName && classifyType ast.Ty.[nid].Idx = TypeKind.Fn then nid
+            else -1
+        let mfi = if stamped >= 0 then stamped elif fnNode >= 0 then acResolveModuleFn fnNode fnBody src tok ast ex sym st else -1
+        let mutable waits = (isCall && acyIsRpc (acCallCode nid src tok ast sym st)) || (isName && acyIsRpc (acCalleeCode nid src tok ast sym st))
+        if not waits && mfi >= 0 then acyEnqueue mfi visited work workCnt
+        elif not waits && fnNode >= 0 then
+            let lam = acLocalClosureOf fnNode fnBody src tok ast ex
+            let n = lamVis.[0]
+            if lam < 0 || lam >= lim then waits <- true
+            elif not (acLamVisHas lamVis lam) then
+                if n < 0 || n >= AC_LAM_VIS_MAX - 1 then waits <- true
+                else
+                    lamVis.[1 + n] <- lam
+                    lamVis.[0] <- n + 1
+                    waits <- acyMayWaitAt ast.F3.[lam].Idx (rem - 1) fnBody lamVis visited work workCnt src tok ast ex sym st
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc && not waits do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            waits <- acyMayWaitAt (acChildAt nid i ast ex) (rem - 1) fnBody lamVis visited work workCnt src tok ast ex sym st
+            i <- i + 1
+        waits
+
+/// True unless the handler of the actor started by spawn call `spawn` provably never waits for a reply itself.
+let acyCalleeMayWait (spawn: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let fnCnt = sym.Core.Fn.DeclNode.Length
+    let lamVis : int array = Array.zeroCreate AC_LAM_VIS_MAX
+    let visited : int array = Array.zeroCreate fnCnt
+    let work : int array = Array.zeroCreate fnCnt
+    let workCnt : int array = Array.zeroCreate 1
+    let beh = acArg spawn 0 ast ex
+    let r = acResolveExpr beh fnBody src tok ast ex
+    let fi = acModuleFnOfNode r fnBody src tok ast ex sym st
+    let mutable waits = r < 0 || r >= ast.Kind.Length
+    if not waits && fi >= 0 then acyEnqueue fi visited work workCnt
+    elif not waits && r < ast.Kind.Length && (int ast.Kind.[r]) = (int NodeKind.Lambda) then
+        waits <- acyMayWaitAt ast.F3.[r].Idx ast.Kind.Length fnBody lamVis visited work workCnt src tok ast ex sym st
+    else waits <- true
+    let mutable wi = 0
+    while not waits && wi < work.Length && wi < workCnt.[0] do
+        invariant (0 <= wi && wi <= work.Length)
+        decreases (work.Length - wi)
+        let body = acCheckedFnBody work.[wi] ast sym
+        if body >= 0 then
+            lamVis.[0] <- 0
+            waits <- acyMayWaitAt body ast.Kind.Length body lamVis visited work workCnt src tok ast ex sym st
+        wi <- wi + 1
+    waits
+
+/// True iff the closure bound by `Let` node `b` is used inside `nid` other than by calling it or spawning it.
+let rec acyClosureEscapesAt (nid: int) (rem: int) (b: int) (fnBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (rem >= 0 && b >= 0 && b < ast.Kind.Length)
+    decreases rem
+    let lim = ast.Kind.Length
+    if nid < 0 || nid >= lim then false
+    elif rem = 0 then true
+    elif (int ast.Kind.[nid]) = (int NodeKind.Var) then
+        acVarNameIs nid ast.F1.[b].Idx src tok ast && acVarBinder nid fnBody src tok ast ex = b
+    else
+        let isCall = (int ast.Kind.[nid]) = (int NodeKind.Call)
+        let spawns = isCall && acCallCode nid src tok ast sym st = AC_IN_SPAWN
+        let cc = acChildCnt nid ast
+        let mutable esc = false
+        let mutable i = 0
+        while i < cc && not esc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acPeel (acChildAt nid i ast ex) ast
+            let direct = isCall && (i = 0 || (spawns && i = 1)) && c >= 0 && c < lim && (int ast.Kind.[c]) = (int NodeKind.Var)
+            if not direct then esc <- acyClosureEscapesAt c (rem - 1) b fnBody src tok ast ex sym st
+            i <- i + 1
+        esc
+
+/// Settle the wait class of synchronous call `n` as if every target in the program were lexical, remembering the
+/// spawn it targets in `spawnOf` / `bodyOf` (rows of the wait table). `stray` marks a call inside an escaping closure.
+/// `open_.[0]` becomes 1 when the call adds a wait edge whose endpoints are not both known.
+let acySettleSite (n: int) (code: int) (stray: bool) (fnBody: int) (spawnOf: int array) (bodyOf: int array) (open_: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (open_.Length >= 1 && ok.Length >= 1)
+    let spawn = acySpawnOf (acArg n (acyTargetIdx code) ast ex) fnBody src tok ast ex sym st
+    if spawn < 0 || stray then open_.[0] <- 1
+    let supervised = code = AC_IN_PAR_SUP || code = AC_IN_PAR_OWNED
+    let cls =
+        if supervised || spawn < 0 || stray then RpcWaitClass.Unresolved
+        elif code = AC_IN_PAR_PRIO then RpcWaitClass.OrderedCyclic
+        else RpcWaitClass.AcyclicStatic
+    let payload =
+        if supervised then (int RpcWaitReason.RequestedSupervision)
+        elif spawn < 0 then (int RpcWaitReason.DynamicHandle)
+        elif stray then (int RpcWaitReason.UnprovedWaitOrder)
+        elif code = AC_IN_PAR_PRIO then
+            let p = acConst (acResolveExpr (acArg n 0 ast ex) fnBody src tok ast ex) ok src tok ast ex sym st
+            if ok.[0] <> 0 && p >= 0 then p else -1
+        else 0
+    let row = rpcWaitAdd sym n cls payload (acCallTok n ast)
+    if row >= 0 && row < spawnOf.Length && row < bodyOf.Length then
+        spawnOf.[row] <- spawn
+        bodyOf.[row] <- fnBody
+
+/// Settle every synchronous call in `nid`. `stray` holds inside a closure whose caller is unknown.
+let rec acySettleAt (nid: int) (rem: int) (stray: bool) (fnBody: int) (spawnOf: int array) (bodyOf: int array) (open_: int array) (ok: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    require (rem >= 0 && open_.Length >= 1 && ok.Length >= 1)
+    decreases rem
+    let lim = ast.Kind.Length
+    if rem > 0 && nid >= 0 && nid < lim then
+        let k = (int ast.Kind.[nid])
+        let code = acCallCode nid src tok ast sym st
+        if acyIsRpc code then acySettleSite nid code stray fnBody spawnOf bodyOf open_ ok src tok ast ex sym st
+        // Closures the runtime calls on the actor that passes them, or on the actor being spawned.
+        let runsInPlace = code = AC_IN_SPAWN || code = AC_IN_RUN_SYSTEM || code = AC_IN_TURN_FUEL
+        let cc = acChildCnt nid ast
+        let mutable i = 0
+        while i < cc do
+            invariant (0 <= i && i <= cc)
+            decreases (cc - i)
+            let c = acPeel (acChildAt nid i ast ex) ast
+            if c >= 0 && c < lim && (int ast.Kind.[c]) = (int NodeKind.Lambda) then
+                let named = k = (int NodeKind.Let) && ast.F2.[nid].Idx = 0 && ast.F1.[nid].Idx >= 0
+                let known = runsInPlace || (named && not (acyClosureEscapesAt fnBody lim nid fnBody src tok ast ex sym st))
+                acySettleAt ast.F3.[c].Idx (rem - 1) (stray || not known) fnBody spawnOf bodyOf open_ ok src tok ast ex sym st
+            else acySettleAt c (rem - 1) stray fnBody spawnOf bodyOf open_ ok src tok ast ex sym st
+            i <- i + 1
+
+/// Settle the `WaitClass` of every synchronous call into the wait table of `sym` (`rpcWaitAdd`). When some wait edge of
+/// the program has an unknown endpoint, a lexical call stays settled only if its callee never waits itself.
+let acySettleRpcWaits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    rpcWaitReset sym
+    if acActorSurfacePresent src sym st then
+        let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = if fnCntRaw > 0 && fnCntRaw <= sym.Core.Fn.DeclNode.Length then fnCntRaw else 0
+        let seen : int array = Array.zeroCreate (fnCnt * 2 + 1)
+        let spawnOf : int array = Array.create SYM_RPC_WAIT_CAP (-1)
+        let bodyOf : int array = Array.create SYM_RPC_WAIT_CAP (-1)
+        let open_ : int array = Array.zeroCreate 1
+        let ok : int array = Array.zeroCreate 1
+        let mutable fi = 0
+        while fi < fnCnt do
+            invariant (0 <= fi && fi <= fnCnt)
+            decreases (fnCnt - fi)
+            let body = acCheckedFnBody fi ast sym
+            if body >= 0 && acSeenInsert seen sym.Core.Fn.DeclNode.[fi] then
+                acySettleAt body ast.Kind.Length false body spawnOf bodyOf open_ ok src tok ast ex sym st
+            fi <- fi + 1
+        let rows = rpcWaitCnt sym
+        let mutable r = 0
+        while r < rows && open_.[0] <> 0 do
+            invariant (0 <= r && r <= rows)
+            decreases (rows - r)
+            if rpcWaitClassAt sym r <> RpcWaitClass.Unresolved && r < spawnOf.Length && r < bodyOf.Length
+                && acyCalleeMayWait spawnOf.[r] bodyOf.[r] src tok ast ex sym st then
+                rpcWaitDemote sym r RpcWaitReason.UnprovedWaitOrder
+            r <- r + 1

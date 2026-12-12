@@ -617,6 +617,10 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 pushTok tok st (int TokenKind.Larrow) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
+            elif c = 60 && c1 = 33 then
+                pushTok tok st (int TokenKind.TellOp) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
             elif c = 45 && c1 = 62 then
                 pushTok tok st (int TokenKind.Rarrow) s 2 scol atLineStart
                 i <- i + 2
