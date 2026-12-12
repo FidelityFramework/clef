@@ -680,7 +680,8 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
             elif tokEqLit src tok nt "CHandle" && aCnt = 1 then
                 let inner = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internCHandleType sym st inner
-            elif tokEqLit src tok nt "CHandle" then
+            elif tokEqLit src tok nt "CHandle"
+                && (aCnt > 0 || findRecByNameScoped src sym st (tcScopePreferredMod ast sym st) (tokStart tok nt) (tokLen tok nt) < 0) then
                 reportOblDiagAt "CCS0001 [TypeMismatch]: CHandle<'T> requires exactly one phantom type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
                 (int PrimType.Unknown)
             elif tokEqLit src tok nt "FnPtr" && aCnt = 1 then
@@ -690,7 +691,8 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 else
                     reportOblDiagAt "CCS0001 [TypeMismatch]: FnPtr<'F> requires a function type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
                     (int PrimType.Unknown)
-            elif tokEqLit src tok nt "FnPtr" then
+            elif tokEqLit src tok nt "FnPtr"
+                && (aCnt > 0 || findRecByNameScoped src sym st (tcScopePreferredMod ast sym st) (tokStart tok nt) (tokLen tok nt) < 0) then
                 reportOblDiagAt "CCS0001 [TypeMismatch]: FnPtr<'F> requires exactly one function type argument" (tokStart tok nt) (tokLen tok nt) (int DiagKind.TypeMismatch) sym st
                 (int PrimType.Unknown)
             elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then

@@ -687,7 +687,7 @@ let acTyNodeIsLinear (tyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) :
 
 // Leaf predicates of `acTyReachesAt`.
 let literal AC_TY_NON_COPYABLE = 0      // a view, by-reference cell, JS reference / value, arena or linear handle record
-let literal AC_TY_FOREIGN_HANDLE = 1    // a foreign `CHandle` record
+let literal AC_TY_FOREIGN_HANDLE = 1    // a foreign `CHandle<'T>` (`TypeKind.CHandle`) or a record named `CHandle`
 let literal AC_TY_REPLY_TOKEN = 2       // a `ReplyToken<...>` record
 let literal AC_TY_FN = 3                // a function / closure type (`TypeKind.Fn`)
 let literal AC_TY_MAY_CARRY_FOREIGN = 4 // `CHandle`, `Fn`, unresolved/generic (`Unknown`/`TyVar`), or ref cell
@@ -790,8 +790,9 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
             want = AC_TY_NON_COPYABLE
             && (isAnyViewTy ty || isRoJsRefTy ty || ty = (int PrimType.JsValue) || ty = (int PrimType.Arena)
                 || tk = TypeKind.View || tk = TypeKind.RoView || tk = TypeKind.WoView || tk = TypeKind.InRef || tk = TypeKind.OutRef
-                || tk = TypeKind.ByRef || tk = TypeKind.JsRef)
+                || tk = TypeKind.ByRef || tk = TypeKind.JsRef || tk = TypeKind.CHandle)
         if leafNonCopy then true
+        elif (want = AC_TY_FOREIGN_HANDLE || want = AC_TY_MAY_CARRY_FOREIGN) && tk = TypeKind.CHandle then true
         elif want = AC_TY_FN && tk = TypeKind.Fn then true
         elif want = AC_TY_MAY_CARRY_FOREIGN && (tk = TypeKind.Unknown || tk = TypeKind.TyVar || tk = TypeKind.Fn
             || tk = TypeKind.InRef || tk = TypeKind.OutRef || tk = TypeKind.ByRef) then true
@@ -6902,7 +6903,7 @@ let acIsSelfRef (target: int) (fnBody: int) (src: int array) (tok: TokenSoA) (as
     if target < 0 || target >= ast.Kind.Length then false
     else acMayBeIntrinsic target AC_IN_SELF fnBody src tok ast ex sym st
 
-/// True iff resolved type `ty` is a foreign `CHandle` record (any instantiation) or any composite (record, tuple,
+/// True iff resolved type `ty` is a foreign `CHandle` (any instantiation) or any composite (record, tuple,
 /// union, option, result, array, list, view) with such a component (see `acTyReachesAt`).
 let acTyHasForeignHandle (ty: int) (src: int array) (sym: SymStore) (st: int array) : bool =
     acTyReaches ty AC_TY_FOREIGN_HANDLE src sym st

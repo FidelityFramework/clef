@@ -1761,6 +1761,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract elements with Array.zeroCreate" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             elif not (tcComputeZeroInhabited elemZ sym 0) then
                                 reportOblDiagAt "CCS8530 [NonZeroInhabited]: Array.zeroCreate requires ZeroInhabited('T); use Array.create instead" (tokStart tok memT) (tokLen tok memT) (int DiagKind.NonZeroInhabited) sym st
+                            noteBoxNeed sym elemZ st
                             ty <- expectedTy
                         else ty <- (int PrimType.IntArr)
                     | CallKind.ArrBlit ->
