@@ -137,17 +137,21 @@ let rec pkTryConstIndex (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         | NodeKind.Var ->
             let nt = ast.F1.[o].Idx
             let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
-            let mutable found = -1
-            let mutable i = 0
-            while i < subCnt && found < 0 do
-                if subParamH.[i] = vh then found <- i
-                i <- i + 1
-            if found >= 0 then
-                pkTryConstIndex subArgNode.[found] src tok ast subParamH subArgNode 0 outVal (depth + 1)
-            elif toVarKind ast.F4.[o].Idx = VarKind.ConstLit && (ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char)) then
+            if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then
                 outVal.[0] <- ast.Aux.[o]
                 true
-            else false
+            else
+                let mutable found = -1
+                let mutable i = 0
+                while i < subCnt && found < 0 do
+                    if subParamH.[i] = vh then found <- i
+                    i <- i + 1
+                if found >= 0 then
+                    pkTryConstIndex subArgNode.[found] src tok ast subParamH subArgNode 0 outVal (depth + 1)
+                elif toVarKind ast.F4.[o].Idx = VarKind.ConstLit && (ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char)) then
+                    outVal.[0] <- ast.Aux.[o]
+                    true
+                else false
         | NodeKind.Field ->
             if toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember then
                 outVal.[0] <- ast.F5.[o]
@@ -198,16 +202,18 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
         | NodeKind.Forall | NodeKind.Param ->
             pkSkolemHash nid ast.F1.[o].Idx src tok
         | NodeKind.Var ->
-            let nt = ast.F1.[o].Idx
-            let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
-            let mutable found = -1
-            let mutable i = 0
-            while i < subCnt && found < 0 do
-                if subParamH.[i] = vh then found <- i
-                i <- i + 1
-            if found >= 0 then
-                pkKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
-            else vh
+            if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then 0
+            else
+                let nt = ast.F1.[o].Idx
+                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let mutable found = -1
+                let mutable i = 0
+                while i < subCnt && found < 0 do
+                    if subParamH.[i] = vh then found <- i
+                    i <- i + 1
+                if found >= 0 then
+                    pkKeyHash subArgNode.[found] src tok ast subParamH subArgNode 0 (depth + 1)
+                else vh
         | NodeKind.Field ->
             if toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember then 0
             else
@@ -545,66 +551,78 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
             | _ ->
                 meta.[0] <- 0
         | NodeKind.Var ->
-            let nt = ast.F1.[o].Idx
-            let ns = tokStart tok nt
-            let nl = tokLen tok nt
-            let vh = pkHashSlice src ns nl
-            let mutable foundSub = -1
-            let mutable si = 0
-            while si < subCnt && foundSub < 0 do
-                if subParamH.[si] = vh then foundSub <- si
-                si <- si + 1
-            if foundSub >= 0 then
-                pkAccumLinear subArgNode.[foundSub] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
-            else
-                let mutable foundDef = -1
-                let mutable di = defCnt - 1
-                while di >= 0 && foundDef < 0 do
-                    if defHash.[di] = vh then foundDef <- di
-                    di <- di - 1
-                if foundDef >= 0 then
-                    let dVH : int array = Array.zeroCreate PK_MAX_TERMS
-                    let dVC : int array = Array.zeroCreate PK_MAX_TERMS
-                    let dMeta : int array = Array.zeroCreate 4
-                    dMeta.[0] <- 1
-                    dMeta.[1] <- 0
-                    dMeta.[2] <- 0
-                    pkAccumLinear defNode.[foundDef] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dVH dVC dMeta fuel (depth + 1)
-                    if dMeta.[0] <> 0 then
-                        let nSum = meta.[1] + dMeta.[1]
-                        if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
-                        else
-                            meta.[1] <- nSum
-                            let mutable ti = 0
-                            while ti < dMeta.[2] && meta.[0] <> 0 do
-                                pkAddTerm vHash vCoeff meta dVH.[ti] dVC.[ti]
-                                ti <- ti + 1
-                    else
-                        // Opaque/recursive/branching `let` binding (e.g. `let s = sumTo (n - 1)`): retain `vh` as a constrained linear variable!
-                        pkAddTerm vHash vCoeff meta vh scale
+            if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then
+                let v = ast.Aux.[o]
+                let aScale = pkAbs scale
+                let maxV = PK_SAFE_SUM / aScale
+                if v < -maxV || v > maxV then
+                    meta.[0] <- 0
                 else
-                    let ci = findConst src sym st ns nl
-                    if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
-                        let cv = _sConst.Val.[ci]
-                        let maxCv = PK_SAFE_SUM / (pkAbs scale)
-                        if cv < -maxCv || cv > maxCv then meta.[0] <- 0
-                        else
-                            let nSum = meta.[1] + scale * cv
+                    let prod = scale * v
+                    let nSum = meta.[1] + prod
+                    if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
+                    else meta.[1] <- nSum
+            else
+                let nt = ast.F1.[o].Idx
+                let ns = tokStart tok nt
+                let nl = tokLen tok nt
+                let vh = pkHashSlice src ns nl
+                let mutable foundSub = -1
+                let mutable si = 0
+                while si < subCnt && foundSub < 0 do
+                    if subParamH.[si] = vh then foundSub <- si
+                    si <- si + 1
+                if foundSub >= 0 then
+                    pkAccumLinear subArgNode.[foundSub] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
+                else
+                    let mutable foundDef = -1
+                    let mutable di = defCnt - 1
+                    while di >= 0 && foundDef < 0 do
+                        if defHash.[di] = vh then foundDef <- di
+                        di <- di - 1
+                    if foundDef >= 0 then
+                        let dVH : int array = Array.zeroCreate PK_MAX_TERMS
+                        let dVC : int array = Array.zeroCreate PK_MAX_TERMS
+                        let dMeta : int array = Array.zeroCreate 4
+                        dMeta.[0] <- 1
+                        dMeta.[1] <- 0
+                        dMeta.[2] <- 0
+                        pkAccumLinear defNode.[foundDef] scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode foundDef dVH dVC dMeta fuel (depth + 1)
+                        if dMeta.[0] <> 0 then
+                            let nSum = meta.[1] + dMeta.[1]
                             if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
-                            else meta.[1] <- nSum
-                    elif toVarKind ast.F4.[o].Idx = VarKind.ZeroArgFn && fuel > 0 then
-                        let fi = ast.F5.[o]
-                        let dn = _sFn.DeclNode.[fi]
-                        if dn >= 0 then
-                            let retExpr = pkBodyExprNode ast.F5.[dn] ast ex
-                            if retExpr >= 0 then
-                                pkAccumLinear retExpr scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode 0 vHash vCoeff meta (fuel - 1) (depth + 1)
+                            else
+                                meta.[1] <- nSum
+                                let mutable ti = 0
+                                while ti < dMeta.[2] && meta.[0] <> 0 do
+                                    pkAddTerm vHash vCoeff meta dVH.[ti] dVC.[ti]
+                                    ti <- ti + 1
+                        else
+                            // Opaque/recursive/branching `let` binding (e.g. `let s = sumTo (n - 1)`): retain `vh` as a constrained linear variable!
+                            pkAddTerm vHash vCoeff meta vh scale
+                    else
+                        let ci = findConst src sym st ns nl
+                        if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
+                            let cv = _sConst.Val.[ci]
+                            let maxCv = PK_SAFE_SUM / (pkAbs scale)
+                            if cv < -maxCv || cv > maxCv then meta.[0] <- 0
+                            else
+                                let nSum = meta.[1] + scale * cv
+                                if nSum < -PK_SAFE_SUM || nSum > PK_SAFE_SUM then meta.[0] <- 0
+                                else meta.[1] <- nSum
+                        elif toVarKind ast.F4.[o].Idx = VarKind.ZeroArgFn && fuel > 0 then
+                            let fi = ast.F5.[o]
+                            let dn = _sFn.DeclNode.[fi]
+                            if dn >= 0 then
+                                let retExpr = pkBodyExprNode ast.F5.[dn] ast ex
+                                if retExpr >= 0 then
+                                    pkAccumLinear retExpr scale src tok ast ex sym st subParamH subArgNode 0 defHash defNode 0 vHash vCoeff meta (fuel - 1) (depth + 1)
+                                else
+                                    meta.[0] <- 0
                             else
                                 meta.[0] <- 0
                         else
-                            meta.[0] <- 0
-                    else
-                        pkAddTerm vHash vCoeff meta vh scale
+                            pkAddTerm vHash vCoeff meta vh scale
         | NodeKind.ArrLength | NodeKind.Qname | NodeKind.Index | NodeKind.Forall | NodeKind.Param ->
             let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
             if kh <> 0 then pkAddTerm vHash vCoeff meta kh scale
@@ -795,32 +813,39 @@ let rec pkEvalClosedIntEnv (nid: int) (envH: int array) (envV: int array) (envCn
                 okOut.[0] <- 0
                 0
         | NodeKind.Var ->
-            let nt = ast.F1.[o].Idx
-            let ns = tokStart tok nt
-            let nl = tokLen tok nt
-            let vh = pkHashSlice src ns nl
-            let mutable foundIdx = -1
-            let mutable ei = envCnt - 1
-            while ei >= 0 && foundIdx < 0 do
-                if envH.[ei] = vh then foundIdx <- ei
-                ei <- ei - 1
-            if foundIdx >= 0 then
-                let vv = envV.[foundIdx]
-                if pkAbs vv > PK_SAFE_SUM then
+            if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then
+                let v = ast.Aux.[o]
+                if pkAbs v > PK_SAFE_SUM then
                     okOut.[0] <- 0
                     0
-                else vv
+                else v
             else
-                let ci = findConst src sym st ns nl
-                if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
-                    let cv = _sConst.Val.[ci]
-                    if pkAbs cv > PK_SAFE_SUM then
+                let nt = ast.F1.[o].Idx
+                let ns = tokStart tok nt
+                let nl = tokLen tok nt
+                let vh = pkHashSlice src ns nl
+                let mutable foundIdx = -1
+                let mutable ei = envCnt - 1
+                while ei >= 0 && foundIdx < 0 do
+                    if envH.[ei] = vh then foundIdx <- ei
+                    ei <- ei - 1
+                if foundIdx >= 0 then
+                    let vv = envV.[foundIdx]
+                    if pkAbs vv > PK_SAFE_SUM then
                         okOut.[0] <- 0
                         0
-                    else cv
+                    else vv
                 else
-                    okOut.[0] <- 0
-                    0
+                    let ci = findConst src sym st ns nl
+                    if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
+                        let cv = _sConst.Val.[ci]
+                        if pkAbs cv > PK_SAFE_SUM then
+                            okOut.[0] <- 0
+                            0
+                        else cv
+                    else
+                        okOut.[0] <- 0
+                        0
         | NodeKind.Unary ->
             match toTokenKind (ast.F1.[o].Idx) with
             | TokenKind.Minus ->

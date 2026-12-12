@@ -2528,7 +2528,32 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                     recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.BadPattern) sym st
             else
                 let mutable handledDuQual = false
-                if scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.TupBase) then
+                let mutable qDi = -1
+                if modT >= 0 then
+                    let mIdD = findMod src sym st (tokStart tok modT) (tokLen tok modT)
+                    if mIdD >= 0 then qDi <- findDuInMod src sym mIdD (tokStart tok qualT) (tokLen tok qualT)
+                else
+                    qDi <- findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qualT) (tokLen tok qualT)
+                if qDi >= 0 && (scrutTy = (int PrimType.Unknown) || scrutTy = (int TypeRange.DuBase) + qDi) then
+                    let qOwner = csDuOwnerMod sym qDi
+                    if tcTypeIsHiddenOutside qOwner _sDu.NameOff.[qDi] _sDu.NameLen.[qDi] src sym st then
+                        reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok qualT) (tokLen tok qualT) (int DiagKind.SigConform) sym st
+                    elif csDuIsAbstract sym qDi && qOwner <> st.[(stSlotIdx StateSlot.CurMod)] then
+                        reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on abstract discriminated union outside defining module" (tokStart tok qualT) (tokLen tok qualT) (int DiagKind.OpaqueType) sym st
+                    let dciQ = findDuCaseForDu src sym qDi (tokStart tok memT) (tokLen tok memT)
+                    if dciQ >= 0 && _sDuCase.PayCnt.[dciQ] = 0 then
+                        ast.Kind.[o] <- NodeKind.PatVar
+                        ast.F1.[o] <- nodeIndex memT
+                        ast.F2.[o] <- nodeIndex 0
+                        ast.F3.[o] <- nodeIndex 0
+                        ast.F4.[o] <- nodeIndex (int PatVarKind.NullaryDuOrEmpty)
+                        ast.F5.[o] <- _sDuCase.Tag.[dciQ]
+                        ast.Ty.[o] <- nodeIndex ((int TypeRange.DuBase) + qDi)
+                        handledDuQual <- true
+                    else
+                        recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.BadPattern) sym st
+                        handledDuQual <- true
+                elif modT < 0 && scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.TupBase) then
                     let pDuId = scrutTy - (int TypeRange.DuBase)
                     let mIdQ = findMod src sym st (tokStart tok qualT) (tokLen tok qualT)
                     if mIdQ >= 0 && csDuOwnerMod sym pDuId = mIdQ then
@@ -2540,6 +2565,13 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                                 reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok qualT) (tokLen tok qualT) (int DiagKind.SigConform) sym st
                             elif csDuIsAbstract sym pDuId && mIdQ <> st.[(stSlotIdx StateSlot.CurMod)] then
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on abstract discriminated union outside defining module" (tokStart tok qualT) (tokLen tok qualT) (int DiagKind.OpaqueType) sym st
+                            ast.Kind.[o] <- NodeKind.PatVar
+                            ast.F1.[o] <- nodeIndex memT
+                            ast.F2.[o] <- nodeIndex 0
+                            ast.F3.[o] <- nodeIndex 0
+                            ast.F4.[o] <- nodeIndex (int PatVarKind.NullaryDuOrEmpty)
+                            ast.F5.[o] <- _sDuCase.Tag.[dciQ]
+                            ast.Ty.[o] <- nodeIndex ((int TypeRange.DuBase) + pDuId)
                 if not handledDuQual then
                     if tcIsAbsAbbrevTy scrutTy sym then
                         reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on opaque abstract type outside its defining sealed module" (tokStart tok qualT) (tokLen tok qualT) (int DiagKind.OpaqueType) sym st
@@ -2570,8 +2602,45 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
             let nt = ast.F1.[o].Idx
             let sStart = ast.F2.[o].Idx
             let sCnt = ast.F3.[o].Idx
+            let qualPack = ast.Aux.[o]
+            if qualPack <> 0 then
+                ast.Aux.[o] <- 0
             if tcIsAbsAbbrevTy scrutTy sym then
                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on opaque abstract type outside its defining sealed module" (tokStart tok nt) (tokLen tok nt) (int DiagKind.OpaqueType) sym st
+            elif qualPack <> 0 then
+                let qualT = (qualPack &&& 1073741823) - 1
+                let modT = (qualPack >>> 30) - 1
+                let mutable qDi = -1
+                if modT >= 0 then
+                    let mIdC = findMod src sym st (tokStart tok modT) (tokLen tok modT)
+                    if mIdC >= 0 then qDi <- findDuInMod src sym mIdC (tokStart tok qualT) (tokLen tok qualT)
+                elif qualT >= 0 then
+                    qDi <- findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qualT) (tokLen tok qualT)
+                if qDi >= 0 && (scrutTy = (int PrimType.Unknown) || scrutTy = (int TypeRange.DuBase) + qDi) then
+                    let ci = findDuCaseForDu src sym qDi (tokStart tok nt) (tokLen tok nt)
+                    if ci >= 0 && _sDuCase.PayCnt.[ci] > 0 then
+                        let co = ci
+                        let pDuId = qDi
+                        let pDooC = pDuId
+                        if tcTypeIsHiddenOutside (csDuOwnerMod sym pDuId) _sDu.NameOff.[pDooC] _sDu.NameLen.[pDooC] src sym st then
+                            reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok nt) (tokLen tok nt) (int DiagKind.SigConform) sym st
+                        elif csDuIsAbstract sym pDuId && csDuOwnerMod sym pDuId <> st.[(stSlotIdx StateSlot.CurMod)] then
+                            reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on abstract discriminated union outside defining module" (tokStart tok nt) (tokLen tok nt) (int DiagKind.OpaqueType) sym st
+                        else
+                            checkForeignCompat scrutTy ((int TypeRange.DuBase) + pDuId) (tokStart tok nt) (tokLen tok nt) sym st
+                        ast.F4.[o] <- nodeIndex (int PatCtorKind.DuCase)
+                        ast.F5.[o] <- _sDuCase.Tag.[co]
+                        let payCnt = _sDuCase.PayCnt.[co]
+                        let mutable i = 0
+                        while i < sCnt do
+                            let pTy = if i < payCnt then phgDuCasePayloadTy sym co i else (int PrimType.Int)
+                            checkPattern ex.[sStart + i] pTy src tok ast ex sym strBuf st
+                            i <- i + 1
+                    else
+                        recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
+                else
+                    let badT = if qualT >= 0 then qualT else nt
+                    recordTypeDiag (tokStart tok badT) (tokLen tok badT) (int DiagKind.BadPattern) sym st
             elif tokEqLit src tok nt "Some" && scrutTy >= (int TypeRange.OptBase) && scrutTy < (int TypeRange.ResBase) then
                 ast.F4.[o] <- nodeIndex (int PatCtorKind.OptionSome)
                 ast.F5.[o] <- 1

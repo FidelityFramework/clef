@@ -1092,7 +1092,22 @@ let rec parsePatRec (mode: PatParseMode) (src: int array) (tok: TokenSoA) (ast: 
                     modT <- qualT
                     qualT <- memT
                     memT <- advance tok st
-                allocAst ast st (int NodeKind.PatQual) qualT memT modT 0 0
+                if canStartPatAtom (curKind tok st) && not (curIsLineStart tok st) then
+                    let subP = parsePatRec PatParseMode.Atom src tok ast ex stk st
+                    let isSinglePayloadBuiltin =
+                        tokEqLit src tok memT "Some" || tokEqLit src tok memT "Ok" || tokEqLit src tok memT "Error"
+                    let cn =
+                        if (int ast.Kind.[subP]) = (int NodeKind.PatTup) && not isSinglePayloadBuiltin then
+                            allocAst ast st (int NodeKind.PatCtor) memT ast.F1.[subP].Idx ast.F2.[subP].Idx 0 0
+                        else
+                            let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
+                            pushStk stk st subP
+                            let pStart = flushStkToEx stk ex st baseTop
+                            allocAst ast st (int NodeKind.PatCtor) memT pStart 1 0 0
+                    ast.Aux.[cn] <- ((if modT >= 0 then modT + 1 else 0) <<< 30) ||| (qualT + 1)
+                    cn
+                else
+                    allocAst ast st (int NodeKind.PatQual) qualT memT modT 0 0
             elif canStartPatAtom nk && not (curIsLineStart tok st) then
                 let subP = parsePatRec PatParseMode.Atom src tok ast ex stk st
                 let isSinglePayloadBuiltin =
@@ -1156,6 +1171,17 @@ let rec parsePatRec (mode: PatParseMode) (src: int array) (tok: TokenSoA) (ast: 
             let t = advance tok st
             if tokEqLit src tok t "_" then
                 allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+            elif curKind tok st = (int TokenKind.Dot) && not (curIsLineStart tok st) then
+                let _ = advance tok st
+                let mutable qualT = t
+                let mutable memT = advance tok st
+                let mutable modT = -1
+                while curKind tok st = (int TokenKind.Dot) && not (curIsLineStart tok st) do
+                    let _ = advance tok st
+                    modT <- qualT
+                    qualT <- memT
+                    memT <- advance tok st
+                allocAst ast st (int NodeKind.PatQual) qualT memT modT 0 0
             else
                 allocAst ast st (int NodeKind.PatVar) t 0 0 0 0
         | _ ->

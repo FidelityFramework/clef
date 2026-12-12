@@ -33,9 +33,9 @@ open Fidelity.Data.SpanScanner
 // =========================================================================
 
 type DossierVerdict =
-    | Admitted = 0
-    | Open = 1
-    | Rejected = 2
+    | Admitted
+    | Open
+    | Rejected
 
 let dossierAdmissionCode (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: int) (ctUnsettled: int) (obPending: int) (externCnt: int) : DossierVerdict =
     if errCnt <> 0 || obViol <> 0 || satCnt <> 0 || ctRefuted <> 0 || ctUnsettled <> 0 then
@@ -49,15 +49,15 @@ let dossierAdmissionCode (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: i
 prove dossier_verdict_fail_closed (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: int) (ctUnsettled: int) (obPending: int) (externCnt: int) =
     require (errCnt >= 0 && obViol >= 0 && satCnt >= 0 && ctRefuted >= 0 && ctUnsettled >= 0 && obPending >= 0 && externCnt >= 0)
     let v =
-        if errCnt > 0 || obViol > 0 || satCnt > 0 || ctRefuted > 0 || ctUnsettled > 0 then int DossierVerdict.Rejected
-        elif obPending > 0 || externCnt > 0 then int DossierVerdict.Open
-        else int DossierVerdict.Admitted
-    ensure ((v = int DossierVerdict.Admitted || v = int DossierVerdict.Open || v = int DossierVerdict.Rejected) &&
-            (errCnt = 0 || v = int DossierVerdict.Rejected) &&
-            (obViol = 0 || v = int DossierVerdict.Rejected) &&
-            (satCnt = 0 || v = int DossierVerdict.Rejected) &&
-            (ctRefuted = 0 || v = int DossierVerdict.Rejected) &&
-            (ctUnsettled = 0 || v = int DossierVerdict.Rejected))
+        if errCnt > 0 || obViol > 0 || satCnt > 0 || ctRefuted > 0 || ctUnsettled > 0 then DossierVerdict.Rejected
+        elif obPending > 0 || externCnt > 0 then DossierVerdict.Open
+        else DossierVerdict.Admitted
+    ensure ((v = DossierVerdict.Admitted || v = DossierVerdict.Open || v = DossierVerdict.Rejected) &&
+            (errCnt = 0 || v = DossierVerdict.Rejected) &&
+            (obViol = 0 || v = DossierVerdict.Rejected) &&
+            (satCnt = 0 || v = DossierVerdict.Rejected) &&
+            (ctRefuted = 0 || v = DossierVerdict.Rejected) &&
+            (ctUnsettled = 0 || v = DossierVerdict.Rejected))
 
 let dossierEmitFnName (dst: int array) (pos: int array) (fi: int) (src: int array) (sym: SymStore) (st: int array) : unit =
     require (pos.Length >= 1)

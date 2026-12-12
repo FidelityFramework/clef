@@ -955,10 +955,10 @@ let ccSnapshotHeaders (f: FEnvStore) (r: RelEnvStore) (m: int array) (meta: View
     r.Raw.[egHdrIdx EgHeaderSlot.VarGenCnt] = ccClampCnt r.Raw.[egHdrIdx EgHeaderSlot.VarGenCnt] (feTblCap r.EgVarGenTbl)
 
 type CcSnapshotOp =
-    | Measure = 0
-    | Pack = 1
-    | Restore = 2
-    | Copy = 3
+    | Measure
+    | Pack
+    | Restore
+    | Copy
 
 /// Each column contributes exactly its live prefix. The VM stride locates the column, while
 /// committed capacity controls which words can actually be read or written.
@@ -2849,6 +2849,7 @@ let ccEgIsTrivialStoreVal (valN: int) (ast: AstSoA) (ex: int array) : bool =
         if vk = (int NodeKind.Int) || vk = (int NodeKind.Bool) then true
         elif vk = (int NodeKind.Unary) && ast.F2.[valN].Idx >= 0 && (int ast.Kind.[ast.F2.[valN].Idx]) = (int NodeKind.Int) then true
         elif vk = (int NodeKind.Field) && toFieldKind ast.F4.[valN].Idx = FieldKind.EnumMember then true
+        elif vk = (int NodeKind.Var) && toVarKind ast.F4.[valN].Idx = VarKind.NullaryDu then true
         elif vk = (int NodeKind.Call) && ast.F4.[valN].Idx = (int CallKind.User) && ast.F3.[valN].Idx = 1 then
             let a0 = ex.[ast.F2.[valN].Idx]
             a0 >= 0 && a0 < ast.Kind.Length &&
@@ -3034,6 +3035,10 @@ let rec ccSymKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             if toVarKind ast.F4.[o].Idx = VarKind.ConstLit && (ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char)) then
                 let v = ast.Aux.[o]
                 let h = (2166136261 ^^^ (v * 16777619))
+                if h = 0 then 1 else h
+            elif toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then
+                let v = ast.F5.[o]
+                let h = (2166136261 ^^^ (v * 16777619)) ^^^ 536870923
                 if h = 0 then 1 else h
             else ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
         | NodeKind.Field ->

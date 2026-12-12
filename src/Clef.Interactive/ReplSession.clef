@@ -42,23 +42,23 @@ open Composer.Hosting.HostPlatform
 // =========================================================================
 
 type CompileTarget =
-    | Invalid = -1
-    | Cpu = 0
-    | Jsir = 1
-    | Gpu = 2
-    | Fpga = 3
-    | Npu = 4
-    | Mcu = 5
+    | Invalid
+    | Cpu
+    | Jsir
+    | Gpu
+    | Fpga
+    | Npu
+    | Mcu
 
 type ReplInputKind =
-    | Expr = 0
-    | Decl = 1
-    | LetVal = 2
+    | Expr
+    | Decl
+    | LetVal
 
 type ColorMode =
-    | Auto = 0
-    | Always = 1
-    | Never = 2
+    | Auto
+    | Always
+    | Never
 
 let parseTargetName (t: string) : CompileTarget =
     if t = "cpu" then CompileTarget.Cpu
@@ -77,15 +77,25 @@ let targetDisplayName (t: CompileTarget) : string =
     | CompileTarget.Fpga -> "fpga"
     | CompileTarget.Npu -> "npu"
     | CompileTarget.Mcu -> "mcu"
-    | _ -> "cpu"
+    | CompileTarget.Invalid -> "cpu"
+
+let targetToCode (t: CompileTarget) : int =
+    match t with
+    | CompileTarget.Invalid -> -1
+    | CompileTarget.Cpu -> 0
+    | CompileTarget.Jsir -> 1
+    | CompileTarget.Gpu -> 2
+    | CompileTarget.Fpga -> 3
+    | CompileTarget.Npu -> 4
+    | CompileTarget.Mcu -> 5
 
 let targetFromCode (code: int) : CompileTarget =
-    if code = (int CompileTarget.Cpu) then CompileTarget.Cpu
-    elif code = (int CompileTarget.Jsir) then CompileTarget.Jsir
-    elif code = (int CompileTarget.Gpu) then CompileTarget.Gpu
-    elif code = (int CompileTarget.Fpga) then CompileTarget.Fpga
-    elif code = (int CompileTarget.Npu) then CompileTarget.Npu
-    elif code = (int CompileTarget.Mcu) then CompileTarget.Mcu
+    if code = 0 then CompileTarget.Cpu
+    elif code = 1 then CompileTarget.Jsir
+    elif code = 2 then CompileTarget.Gpu
+    elif code = 3 then CompileTarget.Fpga
+    elif code = 4 then CompileTarget.Npu
+    elif code = 5 then CompileTarget.Mcu
     else CompileTarget.Invalid
 
 let makeEscStr () : string =
@@ -445,7 +455,7 @@ let replParseCliArgs (argv: string array) (startIdx: int) (strOut: string array)
     strOut.[0] <- evalExpr
     strOut.[1] <- scriptPath
     intOut.[0] <- hasEval
-    intOut.[1] <- int target
+    intOut.[1] <- targetToCode target
     intOut.[2] <- emitIr
     intOut.[3] <- checkOnly
 
@@ -515,7 +525,7 @@ let replStepInputLine
         let tname = sliceStr lbs 8 (lbs.Length - 8)
         let t = parseTargetName tname
         if t <> CompileTarget.Invalid then
-            flags.[0] <- int t
+            flags.[0] <- targetToCode t
             Console.writeln (String.concat2 "target: " (targetDisplayName t))
         else
             Console.ewriteln "unknown target"

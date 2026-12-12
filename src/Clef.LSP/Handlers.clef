@@ -779,7 +779,7 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
             let ri = findRecByName workBuf sym st ns nl
             let di = findDuByName workBuf sym st ns nl
             let ei = findEnumByName workBuf sym ns nl
-            let dci = findDuCase workBuf sym st ns nl
+            let mutable dci = findDuCase workBuf sym st ns nl
             let mi = findMod workBuf sym st ns nl
             let mutable qualModId = -1
             let mutable qualEnumId = -1
@@ -804,6 +804,11 @@ let lspHandleHover (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int array) (
                                 qualEnumId <- qei
                                 qualEnumCaseIdx <- cStartE + eci
                             eci <- eci + 1
+                    else
+                        let qdi = findDuByName workBuf sym st prevS prevL
+                        if qdi >= 0 then
+                            let qdci = findDuCaseForDu workBuf sym qdi ns nl
+                            if qdci >= 0 then dci <- qdci
             let tupAidRef : int array = Array.zeroCreate 1
             tupAidRef.[0] <- -1
             let tupElemTy =
@@ -1256,6 +1261,13 @@ let lspHandleDefinition (coreIdx: LspCoreIndex) (idRaw: string) (uri: string) (r
                                 defOff <- _sEnumCase.NameOff.[cStartE + eci]
                                 defLen <- _sEnumCase.NameLen.[cStartE + eci]
                             eci <- eci + 1
+                    else
+                        let qdi = findDuByName workBuf sym st prevS prevL
+                        if qdi >= 0 then
+                            let qdci = findDuCaseForDu workBuf sym qdi ns nl
+                            if qdci >= 0 then
+                                defOff <- sym.Core.DuCase.NameOff.[qdci]
+                                defLen <- sym.Core.DuCase.NameLen.[qdci]
             if defOff < 0 then
                 let hitAidD = lspFindAstForTok ast astLimD hitTok
                 if hitAidD >= 0 && ((int ast.Kind.[hitAidD]) = (int NodeKind.Field) || (int ast.Kind.[hitAidD]) = (int NodeKind.AssignField)) then
@@ -1310,7 +1322,7 @@ let lspHandleDefinition (coreIdx: LspCoreIndex) (idRaw: string) (uri: string) (r
             let ri = findRecByName workBuf sym st ns nl
             let di = findDuByName workBuf sym st ns nl
             let ei = findEnumByName workBuf sym ns nl
-            let dci = findDuCase workBuf sym st ns nl
+            let mutable dci = findDuCase workBuf sym st ns nl
             let mi = findMod workBuf sym st ns nl
             if fi >= 0 then
                 defOff <- _sFn.NameOff.[fi]
@@ -1484,6 +1496,7 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                         fiM <- fiM + 1
                 else
                     let enumId = if segCnt = 1 then findEnumByName workBuf sym rootStart rootLen else -1
+                    let duIdC = if enumId < 0 && segCnt = 1 then findDuByName workBuf sym st rootStart rootLen else -1
                     if enumId >= 0 then
                         let cStart = _sEnum.CaseStart.[enumId]
                         let cCnt = _sEnum.CaseCnt.[enumId]
@@ -1495,6 +1508,17 @@ let lspHandleCompletion (coreIdx: LspCoreIndex) (idRaw: string) (reqBuf: int arr
                             bufEmitStr resp rpos "\",\"kind\":20}"
                             cntRef.[0] <- cntRef.[0] + 1
                             ciE <- ciE + 1
+                    elif duIdC >= 0 then
+                        let cStartD = sym.Core.Du.CaseStart.[duIdC]
+                        let cCntD = sym.Core.Du.CaseCnt.[duIdC]
+                        let mutable ciD = 0
+                        while ciD < cCntD && cStartD + ciD < sym.Core.DuCase.NameOff.Length && rpos.[0] < 60000 do
+                            if cntRef.[0] > 0 then bufEmitStr resp rpos ","
+                            bufEmitStr resp rpos "{\"label\":\""
+                            bufEmitJsonEscSlice resp rpos workBuf sym.Core.DuCase.NameOff.[cStartD + ciD] sym.Core.DuCase.NameLen.[cStartD + ciD]
+                            bufEmitStr resp rpos "\",\"kind\":20}"
+                            cntRef.[0] <- cntRef.[0] + 1
+                            ciD <- ciD + 1
                     else
                         let astCntC = st.[(stSlotIdx StateSlot.AstCnt)]
                         let aLimC = if astCntC <= ast.Kind.Length then astCntC else ast.Kind.Length

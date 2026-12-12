@@ -1626,7 +1626,9 @@ let rec ceClonePat (patN: int) (ast: AstSoA) (ex: int array) (st: int array) (de
                 ex.[ns + j] <- tmp.[j]
                 j <- j + 1
             st.[(stSlotIdx StateSlot.ExCnt)] <- ns + c
-            allocAst ast st (int NodeKind.PatCtor) ast.F1.[po].Idx ns c ast.F4.[po].Idx ast.F5.[po]
+            let cn = allocAst ast st (int NodeKind.PatCtor) ast.F1.[po].Idx ns c ast.F4.[po].Idx ast.F5.[po]
+            ast.Aux.[cn] <- ast.Aux.[po]
+            cn
         | NodeKind.PatTup ->
             let s = ast.F1.[po].Idx
             let c = ast.F2.[po].Idx
@@ -2858,7 +2860,10 @@ let rec ceInferExprTy (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                         let fi = ceFindFnByBytes src sym st mId (tokStart tok fTok) (tokLen tok fTok)
                         if fi >= 0 && _sFn.ParamCnt.[fi] = 0 then ceFnEffectiveRetTy fi src tok ast ex sym st
                         else (int PrimType.Unknown)
-                    else (int PrimType.Unknown)
+                    else
+                        let di = if mTok >= 0 then findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok mTok) (tokLen tok mTok) else -1
+                        if di >= 0 && findDuCaseForDu src sym di (tokStart tok fTok) (tokLen tok fTok) >= 0 then (int TypeRange.DuBase) + di
+                        else (int PrimType.Unknown)
                 else (int PrimType.Unknown)
             | NodeKind.Binop ->
                 let op = ast.F1.[o].Idx

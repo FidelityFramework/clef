@@ -827,26 +827,29 @@ let rec pkTnumEvalVal (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         | NodeKind.Int ->
             { Val = parseIntVal src tok ast.F1.[o].Idx; Mask = 0 }
         | NodeKind.Var ->
-            let nt = ast.F1.[o].Idx
-            let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
-            let mutable subIdx = -1
-            let mutable si = 0
-            while si < subCnt && subIdx < 0 do
-                if subParamH.[si] = vh then subIdx <- si
-                si <- si + 1
-            if subIdx >= 0 then
-                pkTnumEvalVal subArgNode.[subIdx] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
+            if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then
+                { Val = ast.Aux.[o]; Mask = 0 }
             else
-                let mutable res = pkTnumLookupVarVal vh fEnv fCnt
-                let defN = pkTnumFindDef vh fEnv defCnt
-                if defN >= 0 then
-                    let dT = pkTnumEvalVal defN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
-                    res <- pkTnumMeetVal res dT
-                elif res.Mask = -1 then
-                    let ci = findConst src sym st (tokStart tok nt) (tokLen tok nt)
-                    if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
-                        res <- { Val = _sConst.Val.[ci]; Mask = 0 }
-                res
+                let nt = ast.F1.[o].Idx
+                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let mutable subIdx = -1
+                let mutable si = 0
+                while si < subCnt && subIdx < 0 do
+                    if subParamH.[si] = vh then subIdx <- si
+                    si <- si + 1
+                if subIdx >= 0 then
+                    pkTnumEvalVal subArgNode.[subIdx] src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
+                else
+                    let mutable res = pkTnumLookupVarVal vh fEnv fCnt
+                    let defN = pkTnumFindDef vh fEnv defCnt
+                    if defN >= 0 then
+                        let dT = pkTnumEvalVal defN src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
+                        res <- pkTnumMeetVal res dT
+                    elif res.Mask = -1 then
+                        let ci = findConst src sym st (tokStart tok nt) (tokLen tok nt)
+                        if ci >= 0 && toVarKind ast.F4.[o].Idx <> VarKind.Local then
+                            res <- { Val = _sConst.Val.[ci]; Mask = 0 }
+                    res
         | NodeKind.Field ->
             if toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember then
                 { Val = ast.F5.[o]; Mask = 0 }
@@ -998,27 +1001,29 @@ let rec pkBvSliceVarHash (nid: int) (srcMask: int) (shiftR: int) (src: int array
             let o = nid
             match toNodeKind ((int ast.Kind.[o])) with
             | NodeKind.Var ->
-                let nt = ast.F1.[o].Idx
-                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
-                let mutable subIdx = -1
-                let mutable si = 0
-                while si < subCnt && subIdx < 0 do
-                    if subParamH.[si] = vh then subIdx <- si
-                    si <- si + 1
-                if subIdx >= 0 then
-                    pkBvSliceVarHash subArgNode.[subIdx] srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
+                if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then 0
                 else
-                    let defN = pkTnumFindDef vh fEnv defCnt
-                    let mutable defRes = 0
-                    if defN >= 0 then
-                        defRes <- pkBvSliceVarHash defN srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
-                    if defRes <> 0 then
-                        defRes
-                    elif shiftR = 0 && ((tB.[tnumSlot TnumSlot.Val] ||| tB.[tnumSlot TnumSlot.Mask]) &&& (~~~srcMask)) = 0 then
-                        vh
+                    let nt = ast.F1.[o].Idx
+                    let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                    let mutable subIdx = -1
+                    let mutable si = 0
+                    while si < subCnt && subIdx < 0 do
+                        if subParamH.[si] = vh then subIdx <- si
+                        si <- si + 1
+                    if subIdx >= 0 then
+                        pkBvSliceVarHash subArgNode.[subIdx] srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
                     else
-                        let effMask = (tB.[tnumSlot TnumSlot.Val] ||| tB.[tnumSlot TnumSlot.Mask]) &&& srcMask
-                        pkHashBvSlice vh effMask shiftR
+                        let defN = pkTnumFindDef vh fEnv defCnt
+                        let mutable defRes = 0
+                        if defN >= 0 then
+                            defRes <- pkBvSliceVarHash defN srcMask shiftR src tok ast ex sym st fEnv fCnt defCnt subParamH subArgNode 0 (depth + 1)
+                        if defRes <> 0 then
+                            defRes
+                        elif shiftR = 0 && ((tB.[tnumSlot TnumSlot.Val] ||| tB.[tnumSlot TnumSlot.Mask]) &&& (~~~srcMask)) = 0 then
+                            vh
+                        else
+                            let effMask = (tB.[tnumSlot TnumSlot.Val] ||| tB.[tnumSlot TnumSlot.Mask]) &&& srcMask
+                            pkHashBvSlice vh effMask shiftR
             | NodeKind.Field ->
                 if toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember then 0
                 else

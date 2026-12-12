@@ -509,7 +509,7 @@ let ccNullaryDuCtorId (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
     if nid < 0 then -1
     else
         let mutable cur = nid
-        if subCnt > 0 && (int ast.Kind.[cur]) = (int NodeKind.Var) && ast.F1.[cur].Idx >= 0 then
+        if subCnt > 0 && (int ast.Kind.[cur]) = (int NodeKind.Var) && toVarKind ast.F4.[cur].Idx <> VarKind.NullaryDu && ast.F1.[cur].Idx >= 0 then
             let h = ccHashSlice src (tokStart tok ast.F1.[cur].Idx) (tokLen tok ast.F1.[cur].Idx)
             let mutable si = 0
             while si < subCnt do
@@ -1792,18 +1792,32 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     ccPoolPop ccPool spC fEnv relEnv fMeta
                     cRes
         | NodeKind.Match ->
-            // Constructor-reducible match predicate (e.g. `ensure (fun r -> match r with | Ok i -> 0 <= i && i < len | Error _ -> true)`)
+            // Constructor-reducible match predicate (e.g. `ensure (fun r -> match r with | Ok i -> 0 <= i && i < len | Error _ -> true)`,
+            // or DU type invariants `invariant fun this -> match this with | PosVal.Zero -> true | PosVal.Pos n -> n > 0`)
+            let _sDuCase = sym.Core.DuCase
             let mutable scr = ast.F1.[o].Idx
-            if scr >= 0 && (int ast.Kind.[scr]) = (int NodeKind.Var) then
+            if scr >= 0 && (int ast.Kind.[scr]) = (int NodeKind.Var) && toVarKind ast.F4.[scr].Idx <> VarKind.NullaryDu && toVarKind ast.F4.[scr].Idx <> VarKind.OptionNone then
                 let sh = ccHashSlice src (tokStart tok ast.F1.[scr].Idx) (tokLen tok ast.F1.[scr].Idx)
                 let mutable si = 0
                 while si < subCnt do
                     if subParamH.[si] = sh then scr <- subArgNode.[si]
                     si <- si + 1
-            if scr >= 0 && (int ast.Kind.[scr]) = (int NodeKind.Call) then
-                let sck = ast.F4.[scr].Idx
-                let sArgCnt = ast.F3.[scr].Idx
-                let sArg0 = if sArgCnt >= 1 then ex.[ast.F2.[scr].Idx] else -1
+            let scrIsCall = scr >= 0 && (int ast.Kind.[scr]) = (int NodeKind.Call)
+            let scrIsNullary =
+                scr >= 0 && (int ast.Kind.[scr]) = (int NodeKind.Var) &&
+                (let svk = toVarKind ast.F4.[scr].Idx in svk = VarKind.NullaryDu || svk = VarKind.OptionNone)
+            if scrIsCall || scrIsNullary then
+                let sck = if scrIsCall then ast.F4.[scr].Idx else -1
+                let sArgStart = if scrIsCall then ast.F2.[scr].Idx else 0
+                let sArgCnt = if scrIsCall then ast.F3.[scr].Idx else 0
+                let sArg0 = if scrIsCall && sArgCnt >= 1 then ex.[sArgStart] else -1
+                let sDuTag =
+                    if scrIsCall && sck = (int CallKind.CtorDu) then
+                        let dci = ast.F5.[scr]
+                        if dci >= 0 && dci < _sDuCase.Tag.Length then _sDuCase.Tag.[dci] else -1
+                    elif scrIsNullary && toVarKind ast.F4.[scr].Idx = VarKind.NullaryDu then
+                        ast.Aux.[scr]
+                    else -1
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
                 let mutable ai = 0
@@ -1814,37 +1828,87 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     let patN = ast.F1.[armN].Idx
                     let guardN = ast.F2.[armN].Idx
                     let armBody = ast.F3.[armN].Idx
-                    if guardN < 0 && patN >= 0 then
+                    if guardN >= 0 || patN < 0 then
+                        // Fail-closed: never skip past a guarded arm that could match at runtime
+                        matched <- true
+                    else
                         let pk = (int ast.Kind.[patN])
                         if pk = (int NodeKind.PatWild) then
                             matched <- true
                             outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
-                        elif pk = (int NodeKind.PatCtor) then
+                        elif pk = (int NodeKind.PatVar) then
+                            let pvk = toPatVarKind ast.F4.[patN].Idx
+                            if pvk = PatVarKind.Bind && ast.F1.[patN].Idx >= 0 then
+                                matched <- true
+                                let nsP : int array = Array.zeroCreate (subCnt + 1)
+                                let nsA : int array = Array.zeroCreate (subCnt + 1)
+                                let mutable ki = 0
+                                while ki < subCnt do
+                                    nsP.[ki] <- subParamH.[ki]
+                                    nsA.[ki] <- subArgNode.[ki]
+                                    ki <- ki + 1
+                                let pt = ast.F1.[patN].Idx
+                                nsP.[subCnt] <- ccHashSlice src (tokStart tok pt) (tokLen tok pt)
+                                nsA.[subCnt] <- scr
+                                outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool nsP nsA (subCnt + 1) (depth + 1)
+                            elif scrIsNullary && pvk = PatVarKind.NullaryDuOrEmpty && toVarKind ast.F4.[scr].Idx = VarKind.NullaryDu && ast.F5.[patN] = sDuTag then
+                                matched <- true
+                                outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                            elif scrIsNullary && pvk = PatVarKind.OptionNone && toVarKind ast.F4.[scr].Idx = VarKind.OptionNone then
+                                matched <- true
+                                outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                        elif scrIsNullary && pk = (int NodeKind.PatOr) && toVarKind ast.F4.[scr].Idx = VarKind.NullaryDu then
+                            let orVals : int array = Array.zeroCreate 64
+                            let orCnt : int array = Array.zeroCreate 1
+                            if ccFlattenConstPat patN src tok ast orVals orCnt 0 then
+                                let mutable oi = 0
+                                let oLim = if orCnt.[0] > 64 then 64 else orCnt.[0]
+                                while oi < oLim && not matched do
+                                    if orVals.[oi] = sDuTag then
+                                        matched <- true
+                                        outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                    oi <- oi + 1
+                        elif scrIsCall && pk = (int NodeKind.PatCtor) then
                             let pKind = ast.F4.[patN].Idx
                             let pTag = ast.F5.[patN]
                             let ctorMatch =
-                                (sck = (int CallKind.CtorSome) && pKind = 1 && pTag = 1)
-                                || (sck = (int CallKind.CtorOk) && pKind = 2 && pTag = 0)
-                                || (sck = (int CallKind.CtorErr) && pKind = 2 && pTag = 1)
+                                (sck = (int CallKind.CtorSome) && pKind = (int PatCtorKind.OptionSome) && pTag = 1)
+                                || (sck = (int CallKind.CtorOk) && pKind = (int PatCtorKind.ResultCase) && pTag = 0)
+                                || (sck = (int CallKind.CtorErr) && pKind = (int PatCtorKind.ResultCase) && pTag = 1)
+                                || (sck = (int CallKind.CtorDu) && pKind = (int PatCtorKind.DuCase) && sDuTag >= 0 && pTag = sDuTag)
                             if ctorMatch then
                                 matched <- true
                                 let pSubCnt = ast.F3.[patN].Idx
-                                if pSubCnt >= 1 && sArg0 >= 0 then
-                                    let subP = ex.[ast.F2.[patN].Idx]
-                                    if subP >= 0 && (int ast.Kind.[subP]) = (int NodeKind.PatVar) && ast.F1.[subP].Idx >= 0 then
-                                        let nsP : int array = Array.zeroCreate (subCnt + 1)
-                                        let nsA : int array = Array.zeroCreate (subCnt + 1)
-                                        let mutable ki = 0
-                                        while ki < subCnt do
-                                            nsP.[ki] <- subParamH.[ki]
-                                            nsA.[ki] <- subArgNode.[ki]
-                                            ki <- ki + 1
-                                        let pt = ast.F1.[subP].Idx
-                                        nsP.[subCnt] <- ccHashSlice src (tokStart tok pt) (tokLen tok pt)
-                                        nsA.[subCnt] <- sArg0
-                                        outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool nsP nsA (subCnt + 1) (depth + 1)
-                                    else
-                                        outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
+                                let pSubStart = ast.F2.[patN].Idx
+                                let isTupPat = pSubCnt = 1 && ex.[pSubStart] >= 0 && (int ast.Kind.[ex.[pSubStart]]) = (int NodeKind.PatTup)
+                                let pFlatStart = if isTupPat then ast.F1.[ex.[pSubStart]].Idx else pSubStart
+                                let pFlatCnt = if isTupPat then ast.F2.[ex.[pSubStart]].Idx else pSubCnt
+                                let unpackTupArg = sArgCnt = 1 && sArg0 >= 0 && (int ast.Kind.[sArg0]) = (int NodeKind.Tuple) && pFlatCnt >= 2
+                                let srcArgS = if unpackTupArg then ast.F1.[sArg0].Idx else sArgStart
+                                let srcArgC = if unpackTupArg then ast.F2.[sArg0].Idx else sArgCnt
+                                if pFlatCnt >= 1 && srcArgC >= 1 then
+                                    let bindMax = if pFlatCnt < srcArgC then pFlatCnt else srcArgC
+                                    let bindLim = if bindMax > 8 then 8 elif bindMax < 0 then 0 else bindMax
+                                    let nsP : int array = Array.zeroCreate (subCnt + bindLim + 1)
+                                    let nsA : int array = Array.zeroCreate (subCnt + bindLim + 1)
+                                    let mutable ki = 0
+                                    while ki < subCnt do
+                                        nsP.[ki] <- subParamH.[ki]
+                                        nsA.[ki] <- subArgNode.[ki]
+                                        ki <- ki + 1
+                                    let mutable nsc = subCnt
+                                    let mutable ti = 0
+                                    while ti < bindLim do
+                                        invariant (0 <= ti && ti <= bindLim && nsc >= 0)
+                                        decreases (bindLim - ti)
+                                        let subP = ex.[pFlatStart + ti]
+                                        if subP >= 0 && (int ast.Kind.[subP]) = (int NodeKind.PatVar) && toPatVarKind ast.F4.[subP].Idx = PatVarKind.Bind && ast.F1.[subP].Idx >= 0 && nsc < nsP.Length then
+                                            let pt = ast.F1.[subP].Idx
+                                            nsP.[nsc] <- ccHashSlice src (tokStart tok pt) (tokLen tok pt)
+                                            nsA.[nsc] <- ex.[srcArgS + ti]
+                                            nsc <- nsc + 1
+                                        ti <- ti + 1
+                                    outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool nsP nsA nsc (depth + 1)
                                 else
                                     outRes <- ccEvalPredCore armBody src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt (depth + 1)
                     ai <- ai + 1

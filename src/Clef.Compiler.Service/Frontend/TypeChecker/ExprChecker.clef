@@ -475,6 +475,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot construct abstract discriminated union outside defining module" ns nl (int DiagKind.OpaqueType) sym st
                         ast.F4.[o] <- nodeIndex (int VarKind.NullaryDu)
                         ast.F5.[o] <- dci
+                        ast.Aux.[o] <- _sDuCase.Tag.[dci]
                         ty <- (int TypeRange.DuBase) + vDuId
                     elif dci >= 0 && _sDuCase.PayCnt.[dci] > 0 && duInvBlk sym _sDuCase.DuId.[dci] >= 0 then
                         reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: first-class unapplied constructor is forbidden on invariant discriminated union; use explicit fun x -> Ctor x" ns nl (int DiagKind.ContractRuntime) sym st
@@ -605,7 +606,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ast.Aux.[o] <- _sConst.Val.[lci]
                                 ty <- _sConst.Ty.[lci]
                                 handled <- true
-                            elif findFn src sym st mns mnl < 0 && findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl < 0 then
+                            elif findFn src sym st mns mnl < 0 && findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl < 0 && findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl < 0 then
                                 reportOblDiagAt "CCS0039 [UndefinedIdent]: module does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefFn) sym st
                                 ty <- (int PrimType.Unknown)
                                 handled <- true
@@ -628,8 +629,35 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 reportOblDiagAt "CCS0039 [UndefinedIdent]: enum does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
                                 ty <- (int TypeRange.EnumBase) + ei
                                 handled <- true
+                        else
+                            let di = findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl
+                            if di >= 0 then
+                                let duOwner = csDuOwnerMod sym di
+                                if tcTypeIsHiddenOutside duOwner _sDu.NameOff.[di] _sDu.NameLen.[di] src sym st then
+                                    reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SigConform) sym st
+                                elif csDuIsAbstract sym di && duOwner <> st.[(stSlotIdx StateSlot.CurMod)] then
+                                    reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot construct abstract discriminated union outside defining module" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.OpaqueType) sym st
+                                let dci = findDuCaseForDu src sym di (tokStart tok fTok) (tokLen tok fTok)
+                                if dci >= 0 && _sDuCase.PayCnt.[dci] = 0 then
+                                    ast.Kind.[o] <- NodeKind.Var
+                                    ast.F1.[o] <- nodeIndex fTok
+                                    ast.F2.[o] <- nodeIndex 0
+                                    ast.F3.[o] <- nodeIndex 0
+                                    ast.F4.[o] <- nodeIndex (int VarKind.NullaryDu)
+                                    ast.F5.[o] <- dci
+                                    ast.Aux.[o] <- _sDuCase.Tag.[dci]
+                                    ty <- (int TypeRange.DuBase) + di
+                                    handled <- true
+                                elif dci >= 0 && _sDuCase.PayCnt.[dci] > 0 && duInvBlk sym di >= 0 then
+                                    reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: first-class unapplied constructor is forbidden on invariant discriminated union; use explicit fun x -> Ctor x" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.ContractRuntime) sym st
+                                    ty <- (int PrimType.Int)
+                                    handled <- true
+                                else
+                                    reportOblDiagAt "CCS0039 [UndefinedIdent]: discriminated union does not define requested case" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
+                                    ty <- (int TypeRange.DuBase) + di
+                                    handled <- true
             elif (int ast.Kind.[lhsN]) = (int NodeKind.Field) && ast.F1.[lhsN].Idx >= 0 && (int ast.Kind.[ast.F1.[lhsN].Idx]) = (int NodeKind.Var) then
-                // Module-qualified enum member: `Mod.EnumType.Case`
+                // Module-qualified enum or DU member: `Mod.EnumType.Case` / `Mod.DuType.Case`
                 let modTok = ast.F1.[ast.F1.[lhsN].Idx].Idx
                 let enumTok = ast.F2.[lhsN].Idx
                 let mId = findMod src sym st (tokStart tok modTok) (tokLen tok modTok)
@@ -652,6 +680,33 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             reportOblDiagAt "CCS0039 [UndefinedIdent]: enum does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
                             ty <- (int TypeRange.EnumBase) + ei
                             handled <- true
+                    else
+                        let di = findDuInMod src sym mId (tokStart tok enumTok) (tokLen tok enumTok)
+                        if di >= 0 then
+                            let duOwner = csDuOwnerMod sym di
+                            if tcTypeIsHiddenOutside duOwner _sDu.NameOff.[di] _sDu.NameLen.[di] src sym st then
+                                reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SigConform) sym st
+                            elif csDuIsAbstract sym di && duOwner <> st.[(stSlotIdx StateSlot.CurMod)] then
+                                reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot construct abstract discriminated union outside defining module" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.OpaqueType) sym st
+                            let dci = findDuCaseForDu src sym di (tokStart tok fTok) (tokLen tok fTok)
+                            if dci >= 0 && _sDuCase.PayCnt.[dci] = 0 then
+                                ast.Kind.[o] <- NodeKind.Var
+                                ast.F1.[o] <- nodeIndex fTok
+                                ast.F2.[o] <- nodeIndex 0
+                                ast.F3.[o] <- nodeIndex 0
+                                ast.F4.[o] <- nodeIndex (int VarKind.NullaryDu)
+                                ast.F5.[o] <- dci
+                                ast.Aux.[o] <- _sDuCase.Tag.[dci]
+                                ty <- (int TypeRange.DuBase) + di
+                                handled <- true
+                            elif dci >= 0 && _sDuCase.PayCnt.[dci] > 0 && duInvBlk sym di >= 0 then
+                                reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: first-class unapplied constructor is forbidden on invariant discriminated union; use explicit fun x -> Ctor x" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.ContractRuntime) sym st
+                                ty <- (int PrimType.Int)
+                                handled <- true
+                            else
+                                reportOblDiagAt "CCS0039 [UndefinedIdent]: discriminated union does not define requested case" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
+                                ty <- (int TypeRange.DuBase) + di
+                                handled <- true
             if not handled then
                 let lhsTy = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
                 if gfGeoKind sym lhsTy = GF_KIND_VEC then
@@ -2816,7 +2871,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ty <- if naIsTensorTy sym extRetNG then naBindTailCall o pStart pCnt argStart argCnt extRetNG src tok ast ex sym st else extRetNG
                     elif resolvedModId >= 0 && modFi < 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) &&
                          findFn src sym st (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx) < 0 &&
-                         findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx) < 0 then
+                         findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx) < 0 &&
+                         findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx) < 0 then
                         reportOblDiagAt "CCS0039 [UndefinedIdent]: module does not define requested member" (tokStart tok memT) (tokLen tok memT) (int DiagKind.UndefFn) sym st
                         let mutable iBad = 0
                         while iBad < argCnt do
@@ -2824,6 +2880,57 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             iBad <- iBad + 1
                         ty <- (int PrimType.Unknown)
                     else
+                        // Qualified payload DU constructor call: `DuType.Case arg` or `Mod.DuType.Case arg`
+                        let mutable qDiCall = -1
+                        if lhsN >= 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) then
+                            let qTok = ast.F1.[lhsN].Idx
+                            if qTok >= 0 && findLocal src sym st (tokStart tok qTok) (tokLen tok qTok) < 0 then
+                                qDiCall <- findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qTok) (tokLen tok qTok)
+                        elif lhsN >= 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Field) && ast.F1.[lhsN].Idx >= 0 && (int ast.Kind.[ast.F1.[lhsN].Idx]) = (int NodeKind.Var) then
+                            let mTokQ = ast.F1.[ast.F1.[lhsN].Idx].Idx
+                            let dTokQ = ast.F2.[lhsN].Idx
+                            let mIdQ = if mTokQ >= 0 then findMod src sym st (tokStart tok mTokQ) (tokLen tok mTokQ) else -1
+                            if mIdQ >= 0 && dTokQ >= 0 then
+                                qDiCall <- findDuInMod src sym mIdQ (tokStart tok dTokQ) (tokLen tok dTokQ)
+                        if qDiCall >= 0 then
+                            let duOwnerC = csDuOwnerMod sym qDiCall
+                            if tcTypeIsHiddenOutside duOwnerC _sDu.NameOff.[qDiCall] _sDu.NameLen.[qDiCall] src sym st then
+                                reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok memT) (tokLen tok memT) (int DiagKind.SigConform) sym st
+                            elif csDuIsAbstract sym qDiCall && duOwnerC <> st.[(stSlotIdx StateSlot.CurMod)] then
+                                reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot construct abstract discriminated union outside defining module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
+                            let qDci = findDuCaseForDu src sym qDiCall (tokStart tok memT) (tokLen tok memT)
+                            if qDci >= 0 then
+                                let co = qDci
+                                ast.F4.[o] <- nodeIndex ((int CallKind.CtorDu))
+                                ast.F5.[o] <- qDci
+                                let payCnt = _sDuCase.PayCnt.[co]
+                                if payCnt > 1 && argCnt = 1 then
+                                    let pCapD = if payCnt > 64 then 64 else payCnt
+                                    let pArrD : int array = Array.create pCapD (int PrimType.Int)
+                                    let mutable piD = 0
+                                    while piD < pCapD do
+                                        pArrD.[piD] <- phgDuCasePayloadTy sym co piD
+                                        piD <- piD + 1
+                                    let expTup = internTupTypeArr sym st pCapD pArrD TupleKind.Ref
+                                    let actTup = checkExpr ex.[argStart] expTup src tok ast ex sym strBuf st
+                                    let atD = tcAstTok ast ex.[argStart] 0
+                                    checkAccessCompat expTup actTup (if atD >= 0 then tokStart tok atD else tokStart tok memT) (if atD >= 0 then tokLen tok atD else tokLen tok memT) sym st
+                                else
+                                    let mutable i = 0
+                                    while i < argCnt do
+                                        let expP = if i < payCnt then phgDuCasePayloadTy sym co i else (int PrimType.Unknown)
+                                        let pt = checkExpr ex.[argStart + i] expP src tok ast ex sym strBuf st
+                                        let atD = tcAstTok ast ex.[argStart + i] 0
+                                        checkAccessCompat expP pt (if atD >= 0 then tokStart tok atD else tokStart tok memT) (if atD >= 0 then tokLen tok atD else tokLen tok memT) sym st
+                                        if pt >= (int TypeRange.FnBase) && pt < (int TypeRange.TvarBase) then
+                                            tcMarkEscapeExpr ex.[argStart + i] ast ex sym st 0
+                                        noteBoxNeed sym pt st
+                                        i <- i + 1
+                                ty <- (int TypeRange.DuBase) + qDiCall
+                            else
+                                reportOblDiagAt "CCS0039 [UndefinedIdent]: discriminated union does not define requested case" (tokStart tok memT) (tokLen tok memT) (int DiagKind.UndefField) sym st
+                                ty <- (int TypeRange.DuBase) + qDiCall
+                        else
                         let cTy = checkExpr callee (int PrimType.Unknown) src tok ast ex sym strBuf st
                         if cTy >= (int TypeRange.FnBase) && cTy < (int TypeRange.TvarBase) then
                             let sigId = cTy - (int TypeRange.FnBase)

@@ -2055,7 +2055,15 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         elif k = (int NodeKind.Var) || k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) || k = (int NodeKind.Qname) || k = (int NodeKind.Index) || k = (int NodeKind.Forall) || k = (int NodeKind.Param) || (k = (int NodeKind.Call) && (ast.F4.[o].Idx = (int CallKind.ContractOld) || ast.F4.[o].Idx = (int CallKind.ArrLen) || ast.F4.[o].Idx = (int CallKind.ViewLength)) && ast.F5.[o] >= 0) then
             // Handle substituted expression directly when `nid` is a formal param mapped to a complex arg expr
             let mutable didSubstExpr = false
-            if k = (int NodeKind.Var) && subCnt > 0 then
+            if k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then
+                let tv = ast.Aux.[o]
+                outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+                outB.[outOff + abSlot ArithBoundSlot.Lo] <- tv
+                outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                outB.[outOff + abSlot ArithBoundSlot.Hi] <- tv
+                outB.[outOff + abSlot ArithBoundSlot.Neq0] <- if tv <> 0 then 1 else 0
+                didSubstExpr <- true
+            elif k = (int NodeKind.Var) && subCnt > 0 then
                 let nt = ast.F1.[o].Idx
                 let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
                 let mutable si = 0
