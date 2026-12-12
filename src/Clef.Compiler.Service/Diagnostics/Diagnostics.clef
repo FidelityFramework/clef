@@ -545,6 +545,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
         elif aux = -5 then "Intrinsic call argument count mismatch"
         elif aux = -6 then "Delimited continuation uses a suspension shape or live-across value not supported by flat-frame synthesis"
         elif aux = -7 then "Live actor or incremental runtime lowering failed (unsupported payload type, payload exceeds 16 words, or unlowered live postAndReply)"
+        elif aux = -8 then "Incremental node type does not satisfy equality (it is or contains a function type or a 'noEquality' type)"
         else "Type mismatch"
     | _ -> "Type error in Clef source"
 

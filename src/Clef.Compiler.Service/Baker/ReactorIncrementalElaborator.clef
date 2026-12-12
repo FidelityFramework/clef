@@ -368,7 +368,9 @@ let rxCheckCallSite (n: int) (code: int) (fnBody: int) (inProveLet: bool) (ok: i
         if bad then
             reportOblDiagAtAux "CCS0001 [TypeMismatch]: a tie-break component must be proved within its canonical key field (tag < 2^15, microstep/level/slot < 2^16)" aOff aLen (int DiagKind.TypeMismatch) (-3) sym st
     elif code = AC_IN_INC_CUTOFF || code = AC_IN_INC_MAP1 || code = AC_IN_INC_MAP2 then
-        if rxCutoffPredImpure (acArg n 0 ast ex) fnBody inProveLet visited work workCnt src tok ast ex sym st then
+        // `Incremental.map` / `zipWith` take no predicate: their cutoff is structural equality.
+        let structural = (code = AC_IN_INC_MAP1 && ast.F3.[n].Idx = 2) || (code = AC_IN_INC_MAP2 && ast.F3.[n].Idx = 3)
+        if not structural && rxCutoffPredImpure (acArg n 0 ast ex) fnBody inProveLet visited work workCnt src tok ast ex sym st then
             acReport "CCS8379 [ReactorCombineNotAssociative]: Incremental cutoff predicate must be pure (no outer mutable writes, foreign calls, or actor effects)" anchor DiagKind.ReactorCombineNotAssociative tok sym st
 
 /// Visit every reactor and incremental call in `nid` (including local `prove let` / `require let` bindings) and

@@ -770,7 +770,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 handled <- true
             if not handled then
                 let lhsTy = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
-                if gfGeoKind sym lhsTy = GF_KIND_VEC then
+                let synthRead = ast.F5.[o] = -2
+                if not synthRead && gfGeoKind sym lhsTy = GF_KIND_VEC then
                     // RFC 0012 `v.X` / `v.Y` / `v.Z`: a component of the vector's measure.
                     let vIdx = gfVecFieldIdx fTok src tok
                     if vIdx >= 0 then
@@ -780,7 +781,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     else
                         reportOblDiagAt "CCS0039 [UndefinedIdent]: a vector has components X, Y and Z" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
                         ty <- (int PrimType.Unknown)
-                elif gfIsGeoTy sym lhsTy then
+                elif not synthRead && gfIsGeoTy sym lhsTy then
                     reportOblDiagAt "CCS0039 [UndefinedIdent]: transforms and multivectors have no named components" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
                     ty <- (int PrimType.Unknown)
                 elif lhsTy >= (int TypeRange.RecBase) && lhsTy < (int TypeRange.DuBase) then
@@ -1638,7 +1639,20 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             st.[(stSlotIdx StateSlot.ExCnt)] <- at + argCnt + 1
                             ast.F2.[o] <- nodeIndex (at)
                             ast.Aux.[o] <- -1
-                if laOnA && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
+                let incA = acIsIncremental laCodeA
+                let mutable witnessA = false
+                if incA && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
+                    let mutable eqBadA = false
+                    let mutable eqiA = 0
+                    while eqiA < CS_MAX_TP do
+                        if acTyReaches inferredA.[eqiA] AC_TY_NO_EQUALITY src sym st then eqBadA <- true
+                        // A generic body is lowered per instantiation, not for its type-parameter witnesses.
+                        if acTyReaches inferredA.[eqiA] AC_TY_WITNESS src sym st then witnessA <- true
+                        eqiA <- eqiA + 1
+                    if eqBadA then
+                        let eqTok = acCallTok o ast
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: Incremental node type does not satisfy equality" (if eqTok >= 0 then tokStart tok eqTok else 0) (if eqTok >= 0 then tokLen tok eqTok else 1) (int DiagKind.TypeMismatch) (-8) sym st
+                if laOnA && not witnessA && st.[(stSlotIdx StateSlot.ErrCnt)] = dcErrBeforeA then
                     // Live runtime: the typed lowering (closed helper over the arguments, or in-place block) is stashed
                     // past the arguments (`ex.[F2 + F3]`) for Baker (`bakeLiveActors`).
                     let laTysA : int array = Array.create LA_ARG_CAP (int PrimType.Unknown)
@@ -1647,7 +1661,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         laTysA.[lti] <- argTysA.[lti]
                         lti <- lti + 1
                     let checkedBehA = if argCnt >= 1 && argStart >= 0 && argStart < ex.Length then ex.[argStart] else -1
-                    let laR = laLower laCodeA laPrisA checkedBehA laTysA argCnt ty src tok ast ex sym st
+                    let laRootA = if incA then laStaticRoot dcTokA src tok sym st else 0
+                    let laR = laLower laCodeA laPrisA checkedBehA laTysA argCnt ty laRootA src tok ast ex sym st
                     if laR < 0 then
                         let laTok = acCallTok o ast
                         reportOblDiagAtAux "CCS0001 [TypeMismatch]: live actor runtime cannot lower this call (unsupported payload type, payload exceeds word limit, or split behavior outside the supported suspension shape)" (if laTok >= 0 then tokStart tok laTok else 0) (if laTok >= 0 then tokLen tok laTok else 1) (int DiagKind.TypeMismatch) (-7) sym st
@@ -3458,7 +3473,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Int)
                             ty <- a0Ty
                         | CallKind.FloatConv | CallKind.FloatFloor | CallKind.FloatCeil | CallKind.FloatRound | CallKind.FloatTrunc | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt ->
-                            ty <- (int PrimType.Float)
+                            // A synthesized conversion (`laToFloat`) carries its measured result type in `Aux`.
+                            ty <- if ast.Aux.[o] <= -100 then 0 - ast.Aux.[o] - 100 else (int PrimType.Float)
                         | CallKind.CastChar -> ty <- (int PrimType.Char)
                         | CallKind.Ignore -> ty <- (int PrimType.Unit)
                         | CallKind.Id ->

@@ -117,6 +117,11 @@ let literal AC_IN_INC_READ = 47
 let literal AC_IN_RECEIVE = 48
 // `Actor.postAndReplyContract`: settled into `AC_IN_PAR` plus erased proof obligations by `ReplyContracts`.
 let literal AC_IN_PAR_CONTRACT = 49
+// Incremental demand, constant and dynamic-dependency operations.
+let literal AC_IN_INC_OBSERVE = 50
+let literal AC_IN_INC_UNOBSERVE = 51
+let literal AC_IN_INC_RETURN = 52
+let literal AC_IN_INC_BIND = 53
 
 // ---- Affine use-count modes -------------------------------------------------
 let literal AC_USE_MOVE = 0      // passing the token (or an alias) as a call argument consumes it (ReplyToken linearity)
@@ -191,7 +196,9 @@ prove ac_codes_ordered =
         && AC_IN_DC_ABORT < AC_IN_RUN_SYSTEM && AC_IN_RUN_SYSTEM < AC_IN_PR_CUR_TOKEN && AC_IN_PR_CUR_TOKEN < AC_IN_PR_SUPERVISE
         && AC_IN_PR_SUPERVISE < AC_IN_INC_VAR && AC_IN_INC_VAR < AC_IN_INC_SET && AC_IN_INC_SET < AC_IN_INC_MAP1
         && AC_IN_INC_MAP1 < AC_IN_INC_MAP2 && AC_IN_INC_MAP2 < AC_IN_INC_STABILIZE && AC_IN_INC_STABILIZE < AC_IN_INC_READ
-        && AC_IN_INC_READ < AC_IN_RECEIVE && AC_IN_RECEIVE < AC_IN_PAR_CONTRACT)
+        && AC_IN_INC_READ < AC_IN_RECEIVE && AC_IN_RECEIVE < AC_IN_PAR_CONTRACT
+        && AC_IN_PAR_CONTRACT < AC_IN_INC_OBSERVE && AC_IN_INC_OBSERVE < AC_IN_INC_UNOBSERVE
+        && AC_IN_INC_UNOBSERVE < AC_IN_INC_RETURN && AC_IN_INC_RETURN < AC_IN_INC_BIND)
 
 prove ac_use_modes_distinct =
     ensure (AC_USE_MOVE <> AC_USE_RESUME && AC_USE_RESUME <> AC_USE_PAT_STEP && AC_USE_MOVE <> AC_USE_PAT_STEP
@@ -284,8 +291,12 @@ let acMemberCode (modTag: int) (src: int array) (tok: TokenSoA) (m: int) : int =
         if tokEqLit src tok m "withCutoff" then AC_IN_INC_CUTOFF
         elif tokEqLit src tok m "var" then AC_IN_INC_VAR
         elif tokEqLit src tok m "set" then AC_IN_INC_SET
-        elif tokEqLit src tok m "map1" then AC_IN_INC_MAP1
-        elif tokEqLit src tok m "map2" then AC_IN_INC_MAP2
+        elif tokEqLit src tok m "map1" || tokEqLit src tok m "map" then AC_IN_INC_MAP1
+        elif tokEqLit src tok m "map2" || tokEqLit src tok m "zipWith" then AC_IN_INC_MAP2
+        elif tokEqLit src tok m "bind" then AC_IN_INC_BIND
+        elif tokEqLit src tok m "returnVal" then AC_IN_INC_RETURN
+        elif tokEqLit src tok m "observe" then AC_IN_INC_OBSERVE
+        elif tokEqLit src tok m "unobserve" then AC_IN_INC_UNOBSERVE
         elif tokEqLit src tok m "stabilize" then AC_IN_INC_STABILIZE
         elif tokEqLit src tok m "read" then AC_IN_INC_READ
         else AC_IN_NONE
@@ -334,7 +345,11 @@ let acIntrinsicFnOf (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         if fi >= 0 && fi < fnCnt && fi < sym.Core.Fn.Flags.Length && hasFnFlag sym.Core.Fn.Flags.[fi] FnFlag.CoreIntrinsic then fi
                         else -1
 
-/// Map a post-typecheck stamped `CallKind` (`122..171`, stamped by `ExprChecker` only on verified `[<ClefIntrinsic>]`
+/// True iff `code` is an operation on `Incremental` graphs (lowered onto `IncrementalRuntime`).
+let acIsIncremental (code: int) : bool =
+    (code >= AC_IN_INC_VAR && code <= AC_IN_INC_READ) || (code >= AC_IN_INC_OBSERVE && code <= AC_IN_INC_BIND)
+
+/// Map a post-typecheck stamped `CallKind` (`122..175`, stamped by `ExprChecker` only on verified `[<ClefIntrinsic>]`
 /// actor/protocol/reactor calls) to its `AC_IN_*` code (`AC_IN_NONE` for any other call kind).
 let acCallKindToCode (ck: int) : int =
     ensure fun r -> r >= 0
@@ -387,6 +402,10 @@ let acCallKindToCode (ck: int) : int =
     elif ck = (int CallKind.IncrementalMap2) then AC_IN_INC_MAP2
     elif ck = (int CallKind.IncrementalStabilize) then AC_IN_INC_STABILIZE
     elif ck = (int CallKind.IncrementalRead) then AC_IN_INC_READ
+    elif ck = (int CallKind.IncrementalObserve) then AC_IN_INC_OBSERVE
+    elif ck = (int CallKind.IncrementalUnobserve) then AC_IN_INC_UNOBSERVE
+    elif ck = (int CallKind.IncrementalReturnVal) then AC_IN_INC_RETURN
+    elif ck = (int CallKind.IncrementalBind) then AC_IN_INC_BIND
     else AC_IN_NONE
 
 /// Typechecker-resolved concrete callee function index stamped on a direct `CallKind.User` call (`ast.F5.[n]`),
@@ -724,6 +743,8 @@ let literal AC_TY_NON_COPYABLE = 0      // a view, by-reference cell, JS referen
 let literal AC_TY_FOREIGN_HANDLE = 1    // a foreign `CHandle<'T>` (`TypeKind.CHandle`) or a record named `CHandle`
 let literal AC_TY_REPLY_TOKEN = 2       // a `ReplyToken<...>` record
 let literal AC_TY_FN = 3                // a function / closure type (`TypeKind.Fn`)
+let literal AC_TY_WITNESS = 6           // an opaque witness standing for a type parameter while a generic body is checked
+let literal AC_TY_NO_EQUALITY = 5       // a function type, or a record / union declared `noEquality`
 let literal AC_TY_MAY_CARRY_FOREIGN = 4 // `CHandle`, `Fn`, unresolved/generic (`Unknown`/`TyVar`), or ref cell
 
 // Structural budget of `acTyReachesAt`: every nominal (record / union) type is expanded at most once per query, so a
@@ -769,8 +790,8 @@ let acSkipTypeArgs (src: int array) (p0: int) : int =
             p <- p + 1
         p
 
-/// True iff the type declaration whose name token sits at `(nameOff, nameLen)` carries the `: ..., noCopy` trait.
-let acDeclHasNoCopyTrait (src: int array) (nameOff: int) (nameLen: int) : bool =
+/// True iff the type declaration whose name token sits at `(nameOff, nameLen)` carries trait `trait` (`: ..., noCopy`).
+let acDeclHasTrait (src: int array) (nameOff: int) (nameLen: int) (trait: string) : bool =
     let lim = src.Length
     let p0 = nameOff + nameLen
     if nameOff < 0 || nameLen <= 0 || p0 < 0 || p0 >= lim then false
@@ -803,13 +824,16 @@ let acDeclHasNoCopyTrait (src: int array) (nameOff: int) (nameLen: int) : bool =
                         invariant (0 <= start && start < p && p <= lim)
                         decreases (lim - p)
                         p <- p + 1
-                    if p - start = 6 && bytesEqLit src start 6 "noCopy" then found <- true
+                    if p - start = trait.Length && bytesEqLit src start trait.Length trait then found <- true
                 else p <- p + 1
             found
         else false
 
+let acDeclHasNoCopyTrait (src: int array) (nameOff: int) (nameLen: int) : bool =
+    acDeclHasTrait src nameOff nameLen "noCopy"
+
 /// True iff resolved type `ty` is, or structurally contains, a leaf satisfying predicate `want` (`AC_TY_NON_COPYABLE`,
-/// `AC_TY_FOREIGN_HANDLE`, `AC_TY_REPLY_TOKEN`, `AC_TY_FN`, or `AC_TY_MAY_CARRY_FOREIGN`). Components followed: record
+/// `AC_TY_FOREIGN_HANDLE`, `AC_TY_REPLY_TOKEN`, `AC_TY_FN`, `AC_TY_NO_EQUALITY`, `AC_TY_WITNESS`, or `AC_TY_MAY_CARRY_FOREIGN`). Components followed: record
 /// fields, every tuple element, the `Option` payload, both `Result` sides, every payload of every union case, and the
 /// element of an array, list or view. Records and unions are expanded at most once per query (`seen`), so recursive
 /// types terminate in time linear in the type tables; `rem` additionally bounds the depth.
@@ -827,7 +851,7 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
                 || tk = TypeKind.ByRef || tk = TypeKind.JsRef || tk = TypeKind.CHandle)
         if leafNonCopy then true
         elif (want = AC_TY_FOREIGN_HANDLE || want = AC_TY_MAY_CARRY_FOREIGN) && tk = TypeKind.CHandle then true
-        elif want = AC_TY_FN && tk = TypeKind.Fn then true
+        elif (want = AC_TY_FN || want = AC_TY_NO_EQUALITY) && tk = TypeKind.Fn then true
         elif want = AC_TY_MAY_CARRY_FOREIGN && (tk = TypeKind.Unknown || tk = TypeKind.TyVar || tk = TypeKind.Fn
             || tk = TypeKind.InRef || tk = TypeKind.OutRef || tk = TypeKind.ByRef) then true
         elif tk = TypeKind.Record then
@@ -839,6 +863,8 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
             elif (want = AC_TY_FOREIGN_HANDLE || want = AC_TY_MAY_CARRY_FOREIGN) && acNameIsTy src _sRec.NameOff.[ri] _sRec.NameLen.[ri] "CHandle" then true
             elif want = AC_TY_NON_COPYABLE && (acNameIsLinear src _sRec.NameOff.[ri] _sRec.NameLen.[ri] || acDeclHasNoCopyTrait src _sRec.NameOff.[ri] _sRec.NameLen.[ri]) then true
             elif want = AC_TY_REPLY_TOKEN && acNameIsTy src _sRec.NameOff.[ri] _sRec.NameLen.[ri] "ReplyToken" then true
+            elif want = AC_TY_NO_EQUALITY && acDeclHasTrait src _sRec.NameOff.[ri] _sRec.NameLen.[ri] "noEquality" then true
+            elif want = AC_TY_WITNESS && _sRec.NameLen.[ri] = 0 && _sRec.FldCnt.[ri] = 0 then true
             elif not (acTySeenMark seen ri) then false
             else
                 let fStart = _sRec.FldStart.[ri]
@@ -861,6 +887,7 @@ let rec acTyReachesAt (ty: int) (rem: int) (want: int) (seen: int array) (src: i
             let duCnt = st.[(stSlotIdx StateSlot.DuCnt)]
             if di < 0 || di >= duCnt || di >= _sDu.CaseCnt.Length then (want = AC_TY_MAY_CARRY_FOREIGN)
             elif want = AC_TY_NON_COPYABLE && di < _sDu.NameOff.Length && acDeclHasNoCopyTrait src _sDu.NameOff.[di] _sDu.NameLen.[di] then true
+            elif want = AC_TY_NO_EQUALITY && di < _sDu.NameOff.Length && acDeclHasTrait src _sDu.NameOff.[di] _sDu.NameLen.[di] "noEquality" then true
             elif not (acTySeenMark seen (SYM_REC_CAP + di)) then false
             else
                 let cStart = _sDu.CaseStart.[di]

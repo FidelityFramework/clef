@@ -816,6 +816,18 @@ module ActorRuntime =
     let rtTmDeadline : int<ms> array = Array.create RtTimerCap 0<ms>
     let rtTurn : (int -> int -> int) array = Array.create RtSlotCap rtNoopTurn
 
+    let rtNoHook (slot: int) : int = 0
+
+    /// Action run after every completed or suspended turn, with the turn's slot.
+    let rtTurnHook : (int -> int) array = Array.create 1 rtNoHook
+
+    let rtOnTurn (hook: int -> int) : unit =
+        rtTurnHook.[0] <- hook
+
+    let rtRunHook (slot: int) : unit =
+        let _ = rtTurnHook.[0] slot
+        ()
+
     /// Binder names of compiler-saturated encoders, decoders and behavior frames, resolved by spelling (never called).
     let rtBinders (rtA0: int) (rtA1: int) (rtA2: int) (rtA3: int) (rtEnv: int) (rtH: int) (rtX: int) (rtN: int) (rtNew: int) (rtOld: int)
                   (rtK0: int) (rtK1: int) (rtK2: int) (rtK3: int) (rtK4: int) (rtK5: int) (rtK6: int) (rtK7: int)
@@ -1805,7 +1817,9 @@ module ActorRuntime =
             invariant (0 <= turns && turns <= budget)
             decreases (budget - turns)
             let s = rtDequeue ()
-            if s >= 0 && s < RtSlotCap then rtRunTurn s
+            if s >= 0 && s < RtSlotCap then
+                rtRunTurn s
+                rtRunHook s
             else
                 let d = rtNextDeadline ()
                 if d < 0<ms> then go <- false

@@ -12,18 +12,22 @@ open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 open Clef.Compiler.Service.Frontend.TypeChecker.DContAndRpcChecker
 open Clef.Compiler.Service.Baker.DContStateMachineElaborator
+open Clef.Compiler.Service.Baker.GeometricFrameElaborator
+open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
+open Clef.Compiler.Service.Baker.NamedTensorElaborator
 
 // =========================================================================
-// Live multi-actor runtime and `Incremental` cutoff lowering.
+// Live multi-actor runtime and `Incremental` graph lowering.
 //
 // A program that calls `Actor.runSystem` runs its actors on the prelude `ActorRuntime` (Olivier mailboxes, the Ariel
 // ready ring, the reply table, the timer edge table and Prospero supervision); `Incremental` graphs run on the prelude
-// `IncrementalRuntime` (two-bit cutoff stabilization). Every intrinsic call is lowered at typing time, after the call
+// `IncrementalRuntime` (demand-driven, height-ordered stabilization). Every intrinsic call is lowered at typing time, after the call
 // itself is typed, into ordinary Clef that the checker then types in place; Baker swaps the call for it:
 //
 //   * value intrinsics (`self`, `tell`, `sendWithToken`, `reply`, `armTimer`, `PlatformAsync.*`, `Prospero.*`,
-//     `runSystem`, `Incremental.var/set/stabilize/read`) become a closed helper lambda over the call's own arguments;
-//   * `Actor.spawn` and `Incremental.map1/map2` become an in-place block over fresh copies of the arguments: the
+//     `runSystem`, `Incremental.var/returnVal/set/observe/unobserve/stabilize/read`) become a closed helper lambda over
+//     the call's own arguments;
+//   * `Actor.spawn` and `Incremental.map*/zipWith/bind` become an in-place block over fresh copies of the arguments: the
 //     behavior or node function is inlined into a turn / recompute closure, and composite values it captures from
 //     the spawning scope are carried as scalar binders, so the stored closure never points into a dead frame;
 //   * a behavior whose body calls `Actor.postAndReply*` is split at those calls by the real delimited-continuation
@@ -31,7 +35,8 @@ open Clef.Compiler.Service.Baker.DContStateMachineElaborator
 //     (`let seq = DCont.yieldCut k (ActorRuntime.rtPost ...)`), and the slot drives the frame with `DCont.step`.
 //
 // Messages, requests, replies and node values cross the runtime as words: an encoder stages the scalar leaves of a
-// value (records in field order, tuples left to right) and a decoder rebuilds the value from them. A message
+// value (records in field order, tuples left to right) and a decoder rebuilds the value from them. Node values
+// additionally carry floats, and the buffers of RFC 0014 `Signal` / `Tensor` values by handle. A message
 // component used after a cut is re-decoded from the envelope, which stays at the head of the slot's ring until the
 // turn completes, so no composite value is live across a suspension.
 //
@@ -68,13 +73,15 @@ let literal LA_TK_K0 = 30        // rtK0 .. rtK31 at 30..61
 let literal LA_TK_SEQ1 = 62      // rtSeq1 .. rtSeq8 at 62..69
 let literal LA_TK_RPC1 = 70      // rtRpc1 .. rtRpc8 at 70..77
 let literal LA_TK_REQ1 = 78      // rtReq1 .. rtReq8 at 78..85
-let literal LA_TK_CNT = 86
+let literal LA_TK_F_VER = 86
+let literal LA_TK_FLOAT = 87
+let literal LA_TK_CNT = 88
 
 let literal LA_K_CAP = 32
 let literal LA_CUT_CAP = 8
 let literal LA_ARG_CAP = 4
 
-// Runtime functions (`ActorRuntime` 0..30, `IncrementalRuntime` 31..41).
+// Runtime functions (`ActorRuntime` 0..31, `IncrementalRuntime` 32..55).
 let literal LA_FN_BEGIN = 0
 let literal LA_FN_PUT = 1
 let literal LA_FN_ENV_WORD = 2
@@ -106,19 +113,33 @@ let literal LA_FN_FAULT_OF = 27
 let literal LA_FN_RESET_FRAME = 28
 let literal LA_FN_AWAIT_MSG = 29
 let literal LA_FN_NO_MSG = 30
-let literal LA_FN_INC_BEGIN = 31
-let literal LA_FN_INC_PUT = 32
-let literal LA_FN_INC_WORD = 33
-let literal LA_FN_INC_VAR = 34
-let literal LA_FN_INC_SET = 35
-let literal LA_FN_INC_MAP = 36
-let literal LA_FN_INC_FRESH = 37
-let literal LA_FN_INC_COMMIT = 38
-let literal LA_FN_INC_STABILIZE = 39
-let literal LA_FN_INC_VERSION = 40
-let literal LA_FN_INC_MK = 41
-let literal LA_FN_CNT = 42
-let literal LA_FN_ACTOR_CNT = 31
+let literal LA_FN_ON_TURN = 31
+let literal LA_FN_INC_BEGIN = 32
+let literal LA_FN_INC_PUT = 33
+let literal LA_FN_INC_WORD = 34
+let literal LA_FN_INC_VAR = 35
+let literal LA_FN_INC_SET = 36
+let literal LA_FN_INC_MAP = 37
+let literal LA_FN_INC_FRESH = 38
+let literal LA_FN_INC_COMMIT = 39
+let literal LA_FN_INC_STABILIZE = 40
+let literal LA_FN_INC_VERSION = 41
+let literal LA_FN_INC_PUTF = 42
+let literal LA_FN_INC_PUTB = 43
+let literal LA_FN_INC_WORDF = 44
+let literal LA_FN_INC_WORDB = 45
+let literal LA_FN_INC_RESOLVE = 46
+let literal LA_FN_INC_READ = 47
+let literal LA_FN_INC_OBSERVE = 48
+let literal LA_FN_INC_UNOBSERVE = 49
+let literal LA_FN_INC_BIND = 50
+let literal LA_FN_INC_SWITCH = 51
+let literal LA_FN_INC_CONST = 52
+let literal LA_FN_INC_COMMIT_NEW = 53
+let literal LA_FN_INC_SETTLE = 54
+let literal LA_FN_INC_MK = 55
+let literal LA_FN_CNT = 56
+let literal LA_FN_ACTOR_CNT = 32
 
 // Payload word limits matching `ActorRuntime.RtEnvWords` (16, with 4 reserved for `ReplyToken`) and `IncrementalRuntime.IncWords` (16).
 let literal LA_ENV_WORDS = 16
@@ -130,6 +151,8 @@ let literal LA_POST_STMTS = 24
 let literal LA_LEAF_NONE = 0
 let literal LA_LEAF_INT = 1
 let literal LA_LEAF_BOOL = 2
+let literal LA_LEAF_FLOAT = 3
+let literal LA_LEAF_BUFFER = 4
 
 // Record shapes with prelude constructors (their invariants are settled by the constructor).
 let literal LA_REC_PLAIN = 0
@@ -153,7 +176,7 @@ let literal LA_TY_DEPTH = 8
 
 prove la_layout =
     ensure (LA_TK_OWNED0 + 4 < LA_TK_F_EPOCH && LA_TK_A0 + LA_ARG_CAP <= LA_TK_ENV && LA_TK_K0 + LA_K_CAP <= LA_TK_SEQ1
-        && LA_TK_SEQ1 + LA_CUT_CAP <= LA_TK_RPC1 && LA_TK_RPC1 + LA_CUT_CAP <= LA_TK_REQ1 && LA_TK_REQ1 + LA_CUT_CAP <= LA_TK_CNT
+        && LA_TK_SEQ1 + LA_CUT_CAP <= LA_TK_RPC1 && LA_TK_RPC1 + LA_CUT_CAP <= LA_TK_REQ1 && LA_TK_REQ1 + LA_CUT_CAP <= LA_TK_F_VER && LA_TK_F_VER < LA_TK_FLOAT && LA_TK_FLOAT < LA_TK_CNT
         && LA_FN_ACTOR_CNT = LA_FN_INC_BEGIN && LA_FN_INC_MK + 1 = LA_FN_CNT && LA_CUT_CAP < DSM_LIT_CAP
         && LA_SUB_CAP < 63 && LA_POST_REQ_WORDS + 4 <= LA_ENV_WORDS && LA_INC_WORDS = 16 && LA_POST_STMTS >= 23
         && LA_W_SUB_CNT < LA_W_MSG_TY && LA_W_MSG_TY < LA_W_MSG_CNT && LA_W_MSG_CNT < LA_W_WORDS)
@@ -257,6 +280,8 @@ let laTkName (i: int) : string =
     elif i = LA_TK_REQ1 + 5 then "rtReq6"
     elif i = LA_TK_REQ1 + 6 then "rtReq7"
     elif i = LA_TK_REQ1 + 7 then "rtReq8"
+    elif i = LA_TK_F_VER then "Version"
+    elif i = LA_TK_FLOAT then "float"
     else ""
 
 /// Runtime function names.
@@ -292,6 +317,7 @@ let laFnName (i: int) : string =
     elif i = LA_FN_RESET_FRAME then "rtResetFrame"
     elif i = LA_FN_AWAIT_MSG then "rtAwaitMsg"
     elif i = LA_FN_NO_MSG then "rtNoMsg"
+    elif i = LA_FN_ON_TURN then "rtOnTurn"
     elif i = LA_FN_INC_BEGIN then "incBegin"
     elif i = LA_FN_INC_PUT then "incPut"
     elif i = LA_FN_INC_WORD then "incWord"
@@ -302,6 +328,19 @@ let laFnName (i: int) : string =
     elif i = LA_FN_INC_COMMIT then "incCommit"
     elif i = LA_FN_INC_STABILIZE then "incStabilize"
     elif i = LA_FN_INC_VERSION then "incVersionOf"
+    elif i = LA_FN_INC_PUTF then "incPutF"
+    elif i = LA_FN_INC_PUTB then "incPutB"
+    elif i = LA_FN_INC_WORDF then "incWordF"
+    elif i = LA_FN_INC_WORDB then "incWordB"
+    elif i = LA_FN_INC_RESOLVE then "incResolve"
+    elif i = LA_FN_INC_READ then "incRead"
+    elif i = LA_FN_INC_OBSERVE then "incObserve"
+    elif i = LA_FN_INC_UNOBSERVE then "incUnobserve"
+    elif i = LA_FN_INC_BIND then "incBind"
+    elif i = LA_FN_INC_SWITCH then "incSwitch"
+    elif i = LA_FN_INC_CONST then "incConst"
+    elif i = LA_FN_INC_COMMIT_NEW then "incCommitNew"
+    elif i = LA_FN_INC_SETTLE then "incSettle"
     else "incMkNode"
 
 // ---- Live-program detection and the pristine behavior registry -----------------------------------------
@@ -466,8 +505,28 @@ let rec laHasRunSystemIn (n: int) (actorShadowed: bool) (rem: int) (src: int arr
                 i <- i + 1
             hit
 
+// `SymRegion.LiveFlag`: `1` / `2` (low bits) without / with a reachable `Actor.runSystem`, plus this flag.
+let literal LA_LIVE_MASK = 3
+let literal LA_LIVE_DYN_DEMAND = 4
+
+/// True iff the program names `Incremental.observe` or `Incremental.unobserve`: its observers decide which nodes are
+/// demanded. Any other program demands every derived node it uses statically.
+let laNamesObservers (src: int array) (tok: TokenSoA) (st: int array) : bool =
+    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
+    let mutable found = false
+    let mutable t = 2
+    while t < n && not found do
+        invariant (2 <= t && (t <= n || n < 2))
+        decreases (n - t)
+        if tok.Kind.[t] = TokenKind.Ident && tok.Kind.[t - 1] = TokenKind.Dot && tok.Kind.[t - 2] = TokenKind.Ident
+            && tokEqLit src tok (t - 2) "Incremental" && (tokEqLit src tok t "observe" || tokEqLit src tok t "unobserve") then found <- true
+        t <- t + 1
+    found
+
 /// Computes structural reachability of `Actor.runSystem` from `[<EntryPoint>]` / `main` / top-level `do` and 0-arg
-/// init bindings (ignoring dead uncalled functions and erased contracts) and caches it in `SymRegion.LiveFlag`.
+/// init bindings (ignoring dead uncalled functions and erased contracts) and caches it in `SymRegion.LiveFlag`,
+/// together with `LA_LIVE_DYN_DEMAND` for programs that register observers.
 let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let fnLim0 = if fnCntRaw < 0 then 0 else fnCntRaw
@@ -535,11 +594,32 @@ let laInitLiveProgram (fnSkip: int) (fnCntRaw: int) (src: int array) (tok: Token
                 let body = ast.F5.[dn]
                 if body >= 0 && laHasRunSystemIn body false LA_DEPTH src tok ast ex fnMask work workTail fnSkip0 fnCnt sym then
                     found <- true
-    sym.Raw.[symSlot SymRegion.LiveFlag] <- if found then 2 else 1
+    sym.Raw.[symSlot SymRegion.LiveFlag] <- (if found then 2 else 1) + (if laNamesObservers src tok st then LA_LIVE_DYN_DEMAND else 0)
 
 /// True iff the program calls `Actor.runSystem` in reachable runtime code (cached in `SymRegion.LiveFlag`).
 let laLiveProgram (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
-    sym.Raw.[symSlot SymRegion.LiveFlag] = 2
+    (sym.Raw.[symSlot SymRegion.LiveFlag] &&& LA_LIVE_MASK) = 2
+
+/// `1` iff the node created by the `Incremental` call whose module token is `t` is demanded statically
+/// (`incremental-computation.md` §6.3): the program registers no observers, and the node is not bound by a
+/// `let name = Incremental...` whose name never occurs again.
+let laStaticRoot (t: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    ensure fun r -> r = 0 || r = 1
+    let nRaw = st.[(stSlotIdx StateSlot.TokCnt)]
+    let n = if nRaw > tok.Kind.Length then tok.Kind.Length elif nRaw < 0 then 0 else nRaw
+    if (sym.Raw.[symSlot SymRegion.LiveFlag] &&& LA_LIVE_DYN_DEMAND) <> 0 then 0
+    elif t < 3 || t >= n || tok.Kind.[t - 1] <> TokenKind.Eq || tok.Kind.[t - 2] <> TokenKind.Ident || tok.Kind.[t - 3] <> TokenKind.Let then 1
+    else
+        let off = tokStart tok (t - 2)
+        let len = tokLen tok (t - 2)
+        let mutable used = 0
+        let mutable u = t + 1
+        while u < n && used = 0 do
+            invariant (t < u && u <= n && (used = 0 || used = 1))
+            decreases (n - u)
+            if tok.Kind.[u] = TokenKind.Ident && tokLen tok u = len && bytesEq src (tokStart tok u) len src off len then used <- 1
+            u <- u + 1
+        used
 
 /// True iff callee node `c` is a suspension cut: `Actor.<postAndReply family>` or `Actor.receive` (syntactically).
 let laIsPostCallee (c: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : bool =
@@ -724,7 +804,6 @@ let laNewCtx (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : 
     c
 
 /// True iff every token, literal and runtime function the lowering of family `inc` (Incremental) needs resolved.
-/// `rtK16` and up exist only in the actor prelude: an incremental lowering must hold its words in `LA_INC_WORDS` binders.
 let laReady (c: LaCtx) (inc: bool) : bool =
     let mutable ok = true
     let mutable i = 0
@@ -732,8 +811,10 @@ let laReady (c: LaCtx) (inc: bool) : bool =
         invariant (0 <= i && i <= LA_TK_CNT)
         decreases (LA_TK_CNT - i)
         let needed =
-            if inc then i = LA_TK_INC_RT || i = LA_TK_F_ID || (i >= LA_TK_A0 && i < LA_TK_A0 + LA_ARG_CAP) || (i >= LA_TK_X && i <= LA_TK_OLD) || (i >= LA_TK_K0 && i < LA_TK_K0 + LA_INC_WORDS)
-            else i <> LA_TK_INC_RT
+            if inc then
+                i = LA_TK_INC_RT || i = LA_TK_F_ID || i = LA_TK_F_VER || i = LA_TK_FLOAT || (i >= LA_TK_A0 && i < LA_TK_A0 + LA_ARG_CAP)
+                    || (i >= LA_TK_X && i <= LA_TK_OLD) || (i >= LA_TK_K0 && i < LA_TK_K0 + LA_K_CAP)
+            else i <> LA_TK_INC_RT && i <> LA_TK_F_VER && i <> LA_TK_FLOAT
         if c.Tk.[i] < 0 && needed then ok <- false
         i <- i + 1
     let lo = if inc then LA_FN_ACTOR_CNT else 0
@@ -879,11 +960,19 @@ let laLeaf (ty: int) : int =
     elif ty = (int PrimType.Bool) then LA_LEAF_BOOL
     else LA_LEAF_NONE
 
+/// Leaf kind of type `ty` in a node value (`inc`), which stores floats as well, or in a message.
+let laLeafIn (inc: bool) (ty: int) : int =
+    if inc && isFloatTy ty then LA_LEAF_FLOAT else laLeaf ty
+
 let laIsUnit (ty: int) : bool =
     ty = (int PrimType.Unit)
 
 let laIsRec (ty: int) : bool =
     ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase)
+
+/// True iff a field of type `fldTy` is a float buffer of the `Signal` / named `Tensor` carrier `recTy`.
+let laIsBuffer (recTy: int) (fldTy: int) (sym: SymStore) : bool =
+    naIsNamedTy sym recTy && fldTy = naFloatArrTy sym
 
 let laIsTup (ty: int) : bool =
     ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase)
@@ -919,12 +1008,21 @@ let laRecShape (ty: int) (src: int array) (sym: SymStore) (st: int array) : int 
             elif fc = 2 && laFieldIs ro 0 "Id" src sym && laFieldIs ro 1 "Version" src sym then LA_REC_INC
             else LA_REC_PLAIN
 
-/// Number of scalar words of type `ty`, or `-1` when it is not word-encodable.
-let rec laWords (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int array) : int =
+/// Token naming field `fi` of record type `ty`, or `-1`. Synthetic carriers use non-identifier spellings.
+let laFieldTok (ty: int) (fi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
+    if gfIsGeoTy sym ty then sbFieldTok ty fi (-1) src tok sym st
+    else
+        let fo = sym.Core.Rec.FldStart.[ty - (int TypeRange.RecBase)] + fi
+        if fo < 0 || fo >= sym.Core.RecFld.NameOff.Length then -1
+        else laFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st
+
+/// Number of slots of type `ty` in a node value (`inc`) or a message, or `-1` when it is not encodable. Node values
+/// hold the buffers of `Signal` and named `Tensor` carriers, which are immutable, by handle.
+let rec laSlots (inc: bool) (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0)
     decreases rem
     if laIsUnit ty then 0
-    elif laLeaf ty <> LA_LEAF_NONE || laIsTagDu ty sym st then 1
+    elif laLeafIn inc ty <> LA_LEAF_NONE || laIsTagDu ty sym st then 1
     elif rem = 0 then -1
     elif laIsRec ty then
         let ro = ty - (int TypeRange.RecBase)
@@ -940,7 +1038,10 @@ let rec laWords (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int a
                 invariant (0 <= i && i <= fc)
                 decreases (fc - i)
                 let fo = fStart + i
-                let w = if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then laWords sym.Core.RecFld.Ty.[fo] (rem - 1) src sym st else -1
+                let w =
+                    if fo < 0 || fo >= sym.Core.RecFld.Ty.Length then -1
+                    elif inc && laIsBuffer ty sym.Core.RecFld.Ty.[fo] sym then 1
+                    else laSlots inc sym.Core.RecFld.Ty.[fo] (rem - 1) src sym st
                 total <- if w < 0 || total > 4096 then -1 else total + w
                 i <- i + 1
             total
@@ -956,11 +1057,20 @@ let rec laWords (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int a
             while i < ar && total >= 0 do
                 invariant (0 <= i && i <= ar)
                 decreases (ar - i)
-                let w = laWords (phgTupElemTy sym ti i) (rem - 1) src sym st
+                let w = laSlots inc (phgTupElemTy sym ti i) (rem - 1) src sym st
                 total <- if w < 0 || total > 4096 then -1 else total + w
                 i <- i + 1
             total
     else -1
+
+/// Number of scalar words of type `ty` in a message, or `-1` when it is not word-encodable.
+let laWords (ty: int) (rem: int) (src: int array) (sym: SymStore) (st: int array) : int =
+    require (rem >= 0)
+    laSlots false ty rem src sym st
+
+/// Number of slots of type `ty` in a node value, or `-1` when it is not encodable.
+let laIncWords (ty: int) (src: int array) (sym: SymStore) (st: int array) : int =
+    laSlots true ty LA_TY_DEPTH src sym st
 
 /// Ok / Error types of result type `ty` into `out.[0..1]`; `false` when `ty` is not a result.
 let laResultTys (ty: int) (out: int array) (sym: SymStore) (st: int array) : bool =
@@ -983,7 +1093,8 @@ let laFnParam (ty: int) (i: int) (sym: SymStore) : int =
 
 // ---- Encoders ------------------------------------------------------------------------------------
 
-/// Path expression `root.f1.f2...` (field token slots in `steps.[0 .. depth - 1]`, raw tokens).
+/// Path expression `root.f1.f2...` (field token slots in `steps.[0 .. depth - 1]`, raw tokens). `F5 = -2` marks the
+/// reads as synthesized: they may name the fields of a geometric or tensor carrier, which user code cannot.
 let laPath (rootTok: int) (steps: int array) (depth: int) (ast: AstSoA) (st: int array) : int =
     let mutable e = dsmVar rootTok ast st
     let lim = if depth < 0 then 0 elif depth > steps.Length then steps.Length else depth
@@ -991,7 +1102,7 @@ let laPath (rootTok: int) (steps: int array) (depth: int) (ast: AstSoA) (st: int
     while i < lim do
         invariant (0 <= i && i <= lim)
         decreases (lim - i)
-        e <- allocAst ast st (int NodeKind.Field) e steps.[i] 0 0 0
+        e <- allocAst ast st (int NodeKind.Field) e steps.[i] 0 0 (-2)
         i <- i + 1
     e
 
@@ -1073,13 +1184,29 @@ let laDecTagDu (c: LaCtx) (ty: int) (wExpr: int) (src: int array) (tok: TokenSoA
                 dsmUnit ast st
             else allocAst ast st (int NodeKind.Match) wExpr armAt (cc + 1) anchor 0
 
+/// `float <v>` with result type `ty`: drops (`ty = float`) or restores a unit of measure.
+let laToFloat (c: LaCtx) (ty: int) (v: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    let a : int array = Array.create 1 v
+    let at = dsmExList a 1 ex st
+    if at < 0 then
+        laFail c
+        v
+    else
+        let n = allocAst ast st (int NodeKind.Call) (laVar c LA_TK_FLOAT ast st) at 1 0 0
+        ast.Aux.[n] <- 0 - ty - 100
+        n
+
 /// Appends the leaves of the value at path `(rootTok, steps, depth)` of type `ty` to the put chain `at`, staging
 /// tuple destructurings into `stmts` (count in `stmtCnt.[0]`). Returns the extended chain.
 let rec laEnc (c: LaCtx) (putFn: int) (ty: int) (rootTok: int) (steps: int array) (depth: int) (at: int) (stmts: int array) (stmtCnt: int array) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0 && stmtCnt.Length >= 1)
     decreases rem
-    let lf = laLeaf ty
+    let inc = putFn = LA_FN_INC_PUT
+    let lf = laLeafIn inc ty
     if laIsUnit ty then at
+    elif lf = LA_LEAF_FLOAT then
+        let v = laPath rootTok steps depth ast st
+        laCall2 c LA_FN_INC_PUTF at (if ty = (int PrimType.Float) then v else laToFloat c (int PrimType.Float) v ast ex st) ast ex st
     elif lf = LA_LEAF_INT then laCall2 c putFn at (laPath rootTok steps depth ast st) ast ex st
     elif lf = LA_LEAF_BOOL then laCall2 c putFn at (laIf (laPath rootTok steps depth ast st) (dsmInt c.D 1 ast st) (dsmInt c.D 0 ast st) ast st) ast ex st
     elif laIsTagDu ty sym st then laCall2 c putFn at (laEncTagDu c ty (laPath rootTok steps depth ast st) src tok ast ex sym st) ast ex st
@@ -1103,11 +1230,12 @@ let rec laEnc (c: LaCtx) (putFn: int) (ty: int) (rootTok: int) (steps: int array
                 decreases (fc - i)
                 let fo = fStart + i
                 if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
-                    let ft = laFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st
+                    let ft = laFieldTok ty i src tok sym st
                     if ft < 0 then laFail c
                     else
                         steps.[depth] <- ft
-                        cur <- laEnc c putFn sym.Core.RecFld.Ty.[fo] rootTok steps (depth + 1) cur stmts stmtCnt (rem - 1) src tok ast ex sym st
+                        if inc && laIsBuffer ty sym.Core.RecFld.Ty.[fo] sym then cur <- laCall2 c LA_FN_INC_PUTB cur (laPath rootTok steps (depth + 1) ast st) ast ex st
+                        else cur <- laEnc c putFn sym.Core.RecFld.Ty.[fo] rootTok steps (depth + 1) cur stmts stmtCnt (rem - 1) src tok ast ex sym st
                 i <- i + 1
             cur
     elif laIsTup ty then
@@ -1188,8 +1316,14 @@ let laPinTy (c: LaCtx) (ty: int) (expr: int) (ast: AstSoA) (ex: int array) (st: 
 let rec laDec (c: LaCtx) (readFn: int) (baseTok: int) (baseFld: int) (toks: int array) (tokCnt: int) (ty: int) (off: int array) (rem: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (rem >= 0 && off.Length >= 1)
     decreases rem
-    let lf = laLeaf ty
+    let inc = readFn = LA_FN_INC_WORD
+    let lf = laLeafIn inc ty
     if laIsUnit ty then dsmUnit ast st
+    elif lf = LA_LEAF_FLOAT then
+        let k = off.[0]
+        off.[0] <- k + 1
+        let v = laRead c LA_FN_INC_WORDF baseTok baseFld k ast ex st
+        if ty = (int PrimType.Float) then v else laToFloat c ty v ast ex st
     elif lf <> LA_LEAF_NONE then
         let k = off.[0]
         off.[0] <- k + 1
@@ -1236,10 +1370,14 @@ let rec laDec (c: LaCtx) (readFn: int) (baseTok: int) (baseFld: int) (toks: int 
                     decreases (fc - i)
                     let fo = fStart + i
                     if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
-                        let ft = laFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st
+                        let ft = laFieldTok ty i src tok sym st
                         if ft < 0 then laFail c
                         pairs.[i * 2] <- ft
-                        pairs.[i * 2 + 1] <- laDec c readFn baseTok baseFld toks tokCnt sym.Core.RecFld.Ty.[fo] off (rem - 1) src tok ast ex sym st
+                        if inc && laIsBuffer ty sym.Core.RecFld.Ty.[fo] sym then
+                            let k = off.[0]
+                            off.[0] <- k + 1
+                            pairs.[i * 2 + 1] <- laRead c LA_FN_INC_WORDB baseTok baseFld k ast ex st
+                        else pairs.[i * 2 + 1] <- laDec c readFn baseTok baseFld toks tokCnt sym.Core.RecFld.Ty.[fo] off (rem - 1) src tok ast ex sym st
                     else laFail c
                     i <- i + 1
                 let at = dsmExList pairs (fc * 2) ex st
@@ -1349,7 +1487,7 @@ let rec laRebuild (c: LaCtx) (ty: int) (leafToks: int array) (leafCnt: int) (idx
                     decreases (fc - i)
                     let fo = fStart + i
                     if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
-                        pairs.[i * 2] <- laFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st
+                        pairs.[i * 2] <- laFieldTok ty i src tok sym st
                         pairs.[i * 2 + 1] <- laRebuild c sym.Core.RecFld.Ty.[fo] leafToks leafCnt idx (rem - 1) src tok ast ex sym st
                     else laFail c
                     i <- i + 1
@@ -1690,7 +1828,7 @@ let rec laHoist (c: LaCtx) (ty: int) (rootTok: int) (steps: int array) (depth: i
                 decreases (fc - i)
                 let fo = fStart + i
                 if fo >= 0 && fo < sym.Core.RecFld.Ty.Length then
-                    let ft = laFindTokBytes sym.Core.RecFld.NameOff.[fo] sym.Core.RecFld.NameLen.[fo] src tok st
+                    let ft = laFieldTok ty i src tok sym st
                     if ft < 0 then ok <- false
                     else
                         steps.[depth] <- ft
@@ -2154,29 +2292,45 @@ let laHelperBody (c: LaCtx) (code: int) (argTys: int array) (argCnt: int) (retTy
         a.[3] <- laVar c (LA_TK_A0 + 2) ast st
         a.[4] <- laVar c (LA_TK_A0 + 3) ast st
         laCall c LA_FN_SUPERVISE a 5 ast ex st
-    elif code = AC_IN_RUN_SYSTEM && argCnt = 2 then laCall2 c LA_FN_RUN (laVar c LA_TK_A0 ast st) (laVar c (LA_TK_A0 + 1) ast st) ast ex st
-    elif code = AC_IN_INC_VAR && argCnt = 1 then
-        let w = laWords argTys.[0] LA_TY_DEPTH src sym st
+    elif code = AC_IN_RUN_SYSTEM && argCnt = 2 then
+        let run = laCall2 c LA_FN_RUN (laVar c LA_TK_A0 ast st) (laVar c (LA_TK_A0 + 1) ast st) ast ex st
+        if c.Fn.[LA_FN_INC_SETTLE] < 0 || c.FnTk.[LA_FN_INC_SETTLE] < 0 || laTk c LA_TK_INC_RT < 0 then run
+        else
+            // A completed turn is a stabilization boundary for `Incremental` graphs.
+            let ps : int array = Array.zeroCreate 1
+            ps.[0] <- laParam xTk (int PrimType.Int) ast st
+            let items : int array = Array.zeroCreate 2
+            items.[0] <- laCall1 c LA_FN_ON_TURN (dsmLambda ps 1 (laCall0 c LA_FN_INC_SETTLE ast ex st) ast ex st) ast ex st
+            items.[1] <- run
+            dsmBlock items 2 ast ex st
+    elif (code = AC_IN_INC_VAR || code = AC_IN_INC_RETURN) && argCnt = 1 then
+        let w = laIncWords argTys.[0] src sym st
         if w < 0 || w > LA_INC_WORDS then -1
         else
             let items : int array = Array.zeroCreate 3
             items.[0] <- laLet nTk (int PrimType.Int) (laEncode c LA_FN_INC_BEGIN LA_FN_INC_PUT argTys.[0] (laTk c LA_TK_A0) src tok ast ex sym st) ast st
-            items.[1] <- laLet xTk (int PrimType.Int) (laCall1 c LA_FN_INC_VAR (dsmVar nTk ast st) ast ex st) ast st
+            items.[1] <- laLet xTk (int PrimType.Int) (laCall1 c (if code = AC_IN_INC_VAR then LA_FN_INC_VAR else LA_FN_INC_CONST) (dsmVar nTk ast st) ast ex st) ast st
             items.[2] <- laCall2 c LA_FN_INC_MK (dsmVar xTk ast st) (laCall1 c LA_FN_INC_VERSION (dsmVar xTk ast st) ast ex st) ast ex st
             dsmBlock items 3 ast ex st
     elif code = AC_IN_INC_SET && argCnt = 2 then
-        let w = laWords argTys.[1] LA_TY_DEPTH src sym st
+        let w = laIncWords argTys.[1] src sym st
         if w < 0 || w > LA_INC_WORDS then -1
         else
             let items : int array = Array.zeroCreate 2
             items.[0] <- laLet nTk (int PrimType.Int) (laEncode c LA_FN_INC_BEGIN LA_FN_INC_PUT argTys.[1] (laTk c (LA_TK_A0 + 1)) src tok ast ex sym st) ast st
-            items.[1] <- laCall2 c LA_FN_INC_SET (laArgField c 0 LA_TK_F_ID (-1) ast st) (dsmVar nTk ast st) ast ex st
+            items.[1] <- laCall3 c LA_FN_INC_SET (laArgField c 0 LA_TK_F_ID (-1) ast st) (laArgField c 0 LA_TK_F_VER (-1) ast st) (dsmVar nTk ast st) ast ex st
             dsmBlock items 2 ast ex st
     elif code = AC_IN_INC_STABILIZE then laCall0 c LA_FN_INC_STABILIZE ast ex st
+    elif (code = AC_IN_INC_OBSERVE || code = AC_IN_INC_UNOBSERVE) && argCnt = 1 then
+        laCall2 c (if code = AC_IN_INC_OBSERVE then LA_FN_INC_OBSERVE else LA_FN_INC_UNOBSERVE) (laArgField c 0 LA_TK_F_ID (-1) ast st) (laArgField c 0 LA_TK_F_VER (-1) ast st) ast ex st
     elif code = AC_IN_INC_READ && argCnt = 1 then
-        let w = laWords retTy LA_TY_DEPTH src sym st
+        let w = laIncWords retTy src sym st
         if w < 0 || w > LA_INC_WORDS then -1
-        else laDecode c LA_FN_INC_WORD (laTk c LA_TK_A0) LA_TK_F_ID retTy 0 src tok ast ex sym st
+        else
+            let items : int array = Array.zeroCreate 2
+            items.[0] <- laLet nTk (int PrimType.Int) (laCall2 c LA_FN_INC_READ (laArgField c 0 LA_TK_F_ID (-1) ast st) (laArgField c 0 LA_TK_F_VER (-1) ast st) ast ex st) ast st
+            items.[1] <- laDecode c LA_FN_INC_WORD nTk (-1) retTy 0 src tok ast ex sym st
+            dsmBlock items 2 ast ex st
     else -1
 
 /// `fun rtA0 .. rtA<n-1> -> <body>` with parameters pinned to the call's argument types.
@@ -2757,31 +2911,46 @@ let laSpawn (c: LaCtx) (behP: int) (initP: int) (checkedBeh: int) (behTy: int) (
             items.[cnt + 2] <- laIf (dsmBinop (int TokenKind.Ge) (dsmVar nTk ast st) (dsmInt c.D 0 ast st) ast st) ok err ast st
             dsmBlock items (cnt + 3) ast ex st
 
-/// `let rtN = <encode rtNew>; IncrementalRuntime.incCommit rtX rtN`: commits the recomputed value of type `cTy`.
-let laCommit (c: LaCtx) (cTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+/// `let rtN = <encode rtNew>; IncrementalRuntime.<commitFn> rtX rtN`: commits the recomputed value of type `cTy`.
+let laCommit (c: LaCtx) (commitFn: int) (cTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let nTk = laTk c LA_TK_N
     let items : int array = Array.zeroCreate 2
     items.[0] <- laLet nTk (int PrimType.Int) (laEncode c LA_FN_INC_BEGIN LA_FN_INC_PUT cTy (laTk c LA_TK_NEW) src tok ast ex sym st) ast st
-    items.[1] <- laCall2 c LA_FN_INC_COMMIT (laVar c LA_TK_X ast st) (dsmVar nTk ast st) ast ex st
+    items.[1] <- laCall2 c commitFn (laVar c LA_TK_X ast st) (dsmVar nTk ast st) ast ex st
     dsmBlock items 2 ast ex st
 
-/// `Incremental.map1 cutoff src compute` / `map2 cutoff a b compute` (pristine copies; `fnTy` is the node
-/// function's type): a derived node whose recompute closure decodes its sources, applies the node function, and
-/// commits the new value unless the cutoff accepts it.
-let laMap (c: LaCtx) (cutP: int) (srcA: int) (srcB: int) (compP: int) (fnTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+/// `IncrementalRuntime.incResolve rtA<i>.Id rtA<i>.Version`: the live node named by handle argument `i`.
+let laResolveArg (c: LaCtx) (i: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    laCall2 c LA_FN_INC_RESOLVE (laArgField c i LA_TK_F_ID (-1) ast st) (laArgField c i LA_TK_F_VER (-1) ast st) ast ex st
+
+/// `fun rtX -> body`: the recompute closure of node `rtX`.
+let laRecompute (c: LaCtx) (body: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    let ps : int array = Array.zeroCreate 1
+    ps.[0] <- laParam (laTk c LA_TK_X) (int PrimType.Int) ast st
+    dsmLambda ps 1 body ast ex st
+
+/// Result type of function type `ty`, or `Unknown`.
+let laFnRet (ty: int) (sym: SymStore) : int =
+    let so = ty - (int TypeRange.FnBase)
+    if ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) && so < sym.Core.FnSig.RetTy.Length then sym.Core.FnSig.RetTy.[so] else (int PrimType.Unknown)
+
+/// `Incremental.map1 cutoff src compute` / `map2 cutoff a b compute` (pristine copies; `fnTy` is the node function's
+/// type): a derived node whose recompute closure decodes its sources, applies the node function, and commits the new
+/// value unless the cutoff accepts it. `cutP < 0` (`map` / `zipWith`) is the structural-equality cutoff of the runtime.
+/// `root` is `1` when the program demands the node statically.
+let laMap (c: LaCtx) (cutP: int) (srcA: int) (srcB: int) (compP: int) (fnTy: int) (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let two = srcB >= 0
     let aTy = laFnParam fnTy 0 sym
     let bTy = if two then laFnParam fnTy 1 sym else (int PrimType.Unknown)
-    let so = fnTy - (int TypeRange.FnBase)
-    let cTy = if fnTy >= (int TypeRange.FnBase) && fnTy < (int TypeRange.TvarBase) && so < sym.Core.FnSig.RetTy.Length then sym.Core.FnSig.RetTy.[so] else (int PrimType.Unknown)
-    let aW = laWords aTy LA_TY_DEPTH src sym st
-    let bW = if two then laWords bTy LA_TY_DEPTH src sym st else 0
-    let cW = laWords cTy LA_TY_DEPTH src sym st
+    let cTy = laFnRet fnTy sym
+    let aW = laIncWords aTy src sym st
+    let bW = if two then laIncWords bTy src sym st else 0
+    let cW = laIncWords cTy src sym st
     let xTk = laTk c LA_TK_X
     let nTk = laTk c LA_TK_N
     let newTk = laTk c LA_TK_NEW
     let oldTk = laTk c LA_TK_OLD
-    if cutP < 0 || srcA < 0 || compP < 0 || aW < 0 || aW > LA_INC_WORDS || cW < 0 || cW > LA_INC_WORDS
+    if srcA < 0 || compP < 0 || aW < 0 || aW > LA_INC_WORDS || cW < 0 || cW > LA_INC_WORDS
         || (two && (bW < 0 || bW > LA_INC_WORDS)) then -1
     else
         let avoidK : int array = Array.create 2 (-1)
@@ -2791,31 +2960,55 @@ let laMap (c: LaCtx) (cutP: int) (srcA: int) (srcB: int) (compP: int) (fnTy: int
         let srcArgs : int array = Array.zeroCreate 2
         srcArgs.[0] <- laDecode c LA_FN_INC_WORD k0 (-1) aTy 0 src tok ast ex sym st
         if two then srcArgs.[1] <- laDecode c LA_FN_INC_WORD k1 (-1) bTy 0 src tok ast ex sym st
-        let cutArgs : int array = Array.zeroCreate 2
-        cutArgs.[0] <- dsmVar oldTk ast st
-        cutArgs.[1] <- dsmVar newTk ast st
-        // Decode `rtOld` only inside the non-fresh branch so first stabilization never decodes zeroed storage.
-        let elseStmts : int array = Array.zeroCreate 2
-        elseStmts.[0] <- laLet oldTk cTy (laDecode c LA_FN_INC_WORD xTk (-1) cTy 0 src tok ast ex sym st) ast st
-        elseStmts.[1] <- laIf (laApply c cutP cutArgs 2 oldTk newTk src tok ast ex st) (dsmBool false ast st) (laCommit c cTy src tok ast ex sym st) ast st
         let rb : int array = Array.zeroCreate 2
         rb.[0] <- laLet newTk cTy (laApply c compP srcArgs (if two then 2 else 1) k0 k1 src tok ast ex st) ast st
-        rb.[1] <- laIf (laCall1 c LA_FN_INC_FRESH (dsmVar xTk ast st) ast ex st) (laCommit c cTy src tok ast ex sym st) (dsmBlock elseStmts 2 ast ex st) ast st
-        let rps : int array = Array.zeroCreate 1
-        rps.[0] <- laParam xTk (int PrimType.Int) ast st
-        let recompute = dsmLambda rps 1 (dsmBlock rb 2 ast ex st) ast ex st
+        if cutP < 0 then rb.[1] <- laCommit c LA_FN_INC_COMMIT_NEW cTy src tok ast ex sym st
+        else
+            let cutArgs : int array = Array.zeroCreate 2
+            cutArgs.[0] <- dsmVar oldTk ast st
+            cutArgs.[1] <- dsmVar newTk ast st
+            // Decode `rtOld` only inside the non-fresh branch so first stabilization never decodes zeroed storage.
+            let elseStmts : int array = Array.zeroCreate 2
+            elseStmts.[0] <- laLet oldTk cTy (laDecode c LA_FN_INC_WORD xTk (-1) cTy 0 src tok ast ex sym st) ast st
+            elseStmts.[1] <- laIf (laApply c cutP cutArgs 2 oldTk newTk src tok ast ex st) (dsmBool false ast st) (laCommit c LA_FN_INC_COMMIT cTy src tok ast ex sym st) ast st
+            rb.[1] <- laIf (laCall1 c LA_FN_INC_FRESH (dsmVar xTk ast st) ast ex st) (laCommit c LA_FN_INC_COMMIT cTy src tok ast ex sym st) (dsmBlock elseStmts 2 ast ex st) ast st
+        // Both sources are evaluated before `k0` / `k1` are bound, so neither can be captured by them.
         let items : int array = Array.zeroCreate 6
         items.[0] <- laLet (laTk c (LA_TK_A0 + 1)) (int PrimType.Unknown) srcA ast st
-        items.[1] <- laLet k0 (int PrimType.Int) (laArgField c 1 LA_TK_F_ID (-1) ast st) ast st
-        if two then
-            items.[2] <- laLet (laTk c (LA_TK_A0 + 2)) (int PrimType.Unknown) srcB ast st
-            items.[3] <- laLet k1 (int PrimType.Int) (laArgField c 2 LA_TK_F_ID (-1) ast st) ast st
-        else
-            items.[2] <- dsmUnit ast st
-            items.[3] <- laLet k1 (int PrimType.Int) (laInt c (-1) ast st) ast st
-        items.[4] <- laLet nTk (int PrimType.Int) (laCall3 c LA_FN_INC_MAP (dsmVar k0 ast st) (dsmVar k1 ast st) recompute ast ex st) ast st
+        items.[1] <- if two then laLet (laTk c (LA_TK_A0 + 2)) (int PrimType.Unknown) srcB ast st else dsmUnit ast st
+        items.[2] <- laLet k0 (int PrimType.Int) (laResolveArg c 1 ast ex st) ast st
+        items.[3] <- laLet k1 (int PrimType.Int) (if two then laResolveArg c 2 ast ex st else laInt c 0 ast st) ast st
+        let a : int array = Array.zeroCreate 4
+        a.[0] <- dsmVar k0 ast st
+        a.[1] <- dsmVar k1 ast st
+        a.[2] <- laInt c root ast st
+        a.[3] <- laRecompute c (dsmBlock rb 2 ast ex st) ast ex st
+        items.[4] <- laLet nTk (int PrimType.Int) (laCall c LA_FN_INC_MAP a 4 ast ex st) ast st
         items.[5] <- laCall2 c LA_FN_INC_MK (dsmVar nTk ast st) (laCall1 c LA_FN_INC_VERSION (dsmVar nTk ast st) ast ex st) ast ex st
         if laFailed c then -1 else dsmBlock items 6 ast ex st
+
+/// `Incremental.bind src choose` (pristine copies; `fnTy` is the continuation's type): a dynamic node whose selector
+/// closure decodes the source, applies the continuation, and makes the node it returns the active child.
+let laBind (c: LaCtx) (srcA: int) (chooseP: int) (fnTy: int) (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let aTy = laFnParam fnTy 0 sym
+    let childTy = laFnRet fnTy sym
+    let aW = laIncWords aTy src sym st
+    let nTk = laTk c LA_TK_N
+    let newTk = laTk c LA_TK_NEW
+    if srcA < 0 || chooseP < 0 || aW < 0 || aW > LA_INC_WORDS || laRecShape childTy src sym st <> LA_REC_INC then -1
+    else
+        let avoidK : int array = Array.create 1 (-1)
+        let k0 = laPickSafeK c avoidK 0 chooseP (-1) src tok ast ex
+        let srcArgs : int array = Array.create 1 (laDecode c LA_FN_INC_WORD k0 (-1) aTy 0 src tok ast ex sym st)
+        let rb : int array = Array.zeroCreate 2
+        rb.[0] <- laLet newTk childTy (laApply c chooseP srcArgs 1 k0 (-1) src tok ast ex st) ast st
+        rb.[1] <- laCall3 c LA_FN_INC_SWITCH (laVar c LA_TK_X ast st) (laField c (dsmVar newTk ast st) LA_TK_F_ID ast st) (laField c (dsmVar newTk ast st) LA_TK_F_VER ast st) ast ex st
+        let items : int array = Array.zeroCreate 4
+        items.[0] <- laLet (laTk c (LA_TK_A0 + 1)) (int PrimType.Unknown) srcA ast st
+        items.[1] <- laLet k0 (int PrimType.Int) (laResolveArg c 1 ast ex st) ast st
+        items.[2] <- laLet nTk (int PrimType.Int) (laCall3 c LA_FN_INC_BIND (dsmVar k0 ast st) (laInt c root ast st) (laRecompute c (dsmBlock rb 2 ast ex st) ast ex st) ast ex st) ast st
+        items.[3] <- laCall2 c LA_FN_INC_MK (dsmVar nTk ast st) (laCall1 c LA_FN_INC_VERSION (dsmVar nTk ast st) ast ex st) ast ex st
+        if laFailed c then -1 else dsmBlock items 4 ast ex st
 
 // ---- Entry points --------------------------------------------------------------------------------------
 
@@ -2837,26 +3030,30 @@ let rec laMarkEscapes (n: int) (rem: int) (ast: AstSoA) (ex: int array) (sym: Sy
 /// True iff intrinsic code `code` is lowered onto the live runtimes (`live`: the program calls `Actor.runSystem`).
 let laLowers (code: int) (live: bool) : bool =
     code = AC_IN_RUN_SYSTEM || code = AC_IN_RECEIVE || code = AC_IN_PR_CUR_TOKEN || code = AC_IN_PR_SUPERVISE
-        || (code >= AC_IN_INC_VAR && code <= AC_IN_INC_READ)
+        || acIsIncremental code
         || (live && (code = AC_IN_SELF || code = AC_IN_TELL || code = AC_IN_SEND_TOKEN || code = AC_IN_REPLY || code = AC_IN_SPAWN
                      || code = AC_IN_ARM_TIMER || code = AC_IN_PR_RESET || code = AC_IN_PR_RETIRE
                      || code = AC_IN_PA_SUBMIT || code = AC_IN_PA_CANCEL || code = AC_IN_PA_COMPLETE))
 
 /// True iff code `code` is lowered in place over pristine copies of its arguments (not through a closed helper).
 let laInPlace (code: int) : bool =
-    code = AC_IN_SPAWN || code = AC_IN_INC_MAP1 || code = AC_IN_INC_MAP2
+    code = AC_IN_SPAWN || code = AC_IN_INC_MAP1 || code = AC_IN_INC_MAP2 || code = AC_IN_INC_BIND
 
 /// The unchecked lowering of checked intrinsic call `code` (argument types `argTys`, result type `retTy`;
 /// `pristine` holds unchecked argument copies for in-place codes; `checkedBeh` is the checked argument 0 for
-/// `Actor.spawn`): a closed helper lambda or an in-place expression, or `-1` when outside the supported shape.
-let laLower (code: int) (pristine: int array) (checkedBeh: int) (argTys: int array) (argCnt: int) (retTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+/// `Actor.spawn`; `root` is the static demand of a created node): a closed helper lambda or an in-place expression, or `-1`
+/// when outside the supported shape.
+let laLower (code: int) (pristine: int array) (checkedBeh: int) (argTys: int array) (argCnt: int) (retTy: int) (root: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     require (pristine.Length >= LA_ARG_CAP && argTys.Length >= LA_ARG_CAP)
     let c = laNewCtx src tok sym st
-    let inc = code >= AC_IN_INC_VAR && code <= AC_IN_INC_READ
+    let inc = acIsIncremental code
     if not (laReady c inc) || argCnt < 1 || argCnt > LA_ARG_CAP then -1
     elif code = AC_IN_SPAWN && argCnt = 2 then laSpawn c pristine.[0] pristine.[1] checkedBeh argTys.[0] src tok ast ex sym st
-    elif code = AC_IN_INC_MAP1 && argCnt = 3 then laMap c pristine.[0] pristine.[1] (-1) pristine.[2] argTys.[2] src tok ast ex sym st
-    elif code = AC_IN_INC_MAP2 && argCnt = 4 then laMap c pristine.[0] pristine.[1] pristine.[2] pristine.[3] argTys.[3] src tok ast ex sym st
+    elif code = AC_IN_INC_MAP1 && argCnt = 3 then laMap c pristine.[0] pristine.[1] (-1) pristine.[2] argTys.[2] root src tok ast ex sym st
+    elif code = AC_IN_INC_MAP1 && argCnt = 2 then laMap c (-1) pristine.[0] (-1) pristine.[1] argTys.[1] root src tok ast ex sym st
+    elif code = AC_IN_INC_MAP2 && argCnt = 4 then laMap c pristine.[0] pristine.[1] pristine.[2] pristine.[3] argTys.[3] root src tok ast ex sym st
+    elif code = AC_IN_INC_MAP2 && argCnt = 3 then laMap c (-1) pristine.[0] pristine.[1] pristine.[2] argTys.[2] root src tok ast ex sym st
+    elif code = AC_IN_INC_BIND && argCnt = 2 then laBind c pristine.[0] pristine.[1] argTys.[1] root src tok ast ex sym st
     else laHelper c code argTys argCnt retTy src tok ast ex sym st
 
 /// True iff `o` is an owned-fault constructor synthesized by `laLowerPost` (its callee names the prelude case
