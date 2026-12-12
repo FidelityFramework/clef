@@ -43,6 +43,7 @@ sources = [
     "Frontend/TypeChecker/FileChecker.clef",
     "Verification/Contracts/DContContractVerifier.clef",
     "Baker/DContAndActorElaborator.clef",
+    "Baker/TurnFuelInstrumentation.clef",
     "Baker/PhgBuilder.clef",
     "Verification/ProofKernel/KernelCore.clef",
     "Verification/ProofKernel/RelationalProductPhg.clef",

@@ -512,6 +512,56 @@ let rec ccScanCalleeCallsAt (n: int) (rem: int) (visited: int array) (work: int 
             i <- i + 1
         ok
 
+/// Whether callee body subtree `n` refers to a queued function still marked pending (`visited = 1`).
+let rec ccRefsPendingAt (n: int) (rem: int) (visited: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    require (rem >= 0)
+    decreases rem
+    if n < 0 || n >= ast.Kind.Length || rem = 0 then false
+    else
+        let k = (int ast.Kind.[n])
+        let cls =
+            if k = (int NodeKind.Call) then ccCallClass n src tok ast sym st
+            elif k = (int NodeKind.Var) || k = (int NodeKind.Field) then ccZeroArgRefClass n ast sym st
+            else CC_CALL_FREE
+        if cls >= 0 && cls < visited.Length && visited.[cls] = 1 then true
+        else
+            let cc = acChildCnt n ast
+            let mutable hit = false
+            let mutable i = 0
+            while i < cc && not hit do
+                invariant (0 <= i && i <= cc)
+                decreases (cc - i)
+                hit <- ccRefsPendingAt (acChildAt n i ast ex) (rem - 1) visited src tok ast ex sym st
+                i <- i + 1
+            hit
+
+/// True iff the call graph of the `cnt` queued functions has no cycle. Clef resolves forward references without `rec`,
+/// so mutual recursion can escape the `Rec` flag. Repeatedly settles (`visited = 2`) functions without a pending callee.
+let ccQueueIsAcyclic (cnt: int) (visited: int array) (work: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let rounds = cnt + 1
+    let mutable round = 0
+    let mutable pending = cnt
+    let mutable moved = true
+    while round < rounds && moved && pending > 0 do
+        invariant (0 <= round)
+        decreases (rounds - round)
+        moved <- false
+        let mutable i = 0
+        while i < cnt do
+            invariant (0 <= i)
+            decreases (cnt - i)
+            let fi = if i < work.Length then work.[i] else -1
+            if fi >= 0 && fi < visited.Length && visited.[fi] = 1 then
+                let dn = if fi < sym.Core.Fn.DeclNode.Length then sym.Core.Fn.DeclNode.[fi] else -1
+                let body = if dn >= 0 && dn < ast.Kind.Length then ast.F5.[dn] else -1
+                if not (ccRefsPendingAt body ast.Kind.Length visited src tok ast ex sym st) then
+                    visited.[fi] <- 2
+                    pending <- pending - 1
+                    moved <- true
+            i <- i + 1
+        round <- round + 1
+    pending <= 0
+
 /// Fuel-elision decision for one `Actor.turnStrictFuel budget turn` call node: `true` STRICTLY when the turn's
 /// loop/recursion back-edge count is proved within the literal `budget`, every transitively reachable callee is
 /// loop-free and non-recursive, and the turn makes no indirect or opaque foreign call. Accepts both inline
@@ -563,6 +613,7 @@ let ccTryElideTurnFuel (turnCall: int) (ok: int array) (visited: int array) (wor
                     elif not (ccScanCalleeCallsAt fb ast.Kind.Length visited work workCnt src tok ast ex sym st) then elidable <- false
                     wi <- wi + 1
                 let enq = if workCnt.[0] < 0 then 0 elif workCnt.[0] < work.Length then workCnt.[0] else work.Length
+                if elidable && not (ccQueueIsAcyclic enq visited work src tok ast ex sym st) then elidable <- false
                 let mutable ri = 0
                 while ri < enq do
                     invariant (0 <= ri && ri <= enq)

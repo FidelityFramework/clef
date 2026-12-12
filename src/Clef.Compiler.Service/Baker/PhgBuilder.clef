@@ -16,6 +16,7 @@ open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Compiler.Service.Baker.ReactorIncrementalElaborator
 open Clef.Compiler.Service.Baker.DContAndActorElaborator
+open Clef.Compiler.Service.Baker.TurnFuelInstrumentation
 open Clef.Compiler.Service.Baker.LiveActorLowering
 
 // =========================================================================
@@ -1293,6 +1294,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
     bakeLiveActors src tok ast ex sym st
     rxBakePhaseB src tok ast ex sym st
     bakeDContAndActors src tok ast ex sym st
+    bakeTurnFuel src tok ast ex sym st
     let _sFn = sym.Core.Fn
     let _sDu = sym.Core.Du
     let _sEnum = sym.Ext.Enum

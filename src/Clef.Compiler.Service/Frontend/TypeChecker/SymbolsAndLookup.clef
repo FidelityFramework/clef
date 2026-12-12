@@ -253,6 +253,9 @@ let reportOblDiag (msg: string) (st: int array) : unit =
         elif c5 = int '6' && c6 = int '0' then st.[(stSlotIdx StateSlot.LastDiagKind)] <- int LastDiagKind.SigConform // CCS8460
         elif c5 = int '6' && c6 = int '1' then st.[(stSlotIdx StateSlot.LastDiagKind)] <- int LastDiagKind.OpaqueType // CCS8461
 
+/// `aux` of an `UndefIdent` diagnostic that names an internal runtime module of `Clef.Core`.
+let literal DIAG_AUX_INTERNAL_MODULE = 1
+
 let reportOblDiagAtAux (msg: string) (off: int) (len: int) (diagId: int) (aux: int) (sym: SymStore) (st: int array) : unit =
     let _sDiag = sym.Ext.Diag
     let cnt = st.[(stSlotIdx StateSlot.DiagCnt)]

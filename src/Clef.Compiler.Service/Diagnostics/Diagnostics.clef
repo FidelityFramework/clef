@@ -393,6 +393,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.SyntaxPat -> "Syntax error: invalid pattern"
     | DiagKind.SyntaxExtern -> "Invalid [<FidelityExtern>] declaration (must be bodyless val)"
     | DiagKind.UndefType -> "Undefined type name"
+    | DiagKind.UndefIdent when aux = DIAG_AUX_INTERNAL_MODULE -> "Module is internal to the Clef.Core runtime and is not accessible from user code"
     | DiagKind.UndefIdent -> "Undefined value or identifier"
     | DiagKind.UndefFn -> "Undefined function or constructor"
     | DiagKind.UndefField -> "Record type does not define this field"
@@ -527,7 +528,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.SyntaxOffside -> "Syntax error: unexpected indentation (offside rule)"
     | DiagKind.LexInvalidEscape -> "Invalid escape sequence in string literal"
     | DiagKind.TypeMismatch ->
-        if aux = -1 then "Turn fuel check cannot be elided statically (requires bounded loops, non-recursive callees, and no opaque calls)"
+        if aux = -1 then "Turn fuel can be neither elided nor charged at run time (a turn must make direct calls only, with no operation of unknown cost)"
         elif aux = -2 then "Reactor levelization requires compile-time literal level >= 0 and width >= 1"
         elif aux = -3 then "Reactor tie-break component must be proved within its canonical key field (0 <= tag < 32768; 0 <= microstep, level, slot < 65536)"
         elif aux = -4 then "Reactor or protocol intrinsic has no single-image native elaboration"
@@ -539,6 +540,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
 
 let diagHintStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
+    | DiagKind.UndefIdent when aux = DIAG_AUX_INTERNAL_MODULE -> "Use the public Actor, Mailbox, DCont and Incremental operations"
     | DiagKind.RpcSupervisedTimeoutInfo -> "Handle RpcTimeout and the other fault cases in the call result"
     | DiagKind.RpcFeasibleDeadlockCycle -> "Break the cycle by moving one dependency to an asynchronous send"
     | DiagKind.RpcPriorityContradicted -> "Choose a priority consistent with every feasible blocking edge and prove the ordering"

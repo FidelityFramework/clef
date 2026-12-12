@@ -503,6 +503,59 @@ let tcScanDeclDocTags (dStart: int) (dCnt: int) (srcLen: int) (src: int array) (
                             tcDocAttrMerge itemKind itemId (m &&& DOC_SCAN_FLAG_MASK) grpSlot lifeSlot sym
         i <- i + 1
 
+/// Whether token `t` spells a compiler-internal runtime module of the `Clef.Core` prelude.
+let tcIsRuntimeModuleTok (src: int array) (tok: TokenSoA) (t: int) : bool =
+    tokEqLit src tok t "DContRuntime" || tokEqLit src tok t "ActorRuntime" || tokEqLit src tok t "IncrementalRuntime"
+
+/// First token after the auto-prepended `Clef.Core` prelude, or `0` when the source has none. The parser admits
+/// `[<ClefCorePrelude>]` only inside that slice, and its modules are the only column-0 declarations that carry it.
+let tcPreludeEndTok (tkCnt: int) (src: int array) (tok: TokenSoA) : int =
+    ensure fun r -> r >= 0
+    let mutable last = 0
+    let mutable i = 0
+    while i < tkCnt - 2 do
+        invariant (0 <= i)
+        decreases (tkCnt - i)
+        if tok.Kind.[i] = TokenKind.Lattr && tokCol tok i = 0 && tokEqLit src tok (i + 1) "ClefCorePrelude" && tok.Kind.[i + 2] = TokenKind.Rattr then
+            last <- i + 4
+        i <- i + 1
+    if last <= 0 then 0
+    else
+        let mutable t = last
+        while t < tkCnt && tokCol tok t > 0 do
+            invariant (0 <= t)
+            decreases (tkCnt - t)
+            t <- t + 1
+        t
+
+/// Whether ident token `t` roots a qualified access (`M.x`) or is a segment of an `open` path.
+let tcIsModuleUseTok (tkCnt: int) (tok: TokenSoA) (t: int) : bool =
+    if t <= 0 || t >= tkCnt then false
+    else
+        let mutable p = t - 1
+        while p > 0 && (tok.Kind.[p] = TokenKind.Dot || tok.Kind.[p] = TokenKind.Ident) do
+            invariant (0 <= p)
+            decreases p
+            p <- p - 1
+        tok.Kind.[p] = TokenKind.Open || (tok.Kind.[t - 1] <> TokenKind.Dot && t + 1 < tkCnt && tok.Kind.[t + 1] = TokenKind.Dot)
+
+/// Rejects user references to the prelude's internal runtime modules. Compiler-synthesized nodes name them through
+/// prelude tokens, so only tokens after the prelude are inspected.
+let tcFenceRuntimeModules (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
+    let _sMod = sym.Core.Mod
+    let tkCnt = st.[(stSlotIdx StateSlot.TokCnt)]
+    let userTok = tcPreludeEndTok tkCnt src tok
+    if userTok > 0 then
+        let mutable t = userTok
+        while t < tkCnt do
+            invariant (0 <= t)
+            decreases (tkCnt - t)
+            if tok.Kind.[t] = TokenKind.Ident && tcIsRuntimeModuleTok src tok t && tcIsModuleUseTok tkCnt tok t then
+                let m = findMod src sym st (tokStart tok t) (tokLen tok t)
+                if m >= 0 && m < _sMod.NameOff.Length && _sMod.NameOff.[m] < tokStart tok userTok then
+                    reportOblDiagAtAux "CCS0039 [InaccessibleModule]: module is internal to the Clef.Core runtime and is not accessible from user code" (tokStart tok t) (tokLen tok t) (int DiagKind.UndefIdent) DIAG_AUX_INTERNAL_MODULE sym st
+            t <- t + 1
+
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
     let _sConst = sym.Core.Const
@@ -1182,6 +1235,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         rfi <- rfi + 1
     // Pass 1b (RFC 0007): settle declaration-local LayoutKind.BitPacked bit maps, carriers, and logical-zero ZeroInhabited BEFORE function bodies!
     tcSettleAllBitPackedRecs src tok ast ex sym st
+    tcFenceRuntimeModules src tok sym st
     // Pass 2: type-check every non-extern, non-lambda, non-template function body (lambdas are checked inline when lifted)
     // Sweep 0 checks unannotated non-entry functions and 0-arg module/top-level bindings in declaration order so both helper
     // return types (e.g. `computeForce` before `let f = computeForce ...`) and cross-module globals (`Config.tbl`) are settled before `main`!

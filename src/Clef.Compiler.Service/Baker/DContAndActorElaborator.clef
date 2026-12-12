@@ -35,8 +35,8 @@ open Clef.Compiler.Service.Verification.Contracts.DContContractVerifier
 //   * `Prospero.resetFrame` lands in `SlotDown` (§7 stage 2, step 5) and `PlatformAsync.cancel` is
 //     `QuiescedNow`; the remaining checks and effects are unit.
 //   * `Actor.turnStrictFuel budget turn` becomes `Ok (turn ())` when `ccTryElideTurnFuel` proves every
-//     back-edge within `budget` (zero fuel instructions). A turn whose fuel cannot be elided is left
-//     unelaborated and reported, never silently lowered without its checks.
+//     back-edge within `budget` (zero fuel instructions). Every other turn is left for `TurnFuelInstrumentation`,
+//     which charges its loops at run time or reports it, never silently lowering it without its checks.
 // =========================================================================
 
 /// The DU case of `duId` spelled `name`, or `-1`.
@@ -359,7 +359,8 @@ let dkElabOne (o: int) (code: int) (fieldToks: int array) (ok: int array) (visit
     require (fieldToks.Length >= 2 && ok.Length >= 1 && workCnt.Length >= 1)
     if code = AC_IN_SELF then dkSetSelfRef o fieldToks ast ex st
     elif code = AC_IN_TURN_FUEL then
-        if ccTryElideTurnFuel o ok visited work workCnt src tok ast ex sym st then dkSetElidedTurn o ast ex sym st else false
+        // A turn that keeps its fuel check is instrumented by `TurnFuelInstrumentation.bakeTurnFuel`.
+        if ccTryElideTurnFuel o ok visited work workCnt src tok ast ex sym st then dkSetElidedTurn o ast ex sym st else true
     elif code = AC_IN_TELL || code = AC_IN_SEND_TOKEN || code = AC_IN_PAR || code = AC_IN_PAR_PRIO || code = AC_IN_PAR_SUP then
         dkRefuseSend o src ast ex sym st
     elif code = AC_IN_PAR_OWNED then dkRefuseOwnedSend o src ast ex sym st
@@ -702,6 +703,6 @@ let bakeDContAndActors (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
                     fieldToks.[1] <- dkFindIdentTok "Slot" src tok st
                 if not (dkElabOne o code fieldToks ok visited work workCnt src tok ast ex sym st) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                     let t = acCallTok o ast
-                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: actor/continuation intrinsic has no single-image native elaboration (a turn whose fuel check cannot be elided)" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-1) sym st
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: actor/continuation intrinsic has no single-image native elaboration" (if t >= 0 then tokStart tok t else 0) (if t >= 0 then tokLen tok t else 1) (int DiagKind.TypeMismatch) (-1) sym st
         o <- o + 1
     bakeDContFrames lim src tok ast ex sym st

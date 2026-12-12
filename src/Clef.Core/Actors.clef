@@ -1507,6 +1507,107 @@ module ActorRuntime =
     let rtRetire (epoch: int) (slot: int) (gen: int) : unit =
         if rtLive () && epoch = rtEpoch () && rtIsActive slot && gen = rtGenOf slot then rtStop slot FateStopped
 
+    // ---- Turn fuel (scheduler-contract.md §4) ------------------------------------------------------------------
+
+    /// Words of the active fuel cell `rtFuel`.
+    let literal RfActive = 0
+    let literal RfLeft = 1
+    let literal RfHit = 2
+
+    /// Largest counted budget; larger budgets are clamped so a saved cell packs into one word.
+    let literal RfMaxFuel = 1152921504606846975
+
+    /// Fuel cell of the innermost running `Actor.turnStrictFuel` turn: `[active; fuel left; exhausted]`. Helpers and
+    /// recursive callees charge the same cell as the turn's own loops.
+    let rtFuel : int array = Array.create 3 0
+
+    /// Binder names of instrumented turns, resolved by spelling (never called).
+    let rtFuelBinders (rtFb: int) (rtFs: int) (rtFr: int) (rtFv0: int) (rtFv1: int) (rtFv2: int) (rtFv3: int) : int =
+        rtFb + rtFs + rtFr + rtFv0 + rtFv1 + rtFv2 + rtFv3
+
+    /// Claims `FateBudgetFault` on the executing slot and quiesces it into `SlotDown`: callers awaiting its replies
+    /// fault with `RpcBudgetFault`. No-op outside a live turn and on a slot whose fate is already claimed.
+    let rtBudgetFaultSelf () : unit =
+        let me = rtActive ()
+        if rtLive () && rtIsActive me then
+            rtHeader.[me] <- { rtHeader.[me] with State = SlotQuarantined; Fate = FateBudgetFault }
+            rtQuiesce me RtFtBudget
+            let h = rtHeader.[me]
+            rtHeader.[me] <- { h with State = SlotDown; Severity = rtSeverityJoin h.Severity StopBudgetFault; Fate = FateBudgetFault }
+
+    /// Fuel left in the cell, clamped to the packable range.
+    let rtFuelLeft () : int =
+        ensure fun r -> 0 <= r && r <= RfMaxFuel
+        let l = rtFuel.[RfLeft]
+        if l < 0 then 0 elif l > RfMaxFuel then RfMaxFuel else l
+
+    /// True once the running turn has exhausted its fuel.
+    let rtFuelHit () : bool =
+        rtFuel.[RfActive] = 1 && rtFuel.[RfHit] = 1
+
+    /// Charges one unit at a loop back-edge or recursive entry; `false` once the turn is exhausted. Free outside a turn.
+    let rtFuelTick () : bool =
+        if rtFuel.[RfActive] <> 1 then true
+        elif rtFuel.[RfHit] = 1 then false
+        else
+            let l = rtFuelLeft ()
+            if l > 0 then
+                rtFuel.[RfLeft] <- l - 1
+                true
+            else
+                rtFuel.[RfHit] <- 1
+                false
+
+    /// Last index of an ascending `for lo to hi` that the remaining fuel can reach (one past it trips the check).
+    let rtFuelUp (lo: int) (hi: int) : int =
+        ensure fun r -> r <= hi
+        let l = rtFuelLeft ()
+        let reach = if lo >= 0 - RfMaxFuel && lo <= RfMaxFuel then lo + l else hi
+        if rtFuel.[RfActive] = 1 && reach < hi then reach else hi
+
+    /// Last index of a descending `for hi downto lo` that the remaining fuel can reach.
+    let rtFuelDown (hi: int) (lo: int) : int =
+        ensure fun r -> r >= lo
+        let l = rtFuelLeft ()
+        let reach = if hi >= 0 - RfMaxFuel && hi <= RfMaxFuel then hi - l else lo
+        if rtFuel.[RfActive] = 1 && reach > lo then reach else lo
+
+    /// Fuel granted to a turn entered with `budget`: never more than an enclosing turn (`saved`) has left.
+    let rtFuelGrant (budget: int) (saved: int) : int =
+        ensure fun r -> 0 <= r && r <= RfMaxFuel
+        let outer = saved / 4
+        let want = if saved > 0 && outer < budget then outer else budget
+        if want < 0 then 0 elif want > RfMaxFuel then RfMaxFuel else want
+
+    /// Opens a turn and returns the enclosing cell packed as `left * 4 + exhausted * 2 + 1` (`0` when there is none).
+    let rtFuelEnter (budget: int) : int =
+        let nested = rtFuel.[RfActive] = 1
+        let hit = nested && rtFuel.[RfHit] = 1
+        let saved = if nested then rtFuelLeft () * 4 + (if hit then 3 else 1) else 0
+        rtFuel.[RfLeft] <- rtFuelGrant budget saved
+        rtFuel.[RfHit] <- if hit then 1 else 0
+        rtFuel.[RfActive] <- 1
+        saved
+
+    /// Closes a turn opened with `budget` / `saved`; returns whether it exhausted its fuel, after reporting the fault to
+    /// Prospero. An enclosing turn is charged for the fuel used, and is itself exhausted when its own fuel was the limit.
+    let rtFuelExit (budget: int) (saved: int) : bool =
+        let hit = rtFuelHit ()
+        if saved <= 0 then
+            rtFuel.[RfActive] <- 0
+            rtFuel.[RfLeft] <- 0
+            rtFuel.[RfHit] <- 0
+        else
+            let outer = saved / 4
+            let used = rtFuelGrant budget saved - rtFuelLeft ()
+            rtFuel.[RfLeft] <- if used >= 0 && outer >= used then outer - used else 0
+            rtFuel.[RfHit] <- if saved % 4 = 3 || (hit && budget > outer) then 1 else 0
+        if hit then rtBudgetFaultSelf ()
+        hit
+
+    /// Empty-string result of a function skipped by fuel exhaustion (its value is discarded with the turn).
+    let rtFuelNoText () : string = ""
+
     // ---- Ariel dispatch --------------------------------------------------------------------------------------
 
     /// Completes a turn of slot `s` (started at generation `genBefore`) with outcome `r`: if the slot restarted or
