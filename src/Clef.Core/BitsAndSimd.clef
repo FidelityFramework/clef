@@ -148,3 +148,38 @@ module Simd =
     val findEq4 (arr: int array) (start: int) (count: int) (needle: int) : int
         require (start >= 0 && count >= 0 && start + count <= arr.Length)
         ensure fun r -> r >= -1 && r < start + count
+
+    /// Performs `blocks4` 4-lane blocks (`4 * blocks4` elements) of branchless Cooley-Tukey forward Barrett NTT butterflies in 4-lane load-then-store order:
+    /// for each block `b in 0..blocks4-1` (`k = 4*b`): `v = barrettMul(buf.[vOff + k..+3], w, p, mu, s1, s2)` (unsigned right shifts `s1, s2` over canonical non-negative inputs in `[0, p)` with `mu = floor(2^(s1+s2)/p)` and intermediates `< 2^62`), `buf.[uOff + k..+3] <- ctAddMod(u, v, p)`, `buf.[vOff + k..+3] <- ctSubMod(u, v, p)`.
+    /// Preconditions are enforced statically (`CCS8350`) at every call site.
+    [<ClefIntrinsic("Simd.barrettButterflyFwd4")>]
+    val barrettButterflyFwd4 (buf: int array) (uOff: int) (vOff: int) (blocks4: int) (w: int) (p: int) (mu: int) (s1: int) (s2: int) : unit
+        require (uOff >= 0 && vOff >= 0 && blocks4 >= 0 && uOff + 4 * blocks4 <= buf.Length && vOff + 4 * blocks4 <= buf.Length && (uOff + 4 * blocks4 <= vOff || vOff + 4 * blocks4 <= uOff) && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 && s2 >= 0 && s2 < 64)
+
+    /// Performs `blocks4` 4-lane blocks (`4 * blocks4` elements) of branchless Gentleman-Sande inverse Barrett NTT butterflies in 4-lane load-then-store order:
+    /// for each block `b in 0..blocks4-1` (`k = 4*b`): `buf.[uOff + k..+3] <- ctAddMod(u, v, p)`, `buf.[vOff + k..+3] <- barrettMul(ctSubMod(u, v, p), w, p, mu, s1, s2)` (unsigned right shifts `s1, s2` over canonical non-negative inputs in `[0, p)` with `mu = floor(2^(s1+s2)/p)` and intermediates `< 2^62`).
+    /// Preconditions are enforced statically (`CCS8350`) at every call site.
+    [<ClefIntrinsic("Simd.barrettButterflyInv4")>]
+    val barrettButterflyInv4 (buf: int array) (uOff: int) (vOff: int) (blocks4: int) (w: int) (p: int) (mu: int) (s1: int) (s2: int) : unit
+        require (uOff >= 0 && vOff >= 0 && blocks4 >= 0 && uOff + 4 * blocks4 <= buf.Length && vOff + 4 * blocks4 <= buf.Length && (uOff + 4 * blocks4 <= vOff || vOff + 4 * blocks4 <= uOff) && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 && s2 >= 0 && s2 < 64)
+
+    /// Performs `blocks4` 4-lane blocks (`4 * blocks4` elements) of branchless Barrett scalar multiplications in deterministic 4-lane load-then-store order:
+    /// for each block `b in 0..blocks4-1` (`k = 4*b`): `dst.[dstOff + k..+3] <- barrettMul(src.[srcOff + k..+3], s, p, mu, s1, s2)` (unsigned right shifts `s1, s2` over canonical non-negative inputs in `[0, p)` with `mu = floor(2^(s1+s2)/p)` and intermediates `< 2^62`).
+    /// Preconditions are enforced statically (`CCS8350`) at every call site.
+    [<ClefIntrinsic("Simd.barrettScale4")>]
+    val barrettScale4 (dst: int array) (dstOff: int) (src: int array) (srcOff: int) (blocks4: int) (s: int) (p: int) (mu: int) (s1: int) (s2: int) : unit
+        require (dstOff >= 0 && srcOff >= 0 && blocks4 >= 0 && dstOff + 4 * blocks4 <= dst.Length && srcOff + 4 * blocks4 <= src.Length && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 && s2 >= 0 && s2 < 64)
+
+    /// Performs `blocks4` 4-lane blocks (`4 * blocks4` elements) of branchless Barrett modular multiply-accumulates in deterministic 4-lane load-then-store order:
+    /// for each block `b in 0..blocks4-1` (`k = 4*b`): `acc.[accOff + k..+3] <- ctAddMod(acc.[accOff + k..+3], barrettMul(src.[srcOff + k..+3], s, p, mu, s1, s2), p)` (unsigned right shifts `s1, s2` over canonical non-negative inputs in `[0, p)` with `mu = floor(2^(s1+s2)/p)` and intermediates `< 2^62`).
+    /// Preconditions are enforced statically (`CCS8350`) at every call site.
+    [<ClefIntrinsic("Simd.barrettMac4")>]
+    val barrettMac4 (acc: int array) (accOff: int) (src: int array) (srcOff: int) (blocks4: int) (s: int) (p: int) (mu: int) (s1: int) (s2: int) : unit
+        require (accOff >= 0 && srcOff >= 0 && blocks4 >= 0 && accOff + 4 * blocks4 <= acc.Length && srcOff + 4 * blocks4 <= src.Length && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 && s2 >= 0 && s2 < 64)
+
+    /// Performs `blocks4` 4-lane blocks (`4 * blocks4` elements) of branchless pointwise Barrett vector multiplications in deterministic 4-lane load-then-store order:
+    /// for each block `b in 0..blocks4-1` (`k = 4*b`): `dst.[dstOff + k..+3] <- barrettMul(a.[aOff + k..+3], b.[bOff + k..+3], p, mu, s1, s2)` (unsigned right shifts `s1, s2` over canonical non-negative inputs in `[0, p)` with `mu = floor(2^(s1+s2)/p)` and intermediates `< 2^62`).
+    /// Preconditions are enforced statically (`CCS8350`) at every call site.
+    [<ClefIntrinsic("Simd.barrettMulVec4")>]
+    val barrettMulVec4 (dst: int array) (dstOff: int) (a: int array) (aOff: int) (b: int array) (bOff: int) (blocks4: int) (p: int) (mu: int) (s1: int) (s2: int) : unit
+        require (dstOff >= 0 && aOff >= 0 && bOff >= 0 && blocks4 >= 0 && dstOff + 4 * blocks4 <= dst.Length && aOff + 4 * blocks4 <= a.Length && bOff + 4 * blocks4 <= b.Length && p > 0 && p < 1073741824 && s1 >= 0 && s1 < 64 && s2 >= 0 && s2 < 64)

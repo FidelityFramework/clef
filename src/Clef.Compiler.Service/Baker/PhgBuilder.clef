@@ -82,8 +82,10 @@ let phgCallArgIsNonEscaping (ck: int) (argIdx: int) : bool =
     elif ck = (int CallKind.StrLen) || ck = (int CallKind.StrTobytes) || ck = (int CallKind.StrFrombytes) then argIdx = 0
     elif ck = (int CallKind.StrCat2) then (argIdx = 0 || argIdx = 1)
     elif ck = (int CallKind.ConWriteln) || ck = (int CallKind.ConWrite) || ck = (int CallKind.ConEwriteln) || ck = (int CallKind.ConEwrite) || ck = (int CallKind.Ignore) then argIdx = 0
-    elif ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) || ck = (int CallKind.SimdAnyNz4) || ck = (int CallKind.SimdFindEq4) || ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt) then argIdx = 0
+    elif ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) || ck = (int CallKind.SimdAnyNz4) || ck = (int CallKind.SimdFindEq4) || ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4) || ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt) then argIdx = 0
     elif ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4) then (argIdx = 0 || argIdx = 1)
+    elif ck = (int CallKind.SimdBarrettScale4) || ck = (int CallKind.SimdBarrettMac4) then (argIdx = 0 || argIdx = 2)
+    elif ck = (int CallKind.SimdBarrettMulVec4) then (argIdx = 0 || argIdx = 2 || argIdx = 4)
     else false
 
 let phgPlacementForType (sym: SymStore) (ty: int) : int =
@@ -387,8 +389,10 @@ let rec phgArrVarEscapes (nid: int) (defLetNid: int) (varHash: int) (inSafePos: 
                 while i < aCnt && not esc do
                     let argSafe =
                         if ck = (int CallKind.ArrBlit) then (i = 0 || i = 2)
-                        elif ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) || ck = (int CallKind.SimdAnyNz4) || ck = (int CallKind.SimdFindEq4) || ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt) then i = 0
+                        elif ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) || ck = (int CallKind.SimdAnyNz4) || ck = (int CallKind.SimdFindEq4) || ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4) || ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt) then i = 0
                         elif ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4) then (i = 0 || i = 1)
+                        elif ck = (int CallKind.SimdBarrettScale4) || ck = (int CallKind.SimdBarrettMac4) then (i = 0 || i = 2)
+                        elif ck = (int CallKind.SimdBarrettMulVec4) then (i = 0 || i = 2 || i = 4)
                         elif ck = (int CallKind.User) && cfi >= 0 && cfi < fnCnt && i < cPCnt && i < 60 then ((cMask >>> i) &&& 1) = 0
                         else false
                     if phgArrVarEscapes ex.[aStart + i] defLetNid varHash argSafe fnEscMask fnCnt src tok ast ex sym (depth + 1) then
@@ -1523,6 +1527,12 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 hi <- iv
                 if iv < 0 then obSt <- (int ObligationStatus.Violated)
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) obSt lo hi idxN
+            ()
+        elif k = (int NodeKind.Call) &&
+             (ast.F4.[ao].Idx = (int CallKind.SimdBarrettButterflyFwd4) || ast.F4.[ao].Idx = (int CallKind.SimdBarrettButterflyInv4) ||
+              ast.F4.[ao].Idx = (int CallKind.SimdBarrettScale4) || ast.F4.[ao].Idx = (int CallKind.SimdBarrettMac4) ||
+              ast.F4.[ao].Idx = (int CallKind.SimdBarrettMulVec4)) && ast.F3.[ao].Idx >= 9 then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ex.[ast.F2.[ao].Idx + 1])
             ()
 
         // Comprehension stepped-range non-zero step obligation (`DivisorNonZero`)

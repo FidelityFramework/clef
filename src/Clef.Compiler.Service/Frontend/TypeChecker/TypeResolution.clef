@@ -1911,6 +1911,11 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         elif tokEqLit src tok memT "or4" then (int CallKind.SimdOr4)
         elif tokEqLit src tok memT "and4" then (int CallKind.SimdAnd4)
         elif tokEqLit src tok memT "findEq4" then (int CallKind.SimdFindEq4)
+        elif tokEqLit src tok memT "barrettButterflyFwd4" then (int CallKind.SimdBarrettButterflyFwd4)
+        elif tokEqLit src tok memT "barrettButterflyInv4" then (int CallKind.SimdBarrettButterflyInv4)
+        elif tokEqLit src tok memT "barrettScale4" then (int CallKind.SimdBarrettScale4)
+        elif tokEqLit src tok memT "barrettMac4" then (int CallKind.SimdBarrettMac4)
+        elif tokEqLit src tok memT "barrettMulVec4" then (int CallKind.SimdBarrettMulVec4)
         else -1
     elif tokEqLit src tok modT "Option" then
         if tokEqLit src tok memT "defaultValue" then (int CallKind.OptDefault)
@@ -2218,7 +2223,7 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: TokenSoA)
             let argCnt = ast.F3.[o].Idx
             let isImpureCk =
                 match toCallKind (ck) with
-                | CallKind.ArrBlit | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite | CallKind.FnIndirect | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.JsNowMs | CallKind.PromiseAwait | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll -> true
+                | CallKind.ArrBlit | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite | CallKind.FnIndirect | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 | CallKind.JsNowMs | CallKind.PromiseAwait | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll -> true
                 | _ -> false
             let mutable bad = false
             if isRes && isImpureCk then
@@ -2250,7 +2255,7 @@ let rec tcExprIsImpure (nid: int) (rootFi: int) (src: int array) (tok: TokenSoA)
                         let mt = ast.F1.[rcv].Idx
                         if tokEqLit src tok mt "Console" then bad <- true
                         elif tokEqLit src tok mt "Array" && tokEqLit src tok memT "blit" then bad <- true
-                        elif tokEqLit src tok mt "Simd" && (tokEqLit src tok memT "or4" || tokEqLit src tok memT "and4") then bad <- true
+                        elif tokEqLit src tok mt "Simd" && (tokEqLit src tok memT "or4" || tokEqLit src tok memT "and4" || tokEqLit src tok memT "barrettButterflyFwd4" || tokEqLit src tok memT "barrettButterflyInv4" || tokEqLit src tok memT "barrettScale4" || tokEqLit src tok memT "barrettMac4" || tokEqLit src tok memT "barrettMulVec4") then bad <- true
                         elif tokEqLit src tok mt "Js" && tokEqLit src tok memT "nowMs" then bad <- true
                         elif tokEqLit src tok mt "Promise" && (tokEqLit src tok memT "await" || tokEqLit src tok memT "awaitResult" || tokEqLit src tok memT "resolve") then bad <- true
                         else

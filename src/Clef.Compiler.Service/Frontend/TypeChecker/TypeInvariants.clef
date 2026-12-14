@@ -302,7 +302,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                     | CallKind.ArrZero | CallKind.ArrCreate | CallKind.ArrBlit | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ArrTake | CallKind.ArrSkip -> true
                     | CallKind.ViewOfArray | CallKind.ViewAsRo | CallKind.ViewSlice | CallKind.ViewToArray -> true
                     | CallKind.StrFrombytes | CallKind.NativeZeroed -> true
-                    | CallKind.SimdMatchEq4 | CallKind.SimdAnyNz4 | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdFindEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 -> true
+                    | CallKind.SimdMatchEq4 | CallKind.SimdAnyNz4 | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdFindEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 -> true
                     | CallKind.FnIndirect | CallKind.JsNarrowInt | CallKind.JsNarrowString | CallKind.JsNarrowBool | CallKind.JsNowMs -> true
                     | CallKind.PromiseAwait | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll -> true
                     | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite -> true

@@ -592,12 +592,58 @@ let rec pkCheckConstTimeBody (nid: int) (checkMode: int) (src: int array) (tok: 
                 elif checkMode = 2 && (ckind = (int CallKind.SimdOr4) || ckind = (int CallKind.SimdAnd4)) && aCnt >= 3 &&
                      pkExprTainted ex.[aStart + 2] src tok ast ex tArr tCnt 0 then
                     v <- (int ProofOutcome.Refuted)
+                elif checkMode = 1 && (ckind = (int CallKind.SimdBarrettButterflyFwd4) || ckind = (int CallKind.SimdBarrettButterflyInv4)) && aCnt >= 4 &&
+                     pkExprTainted ex.[aStart + 3] src tok ast ex tArr tCnt 0 then
+                    v <- (int ProofOutcome.Refuted)
+                elif checkMode = 1 && (ckind = (int CallKind.SimdBarrettScale4) || ckind = (int CallKind.SimdBarrettMac4)) && aCnt >= 5 &&
+                     pkExprTainted ex.[aStart + 4] src tok ast ex tArr tCnt 0 then
+                    v <- (int ProofOutcome.Refuted)
+                elif checkMode = 1 && ckind = (int CallKind.SimdBarrettMulVec4) && aCnt >= 7 &&
+                     pkExprTainted ex.[aStart + 6] src tok ast ex tArr tCnt 0 then
+                    v <- (int ProofOutcome.Refuted)
+                elif checkMode = 2 && (ckind = (int CallKind.SimdBarrettButterflyFwd4) || ckind = (int CallKind.SimdBarrettButterflyInv4)) && aCnt >= 4 &&
+                     (pkExprTainted ex.[aStart + 1] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 2] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 3] src tok ast ex tArr tCnt 0) then
+                    v <- (int ProofOutcome.Refuted)
+                elif checkMode = 2 && (ckind = (int CallKind.SimdBarrettScale4) || ckind = (int CallKind.SimdBarrettMac4)) && aCnt >= 5 &&
+                     (pkExprTainted ex.[aStart + 1] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 3] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 4] src tok ast ex tArr tCnt 0) then
+                    v <- (int ProofOutcome.Refuted)
+                elif checkMode = 2 && ckind = (int CallKind.SimdBarrettMulVec4) && aCnt >= 7 &&
+                     (pkExprTainted ex.[aStart + 1] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 3] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 5] src tok ast ex tArr tCnt 0 || pkExprTainted ex.[aStart + 6] src tok ast ex tArr tCnt 0) then
+                    v <- (int ProofOutcome.Refuted)
                 elif ckind = (int CallKind.Abs) || ckind = (int CallKind.BitsSelect) || ckind = (int CallKind.BitsCtz) || ckind = (int CallKind.BitsPopcount) ||
                      ckind = (int CallKind.BitsShrU) || (ckind >= (int CallKind.BitsLtU) && ckind <= (int CallKind.BitsGeU)) ||
                      ckind = (int CallKind.CastInt) || ckind = (int CallKind.CastChar) || ckind = (int CallKind.Fst) || ckind = (int CallKind.Snd) ||
-                     ckind = (int CallKind.SimdMatchEq4) || ckind = (int CallKind.SimdMatchEq16) || ckind = (int CallKind.SimdMatchEq32) || ckind = (int CallKind.SimdAnyNz4) || ckind = (int CallKind.SimdOr4) || ckind = (int CallKind.SimdAnd4) then
-                    // Pure branchless / constant-time built-in (args & SIMD memory indices verified above)
-                    ()
+                     ckind = (int CallKind.SimdMatchEq4) || ckind = (int CallKind.SimdMatchEq16) || ckind = (int CallKind.SimdMatchEq32) || ckind = (int CallKind.SimdAnyNz4) || ckind = (int CallKind.SimdOr4) || ckind = (int CallKind.SimdAnd4) ||
+                     ckind = (int CallKind.SimdBarrettButterflyFwd4) || ckind = (int CallKind.SimdBarrettButterflyInv4) || ckind = (int CallKind.SimdBarrettScale4) || ckind = (int CallKind.SimdBarrettMac4) || ckind = (int CallKind.SimdBarrettMulVec4) then
+                    // Pure branchless / constant-time built-in (args & SIMD memory indices verified above).
+                    // Propagate secret taint from data/source arguments into written destination array (arg 0).
+                    let mutable dstTainted = false
+                    if (ckind = (int CallKind.SimdOr4) || ckind = (int CallKind.SimdAnd4)) && aCnt >= 2 then
+                        if pkExprTainted ex.[aStart + 1] src tok ast ex tArr tCnt 0 then dstTainted <- true
+                        if aCnt >= 3 && pkExprTainted ex.[aStart + 2] src tok ast ex tArr tCnt 0 then dstTainted <- true
+                    elif (ckind = (int CallKind.SimdBarrettButterflyFwd4) || ckind = (int CallKind.SimdBarrettButterflyInv4)) && aCnt >= 9 then
+                        let mutable ti = 4
+                        while ti <= 8 do
+                            if pkExprTainted ex.[aStart + ti] src tok ast ex tArr tCnt 0 then dstTainted <- true
+                            ti <- ti + 1
+                    elif (ckind = (int CallKind.SimdBarrettScale4) || ckind = (int CallKind.SimdBarrettMac4)) && aCnt >= 10 then
+                        if pkExprTainted ex.[aStart + 2] src tok ast ex tArr tCnt 0 then dstTainted <- true
+                        let mutable ti = 5
+                        while ti <= 9 do
+                            if pkExprTainted ex.[aStart + ti] src tok ast ex tArr tCnt 0 then dstTainted <- true
+                            ti <- ti + 1
+                    elif ckind = (int CallKind.SimdBarrettMulVec4) && aCnt >= 11 then
+                        if pkExprTainted ex.[aStart + 2] src tok ast ex tArr tCnt 0 then dstTainted <- true
+                        if pkExprTainted ex.[aStart + 4] src tok ast ex tArr tCnt 0 then dstTainted <- true
+                        let mutable ti = 7
+                        while ti <= 10 do
+                            if pkExprTainted ex.[aStart + ti] src tok ast ex tArr tCnt 0 then dstTainted <- true
+                            ti <- ti + 1
+                    if dstTainted && aCnt >= 1 then
+                        let dstN = ex.[aStart]
+                        if dstN >= 0 && (int ast.Kind.[dstN]) = (int NodeKind.Var) then
+                            let at = ast.F1.[dstN].Idx
+                            if at >= 0 then pkTaintAddWithAliases tArr tCnt (pkHashSlice src (tokStart tok at) (tokLen tok at))
                 else
                     // Indirect closure / function-value call: resolve known bound closure first, else fail-closed (`PK_UNSETTLED`) if tainted!
                     let calleeN = ast.F1.[o].Idx

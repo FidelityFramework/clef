@@ -33,6 +33,174 @@ open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
 open Clef.Compiler.Service.Verification.Contracts.HoudiniLoops
 open Clef.Compiler.Service.Verification.Contracts.BoundsModeShift
 
+let ccSimdCollectDefs (fEnv: FEnvStore) (fMeta: int array) (dH: int array) (dN: int array) : int =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && fMeta.Length >= FMETA_LEN)
+    ensure (fun r -> r >= 0 && r <= dH.Length && r <= dN.Length)
+    let fDef = fEnv.Def
+    let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+    let dCap = feTblCap fEnv.DefTbl
+    let mutable di = 0
+    while di < dc && di < dCap && di < dH.Length && di < dN.Length do
+        invariant (di >= 0 && di <= dH.Length && di <= dN.Length)
+        dH.[di] <- fDef.KeyH.[di]
+        dN.[di] <- fDef.AstN.[di]
+        di <- di + 1
+    di
+
+let ccSimdProveGe0 (exprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if exprN < 0 then false
+    else
+        let eb : int array = Array.zeroCreate 8
+        ccEvalArith exprN src tok ast fEnv fMeta fMeta fMeta 0 eb 0
+        if eb.[abSlot ArithBoundSlot.HasLo] <> 0 && eb.[abSlot ArithBoundSlot.Lo] >= 0 then true
+        else
+            let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dUse = ccSimdCollectDefs fEnv fMeta dH dN
+            let tVH : int array = Array.zeroCreate PK_MAX_TERMS
+            let tVC : int array = Array.zeroCreate PK_MAX_TERMS
+            let tMeta : int array = Array.zeroCreate 4
+            tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
+            tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
+            tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+            pkAccumLinear exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH tVC tMeta 2 0
+            tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tVH tVC tMeta (int TokenKind.Ge) fEnv relEnv fMeta = (int ProofOutcome.Proved)
+
+let ccSimdProveRange (exprN: int) (loInc: int) (hiExc: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if exprN < 0 then false
+    else
+        let eb : int array = Array.zeroCreate 8
+        ccEvalArith exprN src tok ast fEnv fMeta fMeta fMeta 0 eb 0
+        let mutable loOk = eb.[abSlot ArithBoundSlot.HasLo] <> 0 && eb.[abSlot ArithBoundSlot.Lo] >= loInc
+        let mutable hiOk = eb.[abSlot ArithBoundSlot.HasHi] <> 0 && eb.[abSlot ArithBoundSlot.Hi] < hiExc
+        if not loOk || not hiOk then
+            let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dUse = ccSimdCollectDefs fEnv fMeta dH dN
+            if not loOk then
+                let tVH : int array = Array.zeroCreate PK_MAX_TERMS
+                let tVC : int array = Array.zeroCreate PK_MAX_TERMS
+                let tMeta : int array = Array.zeroCreate 4
+                tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
+                tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- -loInc
+                tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+                pkAccumLinear exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH tVC tMeta 2 0
+                if tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tVH tVC tMeta (int TokenKind.Ge) fEnv relEnv fMeta = (int ProofOutcome.Proved) then
+                    loOk <- true
+            if loOk && not hiOk then
+                let tVH : int array = Array.zeroCreate PK_MAX_TERMS
+                let tVC : int array = Array.zeroCreate PK_MAX_TERMS
+                let tMeta : int array = Array.zeroCreate 4
+                tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
+                tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- -hiExc
+                tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+                pkAccumLinear exprN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH tVC tMeta 2 0
+                if tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tVH tVC tMeta (int TokenKind.Lt) fEnv relEnv fMeta = (int ProofOutcome.Proved) then
+                    hiOk <- true
+        loOk && hiOk
+
+let ccSimdProveSliceLeLen (arrN: int) (offN: int) (blocks4N: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let fv = fEnv.Var
+    let arrH = ccKeyHash arrN src tok ast fMeta fMeta 0 0
+    if arrH = 0 || offN < 0 || blocks4N < 0 then false
+    else
+        let lenH = ccHashAppendLit arrH ".Length"
+        let offB : int array = Array.zeroCreate 8
+        let blkB : int array = Array.zeroCreate 8
+        ccEvalArith offN src tok ast fEnv fMeta fMeta fMeta 0 offB 0
+        ccEvalArith blocks4N src tok ast fEnv fMeta fMeta fMeta 0 blkB 0
+        let lenIdx = feFind fEnv fMeta lenH
+        let offLoBad = offB.[abSlot ArithBoundSlot.HasLo] <> 0 && offB.[abSlot ArithBoundSlot.Lo] > 288230376151711744
+        let blkLoBad = blkB.[abSlot ArithBoundSlot.HasLo] <> 0 && blkB.[abSlot ArithBoundSlot.Lo] > 72057594037927936
+        if offLoBad || blkLoBad then
+            false
+        elif lenIdx >= 0 && (feHasLo fv lenIdx) <> 0 &&
+             offB.[abSlot ArithBoundSlot.HasLo] <> 0 && offB.[abSlot ArithBoundSlot.Lo] >= 0 &&
+             offB.[abSlot ArithBoundSlot.HasHi] <> 0 && offB.[abSlot ArithBoundSlot.Hi] <= 288230376151711744 &&
+             blkB.[abSlot ArithBoundSlot.HasLo] <> 0 && blkB.[abSlot ArithBoundSlot.Lo] >= 0 &&
+             blkB.[abSlot ArithBoundSlot.HasHi] <> 0 && blkB.[abSlot ArithBoundSlot.Hi] <= 72057594037927936 &&
+             offB.[abSlot ArithBoundSlot.Hi] + 4 * blkB.[abSlot ArithBoundSlot.Hi] <= fv.Lo.[lenIdx] then
+            true
+        else
+            let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+            let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+            let dUse = ccSimdCollectDefs fEnv fMeta dH dN
+            let tVH : int array = Array.zeroCreate PK_MAX_TERMS
+            let tVC : int array = Array.zeroCreate PK_MAX_TERMS
+            let tMeta : int array = Array.zeroCreate 4
+            tMeta.[ltmSlot LinTermMetaSlot.Valid] <- 1
+            tMeta.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
+            tMeta.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+            pkAccumLinear offN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH tVC tMeta 2 0
+            pkAccumLinear blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH tVC tMeta 2 0
+            pkAddTerm tVH tVC tMeta lenH (-1)
+            tMeta.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tVH tVC tMeta (int TokenKind.Le) fEnv relEnv fMeta = (int ProofOutcome.Proved)
+
+let ccSimdProveDisjoint (uOffN: int) (vOffN: int) (blocks4N: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : bool =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    if uOffN < 0 || vOffN < 0 || blocks4N < 0 then false
+    else
+        let uB : int array = Array.zeroCreate 8
+        let vB : int array = Array.zeroCreate 8
+        let bB : int array = Array.zeroCreate 8
+        ccEvalArith uOffN src tok ast fEnv fMeta fMeta fMeta 0 uB 0
+        ccEvalArith vOffN src tok ast fEnv fMeta fMeta fMeta 0 vB 0
+        ccEvalArith blocks4N src tok ast fEnv fMeta fMeta fMeta 0 bB 0
+        let uLoBad = uB.[abSlot ArithBoundSlot.HasLo] <> 0 && uB.[abSlot ArithBoundSlot.Lo] > 288230376151711744
+        let vLoBad = vB.[abSlot ArithBoundSlot.HasLo] <> 0 && vB.[abSlot ArithBoundSlot.Lo] > 288230376151711744
+        let bLoBad = bB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.Lo] > 72057594037927936
+        if uLoBad || vLoBad || bLoBad then
+            false
+        else
+            let uSafe = uB.[abSlot ArithBoundSlot.HasLo] <> 0 && uB.[abSlot ArithBoundSlot.Lo] >= 0 && uB.[abSlot ArithBoundSlot.HasHi] <> 0 && uB.[abSlot ArithBoundSlot.Hi] <= 288230376151711744
+            let vSafe = vB.[abSlot ArithBoundSlot.HasLo] <> 0 && vB.[abSlot ArithBoundSlot.Lo] >= 0 && vB.[abSlot ArithBoundSlot.HasHi] <> 0 && vB.[abSlot ArithBoundSlot.Hi] <= 288230376151711744
+            let bSafe = bB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.Lo] >= 0 && bB.[abSlot ArithBoundSlot.HasHi] <> 0 && bB.[abSlot ArithBoundSlot.Hi] <= 72057594037927936
+            let fastUV = uSafe && bSafe && vB.[abSlot ArithBoundSlot.HasLo] <> 0 && uB.[abSlot ArithBoundSlot.Hi] + 4 * bB.[abSlot ArithBoundSlot.Hi] <= vB.[abSlot ArithBoundSlot.Lo]
+            let fastVU = vSafe && bSafe && uB.[abSlot ArithBoundSlot.HasLo] <> 0 && vB.[abSlot ArithBoundSlot.Hi] + 4 * bB.[abSlot ArithBoundSlot.Hi] <= uB.[abSlot ArithBoundSlot.Lo]
+            if fastUV || fastVU then true
+            else
+                let dc = fmGetNonNeg fMeta FMetaSlot.DefCnt
+                let dH : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+                let dN : int array = Array.zeroCreate (if dc > 0 then dc else 1)
+                let dUse = ccSimdCollectDefs fEnv fMeta dH dN
+                let tVH1 : int array = Array.zeroCreate PK_MAX_TERMS
+                let tVC1 : int array = Array.zeroCreate PK_MAX_TERMS
+                let tMeta1 : int array = Array.zeroCreate 4
+                tMeta1.[ltmSlot LinTermMetaSlot.Valid] <- 1
+                tMeta1.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
+                tMeta1.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+                pkAccumLinear uOffN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH1 tVC1 tMeta1 2 0
+                pkAccumLinear blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH1 tVC1 tMeta1 2 0
+                pkAccumLinear vOffN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH1 tVC1 tMeta1 2 0
+                if tMeta1.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tVH1 tVC1 tMeta1 (int TokenKind.Le) fEnv relEnv fMeta = (int ProofOutcome.Proved) then true
+                else
+                    let tVH2 : int array = Array.zeroCreate PK_MAX_TERMS
+                    let tVC2 : int array = Array.zeroCreate PK_MAX_TERMS
+                    let tMeta2 : int array = Array.zeroCreate 4
+                    tMeta2.[ltmSlot LinTermMetaSlot.Valid] <- 1
+                    tMeta2.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
+                    tMeta2.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+                    pkAccumLinear vOffN 1 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH2 tVC2 tMeta2 2 0
+                    pkAccumLinear blocks4N 4 src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH2 tVC2 tMeta2 2 0
+                    pkAccumLinear uOffN (-1) src tok ast ex sym st fMeta fMeta 0 dH dN dUse tVH2 tVC2 tMeta2 2 0
+                    tMeta2.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsProveOnly tVH2 tVC2 tMeta2 (int TokenKind.Le) fEnv relEnv fMeta = (int ProofOutcome.Proved)
+
+let ccSimdInvalidateDst (dstN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
+    let dstH = ccKeyHash dstN src tok ast fMeta fMeta 0 0
+    if dstH <> 0 then
+        feInvalidateArrayWrite dstH (-1) src tok ast fEnv relEnv fMeta
+        if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
+            let wArrEgH = pkKeyHash dstN src tok ast fMeta fMeta 0 0
+            let skW = egFreshSkolem relEnv
+            if skW < 0 || wArrEgH = 0 || not (feSetArrEgId fEnv wArrEgH skW) then ccResetEg fEnv relEnv
+
 let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int array) (ensCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -2368,6 +2536,77 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     if negIdx || geLen then
                         ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                         ccReportDiag "CCS8350 [ArrayIndexBounds]: atomic buffer index is statically out of bounds" st
+            elif (ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4)) && aCnt >= 1 then
+                ccSimdInvalidateDst ex.[aStart] src tok ast fEnv relEnv fMeta
+            elif ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4) ||
+                 ck = (int CallKind.SimdBarrettScale4) || ck = (int CallKind.SimdBarrettMac4) ||
+                 ck = (int CallKind.SimdBarrettMulVec4) then
+                let mutable allOk = false
+                if (ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4)) && aCnt = 9 then
+                    let bufN = ex.[aStart]
+                    let uOffN = ex.[aStart + 1]
+                    let vOffN = ex.[aStart + 2]
+                    let blkN = ex.[aStart + 3]
+                    let pN = ex.[aStart + 5]
+                    let s1N = ex.[aStart + 7]
+                    let s2N = ex.[aStart + 8]
+                    allOk <-
+                        ccSimdProveGe0 uOffN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveGe0 vOffN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveSliceLeLen bufN uOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveSliceLeLen bufN vOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveDisjoint uOffN vOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta
+                elif (ck = (int CallKind.SimdBarrettScale4) || ck = (int CallKind.SimdBarrettMac4)) && aCnt = 10 then
+                    let dstN = ex.[aStart]
+                    let dstOffN = ex.[aStart + 1]
+                    let srcN = ex.[aStart + 2]
+                    let srcOffN = ex.[aStart + 3]
+                    let blkN = ex.[aStart + 4]
+                    let pN = ex.[aStart + 6]
+                    let s1N = ex.[aStart + 8]
+                    let s2N = ex.[aStart + 9]
+                    allOk <-
+                        ccSimdProveGe0 dstOffN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveGe0 srcOffN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveSliceLeLen dstN dstOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveSliceLeLen srcN srcOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta
+                elif ck = (int CallKind.SimdBarrettMulVec4) && aCnt = 11 then
+                    let dstN = ex.[aStart]
+                    let dstOffN = ex.[aStart + 1]
+                    let aN = ex.[aStart + 2]
+                    let aOffN = ex.[aStart + 3]
+                    let bN = ex.[aStart + 4]
+                    let bOffN = ex.[aStart + 5]
+                    let blkN = ex.[aStart + 6]
+                    let pN = ex.[aStart + 7]
+                    let s1N = ex.[aStart + 9]
+                    let s2N = ex.[aStart + 10]
+                    allOk <-
+                        ccSimdProveGe0 dstOffN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveGe0 aOffN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveGe0 bOffN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveGe0 blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveSliceLeLen dstN dstOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveSliceLeLen aN aOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveSliceLeLen bN bOffN blkN src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange pN 1 1073741824 src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange s1N 0 64 src tok ast ex sym st fEnv relEnv fMeta &&
+                        ccSimdProveRange s2N 0 64 src tok ast ex sym st fEnv relEnv fMeta
+                if allOk then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiag "CCS8350 [ArrayIndexBounds]: Simd.barrett*4 bounds, disjointness, or parameter precondition could not be proved statically" st
+                if aCnt >= 1 then
+                    ccSimdInvalidateDst ex.[aStart] src tok ast fEnv relEnv fMeta
             if ck = (int CallKind.ArrInit) && aCnt >= 2 then
                 let nArg = ex.[aStart]
                 let fArg = ex.[aStart + 1]

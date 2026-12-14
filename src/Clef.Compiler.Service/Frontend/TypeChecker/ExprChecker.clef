@@ -2123,9 +2123,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: Simd builtin cannot inspect opaque abstract type outside its defining sealed module" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             biChk <- biChk + 1
                         ty <- (int PrimType.Int)
-                    | CallKind.SimdOr4 | CallKind.SimdAnd4 ->
+                    | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
                         if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
-                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: in-place mutating Simd.or4/and4 is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: in-place mutating Simd builtin is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
                         let mutable biChk = 0
                         while biChk < argCnt do
                             if tcIsOpaqueNominalOutside ast.Ty.[ex.[argStart + biChk]].Idx sym st then

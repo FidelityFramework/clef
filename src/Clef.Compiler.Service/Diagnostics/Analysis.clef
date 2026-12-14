@@ -3861,7 +3861,7 @@ let rec anScanLoopBody (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNo
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Call ->
             match toCallKind (ast.F4.[o].Idx) with
-            | CallKind.SimdMatchEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 | CallKind.SimdAnyNz4 | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdFindEq4 ->
+            | CallKind.SimdMatchEq4 | CallKind.SimdMatchEq16 | CallKind.SimdMatchEq32 | CallKind.SimdAnyNz4 | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdFindEq4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
                 flags.[0] <- flags.[0] ||| (int LoopScanFlag.HasSimd)
             | _ -> ()
             let aStart = ast.F2.[o].Idx
