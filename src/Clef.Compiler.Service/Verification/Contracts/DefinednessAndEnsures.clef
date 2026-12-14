@@ -1608,6 +1608,44 @@ let ccVerifyEnsuresAt (retNid: int) (ownerNid: int) (ensList: int array) (ensCnt
                         let retryOut = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA 0 0
                         ccPoolPop ccPool spE fEnv relEnv fMeta
                         if retryOut <> (int ProofOutcome.Unsettled) then outc <- retryOut
+        // If return leaf is pure branchless `Bits.select cond a b`, discharge `ensure` by splitting on `cond` (after overflow-safety check on all 3 eager args)!
+        if outc = (int ProofOutcome.Unsettled) && effRetNid >= 0 && (int ast.Kind.[effRetNid]) = (int NodeKind.Call) &&
+           ast.F4.[effRetNid].Idx = (int CallKind.BitsSelect) && ast.F3.[effRetNid].Idx = 3 then
+            let selStart = ast.F2.[effRetNid].Idx
+            if selStart >= 0 && selStart + 2 < ex.Length then
+                let selCond = ex.[selStart]
+                let selThen = ex.[selStart + 1]
+                let selElse = ex.[selStart + 2]
+                let selSafe =
+                    ownerIsProve ||
+                    (ccIsRuntimeArithSafe selCond src tok ast fEnv relEnv fMeta 0 &&
+                     ccIsRuntimeArithSafe selThen src tok ast fEnv relEnv fMeta 0 &&
+                     ccIsRuntimeArithSafe selElse src tok ast fEnv relEnv fMeta 0)
+                if selSafe then
+                    let spSel = ccPoolPush ccPool fEnv relEnv fMeta
+                    if spSel >= 0 then
+                        let emptyP = ccPool.Raw
+                        ccAssumePred selCond true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 0
+                        let tDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta
+                        let tOut =
+                            if tDead then (int ProofOutcome.Proved)
+                            else
+                                if sc = 1 then subA.[0] <- selThen
+                                ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+                        ccPoolRestore ccPool spSel fEnv relEnv fMeta
+                        ccAssumePred selCond false src tok ast ex sym st fEnv relEnv fMeta emptyP emptyP 0 0
+                        let eDead = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Contradiction)] <> 0 || feHasIntervalContradiction fEnv fMeta
+                        let eOut =
+                            if eDead then (int ProofOutcome.Proved)
+                            else
+                                if sc = 1 then subA.[0] <- selElse
+                                ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+                        if sc = 1 then subA.[0] <- effRetNid
+                        ccPoolPop ccPool spSel fEnv relEnv fMeta
+                        if tOut = (int ProofOutcome.Proved) && eOut = (int ProofOutcome.Proved) then
+                            outc <- (int ProofOutcome.Proved)
+                        elif (not tDead && tOut = (int ProofOutcome.Refuted)) || (not eDead && eOut = (int ProofOutcome.Refuted)) then
+                            outc <- (int ProofOutcome.Refuted)
         if outc = (int ProofOutcome.Proved) then
             let _ = phgAddContract phgHdr phgCts ownerNid (en + 1) (predN + 1) (-1) (int ContractKind.Ensure) (int ContractDischarge.Proved) 0 (-1)
             ()
@@ -1998,10 +2036,16 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
     let emptyA = ccPool.Raw
     if nid < 0 || nid >= ast.Kind.Length || depth >= ast.Kind.Length then
         ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
-    elif (int ast.Kind.[nid]) = (int NodeKind.If) && ast.F3.[nid].Idx >= 0 then
-        let ifCond = ast.F1.[nid].Idx
-        let ifThen = ast.F2.[nid].Idx
-        let ifElse = ast.F3.[nid].Idx
+    elif ((int ast.Kind.[nid]) = (int NodeKind.If) && ast.F3.[nid].Idx >= 0) ||
+         ((int ast.Kind.[nid]) = (int NodeKind.Call) && ast.F4.[nid].Idx = (int CallKind.BitsSelect) && ast.F3.[nid].Idx = 3 &&
+          ast.F2.[nid].Idx >= 0 && ast.F2.[nid].Idx + 2 < ex.Length &&
+          ccIsRuntimeArithSafe ex.[ast.F2.[nid].Idx] src tok ast fEnv relEnv fMeta 0 &&
+          ccIsRuntimeArithSafe ex.[ast.F2.[nid].Idx + 1] src tok ast fEnv relEnv fMeta 0 &&
+          ccIsRuntimeArithSafe ex.[ast.F2.[nid].Idx + 2] src tok ast fEnv relEnv fMeta 0) then
+        let isBitsSel = (int ast.Kind.[nid]) = (int NodeKind.Call)
+        let ifCond = if isBitsSel then ex.[ast.F2.[nid].Idx] else ast.F1.[nid].Idx
+        let ifThen = if isBitsSel then ex.[ast.F2.[nid].Idx + 1] else ast.F2.[nid].Idx
+        let ifElse = if isBitsSel then ex.[ast.F2.[nid].Idx + 2] else ast.F3.[nid].Idx
         let spJ = ccPoolPush ccPool fEnv relEnv fMeta
         if spJ < 0 then
             ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
