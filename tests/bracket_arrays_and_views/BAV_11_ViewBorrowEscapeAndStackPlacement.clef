@@ -1,0 +1,724 @@
+// clef#242: Positive and fail-closed negative controls for non-escaping View / ReadOnlyView
+// borrow propagation in Baker escape analysis (`spec/memory-regions.md` §Stack, §Lifetime Constraints).
+module BAV_11_ViewBorrowEscapeAndStackPlacement
+
+type ViewBox = {
+    V: ReadOnlyView<int>
+}
+
+type ViewChoice =
+    | NoView
+    | HasView of ReadOnlyView<int>
+
+type BitTag =
+    | ZeroBit
+    | OneBit
+
+module SeqCe : ceBuilder, ceSeq =
+    let Yield (x: int) : int = x
+
+// Non-escaping View<int> callee
+let fillView (dst: View<int>) (seed: int) : unit =
+    let n = View.length dst
+    let mutable i = 0
+    while i < n do
+        dst.[i] <- seed + i
+        i <- i + 1
+
+// Non-escaping ReadOnlyView<int> callee
+let sumRo (src: ReadOnlyView<int>) : int =
+    let n = View.length src
+    let mutable acc = 0
+    let mutable i = 0
+    while i < n do
+        acc <- acc + src.[i]
+        i <- i + 1
+    acc
+
+// Non-escaping int array callee (for direct-array regression control)
+let sumArr (src: int array) : int =
+    let n = src.Length
+    let mutable acc = 0
+    let mutable i = 0
+    while i < n do
+        acc <- acc + src.[i]
+        i <- i + 1
+    acc
+
+// Non-escaping ReadOnlyView<BitTag> callee (1-byte tag-only DU stride control)
+let countOneBits (src: ReadOnlyView<BitTag>) : int =
+    let n = View.length src
+    let mutable acc = 0
+    let mutable i = 0
+    while i < n do
+        match src.[i] with
+        | OneBit -> acc <- acc + 1
+        | ZeroBit -> ()
+        i <- i + 1
+    acc
+
+// Non-escaping callee that binds a view borrow inside a `while` condition `&&` Binop (Codex B2 control)
+let checkParamBorrowInWhileBinop (src: View<int>) (limit: int) : int =
+    let mutable i = 0
+    while i < limit && (let ro = View.asReadOnly src in sumRo ro >= 0) do
+        i <- i + 1
+    i
+
+// Non-escaping callee that internally creates a local view-borrow of its parameter
+let fillAndSumParamBorrow (dst: View<int>) (seed: int) : int =
+    let sub = View.slice 0 7 dst
+    fillView sub seed
+    let ro = View.asReadOnly sub
+    sumRo ro
+
+// Escaping callee: returns its ReadOnlyView<int> parameter
+let idEscapeRo (src: ReadOnlyView<int>) : ReadOnlyView<int> =
+    src
+
+// Transitive escaping callee chain: midEscape -> idEscapeRo
+let midEscapeRo (src: ReadOnlyView<int>) : ReadOnlyView<int> =
+    let sub = View.slice 0 7 src
+    idEscapeRo sub
+
+// Self-recursive parameter-permuting view callee (B1 soundness control)
+let rec pickRo (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (n: int) : ReadOnlyView<int> =
+    require (n >= 0)
+    decreases n
+    if n = 0 then a
+    else pickRo b a (n - 1)
+
+// Self-recursive parameter-permuting view callee with internal View.slice borrow (B1 variant)
+let rec selfBorrowRo (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (n: int) : ReadOnlyView<int> =
+    require (n >= 0)
+    decreases n
+    if n = 0 then a
+    else
+        let s = View.slice 0 7 b
+        selfBorrowRo s a (n - 1)
+
+// Self-recursive parameter-permuting array callee (inherited self-edge array soundness control)
+let rec pickArr (a: int array) (b: int array) (n: int) : int array =
+    require (n >= 0)
+    decreases n
+    if n = 0 then a
+    else pickArr b a (n - 1)
+
+// Mutually recursive parameter-permuting view callees
+let rec mutPickA (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (n: int) : ReadOnlyView<int> =
+    require (n >= 0)
+    decreases n
+    if n = 0 then a
+    else mutPickB b a (n - 1)
+let rec mutPickB (x: ReadOnlyView<int>) (y: ReadOnlyView<int>) (n: int) : ReadOnlyView<int> =
+    require (n >= 0)
+    decreases n
+    if n = 0 then x
+    else mutPickA y x (n - 1)
+
+// POSITIVE 1: Direct View.ofArray / View.asReadOnly -> non-escaping callees => Stack (memref.alloca, 0 alloc)
+let posDirectViewStack (seed: int) : int =
+    let buf : int array = Array.zeroCreate 64
+    fillView (View.ofArray buf) seed
+    sumRo (View.asReadOnly (View.ofArray buf))
+
+// POSITIVE 2: Local immutable view-borrow chain (`spec/memory-regions.md` §Stack) => Stack (memref.alloca, 0 alloc)
+let posLocalLetViewStack (seed: int) : int =
+    let buf : int array = Array.zeroCreate 64
+    let v = View.ofArray buf
+    fillView v seed
+    let sl = View.slice 4 19 v
+    let ro = View.asReadOnly sl
+    sumRo ro
+
+// POSITIVE 3: Callee with internal parameter view-borrow => Stack (memref.alloca, 0 alloc)
+let posParamBorrowStack (seed: int) : int =
+    let buf : int array = Array.zeroCreate 16
+    fillAndSumParamBorrow (View.ofArray buf) seed
+
+// POSITIVE 4: Dynamic size local array with local view borrow => Heap + deterministic scope-exit memref.dealloc (1 alloc, 1 dealloc)
+let posDynamicViewDealloc (n: int) (seed: int) : int =
+    let buf : int array = Array.zeroCreate n
+    let v = View.ofArray buf
+    fillView v seed
+    let ro = View.asReadOnly v
+    sumRo ro
+
+// POSITIVE 5: Oversized (> 8192 bytes) constant local array with local view borrow => Heap + deterministic scope-exit memref.dealloc (1 alloc, 1 dealloc)
+let posOversizedLocalViewDealloc (seed: int) : int =
+    let buf : int array = Array.zeroCreate 2048
+    let v = View.ofArray buf
+    v.[0] <- seed
+    v.[2047] <- seed + 1
+    let sl = View.slice 0 3 v
+    sumRo (View.asReadOnly sl) + v.[2047]
+
+// POSITIVE 6: View.toArray copies elements out without escaping source buffer => buf on Stack
+let posViewToArrayStack (seed: int) : int array =
+    let buf : int array = Array.zeroCreate 16
+    fillView (View.ofArray buf) seed
+    View.toArray (View.ofArray buf)
+
+// POSITIVE 7: Anonymous rvalue Array.zeroCreate wrapped in View.asReadOnly(View.ofArray(...)) passed to non-escaping callee => Stack
+let posAnonViewArgStack () : int =
+    sumRo (View.asReadOnly (View.ofArray (Array.zeroCreate 32)))
+
+// POSITIVE 8: 2048-element 2-case tag-only DU array (containerStrideBytes = 1 => 2048 bytes <= 8192) => Stack (memref.alloca)
+let posTagOnlyDu2048Stack () : int =
+    let tags : BitTag array = Array.zeroCreate 2048
+    tags.[0] <- OneBit
+    tags.[2047] <- OneBit
+    countOneBits (View.asReadOnly (View.ofArray tags))
+
+// POSITIVE 9: Exact depth-8 nested view-borrow chain on local binding => Stack (memref.alloca, 0 alloc)
+let posDepth8BorrowStack (seed: int) : int =
+    let buf : int array = Array.zeroCreate 32
+    fillView (View.ofArray buf) seed
+    let d8 = View.asReadOnly (View.slice 0 7 (View.slice 0 9 (View.slice 0 11 (View.slice 0 13 (View.slice 0 15 (View.slice 0 17 (View.ofArray buf)))))))
+    sumRo d8
+
+// POSITIVE 10: Exact depth-22 boundary (19 nested ifs inside while -> call at stackScope=22, 8-level chain -> depth 31 < 32) => Stack WITH memref.alloca_scope
+let posDeepLoopChainDepth22Scoped (limit: int) (c: int) : int =
+    let mutable i = 0
+    let mutable acc = 0
+    while i < limit do
+        acc <- acc + (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then sumRo (View.asReadOnly (View.slice 0 7 (View.slice 0 9 (View.slice 0 11 (View.slice 0 13 (View.slice 0 15 (View.slice 0 17 (View.ofArray (Array.zeroCreate 32))))))))) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0)
+        i <- i + 1
+    acc + i
+
+// POSITIVE 11: Dynamic `let`-bound buffer borrowed inside a sequence-backed `for` loop MUST still get deterministic scope-exit memref.dealloc
+let posSeqForDynamicLetDealloc (limit: int) (n: int) : int =
+    let buf : int array = Array.zeroCreate n
+    let mutable acc = 0
+    let s =
+        SeqCe {
+            for i in 0 .. limit do
+                yield i
+        }
+    for x in s do
+        acc <- acc + x + sumRo (View.asReadOnly (View.ofArray buf))
+    acc
+
+// POSITIVE 12: Callee with parameter view-borrow nested inside `while ... && (let ro = ...)` MUST NOT poison caller's stack promotion
+let posNestedParamBorrowInWhileBinop (limit: int) : int =
+    let buf : int array = Array.zeroCreate 16
+    checkParamBorrowInWhileBinop (View.ofArray buf) limit
+
+// NEGATIVE 1: Returned View.ofArray MUST fail closed (Heap, NO alloca, NO dealloc)
+let negReturnDirectView (seed: int) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    fillView (View.ofArray buf) seed
+    View.asReadOnly (View.ofArray buf)
+
+// NEGATIVE 2: Returned local view-borrow chain MUST fail closed (Heap, NO alloca, NO dealloc)
+let negReturnLocalViewChain (seed: int) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let sl = View.slice 2 9 v
+    let ro = View.asReadOnly sl
+    ro
+
+// NEGATIVE 3: View stored in returned record MUST fail closed (Heap, NO alloca, NO dealloc)
+let negStoreViewInRecord (seed: int) : ViewBox =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    { V = View.asReadOnly v }
+
+// NEGATIVE 4: View stored in returned tuple MUST fail closed (Heap, NO alloca, NO dealloc)
+let negStoreViewInTuple (seed: int) : int * ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    (seed, View.asReadOnly v)
+
+// NEGATIVE 5: View stored in returned DU MUST fail closed (Heap, NO alloca, NO dealloc)
+let negStoreViewInDu (seed: int) : ViewChoice =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    HasView (View.asReadOnly v)
+
+// NEGATIVE 6: View stored into caller-owned array MUST fail closed (Heap, NO alloca, NO dealloc)
+let negStoreViewInArray (seed: int) (dst: ReadOnlyView<int> array) : unit =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    dst.[0] <- View.asReadOnly v
+
+// NEGATIVE 7: Match-returned view MUST fail closed (Heap, NO alloca, NO dealloc)
+let negMatchReturnView (tag: int) (seed: int) (other: ReadOnlyView<int>) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let ro = View.asReadOnly v
+    match tag with
+    | 0 -> other
+    | _ -> ro
+
+// NEGATIVE 8: Passed to escaping View callee MUST fail closed (Heap, NO alloca, NO dealloc)
+let negEscapingCalleeView (seed: int) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    fillView (View.ofArray buf) seed
+    idEscapeRo (View.asReadOnly (View.ofArray buf))
+
+// NEGATIVE 9: Transitive escaping callee (2-hop fixed point) MUST fail closed (Heap, NO alloca, NO dealloc)
+let negTransitiveEscapingCallee (seed: int) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    fillView (View.ofArray buf) seed
+    midEscapeRo (View.asReadOnly (View.ofArray buf))
+
+// NEGATIVE 10: Self-recursive parameter-permuting View callee with constant buffer MUST fail closed
+let negSelfRecSwapConstView (seed: int) (other: ReadOnlyView<int>) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    fillView (View.ofArray buf) seed
+    pickRo other (View.asReadOnly (View.ofArray buf)) 1
+
+// NEGATIVE 11: Self-recursive parameter-permuting View callee with dynamic buffer MUST fail closed (NO premature dealloc)
+let negSelfRecSwapDynView (n: int) (seed: int) (other: ReadOnlyView<int>) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate n
+    fillView (View.ofArray buf) seed
+    pickRo other (View.asReadOnly (View.ofArray buf)) 1
+
+// NEGATIVE 12: Self-recursive View callee slicing its parameter MUST fail closed
+let negSelfRecBorrowSliceView (seed: int) (other: ReadOnlyView<int>) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    selfBorrowRo other (View.asReadOnly v) 1
+
+// NEGATIVE 13: Self-recursive parameter-permuting array callee (constant buffer) MUST fail closed
+let negSelfRecSwapConstArr (seed: int) (other: int array) : int array =
+    let buf : int array = Array.zeroCreate 16
+    fillView (View.ofArray buf) seed
+    pickArr other buf 1
+
+// NEGATIVE 14: Self-recursive parameter-permuting array callee (dynamic buffer) MUST fail closed (NO premature dealloc)
+let negSelfRecSwapDynArr (n: int) (seed: int) (other: int array) : int array =
+    let buf : int array = Array.zeroCreate n
+    fillView (View.ofArray buf) seed
+    pickArr other buf 1
+
+// NEGATIVE 15: Mutually recursive parameter-permuting View callees MUST fail closed
+let negMutualRecSwapView (seed: int) (other: ReadOnlyView<int>) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    fillView (View.ofArray buf) seed
+    mutPickA other (View.asReadOnly (View.ofArray buf)) 1
+
+// NEGATIVE 16: Shadowed local view-borrow name (`let` shadowing) MUST fail closed (Heap, NO alloca, NO dealloc)
+let negShadowedView (seed: int) (other: ReadOnlyView<int>) : int =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let s1 = sumRo (View.asReadOnly v)
+    let v = other
+    s1 + sumRo v
+
+// NEGATIVE 17: Shadowed local view-borrow name (`match` pattern binder shadowing) MUST fail closed (Heap, NO alloca, NO dealloc)
+let negMatchBinderShadowView (seed: int) (choice: ViewChoice) : int =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let s1 = sumRo (View.asReadOnly v)
+    let s2 =
+        match choice with
+        | NoView -> 0
+        | HasView v -> sumRo v
+    s1 + s2
+
+// NEGATIVE 18: Shadowed local view-borrow name (`for` loop binder shadowing) MUST fail closed
+let negForBinderShadowView (seed: int) : int =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let mutable acc = sumRo (View.asReadOnly v)
+    for v = 0 to 2 do
+        acc <- acc + v
+    acc
+
+// NEGATIVE 19: Shadowed local view-borrow name (`let (v, _)` tuple binder shadowing) MUST fail closed
+let negTupleBinderShadowView (seed: int) (other: ReadOnlyView<int>) : int =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let s1 = sumRo (View.asReadOnly v)
+    let (v, _) = (other, 0)
+    s1 + sumRo v
+
+// NEGATIVE 20: Mutable local view binding MUST fail closed (buf stays Heap, NO dealloc)
+let negMutableView (seed: int) : int =
+    let buf : int array = Array.zeroCreate 16
+    let mutable v = View.ofArray buf
+    fillView v seed
+    sumRo (View.asReadOnly v)
+
+// NEGATIVE 21: Lambda capturing local view-borrow MUST fail closed (Heap, NO alloca, NO dealloc)
+let negLambdaCaptureView (seed: int) : unit -> int =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let ro = View.asReadOnly v
+    fun () -> sumRo ro
+
+// NEGATIVE 22: Branch-returned view-borrow MUST fail closed (Heap, NO alloca, NO dealloc)
+let negBranchReturnView (cond: bool) (seed: int) (other: ReadOnlyView<int>) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let ro = View.asReadOnly v
+    if cond then ro else other
+
+// NEGATIVE 23: One non-escaping view + one escaping view on same buf MUST fail closed (Heap, NO alloca, NO dealloc)
+let negSecondViewEscapes (seed: int) : ReadOnlyView<int> =
+    let buf : int array = Array.zeroCreate 16
+    let v1 = View.ofArray buf
+    fillView v1 seed
+    let _ = sumRo (View.asReadOnly v1)
+    let v2 = View.slice 0 7 (View.ofArray buf)
+    View.asReadOnly v2
+
+// NEGATIVE 24: Anonymous rvalue wrapped in View passed to escaping callee MUST fail closed (Heap, NO alloca, NO dealloc)
+let negAnonViewArgEscape () : ReadOnlyView<int> =
+    idEscapeRo (View.asReadOnly (View.ofArray (Array.zeroCreate 16)))
+
+// NEGATIVE 25: Depth-9 nested view-borrow chain exceeds depth-8 cap and MUST fail closed (Heap, NO alloca, NO dealloc)
+let negDepth9BorrowHeap (seed: int) : int =
+    let buf : int array = Array.zeroCreate 32
+    fillView (View.ofArray buf) seed
+    let d9 = View.asReadOnly (View.slice 0 7 (View.slice 0 9 (View.slice 0 11 (View.slice 0 13 (View.slice 0 15 (View.slice 0 17 (View.slice 0 19 (View.ofArray buf))))))))
+    sumRo d9
+
+// NEGATIVE 26: Anonymous rvalue wrapped in View inside a `while` condition MUST NOT stack-allocate
+let negWhileCondAnonViewNoAlloca (limit: int) : int =
+    let mutable i = 0
+    while i < limit && sumRo (View.asReadOnly (View.ofArray (Array.zeroCreate 32))) = 0 do
+        i <- i + 1
+    i
+
+// NEGATIVE 27: `let`-bound Array.zeroCreate 1024 inside a `while` condition MUST NOT stack-allocate (gets Heap + block-exit dealloc)
+let negWhileCondLetViewNoAlloca (limit: int) : int =
+    let mutable i = 0
+    while (let buf : int array = Array.zeroCreate 1024 in i < limit && sumRo (View.asReadOnly (View.ofArray buf)) = 0) do
+        i <- i + 1
+    i
+
+// NEGATIVE 28: Direct dynamic array arg `sumArr (Array.zeroCreate n)` inside a `while` condition MUST preserve post-call dealloc (no regression)
+let negWhileCondDynDirectArrDealloc (limit: int) (n: int) : int =
+    let mutable i = 0
+    while i < limit && sumArr (Array.zeroCreate n) = 0 do
+        i <- i + 1
+    i
+
+// NEGATIVE 29: Anonymous view-wrapped arg in `Index` inside a `while` body MUST NOT stack-allocate (exprHasStackDu does not inspect Index)
+let negLoopIndexAnonViewNoAlloca (limit: int) (tbl: int array) : int =
+    let mutable i = 0
+    let mutable acc = 0
+    while i < limit do
+        acc <- acc + tbl.[sumRo (View.asReadOnly (View.ofArray (Array.zeroCreate 1024)))]
+        i <- i + 1
+    acc
+
+// NEGATIVE 30: Anonymous view-wrapped arg in `AssignIdx` index inside a `while` body MUST NOT stack-allocate
+let negLoopAssignIdxAnonViewNoAlloca (limit: int) (tbl: int array) : int =
+    let mutable i = 0
+    while i < limit do
+        tbl.[sumRo (View.asReadOnly (View.ofArray (Array.zeroCreate 1024)))] <- i
+        i <- i + 1
+    tbl.[0]
+
+// NEGATIVE 31: Anonymous view-wrapped arg in nested `for` bound inside a `while` body MUST NOT stack-allocate
+let negLoopForBoundAnonViewNoAlloca (limit: int) : int =
+    let mutable i = 0
+    let mutable acc = 0
+    while i < limit do
+        for j = 0 to sumRo (View.asReadOnly (View.ofArray (Array.zeroCreate 1024))) do
+            acc <- acc + 1
+        i <- i + 1
+    acc
+
+// NEGATIVE 32: Array comprehension ForRange body MUST NOT stack-allocate (no alloca_scope in comprehension scf.for)
+let negArrCompForRangeAnonNoAlloca (limit: int) : int =
+    let xs = [ for i in 0 .. limit -> i + sumRo (View.asReadOnly (View.ofArray (Array.zeroCreate 1024))) ]
+    xs.Length
+
+// NEGATIVE 33: Array comprehension ForIn body MUST NOT stack-allocate
+let negArrCompForInAnonNoAlloca (src: int array) : int =
+    let ys = [ for x in src -> x + sumRo (View.asReadOnly (View.ofArray (Array.zeroCreate 1024))) ]
+    ys.Length
+
+// NEGATIVE 34: Exact depth-23 boundary (20 nested ifs inside while -> call at stackScope=23, 8-level chain -> depth 32) MUST fail closed to Heap (never unscoped alloca)
+let negDeepLoopChainDepth23NoAlloca (limit: int) (c: int) : int =
+    let mutable i = 0
+    let mutable acc = 0
+    while i < limit do
+        acc <- acc + (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then (if c > 0 then sumRo (View.asReadOnly (View.slice 0 7 (View.slice 0 9 (View.slice 0 11 (View.slice 0 13 (View.slice 0 15 (View.slice 0 17 (View.ofArray (Array.zeroCreate 32))))))))) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0) else 0)
+        i <- i + 1
+    acc + i
+
+// NEGATIVE 35: Sequence-backed `for` loop body MUST NOT stack-allocate (Alex state machine omits alloca_scope)
+let negSeqForAnonViewNoAlloca (limit: int) : int =
+    let mutable acc = 0
+    let s =
+        SeqCe {
+            for i in 0 .. limit do
+                yield i
+        }
+    for x in s do
+        acc <- acc + x + sumRo (View.asReadOnly (View.ofArray (Array.zeroCreate 1024)))
+    acc
+
+// NEGATIVE 36: Dynamic `let` binding nested inside `&&` Binop of a `while` condition MUST emit Heap + deterministic dealloc
+let negWhileCondNestedBinopLetDealloc (limit: int) (n: int) : int =
+    let mutable i = 0
+    while i < limit && (let buf : int array = Array.zeroCreate n in sumRo (View.asReadOnly (View.ofArray buf)) = 0) do
+        i <- i + 1
+    i
+
+// NEGATIVE 37: Direct depth-9 nested view-borrow projection over named buffer MUST fail closed (Heap, NO alloca, NO dealloc)
+let negDirectDepth9BorrowHeap (seed: int) : int =
+    let buf : int array = Array.zeroCreate 32
+    fillView (View.ofArray buf) seed
+    sumRo (View.asReadOnly (View.slice 0 7 (View.slice 0 9 (View.slice 0 11 (View.slice 0 13 (View.slice 0 15 (View.slice 0 17 (View.slice 0 19 (View.ofArray buf)))))))))
+
+// NEGATIVE 38: Array comprehension binder shadowing outer view-borrow `v` MUST fail closed
+let negArrCompBinderShadowView (seed: int) : int =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let s1 = sumRo (View.asReadOnly v)
+    let ys = [ for v in 0 .. 2 -> v ]
+    s1 + ys.Length
+
+// NEGATIVE 39: Lambda parameter shadowing outer view-borrow `v` MUST fail closed
+let negLambdaBinderShadowView (seed: int) : int =
+    let buf : int array = Array.zeroCreate 16
+    let v = View.ofArray buf
+    fillView v seed
+    let s1 = sumRo (View.asReadOnly v)
+    let f = fun (v: int) -> v + 1
+    s1 + f 5
+
+// NEGATIVE 40: Lazy `CeSeqFor` declared outside a loop with a local `let` array + view borrow in its deferred range bound,
+// consumed inside a `while` loop (where Alex re-emits `F3`/`F4` without `alloca_scope`) MUST NOT stack-allocate
+// and MUST preserve deterministic Heap deallocation.
+let negSeqForDeferredBoundInWhileNoAlloca (limit: int) : int =
+    let s =
+        SeqCe {
+            for i in 0 .. ((let buf : int array = Array.zeroCreate 1024 in View.length (View.ofArray buf)) - 1021) do
+                yield i
+        }
+    let mutable k = 0
+    let mutable acc = 0
+    while k < limit do
+        for x in s do
+            acc <- acc + x
+        k <- k + 1
+    acc
+
+// NEGATIVE 41: Lazy `CeSeqFor` declared outside a loop with an anonymous view-wrapped array in its deferred range bound,
+// consumed inside a `while` loop MUST NOT stack-allocate.
+let negSeqForDeferredAnonBoundInWhileNoAlloca (limit: int) : int =
+    let s =
+        SeqCe {
+            for i in 0 .. (View.length (View.ofArray (Array.zeroCreate 1024)) - 1021) do
+                yield i
+        }
+    let mutable k = 0
+    let mutable acc = 0
+    while k < limit do
+        for x in s do
+            acc <- acc + x
+        k <- k + 1
+    acc
+
+// Clobber stack frame between calls to catch any accidental dangling stack return
+let clobberStack () : int =
+    let junk : int array = Array.zeroCreate 128
+    let mutable i = 0
+    while i < 128 do
+        junk.[i] <- 999999 - i
+        i <- i + 1
+    junk.[0] + junk.[127]
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let p1 = posDirectViewStack 10
+    let p2 = posLocalLetViewStack 10
+    let p3 = posParamBorrowStack 5
+    let p4 = posDynamicViewDealloc 32 1
+    let p5 = posOversizedLocalViewDealloc 42
+    let p6Arr = posViewToArrayStack 7
+    let p6 = sumRo (View.asReadOnly (View.ofArray p6Arr))
+    let p7 = posAnonViewArgStack ()
+    let p8 = posTagOnlyDu2048Stack ()
+    let p9 = posDepth8BorrowStack 10
+    let p10 = posDeepLoopChainDepth22Scoped 4 1
+    let p11 = posSeqForDynamicLetDealloc 3 16
+    let p12 = posNestedParamBorrowInWhileBinop 4
+
+    let n1v = negReturnDirectView 100
+    let _ = clobberStack ()
+    let n1 = sumRo n1v
+
+    let n2v = negReturnLocalViewChain 200
+    let _ = clobberStack ()
+    let n2 = sumRo n2v
+
+    let n3b = negStoreViewInRecord 300
+    let _ = clobberStack ()
+    let n3 = sumRo n3b.V
+
+    let (n4Tag, n4v) = negStoreViewInTuple 350
+    let _ = clobberStack ()
+    let n4 = n4Tag + sumRo n4v
+
+    let n5c = negStoreViewInDu 360
+    let _ = clobberStack ()
+    let n5 =
+        match n5c with
+        | NoView -> -1
+        | HasView v -> sumRo v
+
+    let viewSlot : ReadOnlyView<int> array = mutable [ n1v ]
+    negStoreViewInArray 370 viewSlot
+    let _ = clobberStack ()
+    let n6 = sumRo viewSlot.[0]
+
+    let n7v = negMatchReturnView 1 380 n1v
+    let _ = clobberStack ()
+    let n7 = sumRo n7v
+
+    let n8v = negEscapingCalleeView 400
+    let _ = clobberStack ()
+    let n8 = sumRo n8v
+
+    let n9v = negTransitiveEscapingCallee 500
+    let _ = clobberStack ()
+    let n9 = sumRo n9v
+
+    let n10v = negSelfRecSwapConstView 600 n1v
+    let _ = clobberStack ()
+    let n10 = sumRo n10v
+
+    let n11v = negSelfRecSwapDynView 16 700 n1v
+    let _ = clobberStack ()
+    let n11 = sumRo n11v
+
+    let n12v = negSelfRecBorrowSliceView 800 n1v
+    let _ = clobberStack ()
+    let n12 = sumRo n12v
+
+    let baseArr : int array = Array.zeroCreate 16
+    let n13a = negSelfRecSwapConstArr 900 baseArr
+    let _ = clobberStack ()
+    let n13 = sumRo (View.asReadOnly (View.ofArray n13a))
+
+    let n14a = negSelfRecSwapDynArr 16 950 baseArr
+    let _ = clobberStack ()
+    let n14 = sumRo (View.asReadOnly (View.ofArray n14a))
+
+    let n15v = negMutualRecSwapView 1000 n1v
+    let _ = clobberStack ()
+    let n15 = sumRo n15v
+
+    let n16 = negShadowedView 20 n1v
+    let n17 = negMatchBinderShadowView 25 (HasView n1v)
+    let n18 = negForBinderShadowView 10
+    let n19 = negTupleBinderShadowView 15 n1v
+    let n20 = negMutableView 30
+
+    let n21fn = negLambdaCaptureView 60
+    let _ = clobberStack ()
+    let n21 = n21fn ()
+
+    let n22v = negBranchReturnView true 70 n1v
+    let _ = clobberStack ()
+    let n22 = sumRo n22v
+
+    let n23v = negSecondViewEscapes 80
+    let _ = clobberStack ()
+    let n23 = sumRo n23v
+
+    let n24v = negAnonViewArgEscape ()
+    let _ = clobberStack ()
+    let n24Ok = View.length n24v = 16 && sumRo n24v = 0 && n24v.[0] = 0 && n24v.[15] = 0
+
+    let n25 = negDepth9BorrowHeap 10
+    let n26 = negWhileCondAnonViewNoAlloca 4
+    let n27 = negWhileCondLetViewNoAlloca 2000
+    let n28 = negWhileCondDynDirectArrDealloc 4 16
+    let tbl : int array = mutable [ 7; 11 ]
+    let n29 = negLoopIndexAnonViewNoAlloca 2000 tbl
+    let n30 = negLoopAssignIdxAnonViewNoAlloca 2000 tbl
+    let n31 = negLoopForBoundAnonViewNoAlloca 2000
+    let n32 = negArrCompForRangeAnonNoAlloca 3
+    let n33 = negArrCompForInAnonNoAlloca tbl
+    let n34 = negDeepLoopChainDepth23NoAlloca 4 1
+    let n35 = negSeqForAnonViewNoAlloca 3
+    let n36 = negWhileCondNestedBinopLetDealloc 4 16
+    let n37 = negDirectDepth9BorrowHeap 10
+    let n38 = negArrCompBinderShadowView 10
+    let n39 = negLambdaBinderShadowView 10
+    let n40 = negSeqForDeferredBoundInWhileNoAlloca 4
+    let n41 = negSeqForDeferredAnonBoundInWhileNoAlloca 4
+
+    let ok =
+        p1 = 2656
+        && p2 = 344
+        && p3 = 68
+        && p4 = 528
+        && p5 = 85
+        && p6 = 232
+        && p7 = 0
+        && p8 = 2
+        && p9 = 108
+        && p10 = 4
+        && p11 = 6
+        && p12 = 4
+        && n1 = 1720
+        && n2 = 1644
+        && n3 = 4920
+        && n4 = 6070
+        && n5 = 5880
+        && n6 = 6040
+        && n7 = 6200
+        && n8 = 6520
+        && n9 = 4028
+        && n10 = 9720
+        && n11 = 11320
+        && n12 = 6428
+        && n13 = 14520
+        && n14 = 15320
+        && n15 = 16120
+        && n16 = 2160
+        && n17 = 2240
+        && n18 = 283
+        && n19 = 2080
+        && n20 = 600
+        && n21 = 1080
+        && n22 = 1240
+        && n23 = 668
+        && n24Ok
+        && n25 = 108
+        && n26 = 4
+        && n27 = 2000
+        && n28 = 4
+        && n29 = 14000
+        && n30 = 1999
+        && n31 = 2000
+        && n32 = 4
+        && n33 = 2
+        && n34 = 4
+        && n35 = 6
+        && n36 = 4
+        && n37 = 108
+        && n38 = 283
+        && n39 = 286
+        && n40 = 24
+        && n41 = 24
+    if ok then
+        Console.writeln "BAV_11_OK"
+        0
+    else
+        Console.writeln "BAV_11_FAIL"
+        1
