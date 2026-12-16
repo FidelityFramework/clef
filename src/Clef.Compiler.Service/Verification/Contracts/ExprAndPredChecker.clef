@@ -2508,11 +2508,11 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 let tgtN = if rawArg0 >= 0 && (int ast.Kind.[rawArg0]) = (int NodeKind.Unary) && ast.F1.[rawArg0].Idx = (int TokenKind.Amp) then ast.F2.[rawArg0].Idx else rawArg0
                 let th = ccKeyHash tgtN src tok ast emptyP emptyA 0 0
                 if th <> 0 then feDropVar fEnv relEnv fMeta th
-            elif (ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt)) && aCnt >= 2 then
+            elif (ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt) || ck = (int CallKind.AtomicFetchAddAt) || ck = (int CallKind.AtomicExchangeAt) || ck = (int CallKind.AtomicCompareExchangeAt)) && aCnt >= 2 then
                 let arrN = ex.[aStart]
                 let idxN = ex.[aStart + 1]
                 let arrH = ccKeyHash arrN src tok ast emptyP emptyA 0 0
-                if ck = (int CallKind.AtomicStoreAt) && arrH <> 0 then
+                if (ck = (int CallKind.AtomicStoreAt) || ck = (int CallKind.AtomicFetchAddAt) || ck = (int CallKind.AtomicExchangeAt) || ck = (int CallKind.AtomicCompareExchangeAt)) && arrH <> 0 then
                     feInvalidateArrayWrite arrH idxN src tok ast fEnv relEnv fMeta
                     if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
                         let wArrEgH = pkKeyHash arrN src tok ast emptyP emptyA 0 0

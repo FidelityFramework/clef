@@ -306,7 +306,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
                     | CallKind.FnIndirect | CallKind.JsNarrowInt | CallKind.JsNarrowString | CallKind.JsNarrowBool | CallKind.JsNowMs -> true
                     | CallKind.PromiseAwait | CallKind.PromiseAwaitResult | CallKind.PromiseResolve | CallKind.CeAsyncAll -> true
                     | CallKind.ConWriteln | CallKind.ConWrite | CallKind.ConEwriteln | CallKind.ConEwrite -> true
-                    | CallKind.AtomicLoad | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange | CallKind.AtomicFence | CallKind.AtomicLoadAt | CallKind.AtomicStoreAt | CallKind.FnPtrOfFunction -> true
+                    | CallKind.AtomicLoad | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange | CallKind.AtomicFence | CallKind.AtomicLoadAt | CallKind.AtomicStoreAt | CallKind.AtomicFetchAddAt | CallKind.AtomicExchangeAt | CallKind.AtomicCompareExchangeAt | CallKind.FnPtrOfFunction -> true
                     | _ -> false
                 if ckBad then false
                 else

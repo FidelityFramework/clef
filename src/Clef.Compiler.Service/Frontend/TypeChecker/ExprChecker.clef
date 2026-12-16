@@ -2335,6 +2335,62 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             checkAccessCompat (int PrimType.Int) vTy (tokStart tok memT) (tokLen tok memT) sym st
                             checkStaticArrBounds ex.[argStart] ex.[argStart + 1] bTy src tok ast ex sym st
                         ty <- (int PrimType.Unit)
+                    | CallKind.AtomicFetchAddAt | CallKind.AtomicExchangeAt ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: Atomic RMW at index is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        ast.F5.[o] <- atomicOrd
+                        let isAddAt = bi = (int CallKind.AtomicFetchAddAt)
+                        let bit64 =
+                            if isAddAt then
+                                if atomicOrd = (int AtomicOrder.Relaxed) then 2097152
+                                elif atomicOrd = (int AtomicOrder.AcquireRelease) then 4194304
+                                else 8388608
+                            else
+                                if atomicOrd = (int AtomicOrder.Relaxed) then 16777216
+                                elif atomicOrd = (int AtomicOrder.AcquireRelease) then 33554432
+                                else 67108864
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] ||| bit64
+                        if argCnt <> 3 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: Atomic RMW at index requires (buf: View<int>|int array) (idx: int) (value: int)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        else
+                            let bTy = ast.Ty.[ex.[argStart]].Idx
+                            let iTy = ast.Ty.[ex.[argStart + 1]].Idx
+                            let vTy = ast.Ty.[ex.[argStart + 2]].Idx
+                            checkViewLoad bTy (tokStart tok memT) (tokLen tok memT) sym st
+                            if isRoViewTy bTy then
+                                reportOblDiagAt "CCS8020 [ImmutableMutation]: Atomic RMW cannot mutate ReadOnlyView<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            elif not (isContiguousTy bTy) || (contiguousElemTy sym bTy <> (int PrimType.Int) && contiguousElemTy sym bTy <> (int PrimType.Unknown)) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: Atomic RMW at index requires a writable int array or View<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                            checkAccessCompat (int PrimType.Int) iTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) vTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkStaticArrBounds ex.[argStart] ex.[argStart + 1] bTy src tok ast ex sym st
+                        ty <- (int PrimType.Int)
+                    | CallKind.AtomicCompareExchangeAt ->
+                        if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                            reportOblDiagAt "CCS8480 [ContractImpureExpression]: Atomic.compareExchangeAt is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st
+                        ast.F5.[o] <- atomicOrd
+                        let bit64 =
+                            if atomicOrd = (int AtomicOrder.Relaxed) then 134217728
+                            elif atomicOrd = (int AtomicOrder.AcquireRelease) then 268435456
+                            else 536870912
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask] ||| bit64
+                        if argCnt <> 4 then
+                            reportOblDiagAt "CCS0001 [ArityMismatch]: Atomic.compareExchangeAt requires (buf: View<int>|int array) (idx: int) (expected: int) (desired: int)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                        else
+                            let bTy = ast.Ty.[ex.[argStart]].Idx
+                            let iTy = ast.Ty.[ex.[argStart + 1]].Idx
+                            let eTy = ast.Ty.[ex.[argStart + 2]].Idx
+                            let dTy = ast.Ty.[ex.[argStart + 3]].Idx
+                            checkViewLoad bTy (tokStart tok memT) (tokLen tok memT) sym st
+                            if isRoViewTy bTy then
+                                reportOblDiagAt "CCS8020 [ImmutableMutation]: Atomic.compareExchangeAt cannot mutate ReadOnlyView<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            elif not (isContiguousTy bTy) || (contiguousElemTy sym bTy <> (int PrimType.Int) && contiguousElemTy sym bTy <> (int PrimType.Unknown)) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: Atomic.compareExchangeAt requires a writable int array or View<int>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                            checkAccessCompat (int PrimType.Int) iTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) eTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkAccessCompat (int PrimType.Int) dTy (tokStart tok memT) (tokLen tok memT) sym st
+                            checkStaticArrBounds ex.[argStart] ex.[argStart + 1] bTy src tok ast ex sym st
+                        ty <- (int PrimType.Int)
                     | CallKind.FnPtrOfFunction ->
                         if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
                             reportOblDiagAt "CCS8480 [ContractImpureExpression]: FnPtr.ofFunction is forbidden inside erased contracts" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ContractImpure) sym st

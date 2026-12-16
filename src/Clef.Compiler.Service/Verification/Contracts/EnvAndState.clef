@@ -3216,7 +3216,7 @@ let rec ccHavocCalleeFieldWritesBounded (nid: int) (src: int array) (tok: TokenS
                                     feInvalidateAllQFacts relEnv fMeta
                                     feDropIndexedEntries fEnv relEnv fMeta
                                     budget.[0] <- 0
-                | CallKind.AtomicStoreAt | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
+                | CallKind.AtomicStoreAt | CallKind.AtomicFetchAddAt | CallKind.AtomicExchangeAt | CallKind.AtomicCompareExchangeAt | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
                     feInvalidateAllQFacts relEnv fMeta
                     feDropIndexedEntries fEnv relEnv fMeta
                 | CallKind.FnIndirect ->
@@ -3346,7 +3346,7 @@ let rec ccScanLocalWriteEff (nid: int) (fi: int) (src: int array) (tok: TokenSoA
                                     fnEff.[fi] <- fnEff.[fi] ||| 4
                         else
                             fnEff.[fi] <- fnEff.[fi] ||| 4
-                    | CallKind.AtomicStoreAt | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
+                    | CallKind.AtomicStoreAt | CallKind.AtomicFetchAddAt | CallKind.AtomicExchangeAt | CallKind.AtomicCompareExchangeAt | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
                         fnEff.[fi] <- fnEff.[fi] ||| 1
                     | CallKind.AtomicStore | CallKind.AtomicFetchAdd | CallKind.AtomicExchange ->
                         fnEff.[fi] <- fnEff.[fi] ||| 4
@@ -3709,7 +3709,7 @@ let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                         let tgtN = if rawArg0 >= 0 && (int ast.Kind.[rawArg0]) = (int NodeKind.Unary) && ast.F1.[rawArg0].Idx = (int TokenKind.Amp) then ast.F2.[rawArg0].Idx else rawArg0
                         let th = ccKeyHash tgtN src tok ast fMeta fMeta 0 0
                         if th <> 0 then feDropVar fEnv relEnv fMeta th
-                | CallKind.AtomicStoreAt | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
+                | CallKind.AtomicStoreAt | CallKind.AtomicFetchAddAt | CallKind.AtomicExchangeAt | CallKind.AtomicCompareExchangeAt | CallKind.SimdOr4 | CallKind.SimdAnd4 | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 | CallKind.SimdBarrettMulVec4 ->
                     if aCnt >= 2 then
                         let arrN = ex.[aStart]
                         let wArrH = ccKeyHash arrN src tok ast fMeta fMeta 0 0

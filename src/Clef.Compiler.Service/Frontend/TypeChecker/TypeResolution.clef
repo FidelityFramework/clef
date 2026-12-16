@@ -1982,6 +1982,9 @@ let classifyBuiltinQName3 (src: int array) (tok: TokenSoA) (modT: int) (subT: in
             elif tokEqLit src tok memT "exchange" then (int CallKind.AtomicExchange)
             elif tokEqLit src tok memT "loadAt" then (int CallKind.AtomicLoadAt)
             elif tokEqLit src tok memT "storeAt" then (int CallKind.AtomicStoreAt)
+            elif tokEqLit src tok memT "fetchAddAt" then (int CallKind.AtomicFetchAddAt)
+            elif tokEqLit src tok memT "exchangeAt" then (int CallKind.AtomicExchangeAt)
+            elif tokEqLit src tok memT "compareExchangeAt" then (int CallKind.AtomicCompareExchangeAt)
             else -1
         elif tokEqLit src tok subT "Acquire" then
             if tokEqLit src tok memT "load" then (int CallKind.AtomicLoad)
@@ -1994,6 +1997,9 @@ let classifyBuiltinQName3 (src: int array) (tok: TokenSoA) (modT: int) (subT: in
         elif tokEqLit src tok subT "AcquireRelease" then
             if tokEqLit src tok memT "fetchAdd" then (int CallKind.AtomicFetchAdd)
             elif tokEqLit src tok memT "exchange" then (int CallKind.AtomicExchange)
+            elif tokEqLit src tok memT "fetchAddAt" then (int CallKind.AtomicFetchAddAt)
+            elif tokEqLit src tok memT "exchangeAt" then (int CallKind.AtomicExchangeAt)
+            elif tokEqLit src tok memT "compareExchangeAt" then (int CallKind.AtomicCompareExchangeAt)
             else -1
         elif tokEqLit src tok subT "SeqCst" then
             if tokEqLit src tok memT "load" then (int CallKind.AtomicLoad)
@@ -2002,6 +2008,9 @@ let classifyBuiltinQName3 (src: int array) (tok: TokenSoA) (modT: int) (subT: in
             elif tokEqLit src tok memT "exchange" then (int CallKind.AtomicExchange)
             elif tokEqLit src tok memT "loadAt" then (int CallKind.AtomicLoadAt)
             elif tokEqLit src tok memT "storeAt" then (int CallKind.AtomicStoreAt)
+            elif tokEqLit src tok memT "fetchAddAt" then (int CallKind.AtomicFetchAddAt)
+            elif tokEqLit src tok memT "exchangeAt" then (int CallKind.AtomicExchangeAt)
+            elif tokEqLit src tok memT "compareExchangeAt" then (int CallKind.AtomicCompareExchangeAt)
             else -1
         else -1
     else -1

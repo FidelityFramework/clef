@@ -116,7 +116,7 @@ let phgCallArgIsNonEscaping (ck: int) (argIdx: int) : bool =
     elif ck = (int CallKind.StrLen) || ck = (int CallKind.StrTobytes) || ck = (int CallKind.StrFrombytes) then argIdx = 0
     elif ck = (int CallKind.StrCat2) then (argIdx = 0 || argIdx = 1)
     elif ck = (int CallKind.ConWriteln) || ck = (int CallKind.ConWrite) || ck = (int CallKind.ConEwriteln) || ck = (int CallKind.ConEwrite) || ck = (int CallKind.Ignore) then argIdx = 0
-    elif ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) || ck = (int CallKind.SimdAnyNz4) || ck = (int CallKind.SimdFindEq4) || ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4) || ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt) then argIdx = 0
+    elif ck = (int CallKind.SimdMatchEq4) || ck = (int CallKind.SimdMatchEq16) || ck = (int CallKind.SimdMatchEq32) || ck = (int CallKind.SimdAnyNz4) || ck = (int CallKind.SimdFindEq4) || ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4) || ck = (int CallKind.AtomicLoadAt) || ck = (int CallKind.AtomicStoreAt) || ck = (int CallKind.AtomicFetchAddAt) || ck = (int CallKind.AtomicExchangeAt) || ck = (int CallKind.AtomicCompareExchangeAt) then argIdx = 0
     elif ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4) then (argIdx = 0 || argIdx = 1)
     elif ck = (int CallKind.SimdBarrettScale4) || ck = (int CallKind.SimdBarrettMac4) then (argIdx = 0 || argIdx = 2)
     elif ck = (int CallKind.SimdBarrettMulVec4) then (argIdx = 0 || argIdx = 2 || argIdx = 4)
@@ -2174,7 +2174,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         elif k = (int NodeKind.Match) && ast.F1.[ao].Idx >= 0 && ast.F1.[ao].Idx < astCnt && isContiguousTy ast.Ty.[ast.F1.[ao].Idx].Idx then
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ast.F1.[ao].Idx)
             ()
-        elif k = (int NodeKind.Call) && (ast.F4.[ao].Idx = (int CallKind.AtomicLoadAt) || ast.F4.[ao].Idx = (int CallKind.AtomicStoreAt)) && ast.F3.[ao].Idx >= 2 then
+        elif k = (int NodeKind.Call) && (ast.F4.[ao].Idx = (int CallKind.AtomicLoadAt) || ast.F4.[ao].Idx = (int CallKind.AtomicStoreAt) || ast.F4.[ao].Idx = (int CallKind.AtomicFetchAddAt) || ast.F4.[ao].Idx = (int CallKind.AtomicExchangeAt) || ast.F4.[ao].Idx = (int CallKind.AtomicCompareExchangeAt)) && ast.F3.[ao].Idx >= 2 then
             let idxN = ex.[ast.F2.[ao].Idx + 1]
             let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1
