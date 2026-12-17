@@ -46,7 +46,7 @@ type AccessPerm =
 /// Narrowing-only access conversion (`canConvert src dst = (src &&& dst) = dst`).
 /// Widening (`ReadOnly -> ReadWrite`, `WriteOnly -> ReadWrite`) is forbidden (`false`).
 /// @spec-rule: rule.access-kind.narrowing-only@0145
-/// @spec-diag: CLEF4031@0145
+/// @spec-diag: CLEF4031@0180
 let accCanConvert (src: int) (dst: int) : bool =
     (src &&& dst) = dst
 
@@ -743,7 +743,7 @@ prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: 
     ensure (((accProjectPerm ro p &&& wo) = 0) && n <> d)
 
 /// @spec-rule: rule.access-kind.write-permitted@0145, rule.access-kind.read-permitted@0145, rule.borrow.mutable-for-write@0168, rule.negative-fractional.strict-linearity@0214, rule.negative-fractional.optional-nominal@0214, rule.fractional.split-and-recombine@0175, rule.fractional.full-share-at-exit@0175
-/// @spec-diag: CLEF4029@0145, CLEF4030@0145, CLEF4031@0145, CLEF7012@0175, CLEF7016@0214
+/// @spec-diag: CLEF4029@0180, CLEF4030@0145, CLEF4031@0180, CLEF7012@0175, CLEF7016@0214
 let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (fnParamWriteMask: int array) (recFldWritten: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
     if nid < 0 || accCnt.[0] < 0 || accCnt.[0] > accEnv.Hash.Length then ()
@@ -1227,7 +1227,7 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
 
 /// Compute minimal NTU native carrier width & unsignedness from an interval [lo, hi] (`spec/06-types.md#term.range-enclosure`).
 /// Returns `bits ||| (if unsigned then 256 else 0)`.
-/// @spec-rule: rule.width-inference.from-range@0170, rule.width-inference.no-silent-overflow@0170
+/// @spec-rule: rule.width-inference.from-range@0170, rule.width-inference.no-silent-overflow@0234
 let selectNtuWidth (lo: int) (hi: int) : int =
     if lo >= 0 then
         if hi <= 255 then 8 ||| 256
@@ -4370,7 +4370,7 @@ let runNtuAnalysisForLspInc (startAst: int) (startFn: int) (fnRetAccBuf: int arr
 
 // Structural invariant using accProjectPerm (zero runtime MLIR ops).
 /// @spec-rule: rule.region.flash-read-only@0167
-/// @spec-diag: CLEF4029@0167
+/// @spec-diag: CLEF4029@0180
 prove rocq_sem_flash_write_rejected (child: int) =
     require (0 <= child && child <= 3)
     prove let ro = int AccessPerm.ReadOnly

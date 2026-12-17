@@ -501,7 +501,7 @@ let tcScanDeclDocTags (dStart: int) (dCnt: int) (srcLen: int) (src: int array) (
         i <- i + 1
 
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.module.strict-file-order@0160, rule.signature.conformance@0162, rule.signature.hides-unlisted@0162, rule.module.do.unit-type@0163
-/// @spec-diag: CLEF3049@0024, CLEF3050@0024, CLEF4002@0150, CLEF4018@0163, CLEF5002@0012, CLEF5006@0159, CLEF6012@0162
+/// @spec-diag: CLEF3049@0183, CLEF3050@0132, CLEF4002@0150, CLEF4018@0163, CLEF5002@0159, CLEF5006@0159, CLEF6012@0162
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
     let _sConst = sym.Core.Const

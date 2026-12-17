@@ -1159,7 +1159,7 @@ let naCheckBinop (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) (src: int
 /// a row tail `..'Rest` on either side binding the remaining slots (`naCheckSingleTailMatch`, CCS8560).
 /// Returns the type the node settles to (`expTy` once reported or accepted).
 /// @spec-rule: rule.axis.sort-and-identity@0178, rule.signal.dimension-match@0178
-/// @spec-diag: CLEF3002@0178, CLEF3050@0024
+/// @spec-diag: CLEF3002@0178, CLEF3050@0132
 let naSettleAt (o: int) (expTy: int) (actTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let t = tcAstTok ast o 0
     if naIsSignalTy sym expTy && naIsSignalTy sym actTy then

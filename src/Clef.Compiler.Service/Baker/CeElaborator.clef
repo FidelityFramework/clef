@@ -3204,7 +3204,7 @@ let ceModHasImplicitYield (modId: int) (sym: SymStore) : bool =
 /// Attempt opt-in implicit `YieldInto(acc, nid)` under `ceImplicitYield` with specificity >= 2 (never matching `'T` wildcard).
 /// Returns `(handled, resultNode)` where `handled = false` leaves `nid` untouched so `[<MustUse>]` (`CCS8900`) still fires.
 /// @spec-rule: rule.ce.implicit-yield-opt-in@0164, rule.ce.no-ambiguity@0164
-/// @spec-diag: CLEF4014@0164
+/// @spec-diag: CLEF4014@0182
 let ceTryImplicitYieldFlat (nid: int) (modId: int) (accExprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool * int =
     if not (ceModHasImplicitYield modId sym) || nid < 0 then (false, nid)
     else
@@ -3265,7 +3265,7 @@ let ceTryImplicitYieldMonadic (nid: int) (modId: int) (src: int array) (tok: Tok
 
 /// Elaborate a `ceFlatYield` statement/block recursively into flat accumulator calls (`YieldInto`, `YieldFromInto`, `[<CustomOperation>]`) with ZERO closures!
 /// @spec-rule: rule.ce.yield-allowed@0164, rule.ce.type-directed-dispatch@0164, rule.ce.no-ambiguity@0164, rule.ce.contracts-passthrough@0164
-/// @spec-diag: CLEF4012@0164, CLEF4014@0164
+/// @spec-diag: CLEF4012@0164, CLEF4014@0182
 let rec ceElabFlatStmt (nid: int) (modId: int) (accExprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     let _sTup = sym.Core.Tup
     if nid < 0 || depth > 24 then allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
@@ -3806,7 +3806,7 @@ let ceEmitCombine (firstN: int) (contN: int) (modId: int) (recLitN: int) (src: i
 
 /// Elaborate a general monadic/applicative statement sequence `stmts.[idx .. cnt-1]` for module builder `modId` (or record builder `recLitN`).
 /// @spec-rule: rule.ce.and-bang.no-write-conflict@0164, rule.ce.type-directed-dispatch@0164, rule.ce.no-ambiguity@0164, rule.ce.contracts-passthrough@0164, rule.ce.use-bang@0224
-/// @spec-diag: CLEF4011@0164, CLEF4012@0164, CLEF4014@0164
+/// @spec-diag: CLEF4011@0164, CLEF4012@0164, CLEF4014@0182
 let rec ceElabMonadicSeq (stmts: int array) (idx: int) (cnt: int) (modId: int) (recLitN: int) (recVarN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     let _sTup = sym.Core.Tup
     if idx >= cnt || depth > 40 then

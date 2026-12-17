@@ -300,7 +300,7 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
 /// Evaluate a raw measure token slice `[mStart .. mStart + mCnt)` into a canonical `dimId` (`0` = dimensionless, `-2` = measure variable `'u`).
 /// A dimension used where a measure is expected is a sort mismatch (`CCS8045`).
 /// @spec-rule: rule.argument.sort-matches@0026, rule.argument.read-by-parameter@0026
-/// @spec-diag: CLEF3001@0026
+/// @spec-diag: CLEF3001@0132
 let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
     let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
     let info : int array = Array.zeroCreate MSP_LEN
@@ -403,7 +403,7 @@ let mcMeasureIsGenerator (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 
 /// Accumulates the D-vector of the dimension expression span into `g.ScrD1`; reports `CCS8045` for a measure used as a dimension.
 /// @spec-rule: rule.argument.sort-matches@0026, rule.argument.read-dimension@0132
-/// @spec-diag: CLEF3001@0026
+/// @spec-diag: CLEF3001@0132
 let mcEvalDimSpan (g: MeasureGraphStore) (dStart: int) (dCnt: int) (report: bool) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
     require (mgStoreShape g)
     mgVecClear g.ScrD1 0
@@ -440,7 +440,7 @@ let mcRegistryVecToGraph (vec: int array) (out: int array) : unit =
         j <- j + 1
 
 /// @spec-rule: rule.measure-definition.base-is-new@0127, rule.measure-definition.abbreviation-is-same@0127, rule.measure-definition.dimension-agrees@0128, rule.measure-definition.scaled-is-new@0129, rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.abbreviation-first@0131, rule.measure-definition.circle-agrees@0131, rule.measure-definition.scale-not-zero@0131, rule.dimension-definition.not-cyclic@0165
-/// @spec-diag: CLEF3001@0026, CLEF3050@0024, CLEF3054@0129, CLEF3059@0131, CLEF3060@0131, CLEF3063@0165
+/// @spec-diag: CLEF3001@0132, CLEF3050@0132, CLEF3054@0129, CLEF3059@0131, CLEF3060@0131, CLEF3063@0165
 let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
     require (mgStoreShape g)
     let nt = ast.F1.[dn].Idx
@@ -571,7 +571,7 @@ let rec mcHasDimensionalDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int a
 
 /// Replays every dimensional declaration into a fresh scale graph (generator `j` = registry slot `j`).
 /// @spec-rule: rule.dimension.name-defined@0128, rule.dimension-definition.not-cyclic@0165
-/// @spec-diag: CLEF3050@0024, CLEF3055@0128
+/// @spec-diag: CLEF3050@0132, CLEF3055@0128
 let mcBuildScaleGraph (dStart: int) (dCnt: int) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : MeasureGraphStore =
     ensure (fun r -> mgStoreShape r)
     let g = mgCreate ()

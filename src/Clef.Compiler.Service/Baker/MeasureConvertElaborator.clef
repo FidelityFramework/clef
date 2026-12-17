@@ -152,7 +152,7 @@ let mbExpectedDim (g: MeasureGraphStore) (start: int) (cnt: int) (tpStart: int) 
     ok
 
 /// @spec-rule: rule.constraint.dimension.met@0128, rule.measure-conversion.at-instantiation@0130
-/// @spec-diag: CLEF3050@0024, CLEF3056@0128
+/// @spec-diag: CLEF3050@0132, CLEF3056@0128
 let mbCheckFnBoundsAtCalls (g: MeasureGraphStore) (fnDecl: int) (tpStart: int) (tpCnt: int) (astCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (mgStoreShape g)
     let nameT = ast.F1.[fnDecl].Idx
@@ -203,7 +203,7 @@ let rec mbCheckDimensionBounds (g: MeasureGraphStore) (dStart: int) (dCnt: int) 
 /// RFC 0011 conversion checks (CCS8040 / CCS8053 / CCS8054) and Baker elaboration over every `Measure.convert` site.
 /// Nodes are visited from the highest id down, so an outer conversion is seen before the inner one it fuses with.
 /// @spec-rule: rule.measure-conversion.same-dimension@0129, rule.measure-conversion.ratio-exists@0130, rule.measure-conversion.integer-whole@0129, rule.measure-conversion.value@0129
-/// @spec-diag: CLEF3050@0024, CLEF3057@0130, CLEF3058@0129
+/// @spec-diag: CLEF3050@0132, CLEF3057@0130, CLEF3058@0129
 let bakeMeasureConverts (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let astCnt0 = st.[(stSlotIdx StateSlot.AstCnt)]
     let astCnt = if astCnt0 > ast.Kind.Length then ast.Kind.Length else astCnt0

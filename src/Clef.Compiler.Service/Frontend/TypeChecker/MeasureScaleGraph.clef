@@ -889,8 +889,8 @@ let mgRegisterMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (na
 ///   2. Reduces `q = u - v` through G_S, accumulating the exact rational.
 ///   3. Zero residual -> `MG_OK` with `outRes = [num; den; flags]` (`MG_FLAG_IDENTITY`, `MG_FLAG_POW2`, `MG_FLAG_EXACT_INT`).
 ///   4. Non-zero residual (disconnected scale components) -> `MG_ERR_DISCONNECTED` (CCS8053).
-/// @spec-rule: rule.measure.ratio@0129, rule.measure-conversion.same-dimension@0129, rule.measure-conversion.ratio-exists@0129, rule.rounding.power-of-two-convert-exact@0171
-/// @spec-diag: CLEF3050@0024, CLEF3057@0129
+/// @spec-rule: rule.measure.ratio@0129, rule.measure-conversion.same-dimension@0129, rule.measure-conversion.ratio-exists@0130, rule.rounding.power-of-two-convert-exact@0171
+/// @spec-diag: CLEF3050@0132, CLEF3057@0130
 let mgResolveScaleRatio (g: MeasureGraphStore) (u: int array) (uOff: int) (v: int array) (vOff: int) (outRes: int array) : int =
     require (mgStoreShape g && 0 <= uOff && uOff + MS_VEC_STRIDE <= u.Length && 0 <= vOff && vOff + MS_VEC_STRIDE <= v.Length && outRes.Length >= MG_RES_LEN)
     if g.Meta.[MG_META_POISON] <> 0 then MG_ERR_OVERFLOW

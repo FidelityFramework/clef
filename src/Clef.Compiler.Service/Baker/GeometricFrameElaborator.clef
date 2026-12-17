@@ -595,7 +595,7 @@ let gfIsPolyComp (ty: int) : bool = ty = (int TypeRange.TvarBase) + 250
 
 /// Type of the intrinsic call `o` (callee `callee`, checked argument types `argTys.[0 .. argCnt)`) against `expectedTy`.
 /// @spec-rule: rule.basis-frame.nominal-identity@0174, rule.transform.groupoid-composition@0204
-/// @spec-diag: CLEF3032@0204, CLEF3033@0174, CLEF3038@0174, CLEF3049@0024, CLEF3050@0024
+/// @spec-diag: CLEF3032@0204, CLEF3033@0174, CLEF3038@0174, CLEF3049@0183, CLEF3050@0132
 let gfCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) (argCnt: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let memT = ast.F2.[callee].Idx
     let argStart = ast.F2.[o].Idx
@@ -743,7 +743,7 @@ let gfLoadEffDim (ty: int) (sym: SymStore) (out: int array) : bool =
 
 /// Type of `lhs op rhs` where at least one operand is a geometric type (CCS8540 / CCS8040 / CCS8544).
 /// @spec-rule: rule.basis-frame.nominal-identity@0174, rule.algebra.blade-dimension@0174
-/// @spec-diag: CLEF3032@0174, CLEF3036@0174, CLEF3049@0024, CLEF3050@0024
+/// @spec-diag: CLEF3032@0204, CLEF3036@0174, CLEF3049@0183, CLEF3050@0132
 let gfCheckGeoBinop (op: int) (lt: int) (rt: int) (lhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let lk = gfGeoKind sym lt
     let rk = gfGeoKind sym rt
