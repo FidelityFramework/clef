@@ -2284,4 +2284,402 @@ let tcCheckCallBorrowAliasing (callNid: int) (src: int array) (tok: TokenSoA) (a
                             b <- b + 1
                     a <- a + 1
 
+// =========================================================================
+// Arena Post-Reset View & Borrow Invalidation (`CLEF7027`, Set 0223)
+// =========================================================================
+
+let literal ARENA_TRACK_CAP = 64
+
+let rec tcExprHasArenaReset (nid: int) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 64)
+    decreases (64 - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 64 then false
+    else
+        match toNodeKind (int ast.Kind.[nid]) with
+        | NodeKind.Call ->
+            let ck = ast.F4.[nid].Idx
+            if ck = (int CallKind.ArenaReset) then true
+            else
+                let aS = ast.F2.[nid].Idx
+                let aC = ast.F3.[nid].Idx
+                let mutable hit = tcExprHasArenaReset ast.F1.[nid].Idx ast ex (depth + 1)
+                let mutable i = 0
+                while i < aC && not hit do
+                    if aS >= 0 && aS + i < ex.Length then
+                        hit <- tcExprHasArenaReset ex.[aS + i] ast ex (depth + 1)
+                    i <- i + 1
+                hit
+        | NodeKind.Block ->
+            let bS = ast.F1.[nid].Idx
+            let bC = ast.F2.[nid].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < bC && not hit do
+                if bS >= 0 && bS + i < ex.Length then
+                    hit <- tcExprHasArenaReset ex.[bS + i] ast ex (depth + 1)
+                i <- i + 1
+            hit
+        | NodeKind.Let ->
+            tcExprHasArenaReset ast.F4.[nid].Idx ast ex (depth + 1)
+        | NodeKind.If ->
+            tcExprHasArenaReset ast.F1.[nid].Idx ast ex (depth + 1)
+            || tcExprHasArenaReset ast.F2.[nid].Idx ast ex (depth + 1)
+            || tcExprHasArenaReset ast.F3.[nid].Idx ast ex (depth + 1)
+        | NodeKind.While ->
+            tcExprHasArenaReset ast.F1.[nid].Idx ast ex (depth + 1)
+            || tcExprHasArenaReset ast.F2.[nid].Idx ast ex (depth + 1)
+        | NodeKind.For ->
+            tcExprHasArenaReset ast.F2.[nid].Idx ast ex (depth + 1)
+            || tcExprHasArenaReset ast.F3.[nid].Idx ast ex (depth + 1)
+            || tcExprHasArenaReset ast.F5.[nid] ast ex (depth + 1)
+        | NodeKind.Match ->
+            let mutable hit = tcExprHasArenaReset ast.F1.[nid].Idx ast ex (depth + 1)
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            let mutable i = 0
+            while i < aC && not hit do
+                if aS >= 0 && aS + i < ex.Length then
+                    let armN = ex.[aS + i]
+                    if armN >= 0 && armN < ast.Kind.Length then
+                        hit <- tcExprHasArenaReset ast.F3.[armN].Idx ast ex (depth + 1)
+                i <- i + 1
+            hit
+        | NodeKind.AssignVar ->
+            tcExprHasArenaReset ast.F2.[nid].Idx ast ex (depth + 1)
+        | _ -> false
+
+let tcArenaFindBind (vh: int) (varH: int array) (cnt: int) : int =
+    require (cnt >= 0 && cnt <= varH.Length)
+    let mutable found = -1
+    let mutable i = cnt - 1
+    while i >= 0 && found < 0 do
+        invariant (-1 <= i && i < cnt)
+        decreases (i + 1)
+        if varH.[i] = vh then found <- i
+        i <- i - 1
+    found
+
+let rec tcArenaSourceOfExpr (nid: int) (varH: int array) (arenaH: int array) (cnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 32 && cnt >= 0 && cnt <= varH.Length && varH.Length = arenaH.Length)
+    decreases (32 - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then 0
+    else
+        match toNodeKind (int ast.Kind.[nid]) with
+        | NodeKind.Var ->
+            let vt = ast.F1.[nid].Idx
+            if vt >= 0 then
+                let vh = hashSlice src (tokStart tok vt) (tokLen tok vt) 1
+                let idx = tcArenaFindBind vh varH cnt
+                if idx >= 0 && idx < arenaH.Length then arenaH.[idx] else 0
+            else 0
+        | NodeKind.Unary ->
+            if ast.F1.[nid].Idx = (int TokenKind.Amp) then
+                let subN = ast.F2.[nid].Idx
+                if subN >= 0 && subN < ast.Kind.Length && ((int ast.Kind.[subN]) = (int NodeKind.Index) || (int ast.Kind.[subN]) = (int NodeKind.Field)) then
+                    tcArenaSourceOfExpr ast.F1.[subN].Idx varH arenaH cnt src tok ast ex (depth + 1)
+                else
+                    tcArenaSourceOfExpr subN varH arenaH cnt src tok ast ex (depth + 1)
+            else 0
+        | NodeKind.Slice ->
+            tcArenaSourceOfExpr ast.F1.[nid].Idx varH arenaH cnt src tok ast ex (depth + 1)
+        | NodeKind.Index | NodeKind.Field ->
+            let rTy = ast.Ty.[nid].Idx
+            if isAnyViewTy rTy || isPassingRefTy rTy then
+                tcArenaSourceOfExpr ast.F1.[nid].Idx varH arenaH cnt src tok ast ex (depth + 1)
+            else 0
+        | NodeKind.Call ->
+            let ck = toCallKind ast.F4.[nid].Idx
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            if (ck = CallKind.ArenaAlloc || ck = CallKind.ArenaAllocFill || ck = CallKind.ArenaAllocInit || ck = CallKind.ArenaAllocAligned ||
+                ck = CallKind.ArenaTryAlloc || ck = CallKind.ArenaTryAllocFill || ck = CallKind.ArenaTryAllocInit || ck = CallKind.ArenaTryAllocAligned) && aC >= 1 && aS >= 0 && aS < ex.Length then
+                let arN = tcUnwrapArenaArg ex.[aS] ast
+                if arN >= 0 && arN < ast.Kind.Length && (int ast.Kind.[arN]) = (int NodeKind.Var) && ast.F1.[arN].Idx >= 0 then
+                    let at = ast.F1.[arN].Idx
+                    hashSlice src (tokStart tok at) (tokLen tok at) 1
+                else 0
+            elif (ck = CallKind.ViewAsRo || ck = CallKind.ViewOfArray || ck = CallKind.ViewItemRef) && aC >= 1 && aS >= 0 && aS < ex.Length then
+                tcArenaSourceOfExpr ex.[aS] varH arenaH cnt src tok ast ex (depth + 1)
+            elif ck = CallKind.ViewSlice && aC >= 3 && aS >= 0 && aS + 2 < ex.Length then
+                tcArenaSourceOfExpr ex.[aS + 2] varH arenaH cnt src tok ast ex (depth + 1)
+            else 0
+        | _ -> 0
+
+let tcArenaBindVar (vh: int) (arH: int) (varH: int array) (arenaH: int array) (invalid: int array) (cntRef: int array) : unit =
+    require (cntRef.Length >= 1 && varH.Length = arenaH.Length && varH.Length = invalid.Length)
+    let c0 = cntRef.[0]
+    let c = if c0 < 0 then 0 elif c0 <= varH.Length then c0 else varH.Length
+    let idx = tcArenaFindBind vh varH c
+    if idx >= 0 && idx < varH.Length then
+        arenaH.[idx] <- arH
+        invalid.[idx] <- 0
+    elif arH <> 0 && c < varH.Length then
+        varH.[c] <- vh
+        arenaH.[c] <- arH
+        invalid.[c] <- 0
+        cntRef.[0] <- c + 1
+
+let tcArenaInvalidate (arH: int) (arenaH: int array) (invalid: int array) (cnt: int) : unit =
+    require (cnt >= 0 && cnt <= arenaH.Length && arenaH.Length = invalid.Length)
+    if arH <> 0 then
+        let mutable i = 0
+        while i < cnt do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            if arenaH.[i] = arH then invalid.[i] <- 1
+            i <- i + 1
+
+let rec tcArenaCollectResets (nid: int) (arenaH: int array) (invalid: int array) (cnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 32 && cnt >= 0 && cnt <= arenaH.Length && arenaH.Length = invalid.Length)
+    decreases (32 - depth)
+    if nid >= 0 && nid < ast.Kind.Length && depth < 32 then
+        match toNodeKind (int ast.Kind.[nid]) with
+        | NodeKind.Call ->
+            if ast.F4.[nid].Idx = (int CallKind.ArenaReset) && ast.F3.[nid].Idx >= 1 then
+                let aS = ast.F2.[nid].Idx
+                if aS >= 0 && aS < ex.Length then
+                    let arN = tcUnwrapArenaArg ex.[aS] ast
+                    if arN >= 0 && arN < ast.Kind.Length && (int ast.Kind.[arN]) = (int NodeKind.Var) && ast.F1.[arN].Idx >= 0 then
+                        let at = ast.F1.[arN].Idx
+                        tcArenaInvalidate (hashSlice src (tokStart tok at) (tokLen tok at) 1) arenaH invalid cnt
+        | NodeKind.Block ->
+            let bS = ast.F1.[nid].Idx
+            let bC = ast.F2.[nid].Idx
+            let mutable i = 0
+            while i < bC do
+                if bS >= 0 && bS + i < ex.Length then
+                    tcArenaCollectResets ex.[bS + i] arenaH invalid cnt src tok ast ex (depth + 1)
+                i <- i + 1
+        | NodeKind.If ->
+            tcArenaCollectResets ast.F2.[nid].Idx arenaH invalid cnt src tok ast ex (depth + 1)
+            tcArenaCollectResets ast.F3.[nid].Idx arenaH invalid cnt src tok ast ex (depth + 1)
+        | NodeKind.While ->
+            tcArenaCollectResets ast.F2.[nid].Idx arenaH invalid cnt src tok ast ex (depth + 1)
+        | NodeKind.For ->
+            tcArenaCollectResets ast.F5.[nid] arenaH invalid cnt src tok ast ex (depth + 1)
+        | NodeKind.Match ->
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            let mutable i = 0
+            while i < aC do
+                if aS >= 0 && aS + i < ex.Length then
+                    let armN = ex.[aS + i]
+                    if armN >= 0 && armN < ast.Kind.Length then
+                        tcArenaCollectResets ast.F3.[armN].Idx arenaH invalid cnt src tok ast ex (depth + 1)
+                i <- i + 1
+        | _ -> ()
+
+/// Walk AST in evaluation order and reject any read, write, slice, borrow, or call argument
+/// referencing a `View` / borrow allocated from an `Arena` after `Arena.reset` (`CLEF7027`, Set 0223).
+/// @spec-rule: rule.arena.reset-invalidates-views@0223
+/// @spec-diag: CLEF7027@0223
+let rec tcArenaCheckExpr (nid: int) (varH: int array) (arenaH: int array) (invalid: int array) (cntRef: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 48 && cntRef.Length >= 1 && varH.Length = ARENA_TRACK_CAP && arenaH.Length = ARENA_TRACK_CAP && invalid.Length = ARENA_TRACK_CAP)
+    decreases (48 - depth)
+    if nid >= 0 && nid < ast.Kind.Length && depth < 48 then
+        let cNow0 = cntRef.[0]
+        let cNow = if cNow0 < 0 then 0 elif cNow0 <= ARENA_TRACK_CAP then cNow0 else ARENA_TRACK_CAP
+        match toNodeKind (int ast.Kind.[nid]) with
+        | NodeKind.Var ->
+            let vt = ast.F1.[nid].Idx
+            if vt >= 0 then
+                let vh = hashSlice src (tokStart tok vt) (tokLen tok vt) 1
+                let idx = tcArenaFindBind vh varH cNow
+                if idx >= 0 && idx < ARENA_TRACK_CAP && invalid.[idx] <> 0 then
+                    reportOblDiagAt "CLEF7027 [RegionEscapesLifetime]: view or borrowed reference allocated from an Arena cannot be used after Arena.reset" (tokStart tok vt) (tokLen tok vt) (int DiagKind.ArenaUseAfterReset) sym st
+        | NodeKind.Block ->
+            let bS = ast.F1.[nid].Idx
+            let bC = ast.F2.[nid].Idx
+            let mutable i = 0
+            while i < bC do
+                if bS >= 0 && bS + i < ex.Length then
+                    tcArenaCheckExpr ex.[bS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | NodeKind.Let ->
+            let rhsN = ast.F4.[nid].Idx
+            tcArenaCheckExpr rhsN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let nt = ast.F1.[nid].Idx
+            if nt >= 0 then
+                let cL0 = cntRef.[0]
+                let cL = if cL0 < 0 then 0 elif cL0 <= ARENA_TRACK_CAP then cL0 else ARENA_TRACK_CAP
+                let arH = tcArenaSourceOfExpr rhsN varH arenaH cL src tok ast ex 0
+                let vh = hashSlice src (tokStart tok nt) (tokLen tok nt) 1
+                tcArenaBindVar vh arH varH arenaH invalid cntRef
+        | NodeKind.AssignVar ->
+            let rhsN = ast.F2.[nid].Idx
+            tcArenaCheckExpr rhsN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let nt = ast.F1.[nid].Idx
+            if nt >= 0 then
+                let cA0 = cntRef.[0]
+                let cA = if cA0 < 0 then 0 elif cA0 <= ARENA_TRACK_CAP then cA0 else ARENA_TRACK_CAP
+                let arH = tcArenaSourceOfExpr rhsN varH arenaH cA src tok ast ex 0
+                let vh = hashSlice src (tokStart tok nt) (tokLen tok nt) 1
+                tcArenaBindVar vh arH varH arenaH invalid cntRef
+        | NodeKind.Call ->
+            let ck = ast.F4.[nid].Idx
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let mutable i = 0
+            while i < aC do
+                if aS >= 0 && aS + i < ex.Length then
+                    tcArenaCheckExpr ex.[aS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                i <- i + 1
+            if ck = (int CallKind.ArenaReset) && aC >= 1 && aS >= 0 && aS < ex.Length then
+                let arN = tcUnwrapArenaArg ex.[aS] ast
+                if arN >= 0 && arN < ast.Kind.Length && (int ast.Kind.[arN]) = (int NodeKind.Var) && ast.F1.[arN].Idx >= 0 then
+                    let at = ast.F1.[arN].Idx
+                    let cR0 = cntRef.[0]
+                    let cR = if cR0 < 0 then 0 elif cR0 <= ARENA_TRACK_CAP then cR0 else ARENA_TRACK_CAP
+                    tcArenaInvalidate (hashSlice src (tokStart tok at) (tokLen tok at) 1) arenaH invalid cR
+        | NodeKind.If ->
+            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let savedInv : int array = Array.zeroCreate ARENA_TRACK_CAP
+            let savedCnt = cntRef.[0]
+            let mutable si = 0
+            while si < ARENA_TRACK_CAP do
+                invariant (0 <= si && si <= ARENA_TRACK_CAP)
+                decreases (ARENA_TRACK_CAP - si)
+                savedInv.[si] <- invalid.[si]
+                si <- si + 1
+            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let thenInv : int array = Array.zeroCreate ARENA_TRACK_CAP
+            si <- 0
+            while si < ARENA_TRACK_CAP do
+                invariant (0 <= si && si <= ARENA_TRACK_CAP)
+                decreases (ARENA_TRACK_CAP - si)
+                thenInv.[si] <- invalid.[si]
+                invalid.[si] <- savedInv.[si]
+                si <- si + 1
+            cntRef.[0] <- savedCnt
+            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            si <- 0
+            while si < ARENA_TRACK_CAP do
+                invariant (0 <= si && si <= ARENA_TRACK_CAP)
+                decreases (ARENA_TRACK_CAP - si)
+                if thenInv.[si] <> 0 then invalid.[si] <- 1
+                si <- si + 1
+            cntRef.[0] <- savedCnt
+        | NodeKind.While ->
+            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let preCnt0 = cntRef.[0]
+            let preCnt = if preCnt0 < 0 then 0 elif preCnt0 <= ARENA_TRACK_CAP then preCnt0 else ARENA_TRACK_CAP
+            tcArenaCollectResets ast.F2.[nid].Idx arenaH invalid preCnt src tok ast ex 0
+            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            cntRef.[0] <- preCnt
+        | NodeKind.For ->
+            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let preCnt0 = cntRef.[0]
+            let preCnt = if preCnt0 < 0 then 0 elif preCnt0 <= ARENA_TRACK_CAP then preCnt0 else ARENA_TRACK_CAP
+            tcArenaCollectResets ast.F5.[nid] arenaH invalid preCnt src tok ast ex 0
+            tcArenaCheckExpr ast.F5.[nid] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            cntRef.[0] <- preCnt
+        | NodeKind.Match ->
+            let scrutN = ast.F1.[nid].Idx
+            tcArenaCheckExpr scrutN varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let cM0 = cntRef.[0]
+            let cM = if cM0 < 0 then 0 elif cM0 <= ARENA_TRACK_CAP then cM0 else ARENA_TRACK_CAP
+            let scrutArH = tcArenaSourceOfExpr scrutN varH arenaH cM src tok ast ex 0
+            let savedInv : int array = Array.zeroCreate ARENA_TRACK_CAP
+            let joinInv : int array = Array.zeroCreate ARENA_TRACK_CAP
+            let mutable si = 0
+            while si < ARENA_TRACK_CAP do
+                invariant (0 <= si && si <= ARENA_TRACK_CAP)
+                decreases (ARENA_TRACK_CAP - si)
+                savedInv.[si] <- invalid.[si]
+                joinInv.[si] <- invalid.[si]
+                si <- si + 1
+            let aS = ast.F2.[nid].Idx
+            let aC = ast.F3.[nid].Idx
+            let mutable i = 0
+            while i < aC do
+                if aS >= 0 && aS + i < ex.Length then
+                    let armN = ex.[aS + i]
+                    if armN >= 0 && armN < ast.Kind.Length then
+                        si <- 0
+                        while si < ARENA_TRACK_CAP do
+                            invariant (0 <= si && si <= ARENA_TRACK_CAP)
+                            decreases (ARENA_TRACK_CAP - si)
+                            invalid.[si] <- savedInv.[si]
+                            si <- si + 1
+                        cntRef.[0] <- cM
+                        if scrutArH <> 0 then
+                            let patN = ast.F1.[armN].Idx
+                            if patN >= 0 && patN < ast.Kind.Length then
+                                let pk = toNodeKind (int ast.Kind.[patN])
+                                if pk = NodeKind.PatCtor && ast.F3.[patN].Idx >= 1 then
+                                    let subS = ast.F2.[patN].Idx
+                                    if subS >= 0 && subS < ex.Length then
+                                        let subP = ex.[subS]
+                                        if subP >= 0 && subP < ast.Kind.Length && (int ast.Kind.[subP]) = (int NodeKind.PatVar) && ast.F4.[subP].Idx = (int PatVarKind.Bind) && ast.F1.[subP].Idx >= 0 then
+                                            let pt = ast.F1.[subP].Idx
+                                            tcArenaBindVar (hashSlice src (tokStart tok pt) (tokLen tok pt) 1) scrutArH varH arenaH invalid cntRef
+                                elif pk = NodeKind.PatVar && ast.F4.[patN].Idx = (int PatVarKind.Bind) && ast.F1.[patN].Idx >= 0 then
+                                    let pt = ast.F1.[patN].Idx
+                                    tcArenaBindVar (hashSlice src (tokStart tok pt) (tokLen tok pt) 1) scrutArH varH arenaH invalid cntRef
+                        tcArenaCheckExpr ast.F2.[armN].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                        tcArenaCheckExpr ast.F3.[armN].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                        si <- 0
+                        while si < cM do
+                            invariant (0 <= si && si <= cM)
+                            decreases (cM - si)
+                            if invalid.[si] <> 0 then joinInv.[si] <- 1
+                            si <- si + 1
+                i <- i + 1
+            si <- 0
+            while si < ARENA_TRACK_CAP do
+                invariant (0 <= si && si <= ARENA_TRACK_CAP)
+                decreases (ARENA_TRACK_CAP - si)
+                invalid.[si] <- joinInv.[si]
+                si <- si + 1
+            cntRef.[0] <- cM
+        | NodeKind.Index ->
+            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+        | NodeKind.Binop ->
+            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+        | NodeKind.AssignIdx | NodeKind.Slice ->
+            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+        | NodeKind.Unary ->
+            tcArenaCheckExpr ast.F2.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+        | NodeKind.Field | NodeKind.ArrLength ->
+            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+        | NodeKind.AssignField ->
+            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            tcArenaCheckExpr ast.F3.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+        | NodeKind.Tuple | NodeKind.ArrLit ->
+            let eS = ast.F1.[nid].Idx
+            let eC = ast.F2.[nid].Idx
+            let mutable i = 0
+            while i < eC do
+                if eS >= 0 && eS + i < ex.Length then
+                    tcArenaCheckExpr ex.[eS + i] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | NodeKind.Record ->
+            tcArenaCheckExpr ast.F1.[nid].Idx varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+            let fS = ast.F2.[nid].Idx
+            let fC = ast.F3.[nid].Idx
+            let mutable i = 0
+            while i < fC do
+                if fS >= 0 && fS + i * 2 + 1 < ex.Length then
+                    tcArenaCheckExpr ex.[fS + i * 2 + 1] varH arenaH invalid cntRef src tok ast ex sym st (depth + 1)
+                i <- i + 1
+        | _ -> ()
+
+/// Top-level entry point for static post-reset Arena view/borrow invalidation (`CLEF7027`, Set 0223).
+/// Zero overhead on functions that do not contain `Arena.reset`.
+/// @spec-rule: rule.arena.reset-invalidates-views@0223
+/// @spec-diag: CLEF7027@0223
+let tcCheckArenaResetInvalidation (bodyNode: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if tcExprHasArenaReset bodyNode ast ex 0 then
+        let varH : int array = Array.zeroCreate ARENA_TRACK_CAP
+        let arenaH : int array = Array.zeroCreate ARENA_TRACK_CAP
+        let invalid : int array = Array.zeroCreate ARENA_TRACK_CAP
+        let cntRef : int array = Array.zeroCreate 1
+        tcArenaCheckExpr bodyNode varH arenaH invalid cntRef src tok ast ex sym st 0
+
 

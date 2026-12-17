@@ -726,6 +726,8 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 internListType sym et
             elif tokEqLit src tok nt "Arena" && aCnt = 0 then
                 (int PrimType.Arena)
+            elif tokEqLit src tok nt "ParseError" && aCnt = 0 then
+                (int PrimType.ParseError)
             elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac" || tokEqLit src tok nt "Promise") && aCnt >= 1 then
                 resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
             elif tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
@@ -1721,6 +1723,7 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
                 let ri = rty - (int TypeRange.RecBase)
                 let ro = ri
                 if ri < 0 || ro >= _sRec.NameOff.Length then false
+                elif ri < SYM_REC_INV_CAP && (symSlot SymRegion.RecInvBase) + ri < sym.Raw.Length && sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <> 0 then false
                 else
                     let fStart = _sRec.FldStart.[ro]
                     let fCnt = if _sRec.FldCnt.[ro] > 0 then _sRec.FldCnt.[ro] else 0
@@ -1737,6 +1740,7 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
             elif classifyType rty = TypeKind.Union then
                 let di = rty - (int TypeRange.DuBase)
                 if di < 0 || di >= _sDu.CaseCnt.Length || _sDu.CaseCnt.[di] <= 0 then false
+                elif di < SYM_DU_INV_CAP && (symSlot SymRegion.DuInvBase) + di < sym.Raw.Length && sym.Raw.[(symSlot SymRegion.DuInvBase) + di] <> 0 then false
                 else
                     let co = _sDu.CaseStart.[di]
                     if co < 0 || co >= _sDuCase.PayCnt.Length then false
@@ -1781,7 +1785,7 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
         res
 
 let isCollHofCall (bi: int) : bool =
-    bi = (int CallKind.ArrInit) || bi = (int CallKind.ArrMap) || bi = (int CallKind.ArrFilter) || bi = (int CallKind.ArrExists) || bi = (int CallKind.ListMap) || bi = (int CallKind.ListFilter) || bi = (int CallKind.ListExists) || bi = (int CallKind.ProofEqualsPointwise) || bi = (int CallKind.ArenaArray) || bi = (int CallKind.ArenaAllocInit)
+    bi = (int CallKind.ArrInit) || bi = (int CallKind.ArrMap) || bi = (int CallKind.ArrFilter) || bi = (int CallKind.ArrExists) || bi = (int CallKind.ListMap) || bi = (int CallKind.ListFilter) || bi = (int CallKind.ListExists) || bi = (int CallKind.ProofEqualsPointwise) || bi = (int CallKind.ArenaArray) || bi = (int CallKind.ArenaAllocInit) || bi = (int CallKind.ArenaTryAllocInit)
 
 /// Check builtin call expression (factored for clarity).
 let tcUnwrapArenaArg (argN: int) (ast: AstSoA) : int =
@@ -1794,7 +1798,7 @@ let tcTrackLetArenaBinding (nameTok: int) (rhsN: int) (src: int array) (tok: Tok
     if nameTok >= 0 && rhsN >= 0 && rhsN < ast.Kind.Length && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
         let vh = hashSlice src (tokStart tok nameTok) (tokLen tok nameTok) 1
         let rck = toCallKind ast.F4.[rhsN].Idx
-        if rck = CallKind.ArenaCreate then
+        if rck = CallKind.ArenaCreate || rck = CallKind.ArenaCreateWithFloor then
             let slot = arenaAlignSlot vh
             if (symSlot SymRegion.ArenaAlignMaskBase) + slot < sym.Raw.Length then
                 sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + slot] <- int ArenaAlignFlag.Natural
@@ -1802,7 +1806,7 @@ let tcTrackLetArenaBinding (nameTok: int) (rhsN: int) (src: int array) (tok: Tok
             let slot = arenaAlignSlot vh
             if (symSlot SymRegion.ArenaAlignMaskBase) + slot < sym.Raw.Length then
                 sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + slot] <- (int ArenaAlignFlag.Natural) ||| (int ArenaAlignFlag.FromArray)
-        elif (rck = CallKind.ArenaAlloc || rck = CallKind.ArenaAllocFill || rck = CallKind.ArenaAllocInit) && ast.F3.[rhsN].Idx >= 1 then
+        elif (rck = CallKind.ArenaAlloc || rck = CallKind.ArenaAllocFill || rck = CallKind.ArenaAllocInit || rck = CallKind.ArenaAllocAligned || rck = CallKind.ArenaTryAlloc || rck = CallKind.ArenaTryAllocFill || rck = CallKind.ArenaTryAllocInit || rck = CallKind.ArenaTryAllocAligned) && ast.F3.[rhsN].Idx >= 1 then
             let arArg = tcUnwrapArenaArg ex.[ast.F2.[rhsN].Idx] ast
             if arArg >= 0 && (int ast.Kind.[arArg]) = (int NodeKind.Var) && ast.F1.[arArg].Idx >= 0 then
                 let aTok = ast.F1.[arArg].Idx
@@ -1834,7 +1838,7 @@ let tcPropagateRecArenaAlign (recId: int) (fStart: int) (fCnt: int) (src: int ar
                         aSlot <- sym.Raw.[rootIdx] - 1
                 elif vk = NodeKind.Call && ast.F3.[vExpr].Idx >= 1 then
                     let vck = toCallKind ast.F4.[vExpr].Idx
-                    if vck = CallKind.ArenaAlloc || vck = CallKind.ArenaAllocFill || vck = CallKind.ArenaAllocInit then
+                    if vck = CallKind.ArenaAlloc || vck = CallKind.ArenaAllocFill || vck = CallKind.ArenaAllocInit || vck = CallKind.ArenaAllocAligned then
                         let arArg = tcUnwrapArenaArg ex.[ast.F2.[vExpr].Idx] ast
                         if arArg >= 0 && (int ast.Kind.[arArg]) = (int NodeKind.Var) && ast.F1.[arArg].Idx >= 0 then
                             let aTok = ast.F1.[arArg].Idx
@@ -1882,11 +1886,18 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
     elif tokEqLit src tok modT "Arena" then
         if tokEqLit src tok memT "array" then (int CallKind.ArenaArray)
         elif tokEqLit src tok memT "create" then (int CallKind.ArenaCreate)
+        elif tokEqLit src tok memT "createWithFloor" then (int CallKind.ArenaCreateWithFloor)
         elif tokEqLit src tok memT "fromArray" then (int CallKind.ArenaFromArray)
         elif tokEqLit src tok memT "alloc" then (int CallKind.ArenaAlloc)
         elif tokEqLit src tok memT "allocFill" then (int CallKind.ArenaAllocFill)
         elif tokEqLit src tok memT "allocInit" then (int CallKind.ArenaAllocInit)
+        elif tokEqLit src tok memT "allocAligned" then (int CallKind.ArenaAllocAligned)
+        elif tokEqLit src tok memT "tryAlloc" then (int CallKind.ArenaTryAlloc)
+        elif tokEqLit src tok memT "tryAllocFill" then (int CallKind.ArenaTryAllocFill)
+        elif tokEqLit src tok memT "tryAllocInit" then (int CallKind.ArenaTryAllocInit)
+        elif tokEqLit src tok memT "tryAllocAligned" then (int CallKind.ArenaTryAllocAligned)
         elif tokEqLit src tok memT "remaining" then (int CallKind.ArenaRemaining)
+        elif tokEqLit src tok memT "floor" then (int CallKind.ArenaFloor)
         elif tokEqLit src tok memT "reset" then (int CallKind.ArenaReset)
         else -1
     elif tokEqLit src tok modT "Console" then
@@ -1903,8 +1914,23 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
     elif tokEqLit src tok modT "String" then
         if tokEqLit src tok memT "toBytes" then (int CallKind.StrTobytes)
         elif tokEqLit src tok memT "fromBytes" then (int CallKind.StrFrombytes)
+        elif tokEqLit src tok memT "tryFromBytes" then (int CallKind.StrTryFromBytes)
         elif tokEqLit src tok memT "length" || tokEqLit src tok memT "byteLength" then (int CallKind.StrLen)
+        elif tokEqLit src tok memT "charLength" then (int CallKind.StrCharLen)
+        elif tokEqLit src tok memT "isEmpty" then (int CallKind.StrIsEmpty)
+        elif tokEqLit src tok memT "tryItem" then (int CallKind.StrTryItem)
+        elif tokEqLit src tok memT "indexOf" then (int CallKind.StrIndexOf)
+        elif tokEqLit src tok memT "ofChars" then (int CallKind.StrOfChars)
+        elif tokEqLit src tok memT "toChars" then (int CallKind.StrToChars)
+        elif tokEqLit src tok memT "ofInt" then (int CallKind.FmtInt)
+        elif tokEqLit src tok memT "ofFloat" then (int CallKind.FmtFloat)
         elif tokEqLit src tok memT "concat2" then (int CallKind.StrCat2)
+        else -1
+    elif tokEqLit src tok modT "Int" then
+        if tokEqLit src tok memT "parse" then (int CallKind.IntParse)
+        else -1
+    elif tokEqLit src tok modT "Float" then
+        if tokEqLit src tok memT "parse" then (int CallKind.FloatParse)
         else -1
     elif tokEqLit src tok modT "Bits" then
         if tokEqLit src tok memT "shrUnsigned" then (int CallKind.BitsShrU)
@@ -2524,6 +2550,9 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <- 1
                 elif tokEqLit src tok nt "Empty" && isContiguousTy scrutTy then
                     recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
+                elif scrutTy = (int PrimType.ParseError) && (tokEqLit src tok nt "Empty" || tokEqLit src tok nt "InvalidSyntax" || tokEqLit src tok nt "Overflow") then
+                    ast.F4.[o] <- nodeIndex (int PatVarKind.ConstLit)
+                    ast.F5.[o] <- if tokEqLit src tok nt "Empty" then 0 elif tokEqLit src tok nt "InvalidSyntax" then 1 else 2
                 else
                     let savedScPL = sym.Raw.[(symSlot SymRegion.CsCurScope)]
                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- if st.[(stSlotIdx StateSlot.CurMod)] >= 0 then st.[(stSlotIdx StateSlot.CurMod)] + 1 else 0
@@ -2562,12 +2591,26 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                     recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.BadPattern) sym st
             else
                 let mutable handledDuQual = false
+                if modT < 0 && tokEqLit src tok qualT "ParseError" && (scrutTy = (int PrimType.Unknown) || scrutTy = (int PrimType.ParseError)) then
+                    if tokEqLit src tok memT "Empty" || tokEqLit src tok memT "InvalidSyntax" || tokEqLit src tok memT "Overflow" then
+                        ast.Kind.[o] <- NodeKind.PatVar
+                        ast.F1.[o] <- nodeIndex memT
+                        ast.F2.[o] <- nodeIndex 0
+                        ast.F3.[o] <- nodeIndex 0
+                        ast.F4.[o] <- nodeIndex (int PatVarKind.ConstLit)
+                        ast.F5.[o] <- if tokEqLit src tok memT "Empty" then 0 elif tokEqLit src tok memT "InvalidSyntax" then 1 else 2
+                        ast.Ty.[o] <- nodeIndex (int PrimType.ParseError)
+                        handledDuQual <- true
+                    else
+                        recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.BadPattern) sym st
+                        handledDuQual <- true
                 let mutable qDi = -1
-                if modT >= 0 then
-                    let mIdD = findMod src sym st (tokStart tok modT) (tokLen tok modT)
-                    if mIdD >= 0 then qDi <- findDuInMod src sym mIdD (tokStart tok qualT) (tokLen tok qualT)
-                else
-                    qDi <- findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qualT) (tokLen tok qualT)
+                if not handledDuQual then
+                    if modT >= 0 then
+                        let mIdD = findMod src sym st (tokStart tok modT) (tokLen tok modT)
+                        if mIdD >= 0 then qDi <- findDuInMod src sym mIdD (tokStart tok qualT) (tokLen tok qualT)
+                    else
+                        qDi <- findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qualT) (tokLen tok qualT)
                 if qDi >= 0 && (scrutTy = (int PrimType.Unknown) || scrutTy = (int TypeRange.DuBase) + qDi) then
                     let qOwner = csDuOwnerMod sym qDi
                     if tcTypeIsHiddenOutside qOwner _sDu.NameOff.[qDi] _sDu.NameLen.[qDi] src sym st then
@@ -2734,6 +2777,12 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                 while i < pCnt do
                     checkPattern ex.[pStart + i] elTy src tok ast ex sym strBuf st
                     i <- i + 1
+            elif scrutTy = (int PrimType.Str) then
+                sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 3
+                let mutable i = 0
+                while i < pCnt do
+                    checkPattern ex.[pStart + i] (int PrimType.Char) src tok ast ex sym strBuf st
+                    i <- i + 1
             elif isBuiltinListTy scrutTy then
                 if openT >= 0 then recordTypeDiag (tokStart tok openT) (tokLen tok openT) (int DiagKind.TypeMismatch) sym st
                 else recordTypeDiag 0 1 (int DiagKind.TypeMismatch) sym st
@@ -2782,6 +2831,14 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                 ast.Aux.[o] <- tailTy
                 checkPattern hPat elTy src tok ast ex sym strBuf st
                 checkPattern tPat tailTy src tok ast ex sym strBuf st
+                let cDepth = if tPat >= 0 && (int ast.Kind.[tPat]) = (int NodeKind.PatCons) then 1 + ast.F5.[tPat] else 1
+                ast.F5.[o] <- cDepth
+            elif scrutTy = (int PrimType.Str) then
+                sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 7
+                ast.F4.[o] <- nodeIndex (int PatConsKind.StrCons)
+                ast.Aux.[o] <- (int PrimType.Str)
+                checkPattern hPat (int PrimType.Char) src tok ast ex sym strBuf st
+                checkPattern tPat (int PrimType.Str) src tok ast ex sym strBuf st
                 let cDepth = if tPat >= 0 && (int ast.Kind.[tPat]) = (int NodeKind.PatCons) then 1 + ast.F5.[tPat] else 1
                 ast.F5.[o] <- cDepth
             else

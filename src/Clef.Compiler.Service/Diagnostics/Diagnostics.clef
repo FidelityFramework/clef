@@ -207,6 +207,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.CompSymbolUndeclared -> "CLEF2010"
     | DiagKind.DirectiveUnbalanced -> "CLEF2011"
     | DiagKind.InvalidNoWarn -> "CLEF2012"
+    | DiagKind.ArenaUseAfterReset -> "CLEF7027"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -224,6 +225,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.CompSymbolUndeclared -> "UndeclaredCompilationSymbol"
     | DiagKind.DirectiveUnbalanced -> "UnbalancedDirective"
     | DiagKind.InvalidNoWarn -> "InvalidNoWarn"
+    | DiagKind.ArenaUseAfterReset -> "RegionEscapesLifetime"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -483,6 +485,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.CompSymbolUndeclared -> "Compilation symbol tested in `#if` is neither a built-in (`FIDELITY`, `COMPILED`), listed in `[compilation] known_defines`, nor defined via `[compilation] defines` / `--define`"
     | DiagKind.DirectiveUnbalanced -> "Unbalanced `#if` / `#else` / `#endif` conditional directive"
     | DiagKind.InvalidNoWarn -> "`#nowarn` may only name active warning-severity diagnostic codes (e.g. `CLEF2002`, `CLEF2003`, `CLEF6004`, or numeric `2002`/`2003`/`6004`)"
+    | DiagKind.ArenaUseAfterReset -> "View or borrowed reference allocated from an Arena cannot be used after `Arena.reset`"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 
@@ -554,6 +557,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.CompSymbolUndeclared -> "Declare the symbol in `[compilation] known_defines` or define it via `[compilation] defines` / `--define`"
     | DiagKind.DirectiveUnbalanced -> "Ensure every `#if` has a matching `#endif`, at most one `#else`, and no stray `#else` or `#endif`"
     | DiagKind.InvalidNoWarn -> "Use an active warning-severity diagnostic code (`CLEF2002`/`2002`, `CLEF2003`/`2003`, `CLEF6004`/`6004`); errors and retired codes cannot be suppressed"
+    | DiagKind.ArenaUseAfterReset -> "Copy needed values out of the view before calling `Arena.reset`, or allocate a fresh view after the reset"
     | _ -> ""
 
 // -------------------------------------------------------------------------

@@ -541,6 +541,11 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 i + 7 < n && src.[i + 1] = 92 && src.[i + 2] = 117 &&
                 isHexDigit src.[i + 3] && isHexDigit src.[i + 4] && isHexDigit src.[i + 5] && isHexDigit src.[i + 6] &&
                 src.[i + 7] = 39
+            let isUnicode32Char =
+                i + 11 < n && src.[i + 1] = 92 && src.[i + 2] = 85 &&
+                isHexDigit src.[i + 3] && isHexDigit src.[i + 4] && isHexDigit src.[i + 5] && isHexDigit src.[i + 6] &&
+                isHexDigit src.[i + 7] && isHexDigit src.[i + 8] && isHexDigit src.[i + 9] && isHexDigit src.[i + 10] &&
+                src.[i + 11] = 39
             let isDecChar =
                 i + 5 < n && src.[i + 1] = 92 &&
                 isDigit src.[i + 2] && isDigit src.[i + 3] && isDigit src.[i + 4] &&
@@ -549,7 +554,15 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 i + 3 < n && src.[i + 1] = 92 && src.[i + 3] = 39
             let isSimpleChar =
                 i + 2 < n && src.[i + 2] = 39
-            let isCharLit = isUnicodeChar || isDecChar || isEscChar || isSimpleChar
+            let utf8CharLen =
+                if i + 1 < n then
+                    let b0 = src.[i + 1]
+                    if b0 >= 194 && b0 <= 223 && i + 3 < n && src.[i + 3] = 39 then 2
+                    elif b0 >= 224 && b0 <= 239 && i + 4 < n && src.[i + 4] = 39 then 3
+                    elif b0 >= 240 && b0 <= 244 && i + 5 < n && src.[i + 5] = 39 then 4
+                    else 0
+                else 0
+            let isCharLit = isUnicodeChar || isUnicode32Char || isDecChar || isEscChar || isSimpleChar || utf8CharLen > 0
             if not isCharLit && i + 1 < n && isIdentStart src.[i + 1] then
                 i <- i + 1
                 col <- col + 1
@@ -559,7 +572,10 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 pushTok tok st (int TokenKind.Typar) s (i - s) scol atLineStart
                 atLineStart <- 0
             else
-                if isUnicodeChar then
+                if isUnicode32Char then
+                    i <- i + 12
+                    col <- col + 12
+                elif isUnicodeChar then
                     i <- i + 8
                     col <- col + 8
                 elif isDecChar then
@@ -570,6 +586,9 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                     col <- col + 4
                 elif isSimpleChar then
                     i <- i + 3
+                    col <- col + 3
+                elif utf8CharLen > 0 then
+                    i <- i + utf8CharLen + 2
                     col <- col + 3
                 else
                     i <- i + 1

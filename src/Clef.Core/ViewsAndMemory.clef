@@ -71,6 +71,12 @@ module Arena =
     val create (capacityWords: int) : Arena
         require (capacityWords >= 0)
 
+    /// Allocates a new linear bump `Arena` reserving `floorWords` zero-initialized sentinel words at offset 0 (Set 0223).
+    /// @spec-rule: rule.arena.floor-sentinel@0223
+    [<ClefIntrinsic("Arena.createWithFloor")>]
+    val createWithFloor (capacityWords: int) (floorWords: int) : Arena
+        require (capacityWords >= 0 && floorWords >= 0 && floorWords <= capacityWords)
+
     /// Wraps an existing backing array as a linear bump `Arena`. Fails with `CCS8534` if backing alignment is insufficient for aligned allocations.
     /// @param backing: Backing array providing arena storage.
     /// @returns: `Arena` backed by `backing`.
@@ -112,6 +118,39 @@ module Arena =
     val allocInit<'T> (arena: Arena) (count: int) (initializer: int -> 'T) : View<'T>
         require (count >= 0)
         ensure fun r -> r.Length = count
+
+    /// Bump-allocates a zero-initialized `View<'T>` aligned to positive power-of-two byte boundary `align` (Set 0223).
+    /// @spec-rule: rule.arena.alloc-aligned@0223, rule.arena.alloc-capacity-required@0223
+    [<ClefIntrinsic("Arena.allocAligned")>]
+    val allocAligned<'T> (arena: Arena) (count: int) (align: int) : View<'T>
+        require (count >= 0 && align > 0)
+        ensure fun r -> r.Length = count
+
+    /// Fallible zero-initialized bump allocation returning `None` without advancing `Position` when capacity is exhausted (Set 0223).
+    /// @spec-rule: rule.arena.try-alloc-supplied@0223
+    [<ClefIntrinsic("Arena.tryAlloc")>]
+    val tryAlloc<'T> (arena: Arena) (count: int) : Option<View<'T>>
+
+    /// Fallible filled bump allocation returning `None` without advancing `Position` when capacity is exhausted (Set 0223).
+    /// @spec-rule: rule.arena.try-alloc-supplied@0223
+    [<ClefIntrinsic("Arena.tryAllocFill")>]
+    val tryAllocFill<'T> (arena: Arena) (count: int) (value: 'T) : Option<View<'T>>
+
+    /// Fallible initializer-populated bump allocation returning `None` without advancing `Position` when capacity is exhausted (Set 0223).
+    /// @spec-rule: rule.arena.try-alloc-supplied@0223
+    [<ClefIntrinsic("Arena.tryAllocInit")>]
+    val tryAllocInit<'T> (arena: Arena) (count: int) (initializer: int -> 'T) : Option<View<'T>>
+
+    /// Fallible aligned bump allocation returning `None` without advancing `Position` when capacity is exhausted (Set 0223).
+    /// @spec-rule: rule.arena.try-alloc-supplied@0223, rule.arena.alloc-aligned@0223
+    [<ClefIntrinsic("Arena.tryAllocAligned")>]
+    val tryAllocAligned<'T> (arena: Arena) (count: int) (align: int) : Option<View<'T>>
+
+    /// Returns the reserved floor sentinel size (in machine words) of `arena` (Set 0223).
+    /// @spec-rule: rule.arena.floor-sentinel@0223
+    [<ClefIntrinsic("Arena.floor")>]
+    val floor (arena: Arena) : int
+        ensure fun r -> r >= 0
 
     /// Returns the remaining unallocated capacity (in machine words) of `arena`.
     /// @param arena: Bump arena to inspect.

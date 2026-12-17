@@ -568,6 +568,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         else
                             if isBuiltinModName src ns nl && ti >= 0 && ti + 1 < st.[(stSlotIdx StateSlot.TokCnt)] && tokKind tok (ti + 1) = (int TokenKind.Dot) then
                                 ty <- (int PrimType.Unknown)
+                            elif tokEqLit src tok ti "Empty" || tokEqLit src tok ti "InvalidSyntax" || tokEqLit src tok ti "Overflow" then
+                                ast.F4.[o] <- nodeIndex (int VarKind.ConstLit)
+                                ast.F5.[o] <- -1
+                                ast.Aux.[o] <- if tokEqLit src tok ti "Empty" then 0 elif tokEqLit src tok ti "InvalidSyntax" then 1 else 2
+                                ty <- (int PrimType.ParseError)
                             else
                                 recordTypeDiag ns nl (int DiagKind.UndefIdent) sym st
                                 ty <- (int PrimType.Int)
@@ -602,7 +607,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let mTok = ast.F1.[lhsN].Idx
                 let mns = tokStart tok mTok
                 let mnl = tokLen tok mTok
-                if findLocal src sym st mns mnl < 0 then
+                if findLocal src sym st mns mnl < 0 && tokEqLit src tok mTok "ParseError" then
+                    if tokEqLit src tok fTok "Empty" || tokEqLit src tok fTok "InvalidSyntax" || tokEqLit src tok fTok "Overflow" then
+                        ast.Kind.[o] <- NodeKind.Var
+                        ast.F1.[o] <- nodeIndex fTok
+                        ast.F4.[o] <- nodeIndex (int VarKind.ConstLit)
+                        ast.F5.[o] <- -1
+                        ast.Aux.[o] <- if tokEqLit src tok fTok "Empty" then 0 elif tokEqLit src tok fTok "InvalidSyntax" then 1 else 2
+                        ty <- (int PrimType.ParseError)
+                        handled <- true
+                if not handled && findLocal src sym st mns mnl < 0 then
                     let modId = findMod src sym st mns mnl
                     if modId >= 0 then
                         let fi = findFnInMod src sym st modId (tokStart tok fTok) (tokLen tok fTok)
@@ -1260,7 +1274,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 checkViewLoad at (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) sym st
                 ty <- accessElemTy sym at
             elif at = (int PrimType.IntArr) || at = (int PrimType.OctetArr) || at = (int PrimType.OctetView) || at = (int PrimType.OctetRoView) then ty <- (int PrimType.Int)
-            elif at = (int PrimType.Str) then ty <- (int PrimType.Char)
+            elif at = (int PrimType.Str) then
+                sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 2
+                ty <- (int PrimType.Char)
             elif at = (int PrimType.StrArr) then
                 st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                 ty <- (int PrimType.Str)
@@ -1523,10 +1539,17 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let isAtomicRefArg0 =
                             bi = (int CallKind.AtomicLoad) || bi = (int CallKind.AtomicStore)
                             || bi = (int CallKind.AtomicFetchAdd) || bi = (int CallKind.AtomicExchange)
+                        let isArenaRefArg0 =
+                            bi = (int CallKind.ArenaAlloc) || bi = (int CallKind.ArenaAllocFill)
+                            || bi = (int CallKind.ArenaAllocAligned) || bi = (int CallKind.ArenaTryAlloc)
+                            || bi = (int CallKind.ArenaTryAllocFill) || bi = (int CallKind.ArenaTryAllocAligned)
+                            || bi = (int CallKind.ArenaRemaining) || bi = (int CallKind.ArenaFloor)
+                            || bi = (int CallKind.ArenaReset)
                         let mutable i = 0
                         while i < argCnt do
                             let argExp =
                                 if i = 0 && isAtomicRefArg0 then internByRefType sym st (int PrimType.Int)
+                                elif i = 0 && isArenaRefArg0 then internByRefType sym st (int PrimType.Arena)
                                 else (int PrimType.Unknown)
                             let _ = checkExpr ex.[argStart + i] argExp src tok ast ex sym strBuf st
                             i <- i + 1
@@ -1728,6 +1751,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                         st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
                         ty <- (int PrimType.Arena)
+                    | CallKind.ArenaCreateWithFloor ->
+                        if argCnt >= 1 then
+                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 2 then
+                            checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
+                        st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                        ty <- (int PrimType.Arena)
                     | CallKind.ArenaFromArray ->
                         if argCnt >= 1 then
                             let a0T = ast.Ty.[ex.[argStart]].Idx
@@ -1782,56 +1813,116 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             else
                                 reportOblDiagAt "CCS0001 [TypeMismatch]: View.itemRef requires a View<'T> argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                                 ty <- internByRefType sym st (int PrimType.Int)
-                    | CallKind.ArenaAlloc ->
+                    | CallKind.ArenaAlloc | CallKind.ArenaAllocAligned | CallKind.ArenaTryAlloc | CallKind.ArenaTryAllocAligned ->
+                        let isTryAl = bi = (int CallKind.ArenaTryAlloc) || bi = (int CallKind.ArenaTryAllocAligned)
+                        let isAlignedAl = bi = (int CallKind.ArenaAllocAligned) || bi = (int CallKind.ArenaTryAllocAligned)
                         if argCnt >= 1 then
                             let a0T = ast.Ty.[ex.[argStart]].Idx
-                            checkAccessCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
+                            if a0T = (int PrimType.Arena) || (isByRefTy a0T && passingRefElemTy sym a0T = (int PrimType.Arena)) then ()
+                            elif isInRefTy a0T && passingRefElemTy sym a0T = (int PrimType.Arena) then
+                                reportOblDiagAt "CCS8020 [AccessImmutable]: cannot allocate from read-only inref<Arena>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            else
+                                checkAccessCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 2 then
                             let nTy = ast.Ty.[ex.[argStart + 1]].Idx
                             checkAccessCompat (int PrimType.Int) nTy (tokStart tok memT) (tokLen tok memT) sym st
-                            let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
-                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
-                                reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
-                        let elemA = if isAnyViewTy expectedTy then accessElemTy sym expectedTy else (int PrimType.Int)
+                            if not isTryAl then
+                                let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
+                                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
+                                    reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
+                        if isAlignedAl && argCnt >= 3 then
+                            let alTy = ast.Ty.[ex.[argStart + 2]].Idx
+                            checkAccessCompat (int PrimType.Int) alTy (tokStart tok memT) (tokLen tok memT) sym st
+                            let av = evalConstIntScoped ex.[argStart + 2] src tok ast ex sym st
+                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                                if av <= 0 || (av &&& (av - 1)) <> 0 then
+                                    reportOblDiagAt "CCS8350 [ArrayIndexBounds]: Arena.allocAligned requires a positive power-of-two byte alignment" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
+                                elif av > 8 && argCnt >= 1 then
+                                    let arArgA = tcUnwrapArenaArg ex.[argStart] ast
+                                    if arArgA >= 0 && (int ast.Kind.[arArgA]) = (int NodeKind.Var) && ast.F1.[arArgA].Idx >= 0 then
+                                        let aTokA = ast.F1.[arArgA].Idx
+                                        let aSlotA = arenaAlignSlot (hashSlice src (tokStart tok aTokA) (tokLen tok aTokA) 1)
+                                        if aSlotA >= 0 && aSlotA < SYM_ARENA_ALIGN_CAP && (symSlot SymRegion.ArenaAlignMaskBase) + aSlotA < sym.Raw.Length then
+                                            let aFlagA = if av >= 4096 then int ArenaAlignFlag.Page else int ArenaAlignFlag.CacheLine
+                                            let curMA = sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + aSlotA]
+                                            let nxtMA = curMA ||| aFlagA
+                                            sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + aSlotA] <- nxtMA
+                                            if (nxtMA &&& (int ArenaAlignFlag.FromArray)) <> 0 then
+                                                reportOblDiagAt "CCS8534 [ArenaAlignmentInsufficient]: Arena.fromArray wraps an under-aligned external array for aligned allocation" (tokStart tok memT) (tokLen tok memT) (int DiagKind.ArenaAlignmentInsufficient) sym st
+                        let expViewTy =
+                            if isTryAl && expectedTy >= (int TypeRange.OptBase) && expectedTy < (int TypeRange.ResBase) then
+                                sym.Raw.[(symSlot SymRegion.OptBase) + (expectedTy - (int TypeRange.OptBase))]
+                            else expectedTy
+                        let elemA = if isAnyViewTy expViewTy then accessElemTy sym expViewTy else (int PrimType.Int)
                         if tcTyContainsOpaqueOutside elemA sym st 0 then
                             reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract elements with Arena.alloc" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                         elif not (tcComputeZeroInhabited elemA sym 0) then
                             reportOblDiagAt "CCS8530 [NonZeroInhabited]: Arena.alloc requires ZeroInhabited('T); use Arena.allocFill or Arena.allocInit" (tokStart tok memT) (tokLen tok memT) (int DiagKind.NonZeroInhabited) sym st
                         noteBoxNeed sym elemA st
                         if elemA = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
-                        let resV = if isViewTy expectedTy then expectedTy else internViewType sym elemA
+                        let resV = if isViewTy expViewTy then expViewTy else internViewType sym elemA
                         noteEmptyGlobalNeed sym resV
-                        ty <- resV
-                    | CallKind.ArenaAllocFill ->
+                        if isTryAl then
+                            noteBoxNeed sym resV st
+                            st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                            ty <- internOptType sym st resV
+                        else
+                            ty <- resV
+                    | CallKind.ArenaAllocFill | CallKind.ArenaTryAllocFill ->
+                        let isTryF = bi = (int CallKind.ArenaTryAllocFill)
                         if argCnt >= 1 then
                             let a0T = ast.Ty.[ex.[argStart]].Idx
-                            checkAccessCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
+                            if a0T = (int PrimType.Arena) || (isByRefTy a0T && passingRefElemTy sym a0T = (int PrimType.Arena)) then ()
+                            elif isInRefTy a0T && passingRefElemTy sym a0T = (int PrimType.Arena) then
+                                reportOblDiagAt "CCS8020 [AccessImmutable]: cannot allocate from read-only inref<Arena>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            else
+                                checkAccessCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 2 then
                             let nTy = ast.Ty.[ex.[argStart + 1]].Idx
                             checkAccessCompat (int PrimType.Int) nTy (tokStart tok memT) (tokLen tok memT) sym st
-                            let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
-                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
-                                reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
+                            if not isTryF then
+                                let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
+                                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
+                                    reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
+                        let expViewF =
+                            if isTryF && expectedTy >= (int TypeRange.OptBase) && expectedTy < (int TypeRange.ResBase) then
+                                sym.Raw.[(symSlot SymRegion.OptBase) + (expectedTy - (int TypeRange.OptBase))]
+                            else expectedTy
                         let valTy =
                             if argCnt >= 3 && ast.Ty.[ex.[argStart + 2]].Idx <> (int PrimType.Unknown) then ast.Ty.[ex.[argStart + 2]].Idx
-                            elif isAnyViewTy expectedTy then accessElemTy sym expectedTy
+                            elif isAnyViewTy expViewF then accessElemTy sym expViewF
                             else (int PrimType.Int)
                         noteBoxNeed sym valTy st
                         if valTy = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                         let resV = internViewType sym valTy
                         noteEmptyGlobalNeed sym resV
-                        ty <- resV
-                    | CallKind.ArenaAllocInit ->
+                        if isTryF then
+                            noteBoxNeed sym resV st
+                            st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                            ty <- internOptType sym st resV
+                        else
+                            ty <- resV
+                    | CallKind.ArenaAllocInit | CallKind.ArenaTryAllocInit ->
+                        let isTryI = bi = (int CallKind.ArenaTryAllocInit)
                         if argCnt >= 1 then
-                            let arTy = checkExpr ex.[argStart] (int PrimType.Arena) src tok ast ex sym strBuf st
-                            checkAccessCompat (int PrimType.Arena) arTy (tokStart tok memT) (tokLen tok memT) sym st
+                            let arTy = checkExpr ex.[argStart] (internByRefType sym st (int PrimType.Arena)) src tok ast ex sym strBuf st
+                            if arTy = (int PrimType.Arena) || (isByRefTy arTy && passingRefElemTy sym arTy = (int PrimType.Arena)) then ()
+                            elif isInRefTy arTy && passingRefElemTy sym arTy = (int PrimType.Arena) then
+                                reportOblDiagAt "CCS8020 [AccessImmutable]: cannot allocate from read-only inref<Arena>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            else
+                                checkAccessCompat (int PrimType.Arena) arTy (tokStart tok memT) (tokLen tok memT) sym st
                         if argCnt >= 2 then
                             let lTyI = checkExpr ex.[argStart + 1] (int PrimType.Int) src tok ast ex sym strBuf st
                             checkAccessCompat (int PrimType.Int) lTyI (tokStart tok memT) (tokLen tok memT) sym st
-                            let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
-                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
-                                reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
-                        let rawExpElem = if isAnyViewTy expectedTy then accessElemTy sym expectedTy else (int PrimType.Unknown)
+                            if not isTryI then
+                                let lv = evalConstIntScoped ex.[argStart + 1] src tok ast ex sym st
+                                if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
+                                    reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static arena allocation length" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OblBounds) sym st
+                        let expViewI =
+                            if isTryI && expectedTy >= (int TypeRange.OptBase) && expectedTy < (int TypeRange.ResBase) then
+                                sym.Raw.[(symSlot SymRegion.OptBase) + (expectedTy - (int TypeRange.OptBase))]
+                            else expectedTy
+                        let rawExpElem = if isAnyViewTy expViewI then accessElemTy sym expViewI else (int PrimType.Unknown)
                         let expElem = if rawExpElem <> (int PrimType.Unknown) && not (tcTypeContainsTvar rawExpElem sym 0) then rawExpElem else (int PrimType.Unknown)
                         let mutable elemTy = if expElem <> (int PrimType.Unknown) then expElem else (int PrimType.Int)
                         if argCnt >= 3 then
@@ -1849,14 +1940,27 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         noteBoxNeed sym elemTy st
                         if elemTy = (int PrimType.Str) then st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
                         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <- 1
-                        ty <- internViewType sym elemTy
-                    | CallKind.ArenaRemaining ->
+                        let resVI = internViewType sym elemTy
+                        noteEmptyGlobalNeed sym resVI
+                        if isTryI then
+                            noteBoxNeed sym resVI st
+                            st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                            ty <- internOptType sym st resVI
+                        else
+                            ty <- resVI
+                    | CallKind.ArenaRemaining | CallKind.ArenaFloor ->
                         if argCnt >= 1 then
-                            checkAccessCompat (int PrimType.Arena) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            let a0T = ast.Ty.[ex.[argStart]].Idx
+                            if a0T = (int PrimType.Arena) || ((isByRefTy a0T || isInRefTy a0T) && passingRefElemTy sym a0T = (int PrimType.Arena)) then ()
+                            else checkAccessCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.Int)
                     | CallKind.ArenaReset ->
                         if argCnt >= 1 then
-                            checkAccessCompat (int PrimType.Arena) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                            let a0T = ast.Ty.[ex.[argStart]].Idx
+                            if a0T = (int PrimType.Arena) || (isByRefTy a0T && passingRefElemTy sym a0T = (int PrimType.Arena)) then ()
+                            elif isInRefTy a0T && passingRefElemTy sym a0T = (int PrimType.Arena) then
+                                reportOblDiagAt "CCS8020 [AccessImmutable]: cannot reset read-only inref<Arena>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessImmut) sym st
+                            else checkAccessCompat (int PrimType.Arena) a0T (tokStart tok memT) (tokLen tok memT) sym st
                         ty <- (int PrimType.Unit)
                     | CallKind.ArrCreate ->
                         if argCnt >= 1 then
@@ -2144,6 +2248,57 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         if argCnt >= 2 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
                         st.[(stSlotIdx StateSlot.UseStrCat)] <- 1
                         ty <- (int PrimType.Str)
+                    | CallKind.StrCharLen ->
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 1
+                        ty <- (int PrimType.Int)
+                    | CallKind.StrIsEmpty ->
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        ty <- (int PrimType.Bool)
+                    | CallKind.StrTryFromBytes ->
+                        if argCnt >= 1 then
+                            let bTy = ast.Ty.[ex.[argStart]].Idx
+                            if bTy <> (int PrimType.IntArr) && bTy <> (int PrimType.OctetArr) && bTy <> (int PrimType.Unknown) then
+                                checkAccessCompat (int PrimType.IntArr) bTy (tokStart tok memT) (tokLen tok memT) sym st
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 8
+                        st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
+                        st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                        ty <- internOptType sym st (int PrimType.Str)
+                    | CallKind.StrTryItem ->
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Int) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 2 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 3
+                        st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                        ty <- internOptType sym st (int PrimType.Char)
+                    | CallKind.StrIndexOf ->
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Char) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        if argCnt >= 2 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart + 1]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 16
+                        st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                        ty <- internOptType sym st (int PrimType.Int)
+                    | CallKind.StrOfChars ->
+                        if argCnt >= 1 then
+                            let cArrTy = internArrType sym (int PrimType.Char)
+                            let a0T = ast.Ty.[ex.[argStart]].Idx
+                            if a0T <> cArrTy && a0T <> (int PrimType.IntArr) && a0T <> (int PrimType.Unknown) then
+                                checkAccessCompat cArrTy a0T (tokStart tok memT) (tokLen tok memT) sym st
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 32
+                        ty <- (int PrimType.Str)
+                    | CallKind.StrToChars ->
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 65
+                        noteBoxNeed sym (int PrimType.Char) st
+                        ty <- internArrType sym (int PrimType.Char)
+                    | CallKind.IntParse ->
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseNumParseMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseNumParseMask] ||| 1
+                        st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                        ty <- internResType sym st (int PrimType.Int) (int PrimType.ParseError)
+                    | CallKind.FloatParse ->
+                        if argCnt >= 1 then checkAccessCompat (int PrimType.Str) ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseNumParseMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseNumParseMask] ||| 2
+                        st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <- 1
+                        ty <- internResType sym st (int PrimType.Float) (int PrimType.ParseError)
                     | CallKind.BitsDivU | CallKind.BitsRemU ->
                         let mutable biChk = 0
                         while biChk < argCnt do
@@ -4179,6 +4334,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let atok = tcAstTok ast arrN 0
                     reportOblDiagAt "CCS8020 [AccessImmutable]: cannot write through a read-only view or handle" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.AccessImmut) sym st
                     accessElemTy sym at
+                elif at = (int PrimType.Str) then
+                    let atok = tcAstTok ast arrN 0
+                    reportOblDiagAt "CCS8020 [AccessImmutable]: strings are immutable and cannot be modified by index" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.AccessImmut) sym st
+                    (int PrimType.Char)
                 elif isWoViewTy at then accessElemTy sym at
                 elif at = (int PrimType.StrArr) then
                     st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
@@ -4359,6 +4518,30 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 let errOffME = if mKwTokE >= 0 then tokStart tok mKwTokE else 0
                                 let errLenME = if mKwTokE >= 0 then tokLen tok mKwTokE else 1
                                 recordTypeDiag errOffME errLenME (int DiagKind.NonExhaustiveMatch) sym st
+            elif scrutTy = (int PrimType.ParseError) && armCnt > 0 then
+                let mutable peMask = 0
+                let mutable hasCatchPE = false
+                let mutable piCov = 0
+                while piCov < armCnt && not hasCatchPE do
+                    let cArmP = ex.[armStart + piCov]
+                    if cArmP >= 0 && ast.F2.[cArmP].Idx < 0 then
+                        let pNodeP = ast.F1.[cArmP].Idx
+                        if pNodeP >= 0 then
+                            let pkP = toNodeKind (int ast.Kind.[pNodeP])
+                            if pkP = NodeKind.PatWild then hasCatchPE <- true
+                            elif pkP = NodeKind.PatVar then
+                                if ast.F4.[pNodeP].Idx = (int PatVarKind.Bind) then hasCatchPE <- true
+                                elif ast.F4.[pNodeP].Idx = (int PatVarKind.ConstLit) then
+                                    let pv = ast.F5.[pNodeP]
+                                    if pv = 0 then peMask <- peMask ||| 1
+                                    elif pv = 1 then peMask <- peMask ||| 2
+                                    elif pv = 2 then peMask <- peMask ||| 4
+                    piCov <- piCov + 1
+                if not hasCatchPE && peMask <> 7 then
+                    let mKwTokP = ast.F4.[o].Idx
+                    let errOffMP = if mKwTokP >= 0 then tokStart tok mKwTokP else 0
+                    let errLenMP = if mKwTokP >= 0 then tokLen tok mKwTokP else 1
+                    recordTypeDiag errOffMP errLenMP (int DiagKind.NonExhaustiveMatch) sym st
             ty <- if resTy = (int PrimType.Unknown) then (int PrimType.Unit) else resTy
         | NodeKind.While ->
             if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
@@ -4392,6 +4575,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ast.F4.[o] <- nodeIndex (packForLoopMode ForLoopMode.ContigIn (seqIdx + 1))
                         _sCeSeq.C5.[seqIdx]
                     elif isContiguousTy domTy then accessElemTy sym domTy
+                    elif domTy = (int PrimType.Str) then
+                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 128
+                        (int PrimType.Char)
                     elif tcIsAbsAbbrevTy domTy sym then
                         let dtokFor = tcAstTok ast domN 0
                         reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot iterate over opaque abstract type outside its defining sealed module" (if dtokFor >= 0 then tokStart tok dtokFor else 0) (if dtokFor >= 0 then tokLen tok dtokFor else 1) (int DiagKind.OpaqueType) sym st
@@ -4530,6 +4716,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let atok = tcAstTok ast arrN 0
                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: slicing is forbidden on opaque abstract type outside its defining sealed module" (if atok >= 0 then tokStart tok atok else 0) (if atok >= 0 then tokLen tok atok else 1) (int DiagKind.OpaqueType) sym st
                 ty <- (int PrimType.Int)
+            elif aTy = (int PrimType.Str) then
+                sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseStrUtf8Mask] ||| 5
+                ty <- (int PrimType.Str)
             elif isAnyViewTy aTy then
                 noteEmptyGlobalNeed sym aTy
                 ty <- aTy

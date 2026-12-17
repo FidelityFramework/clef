@@ -78,9 +78,81 @@ module String =
     val byteLength (text: string) : int
         ensure fun r -> r >= 0
 
+    /// Returns the Unicode scalar value count of `text` (identical on native UTF-8 and JSIR, Set 0219).
+    /// @param text: Input string.
+    /// @returns: Non-negative Unicode scalar count of `text`.
+    /// @spec-rule: rule.string.length-semantics@0219, rule.string.operations.supplied@0219
+    [<ClefIntrinsic("String.charLength")>]
+    val charLength (text: string) : int
+        ensure fun r -> r >= 0
+
+    /// Returns `true` iff `text` has zero characters / zero UTF-8 bytes.
+    /// @spec-rule: rule.string.operations.supplied@0219
+    [<ClefIntrinsic("String.isEmpty")>]
+    val isEmpty (text: string) : bool
+
+    /// Validates an owned byte array as well-formed UTF-8 and returns an independent `Some string` snapshot, or `None` if malformed.
+    /// @spec-rule: rule.string.byte-conversions.snapshot@0219, rule.string.operations.supplied@0219
+    [<ClefIntrinsic("String.tryFromBytes")>]
+    val tryFromBytes (bytes: int array) : Option<string>
+
+    /// Returns `Some c` for the `index`-th Unicode scalar value in `text`, or `None` if out of bounds.
+    /// @spec-rule: rule.string.operations.supplied@0219
+    [<ClefIntrinsic("String.tryItem")>]
+    val tryItem (index: int) (text: string) : Option<char>
+
+    /// Returns `Some i` for the first Unicode scalar index of `ch` in `text`, or `None` if absent.
+    /// @spec-rule: rule.string.operations.supplied@0219
+    [<ClefIntrinsic("String.indexOf")>]
+    val indexOf (ch: char) (text: string) : Option<int>
+
+    /// Constructs a UTF-8 `string` from an array of Unicode scalar values (`char`).
+    /// @spec-rule: rule.string.operations.supplied@0219
+    [<ClefIntrinsic("String.ofChars")>]
+    val ofChars (chars: char array) : string
+
+    /// Decodes a UTF-8 `string` into an array of Unicode scalar values (`char`).
+    /// @spec-rule: rule.string.operations.supplied@0219
+    [<ClefIntrinsic("String.toChars")>]
+    val toChars (text: string) : char array
+        ensure fun r -> r.Length >= 0
+
+    /// Formats a signed Pure-NTU `int` as a base-10 ASCII string (Set 0237).
+    /// @spec-rule: rule.string.numeric-format-supplied@0237
+    [<ClefIntrinsic("String.ofInt")>]
+    val ofInt (value: int) : string
+
+    /// Formats an IEEE-754 `float` using Set 195 shortest-round-trip decimal/scientific rules (Set 0237).
+    /// @spec-rule: rule.string.numeric-format-supplied@0237
+    [<ClefIntrinsic("String.ofFloat")>]
+    val ofFloat (value: float) : string
+
     /// Concatenates two strings `a` and `b` into a newly allocated string.
     /// @param a: Prefix string.
     /// @param b: Suffix string.
     /// @returns: Concatenated string `a + b`.
     [<ClefIntrinsic("String.concat2")>]
     val concat2 (a: string) (b: string) : string
+
+/// Closed value-layout error union returned by `Int.parse` and `Float.parse` (Set 0237).
+/// @spec-rule: rule.numeric.parse-supplied@0237
+type ParseError : struct =
+    | Empty
+    | InvalidSyntax
+    | Overflow
+
+/// Exception-free integer parsing operations (Set 0237).
+/// @spec-rule: rule.numeric.parse-supplied@0237
+[<ClefCorePrelude>]
+module Int =
+    /// Parses a base-10 signed 64-bit integer with zero runtime exceptions.
+    [<ClefIntrinsic("Int.parse")>]
+    val parse (text: string) : Result<int, ParseError>
+
+/// Exception-free floating-point parsing operations (Set 0237).
+/// @spec-rule: rule.numeric.parse-supplied@0237
+[<ClefCorePrelude>]
+module Float =
+    /// Parses a finite IEEE-754 floating-point number with zero runtime exceptions.
+    [<ClefIntrinsic("Float.parse")>]
+    val parse (text: string) : Result<float, ParseError>

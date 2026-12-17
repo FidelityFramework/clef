@@ -1253,6 +1253,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let effRetP2 = if retTy <> (int PrimType.Unknown) then retTy else bodyTy
                 if isPassingRefTy effRetP2 then
                     tcCheckRefReturnNoLocal bodyNode pStart pCnt src tok ast ex sym st
+                tcCheckArenaResetInvalidation bodyNode src tok ast ex sym st
                 if retTy = (int PrimType.Unknown) then
                     _sFn.RetTy.[fo] <- if bodyTy <> (int PrimType.Unknown) then bodyTy else (int PrimType.Int)
                     if ownerTag > 0 then
@@ -1845,6 +1846,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     let effRetAlt = if initRetAlt <> (int PrimType.Unknown) then initRetAlt else altBodyTy
                                     if isPassingRefTy effRetAlt then
                                         tcCheckRefReturnNoLocal cBodyAlt cPStartAlt tpCntP src tok ast ex sym st
+                                    tcCheckArenaResetInvalidation cBodyAlt src tok ast ex sym st
                                     if initRetAlt = (int PrimType.Unknown) then
                                         _sFn.RetTy.[altFo] <- if altBodyTy <> (int PrimType.Unknown) then altBodyTy else (int PrimType.Int)
                                     if initRetAlt <> (int PrimType.Unknown) then
@@ -2631,7 +2633,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
     let _sMonoType = sym.Ext.MonoType
     let _sEnum = sym.Ext.Enum
     if ty = (int PrimType.Unknown) then bufEmitStr buf pos "_"
-    elif (ty >= 1 && ty <= 12) || ty = (int PrimType.Float) then
+    elif (ty >= 1 && ty <= 13) || ty = (int PrimType.Float) then
         match toPrimType (ty) with
         | PrimType.Int -> bufEmitStr buf pos "int"
         | PrimType.Bool -> bufEmitStr buf pos "bool"
@@ -2645,6 +2647,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
         | PrimType.OctetView -> bufEmitStr buf pos "View<byte>"
         | PrimType.OctetRoView -> bufEmitStr buf pos "ReadOnlyView<byte>"
         | PrimType.Arena -> bufEmitStr buf pos "Arena"
+        | PrimType.ParseError -> bufEmitStr buf pos "ParseError"
         | PrimType.JsValue -> bufEmitStr buf pos "JsValue"
         | _ -> bufEmitStr buf pos "_"
     else

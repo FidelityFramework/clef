@@ -306,6 +306,9 @@ let isBuiltinModName (src: int array) (ns: int) (nl: int) : bool =
     bytesEqLit src ns nl "Console"
     || bytesEqLit src ns nl "Format"
     || bytesEqLit src ns nl "String"
+    || bytesEqLit src ns nl "Int"
+    || bytesEqLit src ns nl "Float"
+    || bytesEqLit src ns nl "ParseError"
     || bytesEqLit src ns nl "Array"
     || bytesEqLit src ns nl "View"
     || bytesEqLit src ns nl "List"
@@ -1517,7 +1520,7 @@ let tcIsNonNumericTy (t: int) : bool =
     if t < (int PrimType.Bool) then false
     elif t <= (int PrimType.Unit) then true
     elif t < (int PrimType.Str) then false
-    elif t <= (int PrimType.Arena) then true
+    elif t <= (int PrimType.ParseError) then true
     elif t < (int TypeRange.RecBase) then false
     elif t < (int TypeRange.TvarBase) then true
     elif t < (int TypeRange.ArrBase) then false
@@ -1550,7 +1553,7 @@ let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
         (ty <> (int PrimType.Str) || r = true) &&
         (ty <> (int PrimType.Float) || r = true))
     if ty < (int PrimType.Unknown) then false
-    elif ty <= (int PrimType.Str) then true
+    elif ty <= (int PrimType.Str) || ty = (int PrimType.ParseError) then true
     elif ty < (int TypeRange.DuBase) then isBitPackedTy sym ty || isBoundedSingleIntStructTy sym ty
     elif ty < (int TypeRange.TupBase) then isTagOnlyDuTy sym ty
     elif ty < (int TypeRange.TvarBase) then false
@@ -1899,6 +1902,8 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
             else tcTypesTupleCompat (builtinListElemTy sym t1) (builtinListElemTy sym t2) true sym (depth + 1)
         elif t1 = (int PrimType.Arena) || t2 = (int PrimType.Arena) then
             t1 = (int PrimType.Arena) && t2 = (int PrimType.Arena)
+        elif t1 = (int PrimType.ParseError) || t2 = (int PrimType.ParseError) then
+            t1 = (int PrimType.ParseError) && t2 = (int PrimType.ParseError)
         elif (t1 >= (int TypeRange.FnBase) && t1 < (int TypeRange.TvarBase)) || (t2 >= (int TypeRange.FnBase) && t2 < (int TypeRange.TvarBase)) then
             if not (t1 >= (int TypeRange.FnBase) && t1 < (int TypeRange.TvarBase) && t2 >= (int TypeRange.FnBase) && t2 < (int TypeRange.TvarBase)) then false
             else
