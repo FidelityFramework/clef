@@ -22,6 +22,94 @@ open Clef.Compiler.Service.Baker.StaticBasisSparsityElaborator
 open Clef.Compiler.Service.Baker.NamedTensorElaborator
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 
+/// Return true if expression `n` reads an existing value binding/field/element that would perform an implicit copy if used by value.
+/// Fresh constructions (`Record`, `Call`, `Var(NullaryDu/OptionNone/ConstLit)`, `Unary(Amp)`) return false.
+/// @spec-rule: rule.no-copy.no-implicit-copy@0142
+let rec isImplicitCopySource (n: int) (ast: AstSoA) (depth: int) : bool =
+    require (0 <= depth && depth <= 8)
+    decreases (8 - depth)
+    if n < 0 || depth >= 8 then false
+    else
+        match toNodeKind (int ast.Kind.[n]) with
+        | NodeKind.Var -> toVarKind ast.F4.[n].Idx = VarKind.Local
+        | NodeKind.Field -> toFieldKind ast.F4.[n].Idx = FieldKind.RecordField
+        | NodeKind.Index -> true
+        | NodeKind.Unary -> ast.F1.[n].Idx = (int TokenKind.Bang)
+        | NodeKind.TyAnnot -> isImplicitCopySource ast.F1.[n].Idx ast (depth + 1)
+        | _ -> false
+
+/// Enforce `noCopy` on any by-value copy of an existing binding/field/element.
+/// @spec-rule: rule.no-copy.no-implicit-copy@0142
+/// @spec-diag: CLEF4049@0142
+let tcCheckNoCopyImplicit (valN: int) (valTy: int) (errOff: int) (errLen: int) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
+    if st.[(stSlotIdx StateSlot.InContract)] = 0 && isNoCopyTy valTy sym && isImplicitCopySource valN ast 0 then
+        recordTypeDiag errOff errLen (int DiagKind.NoCopyImplicitCopy) sym st
+
+/// Centralized `noCopy` enforcement across ALL call forms (user, generic mono, module-qualified, indirect closure, and constructors).
+/// @spec-rule: rule.no-copy.no-implicit-copy@0142
+/// @spec-diag: CLEF4049@0142
+let tcCheckCallNoCopyArgs (callN: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if callN >= 0 && (int ast.Kind.[callN]) = (int NodeKind.Call) && st.[(stSlotIdx StateSlot.InContract)] = 0 then
+        let argStart = ast.F2.[callN].Idx
+        let argCnt = ast.F3.[callN].Idx
+        let ck = ast.F4.[callN].Idx
+        let targetId = ast.F5.[callN]
+        if (ck = (int CallKind.User) || ck = (int CallKind.FnLambda)) && targetId >= 0 && targetId < SYM_FN_CAP then
+            let pStart = sym.Core.Fn.ParamStart.[targetId]
+            let pCnt = sym.Core.Fn.ParamCnt.[targetId]
+            let mutable i = 0
+            while i < argCnt do
+                let expArgTy = if i < pCnt then ast.Ty.[ex.[pStart + i]].Idx else (int PrimType.Unknown)
+                if not (isPassingRefTy expArgTy) then
+                    let aN = ex.[argStart + i]
+                    let at = tcAstTok ast aN 0
+                    tcCheckNoCopyImplicit aN ast.Ty.[aN].Idx (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) ast sym st
+                i <- i + 1
+        elif ck = (int CallKind.FnIndirect) && targetId >= 0 && targetId < SYM_FNSIG_CAP then
+            let pCnt = sym.Core.FnSig.ParamCnt.[targetId]
+            let mutable i = 0
+            while i < argCnt do
+                let expArgTy = if i < pCnt then phgFnParamTy sym targetId i else (int PrimType.Unknown)
+                if not (isPassingRefTy expArgTy) then
+                    let aN = ex.[argStart + i]
+                    let at = tcAstTok ast aN 0
+                    tcCheckNoCopyImplicit aN ast.Ty.[aN].Idx (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) ast sym st
+                i <- i + 1
+        elif ck = (int CallKind.CtorSome) || ck = (int CallKind.CtorOk) || ck = (int CallKind.CtorErr) || ck = (int CallKind.CtorDu) then
+            let mutable i = 0
+            while i < argCnt do
+                let aN = ex.[argStart + i]
+                let at = tcAstTok ast aN 0
+                tcCheckNoCopyImplicit aN ast.Ty.[aN].Idx (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) ast sym st
+                i <- i + 1
+
+/// Compute 3-bit coverage mask for 3-case built-in enums (`ParseError`, `Comparison`), returning `-1` on catch-all (`_` or bind var).
+/// Recurses through `PatOr` and `PatAnd`.
+let rec tcSmallEnumPatMask (pNode: int) (ast: AstSoA) (depth: int) : int =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if pNode < 0 || depth >= 16 then 0
+    else
+        match toNodeKind (int ast.Kind.[pNode]) with
+        | NodeKind.PatWild -> -1
+        | NodeKind.PatVar ->
+            if ast.F4.[pNode].Idx = (int PatVarKind.Bind) then -1
+            elif ast.F4.[pNode].Idx = (int PatVarKind.ConstLit) then
+                let pv = ast.F5.[pNode]
+                if pv = 0 then 1 elif pv = 1 then 2 elif pv = 2 then 4 else 0
+            else 0
+        | NodeKind.PatOr ->
+            let mL = tcSmallEnumPatMask ast.F1.[pNode].Idx ast (depth + 1)
+            let mR = tcSmallEnumPatMask ast.F2.[pNode].Idx ast (depth + 1)
+            if mL < 0 || mR < 0 then -1 else mL ||| mR
+        | NodeKind.PatAnd ->
+            let mL = tcSmallEnumPatMask ast.F1.[pNode].Idx ast (depth + 1)
+            let mR = tcSmallEnumPatMask ast.F2.[pNode].Idx ast (depth + 1)
+            if mL < 0 then mR
+            elif mR < 0 then mL
+            else mL &&& mR
+        | _ -> 0
+
 /// Resolve a callee AST (`NodeKind.Var` or `NodeKind.Field`) to a generic template function ID (`>= 0`), or `-1` if not a generic template call with zero explicit type args.
 let tcFindPhantomCallTemplateFi (callee: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if callee < 0 then -1
@@ -498,7 +586,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let mutable dci =
                         if isEmptyIdent && isBuiltinListTy expectedTy then -1
                         elif expectedTy >= (int TypeRange.DuBase) && expectedTy < (int TypeRange.TupBase) then
-                            let c0 = findDuCaseForDu src sym (expectedTy - (int TypeRange.DuBase)) ns nl
+                            let expDuV = expectedTy - (int TypeRange.DuBase)
+                            let expDuRqa = expDuV >= 0 && expDuV < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + expDuV] &&& (int DuFlag.RequireQualifiedAccess)) <> 0
+                            let c0 = if expDuRqa then -1 else findDuCaseForDu src sym expDuV ns nl
                             if c0 >= 0 then c0 else findDuCase src sym st ns nl
                         else findDuCase src sym st ns nl
                     if dci < 0 && not (isEmptyIdent && isBuiltinListTy expectedTy) then
@@ -670,6 +760,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ast.F5.[o] <- -1
                         ast.Aux.[o] <- if tokEqLit src tok fTok "Empty" then 0 elif tokEqLit src tok fTok "InvalidSyntax" then 1 else 2
                         ty <- (int PrimType.ParseError)
+                        handled <- true
+                /// @spec-rule: rule.comparison-union.supplied@0094, rule.comparison-union.cases-always-qualified@0184
+                if not handled && findLocal src sym st mns mnl < 0 && tokEqLit src tok mTok "Comparison" then
+                    if tokEqLit src tok fTok "Less" || tokEqLit src tok fTok "Equal" || tokEqLit src tok fTok "More" then
+                        ast.Kind.[o] <- NodeKind.Var
+                        ast.F1.[o] <- nodeIndex fTok
+                        ast.F4.[o] <- nodeIndex (int VarKind.ConstLit)
+                        ast.F5.[o] <- -1
+                        ast.Aux.[o] <- if tokEqLit src tok fTok "Less" then 0 elif tokEqLit src tok fTok "Equal" then 1 else 2
+                        ty <- (int PrimType.Comparison)
                         handled <- true
                 if not handled && findLocal src sym st mns mnl < 0 then
                     let modId = findMod src sym st mns mnl
@@ -898,11 +998,14 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 reportOblDiagAt "CCS0001 [TypeMismatch]: enum<E>(x) target must be an enum type" (tokStart tok kwT) (tokLen tok kwT) (int DiagKind.TypeMismatch) sym st
                 ty <- (int PrimType.Int)
         | NodeKind.Record ->
+            /// @spec-rule: rule.record-copy.type@0056, rule.record-copy.record-only@0056, rule.record.qualified-field@0138, rule.require-qualified-access.record-not-inferred@0138
             let baseN = ast.F1.[o].Idx
             let fStart = ast.F2.[o].Idx
             let fCnt = ast.F3.[o].Idx
+            let qualRecRaw = ast.Aux.[o]
             let mutable recId = -1
             let mutable isGenInst = false
+            let mutable qualConflict = false
             if baseN >= 0 then
                 let bTy = checkExpr baseN expectedTy src tok ast ex sym strBuf st
                 if bTy >= (int TypeRange.RecBase) && bTy < (int TypeRange.DuBase) then
@@ -913,7 +1016,25 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot copy-update abstract record outside defining module" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.OpaqueType) sym st
                 else
                     let bt = tcAstTok ast baseN 0
-                    recordTypeDiag (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.NotRecord) sym st
+                    if fCnt = 0 then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: explicit record copy `{ e }` requires a record expression" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                    else
+                        recordTypeDiag (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.NotRecord) sym st
+                    qualConflict <- true
+            elif qualRecRaw < 0 then
+                let qTokC = -qualRecRaw - 1
+                reportOblDiagAt "CCS0001 [TypeMismatch]: conflicting record type qualifiers in record expression" (if qTokC >= 0 then tokStart tok qTokC else 0) (if qTokC >= 0 then tokLen tok qTokC else 1) (int DiagKind.TypeMismatch) sym st
+                qualConflict <- true
+            elif qualRecRaw > 0 then
+                let qTokR = qualRecRaw - 1
+                let qRi = findRecByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qTokR) (tokLen tok qTokR)
+                if qRi >= 0 then
+                    recId <- qRi
+                    if expectedTy >= (int TypeRange.RecBase) && expectedTy < (int TypeRange.DuBase) then
+                        checkAccessCompat expectedTy ((int TypeRange.RecBase) + qRi) (tokStart tok qTokR) (tokLen tok qTokR) sym st
+                else
+                    recordTypeDiag (tokStart tok qTokR) (tokLen tok qTokR) (int DiagKind.NotRecord) sym st
+                    qualConflict <- true
             else
                 if expectedTy >= (int TypeRange.RecBase) && expectedTy < (int TypeRange.DuBase) then
                     recId <- expectedTy - (int TypeRange.RecBase)
@@ -1061,6 +1182,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let rErrOff = if vTokR >= 0 then tokStart tok vTokR else tokStart tok fTok
                     let rErrLen = if vTokR >= 0 then tokLen tok vTokR else tokLen tok fTok
                     checkAccessCompat fTy actFTy rErrOff rErrLen sym st
+                    tcCheckNoCopyImplicit vExpr actFTy rErrOff rErrLen ast sym st
                     noteBoxNeed sym fTy st
                     i <- i + 1
                 if baseN < 0 then
@@ -1087,8 +1209,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 tcPropagateRecArenaAlign recId fStart fCnt src tok ast ex sym st
                 ty <- (int TypeRange.RecBase) + recId
             else
-                let ft = if fCnt > 0 then ex.[fStart] else -1
-                recordTypeDiag (if ft >= 0 then tokStart tok ft else 0) (if ft >= 0 then tokLen tok ft else 1) (int DiagKind.NotRecord) sym st
+                if not qualConflict then
+                    let ft = if fCnt > 0 then ex.[fStart] else -1
+                    recordTypeDiag (if ft >= 0 then tokStart tok ft else 0) (if ft >= 0 then tokLen tok ft else 1) (int DiagKind.NotRecord) sym st
                 ty <- (int PrimType.Int)
         | NodeKind.Tuple ->
             let eStart = ast.F1.[o].Idx
@@ -1102,9 +1225,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let toff = expectedTy - (int TypeRange.TupBase)
                         if i < _sTup.Arity.[toff] then tcTupElemTy sym toff i else (int PrimType.Unknown)
                     else (int PrimType.Unknown)
-                let et = checkExpr ex.[eStart + i] expI src tok ast ex sym strBuf st
+                let elT = ex.[eStart + i]
+                let et = checkExpr elT expI src tok ast ex sym strBuf st
+                let eTokT = tcAstTok ast elT 0
+                tcCheckNoCopyImplicit elT et (if eTokT >= 0 then tokStart tok eTokT else 0) (if eTokT >= 0 then tokLen tok eTokT else 1) ast sym st
                 if et >= (int TypeRange.FnBase) && et < (int TypeRange.TvarBase) then
-                    tcMarkEscapeExpr ex.[eStart + i] ast ex sym st 0
+                    tcMarkEscapeExpr elT ast ex sym st 0
                 noteBoxNeed sym et st
                 tsN.[i] <- et
                 i <- i + 1
@@ -1418,6 +1544,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     if sameNumericCarrier lt rt && lt <> rt then
                         let bt = tcAstTok ast lhsN 0
                         reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in equality comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
+                    elif tcTypeExplicitlyUncomparable lt false sym 0 || tcTypeExplicitlyUncomparable rt false sym 0 then
+                        /// @spec-rule: rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075
+                        /// @spec-diag: CLEF4008@0075
+                        let bt = tcAstTok ast lhsN 0
+                        recordTypeDiag (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.NotComparable) sym st
                     elif not (tcAreCmpOperandsCompat lt rt) then
                         let bt = tcAstTok ast lhsN 0
                         let tmAux = ((lt &&& 65535) <<< 16) ||| (rt &&& 65535)
@@ -1430,6 +1561,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if sameNumericCarrier lt rt && lt <> rt then
                     let bt = tcAstTok ast lhsN 0
                     reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
+                elif tcTypeExplicitlyUncomparable lt true sym 0 || tcTypeExplicitlyUncomparable rt true sym 0 then
+                    /// @spec-rule: rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075
+                    /// @spec-diag: CLEF4008@0075
+                    let bt = tcAstTok ast lhsN 0
+                    recordTypeDiag (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.NotComparable) sym st
                 elif (tcIsNonNumericTy lt || tcIsNonNumericTy rt) && not (lt = rt && (isBitPackedTy sym lt || isBoundedSingleIntStructTy sym lt)) then
                     let bt = tcAstTok ast lhsN 0
                     let expB = if tcIsNonNumericTy lt && not (tcIsNonNumericTy rt) then rt elif not (tcIsNonNumericTy lt) then lt else (int PrimType.Int)
@@ -1653,6 +1789,12 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let mo = lamId
                     _sLamMeta.CapStart.[mo] <- capStart
                     _sLamMeta.CapCnt.[mo] <- capCnt
+                    let mutable ciNc = 0
+                    while ciNc < capCnt do
+                        let coNc = capStart + ciNc
+                        if isNoCopyTy sym.Ext.Cap.Ty.[coNc] sym then
+                            recordTypeDiag sym.Ext.Cap.Off.[coNc] sym.Ext.Cap.Len.[coNc] (int DiagKind.NoCopyImplicitCopy) sym st
+                        ciNc <- ciNc + 1
                     if (_sLamMeta.Flags.[mo] &&& (int LamFlag.Direct)) = 0 then
                         tcStampCapCells lamId ((_sLamMeta.Flags.[mo] &&& (int LamFlag.Escapes)) <> 0) ast sym st
                     if finalRet >= (int TypeRange.FnBase) && finalRet < (int TypeRange.TvarBase) then
@@ -3754,6 +3896,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             else ty <- a0Ty
                         | CallKind.Min | CallKind.Max | CallKind.Clamp ->
                             let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Int)
+                            if tcTypeExplicitlyUncomparable a0Ty true sym 0 then
+                                recordTypeDiag nns nnl (int DiagKind.NotComparable) sym st
                             ty <- a0Ty
                         | CallKind.FloatFloor | CallKind.FloatCeil | CallKind.FloatRound | CallKind.FloatTrunc ->
                             let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
@@ -3851,6 +3995,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             else
                                 let initN = ex.[argStart]
                                 let initTy = ast.Ty.[initN].Idx
+                                let itR = tcAstTok ast initN 0
+                                tcCheckNoCopyImplicit initN initTy (if itR >= 0 then tokStart tok itR else nns) (if itR >= 0 then tokLen tok itR else nnl) ast sym st
                                 let refRecTy = internRefRecType initTy sym st
                                 if refRecTy >= (int TypeRange.RecBase) && refRecTy < (int TypeRange.DuBase) then
                                     let refRi = refRecTy - (int TypeRange.RecBase)
@@ -3867,6 +4013,35 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                     ast.F4.[o] <- nodeIndex refRi
                                     ast.F5.[o] <- if callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Var) then ast.F1.[callee].Idx else 0
                                 ty <- refRecTy
+                        | CallKind.Compare ->
+                            /// @spec-rule: rule.compare.supplied@0094, rule.compare.type@0094, rule.compare.ordered-type@0094, rule.compare.value@0094
+                            /// @spec-diag: CLEF4008@0094
+                            if argCnt <> 2 then
+                                reportOblDiagAt "CCS0001 [ArityMismatch]: compare requires exactly two arguments" nns nnl (int DiagKind.WrongArity) sym st
+                                ty <- (int PrimType.Comparison)
+                            else
+                                let c0N = ex.[argStart]
+                                let c1N = ex.[argStart + 1]
+                                let mutable c0Ty = ast.Ty.[c0N].Idx
+                                let mutable c1Ty = ast.Ty.[c1N].Idx
+                                if isUnresolvedEmptyContainer c0Ty sym && not (isUnresolvedEmptyContainer c1Ty sym) then
+                                    tcRefineEmptyContainerNode c0N c1Ty ast ex sym 0
+                                    c0Ty <- c1Ty
+                                elif isUnresolvedEmptyContainer c1Ty sym && not (isUnresolvedEmptyContainer c0Ty sym) then
+                                    tcRefineEmptyContainerNode c1N c0Ty ast ex sym 0
+                                    c1Ty <- c0Ty
+                                if c0Ty = (int PrimType.Str) || c1Ty = (int PrimType.Str) || c0Ty >= (int TypeRange.RecBase) || isAnyArrTy c0Ty || isAnyViewTy c0Ty then
+                                    st.[(stSlotIdx StateSlot.UseStrEq)] <- 1
+                                if sameNumericCarrier c0Ty c1Ty && c0Ty <> c1Ty then
+                                    reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in compare" nns nnl (int DiagKind.UnitMismatch) sym st
+                                elif tcTypeExplicitlyUncomparable c0Ty true sym 0 || tcTypeExplicitlyUncomparable c1Ty true sym 0 then
+                                    recordTypeDiag nns nnl (int DiagKind.NotComparable) sym st
+                                elif not (tcAreCmpOperandsCompat c0Ty c1Ty) then
+                                    let tmAuxC = ((c0Ty &&& 65535) <<< 16) ||| (c1Ty &&& 65535)
+                                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible operand types in compare" nns nnl (int DiagKind.TypeMismatch) tmAuxC sym st
+                                elif (c0Ty >= (int TypeRange.FnBase) && c0Ty < (int TypeRange.TvarBase)) || (c1Ty >= (int TypeRange.FnBase) && c1Ty < (int TypeRange.TvarBase)) then
+                                    recordTypeDiag nns nnl (int DiagKind.NotComparable) sym st
+                                ty <- (int PrimType.Comparison)
                         | CallKind.CastChar -> ty <- (int PrimType.Char)
                         | CallKind.Ignore -> ty <- (int PrimType.Unit)
                         | CallKind.Id ->
@@ -3884,7 +4059,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let mutable dci =
                             if hasPreFiVar then -1
                             elif expectedTy >= (int TypeRange.DuBase) && expectedTy < (int TypeRange.TupBase) then
-                                let c0 = findDuCaseForDu src sym (expectedTy - (int TypeRange.DuBase)) nns nnl
+                                let expDuC = expectedTy - (int TypeRange.DuBase)
+                                let expDuCRqa = expDuC >= 0 && expDuC < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + expDuC] &&& (int DuFlag.RequireQualifiedAccess)) <> 0
+                                let c0 = if expDuCRqa then -1 else findDuCaseForDu src sym expDuC nns nnl
                                 if c0 >= 0 then c0 else findDuCase src sym st nns nnl
                             else findDuCase src sym st nns nnl
                         if not hasPreFiVar && dci < 0 then
@@ -4545,6 +4722,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         // RFC 0014: a row tail `..'Rest` bound by the arguments is substituted into the result shape.
                                         elif naIsTensorTy sym rawRet then naBindTailCall o pStart pCnt argStart argCnt rawRet src tok ast ex sym st
                                         else rawRet
+            if argCnt >= 1 && (int ast.Kind.[o]) = (int NodeKind.Call) && st.[(stSlotIdx StateSlot.InContract)] = (int ContractTier.Runtime) then
+                tcCheckCallNoCopyArgs o tok ast ex sym st
             if argCnt >= 2 && (int ast.Kind.[o]) = (int NodeKind.Call) && st.[(stSlotIdx StateSlot.InContract)] = (int ContractTier.Runtime) then
                 tcCheckCallBorrowAliasing o src tok ast ex sym st
         | NodeKind.Let ->
@@ -4604,6 +4783,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 ast.F5.[rhsN] <- nameTok + 1
             let rhsTy = checkExpr rhsN tyAnnot src tok ast ex sym strBuf st
             checkAccessCompat tyAnnot rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) sym st
+            tcCheckNoCopyImplicit rhsN rhsTy (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) ast sym st
             if isFloatTy tyAnnot && isFloatTy rhsTy && tyAnnot <> rhsTy then
                 reportOblDiagAt "CCS8040 [UnitMismatch]: let binding unit of measure does not match annotation" (if nameTok >= 0 then tokStart tok nameTok else 0) (if nameTok >= 0 then tokLen tok nameTok else 1) (int DiagKind.UnitMismatch) sym st
             let finalTy = if tyAnnot <> (int PrimType.Unknown) then tyAnnot else rhsTy
@@ -4712,6 +4892,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if rhsTy >= (int TypeRange.FnBase) && rhsTy < (int TypeRange.TvarBase) then
                 tcMarkEscapeExpr ast.F2.[o].Idx ast ex sym st 0
             checkAccessCompat varTy rhsTy (tokStart tok ti) (tokLen tok ti) sym st
+            tcCheckNoCopyImplicit ast.F2.[o].Idx rhsTy (tokStart tok ti) (tokLen tok ti) ast sym st
             let vIsIntLike = varTy = (int PrimType.Int) || (varTy >= (int TypeRange.IntDimBase) && varTy <= (int TypeRangeMax.IntDimMax))
             let rIsIntLikeV = rhsTy = (int PrimType.Int) || (rhsTy >= (int TypeRange.IntDimBase) && rhsTy <= (int TypeRangeMax.IntDimMax))
             if (isFloatTy varTy && isFloatTy rhsTy && varTy <> rhsTy) || (vIsIntLike && rIsIntLikeV && varTy <> rhsTy) then
@@ -4778,6 +4959,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             noteBoxNeed sym valTy st
             let vt = tcAstTok ast ast.F3.[o].Idx 0
             checkAccessCompat elemTy valTy (if vt >= 0 then tokStart tok vt else 0) (if vt >= 0 then tokLen tok vt else 1) sym st
+            tcCheckNoCopyImplicit ast.F3.[o].Idx valTy (if vt >= 0 then tokStart tok vt else 0) (if vt >= 0 then tokLen tok vt else 1) ast sym st
             ty <- (int PrimType.Unit)
         | NodeKind.If ->
             let condTy = checkExpr ast.F1.[o].Idx (int PrimType.Bool) src tok ast ex sym strBuf st
@@ -4824,7 +5006,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let scrutN = ast.F1.[o].Idx
             let armStart = ast.F2.[o].Idx
             let armCnt = ast.F3.[o].Idx
-            let scrutTy = checkExpr scrutN (int PrimType.Unknown) src tok ast ex sym strBuf st
+            let mutable scrutTy = checkExpr scrutN (int PrimType.Unknown) src tok ast ex sym strBuf st
             let mutable ambigCons = false
             if scrutN >= 0 && (int ast.Kind.[scrutN]) = (int NodeKind.Var) && toVarKind ast.F4.[scrutN].Idx = VarKind.Local then
                 let sLi = ast.F5.[scrutN]
@@ -4840,6 +5022,33 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         ambigCons <- true
                         let stM = tcAstTok ast scrutN 0
                         reportOblDiagAt "CCS8522 [AmbiguousConsPattern]: cannot infer whether '::' pattern matches array<'T>, View<'T>, or list<'T>; add a parameter type annotation" (if stM >= 0 then tokStart tok stM else 0) (if stM >= 0 then tokLen tok stM else 1) (int DiagKind.AmbiguousConsPat) sym st
+                    elif scrutTy = (int PrimType.Int) then
+                        // Infer unannotated parameter record type from qualified record pattern `{ T.X = ... }` (Set 0138).
+                        let mutable infRecTy = -1
+                        let mutable riM = 0
+                        while riM < armCnt && infRecTy < 0 do
+                            let rArmN = ex.[armStart + riM]
+                            let rPatN = if rArmN >= 0 then ast.F1.[rArmN].Idx else -1
+                            if rPatN >= 0 && (int ast.Kind.[rPatN]) = (int NodeKind.PatRec) && ast.Aux.[rPatN] > 0 then
+                                let qTokM = ast.Aux.[rPatN] - 1
+                                let qRiM = findRecByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qTokM) (tokLen tok qTokM)
+                                if qRiM >= 0 then infRecTy <- (int TypeRange.RecBase) + qRiM
+                            riM <- riM + 1
+                        if infRecTy >= 0 then
+                            scrutTy <- infRecTy
+                            _sLoc.Ty.[sLi] <- infRecTy
+                            ast.Ty.[scrutN] <- nodeIndex infRecTy
+                            let curFiM = st.[(stSlotIdx StateSlot.CurFn)]
+                            if curFiM >= 0 && curFiM < SYM_FN_CAP then
+                                let psM = _sFn.ParamStart.[curFiM]
+                                let pcM = _sFn.ParamCnt.[curFiM]
+                                let mutable piM = 0
+                                while piM < pcM do
+                                    let pnM = ex.[psM + piM]
+                                    let pntM = if pnM >= 0 then ast.F1.[pnM].Idx else -1
+                                    if pntM >= 0 && bytesEq src (tokStart tok pntM) (tokLen tok pntM) src _sLoc.NameOff.[sLi] _sLoc.NameLen.[sLi] then
+                                        ast.Ty.[pnM] <- nodeIndex infRecTy
+                                    piM <- piM + 1
             let mutable resTy = expectedTy
             let mutable ai = 0
             while ai < armCnt do
@@ -4850,6 +5059,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
                 if not ambigCons then
                     checkPattern patN scrutTy src tok ast ex sym strBuf st
+                    if patN >= 0 && (int ast.Kind.[patN]) = (int NodeKind.PatVar) && ast.F4.[patN].Idx = (int PatVarKind.Bind) then
+                        let ptNc = ast.F1.[patN].Idx
+                        tcCheckNoCopyImplicit scrutN scrutTy (if ptNc >= 0 then tokStart tok ptNc else 0) (if ptNc >= 0 then tokLen tok ptNc else 1) ast sym st
                 if guardN >= 0 then
                     let gTy = checkExpr guardN (int PrimType.Bool) src tok ast ex sym strBuf st
                     let gtokM = tcAstTok ast guardN 0
@@ -4932,24 +5144,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 let errOffME = if mKwTokE >= 0 then tokStart tok mKwTokE else 0
                                 let errLenME = if mKwTokE >= 0 then tokLen tok mKwTokE else 1
                                 recordTypeDiag errOffME errLenME (int DiagKind.NonExhaustiveMatch) sym st
-            elif scrutTy = (int PrimType.ParseError) && armCnt > 0 then
+            elif (scrutTy = (int PrimType.ParseError) || scrutTy = (int PrimType.Comparison)) && armCnt > 0 then
                 let mutable peMask = 0
                 let mutable hasCatchPE = false
                 let mutable piCov = 0
                 while piCov < armCnt && not hasCatchPE do
                     let cArmP = ex.[armStart + piCov]
                     if cArmP >= 0 && ast.F2.[cArmP].Idx < 0 then
-                        let pNodeP = ast.F1.[cArmP].Idx
-                        if pNodeP >= 0 then
-                            let pkP = toNodeKind (int ast.Kind.[pNodeP])
-                            if pkP = NodeKind.PatWild then hasCatchPE <- true
-                            elif pkP = NodeKind.PatVar then
-                                if ast.F4.[pNodeP].Idx = (int PatVarKind.Bind) then hasCatchPE <- true
-                                elif ast.F4.[pNodeP].Idx = (int PatVarKind.ConstLit) then
-                                    let pv = ast.F5.[pNodeP]
-                                    if pv = 0 then peMask <- peMask ||| 1
-                                    elif pv = 1 then peMask <- peMask ||| 2
-                                    elif pv = 2 then peMask <- peMask ||| 4
+                        let mP = tcSmallEnumPatMask ast.F1.[cArmP].Idx ast 0
+                        if mP < 0 then hasCatchPE <- true
+                        else peMask <- peMask ||| mP
                     piCov <- piCov + 1
                 if not hasCatchPE && peMask <> 7 then
                     let mKwTokP = ast.F4.[o].Idx
@@ -5062,6 +5266,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let elExp = if elemTy <> (int PrimType.Unknown) && not (isUnresolvedEmptyContainer elemTy sym) then elemTy else elemHint
                 let elN = ex.[eStart + i]
                 let et = checkExpr elN elExp src tok ast ex sym strBuf st
+                let eTokA = tcAstTok ast elN 0
+                tcCheckNoCopyImplicit elN et (if eTokA >= 0 then tokStart tok eTokA else 0) (if eTokA >= 0 then tokLen tok eTokA else 1) ast sym st
                 if et >= (int TypeRange.FnBase) && et < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr elN ast ex sym st 0
                 if allPureConstInt && not (tcExprIsPureConstInt elN ast 0) then
@@ -5379,6 +5585,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             ast.F5.[o] <- fTy
                             let rFTy = checkExpr rhsN fTy src tok ast ex sym strBuf st
                             checkAccessCompat fTy rFTy diagOffA diagLenA sym st
+                            tcCheckNoCopyImplicit rhsN rFTy diagOffA diagLenA ast sym st
                             let fIsIntLike = fTy = (int PrimType.Int) || (fTy >= (int TypeRange.IntDimBase) && fTy <= (int TypeRangeMax.IntDimMax))
                             let rIsIntLikeF = rFTy = (int PrimType.Int) || (rFTy >= (int TypeRange.IntDimBase) && rFTy <= (int TypeRangeMax.IntDimMax))
                             if (isFloatTy fTy && isFloatTy rFTy && fTy <> rFTy) || (fIsIntLike && rIsIntLikeF && fTy <> rFTy) then

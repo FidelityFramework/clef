@@ -844,6 +844,15 @@ let rec csPushPatVars (pid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 decreases (pc - i)
                 csPushPatVars ex.[ps + i] src tok ast ex sym st (depth + 1)
                 i <- i + 1
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[po].Idx
+            let pc = ast.F2.[po].Idx
+            let mutable i = 0
+            while i < pc do
+                invariant (0 <= i)
+                decreases (pc - i)
+                csPushPatVars ex.[ps + i * 2 + 1] src tok ast ex sym st (depth + 1)
+                i <- i + 1
         | NodeKind.PatCtor ->
             let ps = ast.F2.[po].Idx
             let pc = ast.F3.[po].Idx
@@ -3346,6 +3355,17 @@ let rec csPatBindsName (pid: int) (ns: int) (nl: int) (src: int array) (tok: Tok
                 if csPatBindsName ex.[ps + i] ns nl src tok ast ex (depth + 1) then hit <- true
                 i <- i + 1
             hit
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[po].Idx
+            let pc = ast.F2.[po].Idx
+            let mutable i = 0
+            let mutable hit = false
+            while i < pc && not hit do
+                invariant (0 <= i)
+                decreases (pc - i)
+                if csPatBindsName ex.[ps + i * 2 + 1] ns nl src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
         | NodeKind.PatCtor ->
             let ps = ast.F2.[po].Idx
             let pc = ast.F3.[po].Idx
@@ -3420,6 +3440,15 @@ let rec csTaintPatVars (pid: int) (tOffs: int array) (tLens: int array) (stOut: 
                 invariant (0 <= i)
                 decreases (pc - i)
                 csTaintPatVars ex.[ps + i] tOffs tLens stOut src tok ast ex (depth + 1)
+                i <- i + 1
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[po].Idx
+            let pc = ast.F2.[po].Idx
+            let mutable i = 0
+            while i < pc do
+                invariant (0 <= i)
+                decreases (pc - i)
+                csTaintPatVars ex.[ps + i * 2 + 1] tOffs tLens stOut src tok ast ex (depth + 1)
                 i <- i + 1
         | NodeKind.PatCtor ->
             let ps = ast.F2.[po].Idx

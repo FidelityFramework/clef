@@ -2688,6 +2688,7 @@ let rec formatTypeToBuf (ty: int) (src: int array) (sym: SymStore) (buf: int arr
         | PrimType.OctetRoView -> bufEmitStr buf pos "ReadOnlyView<byte>"
         | PrimType.Arena -> bufEmitStr buf pos "Arena"
         | PrimType.ParseError -> bufEmitStr buf pos "ParseError"
+        | PrimType.Comparison -> bufEmitStr buf pos "Comparison"
         | PrimType.JsValue -> bufEmitStr buf pos "JsValue"
         | _ -> bufEmitStr buf pos "_"
     else

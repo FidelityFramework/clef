@@ -110,8 +110,8 @@ let diagIsWarning (diagId: int) : bool =
     diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe) || diagId = (int DiagKind.NonUnitDiscarded)
         || diagId = (int DiagKind.TighterTensorSupport)
 
-/// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008, rule.power.measure-needs-constant@0098, rule.module.require-qualified-access.no-open@0160, rule.struct.not-cyclic-by-value@0139, rule.struct.records-and-unions-only@0139, rule.inline-callback.parameter-only@0238, rule.use.no-escape@0144, rule.use.requires-disposable@0144, rule.use.no-manual-dispose@0224
-/// @spec-diag: CLEF1001@0231, CLEF4032@0098, CLEF6008@0160, CLEF3013@0139, CLEF3014@0139, CLEF6014@0238, CLEF4016@0224, CLEF4017@0144, CLEF4061@0224
+/// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008, rule.power.measure-needs-constant@0098, rule.module.require-qualified-access.no-open@0160, rule.struct.not-cyclic-by-value@0139, rule.struct.records-and-unions-only@0139, rule.inline-callback.parameter-only@0238, rule.use.no-escape@0144, rule.use.requires-disposable@0144, rule.use.no-manual-dispose@0224, rule.no-copy.requires-struct@0142, rule.no-copy.no-implicit-copy@0142, rule.require-qualified-access.case-alone-in-pattern@0074, rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075
+/// @spec-diag: CLEF1001@0231, CLEF4032@0098, CLEF6008@0160, CLEF3013@0139, CLEF3014@0139, CLEF6014@0238, CLEF4016@0224, CLEF4017@0144, CLEF4061@0224, CLEF3015@0142, CLEF4049@0142, CLEF4059@0184, CLEF4008@0094
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
@@ -224,6 +224,10 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.UseEscapesScope -> "CLEF4016"
     | DiagKind.UseNotDisposable -> "CLEF4017"
     | DiagKind.UseManualDispose -> "CLEF4061"
+    | DiagKind.NoCopyRequiresStruct -> "CLEF3015"
+    | DiagKind.NoCopyImplicitCopy -> "CLEF4049"
+    | DiagKind.RqaCaseAlone -> "CLEF4059"
+    | DiagKind.NotComparable -> "CLEF4008"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -250,6 +254,10 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.UseEscapesScope -> "UseResourceEscapesScope"
     | DiagKind.UseNotDisposable -> "UseTypeNotDisposable"
     | DiagKind.UseManualDispose -> "UseManualDisposeForbidden"
+    | DiagKind.NoCopyRequiresStruct -> "NoCopyRequiresStruct"
+    | DiagKind.NoCopyImplicitCopy -> "NoCopyImplicitCopy"
+    | DiagKind.RqaCaseAlone -> "RequireQualifiedAccessCaseAlone"
+    | DiagKind.NotComparable -> "TypeNotComparable"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -518,6 +526,10 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.UseEscapesScope -> "A `use`-bound resource (or borrow/view derived from it) cannot escape its `use` scope"
     | DiagKind.UseNotDisposable -> "The expression bound by `use` has a type with no statically known `Dispose () : unit` cleanup"
     | DiagKind.UseManualDispose -> "Cannot manually invoke `.Dispose ()` on a resource owned by an enclosing `use` binding"
+    | DiagKind.NoCopyRequiresStruct -> "The `noCopy` trait requires the `struct` (or `structOfArrays`) trait on the type definition"
+    | DiagKind.NoCopyImplicitCopy -> "Cannot implicitly copy a value of a `noCopy` type; pass by `inref`/`byref` or write an explicit copy `{ x }` / `{ x with ... }`"
+    | DiagKind.RqaCaseAlone -> "Union case of a `requireQualifiedAccess` type must be written qualified with its type name (e.g. `T.Case`)"
+    | DiagKind.NotComparable -> "Type does not support this equality or ordering comparison (`noEquality`, `noComparison`, or non-comparable element)"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 

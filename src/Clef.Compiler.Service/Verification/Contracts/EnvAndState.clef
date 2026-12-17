@@ -411,14 +411,14 @@ prove wk_walker_coverage_parity () =
     let sharedPred = (1 <<< (int NodeKind.If)) ||| (1 <<< (int NodeKind.Binop)) ||| (1 <<< (int NodeKind.Unary)) ||| (1 <<< (int NodeKind.Call))
     let reqCont = (1 <<< (int NodeKind.Block)) ||| (1 <<< (int NodeKind.If)) ||| (1 <<< (int NodeKind.Match)) ||| (1 <<< (int NodeKind.Lambda))
     let reqHavoc = (1 <<< (int NodeKind.AssignVar)) ||| (1 <<< (int NodeKind.AssignField)) ||| (1 <<< (int NodeKind.AssignIdx)) ||| (1 <<< (int NodeKind.Call)) ||| (1 <<< (int NodeKind.Binop)) ||| (1 <<< (int NodeKind.Unary))
-    let patHiMask = (1 <<< ((int NodeKind.Check) - 64)) ||| (1 <<< ((int NodeKind.PatAnd) - 64)) ||| (1 <<< ((int NodeKind.TypeMatch) - 64)) ||| (1 <<< ((int NodeKind.Slice) - 64)) ||| (1 <<< ((int NodeKind.ArrComp) - 64)) ||| (1 <<< ((int NodeKind.PatArr) - 64)) ||| (1 <<< ((int NodeKind.PatCons) - 64)) ||| (1 <<< ((int NodeKind.DeclRequireLet) - 64)) ||| (1 <<< ((int NodeKind.DeclProveLet) - 64)) ||| (1 <<< ((int NodeKind.RequireLet) - 64)) ||| (1 <<< ((int NodeKind.RequireLetTup) - 64)) ||| (1 <<< ((int NodeKind.ProveLetTup) - 64))
-    let reqPatHi = (1 <<< ((int NodeKind.Check) - 64)) ||| (1 <<< ((int NodeKind.PatAnd) - 64)) ||| (1 <<< ((int NodeKind.TypeMatch) - 64)) ||| (1 <<< ((int NodeKind.Slice) - 64)) ||| (1 <<< ((int NodeKind.ArrComp) - 64)) ||| (1 <<< ((int NodeKind.PatArr) - 64)) ||| (1 <<< ((int NodeKind.PatCons) - 64)) ||| (1 <<< ((int NodeKind.DeclRequireLet) - 64)) ||| (1 <<< ((int NodeKind.DeclProveLet) - 64)) ||| (1 <<< ((int NodeKind.RequireLet) - 64)) ||| (1 <<< ((int NodeKind.RequireLetTup) - 64)) ||| (1 <<< ((int NodeKind.ProveLetTup) - 64))
+    let patHiMask = (1 <<< ((int NodeKind.Check) - 64)) ||| (1 <<< ((int NodeKind.PatAnd) - 64)) ||| (1 <<< ((int NodeKind.TypeMatch) - 64)) ||| (1 <<< ((int NodeKind.Slice) - 64)) ||| (1 <<< ((int NodeKind.ArrComp) - 64)) ||| (1 <<< ((int NodeKind.PatArr) - 64)) ||| (1 <<< ((int NodeKind.PatCons) - 64)) ||| (1 <<< ((int NodeKind.PatRec) - 64)) ||| (1 <<< ((int NodeKind.DeclRequireLet) - 64)) ||| (1 <<< ((int NodeKind.DeclProveLet) - 64)) ||| (1 <<< ((int NodeKind.RequireLet) - 64)) ||| (1 <<< ((int NodeKind.RequireLetTup) - 64)) ||| (1 <<< ((int NodeKind.ProveLetTup) - 64))
+    let reqPatHi = (1 <<< ((int NodeKind.Check) - 64)) ||| (1 <<< ((int NodeKind.PatAnd) - 64)) ||| (1 <<< ((int NodeKind.TypeMatch) - 64)) ||| (1 <<< ((int NodeKind.Slice) - 64)) ||| (1 <<< ((int NodeKind.ArrComp) - 64)) ||| (1 <<< ((int NodeKind.PatArr) - 64)) ||| (1 <<< ((int NodeKind.PatCons) - 64)) ||| (1 <<< ((int NodeKind.PatRec) - 64)) ||| (1 <<< ((int NodeKind.DeclRequireLet) - 64)) ||| (1 <<< ((int NodeKind.DeclProveLet) - 64)) ||| (1 <<< ((int NodeKind.RequireLet) - 64)) ||| (1 <<< ((int NodeKind.RequireLetTup) - 64)) ||| (1 <<< ((int NodeKind.ProveLetTup) - 64))
     prove (((predDefMask &&& evalPredMask) &&& sharedPred) = sharedPred)
     prove ((checkContMask &&& reqCont) = reqCont)
     prove ((havocMask &&& reqHavoc) = reqHavoc)
     prove ((patHiMask &&& reqPatHi) = reqPatHi)
 prove cc_nk_mask_in_bounds =
-    ensure (64 <= (int NodeKind.Slice) && (int NodeKind.Slice) < 128 && 64 <= (int NodeKind.ArrComp) && (int NodeKind.ArrComp) < 128 && 64 <= (int NodeKind.PatArr) && (int NodeKind.PatArr) < 128 && 64 <= (int NodeKind.PatCons) && (int NodeKind.PatCons) < 128 && 64 <= (int NodeKind.DeclRequireLet) && (int NodeKind.ProveLetTup) < 128)
+    ensure (64 <= (int NodeKind.Slice) && (int NodeKind.Slice) < 128 && 64 <= (int NodeKind.ArrComp) && (int NodeKind.ArrComp) < 128 && 64 <= (int NodeKind.PatArr) && (int NodeKind.PatArr) < 128 && 64 <= (int NodeKind.PatCons) && (int NodeKind.PatCons) < 128 && 64 <= (int NodeKind.PatRec) && (int NodeKind.PatRec) < 128 && 64 <= (int NodeKind.DeclRequireLet) && (int NodeKind.ProveLetTup) < 128)
 prove cc_havoc_rec_fields_preserves_scalars (isField: int) (hasScalarFact: int) =
     require (0 <= isField && isField <= 1 && 0 <= hasScalarFact && hasScalarFact <= 1)
     let retained = if isField <> 0 then 0 else hasScalarFact
@@ -1684,6 +1684,13 @@ let rec ccCollectPatSubterms (patN: int) (scrutH: int) (isInsideCtor: bool) (src
             while i < eCnt do
                 ccCollectPatSubterms ex.[eStart + i] scrutH subInside src tok ast ex relEnv fMeta (depth + 1)
                 i <- i + 1
+        | NodeKind.PatRec ->
+            let eStart = ast.F1.[po].Idx
+            let eCnt = ast.F2.[po].Idx
+            let mutable i = 0
+            while i < eCnt do
+                ccCollectPatSubterms ex.[eStart + i * 2 + 1] scrutH true src tok ast ex relEnv fMeta (depth + 1)
+                i <- i + 1
         | NodeKind.PatCons ->
             ccCollectPatSubterms ast.F1.[po].Idx scrutH true src tok ast ex relEnv fMeta (depth + 1)
             ccCollectPatSubterms ast.F2.[po].Idx scrutH true src tok ast ex relEnv fMeta (depth + 1)
@@ -1843,6 +1850,17 @@ let rec ccIsIrrefutablePat (pid: int) (ast: AstSoA) (ex: int array) (depth: int)
                 invariant (0 <= i)
                 decreases (pc - i)
                 if not (ccIsIrrefutablePat ex.[ps + i] ast ex (depth + 1)) then ok <- false
+                i <- i + 1
+            ok
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            let mutable ok = true
+            let mutable i = 0
+            while i < pc && ok do
+                invariant (0 <= i)
+                decreases (pc - i)
+                if not (ccIsIrrefutablePat ex.[ps + i * 2 + 1] ast ex (depth + 1)) then ok <- false
                 i <- i + 1
             ok
         | _ -> false

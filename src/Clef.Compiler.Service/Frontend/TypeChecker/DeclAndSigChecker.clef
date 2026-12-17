@@ -77,10 +77,21 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     let ns = tokStart tok nt
                     let nl = tokLen tok nt
                     let go = gCnt
-                    let isStructG = (ast.F4.[o].Idx &&& 1) <> 0
+                    let rawAttrG = ast.F4.[o].Idx
+                    let isStructG = (rawAttrG &&& 1) <> 0
+                    let isNoCopyG = (rawAttrG &&& ((int TypeTraitFlag.NoCopy) <<< 9)) <> 0
+                    let isNoEqG = (rawAttrG &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
+                    let isNoCmpG = (rawAttrG &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
+                    let isRqaG = (rawAttrG &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
                     _sGType.NameOff.[go] <- ns
                     _sGType.NameLen.[go] <- nl
-                    _sGType.Kind.[go] <- (if dk = (int NodeKind.DeclRec) then int GenericTypeKind.Record else int GenericTypeKind.Union) ||| (if isStructG then (int GTypeFlag.Struct) else 0)
+                    _sGType.Kind.[go] <-
+                        (if dk = (int NodeKind.DeclRec) then int GenericTypeKind.Record else int GenericTypeKind.Union)
+                        ||| (if isStructG then (int GTypeFlag.Struct) else 0)
+                        ||| (if isNoCopyG then (int GTypeFlag.NoCopy) else 0)
+                        ||| (if isNoEqG then (int GTypeFlag.NoEquality) else 0)
+                        ||| (if isNoCmpG then (int GTypeFlag.NoComparison) else 0)
+                        ||| (if isRqaG then (int GTypeFlag.RequireQualifiedAccess) else 0)
                     _sGType.DeclNode.[go] <- dn
                     _sGType.TpStart.[go] <- tpStart
                     _sGType.TpCnt.[go] <- ti
@@ -164,7 +175,15 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     _sRec.OwnerMod.[ro] <- 0
                     if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
                         let isNoCopyRec = (rawAttrW &&& ((int TypeTraitFlag.NoCopy) <<< 9)) <> 0
-                        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (if isStructRec then (int RecFlag.Struct) else 0) ||| (if isNoCopyRec then (int RecFlag.NoCopy) else 0)
+                        let isNoEqRec = (rawAttrW &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
+                        let isNoCmpRec = (rawAttrW &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
+                        let isRqaRec = (rawAttrW &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
+                        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <-
+                            (if isStructRec then (int RecFlag.Struct) else 0)
+                            ||| (if isNoCopyRec then (int RecFlag.NoCopy) else 0)
+                            ||| (if isNoEqRec then (int RecFlag.NoEquality) else 0)
+                            ||| (if isNoCmpRec then (int RecFlag.NoComparison) else 0)
+                            ||| (if isRqaRec then (int RecFlag.RequireQualifiedAccess) else 0)
                         let lo = ri
                         let mutable lFlags = 0
                         if hasPack1 then lFlags <- lFlags ||| (int RecLayoutFlag.HasPack1)
@@ -190,7 +209,12 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
             else
                 let nt = ast.F1.[o].Idx
                 let cCnt = ast.F3.[o].Idx
-                let isStructDu = (ast.F4.[o].Idx &&& 1) <> 0
+                let rawDuW = ast.F4.[o].Idx
+                let isStructDu = (rawDuW &&& 1) <> 0
+                let isNoCopyDu = (rawDuW &&& ((int TypeTraitFlag.NoCopy) <<< 9)) <> 0
+                let isNoEqDu = (rawDuW &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
+                let isNoCmpDu = (rawDuW &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
+                let isRqaDu = (rawDuW &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
                 let invBlkD = ast.Ty.[o].Idx
                 let di = st.[(stSlotIdx StateSlot.DuCnt)]
                 st.[(stSlotIdx StateSlot.DuCnt)] <- di + 1
@@ -206,7 +230,12 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 _sDu.DeclNode.[doo] <- 1
                 _sDu.OwnerMod.[doo] <- ownerModId
                 if di >= 0 && di < SYM_DU_FLAGS_CAP then
-                    sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] <- if isStructDu then (int DuFlag.Struct) else 0
+                    sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] <-
+                        (if isStructDu then (int DuFlag.Struct) else 0)
+                        ||| (if isNoCopyDu then (int DuFlag.NoCopy) else 0)
+                        ||| (if isNoEqDu then (int DuFlag.NoEquality) else 0)
+                        ||| (if isNoCmpDu then (int DuFlag.NoComparison) else 0)
+                        ||| (if isRqaDu then (int DuFlag.RequireQualifiedAccess) else 0)
                 if di >= 0 && di < SYM_DU_INV_CAP then
                     sym.Raw.[(symSlot SymRegion.DuInvBase) + di] <- if invBlkD >= 0 then invBlkD + 1 else 0
                 insertDuHash src sym di dNs dNl
@@ -331,7 +360,9 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
                 _sDuCase.P0.[co] <- p0
                 _sDuCase.P1.[co] <- p1
                 _sDuCase.P2.[co] <- p2OrOff
-                insertDuCaseHash src sym (caseStart + ci) cNs cNl
+                let isRqaBody = di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.RequireQualifiedAccess)) <> 0
+                if not isRqaBody then
+                    insertDuCaseHash src sym (caseStart + ci) cNs cNl
                 ci <- ci + 1
             _sDu.DeclNode.[di] <- maxPay
             if not anyPayload && cCnt > 0 && di >= 0 && di < SYM_DU_FLAGS_CAP then

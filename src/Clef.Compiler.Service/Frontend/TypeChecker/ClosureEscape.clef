@@ -607,6 +607,20 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
                 ast.F1.[no] <- nodeIndex (newS)
             if k = (int NodeKind.ArrLit) then ast.Aux.[no] <- ast.Aux.[o] &&& 3
             elif k = (int NodeKind.PatArr) then ast.Aux.[no] <- ast.Aux.[o]
+        | NodeKind.PatRec ->
+            let oldS = ast.F1.[o].Idx
+            let cnt = ast.F2.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt * 2 <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt * 2
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i * 2] <- ex.[oldS + i * 2]
+                    ex.[newS + i * 2 + 1] <- tcCloneAstSubtree ex.[oldS + i * 2 + 1] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F1.[no] <- nodeIndex (newS)
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+            ast.Aux.[no] <- ast.Aux.[o]
         | NodeKind.Slice ->
             ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
             ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
@@ -1523,6 +1537,17 @@ let rec tcPatContainsCons (pid: int) (ast: AstSoA) (ex: int array) (depth: int) 
                 if tcPatContainsCons ex.[ps + i] ast ex (depth + 1) then hit <- true
                 i <- i + 1
             hit
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < pc && not hit do
+                invariant (0 <= i)
+                decreases (pc - i)
+                if tcPatContainsCons ex.[ps + i * 2 + 1] ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
         | NodeKind.PatCtor ->
             let ps = ast.F2.[o].Idx
             let pc = ast.F3.[o].Idx
@@ -1830,6 +1855,19 @@ let rec tcRefBindPatZero (pid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
                     invariant (0 <= i && i <= pc)
                     decreases (pc - i)
                     if not (tcRefBindPatZero ex.[ps + i] src tok ast ex envHash envSafe cntRef (depth + 1)) then ok <- false
+                    i <- i + 1
+                ok
+            else false
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            if ps >= 0 && pc >= 0 && ps + pc * 2 <= ex.Length then
+                let mutable ok = true
+                let mutable i = 0
+                while i < pc do
+                    invariant (0 <= i && i <= pc)
+                    decreases (pc - i)
+                    if not (tcRefBindPatZero ex.[ps + i * 2 + 1] src tok ast ex envHash envSafe cntRef (depth + 1)) then ok <- false
                     i <- i + 1
                 ok
             else false

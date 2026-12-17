@@ -389,7 +389,8 @@ let isBlockTermTok (k: int) : bool =
 let isRecordBraceLookahead (tok: TokenSoA) (st: int array) : bool =
     let p = st.[(stSlotIdx StateSlot.Pos)]
     let p1 = p + 1
-    if tokKind tok p1 = (int TokenKind.Ident) && tokKind tok (p1 + 1) = (int TokenKind.Eq) then
+    if (tokKind tok p1 = (int TokenKind.Ident) && tokKind tok (p1 + 1) = (int TokenKind.Eq))
+       || (tokKind tok p1 = (int TokenKind.Ident) && tokKind tok (p1 + 1) = (int TokenKind.Dot) && tokKind tok (p1 + 2) = (int TokenKind.Ident) && tokKind tok (p1 + 3) = (int TokenKind.Eq)) then
         true
     else
         let mutable q = p1
@@ -1053,7 +1054,7 @@ let rec parseTypePatRec (mode: TypePatMode) (mCol: int) (src: int array) (tok: T
 
 let canStartPatAtom (k: int) : bool =
     match toTokenKind (k) with
-    | TokenKind.Ident | TokenKind.Int | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Str | TokenKind.Lparen | TokenKind.Minus | TokenKind.Lbrack | TokenKind.Lbarr -> true
+    | TokenKind.Ident | TokenKind.Int | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Str | TokenKind.Lparen | TokenKind.Minus | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Lbrace -> true
     | _ -> false
 
 // Pattern parser:
@@ -1182,6 +1183,39 @@ let rec parsePatRec (mode: PatParseMode) (src: int array) (tok: TokenSoA) (ast: 
             let pStart = flushStkToEx stk ex st pBase
             let pn = allocAst ast st (int NodeKind.PatArr) pStart pCnt openTok 0 0
             if isPipe then ast.Aux.[pn] <- int ArrFlag.Pipe
+            pn
+        | TokenKind.Lbrace ->
+            let lbTok = advance tok st
+            let fBase = st.[(stSlotIdx StateSlot.StkTop)]
+            let mutable qualRecTok = 0
+            let mutable keepPf = true
+            while keepPf && curKind tok st <> (int TokenKind.Rbrace) && curKind tok st <> (int TokenKind.Eof) && not (isCol0DeclStart tok st) do
+                if curKind tok st <> (int TokenKind.Ident) then
+                    let cp = curTok st
+                    recordParseErr (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxPat) st
+                    keepPf <- false
+                else
+                    let mutable fTok = advance tok st
+                    if curKind tok st = (int TokenKind.Dot) && tokKind tok (curTok st + 1) = (int TokenKind.Ident) then
+                        let qTok = fTok
+                        let _ = advance tok st
+                        fTok <- advance tok st
+                        if qualRecTok = 0 then
+                            qualRecTok <- qTok + 1
+                        elif qualRecTok > 0 && not (bytesEq src (tokStart tok (qualRecTok - 1)) (tokLen tok (qualRecTok - 1)) src (tokStart tok qTok) (tokLen tok qTok)) then
+                            qualRecTok <- -(qTok + 1)
+                    let _ = expectAst tok ast st (int TokenKind.Eq)
+                    let subPat = parsePatRec PatParseMode.Or src tok ast ex stk st
+                    pushStk stk st fTok
+                    pushStk stk st subPat
+                    if curKind tok st = (int TokenKind.Semi) then
+                        let _ = advance tok st
+                        ()
+            let _ = expectAst tok ast st (int TokenKind.Rbrace)
+            let fCnt = (st.[(stSlotIdx StateSlot.StkTop)] - fBase) / 2
+            let fStart = flushStkToEx stk ex st fBase
+            let pn = allocAst ast st (int NodeKind.PatRec) fStart fCnt lbTok (-1) 0
+            ast.Aux.[pn] <- qualRecTok
             pn
         | TokenKind.Lparen ->
             let _ = advance tok st
@@ -2593,13 +2627,24 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
         | TokenKind.Lbrace ->
             let lbTok = advance tok st
             let mutable baseExpr = -1
-            if not (isCol0DeclStart tok st) && curKind tok st <> (int TokenKind.Rbrace) && not (curKind tok st = (int TokenKind.Ident) && tokKind tok (curTok st + 1) = (int TokenKind.Eq)) then
+            let mutable isExplicitCopy = false
+            let isFirstField =
+                (curKind tok st = (int TokenKind.Ident) && tokKind tok (curTok st + 1) = (int TokenKind.Eq))
+                || (curKind tok st = (int TokenKind.Ident) && tokKind tok (curTok st + 1) = (int TokenKind.Dot) && tokKind tok (curTok st + 2) = (int TokenKind.Ident) && tokKind tok (curTok st + 3) = (int TokenKind.Eq))
+            if not (isCol0DeclStart tok st) && curKind tok st <> (int TokenKind.Rbrace) && not isFirstField then
                 baseExpr <- parseRec ParserMode.Infix 0 1 src tok ast ex stk st
-                let _ = expectAst tok ast st (int TokenKind.With)
-                ()
+                if curKind tok st = (int TokenKind.With) then
+                    let _ = advance tok st
+                    ()
+                elif curKind tok st = (int TokenKind.Rbrace) then
+                    isExplicitCopy <- true
+                else
+                    let _ = expectAst tok ast st (int TokenKind.With)
+                    ()
             let fBase = st.[(stSlotIdx StateSlot.StkTop)]
+            let mutable qualRecTok = 0
             let mutable lineFieldCol = -1
-            let mutable keepRecFlds = true
+            let mutable keepRecFlds = not isExplicitCopy
             while keepRecFlds && curKind tok st <> (int TokenKind.Rbrace) && not (isCol0DeclStart tok st) do
                 if curIsLineStart tok st || lineFieldCol < 0 then
                     lineFieldCol <- curCol tok st
@@ -2608,7 +2653,15 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     let _ = recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExpr) st
                     keepRecFlds <- false
                 else
-                    let fTok = advance tok st
+                    let mutable fTok = advance tok st
+                    if curKind tok st = (int TokenKind.Dot) && tokKind tok (curTok st + 1) = (int TokenKind.Ident) then
+                        let qTok = fTok
+                        let _ = advance tok st
+                        fTok <- advance tok st
+                        if qualRecTok = 0 then
+                            qualRecTok <- qTok + 1
+                        elif qualRecTok > 0 && not (bytesEq src (tokStart tok (qualRecTok - 1)) (tokLen tok (qualRecTok - 1)) src (tokStart tok qTok) (tokLen tok qTok)) then
+                            qualRecTok <- -(qTok + 1)
                     let _ = expectAst tok ast st (int TokenKind.Eq)
                     if isCol0DeclStart tok st || curKind tok st = (int TokenKind.Rbrace) then
                         let errN = recordParseErrAst ast (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SyntaxExpr) st
@@ -2625,7 +2678,9 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
             let _ = expectAst tok ast st (int TokenKind.Rbrace)
             let fCnt = (st.[(stSlotIdx StateSlot.StkTop)] - fBase) / 2
             let fStart = flushStkToEx stk ex st fBase
-            node <- allocAst ast st (int NodeKind.Record) baseExpr fStart fCnt 0 lbTok
+            let rn = allocAst ast st (int NodeKind.Record) baseExpr fStart fCnt 0 lbTok
+            ast.Aux.[rn] <- qualRecTok
+            node <- rn
         | TokenKind.Amp ->
             let ampTok = advance tok st
             let inner = parseRec ParserMode.Atom 0 0 src tok ast ex stk st
@@ -4086,6 +4141,9 @@ let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
         if tdk <> (int NodeKind.DeclRec) && tdk <> (int NodeKind.DeclDu) then
             let _ = recordParseErrAst ast (tokStart tok nameTok) (tokLen tok nameTok) (int DiagKind.StructWrongKind) st
             ()
+    if (traitBits &&& (int TypeTraitFlag.NoCopy)) <> 0 && (traitBits &&& ((int TypeTraitFlag.Struct) ||| (int TypeTraitFlag.StructOfArrays))) = 0 then
+        let _ = recordParseErrAst ast (tokStart tok nameTok) (tokLen tok nameTok) (int DiagKind.NoCopyRequiresStruct) st
+        ()
     applyTypeTraits ast td traitBits traitW
     td
 

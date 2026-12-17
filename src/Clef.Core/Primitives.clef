@@ -287,3 +287,16 @@ val Empty<'T> () : list<'T>
 /// @returns: Mutable `ref<'T>` cell holding `value`.
 [<ClefIntrinsic("ref")>]
 val ref<'T> (value: 'T) : ref<'T>
+
+/// Total ordering result union supplied in scope everywhere (`Less < Equal < More`, Sets 0094, 0184).
+/// Cases must always be written qualified (`Comparison.Less`, `Comparison.Equal`, `Comparison.More`).
+/// @spec-rule: rule.comparison-union.supplied@0094, rule.comparison-union.cases-always-qualified@0184
+type Comparison : struct, requireQualifiedAccess =
+    | Less
+    | Equal
+    | More
+
+/// Compares two values of an ordered type in a single step, returning `Comparison.Less`, `Comparison.Equal`, or `Comparison.More` (Set 0094).
+/// @spec-rule: rule.compare.supplied@0094, rule.compare.type@0094, rule.compare.ordered-type@0094, rule.compare.value@0094
+[<ClefIntrinsic("compare")>]
+val compare<'T> (a: 'T) (b: 'T) : Comparison

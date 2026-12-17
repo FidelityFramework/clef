@@ -520,7 +520,14 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         _sRec.DeclNode.[ro] <- ownerModId
                         _sRec.OwnerMod.[ro] <- if isAbstractGt then 1 else 0
                         if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
-                            sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (int RecFlag.Mono) ||| (if (_sGType.Kind.[go] &&& (int GTypeFlag.Struct)) <> 0 then (int RecFlag.Struct) else 0)
+                            let gkR = _sGType.Kind.[go]
+                            sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <-
+                                (int RecFlag.Mono)
+                                ||| (if (gkR &&& (int GTypeFlag.Struct)) <> 0 then (int RecFlag.Struct) else 0)
+                                ||| (if (gkR &&& (int GTypeFlag.NoCopy)) <> 0 then (int RecFlag.NoCopy) else 0)
+                                ||| (if (gkR &&& (int GTypeFlag.NoEquality)) <> 0 then (int RecFlag.NoEquality) else 0)
+                                ||| (if (gkR &&& (int GTypeFlag.NoComparison)) <> 0 then (int RecFlag.NoComparison) else 0)
+                                ||| (if (gkR &&& (int GTypeFlag.RequireQualifiedAccess)) <> 0 then (int RecFlag.RequireQualifiedAccess) else 0)
                         if ri >= 0 && ri < SYM_REC_INV_CAP then
                             let gInvR = ast.Ty.[dn].Idx
                             sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- if gInvR >= 0 then -(gInvR + 2) else 0
@@ -621,11 +628,15 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         ci <- ci + 1
                     _sDu.DeclNode.[doo] <- maxPay
                     if di >= 0 && di < SYM_DU_FLAGS_CAP then
-                        let isStructDuG = (_sGType.Kind.[go] &&& (int GTypeFlag.Struct)) <> 0
+                        let gkD = _sGType.Kind.[go]
                         sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] <-
-                            (if isStructDuG then (int DuFlag.Struct) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.Struct)) <> 0 then (int DuFlag.Struct) else 0) |||
                             (if not anyPayG && cCnt > 0 then (int DuFlag.TagOnly) else 0) |||
-                            (if isAbstractGt then (int DuFlag.Abstract) else 0)
+                            (if isAbstractGt then (int DuFlag.Abstract) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.NoCopy)) <> 0 then (int DuFlag.NoCopy) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.NoEquality)) <> 0 then (int DuFlag.NoEquality) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.NoComparison)) <> 0 then (int DuFlag.NoComparison) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.RequireQualifiedAccess)) <> 0 then (int DuFlag.RequireQualifiedAccess) else 0)
                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
                     sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
                     (int TypeRange.DuBase) + di
@@ -731,6 +742,8 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 (int PrimType.Arena)
             elif tokEqLit src tok nt "ParseError" && aCnt = 0 then
                 (int PrimType.ParseError)
+            elif tokEqLit src tok nt "Comparison" && aCnt = 0 then
+                (int PrimType.Comparison)
             elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac" || tokEqLit src tok nt "Promise") && aCnt >= 1 then
                 resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
             elif tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
@@ -1415,19 +1428,20 @@ let findGenericDuCaseTemplate (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
         let go = gi
         if toGenericTypeKind _sGType.Kind.[go] = GenericTypeKind.Union && _sGType.DeclNode.[go] >= 0 then
             let dn = _sGType.DeclNode.[go]
-            let cExStart = ast.F2.[dn].Idx
-            let cCnt = ast.F3.[dn].Idx
-            let mutable ci = 0
-            while ci < cCnt && not found do
-                invariant (0 <= ci)
-                decreases (cCnt - ci)
-                let cn = ex.[cExStart + ci]
-                let cTok = ast.F1.[cn].Idx
-                if bytesEq src (tokStart tok cTok) (tokLen tok cTok) src ns nl then
-                    outPair.[0] <- gi
-                    outPair.[1] <- cn
-                    found <- true
-                ci <- ci + 1
+            if (_sGType.Kind.[go] &&& (int GTypeFlag.RequireQualifiedAccess)) = 0 then
+                let cExStart = ast.F2.[dn].Idx
+                let cCnt = ast.F3.[dn].Idx
+                let mutable ci = 0
+                while ci < cCnt && not found do
+                    invariant (0 <= ci)
+                    decreases (cCnt - ci)
+                    let cn = ex.[cExStart + ci]
+                    let cTok = ast.F1.[cn].Idx
+                    if bytesEq src (tokStart tok cTok) (tokLen tok cTok) src ns nl then
+                        outPair.[0] <- gi
+                        outPair.[1] <- cn
+                        found <- true
+                    ci <- ci + 1
         gi <- gi + 1
     found
 
@@ -1444,16 +1458,17 @@ let findGenericRecTemplateByField (src: int array) (tok: TokenSoA) (ast: AstSoA)
         let go = gi
         if toGenericTypeKind _sGType.Kind.[go] = GenericTypeKind.Record && _sGType.DeclNode.[go] >= 0 then
             let dn = _sGType.DeclNode.[go]
-            let fExStart = ast.F2.[dn].Idx
-            let fCnt = ast.F3.[dn].Idx
-            let mutable fi = 0
-            while fi < fCnt && found < 0 do
-                invariant (0 <= fi && found >= -1)
-                decreases (fCnt - fi)
-                let fn = ex.[fExStart + fi]
-                let fTok = ast.F1.[fn].Idx
-                if bytesEq src (tokStart tok fTok) (tokLen tok fTok) src ns nl then found <- gi
-                fi <- fi + 1
+            if (_sGType.Kind.[go] &&& (int GTypeFlag.RequireQualifiedAccess)) = 0 then
+                let fExStart = ast.F2.[dn].Idx
+                let fCnt = ast.F3.[dn].Idx
+                let mutable fi = 0
+                while fi < fCnt && found < 0 do
+                    invariant (0 <= fi && found >= -1)
+                    decreases (fCnt - fi)
+                    let fn = ex.[fExStart + fi]
+                    let fTok = ast.F1.[fn].Idx
+                    if bytesEq src (tokStart tok fTok) (tokLen tok fTok) src ns nl then found <- gi
+                    fi <- fi + 1
         gi <- gi + 1
     found
 
@@ -1471,25 +1486,26 @@ let findGenericRecTemplateByAllFields (src: int array) (tok: TokenSoA) (ast: Ast
         let go = gi
         if toGenericTypeKind _sGType.Kind.[go] = GenericTypeKind.Record && _sGType.DeclNode.[go] >= 0 then
             let dn = _sGType.DeclNode.[go]
-            let tFStart = ast.F2.[dn].Idx
-            let tFCnt = ast.F3.[dn].Idx
-            let mutable allMatch = fCnt > 0
-            let mutable fi = 0
-            while fi < fCnt && allMatch do
-                let fTok = ex.[fStart + fi * 2]
-                let mutable hit = false
-                let mutable ti = 0
-                while ti < tFCnt && not hit do
-                    let tfn = ex.[tFStart + ti]
-                    let tft = ast.F1.[tfn].Idx
-                    if bytesEq src (tokStart tok tft) (tokLen tok tft) src (tokStart tok fTok) (tokLen tok fTok) then
-                        hit <- true
-                    ti <- ti + 1
-                if not hit then allMatch <- false
-                fi <- fi + 1
-            if allMatch then
-                if tFCnt = fCnt then exact <- gi
-                elif partial < 0 then partial <- gi
+            if (_sGType.Kind.[go] &&& (int GTypeFlag.RequireQualifiedAccess)) = 0 then
+                let tFStart = ast.F2.[dn].Idx
+                let tFCnt = ast.F3.[dn].Idx
+                let mutable allMatch = fCnt > 0
+                let mutable fi = 0
+                while fi < fCnt && allMatch do
+                    let fTok = ex.[fStart + fi * 2]
+                    let mutable hit = false
+                    let mutable ti = 0
+                    while ti < tFCnt && not hit do
+                        let tfn = ex.[tFStart + ti]
+                        let tft = ast.F1.[tfn].Idx
+                        if bytesEq src (tokStart tok tft) (tokLen tok tft) src (tokStart tok fTok) (tokLen tok fTok) then
+                            hit <- true
+                        ti <- ti + 1
+                    if not hit then allMatch <- false
+                    fi <- fi + 1
+                if allMatch then
+                    if tFCnt = fCnt then exact <- gi
+                    elif partial < 0 then partial <- gi
         gi <- gi + 1
     if exact >= 0 then exact
     elif partial >= 0 then partial
@@ -2518,6 +2534,7 @@ let classifyCastName (src: int array) (tok: TokenSoA) (t: int) : int =
     elif tokEqLit src tok t "fma" then (int CallKind.Fma)
     elif tokEqLit src tok t "dot" then (int CallKind.Dot)
     elif tokEqLit src tok t "ref" then (int CallKind.RefNew)
+    elif tokEqLit src tok t "compare" then (int CallKind.Compare)
     else -1
 
 let getFnTypeTag (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
@@ -2568,13 +2585,23 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
             if tokEqLit src tok nt "None" && scrutTy >= (int TypeRange.OptBase) && scrutTy < (int TypeRange.ResBase) then
                 ast.F4.[o] <- nodeIndex (int PatVarKind.OptionNone)
                 ast.F5.[o] <- 0
+            elif scrutTy = (int PrimType.Comparison) && (tokEqLit src tok nt "Less" || tokEqLit src tok nt "Equal" || tokEqLit src tok nt "More") then
+                recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.RqaCaseAlone) sym st
+                ast.F4.[o] <- nodeIndex (int PatVarKind.ConstLit)
+                ast.F5.[o] <- if tokEqLit src tok nt "Less" then 0 elif tokEqLit src tok nt "Equal" then 1 else 2
             else
                 let ci =
                     if scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.TupBase) then
                         let c0 = findDuCaseForDu src sym (scrutTy - (int TypeRange.DuBase)) (tokStart tok nt) (tokLen tok nt)
                         if c0 >= 0 then c0 else findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
                     else findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
-                if ci >= 0 && _sDuCase.PayCnt.[ci] = 0 && scrutTy = (int TypeRange.DuBase) + _sDuCase.DuId.[ci] then
+                if ci >= 0 && scrutTy = (int TypeRange.DuBase) + _sDuCase.DuId.[ci] &&
+                   _sDuCase.DuId.[ci] >= 0 && _sDuCase.DuId.[ci] < SYM_DU_FLAGS_CAP &&
+                   (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + _sDuCase.DuId.[ci]] &&& (int DuFlag.RequireQualifiedAccess)) <> 0 then
+                    recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.RqaCaseAlone) sym st
+                    ast.F4.[o] <- nodeIndex (int PatVarKind.NullaryDuOrEmpty)
+                    ast.F5.[o] <- _sDuCase.Tag.[ci]
+                elif ci >= 0 && _sDuCase.PayCnt.[ci] = 0 && scrutTy = (int TypeRange.DuBase) + _sDuCase.DuId.[ci] then
                     let pDuId = _sDuCase.DuId.[ci]
                     let pDoo = pDuId
                     if tcTypeIsHiddenOutside (csDuOwnerMod sym pDuId) _sDu.NameOff.[pDoo] _sDu.NameLen.[pDoo] src sym st then
@@ -2639,6 +2666,19 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                         ast.F4.[o] <- nodeIndex (int PatVarKind.ConstLit)
                         ast.F5.[o] <- if tokEqLit src tok memT "Empty" then 0 elif tokEqLit src tok memT "InvalidSyntax" then 1 else 2
                         ast.Ty.[o] <- nodeIndex (int PrimType.ParseError)
+                        handledDuQual <- true
+                    else
+                        recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.BadPattern) sym st
+                        handledDuQual <- true
+                elif modT < 0 && tokEqLit src tok qualT "Comparison" && (scrutTy = (int PrimType.Unknown) || scrutTy = (int PrimType.Comparison)) then
+                    if tokEqLit src tok memT "Less" || tokEqLit src tok memT "Equal" || tokEqLit src tok memT "More" then
+                        ast.Kind.[o] <- NodeKind.PatVar
+                        ast.F1.[o] <- nodeIndex memT
+                        ast.F2.[o] <- nodeIndex 0
+                        ast.F3.[o] <- nodeIndex 0
+                        ast.F4.[o] <- nodeIndex (int PatVarKind.ConstLit)
+                        ast.F5.[o] <- if tokEqLit src tok memT "Less" then 0 elif tokEqLit src tok memT "Equal" then 1 else 2
+                        ast.Ty.[o] <- nodeIndex (int PrimType.Comparison)
                         handledDuQual <- true
                     else
                         recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.BadPattern) sym st
@@ -2785,7 +2825,9 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                     let co = ci
                     let pDuId = _sDuCase.DuId.[co]
                     let pDooC = pDuId
-                    if tcTypeIsHiddenOutside (csDuOwnerMod sym pDuId) _sDu.NameOff.[pDooC] _sDu.NameLen.[pDooC] src sym st then
+                    if pDuId >= 0 && pDuId < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + pDuId] &&& (int DuFlag.RequireQualifiedAccess)) <> 0 then
+                        recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.RqaCaseAlone) sym st
+                    elif tcTypeIsHiddenOutside (csDuOwnerMod sym pDuId) _sDu.NameOff.[pDooC] _sDu.NameLen.[pDooC] src sym st then
                         reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok nt) (tokLen tok nt) (int DiagKind.SigConform) sym st
                     elif csDuIsAbstract sym pDuId && csDuOwnerMod sym pDuId <> st.[(stSlotIdx StateSlot.CurMod)] then
                         reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on abstract discriminated union outside defining module" (tokStart tok nt) (tokLen tok nt) (int DiagKind.OpaqueType) sym st
@@ -2828,6 +2870,47 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
             else
                 if openT >= 0 then recordTypeDiag (tokStart tok openT) (tokLen tok openT) (int DiagKind.BadPattern) sym st
                 else recordTypeDiag 0 1 (int DiagKind.BadPattern) sym st
+        | NodeKind.PatRec ->
+            let fStart = ast.F1.[o].Idx
+            let fCnt = ast.F2.[o].Idx
+            let lbT = ast.F3.[o].Idx
+            let qRecW = ast.Aux.[o]
+            let lbOff = if lbT >= 0 then tokStart tok lbT else 0
+            let lbLen = if lbT >= 0 then tokLen tok lbT else 1
+            let mutable recId = -1
+            if qRecW < 0 then
+                let badQT = -qRecW - 1
+                reportOblDiagAt "CCS8003 [TypeMismatch]: conflicting qualified record types in record pattern" (if badQT >= 0 then tokStart tok badQT else lbOff) (if badQT >= 0 then tokLen tok badQT else lbLen) (int DiagKind.TypeMismatch) sym st
+            elif qRecW > 0 then
+                let qT = qRecW - 1
+                recId <- findRecByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qT) (tokLen tok qT)
+                if recId < 0 then
+                    recordTypeDiag (tokStart tok qT) (tokLen tok qT) (int DiagKind.UndefType) sym st
+                elif scrutTy <> (int PrimType.Unknown) && scrutTy <> (int TypeRange.RecBase) + recId then
+                    reportOblDiagAt "CCS8003 [TypeMismatch]: qualified record pattern type does not match scrutinee" (tokStart tok qT) (tokLen tok qT) (int DiagKind.TypeMismatch) sym st
+            elif scrutTy >= (int TypeRange.RecBase) && scrutTy < (int TypeRange.DuBase) then
+                recId <- scrutTy - (int TypeRange.RecBase)
+            elif fCnt > 0 then
+                recId <- findRecByAllFields src tok ex sym st fStart fCnt
+            if recId >= 0 then
+                let roP = recId
+                let rTyP = (int TypeRange.RecBase) + recId
+                ast.F4.[o] <- nodeIndex recId
+                ast.Ty.[o] <- nodeIndex rTyP
+                let rfStartP = sym.Core.Rec.FldStart.[roP]
+                let mutable i = 0
+                while i < fCnt do
+                    let fTok = ex.[fStart + i * 2]
+                    let subP = ex.[fStart + i * 2 + 1]
+                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    if fIdx >= 0 then
+                        let fTy = sym.Core.RecFld.Ty.[rfStartP + fIdx]
+                        checkPattern subP fTy src tok ast ex sym strBuf st
+                    else
+                        recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
+                    i <- i + 1
+            elif qRecW >= 0 then
+                recordTypeDiag lbOff lbLen (int DiagKind.NotRecord) sym st
         | NodeKind.PatCons ->
             let hPat = ast.F1.[o].Idx
             let tPat = ast.F2.[o].Idx

@@ -414,6 +414,17 @@ let rec ccIncHashAst (nid: int) (useCalleeDigests: bool) (fnIface: int array) (f
             while piP < pCnt do
                 ccIncHashAst ex.[pStart + piP] useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
                 piP <- piP + 1
+        | NodeKind.PatRec ->
+            let pStart = ast.F1.[o].Idx
+            let pCnt = ast.F2.[o].Idx
+            acc.[0] <- (acc.[0] ^^^ (pCnt * 37 + ast.F4.[o].Idx)) * 1099511628211
+            let mutable piP = 0
+            while piP < pCnt do
+                let ftR = ex.[pStart + piP * 2]
+                if ftR >= 0 then
+                    acc.[0] <- (acc.[0] ^^^ ccHashSlice src (tokStart tok ftR) (tokLen tok ftR)) * 1099511628211
+                ccIncHashAst ex.[pStart + piP * 2 + 1] useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
+                piP <- piP + 1
         | NodeKind.PatOr | NodeKind.PatAnd | NodeKind.PatCons ->
             ccIncHashAst ast.F1.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)
             ccIncHashAst ast.F2.[o].Idx useCalleeDigests fnIface fnCnt tyDig src tok ast ex sym acc (depth + 1)

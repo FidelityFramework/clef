@@ -288,7 +288,7 @@ let rec tcAstTok (ast: AstSoA) (aid: int) (depth: int) : int =
             if ast.Aux.[o] >= 0 then ast.Aux.[o] else -1
         | NodeKind.Field | NodeKind.AssignField ->
             ast.F2.[o].Idx
-        | NodeKind.InterpStr | NodeKind.ArrLit | NodeKind.PatArr | NodeKind.PatCons ->
+        | NodeKind.InterpStr | NodeKind.ArrLit | NodeKind.PatArr | NodeKind.PatCons | NodeKind.PatRec ->
             ast.F3.[o].Idx
         | NodeKind.Slice | NodeKind.Record ->
             ast.F5.[o]
@@ -309,6 +309,7 @@ let isBuiltinModName (src: int array) (ns: int) (nl: int) : bool =
     || bytesEqLit src ns nl "Int"
     || bytesEqLit src ns nl "Float"
     || bytesEqLit src ns nl "ParseError"
+    || bytesEqLit src ns nl "Comparison"
     || bytesEqLit src ns nl "Array"
     || bytesEqLit src ns nl "View"
     || bytesEqLit src ns nl "List"
@@ -902,16 +903,18 @@ let findRecByNameScoped (src: int array) (sym: SymStore) (st: int array) (prefMo
 let isMonoRecId (sym: SymStore) (recId: int) : bool =
     hasRecFlag sym recId RecFlag.Mono
 
+/// @spec-rule: rule.require-qualified-access.record-not-inferred@0138
 let findRecByField (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let mutable i = 0
     let mutable found = -1
     while i < cnt && found < 0 do
-        if not (isMonoRecId sym i) && findRecField src sym i ns nl >= 0 then found <- i
+        if not (isMonoRecId sym i) && not (hasRecFlag sym i RecFlag.RequireQualifiedAccess) && findRecField src sym i ns nl >= 0 then found <- i
         i <- i + 1
     found
 
 /// Resolve a non-generic record type matching ALL provided literal fields `ex.[fStart + 2*k]`, preferring an exact field-count match.
+/// Skips records carrying `requireQualifiedAccess` (`rule.require-qualified-access.record-not-inferred@0138`).
 let findRecByAllFields (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) (fStart: int) (fCnt: int) : int =
     let _sRec = sym.Core.Rec
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
@@ -919,7 +922,7 @@ let findRecByAllFields (src: int array) (tok: TokenSoA) (ex: int array) (sym: Sy
     let mutable partial = -1
     let mutable i = 0
     while i < cnt && exact < 0 do
-        if not (isMonoRecId sym i) then
+        if not (isMonoRecId sym i) && not (hasRecFlag sym i RecFlag.RequireQualifiedAccess) then
             let mutable allMatch = fCnt > 0
             let mutable fi = 0
             while fi < fCnt && allMatch do
@@ -1198,7 +1201,9 @@ let findDuCase (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: i
         else
             let i = ent - 1
             let o = i
-            if bytesEq src _sDuCase.NameOff.[o] _sDuCase.NameLen.[o] src ns nl then
+            let diC = _sDuCase.DuId.[o]
+            let isRqaC = diC >= 0 && diC < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + diC] &&& (int DuFlag.RequireQualifiedAccess)) <> 0
+            if not isRqaC && bytesEq src _sDuCase.NameOff.[o] _sDuCase.NameLen.[o] src ns nl then
                 found <- i
                 doneScan <- true
             else
@@ -1604,6 +1609,7 @@ let tcIsNonNumericTy (t: int) : bool =
     elif t <= (int PrimType.Unit) then true
     elif t < (int PrimType.Str) then false
     elif t <= (int PrimType.ParseError) then true
+    elif t = (int PrimType.Comparison) then false
     elif t < (int TypeRange.RecBase) then false
     elif t < (int TypeRange.TvarBase) then true
     elif t < (int TypeRange.ArrBase) then false
@@ -1629,6 +1635,92 @@ let tcAreCmpOperandsCompat (lt: int) (rt: int) : bool =
 /// Records, payload DUs, tuples, options, results, arrays, closures, and opaque witnesses (`TY_REC_BASE`) are rejected at runtime (`CCS0001`),
 /// while erased contracts (`ST_IN_CONTRACT <> 0`) continue to permit mathematical equality on all types.
 /// @spec-rule: rule.comparison.function-refused@0048, rule.equality.same-value@0048, rule.equality.enumeration@0057
+/// True iff `ty` carries `noCopy` (`RecFlag.NoCopy` or `DuFlag.NoCopy`) and is not a passing ref (`inref`/`byref`/`outref`).
+/// @spec-rule: rule.no-copy.no-implicit-copy@0142
+let isNoCopyTy (ty: int) (sym: SymStore) : bool =
+    if isPassingRefTy ty then false
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.NoCopy)) <> 0
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
+        let di = ty - (int TypeRange.DuBase)
+        di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.NoCopy)) <> 0
+    else false
+
+/// True iff `ty` explicitly forbids equality (when `needOrd = false`) or ordering (when `needOrd = true`) via
+/// `noEquality`, `noComparison`, function types, or recursively through composite elements/fields (`CLEF4008`).
+/// @spec-rule: rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.compare.ordered-type@0094
+/// @spec-diag: CLEF4008@0094
+let rec tcTypeExplicitlyUncomparable (ty: int) (needOrd: bool) (sym: SymStore) (depth: int) : bool =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sDu = sym.Core.Du
+    let _sDuCase = sym.Core.DuCase
+    let _sRes = sym.Core.Res
+    if depth >= 16 then false
+    elif ty <= (int PrimType.Unknown) then false
+    elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then true
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        let fl = if ri >= 0 && ri < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] else 0
+        if (fl &&& (int RecFlag.NoEquality)) <> 0 then true
+        elif needOrd && (fl &&& (int RecFlag.NoComparison)) <> 0 then true
+        elif ri >= 0 && ri < _sRec.FldStart.Length then
+            let fs = _sRec.FldStart.[ri]
+            let fc = _sRec.FldCnt.[ri]
+            let mutable k = 0
+            let mutable hit = false
+            while k < fc && not hit do
+                if fs + k >= 0 && fs + k < _sRecFld.Ty.Length then
+                    if tcTypeExplicitlyUncomparable _sRecFld.Ty.[fs + k] needOrd sym (depth + 1) then hit <- true
+                k <- k + 1
+            hit
+        else false
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
+        let di = ty - (int TypeRange.DuBase)
+        let fl = if di >= 0 && di < SYM_DU_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] else 0
+        if (fl &&& (int DuFlag.NoEquality)) <> 0 then true
+        elif needOrd && (fl &&& (int DuFlag.NoComparison)) <> 0 then true
+        elif di >= 0 && di < _sDu.CaseStart.Length then
+            let cs = _sDu.CaseStart.[di]
+            let cc = _sDu.CaseCnt.[di]
+            let mutable k = 0
+            let mutable hit = false
+            while k < cc && not hit do
+                let co = cs + k
+                if co >= 0 && co < _sDuCase.PayCnt.Length then
+                    let pc = _sDuCase.PayCnt.[co]
+                    if pc >= 1 && tcTypeExplicitlyUncomparable _sDuCase.P0.[co] needOrd sym (depth + 1) then hit <- true
+                    if not hit && pc >= 2 && tcTypeExplicitlyUncomparable _sDuCase.P1.[co] needOrd sym (depth + 1) then hit <- true
+                    if not hit && pc = 3 && tcTypeExplicitlyUncomparable _sDuCase.P2.[co] needOrd sym (depth + 1) then hit <- true
+                k <- k + 1
+            hit
+        else false
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let toff = ty - (int TypeRange.TupBase)
+        let ar = sym.Core.Tup.Arity.[toff]
+        let mutable k = 0
+        let mutable hit = false
+        while k < ar && not hit do
+            if tcTypeExplicitlyUncomparable (phgTupElemTy sym toff k) needOrd sym (depth + 1) then hit <- true
+            k <- k + 1
+        hit
+    elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+        tcTypeExplicitlyUncomparable sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] needOrd sym (depth + 1)
+    elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
+        let ro = ty - (int TypeRange.ResBase)
+        tcTypeExplicitlyUncomparable _sRes.OkTy.[ro] needOrd sym (depth + 1)
+        || tcTypeExplicitlyUncomparable _sRes.ErrTy.[ro] needOrd sym (depth + 1)
+    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
+        tcTypeExplicitlyUncomparable sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] needOrd sym (depth + 1)
+    elif isViewTy ty || isRoViewTy ty then
+        tcTypeExplicitlyUncomparable (contiguousElemTy sym ty) needOrd sym (depth + 1)
+    elif isBuiltinListTy ty then
+        tcTypeExplicitlyUncomparable (builtinListElemTy sym ty) needOrd sym (depth + 1)
+    else false
+
 let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
     ensure (fun r ->
         (ty <> (int PrimType.Int) || r = true) &&
@@ -1636,9 +1728,20 @@ let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
         (ty <> (int PrimType.Str) || r = true) &&
         (ty <> (int PrimType.Float) || r = true))
     if ty < (int PrimType.Unknown) then false
-    elif ty <= (int PrimType.Str) || ty = (int PrimType.ParseError) then true
+    elif ty <= (int PrimType.Str) || ty = (int PrimType.ParseError) || ty = (int PrimType.Comparison) then true
     elif ty < (int TypeRange.DuBase) then isBitPackedTy sym ty || isBoundedSingleIntStructTy sym ty
-    elif ty < (int TypeRange.TupBase) then isTagOnlyDuTy sym ty
+    elif ty < (int TypeRange.TupBase) then isTagOnlyDuTy sym ty || isUnboxedScalarDuTy sym ty
+    elif ty < (int TypeRange.OptBase) then
+        let toff = ty - (int TypeRange.TupBase)
+        let ar = sym.Core.Tup.Arity.[toff]
+        let mutable okT = ar > 0
+        let mutable ti = 0
+        while ti < ar && okT do
+            let eT = phgTupElemTy sym toff ti
+            if not (eT <= (int PrimType.Str) || eT = (int PrimType.ParseError) || eT = (int PrimType.Comparison) || isFloatTy eT || isEnumTy eT || isTagOnlyDuTy sym eT || isUnboxedScalarDuTy sym eT || isIntDimType eT) then
+                okT <- false
+            ti <- ti + 1
+        okT
     elif ty < (int TypeRange.TvarBase) then false
     elif ty <= (int TypeRangeMax.FloatDimMax) then true
     elif ty < (int TypeRange.EnumBase) then false
@@ -1987,6 +2090,8 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
             t1 = (int PrimType.Arena) && t2 = (int PrimType.Arena)
         elif t1 = (int PrimType.ParseError) || t2 = (int PrimType.ParseError) then
             t1 = (int PrimType.ParseError) && t2 = (int PrimType.ParseError)
+        elif t1 = (int PrimType.Comparison) || t2 = (int PrimType.Comparison) then
+            t1 = (int PrimType.Comparison) && t2 = (int PrimType.Comparison)
         elif (t1 >= (int TypeRange.FnBase) && t1 < (int TypeRange.TvarBase)) || (t2 >= (int TypeRange.FnBase) && t2 < (int TypeRange.TvarBase)) then
             if not (t1 >= (int TypeRange.FnBase) && t1 < (int TypeRange.TvarBase) && t2 >= (int TypeRange.FnBase) && t2 < (int TypeRange.TvarBase)) then false
             else

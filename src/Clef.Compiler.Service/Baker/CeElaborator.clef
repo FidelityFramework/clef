@@ -1325,6 +1325,15 @@ let rec cePatBindsIdent (patN: int) (ns: int) (nl: int) (src: int array) (tok: T
                 if cePatBindsIdent ex.[s + i] ns nl src tok ast ex (depth + 1) then hit <- true
                 i <- i + 1
             hit
+        | NodeKind.PatRec ->
+            let s = ast.F1.[po].Idx
+            let c = ast.F2.[po].Idx
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                if cePatBindsIdent ex.[s + i * 2 + 1] ns nl src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
         | _ -> false
 
 /// True iff expression `nid` contains a FREE reference to identifier bytes `src.[ns .. ns+nl-1]`
@@ -1659,6 +1668,24 @@ let rec ceClonePat (patN: int) (ast: AstSoA) (ex: int array) (st: int array) (de
                 j <- j + 1
             st.[(stSlotIdx StateSlot.ExCnt)] <- ns + c
             let pn = allocAst ast st (int NodeKind.PatArr) ns c ast.F3.[po].Idx 0 0
+            ast.Aux.[pn] <- ast.Aux.[po]
+            pn
+        | NodeKind.PatRec ->
+            let s = ast.F1.[po].Idx
+            let c = ast.F2.[po].Idx
+            let tmp : int array = Array.zeroCreate (if c > 0 then c * 2 else 1)
+            let mutable i = 0
+            while i < c do
+                tmp.[i * 2] <- ex.[s + i * 2]
+                tmp.[i * 2 + 1] <- ceClonePat ex.[s + i * 2 + 1] ast ex st (depth + 1)
+                i <- i + 1
+            let ns = st.[(stSlotIdx StateSlot.ExCnt)]
+            let mutable j = 0
+            while j < c * 2 do
+                ex.[ns + j] <- tmp.[j]
+                j <- j + 1
+            st.[(stSlotIdx StateSlot.ExCnt)] <- ns + c * 2
+            let pn = allocAst ast st (int NodeKind.PatRec) ns c ast.F3.[po].Idx ast.F4.[po].Idx 0
             ast.Aux.[pn] <- ast.Aux.[po]
             pn
         | NodeKind.PatCons ->

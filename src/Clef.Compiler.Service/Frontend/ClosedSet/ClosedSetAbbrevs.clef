@@ -2105,6 +2105,23 @@ let rec csPatStructEq (a: int) (b: int) (src: int array) (tok: TokenSoA) (ast: A
                         if not (csPatStructEq ex.[sa + i] ex.[sb + i] src tok ast ex (depth + 1)) then eq <- false
                         i <- i + 1
                     eq
+            | NodeKind.PatRec ->
+                if ast.F2.[oa].Idx <> ast.F2.[ob].Idx then false
+                else
+                    let sa = ast.F1.[oa].Idx
+                    let sb = ast.F1.[ob].Idx
+                    let c = ast.F2.[oa].Idx
+                    let mutable i = 0
+                    let mutable eq = true
+                    while i < c && eq do
+                        invariant (0 <= i)
+                        decreases (c - i)
+                        let fa = ex.[sa + i * 2]
+                        let fb = ex.[sb + i * 2]
+                        if fa < 0 || fb < 0 || not (bytesEq src (tokStart tok fa) (tokLen tok fa) src (tokStart tok fb) (tokLen tok fb)) then eq <- false
+                        elif not (csPatStructEq ex.[sa + i * 2 + 1] ex.[sb + i * 2 + 1] src tok ast ex (depth + 1)) then eq <- false
+                        i <- i + 1
+                    eq
             | NodeKind.PatCtor ->
                 if ast.F3.[oa].Idx <> ast.F3.[ob].Idx ||
                    not (bytesEq src (tokStart tok ast.F1.[oa].Idx) (tokLen tok ast.F1.[oa].Idx) src (tokStart tok ast.F1.[ob].Idx) (tokLen tok ast.F1.[ob].Idx)) then false

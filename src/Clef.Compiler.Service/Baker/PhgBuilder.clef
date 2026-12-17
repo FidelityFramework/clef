@@ -62,7 +62,7 @@ let rec phgPatOnlyDestructures (pid: int) (ast: AstSoA) (depth: int) : bool =
     if pid < 0 || pid >= ast.Kind.Length || depth >= 8 then false
     else
         match toNodeKind ((int ast.Kind.[pid])) with
-        | NodeKind.PatCtor | NodeKind.PatWild | NodeKind.PatTup | NodeKind.PatInt | NodeKind.PatBool | NodeKind.PatStr | NodeKind.PatQual | NodeKind.PatArr -> true
+        | NodeKind.PatCtor | NodeKind.PatWild | NodeKind.PatTup | NodeKind.PatInt | NodeKind.PatBool | NodeKind.PatStr | NodeKind.PatQual | NodeKind.PatArr | NodeKind.PatRec -> true
         | NodeKind.PatVar -> ast.F4.[pid].Idx <> (int PatVarKind.Bind)
         | NodeKind.PatOr ->
             phgPatOnlyDestructures ast.F1.[pid].Idx ast (depth + 1) &&
@@ -369,6 +369,14 @@ let rec phgPatShadowsVar (pid: int) (varHash: int) (src: int array) (tok: TokenS
                 elif phgPatShadowsVar ex.[pStart + i] varHash src tok ast ex (depth + 1) then true
                 else loop (i + 1)
             loop 0
+        | NodeKind.PatRec ->
+            let pStart = ast.F1.[o].Idx
+            let pCnt = ast.F2.[o].Idx
+            let rec loop (i: int) : bool =
+                if i >= pCnt then false
+                elif phgPatShadowsVar ex.[pStart + i * 2 + 1] varHash src tok ast ex (depth + 1) then true
+                else loop (i + 1)
+            loop 0
         | NodeKind.PatCtor ->
             let sStart = ast.F2.[o].Idx
             let sCnt = ast.F3.[o].Idx
@@ -411,6 +419,15 @@ let rec phgMarkPatShadowParam (pid: int) (pHashes: int array) (totCnt: int) (src
             let rec loop (i: int) : unit =
                 if i < pCnt && outMask.[0] <> -1 then
                     phgMarkPatShadowParam ex.[pStart + i] pHashes totCnt src tok ast ex outMask (depth + 1)
+                    loop (i + 1)
+                else ()
+            loop 0
+        | NodeKind.PatRec ->
+            let pStart = ast.F1.[o].Idx
+            let pCnt = ast.F2.[o].Idx
+            let rec loop (i: int) : unit =
+                if i < pCnt && outMask.[0] <> -1 then
+                    phgMarkPatShadowParam ex.[pStart + i * 2 + 1] pHashes totCnt src tok ast ex outMask (depth + 1)
                     loop (i + 1)
                 else ()
             loop 0
@@ -465,6 +482,15 @@ let rec phgMarkPatShadowLocal (pid: int) (cHashes: int array) (cCnt: int) (src: 
             let rec loop (i: int) : unit =
                 if i < pCnt && outEsc.[4] = 0 then
                     phgMarkPatShadowLocal ex.[pStart + i] cHashes cCnt src tok ast ex outEsc (depth + 1)
+                    loop (i + 1)
+                else ()
+            loop 0
+        | NodeKind.PatRec ->
+            let pStart = ast.F1.[o].Idx
+            let pCnt = ast.F2.[o].Idx
+            let rec loop (i: int) : unit =
+                if i < pCnt && outEsc.[4] = 0 then
+                    phgMarkPatShadowLocal ex.[pStart + i * 2 + 1] cHashes cCnt src tok ast ex outEsc (depth + 1)
                     loop (i + 1)
                 else ()
             loop 0

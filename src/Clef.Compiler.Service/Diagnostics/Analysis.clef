@@ -263,6 +263,14 @@ let rec accBindPat (pid: int) (scrutMask: int) (src: int array) (tok: TokenSoA) 
             while i < pc do
                 accBindPat ex.[ps + i] elMask src tok ast ex accEnv accCnt (depth + 1)
                 i <- i + 1
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            let elMask = accProjectPerm (scrutMask &&& 3) (int AccessPerm.ReadWrite)
+            let mutable i = 0
+            while i < pc do
+                accBindPat ex.[ps + i * 2 + 1] elMask src tok ast ex accEnv accCnt (depth + 1)
+                i <- i + 1
         | NodeKind.PatCons ->
             let elMask = accProjectPerm (scrutMask &&& 3) (int AccessPerm.ReadWrite)
             let tailMask = if isRoViewTy ast.Aux.[o] then (int AccessPerm.ReadOnly) else elMask
@@ -332,6 +340,13 @@ let rec accBindPatAlias (pid: int) (bits: int) (src: int array) (tok: TokenSoA) 
             let mutable i = 0
             while i < pc do
                 accBindPatAlias ex.[ps + i] bits src tok ast ex aliasEnv aliasCnt (depth + 1)
+                i <- i + 1
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < pc do
+                accBindPatAlias ex.[ps + i * 2 + 1] bits src tok ast ex aliasEnv aliasCnt (depth + 1)
                 i <- i + 1
         | NodeKind.PatCtor ->
             let ps = ast.F2.[o].Idx
@@ -1442,6 +1457,13 @@ let rec octBindPat (pn: int) (scrutAid: int) (src: int array) (tok: TokenSoA) (a
             while i < pc do
                 octBindPat ex.[ps + i] (-1) src tok ast ex sym octRw octSc scTopArr meta (depth + 1)
                 i <- i + 1
+        | NodeKind.PatRec ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < pc do
+                octBindPat ex.[ps + i * 2 + 1] (-1) src tok ast ex sym octRw octSc scTopArr meta (depth + 1)
+                i <- i + 1
         | NodeKind.PatCtor ->
             let ss = ast.F2.[o].Idx
             let sc = ast.F3.[o].Idx
@@ -2288,6 +2310,13 @@ let rec octVerifyBindPat (patN: int) (src: int array) (tok: TokenSoA) (ast: AstS
             let mutable pi = 0
             while pi < pC do
                 octVerifyBindPat ex.[pS + pi] src tok ast ex sym st vScH vScT vScTop (depth + 1)
+                pi <- pi + 1
+        | NodeKind.PatRec ->
+            let pS = ast.F1.[o].Idx
+            let pC = ast.F2.[o].Idx
+            let mutable pi = 0
+            while pi < pC do
+                octVerifyBindPat ex.[pS + pi * 2 + 1] src tok ast ex sym st vScH vScT vScTop (depth + 1)
                 pi <- pi + 1
         | NodeKind.PatOr | NodeKind.PatAnd | NodeKind.PatCons ->
             octVerifyBindPat ast.F1.[o].Idx src tok ast ex sym st vScH vScT vScTop (depth + 1)
