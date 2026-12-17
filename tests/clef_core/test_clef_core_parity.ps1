@@ -43,7 +43,9 @@ foreach ($line in $trLines) {
         if ($line -match 'tokEqLit src tok modT "([^"]+)"') {
             $curMod = $Matches[1]
         } elseif ($curMod -ne '' -and $line -match 'tokEqLit src tok memT "([^"]+)"') {
-            $null = $compilerIntrinsics.Add("$curMod.$($Matches[1])")
+            foreach ($mm in [regex]::Matches($line, 'tokEqLit src tok memT "([^"]+)"')) {
+                $null = $compilerIntrinsics.Add("$curMod.$($mm.Groups[1].Value)")
+            }
         }
     }
 }

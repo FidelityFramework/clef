@@ -1259,6 +1259,10 @@ let parseParam (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (s
                                 elif tokEqLit src tok abiTok "Uint64" then abiTag <- 4
                                 elif tokEqLit src tok abiTok "Uint8" then abiTag <- 5
                                 elif tokEqLit src tok abiTok "Sint8" then abiTag <- 6
+                                elif tokEqLit src tok abiTok "Sint16" then abiTag <- 7
+                                elif tokEqLit src tok abiTok "Uint16" then abiTag <- 8
+                                elif tokEqLit src tok abiTok "Float32" then abiTag <- 9
+                                elif tokEqLit src tok abiTok "Float64" then abiTag <- 10
                                 attrFlags <- attrFlags ||| (abiTag <<< 4)
                             let mutable abiPDepth = 1
                             while abiPDepth > 0 && curKind tok st <> (int TokenKind.Rattr) && not (isCol0DeclStart tok st) do
@@ -4483,6 +4487,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                                                 elif tokEqLit src tok rt "Uint16" then externRetAbi <- (int AbiRetKind.U16)
                                                 elif tokEqLit src tok rt "Sint16" then externRetAbi <- (int AbiRetKind.I16)
                                                 elif tokEqLit src tok rt "Uint32" then externRetAbi <- (int AbiRetKind.U32)
+                                                elif tokEqLit src tok rt "Float32" then externRetAbi <- (int AbiRetKind.F32)
+                                                elif tokEqLit src tok rt "Float64" then externRetAbi <- (int AbiRetKind.F64)
                                                 elif tokEqLit src tok rt "NullTerminated" then externRetAbi <- (int AbiRetKind.NullTerminated)
                                                 else
                                                     let _ = recordParseErrAst ast (tokStart tok rt) (tokLen tok rt) (int DiagKind.SyntaxExtern) st

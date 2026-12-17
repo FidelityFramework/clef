@@ -163,3 +163,27 @@ module Arena =
     /// @param arena: Bump arena to reset.
     [<ClefIntrinsic("Arena.reset")>]
     val reset (arena: Arena) : unit
+
+/// Atomic memory fence operations (`Atomic`).
+[<ClefCorePrelude>]
+module Atomic =
+    /// Issues an acquire memory fence ordering subsequent memory loads.
+    [<ClefIntrinsic("Atomic.fenceAcquire")>]
+    val fenceAcquire () : unit
+
+    /// Issues a release memory fence ordering preceding memory stores.
+    [<ClefIntrinsic("Atomic.fenceRelease")>]
+    val fenceRelease () : unit
+
+    /// Issues a sequentially consistent memory fence.
+    [<ClefIntrinsic("Atomic.fenceSeqCst")>]
+    val fenceSeqCst () : unit
+
+/// Typed C callback function pointer conversion (`FnPtr`).
+[<ClefCorePrelude>]
+module FnPtr =
+    /// Converts a top-level non-capturing function into a C-ABI function pointer handle.
+    /// @param fn: Top-level non-capturing function to convert.
+    /// @returns: Function pointer handle matching `fn`.
+    [<ClefIntrinsic("FnPtr.ofFunction")>]
+    val ofFunction<'T> (fn: 'T) : int

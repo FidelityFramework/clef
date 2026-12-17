@@ -1338,6 +1338,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         elif extRetAbi = (int AbiRetKind.U8) || extRetAbi = (int AbiRetKind.I8) then 1
                         elif extRetAbi = (int AbiRetKind.U16) || extRetAbi = (int AbiRetKind.I16) then 2
                         elif extRetAbi = (int AbiRetKind.U32) || extRetAbi = (int AbiRetKind.I32) then 3
+                        elif extRetAbi = (int AbiRetKind.F32) then 6
+                        elif extRetAbi = (int AbiRetKind.F64) then 7
                         elif myIsMemRet then 4
                         else 5
                     let mutable ej = 0
@@ -1357,6 +1359,8 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     elif oAbi = (int AbiRetKind.U8) || oAbi = (int AbiRetKind.I8) then 1
                                     elif oAbi = (int AbiRetKind.U16) || oAbi = (int AbiRetKind.I16) then 2
                                     elif oAbi = (int AbiRetKind.U32) || oAbi = (int AbiRetKind.I32) then 3
+                                    elif oAbi = (int AbiRetKind.F32) then 6
+                                    elif oAbi = (int AbiRetKind.F64) then 7
                                     elif oIsMemRet then 4
                                     else 5
                                 if oRetClass <> myRetClass then aliasConflict <- true

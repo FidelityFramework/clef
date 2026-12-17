@@ -109,11 +109,11 @@ foreach ($c in $cases) {
                 }
             } elseif ($c.Mode -eq 'mlir_simd_phg') {
                 $hasVec4 = $mlir -match 'vector<4xi64>'
-                $hasCtz  = $mlir -match 'llvm\.intr\.cttz'
-                $hasPop  = $mlir -match 'llvm\.intr\.ctpop'
+                $hasCtz  = $mlir -match 'math\.cttz'
+                $hasPop  = $mlir -match 'math\.ctpop'
                 if ($hasVec4 -and $hasCtz -and $hasPop) {
                     $ok = $true
-                    $reason = "PASS + vector<4xi64> + llvm.intr.cttz + llvm.intr.ctpop"
+                    $reason = "PASS + vector<4xi64> + math.cttz + math.ctpop"
                 } else {
                     $reason = "MLIR missing intrinsics: vec4=$hasVec4 ctz=$hasCtz pop=$hasPop"
                 }
