@@ -156,6 +156,8 @@ let rec tcExtractPhantomElemUniverse (elN: int) (outRetNode: int array) (outTpIn
 let isForeignHandleTy (ty: int) : bool =
     isForeignTy ty || isRoJsRefTy ty
 
+/// @spec-rule: rule.contracts.position-permitted@0012, rule.type.expression-has-one@0023, rule.numeric.kind-mismatch@0024, rule.numeric.measure-mismatch@0024, rule.conditional.condition-is-boolean@0030, rule.match.arms-same-type@0030, rule.contract.pure@0031, rule.sequential.first-is-unit@0031, rule.check.not-in-contract@0034, rule.application.function-type@0036, rule.recursive.decreases-in-contract@0037, rule.assignment.same-type@0040, rule.scope.name-used-in-scope@0046, rule.record-expression.complete@0051, rule.field-access.field-exists@0051, rule.field-assignment.mutable-only@0055, rule.array-expression.element-type@0060, rule.assignment.mutable-only@0061, rule.element-assignment.mutable-only@0062, rule.interpolated-string.hole-type@0182, rule.recursive.instantiation-not-growing@0121, rule.access-kind.read-permitted@0145, rule.access-kind.write-permitted@0145, rule.access-kind.narrowing-only@0145, rule.signature.abstract-type.opaque@0162, rule.ce.no-ambiguity@0164, rule.ce.type-directed-dispatch@0164, rule.arena.alloc-zero-inhabited@0167, rule.js-boundary.no-subsumption-or-ops@0180, rule.tensor-symmetry.immutable-packed@0204, rule.attribute.must-use@0211
+/// @spec-diag: CLEF3026@0027, CLEF3045@0204, CLEF3049@0024, CLEF3050@0024, CLEF4001@0150, CLEF4002@0150, CLEF4003@0150, CLEF4006@0150, CLEF4007@0166, CLEF4012@0164, CLEF4014@0182, CLEF4018@0031, CLEF4024@0121, CLEF4029@0055, CLEF4030@0145, CLEF4031@0180, CLEF4046@0051, CLEF4048@0051, CLEF4050@0046, CLEF5001@0011, CLEF5002@0012, CLEF5003@0031, CLEF5005@0037, CLEF6004@0211, CLEF6012@0162, CLEF6013@0162, CLEF7015@0180, CLEF7025@0216
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : int =
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
@@ -333,6 +335,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         _sMonoFn.Flags.[mo] <- cFlags
                         if bodyTy >= (int TypeRange.FnBase) && bodyTy < (int TypeRange.TvarBase) then
                             tcMarkEscapeExpr cBody ast ex sym st 0
+                        let effRetMono = if initRet <> (int PrimType.Unknown) then initRet else bodyTy
+                        if isPassingRefTy effRetMono then
+                            tcCheckRefReturnNoLocal cBody cPStart tpCntP src tok ast ex sym st
                         if initRet = (int PrimType.Unknown) then
                             _sFn.RetTy.[cfo] <- if bodyTy <> (int PrimType.Unknown) then bodyTy else (int PrimType.Int)
                         else
@@ -1008,10 +1013,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         let ft = ast.F2.[subN].Idx
                         reportOblDiagAt "CCS8533 [BitPackedInvalidTarget]: cannot take byref of an individual sub-byte BitPacked field; take whole-struct byref instead" (if ft >= 0 then tokStart tok ft else 0) (if ft >= 0 then tokLen tok ft else 1) (int DiagKind.BitPackedInvalidTarget) sym st
                 if isPassingRefTy subTy then ty <- subTy
-                elif (expectedTy = (int PrimType.Unknown) || isPassingRefTy expectedTy) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Var) && toVarKind ast.F4.[subN].Idx = VarKind.Local then
-                    let li = ast.F5.[subN]
-                    if li >= 0 && (_sLoc.SlotInfo.[li] &&& 1) <> 0 then ty <- internByRefType sym st subTy
-                    else ty <- internInRefType sym st subTy
+                elif (expectedTy = (int PrimType.Unknown) || isPassingRefTy expectedTy) && subN >= 0 then
+                    let wKind = tcAmpLvalueWritable subN false ast sym 0
+                    if wKind = 2 then ty <- internByRefType sym st subTy
+                    elif wKind = 1 then ty <- internInRefType sym st subTy
+                    else ty <- subTy
                 else ty <- subTy
             else
                 if isForeignHandleTy subTy then
@@ -1362,6 +1368,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         tcStampCapCells lamId ((_sLamMeta.Flags.[mo] &&& (int LamFlag.Escapes)) <> 0) ast sym st
                     if finalRet >= (int TypeRange.FnBase) && finalRet < (int TypeRange.TvarBase) then
                         tcMarkEscapeExpr bodyN ast ex sym st 0
+                    if isPassingRefTy finalRet then
+                        tcCheckRefReturnNoLocal bodyN pStart pCnt src tok ast ex sym st
                 st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
                 st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloor
                 ty <- finalFnTy

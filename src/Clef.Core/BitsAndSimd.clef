@@ -3,6 +3,7 @@
 module Clef.Core.BitsAndSimd
 
 /// Unsigned integer bit operations, bit-counting, and constant-time branchless selection.
+/// @spec-rule: rule.bits.ctz.type@0140, rule.bits.popcount.type@0140, rule.bits.select.type@0140
 [<ClefCorePrelude>]
 module Bits =
     /// Performs a logical (unsigned, zero-filling) right shift of `value` by `shift` bits (`0 <= shift < 64`).

@@ -3,6 +3,7 @@
 module Clef.Core.ViewsAndMemory
 
 /// Non-owning contiguous slice operations (`View<'T>` and `ReadOnlyView<'T>`).
+/// @spec-rule: rule.view.supplied@0060, rule.view.disjoint.supplied@0154, rule.view.operations.supplied@0216
 [<ClefCorePrelude>]
 module View =
     /// Creates a mutable `View<'T>` over the full backing range of `arr`. Narrowing only: fails with `CCS8022` on a `ReadOnlyView`.
@@ -51,6 +52,7 @@ module View =
     val disjoint<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool
 
 /// Deterministic bump-allocated memory arena operations (`Arena`).
+/// @spec-rule: rule.arena.supplied@0167, rule.arena.alloc-zero-inhabited@0167, rule.arena.backing-alignment@0167, rule.arena.alloc-capacity-required@0223
 [<ClefCorePrelude>]
 module Arena =
     /// Allocates a new linear bump `Arena` with capacity for `capacityWords` machine words.

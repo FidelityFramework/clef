@@ -19,6 +19,8 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
 open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
 
+/// @spec-rule: rule.invariant.type.nominal-only@0159
+/// @spec-diag: CLEF5006@0159
 let registerAbbrevDecls (dStart: int) (dCnt: int) (ownerModId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let mutable i = 0
     while i < dCnt do
@@ -33,6 +35,8 @@ let registerAbbrevDecls (dStart: int) (dCnt: int) (ownerModId: int) (src: int ar
             ()
         i <- i + 1
 
+/// @spec-rule: rule.type-definition.makes-new-type@0028, rule.invariant.type.nominal-only@0159
+/// @spec-diag: CLEF5006@0159
 let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sRec = sym.Core.Rec
     let _sDu = sym.Core.Du
@@ -385,6 +389,8 @@ let sigHasElem (sigIdx: int) (wantKind: SigElemKind) (src: int array) (sym: SymS
         i <- i + 1
     found
 
+/// @spec-rule: rule.contracts.position-permitted@0012, rule.contract.pure@0031, rule.module.no-duplicate-declaration@0160
+/// @spec-diag: CLEF5002@0012, CLEF5003@0031, CLEF6006@0160
 let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
@@ -1075,6 +1081,8 @@ let rec tcRewriteLawWitnessCalls (nid: int) (pOffs: int array) (pLens: int array
 /// Unified carried-law verifier (`CCS8510`, §2.1.4) used by BOTH `tcDischargeOwnerLawsOnRow` and `tcDrainAbbrevLawObligations`.
 /// Specializes `lawFi` under active `SYM_TSUB_*`, binding explicit `law-witness-args` (`with Assoc(+)`, `with Comm(add)`)
 /// onto leading function-typed law parameters with strict witness syntax & signature type checking!
+/// @spec-rule: rule.closed-set.carried-laws.discharged@0166, rule.closed-set.carried-laws.transport@0166
+/// @spec-diag: CLEF3031@0166, CLEF6012@0162
 let tcVerifyCarriedLawInst (ln: int) (lawFi: int) (lns: int) (lnl: int) (lTpCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sFnSig = sym.Core.FnSig
@@ -1773,6 +1781,8 @@ let rec tcDisableTemplateTypeMatchTrack (nid: int) (ast: AstSoA) (ex: int array)
         | _ -> ()
 
 /// Verify parameter arity, parameter types, and return type of module function `fi` against signature `val` element `sigEi` (`CCS8460`).
+/// @spec-rule: rule.signature.conformance@0162, rule.signature.seals-module@0162
+/// @spec-diag: CLEF6012@0162
 let tcCheckSigValConformance (sigIdx: int) (modId: int) (sigEi: int) (fi: int) (ens: int) (enl: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sFnCsMap = sym.Cs.FnCsMap

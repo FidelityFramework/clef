@@ -47,6 +47,7 @@ module Format =
     val char (value: char) : string
 
 /// Native UTF-8 `string` inspection, byte conversion, and concatenation operations.
+/// @spec-rule: rule.string.operations.supplied@0219, rule.string.from-bytes.required@0219, rule.string.length-semantics@0219
 [<ClefCorePrelude>]
 module String =
     /// Converts a UTF-8 `string` into an owned array of unsigned byte values (`0..255`).
@@ -67,6 +68,14 @@ module String =
     /// @returns: Non-negative byte length of `text`.
     [<ClefIntrinsic("String.length")>]
     val length (text: string) : int
+        ensure fun r -> r >= 0
+
+    /// Returns the UTF-8 byte length of `text` (canonical alias for `String.length`, Set 0219).
+    /// @param text: Input string.
+    /// @returns: Non-negative UTF-8 byte length of `text`.
+    /// @spec-rule: rule.string.length-semantics@0219
+    [<ClefIntrinsic("String.byteLength")>]
+    val byteLength (text: string) : int
         ensure fun r -> r >= 0
 
     /// Concatenates two strings `a` and `b` into a newly allocated string.

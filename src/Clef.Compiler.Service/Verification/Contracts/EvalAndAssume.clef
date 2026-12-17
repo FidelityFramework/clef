@@ -2317,6 +2317,7 @@ let ccEvalArith (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv:
 
 /// Evaluate a floating-point / unit-of-measure (`float<'u>`) expression into exact scaled `LRA_SCALE` (10^6) open/closed intervals:
 /// `outB.[0]=hasLo(0=none,1=>=,2=>)`, `outB.[1]=lo`, `outB.[2]=hasHi(0=none,1=<=,2=<)`, `outB.[3]=hi`, `outB.[4]=neq0`, `outB.[5]=baseH`, `outB.[6]=off`.
+/// @spec-rule: rule.arithmetic.real-rounded@0047, rule.real.one-zero@0095
 let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outB.Length >= 8)
     decreases (ast.Kind.Length - depth)
@@ -2669,6 +2670,7 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
 
 /// Evaluate a floating-point comparison (`op` in `{<=, <, >=, >, =, <>}`) with exact strict/open-interval semantics
 /// and guaranteed operand-order symmetry (Cardinal Sin #9).
+/// @spec-rule: rule.comparison.real-value@0047, rule.standing.exactly-one@0009
 let ccEvalFloatCmp (op: int) (lB: int array) (rB: int array) (relEnv: RelEnvStore) (fMeta: int array) : int =
     require (lB.Length >= 8 && rB.Length >= 8 && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved) || r = (int ProofOutcome.Refuted)
@@ -3490,6 +3492,7 @@ let rec ccClonePredWithSub (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
         | _ -> -1
 
 /// Assume predicate `nid` holds (or its negation when `truth = false`) into `(fEnv, relEnv)`.
+/// @spec-rule: rule.premise.only-what-holds@0033, rule.require.premise@0038, rule.prove.premise@0039, rule.premise.arm.pattern-matched@0033, rule.premise.arm.guard-true@0033, rule.premise.arm.earlier-not-selected@0033
 let rec ccAssumePred (nid: int) (truth: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : unit =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let _sFn = sym.Core.Fn

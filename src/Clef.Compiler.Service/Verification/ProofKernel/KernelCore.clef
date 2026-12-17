@@ -657,6 +657,7 @@ let pkCompareLinearSubst2 (lhsN: int) (lSubP: int array) (lSubA: int array) (lSu
 
 /// Exact algebraic comparison of `lhsN <op> rhsN` over Z via linear normal form cancellation + fuel-bounded unfolding.
 /// Returns `PK_PROVED` iff valid for all Z, `PK_REFUTED` iff unsatisfiable for all Z, else `PK_UNSETTLED`.
+/// @spec-rule: rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
 let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     require (subCnt >= 0 && defCnt >= 0)
     let vHash : int array = Array.zeroCreate PK_MAX_TERMS
@@ -689,6 +690,7 @@ let pkCompareLinearExact (lhsN: int) (rhsN: int) (op: int) (src: int array) (tok
             else (int ProofOutcome.Unsettled)
 
 /// Record an in-process kernel certificate discharge in the settled PHG contract table.
+/// @spec-rule: rule.standing.exactly-one@0009, rule.contracts.erased-clauses-proof-only@0038
 let pkRecordKernelCert (ownerNid: int) (siteNid: int) (exprNid: int) (clauseKind: int) (verdict: int) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     let ds =
         match toProofOutcome verdict with
@@ -733,6 +735,7 @@ let pkExtractDecreases (bodyN: int) (ast: AstSoA) (ex: int array) (outM: int arr
 
 /// Check exact algebraic decrease `recExpr < entryExpr` (strict) or `recExpr = entryExpr` (eq)
 /// given formal parameter hashes `paramH` and actual recursive call argument nodes `argN`.
+/// @spec-rule: rule.decreases.smaller@0038, rule.decreases.loop.smaller@0041
 let pkCheckLexStepExact (e1: int) (e2: int) (arity: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (paramH: int array) (argN: int array) (pCnt: int) : int =
     require (pCnt >= 0)
     // Compute `rec(e1) - entry(e1)` via exact linear normal form!
@@ -1009,6 +1012,7 @@ let rec pkEvalClosedBoolEnv (nid: int) (envH: int array) (envV: int array) (envC
             okOut.[0] <- 0
             false
 
+/// @spec-rule: rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
 let pkVerifyForAllBounded (varH: int) (loVal: int) (hiVal: int) (predN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if loVal > hiVal then
         (int ProofOutcome.Proved)

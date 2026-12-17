@@ -1,3 +1,4 @@
+/// @spec-test: rule.slice.demand@0067, rule.slice.omitted-bounds@0067, rule.slice.type@0067, rule.view.same-elements@0060, rule.view.operations.supplied@0216
 module BAV_03_ZeroCopySlicingAndViews
 
 let makeMut<'T> (x: 'T) : array<'T> =

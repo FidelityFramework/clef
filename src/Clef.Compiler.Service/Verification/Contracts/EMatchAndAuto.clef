@@ -2699,6 +2699,7 @@ let ccEvalPredTactics (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
     ccEvalPredSearch memo nid src tok ast ex sym st fEnv relEnv fMeta ccPool subParamH subArgNode subCnt depth
 
 /// Cached top-level predicate evaluator backed by the 4-wide SIMD pooled SoA `PhgTheoremStore`.
+/// @spec-rule: rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009, rule.enforcement.static.proved.accepted@0013, rule.enforcement.static.refuted.rejected@0013, rule.enforcement.static.unknown.rejected@0013
 let ccEvalPred (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : int =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     if nid < 0 || depth > 16 then (int ProofOutcome.Unsettled)

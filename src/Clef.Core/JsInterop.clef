@@ -3,6 +3,7 @@
 module Clef.Core.JsInterop
 
 /// Asynchronous JavaScript `Promise<'T>` boundary operations for the JSIR backend (forbidden inside erased contracts).
+/// @spec-rule: rule.js-boundary.exceptions-intercepted@0180
 [<ClefCorePrelude>]
 module Promise =
     /// Suspends an `[<JsAsync>]` / `async { ... }` function until `promise` settles and returns its resolved value.
@@ -24,6 +25,7 @@ module Promise =
     val resolve<'T> (value: 'T) : Promise<'T>
 
 /// Foreign JavaScript `JsValue` schema narrowing and host clock operations (JSIR backend).
+/// @spec-rule: rule.js-boundary.narrowing-only@0180
 [<ClefCorePrelude>]
 module Js =
     /// Safely narrows an opaque foreign `JsValue` to a Pure-NTU `int`, returning `Error value` if the JS value is not an integer.

@@ -2,6 +2,7 @@
 /// RFC 0011 retires `[<Measure>]`. The `[<...>]` surface has 14 user attributes and 3 `Clef.Core`-reserved
 /// markers. Type/module traits, field modifiers, `literal`, `gradeZero`, `inline` callbacks, access types, and `/// @tag`
 /// documentation metadata are native syntax and are not declared here.
+/// @spec-rule: rule.attribute.closed-user-set@0211, rule.attribute.must-use@0211, rule.attribute.removed-hard-cutover@0211
 [<ClefCorePrelude>]
 module Clef.Core.Attributes
 

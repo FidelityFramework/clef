@@ -1,3 +1,4 @@
+/// @spec-test: rule.access-kind.passing-types@0145, rule.access-kind.read-permitted@0145, rule.access-kind.write-permitted@0145, rule.require.premise@0038
 module R2G_0008_05_AccessAndRefTypes
 
 let load (x: inref<int>) : int = x

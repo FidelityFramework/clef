@@ -523,6 +523,7 @@ let rec ccSynthStepBody (nid: int) (asgnV: int array) (asgnCnt: int) (forIdxH: i
 /// Writes verified surviving candidates into `(outVarH, outKind, outVal, outOff, outAct)` and returns total candidate count.
 /// Sets `didHavoc.[0] <- 1` when `(fEnv, relEnv, fMeta)` has ALREADY been left in the exact post-havoc state (eliminating duplicate `ccHavocAssigned`!).
 /// 100% sound by construction: any candidate failing entry or inductive preservation is marked inactive (`0`).
+/// @spec-rule: rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041, rule.invariant.for.range.obligation-entry@0041, rule.invariant.for.range.obligation-step@0041
 let ccSynthLoopInvariants (condN: int) (bodyN: int) (invList: int array) (invCnt: int) (invAllOk: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (cVarH: int array) (cKind: int array) (cVal: int array) (cOff: int array) (cAct: int array) (didHavoc: int array) : int =
     require (invCnt >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN && cVarH.Length >= CC_SYNTH_MAX_CANDS && cKind.Length >= CC_SYNTH_MAX_CANDS && cVal.Length >= CC_SYNTH_MAX_CANDS && cOff.Length >= CC_SYNTH_MAX_CANDS && cAct.Length >= CC_SYNTH_MAX_CANDS && didHavoc.Length >= 1)
     ensure fun r -> 0 <= r && r <= CC_SYNTH_MAX_CANDS
@@ -907,6 +908,7 @@ let ccSynthForLoopInvariants (forIdxH: int) (loN: int) (hiN: int) (loB: int arra
 /// Silently splits up to `splitsLeft` (`<= 3`, max 8 paths) top-level `NodeKind.If` statements in the loop body
 /// without touching `st`, `phgHdr`, `phgObs`, or `phgCts`, and returns `true` ONLY when `predN` is `Proved`
 /// (or the path is provably unreachable) on EVERY reachable path!
+/// @spec-rule: rule.invariant.while.obligation-step@0041, rule.premise.only-what-holds@0033
 let rec ccVerifyWhileInvPathSplit (predN: int) (stmts: int array) (sIdx: int) (sEnd: int) (loopLetList: int array) (loopLetCnt: int) (splitsLeft: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : bool =
     require (0 <= sIdx && sIdx <= sEnd && sEnd <= stmts.Length && 0 <= loopLetCnt && loopLetCnt <= loopLetList.Length && 0 <= splitsLeft && splitsLeft <= 3 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     decreases (sEnd - sIdx)

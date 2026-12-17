@@ -309,6 +309,7 @@ let lspLineInFile (src: int array) (fileStart: int) (off: int) : int =
         i <- i + 1
     line
 
+/// @spec-rule: rule.interactive.utf16-and-ccs0039@0209
 let lspUtf16Len (src: int array) (startOff: int) (byteLen: int) : int =
     let mutable u16 = 0
     let mutable i = if startOff < 0 then 0 else startOff
@@ -322,6 +323,7 @@ let lspUtf16Len (src: int array) (startOff: int) (byteLen: int) : int =
         i <- i + 1
     u16
 
+/// @spec-rule: rule.interactive.utf16-and-ccs0039@0209
 let lspColInFile (src: int array) (fileStart: int) (off: int) : int =
     let fsSafe = if fileStart < 0 then 0 elif fileStart > src.Length then src.Length else fileStart
     let limOff = if off < fsSafe then fsSafe elif off > src.Length then src.Length else off
@@ -330,6 +332,7 @@ let lspColInFile (src: int array) (fileStart: int) (off: int) : int =
         i <- i - 1
     lspUtf16Len src i (limOff - i)
 
+/// @spec-rule: rule.interactive.utf16-and-ccs0039@0209
 let lspOffsetInFile (src: int array) (fileStart: int) (fileEnd: int) (targetLine: int) (targetChar: int) : int =
     let fsSafe = if fileStart < 0 then 0 elif fileStart > src.Length then src.Length else fileStart
     let limEnd = if fileEnd < fsSafe then fsSafe elif fileEnd > src.Length then src.Length else fileEnd

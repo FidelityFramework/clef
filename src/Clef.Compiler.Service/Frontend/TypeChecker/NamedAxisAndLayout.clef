@@ -158,6 +158,8 @@ let naShapeOk (rank: int) (roles: int array) (axes: int array) : bool =
 
 /// `NA_OK` iff the shape is well-formed and no two slots `i < j` collide (`naSlotsCollide`);
 /// `NA_ERR_DUP_BARE` (CCS8561) on a collision or a malformed shape (fail-closed).
+/// @spec-rule: rule.named-tensor.no-duplicate-bare-axis@0178
+/// @spec-diag: CLEF3003@0178
 let naCheckNoDupSlots (rank: int) (roles: int array) (axes: int array) : int =
     ensure (fun r -> r = NA_OK || r = NA_ERR_DUP_BARE)
     if rank < 0 then NA_ERR_DUP_BARE
@@ -198,6 +200,8 @@ let naFindSlot (rank: int) (roles: int array) (axes: int array) (keyRole: int) (
 /// Elementwise operand agreement (no implicit broadcasting): `NA_OK` iff `r1 = r2`, both shapes are
 /// well-formed, and every slot of operand 1 is present in operand 2 (order-independent: logical axes
 /// carry no order); otherwise `NA_ERR_IMPLICIT_BCAST` (CCS8562). Callers settle `naCheckNoDupSlots` first.
+/// @spec-rule: rule.named-tensor.explicit-broadcast@0178
+/// @spec-diag: CLEF3004@0178
 let naCheckElemwiseEqual (r1: int) (roles1: int array) (axes1: int array) (r2: int) (roles2: int array) (axes2: int array) : int =
     ensure (fun r -> r = NA_OK || r = NA_ERR_IMPLICIT_BCAST)
     if r1 <> r2 then NA_ERR_IMPLICIT_BCAST
@@ -226,6 +230,8 @@ let naCheckElemwiseEqual (r1: int) (roles1: int array) (axes1: int array) (r2: i
 /// Single-tail polymorphism `[P0; ..; Pn-1; ..'Rest]`: `NA_OK` iff both shapes are well-formed,
 /// `concreteRank >= prefLen`, and prefix slot `k` equals concrete slot `k` for every `k < prefLen`
 /// (the tail `'Rest` binds the remaining `concreteRank - prefLen` slots); else `NA_ERR_AXIS_MISMATCH` (CCS8560).
+/// @spec-rule: rule.axis.sort-and-identity@0178
+/// @spec-diag: CLEF3002@0178
 let naCheckSingleTailMatch (prefLen: int) (prefRoles: int array) (prefAxes: int array) (concreteRank: int) (cRoles: int array) (cAxes: int array) : int =
     ensure (fun r -> r = NA_OK || r = NA_ERR_AXIS_MISMATCH)
     if prefLen < 0 then NA_ERR_AXIS_MISMATCH
@@ -249,6 +255,8 @@ let naCheckSingleTailMatch (prefLen: int) (prefRoles: int array) (prefAxes: int 
 /// Shared-extent settlement for two occurrences of one named axis:
 /// `NA_OK` if either extent is `NA_EXT_SYMBOLIC` (discharged by the runtime entry check) or both are
 /// equal positive constants; `NA_ERR_EXTENT_PROOF` (CCS8563) for unequal or non-positive constants.
+/// @spec-rule: rule.named-tensor.shared-extent@0178
+/// @spec-diag: CLEF3005@0178
 let naCheckSharedExtent (e1: int) (e2: int) : int =
     ensure (fun r -> (r = NA_OK || r = NA_ERR_EXTENT_PROOF) && (r = NA_OK) = (e1 = NA_EXT_SYMBOLIC || e2 = NA_EXT_SYMBOLIC || (e1 > 0 && e1 = e2)))
     if e1 = NA_EXT_SYMBOLIC then NA_OK
@@ -260,6 +268,8 @@ let naCheckSharedExtent (e1: int) (e2: int) : int =
 /// Flatten `A * B -> AB` stays in `QF_LIA` only while at least one factor is a compile-time constant:
 /// both symbolic is `NA_ERR_NONLINEAR_RESHAPE` (CCS8564, the product would need `QF_NIA`),
 /// a zero factor is `NA_ERR_EXTENT_PROOF` (CCS8563), otherwise `NA_OK`.
+/// @spec-rule: rule.named-tensor.flatten-linear@0178
+/// @spec-diag: CLEF3006@0178, CLEF3005@0178
 let naCheckLinearFlatten (eA: int) (eB: int) : int =
     ensure (fun r -> (r = NA_ERR_NONLINEAR_RESHAPE) = (eA < 0 && eB < 0) && (r = NA_OK || r = NA_ERR_EXTENT_PROOF || r = NA_ERR_NONLINEAR_RESHAPE))
     if eA < 0 then
@@ -283,6 +293,8 @@ let naComputeFlatExtent (eA: int) (eB: int) : int =
 
 /// Zero-copy view guard: `NA_OK` iff the innermost physical axis index is valid and equals the axis the
 /// consumer requires contiguous; otherwise `NA_ERR_IMPLICIT_COPY` (CCS8566, a relayout copy would be needed).
+/// @spec-rule: rule.named-tensor.zero-copy-contract@0178
+/// @spec-diag: CLEF3008@0178
 let naCheckContiguous (innermostIdx: int) (requiredIdx: int) : int =
     ensure (fun r -> (r = NA_OK || r = NA_ERR_IMPLICIT_COPY) && (r = NA_OK) = (innermostIdx >= 0 && innermostIdx = requiredIdx))
     if innermostIdx < 0 then NA_ERR_IMPLICIT_COPY
@@ -309,6 +321,8 @@ let naCheckNativePin (plat: int) (hwAxis: int) : int =
 /// Settles a hardware-axis pin of a logical axis on pathway `plat`: `NA_ERR_INVALID_PIN` (CCS8565) if the
 /// hardware axis is already pinned elsewhere, is `NA_HW_NONE`, or is not native to `plat`
 /// (`not (naPlatformSupportsHw plat hwAxis)`); else `NA_OK`. The exact table lives in `naCheckNativePin`.
+/// @spec-rule: rule.named-tensor.no-source-layout@0178
+/// @spec-diag: CLEF3007@0178
 let naCheckHardwarePin (plat: int) (hwAxis: int) (conflictWithExisting: bool) : int =
     ensure (fun r -> r = NA_OK || r = NA_ERR_INVALID_PIN)
     if conflictWithExisting then NA_ERR_INVALID_PIN
@@ -318,6 +332,8 @@ let naCheckHardwarePin (plat: int) (hwAxis: int) (conflictWithExisting: bool) : 
 /// BAREWire reconciliation: physical stride order is order-sensitive. `NA_OK` iff `r1 = r2`, both shapes
 /// are well-formed, and slot `i` of each layout is identical for every `i < r1`; else
 /// `NA_ERR_BAREWIRE_MISMATCH` (CCS8567).
+/// @spec-rule: rule.named-tensor.stride-agreement@0178
+/// @spec-diag: CLEF3009@0178
 let naCheckBareWireLayout (r1: int) (roles1: int array) (axes1: int array) (r2: int) (roles2: int array) (axes2: int array) : int =
     ensure (fun r -> r = NA_OK || r = NA_ERR_BAREWIRE_MISMATCH)
     if r1 <> r2 then NA_ERR_BAREWIRE_MISMATCH

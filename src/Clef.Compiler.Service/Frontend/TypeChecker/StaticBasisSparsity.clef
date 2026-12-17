@@ -264,12 +264,16 @@ let sbSlotSign (symCls: int) (row: int) (col: int) : int =
 // =========================================================================
 
 /// Regime 1 cardinality gate: `SB_OK` iff `1 <= k <= SB_MAX_ARITY`, else `SB_ERR_CARD_EXCEEDED` (CCS8554).
+/// @spec-rule: rule.tensor-symmetry.scope-and-ceiling@0204
+/// @spec-diag: CLEF3046@0204
 let sbCheckCardinality (k: int) : int =
     ensure (fun r -> r = SB_OK || r = SB_ERR_CARD_EXCEEDED)
     if k >= 1 && k <= SB_MAX_ARITY then SB_OK else SB_ERR_CARD_EXCEEDED
 
 /// Settles a derived class `actual` against a declared requirement: `SB_OK` on exact match,
 /// `SB_INFO_TIGHTER` (CCS8552; pack to `actual`) when strictly tighter, else `SB_ERR_NOT_ESTABLISHED` (CCS8550).
+/// @spec-rule: rule.tensor-symmetry.requirement-established@0204
+/// @spec-diag: CLEF3043@0204
 let sbCheckRequirement (actual: int) (required: int) : int =
     ensure (fun r -> (r = SB_OK || r = SB_INFO_TIGHTER || r = SB_ERR_NOT_ESTABLISHED) && (r = SB_OK) = (actual = required))
     if actual = required then SB_OK
@@ -392,6 +396,8 @@ let sbFlagsColTag (flags: int) : int = (flags >>> 32) &&& SB_TAG_MASK
 /// Settles a value of packed flag word `act` where packed flag word `exp` is required:
 /// `-1` (not both packed tensors), `SB_ERR_DIM_MISMATCH` (CCS8555, different row / column frames),
 /// else `sbCheckRequirement` (`SB_OK`, `SB_INFO_TIGHTER` CCS8552, `SB_ERR_NOT_ESTABLISHED` CCS8550).
+/// @spec-rule: rule.tensor-symmetry.requirement-established@0204, rule.tensor-symmetry.per-slot-dimension@0204
+/// @spec-diag: CLEF3043@0204, CLEF3047@0204
 let sbSettleFlags (exp: int) (act: int) : int =
     let ce = sbFlagsSymCls exp
     let ca = sbFlagsSymCls act

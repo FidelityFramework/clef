@@ -39,6 +39,7 @@ let classifyKeyword (src: int array) (s: int) (l: int) : int =
         else 0
     | _ -> 0
 
+/// @spec-test: rule.index.required@0062, rule.enforcement.hybrid.proved.guard-elided@0013
 let lexAll (src: int array) (st: int array) : int =
     let rawN = if st.Length > 0 then st.[0] else 0
     let n = if rawN < 0 then 0 elif rawN <= src.Length then rawN else src.Length

@@ -30,6 +30,7 @@ prove uom_dim_cancel_inverse =
 prove uom_float_tag_range_valid =
     ensure ((int PrimType.Float) = (int TypeRange.FloatDimBase) && (int TypeRange.FloatDimBase) + SYM_DIM_CAP <= (int TypeRangeMax.FloatDimMax))
 
+/// @spec-rule: rule.numeric.no-width-named-type@0024, rule.numeric.width-not-in-type@0024
 let isWidthNamedType (src: int array) (tok: TokenSoA) (nt: int) : bool =
     tokEqLit src tok nt "int8" || tokEqLit src tok nt "uint8"
     || tokEqLit src tok nt "int16" || tokEqLit src tok nt "uint16"
@@ -298,6 +299,8 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
 
 /// Evaluate a raw measure token slice `[mStart .. mStart + mCnt)` into a canonical `dimId` (`0` = dimensionless, `-2` = measure variable `'u`).
 /// A dimension used where a measure is expected is a sort mismatch (`CCS8045`).
+/// @spec-rule: rule.argument.sort-matches@0026, rule.argument.read-by-parameter@0026
+/// @spec-diag: CLEF3001@0026
 let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
     let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
     let info : int array = Array.zeroCreate MSP_LEN
@@ -308,10 +311,12 @@ let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (
     if (flags &&& MSP_FLAG_VAR) <> 0 then -2
     else internDimVec vec sym st
 
+/// @spec-rule: rule.numeric.kind-mismatch@0024
 let sameNumericCarrier (a: int) (b: int) : bool =
     (isFloatTy a && isFloatTy b) ||
     ((a = int PrimType.Int || isIntDimType a) && (b = int PrimType.Int || isIntDimType b))
 
+/// @spec-rule: rule.arithmetic.multiplicative-type@0044, rule.measure.same@0125
 let combineNumericDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int array) : int =
     let baseTag = if isFloatTy t1 then int TypeRange.FloatDimBase else int TypeRange.IntDimBase
     let d1 = if t1 = int PrimType.Int then 0 else t1 - baseTag
@@ -360,6 +365,7 @@ let measureConvertTargetSpan (memT: int) (tok: TokenSoA) (span: int array) : boo
             true
 
 /// Result type of `Measure.convert<'V> x` for operand type `argTy` and target measure id `did` (`-2` = measure variable).
+/// @spec-rule: rule.measure-conversion.type@0129, rule.measure-conversion.generic@0130
 let measureConvertResultTy (argTy: int) (did: int) : int =
     let polyF = (int TypeRange.TvarBase) + 250
     if did = -2 || argTy = polyF then polyF
@@ -396,6 +402,8 @@ let mcMeasureIsGenerator (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         (info.[MSP_FLAGS] &&& (MSP_FLAG_NONRAT ||| MSP_FLAG_OVERFLOW)) <> 0 || info.[MSP_NUM] <> info.[MSP_DEN]
 
 /// Accumulates the D-vector of the dimension expression span into `g.ScrD1`; reports `CCS8045` for a measure used as a dimension.
+/// @spec-rule: rule.argument.sort-matches@0026, rule.argument.read-dimension@0132
+/// @spec-diag: CLEF3001@0026
 let mcEvalDimSpan (g: MeasureGraphStore) (dStart: int) (dCnt: int) (report: bool) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : bool =
     require (mgStoreShape g)
     mgVecClear g.ScrD1 0
@@ -431,6 +439,8 @@ let mcRegistryVecToGraph (vec: int array) (out: int array) : unit =
         out.[j] <- if j < SYM_DIM_STRIDE then vec.[j] else 0
         j <- j + 1
 
+/// @spec-rule: rule.measure-definition.base-is-new@0127, rule.measure-definition.abbreviation-is-same@0127, rule.measure-definition.dimension-agrees@0128, rule.measure-definition.scaled-is-new@0129, rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.abbreviation-first@0131, rule.measure-definition.circle-agrees@0131, rule.measure-definition.scale-not-zero@0131, rule.dimension-definition.not-cyclic@0165
+/// @spec-diag: CLEF3001@0026, CLEF3050@0024, CLEF3054@0129, CLEF3059@0131, CLEF3060@0131, CLEF3063@0165
 let mcHandleDecl (phase: int) (dn: int) (g: MeasureGraphStore) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
     require (mgStoreShape g)
     let nt = ast.F1.[dn].Idx
@@ -560,6 +570,8 @@ let rec mcHasDimensionalDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int a
         found
 
 /// Replays every dimensional declaration into a fresh scale graph (generator `j` = registry slot `j`).
+/// @spec-rule: rule.dimension.name-defined@0128, rule.dimension-definition.not-cyclic@0165
+/// @spec-diag: CLEF3050@0024
 let mcBuildScaleGraph (dStart: int) (dCnt: int) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : MeasureGraphStore =
     ensure (fun r -> mgStoreShape r)
     let g = mgCreate ()

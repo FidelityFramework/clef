@@ -1,3 +1,4 @@
+/// @spec-test: rule.array-expression.type@0060, rule.mutable-array-expression.type@0061, rule.mutable-array.initial-values@0061, rule.element-assignment.mutable-only@0062
 module BAV_01_LiteralsReadOnlyAndMutable
 
 // Constant scalar ReadOnly array -> Flash memref.global constant, zero __clef_memo_

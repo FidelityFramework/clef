@@ -45,6 +45,8 @@ type AccessPerm =
 
 /// Narrowing-only access conversion (`canConvert src dst = (src &&& dst) = dst`).
 /// Widening (`ReadOnly -> ReadWrite`, `WriteOnly -> ReadWrite`) is forbidden (`false`).
+/// @spec-rule: rule.access-kind.narrowing-only@0145
+/// @spec-diag: CLEF4031@0145
 let accCanConvert (src: int) (dst: int) : bool =
     (src &&& dst) = dst
 
@@ -56,6 +58,7 @@ let tokHashSynth (src: int array) (tok: TokenSoA) (ti: int) : int =
 
 /// Deep permission projection (`projectPerm outer inner = outer &&& inner`).
 /// Deep `ReadOnly` projection blocks nested writes (`projectPerm ReadOnly ReadWrite = ReadOnly`).
+/// @spec-rule: rule.access-kind.transitive-projection@0145
 let accProjectPerm (outer: int) (inner: int) : int =
     require (0 <= outer && outer <= 3 && 0 <= inner && inner <= 3)
     ensure fun r -> 0 <= r && r <= 3
@@ -714,6 +717,8 @@ let linAddChecked (tbl: LinTblSoA) (cntBox: int array) (h: int) (kind: int) (val
             let dk = if kind = 2 then (int DiagKind.FracLeak) else (int DiagKind.LinearInverseMultiplicity)
             reportOblDiagAt "CCS8475 [LinearInverseMultiplicityError]: linear inverse tracking capacity exceeded" off len dk sym st
 
+/// @spec-rule: rule.negative-fractional.strict-linearity@0214, rule.fractional.full-share-at-exit@0175
+/// @spec-diag: CLEF7016@0214, CLEF7012@0175
 let linCheckScopeExit (linTbl: LinTblSoA) (startIdx: int) (endIdx: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
     let s = if startIdx < 0 then 0 else startIdx
     let e = if endIdx > linTbl.Hash.Length then linTbl.Hash.Length else endIdx
@@ -730,12 +735,15 @@ let linCheckScopeExit (linTbl: LinTblSoA) (startIdx: int) (endIdx: int) (off: in
         li <- li + 1
 
 // Structural invariant using accProjectPerm (zero runtime MLIR ops).
+/// @spec-rule: rule.fractional.split-and-recombine@0175, rule.access-kind.transitive-projection@0145
 prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: int) =
     require (0 < n && n < d && 0 <= p && p <= 3)
     prove let ro = int AccessPerm.ReadOnly
     prove let wo = int AccessPerm.WriteOnly
     ensure (((accProjectPerm ro p &&& wo) = 0) && n <> d)
 
+/// @spec-rule: rule.access-kind.write-permitted@0145, rule.access-kind.read-permitted@0145, rule.negative-fractional.strict-linearity@0214, rule.fractional.split-and-recombine@0175, rule.fractional.full-share-at-exit@0175
+/// @spec-diag: CLEF4029@0145, CLEF4030@0145, CLEF4031@0145, CLEF7012@0175, CLEF7016@0214
 let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (fnParamWriteMask: int array) (recFldWritten: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
     if nid < 0 || accCnt.[0] < 0 || accCnt.[0] > accEnv.Hash.Length then ()
@@ -1217,8 +1225,9 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                     pi <- pi + 1
         | _ -> ()
 
-/// Compute minimal NTU native carrier width & unsignedness from an interval [lo, hi] (`spec/width-inference.md` §3).
+/// Compute minimal NTU native carrier width & unsignedness from an interval [lo, hi] (`spec/06-types.md#term.range-enclosure`).
 /// Returns `bits ||| (if unsigned then 256 else 0)`.
+/// @spec-rule: rule.width-inference.from-range@0170, rule.width-inference.no-silent-overflow@0170
 let selectNtuWidth (lo: int) (hi: int) : int =
     if lo >= 0 then
         if hi <= 255 then 8 ||| 256
@@ -2553,6 +2562,7 @@ let rec octVerifyViewCarriers (nid: int) (src: int array) (tok: TokenSoA) (ast: 
 
 /// Promote sound `[0, 255]` `TY_INT_ARR`, `View<int>`, `ReadOnlyView<int>`, `Option<View>`,
 /// locals, parameters, return values, and record fields to packed 8-bit carriers (BUG-091 + Tranche 4A.2).
+/// @spec-rule: rule.width-inference.from-range@0170, rule.ntu.width-dimension-boundary-only@0232, rule.ntu.coeffects-preserved@0232
 let promoteOctetArrays (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) : unit =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
@@ -2929,6 +2939,7 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: AstSoA) (ex: int array) (rea
 
 /// Compute transitive reachability from `ST_ENTRY_FN` and/or `FnFlag.CExport` roots into a dense bitset
 /// and soft-delete unreachable functions (works for both executables and C-ABI shared/static libraries).
+/// @spec-rule: rule.entry.stated-by-platform-description@0007
 let markReachableFunctions (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
@@ -3164,6 +3175,8 @@ let rec typeTouchesForeign (ty: int) (sym: SymStore) (depth: int) : bool =
     else false
 
 /// Enforce transitive boundary-grade coeffects (`CCS8090`) across all functions.
+/// @spec-rule: rule.js-boundary.grade-isolation@0180
+/// @spec-diag: CLEF7015@0180
 let checkBoundaryGrades (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
@@ -4356,6 +4369,8 @@ let runNtuAnalysisForLspInc (startAst: int) (startFn: int) (fnRetAccBuf: int arr
     runNtuAnalysisCore false startAst startFn fnRetAccBuf fnParamWriteBuf src tok ast ex sym st phgHdr phgNodes
 
 // Structural invariant using accProjectPerm (zero runtime MLIR ops).
+/// @spec-rule: rule.region.flash-read-only@0167
+/// @spec-diag: CLEF4029@0167
 prove rocq_sem_flash_write_rejected (child: int) =
     require (0 <= child && child <= 3)
     prove let ro = int AccessPerm.ReadOnly

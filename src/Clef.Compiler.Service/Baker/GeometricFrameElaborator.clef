@@ -237,6 +237,8 @@ let gfTyQual (tn: int) (ast: AstSoA) : int =
 
 /// Frame tag (`node + 1`) named by type argument `fa`; `0` for a type variable without a frame binding,
 /// `-1` (after reporting CCS8546) for a name that is not a frame.
+/// @spec-rule: rule.basis-frame.sort-mismatch@0174
+/// @spec-diag: CLEF3038@0174
 let gfResolveFrameArg (fa: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     if fa < 0 || (int ast.Kind.[fa]) <> (int NodeKind.TyNamed) then 0
     else
@@ -403,6 +405,8 @@ let rec gfReplayBases (g: GeometricFrameStore) (basisNode: int array) (mg: Measu
             i <- i + 1
 
 /// Phase 2: algebras and their generators (CCS8541 duplicate generator, CCS8545 missing metric).
+/// @spec-rule: rule.basis-frame.no-duplicates@0174, rule.basis-frame.metric-required@0174
+/// @spec-diag: CLEF3033@0174, CLEF3037@0174
 let rec gfReplayAlgebras (g: GeometricFrameStore) (basisNode: int array) (algNode: int array) (mg: MeasureGraphStore) (dStart: int) (dCnt: int) (modId: int) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bound: int) (depth: int) : unit =
     require (gfStoreShape g && mgStoreShape mg && basisNode.Length >= GF_BASIS_CAP && algNode.Length >= GF_ALG_CAP)
     if depth < bound then
@@ -460,6 +464,8 @@ let gfLookupFreeBasis (g: GeometricFrameStore) (bt: int) (qt: int) (modId: int) 
         if b >= 0 then b else gfFindBasis g src bOff bLen GF_ANY_MOD GF_NO_ALG
 
 /// Phase 3: frames (CCS8541 duplicate basis, CCS8546 non-basis slot). `encMod` is the enclosing `DeclMod` node (`-1` at file scope).
+/// @spec-rule: rule.basis-frame.no-duplicates@0174, rule.basis-frame.sort-mismatch@0174
+/// @spec-diag: CLEF3033@0174, CLEF3038@0174
 let rec gfReplayFrames (g: GeometricFrameStore) (frameNode: int array) (frameHide: int array) (dStart: int) (dCnt: int) (encMod: int) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (bound: int) (depth: int) : unit =
     require (gfStoreShape g && frameNode.Length >= GF_FRAME_CAP && frameHide.Length >= GF_FRAME_CAP)
     if depth < bound then
@@ -588,6 +594,8 @@ let gfTagsUnify (a: int) (b: int) : bool = a = 0 || b = 0 || a = b
 let gfIsPolyComp (ty: int) : bool = ty = (int TypeRange.TvarBase) + 250
 
 /// Type of the intrinsic call `o` (callee `callee`, checked argument types `argTys.[0 .. argCnt)`) against `expectedTy`.
+/// @spec-rule: rule.basis-frame.nominal-identity@0174, rule.transform.groupoid-composition@0204
+/// @spec-diag: CLEF3032@0204, CLEF3033@0174, CLEF3038@0174, CLEF3049@0024, CLEF3050@0024
 let gfCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) (argCnt: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let memT = ast.F2.[callee].Idx
     let argStart = ast.F2.[o].Idx
@@ -734,6 +742,8 @@ let gfLoadEffDim (ty: int) (sym: SymStore) (out: int array) : bool =
         true
 
 /// Type of `lhs op rhs` where at least one operand is a geometric type (CCS8540 / CCS8040 / CCS8544).
+/// @spec-rule: rule.basis-frame.nominal-identity@0174, rule.algebra.blade-dimension@0174
+/// @spec-diag: CLEF3032@0174, CLEF3036@0174, CLEF3049@0024, CLEF3050@0024
 let gfCheckGeoBinop (op: int) (lt: int) (rt: int) (lhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let lk = gfGeoKind sym lt
     let rk = gfGeoKind sym rt
@@ -1019,6 +1029,8 @@ let gfFrameOpenAt (g: GeometricFrameStore) (frameHide: int array) (id: int) (at:
 
 /// RFC 0012 Baker pass: declaration diagnostics, `Frame.reorient` / `Frame.reflect` checking, fusion and zero-FLOP
 /// elaboration, and record-literal elaboration of `Vector.of3` and component-wise vector arithmetic.
+/// @spec-rule: rule.frame.reorient-reorientable@0174, rule.frame.reorient-proper@0174, rule.transform.reorient-fusion@0204
+/// @spec-diag: CLEF3034@0174, CLEF3035@0174
 let bakeGeometricFrames (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let astCnt = gfAstBound ast st
     let hasDecls = gfHasGeoDecls dStart dCnt ast ex astCnt 0 || gfHasGeoRecs sym st

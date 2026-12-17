@@ -1179,6 +1179,7 @@ let pkCutSatSolveUnsatPooled (cs: CutSatStore) (numVars: int) (outCoreMask: int 
     ensure fun r -> r = 0 || r = 1
     pkCutSatSolveDepthPooled cs numVars outCoreMask 2 split0 split1
 
+/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.standing.exactly-one@0009
 let pkCutSatSolveUnsat (cs: CutSatStore) (numVars: int) (outCoreMask: int array) : int =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && numVars >= 0 && outCoreMask.Length >= 1)
     ensure fun r -> r = 0 || r = 1

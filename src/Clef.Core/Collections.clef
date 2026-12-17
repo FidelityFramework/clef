@@ -3,6 +3,7 @@
 module Clef.Core.Collections
 
 /// Operations on contiguous, bounds-checked native arrays (`'T array`).
+/// @spec-rule: rule.array.supplied@0060, rule.array.operations.supplied@0216, rule.array.zero-create.zero-inhabited@0216
 [<ClefCorePrelude>]
 module Array =
     /// Allocates a zero-initialized contiguous array of `count` elements. Requires `ZeroInhabited<'T>` (`CCS8530`).
@@ -114,6 +115,7 @@ module Array =
         ensure fun r -> r.Length = arr.Length
 
 /// Operations on immutable singly-linked lists (`list<'T>`).
+/// @spec-rule: rule.list.supplied@0059, rule.list.operations.supplied@0208
 [<ClefCorePrelude>]
 module List =
     /// Materializes an immutable `list<'T>` from a contiguous array or view.
@@ -151,6 +153,7 @@ module List =
     val exists<'T> (predicate: 'T -> bool) (xs: list<'T>) : bool
 
 /// Operations on non-nullable value-type `Option<'T>`.
+/// @spec-rule: rule.option.supplied@0058, rule.option.operations.supplied@0187
 [<ClefCorePrelude>]
 module Option =
     /// Extracts the value from `opt` if `Some v`, or returns `fallback` if `None`.
@@ -173,6 +176,7 @@ module Option =
     val isNone<'T> (opt: Option<'T>) : bool
 
 /// Operations on explicit typed error values (`Result<'T, 'E>`).
+/// @spec-rule: rule.result.supplied@0058, rule.result.operations.supplied@0181
 [<ClefCorePrelude>]
 module Result =
     /// Returns `true` if `res` is `Ok _`.

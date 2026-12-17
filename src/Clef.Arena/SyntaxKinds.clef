@@ -157,6 +157,7 @@ let basenameOfPath (path: string) : string =
     let bs = String.toBytes path
     sliceStr bs (lastSep + 1) (n - lastSep - 1)
 
+/// @spec-rule: rule.comment.shebang@0018
 let stripBomAndShebang (buf: int array) (len: int) : unit =
     let mutable start = 0
     if len >= 3 && buf.[0] = 239 && buf.[1] = 187 && buf.[2] = 191 then

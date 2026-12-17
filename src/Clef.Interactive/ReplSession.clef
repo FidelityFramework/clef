@@ -267,6 +267,7 @@ let replExecTempExe (exePath: string) : int =
 
 /// Step 1 of REPL expression evaluation: build & check probe, print type if `checkOnly`.
 /// `metaOut.[0]`: 0 = done (`checkOnly`), 1 = error reported, 2 = probe ready (`metaOut.[1]` = `itTy`, `tyNameOut.[0]` = `tyName`).
+/// @spec-rule: rule.interactive.one-native-pipeline@0209
 let replEvalProbeExpr
     (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (checkOnly: bool)
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array)
@@ -317,6 +318,7 @@ let replEvalProbeExpr
 /// Step 2 of REPL expression evaluation: wrap runnable program, check, build PHG, check contracts,
 /// and emit portable MLIR for CPU/MCU targets via Alex.
 /// `statusOut.[0]`: 0 = done (`Mcu` or `emitIr`), 1 = wrap error, 3 = ready for JSIR emit, 4 = CPU MLIR ready in `out` for native link+exec.
+/// @spec-rule: rule.interactive.one-native-pipeline@0209
 let replEvalPrepareRun
     (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (itTy: int) (tyName: string)
     (target: CompileTarget) (emitIr: bool)
@@ -377,6 +379,7 @@ let replEvalPrepareRun
 
 /// Check and witness a pre-loaded `.clefx` / `.fidproj` script buffer.
 /// Returns: 0 = done (`checkOnly` or `emitIr`), 1 = failed, 3 = ready for JSIR emit, 4 = CPU MLIR ready in `out`.
+/// @spec-rule: rule.interactive.one-native-pipeline@0209
 let replCheckScriptSrc
     (src: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (target: CompileTarget) (emitIr: bool) (checkOnly: bool)
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : int =

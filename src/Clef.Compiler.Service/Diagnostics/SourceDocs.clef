@@ -206,6 +206,7 @@ let docSkipHorizWs (src: int array) (p: int) (lim: int) : int =
 
 /// Advance from byte `afterDoc` past at most one newline (no blank line!) and any `[< ... >]` attribute blocks
 /// to find the attached declaration's starting byte offset (or `-1` if detached / blank line intervenes).
+/// @spec-rule: rule.doc-comment.attachment@0212
 let docFindAttachedTargetOff (src: int array) (afterDoc: int) (n: int) : int =
     let mutable p = afterDoc
     // Allow trailing spaces + at most ONE newline immediately after the doc block
@@ -300,9 +301,10 @@ let docDedentEmit (tmp: int array) (tLen: int) (outText: int array) (outPos: int
         i <- if le < tLen then le + 1 else tLen
     (startOff, outPos.[0] - startOff)
 
-/// Parse-only `FileDocs` scanner (`source-documentation.md §2, §7`):
+/// Parse-only `FileDocs` scanner (`spec/05-lexical-structure.md#sec.lexical.documentation`):
 /// Scans `src.[0..srcLen-1]` for `///` contiguous line blocks and nestable `///{ ... }///` doc blocks.
 /// Writes entry rows into `entries` (stride 6) and normalized text into `textBuf`, returning entry count.
+/// @spec-rule: rule.doc-comment.parse-only-invariance@0212, rule.doc-comment.markdown-only@0212
 let docScanFileDocs (src: int array) (srcLen: int) (entries: DocEntrySoA) (textBuf: int array) (textPos: int array) : int =
     require (textPos.Length >= 1)
     let tmpBuf : int array = Array.zeroCreate 65536
@@ -803,6 +805,7 @@ let docTryParseTagHeader (buf: int array) (ls: int) (le: int) (out5: int array) 
 /// Parse normalized doc text into top-level prose and structured `@tag [target]:` entries.
 /// Tags followed by a newline and indentation (`:\n    ...`) form dedented Markdown blocks at that indent (`IsBlock = 1`),
 /// preserving nested relative indentation, lists, fenced code blocks, and internal blank lines until dedent.
+/// @spec-rule: rule.doc-comment.markdown-only@0212
 let docParseTags (textBuf: int array) (dOff: int) (dLen: int) : DocTagTable =
     let cap = if dLen > 64 then dLen + 64 else 64
     let proseBuf : int array = Array.zeroCreate cap
@@ -946,6 +949,8 @@ let docParseTags (textBuf: int array) (dOff: int) (dLen: int) : DocTagTable =
 
 /// Classify parsed tag `i` of `tbl` as one of the five Pass 1a-doc discovery/lifecycle tags (`FileChecker.DOC_TAG_*`),
 /// or `DOC_TAG_NONE` for every other tag (§3.2).
+/// @spec-rule: rule.doc-tag.deprecated-warning@0212, rule.doc-tag.experimental-warning@0212
+/// @spec-diag: CLEF2003@0212, CLEF2002@0212
 let docTagKindAt (tbl: DocTagTable) (i: int) : int =
     require (0 <= i && i < tbl.Count)
     let o = tbl.TagOff.[i]
@@ -970,6 +975,7 @@ let docFindTagKind (tbl: DocTagTable) (kind: int) : int =
     hit
 
 /// `DocFlag` bits implied by parsed discovery/lifecycle tags (for items with no `DocAttr` row, e.g. `Clef.Core` enums).
+/// @spec-rule: rule.doc-tag.deprecated-warning@0212, rule.doc-tag.experimental-warning@0212
 let docTagTableFlags (tbl: DocTagTable) : int =
     let mutable f = 0
     if docFindTagKind tbl DOC_TAG_DEPRECATED >= 0 then f <- f ||| (int DocFlag.Obsolete)
@@ -980,6 +986,7 @@ let docTagTableFlags (tbl: DocTagTable) : int =
 
 /// Emit JSON-escaped Markdown lifecycle/discovery banners from parsed `@`-tags (used when no `DocAttr` row exists):
 /// `**Deprecated:**`, `**Experimental:**`, `*Group: ...*`, and `*Visibility: Advanced|Unlisted*`.
+/// @spec-rule: rule.doc-tag.deprecated-warning@0212, rule.doc-tag.experimental-warning@0212
 let docEmitTagBanners (resp: int array) (rpos: int array) (tbl: DocTagTable) : unit =
     require (rpos.Length >= 1)
     let dep = docFindTagKind tbl DOC_TAG_DEPRECATED

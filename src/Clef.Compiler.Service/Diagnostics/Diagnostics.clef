@@ -95,10 +95,13 @@ let diagTokName (tk: int) : string =
 // 1. Canonical Diagnostic Code / Category / Message / Actionable Hint
 // -------------------------------------------------------------------------
 
+/// @spec-rule: rule.severity.recommendation-is-warning@0004, rule.severity.requirement-is-error@0004, rule.attribute.must-use@0211, rule.doc-tag.deprecated-warning@0212, rule.doc-tag.experimental-warning@0212
+/// @spec-diag: CLEF6004@0211, CLEF2002@0212, CLEF2003@0212
 let diagIsWarning (diagId: int) : bool =
     diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe) || diagId = (int DiagKind.NonUnitDiscarded)
         || diagId = (int DiagKind.TighterTensorSupport)
 
+/// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
@@ -196,6 +199,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.ImplicitLayoutCopyDisallowed -> "CCS8566"
     | DiagKind.BareWireAxisStrideMismatch -> "CCS8567"
     | DiagKind.ReservedRuntimeExtern -> "CCS8428"
+    | DiagKind.LexTabChar -> "CLEF2009"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -207,6 +211,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.ForbiddenAttr -> "ForbiddenAttribute"
     | DiagKind.CoreRestrictedAttr -> "CoreRestrictedAttribute"
     | DiagKind.ReservedRuntimeExtern -> "ReservedRuntimeExtern"
+    | DiagKind.LexTabChar -> "LexTabCharacter"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -460,6 +465,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.LexUntermComment -> "Unterminated block comment"
     | DiagKind.SyntaxOffside -> "Syntax error: unexpected indentation (offside rule)"
     | DiagKind.LexInvalidEscape -> "Invalid escape sequence in string literal"
+    | DiagKind.LexTabChar -> "Tab character (U+0009) is forbidden as whitespace in Clef source"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 
@@ -525,6 +531,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.NonUnitIf -> "Add an `else` branch returning a compatible type or ensure the `then` branch evaluates to `unit`"
     | DiagKind.MissingRecField -> "Supply values for all fields declared on the record type"
     | DiagKind.LexInvalidEscape -> "Use valid \\uXXXX, \\UXXXXXXXX (non-surrogate <= 0x10FFFF), \\xXX, or \\ddd (<= 255) escapes"
+    | DiagKind.LexTabChar -> "Replace tab characters with spaces"
     | _ -> ""
 
 // -------------------------------------------------------------------------
@@ -624,6 +631,7 @@ let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (diags: DiagTab
 
 /// Collect all located diagnostics across Lex/Parse, TypeChecker/Analysis (`SYM_DIAG_BASE`),
 /// vectorized PHG obligations (`phgObs`), and PHG contracts (`phgCts`) into `DiagTableSoA`.
+/// @spec-rule: rule.disposition.rejected-is-diagnosed@0010, rule.party.violation-is-diagnosed@0002, rule.severity.requirement-is-error@0004
 let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (diags: DiagTableSoA) (cap: int) : int =
     let _sDiag = sym.Ext.Diag
     let cntRef : int array = Array.zeroCreate 1
@@ -691,6 +699,7 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
 ///   [4]=ctTotal [5]=ctProved     [6]=ctRefuted  [7]=ctUnsettled
 ///   [8]=fnTotal [9]=fnGradeZero  [10]=fnJsExt   [11]=fnNativeExt
 ///   [12]=ctT2Proved [13]=ctT3Kernel [14]=ctT4Product [15]=fnReadOnly
+/// @spec-rule: rule.standing.exactly-one@0009, rule.proof-view.single-authority-six-states@0209
 let diagComputeAnalysisStats (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (sym: SymStore) (st: int array) (outStats: int array) : unit =
     let _sFn = sym.Core.Fn
     let mutable k = 0

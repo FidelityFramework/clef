@@ -301,6 +301,7 @@ let rec ccTyMentionsTarget (ty: int) (targetTy: int) (sym: SymStore) (depth: int
         | _ -> false
 
 /// Assume `inv_T` for a variable/expression AST node `targetN` of type `ty` (unless suppressed).
+/// @spec-rule: rule.invariant.type.premise-eliminate@0159
 let ccAssumeTypeInvForNode (targetN: int) (ty: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let invBlk = tyDirectInvBlk sym ty
@@ -414,6 +415,7 @@ let ccAssumeFieldElimFacts (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
                                 feAddHi fEnv fMeta fKh (bias + span)
 
 /// Assume `inv_T` for a match arm pattern `armPatN` destructuring `scrutN` (handles single-case DU `PatCtor` invariants).
+/// @spec-rule: rule.invariant.type.premise-eliminate@0159
 let ccAssumeTypeInvForMatchArm (scrutN: int) (armPatN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if scrutN >= 0 && armPatN >= 0 && scrutN < ast.Kind.Length then
@@ -471,6 +473,7 @@ let ccAssumeTypeInvForMatchArm (scrutN: int) (armPatN: int) (src: int array) (to
 
 /// Discharge type-attached `invariant` at a record literal or copy-and-update `{ baseN with ... }` site (`CT_TYPE_INVARIANT`).
 /// Uses collision-free `pkSkolemHash` on `invN` (toggled to `NodeKind.Param`) so outer variables with the same name never collide!
+/// @spec-rule: rule.invariant.type.obligation-construct@0159, rule.invariant.type.obligation-update-sequence@0159, rule.invariant.type.required@0159
 let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let _sRec = sym.Core.Rec
@@ -616,6 +619,7 @@ let ccDischargeRecordIntroInv (recN: int) (ownerNid: int) (src: int array) (tok:
                     dischargeClause invBlk
 
 /// Discharge type-attached `invariant` at a payload DU constructor (`CallKind.CtorDu`) or nullary DU (`VarKind.NullaryDu`) site.
+/// @spec-rule: rule.invariant.type.obligation-construct@0159, rule.invariant.type.required@0159
 let ccDischargeDuCtorIntroInv (siteN: int) (isPayloadCall: bool) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if siteN >= 0 && siteN < ast.Kind.Length then
@@ -680,6 +684,7 @@ let ccDischargeDuCtorIntroInv (siteN: int) (isPayloadCall: bool) (ownerNid: int)
                 dischargeDuClause invBlk
 
 /// Transitive zero-initialization invariant verification for `Array.zeroCreate<U>` and `NativeDefault.zeroed<U>` (RFC 0006 §3.2 #2).
+/// @spec-rule: rule.invariant.type.obligation-construct@0159, rule.array.zero-create.zero-inhabited@0216, rule.arena.alloc-zero-inhabited@0167
 let rec ccDischargeZeroInitInv (ty: int) (siteN: int) (ownerNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) (depth: int) : unit =
     require (depth >= 0 && ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let _sRec = sym.Core.Rec
@@ -823,6 +828,8 @@ let rec ccDischargeZeroInitInv (ty: int) (siteN: int) (ownerNid: int) (src: int 
         | _ -> ()
 
 /// Transitive declaration-order stratification check for type invariants (RFC 0006 §3.2 #3, CCS8486 / CCS8488).
+/// @spec-rule: rule.recursive.decreases-in-contract@0037, rule.contract.total@0032
+/// @spec-diag: CLEF5005@0037
 let rec ccCheckInvStratification (nid: int) (targetTy: int) (typeDeclPos: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (depth >= 0)
     let _sFn = sym.Core.Fn

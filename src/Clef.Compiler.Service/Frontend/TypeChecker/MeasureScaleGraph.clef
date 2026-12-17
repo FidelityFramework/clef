@@ -235,11 +235,13 @@ let msRatIsOne (num: int) (den: int) : bool =
     num > 0 && num = den
 
 /// True iff the positive rational `num/den` is an exact positive integer (CCS8054 `int<'U> -> int<'V>` gate).
+/// @spec-rule: rule.measure-conversion.integer-whole@0129
 let msRatIsInt (num: int) (den: int) : bool =
     ensure (fun r -> r = msRatIsIntSpec num den)
     num > 0 && den > 0 && num % den = 0
 
 /// True iff the reduced positive rational `num/den` is `2^k` for some integer `k` (zero-ULP conversion, §3.5.5).
+/// @spec-rule: rule.rounding.power-of-two-convert-exact@0171
 let msRatIsPow2 (num: int) (den: int) : bool =
     (den = 1 && msIsPow2 num) || (num = 1 && msIsPow2 den)
 
@@ -519,6 +521,8 @@ let mgReserveDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (n
 
 /// Resolves entry `id` to its D-vector by expanding its RHS terms with gray-mark cycle detection.
 /// `depth` counts distinct entries currently RESOLVING on the stack, so `depth < dimCnt` by pigeonhole unless a cycle exists.
+/// @spec-rule: rule.dimension-definition.not-cyclic@0165
+/// @spec-diag: CLEF3063@0165
 let rec mgResolveDimRec (g: MeasureGraphStore) (id: int) (depth: int) (dimCnt: int) : int =
     require (mgStoreShape g && 0 <= depth && depth <= dimCnt && dimCnt <= MG_DIM_CAP && 0 <= id && id < dimCnt)
     decreases (dimCnt - depth)
@@ -565,6 +569,7 @@ let rec mgResolveDimRec (g: MeasureGraphStore) (id: int) (depth: int) (dimCnt: i
 /// Term ids come from `mgFindDimension` / `mgReserveDimension` (forward references allowed). Returns `MG_OK`, `MG_PENDING`
 /// (a forward reference is still undefined; settle with `mgSealDimensions`), `MG_ERR_DIM_CYCLE`, `MG_ERR_DIM_MISMATCH`
 /// (incompatible redeclaration), `MG_ERR_CAPACITY`, `MG_ERR_BAD_ID`, or `MG_ERR_OVERFLOW`.
+/// @spec-rule: rule.dimension-definition.base-is-new@0128, rule.dimension-definition.abbreviation-is-same@0128, rule.dimension.same@0128, rule.dimension-definition.not-cyclic@0165
 let mgRegisterDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) (isDerived: bool) (termIds: int array) (termExps: int array) (termStart: int) (termCnt: int) : int =
     require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= termStart && 0 <= termCnt && termStart + termCnt <= termIds.Length && termStart + termCnt <= termExps.Length)
     let found = mgFindDimension g src nameOff nameLen
@@ -649,6 +654,7 @@ let mgAccumDimension (g: MeasureGraphStore) (dimId: int) (exp: int) (out: int ar
 // =========================================================================
 
 /// Computes `dim(u)` into `outD.[dOff ..]` as `Σ u[g] * dim(g)` (homomorphism: `dim(u*v) = dim(u) + dim(v)`); `false` on overflow.
+/// @spec-rule: rule.measure.dimension@0128
 let mgEvalDimOfMeasVec (g: MeasureGraphStore) (u: int array) (uOff: int) (outD: int array) (dOff: int) : bool =
     require (mgStoreShape g && 0 <= uOff && uOff + MS_VEC_STRIDE <= u.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= outD.Length)
     mgVecClear outD dOff
@@ -712,6 +718,8 @@ let mgReduceToRoots (g: MeasureGraphStore) (q: int array) (qOff: int) (outRat: i
 /// Asserts the relation `lhs = (num/den) * rhs` in G_S. Coherent restatements are accepted, an inconsistent cycle product
 /// returns `MG_ERR_SCALE_CYCLE` (CCS8052), and a new connection eliminates the newest root with a unit coefficient
 /// (re-compressing every edge that mentioned it). A relation needing root extraction fails closed with `MG_ERR_NON_RATIONAL`.
+/// @spec-rule: rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.circle-agrees@0131, rule.measure-definition.scale-not-zero@0131, rule.measure-definition.scale-value@0131
+/// @spec-diag: CLEF3054@0129, CLEF3059@0131, CLEF3060@0131
 let mgRelate (g: MeasureGraphStore) (lhs: int array) (lOff: int) (num: int) (den: int) (rhs: int array) (rOff: int) : int =
     require (mgStoreShape g && 0 <= lOff && lOff + MS_VEC_STRIDE <= lhs.Length && 0 <= rOff && rOff + MS_VEC_STRIDE <= rhs.Length)
     if g.Meta.[MG_META_POISON] <> 0 then MG_ERR_OVERFLOW
@@ -813,6 +821,8 @@ let mgNewGenerator (g: MeasureGraphStore) (measId: int) (dimVec: int array) (dOf
 /// A repeated name is treated as a relation on the existing measure (coherent restatement or CCS8052 cycle).
 /// Returns `MG_OK`, `MG_ERR_DIM_MISMATCH` (CCS8051), `MG_ERR_SCALE_CYCLE` (CCS8052), `MG_ERR_NON_RATIONAL` (CCS8055),
 /// `MG_ERR_OVERFLOW`, or `MG_ERR_CAPACITY`.
+/// @spec-rule: rule.measure-definition.base-is-new@0127, rule.measure-definition.abbreviation-is-same@0127, rule.measure-definition.dimension-agrees@0128, rule.measure-definition.scaled-is-new@0129, rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.abbreviation-first@0131, rule.measure-definition.scale-not-zero@0131
+/// @spec-diag: CLEF3054@0129, CLEF3059@0131, CLEF3060@0131
 let mgRegisterMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) (hasDim: bool) (dimVec: int array) (dOff: int) (hasRhs: bool) (num: int) (den: int) (rhs: int array) (rOff: int) : int =
     require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= dimVec.Length && 0 <= rOff && rOff + MS_VEC_STRIDE <= rhs.Length)
     if g.Meta.[MG_META_POISON] <> 0 then MG_ERR_OVERFLOW
@@ -877,6 +887,8 @@ let mgRegisterMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (na
 ///   2. Reduces `q = u - v` through G_S, accumulating the exact rational.
 ///   3. Zero residual -> `MG_OK` with `outRes = [num; den; flags]` (`MG_FLAG_IDENTITY`, `MG_FLAG_POW2`, `MG_FLAG_EXACT_INT`).
 ///   4. Non-zero residual (disconnected scale components) -> `MG_ERR_DISCONNECTED` (CCS8053).
+/// @spec-rule: rule.measure.ratio@0129, rule.measure-conversion.same-dimension@0129, rule.measure-conversion.ratio-exists@0129, rule.rounding.power-of-two-convert-exact@0171
+/// @spec-diag: CLEF3050@0024, CLEF3057@0129
 let mgResolveScaleRatio (g: MeasureGraphStore) (u: int array) (uOff: int) (v: int array) (vOff: int) (outRes: int array) : int =
     require (mgStoreShape g && 0 <= uOff && uOff + MS_VEC_STRIDE <= u.Length && 0 <= vOff && vOff + MS_VEC_STRIDE <= v.Length && outRes.Length >= MG_RES_LEN)
     if g.Meta.[MG_META_POISON] <> 0 then MG_ERR_OVERFLOW
@@ -901,6 +913,8 @@ let mgResolveScaleRatio (g: MeasureGraphStore) (u: int array) (uOff: int) (v: in
                 MG_OK
 
 /// CCS8054 gate for `int<'U> -> int<'V>`: `MG_OK` iff the settled scale is an exact positive integer, else `MG_ERR_NON_INTEGER`.
+/// @spec-rule: rule.measure-conversion.integer-whole@0129
+/// @spec-diag: CLEF3058@0129
 let mgCheckIntConversion (outRes: int array) : int =
     require (outRes.Length >= MG_RES_LEN)
     if (outRes.[MG_RES_FLAGS] &&& MG_FLAG_EXACT_INT) <> 0 then MG_OK else MG_ERR_NON_INTEGER

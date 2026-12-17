@@ -21,6 +21,7 @@ open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
 // Flat Closure Capture & Escape Analysis (`spec/closure-representation.md`)
 // =========================================================================
 
+/// @spec-rule: rule.closure.flat-and-non-null@0217, rule.closure.immutable-and-ref-capture@0217, rule.closure.mutable-capture@0217
 let tcStampCapCells (lamId: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore) (st: int array) : unit =
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
@@ -66,6 +67,7 @@ let tcDemoteLocalFn (fi: int) (markEscaping: bool) (ast: AstSoA) (sym: SymStore)
             if fnTy >= (int TypeRange.FnBase) && fnTy < (int TypeRange.TvarBase) then
                 _sFnSig.Flags.[fnTy - (int TypeRange.FnBase)] <- 1
 
+/// @spec-rule: rule.closure.escape-lattice@0217
 let rec tcMarkEscapeExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     let _sFnSig = sym.Core.FnSig
     if nid < 0 || depth > 48 || st.[(stSlotIdx StateSlot.InContract)] <> (int ContractTier.Runtime) then ()
@@ -177,6 +179,7 @@ let tcAddOuterLocCap (li: int) (src: int array) (sym: SymStore) (capStart: int) 
             let capFlags = (if isMut <> 0 then 1 else 0) ||| (if letN >= 0 then ((letN + 1) <<< 1) else 0)
             tcAddCapDedup src sym capStart capCntRef _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] _sLoc.Ty.[lo] capFlags
 
+/// @spec-rule: rule.closure.flat-and-non-null@0217, rule.closure.immutable-and-ref-capture@0217, rule.closure.mutable-capture@0217
 let rec tcCollectCapturesRec (nid: int) (outerLocLim: int) (selfFi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (capStart: int) (capCntRef: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
     let _sLoc = sym.Core.Loc
@@ -996,6 +999,7 @@ let tcExternalSigValType (fi: int) (isZeroArg: bool) (src: int array) (tok: Toke
         resTy
 
 /// True iff type `ty` (record, DU, or enum) is annotated with `[<MustUse>]`.
+/// @spec-rule: rule.attribute.must-use@0211
 let tcTypeHasMustUse (ty: int) (sym: SymStore) : bool =
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         (tcGetDocAttrFlags 3 (ty - (int TypeRange.RecBase)) sym &&& (int DocFlag.MustUse)) <> 0
@@ -1006,6 +1010,8 @@ let tcTypeHasMustUse (ty: int) (sym: SymStore) : bool =
     else false
 
 /// Emit non-fatal `CCS8901` / `CCS8902` lifecycle warning when calling a function marked `@experimental` or `@deprecated`.
+/// @spec-rule: rule.doc-tag.deprecated-warning@0212, rule.doc-tag.experimental-warning@0212
+/// @spec-diag: CLEF2002@0212, CLEF2003@0212
 let tcWarnFnLifecycle (fi: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
     if fi >= 0 && fi <> st.[(stSlotIdx StateSlot.CurFn)] && sym.Raw.[(symSlot SymRegion.DocAttrCnt)] > 0 then
         let df = tcGetDocAttrFlags 1 fi sym
@@ -1278,6 +1284,8 @@ let tcInferRigidOuterClosedSetTypars (ownerKind: CsOwnerKind) (ownerId: int) (tp
 
 /// Direct O(cCnt * mc) call-site closed-set & relational verification on `(ownerKind, ownerId)` (zero Cartesian blowup!),
 /// PLUS outer-typar inference from matched constructed members (e.g. `Pair<'U, 'U>` inferring `'U = bool` from `Pair<bool, bool>`).
+/// @spec-rule: rule.constraint.closed-set.member-required@0027, rule.constraint.closed-set.same-type-decides@0027, rule.type-match.expected-type@0150
+/// @spec-diag: CLEF3026@0027, CLEF4002@0150
 let tcVerifyCallSiteClosedSetFor (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCntG: int) (inferred: int array) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (inferred.Length >= CS_MAX_TP)
     let _sSigElem = sym.Core.SigElem
@@ -1563,4 +1571,411 @@ let tcKnownStaticContigLen (arrN: int) (src: int array) (tok: TokenSoA) (ast: As
 let tcVerifyCallSiteClosedSet (fi: int) (tpStart: int) (tpCntG: int) (inferred: int array) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (inferred.Length >= CS_MAX_TP)
     tcVerifyCallSiteClosedSetFor CsOwnerKind.Fn fi tpStart tpCntG inferred errOff errLen src tok ast ex sym st
+
+// =========================================================================
+// Ref-Returning Borrow Provenance & Field-Borrow Access Checking (Set 0235)
+// =========================================================================
+
+/// Classify an address-of (`&subN`) target lvalue for `AccessLattice` ref typing:
+/// `2` = writable (`byref<'T>`), `1` = read-only (`inref<'T>`), `0` = not a ref-producing lvalue.
+/// @spec-rule: rule.borrow.ref-return-tied-to-input@0235, rule.access-kind.narrowing-only@0145
+let rec tcAmpLvalueWritable (nid: int) (isProjected: bool) (ast: AstSoA) (sym: SymStore) (depth: int) : int =
+    require (0 <= depth && depth <= 32)
+    ensure fun r -> r >= 0 && r <= 2
+    decreases (32 - depth)
+    let _sLoc = sym.Core.Loc
+    let _sRec = sym.Core.Rec
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then 0
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Var ->
+            if toVarKind ast.F4.[o].Idx = VarKind.Local then
+                let li = ast.F5.[o]
+                if li >= 0 && li < _sLoc.Ty.Length then
+                    let locTy = _sLoc.Ty.[li]
+                    if isInRefTy locTy || isRoViewTy locTy then 1
+                    elif not isProjected then
+                        if (_sLoc.SlotInfo.[li] &&& 1) <> 0 then 2 else 1
+                    elif isByRefTy locTy || isOutRefTy locTy || isViewTy locTy || isWoViewTy locTy || isAnyArrTy locTy || (_sLoc.SlotInfo.[li] &&& 1) <> 0 || (locTy >= (int TypeRange.RecBase) && locTy < (int TypeRange.DuBase)) then 2
+                    else 1
+                else 0
+            else 0
+        | NodeKind.Field ->
+            if toFieldKind ast.F4.[o].Idx = FieldKind.RecordField then
+                let recvN = ast.F1.[o].Idx
+                let baseW = tcAmpLvalueWritable recvN true ast sym (depth + 1)
+                if baseW = 0 then 0
+                elif baseW = 1 then 1
+                else
+                    let recvTy = if recvN >= 0 && recvN < ast.Ty.Length then ast.Ty.[recvN].Idx else (int PrimType.Unknown)
+                    let fIdx = ast.F5.[o]
+                    if recvTy >= (int TypeRange.RecBase) && recvTy < (int TypeRange.DuBase) && fIdx >= 0 then
+                        let recId = recvTy - (int TypeRange.RecBase)
+                        if recId >= 0 && recId < _sRec.FldStart.Length then
+                            let fldSlot = _sRec.FldStart.[recId] + fIdx
+                            if isRecFldMutable sym fldSlot then 2 else 1
+                        else 1
+                    else 1
+            else 0
+        | NodeKind.Index ->
+            let arrN = ast.F1.[o].Idx
+            if arrN >= 0 && arrN < ast.Ty.Length then
+                let arrTy = ast.Ty.[arrN].Idx
+                if isRoViewTy arrTy then 1
+                elif isViewTy arrTy || isWoViewTy arrTy || isAnyArrTy arrTy then 2
+                else 1
+            else 0
+        | _ -> 0
+
+let tcRefEnvLookup (envHash: int array) (envSafe: int array) (cnt: int) (h: int) : int =
+    require (cnt >= 0 && cnt <= envHash.Length && envHash.Length = envSafe.Length)
+    ensure fun r -> r >= 0 && r <= 2
+    let mutable i = cnt - 1
+    let mutable found = 0
+    let mutable hit = false
+    while i >= 0 && not hit do
+        invariant (-1 <= i && i < cnt && 0 <= found && found <= 2)
+        decreases (i + 1)
+        if envHash.[i] = h then
+            let v = envSafe.[i]
+            found <- if v >= 0 && v <= 2 then v else 0
+            hit <- true
+        i <- i - 1
+    found
+
+let tcRefEnvPush (envHash: int array) (envSafe: int array) (cntRef: int array) (h: int) (v: int) : bool =
+    require (cntRef.Length >= 1 && envHash.Length = envSafe.Length)
+    let c = cntRef.[0]
+    if c >= 0 && c < envHash.Length then
+        envHash.[c] <- h
+        envSafe.[c] <- if v >= 0 && v <= 2 then v else 0
+        cntRef.[0] <- c + 1
+        true
+    else false
+
+let rec tcRefBindPatZero (pid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (envHash: int array) (envSafe: int array) (cntRef: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 32 && cntRef.Length >= 1 && envHash.Length = envSafe.Length)
+    decreases (32 - depth)
+    if pid < 0 || pid >= ast.Kind.Length then true
+    elif depth >= 32 then false
+    else
+        let o = pid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.PatVar ->
+            if toPatVarKind ast.F4.[o].Idx = PatVarKind.Bind && ast.F1.[o].Idx >= 0 then
+                let nt = ast.F1.[o].Idx
+                tcRefEnvPush envHash envSafe cntRef (hashSlice src (tokStart tok nt) (tokLen tok nt) 1) 0
+            else true
+        | NodeKind.PatAnd | NodeKind.PatCons ->
+            let ok1 = tcRefBindPatZero ast.F1.[o].Idx src tok ast ex envHash envSafe cntRef (depth + 1)
+            let ok2 = tcRefBindPatZero ast.F2.[o].Idx src tok ast ex envHash envSafe cntRef (depth + 1)
+            ok1 && ok2
+        | NodeKind.PatArr | NodeKind.PatTup ->
+            let ps = ast.F1.[o].Idx
+            let pc = ast.F2.[o].Idx
+            if ps >= 0 && pc >= 0 && ps + pc <= ex.Length then
+                let mutable ok = true
+                let mutable i = 0
+                while i < pc do
+                    invariant (0 <= i && i <= pc)
+                    decreases (pc - i)
+                    if not (tcRefBindPatZero ex.[ps + i] src tok ast ex envHash envSafe cntRef (depth + 1)) then ok <- false
+                    i <- i + 1
+                ok
+            else false
+        | NodeKind.PatCtor ->
+            let ps = ast.F2.[o].Idx
+            let pc = ast.F3.[o].Idx
+            if ps >= 0 && pc >= 0 && ps + pc <= ex.Length then
+                let mutable ok = true
+                let mutable i = 0
+                while i < pc do
+                    invariant (0 <= i && i <= pc)
+                    decreases (pc - i)
+                    if not (tcRefBindPatZero ex.[ps + i] src tok ast ex envHash envSafe cntRef (depth + 1)) then ok <- false
+                    i <- i + 1
+                ok
+            else false
+        | _ -> true
+
+/// Provenance safety of a ref/view expression (`isAddrTarget = false`) or address-of target (`isAddrTarget = true`):
+/// `2` = provably tied to input `byref`/`inref`/`outref`/`View` storage (safe to return as passing ref),
+/// `1` = provably tied to input `View`/array storage (safe as base for element borrow `&v.[i]` or `View.itemRef`),
+/// `0` = local, by-value parameter, temporary, or unknown (fail-closed).
+let rec tcRefExprSafeKind (nid: int) (isAddrTarget: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (envHash: int array) (envSafe: int array) (cntRef: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 32 && cntRef.Length >= 1 && envHash.Length = envSafe.Length)
+    ensure fun r -> r >= 0 && r <= 2
+    decreases (32 - depth)
+    let c0 = cntRef.[0]
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 || c0 < 0 || c0 > envHash.Length then 0
+    else
+        let o = nid
+        if isAddrTarget then
+            match toNodeKind ((int ast.Kind.[o])) with
+            | NodeKind.Var ->
+                if toVarKind ast.F4.[o].Idx = VarKind.Local then
+                    let nt = ast.F1.[o].Idx
+                    if nt >= 0 then
+                        let k = tcRefEnvLookup envHash envSafe c0 (hashSlice src (tokStart tok nt) (tokLen tok nt) 1)
+                        if k = 2 then 2 else 0
+                    else 0
+                else 0
+            | NodeKind.Field ->
+                if toFieldKind ast.F4.[o].Idx = FieldKind.RecordField then
+                    tcRefExprSafeKind ast.F1.[o].Idx true src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                else 0
+            | NodeKind.Index ->
+                let baseK = tcRefExprSafeKind ast.F1.[o].Idx false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                if baseK >= 1 then 2 else 0
+            | _ -> 0
+        else
+            match toNodeKind ((int ast.Kind.[o])) with
+            | NodeKind.Var ->
+                if toVarKind ast.F4.[o].Idx = VarKind.Local then
+                    let nt = ast.F1.[o].Idx
+                    if nt >= 0 then
+                        tcRefEnvLookup envHash envSafe c0 (hashSlice src (tokStart tok nt) (tokLen tok nt) 1)
+                    else 0
+                else 0
+            | NodeKind.Unary ->
+                if ast.F1.[o].Idx = (int TokenKind.Amp) then
+                    tcRefExprSafeKind ast.F2.[o].Idx true src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                else 0
+            | NodeKind.Slice ->
+                let baseK = tcRefExprSafeKind ast.F1.[o].Idx false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                if baseK >= 1 then 1 else 0
+            | NodeKind.If ->
+                let tk = tcRefExprSafeKind ast.F2.[o].Idx false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                let ek = tcRefExprSafeKind ast.F3.[o].Idx false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                if tk < ek then tk else ek
+            | NodeKind.Check ->
+                let tk = tcRefExprSafeKind ast.F3.[o].Idx false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                let ek = tcRefExprSafeKind ast.F4.[o].Idx false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                if tk < ek then tk else ek
+            | NodeKind.Block ->
+                let bs = ast.F1.[o].Idx
+                let bc = ast.F2.[o].Idx
+                if bs >= 0 && bc > 0 && bs + bc <= ex.Length then
+                    let saved = cntRef.[0]
+                    let mutable envOk = true
+                    let mutable i = 0
+                    while i < bc - 1 do
+                        invariant (0 <= i && i <= bc - 1)
+                        decreases (bc - 1 - i)
+                        let sn = ex.[bs + i]
+                        if sn >= 0 && sn < ast.Kind.Length then
+                            let sk = toNodeKind ((int ast.Kind.[sn]))
+                            if sk = NodeKind.Let then
+                                let nt = ast.F1.[sn].Idx
+                                let rhsN = ast.F2.[sn].Idx
+                                let finalTy = ast.F5.[sn]
+                                let rhsK =
+                                    if isPassingRefTy finalTy then
+                                        let rk = tcRefExprSafeKind rhsN false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                                        if rk = 2 then 2 else 0
+                                    elif isAnyViewTy finalTy || isAnyArrTy finalTy then
+                                        let rk = tcRefExprSafeKind rhsN false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                                        if rk >= 1 then 1 else 0
+                                    else 0
+                                if nt >= 0 then
+                                    if not (tcRefEnvPush envHash envSafe cntRef (hashSlice src (tokStart tok nt) (tokLen tok nt) 1) rhsK) then envOk <- false
+                            elif sk = NodeKind.LetTup then
+                                let ns = ast.F1.[sn].Idx
+                                let ar = ast.F2.[sn].Idx
+                                if ns >= 0 && ar >= 0 && ns + ar <= ex.Length then
+                                    let mutable ti = 0
+                                    while ti < ar do
+                                        invariant (0 <= ti && ti <= ar)
+                                        decreases (ar - ti)
+                                        let nt = ex.[ns + ti]
+                                        if nt >= 0 then
+                                            if not (tcRefEnvPush envHash envSafe cntRef (hashSlice src (tokStart tok nt) (tokLen tok nt) 1) 0) then envOk <- false
+                                        ti <- ti + 1
+                        i <- i + 1
+                    if envOk then
+                        let res = tcRefExprSafeKind ex.[bs + bc - 1] false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                        cntRef.[0] <- saved
+                        res
+                    else
+                        cntRef.[0] <- saved
+                        0
+                else 0
+            | NodeKind.Match ->
+                let armS = ast.F2.[o].Idx
+                let armC = ast.F3.[o].Idx
+                if armS >= 0 && armC > 0 && armS + armC <= ex.Length then
+                    let mutable minK = 2
+                    let mutable ai = 0
+                    while ai < armC do
+                        invariant (0 <= ai && ai <= armC && 0 <= minK && minK <= 2)
+                        decreases (armC - ai)
+                        let armN = ex.[armS + ai]
+                        if armN >= 0 && armN < ast.Kind.Length then
+                            let saved = cntRef.[0]
+                            let patOk = tcRefBindPatZero ast.F1.[armN].Idx src tok ast ex envHash envSafe cntRef (depth + 1)
+                            if patOk then
+                                let ak = tcRefExprSafeKind ast.F3.[armN].Idx false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                                cntRef.[0] <- saved
+                                if ak < minK then minK <- ak
+                            else
+                                cntRef.[0] <- saved
+                                minK <- 0
+                        else minK <- 0
+                        ai <- ai + 1
+                    minK
+                else 0
+            | NodeKind.Call ->
+                let ck = ast.F4.[o].Idx
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                if aS >= 0 && aC >= 0 && aS + aC <= ex.Length then
+                    if ck = (int CallKind.ViewOfArray) && aC >= 1 then
+                        let ak = tcRefExprSafeKind ex.[aS] false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                        if ak >= 1 then 1 else 0
+                    elif ck = (int CallKind.ViewSlice) && aC >= 3 then
+                        let ak = tcRefExprSafeKind ex.[aS + 2] false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                        if ak >= 1 then 1 else 0
+                    else
+                        let mutable hasRefArg = false
+                        let mutable allSafe = true
+                        let mutable ai = 0
+                        while ai < aC && allSafe do
+                            invariant (0 <= ai && ai <= aC)
+                            decreases (aC - ai)
+                            let argN = ex.[aS + ai]
+                            if argN >= 0 && argN < ast.Kind.Length then
+                                let argTy = ast.Ty.[argN].Idx
+                                let isAmp = (int ast.Kind.[argN]) = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp)
+                                if isAmp || isPassingRefTy argTy then
+                                    hasRefArg <- true
+                                    let sk = tcRefExprSafeKind argN false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                                    if sk <> 2 then allSafe <- false
+                                elif isAnyViewTy argTy || isAnyArrTy argTy then
+                                    hasRefArg <- true
+                                    let sk = tcRefExprSafeKind argN false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                                    if sk < 1 then allSafe <- false
+                            ai <- ai + 1
+                        if hasRefArg && allSafe then 2 else 0
+                else 0
+            | _ -> 0
+
+let rec tcRefCheckTail (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (envHash: int array) (envSafe: int array) (cntRef: int array) (depth: int) : unit =
+    require (0 <= depth && depth <= 32 && cntRef.Length >= 1 && envHash.Length = envSafe.Length)
+    decreases (32 - depth)
+    if nid < 0 || nid >= ast.Kind.Length then ()
+    elif depth >= 32 then
+        let et = tcAstTok ast nid 0
+        reportOblDiagAt "CCS8023 [BorrowedRefEscape]: cannot return borrowed reference to local variable, by-value parameter, or temporary" (if et >= 0 then tokStart tok et else 0) (if et >= 0 then tokLen tok et else 1) (int DiagKind.StructEscape) sym st
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Block ->
+            let bs = ast.F1.[o].Idx
+            let bc = ast.F2.[o].Idx
+            if bs >= 0 && bc > 0 && bs + bc <= ex.Length then
+                let saved = cntRef.[0]
+                let mutable envOk = true
+                let mutable i = 0
+                while i < bc - 1 do
+                    invariant (0 <= i && i <= bc - 1)
+                    decreases (bc - 1 - i)
+                    let sn = ex.[bs + i]
+                    if sn >= 0 && sn < ast.Kind.Length then
+                        let sk = toNodeKind ((int ast.Kind.[sn]))
+                        if sk = NodeKind.Let then
+                            let nt = ast.F1.[sn].Idx
+                            let rhsN = ast.F2.[sn].Idx
+                            let finalTy = ast.F5.[sn]
+                            let rhsK =
+                                if isPassingRefTy finalTy then
+                                    let rk = tcRefExprSafeKind rhsN false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                                    if rk = 2 then 2 else 0
+                                elif isAnyViewTy finalTy || isAnyArrTy finalTy then
+                                    let rk = tcRefExprSafeKind rhsN false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                                    if rk >= 1 then 1 else 0
+                                else 0
+                            if nt >= 0 then
+                                if not (tcRefEnvPush envHash envSafe cntRef (hashSlice src (tokStart tok nt) (tokLen tok nt) 1) rhsK) then envOk <- false
+                        elif sk = NodeKind.LetTup then
+                            let ns = ast.F1.[sn].Idx
+                            let ar = ast.F2.[sn].Idx
+                            if ns >= 0 && ar >= 0 && ns + ar <= ex.Length then
+                                let mutable ti = 0
+                                while ti < ar do
+                                    invariant (0 <= ti && ti <= ar)
+                                    decreases (ar - ti)
+                                    let nt = ex.[ns + ti]
+                                    if nt >= 0 then
+                                        if not (tcRefEnvPush envHash envSafe cntRef (hashSlice src (tokStart tok nt) (tokLen tok nt) 1) 0) then envOk <- false
+                                    ti <- ti + 1
+                    i <- i + 1
+                if envOk then
+                    tcRefCheckTail ex.[bs + bc - 1] src tok ast ex sym st envHash envSafe cntRef (depth + 1)
+                else
+                    let et = tcAstTok ast ex.[bs + bc - 1] 0
+                    reportOblDiagAt "CCS8023 [BorrowedRefEscape]: cannot return borrowed reference to local variable, by-value parameter, or temporary" (if et >= 0 then tokStart tok et else 0) (if et >= 0 then tokLen tok et else 1) (int DiagKind.StructEscape) sym st
+                cntRef.[0] <- saved
+        | NodeKind.If ->
+            tcRefCheckTail ast.F2.[o].Idx src tok ast ex sym st envHash envSafe cntRef (depth + 1)
+            tcRefCheckTail ast.F3.[o].Idx src tok ast ex sym st envHash envSafe cntRef (depth + 1)
+        | NodeKind.Check ->
+            tcRefCheckTail ast.F3.[o].Idx src tok ast ex sym st envHash envSafe cntRef (depth + 1)
+            tcRefCheckTail ast.F4.[o].Idx src tok ast ex sym st envHash envSafe cntRef (depth + 1)
+        | NodeKind.Match ->
+            let armS = ast.F2.[o].Idx
+            let armC = ast.F3.[o].Idx
+            if armS >= 0 && armC >= 0 && armS + armC <= ex.Length then
+                let mutable ai = 0
+                while ai < armC do
+                    invariant (0 <= ai && ai <= armC)
+                    decreases (armC - ai)
+                    let armN = ex.[armS + ai]
+                    if armN >= 0 && armN < ast.Kind.Length then
+                        let saved = cntRef.[0]
+                        let patOk = tcRefBindPatZero ast.F1.[armN].Idx src tok ast ex envHash envSafe cntRef (depth + 1)
+                        if patOk then
+                            tcRefCheckTail ast.F3.[armN].Idx src tok ast ex sym st envHash envSafe cntRef (depth + 1)
+                        else
+                            let et = tcAstTok ast ast.F3.[armN].Idx 0
+                            reportOblDiagAt "CCS8023 [BorrowedRefEscape]: cannot return borrowed reference to local variable, by-value parameter, or temporary" (if et >= 0 then tokStart tok et else 0) (if et >= 0 then tokLen tok et else 1) (int DiagKind.StructEscape) sym st
+                        cntRef.[0] <- saved
+                    ai <- ai + 1
+        | _ ->
+            if tcRefExprSafeKind nid false src tok ast ex sym envHash envSafe cntRef (depth + 1) <> 2 then
+                let et = tcAstTok ast nid 0
+                reportOblDiagAt "CCS8023 [BorrowedRefEscape]: cannot return borrowed reference to local variable, by-value parameter, or temporary" (if et >= 0 then tokStart tok et else 0) (if et >= 0 then tokLen tok et else 1) (int DiagKind.StructEscape) sym st
+
+/// Reject any function returning `byref<'T>` / `inref<'T>` / `outref<'T>` whose return paths can borrow a local variable,
+/// by-value parameter, or temporary rather than caller-owned input `byref`/`inref`/`View` storage (Set 0235).
+/// @spec-rule: rule.borrow.ref-return-no-local@0235
+/// @spec-diag: CLEF7003@0235
+let tcCheckRefReturnNoLocal (bodyN: int) (pStart: int) (pCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if bodyN >= 0 && bodyN < ast.Kind.Length && st.[(stSlotIdx StateSlot.InContract)] = (int ContractTier.Runtime) then
+        let envHash : int array = Array.zeroCreate 256
+        let envSafe : int array = Array.zeroCreate 256
+        let cntRef : int array = Array.zeroCreate 1
+        let mutable ok = true
+        if pStart >= 0 && pCnt > 0 && pStart + pCnt <= ex.Length then
+            let mutable pi = 0
+            while pi < pCnt do
+                invariant (0 <= pi && pi <= pCnt)
+                decreases (pCnt - pi)
+                let pn = ex.[pStart + pi]
+                if pn >= 0 && pn < ast.Kind.Length then
+                    let pnt = ast.F1.[pn].Idx
+                    let pty = ast.Ty.[pn].Idx
+                    if pnt >= 0 then
+                        let pk =
+                            if isPassingRefTy pty then 2
+                            elif isAnyViewTy pty || isAnyArrTy pty then 1
+                            else 0
+                        if not (tcRefEnvPush envHash envSafe cntRef (hashSlice src (tokStart tok pnt) (tokLen tok pnt) 1) pk) then ok <- false
+                pi <- pi + 1
+        if ok then
+            tcRefCheckTail bodyN src tok ast ex sym st envHash envSafe cntRef 0
+        else
+            let et = tcAstTok ast bodyN 0
+            reportOblDiagAt "CCS8023 [BorrowedRefEscape]: cannot return borrowed reference to local variable, by-value parameter, or temporary" (if et >= 0 then tokStart tok et else 0) (if et >= 0 then tokLen tok et else 1) (int DiagKind.StructEscape) sym st
+
 

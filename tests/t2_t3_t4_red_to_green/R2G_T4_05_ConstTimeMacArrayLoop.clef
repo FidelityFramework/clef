@@ -7,6 +7,7 @@ let verifyMac (pubLen: int) (secretA: int array) (secretB: int array) : int =
         i <- i + 1
     diff
 
+/// @spec-test: rule.require.premise@0038, rule.bitwise.exclusive-or-value@0050, rule.bitwise.or-value@0050, rule.index.required@0062
 prove macIsConstantTime (pubLen: int) (secretA: int array) (secretB: int array) =
     require (0 <= pubLen && pubLen <= secretA.Length && pubLen <= secretB.Length)
     require (secretA.Length = secretB.Length)

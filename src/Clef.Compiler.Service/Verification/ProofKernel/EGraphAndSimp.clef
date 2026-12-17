@@ -1927,6 +1927,7 @@ let rec pkIsPureExprCore (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore
                 ok
         | _ -> false
 
+/// @spec-rule: rule.contract.pure@0031
 let pkIsPureExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     let visFn : int array = Array.zeroCreate 32
     pkIsPureExprCore nid ast ex sym visFn 0 depth
@@ -3305,6 +3306,7 @@ let rec egInternPat (patN: int) (eg: RelEnvStore) (src: int array) (tok: TokenSo
                     egInternRaw eg (int EgNodeKind.Ctor) pTag sCnt a0 a1 a2 a3 (-1)
         | _ -> -1
 
+/// @spec-rule: rule.premise.arm.pattern-matched@0033, rule.premise.only-what-holds@0033
 let egAssertMatchPat (scrutN: int) (patN: int) (eg: RelEnvStore) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     let eArr : int array = Array.zeroCreate 1
@@ -3316,6 +3318,7 @@ let egAssertMatchPat (scrutN: int) (patN: int) (eg: RelEnvStore) (src: int array
 
 /// Verify triangle inequality `abs(A) <= abs(B) + abs(C)` over Z:
 /// holds iff `A == s1 * B + s2 * C` for some `(s1, s2) in {+1, -1}^2`!
+/// @spec-rule: rule.abs.value@0089, rule.standing.unknown-not-reported-otherwise@0009
 let pkVerifyTriangleInequality (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     require (defCnt >= 0)
     if lhsN >= 0 && rhsN >= 0 &&

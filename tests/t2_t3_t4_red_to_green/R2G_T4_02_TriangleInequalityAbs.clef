@@ -1,3 +1,4 @@
+/// @spec-test: rule.abs.value@0089, rule.require.premise@0038, rule.lemma.at-module-level@0039
 prove errorBoundTriangle (hw: int) (mid: int) (exact: int) (e1: int) (e2: int) =
     require (abs (hw - mid) <= e1)
     require (abs (mid - exact) <= e2)

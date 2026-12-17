@@ -1,3 +1,4 @@
+/// @spec-test: rule.attribute.removed-hard-cutover@0211, rule.trait.closed-table@0211, CLEF6003@0230
 module R2G_0008_08_Neg_RemovedAndVestigialAttrs
 
 // case Struct
@@ -72,6 +73,18 @@ let sampleUnlisted () : int = 1
 // case Advanced
 [<Advanced>]
 let sampleAdvanced () : int = 1
+
+// case IncrementalCutoff (Set 0230)
+[<IncrementalCutoff>]
+let sampleCutoff () : int = 1
+
+// case RpcPriority (Set 0228)
+[<RpcPriority>]
+let sampleRpcPriority () : int = 1
+
+// case SupervisedRpc (Set 0228)
+[<SupervisedRpc>]
+let sampleSupervisedRpc () : int = 1
 
 // case UnknownTrait
 type Bad : bogusTrait = { X: int }

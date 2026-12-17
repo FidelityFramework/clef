@@ -603,6 +603,7 @@ let csResolveExternalAbbrev (abId: int) (src: int array) (ast: AstSoA) (sym: Sym
     outArr.[2] <- effSm
 
 /// Recursively expand type abbreviations inside a type AST node (`depth < 16` cycle-safe; emits `CCS8514` on depth exhaustion).
+/// @spec-rule: rule.type-abbreviation.same-as-abbreviated@0028
 let rec csExpandAbbrevTypeNode (tyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
@@ -961,6 +962,8 @@ let rec csTypeAstRefsAbbrev (tyN: int) (src: int array) (tok: TokenSoA) (ast: As
 
 /// Verify zero cyclic constrained type abbreviations (both RHS and `when` constraint clauses -> CCS8511).
 /// Marks cyclic abbreviations (`AbbrevCycleState.Cyclic`) so later type resolution breaks cycles cleanly without stack overflow.
+/// @spec-rule: rule.type-abbreviation.not-cyclic@0028
+/// @spec-diag: CLEF3010@0028
 let csValidateAbbrevCycles (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sAbbrev = sym.Cs.Abbrev
     if sym.Raw.Length > (symSlot SymRegion.CsCurScope) then
@@ -1009,6 +1012,8 @@ let csIsWidthNamedTok (src: int array) (tok: TokenSoA) (t: int) : bool =
     tokEqLit src tok t "double" || tokEqLit src tok t "decimal" || tokEqLit src tok t "nativeint" || tokEqLit src tok t "unativeint"
 
 /// Scan a type AST node for width-named primitives (returns offending token or -1 -> CCS8706).
+/// @spec-rule: rule.numeric.no-width-named-type@0024
+/// @spec-diag: CLEF3024@0026
 let rec csFindWidthNamedInTypeAst (tyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : int =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)

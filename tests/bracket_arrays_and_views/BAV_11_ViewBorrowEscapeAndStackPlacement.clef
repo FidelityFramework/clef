@@ -1,5 +1,6 @@
 // clef#242: Positive and fail-closed negative controls for non-escaping View / ReadOnlyView
 // borrow propagation in Baker escape analysis (`spec/memory-regions.md` §Stack, §Lifetime Constraints).
+/// @spec-test: rule.borrow.no-escape@0168, rule.region.lifetime-containment@0167, rule.placement.general-four-point-lattice@0225, rule.view.same-elements@0060
 module BAV_11_ViewBorrowEscapeAndStackPlacement
 
 type ViewBox = {

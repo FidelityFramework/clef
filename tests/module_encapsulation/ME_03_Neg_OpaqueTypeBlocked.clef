@@ -1,3 +1,4 @@
+/// @spec-test: rule.signature.abstract-type.opaque@0162, CLEF6013@0162
 module ME_03_Neg_OpaqueTypeBlocked
 
 signature

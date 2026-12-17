@@ -20,6 +20,7 @@ let isDigit (c: int) : bool =
 let isHexDigit (c: int) : bool =
     (c >= int '0' && c <= int '9') || (c >= int 'A' && c <= int 'F') || (c >= int 'a' && c <= int 'f')
 
+/// @spec-rule: rule.keyword.word-is-not-identifier@0016, rule.keyword.contextual-is-identifier-elsewhere@0016, rule.literal-definition.word-not-reserved@0087
 let classifyKeyword (src: int array) (s: int) (l: int) : int =
     match l with
     | 2 ->
@@ -162,6 +163,8 @@ let lexHexVal (c: int) : int =
 
 /// Validate string escape sequence at `src.[escPos]` (`\`).
 /// Returns the number of source bytes consumed (`>= 2`, always `escPos + ret <= n`).
+/// @spec-rule: rule.character.no-surrogate@0025, rule.literal.octet.trigraph-at-most-255@0085, rule.literal.octet.trigraph-value@0085
+/// @spec-diag: CLEF2008@0085
 let validateStrEscape (src: int array) (n: int) (escPos: int) (tok: TokenSoA) (st: int array) : int =
     require (escPos >= 0 && escPos + 1 < n && n <= src.Length)
     ensure (fun r -> r >= 2 && escPos + r <= n)
@@ -220,6 +223,8 @@ let validateStrEscape (src: int array) (n: int) (escPos: int) (tok: TokenSoA) (s
     else
         2
 
+/// @spec-rule: rule.lexical.longest-match@0018, rule.lexical.trivia-is-discarded@0014, rule.whitespace.no-tab@0018, rule.literal.numeric.integer-before-range@0017, rule.comment.block-nests@0018, rule.comment.no-literal-inside@0018, rule.comment.order-of-preference@0018, rule.operator.keyword-wins@0020, rule.interpolated-string.brace@0079, rule.interpolated-string.balanced-holes@0182
+/// @spec-diag: CLEF2009@0018
 let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st: int array) : unit =
     require (startOff >= 0 && endOff >= startOff && endOff <= src.Length)
     let n = endOff
@@ -234,6 +239,7 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
             i <- i + 1
             col <- col + 1
         elif c = 9 then
+            emitLexErr tok i 1 (int DiagKind.LexTabChar) st
             i <- i + 1
             col <- col + 4
         elif c = 13 then

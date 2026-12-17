@@ -411,6 +411,7 @@ let lspPollSuperseded (pq: LspPendingQueue) : bool =
         lspDrainStdinIntoQueue pq
         pq.Meta.[4] <> 0
 
+/// @spec-rule: rule.proof-view.single-authority-six-states@0209, rule.interactive.one-native-pipeline@0209
 let lspAnalyzeWorkBuf
     (isCoreDoc: bool) (pq: LspPendingQueue)
     (workBuf: int array) (workLen: int) (fileSpans: FileSpanSoA)
@@ -698,6 +699,7 @@ let lspPublishAfterAnalyze
     bufEmitStr wsResp wsPos "}}"
     lspSendMessage wsResp wsPos.[0]
 
+/// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209
 let lspSendStaleGenError (idRaw: string) (reqGen: int) (curGen: int) : unit =
     let resp : int array = Array.zeroCreate 512
     let rpos : int array = Array.zeroCreate 1
@@ -710,6 +712,7 @@ let lspSendStaleGenError (idRaw: string) (reqGen: int) (curGen: int) : unit =
     bufEmitStr resp rpos "}}}"
     lspSendMessage resp rpos.[0]
 
+/// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209
 let lspRejectIfStaleGen (idRaw: string) (reqBuf: int array) (clen: int) (curGen: int) : bool =
     let reqRev = jsonGetInt reqBuf clen "revision"
     if reqRev >= 0 && reqRev <> curGen then

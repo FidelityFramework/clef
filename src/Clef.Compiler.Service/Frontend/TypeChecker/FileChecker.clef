@@ -434,6 +434,7 @@ let tcDocAttrMerge (itemKind: int) (itemId: int) (flags: int) (grpSlot: int) (li
 /// Pass 1a-doc (`source-documentation.md` §1.4): for each documentable declaration in `ex.[dStart .. dStart+dCnt-1]`, run the
 /// lightweight `/// @tag:` scan and merge `@group:` / `@deprecated:` / `@experimental:` / `@unlisted` / `@advanced` into
 /// `sym.Ext.DocAttr`. Item resolution (the only non-O(doc-bytes) step) runs only for declarations carrying a recognized tag.
+/// @spec-rule: rule.doc-comment.attachment@0212, rule.doc-comment.markdown-only@0212, rule.doc-comment.parse-only-invariance@0212
 let tcScanDeclDocTags (dStart: int) (dCnt: int) (srcLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (0 <= dStart && 0 <= dCnt && 0 <= srcLen && srcLen <= src.Length)
     let _sFn = sym.Core.Fn
@@ -499,6 +500,8 @@ let tcScanDeclDocTags (dStart: int) (dCnt: int) (srcLen: int) (src: int array) (
                             tcDocAttrMerge itemKind itemId (m &&& DOC_SCAN_FLAG_MASK) grpSlot lifeSlot sym
         i <- i + 1
 
+/// @spec-rule: rule.contracts.position-permitted@0012, rule.module.strict-file-order@0160, rule.signature.conformance@0162, rule.signature.hides-unlisted@0162, rule.module.do.unit-type@0163
+/// @spec-diag: CLEF3049@0024, CLEF3050@0024, CLEF4002@0150, CLEF4018@0163, CLEF5002@0012, CLEF5006@0159, CLEF6012@0162
 let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     require (pfx.Length >= 10)
     let _sConst = sym.Core.Const
@@ -1247,6 +1250,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                 let bodyTy = checkExpr bodyNode retTy src tok ast ex sym strBuf st
                 if bodyTy >= (int TypeRange.FnBase) && bodyTy < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr bodyNode ast ex sym st 0
+                let effRetP2 = if retTy <> (int PrimType.Unknown) then retTy else bodyTy
+                if isPassingRefTy effRetP2 then
+                    tcCheckRefReturnNoLocal bodyNode pStart pCnt src tok ast ex sym st
                 if retTy = (int PrimType.Unknown) then
                     _sFn.RetTy.[fo] <- if bodyTy <> (int PrimType.Unknown) then bodyTy else (int PrimType.Int)
                     if ownerTag > 0 then
@@ -1836,6 +1842,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                                     _sFn.Aux.[altFo] <- -1
                                     st.[(stSlotIdx StateSlot.CurFn)] <- altCfi
                                     let altBodyTy = checkExpr cBodyAlt initRetAlt src tok ast ex sym strBuf st
+                                    let effRetAlt = if initRetAlt <> (int PrimType.Unknown) then initRetAlt else altBodyTy
+                                    if isPassingRefTy effRetAlt then
+                                        tcCheckRefReturnNoLocal cBodyAlt cPStartAlt tpCntP src tok ast ex sym st
                                     if initRetAlt = (int PrimType.Unknown) then
                                         _sFn.RetTy.[altFo] <- if altBodyTy <> (int PrimType.Unknown) then altBodyTy else (int PrimType.Int)
                                     if initRetAlt <> (int PrimType.Unknown) then

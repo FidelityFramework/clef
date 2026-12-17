@@ -285,6 +285,8 @@ let naTyConOf (nt: int) (aCnt: int) (aStart: int) (src: int array) (tok: TokenSo
     else 0
 
 /// Resolves `Signal<'A, 'Step, 'Val>` (CCS8560 when `'A` is not an `axis`); `Unknown` on failure.
+/// @spec-rule: rule.axis.sort-and-identity@0178, rule.signal.dimension-match@0178
+/// @spec-diag: CLEF3002@0178
 let naResolveSignalTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let nt = ast.F1.[tn].Idx
     let aStart = ast.F2.[tn].Idx
@@ -305,6 +307,8 @@ let naResolveSignalTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstS
 
 /// Resolves the axis list `[s0; ...; ..'Rest]` into `roles` / `axes`; returns the rank (tail id in `tailOut.[0]`) or
 /// `-1` after reporting CCS8560 (unknown axis / misplaced tail / rank) or CCS8561 (duplicate slot).
+/// @spec-rule: rule.axis.sort-and-identity@0178, rule.named-tensor.no-duplicate-bare-axis@0178
+/// @spec-diag: CLEF3002@0178, CLEF3003@0178
 let naResolveAxisList (ln: int) (roles: int array) (axes: int array) (tailOut: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let start = ast.F1.[ln].Idx
     let cnt = ast.F2.[ln].Idx
@@ -889,6 +893,8 @@ let naDualAxis (axisTag: int) (expectedTy: int) (headTok: int) (src: int array) 
 // ---- Checker entry points --------------------------------------------------
 
 /// Reports the static result code `rc` of an RFC 0014 check at token `t` (no-op for `NA_OK`).
+/// @spec-rule: rule.axis.sort-and-identity@0178, rule.named-tensor.no-duplicate-bare-axis@0178, rule.named-tensor.explicit-broadcast@0178, rule.named-tensor.shared-extent@0178, rule.named-tensor.flatten-linear@0178, rule.named-tensor.no-source-layout@0178, rule.named-tensor.zero-copy-contract@0178, rule.named-tensor.stride-agreement@0178
+/// @spec-diag: CLEF3002@0178, CLEF3003@0178, CLEF3004@0178, CLEF3005@0178, CLEF3006@0178, CLEF3007@0178, CLEF3008@0178, CLEF3009@0178
 let naReportCode (rc: int) (t: int) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
     if rc = NA_ERR_AXIS_MISMATCH then naDiagTok "CCS8560 [AxisMismatch]: the named axis is not present in this tensor or signal" t (int DiagKind.AxisMismatch) tok sym st
     elif rc = NA_ERR_DUP_BARE then naDiagTok "CCS8561 [DuplicateBareAxis]: the result would carry the same untagged axis twice" t (int DiagKind.DuplicateBareAxis) tok sym st
@@ -1152,6 +1158,8 @@ let naCheckBinop (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) (src: int
 /// signals compare axis identity (CCS8560) then measures (CCS8040); tensors compare element types and slot lists,
 /// a row tail `..'Rest` on either side binding the remaining slots (`naCheckSingleTailMatch`, CCS8560).
 /// Returns the type the node settles to (`expTy` once reported or accepted).
+/// @spec-rule: rule.axis.sort-and-identity@0178, rule.signal.dimension-match@0178
+/// @spec-diag: CLEF3002@0178, CLEF3050@0024
 let naSettleAt (o: int) (expTy: int) (actTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let t = tcAstTok ast o 0
     if naIsSignalTy sym expTy && naIsSignalTy sym actTy then
@@ -2102,6 +2110,8 @@ let rec naHasAxisDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int array) (
 
 /// Validates every `axis` declaration: `axis x = basis B` must name a declared `basis` (CCS8546), and a dimension
 /// annotation must resolve against the RFC 0011 dimension table (reported by the scale graph evaluation).
+/// @spec-rule: rule.basis-frame.sort-mismatch@0174, rule.axis.sort-and-identity@0178
+/// @spec-diag: CLEF3038@0174
 let naValidateAxisDecls (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let bound = gfAstBound ast st
     let axN : int array = Array.create 256 (-1)

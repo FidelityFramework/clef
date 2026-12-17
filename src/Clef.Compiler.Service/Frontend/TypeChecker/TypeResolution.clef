@@ -82,6 +82,8 @@ let accessParamFlags (ty: int) : int =
     elif isWoViewTy ty then (int ParamAttrFlag.WriteOnly)
     else 0
 
+/// @spec-rule: rule.inline-callback.supplied@0211
+/// @spec-diag: CLEF3049@0024
 let setAccessParamType (pn: int) (ty: int) (ast: AstSoA) (tok: TokenSoA) (sym: SymStore) (st: int array) : unit =
     let flags = ast.F3.[pn].Idx ||| accessParamFlags ty
     ast.F3.[pn] <- nodeIndex flags
@@ -90,10 +92,14 @@ let setAccessParamType (pn: int) (ty: int) (ast: AstSoA) (tok: TokenSoA) (sym: S
         let nt = ast.F1.[pn].Idx
         reportOblDiagAt "CCS0001 [TypeMismatch]: inline callback parameter requires a function type" (if nt >= 0 then tokStart tok nt else 0) (if nt >= 0 then tokLen tok nt else 1) (int DiagKind.TypeMismatch) sym st
 
+/// @spec-rule: rule.access-kind.read-permitted@0145
+/// @spec-diag: CLEF4030@0145
 let checkViewLoad (ty: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
     if isWoViewTy ty then
         reportOblDiagAt "CCS8021 [AccessWriteOnly]: cannot read elements of a write-only view" off len (int DiagKind.AccessWriteOnly) sym st
 
+/// @spec-rule: rule.access-kind.narrowing-only@0145, rule.access-kind.explicit-narrowing@0145, rule.access-kind.passing-types@0145
+/// @spec-diag: CLEF3049@0024, CLEF4031@0180
 let checkAccessCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
     if expTy <> actTy && expTy <> (int PrimType.Unknown) && actTy <> (int PrimType.Unknown) then
         if sameAccessFamily expTy actTy then
@@ -268,6 +274,8 @@ let rec tcRefineEmptyContainerNode (nid: int) (targetTy: int) (ast: AstSoA) (ex:
                     tcRefineEmptyContainerNode ast.F3.[o].Idx targetTy ast ex sym (depth + 1)
             | _ -> ()
 
+/// @spec-rule: rule.type.syntactic-is-converted@0023, rule.numeric.no-width-named-type@0024, rule.type.named.definition-exists@0026, rule.type.named.same-type@0026, rule.constraint.closed-set.member-required@0027
+/// @spec-diag: CLEF3024@0026, CLEF3026@0027, CLEF3049@0024, CLEF4002@0150, CLEF6012@0162
 let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (a1In: int) (a2In: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -1668,6 +1676,7 @@ let rec evalConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
 
 /// Compiler-derived `ZeroInhabited('T)` structural predicate memoized in `ZiSettledBase`/`ZiValBase` (RFC 0007 Â§4.2).
 /// Checks logical zero inhabitance across primitives, closed enums (0 enumerator or `flags`), records, tuples, and DUs.
+/// @spec-rule: rule.arena.alloc-zero-inhabited@0167, rule.array.zero-create.zero-inhabited@0216
 let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
@@ -1800,6 +1809,8 @@ let tcTrackLetArenaBinding (nameTok: int) (rhsN: int) (src: int array) (tok: Tok
                     sym.Raw.[rootIdx] <- aSlot + 1
 
 /// Propagate `struct` alignment demand from a record construction back to backing arenas.
+/// @spec-rule: rule.arena.backing-alignment@0167
+/// @spec-diag: CLEF7026@0167
 let tcPropagateRecArenaAlign (recId: int) (fStart: int) (fCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let ak = recLayoutAlignKind sym recId
     if ak = AlignmentKind.CacheLine || ak = AlignmentKind.Page then
@@ -1888,7 +1899,7 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
     elif tokEqLit src tok modT "String" then
         if tokEqLit src tok memT "toBytes" then (int CallKind.StrTobytes)
         elif tokEqLit src tok memT "fromBytes" then (int CallKind.StrFrombytes)
-        elif tokEqLit src tok memT "length" then (int CallKind.StrLen)
+        elif tokEqLit src tok memT "length" || tokEqLit src tok memT "byteLength" then (int CallKind.StrLen)
         elif tokEqLit src tok memT "concat2" then (int CallKind.StrCat2)
         else -1
     elif tokEqLit src tok modT "Bits" then
@@ -2365,6 +2376,8 @@ let tcLamCapturesMutable (lfi: int) (sym: SymStore) : bool =
         mutCap
 
 /// Enforce strict static-pure & total callback gate for collection HOFs under `InContract >= 1` (`CCS8480`/`CCS8486`/`CCS8485`).
+/// @spec-rule: rule.contract.pure@0031, rule.recursive.decreases-in-contract@0037
+/// @spec-diag: CLEF5001@0011, CLEF5003@0031, CLEF5005@0037
 let tcCheckHofCallbackInContract (cbN: int) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let tier = st.[(stSlotIdx StateSlot.InContract)]
@@ -2452,6 +2465,8 @@ let getFnTypeTag (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: in
         pi <- pi + 1
     internFnSigArr sym st pcSafe retTy ps
 
+/// @spec-rule: rule.pattern.name-type@0042, rule.pattern.tuple.type@0042, rule.pattern.constant.type@0042, rule.pattern.record.type@0051, rule.pattern.union-case.type@0053, rule.pattern.cons.is-case-pattern@0059, rule.pattern.cons.enumerable-only@0060, rule.signature.abstract-type.opaque@0162
+/// @spec-diag: CLEF3049@0024, CLEF6012@0162, CLEF6013@0162
 let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let _sConst = sym.Core.Const
     let _sDu = sym.Core.Du

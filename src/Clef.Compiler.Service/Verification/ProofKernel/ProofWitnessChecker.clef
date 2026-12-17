@@ -152,6 +152,7 @@ let pkAuditHasRecordedBaseEdge (eg: RelEnvStore) (cnt: int) (u: int) (v: int) (k
 ///   - `kind = 2`: congruence step — independently checks `Kind`/`Sym`/`Arity` equality AND that every
 ///     argument pair is already connected in the local proof checker's own union-find!
 /// Returns `true` iff every edge is valid and `lhs` and `rhs` are connected in the local proof graph.
+/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
 let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int array) (edgeCnt: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN && edges.Length >= PK_AUDIT_MAX_EDGES * 3)
     let cnt = eg.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
@@ -233,6 +234,7 @@ let pkAuditCongruenceWitness (eg: RelEnvStore) (lhs: int) (rhs: int) (edges: int
 ///   1. `1 <= edgeCnt <= 64`, every edge is active (`Tag <> 0`) with valid non-zero endpoints and safe weight.
 ///   2. Edges form a strictly CLOSED cycle: `Rhs[edges.[i]] = Lhs[edges.[(i+1) % edgeCnt]]`.
 ///   3. Exact cycle weight sum `< 0` (or `= 0` with at least one strict `<` edge).
+/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
 let pkAuditNegCycleWitness (relEnv: RelEnvStore) (liveEdges: int) (edges: int array) (edgeCnt: int) : bool =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     ensure fun r -> r = false || (edgeCnt >= 1 && edgeCnt <= edges.Length)
@@ -272,6 +274,7 @@ let pkAuditNegCycleWitness (relEnv: RelEnvStore) (liveEdges: int) (edges: int ar
 /// Independent Farkas linear infeasibility witness verifier (`Opt 7b-audit`).
 /// Verifies `mults.[0..cnt-1] >= 0`, `sum_i mults.[i] * A[i, v] = 0` for all `v in 0..varCnt-1`,
 /// and `sum_i mults.[i] * b[i] < 0` with strict overflow guards.
+/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
 let pkAuditFarkasOrCutWitness (rows: int array) (rowBase: int) (rowStride: int) (rhs: int array) (rhsBase: int) (mults: int array) (cnt: int) (varCnt: int) : bool =
     require (rowBase >= 0 && rhsBase >= 0 && rowStride >= 1 && rowStride <= 64)
     ensure fun r -> r = false || (cnt >= 1 && cnt <= 64 && varCnt >= 1 && varCnt <= 64 && varCnt <= rowStride)
@@ -809,6 +812,7 @@ let pkAuditCdclCheckRupClause (cdcl: CdclStore) (clauseLimit: int) (assumeClause
 /// and finally verifies the empty clause `[]` is RUP over all clauses `0 .. nCl - 1`.
 /// Rejects outright if any learnt-clause compaction ran (`CDCL_REDUCTIONS <> 0`: clause IDs were renumbered)
 /// or if the caller's independent `isOrig` ledger does not cover every clause ID.
+/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.premise.only-what-holds@0033
 let pkAuditCdclRup (cdcl: CdclStore) (isOrig: int array) : bool =
     require (cdcl.Hdr.Length >= CDCL_HDR_LEN)
     let nCl = cdcl.Hdr.[CDCL_NCL]

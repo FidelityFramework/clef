@@ -331,6 +331,7 @@ let rec tcInvExprHeapIndependent (nid: int) (src: int array) (tok: TokenSoA) (as
             | _ -> false
 
 /// Validate that a type-invariant pattern `patN` is irrefutable for `targetTy` and push its bound variables.
+/// @spec-rule: rule.invariant.type.irrefutable-and-bool@0159
 let rec tcCheckIrrefutableInvPat (patN: int) (targetTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : bool =
     let _sDu = sym.Core.Du
     let _sDuCase = sym.Core.DuCase
@@ -526,6 +527,8 @@ let tcIsHeaderOnlyViewStructRec (ty: int) (sym: SymStore) : bool =
                 i <- i + 1
             ok
 
+/// @spec-rule: rule.invariant.type.irrefutable-and-bool@0159, rule.invariant.type.nominal-only@0159
+/// @spec-diag: CLEF5002@0159, CLEF5006@0159
 let tcCheckOneTypeInvClause (invN: int) (targetTy: int) (ownerMod: int) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     if invN >= 0 && invN < ast.Kind.Length && (int ast.Kind.[invN]) = (int NodeKind.Invariant) then
         let kwTok = ast.F1.[invN].Idx
@@ -556,6 +559,8 @@ let tcCheckOneTypeInvClause (invN: int) (targetTy: int) (ownerMod: int) (errOff:
                 reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant predicate must be heap-state independent" kwOff kwLen (int DiagKind.TypeInvInvalid) sym st
 
 /// Type-check and validate all `NodeKind.Invariant` clauses inside `invBlk` for nominal type `targetTy`.
+/// @spec-rule: rule.invariant.type.nominal-only@0159, rule.invariant.type.required@0159
+/// @spec-diag: CLEF5006@0159
 let tcCheckTypeInvBlock (invBlk: int) (targetTy: int) (ownerMod: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     if invBlk >= 0 && invBlk < ast.Kind.Length then
         let firstTok = tcAstTok ast invBlk 0
@@ -807,6 +812,8 @@ let rec tcPolarizedInvBoundaryForbidden (ty: int) (posForeignToClef: bool) (sym:
         | _ -> false
 
 /// Enforce polarized untrusted boundary rejection (`CCS8489`) across all foreign imports & JS exports.
+/// @spec-rule: rule.invariant.type.required@0159
+/// @spec-diag: CLEF5006@0159
 let tcCheckForeignInvBoundaries (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let fnCntRaw = st.[(stSlotIdx StateSlot.FnCnt)]

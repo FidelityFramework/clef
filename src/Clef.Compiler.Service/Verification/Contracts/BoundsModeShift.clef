@@ -39,11 +39,13 @@ open Clef.Compiler.Service.Verification.Contracts.HoudiniLoops
 // =========================================================================
 
 // Proof-first soundness laws for mode-shift eligibility and slice-arm subsumption:
+/// @spec-rule: rule.index.required@0062, rule.guard.retained-not-reported-proved@0010
 prove cc_mode_shift_open_never_promotes (isClosed: int) (allDischarged: int) (callCnt: int) =
     require (isClosed = 0 && 0 <= allDischarged && allDischarged <= 1 && callCnt >= 0)
     let nextState = if isClosed <> 0 && allDischarged <> 0 && callCnt > 0 then (int ModeShiftState.ClosedDischarged) else (int ModeShiftState.OpenPending)
     ensure (nextState <> (int ModeShiftState.ClosedDischarged) && nextState = (int ModeShiftState.OpenPending))
 
+/// @spec-rule: rule.index.required@0062, rule.guard.retained-not-reported-proved@0010
 prove cc_mode_shift_requires_all_callers (dischargedCnt: int) (totalCnt: int) (edgeOvf: int) =
     require (dischargedCnt >= 0 && totalCnt >= 0 && dischargedCnt < totalCnt)
     let canPromote = if dischargedCnt = totalCnt && totalCnt > 0 && edgeOvf = 0 then 1 else 0
@@ -59,6 +61,7 @@ prove cc_mode_shift_blocks_on_edge_overflow (dischargedCnt: int) (totalCnt: int)
     let canPromote = if dischargedCnt = totalCnt && totalCnt > 0 && edgeOvf = 0 then 1 else 0
     ensure (canPromote = 0)
 
+/// @spec-rule: rule.slice.required@0067, rule.index.required@0062
 prove cc_slice_arm_subsumption_exact (s: int) (l: int) (arrLen: int) (k: int) (m: int) =
     require (0 <= s && s + l <= arrLen && l = m && 0 <= k && k < m)
     ensure (0 <= s + k && s + k < arrLen)
@@ -1004,6 +1007,7 @@ let ccCondCheckCalleeAtCall (callerFi: int) (calleeFi: int) (callSiteNid: int) (
 
 /// Pass 2 (Mode-Shift Commitment): Bounded 4-round fixed point promoting ONLY closed callees whose
 /// ALL observed call sites discharged 100% of their synthesized conditional premises.
+/// @spec-rule: rule.index.required@0062, rule.slice.required@0067, rule.enforcement.hybrid.proved.guard-elided@0013, rule.guard.retained-not-reported-proved@0010
 let ccCondCommitModeShifts (st: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     let cMeta = ccPool.CondFnMeta

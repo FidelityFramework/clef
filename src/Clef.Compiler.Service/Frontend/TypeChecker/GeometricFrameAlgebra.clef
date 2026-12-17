@@ -258,6 +258,8 @@ let gfFindAlgebra (g: GeometricFrameStore) (src: int array) (nameOff: int) (name
 /// The D-vector row `dimVec.[dOff ..]` (width `MS_VEC_STRIDE`) is copied; `metric` is a `GF_METRIC_*` tag.
 /// Writes the new id to `outId.[0]`. Returns `GF_OK`, `GF_ERR_DUP_BASIS` (same name, module and algebra; CCS8541),
 /// `GF_ERR_BAD_SORT` (invalid metric tag or algebra id), or `GF_ERR_CAPACITY`.
+/// @spec-rule: rule.basis-frame.no-duplicates@0174, rule.basis-frame.sort-mismatch@0174, rule.basis-frame.nominal-identity@0174
+/// @spec-diag: CLEF3033@0174, CLEF3038@0174
 let gfRegisterBasis (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLen: int) (modId: int) (algId: int) (dimVec: int array) (dOff: int) (metric: int) (outId: int array) : int =
     require (gfStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= dimVec.Length && outId.Length >= 1)
     ensure (fun r -> r = GF_OK || r = GF_ERR_DUP_BASIS || r = GF_ERR_BAD_SORT || r = GF_ERR_CAPACITY)
@@ -283,6 +285,8 @@ let gfRegisterBasis (g: GeometricFrameStore) (src: int array) (nameOff: int) (na
 /// Slots are read from `basisIds.[start .. start+arity)` and `signs.[start .. start+arity)` (each `+1` or `-1`). Writes the new id to
 /// `outId.[0]`. Returns `GF_OK`, `GF_ERR_DUP_BASIS` (repeated basis; CCS8541), `GF_ERR_BAD_SORT` (non-basis id or bad sign; CCS8546),
 /// or `GF_ERR_CAPACITY` (store full or `arity > GF_FRAME_MAX_ARITY`). Frame names are nominal: no structural deduplication.
+/// @spec-rule: rule.basis-frame.no-duplicates@0174, rule.basis-frame.sort-mismatch@0174, rule.basis-frame.nominal-identity@0174
+/// @spec-diag: CLEF3033@0174, CLEF3038@0174
 let gfRegisterFrame (g: GeometricFrameStore) (src: int array) (nameOff: int) (nameLen: int) (modId: int) (isAbstract: bool) (basisIds: int array) (signs: int array) (start: int) (arity: int) (outId: int array) : int =
     require (gfStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= start && 0 <= arity && start + arity <= basisIds.Length && start + arity <= signs.Length && outId.Length >= 1)
     ensure (fun r -> r = GF_OK || r = GF_ERR_DUP_BASIS || r = GF_ERR_BAD_SORT || r = GF_ERR_CAPACITY)
@@ -360,6 +364,8 @@ let gfRegisterAlgebra (g: GeometricFrameStore) (src: int array) (nameOff: int) (
 /// Appends `basisId` as the next generator (blade-mask bit `AlgGenCnt`) of algebra `algId`.
 /// Returns `GF_OK`, `GF_ERR_BAD_SORT` (invalid id, or basis owned by another algebra; CCS8546), `GF_ERR_MISSING_METRIC`
 /// (`metric = GF_METRIC_NONE`; CCS8545), `GF_ERR_DUP_BASIS` (generator already present; CCS8541), or `GF_ERR_CAPACITY`.
+/// @spec-rule: rule.basis-frame.metric-required@0174, rule.basis-frame.no-duplicates@0174, rule.basis-frame.sort-mismatch@0174
+/// @spec-diag: CLEF3033@0174, CLEF3037@0174, CLEF3038@0174
 let gfAddAlgebraBasis (g: GeometricFrameStore) (algId: int) (basisId: int) : int =
     require (gfStoreShape g)
     ensure (fun r -> r = GF_OK || r = GF_ERR_BAD_SORT || r = GF_ERR_MISSING_METRIC || r = GF_ERR_DUP_BASIS || r = GF_ERR_CAPACITY)
@@ -397,6 +403,8 @@ let gfAddAlgebraBasis (g: GeometricFrameStore) (algId: int) (basisId: int) : int
 /// and `outDet.[0] = sgn(perm) * prod outSign` (parity from the inversion count). Returns `GF_OK`,
 /// `GF_ERR_NOT_REORIENTABLE` (invalid / abstract frame, arity mismatch, different basis sets, or corrupt row; CCS8542),
 /// or `GF_ERR_IMPROPER` (`det = -1` and `allowReflect = false`; CCS8543). Outputs are written only on success paths.
+/// @spec-rule: rule.frame.reorient-reorientable@0174, rule.frame.reorient-proper@0174
+/// @spec-diag: CLEF3034@0174, CLEF3035@0174
 let gfComputeReorient (g: GeometricFrameStore) (fromFrameId: int) (toFrameId: int) (allowReflect: bool) (outPerm: int array) (outSign: int array) (outDet: int array) : int =
     require (gfStoreShape g && outPerm.Length >= GF_FRAME_MAX_ARITY && outSign.Length >= GF_FRAME_MAX_ARITY && outDet.Length >= 1)
     ensure (fun r -> r = GF_OK || r = GF_ERR_NOT_REORIENTABLE || r = GF_ERR_IMPROPER)
@@ -465,6 +473,7 @@ let gfComputeReorient (g: GeometricFrameStore) (fromFrameId: int) (toFrameId: in
 /// Composes signed permutation `(p1, s1)` followed by `(p2, s2)` into `(outP, outS)`: `outP.[j] = p1.[p2.[j]]`,
 /// `outS.[j] = s1.[p2.[j]] * s2.[j]` (Baker fusion `P2 ∘ P1`). An out-of-range `p2.[j]` yields `outP.[j] = -1`, `outS.[j] = 0`
 /// so the result can never be mistaken for the identity.
+/// @spec-rule: rule.transform.reorient-fusion@0204
 let gfComposePerm (k: int) (p1: int array) (s1: int array) (p2: int array) (s2: int array) (outP: int array) (outS: int array) : unit =
     require (0 <= k && k <= GF_FRAME_MAX_ARITY && k <= p1.Length && k <= s1.Length && k <= p2.Length && k <= s2.Length && k <= outP.Length && k <= outS.Length)
     let mutable j = 0
@@ -525,6 +534,8 @@ let gfEvalBladeDim (g: GeometricFrameStore) (algId: int) (bladeMask: int) (outDi
 /// Dimensional homogeneity of `a_A e_A + b_B e_B` (§3.2.2): `dimA + dim(e_A) = dimB + dim(e_B)` over D-vector rows
 /// `dimA.[0 ..]` / `dimB.[0 ..]`. Returns `GF_OK`, `GF_ERR_BLADE_DIM` (mismatch or exponent overflow; CCS8544),
 /// or `GF_ERR_BAD_SORT` (invalid algebra id or blade mask).
+/// @spec-rule: rule.algebra.blade-dimension@0174, rule.grade-discipline.separate-queries@0174
+/// @spec-diag: CLEF3036@0174, CLEF3038@0174
 let gfCheckBladeAddHomogeneous (g: GeometricFrameStore) (algId: int) (maskA: int) (dimA: int array) (maskB: int) (dimB: int array) : int =
     require (gfStoreShape g && dimA.Length >= MS_VEC_STRIDE && dimB.Length >= MS_VEC_STRIDE)
     ensure (fun r -> r = GF_OK || r = GF_ERR_BLADE_DIM || r = GF_ERR_BAD_SORT)

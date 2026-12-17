@@ -1,4 +1,5 @@
 /// Unqualified primitive conversions, tuple accessors, numeric operations, floating-point math, and builtin constructors opened by default in every Clef module.
+/// @spec-rule: rule.conversion.supplied@0049, rule.character.from-integer@0081, rule.character.to-integer@0081, rule.min-max.supplied@0082, rule.sqrt.supplied@0083, rule.abs.supplied@0089, rule.ignore.supplied@0103, rule.elementary.supplied@0104
 [<ClefCorePrelude>]
 module Clef.Core.Primitives
 

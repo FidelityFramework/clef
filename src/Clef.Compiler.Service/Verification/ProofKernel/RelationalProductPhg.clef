@@ -24,6 +24,7 @@ open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 
 /// Exact numerical refinement `abs(innerN) <= boundN` (or `<` when `isStrict = true`)
 /// via `|inner| <= bound  <=>  inner <= bound /\ -inner <= bound`.
+/// @spec-rule: rule.abs.value@0089, rule.standing.exactly-one@0009
 let pkVerifyAbsBound (innerN: int) (boundN: int) (isStrict: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     require (subCnt >= 0 && defCnt >= 0)
     let op = if isStrict then (int TokenKind.Lt) else (int TokenKind.Le)
@@ -1608,6 +1609,7 @@ let pkVerifyAlignLoops (strideTupN: int) (invLamN: int) (pairArgN: int) (src: in
 let literal FE_STRIDE = 6
 
 /// Verify `(Trace.of (f pub secretA), Trace.of (f pub secretB))` for constant-time branches/memory or equal result!
+/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.contracts.erased-clauses-proof-only@0038
 let pkVerifyTraceObs (pairArgN: int) (ck: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (vHash: View<int>) (vFlags: View<int>) (vLo: View<int>) (vHi: View<int>) (vCnt: int) (fMeta: int array) (defHash: int array) (defNode: int array) (defCnt: int) : int =
     require (defCnt >= 0 && vCnt >= 0)
     let _sFn = sym.Core.Fn

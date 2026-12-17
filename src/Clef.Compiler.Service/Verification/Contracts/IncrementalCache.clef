@@ -59,6 +59,7 @@ let literal CC_INC_TYDIG_LEN = 2256
 /// Package-position-independent type digest (`CUTOFF-SOUNDNESS-D2`):
 /// Maps primitive types to themselves in O(1), and Rec/Du/Enum/Arr/View/List types to structural digests
 /// invariant under downstream package additions or module reordering.
+/// @spec-rule: rule.doc-comment.parse-only-invariance@0212, rule.phase.design-time-fact-not-recomputed@0008
 let rec ccIncTypeDigest (ty: int) (tyDig: int array) (sym: SymStore) (depth: int) : int =
     require (0 <= depth && depth <= 6)
     decreases (6 - depth)
@@ -869,6 +870,8 @@ let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
         outSigH.[0] <- hSigAcc.[0]
         if anyInv then outSigH.[1] <- hInvAcc.[0]
 
+/// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209, rule.contracts.erased-clauses-proof-only@0038, rule.standing.exactly-one@0009
+/// @spec-diag: CLEF5002@0012, CLEF5005@0037, CLEF3031@0166
 let checkContractsIncrementalSharded
     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
     (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA)

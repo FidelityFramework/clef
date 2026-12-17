@@ -296,6 +296,7 @@ let csEvalStaticIntAtRow (en: int) (platMode: CsPlatMode) (rowSlice: int array) 
 
 /// Evaluate a static boolean `when` guard at a specific instantiation row `rowSlice`, supporting nested `NK_TYPE_MATCH`!
 /// Returns `CsGuardVerdict.True`, `False`, or `Unknown` (fail-closed `CCS8503`).
+/// @spec-rule: rule.type-match.static-guard@0166
 let csEvalStaticGuardAtRow (gn: int) (platMode: CsPlatMode) (rowSlice: int array) (tpStart: int) (tpCnt: int) (valOut: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : CsGuardVerdict =
     require (valOut.Length >= 1 && 0 <= depth && depth <= 32)
     csEvalStaticAtRow CsEvalKind.Guard gn platMode rowSlice tpStart tpCnt valOut src tok ast ex sym st depth
@@ -1237,6 +1238,8 @@ let csPushNestedMatchChildren (curN: int) (qTopIn: int) (qStack: int array) (qKi
 /// admissibility (CCS8512), pattern invariance (CCS8511), static guards (CCS8503), coverage (CCS8507),
 /// dead arms (CCS8508), misordered shadowing & `npglued` over Δ(r1, r2) (CCS8509), plus recursive nested matches
 /// inheriting exact `\hat{R}_r = \hat{R}_r^{sel} ∪ Δ_{incomp}(r)` and row-restricted `worldMask`!
+/// @spec-rule: rule.type-match.compile-time-only@0150, rule.type-match.constrained-scrutinee@0150, rule.type-match.exhaustive@0150, rule.type-match.no-dead-arm@0150, rule.type-match.overlap-gluing@0150, rule.type-match.refinement@0150, rule.type-match.no-coeffect-dispatch@0166, rule.type-match.static-guard@0166, rule.type-match.multi-typar-scrutinee@0210
+/// @spec-diag: CLEF4003@0150, CLEF4004@0150, CLEF4005@0150, CLEF4006@0150, CLEF4007@0166
 let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCnt: int) (hasParentSpace: bool) (pRowTys: int array) (pRowCnt: int) (pRIn: int array) (pWorldMask: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 17)
     decreases (17 - depth)
@@ -3918,6 +3921,8 @@ let csExprRefsVarInTypeMatch (nid: int) (ns: int) (nl: int) (inTypeMatch: bool) 
 
 /// OutsideIn(X) (§3.3): check that no unannotated outer empty-container binding (`let xs = []` / `let xs = Empty`)
 /// is referenced inside a subsequent `match 'T with` arm (`CCS8505`).
+/// @spec-rule: rule.type-match.untouchable-outer@0150
+/// @spec-diag: CLEF4001@0150
 let rec csCheckUntouchableOuterEmptyContainers (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
@@ -4397,6 +4402,8 @@ let csParseLawWitnesses (witStart: int) (witCnt: int) (tok: TokenSoA) (wKinds: i
                 wi <- wi + 1
         if bad then -1 else parsed
 
+/// @spec-rule: rule.signature.conformance@0162
+/// @spec-diag: CLEF6012@0162
 let csCheckOwnerWidening (sigKind: CsOwnerKind) (sigId: int) (sigTpStart: int) (sigTpCnt: int) (implKind: CsOwnerKind) (implId: int) (implTpStart: int) (implTpCnt: int) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     require (sigId >= 0 && implId >= 0)
     let _sMod = sym.Core.Mod

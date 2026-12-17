@@ -87,6 +87,7 @@ let pkSatLitVal (valArr: int array) (lit: int) : int =
 
 /// Fixed-SoA iterative DPLL UNSAT checker capped at `PK_SAT_DEC_CAP = 64` decisions.
 /// Returns `1` iff provably UNSAT (every branch hit conflict within budget), `0` if SAT or cap exhausted (fail-closed!).
+/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009
 let pkDpllSolveUnsat (numVars: int) (clL0: int array) (clL1: int array) (clL2: int array) (cCnt: int) (outHitCap: int array) : int =
     require (0 <= numVars && numVars <= PK_SAT_MAX_VARS && 0 <= cCnt && cCnt <= PK_SAT_MAX_CLAUSES &&
              clL0.Length >= PK_SAT_MAX_CLAUSES && clL1.Length >= PK_SAT_MAX_CLAUSES && clL2.Length >= PK_SAT_MAX_CLAUSES && outHitCap.Length >= 1)
@@ -1516,6 +1517,7 @@ let rec pkBvEvalBit (nid: int) (bitPos: int) (src: int array) (tok: TokenSoA) (a
 /// Exact 64-bit truth-table symbolic bitwise solver (`&&&`, `|||`, `^^^`, `~~~`, constants, <= 6 leaves).
 /// Returns `PK_PROVED` iff `lhs = rhs` holds identically across all 64 bits and all leaf values,
 /// `PK_REFUTED` iff some bit position differs for EVERY leaf assignment, else `PK_UNSETTLED`.
+/// @spec-rule: rule.bitwise.and-value@0050, rule.bitwise.or-value@0050, rule.bitwise.exclusive-or-value@0050, rule.bitwise.complement-value@0050, rule.standing.exactly-one@0009
 let pkBitwiseBoolEquiv64 (lN: int) (rN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fCnt: int) (defCnt: int) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (fCnt >= 0 && defCnt >= 0 && subCnt >= 0)
     ensure fun r -> r = (int ProofOutcome.Unsettled) || r = (int ProofOutcome.Proved) || r = (int ProofOutcome.Refuted)

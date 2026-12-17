@@ -31,6 +31,8 @@ open Clef.Compiler.Service.Verification.Contracts.TypeInvariants
 
 /// Left-to-right guarded definedness checker for erased contract expressions (`erasable-contracts.md` §3.2, `CCS8481`).
 /// Verifies every `/`, `%`, and `arr.[i]` is statically guarded by preceding conjuncts/conditions or in-scope facts.
+/// @spec-rule: rule.contract.partial-proved@0032, rule.contract.total@0032, rule.partial.obligation@0032
+/// @spec-diag: CLEF5004@0032
 let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : unit =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let fv = fEnv.Var
@@ -1406,6 +1408,7 @@ let ccIsDeferredLawSchemaPred (predN: int) (ownerNid: int) (src: int array) (tok
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScL
             hit
 
+/// @spec-rule: rule.ensure.obligation@0038, rule.ensure.last-in-lemma@0039, rule.lemma.ends-in-ensure@0039, rule.contracts.erased-clauses-proof-only@0038
 let ccVerifyEnsuresAt (retNid: int) (ownerNid: int) (ensList: int array) (ensCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -2207,6 +2210,69 @@ let rec ccEvalArithJoined (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                     if spM >= 0 then ccPoolPop ccPool spM fEnv relEnv fMeta
     elif (int ast.Kind.[nid]) = (int NodeKind.Block) && ast.F2.[nid].Idx = 1 then
         ccEvalArithJoined ex.[ast.F1.[nid].Idx] src tok ast ex sym st fEnv relEnv fMeta ccPool outB (depth + 1)
+    elif (int ast.Kind.[nid]) = (int NodeKind.Call) && (ast.F4.[nid].Idx = (int CallKind.User) || ast.F4.[nid].Idx = (int CallKind.FnLambda)) then
+        ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
+        if outB.[abSlot ArithBoundSlot.HasLo] = 0 || outB.[abSlot ArithBoundSlot.HasHi] = 0 then
+            let cfi = ast.F5.[nid]
+            let _sFnJ = sym.Core.Fn
+            let cBody = if cfi >= 0 && cfi < _sFnJ.Flags.Length && (_sFnJ.Flags.[cfi] &&& (int FnFlag.LawSchema)) = 0 then ccFnBodyNode cfi ast sym else -1
+            if cBody >= 0 then
+                let cReqs : int array = Array.zeroCreate 16
+                let cEnss : int array = Array.zeroCreate 16
+                let cCnts : int array = Array.zeroCreate 2
+                ccCollectFnClauses cBody ast ex cReqs cEnss cCnts
+                let ensTot = cCnts.[ccntSlot ClauseCntSlot.Ens]
+                if ensTot > 0 && ensTot <= 16 then
+                    let cpStart = _sFnJ.ParamStart.[cfi]
+                    let cpCnt = _sFnJ.ParamCnt.[cfi]
+                    let caStart = ast.F2.[nid].Idx
+                    let caCnt = ast.F3.[nid].Idx
+                    if cpCnt = caCnt && cpCnt >= 0 && cpCnt <= 14 && cpStart >= 0 && cpStart + cpCnt <= ex.Length && caStart >= 0 && caStart + caCnt <= ex.Length then
+                        let spC = ccPoolPush ccPool fEnv relEnv fMeta
+                        if spC >= 0 then
+                            let cSubP : int array = Array.zeroCreate 16
+                            let cSubA : int array = Array.zeroCreate 16
+                            let fvJ = fEnv.Var
+                            let mutable cei = 0
+                            while cei < ensTot do
+                                invariant (0 <= cei && cei <= ensTot)
+                                decreases (ensTot - cei)
+                                let cen = cEnss.[cei]
+                                if cen >= 0 && cen < ast.Kind.Length then
+                                    let crTok = ast.F3.[cen].Idx
+                                    let cPred = ast.F2.[cen].Idx
+                                    if crTok >= 0 && cPred >= 0 then
+                                        ccPoolRestore ccPool spC fEnv relEnv fMeta
+                                        let crHash = ccHashSlice src (tokStart tok crTok) (tokLen tok crTok)
+                                        feDropVar fEnv relEnv fMeta crHash
+                                        let mutable csc = 0
+                                        let mutable cpi = 0
+                                        while cpi < cpCnt do
+                                            invariant (0 <= cpi && cpi <= cpCnt && 0 <= csc && csc <= cpi)
+                                            decreases (cpCnt - cpi)
+                                            let pn = ex.[cpStart + cpi]
+                                            if pn >= 0 && pn < ast.Kind.Length then
+                                                let pnt = ast.F1.[pn].Idx
+                                                if pnt >= 0 then
+                                                    let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                                                    if ph <> crHash && csc < 14 then
+                                                        cSubP.[csc] <- ph
+                                                        cSubA.[csc] <- ex.[caStart + cpi]
+                                                        csc <- csc + 1
+                                            cpi <- cpi + 1
+                                        ccAssumePred cPred true src tok ast ex sym st fEnv relEnv fMeta cSubP cSubA csc 0
+                                        let rIdx = feFind fEnv fMeta crHash
+                                        if rIdx >= 0 && rIdx < fvJ.Lo.Length && rIdx < fvJ.Hi.Length then
+                                            if feHasLo fvJ rIdx <> 0 && (outB.[abSlot ArithBoundSlot.HasLo] = 0 || fvJ.Lo.[rIdx] > outB.[abSlot ArithBoundSlot.Lo]) then
+                                                outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                                                outB.[abSlot ArithBoundSlot.Lo] <- fvJ.Lo.[rIdx]
+                                            if feHasHi fvJ rIdx <> 0 && (outB.[abSlot ArithBoundSlot.HasHi] = 0 || fvJ.Hi.[rIdx] < outB.[abSlot ArithBoundSlot.Hi]) then
+                                                outB.[abSlot ArithBoundSlot.HasHi] <- 1
+                                                outB.[abSlot ArithBoundSlot.Hi] <- fvJ.Hi.[rIdx]
+                                            if feNeq0 fvJ rIdx <> 0 then
+                                                outB.[abSlot ArithBoundSlot.Neq0] <- 1
+                                cei <- cei + 1
+                            ccPoolPop ccPool spC fEnv relEnv fMeta
     else
         ccEvalArith nid src tok ast fEnv fMeta emptyP emptyA 0 outB 0
 

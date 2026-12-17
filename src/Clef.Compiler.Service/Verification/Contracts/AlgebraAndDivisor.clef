@@ -46,6 +46,7 @@ let ccExprSame (aN: int) (bN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         let hb = ccSymKeyHash bN src tok ast ex subParamH subArgNode subCnt 0
         ha <> 0 && ha = hb
 
+/// @spec-rule: rule.contract.partial-proved@0032, rule.division.required@0044, rule.partial.obligation@0032
 let rec ccAllDivisorsNonZero (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
     require (relEnv.Raw.Length >= REL_ENV_LEN)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)

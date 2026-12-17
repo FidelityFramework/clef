@@ -37,6 +37,7 @@ type DossierVerdict =
     | Open
     | Rejected
 
+/// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.enforcement.static.refuted.rejected@0013, rule.enforcement.static.unknown.rejected@0013, rule.standing.unknown-not-reported-otherwise@0009
 let dossierAdmissionCode (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: int) (ctUnsettled: int) (obPending: int) (externCnt: int) : DossierVerdict =
     if errCnt <> 0 || obViol <> 0 || satCnt <> 0 || ctRefuted <> 0 || ctUnsettled <> 0 then
         DossierVerdict.Rejected
@@ -46,6 +47,7 @@ let dossierAdmissionCode (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: i
         DossierVerdict.Admitted
 
 // Fail-closed admission soundness proof (zero runtime MLIR ops).
+/// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.enforcement.static.refuted.rejected@0013, rule.enforcement.static.unknown.rejected@0013
 prove dossier_verdict_fail_closed (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: int) (ctUnsettled: int) (obPending: int) (externCnt: int) =
     require (errCnt >= 0 && obViol >= 0 && satCnt >= 0 && ctRefuted >= 0 && ctUnsettled >= 0 && obPending >= 0 && externCnt >= 0)
     let v =
@@ -164,6 +166,7 @@ let dossierEmitCondPremise (dst: int array) (pos: int array) (fi: int) (pIdx: in
         fdEmitStr dst pos "bounds_premise"
 
 /// RFC 0007 §4.5: Emit O(1) settled layout JSON entries for all BitPacked, StructOfArrays, and Sequential Views records.
+/// @spec-rule: rule.ntu.alignment-resolution@0232, rule.ntu.coeffects-preserved@0232
 let dossierEmitLayoutsJson (src: int array) (sym: SymStore) (st: int array) (outBuf: int array) (pos: int array) : unit =
     require (pos.Length >= 1)
     let _sRec = sym.Core.Rec
@@ -211,6 +214,7 @@ let dossierEmitLayoutsJson (src: int array) (sym: SymStore) (st: int array) (out
         ri <- ri + 1
 
 /// Emit a complete `"clef.dossier.v1"` SubstantiationDossier JSON document into `outBuf`. Returns byte length written.
+/// @spec-rule: rule.proof-view.single-authority-six-states@0209, rule.standing.exactly-one@0009, rule.guard.retained-not-reported-proved@0010
 let dossierEmitJson
     (pkgName: string) (pkgVersion: string)
     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)

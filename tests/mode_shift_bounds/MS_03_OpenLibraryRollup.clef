@@ -4,6 +4,7 @@
 // Expected: 0 leaves promoted (all stay OB_ST_PENDING), LSP emits 1 signature-level rollup hint
 // (`0 <= s && s + l <= src.Length`) + Quick Fix to hoist `require`.
 
+/// @spec-test: rule.index.required@0062, rule.guard.retained-not-reported-proved@0010
 module OpenLexerLib
 
 let classifyKeyword (src: int array) (s: int) (l: int) : int =

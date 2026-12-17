@@ -2926,6 +2926,7 @@ let lspHandleCodeAction (idRaw: string) (uri: string) (reqBuf: int array) (reqLe
     bufEmitStr resp rpos "{\"title\":\"Inspect in Clef Hypergraph Workbench\",\"kind\":\"source\",\"command\":{\"title\":\"Inspect in Clef Hypergraph Workbench\",\"command\":\"clef.openWorkbench\",\"arguments\":[]}}]}"
     lspSendMessage resp rpos.[0]
 
+/// @spec-rule: rule.proof-view.single-authority-six-states@0209, rule.proof-view.immutable-and-stale-rejected@0209
 let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -3066,6 +3067,7 @@ let lspHandleClefObligations (idRaw: string) (uri: string) (gen: int) (workBuf: 
     bufEmitStr resp rpos "]}}"
     lspSendMessage resp rpos.[0]
 
+/// @spec-rule: rule.proof-view.single-authority-six-states@0209, rule.proof-view.immutable-and-stale-rejected@0209
 let lspHandleClefGutter (idRaw: string) (uri: string) (gen: int) (workBuf: int array) (activeStart: int) (activeEnd: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -3483,6 +3485,7 @@ let lspHandleClefNodeDetail (idRaw: string) (reqBuf: int array) (reqLen: int) (w
         bufEmitStr resp rpos "}}"
     lspSendMessage resp rpos.[0]
 
+/// @spec-rule: rule.proof-view.single-authority-six-states@0209, rule.proof-view.immutable-and-stale-rejected@0209
 let lspHandleClefDossier (idRaw: string) (docUri: string) (gen: int) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (ifaceDigest: int) (wsProjNames: string array) (wsProjs: WsProjSoA) (wsFilePaths: string array) (wsCounters: int array) : unit =
     require (phgHdr.Length >= 32 && ccPool.Raw.Length >= CC_POOL_LEN)
     let ownerIdx = lspFindOwningProject docUri wsCounters.[0] wsProjs wsFilePaths

@@ -2,6 +2,7 @@ type MyList<'T> =
     | Nil
     | Cons of 'T * MyList<'T>
 
+/// @spec-test: rule.decreases.in-function-preamble@0038, rule.decreases.smaller@0038, rule.lemma.at-module-level@0039, rule.ensure.obligation@0038
 let rec append (xs: MyList<'T>) (ys: MyList<'T>) : MyList<'T> =
     decreases xs
     match xs with

@@ -374,6 +374,8 @@ let rec ccPreTaintLoopMuts (nid: int) (rlTbl: ReqLetTrackSoA) (rlCnt: int) (src:
                 i <- i + 1
         | _ -> ()
 
+/// @spec-rule: rule.contracts.position-permitted@0012, rule.check.not-in-contract@0034, rule.prove-let.not-in-check-predicate@0011
+/// @spec-diag: CLEF5002@0012
 let rec ccValidateCheckReqLetHygiene
     (nid: int) (rlTbl: ReqLetTrackSoA) (rlCntBox: int array) (mutH: int array) (mutCntBox: int array) (inLambda: bool)
     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
@@ -1397,6 +1399,8 @@ let rec ccAnfWalkFn
             ccAnfWalkFn ast.F3.[o].Idx rlTbl rlCntBox synthCtr src tok ast ex sym st (depth + 1)
         | _ -> ()
 
+/// @spec-rule: rule.check.backstopped@0034, rule.check.is-conditional@0034
+/// @spec-diag: CLEF5002@0012
 let ccRunPostContractCheckValidationAndAnf
     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
     (fEnv: FEnvStore) (fMeta: int array) (fnHasCheck: int array) : unit =
@@ -1437,6 +1441,8 @@ let ccRunPostContractCheckValidationAndAnf
 /// Verify every concrete record and DU type-attached `invariant`:
 /// transitive declaration-order stratification (`CCS8486`), guarded definedness (`CCS8481`),
 /// and body obligation/contract checking with self-assumption of `T` suppressed (`CcPoolRegion.SuppressInvTy`).
+/// @spec-rule: rule.invariant.type.required@0159, rule.contract.partial-proved@0032, rule.recursive.decreases-in-contract@0037
+/// @spec-diag: CLEF5004@0032, CLEF5005@0037
 let ccVerifyAllTypeInvariants (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let _sRec = sym.Core.Rec
@@ -1796,6 +1802,8 @@ let ccRegisterAutoLemma (fi: int) (rp: int) (ep: int) (pStart: int) (src: int ar
                         fiL <- fiL + 1
                     true
 
+/// @spec-rule: rule.contracts.erased-clauses-proof-only@0038, rule.lemma.at-module-level@0039, rule.lemma.is-function@0039, rule.require.predicate-is-function@0039, rule.enforcement.static.proved.accepted@0013, rule.enforcement.static.refuted.rejected@0013, rule.enforcement.static.unknown.rejected@0013
+/// @spec-diag: CLEF5002@0012, CLEF5005@0037, CLEF3031@0166
 let checkContractsSlow (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     let _sFn = sym.Core.Fn
     let _sDu = sym.Core.Du

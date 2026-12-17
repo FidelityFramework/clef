@@ -235,6 +235,8 @@ let sbTensorClsOfName (nt: int) (aCnt: int) (src: int array) (tok: TokenSoA) : i
     else -1
 
 /// Resolves `Symmetric<F>` ... `Matrix<R, C>` (CCS8551 unresolvable frame, CCS8554 cardinality); `Unknown` on failure.
+/// @spec-rule: rule.tensor-symmetry.packed-and-fail-closed@0204, rule.tensor-symmetry.scope-and-ceiling@0204
+/// @spec-diag: CLEF3044@0204, CLEF3046@0204
 let sbResolveTensorTyNamed (tn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let nt = ast.F1.[tn].Idx
     let aStart = ast.F2.[tn].Idx
@@ -335,6 +337,8 @@ let sbCheckConstIdx (iN: int) (jN: int) (k1: int) (k2: int) (src: int array) (to
 let sbIsScalarTy (ty: int) : bool = isFloatTy ty || gfIsPolyComp ty
 
 /// Type of packed intrinsic call `o` (`argTys.[0 .. argCnt)` already checked) against `expectedTy`.
+/// @spec-rule: rule.tensor-symmetry.requirement-established@0204, rule.tensor-symmetry.packed-and-fail-closed@0204, rule.tensor-symmetry.per-slot-dimension@0204
+/// @spec-diag: CLEF3043@0204, CLEF3044@0204, CLEF3047@0204
 let sbCheckIntrinsicCall (code: int) (o: int) (callee: int) (argTys: int array) (argCnt: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let memT = ast.F2.[callee].Idx
     let argStart = ast.F2.[o].Idx
@@ -451,6 +455,8 @@ let sbIsTransposeOfVar (t: int) (vN: int) (src: int array) (tok: TokenSoA) (ast:
         a >= 0 && (int ast.Kind.[a]) = (int NodeKind.Var) && gfTokSame src tok ast.F1.[a].Idx ast.F1.[vN].Idx
 
 /// Type of `lhs op rhs` where at least one operand is a packed tensor (CCS8555 frames, CCS0001 otherwise).
+/// @spec-rule: rule.tensor-symmetry.per-slot-dimension@0204
+/// @spec-diag: CLEF3047@0204
 let sbCheckBinop (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let lp = sbIsPackedTy sym lt
     let rp = sbIsPackedTy sym rt
@@ -485,6 +491,8 @@ let sbCheckBinop (op: int) (lt: int) (rt: int) (lhsN: int) (rhsN: int) (src: int
         (int PrimType.Unknown)
 
 /// Type of the 2D index read `s.[i, j]` on packed receiver type `at` (index node `idxN`): `float`, or `Unknown` after CCS8551.
+/// @spec-rule: rule.tensor-symmetry.packed-and-fail-closed@0204
+/// @spec-diag: CLEF3044@0204
 let sbCheckIndexRead (at: int) (idxN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     if idxN < 0 || (int ast.Kind.[idxN]) <> (int NodeKind.Tuple) || ast.F2.[idxN].Idx <> 2 then
         gfDiagAtNode "CCS8551 [UnresolvableTensorSupport]: a packed tensor is indexed as `s.[i, j]` with integer literals" idxN (int DiagKind.UnresolvableTensorSupport) tok ast sym st
@@ -844,6 +852,8 @@ let sbIsIdentityReorient (k: int) (p: int array) (s: int array) : bool =
     else gfIsIdentityPerm k p s
 
 /// Elaborates pending node `o` in place; `false` on arena exhaustion or an unresolvable reorientation (reported).
+/// @spec-rule: rule.frame.reorient-reorientable@0174, rule.frame.reorient-proper@0174, rule.tensor-symmetry.packed-and-fail-closed@0204
+/// @spec-diag: CLEF3034@0174, CLEF3035@0174
 let sbElabNode (o: int) (g: GeometricFrameStore) (frameNode: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     require (gfStoreShape g && frameNode.Length >= GF_FRAME_CAP)
     let k = (int ast.Kind.[o])
