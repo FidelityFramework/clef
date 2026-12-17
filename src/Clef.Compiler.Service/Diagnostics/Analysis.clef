@@ -2927,23 +2927,36 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: AstSoA) (ex: int array) (rea
             reachScanExpr ast.F1.[o].Idx fnCnt ast ex reachBits qBuf qTail (depth + 1)
         | _ -> ()
 
-/// Compute transitive reachability from `ST_ENTRY_FN` into a dense bitset and soft-delete unreachable functions.
+/// Compute transitive reachability from `ST_ENTRY_FN` and/or `FnFlag.CExport` roots into a dense bitset
+/// and soft-delete unreachable functions (works for both executables and C-ABI shared/static libraries).
 let markReachableFunctions (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    if entryFi >= 0 && fnCnt > 0 then
+    let mutable hasCExportRoot = false
+    if entryFi < 0 && fnCnt > 0 then
+        let mutable ci = 0
+        while ci < fnCnt && not hasCExportRoot do
+            let cfl = _sFn.Flags.[ci]
+            if (cfl &&& (int FnFlag.CExport)) <> 0 && (cfl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
+                hasCExportRoot <- true
+            ci <- ci + 1
+    if (entryFi >= 0 || hasCExportRoot) && fnCnt > 0 then
         let words = (fnCnt + 63) / 64 + 1
         let reachBits : int array = Array.zeroCreate words
         let qBuf : int array = Array.zeroCreate (fnCnt + 1)
         let qTail : int array = Array.zeroCreate 1
-        reachMarkFn entryFi fnCnt reachBits qBuf qTail
-        // Explicit module-level `let x = eager expr` startup frontiers are unconditional roots (`spec/program-structure-and-execution.md`).
+        if entryFi >= 0 then
+            reachMarkFn entryFi fnCnt reachBits qBuf qTail
+        // Explicit module-level `let x = eager expr` startup frontiers and `FnFlag.CExport`
+        // C-ABI entrypoints are unconditional reachability roots.
         let mutable eiRoot = 0
         while eiRoot < fnCnt do
             let efo = eiRoot
             let efl = _sFn.Flags.[efo]
-            if (efl &&& (int FnFlag.Eager)) <> 0 && _sFn.ParamCnt.[efo] = 0 && (efl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
+            let isEagerRoot = (efl &&& (int FnFlag.Eager)) <> 0 && _sFn.ParamCnt.[efo] = 0
+            let isCExportRoot = (efl &&& (int FnFlag.CExport)) <> 0
+            if (isEagerRoot || isCExportRoot) && (efl &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl))) = 0 then
                 reachMarkFn eiRoot fnCnt reachBits qBuf qTail
             eiRoot <- eiRoot + 1
         let mutable qHead = 0
