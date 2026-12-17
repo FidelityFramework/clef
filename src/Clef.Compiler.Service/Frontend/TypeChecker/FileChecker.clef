@@ -1296,6 +1296,13 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     let infOwnerMod = if ownerTag > 0 then ownerTag - 1 else -1
                     let infAcc = tcFnAccessLevel flags infOwnerMod sym
                     tcCheckTypeNoLeak infAcc infRet _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st
+                    if hasFnFlag flags FnFlag.TypeMember && hasFnFlag flags FnFlag.StaticMember then
+                        if bytesEqLit src _sFn.NameOff.[fo] _sFn.NameLen.[fo] "=" && infRet <> (int PrimType.Bool) then
+                            reportOblDiagAt "CLEF4010 [MissingCustomComparisonMember]: `static member (=)` must return `bool`" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.MissingCustomComparisonMember) sym st
+                        elif bytesEqLit src _sFn.NameOff.[fo] _sFn.NameLen.[fo] "CompareTo" && infRet <> (int PrimType.Comparison) then
+                            let dnC = _sFn.DeclNode.[fo]
+                            if dnC >= 0 && ast.Ty.[dnC].Idx < 0 && tcHasCustomComparison (-(ast.Ty.[dnC].Idx) - 1) sym then
+                                reportOblDiagAt "CLEF4010 [MissingCustomComparisonMember]: `static member CompareTo` must return `Comparison`" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.MissingCustomComparisonMember) sym st
                     if ownerTag > 0 then
                         let mIdR = ownerTag - 1
                         let moR = mIdR
@@ -1338,6 +1345,9 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     checkForeignCompat retTy bodyTy _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st
                     if isFloatTy retTy && isFloatTy bodyTy && retTy <> bodyTy then
                         reportOblDiagAt "CCS8710 [UnitMismatch]: function return unit of measure does not match annotation" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.UnitMismatch) sym st
+                if hasFnFlag flags FnFlag.ActivePat then
+                    if tcFnIsImpure fi src tok ast ex sym st then
+                        reportOblDiagAt "CLEF4042 [ActivePatternNotPure]: active pattern body must be pure" _sFn.NameOff.[fo] _sFn.NameLen.[fo] (int DiagKind.ActivePatNotPure) sym st
                 if pCnt = 0 then
                     noteBoxNeed sym _sFn.RetTy.[fo] st
                 st.[(stSlotIdx StateSlot.InContract)] <- prevInC
@@ -1717,7 +1727,10 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         let pfo = pfi
         let pflags = _sFn.Flags.[pfo]
         let pdn = _sFn.DeclNode.[pfo]
-        if (pflags &&& (int FnFlag.GenericTmpl)) <> 0 && pdn >= 0 && ((int ast.Kind.[pdn]) = (int NodeKind.DeclProve) || (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequireLet) || (int ast.Kind.[pdn]) = (int NodeKind.DeclProveLet)) then
+        let isInlineOrPureMemConstr =
+            hasFnFlag pflags FnFlag.Inline
+            || (pfi < SYM_FN_CAP && sym.Raw.[(symSlot SymRegion.FnMemConstrBase) + pfi] > 0 && not (csHasAnyConstr CsOwnerKind.Fn pfi sym))
+        if (pflags &&& (int FnFlag.GenericTmpl)) <> 0 && not isInlineOrPureMemConstr && pdn >= 0 && ((int ast.Kind.[pdn]) = (int NodeKind.DeclProve) || (int ast.Kind.[pdn]) = (int NodeKind.DeclFn) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequire) || (int ast.Kind.[pdn]) = (int NodeKind.DeclRequireLet) || (int ast.Kind.[pdn]) = (int NodeKind.DeclProveLet)) then
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- (pflags >>> 16) &&& 4095
             openModLoadFn pfi sym
             tcEnsureOpaqueWitnesses wTys sym st

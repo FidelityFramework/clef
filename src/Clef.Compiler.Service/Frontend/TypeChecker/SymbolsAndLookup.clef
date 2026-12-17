@@ -901,6 +901,26 @@ let tcCheckTypeNoLeak (declAcc: int) (ty: int) (off: int) (len: int) (sym: SymSt
         if tyAcc > declAcc then
             reportOblDiagAt "CLEF6001 [LessAccessibleTypeExposed]: declaration exposes a less-accessible type" off len (int DiagKind.AccessLeak) sym st
 
+/// Find the `MonoType` slot index for a monomorphized record or DU concrete type `ownerTy`, or -1.
+let findMonoOwnerGType (ownerTy: int) (sym: SymStore) : int =
+    let isRec = ownerTy >= (int TypeRange.RecBase) && ownerTy < (int TypeRange.DuBase)
+    let isDu = ownerTy >= (int TypeRange.DuBase) && ownerTy < (int TypeRange.TupBase)
+    if not isRec && not isDu then -1
+    else
+        let targetId = if isRec then ownerTy - (int TypeRange.RecBase) else ownerTy - (int TypeRange.DuBase)
+        let wantKind = if isRec then GenericTypeKind.Record else GenericTypeKind.Union
+        let _sMonoType = sym.Ext.MonoType
+        let _sGType = sym.Ext.GType
+        let mCnt = sym.Raw.[(symSlot SymRegion.MonoTypeCnt)]
+        let mutable mHit = -1
+        let mutable mi = 0
+        while mi < mCnt && mHit < 0 do
+            let gtId = _sMonoType.KindAndTid.[mi] &&& 65535
+            if _sMonoType.ConcreteId.[mi] = targetId && gtId >= 0 && gtId < SYM_GTYPE_CAP && toGenericTypeKind _sGType.Kind.[gtId] = wantKind then
+                mHit <- mi
+            mi <- mi + 1
+        mHit
+
 /// Locate an instance (`wantStatic = false`) or static (`wantStatic = true`) member named `(ns, nl)` on nominal type `ownerTy`.
 /// Pass 1 checks original & intrinsic members (always in scope, highest precedence).
 /// Pass 2 checks optional extension members in the current module or any opened module (most recently opened wins).
@@ -911,6 +931,8 @@ let findTypeMemberFn (ownerTy: int) (wantStatic: bool) (src: int array) (ast: As
         let _sFn = sym.Core.Fn
         let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let wantOwnerEnc = -(ownerTy + 1)
+        let mmo = findMonoOwnerGType ownerTy sym
+        let wantGTypeEnc = if mmo >= 0 then -(1000000 + (sym.Ext.MonoType.KindAndTid.[mmo] &&& 65535)) else 0
         let mutable hit = -1
         // Pass 1: original & intrinsic members (always beat optional extensions)
         let mutable fi = 0
@@ -920,7 +942,8 @@ let findTypeMemberFn (ownerTy: int) (wantStatic: bool) (src: int array) (ast: As
                && not (hasFnFlag flags FnFlag.OptionalExt)
                && (hasFnFlag flags FnFlag.StaticMember = wantStatic) then
                 let dn = _sFn.DeclNode.[fi]
-                if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx = wantOwnerEnc
+                if dn >= 0 && dn < ast.Ty.Length
+                   && (ast.Ty.[dn].Idx = wantOwnerEnc || (wantGTypeEnc < 0 && ast.Ty.[dn].Idx = wantGTypeEnc))
                    && bytesEq src _sFn.NameOff.[fi] _sFn.NameLen.[fi] src ns nl then
                     hit <- fi
             fi <- fi + 1
@@ -2095,6 +2118,8 @@ let rec tcTypeExplicitlyUncomparable (ty: int) (needOrd: bool) (sym: SymStore) (
         let fl = if ri >= 0 && ri < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] else 0
         if (fl &&& (int RecFlag.NoEquality)) <> 0 then true
         elif needOrd && (fl &&& (int RecFlag.NoComparison)) <> 0 then true
+        elif (fl &&& (int RecFlag.CustomComparison)) <> 0 then false
+        elif not needOrd && (fl &&& (int RecFlag.CustomEquality)) <> 0 then false
         elif ri >= 0 && ri < _sRec.FldStart.Length then
             let fs = _sRec.FldStart.[ri]
             let fc = _sRec.FldCnt.[ri]
@@ -2111,6 +2136,8 @@ let rec tcTypeExplicitlyUncomparable (ty: int) (needOrd: bool) (sym: SymStore) (
         let fl = if di >= 0 && di < SYM_DU_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] else 0
         if (fl &&& (int DuFlag.NoEquality)) <> 0 then true
         elif needOrd && (fl &&& (int DuFlag.NoComparison)) <> 0 then true
+        elif (fl &&& (int DuFlag.CustomComparison)) <> 0 then false
+        elif not needOrd && (fl &&& (int DuFlag.CustomEquality)) <> 0 then false
         elif di >= 0 && di < _sDu.CaseStart.Length then
             let cs = _sDu.CaseStart.[di]
             let cc = _sDu.CaseCnt.[di]
@@ -2856,4 +2883,118 @@ let internFnSigArr (sym: SymStore) (st: int array) (pCnt: int) (retTy: int) (ps:
             _sFnSig.Aux.[o] <- exOff
             st.[(stSlotIdx StateSlot.FnSigCnt)] <- cnt + 1
             (int TypeRange.FnBase) + cnt
+
+/// True iff nominal record or union `ty` carries the `customEquality` trait (`Set 0152`).
+/// @spec-rule: rule.custom-equality.semantics@0152
+let tcHasCustomEquality (ty: int) (sym: SymStore) : bool =
+    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.CustomEquality)) <> 0
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
+        let di = ty - (int TypeRange.DuBase)
+        di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.CustomEquality)) <> 0
+    else false
+
+/// True iff nominal record or union `ty` carries the `customComparison` trait (`Set 0152`).
+/// @spec-rule: rule.custom-comparison.semantics@0152
+let tcHasCustomComparison (ty: int) (sym: SymStore) : bool =
+    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.CustomComparison)) <> 0
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
+        let di = ty - (int TypeRange.DuBase)
+        di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.CustomComparison)) <> 0
+    else false
+
+/// Look up a static member (operator or named) matching string literal `lit` on nominal type `ownerTy`.
+/// @spec-rule: rule.operator-member.lookup@0151, rule.custom-equality.semantics@0152, rule.custom-comparison.semantics@0152
+let findTypeStaticMemberLit (ownerTy: int) (lit: string) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
+    if ownerTy <= (int PrimType.Comparison) then -1
+    else
+        let _sFn = sym.Core.Fn
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let wantOwnerEnc = -(ownerTy + 1)
+        let mmo = findMonoOwnerGType ownerTy sym
+        let wantGTypeEnc = if mmo >= 0 then -(1000000 + (sym.Ext.MonoType.KindAndTid.[mmo] &&& 65535)) else 0
+        let mutable hit = -1
+        let mutable fi = 0
+        while fi < fnCnt && hit < 0 do
+            let flags = _sFn.Flags.[fi]
+            if hasFnFlag flags FnFlag.TypeMember && hasFnFlag flags FnFlag.StaticMember then
+                let dn = _sFn.DeclNode.[fi]
+                if dn >= 0 && dn < ast.Ty.Length
+                   && (ast.Ty.[dn].Idx = wantOwnerEnc || (wantGTypeEnc < 0 && ast.Ty.[dn].Idx = wantGTypeEnc))
+                   && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] lit then
+                    hit <- fi
+            fi <- fi + 1
+        hit
+
+/// Register an active pattern entry in `SymRegion.ActivePatBase` (stride 8: fnIdx, caseStart, caseCnt, isPartial, duId, ownerModId, 0, 0).
+/// @spec-rule: rule.active-pattern.single-case@0141, rule.active-pattern.partial@0141, rule.active-pattern.multi-case@0141
+let registerActivePat (fnIdx: int) (caseStart: int) (caseCnt: int) (isPartial: int) (duId: int) (ownerModId: int) (sym: SymStore) : int =
+    let cntSlot = symSlot SymRegion.ActivePatCnt
+    let idx = sym.Raw.[cntSlot]
+    if idx < 0 || idx >= 256 then -1
+    else
+        let b = (symSlot SymRegion.ActivePatBase) + idx * 8
+        sym.Raw.[b + 0] <- fnIdx
+        sym.Raw.[b + 1] <- caseStart
+        sym.Raw.[b + 2] <- caseCnt
+        sym.Raw.[b + 3] <- isPartial
+        sym.Raw.[b + 4] <- duId
+        sym.Raw.[b + 5] <- ownerModId
+        sym.Raw.[b + 6] <- 0
+        sym.Raw.[b + 7] <- 0
+        sym.Raw.[cntSlot] <- idx + 1
+        idx
+
+let apEntryFn (apIdx: int) (sym: SymStore) : int =
+    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 0] else -1
+
+let apEntryCaseStart (apIdx: int) (sym: SymStore) : int =
+    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 1] else 0
+
+let apEntryCaseCnt (apIdx: int) (sym: SymStore) : int =
+    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 2] else 0
+
+let apEntryIsPartial (apIdx: int) (sym: SymStore) : bool =
+    apIdx >= 0 && apIdx < 256 && sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 3] <> 0
+
+let apEntryDuId (apIdx: int) (sym: SymStore) : int =
+    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 4] else -1
+
+let apEntrySetDuId (apIdx: int) (duId: int) (sym: SymStore) : unit =
+    if apIdx >= 0 && apIdx < 256 then sym.Raw.[(symSlot SymRegion.ActivePatBase) + apIdx * 8 + 4] <- duId
+
+/// Find active pattern index matching case name `(ns, nl)` in scope, or `-1`.
+let findActivePatByCase (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+    let cnt = sym.Raw.[symSlot SymRegion.ActivePatCnt]
+    let curMod = st.[(stSlotIdx StateSlot.CurMod)]
+    let mutable hit = -1
+    let mutable i = cnt - 1
+    while i >= 0 && hit < 0 do
+        let b = (symSlot SymRegion.ActivePatBase) + i * 8
+        let ownerM = sym.Raw.[b + 5]
+        let inScope = ownerM < 0 || ownerM = curMod || openModContains sym ownerM
+        if inScope then
+            let cStart = sym.Raw.[b + 1]
+            let cCnt = sym.Raw.[b + 2]
+            let mutable j = 0
+            while j < cCnt && hit < 0 do
+                let ct = ex.[cStart + j]
+                if ct >= 0 && bytesEq src (tokStart tok ct) (tokLen tok ct) src ns nl then
+                    hit <- i
+                j <- j + 1
+        i <- i - 1
+    hit
+
+/// Find active pattern index registered for function `fnIdx`, or `-1`.
+let findActivePatByFn (fnIdx: int) (sym: SymStore) : int =
+    let cnt = sym.Raw.[symSlot SymRegion.ActivePatCnt]
+    let mutable hit = -1
+    let mutable i = 0
+    while i < cnt && hit < 0 do
+        if sym.Raw.[(symSlot SymRegion.ActivePatBase) + i * 8] = fnIdx then hit <- i
+        i <- i + 1
+    hit
 

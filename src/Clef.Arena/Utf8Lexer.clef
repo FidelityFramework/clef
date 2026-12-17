@@ -497,6 +497,7 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 i <- i + 3
                 col <- col + 3
                 let mutable closedT = false
+                let mutable hasNonAsciiT = false
                 while i < n && not closedT do
                     if src.[i] = 34 && i + 2 < n && src.[i + 1] = 34 && src.[i + 2] = 34 then
                         i <- i + 3
@@ -506,26 +507,46 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                         i <- i + 1
                         col <- 0
                     else
+                        if src.[i] > 127 then hasNonAsciiT <- true
                         i <- i + 1
                         col <- col + 1
                 if not closedT then
                     emitLexErr tok s 3 (int DiagKind.LexUntermStr) st
-                pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
+                    pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
+                elif i < n && src.[i] = 66 && (i + 1 >= n || not (isIdentCont src.[i + 1])) then
+                    i <- i + 1
+                    col <- col + 1
+                    if hasNonAsciiT then
+                        emitLexErr tok s (i - s) (int DiagKind.OctetAbove127) st
+                    pushTok tok st (int TokenKind.OctetStr) s (i - s) scol atLineStart
+                else
+                    pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
             else
                 i <- i + 1
                 col <- col + 1
+                let mutable hasNonAscii = false
                 while i < n && src.[i] <> 34 && src.[i] <> 10 && src.[i] <> 13 do
                     if src.[i] = 92 && i >= 0 && i + 1 < n && src.[i + 1] <> 10 && src.[i + 1] <> 13 then
+                        let escC = src.[i + 1]
+                        if escC = 117 || escC = 85 then hasNonAscii <- true
                         let adv = validateStrEscape src n i tok st
                         i <- i + adv
                         col <- col + adv
                     else
+                        if src.[i] > 127 then hasNonAscii <- true
                         i <- i + 1
                         col <- col + 1
                 if i < n && src.[i] = 34 then
                     i <- i + 1
                     col <- col + 1
-                    pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
+                    if i < n && src.[i] = 66 && (i + 1 >= n || not (isIdentCont src.[i + 1])) then
+                        i <- i + 1
+                        col <- col + 1
+                        if hasNonAscii then
+                            emitLexErr tok s (i - s) (int DiagKind.OctetAbove127) st
+                        pushTok tok st (int TokenKind.OctetStr) s (i - s) scol atLineStart
+                    else
+                        pushTok tok st (int TokenKind.Str) s (i - s) scol atLineStart
                 elif interpTop > 0 && interpTop <= 16 && interp.Entries.[interpTop - 1].Kind = 1 then
                     interpTop <- interpTop - 1
                     emitLexErr tok s (if i > s then i - s else 1) (int DiagKind.LexUntermStr) st
@@ -572,22 +593,29 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 pushTok tok st (int TokenKind.Typar) s (i - s) scol atLineStart
                 atLineStart <- 0
             else
+                let mutable badOctetChar = false
                 if isUnicode32Char then
+                    badOctetChar <- true
                     i <- i + 12
                     col <- col + 12
                 elif isUnicodeChar then
+                    badOctetChar <- true
                     i <- i + 8
                     col <- col + 8
                 elif isDecChar then
+                    let dv = (src.[i + 2] - 48) * 100 + (src.[i + 3] - 48) * 10 + (src.[i + 4] - 48)
+                    if dv > 255 then badOctetChar <- true
                     i <- i + 6
                     col <- col + 6
                 elif isEscChar then
                     i <- i + 4
                     col <- col + 4
                 elif isSimpleChar then
+                    if src.[i + 1] > 127 then badOctetChar <- true
                     i <- i + 3
                     col <- col + 3
                 elif utf8CharLen > 0 then
+                    badOctetChar <- true
                     i <- i + utf8CharLen + 2
                     col <- col + 3
                 else
@@ -602,98 +630,28 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                     if i < n && src.[i] = 39 then
                         i <- i + 1
                         col <- col + 1
-                pushTok tok st (int TokenKind.Char) s (i - s) scol atLineStart
+                if i < n && src.[i] = 66 && (i + 1 >= n || not (isIdentCont src.[i + 1])) then
+                    i <- i + 1
+                    col <- col + 1
+                    if badOctetChar then
+                        emitLexErr tok s (i - s) (int DiagKind.OctetAbove127) st
+                    pushTok tok st (int TokenKind.OctetChar) s (i - s) scol atLineStart
+                else
+                    pushTok tok st (int TokenKind.Char) s (i - s) scol atLineStart
                 atLineStart <- 0
         else
             let s = i
             let scol = col
             let c1 = if i + 1 < n then src.[i + 1] else 0
             let c2 = if i + 2 < n then src.[i + 2] else 0
+            let isOpSym (ch: int) : bool =
+                ch = 33 || ch = 36 || ch = 37 || ch = 38 || ch = 42 || ch = 43 || ch = 45 || ch = 47 ||
+                ch = 60 || ch = 61 || ch = 62 || ch = 63 || ch = 64 || ch = 94 || ch = 124 || ch = 126
             if c = 58 && c1 = 63 then
                 let opLen = if c2 = 62 then 3 else 2
                 emitLexErr tok s opLen (int DiagKind.CsLegacyTypeTest) st
                 i <- i + opLen
                 col <- col + opLen
-            elif c = 38 && c1 = 38 && c2 = 38 then
-                pushTok tok st (int TokenKind.Band) s 3 scol atLineStart
-                i <- i + 3
-                col <- col + 3
-            elif c = 124 && c1 = 124 && c2 = 124 then
-                pushTok tok st (int TokenKind.Bor) s 3 scol atLineStart
-                i <- i + 3
-                col <- col + 3
-            elif c = 124 && c1 = 124 && c2 = 62 then
-                pushTok tok st (int TokenKind.Pipe2) s 3 scol atLineStart
-                i <- i + 3
-                col <- col + 3
-            elif c = 60 && c1 = 124 && c2 = 124 then
-                pushTok tok st (int TokenKind.PipeBack2) s 3 scol atLineStart
-                i <- i + 3
-                col <- col + 3
-            elif c = 94 && c1 = 94 && c2 = 94 then
-                pushTok tok st (int TokenKind.Bxor) s 3 scol atLineStart
-                i <- i + 3
-                col <- col + 3
-            elif c = 60 && c1 = 60 && c2 = 60 then
-                pushTok tok st (int TokenKind.Shl) s 3 scol atLineStart
-                i <- i + 3
-                col <- col + 3
-            elif c = 62 && c1 = 62 && c2 = 62 then
-                pushTok tok st (int TokenKind.Shr) s 3 scol atLineStart
-                i <- i + 3
-                col <- col + 3
-            elif c = 126 && c1 = 126 && c2 = 126 then
-                pushTok tok st (int TokenKind.Bnot) s 3 scol atLineStart
-                i <- i + 3
-                col <- col + 3
-            elif c = 60 && c1 = 45 then
-                pushTok tok st (int TokenKind.Larrow) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 45 && c1 = 62 then
-                pushTok tok st (int TokenKind.Rarrow) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 124 && c1 = 62 then
-                pushTok tok st (int TokenKind.Pipe) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 60 && c1 = 124 then
-                pushTok tok st (int TokenKind.PipeBack) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 62 && c1 = 62 then
-                pushTok tok st (int TokenKind.ComposeR) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 60 && c1 = 60 then
-                pushTok tok st (int TokenKind.ComposeL) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 42 && c1 = 42 then
-                pushTok tok st (int TokenKind.Pow) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 124 && c1 = 124 then
-                pushTok tok st (int TokenKind.Or) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 38 && c1 = 38 then
-                pushTok tok st (int TokenKind.And) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 60 && c1 = 62 then
-                pushTok tok st (int TokenKind.Neq) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 60 && c1 = 61 then
-                pushTok tok st (int TokenKind.Le) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
-            elif c = 62 && c1 = 61 then
-                pushTok tok st (int TokenKind.Ge) s 2 scol atLineStart
-                i <- i + 2
-                col <- col + 2
             elif c = 91 && c1 = 60 then
                 pushTok tok st (int TokenKind.Lattr) s 2 scol atLineStart
                 i <- i + 2
@@ -737,10 +695,55 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 pushTok tok st (int TokenKind.ColonEq) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
-            elif c = 33 && c1 <> 61 then
-                pushTok tok st (int TokenKind.Bang) s 1 scol atLineStart
-                i <- i + 1
-                col <- col + 1
+            elif isOpSym c then
+                let mutable j = i + 1
+                let mutable stopOp = false
+                while j < n && not stopOp do
+                    let cj = src.[j]
+                    if not (isOpSym cj) then
+                        stopOp <- true
+                    elif cj = 47 && j + 1 < n && src.[j + 1] = 47 then
+                        stopOp <- true
+                    elif cj = 124 && j + 1 < n && (src.[j + 1] = 93 || src.[j + 1] = 125) then
+                        stopOp <- true
+                    elif cj = 62 && j + 1 < n && src.[j + 1] = 93 then
+                        stopOp <- true
+                    elif c = 94 && j = i + 1 && (cj = 45 || cj = 43) && j + 1 < n && src.[j + 1] >= 48 && src.[j + 1] <= 57 then
+                        stopOp <- true
+                    else
+                        j <- j + 1
+                let opLen = j - i
+                let mutable opTk = int TokenKind.CustomOp
+                if opLen = 1 then
+                    if c = 33 then opTk <- int TokenKind.Bang
+                    else
+                        let sc1 = singleCharTokKind c
+                        if sc1 >= 0 then opTk <- sc1
+                elif opLen = 2 then
+                    if c = 60 && c1 = 45 then opTk <- int TokenKind.Larrow
+                    elif c = 45 && c1 = 62 then opTk <- int TokenKind.Rarrow
+                    elif c = 124 && c1 = 62 then opTk <- int TokenKind.Pipe
+                    elif c = 60 && c1 = 124 then opTk <- int TokenKind.PipeBack
+                    elif c = 62 && c1 = 62 then opTk <- int TokenKind.ComposeR
+                    elif c = 60 && c1 = 60 then opTk <- int TokenKind.ComposeL
+                    elif c = 42 && c1 = 42 then opTk <- int TokenKind.Pow
+                    elif c = 124 && c1 = 124 then opTk <- int TokenKind.Or
+                    elif c = 38 && c1 = 38 then opTk <- int TokenKind.And
+                    elif c = 60 && c1 = 62 then opTk <- int TokenKind.Neq
+                    elif c = 60 && c1 = 61 then opTk <- int TokenKind.Le
+                    elif c = 62 && c1 = 61 then opTk <- int TokenKind.Ge
+                elif opLen = 3 then
+                    if c = 38 && c1 = 38 && c2 = 38 then opTk <- int TokenKind.Band
+                    elif c = 124 && c1 = 124 && c2 = 124 then opTk <- int TokenKind.Bor
+                    elif c = 124 && c1 = 124 && c2 = 62 then opTk <- int TokenKind.Pipe2
+                    elif c = 60 && c1 = 124 && c2 = 124 then opTk <- int TokenKind.PipeBack2
+                    elif c = 94 && c1 = 94 && c2 = 94 then opTk <- int TokenKind.Bxor
+                    elif c = 60 && c1 = 60 && c2 = 60 then opTk <- int TokenKind.Shl
+                    elif c = 62 && c1 = 62 && c2 = 62 then opTk <- int TokenKind.Shr
+                    elif c = 126 && c1 = 126 && c2 = 126 then opTk <- int TokenKind.Bnot
+                pushTok tok st opTk s opLen scol atLineStart
+                i <- i + opLen
+                col <- col + opLen
             else
                 if c = 123 && interpTop > 0 && interpTop <= 16 then
                     let curE = interp.Entries.[interpTop - 1]

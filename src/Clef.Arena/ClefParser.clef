@@ -359,6 +359,92 @@ let rejectUnknownTrait (tok: TokenSoA) (ast: AstSoA) (st: int array) (t: int) : 
     let _ = recordParseErrAst ast (tokStart tok t) (tokLen tok t) (int DiagKind.UnknownTrait) st
     skipBalancedTraitArgs tok ast st
 
+/// True iff token `t` is any symbolic operator token that can appear inside `(op)`.
+let isSymbolicOpTok (k: int) : bool =
+    match toTokenKind k with
+    | TokenKind.CustomOp | TokenKind.Plus | TokenKind.Minus | TokenKind.Star | TokenKind.Slash | TokenKind.Mod | TokenKind.Pow | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Bxor | TokenKind.Shl | TokenKind.Shr | TokenKind.Bnot | TokenKind.And | TokenKind.Or | TokenKind.Pipe | TokenKind.PipeBack | TokenKind.Pipe2 | TokenKind.PipeBack2 | TokenKind.ComposeR | TokenKind.ComposeL | TokenKind.Coloncolon | TokenKind.Bang -> true
+    | _ -> false
+
+/// True iff operator token `t` is a built-in language operator forbidden from `let (op)` redefinition (`CLEF4034`).
+/// @spec-rule: rule.operator-definition.not-language-operator@0100
+/// @spec-diag: CLEF4034@0109
+let isLanguageOpTok (src: int array) (tok: TokenSoA) (t: int) : bool =
+    match toTokenKind (tokKind tok t) with
+    | TokenKind.Plus | TokenKind.Minus | TokenKind.Star | TokenKind.Slash | TokenKind.Mod | TokenKind.Pow | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Bxor | TokenKind.Shl | TokenKind.Shr | TokenKind.Bnot | TokenKind.And | TokenKind.Or | TokenKind.Pipe | TokenKind.PipeBack | TokenKind.Pipe2 | TokenKind.PipeBack2 | TokenKind.ComposeR | TokenKind.ComposeL | TokenKind.Coloncolon | TokenKind.Bang -> true
+    | TokenKind.CustomOp -> tokEqLit src tok t "~-" || tokEqLit src tok t "~+"
+    | _ -> false
+
+/// True iff `CustomOp` token `t` is a valid user-defined unary prefix operator (`!OP` other than `!=`, or `~~`+ other than `~~~`).
+/// @spec-rule: rule.prefix-operator-definition.allowed@0158
+let isPrefixCustomOp (src: int array) (tok: TokenSoA) (t: int) : bool =
+    if tokKind tok t <> (int TokenKind.CustomOp) then false
+    else
+        let s = tokStart tok t
+        let l = tokLen tok t
+        if l < 2 || s < 0 || s + l > src.Length then false
+        else
+            let c0 = src.[s]
+            if c0 = 33 then // '!'
+                not (l = 2 && src.[s + 1] = 61) // exclude '!='
+            elif c0 = 126 then // '~'
+                let mutable allTilde = true
+                let mutable j = 1
+                while j < l && allTilde do
+                    if src.[s + j] <> 126 then allTilde <- false
+                    j <- j + 1
+                allTilde && l <> 3
+            else false
+
+/// True iff operator token `t` starts with one of the 11 allowed infix first characters (`* / % + - ^ = < > | &`).
+/// @spec-rule: rule.operator-definition.first-character@0158
+let isAllowedInfixFirstChar (src: int array) (tok: TokenSoA) (t: int) : bool =
+    let s = tokStart tok t
+    let l = tokLen tok t
+    if l <= 0 || s < 0 || s >= src.Length then false
+    else
+        let c0 = src.[s]
+        c0 = 42 || c0 = 47 || c0 = 37 || c0 = 43 || c0 = 45 || c0 = 94 || c0 = 61 || c0 = 60 || c0 = 62 || c0 = 124 || c0 = 38
+
+/// Precedence of a non-prefix `CustomOp` token by its first character (Sets 0099, 0100).
+let customOpPrec (src: int array) (tok: TokenSoA) (t: int) : int =
+    if tokKind tok t <> (int TokenKind.CustomOp) || isPrefixCustomOp src tok t then 0
+    else
+        let s = tokStart tok t
+        let l = tokLen tok t
+        if l <= 0 || s < 0 || s >= src.Length then 0
+        else
+            let c0 = src.[s]
+            if c0 = 42 && l >= 2 && s + 1 < src.Length && src.[s + 1] = 42 then 12
+            elif c0 = 42 || c0 = 47 || c0 = 37 then 11
+            elif c0 = 43 || c0 = 45 then 10
+            elif c0 = 94 then 5
+            elif c0 = 61 || c0 = 60 || c0 = 62 || c0 = 124 || c0 = 38 then 4
+            else 0
+
+let customOpIsRightAssoc (src: int array) (tok: TokenSoA) (t: int) : bool =
+    let s = tokStart tok t
+    let l = tokLen tok t
+    if l <= 0 || s < 0 || s >= src.Length then false
+    else
+        let c0 = src.[s]
+        c0 = 94 || (c0 = 42 && l >= 2 && s + 1 < src.Length && src.[s + 1] = 42)
+
+/// Validate a `let (op)` operator name token, recording `CLEF4034` or `CLEF4033` if invalid.
+/// Returns `FnFlag.CustomOpFn` (plus `FnFlag.PrefixOp` if prefix).
+/// @spec-rule: rule.operator.name-in-parentheses@0100, rule.operator-definition.first-character@0158, rule.operator-definition.not-language-operator@0100, rule.prefix-operator-definition.allowed@0158
+/// @spec-diag: CLEF4033@0158, CLEF4034@0109
+let validateOpDefName (opTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int =
+    if isLanguageOpTok src tok opTok then
+        let _ = recordParseErrAst ast (tokStart tok opTok) (tokLen tok opTok) (int DiagKind.OpDefLanguageOp) st
+        int FnFlag.CustomOpFn
+    elif isPrefixCustomOp src tok opTok then
+        (int FnFlag.CustomOpFn) ||| (int FnFlag.PrefixOp)
+    elif isAllowedInfixFirstChar src tok opTok then
+        int FnFlag.CustomOpFn
+    else
+        let _ = recordParseErrAst ast (tokStart tok opTok) (tokLen tok opTok) (int DiagKind.OpDefFirstChar) st
+        int FnFlag.CustomOpFn
+
 /// @spec-rule: rule.precedence.shortcut-or@0099, rule.precedence.shortcut-and@0099, rule.precedence.comparison@0099, rule.precedence.cons@0099, rule.precedence.bitwise-or@0099, rule.precedence.bitwise-exclusive-or@0099, rule.precedence.bitwise-and@0099, rule.precedence.shift@0099, rule.precedence.additive@0099, rule.precedence.multiplicative@0099, rule.precedence.power@0099
 let opPrec (k: int) : int =
     match toTokenKind (k) with
@@ -376,7 +462,7 @@ let opPrec (k: int) : int =
 
 let canStartAtom (k: int) : bool =
     match toTokenKind (k) with
-    | TokenKind.Ident | TokenKind.Int | TokenKind.Float | TokenKind.Str | TokenKind.InterpFull | TokenKind.InterpStart | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Lparen | TokenKind.Begin | TokenKind.Lbrace | TokenKind.LbraceBar | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Amp | TokenKind.Bang -> true
+    | TokenKind.Ident | TokenKind.Int | TokenKind.Float | TokenKind.Str | TokenKind.OctetStr | TokenKind.OctetChar | TokenKind.InterpFull | TokenKind.InterpStart | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Lparen | TokenKind.Begin | TokenKind.Lbrace | TokenKind.LbraceBar | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Amp | TokenKind.Bang | TokenKind.Typar -> true
     | _ -> false
 
 let isBlockTermTok (k: int) : bool =
@@ -697,6 +783,9 @@ let rec parseTypeRec (mode: TypeParseMode) (src: int array) (tok: TokenSoA) (ast
         elif isCol0DeclStart tok st then
             let cp = curTok st
             node <- recordParseErrAst ast (tokStart tok cp) (tokLen tok cp) (int DiagKind.SyntaxExpr) st
+        elif curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "_" then
+            let wt = advance tok st
+            node <- allocAst ast st (int NodeKind.TyWild) wt 0 0 0 0
         else
             let t = advance tok st
             // Optional qualified type name `Mod.Type` -> preserve qualifier token in `ast.[node * 8 + 6]` (`modT + 1`)
@@ -892,65 +981,102 @@ let parseGenericHeader (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int a
         while moreCs && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && not (isCol0DeclStart tok st) && csIter < 256 do
             invariant (0 <= csIter && csIter <= 256)
             decreases (256 - csIter)
-            let tpTok =
-                if curKind tok st = (int TokenKind.Typar) then advance tok st
-                else
-                    let bt = advance tok st
-                    let _ = recordParseErrAst ast (tokStart tok bt) (tokLen tok bt) (int DiagKind.CsInvalidMember) st
-                    bt
+            let mutable tpTok = -1
+            let mutable tpTok2 = -1
+            if curKind tok st = (int TokenKind.Lparen) && tokKind tok (curTok st + 1) = (int TokenKind.Typar) then
+                let _ = advance tok st
+                tpTok <- advance tok st
+                if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "or" then
+                    let _ = advance tok st
+                    if curKind tok st = (int TokenKind.Typar) then
+                        tpTok2 <- advance tok st
+                let _ = expectAst tok ast st (int TokenKind.Rparen)
+                ()
+            elif curKind tok st = (int TokenKind.Typar) then
+                tpTok <- advance tok st
+            else
+                let bt = advance tok st
+                let _ = recordParseErrAst ast (tokStart tok bt) (tokLen tok bt) (int DiagKind.CsInvalidMember) st
+                tpTok <- bt
             let _ = expectAst tok ast st (int TokenKind.Colon)
             if curKind tok st = (int TokenKind.Lparen) then
                 let _ = advance tok st
-                let mBase = st.[(stSlotIdx StateSlot.StkTop)]
-                let mutable moreMem = true
-                let mutable memIter = 0
-                while moreMem && curKind tok st <> (int TokenKind.Rparen) && not (isCol0DeclStart tok st) && memIter < 256 do
-                    invariant (0 <= memIter && memIter <= 256)
-                    decreases (256 - memIter)
-                    let mTy = parseTypeRec TypeParseMode.Arrow src tok ast ex stk st
-                    pushStk stk st mTy
-                    if curKind tok st = (int TokenKind.Bar) then
+                let isMemConstr =
+                    (curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "member")
+                    || (curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "static"
+                        && tokKind tok (curTok st + 1) = (int TokenKind.Ident) && tokEqLit src tok (curTok st + 1) "member")
+                if isMemConstr then
+                    // Set 0153: written member constraint `when 'a : ([static] member Name : Sig)` / `when ('a or 'b) : (static member (+) : ...)`
+                    let mutable mcStatic = 0
+                    if tokEqLit src tok (curTok st) "static" then
+                        mcStatic <- 1
                         let _ = advance tok st
                         ()
+                    let _ = advance tok st // consume "member"
+                    let mutable mcNameTok = -1
+                    if curKind tok st = (int TokenKind.Lparen) && isSymbolicOpTok (tokKind tok (curTok st + 1)) then
+                        let _ = advance tok st
+                        mcNameTok <- advance tok st
+                        let _ = expectAst tok ast st (int TokenKind.Rparen)
+                        ()
                     else
-                        moreMem <- false
-                    memIter <- memIter + 1
-                let memCnt = st.[(stSlotIdx StateSlot.StkTop)] - mBase
-                let memStart = if memCnt > 0 then flushStkToEx stk ex st mBase else 0
-                let _ = expectAst tok ast st (int TokenKind.Rparen)
-                let lBase = st.[(stSlotIdx StateSlot.StkTop)]
-                if curKind tok st = (int TokenKind.With) then
-                    let _ = advance tok st
-                    let mutable moreLaw = true
-                    let mutable lawIter = 0
-                    while moreLaw && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && not (isCol0DeclStart tok st) &&
-                          not (curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "and") && lawIter < 256 do
-                        invariant (0 <= lawIter && lawIter <= 256)
-                        decreases (256 - lawIter)
-                        let mutable modTok = -1
-                        let mutable lawTok = advance tok st
-                        while curKind tok st = (int TokenKind.Dot) && tokKind tok (curTok st + 1) = (int TokenKind.Ident) do
-                            let _ = advance tok st
-                            modTok <- lawTok
-                            lawTok <- advance tok st
-                        let mutable witStart = 0
-                        let mutable witCnt = 0
-                        if curKind tok st = (int TokenKind.Lparen) then
-                            witStart <- curTok st + 1
-                            witCnt <- parseLawWitnessArgs tok st
-                        let ln = allocAst ast st (int NodeKind.TyLawRef) lawTok witStart witCnt modTok 0
-                        pushStk stk st ln
-                        if curKind tok st = (int TokenKind.Comma) then
+                        mcNameTok <- expectAst tok ast st (int TokenKind.Ident)
+                    let _ = expectAst tok ast st (int TokenKind.Colon)
+                    let mcSigTy = parseTypeRec TypeParseMode.Arrow src tok ast ex stk st
+                    let _ = expectAst tok ast st (int TokenKind.Rparen)
+                    let mcn = allocAst ast st (int NodeKind.TyMemConstr) tpTok tpTok2 mcNameTok mcSigTy mcStatic
+                    pushStk stk st mcn
+                else
+                    let mBase = st.[(stSlotIdx StateSlot.StkTop)]
+                    let mutable moreMem = true
+                    let mutable memIter = 0
+                    while moreMem && curKind tok st <> (int TokenKind.Rparen) && not (isCol0DeclStart tok st) && memIter < 256 do
+                        invariant (0 <= memIter && memIter <= 256)
+                        decreases (256 - memIter)
+                        let mTy = parseTypeRec TypeParseMode.Arrow src tok ast ex stk st
+                        pushStk stk st mTy
+                        if curKind tok st = (int TokenKind.Bar) then
                             let _ = advance tok st
                             ()
                         else
-                            moreLaw <- false
-                        lawIter <- lawIter + 1
-                let lawCnt = st.[(stSlotIdx StateSlot.StkTop)] - lBase
-                let lawStart = if lawCnt > 0 then flushStkToEx stk ex st lBase else 0
-                let cn = allocAst ast st (int NodeKind.TyConstr) (-1) tpTok memStart memCnt lawStart
-                ast.Aux.[cn] <- lawCnt
-                pushStk stk st cn
+                            moreMem <- false
+                        memIter <- memIter + 1
+                    let memCnt = st.[(stSlotIdx StateSlot.StkTop)] - mBase
+                    let memStart = if memCnt > 0 then flushStkToEx stk ex st mBase else 0
+                    let _ = expectAst tok ast st (int TokenKind.Rparen)
+                    let lBase = st.[(stSlotIdx StateSlot.StkTop)]
+                    if curKind tok st = (int TokenKind.With) then
+                        let _ = advance tok st
+                        let mutable moreLaw = true
+                        let mutable lawIter = 0
+                        while moreLaw && curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && not (isCol0DeclStart tok st) &&
+                              not (curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "and") && lawIter < 256 do
+                            invariant (0 <= lawIter && lawIter <= 256)
+                            decreases (256 - lawIter)
+                            let mutable modTok = -1
+                            let mutable lawTok = advance tok st
+                            while curKind tok st = (int TokenKind.Dot) && tokKind tok (curTok st + 1) = (int TokenKind.Ident) do
+                                let _ = advance tok st
+                                modTok <- lawTok
+                                lawTok <- advance tok st
+                            let mutable witStart = 0
+                            let mutable witCnt = 0
+                            if curKind tok st = (int TokenKind.Lparen) then
+                                witStart <- curTok st + 1
+                                witCnt <- parseLawWitnessArgs tok st
+                            let ln = allocAst ast st (int NodeKind.TyLawRef) lawTok witStart witCnt modTok 0
+                            pushStk stk st ln
+                            if curKind tok st = (int TokenKind.Comma) then
+                                let _ = advance tok st
+                                ()
+                            else
+                                moreLaw <- false
+                            lawIter <- lawIter + 1
+                    let lawCnt = st.[(stSlotIdx StateSlot.StkTop)] - lBase
+                    let lawStart = if lawCnt > 0 then flushStkToEx stk ex st lBase else 0
+                    let cn = allocAst ast st (int NodeKind.TyConstr) (-1) tpTok memStart memCnt lawStart
+                    ast.Aux.[cn] <- lawCnt
+                    pushStk stk st cn
             else
                 // Non-closed-set constraint (e.g., `'T : struct`): consume cleanly without forcing `(`
                 while curKind tok st <> (int TokenKind.Gt) && curKind tok st <> (int TokenKind.Shr) && curKind tok st <> (int TokenKind.ComposeR) && not (isCol0DeclStart tok st) &&
@@ -1086,7 +1212,7 @@ let rec parseTypePatRec (mode: TypePatMode) (mCol: int) (src: int array) (tok: T
 
 let canStartPatAtom (k: int) : bool =
     match toTokenKind (k) with
-    | TokenKind.Ident | TokenKind.Int | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Str | TokenKind.Lparen | TokenKind.Minus | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Lbrace -> true
+    | TokenKind.Ident | TokenKind.Int | TokenKind.Char | TokenKind.OctetChar | TokenKind.True | TokenKind.False | TokenKind.Str | TokenKind.Lparen | TokenKind.Minus | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Lbrace -> true
     | _ -> false
 
 // Pattern parser:
@@ -1217,23 +1343,35 @@ let rec parsePatRec (mode: PatParseMode) (src: int array) (tok: TokenSoA) (ast: 
                 let pStart = flushStkToEx stk ex st baseTop
                 allocAst ast st (int NodeKind.PatCtor) nameT pStart fCnt 0 1
             elif canStartPatAtom nk && not (curIsLineStart tok st) then
+                let aBase = st.[(stSlotIdx StateSlot.StkTop)]
                 let subP = parsePatRec PatParseMode.Atom src tok ast ex stk st
-                let isSinglePayloadBuiltin =
-                    tokEqLit src tok nameT "Some" || tokEqLit src tok nameT "Ok" || tokEqLit src tok nameT "Error"
-                if (int ast.Kind.[subP]) = (int NodeKind.PatTup) && not isSinglePayloadBuiltin then
-                    allocAst ast st (int NodeKind.PatCtor) nameT ast.F1.[subP].Idx ast.F2.[subP].Idx 0 0
+                pushStk stk st subP
+                while canStartPatAtom (curKind tok st) && not (curIsLineStart tok st) do
+                    let nextP = parsePatRec PatParseMode.Atom src tok ast ex stk st
+                    pushStk stk st nextP
+                let argCntP = st.[(stSlotIdx StateSlot.StkTop)] - aBase
+                if argCntP > 1 then
+                    // Parameterized active pattern: `Add 5 n`, `MultipleOf 3 _`
+                    let pStart = flushStkToEx stk ex st aBase
+                    allocAst ast st (int NodeKind.PatActive) nameT pStart argCntP 0 0
                 else
-                    let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
-                    pushStk stk st subP
-                    let pStart = flushStkToEx stk ex st baseTop
-                    allocAst ast st (int NodeKind.PatCtor) nameT pStart 1 0 0
+                    st.[(stSlotIdx StateSlot.StkTop)] <- aBase
+                    let isSinglePayloadBuiltin =
+                        tokEqLit src tok nameT "Some" || tokEqLit src tok nameT "Ok" || tokEqLit src tok nameT "Error"
+                    if (int ast.Kind.[subP]) = (int NodeKind.PatTup) && not isSinglePayloadBuiltin then
+                        allocAst ast st (int NodeKind.PatCtor) nameT ast.F1.[subP].Idx ast.F2.[subP].Idx 0 0
+                    else
+                        let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
+                        pushStk stk st subP
+                        let pStart = flushStkToEx stk ex st baseTop
+                        allocAst ast st (int NodeKind.PatCtor) nameT pStart 1 0 0
             else
                 allocAst ast st (int NodeKind.PatVar) nameT 0 0 0 0
         else
             parsePatRec PatParseMode.Atom src tok ast ex stk st
     | _ ->
         match toTokenKind (curKind tok st) with
-        | TokenKind.Int | TokenKind.Char ->
+        | TokenKind.Int | TokenKind.Char | TokenKind.OctetChar ->
             let t = advance tok st
             allocAst ast st (int NodeKind.PatInt) t 0 0 0 0
         | TokenKind.Minus ->
@@ -1575,7 +1713,17 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
         | TokenKind.Let ->
             let letCol = curCol tok st
             let letTok = advance tok st
-            if curKind tok st = (int TokenKind.Lparen) then
+            let isLocalParenOp =
+                curKind tok st = (int TokenKind.Lparen)
+                && isSymbolicOpTok (tokKind tok (curTok st + 1))
+                && tokKind tok (curTok st + 2) = (int TokenKind.Rparen)
+            let isLocalActivePat =
+                curKind tok st = (int TokenKind.Lparen)
+                && tokKind tok (curTok st + 1) = (int TokenKind.Ident)
+                && tokKind tok (curTok st + 2) <> (int TokenKind.Comma)
+                && tokKind tok (curTok st + 2) <> (int TokenKind.Rparen)
+                && tokKind tok (curTok st + 2) <> (int TokenKind.Colon)
+            if curKind tok st = (int TokenKind.Lparen) && not isLocalParenOp && not isLocalActivePat then
                 // Tuple destructuring: let (a, b, ...) = rhs
                 let _ = advance tok st
                 let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
@@ -1604,19 +1752,53 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     let arity = st.[(stSlotIdx StateSlot.StkTop)] - baseTop
                     let nStart = flushStkToEx stk ex st baseTop
                     allocAst ast st (int NodeKind.LetTup) nStart arity rhs tyNode 0
+            elif isLocalActivePat then
+                // Irrefutable active pattern binding: `let (Abs a) = -7`, `let (Pair (p1, p2)) = 5`
+                let _ = advance tok st
+                let patN = parsePatRec PatParseMode.Or src tok ast ex stk st
+                let _ = expect tok st (int TokenKind.Rparen)
+                let mutable tyNode = -1
+                if curKind tok st = (int TokenKind.Colon) then
+                    let _ = advance tok st
+                    tyNode <- parseType src tok ast ex stk st
+                let _ = expect tok st (int TokenKind.Eq)
+                let rhs =
+                    if curIsLineStart tok st then parseRec ParserMode.Block (letCol + 1) 0 src tok ast ex stk st
+                    else parseRec ParserMode.Stmt (letCol + 1) 0 src tok ast ex stk st
+                allocAst ast st (int NodeKind.LetTup) patN 0 rhs tyNode 1
             else
                 let mutable isMut = 0
                 let mutable isRec = 0
+                let mutable isInl = 0
+                let mutable inlTok = -1
                 if curKind tok st = (int TokenKind.Mutable) then
                     isMut <- 1
                     let _ = advance tok st
                 elif curKind tok st = (int TokenKind.Rec) then
                     isRec <- 1
                     let _ = advance tok st
+                if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "inline"
+                   && (tokKind tok (curTok st + 1) = (int TokenKind.Ident) || tokKind tok (curTok st + 1) = (int TokenKind.Rec) || tokKind tok (curTok st + 1) = (int TokenKind.Lparen)) then
+                    isInl <- 1
+                    inlTok <- advance tok st
+                if isRec = 0 && curKind tok st = (int TokenKind.Rec) then
+                    isRec <- 1
+                    let _ = advance tok st
+                if isRec <> 0 && isInl <> 0 && inlTok >= 0 then
+                    let _ = recordParseErrAst ast (tokStart tok inlTok) (tokLen tok inlTok) (int DiagKind.InlineRecursive) st
+                    ()
                 if isCol0DeclStart tok st then
                     recordParseErrAst ast (tokStart tok letTok) (tokLen tok letTok) (int DiagKind.SyntaxExpr) st
                 else
-                    let nameTok = advance tok st
+                    let mutable nameTok = -1
+                    if curKind tok st = (int TokenKind.Lparen) && isSymbolicOpTok (tokKind tok (curTok st + 1)) && tokKind tok (curTok st + 2) = (int TokenKind.Rparen) then
+                        let _ = advance tok st
+                        nameTok <- advance tok st
+                        let _ = advance tok st
+                        let _ = validateOpDefName nameTok src tok ast st
+                        ()
+                    else
+                        nameTok <- advance tok st
                     let finalName = if tokEqLit src tok nameTok "_" then -1 else nameTok
                     let pBase = st.[(stSlotIdx StateSlot.StkTop)]
                     while (curKind tok st = (int TokenKind.Lparen) || curKind tok st = (int TokenKind.Ident)) && not (isCol0DeclStart tok st) do
@@ -2332,7 +2514,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
         let mutable keepGoing = true
         while keepGoing do
             let k = curKind tok st
-            let p = opPrec k
+            let p = if k = (int TokenKind.CustomOp) then customOpPrec src tok (curTok st) else opPrec k
             if p >= minPrec then
                 let okCol =
                     if not (curIsLineStart tok st) then true
@@ -2344,13 +2526,22 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         lhs <- recordParseErrAst ast (tokStart tok opTok) (tokLen tok opTok) (int DiagKind.SyntaxExpr) st
                         keepGoing <- false
                     else
-                        let nextPrec = if k = (int TokenKind.Coloncolon) then p else p + 1
+                        let isRightAssoc =
+                            k = (int TokenKind.Coloncolon) || (k = (int TokenKind.CustomOp) && customOpIsRightAssoc src tok opTok)
+                        let nextPrec = if isRightAssoc then p else p + 1
                         let rhs =
                             if (k = (int TokenKind.Pipe) || k = (int TokenKind.PipeBack) || k = (int TokenKind.Pipe2) || k = (int TokenKind.PipeBack2)) && curKind tok st = (int TokenKind.Fun) then
                                 parseRec ParserMode.Stmt minCol 0 src tok ast ex stk st
                             else
                                 parseRec ParserMode.Infix minCol nextPrec src tok ast ex stk st
-                        if k = (int TokenKind.Pipe) then
+                        if k = (int TokenKind.CustomOp) then
+                            let calleeN = allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
+                            let aBase = st.[(stSlotIdx StateSlot.StkTop)]
+                            pushStk stk st lhs
+                            pushStk stk st rhs
+                            let aStart = flushStkToEx stk ex st aBase
+                            lhs <- allocAst ast st (int NodeKind.Call) calleeN aStart 2 0 0
+                        elif k = (int TokenKind.Pipe) then
                             // Desugar `lhs |> rhs` directly into NK_CALL!
                             let rk = (int ast.Kind.[rhs])
                             if rk = (int NodeKind.ParseErr) then
@@ -2451,7 +2642,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                 let okPos = not (tokIsLineStart tok np) || tokCol tok np > minCol
                 okPos && (canStartAtom nk || nk = (int TokenKind.Minus) || nk = (int TokenKind.Not) || nk = (int TokenKind.Bnot) || nk = (int TokenKind.Eager) || (nk = (int TokenKind.Mutable) && tokKind tok (np + 1) = (int TokenKind.Lbrack)))
             else false
-        if k = (int TokenKind.Minus) || k = (int TokenKind.Bnot) || notHasOperand then
+        if k = (int TokenKind.Minus) || k = (int TokenKind.Plus) || k = (int TokenKind.Bnot) || notHasOperand then
             let _ = advance tok st
             let opnd = parseRec ParserMode.App minCol 0 src tok ast ex stk st
             allocAst ast st (int NodeKind.Unary) k opnd 0 0 0
@@ -2480,7 +2671,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         if ak = (int TokenKind.Lbrace) && (not (curIsLineStart tok st) || curCol tok st > minCol) && not (isRecordBraceLookahead tok st) then
                             hitCeBrace <- true
                             keepArgs <- false
-                        elif (canStartAtom ak || (ak = (int TokenKind.Mutable) && tokKind tok (curTok st + 1) = (int TokenKind.Lbrack))) && (not (curIsLineStart tok st) || curCol tok st > minCol) then
+                        elif (canStartAtom ak || (ak = (int TokenKind.CustomOp) && isPrefixCustomOp src tok (curTok st)) || (ak = (int TokenKind.Mutable) && tokKind tok (curTok st + 1) = (int TokenKind.Lbrack))) && (not (curIsLineStart tok st) || curCol tok st > minCol) then
                             let argId = parseRec ParserMode.Atom minCol 0 src tok ast ex stk st
                             pushStk stk st argId
                         else
@@ -2516,9 +2707,51 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
         // mode = 4: atom + postfix (.Length / .[idx] / .[lo..hi] / .Field)
         let mutable node = -1
         match toTokenKind (curKind tok st) with
-        | TokenKind.Char ->
+        | TokenKind.Char | TokenKind.OctetChar ->
             let t = advance tok st
             node <- allocAst ast st (int NodeKind.Int) t 0 0 0 0
+        | TokenKind.OctetStr ->
+            /// Octet string literal `"abc"B` -> immutable `array<int>` (Set 0084)
+            /// @spec-rule: rule.literal.octet.string-type@0084
+            let t = advance tok st
+            let s0 = tokStart tok t
+            let rawL = tokLen tok t
+            let isTriple = rawL >= 7 && src.[s0 + 1] = 34 && src.[s0 + 2] = 34
+            let bodyStart = if isTriple then s0 + 3 else s0 + 1
+            let bodyEnd = if isTriple then s0 + rawL - 4 else s0 + rawL - 2
+            let eBase = st.[(stSlotIdx StateSlot.StkTop)]
+            let mutable bi = bodyStart
+            while bi < bodyEnd do
+                let mutable bVal = src.[bi] &&& 255
+                if not isTriple && bVal = 92 && bi + 1 < bodyEnd then
+                    let ec = src.[bi + 1]
+                    if ec >= 48 && ec <= 57 && bi + 3 < bodyEnd && src.[bi + 2] >= 48 && src.[bi + 2] <= 57 && src.[bi + 3] >= 48 && src.[bi + 3] <= 57 then
+                        bVal <- (ec - 48) * 100 + (src.[bi + 2] - 48) * 10 + (src.[bi + 3] - 48)
+                        bi <- bi + 4
+                    else
+                        bVal <- decodeEscape ec
+                        bi <- bi + 2
+                else
+                    bi <- bi + 1
+                let elN = allocAst ast st (int NodeKind.Int) (-(bVal + 1)) 0 0 0 0
+                pushStk stk st elN
+            let eCnt = st.[(stSlotIdx StateSlot.StkTop)] - eBase
+            let eStart = flushStkToEx stk ex st eBase
+            node <- allocAst ast st (int NodeKind.ArrLit) eStart eCnt 0 (int PrimType.IntArr) 0
+        | TokenKind.CustomOp ->
+            let opTok = advance tok st
+            if isPrefixCustomOp src tok opTok then
+                let opnd = parseRec ParserMode.Atom minCol 0 src tok ast ex stk st
+                let calleeN = allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
+                let aBase = st.[(stSlotIdx StateSlot.StkTop)]
+                pushStk stk st opnd
+                let aStart = flushStkToEx stk ex st aBase
+                node <- allocAst ast st (int NodeKind.Call) calleeN aStart 1 0 0
+            else
+                node <- recordParseErrAst ast (tokStart tok opTok) (tokLen tok opTok) (int DiagKind.SyntaxExpr) st
+        | TokenKind.Typar ->
+            let tpTok = advance tok st
+            node <- allocAst ast st (int NodeKind.TyVarRef) tpTok 0 0 0 0
         | TokenKind.Int | TokenKind.Float ->
             let t = advance tok st
             let kind = if tok.Kind.[t] = TokenKind.Int then int NodeKind.Int else int NodeKind.Float
@@ -2572,7 +2805,8 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
             let t = advance tok st
             let mutable tArgStart = 0
             let mutable tArgCnt = 0
-            if curKind tok st = (int TokenKind.Lt) then
+            let ltTokV = curTok st
+            if curKind tok st = (int TokenKind.Lt) && tokStart tok ltTokV = tokStart tok t + tokLen tok t then
                 let mutable scanPos = curTok st + 1
                 let mutable depthLt = 1
                 let mutable looksOk = true
@@ -2590,9 +2824,10 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                 if looksOk && depthLt = 0 && steps >= 2 then
                     let afterOk =
                         match toTokenKind (tokKind tok scanPos) with
-                        | TokenKind.Lparen | TokenKind.Int | TokenKind.Float | TokenKind.Str | TokenKind.InterpFull | TokenKind.InterpStart | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Ident | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Lbrace | TokenKind.LbraceBar | TokenKind.Minus | TokenKind.Amp -> true
+                        | TokenKind.Lparen | TokenKind.Int | TokenKind.Float | TokenKind.Str | TokenKind.OctetStr | TokenKind.OctetChar | TokenKind.InterpFull | TokenKind.InterpStart | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Ident | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Lbrace | TokenKind.LbraceBar | TokenKind.Minus | TokenKind.Amp -> true
                         | TokenKind.Mutable -> tokKind tok (scanPos + 1) = (int TokenKind.Lbrack)
-                        | _ -> false
+                        | TokenKind.Rparen | TokenKind.Semi | TokenKind.Comma | TokenKind.Pipe | TokenKind.PipeBack | TokenKind.Pipe2 | TokenKind.PipeBack2 | TokenKind.ComposeR | TokenKind.ComposeL | TokenKind.Eof | TokenKind.In | TokenKind.Then | TokenKind.Else | TokenKind.Rbrack | TokenKind.Rbrace | TokenKind.RbraceBar -> true
+                        | _ -> tokIsLineStart tok scanPos
                     if afterOk then
                         let _ = advance tok st
                         let taBase = st.[(stSlotIdx StateSlot.StkTop)]
@@ -2637,6 +2872,10 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
             if curKind tok st = (int TokenKind.Rparen) then
                 let _ = advance tok st
                 node <- allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+            elif isSymbolicOpTok (curKind tok st) && tokKind tok (curTok st + 1) = (int TokenKind.Rparen) then
+                let opTok = advance tok st
+                let _ = advance tok st
+                node <- allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
             elif isCol0DeclStart tok st then
                 node <- recordParseErrAst ast (tokStart tok lpTok) (tokLen tok lpTok) ((int DiagKind.SyntaxExpect) ||| ((int TokenKind.Rparen) <<< 8)) st
             else
@@ -2921,7 +3160,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                     let convStop = if isMeasureConvert then measureSpanEnd tok (ltTok + 1) true false else ltTok
                     if isMeasureConvert && convStop > ltTok + 1 && convStop < tok.Kind.Length && tokKind tok convStop = (int TokenKind.Gt) then
                         st.[stSlotIdx StateSlot.Pos] <- convStop + 1
-                    elif curKind tok st = (int TokenKind.Lt) then
+                    elif curKind tok st = (int TokenKind.Lt) && tokStart tok ltTok = tokStart tok fTok + tokLen tok fTok then
                         let mutable scanPos = curTok st + 1
                         let mutable depthLt = 1
                         let mutable looksOk = true
@@ -2939,7 +3178,7 @@ let rec parseRec (mode: ParserMode) (minCol: int) (minPrec: int) (src: int array
                         if looksOk && depthLt = 0 && steps >= 2 then
                             let afterOkF =
                                 match toTokenKind (tokKind tok scanPos) with
-                                | TokenKind.Lparen | TokenKind.Int | TokenKind.Float | TokenKind.Str | TokenKind.InterpFull | TokenKind.InterpStart | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Ident | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Lbrace | TokenKind.LbraceBar | TokenKind.Minus | TokenKind.Amp -> true
+                                | TokenKind.Lparen | TokenKind.Int | TokenKind.Float | TokenKind.Str | TokenKind.OctetStr | TokenKind.OctetChar | TokenKind.InterpFull | TokenKind.InterpStart | TokenKind.Char | TokenKind.True | TokenKind.False | TokenKind.Ident | TokenKind.Lbrack | TokenKind.Lbarr | TokenKind.Lbrace | TokenKind.LbraceBar | TokenKind.Minus | TokenKind.Amp -> true
                                 | TokenKind.Mutable -> tokKind tok (scanPos + 1) = (int TokenKind.Lbrack)
                                 | _ -> false
                             // A specialized member can also finish an expression or feed the next pipeline stage.
@@ -4450,8 +4689,15 @@ let parseTypeDeclMembers (ownerTypeTok: int) (ownerModTok: int) (tCol: int) (src
                     elif akM = 2 then memAccFlag <- int FnFlag.Internal
             let pBase = st.[(stSlotIdx StateSlot.StkTop)]
             let mutable memNameTok = -1
+            let mutable isOpMem = false
             if isStatic then
-                memNameTok <- expectAst tok ast st (int TokenKind.Ident)
+                if curKind tok st = (int TokenKind.Lparen) && isSymbolicOpTok (tokKind tok (curTok st + 1)) && tokKind tok (curTok st + 2) = (int TokenKind.Rparen) then
+                    let _ = advance tok st
+                    memNameTok <- advance tok st
+                    let _ = advance tok st
+                    isOpMem <- true
+                else
+                    memNameTok <- expectAst tok ast st (int TokenKind.Ident)
             else
                 let selfTok = expectAst tok ast st (int TokenKind.Ident)
                 let _ = expectAst tok ast st (int TokenKind.Dot)
@@ -4460,8 +4706,13 @@ let parseTypeDeclMembers (ownerTypeTok: int) (ownerModTok: int) (tCol: int) (src
                 if ownerModTok >= 0 then ast.Ty.[selfTyN] <- nodeIndex (ownerModTok + 1)
                 let selfParamN = allocAst ast st (int NodeKind.Param) selfTok selfTyN 0 0 0
                 pushStk stk st selfParamN
-            // Parse parameter list: `()` (unit method), empty before `:`/`=` (property), or `(p: T)...` (method)
+            // Set 0218: optional member-level generic parameters `<'T, ...>`
+            let memHdrOut = Array.zeroCreate 4
+            if curKind tok st = (int TokenKind.Lt) then
+                parseGenericHeader src tok ast ex stk st memHdrOut
+            // Parse parameter list: `()` (unit method), empty before `:`/`=` (property), `(a: T1, b: T2)` (tupled member args), or `(p: T)...` (curried method)
             let mutable isProp = false
+            let mutable isTupleParam = false
             if curKind tok st = (int TokenKind.Lparen) && tokKind tok (curTok st + 1) = (int TokenKind.Rparen) then
                 let _ = advance tok st
                 let _ = advance tok st
@@ -4470,8 +4721,43 @@ let parseTypeDeclMembers (ownerTypeTok: int) (ownerModTok: int) (tCol: int) (src
                 isProp <- true
             else
                 while curKind tok st <> (int TokenKind.Colon) && curKind tok st <> (int TokenKind.Eq) && not (isCol0DeclStart tok st) && curKind tok st <> (int TokenKind.Eof) do
-                    let pn = parseParam src tok ast ex stk st
-                    pushStk stk st pn
+                    let mutable hasCommaInParen = false
+                    if curKind tok st = (int TokenKind.Lparen) then
+                        let mutable q = curTok st + 1
+                        let mutable pd = 0
+                        let mutable stp = 0
+                        while q < tok.Kind.Length && stp < 64 && not hasCommaInParen do
+                            let qk = tokKind tok q
+                            if qk = (int TokenKind.Rparen) && pd = 0 then stp <- 64
+                            elif qk = (int TokenKind.Comma) && pd = 0 then hasCommaInParen <- true
+                            elif qk = (int TokenKind.Lparen) || qk = (int TokenKind.Lt) then pd <- pd + 1
+                            elif qk = (int TokenKind.Rparen) || qk = (int TokenKind.Gt) then
+                                if pd > 0 then pd <- pd - 1
+                            q <- q + 1
+                            stp <- stp + 1
+                    if hasCommaInParen then
+                        isTupleParam <- true
+                        let _ = advance tok st
+                        let mutable moreTp = true
+                        while moreTp && curKind tok st <> (int TokenKind.Rparen) && not (isCol0DeclStart tok st) && curKind tok st <> (int TokenKind.Eof) do
+                            let ptTok = advance tok st
+                            let finalPt = if tokEqLit src tok ptTok "_" then -1 else ptTok
+                            let mutable ptyN = -1
+                            if curKind tok st = (int TokenKind.Colon) then
+                                let _ = advance tok st
+                                ptyN <- parseType src tok ast ex stk st
+                            let pn = allocAst ast st (int NodeKind.Param) finalPt ptyN 0 0 0
+                            pushStk stk st pn
+                            if curKind tok st = (int TokenKind.Comma) then
+                                let _ = advance tok st
+                                ()
+                            else
+                                moreTp <- false
+                        let _ = expectAst tok ast st (int TokenKind.Rparen)
+                        ()
+                    else
+                        let pn = parseParam src tok ast ex stk st
+                        pushStk stk st pn
             let pCnt = st.[(stSlotIdx StateSlot.StkTop)] - pBase
             let pStart = flushStkToEx stk ex st pBase
             let mutable retTyN = -1
@@ -4487,9 +4773,12 @@ let parseTypeDeclMembers (ownerTypeTok: int) (ownerModTok: int) (tCol: int) (src
                 ||| (int FnFlag.TypeMember)
                 ||| (if isStatic then int FnFlag.StaticMember else 0)
                 ||| (if isProp then int FnFlag.PropMember else 0)
+                ||| (if isOpMem then int FnFlag.OpMember else 0)
+                ||| (if isTupleParam then int FnFlag.TupleParamMember else 0)
                 ||| memAccFlag
             ast.Aux.[fnN] <- memFlags
             pushStk stk st fnN
+            emitDeclConstrMeta ast stk st fnN memHdrOut
 
 /// Parse `[<StructLayout(...)>]` argument list into `outW.[0..4]` (`layoutKind, alignKind, hasPack1, invalidArg, badPack`).
 let parseStructLayoutAttr (src: int array) (tok: TokenSoA) (st: int array) (outW: int array) : unit =
@@ -5379,12 +5668,15 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                             pushStk stk st d
                         else
                         // RFC 0008 §3.3: contextual `let gradeZero f ...` (before or after `inline`).
+                        let mutable isInlineDecl = 0
+                        let mutable inlineTok = -1
                         if isLetGradeZeroModifier src tok st then
                             let _ = advance tok st
                             isGradeZero <- 1
-                        if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "inline" && (tokKind tok (curTok st + 1) = (int TokenKind.Ident) || tokKind tok (curTok st + 1) = (int TokenKind.Rec)) then
-                            let _ = advance tok st
-                            ()
+                        if curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "inline"
+                           && (tokKind tok (curTok st + 1) = (int TokenKind.Ident) || tokKind tok (curTok st + 1) = (int TokenKind.Rec) || tokKind tok (curTok st + 1) = (int TokenKind.Lparen)) then
+                            isInlineDecl <- 1
+                            inlineTok <- advance tok st
                         if isGradeZero = 0 && isLetGradeZeroModifier src tok st then
                             let _ = advance tok st
                             isGradeZero <- 1
@@ -5394,14 +5686,61 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                         if curKind tok st = (int TokenKind.Rec) then
                             isRec <- 1
                             let _ = advance tok st
+                        if isInlineDecl = 0 && curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "inline"
+                           && (tokKind tok (curTok st + 1) = (int TokenKind.Ident) || tokKind tok (curTok st + 1) = (int TokenKind.Lparen)) then
+                            isInlineDecl <- 1
+                            inlineTok <- advance tok st
+                        if isRec <> 0 && isInlineDecl <> 0 && inlineTok >= 0 then
+                            let _ = recordParseErrAst ast (tokStart tok inlineTok) (tokLen tok inlineTok) (int DiagKind.InlineRecursive) st
+                            ()
                         if letAccFlag = 0 then
                             let pLa2 = curTok st
                             let akLa2 = accessModKindAt src tok pLa2
-                            if akLa2 <> 0 && tokKind tok (pLa2 + 1) = (int TokenKind.Ident) then
+                            if akLa2 <> 0 && (tokKind tok (pLa2 + 1) = (int TokenKind.Ident) || tokKind tok (pLa2 + 1) = (int TokenKind.Lparen)) then
                                 let _ = advance tok st
                                 if akLa2 = 1 then letAccFlag <- int FnFlag.Private
                                 elif akLa2 = 2 then letAccFlag <- int FnFlag.Internal
-                        let nameTok = advance tok st
+                        let mutable nameTok = -1
+                        let mutable opDefFlags = 0
+                        let mutable apCaseStart = 0
+                        let mutable apCaseCnt = 0
+                        let mutable apIsPartial = 0
+                        if curKind tok st = (int TokenKind.Lparen) && tokKind tok (curTok st + 1) = (int TokenKind.Bar) then
+                            // Active pattern definition: `let (|Abs|) ...`, `let (|Even|_|) ...`, `let (|Neg|Zero|Pos|) ...`
+                            // @spec-rule: rule.active-pattern.single-case@0141, rule.active-pattern.partial@0141, rule.active-pattern.multi-case@0141, rule.active-pattern.no-multi-case-partial@0141
+                            // @spec-diag: CLEF4041@0141
+                            let lpApTok = advance tok st
+                            let _ = advance tok st // consume '|'
+                            let apBase = st.[(stSlotIdx StateSlot.StkTop)]
+                            let mutable moreAp = true
+                            while moreAp && curKind tok st <> (int TokenKind.Rparen) && curKind tok st <> (int TokenKind.Eof) && not (isCol0DeclStart tok st) do
+                                let ct = advance tok st
+                                if tokEqLit src tok ct "_" then
+                                    apIsPartial <- 1
+                                else
+                                    pushStk stk st ct
+                                if curKind tok st = (int TokenKind.Bar) then
+                                    let _ = advance tok st
+                                    if curKind tok st = (int TokenKind.Rparen) then
+                                        moreAp <- false
+                                else
+                                    moreAp <- false
+                            let _ = expectAst tok ast st (int TokenKind.Rparen)
+                            apCaseCnt <- st.[(stSlotIdx StateSlot.StkTop)] - apBase
+                            apCaseStart <- flushStkToEx stk ex st apBase
+                            nameTok <- if apCaseCnt > 0 then ex.[apCaseStart] else lpApTok
+                            if apCaseCnt >= 2 && apIsPartial <> 0 then
+                                let _ = recordParseErrAst ast (tokStart tok lpApTok) (tokLen tok lpApTok) (int DiagKind.ActivePatMultiPartial) st
+                                ()
+                            opDefFlags <- int FnFlag.ActivePat
+                        elif curKind tok st = (int TokenKind.Lparen) && isSymbolicOpTok (tokKind tok (curTok st + 1)) && tokKind tok (curTok st + 2) = (int TokenKind.Rparen) then
+                            // User-defined infix or prefix operator: `let (+++) a b = ...`, `let (!!) x = ...`
+                            let _ = advance tok st
+                            nameTok <- advance tok st
+                            let _ = advance tok st
+                            opDefFlags <- validateOpDefName nameTok src tok ast st
+                        else
+                            nameTok <- advance tok st
                         let hdrOut = Array.zeroCreate 4
                         if curKind tok st = (int TokenKind.Lt) then
                             parseGenericHeader src tok ast ex stk st hdrOut
@@ -5439,6 +5778,8 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                             ||| (if isJsHostClass <> 0 then (int FnFlag.JsHostClass) else 0)
                             ||| (if isCeOp <> 0 then (int FnFlag.CeOp) else 0)
                             ||| (if isCeCustomOp <> 0 then (int FnFlag.CeCustomOp) else 0)
+                            ||| (if isInlineDecl <> 0 && isRec = 0 then (int FnFlag.Inline) else 0)
+                            ||| opDefFlags
                             ||| (if pCnt = 0 && isDirectEagerExpr bodyNode ast ex 0 then (int FnFlag.Eager) else 0)
                             ||| letAccFlag
                         let d = allocAst ast st (int NodeKind.DeclFn) nameTok pStart pCnt retTyNode bodyNode
@@ -5446,6 +5787,9 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                         ast.Aux.[d] <- flags
                         pushStk stk st d
                         emitDeclConstrMeta ast stk st d hdrOut
+                        if apCaseCnt > 0 then
+                            let apMeta = allocAst ast st (int NodeKind.PatActive) d apCaseStart apCaseCnt apIsPartial 0
+                            pushStk stk st apMeta
                 elif curKind tok st = (int TokenKind.Do) then
                     let doCol = curCol tok st
                     let doTok = advance tok st

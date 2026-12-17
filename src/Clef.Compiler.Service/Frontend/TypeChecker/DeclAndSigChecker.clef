@@ -83,9 +83,13 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     let isNoCopyG = (rawAttrG &&& ((int TypeTraitFlag.NoCopy) <<< 9)) <> 0
                     let isNoEqG = (rawAttrG &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
                     let isNoCmpG = (rawAttrG &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
+                    let isCustEqG = (rawAttrG &&& ((int TypeTraitFlag.CustomEquality) <<< 9)) <> 0
+                    let isCustCmpG = (rawAttrG &&& ((int TypeTraitFlag.CustomComparison) <<< 9)) <> 0
                     let isRqaG = (rawAttrG &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
                     let isPrivG = (rawAttrG &&& ((int TypeTraitFlag.Private) <<< 9)) <> 0
                     let isIntG = (rawAttrG &&& ((int TypeTraitFlag.Internal) <<< 9)) <> 0
+                    if (isNoEqG && (isCustEqG || isCustCmpG)) || (isNoCmpG && isCustCmpG) || (isCustEqG && not isNoCmpG && not isCustCmpG) then
+                        reportOblDiagAt "CLEF4009 [InvalidComparisonTraitCombination]: contradictory or incomplete equality/comparison trait combination" ns nl (int DiagKind.InvalidComparisonTraitCombo) sym st
                     _sGType.NameOff.[go] <- ns
                     _sGType.NameLen.[go] <- nl
                     _sGType.Kind.[go] <-
@@ -94,6 +98,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                         ||| (if isNoCopyG then (int GTypeFlag.NoCopy) else 0)
                         ||| (if isNoEqG then (int GTypeFlag.NoEquality) else 0)
                         ||| (if isNoCmpG then (int GTypeFlag.NoComparison) else 0)
+                        ||| (if isCustEqG then (int GTypeFlag.CustomEquality) else 0)
+                        ||| (if isCustCmpG then (int GTypeFlag.CustomComparison) else 0)
                         ||| (if isRqaG then (int GTypeFlag.RequireQualifiedAccess) else 0)
                         ||| (if isPrivG then (int GTypeFlag.Private) else 0)
                         ||| (if isIntG then (int GTypeFlag.Internal) else 0)
@@ -182,14 +188,20 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                         let isNoCopyRec = (rawAttrW &&& ((int TypeTraitFlag.NoCopy) <<< 9)) <> 0
                         let isNoEqRec = (rawAttrW &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
                         let isNoCmpRec = (rawAttrW &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
+                        let isCustEqRec = (rawAttrW &&& ((int TypeTraitFlag.CustomEquality) <<< 9)) <> 0
+                        let isCustCmpRec = (rawAttrW &&& ((int TypeTraitFlag.CustomComparison) <<< 9)) <> 0
                         let isRqaRec = (rawAttrW &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
                         let isPrivRec = (rawAttrW &&& ((int TypeTraitFlag.Private) <<< 9)) <> 0
                         let isIntRec = (rawAttrW &&& ((int TypeTraitFlag.Internal) <<< 9)) <> 0
+                        if (isNoEqRec && (isCustEqRec || isCustCmpRec)) || (isNoCmpRec && isCustCmpRec) || (isCustEqRec && not isNoCmpRec && not isCustCmpRec) then
+                            reportOblDiagAt "CLEF4009 [InvalidComparisonTraitCombination]: contradictory or incomplete equality/comparison trait combination" rNs rNl (int DiagKind.InvalidComparisonTraitCombo) sym st
                         sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <-
                             (if isStructRec then (int RecFlag.Struct) else 0)
                             ||| (if isNoCopyRec then (int RecFlag.NoCopy) else 0)
                             ||| (if isNoEqRec then (int RecFlag.NoEquality) else 0)
                             ||| (if isNoCmpRec then (int RecFlag.NoComparison) else 0)
+                            ||| (if isCustEqRec then (int RecFlag.CustomEquality) else 0)
+                            ||| (if isCustCmpRec then (int RecFlag.CustomComparison) else 0)
                             ||| (if isRqaRec then (int RecFlag.RequireQualifiedAccess) else 0)
                             ||| (if isPrivRec then (int RecFlag.Private) else 0)
                             ||| (if isIntRec then (int RecFlag.Internal) else 0)
@@ -223,6 +235,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let isNoCopyDu = (rawDuW &&& ((int TypeTraitFlag.NoCopy) <<< 9)) <> 0
                 let isNoEqDu = (rawDuW &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
                 let isNoCmpDu = (rawDuW &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
+                let isCustEqDu = (rawDuW &&& ((int TypeTraitFlag.CustomEquality) <<< 9)) <> 0
+                let isCustCmpDu = (rawDuW &&& ((int TypeTraitFlag.CustomComparison) <<< 9)) <> 0
                 let isRqaDu = (rawDuW &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
                 let isPrivDu = (rawDuW &&& ((int TypeTraitFlag.Private) <<< 9)) <> 0
                 let isIntDu = (rawDuW &&& ((int TypeTraitFlag.Internal) <<< 9)) <> 0
@@ -234,6 +248,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let doo = di
                 let dNs = tokStart tok nt
                 let dNl = tokLen tok nt
+                if (isNoEqDu && (isCustEqDu || isCustCmpDu)) || (isNoCmpDu && isCustCmpDu) || (isCustEqDu && not isNoCmpDu && not isCustCmpDu) then
+                    reportOblDiagAt "CLEF4009 [InvalidComparisonTraitCombination]: contradictory or incomplete equality/comparison trait combination" dNs dNl (int DiagKind.InvalidComparisonTraitCombo) sym st
                 _sDu.NameOff.[doo] <- dNs
                 _sDu.NameLen.[doo] <- dNl
                 _sDu.CaseStart.[doo] <- caseStart
@@ -246,6 +262,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                         ||| (if isNoCopyDu then (int DuFlag.NoCopy) else 0)
                         ||| (if isNoEqDu then (int DuFlag.NoEquality) else 0)
                         ||| (if isNoCmpDu then (int DuFlag.NoComparison) else 0)
+                        ||| (if isCustEqDu then (int DuFlag.CustomEquality) else 0)
+                        ||| (if isCustCmpDu then (int DuFlag.CustomComparison) else 0)
                         ||| (if isRqaDu then (int DuFlag.RequireQualifiedAccess) else 0)
                         ||| (if isPrivDu then (int DuFlag.Private) else 0)
                         ||| (if isIntDu then (int DuFlag.Internal) else 0)
@@ -255,6 +273,9 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 ast.F4.[o] <- nodeIndex (di)
         elif dk = (int NodeKind.DeclEnum) then
             let nt = ast.F1.[o].Idx
+            let rawEnumW = ast.F4.[o].Idx
+            if ((rawEnumW &&& ((int TypeTraitFlag.CustomEquality) <<< 9)) <> 0) || ((rawEnumW &&& ((int TypeTraitFlag.CustomComparison) <<< 9)) <> 0) then
+                reportOblDiagAt "CLEF4010 [MissingCustomComparisonMember]: customEquality and customComparison are only permitted on records and unions" (if nt >= 0 then tokStart tok nt else 0) (if nt >= 0 then tokLen tok nt else 1) (int DiagKind.MissingCustomComparisonMember) sym st
             if ast.Ty.[o].Idx >= 0 then
                 reportOblDiagAt "CCS8489 [TypeInvariantInvalidTarget]: type invariant is forbidden on enum types" (if nt >= 0 then tokStart tok nt else 0) (if nt >= 0 then tokLen tok nt else 1) (int DiagKind.TypeInvInvalid) sym st
             let cCnt = ast.F3.[o].Idx
@@ -596,6 +617,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
     let mutable segStartOff = 0
     let mutable curOpenSnap = openModCaptureSnap sym
     let mutable curExtOwnerTy = (int PrimType.Unknown)
+    let mutable curExtGTypeId = -1
     let mutable curExtIsOptional = false
     let mutable i = 0
     while i < dCnt do
@@ -609,6 +631,7 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             openModReset sym
             curOpenSnap <- 0
             curExtOwnerTy <- (int PrimType.Unknown)
+            curExtGTypeId <- -1
             curExtIsOptional <- false
         | NodeKind.DeclOpen ->
             curOpenSnap <- openModApplyAndCapture dn curOpenSnap src tok ast sym st
@@ -618,16 +641,38 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
         | NodeKind.DeclRec ->
             if ast.F4.[o].Idx >= 0 then
                 curExtOwnerTy <- (int TypeRange.RecBase) + ast.F4.[o].Idx
+                curExtGTypeId <- -1
+                curExtIsOptional <- false
+            else
+                curExtOwnerTy <- (int PrimType.Unknown)
+                curExtGTypeId <- -1
+                let gTot = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+                let mutable giS = 0
+                while giS < gTot && curExtGTypeId < 0 do
+                    if sym.Ext.GType.DeclNode.[giS] = dn then curExtGTypeId <- giS
+                    giS <- giS + 1
                 curExtIsOptional <- false
         | NodeKind.DeclDu ->
             if ast.F4.[o].Idx >= 0 then
                 curExtOwnerTy <- (int TypeRange.DuBase) + ast.F4.[o].Idx
+                curExtGTypeId <- -1
+                curExtIsOptional <- false
+            else
+                curExtOwnerTy <- (int PrimType.Unknown)
+                curExtGTypeId <- -1
+                let gTot = sym.Raw.[(symSlot SymRegion.GTypeCnt)]
+                let mutable giS = 0
+                while giS < gTot && curExtGTypeId < 0 do
+                    if sym.Ext.GType.DeclNode.[giS] = dn then curExtGTypeId <- giS
+                    giS <- giS + 1
                 curExtIsOptional <- false
         | NodeKind.DeclEnum ->
             if ast.F4.[o].Idx >= 0 then
                 curExtOwnerTy <- (int TypeRange.EnumBase) + ast.F4.[o].Idx
+                curExtGTypeId <- -1
                 curExtIsOptional <- false
         | NodeKind.DeclTypeExt ->
+            curExtGTypeId <- -1
             let eNameTok = ast.F1.[o].Idx
             let eModTok = ast.F2.[o].Idx
             let eNs = if eNameTok >= 0 then tokStart tok eNameTok else 0
@@ -773,7 +818,20 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                         ciTp <- ciTp + 1
                 let mutable piG = 0
                 while piG < pCnt do
-                    tcCollectTypeVarsInNode ast.F2.[ex.[pStart + piG]].Idx tpStart tpCntRef src tok ast ex sym 0
+                    let pnG = ex.[pStart + piG]
+                    let pTyN = ast.F2.[pnG].Idx
+                    if pTyN < 0 && pTyN <> -2 && dk = (int NodeKind.DeclFn) && hasFnFlag baseFlags FnFlag.Inline && tpCntRef.[0] < CS_MAX_TP && (tpStart + tpCntRef.[0]) < SYM_TPARAM_CAP then
+                        // Set 0123: `let inline double x = x + x` generalizes unannotated operand parameters via synthetic `TyWild` typars
+                        let pTok = ast.F1.[pnG].Idx
+                        if pTok >= 0 then
+                            let tpoI = tpStart + tpCntRef.[0]
+                            _sTParam.Off.[tpoI] <- tokStart tok pTok
+                            _sTParam.Len.[tpoI] <- tokLen tok pTok
+                            let wTyN = allocAst ast st (int NodeKind.TyWild) pTok tpCntRef.[0] 0 0 0
+                            ast.F2.[pnG] <- nodeIndex wTyN
+                            tpCntRef.[0] <- tpCntRef.[0] + 1
+                    else
+                        tcCollectTypeVarsInNode pTyN tpStart tpCntRef src tok ast ex sym 0
                     piG <- piG + 1
                 if retTyNode >= 0 then
                     tcCollectTypeVarsInNode retTyNode tpStart tpCntRef src tok ast ex sym 0
@@ -846,6 +904,8 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                             memOwnerTy <- ast.Ty.[selfPn0].Idx
                     if memOwnerTy > (int PrimType.Comparison) then
                         ast.Ty.[o] <- nodeIndex (-(memOwnerTy + 1))
+                    elif curExtGTypeId >= 0 then
+                        ast.Ty.[o] <- nodeIndex (-(1000000 + curExtGTypeId))
                     if curExtIsOptional then
                         finalFlags <- finalFlags ||| (int FnFlag.OptionalExt)
                     elif memOwnerTy > (int PrimType.Comparison) then
@@ -873,6 +933,18 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                             pfiM <- pfiM + 1
                         if dupMem then
                             reportOblDiagAt "CLEF3017 [DuplicateMemberName]: duplicate intrinsic member name on the same type" fNs fNl (int DiagKind.MemberDuplicate) sym st
+                    if hasFnFlag finalFlags FnFlag.OpMember then
+                        // Set 0151 + Set 0152: validate operator static member; `(=)` permitted ONLY with `customEquality`
+                        let isEqOp = bytesEqLit src fNs fNl "="
+                        let isExcludedOp =
+                            isEqOp || bytesEqLit src fNs fNl "<>" || bytesEqLit src fNs fNl "<" || bytesEqLit src fNs fNl "<="
+                            || bytesEqLit src fNs fNl ">" || bytesEqLit src fNs fNl ">=" || bytesEqLit src fNs fNl "&&"
+                            || bytesEqLit src fNs fNl "||" || bytesEqLit src fNs fNl "::" || bytesEqLit src fNs fNl "|>"
+                            || bytesEqLit src fNs fNl "<|" || bytesEqLit src fNs fNl "||>" || bytesEqLit src fNs fNl "<||"
+                            || bytesEqLit src fNs fNl ">>" || bytesEqLit src fNs fNl "<<"
+                        let hasCustEqM = tcHasCustomEquality memOwnerTy sym || (curExtGTypeId >= 0 && (sym.Ext.GType.Kind.[curExtGTypeId] &&& (int GTypeFlag.CustomEquality)) <> 0)
+                        if isExcludedOp && not (isEqOp && hasCustEqM) then
+                            reportOblDiagAt "CLEF4038 [ExcludedOperatorMember]: language operator cannot be declared as a static operator member on this type" fNs fNl (int DiagKind.OpMemberExcluded) sym st
                 // Set 0161 (`rule.accessibility.no-leak`): ensure no public/internal declaration exposes a less-accessible type (`CLEF6001`).
                 if dk = (int NodeKind.DeclFn) && gTpCnt = 0 then
                     let baseFnAcc = tcFnAccessLevel finalFlags ownerModId sym
@@ -902,7 +974,67 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 _sFn.ParamCnt.[fo] <- pCnt
                 _sFn.RetTy.[fo] <- retTy
                 _sFn.Flags.[fo] <- finalFlags
-                _sFn.Aux.[fo] <- if isExt = 1 then ast.F5.[o] elif isTypeMemberFn then (int FnAuxFlag.MonoTag) ||| (fi &&& 65535) elif gTpCnt > 0 then (tpStart <<< 8) ||| gTpCnt else -1
+                _sFn.Aux.[fo] <- if isExt = 1 then ast.F5.[o] elif gTpCnt > 0 then (tpStart <<< 8) ||| gTpCnt elif isTypeMemberFn then (int FnAuxFlag.MonoTag) ||| (fi &&& 65535) else -1
+                if cmFn >= 0 && fi >= 0 && fi < SYM_FN_CAP then
+                    let mcStart = ast.F4.[cmFn].Idx
+                    let mcCnt = ast.F5.[cmFn]
+                    let mutable hasMc = false
+                    let mutable mci = 0
+                    while mci < mcCnt && not hasMc do
+                        let mcn = ex.[mcStart + mci]
+                        if mcn >= 0 && (int ast.Kind.[mcn]) = (int NodeKind.TyMemConstr) then hasMc <- true
+                        mci <- mci + 1
+                    if hasMc then
+                        sym.Raw.[(symSlot SymRegion.FnMemConstrBase) + fi] <- cmFn + 1
+                if hasFnFlag finalFlags FnFlag.ActivePat then
+                    // Set 0141: locate companion `NodeKind.PatActive` metadata & register active pattern (+ synthetic DU for multi-case total)
+                    let mutable apMeta = -1
+                    let mutable ami = i + 1
+                    while ami < dCnt && apMeta < 0 do
+                        let mdn = ex.[dStart + ami]
+                        if mdn >= 0 && (int ast.Kind.[mdn]) = (int NodeKind.PatActive) && ast.F1.[mdn].Idx = dn then
+                            apMeta <- mdn
+                        ami <- ami + 1
+                    if apMeta >= 0 then
+                        let apCaseStart = ast.F2.[apMeta].Idx
+                        let apCaseCnt = ast.F3.[apMeta].Idx
+                        let apIsPartial = ast.F4.[apMeta].Idx
+                        let mutable apDuId = -1
+                        if apCaseCnt >= 2 && apIsPartial = 0 then
+                            let _sDuAp = sym.Core.Du
+                            let _sDuCaseAp = sym.Core.DuCase
+                            let diAp = st.[(stSlotIdx StateSlot.DuCnt)]
+                            let csAp = st.[(stSlotIdx StateSlot.DuCaseCnt)]
+                            if diAp >= 0 && diAp < SYM_DU_FLAGS_CAP && csAp + apCaseCnt <= _sDuCaseAp.NameOff.Length then
+                                st.[(stSlotIdx StateSlot.DuCnt)] <- diAp + 1
+                                st.[(stSlotIdx StateSlot.DuCaseCnt)] <- csAp + apCaseCnt
+                                _sDuAp.NameOff.[diAp] <- fNs
+                                _sDuAp.NameLen.[diAp] <- fNl
+                                _sDuAp.CaseStart.[diAp] <- csAp
+                                _sDuAp.CaseCnt.[diAp] <- apCaseCnt
+                                _sDuAp.DeclNode.[diAp] <- 1
+                                _sDuAp.OwnerMod.[diAp] <- ownerModId
+                                sym.Raw.[(symSlot SymRegion.DuFlagsBase) + diAp] <- (int DuFlag.ActivePatDu) ||| (int DuFlag.TagOnly)
+                                let mutable aci = 0
+                                while aci < apCaseCnt do
+                                    let ctAp = ex.[apCaseStart + aci]
+                                    let cNsAp = tokStart tok ctAp
+                                    let cNlAp = tokLen tok ctAp
+                                    let coAp = csAp + aci
+                                    _sDuCaseAp.NameOff.[coAp] <- cNsAp
+                                    _sDuCaseAp.NameLen.[coAp] <- cNlAp
+                                    _sDuCaseAp.DuId.[coAp] <- diAp
+                                    _sDuCaseAp.Tag.[coAp] <- aci
+                                    _sDuCaseAp.PayCnt.[coAp] <- 0
+                                    _sDuCaseAp.P0.[coAp] <- int PrimType.Unknown
+                                    _sDuCaseAp.P1.[coAp] <- int PrimType.Unknown
+                                    _sDuCaseAp.P2.[coAp] <- int PrimType.Unknown
+                                    insertDuCaseHash src sym coAp cNsAp cNlAp
+                                    aci <- aci + 1
+                                apDuId <- diAp
+                                _sFn.RetTy.[fo] <- (int TypeRange.DuBase) + diAp
+                        let _ = registerActivePat fi apCaseStart apCaseCnt apIsPartial apDuId ownerModId sym
+                        ()
                 if isTypeMemberFn && pCnt = 1 && not (hasFnFlag finalFlags FnFlag.StaticMember) && bytesEqLit src fNs fNl "Dispose" then
                     if memOwnerTy >= (int TypeRange.RecBase) && memOwnerTy < (int TypeRange.DuBase) then
                         let selfRi = memOwnerTy - (int TypeRange.RecBase)
@@ -985,6 +1117,85 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                         st.[(stSlotIdx StateSlot.UseBoxRef)] <- 1
         | _ -> ()
         i <- i + 1
+    // Post-Pass-1 Set 0152 validation: verify `customEquality` and `customComparison` required static members (`CLEF4010`)
+    let mutable vi = 0
+    while vi < dCnt do
+        let vdn = ex.[dStart + vi]
+        if vdn >= 0 then
+            let vdk = (int ast.Kind.[vdn])
+            if (vdk = (int NodeKind.DeclRec) || vdk = (int NodeKind.DeclDu)) && ast.F4.[vdn].Idx >= 0 then
+                let vTy =
+                    if vdk = (int NodeKind.DeclRec) then (int TypeRange.RecBase) + ast.F4.[vdn].Idx
+                    else (int TypeRange.DuBase) + ast.F4.[vdn].Idx
+                let vnt = ast.F1.[vdn].Idx
+                let vNs = if vnt >= 0 then tokStart tok vnt else 0
+                let vNl = if vnt >= 0 then tokLen tok vnt else 1
+                if tcHasCustomEquality vTy sym then
+                    let eqFi = findTypeStaticMemberLit vTy "=" src ast sym st
+                    let eqOk =
+                        eqFi >= 0
+                        && _sFn.ParamCnt.[eqFi] = 2
+                        && ast.Ty.[ex.[_sFn.ParamStart.[eqFi]]].Idx = vTy
+                        && ast.Ty.[ex.[_sFn.ParamStart.[eqFi] + 1]].Idx = vTy
+                        && (_sFn.RetTy.[eqFi] = (int PrimType.Bool) || _sFn.RetTy.[eqFi] = (int PrimType.Unknown))
+                    if not eqOk then
+                        reportOblDiagAt "CLEF4010 [MissingCustomComparisonMember]: customEquality requires `static member (=) : T * T -> bool`" vNs vNl (int DiagKind.MissingCustomComparisonMember) sym st
+                if tcHasCustomComparison vTy sym then
+                    let cmpFi = findTypeStaticMemberLit vTy "CompareTo" src ast sym st
+                    let cmpOk =
+                        cmpFi >= 0
+                        && _sFn.ParamCnt.[cmpFi] = 2
+                        && ast.Ty.[ex.[_sFn.ParamStart.[cmpFi]]].Idx = vTy
+                        && ast.Ty.[ex.[_sFn.ParamStart.[cmpFi] + 1]].Idx = vTy
+                        && (_sFn.RetTy.[cmpFi] = (int PrimType.Comparison) || _sFn.RetTy.[cmpFi] = (int PrimType.Unknown))
+                    if not cmpOk then
+                        reportOblDiagAt "CLEF4010 [MissingCustomComparisonMember]: customComparison requires `static member CompareTo : T * T -> Comparison`" vNs vNl (int DiagKind.MissingCustomComparisonMember) sym st
+        vi <- vi + 1
+    // Post-Pass-1 Set 0153 def-site check: when a generic parameter carries BOTH a closed-set constraint and a member constraint,
+    // verify every member of the closed set satisfies the member constraint (`CLEF3030`).
+    let fnCntPost = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable mfi = 0
+    while mfi < fnCntPost do
+        if mfi < SYM_FN_CAP && sym.Raw.[(symSlot SymRegion.FnMemConstrBase) + mfi] > 0 then
+            let cmF = sym.Raw.[(symSlot SymRegion.FnMemConstrBase) + mfi] - 1
+            let csSt = ast.F4.[cmF].Idx
+            let csCn = ast.F5.[cmF]
+            let mutable mci = 0
+            while mci < csCn do
+                let mcn = ex.[csSt + mci]
+                if mcn >= 0 && (int ast.Kind.[mcn]) = (int NodeKind.TyMemConstr) && ast.F2.[mcn].Idx < 0 then
+                    let tpT1 = ast.F1.[mcn].Idx
+                    let memNT = ast.F3.[mcn].Idx
+                    let sigTN = ast.F4.[mcn].Idx
+                    let isStatMc = ast.F5.[mcn] <> 0
+                    // Look for closed-set constraint on the same `tpT1` in `cmF`
+                    let mutable csi = 0
+                    while csi < csCn do
+                        let csn = ex.[csSt + csi]
+                        if csn >= 0 && (int ast.Kind.[csn]) = (int NodeKind.TyConstr) then
+                            let csTpT = ast.F2.[csn].Idx
+                            if csTpT >= 0 && bytesEq src (tokStart tok csTpT) (tokLen tok csTpT) src (tokStart tok tpT1) (tokLen tok tpT1) then
+                                let mSt = ast.F3.[csn].Idx
+                                let mCn = ast.F4.[csn].Idx
+                                let mutable mi = 0
+                                while mi < mCn do
+                                    let mTyN = ex.[mSt + mi]
+                                    let mTy = resolveTypeNode mTyN src tok ast ex sym st
+                                    if mTy <> (int PrimType.Unknown) && not (isTyVarTy mTy) then
+                                        let savedSubM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                        if savedSubM + 1 <= SYM_TSUB_CAP then
+                                            sym.Ext.TSub.Off.[savedSubM] <- tokStart tok tpT1
+                                            sym.Ext.TSub.Len.[savedSubM] <- tokLen tok tpT1
+                                            sym.Ext.TSub.ConcreteTy.[savedSubM] <- mTy
+                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM + 1
+                                            let okM = tcCheckOneTypeMeetsMemConstr mTy isStatMc memNT sigTN src tok ast ex sym st
+                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM
+                                            if not okM then
+                                                reportOblDiagAt "CLEF3030 [MemberConstraintNotMet]: closed-set member does not declare the member required by its member constraint" _sFn.NameOff.[mfi] _sFn.NameLen.[mfi] (int DiagKind.MemberConstraintNotMet) sym st
+                                    mi <- mi + 1
+                        csi <- csi + 1
+                mci <- mci + 1
+        mfi <- mfi + 1
 
 /// Register all `NK_SIG_ELEM` members of a signature declaration `sigNode` under `sigIdx` (`-1` for standalone unsealed signatures),
 /// validating closed-set constraints and registering nodes for Pass 2 contract/type-match def-site checking.

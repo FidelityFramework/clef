@@ -411,6 +411,166 @@ let tcSynthesizeCaseAsFn (o: int) (dci: int) (caseTok: int) (ast: AstSoA) (ex: i
         ast.Ty.[o] <- nodeIndex fnTy
         fnTy
 
+/// Convert an extra argument pattern atom in a parameterized active pattern (`Add 5 n`, `MultipleOf k _`) to an expression AST node.
+let tcPatAtomToExpr (pNode: int) (ast: AstSoA) (ex: int array) (st: int array) : int =
+    if pNode < 0 then allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+    else
+        match toNodeKind (int ast.Kind.[pNode]) with
+        | NodeKind.PatInt ->
+            let litN = allocAst ast st (int NodeKind.Int) ast.F1.[pNode].Idx 0 0 0 0
+            if ast.F2.[pNode].Idx <> 0 then allocAst ast st (int NodeKind.Unary) (int TokenKind.Minus) litN 0 0 0
+            else litN
+        | NodeKind.PatVar -> allocAst ast st (int NodeKind.Var) ast.F1.[pNode].Idx 0 0 0 0
+        | NodeKind.PatBool -> allocAst ast st (int NodeKind.Bool) ast.F1.[pNode].Idx 0 0 0 0
+        | NodeKind.PatStr -> allocAst ast st (int NodeKind.Str) ast.F1.[pNode].Idx 0 0 0 0
+        | _ -> allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+
+/// Build a direct `NodeKind.Call` to active pattern function `apFn` passing `extraCnt` pattern-atom args from `ex.[extraStart..]` followed by `scrutExpr`.
+let tcBuildActivePatCall (apFn: int) (extraStart: int) (extraCnt: int) (scrutExpr: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let apDeclN = sym.Core.Fn.DeclNode.[apFn]
+    let apNameTok = if apDeclN >= 0 then ast.F1.[apDeclN].Idx else -1
+    let calleeN = allocAst ast st (int NodeKind.Var) apNameTok 0 0 0 0
+    let aStart = st.[(stSlotIdx StateSlot.ExCnt)]
+    let totalA = extraCnt + 1
+    if aStart >= 0 && aStart + totalA <= ex.Length then
+        st.[(stSlotIdx StateSlot.ExCnt)] <- aStart + totalA
+        let mutable i = 0
+        while i < extraCnt do
+            ex.[aStart + i] <- tcPatAtomToExpr ex.[extraStart + i] ast ex st
+            i <- i + 1
+        ex.[aStart + extraCnt] <- scrutExpr
+    let callN = allocAst ast st (int NodeKind.Call) calleeN aStart totalA 0 0
+    ast.Aux.[callN] <- apFn + 1
+    callN
+
+/// Inspect pattern `patN` and return active pattern index `>= 0` if it references a single-case/partial/multi-case active pattern, else `-1`.
+let rec tcFindActivePatInPat (patN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if patN < 0 || depth >= 16 then -1
+    else
+        match toNodeKind (int ast.Kind.[patN]) with
+        | NodeKind.PatActive ->
+            let nt = ast.F1.[patN].Idx
+            if nt >= 0 then findActivePatByCase src tok ex sym st (tokStart tok nt) (tokLen tok nt) else -1
+        | NodeKind.PatCtor ->
+            let nt = ast.F1.[patN].Idx
+            if nt >= 0 && ast.Aux.[patN] = 0 && ast.F5.[patN] = 0 then findActivePatByCase src tok ex sym st (tokStart tok nt) (tokLen tok nt) else -1
+        | NodeKind.PatVar ->
+            let nt = ast.F1.[patN].Idx
+            if nt >= 0 then findActivePatByCase src tok ex sym st (tokStart tok nt) (tokLen tok nt) else -1
+        | NodeKind.PatAnd ->
+            let l = tcFindActivePatInPat ast.F1.[patN].Idx src tok ast ex sym st (depth + 1)
+            if l >= 0 then l else tcFindActivePatInPat ast.F2.[patN].Idx src tok ast ex sym st (depth + 1)
+        | _ -> -1
+
+/// Desugar a single-case, partial, or `&`-conjunctive active pattern `patN` against `scrutExpr` into standard `Match` AST nodes.
+let rec tcDesugarActivePatArm (patN: int) (scrutExpr: int) (guardN: int) (thenBody: int) (elseBody: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if patN < 0 || depth >= 16 then thenBody
+    else
+        match toNodeKind (int ast.Kind.[patN]) with
+        | NodeKind.PatAnd ->
+            let inner = tcDesugarActivePatArm ast.F2.[patN].Idx scrutExpr guardN thenBody elseBody src tok ast ex sym st (depth + 1)
+            tcDesugarActivePatArm ast.F1.[patN].Idx scrutExpr (-1) inner elseBody src tok ast ex sym st (depth + 1)
+        | NodeKind.PatActive | NodeKind.PatCtor | NodeKind.PatVar ->
+            let nt = ast.F1.[patN].Idx
+            let apIdx =
+                if nt >= 0 && ((int ast.Kind.[patN]) <> (int NodeKind.PatCtor) || (ast.Aux.[patN] = 0 && ast.F5.[patN] = 0)) then
+                    findActivePatByCase src tok ex sym st (tokStart tok nt) (tokLen tok nt)
+                else -1
+            if apIdx >= 0 && apEntryDuId apIdx sym < 0 then
+                let apFn = apEntryFn apIdx sym
+                let isPart = apEntryIsPartial apIdx sym
+                let mutable extraStart = 0
+                let mutable extraCnt = 0
+                let mutable payPat = -1
+                if (int ast.Kind.[patN]) = (int NodeKind.PatActive) then
+                    let pStart = ast.F2.[patN].Idx
+                    let pCnt = ast.F3.[patN].Idx
+                    extraStart <- pStart
+                    extraCnt <- if pCnt > 1 then pCnt - 1 else 0
+                    payPat <- if pCnt >= 1 then ex.[pStart + pCnt - 1] else allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+                elif (int ast.Kind.[patN]) = (int NodeKind.PatCtor) then
+                    let pStart = ast.F2.[patN].Idx
+                    let pCnt = ast.F3.[patN].Idx
+                    payPat <-
+                        if pCnt = 1 then ex.[pStart]
+                        elif pCnt > 1 then allocAst ast st (int NodeKind.PatTup) pStart pCnt 0 0 0
+                        else allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+                else
+                    payPat <- allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+                let callN = tcBuildActivePatCall apFn extraStart extraCnt scrutExpr ast ex sym st
+                if isPart then
+                    // Partial active pattern returns `Option<'T>`: match against `Some payPat`
+                    let sEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if sEx < ex.Length then
+                        ex.[sEx] <- payPat
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- sEx + 1
+                    let somePat = allocAst ast st (int NodeKind.PatCtor) (-2) sEx 1 0 0
+                    let arm1 = allocAst ast st (int NodeKind.MatchArm) somePat guardN thenBody 0 0
+                    let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+                    let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
+                    let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if aEx + 2 <= ex.Length then
+                        ex.[aEx] <- arm1
+                        ex.[aEx + 1] <- arm2
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+                    allocAst ast st (int NodeKind.Match) callN aEx 2 nt 0
+                else
+                    // Single-case total active pattern: match `callN` directly against `payPat`
+                    let arm1 = allocAst ast st (int NodeKind.MatchArm) payPat guardN thenBody 0 0
+                    let needFallback = guardN >= 0 || ((int ast.Kind.[payPat]) <> (int NodeKind.PatWild) && (int ast.Kind.[payPat]) <> (int NodeKind.PatVar) && (int ast.Kind.[payPat]) <> (int NodeKind.PatTup))
+                    let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if needFallback && elseBody >= 0 then
+                        let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+                        let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
+                        if aEx + 2 <= ex.Length then
+                            ex.[aEx] <- arm1
+                            ex.[aEx + 1] <- arm2
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+                        allocAst ast st (int NodeKind.Match) callN aEx 2 nt 0
+                    else
+                        if aEx < ex.Length then
+                            ex.[aEx] <- arm1
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 1
+                        allocAst ast st (int NodeKind.Match) callN aEx 1 nt 0
+            else
+                let arm1 = allocAst ast st (int NodeKind.MatchArm) patN guardN thenBody 0 0
+                let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+                let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
+                let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                if aEx + 2 <= ex.Length then
+                    ex.[aEx] <- arm1
+                    ex.[aEx + 1] <- arm2
+                    st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+                allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
+        | NodeKind.PatWild ->
+            if guardN < 0 then thenBody
+            else
+                let arm1 = allocAst ast st (int NodeKind.MatchArm) patN guardN thenBody 0 0
+                let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+                let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
+                let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                if aEx + 2 <= ex.Length then
+                    ex.[aEx] <- arm1
+                    ex.[aEx + 1] <- arm2
+                    st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+                allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
+        | _ ->
+            let arm1 = allocAst ast st (int NodeKind.MatchArm) patN guardN thenBody 0 0
+            let wildP = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+            let arm2 = allocAst ast st (int NodeKind.MatchArm) wildP (-1) elseBody 0 0
+            let aEx = st.[(stSlotIdx StateSlot.ExCnt)]
+            if aEx + 2 <= ex.Length then
+                ex.[aEx] <- arm1
+                ex.[aEx + 1] <- arm2
+                st.[(stSlotIdx StateSlot.ExCnt)] <- aEx + 2
+            allocAst ast st (int NodeKind.Match) scrutExpr aEx 2 0 0
+
+/// @spec-rule: rule.literal.octet.character-type@0084, rule.type-application.adjacent@0122, rule.type-application.listed-only@0122, rule.type-application.argument-count@0122, rule.inline.operand-generic@0123, rule.inline.requirement-carries@0123, rule.inline.not-recursive@0137, rule.active-pattern.single-case@0141, rule.active-pattern.partial@0141, rule.active-pattern.multi-case@0141, rule.active-pattern.must-be-pure@0141, rule.member.instance.call@0146, rule.member.static.call@0146, rule.member.no-field-or-case-clash@0146, rule.member.names-differ@0146, rule.operator-member.binary@0151, rule.operator-member.unary@0151, rule.operator-member.excluded@0152, rule.operator-member.lookup@0151, rule.operator-member.unambiguous@0151, rule.custom-equality.defines-eq@0152, rule.custom-equality.member-required@0152, rule.custom-equality.semantics@0152, rule.custom-comparison.member-required@0152, rule.custom-comparison.semantics@0152, rule.custom-comparison.supplies-equality@0152, rule.comparison-traits.valid-combinations@0152, rule.member-constraint.direct-call@0153, rule.member-constraint.with-closed-set@0153, rule.member.positional-arguments@0218, rule.member.generic-parameters@0218, rule.prefix-operator.is-application@0158, rule.prefix-operator.precedence@0158
+/// @spec-diag: CLEF3030@0153, CLEF4009@0152, CLEF4010@0152, CLEF4025@0122, CLEF4026@0122, CLEF4027@0137, CLEF4037@0151, CLEF4038@0152, CLEF4042@0141
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.type.expression-has-one@0023, rule.numeric.kind-mismatch@0024, rule.numeric.measure-mismatch@0024, rule.conditional.condition-is-boolean@0030, rule.match.arms-same-type@0030, rule.contract.pure@0031, rule.sequential.first-is-unit@0031, rule.check.not-in-contract@0034, rule.application.function-type@0036, rule.recursive.decreases-in-contract@0037, rule.assignment.same-type@0040, rule.scope.name-used-in-scope@0046, rule.record-expression.complete@0051, rule.field-access.field-exists@0051, rule.field-assignment.mutable-only@0055, rule.array-expression.element-type@0060, rule.assignment.mutable-only@0061, rule.element-assignment.mutable-only@0062, rule.interpolated-string.hole-type@0182, rule.recursive.instantiation-not-growing@0121, rule.access-kind.read-permitted@0145, rule.access-kind.write-permitted@0145, rule.access-kind.narrowing-only@0145, rule.signature.abstract-type.opaque@0162, rule.ce.no-ambiguity@0164, rule.ce.type-directed-dispatch@0164, rule.arena.alloc-zero-inhabited@0167, rule.js-boundary.no-subsumption-or-ops@0180, rule.tensor-symmetry.immutable-packed@0204, rule.attribute.must-use@0211
 /// @spec-rule: rule.prove-let.not-in-executable@0011, rule.require-let.not-in-executable@0011, rule.invariant.in-loop-preamble@0012, rule.numeric.literal-kind@0024, rule.boolean.number-is-not-boolean@0025, rule.literal.text-type@0025, rule.demand.eager@0029, rule.conditional.no-else-is-unit@0030, rule.match.type-is-arm-type@0030, rule.pattern-guard.is-boolean@0030, rule.sequential.type-is-second@0031, rule.definition.type-is-body-type@0035, rule.function.type@0036, rule.application.type-is-result@0036, rule.lemma.only-in-prove@0039, rule.prove.boolean-or-unit@0039, rule.prove.in-expression-position@0039, rule.prove.type-is-unit@0039, rule.require.predicate-not-in-executable@0039, rule.assignment.type-is-unit@0040
 /// @spec-rule: rule.decreases.in-loop-preamble@0041, rule.for.range.variable-type@0041, rule.for.type-is-unit@0041, rule.range.bounds-one-integer-type@0041, rule.match.partial-unless-exhaustive@0043, rule.match.required@0043, rule.arithmetic.additive-type@0078, rule.arithmetic.negation-type@0044, rule.comparison.type@0044, rule.tuple.type@0045, rule.scope.fixed-where-written@0046, rule.scope.innermost@0046, rule.comparison.function-refused@0048, rule.conversion.to-real-type@0049, rule.bitwise.type@0076, rule.copy-and-update.is-record-expression@0051, rule.field-access.type@0051, rule.record-expression.field-exists@0051, rule.record-expression.field-type@0051, rule.record-expression.one-record@0051, rule.record-expression.type@0138
@@ -439,7 +599,37 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
     let _sEnumCase = sym.Ext.EnumCase
     let _sCeSeq = sym.Ext.CeSeq
     let _sFnCsMap = sym.Cs.FnCsMap
-    if nid <= -1000 then
+    if nid <= -500000 then
+        // Specialize a generic type-owner static/operator member `fi = -500000 - nid` using concrete `MonoType` args of `ownerTy = expectedTy`.
+        let memFi = -500000 - nid
+        let ownerTyM = expectedTy
+        let mmo = findMonoOwnerGType ownerTyM sym
+        if memFi < 0 || mmo < 0 then -1
+        else
+            let tpStartM = _sFn.Aux.[memFi] >>> 8
+            let tpCntM = _sFn.Aux.[memFi] &&& 255
+            let macM = _sMonoType.ArgCnt.[mmo]
+            let savedSubM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            if tpCntM <= 0 || macM < tpCntM || savedSubM + tpCntM > SYM_TSUB_CAP then -1
+            else
+                let extraOffM = if macM > 3 then _sMonoType.A2.[mmo] else -1
+                let mutable tiM = 0
+                while tiM < tpCntM && sym.Raw.[(symSlot SymRegion.TSubCnt)] < SYM_TSUB_CAP do
+                    let soM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                    let tpoM = tpStartM + tiM
+                    _sTSub.Off.[soM] <- _sTParam.Off.[tpoM]
+                    _sTSub.Len.[soM] <- _sTParam.Len.[tpoM]
+                    let argTM =
+                        if macM <= 3 then phgMonoTypeArg (sym.Ext.MonoType) mmo tiM
+                        elif extraOffM >= 0 && extraOffM + tiM < SYM_CS_MONO_ARG_CAP then sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + extraOffM + tiM]
+                        else (int PrimType.Int)
+                    _sTSub.ConcreteTy.[soM] <- argTM
+                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- soM + 1
+                    tiM <- tiM + 1
+                let cfiM = checkExpr (-1000 - memFi) tiM src tok ast ex sym strBuf st
+                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM
+                cfiM
+    elif nid <= -1000 then
         // Phase C: 4-wide SIMD-cached arbitrary-arity generic function/lemma monomorphization!
         // Caller pushes `ac = expectedTy` concrete `(tp_j -> concreteTy)` entries onto `SYM_TSUB_*` and passes `nid = -1000 - tmplFi`.
         let tmplFi = -1000 - nid
@@ -644,8 +834,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             ty <- (int PrimType.Str)
         | NodeKind.Var ->
             let ti = ast.F1.[o].Idx
-            let ns = tokStart tok ti
-            let nl = tokLen tok ti
+            let ns = if ti >= 0 then tokStart tok ti else ti
+            let nl = if ti >= 0 then tokLen tok ti else 0
             let preFiV = ast.Aux.[o] - 1
             if preFiV >= 0 && preFiV < st.[(stSlotIdx StateSlot.FnCnt)] then
                 ast.F4.[o] <- nodeIndex (int VarKind.FnRef)
@@ -817,23 +1007,55 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 let tierV0 = st.[(stSlotIdx StateSlot.InContract)]
                                 if tierV0 = (int ContractTier.Runtime) || (tierV0 = (int ContractTier.Check) && not (isReqTierV && pCntV = 0)) then
                                     reportOblDiagAt "CCS8485 [ErasedContractAtRuntime]: erased contract declaration cannot be referenced in this context" ns nl (int DiagKind.ContractRuntime) sym st
-                            let sigEiEscV = tcFindSealedSigValElem fi src sym st
+                            let expTaStartV = ast.F2.[o].Idx
+                            let expTaCntV = ast.F3.[o].Idx
+                            let mutable resolvedFiV = fi
+                            if expTaCntV > 0 then
+                                if not (hasFnFlag flagsV FnFlag.GenericTmpl) then
+                                    recordTypeDiag ns nl (int DiagKind.TypeAppNoList) sym st
+                                else
+                                    let tpStartV = _sFn.Aux.[foV] >>> 8
+                                    let tpCntV = _sFn.Aux.[foV] &&& 255
+                                    if expTaCntV <> tpCntV then
+                                        recordTypeDiag ns nl (int DiagKind.TypeAppArgCount) sym st
+                                    else
+                                        let vArgs : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                                        let mutable taiV = 0
+                                        while taiV < expTaCntV && taiV < CS_MAX_TP do
+                                            vArgs.[taiV] <- resolveTypeNode ex.[expTaStartV + taiV] src tok ast ex sym st
+                                            taiV <- taiV + 1
+                                        tcCheckFnMemConstrs fi tpStartV tpCntV vArgs ns nl src tok ast ex sym st
+                                        let savedSubV = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                        let mutable tiV = 0
+                                        while tiV < tpCntV && tiV < CS_MAX_TP && sym.Raw.[(symSlot SymRegion.TSubCnt)] < SYM_TSUB_CAP do
+                                            let soV = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                            let tpoV = tpStartV + tiV
+                                            _sTSub.Off.[soV] <- _sTParam.Off.[tpoV]
+                                            _sTSub.Len.[soV] <- _sTParam.Len.[tpoV]
+                                            _sTSub.ConcreteTy.[soV] <- if vArgs.[tiV] <> (int PrimType.Unknown) then vArgs.[tiV] else (int PrimType.Int)
+                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                            tiV <- tiV + 1
+                                        let cfiV = checkExpr (-1000 - fi) tiV src tok ast ex sym strBuf st
+                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubV
+                                        if cfiV >= 0 then
+                                            resolvedFiV <- cfiV
+                            let sigEiEscV = tcFindSealedSigValElem resolvedFiV src sym st
                             let hasSigCsV = sigEiEscV >= 0 && sigEiEscV < 2048 && csHasAnyConstr CsOwnerKind.SigElem sigEiEscV sym
-                            if (hasFnFlag flagsV FnFlag.GenericTmpl && csHasAnyConstr CsOwnerKind.Fn fi sym) || hasSigCsV then
+                            if expTaCntV = 0 && ((hasFnFlag flagsV FnFlag.GenericTmpl && csHasAnyConstr CsOwnerKind.Fn fi sym) || hasSigCsV) then
                                 csRecordDiag ns nl (int DiagKind.CsNeedsExpected) sym st
-                            if _sFn.ParamCnt.[fi] = 0 then
+                            if _sFn.ParamCnt.[resolvedFiV] = 0 then
                                 if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
                                     if hasAnyForeignFnFlag flagsV then
                                         reportOblDiagAt "CCS8480 [ContractImpureExpression]: foreign 0-argument value is forbidden inside erased contracts" ns nl (int DiagKind.ContractImpure) sym st
-                                    elif not (hasFnFlag flagsV FnFlag.Erased) && tcFnIsImpure fi src tok ast ex sym st then
+                                    elif not (hasFnFlag flagsV FnFlag.Erased) && tcFnIsImpure resolvedFiV src tok ast ex sym st then
                                         reportOblDiagAt "CCS8480 [ContractImpureExpression]: impure 0-argument global value is forbidden inside erased contracts" ns nl (int DiagKind.ContractImpure) sym st
                                 ast.F4.[o] <- nodeIndex (int VarKind.ZeroArgFn)
-                                ast.F5.[o] <- fi
-                                ty <- tcExternalSigValType fi true src tok ast ex sym st
+                                ast.F5.[o] <- resolvedFiV
+                                ty <- tcExternalSigValType resolvedFiV true src tok ast ex sym st
                             else
                                 ast.F4.[o] <- nodeIndex (int VarKind.FnRef)
-                                ast.F5.[o] <- fi
-                                ty <- tcExternalSigValType fi false src tok ast ex sym st
+                                ast.F5.[o] <- resolvedFiV
+                                ty <- tcExternalSigValType resolvedFiV false src tok ast ex sym st
                         else
                             if isBuiltinModName src ns nl && ti >= 0 && ti + 1 < st.[(stSlotIdx StateSlot.TokCnt)] && tokKind tok (ti + 1) = (int TokenKind.Dot) then
                                 ty <- (int PrimType.Unknown)
@@ -927,6 +1149,29 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 else
                     reportOblDiagAt "CCS0001 [TypeMismatch]: this geometric intrinsic must be applied to its arguments" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.TypeMismatch) sym st
                     ty <- (int PrimType.Unknown)
+            if not handled && (int ast.Kind.[lhsN]) = (int NodeKind.TyVarRef) then
+                // Set 0153: static member access on constrained type parameter `'a.Zero` / `'T.Zero`
+                let tpTokF = ast.F1.[lhsN].Idx
+                let concTyF = lookupTypeSub src sym (tokStart tok tpTokF) (tokLen tok tpTokF)
+                if concTyF > (int PrimType.Comparison) then
+                    let smTpFi = findTypeMemberFn concTyF true src ast sym st (tokStart tok fTok) (tokLen tok fTok)
+                    if smTpFi >= 0 then
+                        handled <- true
+                        tcCheckFnAccess smTpFi (tokStart tok fTok) (tokLen tok fTok) sym st
+                        if _sFn.ParamCnt.[smTpFi] = 0 then
+                            ast.Kind.[o] <- NodeKind.Call
+                            ast.F1.[o] <- nodeIndex (-1)
+                            ast.F2.[o] <- nodeIndex 0
+                            ast.F3.[o] <- nodeIndex 0
+                            ast.F4.[o] <- nodeIndex (int CallKind.User)
+                            ast.F5.[o] <- smTpFi
+                            ty <- _sFn.RetTy.[smTpFi]
+                        else
+                            ast.Kind.[o] <- NodeKind.Var
+                            ast.F1.[o] <- nodeIndex fTok
+                            ast.F4.[o] <- nodeIndex (int VarKind.FnRef)
+                            ast.F5.[o] <- smTpFi
+                            ty <- tcExternalSigValType smTpFi false src tok ast ex sym st
             if not handled && (int ast.Kind.[lhsN]) = (int NodeKind.Var) then
                 let mTok = ast.F1.[lhsN].Idx
                 let mns = tokStart tok mTok
@@ -1021,9 +1266,21 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ty <- (int TypeRange.EnumBase) + ei
                                 handled <- true
                             else
-                                reportOblDiagAt "CCS0039 [UndefinedIdent]: enum does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
-                                ty <- (int TypeRange.EnumBase) + ei
-                                handled <- true
+                                let smEnumFi = findTypeMemberFn ((int TypeRange.EnumBase) + ei) true src ast sym st (tokStart tok fTok) (tokLen tok fTok)
+                                if smEnumFi >= 0 && hasFnFlag _sFn.Flags.[smEnumFi] FnFlag.PropMember then
+                                    tcCheckFnAccess smEnumFi (tokStart tok fTok) (tokLen tok fTok) sym st
+                                    ast.Kind.[o] <- NodeKind.Call
+                                    ast.F1.[o] <- nodeIndex (-1)
+                                    ast.F2.[o] <- nodeIndex 0
+                                    ast.F3.[o] <- nodeIndex 0
+                                    ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                    ast.F5.[o] <- smEnumFi
+                                    ty <- _sFn.RetTy.[smEnumFi]
+                                    handled <- true
+                                else
+                                    reportOblDiagAt "CCS0039 [UndefinedIdent]: enum does not define requested member" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
+                                    ty <- (int TypeRange.EnumBase) + ei
+                                    handled <- true
                         else
                             let di = findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] mns mnl
                             if di >= 0 then
@@ -1725,13 +1982,53 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         reportOblDiagAt "CCS0001 [TypeMismatch]: logical `not` requires a bool operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
                     ty <- (int PrimType.Bool)
                 else
-                    if op = (int TokenKind.Minus) && tcIsNonNumericTy subTy then
-                        let ut = tcAstTok ast ast.F2.[o].Idx 0
-                        reportOblDiagAt "CCS0001 [TypeMismatch]: unary negation requires a numeric operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
-                    elif op = (int TokenKind.Bnot) && (tcIsNonNumericTy subTy || isFloatTy subTy) then
-                        let ut = tcAstTok ast ast.F2.[o].Idx 0
-                        reportOblDiagAt "CCS0001 [TypeMismatch]: bitwise complement requires an integer operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
-                    ty <- subTy
+                    // Set 0151: unary operator static member `(~-)`, `(~+)`, `(~~~)` on user types
+                    let mutable uOpMemFi = -1
+                    let isUserNomU = (subTy >= (int TypeRange.RecBase) && subTy < (int TypeRange.TupBase)) || isEnumTy subTy
+                    if isUserNomU then
+                        let uLit =
+                            if op = (int TokenKind.Minus) then "~-"
+                            elif op = (int TokenKind.Plus) then "~+"
+                            elif op = (int TokenKind.Bnot) then "~~~"
+                            else ""
+                        if uLit <> "" then
+                            let rawU = findTypeStaticMemberLit subTy uLit src ast sym st
+                            let candU = if rawU >= 0 && hasFnFlag _sFn.Flags.[rawU] FnFlag.GenericTmpl then checkExpr (-500000 - rawU) subTy src tok ast ex sym strBuf st else rawU
+                            if candU >= 0 && _sFn.ParamCnt.[candU] = 1 && ast.Ty.[ex.[_sFn.ParamStart.[candU]]].Idx = subTy then
+                                uOpMemFi <- candU
+                    if uOpMemFi >= 0 then
+                        let uExStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if uExStart < ex.Length then
+                            ex.[uExStart] <- subN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- uExStart + 1
+                        ast.Kind.[o] <- NodeKind.Call
+                        ast.F1.[o] <- nodeIndex (-1)
+                        ast.F2.[o] <- nodeIndex uExStart
+                        ast.F3.[o] <- nodeIndex 1
+                        ast.F4.[o] <- nodeIndex (int CallKind.User)
+                        ast.F5.[o] <- uOpMemFi
+                        ty <- _sFn.RetTy.[uOpMemFi]
+                    elif op = (int TokenKind.Plus) then
+                        if tcIsNonNumericTy subTy then
+                            let ut = tcAstTok ast ast.F2.[o].Idx 0
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: unary plus requires a numeric operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
+                        // Rewrite built-in unary `+x` to `x` (via 1-stmt Block so no backend change needed!)
+                        let bExS = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if bExS < ex.Length then
+                            ex.[bExS] <- subN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- bExS + 1
+                        ast.Kind.[o] <- NodeKind.Block
+                        ast.F1.[o] <- nodeIndex bExS
+                        ast.F2.[o] <- nodeIndex 1
+                        ty <- subTy
+                    else
+                        if op = (int TokenKind.Minus) && tcIsNonNumericTy subTy then
+                            let ut = tcAstTok ast ast.F2.[o].Idx 0
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: unary negation requires a numeric operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
+                        elif op = (int TokenKind.Bnot) && (tcIsNonNumericTy subTy || isFloatTy subTy) then
+                            let ut = tcAstTok ast ast.F2.[o].Idx 0
+                            reportOblDiagAt "CCS0001 [TypeMismatch]: bitwise complement requires an integer operand" (if ut >= 0 then tokStart tok ut else 0) (if ut >= 0 then tokLen tok ut else 1) (int DiagKind.TypeMismatch) sym st
+                        ty <- subTy
         | NodeKind.Binop ->
             let op = ast.F1.[o].Idx
             let lhsN = ast.F2.[o].Idx
@@ -1926,9 +2223,38 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         reportOblDiagAt "CCS8040 [UnitMismatch]: real-exponent power '**' requires dimensionless float operands" eOff eLen (int DiagKind.UnitMismatch) sym st
                     ty <- (int PrimType.Float)
                 else
-                    let tmAux = ((lt &&& 65535) <<< 16) ||| (rt &&& 65535)
-                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: power operator '**' expects int ** int, float<'u> ** int, or float ** float" eOff eLen (int DiagKind.TypeMismatch) tmAux sym st
-                    ty <- lt
+                    let mutable powOpFi = -1
+                    let mutable powL = -1
+                    let mutable powR = -1
+                    if lt > (int PrimType.Comparison) then
+                        let rL = findTypeStaticMemberLit lt "**" src ast sym st
+                        let cL = if rL >= 0 && hasFnFlag _sFn.Flags.[rL] FnFlag.GenericTmpl then checkExpr (-500000 - rL) lt src tok ast ex sym strBuf st else rL
+                        if cL >= 0 && _sFn.ParamCnt.[cL] = 2 && ast.Ty.[ex.[_sFn.ParamStart.[cL]]].Idx = lt && ast.Ty.[ex.[_sFn.ParamStart.[cL] + 1]].Idx = rt then powL <- cL
+                    if rt > (int PrimType.Comparison) && rt <> lt then
+                        let rR = findTypeStaticMemberLit rt "**" src ast sym st
+                        let cR = if rR >= 0 && hasFnFlag _sFn.Flags.[rR] FnFlag.GenericTmpl then checkExpr (-500000 - rR) rt src tok ast ex sym strBuf st else rR
+                        if cR >= 0 && _sFn.ParamCnt.[cR] = 2 && ast.Ty.[ex.[_sFn.ParamStart.[cR]]].Idx = lt && ast.Ty.[ex.[_sFn.ParamStart.[cR] + 1]].Idx = rt then powR <- cR
+                    if powL >= 0 && powR >= 0 then
+                        reportOblDiagAt "CLEF4037 [AmbiguousOperatorMember]: both operand types define static member (**)" eOff eLen (int DiagKind.OpMemberAmbiguous) sym st
+                        ty <- lt
+                    elif powL >= 0 || powR >= 0 then
+                        powOpFi <- if powL >= 0 then powL else powR
+                        let pEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if pEx + 2 <= ex.Length then
+                            ex.[pEx] <- lhsN
+                            ex.[pEx + 1] <- rhsN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- pEx + 2
+                        ast.Kind.[o] <- NodeKind.Call
+                        ast.F1.[o] <- nodeIndex (-1)
+                        ast.F2.[o] <- nodeIndex pEx
+                        ast.F3.[o] <- nodeIndex 2
+                        ast.F4.[o] <- nodeIndex (int CallKind.User)
+                        ast.F5.[o] <- powOpFi
+                        ty <- _sFn.RetTy.[powOpFi]
+                    else
+                        let tmAux = ((lt &&& 65535) <<< 16) ||| (rt &&& 65535)
+                        reportOblDiagAtAux "CCS0001 [TypeMismatch]: power operator '**' expects int ** int, float<'u> ** int, or float ** float" eOff eLen (int DiagKind.TypeMismatch) tmAux sym st
+                        ty <- lt
             else
             let lhsIsBareEmpty =
                 (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && lhsN >= 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) && ast.F1.[lhsN].Idx >= 0 &&
@@ -1946,7 +2272,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 lt <- checkExpr lhsN lhsExpB src tok ast ex sym strBuf st
             else
                 lt <- checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
-                let rhsExpB = if isUnresolvedEmptyContainer lt sym || sbIsPackedTy sym lt || naIsNamedTy sym lt then (int PrimType.Unknown) else lt
+                let isArithOrBwB =
+                    op <> (int TokenKind.Eq) && op <> (int TokenKind.Neq) && op <> (int TokenKind.Lt)
+                    && op <> (int TokenKind.Le) && op <> (int TokenKind.Gt) && op <> (int TokenKind.Ge)
+                let isUserNomLhsB = (lt >= (int TypeRange.RecBase) && lt < (int TypeRange.TupBase)) || isEnumTy lt
+                let rhsExpB = if isUnresolvedEmptyContainer lt sym || sbIsPackedTy sym lt || naIsNamedTy sym lt || (isArithOrBwB && isUserNomLhsB) then (int PrimType.Unknown) else lt
                 rt <- checkExpr rhsN rhsExpB src tok ast ex sym strBuf st
             if isForeignHandleTy lt || isForeignHandleTy rt then
                 let bt = tcAstTok ast lhsN 0
@@ -1995,6 +2325,46 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 elif st.[(stSlotIdx StateSlot.InContract)] = 0 && (not (tcSupportsRuntimeEq ltE sym) || not (tcSupportsRuntimeEq rtE sym)) then
                     let bt = tcAstTok ast lhsN 0
                     reportOblDiagAt "CCS0001 [TypeMismatch]: runtime equality comparison is not supported on opaque or foreign types" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                elif ltE = rtE && tcHasCustomEquality ltE sym then
+                    // Set 0152: customEquality dispatches `=` / `<>` to `T.(=) (a, b)`
+                    let rawEq = findTypeStaticMemberLit ltE "=" src ast sym st
+                    let eqFi = if rawEq >= 0 && hasFnFlag _sFn.Flags.[rawEq] FnFlag.GenericTmpl then checkExpr (-500000 - rawEq) ltE src tok ast ex sym strBuf st else rawEq
+                    if eqFi >= 0 then
+                        let cEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if cEx + 2 <= ex.Length then
+                            ex.[cEx] <- lhsN
+                            ex.[cEx + 1] <- rhsN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- cEx + 2
+                        if op = (int TokenKind.Eq) then
+                            ast.Kind.[o] <- NodeKind.Call
+                            ast.F1.[o] <- nodeIndex (-1)
+                            ast.F2.[o] <- nodeIndex cEx
+                            ast.F3.[o] <- nodeIndex 2
+                            ast.F4.[o] <- nodeIndex (int CallKind.User)
+                            ast.F5.[o] <- eqFi
+                        else
+                            let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) eqFi
+                            ast.Ty.[callN] <- nodeIndex (int PrimType.Bool)
+                            ast.Kind.[o] <- NodeKind.Unary
+                            ast.F1.[o] <- nodeIndex (int TokenKind.Not)
+                            ast.F2.[o] <- nodeIndex callN
+                elif ltE = rtE && tcHasCustomComparison ltE sym then
+                    // Set 0152: customComparison without customEquality derives `=` / `<>` from `T.CompareTo (a, b) = Comparison.Equal`
+                    let rawCmpE = findTypeStaticMemberLit ltE "CompareTo" src ast sym st
+                    let cmpFi = if rawCmpE >= 0 && hasFnFlag _sFn.Flags.[rawCmpE] FnFlag.GenericTmpl then checkExpr (-500000 - rawCmpE) ltE src tok ast ex sym strBuf st else rawCmpE
+                    if cmpFi >= 0 then
+                        let cEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if cEx + 2 <= ex.Length then
+                            ex.[cEx] <- lhsN
+                            ex.[cEx + 1] <- rhsN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- cEx + 2
+                        let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) cmpFi
+                        ast.Ty.[callN] <- nodeIndex (int PrimType.Comparison)
+                        let eqConstN = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) (-1)
+                        ast.Ty.[eqConstN] <- nodeIndex (int PrimType.Comparison)
+                        ast.Aux.[eqConstN] <- 1 // Comparison.Equal
+                        ast.F2.[o] <- nodeIndex callN
+                        ast.F3.[o] <- nodeIndex eqConstN
                 ty <- (int PrimType.Bool)
             elif op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then
                 if isUnresolvedEmptyContainer lt sym && not (isUnresolvedEmptyContainer rt sym) then
@@ -2026,6 +2396,26 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let bt = tcAstTok ast lhsN 0
                     let tmAux = ((ltO &&& 65535) <<< 16) ||| (rtO &&& 65535)
                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: invalid operands to ordering operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
+                elif ltO = rtO && tcHasCustomComparison ltO sym then
+                    // Set 0152: customComparison dispatches `<`, `<=`, `>`, `>=` via `T.CompareTo (a, b)`
+                    let rawCmpO = findTypeStaticMemberLit ltO "CompareTo" src ast sym st
+                    let cmpFi = if rawCmpO >= 0 && hasFnFlag _sFn.Flags.[rawCmpO] FnFlag.GenericTmpl then checkExpr (-500000 - rawCmpO) ltO src tok ast ex sym strBuf st else rawCmpO
+                    if cmpFi >= 0 then
+                        let cEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if cEx + 2 <= ex.Length then
+                            ex.[cEx] <- lhsN
+                            ex.[cEx + 1] <- rhsN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- cEx + 2
+                        let callN = allocAst ast st (int NodeKind.Call) (-1) cEx 2 (int CallKind.User) cmpFi
+                        ast.Ty.[callN] <- nodeIndex (int PrimType.Comparison)
+                        let tagWant = if op = (int TokenKind.Lt) || op = (int TokenKind.Ge) then 0 else 2 // Less=0, More=2
+                        let cmpOp = if op = (int TokenKind.Lt) || op = (int TokenKind.Gt) then (int TokenKind.Eq) else (int TokenKind.Neq)
+                        let cmpConstN = allocAst ast st (int NodeKind.Var) (-1) 0 0 (int VarKind.ConstLit) (-1)
+                        ast.Ty.[cmpConstN] <- nodeIndex (int PrimType.Comparison)
+                        ast.Aux.[cmpConstN] <- tagWant
+                        ast.F1.[o] <- nodeIndex cmpOp
+                        ast.F2.[o] <- nodeIndex callN
+                        ast.F3.[o] <- nodeIndex cmpConstN
                 ty <- (int PrimType.Bool)
             elif op = (int TokenKind.And) || op = (int TokenKind.Or) then
                 if (lt <> (int PrimType.Unknown) && lt <> (int PrimType.Bool) && not (isTyVarTy lt)) ||
@@ -2047,6 +2437,55 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             elif op = (int TokenKind.Plus) && lt = (int PrimType.Str) && rt = (int PrimType.Str) then
                 st.[(stSlotIdx StateSlot.UseStrCat)] <- 1
                 ty <- (int PrimType.Str)
+            elif (((lt >= (int TypeRange.RecBase) && lt < (int TypeRange.TupBase)) || isEnumTy lt)
+                  || ((rt >= (int TypeRange.RecBase) && rt < (int TypeRange.TupBase)) || isEnumTy rt))
+                 && (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash) || op = (int TokenKind.Mod)
+                     || op = (int TokenKind.Band) || op = (int TokenKind.Bor) || op = (int TokenKind.Bxor) || op = (int TokenKind.Shl) || op = (int TokenKind.Shr)) then
+                // Set 0151: two-sided lookup for `static member (op)` on `lt` or `rt`; `CLEF4037` if both match
+                let opLitB =
+                    if op = (int TokenKind.Plus) then "+"
+                    elif op = (int TokenKind.Minus) then "-"
+                    elif op = (int TokenKind.Star) then "*"
+                    elif op = (int TokenKind.Slash) then "/"
+                    elif op = (int TokenKind.Mod) then "%"
+                    elif op = (int TokenKind.Band) then "&&&"
+                    elif op = (int TokenKind.Bor) then "|||"
+                    elif op = (int TokenKind.Bxor) then "^^^"
+                    elif op = (int TokenKind.Shl) then "<<<"
+                    else ">>>"
+                let mutable omL = -1
+                let mutable omR = -1
+                if (lt >= (int TypeRange.RecBase) && lt < (int TypeRange.TupBase)) || isEnumTy lt then
+                    let rL = findTypeStaticMemberLit lt opLitB src ast sym st
+                    let cL = if rL >= 0 && hasFnFlag _sFn.Flags.[rL] FnFlag.GenericTmpl then checkExpr (-500000 - rL) lt src tok ast ex sym strBuf st else rL
+                    if cL >= 0 && _sFn.ParamCnt.[cL] = 2 && ast.Ty.[ex.[_sFn.ParamStart.[cL]]].Idx = lt && ast.Ty.[ex.[_sFn.ParamStart.[cL] + 1]].Idx = rt then omL <- cL
+                if ((rt >= (int TypeRange.RecBase) && rt < (int TypeRange.TupBase)) || isEnumTy rt) && rt <> lt then
+                    let rR = findTypeStaticMemberLit rt opLitB src ast sym st
+                    let cR = if rR >= 0 && hasFnFlag _sFn.Flags.[rR] FnFlag.GenericTmpl then checkExpr (-500000 - rR) rt src tok ast ex sym strBuf st else rR
+                    if cR >= 0 && _sFn.ParamCnt.[cR] = 2 && ast.Ty.[ex.[_sFn.ParamStart.[cR]]].Idx = lt && ast.Ty.[ex.[_sFn.ParamStart.[cR] + 1]].Idx = rt then omR <- cR
+                if omL >= 0 && omR >= 0 then
+                    let bt = tcAstTok ast lhsN 0
+                    reportOblDiagAt "CLEF4037 [AmbiguousOperatorMember]: both operand types define a matching static operator member" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.OpMemberAmbiguous) sym st
+                    ty <- lt
+                elif omL >= 0 || omR >= 0 then
+                    let omFi = if omL >= 0 then omL else omR
+                    let cEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if cEx + 2 <= ex.Length then
+                        ex.[cEx] <- lhsN
+                        ex.[cEx + 1] <- rhsN
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- cEx + 2
+                    ast.Kind.[o] <- NodeKind.Call
+                    ast.F1.[o] <- nodeIndex (-1)
+                    ast.F2.[o] <- nodeIndex cEx
+                    ast.F3.[o] <- nodeIndex 2
+                    ast.F4.[o] <- nodeIndex (int CallKind.User)
+                    ast.F5.[o] <- omFi
+                    ty <- _sFn.RetTy.[omFi]
+                else
+                    let bt = tcAstTok ast lhsN 0
+                    let tmAux = ((lt &&& 65535) <<< 16) ||| (rt &&& 65535)
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: invalid operands to operator" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) tmAux sym st
+                    ty <- lt
             elif (op = (int TokenKind.Band) || op = (int TokenKind.Bor) || op = (int TokenKind.Bxor) || op = (int TokenKind.Shl) || op = (int TokenKind.Shr) || op = (int TokenKind.Mod)) &&
                  (tcIsNonNumericTy lt || tcIsNonNumericTy rt || isFloatTy lt || isFloatTy rt) then
                 let bt = tcAstTok ast lhsN 0
@@ -3582,6 +4021,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 else
                                     let eiS = findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok stTok) (tokLen tok stTok)
                                     if eiS >= 0 then statTargetTy <- (int TypeRange.EnumBase) + eiS
+                    elif (int ast.Kind.[lhsN]) = (int NodeKind.TyVarRef) then
+                        let tpTokS = ast.F1.[lhsN].Idx
+                        let concS = lookupTypeSub src sym (tokStart tok tpTokS) (tokLen tok tpTokS)
+                        if concS > (int PrimType.Comparison) then statTargetTy <- concS
                     elif (int ast.Kind.[lhsN]) = (int NodeKind.Field) && ast.F1.[lhsN].Idx >= 0 && (int ast.Kind.[ast.F1.[lhsN].Idx]) = (int NodeKind.Var) then
                         let stModTok = ast.F1.[ast.F1.[lhsN].Idx].Idx
                         let stTypeTok = ast.F2.[lhsN].Idx
@@ -3597,35 +4040,85 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         let eiSQ = findEnumInMod src sym stModId (tokStart tok stTypeTok) (tokLen tok stTypeTok)
                                         if eiSQ >= 0 then statTargetTy <- (int TypeRange.EnumBase) + eiSQ
                     if statTargetTy > (int PrimType.Comparison) then
-                        let statFi = findTypeMemberFn statTargetTy true src ast sym st (tokStart tok memT) (tokLen tok memT)
-                        if statFi >= 0 then
+                        let statFi0 = findTypeMemberFn statTargetTy true src ast sym st (tokStart tok memT) (tokLen tok memT)
+                        if statFi0 >= 0 then
                             handledMember <- true
-                            tcCheckFnAccess statFi (tokStart tok memT) (tokLen tok memT) sym st
-                            let sPStart = _sFn.ParamStart.[statFi]
-                            let sPCnt = _sFn.ParamCnt.[statFi]
-                            if sPCnt = 0 then
-                                if argCnt > 1 || (argCnt = 1 && (int ast.Kind.[ex.[argStart]]) <> (int NodeKind.Unit)) then
-                                    recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                            tcCheckFnAccess statFi0 (tokStart tok memT) (tokLen tok memT) sym st
+                            let mutable statFi = statFi0
+                            let fTaStartM = ast.F3.[callee].Idx
+                            let fTaCntM = ast.Aux.[callee]
+                            // Unpack single tuple argument when calling tupled static member (e.g. `RevInt.CompareTo (a, b)`)
+                            let mutable effArgStartS = argStart
+                            let mutable effArgCntS = argCnt
+                            if argCnt = 1 && _sFn.ParamCnt.[statFi] >= 2 && (int ast.Kind.[ex.[argStart]]) = (int NodeKind.Tuple) && ast.F2.[ex.[argStart]].Idx = _sFn.ParamCnt.[statFi] then
+                                effArgStartS <- ast.F1.[ex.[argStart]].Idx
+                                effArgCntS <- ast.F2.[ex.[argStart]].Idx
+                                ast.F2.[o] <- nodeIndex effArgStartS
+                                ast.F3.[o] <- nodeIndex effArgCntS
+                            if hasFnFlag _sFn.Flags.[statFi] FnFlag.GenericTmpl then
+                                // Set 0218: member-level generic specialization (`Vec2.Id<int> 99` / `Vec2.Id 99`)
+                                let tpStartM = _sFn.Aux.[statFi] >>> 8
+                                let tpCntM = _sFn.Aux.[statFi] &&& 255
+                                if fTaCntM > 0 && fTaCntM <> tpCntM then
+                                    recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppArgCount) sym st
+                                let infM : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                                let mutable tmI = 0
+                                while tmI < fTaCntM && tmI < tpCntM && tmI < CS_MAX_TP do
+                                    infM.[tmI] <- resolveTypeNode ex.[fTaStartM + tmI] src tok ast ex sym st
+                                    tmI <- tmI + 1
+                                let sPStartM = _sFn.ParamStart.[statFi]
+                                let sPCntM = _sFn.ParamCnt.[statFi]
+                                let mutable aiM = 0
+                                while aiM < effArgCntS do
+                                    let actM = checkExpr ex.[effArgStartS + aiM] (int PrimType.Unknown) src tok ast ex sym strBuf st
+                                    if aiM < sPCntM then
+                                        tcUnifyTypePattern ast.F2.[ex.[sPStartM + aiM]].Idx actM tpStartM tpCntM infM src tok ast ex sym 0
+                                    aiM <- aiM + 1
+                                tcCheckFnMemConstrs statFi tpStartM tpCntM infM (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
+                                let savedSubM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                let mutable tiM = 0
+                                while tiM < tpCntM && tiM < CS_MAX_TP && sym.Raw.[(symSlot SymRegion.TSubCnt)] < SYM_TSUB_CAP do
+                                    let soM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                    _sTSub.Off.[soM] <- _sTParam.Off.[tpStartM + tiM]
+                                    _sTSub.Len.[soM] <- _sTParam.Len.[tpStartM + tiM]
+                                    _sTSub.ConcreteTy.[soM] <- if infM.[tiM] <> (int PrimType.Unknown) then infM.[tiM] else (int PrimType.Int)
+                                    sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                    tiM <- tiM + 1
+                                let cfiM = checkExpr (-1000 - statFi) tiM src tok ast ex sym strBuf st
+                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM
+                                if cfiM >= 0 then statFi <- cfiM
                                 ast.F1.[o] <- nodeIndex (-1)
-                                ast.F2.[o] <- nodeIndex 0
-                                ast.F3.[o] <- nodeIndex 0
                                 ast.F4.[o] <- nodeIndex (int CallKind.User)
                                 ast.F5.[o] <- statFi
                                 ty <- _sFn.RetTy.[statFi]
                             else
-                                if argCnt <> sPCnt then
-                                    recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
-                                let mutable siA = 0
-                                while siA < argCnt do
-                                    let expST = if siA < sPCnt then ast.Ty.[ex.[sPStart + siA]].Idx else (int PrimType.Unknown)
-                                    let actST = checkExpr ex.[argStart + siA] expST src tok ast ex sym strBuf st
-                                    let atST = tcAstTok ast ex.[argStart + siA] 0
-                                    checkAccessCompat expST actST (if atST >= 0 then tokStart tok atST else tokStart tok memT) (if atST >= 0 then tokLen tok atST else tokLen tok memT) sym st
-                                    siA <- siA + 1
-                                ast.F1.[o] <- nodeIndex (-1)
-                                ast.F4.[o] <- nodeIndex (int CallKind.User)
-                                ast.F5.[o] <- statFi
-                                ty <- _sFn.RetTy.[statFi]
+                                if fTaCntM > 0 then
+                                    recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppNoList) sym st
+                                let sPStart = _sFn.ParamStart.[statFi]
+                                let sPCnt = _sFn.ParamCnt.[statFi]
+                                if sPCnt = 0 then
+                                    if effArgCntS > 1 || (effArgCntS = 1 && (int ast.Kind.[ex.[effArgStartS]]) <> (int NodeKind.Unit)) then
+                                        recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                                    ast.F1.[o] <- nodeIndex (-1)
+                                    ast.F2.[o] <- nodeIndex 0
+                                    ast.F3.[o] <- nodeIndex 0
+                                    ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                    ast.F5.[o] <- statFi
+                                    ty <- _sFn.RetTy.[statFi]
+                                else
+                                    if effArgCntS <> sPCnt then
+                                        recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                                    let mutable siA = 0
+                                    while siA < effArgCntS do
+                                        let expST = if siA < sPCnt then ast.Ty.[ex.[sPStart + siA]].Idx else (int PrimType.Unknown)
+                                        let actST = checkExpr ex.[effArgStartS + siA] expST src tok ast ex sym strBuf st
+                                        let atST = tcAstTok ast ex.[effArgStartS + siA] 0
+                                        checkAccessCompat expST actST (if atST >= 0 then tokStart tok atST else tokStart tok memT) (if atST >= 0 then tokLen tok atST else tokLen tok memT) sym st
+                                        siA <- siA + 1
+                                    ast.F1.[o] <- nodeIndex (-1)
+                                    ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                    ast.F5.[o] <- statFi
+                                    ty <- _sFn.RetTy.[statFi]
                     let isQualDuCallLhs =
                         (int ast.Kind.[lhsN]) = (int NodeKind.Field)
                         && ast.F1.[lhsN].Idx >= 0
@@ -3656,6 +4149,57 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                                 isUseBound <- true
                                         if isUseBound then
                                             recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.UseManualDispose) sym st
+                                    let mutable memFi = memFi
+                                    let fTaStartI = ast.F3.[callee].Idx
+                                    let fTaCntI = ast.Aux.[callee]
+                                    if hasFnFlag _sFn.Flags.[memFi] FnFlag.GenericTmpl then
+                                        // Set 0218: instance member-level generic specialization (`b.Pair<string> "hi"`, `b.Pair 42`)
+                                        let tpStartI = _sFn.Aux.[memFi] >>> 8
+                                        let tpCntI = _sFn.Aux.[memFi] &&& 255
+                                        if fTaCntI > 0 && fTaCntI <> tpCntI then
+                                            recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppArgCount) sym st
+                                        let infI : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
+                                        let mutable tiI0 = 0
+                                        while tiI0 < fTaCntI && tiI0 < tpCntI && tiI0 < CS_MAX_TP do
+                                            infI.[tiI0] <- resolveTypeNode ex.[fTaStartI + tiI0] src tok ast ex sym st
+                                            tiI0 <- tiI0 + 1
+                                        let mPStartI = _sFn.ParamStart.[memFi]
+                                        let mPCntI = _sFn.ParamCnt.[memFi]
+                                        let newExStartI = st.[(stSlotIdx StateSlot.ExCnt)]
+                                        let totalArgsI = 1 + argCnt
+                                        if newExStartI >= 0 && newExStartI + totalArgsI <= ex.Length then
+                                            ex.[newExStartI] <- lhsN
+                                            let mutable aiI = 0
+                                            while aiI < argCnt do
+                                                let argNI = ex.[argStart + aiI]
+                                                let actI = checkExpr argNI (int PrimType.Unknown) src tok ast ex sym strBuf st
+                                                if aiI + 1 < mPCntI then
+                                                    tcUnifyTypePattern ast.F2.[ex.[mPStartI + aiI + 1]].Idx actI tpStartI tpCntI infI src tok ast ex sym 0
+                                                ex.[newExStartI + 1 + aiI] <- argNI
+                                                aiI <- aiI + 1
+                                            st.[(stSlotIdx StateSlot.ExCnt)] <- newExStartI + totalArgsI
+                                        tcCheckFnMemConstrs memFi tpStartI tpCntI infI (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
+                                        let savedSubI = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                        let mutable tiI1 = 0
+                                        while tiI1 < tpCntI && tiI1 < CS_MAX_TP && sym.Raw.[(symSlot SymRegion.TSubCnt)] < SYM_TSUB_CAP do
+                                            let soI = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                            _sTSub.Off.[soI] <- _sTParam.Off.[tpStartI + tiI1]
+                                            _sTSub.Len.[soI] <- _sTParam.Len.[tpStartI + tiI1]
+                                            _sTSub.ConcreteTy.[soI] <- if infI.[tiI1] <> (int PrimType.Unknown) then infI.[tiI1] else (int PrimType.Int)
+                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- sym.Raw.[(symSlot SymRegion.TSubCnt)] + 1
+                                            tiI1 <- tiI1 + 1
+                                        let cfiI = checkExpr (-1000 - memFi) tiI1 src tok ast ex sym strBuf st
+                                        sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubI
+                                        if cfiI >= 0 then memFi <- cfiI
+                                        ast.F1.[o] <- nodeIndex (-1)
+                                        ast.F2.[o] <- nodeIndex newExStartI
+                                        ast.F3.[o] <- nodeIndex totalArgsI
+                                        ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                        ast.F5.[o] <- memFi
+                                        ty <- _sFn.RetTy.[memFi]
+                                    else
+                                    if fTaCntI > 0 then
+                                        recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppNoList) sym st
                                     let mPStart = _sFn.ParamStart.[memFi]
                                     let mPCnt = _sFn.ParamCnt.[memFi]
                                     if mPCnt = 1 then
@@ -3757,6 +4301,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             // 1. Apply any explicit call-site type arguments (`Mod.fn<int> x`) stored in `NK_FIELD` `+3`/`+7`
                             let expTaStartM = ast.F3.[callee].Idx
                             let expTaCntM = ast.Aux.[callee]
+                            if expTaCntM > 0 && expTaCntM <> tpCntG then
+                                recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppArgCount) sym st
                             let mutable taiM = 0
                             while taiM < expTaCntM && taiM < tpCntG && taiM < CS_MAX_TP do
                                 inferred.[taiM] <- resolveTypeNode ex.[expTaStartM + taiM] src tok ast ex sym st
@@ -4005,6 +4551,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ast.F5.[o] <- modFi
                                 ty <- (int PrimType.Int)
                             else
+                                tcCheckFnMemConstrs modFi tpStart tpCntG inferred (tokStart tok memT) (tokLen tok memT) src tok ast ex sym st
                                 let savedSubG = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                 if savedSubG + tpCntG > SYM_TSUB_CAP then
                                     csRecordDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.CsResourceBudget) sym st
@@ -4100,69 +4647,71 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         let rawRet = if extRetG <> (int PrimType.Unknown) && not (tcTypeContainsTvar extRetG sym 0) then extRetG else _sFn.RetTy.[cfo]
                                         ty <- if rawRet = (int PrimType.Unknown) then (int PrimType.Int) else rawRet
                         else
-                        ast.F4.[o] <- nodeIndex ((int CallKind.User))
-                        ast.F5.[o] <- modFi
-                        let fo = modFi
-                        let pStart = _sFn.ParamStart.[fo]
-                        let pCnt = _sFn.ParamCnt.[fo]
-                        let sigEiNG = tcFindSealedSigValElem modFi src sym st
-                        let sigElNG = if sigEiNG >= 0 && sigEiNG < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNG] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNG] - 1 else -1
-                        let sigScNG = if sigElNG >= 0 && ast.Ty.[sigElNG].Idx >= 0 then -(ast.Ty.[sigElNG].Idx + 1) else 0
-                        let sigModTagNG = (_sFn.Flags.[fo] >>> 16) &&& 4095
-                        let sigArNG = if pCnt > 0 then pCnt else 0
-                        let sigPNodesNG : int array = Array.create (if sigArNG > 0 then sigArNG else 1) (-1)
-                        let sigRetAstNG =
-                            if sigElNG >= 0 then
-                                let savedScNEX = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                let savedSmNEX = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
-                                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNG
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNG
-                                let rA = tcSigValExtractParamAndRetAst sigElNG sigArNG sigPNodesNG src tok ast ex sym st
-                                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNEX
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNEX
-                                rA
-                            else -1
-                        let mutable i = 0
-                        while i < argCnt do
-                            let expArgTy =
-                                if sigElNG >= 0 && i < sigArNG && sigPNodesNG.[i] >= 0 then
-                                    let savedScNP = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                    let savedSmNP = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                            if ast.Aux.[callee] > 0 then
+                                recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeAppNoList) sym st
+                            ast.F4.[o] <- nodeIndex ((int CallKind.User))
+                            ast.F5.[o] <- modFi
+                            let fo = modFi
+                            let pStart = _sFn.ParamStart.[fo]
+                            let pCnt = _sFn.ParamCnt.[fo]
+                            let sigEiNG = tcFindSealedSigValElem modFi src sym st
+                            let sigElNG = if sigEiNG >= 0 && sigEiNG < 2048 && sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNG] > 0 then sym.Raw.[(symSlot SymRegion.SigNodeBase) + sigEiNG] - 1 else -1
+                            let sigScNG = if sigElNG >= 0 && ast.Ty.[sigElNG].Idx >= 0 then -(ast.Ty.[sigElNG].Idx + 1) else 0
+                            let sigModTagNG = (_sFn.Flags.[fo] >>> 16) &&& 4095
+                            let sigArNG = if pCnt > 0 then pCnt else 0
+                            let sigPNodesNG : int array = Array.create (if sigArNG > 0 then sigArNG else 1) (-1)
+                            let sigRetAstNG =
+                                if sigElNG >= 0 then
+                                    let savedScNEX = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                                    let savedSmNEX = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
                                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNG
                                     sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNG
-                                    let rtP = resolveTypeNode sigPNodesNG.[i] src tok ast ex sym st
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNP
-                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNP
-                                    if rtP <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtP sym 0) then rtP
+                                    let rA = tcSigValExtractParamAndRetAst sigElNG sigArNG sigPNodesNG src tok ast ex sym st
+                                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNEX
+                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNEX
+                                    rA
+                                else -1
+                            let mutable i = 0
+                            while i < argCnt do
+                                let expArgTy =
+                                    if sigElNG >= 0 && i < sigArNG && sigPNodesNG.[i] >= 0 then
+                                        let savedScNP = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                                        let savedSmNP = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNG
+                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNG
+                                        let rtP = resolveTypeNode sigPNodesNG.[i] src tok ast ex sym st
+                                        sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNP
+                                        sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNP
+                                        if rtP <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtP sym 0) then rtP
+                                        elif i < pCnt then ast.Ty.[ex.[pStart + i]].Idx
+                                        else (int PrimType.Unknown)
                                     elif i < pCnt then ast.Ty.[ex.[pStart + i]].Idx
                                     else (int PrimType.Unknown)
-                                elif i < pCnt then ast.Ty.[ex.[pStart + i]].Idx
-                                else (int PrimType.Unknown)
-                            let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
-                            let at = tcAstTok ast ex.[argStart + i] 0
-                            if not (naIsTensorTy sym expArgTy && naIsTensorTy sym actArgTy) then checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
-                            i <- i + 1
-                        let rawModRet = _sFn.RetTy.[fo]
-                        if modFi = st.[(stSlotIdx StateSlot.CurFn)] && not (hasFnFlag _sFn.Flags.[fo] FnFlag.Rec) then
-                            reportOblDiagAt "CCS0039 [UndefinedIdent]: recursive function must be declared with 'let rec'" (tokStart tok memT) (tokLen tok memT) (int DiagKind.UndefFn) sym st
-                        if argCnt > pCnt && pCnt > 0 && rawModRet <> (int PrimType.Unknown) && not (rawModRet >= (int TypeRange.FnBase) && rawModRet < (int TypeRange.FloatDimBase)) then
-                            let exTok = tcAstTok ast ex.[argStart + pCnt] 0
-                            recordTypeDiag (if exTok >= 0 then tokStart tok exTok else tokStart tok memT) (if exTok >= 0 then tokLen tok exTok else tokLen tok memT) (int DiagKind.WrongArity) sym st
-                        elif argCnt < pCnt && pCnt > 0 then
-                            recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
-                        let extRetNG =
-                            if sigElNG >= 0 && sigRetAstNG >= 0 then
-                                let savedScNR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
-                                let savedSmNR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
-                                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNG
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNG
-                                let rtR = resolveTypeNode sigRetAstNG src tok ast ex sym st
-                                sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNR
-                                sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNR
-                                if rtR <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtR sym 0) then rtR else _sFn.RetTy.[fo]
-                            else _sFn.RetTy.[fo]
-                        // RFC 0014: a row tail `..'Rest` bound by the arguments is substituted into the result shape.
-                        ty <- if naIsTensorTy sym extRetNG then naBindTailCall o pStart pCnt argStart argCnt extRetNG src tok ast ex sym st else extRetNG
+                                let actArgTy = checkExpr ex.[argStart + i] expArgTy src tok ast ex sym strBuf st
+                                let at = tcAstTok ast ex.[argStart + i] 0
+                                if not (naIsTensorTy sym expArgTy && naIsTensorTy sym actArgTy) then checkAccessCompat expArgTy actArgTy (if at >= 0 then tokStart tok at else 0) (if at >= 0 then tokLen tok at else 1) sym st
+                                i <- i + 1
+                            let rawModRet = _sFn.RetTy.[fo]
+                            if modFi = st.[(stSlotIdx StateSlot.CurFn)] && not (hasFnFlag _sFn.Flags.[fo] FnFlag.Rec) then
+                                reportOblDiagAt "CCS0039 [UndefinedIdent]: recursive function must be declared with 'let rec'" (tokStart tok memT) (tokLen tok memT) (int DiagKind.UndefFn) sym st
+                            if argCnt > pCnt && pCnt > 0 && rawModRet <> (int PrimType.Unknown) && not (rawModRet >= (int TypeRange.FnBase) && rawModRet < (int TypeRange.FloatDimBase)) then
+                                let exTok = tcAstTok ast ex.[argStart + pCnt] 0
+                                recordTypeDiag (if exTok >= 0 then tokStart tok exTok else tokStart tok memT) (if exTok >= 0 then tokLen tok exTok else tokLen tok memT) (int DiagKind.WrongArity) sym st
+                            elif argCnt < pCnt && pCnt > 0 then
+                                recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                            let extRetNG =
+                                if sigElNG >= 0 && sigRetAstNG >= 0 then
+                                    let savedScNR = sym.Raw.[(symSlot SymRegion.CsCurScope)]
+                                    let savedSmNR = sym.Raw.[(symSlot SymRegion.CsCurScope) + 1]
+                                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- sigScNG
+                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- sigModTagNG
+                                    let rtR = resolveTypeNode sigRetAstNG src tok ast ex sym st
+                                    sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScNR
+                                    sym.Raw.[(symSlot SymRegion.CsCurScope) + 1] <- savedSmNR
+                                    if rtR <> (int PrimType.Unknown) && not (tcTypeContainsTvar rtR sym 0) then rtR else _sFn.RetTy.[fo]
+                                else _sFn.RetTy.[fo]
+                            // RFC 0014: a row tail `..'Rest` bound by the arguments is substituted into the result shape.
+                            ty <- if naIsTensorTy sym extRetNG then naBindTailCall o pStart pCnt argStart argCnt extRetNG src tok ast ex sym st else extRetNG
                     elif resolvedModId >= 0 && modFi < 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) &&
                          findFn src sym st (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx) < 0 &&
                          findEnumByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok ast.F1.[lhsN].Idx) (tokLen tok ast.F1.[lhsN].Idx) < 0 &&
@@ -4618,6 +5167,13 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                     reportOblDiagAtAux "CCS0001 [TypeMismatch]: incompatible operand types in compare" nns nnl (int DiagKind.TypeMismatch) tmAuxC sym st
                                 elif (c0Ty >= (int TypeRange.FnBase) && c0Ty < (int TypeRange.TvarBase)) || (c1Ty >= (int TypeRange.FnBase) && c1Ty < (int TypeRange.TvarBase)) then
                                     recordTypeDiag nns nnl (int DiagKind.NotComparable) sym st
+                                elif c0Ty = c1Ty && tcHasCustomComparison c0Ty sym then
+                                    let rawCmpC = findTypeStaticMemberLit c0Ty "CompareTo" src ast sym st
+                                    let cmpFiC = if rawCmpC >= 0 && hasFnFlag _sFn.Flags.[rawCmpC] FnFlag.GenericTmpl then checkExpr (-500000 - rawCmpC) c0Ty src tok ast ex sym strBuf st else rawCmpC
+                                    if cmpFiC >= 0 then
+                                        ast.F1.[o] <- nodeIndex (-1)
+                                        ast.F4.[o] <- nodeIndex (int CallKind.User)
+                                        ast.F5.[o] <- cmpFiC
                                 ty <- (int PrimType.Comparison)
                         | CallKind.CastChar -> ty <- (int PrimType.Char)
                         | CallKind.Ignore -> ty <- (int PrimType.Unit)
@@ -4769,8 +5325,30 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             tcCheckDuAccess cDuId nns nnl sym st
                             ast.F4.[o] <- nodeIndex ((int CallKind.CtorDu))
                             ast.F5.[o] <- dci
+                            let isApDuC = cDuId >= 0 && cDuId < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + cDuId] &&& (int DuFlag.ActivePatDu)) <> 0
                             let payCnt = _sDuCase.PayCnt.[co]
-                            if payCnt > 1 && argCnt = 1 then
+                            if isApDuC && payCnt = 0 && argCnt > 0 then
+                                // Set 0141: infer active-pattern DU case payload types on first constructor call inside the active pattern body
+                                // Unpack a single tuple argument `Both (a, b)` into multi-payload slots so pattern `Both (a, b)` matches cleanly!
+                                let mutable effStAp = argStart
+                                let mutable effCnAp = argCnt
+                                if argCnt = 1 && (int ast.Kind.[ex.[argStart]]) = (int NodeKind.Tuple) && ast.F2.[ex.[argStart]].Idx >= 2 then
+                                    effStAp <- ast.F1.[ex.[argStart]].Idx
+                                    effCnAp <- ast.F2.[ex.[argStart]].Idx
+                                    ast.F2.[o] <- nodeIndex effStAp
+                                    ast.F3.[o] <- nodeIndex effCnAp
+                                let mutable iAp = 0
+                                while iAp < effCnAp do
+                                    let ptAp = checkExpr ex.[effStAp + iAp] (int PrimType.Unknown) src tok ast ex sym strBuf st
+                                    if iAp = 0 then _sDuCase.P0.[co] <- ptAp
+                                    elif iAp = 1 then _sDuCase.P1.[co] <- ptAp
+                                    elif iAp = 2 then _sDuCase.P2.[co] <- ptAp
+                                    noteBoxNeed sym ptAp st
+                                    iAp <- iAp + 1
+                                _sDuCase.PayCnt.[co] <- effCnAp
+                                if effCnAp > _sDu.DeclNode.[cDuId] then _sDu.DeclNode.[cDuId] <- effCnAp
+                                sym.Raw.[(symSlot SymRegion.DuFlagsBase) + cDuId] <- sym.Raw.[(symSlot SymRegion.DuFlagsBase) + cDuId] &&& (~~~(int DuFlag.TagOnly))
+                            elif payCnt > 1 && argCnt = 1 then
                                 let pCapD = if payCnt > 64 then 64 else payCnt
                                 let pArrD : int array = Array.create pCapD (int PrimType.Int)
                                 let mutable piD = 0
@@ -4828,9 +5406,11 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                     let pStart = _sFn.ParamStart.[fo]
                                     let pCnt = _sFn.ParamCnt.[fo]
                                     let inferred : int array = Array.create CS_MAX_TP (int PrimType.Unknown)
-                                    // 1. Apply any explicit call-site type arguments (`id<int> 42`, `id<'T> x`, `pick<int, int, int> 5`)
+                                    // 1. Apply any explicit call-site type arguments (`id<int> 42`, `pr<int, _> 1 "s"`)
                                     let expTaStart = ast.F2.[callee].Idx
                                     let expTaCnt = ast.F3.[callee].Idx
+                                    if expTaCnt > 0 && expTaCnt <> tpCntG then
+                                        recordTypeDiag nns nnl (int DiagKind.TypeAppArgCount) sym st
                                     let mutable tai = 0
                                     while tai < expTaCnt && tai < tpCntG && tai < CS_MAX_TP do
                                         inferred.[tai] <- resolveTypeNode ex.[expTaStart + tai] src tok ast ex sym st
@@ -5083,6 +5663,7 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         ast.F5.[o] <- fi
                                         ty <- (int PrimType.Int)
                                     else
+                                        tcCheckFnMemConstrs fi tpStart tpCntG inferred nns nnl src tok ast ex sym st
                                         let savedSubG = sym.Raw.[(symSlot SymRegion.TSubCnt)]
                                         let modOwnerU = if calleeScU > 0 then calleeScU - 1 else -1
                                         let mutable tiG = 0
@@ -5193,6 +5774,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         i <- i + 1
                                     ty <- _sFnSig.RetTy.[so]
                                 else
+                                    if ast.F3.[callee].Idx > 0 then
+                                        recordTypeDiag nns nnl (int DiagKind.TypeAppNoList) sym st
                                     ast.F4.[o] <- nodeIndex ((int CallKind.User))
                                     ast.F5.[o] <- fi
                                     let pStart = _sFn.ParamStart.[fo]
@@ -5420,8 +6003,80 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         tcMarkEscapeExpr rhsN ast ex sym st 0
                 pushLocalEx sym st (tokStart tok nameTok) (tokLen tok nameTok) finalTy isMut cFlags cVal
                 tcTrackLetArenaBinding nameTok rhsN src tok ast ex sym
+            elif nameTok <= -2 then
+                pushLocalEx sym st nameTok 0 finalTy isMut 0 0
             ty <- (int PrimType.Unit)
         | NodeKind.LetTup ->
+            if ast.F5.[o] = 1 && ast.F2.[o].Idx = 0 then
+                // Set 0141: irrefutable single-case active pattern binding: `let (Abs a) = -7`, `let (Pair (p1, p2)) = 5`
+                let patN = ast.F1.[o].Idx
+                let rhsOrig = ast.F3.[o].Idx
+                let tyNodeOrig = ast.F4.[o].Idx
+                let apIdx = tcFindActivePatInPat patN src tok ast ex sym st 0
+                if apIdx >= 0 && not (apEntryIsPartial apIdx sym) && apEntryDuId apIdx sym < 0 then
+                    let apFn = apEntryFn apIdx sym
+                    let mutable exSt = 0
+                    let mutable exCn = 0
+                    let mutable subPat = -1
+                    let mutable subCnt = 0
+                    let mutable subStart = 0
+                    if (int ast.Kind.[patN]) = (int NodeKind.PatActive) then
+                        let pS = ast.F2.[patN].Idx
+                        let pC = ast.F3.[patN].Idx
+                        exSt <- pS
+                        exCn <- if pC > 1 then pC - 1 else 0
+                        subPat <- if pC >= 1 then ex.[pS + pC - 1] else -1
+                    elif (int ast.Kind.[patN]) = (int NodeKind.PatCtor) then
+                        subStart <- ast.F2.[patN].Idx
+                        subCnt <- ast.F3.[patN].Idx
+                        if subCnt = 1 then subPat <- ex.[subStart]
+                    let callN = tcBuildActivePatCall apFn exSt exCn rhsOrig ast ex sym st
+                    if subCnt >= 2 then
+                        // `let (Pair (p1, p2)) = 5` -> `LetTup (p1, p2) = (|Pair|) 5`
+                        let nEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if nEx + subCnt <= ex.Length then
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- nEx + subCnt
+                            let mutable k = 0
+                            while k < subCnt do
+                                let sp = ex.[subStart + k]
+                                ex.[nEx + k] <- if sp >= 0 && (int ast.Kind.[sp]) = (int NodeKind.PatVar) then ast.F1.[sp].Idx else -1
+                                k <- k + 1
+                        ast.F1.[o] <- nodeIndex nEx
+                        ast.F2.[o] <- nodeIndex subCnt
+                        ast.F3.[o] <- nodeIndex callN
+                        ast.F4.[o] <- nodeIndex tyNodeOrig
+                        ast.F5.[o] <- 0
+                        ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                    elif subPat >= 0 && (int ast.Kind.[subPat]) = (int NodeKind.PatTup) then
+                        let tSt = ast.F1.[subPat].Idx
+                        let tCn = ast.F2.[subPat].Idx
+                        let nEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if nEx + tCn <= ex.Length then
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- nEx + tCn
+                            let mutable k = 0
+                            while k < tCn do
+                                let sp = ex.[tSt + k]
+                                ex.[nEx + k] <- if sp >= 0 && (int ast.Kind.[sp]) = (int NodeKind.PatVar) then ast.F1.[sp].Idx else -1
+                                k <- k + 1
+                        ast.F1.[o] <- nodeIndex nEx
+                        ast.F2.[o] <- nodeIndex tCn
+                        ast.F3.[o] <- nodeIndex callN
+                        ast.F4.[o] <- nodeIndex tyNodeOrig
+                        ast.F5.[o] <- 0
+                        ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                    else
+                        let vTok = if subPat >= 0 && (int ast.Kind.[subPat]) = (int NodeKind.PatVar) then ast.F1.[subPat].Idx else -1
+                        ast.Kind.[o] <- NodeKind.Let
+                        ast.F1.[o] <- nodeIndex vTok
+                        ast.F2.[o] <- nodeIndex 0
+                        ast.F3.[o] <- nodeIndex tyNodeOrig
+                        ast.F4.[o] <- nodeIndex callN
+                        ast.F5.[o] <- 0
+                        ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                else
+                    recordTypeDiag 0 1 (int DiagKind.BadPattern) sym st
+                    ty <- (int PrimType.Unit)
+            else
             let nStart = ast.F1.[o].Idx
             let arity = ast.F2.[o].Idx
             let rhsN = ast.F3.[o].Idx
@@ -5582,9 +6237,82 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     checkAccessCompat tt et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                     ty <- tt
         | NodeKind.Match ->
-            let scrutN = ast.F1.[o].Idx
+            let mutable scrutN = ast.F1.[o].Idx
             let armStart = ast.F2.[o].Idx
             let armCnt = ast.F3.[o].Idx
+            // Set 0141: detect & desugar active pattern match arms (multi-case total, single-case total, partial, & conjunction)
+            let mutable hasMultiAp = -1
+            let mutable hasSingleOrPartAp = false
+            let mutable firstApTok = -1
+            let mutable api = 0
+            while api < armCnt do
+                let aN = ex.[armStart + api]
+                if aN >= 0 then
+                    let pN = ast.F1.[aN].Idx
+                    let apIdx = tcFindActivePatInPat pN src tok ast ex sym st 0
+                    if apIdx >= 0 then
+                        let apDu = apEntryDuId apIdx sym
+                        if apDu >= 0 then
+                            if hasMultiAp < 0 then hasMultiAp <- apIdx
+                        else
+                            hasSingleOrPartAp <- true
+                            if firstApTok < 0 then
+                                let apFn0 = apEntryFn apIdx sym
+                                let dn0 = _sFn.DeclNode.[apFn0]
+                                if dn0 >= 0 then firstApTok <- ast.F1.[dn0].Idx
+                api <- api + 1
+            if hasMultiAp >= 0 && not hasSingleOrPartAp then
+                let apFnM = apEntryFn hasMultiAp sym
+                let newScrut = tcBuildActivePatCall apFnM 0 0 scrutN ast ex sym st
+                ast.F1.[o] <- nodeIndex newScrut
+                scrutN <- newScrut
+            if hasSingleOrPartAp then
+                let synthTok = -2 - o
+                let needBindScrut =
+                    scrutN >= 0
+                    && (int ast.Kind.[scrutN]) <> (int NodeKind.Var)
+                    && (int ast.Kind.[scrutN]) <> (int NodeKind.Int)
+                    && (int ast.Kind.[scrutN]) <> (int NodeKind.Bool)
+                    && (int ast.Kind.[scrutN]) <> (int NodeKind.Str)
+                let scrutRef =
+                    if needBindScrut then allocAst ast st (int NodeKind.Var) synthTok 0 0 0 0
+                    else scrutN
+                let mutable chainN = -1
+                let mutable aiR = armCnt - 1
+                while aiR >= 0 do
+                    let armR = ex.[armStart + aiR]
+                    let patR = ast.F1.[armR].Idx
+                    let grdR = ast.F2.[armR].Idx
+                    let bdyR = ast.F3.[armR].Idx
+                    if chainN < 0 then
+                        let apR = tcFindActivePatInPat patR src tok ast ex sym st 0
+                        if apR < 0 && (int ast.Kind.[patR]) = (int NodeKind.PatWild) && grdR < 0 then
+                            chainN <- bdyR
+                        else
+                            chainN <- tcDesugarActivePatArm patR scrutRef grdR bdyR bdyR src tok ast ex sym st 0
+                    else
+                        chainN <- tcDesugarActivePatArm patR scrutRef grdR bdyR chainN src tok ast ex sym st 0
+                    aiR <- aiR - 1
+                if needBindScrut then
+                    let letScrutN = allocAst ast st (int NodeKind.Let) synthTok 0 (-1) scrutN 0
+                    let blkEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if blkEx + 2 <= ex.Length then
+                        ex.[blkEx] <- letScrutN
+                        ex.[blkEx + 1] <- chainN
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- blkEx + 2
+                    ast.Kind.[o] <- NodeKind.Block
+                    ast.F1.[o] <- nodeIndex blkEx
+                    ast.F2.[o] <- nodeIndex 2
+                else
+                    let blkEx = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if blkEx < ex.Length then
+                        ex.[blkEx] <- chainN
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- blkEx + 1
+                    ast.Kind.[o] <- NodeKind.Block
+                    ast.F1.[o] <- nodeIndex blkEx
+                    ast.F2.[o] <- nodeIndex 1
+                ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+            else
             let mutable scrutTy = checkExpr scrutN (int PrimType.Unknown) src tok ast ex sym strBuf st
             let mutable ambigCons = false
             if scrutN >= 0 && (int ast.Kind.[scrutN]) = (int NodeKind.Var) && toVarKind ast.F4.[scrutN].Idx = VarKind.Local then
@@ -5876,7 +6604,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     checkAccessCompat elemTy et (if etok >= 0 then tokStart tok etok else 0) (if etok >= 0 then tokLen tok etok else 1) sym st
                 i <- i + 1
             if cnt = 0 then
-                if isAnyArrTy expectedTy && not (tcTypeContainsTvar expectedTy sym 0) then
+                if ast.F4.[o].Idx = (int PrimType.IntArr) then
+                    ty <- (int PrimType.IntArr)
+                elif isAnyArrTy expectedTy && not (tcTypeContainsTvar expectedTy sym 0) then
                     ty <- expectedTy
                 else
                     ty <- internArrType sym (int PrimType.Unknown)

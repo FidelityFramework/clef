@@ -540,6 +540,8 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                 ||| (if (gkR &&& (int GTypeFlag.NoCopy)) <> 0 then (int RecFlag.NoCopy) else 0)
                                 ||| (if (gkR &&& (int GTypeFlag.NoEquality)) <> 0 then (int RecFlag.NoEquality) else 0)
                                 ||| (if (gkR &&& (int GTypeFlag.NoComparison)) <> 0 then (int RecFlag.NoComparison) else 0)
+                                ||| (if (gkR &&& (int GTypeFlag.CustomEquality)) <> 0 then (int RecFlag.CustomEquality) else 0)
+                                ||| (if (gkR &&& (int GTypeFlag.CustomComparison)) <> 0 then (int RecFlag.CustomComparison) else 0)
                                 ||| (if (gkR &&& (int GTypeFlag.RequireQualifiedAccess)) <> 0 then (int RecFlag.RequireQualifiedAccess) else 0)
                                 ||| (if (gkR &&& (int GTypeFlag.Private)) <> 0 then (int RecFlag.Private) else 0)
                                 ||| (if (gkR &&& (int GTypeFlag.Internal)) <> 0 then (int RecFlag.Internal) else 0)
@@ -658,6 +660,8 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             (if (gkD &&& (int GTypeFlag.NoCopy)) <> 0 then (int DuFlag.NoCopy) else 0) |||
                             (if (gkD &&& (int GTypeFlag.NoEquality)) <> 0 then (int DuFlag.NoEquality) else 0) |||
                             (if (gkD &&& (int GTypeFlag.NoComparison)) <> 0 then (int DuFlag.NoComparison) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.CustomEquality)) <> 0 then (int DuFlag.CustomEquality) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.CustomComparison)) <> 0 then (int DuFlag.CustomComparison) else 0) |||
                             (if (gkD &&& (int GTypeFlag.RequireQualifiedAccess)) <> 0 then (int DuFlag.RequireQualifiedAccess) else 0) |||
                             (if (gkD &&& (int GTypeFlag.Private)) <> 0 then (int DuFlag.Private) else 0) |||
                             (if (gkD &&& (int GTypeFlag.Internal)) <> 0 then (int DuFlag.Internal) else 0)
@@ -1085,6 +1089,13 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
         | NodeKind.TyOpt ->
             let inner = resolveTypeNodeRec 0 ast.F1.[o].Idx 0 0 0 0 src tok ast ex sym st
             internOptType sym st inner
+        | NodeKind.TyWild ->
+            let wt = ast.F1.[o].Idx
+            if wt >= 0 then
+                let subW = lookupTypeSub src sym (tokStart tok wt) (tokLen tok wt)
+                if subW <> (int PrimType.Unknown) then subW
+                else (int PrimType.Unknown)
+            else (int PrimType.Unknown)
         | NodeKind.TyNamedFld ->
             resolveTypeNodeRec 0 ast.F2.[o].Idx 0 0 0 0 src tok ast ex sym st
         | NodeKind.TyAnonRec ->
@@ -1403,6 +1414,10 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
         | NodeKind.TyOpt ->
             if actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase) then
                 tcUnifyTypePattern ast.F1.[o].Idx sym.Raw.[(symSlot SymRegion.OptBase) + (actTy - (int TypeRange.OptBase))] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+        | NodeKind.TyWild ->
+            let jW = ast.F2.[o].Idx
+            if jW >= 0 && jW < tpCnt && jW < inferred.Length then
+                if inferred.[jW] = (int PrimType.Unknown) then inferred.[jW] <- actTy
         | NodeKind.TyNamedFld ->
             tcUnifyTypePattern ast.F2.[o].Idx actTy tpStart tpCnt inferred src tok ast ex sym (depth + 1)
         | NodeKind.TyAnonRec ->
@@ -2973,7 +2988,7 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
                 else
                     let badT = if qualT >= 0 then qualT else nt
                     recordTypeDiag (tokStart tok badT) (tokLen tok badT) (int DiagKind.BadPattern) sym st
-            elif tokEqLit src tok nt "Some" && scrutTy >= (int TypeRange.OptBase) && scrutTy < (int TypeRange.ResBase) then
+            elif (nt = -2 || (nt >= 0 && tokEqLit src tok nt "Some")) && scrutTy >= (int TypeRange.OptBase) && scrutTy < (int TypeRange.ResBase) then
                 ast.F4.[o] <- nodeIndex (int PatCtorKind.OptionSome)
                 ast.F5.[o] <- 1
                 let elemTy = sym.Raw.[(symSlot SymRegion.OptBase) + (scrutTy - (int TypeRange.OptBase))]
@@ -3175,4 +3190,126 @@ let checkStaticArrBounds (arrN: int) (idxN: int) (arrTy: int) (src: int array) (
                 if idxVal >= slen then
                     let itok = tcAstTok ast idxN 0
                     reportOblDiagAt "CCS8350 [ArrayIndexBounds]: compile-time out-of-bounds string index" (if itok >= 0 then tokStart tok itok else 0) (if itok >= 0 then tokLen tok itok else 1) (int DiagKind.OblBounds) sym st
+
+/// Check whether concrete type `concTy` satisfies a written member constraint `(isStatic, memNameTok, sigTyN)` under active `TSub`.
+/// @spec-rule: rule.member-constraint.satisfied@0153
+let tcCheckOneTypeMeetsMemConstr (concTy: int) (isStatic: bool) (memNameTok: int) (sigTyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
+    let mNs = tokStart tok memNameTok
+    let mNl = tokLen tok memNameTok
+    // 1. Built-in static operator support on primitive numeric/string types
+    let isBuiltinOpOk =
+        if not isStatic then false
+        elif concTy = (int PrimType.Int) || isIntDimType concTy then
+            bytesEqLit src mNs mNl "+" || bytesEqLit src mNs mNl "-" || bytesEqLit src mNs mNl "*" || bytesEqLit src mNs mNl "/" || bytesEqLit src mNs mNl "%"
+            || bytesEqLit src mNs mNl "&&&" || bytesEqLit src mNs mNl "|||" || bytesEqLit src mNs mNl "^^^" || bytesEqLit src mNs mNl "<<<" || bytesEqLit src mNs mNl ">>>"
+            || bytesEqLit src mNs mNl "~-" || bytesEqLit src mNs mNl "~+" || bytesEqLit src mNs mNl "~~~"
+        elif isFloatTy concTy then
+            bytesEqLit src mNs mNl "+" || bytesEqLit src mNs mNl "-" || bytesEqLit src mNs mNl "*" || bytesEqLit src mNs mNl "/" || bytesEqLit src mNs mNl "**"
+            || bytesEqLit src mNs mNl "~-" || bytesEqLit src mNs mNl "~+"
+        elif concTy = (int PrimType.Str) then
+            bytesEqLit src mNs mNl "+"
+        else false
+    if isBuiltinOpOk then true
+    else
+        let mFi = findTypeMemberFn concTy isStatic src ast sym st mNs mNl
+        if mFi < 0 then false
+        else
+            let _sFn = sym.Core.Fn
+            let mPStart = _sFn.ParamStart.[mFi]
+            let mPCnt = _sFn.ParamCnt.[mFi]
+            let nonSelfOff = if isStatic then 0 else 1
+            let nonSelfCnt = if mPCnt > nonSelfOff then mPCnt - nonSelfOff else 0
+            let mRetTy = _sFn.RetTy.[mFi]
+            if sigTyN < 0 then true
+            elif (int ast.Kind.[sigTyN]) = (int NodeKind.TyFn) then
+                // `NodeKind.TyFn`: F1 = pStart, F2 = pCnt, F3 = retNode
+                let expPs : int array = Array.zeroCreate 8
+                let mutable expPCnt = 0
+                let fPStart = ast.F1.[sigTyN].Idx
+                let fPCnt = ast.F2.[sigTyN].Idx
+                let fRetN = ast.F3.[sigTyN].Idx
+                if fPCnt = 1 && ex.[fPStart] >= 0 && (int ast.Kind.[ex.[fPStart]]) = (int NodeKind.TyTup) then
+                    let pN = ex.[fPStart]
+                    let tSt = ast.F1.[pN].Idx
+                    let tCn = ast.F2.[pN].Idx
+                    let mutable ti = 0
+                    while ti < tCn && expPCnt < 8 do
+                        expPs.[expPCnt] <- resolveTypeNode ex.[tSt + ti] src tok ast ex sym st
+                        expPCnt <- expPCnt + 1
+                        ti <- ti + 1
+                else
+                    let mutable piS = 0
+                    while piS < fPCnt && expPCnt < 8 do
+                        expPs.[expPCnt] <- resolveTypeNode ex.[fPStart + piS] src tok ast ex sym st
+                        expPCnt <- expPCnt + 1
+                        piS <- piS + 1
+                let expRet = resolveTypeNode fRetN src tok ast ex sym st
+                let unitOk = expPCnt = 1 && expPs.[0] = (int PrimType.Unit) && (nonSelfCnt = 0 || (nonSelfCnt = 1 && ast.Ty.[ex.[mPStart + nonSelfOff]].Idx = (int PrimType.Unit)))
+                let mutable ok =
+                    if unitOk then true
+                    elif expPCnt <> nonSelfCnt then false
+                    else
+                        let mutable allMatch = true
+                        let mutable pi = 0
+                        while pi < expPCnt && allMatch do
+                            let actP = ast.Ty.[ex.[mPStart + nonSelfOff + pi]].Idx
+                            let expP = expPs.[pi]
+                            if expP <> (int PrimType.Unknown) && not (isTyVarTy expP) && actP <> (int PrimType.Unknown) && actP <> expP then
+                                allMatch <- false
+                            pi <- pi + 1
+                        allMatch
+                if ok && expRet <> (int PrimType.Unknown) && not (isTyVarTy expRet) && mRetTy <> (int PrimType.Unknown) && mRetTy <> expRet then
+                    ok <- false
+                ok
+            else
+                // Property member constraint: `static member Zero : 'a` or `member LengthSq : float`
+                let expRet = resolveTypeNode sigTyN src tok ast ex sym st
+                if nonSelfCnt <> 0 then false
+                elif expRet <> (int PrimType.Unknown) && not (isTyVarTy expRet) && mRetTy <> (int PrimType.Unknown) && mRetTy <> expRet then false
+                else true
+
+/// Verify all `NodeKind.TyMemConstr` constraints attached to generic function `tmplFi` for concrete type arguments `args.[0..tpCnt-1]`.
+/// Emits `CLEF3030` (`DiagKind.MemberConstraintNotMet`) at `(errOff, errLen)` if any constraint fails.
+/// @spec-rule: rule.member-constraint.required@0153, rule.member-constraint.satisfied@0153
+/// @spec-diag: CLEF3030@0153
+let tcCheckFnMemConstrs (tmplFi: int) (tpStart: int) (tpCnt: int) (args: int array) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if tmplFi >= 0 && tmplFi < SYM_FN_CAP then
+        let enc = sym.Raw.[(symSlot SymRegion.FnMemConstrBase) + tmplFi]
+        if enc > 0 then
+            let cmFn = enc - 1
+            let csStart = ast.F4.[cmFn].Idx
+            let csCnt = ast.F5.[cmFn]
+            let savedSub = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+            if savedSub + tpCnt <= SYM_TSUB_CAP then
+                let _sTParam = sym.Ext.TParam
+                let _sTSub = sym.Ext.TSub
+                let mutable ti = 0
+                while ti < tpCnt && ti < args.Length do
+                    let so = savedSub + ti
+                    _sTSub.Off.[so] <- _sTParam.Off.[tpStart + ti]
+                    _sTSub.Len.[so] <- _sTParam.Len.[tpStart + ti]
+                    _sTSub.ConcreteTy.[so] <- args.[ti]
+                    ti <- ti + 1
+                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub + tpCnt
+                let mutable ci = 0
+                while ci < csCnt do
+                    let cn = ex.[csStart + ci]
+                    if cn >= 0 && (int ast.Kind.[cn]) = (int NodeKind.TyMemConstr) then
+                        let tpTok1 = ast.F1.[cn].Idx
+                        let tpTok2 = ast.F2.[cn].Idx
+                        let memNameTok = ast.F3.[cn].Idx
+                        let sigTyN = ast.F4.[cn].Idx
+                        let isStatic = ast.F5.[cn] <> 0
+                        let ty1 = lookupTypeSub src sym (tokStart tok tpTok1) (tokLen tok tpTok1)
+                        let mutable sat = false
+                        if ty1 <> (int PrimType.Unknown) && not (isTyVarTy ty1) then
+                            sat <- tcCheckOneTypeMeetsMemConstr ty1 isStatic memNameTok sigTyN src tok ast ex sym st
+                        if not sat && tpTok2 >= 0 then
+                            let ty2 = lookupTypeSub src sym (tokStart tok tpTok2) (tokLen tok tpTok2)
+                            if ty2 <> (int PrimType.Unknown) && not (isTyVarTy ty2) then
+                                sat <- tcCheckOneTypeMeetsMemConstr ty2 isStatic memNameTok sigTyN src tok ast ex sym st
+                        if not sat then
+                            reportOblDiagAt "CLEF3030 [MemberConstraintNotMet]: type does not declare the member required by its member constraint" errOff errLen (int DiagKind.MemberConstraintNotMet) sym st
+                    ci <- ci + 1
+                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
 

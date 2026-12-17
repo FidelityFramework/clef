@@ -529,8 +529,21 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
         | NodeKind.Let ->
             ast.F4.[no] <- nodeIndex (tcCloneAstSubtree ast.F4.[o].Idx ast ex st (depth + 1))
         | NodeKind.LetTup ->
+            if ast.F5.[o] = 1 && ast.F2.[o].Idx = 0 then
+                ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
             ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
             ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
+        | NodeKind.PatActive ->
+            let oldS = ast.F2.[o].Idx
+            let cnt = ast.F3.[o].Idx
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+                let newS = st.[(stSlotIdx StateSlot.ExCnt)]
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                let mutable i = 0
+                while i < cnt do
+                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    i <- i + 1
+                ast.F2.[no] <- nodeIndex (newS)
         | NodeKind.ProveLet | NodeKind.RequireLet ->
             ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
             ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
