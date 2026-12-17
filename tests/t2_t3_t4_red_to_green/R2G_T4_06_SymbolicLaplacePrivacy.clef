@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.require.premise@0038, rule.abs.value@0089, rule.enforcement.static.proved.accepted@0013
 let laplaceMech (x: int) (scale: int) : int = x
 
 prove symbolicLaplacePrivacy (x: int) (y: int) (eps: int) (scale: int) =

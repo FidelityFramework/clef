@@ -1,3 +1,4 @@
+/// @spec-test: rule.pattern.cons.on-array@0068, rule.access-kind.transitive-projection@0145, rule.access-kind.write-permitted@0145, CLEF4029@0180
 module BAV_06a_Neg_WriteConsTailOfRo
 [<EntryPoint>]
 let main (_args: string array) : int =

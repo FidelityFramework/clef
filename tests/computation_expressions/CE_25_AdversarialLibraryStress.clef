@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164, rule.scope.innermost@0046, rule.pattern.tuple.matches@0042
 module CE_25_AdversarialLibraryStress
 
 module CoreResultCe : ceBuilder =

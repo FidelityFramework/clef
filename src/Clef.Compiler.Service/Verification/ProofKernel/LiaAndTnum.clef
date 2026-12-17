@@ -71,7 +71,7 @@ let pkLiaTightenRow (rows: int array) (rowRhs: int array) (r: int) (varCnt: int)
 
 /// Exact integer UNSAT checker via GCD-tightened bounded Fourier-Motzkin elimination using pooled ping-pong scratch (`>= 1160` ints).
 /// Strict tri-state soundness: returns `true` ONLY when an exact integer contradiction `0 <= -1` is derived.
-/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.standing.exactly-one@0009
+/// @spec-rule: rule.standing.unknown-not-reported-otherwise@0009, rule.standing.exactly-one@0009, rule.arithmetic.integer-exact@0044, rule.comparison.integer-value@0044
 let pkLiaCheckUnsatPooled (inRows: int array) (inRowsOff: int) (inRhs: int array) (inRhsOff: int) (inCnt: int) (varCnt: int) (scratch: int array) (scratchOff: int) : bool =
     require (inRowsOff >= 0 && inRhsOff >= 0 && scratchOff >= 0 && scratchOff + 1160 <= scratch.Length)
     if inCnt <= 0 || varCnt < 0 || varCnt > 8 then false

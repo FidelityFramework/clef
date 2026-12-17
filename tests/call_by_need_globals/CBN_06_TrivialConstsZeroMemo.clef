@@ -1,3 +1,4 @@
+/// @spec-test: rule.startup.lazy-by-default@0206, rule.demand.early-evaluation@0029
 module CBN_06_TrivialConstsZeroMemo
 
 let kInt : int = 42

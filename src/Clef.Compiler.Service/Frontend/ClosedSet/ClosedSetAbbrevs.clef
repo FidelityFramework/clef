@@ -1317,6 +1317,7 @@ let rec csTyAstEq (a: int) (b: int) (src: int array) (tok: TokenSoA) (ast: AstSo
             | _ -> false
 
 /// Robinson occurs check (chasing `binds` transitively): returns true iff outer typar `targetIdx` occurs inside `tyN`.
+/// @spec-rule: rule.unification.no-infinite-type@0165
 let rec csTyAstOccursOuter (targetIdx: int) (tyN: int) (outerMask: int) (tpStart: int) (tpCnt: int) (binds: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 32 && binds.Length >= CS_MAX_TP)
     decreases (32 - depth)

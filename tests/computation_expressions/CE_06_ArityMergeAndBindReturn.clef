@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.type-directed-dispatch@0164, rule.ce.builder-resolved@0164
 module CE_06_ArityMergeAndBindReturn
 
 module AppCe : ceBuilder =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.attribute.closed-user-set@0211, rule.attribute.removed-hard-cutover@0211, CLEF6005@0211
 [<AutoOpen>]
 module UserForbiddenAutoOpen
 

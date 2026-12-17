@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.contracts-passthrough@0164, rule.require.obligation@0038, rule.ensure.premise@0038, rule.enforcement.static.proved.accepted@0013
 module CE_08_Pos_TypestateValid
 
 module ProtoCe : ceBuilder =

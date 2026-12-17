@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.type-directed-dispatch@0164, CLEF4012@0164
 module CE_05_Neg_NoOverload
 
 module IntOnlyCe : ceBuilder =

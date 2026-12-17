@@ -1,3 +1,4 @@
+/// @spec-test: rule.interpolated-string.balanced-holes@0182, rule.interpolated-string.brace@0079, rule.interpolated-string.value@0182
 module Interp02TripleQuotedAndNested
 
 type Box = { Val: int }

@@ -1,3 +1,4 @@
+/// @spec-test: rule.field-offset.explicit-struct@0155, rule.volatile.requires-mutable@0155, rule.volatile.read-is-effect@0155
 module R2G_0008_03_FieldModifiers
 
 type RegBlock : struct(layout = Explicit) = { mutable volatile Status : int with offset(0); Control : int with offset(4), defaultValue }

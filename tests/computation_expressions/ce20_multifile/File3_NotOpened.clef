@@ -1,3 +1,4 @@
+/// @spec-test: rule.module.open.imports@0160, rule.scope.fixed-where-written@0046, rule.ce.type-directed-dispatch@0164
 module CE20.NotOpened
 
 open CE20.Base

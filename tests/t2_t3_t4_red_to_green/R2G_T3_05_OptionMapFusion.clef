@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.ensure.obligation@0038, rule.premise.arm.pattern-matched@0033, rule.equality.union@0054
 type IntOpt =
     | NoneI
     | SomeI of int

@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.contracts-passthrough@0164, rule.contracts.erased-clauses-proof-only@0038, rule.check.obligation@0034, rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041, rule.decreases.loop.smaller@0041, rule.prove.obligation@0039
 module CE_03_ErasedContractsInsideCE
 
 module ResultCe : ceBuilder =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.bitwise.and-value@0050, rule.bitwise.or-value@0050, rule.shift.left-value@0050, rule.shift.right-value@0050, rule.lemma.at-module-level@0039, rule.ensure.obligation@0038
 type DecodeRes =
     | DecNone
     | DecSome of int * int

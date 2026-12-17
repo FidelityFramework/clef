@@ -37,7 +37,7 @@ type DossierVerdict =
     | Open
     | Rejected
 
-/// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.enforcement.static.refuted.rejected@0013, rule.enforcement.static.unknown.rejected@0013, rule.standing.unknown-not-reported-otherwise@0009
+/// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.enforcement.static.refuted.rejected@0013, rule.enforcement.static.falsifiable.rejected@0013, rule.enforcement.static.unknown.rejected@0013, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.standing.unknown-not-reported-otherwise@0009
 let dossierAdmissionCode (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: int) (ctUnsettled: int) (obPending: int) (externCnt: int) : DossierVerdict =
     if errCnt <> 0 || obViol <> 0 || satCnt <> 0 || ctRefuted <> 0 || ctUnsettled <> 0 then
         DossierVerdict.Rejected
@@ -47,7 +47,7 @@ let dossierAdmissionCode (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: i
         DossierVerdict.Admitted
 
 // Fail-closed admission soundness proof (zero runtime MLIR ops).
-/// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.enforcement.static.refuted.rejected@0013, rule.enforcement.static.unknown.rejected@0013
+/// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.enforcement.static.refuted.rejected@0013, rule.enforcement.static.falsifiable.rejected@0013, rule.enforcement.static.unknown.rejected@0013
 prove dossier_verdict_fail_closed (errCnt: int) (obViol: int) (satCnt: int) (ctRefuted: int) (ctUnsettled: int) (obPending: int) (externCnt: int) =
     require (errCnt >= 0 && obViol >= 0 && satCnt >= 0 && ctRefuted >= 0 && ctUnsettled >= 0 && obPending >= 0 && externCnt >= 0)
     let v =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.and-bang.no-write-conflict@0164, CLEF4011@0164
 module CE_11_Neg_ConflictingWrite
 
 module ParCe : ceBuilder =

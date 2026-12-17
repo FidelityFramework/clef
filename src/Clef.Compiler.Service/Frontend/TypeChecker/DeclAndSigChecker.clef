@@ -236,6 +236,7 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 ast.Ty.[o] <- nodeIndex ((int TypeRange.EnumBase) + ei)
         i <- i + 1
 
+/// @spec-rule: rule.union.case-scope@0074, rule.enumeration.computed-when-read@0077, rule.enumeration.constants-may-share-integer@0077
 let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -390,6 +391,7 @@ let sigHasElem (sigIdx: int) (wantKind: SigElemKind) (src: int array) (sym: SymS
     found
 
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.contract.pure@0031, rule.module.no-duplicate-declaration@0160
+/// @spec-rule: rule.require.at-module-level@0012, rule.and.same-category@0037, rule.rec.names-in-bodies@0037, rule.rec.where-written@0037, rule.literal-definition.computed-when-read@0087, rule.generalization.function-definition@0111, rule.definition.result-annotation@0118, rule.type-variable.named.one-variable@0120, rule.accessibility.default-public@0161, rule.module.let.generalization@0163
 /// @spec-diag: CLEF5002@0012, CLEF5003@0031, CLEF6006@0160
 let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let _sConst = sym.Core.Const

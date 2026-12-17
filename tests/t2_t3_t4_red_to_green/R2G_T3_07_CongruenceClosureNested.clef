@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.require.premise@0038, rule.ensure.obligation@0038
 let f (x: int) : int = x * 3 + 1
 let g (x: int) : int = x * 5 + 2
 let h (x: int) : int = x * 7 + 3

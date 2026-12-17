@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.require.premise@0038, rule.bits.popcount.value@0140, rule.enforcement.static.proved.accepted@0013
 let countKindSimd (kinds: int array) (needle: int) : int =
     let mutable i = 0
     let mutable acc = 0

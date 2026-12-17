@@ -1,3 +1,4 @@
+/// @spec-test: rule.startup.eager-frontiers-ordered@0206, rule.startup.lazy-by-default@0206, rule.demand.eager@0029, rule.demand.evaluated-once@0090, rule.effect.only-by-evaluation@0031
 module CBN_07_AdversarialEdgeCases
 
 // 1. Unit-typed explicit eager startup global (unused, must still run once at startup)

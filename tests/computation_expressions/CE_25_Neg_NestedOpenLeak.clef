@@ -1,3 +1,4 @@
+/// @spec-test: rule.module.open.imports@0160, rule.scope.fixed-where-written@0046, CLEF1001@0231
 module CE_25_Neg_NestedOpenLeak
 
 type Acc = { mutable total: int }

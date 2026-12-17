@@ -1,3 +1,4 @@
+/// @spec-test: rule.trait.closed-table@0211, rule.struct-of-arrays.columnar-record@0154, rule.view.disjoint.supplied@0154, rule.invariant.in-type-declaration@0012, rule.invariant.type.form@0159, rule.ntu.alignment-resolution@0232
 module R2G_0008_01_TypeTraits
 
 type PackedEntry : struct(layout = BitPacked) = { Kind: int; Value: int } invariant (0 <= Kind && Kind <= 3 && 0 <= Value && Value <= 1023)

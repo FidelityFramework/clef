@@ -1,3 +1,4 @@
+/// @spec-test: rule.fractional.split-and-recombine@0175, rule.fractional.implicit-in-source@0175, rule.ce.and-bang.no-write-conflict@0164
 module CE_11_AndBangFractionalPermissions
 
 module ParCe : ceBuilder =

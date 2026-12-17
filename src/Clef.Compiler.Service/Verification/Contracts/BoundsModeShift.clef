@@ -1007,7 +1007,7 @@ let ccCondCheckCalleeAtCall (callerFi: int) (calleeFi: int) (callSiteNid: int) (
 
 /// Pass 2 (Mode-Shift Commitment): Bounded 4-round fixed point promoting ONLY closed callees whose
 /// ALL observed call sites discharged 100% of their synthesized conditional premises.
-/// @spec-rule: rule.index.required@0062, rule.slice.required@0067, rule.enforcement.hybrid.proved.guard-elided@0013, rule.guard.retained-not-reported-proved@0010
+/// @spec-rule: rule.index.required@0062, rule.slice.required@0067, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.guard.retained-not-reported-proved@0010
 let ccCondCommitModeShifts (st: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) : unit =
     require (ccPool.Raw.Length >= CC_POOL_LEN)
     let cMeta = ccPool.CondFnMeta

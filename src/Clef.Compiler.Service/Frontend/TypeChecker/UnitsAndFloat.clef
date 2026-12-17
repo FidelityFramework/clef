@@ -311,7 +311,7 @@ let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (
     if (flags &&& MSP_FLAG_VAR) <> 0 then -2
     else internDimVec vec sym st
 
-/// @spec-rule: rule.numeric.kind-mismatch@0024
+/// @spec-rule: rule.numeric.kind-mismatch@0024, rule.numeric.same-type@0024
 let sameNumericCarrier (a: int) (b: int) : bool =
     (isFloatTy a && isFloatTy b) ||
     ((a = int PrimType.Int || isIntDimType a) && (b = int PrimType.Int || isIntDimType b))
@@ -571,7 +571,7 @@ let rec mcHasDimensionalDecls (dStart: int) (dCnt: int) (ast: AstSoA) (ex: int a
 
 /// Replays every dimensional declaration into a fresh scale graph (generator `j` = registry slot `j`).
 /// @spec-rule: rule.dimension.name-defined@0128, rule.dimension-definition.not-cyclic@0165
-/// @spec-diag: CLEF3050@0024
+/// @spec-diag: CLEF3050@0024, CLEF3055@0128
 let mcBuildScaleGraph (dStart: int) (dCnt: int) (report: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : MeasureGraphStore =
     ensure (fun r -> mgStoreShape r)
     let g = mgCreate ()

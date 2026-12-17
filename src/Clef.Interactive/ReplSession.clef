@@ -486,6 +486,7 @@ let replReadSessionLine (one: int array) (lineBuf: int array) (useColor: bool) (
 
 /// Process a single trimmed REPL line (`#` directive, declaration, or `let` binding).
 /// Returns: -1 = quit, 0 = handled, 1 = evaluate `line` as expression.
+/// @spec-rule: rule.interactive.one-native-pipeline@0209
 let replStepInputLine
     (line: string) (defsBuf: int array) (defsPos: int array) (valBuf: int array) (valPos: int array)
     (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (flags: int array) : int =

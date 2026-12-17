@@ -1,3 +1,4 @@
+/// @spec-test: rule.keyword.contextual-is-identifier-elsewhere@0016, rule.literal-definition.word-not-reserved@0087, rule.type-trait.name-not-reserved@0074, rule.offside.file-starts-a-block@0022
 module R2G_0008_07_ContextualIdentsAndOffside : ceBuilder
 let x = 1
 

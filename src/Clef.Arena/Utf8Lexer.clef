@@ -223,7 +223,7 @@ let validateStrEscape (src: int array) (n: int) (escPos: int) (tok: TokenSoA) (s
     else
         2
 
-/// @spec-rule: rule.lexical.longest-match@0018, rule.lexical.trivia-is-discarded@0014, rule.whitespace.no-tab@0018, rule.literal.numeric.integer-before-range@0017, rule.comment.block-nests@0018, rule.comment.no-literal-inside@0018, rule.comment.order-of-preference@0018, rule.operator.keyword-wins@0020, rule.interpolated-string.brace@0079, rule.interpolated-string.balanced-holes@0182
+/// @spec-rule: rule.lexical.longest-match@0018, rule.lexical.trivia-is-discarded@0014, rule.whitespace.no-tab@0018, rule.literal.numeric.integer-before-range@0017, rule.comment.block-nests@0018, rule.comment.no-literal-inside@0018, rule.comment.order-of-preference@0018, rule.operator.keyword-wins@0020, rule.interpolated-string.brace@0079, rule.interpolated-string.balanced-holes@0182, rule.type.not-inspected-at-run-time@0023
 /// @spec-diag: CLEF2009@0018
 let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st: int array) : unit =
     require (startOff >= 0 && endOff >= startOff && endOff <= src.Length)

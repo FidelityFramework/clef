@@ -1,3 +1,4 @@
+/// @spec-test: rule.signature.seals-module@0162, rule.signature.conformance@0162, rule.ensure.obligation@0038, rule.ensure.premise@0038, rule.index.required@0062
 module ME07SigUnitValAndEnsure
 
 type CounterBox = { Counts: int array }

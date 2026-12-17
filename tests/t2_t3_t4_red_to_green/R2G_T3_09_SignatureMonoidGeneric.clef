@@ -1,3 +1,4 @@
+/// @spec-test: rule.signature.seals-module@0162, rule.signature.conformance@0162, rule.lemma.at-module-level@0039, rule.ensure.obligation@0038
 signature Monoid<'T> =
     val empty : 'T
     val combine : 'T -> 'T -> 'T

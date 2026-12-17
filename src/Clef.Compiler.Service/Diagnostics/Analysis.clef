@@ -742,7 +742,7 @@ prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: 
     prove let wo = int AccessPerm.WriteOnly
     ensure (((accProjectPerm ro p &&& wo) = 0) && n <> d)
 
-/// @spec-rule: rule.access-kind.write-permitted@0145, rule.access-kind.read-permitted@0145, rule.negative-fractional.strict-linearity@0214, rule.fractional.split-and-recombine@0175, rule.fractional.full-share-at-exit@0175
+/// @spec-rule: rule.access-kind.write-permitted@0145, rule.access-kind.read-permitted@0145, rule.borrow.mutable-for-write@0168, rule.negative-fractional.strict-linearity@0214, rule.negative-fractional.optional-nominal@0214, rule.fractional.split-and-recombine@0175, rule.fractional.full-share-at-exit@0175
 /// @spec-diag: CLEF4029@0145, CLEF4030@0145, CLEF4031@0145, CLEF7012@0175, CLEF7016@0214
 let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (fnParamWriteMask: int array) (recFldWritten: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn

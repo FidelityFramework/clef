@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164, rule.generalization.function-definition@0111, rule.instantiation.each-use@0110
 module CE_19_PolymorphicGenericBuilder
 
 module PolyResultCe : ceBuilder =

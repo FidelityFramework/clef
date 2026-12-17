@@ -1,3 +1,4 @@
+/// @spec-test: rule.signature.hides-unlisted@0162, rule.signature.seals-module@0162, CLEF6012@0162
 module CE_09_Neg_HiddenHelper
 
 signature

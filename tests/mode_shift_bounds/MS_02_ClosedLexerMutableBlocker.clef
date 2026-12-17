@@ -3,6 +3,7 @@
 // Expected: 0 leaves promoted (fail-closed OB_ST_PENDING, 0 false CCS8350),
 // and LSP rolls up leaf hints into 1 signature hint pointing to lexAll's call site.
 
+/// @spec-test: rule.index.required@0062, rule.guard.retained-not-reported-proved@0010, rule.mutable-storage.reads-same-value@0040
 let classifyKeyword (src: int array) (s: int) (l: int) : int =
     match l with
     | 2 ->

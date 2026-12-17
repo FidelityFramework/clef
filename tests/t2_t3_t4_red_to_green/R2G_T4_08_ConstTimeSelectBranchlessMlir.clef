@@ -1,3 +1,4 @@
+/// @spec-test: rule.bits.select.value@0140, rule.abs.value@0089, rule.bitwise.and-value@0050, rule.lemma.at-module-level@0039
 let ctChoose (pubFlag: int) (secCond: int) (a: int) (b: int) : int =
     let mag = abs secCond
     let bit = if pubFlag > 0 then (mag &&& 1) else 0

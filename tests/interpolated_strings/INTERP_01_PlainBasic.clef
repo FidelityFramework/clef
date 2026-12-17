@@ -1,3 +1,4 @@
+/// @spec-test: rule.interpolated-string.type@0182, rule.interpolated-string.value@0182, rule.interpolated-string.hole-text@0079, rule.interpolated-string.brace@0079, rule.interpolated-string.real-text@0079
 module Interp01PlainBasic
 
 [<EntryPoint>]

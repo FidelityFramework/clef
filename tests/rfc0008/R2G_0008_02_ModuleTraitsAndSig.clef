@@ -1,3 +1,4 @@
+/// @spec-test: rule.trait.closed-table@0211, rule.signature.seals-module@0162, rule.signature.conformance@0162, rule.keyword.signature-word@0190, rule.ce.builder-resolved@0164
 module R2G_0008_02_ModuleTraitsAndSig : requireQualifiedAccess
 
 module AddCe : ceBuilder, ceFlatYield =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.mutable-array-expression.type@0061, rule.element-assignment.demand@0062, rule.severity.recommendation-is-warning@0004
 module BAV_09_LegacyPipeDeprecation
 
 [<EntryPoint>]

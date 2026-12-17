@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.comparison.integer-value@0044
 prove transitiveDiffChain (a: int) (b: int) (c: int) (d: int) =
     require (a <= b && b <= c && c <= d)
     ensure (a <= d)

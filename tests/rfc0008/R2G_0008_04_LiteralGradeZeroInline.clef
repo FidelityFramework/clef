@@ -1,3 +1,4 @@
+/// @spec-test: rule.literal-definition.computed-when-read@0087, rule.inline-callback.supplied@0211, rule.inline-callback.arrow-chain-binding@0238, rule.measure-definition.base-is-new@0127
 module R2G_0008_04_LiteralGradeZeroInline
 
 let literal MAX_N = 64

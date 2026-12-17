@@ -1,3 +1,4 @@
+/// @spec-test: rule.signature.seals-module@0162, rule.signature.hides-unlisted@0162, rule.module.open.imports@0160
 module ME06HiddenEnumAndGenericNoShadow
 
 type Mode =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.implicit-yield-opt-in@0164, rule.ce.no-ambiguity@0164, CLEF4014@0182
 module CE29NegImplicitYieldTie
 
 type Acc = { mutable V: int }

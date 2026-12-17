@@ -1,3 +1,4 @@
+/// @spec-test: rule.range.step-required@0183, rule.enforcement.static.refuted.rejected@0013
 module BAV_07n_Neg_ZeroStepRange
 [<EntryPoint>]
 let main (_args: string array) : int =

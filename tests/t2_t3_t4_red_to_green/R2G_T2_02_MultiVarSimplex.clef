@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.arithmetic.integer-exact@0044
 prove multiVarSimplex (x: int) (y: int) =
     require (x >= 3 && 2 * x + y <= 10)
     ensure (y <= 4)

@@ -1,3 +1,4 @@
+/// @spec-test: rule.cons.is-case-expression@0059, rule.array-expression.type@0060, CLEF3049@0183
 module BAV_08n2_Neg_ConsOnArray
 [<EntryPoint>]
 let main (_args: string array) : int =

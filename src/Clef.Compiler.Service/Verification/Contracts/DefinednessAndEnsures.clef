@@ -31,7 +31,7 @@ open Clef.Compiler.Service.Verification.Contracts.TypeInvariants
 
 /// Left-to-right guarded definedness checker for erased contract expressions (`erasable-contracts.md` §3.2, `CCS8481`).
 /// Verifies every `/`, `%`, and `arr.[i]` is statically guarded by preceding conjuncts/conditions or in-scope facts.
-/// @spec-rule: rule.contract.partial-proved@0032, rule.contract.total@0032, rule.partial.obligation@0032
+/// @spec-rule: rule.contract.partial-proved@0032, rule.contract.total@0032, rule.partial.obligation@0032, rule.shortcut.and@0030, rule.shortcut.or@0030
 /// @spec-diag: CLEF5004@0032
 let rec ccCheckDefinedness (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : unit =
     require (subCnt >= 0 && depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
@@ -1408,7 +1408,7 @@ let ccIsDeferredLawSchemaPred (predN: int) (ownerNid: int) (src: int array) (tok
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScL
             hit
 
-/// @spec-rule: rule.ensure.obligation@0038, rule.ensure.last-in-lemma@0039, rule.lemma.ends-in-ensure@0039, rule.contracts.erased-clauses-proof-only@0038
+/// @spec-rule: rule.ensure.obligation@0038, rule.ensure.last-in-lemma@0039, rule.lemma.ends-in-ensure@0039, rule.contracts.erased-clauses-proof-only@0038, rule.bits.select.value@0140
 let ccVerifyEnsuresAt (retNid: int) (ownerNid: int) (ensList: int array) (ensCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn

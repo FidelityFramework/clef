@@ -1,3 +1,4 @@
+/// @spec-test: rule.element-assignment.mutable-only@0062, rule.scope.innermost@0046, rule.access-kind.write-permitted@0145, CLEF4029@0180
 module BAV_02c_Neg_ShadowedRoWrite
 [<EntryPoint>]
 let main (_args: string array) : int =

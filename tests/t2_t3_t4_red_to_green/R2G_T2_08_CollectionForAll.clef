@@ -1,3 +1,4 @@
+/// @spec-test: rule.require.at-module-level@0012, rule.require.predicate-is-function@0039, rule.lemma.at-module-level@0039, rule.ensure.obligation@0038
 require isSorted (xs: int array) =
     for i in 0 .. xs.Length - 2 -> xs.[i] <= xs.[i + 1]
 

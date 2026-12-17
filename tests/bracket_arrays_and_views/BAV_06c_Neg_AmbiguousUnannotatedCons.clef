@@ -1,3 +1,4 @@
+/// @spec-test: rule.pattern.cons.enumerable-only@0060, CLEF3049@0183
 module BAV_06c_Neg_AmbiguousUnannotatedCons
 let f xs =
     match xs with

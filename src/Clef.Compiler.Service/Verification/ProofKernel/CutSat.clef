@@ -277,6 +277,7 @@ let pkCutSatClone (dst: CutSatStore) (src: CutSatStore) : bool =
 
 /// Add normalized linear inequality `sum coeffs[i] * x_{varIds[i]} <= rhs` with provenance `originMask`.
 /// Applies exact GCD tightening immediately (`pkFloorDiv rhs g`); flags immediate `0 <= -1` contradiction.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.comparison.integer-value@0044
 let pkCutSatAddLe (cs: CutSatStore) (varIds: int array) (coeffs: int array) (tCnt: int) (rhs: int) (originMask: int) : bool =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && tCnt >= 0)
     if cs.Hdr.[PK_CS_HDR_UNSAT] <> 0 then true
@@ -505,6 +506,7 @@ let pkCutSatAddDiv (cs: CutSatStore) (divisor: int) (varIds: int array) (coeffs:
 /// storing the GCD-tightened resolvent in the temporary coefficient column.
 /// Returns: `2` = immediate UNSAT `0 <= -1` (mask in `cs.Hdr.[PK_CS_HDR_TMP_MASK]`),
 /// `1` = non-trivial resolvent stored in the temporary row, `0` = tautology, `-1` = overflow (fail-closed).
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.comparison.integer-value@0044
 let pkCutSatResolvePair (cs: CutSatStore) (nVars: int) (rowPos: int) (rowNeg: int) (v: int) : int =
     require (cs.Hdr.Length = PK_CS_HDR_LEN && nVars >= 0 && v >= 0 && v < nVars)
     let pOff = cs.RowOff.[rowPos]

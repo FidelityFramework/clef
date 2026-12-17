@@ -1,3 +1,4 @@
+/// @spec-test: rule.interpolated-string.hole-type@0182, CLEF4052@0182
 module Interp04NegUnsupportedRecord
 
 type Point = { X: int; Y: int }

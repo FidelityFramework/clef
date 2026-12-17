@@ -1,3 +1,4 @@
+/// @spec-test: rule.pattern.array.matches@0060, rule.list.supplied@0059, CLEF3049@0183
 module BAV_06d_Neg_EmptyBracketOnList
 let bad (xs: list<int>) : int =
     match xs with

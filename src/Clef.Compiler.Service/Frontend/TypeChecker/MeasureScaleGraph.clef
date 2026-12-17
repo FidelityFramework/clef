@@ -624,6 +624,8 @@ let mgRegisterDimension (g: MeasureGraphStore) (src: int array) (nameOff: int) (
                 if dimCnt <= id || dimCnt > MG_DIM_CAP then MG_ERR_BAD_ID else mgResolveDimRec g id 0 dimCnt
 
 /// Settles every deferred derived dimension at end of scope; first failure wins (`MG_ERR_DIM_UNDEFINED` for a still-reserved forward reference).
+/// @spec-rule: rule.dimension.name-defined@0128
+/// @spec-diag: CLEF3055@0128
 let mgSealDimensions (g: MeasureGraphStore) : int =
     require (mgStoreShape g)
     let dimCntRaw = g.Meta.[MG_META_DIM_CNT]
@@ -821,7 +823,7 @@ let mgNewGenerator (g: MeasureGraphStore) (measId: int) (dimVec: int array) (dOf
 /// A repeated name is treated as a relation on the existing measure (coherent restatement or CCS8052 cycle).
 /// Returns `MG_OK`, `MG_ERR_DIM_MISMATCH` (CCS8051), `MG_ERR_SCALE_CYCLE` (CCS8052), `MG_ERR_NON_RATIONAL` (CCS8055),
 /// `MG_ERR_OVERFLOW`, or `MG_ERR_CAPACITY`.
-/// @spec-rule: rule.measure-definition.base-is-new@0127, rule.measure-definition.abbreviation-is-same@0127, rule.measure-definition.dimension-agrees@0128, rule.measure-definition.scaled-is-new@0129, rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.abbreviation-first@0131, rule.measure-definition.scale-not-zero@0131
+/// @spec-rule: rule.measure-definition.base-is-new@0127, rule.measure-definition.abbreviation-is-same@0127, rule.measure-definition.dimension-agrees@0128, rule.measure-definition.scaled-is-new@0129, rule.measure-definition.scaled-dimension-agrees@0129, rule.measure-definition.abbreviation-first@0131, rule.measure-definition.scale-not-zero@0131, rule.measure-definition.circle-inherits-dimension@0194
 /// @spec-diag: CLEF3054@0129, CLEF3059@0131, CLEF3060@0131
 let mgRegisterMeasure (g: MeasureGraphStore) (src: int array) (nameOff: int) (nameLen: int) (hasDim: bool) (dimVec: int array) (dOff: int) (hasRhs: bool) (num: int) (den: int) (rhs: int array) (rOff: int) : int =
     require (mgStoreShape g && 0 <= nameOff && 0 <= nameLen && nameOff + nameLen <= src.Length && 0 <= dOff && dOff + MS_VEC_STRIDE <= dimVec.Length && 0 <= rOff && rOff + MS_VEC_STRIDE <= rhs.Length)

@@ -1238,7 +1238,7 @@ let csPushNestedMatchChildren (curN: int) (qTopIn: int) (qStack: int array) (qKi
 /// admissibility (CCS8512), pattern invariance (CCS8511), static guards (CCS8503), coverage (CCS8507),
 /// dead arms (CCS8508), misordered shadowing & `npglued` over Δ(r1, r2) (CCS8509), plus recursive nested matches
 /// inheriting exact `\hat{R}_r = \hat{R}_r^{sel} ∪ Δ_{incomp}(r)` and row-restricted `worldMask`!
-/// @spec-rule: rule.type-match.compile-time-only@0150, rule.type-match.constrained-scrutinee@0150, rule.type-match.exhaustive@0150, rule.type-match.no-dead-arm@0150, rule.type-match.overlap-gluing@0150, rule.type-match.refinement@0150, rule.type-match.no-coeffect-dispatch@0166, rule.type-match.static-guard@0166, rule.type-match.multi-typar-scrutinee@0210
+/// @spec-rule: rule.type.not-inspected-at-run-time@0023, rule.type-match.compile-time-only@0150, rule.type-match.constrained-scrutinee@0150, rule.type-match.exhaustive@0150, rule.type-match.no-dead-arm@0150, rule.type-match.overlap-gluing@0150, rule.type-match.refinement@0150, rule.type-match.no-coeffect-dispatch@0166, rule.type-match.static-guard@0166, rule.type-match.multi-typar-scrutinee@0210
 /// @spec-diag: CLEF4003@0150, CLEF4004@0150, CLEF4005@0150, CLEF4006@0150, CLEF4007@0166
 let rec csCheckTypeMatchDefSite (tmNode: int) (ownerKind: CsOwnerKind) (ownerId: int) (tpStart: int) (tpCnt: int) (hasParentSpace: bool) (pRowTys: int array) (pRowCnt: int) (pRIn: int array) (pWorldMask: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 17)

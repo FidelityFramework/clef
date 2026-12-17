@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164, rule.ce.contracts-passthrough@0164, rule.prove.obligation@0039
 module CE_24_SevereRedTeam
 
 // Severe adversarial stress test:

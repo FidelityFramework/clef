@@ -1,3 +1,4 @@
+/// @spec-test: rule.list.supplied@0059, rule.list.alias-supplied@0059, rule.cons.is-case-expression@0059, rule.cons.groups-right@0059, rule.pattern.cons.is-case-pattern@0059, rule.list.operations.supplied@0208
 module BAV_08_ListsEmptyAndListOf
 
 // User-defined DU with Empty constructor must coexist cleanly (CBN_02 compatibility)

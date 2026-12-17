@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.yield-allowed@0164, rule.sequence.iteration.elements@0090, rule.for.sequence@0090
 module CE_13_SeqStateMachineNative
 
 module SeqCe : ceBuilder, ceSeq =

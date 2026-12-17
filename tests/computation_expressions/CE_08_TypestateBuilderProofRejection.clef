@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.contracts-passthrough@0164, rule.require.obligation@0038, rule.enforcement.static.refuted.rejected@0013
 module CE_08_TypestateBuilderProofRejection
 
 module ProtoCe : ceBuilder =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.module.open.imports@0160, rule.module.strict-file-order@0160
 module FileA
 
 module LocalMod =

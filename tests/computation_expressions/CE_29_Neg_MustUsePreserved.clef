@@ -1,3 +1,4 @@
+/// @spec-test: rule.attribute.must-use@0211, rule.ce.implicit-yield-opt-in@0164, CLEF6004@0211
 module CE29NegMustUsePreserved
 
 type Acc = { mutable V: int }

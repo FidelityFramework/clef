@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164, rule.module.open.imports@0160
 module CE_17_CeExtensionScopedOpen
 
 type Elem = { mutable score: int }

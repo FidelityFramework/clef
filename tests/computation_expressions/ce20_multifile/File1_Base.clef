@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.module.strict-file-order@0160
 module CE20.Base
 
 type Widget = { mutable score: int }

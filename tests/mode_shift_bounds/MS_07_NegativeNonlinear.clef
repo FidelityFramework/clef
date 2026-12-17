@@ -2,6 +2,7 @@
 // `src.[s * l]` is outside the decidable Octagon/affine slice fragment.
 // Expected: MUST stay plain OB_ST_PENDING (never heuristically guessed or promoted!).
 
+/// @spec-test: rule.index.required@0062, rule.standing.unknown-not-reported-otherwise@0009, rule.guard.retained-not-reported-proved@0010
 let nonlinearRead (src: int array) (s: int) (l: int) : int =
     src.[s * l]
 

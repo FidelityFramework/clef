@@ -1,3 +1,4 @@
+/// @spec-test: rule.closure.flat-and-non-null@0217, rule.closure.immutable-and-ref-capture@0217, rule.copy-and-update.is-record-expression@0051, rule.record-expression.type@0138, rule.ce.builder-resolved@0164
 module CE27ClosuresAndSharedFields
 
 type ParseRes = { Raw: string; Flag: bool }

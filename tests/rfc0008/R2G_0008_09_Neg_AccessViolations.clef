@@ -1,4 +1,4 @@
-/// @spec-test: rule.access-kind.write-permitted@0145, rule.access-kind.read-permitted@0145, rule.access-kind.narrowing-only@0145, rule.js-boundary.no-widening@0180, CLEF4029@0145, CLEF4030@0145, CLEF4031@0180
+/// @spec-test: rule.access-kind.write-permitted@0145, rule.access-kind.read-permitted@0145, rule.access-kind.narrowing-only@0145, rule.js-boundary.no-widening@0180, CLEF4029@0180, CLEF4030@0145, CLEF4031@0180
 module R2G_0008_09_Neg_AccessViolations
 
 // case WriteInref

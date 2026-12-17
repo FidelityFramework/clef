@@ -1180,6 +1180,7 @@ let egGetVarGen (eg: RelEnvStore) (vh: int) : int =
         let idx = Simd.findEq4 eg.EgVarGen.Key 0 cnt vh
         if idx >= 0 && idx < cnt then eg.EgVarGen.Val.[idx] else 0
 
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
 let egBumpVarGen (eg: RelEnvStore) (vh: int) : bool =
     require (eg.Raw.Length >= EG_TOTAL_LEN)
     if vh = 0 then true

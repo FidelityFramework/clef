@@ -1,3 +1,4 @@
+/// @spec-test: rule.interpolated-string.handler-mode@0182, rule.interpolated-string.handler-unambiguous@0182, rule.require.obligation@0038
 module Interp05StructuredCmdHandler
 
 type SafeBuf = { mutable Log: string; mutable Holes: int }

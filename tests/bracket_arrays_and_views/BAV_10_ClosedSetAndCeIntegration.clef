@@ -1,3 +1,4 @@
+/// @spec-test: rule.constraint.closed-set.same-type-decides@0027, rule.type-match.refinement@0150, rule.type-match.compile-time-only@0150, rule.ce.implicit-yield-opt-in@0164, rule.ce.yield-allowed@0164
 module BAV_10_ClosedSetAndCeIntegration
 
 type Contiguous<'T, 'C when 'C : (array<'T> | View<'T> | ReadOnlyView<'T>)> = 'C

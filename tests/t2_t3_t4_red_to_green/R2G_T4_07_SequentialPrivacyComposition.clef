@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.require.premise@0038, rule.abs.value@0089, rule.enforcement.static.proved.accepted@0013
 let mech1 (x: int) (scale1: int) : int = x
 let mech2 (x: int) (scale2: int) : int = x
 

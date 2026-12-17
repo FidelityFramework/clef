@@ -1,3 +1,4 @@
+/// @spec-test: rule.type-match.expected-type@0150, CLEF4002@0150
 module BAV_10n1_Neg_UnconstrainedEmptyClosedSet
 type SeqLike<'T, 'C when 'C : (array<'T> | View<'T> | ReadOnlyView<'T> | list<'T>)> = 'C
 

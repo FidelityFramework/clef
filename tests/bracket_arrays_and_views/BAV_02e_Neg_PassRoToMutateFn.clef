@@ -1,3 +1,4 @@
+/// @spec-test: rule.access-kind.narrowing-only@0145, rule.element-assignment.mutable-only@0062, CLEF4031@0180
 module BAV_02e_Neg_PassRoToMutateFn
 let mutate (a: array<int>) : unit =
     a.[0] <- 9

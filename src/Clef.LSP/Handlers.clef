@@ -123,6 +123,7 @@ let lspDiagCodeStr (diagId: int) : string =
 let lspDiagMsgStr (diagId: int) : string =
     diagMessageStr diagId 0
 
+/// @spec-rule: rule.interactive.utf16-and-ccs0039@0209
 let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fileStart: int) (off: int) (len: int) (severity: int) (codeStr: string) (msgStr: string) (hintStr: string) (emitted: int array) : unit =
     require (rpos.Length >= 1)
     if rpos.[0] < resp.Length - 512 then
@@ -150,6 +151,7 @@ let lspEmitOneDiag (resp: int array) (rpos: int array) (workBuf: int array) (fil
         bufEmitStr resp rpos "\"}"
         emitted.[0] <- emitted.[0] + 1
 
+/// @spec-rule: rule.interactive.utf16-and-ccs0039@0209, rule.severity.requirement-is-error@0004, rule.severity.recommendation-is-warning@0004
 let lspPublishDiagsForRange (targetUri: string) (fileStart: int) (fileEnd: int) (workBuf: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (onlyIfNonEmpty: bool) : int =
     let resp : int array = Array.zeroCreate 32768
     let rpos : int array = Array.zeroCreate 1

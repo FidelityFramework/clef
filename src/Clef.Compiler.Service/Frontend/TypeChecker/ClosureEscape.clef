@@ -1578,7 +1578,7 @@ let tcVerifyCallSiteClosedSet (fi: int) (tpStart: int) (tpCntG: int) (inferred: 
 
 /// Classify an address-of (`&subN`) target lvalue for `AccessLattice` ref typing:
 /// `2` = writable (`byref<'T>`), `1` = read-only (`inref<'T>`), `0` = not a ref-producing lvalue.
-/// @spec-rule: rule.borrow.ref-return-tied-to-input@0235, rule.access-kind.narrowing-only@0145
+/// @spec-rule: rule.borrow.ref-return-tied-to-input@0235, rule.access-kind.narrowing-only@0145, rule.borrow.mutable-for-write@0168
 let rec tcAmpLvalueWritable (nid: int) (isProjected: bool) (ast: AstSoA) (sym: SymStore) (depth: int) : int =
     require (0 <= depth && depth <= 32)
     ensure fun r -> r >= 0 && r <= 2

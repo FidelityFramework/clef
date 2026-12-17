@@ -1,3 +1,4 @@
+/// @spec-test: rule.startup.eager-frontiers-ordered@0206, rule.startup.lazy-by-default@0206, rule.demand.eager@0029
 module CBN_04_EagerStartupOrder
 
 module EarlyMod =

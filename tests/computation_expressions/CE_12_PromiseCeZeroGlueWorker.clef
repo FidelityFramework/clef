@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164, rule.entry-point.jsir-module-export@0206
 module CE_12_PromiseCeZeroGlueWorker
 
 module PromiseCe : ceBuilder, ceAsync =

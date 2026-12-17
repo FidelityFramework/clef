@@ -1,3 +1,4 @@
+/// @spec-test: rule.startup.lazy-by-default@0206, rule.demand.evaluated-once@0090, rule.definition.demand@0035
 module CBN_03_DemandOrderChain
 
 let firstVal : int =

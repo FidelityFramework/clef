@@ -1,3 +1,4 @@
+/// @spec-test: rule.module.open.imports@0160, rule.scope.fixed-where-written@0046
 module ME_05_LeafInlineAcrossModule
 
 module FastLeaf =

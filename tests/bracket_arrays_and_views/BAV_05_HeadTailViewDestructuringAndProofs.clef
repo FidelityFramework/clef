@@ -1,3 +1,4 @@
+/// @spec-test: rule.pattern.cons.on-array@0068, rule.pattern.array.matches@0060, rule.pattern.and.matches@0042, rule.view.same-elements@0060, rule.decreases.smaller@0038
 module BAV_05_HeadTailViewDestructuringAndProofs
 
 let rec sumView (xs: ReadOnlyView<int>) : int =

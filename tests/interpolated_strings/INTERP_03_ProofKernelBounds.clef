@@ -1,3 +1,4 @@
+/// @spec-test: rule.require.premise@0038, rule.index.required@0062, rule.interpolated-string.value@0182
 module Interp03ProofKernelBounds
 
 let fmtAt (xs: int array) (i: int) : string =

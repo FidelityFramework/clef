@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164, rule.conditional.elif@0030, rule.match.first-arm-selected@0030
 module CE_21_ControlFlowInMonadicCE
 
 module ResultCe : ceBuilder =

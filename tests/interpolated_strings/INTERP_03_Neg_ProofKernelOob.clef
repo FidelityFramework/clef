@@ -1,3 +1,4 @@
+/// @spec-test: rule.index.required@0062, rule.guard.retained-not-reported-proved@0010, rule.interpolated-string.value@0182
 module Interp03NegProofKernelOob
 
 let fmtBad (xs: int array) (i: int) : string =

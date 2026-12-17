@@ -2,7 +2,7 @@
 module Clef.Core.StructOfArrays
 
 /// Erased length-equality and pairwise-disjointness contract predicates over 2 to 6 contiguous views.
-/// @spec-rule: rule.view.soa5-predicates-supplied@0231
+/// @spec-rule: rule.view.soa5-predicates-supplied@0231, rule.view.soa5-predicates-erased-only@0231
 module View =
     /// Erased contract predicate asserting that `a` and `b` have equal length.
     /// @param a: First read-only view.

@@ -1,3 +1,4 @@
+/// @spec-test: rule.slice.required@0067, rule.partial.obligation@0032, rule.enforcement.static.refuted.rejected@0013
 module BAV_04d_Neg_StaticOobSlice
 [<EntryPoint>]
 let main (_args: string array) : int =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.proof-view.single-authority-six-states@0209, rule.decreases.smaller@0038, rule.lemma.at-module-level@0039, rule.ensure.obligation@0038
 type MyList<'T> =
     | Nil
     | Cons of 'T * MyList<'T>

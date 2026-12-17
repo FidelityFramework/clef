@@ -1,3 +1,4 @@
+/// @spec-test: rule.decreases.smaller@0038, rule.rec.where-written@0037, rule.lemma.at-module-level@0039, rule.prove.premise@0039, rule.ensure.obligation@0038
 type IntList =
     | Nil
     | Cons of int * IntList

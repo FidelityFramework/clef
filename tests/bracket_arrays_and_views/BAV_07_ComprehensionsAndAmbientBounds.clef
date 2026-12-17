@@ -1,3 +1,4 @@
+/// @spec-test: rule.array-comprehension.type@0069, rule.array-comprehension.is-array-expression@0069, rule.array-comprehension.yield-allowed@0091, rule.array-comprehension.yield-type@0091, rule.for.stepped-range.demand@0198, rule.ensure.obligation@0038
 module BAV_07_ComprehensionsAndAmbientBounds
 
 let helperDouble (x: int) : int = x * 2

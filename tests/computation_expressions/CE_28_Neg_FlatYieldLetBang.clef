@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.type-directed-dispatch@0164, rule.severity.requirement-is-error@0004
 module CE28NegFlatYieldLetBang
 
 module BadFlat : ceBuilder, ceFlatYield =

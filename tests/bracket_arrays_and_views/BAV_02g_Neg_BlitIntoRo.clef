@@ -1,3 +1,4 @@
+/// @spec-test: rule.access-kind.write-permitted@0145, rule.array.operations.supplied@0216, CLEF4029@0180
 module BAV_02g_Neg_BlitIntoRo
 [<EntryPoint>]
 let main (_args: string array) : int =

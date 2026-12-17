@@ -1,3 +1,4 @@
+/// @spec-test: rule.module.open.imports@0160, rule.scope.name-used-in-scope@0046, CLEF4050@0046
 module FileB
 
 [<EntryPoint>]

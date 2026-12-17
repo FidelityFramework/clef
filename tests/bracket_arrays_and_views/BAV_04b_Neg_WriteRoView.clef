@@ -1,3 +1,4 @@
+/// @spec-test: rule.access-kind.write-permitted@0145, rule.element-assignment.mutable-only@0062, rule.view.operations.supplied@0216, CLEF4029@0180
 module BAV_04b_Neg_WriteRoView
 [<EntryPoint>]
 let main (_args: string array) : int =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.decreases.smaller@0038, rule.lemma.at-module-level@0039, rule.prove.premise@0039, rule.ensure.obligation@0038
 type IntTree =
     | Leaf of int
     | Node of IntTree * IntTree

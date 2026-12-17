@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164, rule.ce.yield-allowed@0164
 module BenchCeZeroOverhead
 
 // Zero-overhead changeover benchmark:

@@ -1,3 +1,4 @@
+/// @spec-test: rule.signature.seals-module@0162, rule.signature.conformance@0162, rule.ce.builder-resolved@0164, rule.lemma.at-module-level@0039, rule.lemma.ends-in-ensure@0039
 module CE_09_SignatureSealedBuilderAndLaws
 
 signature

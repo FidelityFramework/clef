@@ -1785,6 +1785,7 @@ let ccSeedRecArrLenBounds (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
                 outB.[abSlot ArithBoundSlot.BaseOff] <- 0
 
 /// Combine evaluated left (`lB.[lOff..lOff+7]`) and right (`rB.[rOff..rOff+7]`) interval/affine bounds into `outB.[outOff..outOff+7]` with zero heap allocation.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.division.integer-value@0044, rule.remainder.integer-value@0044
 let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array) (rOff: int) (outB: int array) (outOff: int) (fEnv: FEnvStore) (fMeta: int array) : unit =
     require (lOff >= 0 && lOff + 8 <= lB.Length && rOff >= 0 && rOff + 8 <= rB.Length && outOff >= 0 && outOff + 8 <= outB.Length && fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     let fv = fEnv.Var
@@ -1977,6 +1978,7 @@ let ccEvalArithBinopCombine (op: int) (lB: int array) (lOff: int) (rB: int array
 
 /// Compute linear decomposition (baseH, offset) OR interval bounds [hasLo, lo, hasHi, hi, neq0] into `outB.[outOff..outOff+7]`.
 /// Uses pre-allocated `fEnv.ArithStk` depth-indexed frames (`(depth + 1) * 16`) with ZERO heap allocations when `FOLD_BIT_ARITH_STK` is enabled.
+/// @spec-rule: rule.arithmetic.integer-exact@0044, rule.division.integer-value@0044, rule.remainder.integer-value@0044
 let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (outOff: int) (depth: int) : unit =
     require (subCnt >= 0 && depth >= 0 && outOff >= 0 && outOff + 8 <= outB.Length)
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
@@ -2317,7 +2319,7 @@ let ccEvalArith (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv:
 
 /// Evaluate a floating-point / unit-of-measure (`float<'u>`) expression into exact scaled `LRA_SCALE` (10^6) open/closed intervals:
 /// `outB.[0]=hasLo(0=none,1=>=,2=>)`, `outB.[1]=lo`, `outB.[2]=hasHi(0=none,1=<=,2=<)`, `outB.[3]=hi`, `outB.[4]=neq0`, `outB.[5]=baseH`, `outB.[6]=off`.
-/// @spec-rule: rule.arithmetic.real-rounded@0047, rule.real.one-zero@0095
+/// @spec-rule: rule.arithmetic.real-rounded@0047, rule.real.one-zero@0095, rule.sqrt.partial@0083, rule.sqrt.value@0083, rule.sqrt.zero-included@0185, rule.elementary.exponential-value@0104, rule.elementary.trigonometric-value@0104, rule.elementary.partial@0104
 let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outB.Length >= 8)
     decreases (ast.Kind.Length - depth)

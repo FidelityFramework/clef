@@ -102,6 +102,7 @@ let diagIsWarning (diagId: int) : bool =
         || diagId = (int DiagKind.TighterTensorSupport)
 
 /// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008
+/// @spec-diag: CLEF1001@0231
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
@@ -631,7 +632,7 @@ let diagPushDedup (off: int) (len: int) (diagId: int) (aux: int) (diags: DiagTab
 
 /// Collect all located diagnostics across Lex/Parse, TypeChecker/Analysis (`SYM_DIAG_BASE`),
 /// vectorized PHG obligations (`phgObs`), and PHG contracts (`phgCts`) into `DiagTableSoA`.
-/// @spec-rule: rule.disposition.rejected-is-diagnosed@0010, rule.party.violation-is-diagnosed@0002, rule.severity.requirement-is-error@0004
+/// @spec-rule: rule.disposition.rejected-is-diagnosed@0010, rule.party.violation-is-diagnosed@0002, rule.severity.requirement-is-error@0004, rule.behavior.undefined.diagnosed@0005, rule.enforcement.static.falsifiable.rejected@0013
 let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (diags: DiagTableSoA) (cap: int) : int =
     let _sDiag = sym.Ext.Diag
     let cntRef : int array = Array.zeroCreate 1

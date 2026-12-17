@@ -101,6 +101,7 @@ let tcHexVal (c: int) : int =
     elif c >= 97 && c <= 102 then c - 87
     else -1
 
+/// @spec-rule: rule.string.well-formed-utf8@0025
 let tcEmitUtf8 (strBuf: int array) (rawOff: int) (outLen: int) (cp: int) : int =
     let p = rawOff + outLen
     if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) then
@@ -325,6 +326,7 @@ let isBuiltinModName (src: int array) (ns: int) (nl: int) : bool =
     || bytesEqLit src ns nl "Atomic"
     || bytesEqLit src ns nl "FnPtr"
 
+/// @spec-rule: rule.match.partial-unless-exhaustive@0043
 let rec tcPatCoversDuCase (patN: int) (duId: int) (covered: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     if patN < 0 || depth > 16 then false
     else
@@ -354,6 +356,7 @@ let rec tcPatCoversDuCase (patN: int) (duId: int) (covered: int array) (ast: Ast
             a || b
         | _ -> false
 
+/// @spec-rule: rule.match.partial-unless-exhaustive@0043
 let rec tcPatCoversEnumCase (patN: int) (enumId: int) (covered: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : bool =
     if patN < 0 || depth > 16 then false
     else
@@ -572,6 +575,7 @@ let openModLoadSnap (sym: SymStore) (snapId: int) : unit =
         else
             sym.Raw.[(symSlot SymRegion.OpenModCnt)] <- 0
 
+/// @spec-rule: rule.module.open-modules-only@0202
 let openModApplyDecl (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
     if dn >= 0 && dn < ast.F1.Length then
         let modTok = ast.F1.[dn].Idx
@@ -1524,6 +1528,7 @@ let tcIsNonNumericTy (t: int) : bool =
     else false
 
 /// True iff `lt` and `rt` are compatible operand types for equality/ordering comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`).
+/// @spec-rule: rule.comparison.type@0044
 let tcAreCmpOperandsCompat (lt: int) (rt: int) : bool =
     ensure (fun r ->
         (lt <> rt || r = true) &&
@@ -1537,6 +1542,7 @@ let tcAreCmpOperandsCompat (lt: int) (rt: int) : bool =
 /// True iff `ty` supports runtime scalar/tag equality (`=`, `<>`) in MLIR/JSIR lowering (`MlirEmitter.clef:2540`).
 /// Records, payload DUs, tuples, options, results, arrays, closures, and opaque witnesses (`TY_REC_BASE`) are rejected at runtime (`CCS0001`),
 /// while erased contracts (`ST_IN_CONTRACT <> 0`) continue to permit mathematical equality on all types.
+/// @spec-rule: rule.comparison.function-refused@0048, rule.equality.same-value@0048, rule.equality.enumeration@0057
 let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
     ensure (fun r ->
         (ty <> (int PrimType.Int) || r = true) &&
@@ -1829,6 +1835,7 @@ let rec tcTyContainsAbsAbbrev (ty: int) (sym: SymStore) (depth: int) : bool =
 
 /// Recursive tuple, array & opaque abstract-abbrev compatibility check across direct tuples and `Option` / `Result` / `Array` / `Fn` wrappers.
 /// Once inside a tuple/array (`inTuple = true`), ALL element types must match strictly (preventing `(int * int)` vs `(int * string)` or `int array` vs `M.Secret array` unsoundness!).
+/// @spec-rule: rule.numeric.same-type@0024, rule.type.tuple.same-type@0026, rule.type.function.same-type@0026
 let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
@@ -1971,6 +1978,7 @@ prove tc_foreign_types_disjoint_from_native =
         && (int PrimType.JsValue) <> (int TypeRange.JsRefBase)
     )
 
+/// @spec-rule: rule.type.tuple.same-type@0026
 let internTupTypeEx (sym: SymStore) (st: int array) (arity: int) (t0: int) (t1: int) (t2: int) (t3: int) (tupKind: TupleKind) : int =
     let _sTup = sym.Core.Tup
     let stFlag = if tupKind = TupleKind.Struct then 1 else 0
@@ -2071,6 +2079,7 @@ let internTupTypeArr (sym: SymStore) (st: int array) (arity: int) (ts: int array
             st.[(stSlotIdx StateSlot.TupCnt)] <- cnt + 1
             (int TypeRange.TupBase) + cnt
 
+/// @spec-rule: rule.type.function.same-type@0026
 let internFnSig (sym: SymStore) (st: int array) (pCnt: int) (retTy: int) (p0: int) (p1: int) (p2: int) (p3: int) : int =
     let _sFnSig = sym.Core.FnSig
     let rt = if retTy = (int PrimType.Unknown) then (int PrimType.Int) else retTy

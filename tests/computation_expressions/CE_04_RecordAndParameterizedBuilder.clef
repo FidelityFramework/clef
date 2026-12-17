@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.yield-allowed@0164, rule.option.supplied@0058
 module CE_04_RecordAndParameterizedBuilder
 
 type OptBuilder = {

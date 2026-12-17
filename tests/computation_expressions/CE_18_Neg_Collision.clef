@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.no-ambiguity@0164, CLEF4014@0182
 module CE_18_Neg_Collision
 
 type Elem = { mutable score: int }

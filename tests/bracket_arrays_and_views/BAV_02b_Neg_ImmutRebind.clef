@@ -1,3 +1,4 @@
+/// @spec-test: rule.assignment.mutable-only@0061, rule.mutable-array-expression.type@0061, CLEF4029@0180
 module BAV_02b_Neg_ImmutRebind
 [<EntryPoint>]
 let main (_args: string array) : int =

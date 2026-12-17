@@ -1,3 +1,4 @@
+/// @spec-test: rule.literal.text-type@0025, rule.string.operations.supplied@0219, rule.equality.same-value@0048
 module FormatCharIntrinsicTest
 
 [<EntryPoint>]

@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.bitwise.and-value@0050, rule.bitwise.or-value@0050, rule.require.premise@0038, rule.ensure.obligation@0038
 prove bitvectorMaskMonotone (x: int) =
     require (x >= 0)
     ensure ((x &&& 63) < 64 && ((x ||| 1) <> 0))

@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.contracts-passthrough@0164, rule.ensure.premise@0038, rule.index.required@0062, rule.enforcement.hybrid.proved.guard-elided@0013
 module CE_02_ProofKernelPathSensitiveBounds
 
 module ResultCe : ceBuilder =

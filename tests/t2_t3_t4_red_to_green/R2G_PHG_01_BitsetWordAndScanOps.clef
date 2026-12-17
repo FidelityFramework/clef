@@ -1,3 +1,4 @@
+/// @spec-test: rule.bits.popcount.value@0140, rule.bits.popcount.required@0140, rule.bits.ctz.value@0140, rule.bits.ctz.required@0140, rule.bitwise.and-value@0050, rule.require.premise@0038
 let countActiveBits (words: int array) : int =
     require (words.Length % 4 = 0)
     let mutable total = 0

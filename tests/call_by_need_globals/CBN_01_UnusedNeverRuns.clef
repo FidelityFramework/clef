@@ -1,3 +1,4 @@
+/// @spec-test: rule.startup.lazy-by-default@0206, rule.demand.not-evaluated-for-being-bound@0144, rule.effect.only-by-evaluation@0031
 module CBN_01_UnusedNeverRuns
 
 let unusedTop : int =

@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.arithmetic.integer-exact@0044
 prove niaMonotonicity (a: int) (b: int) (c: int) (d: int) =
     require (0 <= a && a <= b && 0 <= c && c <= d)
     ensure (a * c <= b * d)

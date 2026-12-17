@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.implicit-yield-opt-in@0164, rule.interpolated-string.handler-mode@0182, rule.closure.flat-and-non-null@0217
 module CE30RanvierBuildEndToEnd
 
 // Combines ALL 4 ergonomics features in one Ranvier.Build-style command definition:

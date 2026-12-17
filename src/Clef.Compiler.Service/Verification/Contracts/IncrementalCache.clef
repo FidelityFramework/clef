@@ -870,7 +870,7 @@ let ccIncHashSigContracts (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: in
         outSigH.[0] <- hSigAcc.[0]
         if anyInv then outSigH.[1] <- hInvAcc.[0]
 
-/// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209, rule.contracts.erased-clauses-proof-only@0038, rule.standing.exactly-one@0009
+/// @spec-rule: rule.proof-view.immutable-and-stale-rejected@0209, rule.contracts.erased-clauses-proof-only@0038, rule.require.at-module-level@0012, rule.enumeration.open@0057, rule.standing.exactly-one@0009
 /// @spec-diag: CLEF5002@0012, CLEF5005@0037, CLEF3031@0166
 let checkContractsIncrementalSharded
     (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)

@@ -4,6 +4,7 @@
 // Expected: MUST NOT promote! Synthesized premise requires `s + l + 1 <= src.Length` (or `s + 2 < src.Length`),
 // which caller does NOT discharge -> stays OB_ST_PENDING!
 
+/// @spec-test: rule.index.required@0062, rule.guard.retained-not-reported-proved@0010, rule.premise.only-what-holds@0033
 let buggyKeyword (src: int array) (s: int) (l: int) : int =
     match l with
     | 2 ->

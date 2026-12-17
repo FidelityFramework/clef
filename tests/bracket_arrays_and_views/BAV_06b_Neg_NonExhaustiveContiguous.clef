@@ -1,3 +1,4 @@
+/// @spec-test: rule.match.partial-unless-exhaustive@0043, rule.match.required@0043, rule.pattern.cons.on-array@0068
 module BAV_06b_Neg_NonExhaustiveContiguous
 // Contract-free module: verifies O(1) ContractChecker fast-path does NOT skip CCS8521!
 let badMatch (arr: array<int>) : int =

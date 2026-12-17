@@ -1,3 +1,4 @@
+/// @spec-test: rule.doc-comment.attachment@0212, rule.doc-comment.markdown-only@0212, rule.doc-comment.parse-only-invariance@0212, rule.doc-tag.deprecated-warning@0212, rule.doc-tag.experimental-warning@0212, CLEF2002@0212, CLEF2003@0212
 module R2G_0008_06_DocTagsAndDigestInvariance
 
 /// Returns its argument.

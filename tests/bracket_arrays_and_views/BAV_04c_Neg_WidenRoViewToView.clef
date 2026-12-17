@@ -1,4 +1,4 @@
-/// @spec-test: rule.access-kind.narrowing-only@0145, CLEF4031@0145
+/// @spec-test: rule.access-kind.narrowing-only@0145, CLEF4031@0180
 module BAV_04c_Neg_WidenRoViewToView
 let takeMut (v: View<int>) : int = View.length v
 

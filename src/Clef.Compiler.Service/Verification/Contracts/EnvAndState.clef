@@ -2470,6 +2470,7 @@ let feDropVarCore (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h:
         fMeta.[fmSlot FMetaSlot.DefCnt] <- 0
 
 /// Soundly drop `h` AND any derived `h.Length` array-length facts / fresh-array status whenever `h` is mutated, shadowed, or havocked!
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
 let feDropVar (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (h: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if h <> 0 then
@@ -2630,6 +2631,7 @@ let feDropAllEntries (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) 
 
 /// Soundly invalidate all facts about every active mutable local variable (used on closure entry & opaque indirect calls).
 /// Fails closed (`feDropAllEntries`) if `FE_OVF_MUT_BIT` was set on capacity overflow.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
 let feDropAllMut (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     if (fEnv.Raw.[(feSlot FeRegion.Ovf)] &&& (int FeOvfBit.Mut)) <> 0 then
@@ -3537,6 +3539,7 @@ let ccHavocCalleeByEff (fi: int) (fallbackBodyN: int) (src: int array) (tok: Tok
 
 /// Soundly havoc every variable, record field, array, or mutable closure capture assigned inside `nid` from `(fEnv, relEnv, fMeta)`.
 /// Fail-closed lattice top `⊤`: exceeding `depth > 48` conservatively havocs all mutable/field/qFact/indexed facts.
+/// @spec-rule: rule.mutable-storage.reads-same-value@0040
 let rec ccHavocAssigned (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (depth: int) : unit =
     require (depth >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn

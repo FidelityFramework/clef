@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.premise.definition@0035, rule.ensure.obligation@0038, rule.remainder.integer-value@0044
 prove existsEvenAbove (n: int) =
     let candidate = if n % 2 = 0 then n + 2 else n + 1
     ensure (candidate > n && candidate % 2 = 0)

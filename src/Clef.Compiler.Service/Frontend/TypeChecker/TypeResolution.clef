@@ -275,7 +275,8 @@ let rec tcRefineEmptyContainerNode (nid: int) (targetTy: int) (ast: AstSoA) (ex:
             | _ -> ()
 
 /// @spec-rule: rule.type.syntactic-is-converted@0023, rule.numeric.no-width-named-type@0024, rule.type.named.definition-exists@0026, rule.type.named.same-type@0026, rule.constraint.closed-set.member-required@0027
-/// @spec-diag: CLEF3024@0026, CLEF3026@0027, CLEF3049@0024, CLEF4002@0150, CLEF6012@0162
+/// @spec-rule: rule.numeric.unwritten-measure-is-one@0024, rule.numeric.definitions-take-a-measure@0026, rule.type.named.argument-count@0026, rule.type.tuple.same-type@0026, rule.type.function.same-type@0026, rule.option.alias-supplied@0058, rule.list.alias-supplied@0059
+/// @spec-diag: CLEF3023@0026, CLEF3024@0026, CLEF3026@0027, CLEF3049@0024, CLEF4002@0150, CLEF6012@0162
 let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (a1In: int) (a2In: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -1131,6 +1132,7 @@ let instantiateGenericTypeArr (gtId: int) (tpCnt: int) (inferred: int array) (er
 
 /// Recursive type-pattern unifier (shared by Phase B generic ctor/record inference AND Phase C generic function monomorphization).
 /// Binds `'T, 'U, ...` in `SYM_TPARAM_BASE + (tpStart + j) * 2` into `inferred.[j]` from concrete `actTy`.
+/// @spec-rule: rule.unification.makes-same@0119, rule.unification.one-for-every-place@0115
 let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int) (inferred: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (depth: int) : unit =
     require (0 <= depth && depth <= 9)
     decreases (9 - depth)
@@ -1489,6 +1491,7 @@ let findGenericRecTemplateByAllFields (src: int array) (tok: TokenSoA) (ast: Ast
         findGenericRecTemplateByField src tok ast ex sym (tokStart tok firstFTok) (tokLen tok firstFTok)
     else -1
 
+/// @spec-rule: rule.constant-expression.names-literal-definition@0088
 let rec evalConstIntScoped (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let _sConst = sym.Core.Const
     let _sLoc = sym.Core.Loc
@@ -2466,7 +2469,8 @@ let getFnTypeTag (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: in
     internFnSigArr sym st pcSafe retTy ps
 
 /// @spec-rule: rule.pattern.name-type@0042, rule.pattern.tuple.type@0042, rule.pattern.constant.type@0042, rule.pattern.record.type@0051, rule.pattern.union-case.type@0053, rule.pattern.cons.is-case-pattern@0059, rule.pattern.cons.enumerable-only@0060, rule.signature.abstract-type.opaque@0162
-/// @spec-diag: CLEF3049@0024, CLEF6012@0162, CLEF6013@0162
+/// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.or.matches@0042, rule.pattern.name-is-case@0087, rule.pattern.enumeration-constant@0057, rule.enumeration.constant-qualified@0077, rule.union-case.qualified@0073, rule.union-case.qualified.case-exists@0073, rule.pattern.name-is-literal@0087
+/// @spec-diag: CLEF3049@0024, CLEF4058@0073, CLEF6012@0162, CLEF6013@0162
 let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let _sConst = sym.Core.Const
     let _sDu = sym.Core.Du

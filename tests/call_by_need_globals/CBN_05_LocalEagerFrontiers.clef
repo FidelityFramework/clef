@@ -1,3 +1,4 @@
+/// @spec-test: rule.demand.eager@0029, rule.effect.only-by-evaluation@0031, rule.effect.evaluated-where-bound@0064
 module CBN_05_LocalEagerFrontiers
 
 type Pair = { A: int; B: int }

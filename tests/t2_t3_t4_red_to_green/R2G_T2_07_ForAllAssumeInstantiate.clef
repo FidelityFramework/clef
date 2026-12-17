@@ -1,3 +1,4 @@
+/// @spec-test: rule.lemma.at-module-level@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.index.required@0062
 prove forAllAssumeInstantiate (a: int array) (n: int) (k: int) =
     require (n <= a.Length)
     require (for i in 0 .. n - 1 -> a.[i] >= 0)

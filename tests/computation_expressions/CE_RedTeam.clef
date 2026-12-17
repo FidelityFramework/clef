@@ -1,3 +1,4 @@
+/// @spec-test: rule.ce.builder-resolved@0164, rule.ce.use-bang@0224, rule.ce.yield-allowed@0164, rule.scope.innermost@0046
 module CE_RedTeam
 
 // Adversarial Red-Team Battery for User-Defined Computation Expressions:
