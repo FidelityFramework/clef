@@ -280,3 +280,10 @@ val Error<'T, 'E> (error: 'E) : Result<'T, 'E>
 /// @returns: Empty `list<'T>`.
 [<ClefIntrinsic("Empty")>]
 val Empty<'T> () : list<'T>
+
+/// Allocates a mutable reference cell `ref<'T>` (`{ mutable contents: 'T }`), eagerly evaluating `value` (Set 0207).
+/// @spec-rule: rule.ref-cell.supplied@0207, rule.ref-cell.initial-value@0207, rule.ref-cell.assign@0207, rule.ref-cell.deref@0207
+/// @param value: Initial value stored in the reference cell.
+/// @returns: Mutable `ref<'T>` cell holding `value`.
+[<ClefIntrinsic("ref")>]
+val ref<'T> (value: 'T) : ref<'T>

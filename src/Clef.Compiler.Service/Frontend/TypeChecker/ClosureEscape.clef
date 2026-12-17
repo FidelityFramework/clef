@@ -1628,6 +1628,155 @@ let rec tcAmpLvalueWritable (nid: int) (isProjected: bool) (ast: AstSoA) (sym: S
             else 0
         | _ -> 0
 
+/// True iff AST expression `nid` references local variable `(uOff, uLen)` anywhere inside it (for closure capture escape checks).
+let rec tcExprMentionsName (nid: int) (uOff: int) (uLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Var ->
+            let nt = ast.F1.[o].Idx
+            nt >= 0 && bytesEq src (tokStart tok nt) (tokLen tok nt) src uOff uLen
+        | NodeKind.Unary | NodeKind.Eager ->
+            tcExprMentionsName ast.F2.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot ->
+            tcExprMentionsName ast.F1.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Binop ->
+            tcExprMentionsName ast.F2.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            || tcExprMentionsName ast.F3.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Index ->
+            tcExprMentionsName ast.F1.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            || tcExprMentionsName ast.F2.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Call ->
+            let mutable hit = tcExprMentionsName ast.F1.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < aCnt && not hit do
+                if aStart + i >= 0 && aStart + i < ex.Length then
+                    if tcExprMentionsName ex.[aStart + i] uOff uLen src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.If ->
+            tcExprMentionsName ast.F1.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            || tcExprMentionsName ast.F2.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            || tcExprMentionsName ast.F3.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o].Idx
+            let bCnt = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < bCnt && not hit do
+                if bStart + i >= 0 && bStart + i < ex.Length then
+                    if tcExprMentionsName ex.[bStart + i] uOff uLen src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Let ->
+            tcExprMentionsName ast.F4.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Tuple | NodeKind.ArrLit ->
+            let eStart = ast.F1.[o].Idx
+            let eCnt = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < eCnt && not hit do
+                if eStart + i >= 0 && eStart + i < ex.Length then
+                    if tcExprMentionsName ex.[eStart + i] uOff uLen src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Record ->
+            let mutable hit = tcExprMentionsName ast.F1.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            let fStart = ast.F2.[o].Idx
+            let fCnt = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < fCnt && not hit do
+                if fStart + i * 2 + 1 >= 0 && fStart + i * 2 + 1 < ex.Length then
+                    if tcExprMentionsName ex.[fStart + i * 2 + 1] uOff uLen src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Lambda ->
+            tcExprMentionsName ast.F3.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.AssignField ->
+            tcExprMentionsName ast.F1.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            || tcExprMentionsName ast.F3.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | _ -> false
+
+/// True iff returning `nid` from a `use` block lets the `use`-bound local `(uOff, uLen)`
+/// (or a closure/borrow/view/aggregate containing it) escape its `use` scope (`CLEF4016`, Sets 0144 & 0224).
+/// @spec-rule: rule.use.no-escape@0144, rule.use.derived-borrow-no-escape@0224
+/// @spec-diag: CLEF4016@0224
+let rec tcExprEscapesUseLocal (nid: int) (uOff: int) (uLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 32)
+    decreases (32 - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then false
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Var ->
+            let nt = ast.F1.[o].Idx
+            nt >= 0 && bytesEq src (tokStart tok nt) (tokLen tok nt) src uOff uLen
+        | NodeKind.Unary ->
+            ast.F1.[o].Idx = (int TokenKind.Amp) && tcExprMentionsName ast.F2.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Lambda ->
+            tcExprMentionsName ast.F3.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Tuple | NodeKind.ArrLit ->
+            let eStart = ast.F1.[o].Idx
+            let eCnt = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < eCnt && not hit do
+                if eStart + i >= 0 && eStart + i < ex.Length then
+                    if tcExprEscapesUseLocal ex.[eStart + i] uOff uLen src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Record ->
+            let mutable hit = tcExprEscapesUseLocal ast.F1.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            let fStart = ast.F2.[o].Idx
+            let fCnt = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < fCnt && not hit do
+                if fStart + i * 2 + 1 >= 0 && fStart + i * 2 + 1 < ex.Length then
+                    if tcExprEscapesUseLocal ex.[fStart + i * 2 + 1] uOff uLen src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.If ->
+            tcExprEscapesUseLocal ast.F2.[o].Idx uOff uLen src tok ast ex (depth + 1)
+            || tcExprEscapesUseLocal ast.F3.[o].Idx uOff uLen src tok ast ex (depth + 1)
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o].Idx
+            let bCnt = ast.F2.[o].Idx
+            if bCnt > 0 && bStart + bCnt - 1 >= 0 && bStart + bCnt - 1 < ex.Length then
+                tcExprEscapesUseLocal ex.[bStart + bCnt - 1] uOff uLen src tok ast ex (depth + 1)
+            else false
+        | NodeKind.Match ->
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < aCnt && not hit do
+                if aStart + i >= 0 && aStart + i < ex.Length then
+                    let armN = ex.[aStart + i]
+                    if armN >= 0 && armN < ast.F3.Length then
+                        if tcExprEscapesUseLocal ast.F3.[armN].Idx uOff uLen src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
+        | NodeKind.Call ->
+            let ck = toCallKind ast.F4.[o].Idx
+            if ck = CallKind.CtorSome || ck = CallKind.CtorOk || ck = CallKind.CtorErr || ck = CallKind.CtorDu
+               || ck = CallKind.ViewOfArray || ck = CallKind.ViewAsRo || ck = CallKind.ViewSlice || ck = CallKind.ViewItemRef then
+                let aStart = ast.F2.[o].Idx
+                let aCnt = ast.F3.[o].Idx
+                let mutable hit = false
+                let mutable i = 0
+                while i < aCnt && not hit do
+                    if aStart + i >= 0 && aStart + i < ex.Length then
+                        if tcExprEscapesUseLocal ex.[aStart + i] uOff uLen src tok ast ex (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+            else false
+        | _ -> false
+
 let tcRefEnvLookup (envHash: int array) (envSafe: int array) (cnt: int) (h: int) : int =
     require (cnt >= 0 && cnt <= envHash.Length && envHash.Length = envSafe.Length)
     ensure fun r -> r >= 0 && r <= 2

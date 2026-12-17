@@ -821,7 +821,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ty <- (int TypeRange.DuBase) + di
                                 handled <- true
             if not handled then
-                let lhsTy = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let lhsTyRaw = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let lhsTy = if isPassingRefTy lhsTyRaw then passingRefElemTy sym lhsTyRaw else lhsTyRaw
                 if gfGeoKind sym lhsTy = GF_KIND_VEC then
                     // RFC 0012 `v.X` / `v.Y` / `v.Z`: a component of the vector's measure.
                     let vIdx = gfVecFieldIdx fTok src tok
@@ -842,7 +843,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         reportOblDiagAt "CCS8460 [SignatureConformance]: hidden record not exposed by module signature" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.SigConform) sym st
                     elif _sRec.OwnerMod.[ro] <> 0 && _sRec.DeclNode.[ro] <> st.[(stSlotIdx StateSlot.CurMod)] then
                         reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot access fields of abstract type outside defining module" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.OpaqueType) sym st
-                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    let fIdx =
+                        if isRefRecTy sym lhsTy && tokEqLit src tok fTok "contents" then 0
+                        else findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
                     if fIdx >= 0 then
                         let fStart = _sRec.FldStart.[ro]
                         let fTy = _sRecFld.Ty.[fStart + fIdx]
@@ -1041,7 +1044,9 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 while i < fCnt do
                     let fTok = ex.[fStart + i * 2]
                     let vExpr = ex.[fStart + i * 2 + 1]
-                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    let fIdx =
+                        if isRefRecTy sym ((int TypeRange.RecBase) + recId) && tokEqLit src tok fTok "contents" then 0
+                        else findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
                     let fTy =
                         if fIdx >= 0 then _sRecFld.Ty.[rfStart + fIdx]
                         else
@@ -1127,6 +1132,21 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     elif wKind = 1 then ty <- internInRefType sym st subTy
                     else ty <- subTy
                 else ty <- subTy
+            elif op = (int TokenKind.Bang) then
+                let effSub = if isPassingRefTy subTy then passingRefElemTy sym subTy else subTy
+                if isRefRecTy sym effSub then
+                    let elemT = refRecElemTy sym effSub
+                    ast.Kind.[o] <- NodeKind.Field
+                    ast.F1.[o] <- nodeIndex subN
+                    ast.F2.[o] <- nodeIndex (-1)
+                    ast.F3.[o] <- nodeIndex 0
+                    ast.F4.[o] <- nodeIndex (int FieldKind.RecordField)
+                    ast.F5.[o] <- 0
+                    ty <- elemT
+                else
+                    let bt = ast.F3.[o].Idx
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: dereference operator `!` requires a `ref<'T>` operand" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.TypeMismatch) sym st
+                    ty <- (int PrimType.Unknown)
             else
                 if isForeignHandleTy subTy then
                     let ut = tcAstTok ast ast.F2.[o].Idx 0
@@ -2946,6 +2966,34 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.UndefBuiltin) sym st
                             ty <- (int PrimType.Int)
                 else
+                    // Check `obj.Dispose ()` instance member call (`member this.Dispose () : unit`, Sets 0144 & 0224)
+                    let mutable handledMember = false
+                    if tokEqLit src tok memT "Dispose" then
+                        let objTyRaw = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                        let objTy = if isPassingRefTy objTyRaw then passingRefElemTy sym objTyRaw else objTyRaw
+                        let dispFi = findTypeDisposeFn objTy src ast ex sym st
+                        if dispFi >= 0 then
+                            handledMember <- true
+                            let mutable isUseBound = false
+                            if (int ast.Kind.[lhsN]) = (int NodeKind.Var) && toVarKind ast.F4.[lhsN].Idx = VarKind.Local then
+                                let liU = ast.F5.[lhsN]
+                                if liU >= 0 && liU < _sLoc.SlotInfo.Length && (_sLoc.SlotInfo.[liU] &&& 268435456) <> 0 then
+                                    isUseBound <- true
+                            if isUseBound then
+                                recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.UseManualDispose) sym st
+                            if argCnt > 1 || (argCnt = 1 && (int ast.Kind.[ex.[argStart]]) <> (int NodeKind.Unit)) then
+                                recordTypeDiag (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                            let newExStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                            if newExStart >= 0 && newExStart < ex.Length then
+                                ex.[newExStart] <- lhsN
+                                st.[(stSlotIdx StateSlot.ExCnt)] <- newExStart + 1
+                            ast.F1.[o] <- nodeIndex (-1)
+                            ast.F2.[o] <- nodeIndex newExStart
+                            ast.F3.[o] <- nodeIndex 1
+                            ast.F4.[o] <- nodeIndex (int CallKind.User)
+                            ast.F5.[o] <- dispFi
+                            ty <- (int PrimType.Unit)
+                    if not handledMember then
                     // Check nested module call `Mod.fn args` or record field holding fn
                     let mutable modFi = -1
                     let mutable resolvedModId = -1
@@ -3796,6 +3844,29 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                     else
                                         sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 1024
                                         ty <- combineNumericDim e0 e1 1 sym st
+                        | CallKind.RefNew ->
+                            if argCnt <> 1 then
+                                reportOblDiagAt "CCS0001 [ArityMismatch]: ref requires exactly one initial value argument" nns nnl (int DiagKind.WrongArity) sym st
+                                ty <- (int PrimType.Unknown)
+                            else
+                                let initN = ex.[argStart]
+                                let initTy = ast.Ty.[initN].Idx
+                                let refRecTy = internRefRecType initTy sym st
+                                if refRecTy >= (int TypeRange.RecBase) && refRecTy < (int TypeRange.DuBase) then
+                                    let refRi = refRecTy - (int TypeRange.RecBase)
+                                    noteBoxNeed sym initTy st
+                                    let fExStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                                    if fExStart >= 0 && fExStart + 2 <= ex.Length then
+                                        ex.[fExStart] <- -1
+                                        ex.[fExStart + 1] <- initN
+                                        st.[(stSlotIdx StateSlot.ExCnt)] <- fExStart + 2
+                                    ast.Kind.[o] <- NodeKind.Record
+                                    ast.F1.[o] <- nodeIndex (-1)
+                                    ast.F2.[o] <- nodeIndex fExStart
+                                    ast.F3.[o] <- nodeIndex 1
+                                    ast.F4.[o] <- nodeIndex refRi
+                                    ast.F5.[o] <- if callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Var) then ast.F1.[callee].Idx else 0
+                                ty <- refRecTy
                         | CallKind.CastChar -> ty <- (int PrimType.Char)
                         | CallKind.Ignore -> ty <- (int PrimType.Unit)
                         | CallKind.Id ->
@@ -4641,6 +4712,10 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             if rhsTy >= (int TypeRange.FnBase) && rhsTy < (int TypeRange.TvarBase) then
                 tcMarkEscapeExpr ast.F2.[o].Idx ast ex sym st 0
             checkAccessCompat varTy rhsTy (tokStart tok ti) (tokLen tok ti) sym st
+            let vIsIntLike = varTy = (int PrimType.Int) || (varTy >= (int TypeRange.IntDimBase) && varTy <= (int TypeRangeMax.IntDimMax))
+            let rIsIntLikeV = rhsTy = (int PrimType.Int) || (rhsTy >= (int TypeRange.IntDimBase) && rhsTy <= (int TypeRangeMax.IntDimMax))
+            if (isFloatTy varTy && isFloatTy rhsTy && varTy <> rhsTy) || (vIsIntLike && rIsIntLikeV && varTy <> rhsTy) then
+                reportOblDiagAt "CCS8040 [UnitMismatch]: assigned value unit of measure does not match variable" (tokStart tok ti) (tokLen tok ti) (int DiagKind.UnitMismatch) sym st
             ty <- (int PrimType.Unit)
         | NodeKind.AssignIdx ->
             let arrN = ast.F1.[o].Idx
@@ -4925,6 +5000,33 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
                 if varTok >= 0 then
                     pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) elemTy 0
+                let _ = checkExpr ast.F5.[o] (int PrimType.Unit) src tok ast ex sym strBuf st
+                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                ty <- (int PrimType.Unit)
+            elif forLoopMode forMode = ForLoopMode.RangeStepped then
+                let stepN = forLoopStepNode forMode
+                let loTyF = checkExpr ast.F2.[o].Idx (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let ltokF = tcAstTok ast ast.F2.[o].Idx 0
+                let isIntOrMeasInt (t: int) : bool =
+                    t = (int PrimType.Int) || (t >= (int TypeRange.IntDimBase) && t <= (int TypeRangeMax.IntDimMax))
+                if not (isIntOrMeasInt loTyF) && loTyF <> (int PrimType.Unknown) then
+                    checkAccessCompat (int PrimType.Int) loTyF (if ltokF >= 0 then tokStart tok ltokF else 0) (if ltokF >= 0 then tokLen tok ltokF else 1) sym st
+                let expRangeTy = if isIntOrMeasInt loTyF then loTyF else (int PrimType.Int)
+                let stepTyF = checkExpr stepN expRangeTy src tok ast ex sym strBuf st
+                let stokF = tcAstTok ast stepN 0
+                if not (isIntOrMeasInt stepTyF) && stepTyF <> (int PrimType.Unknown) then
+                    checkAccessCompat expRangeTy stepTyF (if stokF >= 0 then tokStart tok stokF else 0) (if stokF >= 0 then tokLen tok stokF else 1) sym st
+                elif isIntOrMeasInt stepTyF && stepTyF <> expRangeTy then
+                    reportOblDiagAt "CCS8040 [UnitMismatch]: stepped range step measure must match bounds measure" (if stokF >= 0 then tokStart tok stokF else 0) (if stokF >= 0 then tokLen tok stokF else 1) (int DiagKind.UnitMismatch) sym st
+                let hiTyF = checkExpr ast.F3.[o].Idx expRangeTy src tok ast ex sym strBuf st
+                let htokF = tcAstTok ast ast.F3.[o].Idx 0
+                if not (isIntOrMeasInt hiTyF) && hiTyF <> (int PrimType.Unknown) then
+                    checkAccessCompat expRangeTy hiTyF (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) sym st
+                elif isIntOrMeasInt hiTyF && hiTyF <> expRangeTy then
+                    reportOblDiagAt "CCS8040 [UnitMismatch]: stepped range upper bound measure must match lower bound measure" (if htokF >= 0 then tokStart tok htokF else 0) (if htokF >= 0 then tokLen tok htokF else 1) (int DiagKind.UnitMismatch) sym st
+                let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+                if varTok >= 0 then
+                    pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) expRangeTy 0
                 let _ = checkExpr ast.F5.[o] (int PrimType.Unit) src tok ast ex sym strBuf st
                 st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
                 ty <- (int PrimType.Unit)
@@ -5242,34 +5344,56 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
             let recN = ast.F1.[o].Idx
             let fTok = ast.F2.[o].Idx
             let rhsN = ast.F3.[o].Idx
+            let diagTokA = if fTok >= 0 then fTok else ast.Aux.[o]
+            let diagOffA = if diagTokA >= 0 then tokStart tok diagTokA else 0
+            let diagLenA = if diagTokA >= 0 then tokLen tok diagTokA else 1
             if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
-                reportOblDiagAt "CCS8480 [ContractImpureExpression]: field mutation is forbidden inside erased contracts" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.ContractImpure) sym st
-            let rTy = checkExpr recN (int PrimType.Unknown) src tok ast ex sym strBuf st
-            if isRoJsRefTy rTy then
-                reportOblDiagAt "CCS8020 [AccessImmutable]: cannot mutate a read-only JavaScript handle" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.AccessImmut) sym st
+                reportOblDiagAt "CCS8480 [ContractImpureExpression]: field mutation is forbidden inside erased contracts" diagOffA diagLenA (int DiagKind.ContractImpure) sym st
+            let rTyRaw = checkExpr recN (int PrimType.Unknown) src tok ast ex sym strBuf st
+            if isRoJsRefTy rTyRaw || isInRefTy rTyRaw then
+                reportOblDiagAt "CCS8020 [AccessImmutable]: cannot mutate through a read-only reference" diagOffA diagLenA (int DiagKind.AccessImmut) sym st
                 checkExpr rhsN (int PrimType.Unknown) src tok ast ex sym strBuf st |> ignore
-            elif rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) then
-                let recId = rTy - (int TypeRange.RecBase)
-                let ro = recId
-                if _sRec.OwnerMod.[ro] <> 0 && _sRec.DeclNode.[ro] <> st.[(stSlotIdx StateSlot.CurMod)] then
-                    reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot mutate fields of abstract type outside defining module" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.OpaqueType) sym st
-                let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
-                if fIdx >= 0 then
-                    let fStart = _sRec.FldStart.[ro]
-                    if not (isRecFldMutable sym (fStart + fIdx)) then
-                        reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate non-mutable record field" (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.AccessImmut) sym st
-                    let fTy = _sRecFld.Ty.[fStart + fIdx]
-                    ast.F4.[o] <- nodeIndex (fIdx)
-                    ast.F5.[o] <- fTy
-                    let rFTy = checkExpr rhsN fTy src tok ast ex sym strBuf st
-                    checkAccessCompat fTy rFTy (tokStart tok fTok) (tokLen tok fTok) sym st
-                    if rFTy >= (int TypeRange.FnBase) && rFTy < (int TypeRange.TvarBase) then
-                        tcMarkEscapeExpr rhsN ast ex sym st 0
-                    noteBoxNeed sym fTy st
-                else
-                    recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.UndefField) sym st
             else
-                recordTypeDiag (tokStart tok fTok) (tokLen tok fTok) (int DiagKind.NotRecord) sym st
+                let rTy = if isByRefTy rTyRaw || isOutRefTy rTyRaw then passingRefElemTy sym rTyRaw else rTyRaw
+                if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) then
+                    let recId = rTy - (int TypeRange.RecBase)
+                    let ro = recId
+                    if fTok < 0 && not (isRefRecTy sym rTy) then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: ref assignment `:=` requires a `ref<'T>` target" diagOffA diagLenA (int DiagKind.TypeMismatch) sym st
+                        checkExpr rhsN (int PrimType.Unknown) src tok ast ex sym strBuf st |> ignore
+                    else
+                        if _sRec.OwnerMod.[ro] <> 0 && _sRec.DeclNode.[ro] <> st.[(stSlotIdx StateSlot.CurMod)] then
+                            reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot mutate fields of abstract type outside defining module" diagOffA diagLenA (int DiagKind.OpaqueType) sym st
+                        if recId >= 0 && recId < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + recId] &&& (int RecFlag.Struct)) <> 0 then
+                            if not (isByRefTy rTyRaw || isOutRefTy rTyRaw) && tcAmpLvalueWritable recN false ast sym 0 < 2 then
+                                reportOblDiagAt "CCS8020 [ImmutableMutation]: assigning a mutable field of a `struct` record requires mutable storage" diagOffA diagLenA (int DiagKind.AccessImmut) sym st
+                        let fIdx =
+                            if fTok < 0 || (isRefRecTy sym rTy && tokEqLit src tok fTok "contents") then 0
+                            else findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                        if fIdx >= 0 then
+                            let fStart = _sRec.FldStart.[ro]
+                            if not (isRecFldMutable sym (fStart + fIdx)) then
+                                reportOblDiagAt "CCS8020 [ImmutableMutation]: cannot mutate non-mutable record field" diagOffA diagLenA (int DiagKind.AccessImmut) sym st
+                            let fTy = _sRecFld.Ty.[fStart + fIdx]
+                            ast.F4.[o] <- nodeIndex (fIdx)
+                            ast.F5.[o] <- fTy
+                            let rFTy = checkExpr rhsN fTy src tok ast ex sym strBuf st
+                            checkAccessCompat fTy rFTy diagOffA diagLenA sym st
+                            let fIsIntLike = fTy = (int PrimType.Int) || (fTy >= (int TypeRange.IntDimBase) && fTy <= (int TypeRangeMax.IntDimMax))
+                            let rIsIntLikeF = rFTy = (int PrimType.Int) || (rFTy >= (int TypeRange.IntDimBase) && rFTy <= (int TypeRangeMax.IntDimMax))
+                            if (isFloatTy fTy && isFloatTy rFTy && fTy <> rFTy) || (fIsIntLike && rIsIntLikeF && fTy <> rFTy) then
+                                reportOblDiagAt "CCS8040 [UnitMismatch]: assigned value unit of measure does not match field or ref cell" diagOffA diagLenA (int DiagKind.UnitMismatch) sym st
+                            if rFTy >= (int TypeRange.FnBase) && rFTy < (int TypeRange.TvarBase) then
+                                tcMarkEscapeExpr rhsN ast ex sym st 0
+                            noteBoxNeed sym fTy st
+                        else
+                            recordTypeDiag diagOffA diagLenA (int DiagKind.UndefField) sym st
+                else
+                    if fTok < 0 then
+                        reportOblDiagAt "CCS0001 [TypeMismatch]: ref assignment `:=` requires a `ref<'T>` target" diagOffA diagLenA (int DiagKind.TypeMismatch) sym st
+                        checkExpr rhsN (int PrimType.Unknown) src tok ast ex sym strBuf st |> ignore
+                    else
+                        recordTypeDiag diagOffA diagLenA (int DiagKind.NotRecord) sym st
             ty <- (int PrimType.Unit)
         | NodeKind.Require | NodeKind.Prove | NodeKind.Invariant ->
             let prevInC = st.[(stSlotIdx StateSlot.InContract)]
@@ -5559,6 +5683,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 ast.F5.[_sFn.DeclNode.[curFiBlk]] = nid
             let defEns : int array = Array.zeroCreate 16
             let mutable defEnsCnt = 0
+            let useToks : int array = Array.zeroCreate 16
+            let mutable useCnt = 0
             let mutable inHdr = isUnannotFnBody
             let mutable hdrLocCnt = savedLoc
             let mutable lastTy = (int PrimType.Unit)
@@ -5569,11 +5695,88 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if inHdr && sk = (int NodeKind.Ensure) && defEnsCnt < 16 then
                     defEns.[defEnsCnt] <- stmtN
                     defEnsCnt <- defEnsCnt + 1
+                elif sk = (int NodeKind.CeUse) then
+                    inHdr <- false
+                    let uTok = ast.F1.[stmtN].Idx
+                    let rhsU = ast.F2.[stmtN].Idx
+                    let kwTokU = ast.F4.[stmtN].Idx
+                    let kwOffU = if kwTokU >= 0 then tokStart tok kwTokU else 0
+                    let kwLenU = if kwTokU >= 0 then tokLen tok kwTokU else 1
+                    if st.[(stSlotIdx StateSlot.InContract)] >= (int ContractTier.Proof) && sym.Raw.[tcFlagIdx TcFlagSlot.InTraceTarget] = 0 then
+                        reportOblDiagAt "CCS8480 [ContractImpureExpression]: `use` binding is forbidden inside erased contracts" kwOffU kwLenU (int DiagKind.ContractImpure) sym st
+                    let rhsTyU = checkExpr rhsU (int PrimType.Unknown) src tok ast ex sym strBuf st
+                    let dispFiU = findTypeDisposeFn rhsTyU src ast ex sym st
+                    if dispFiU >= 0 then
+                        ast.F5.[stmtN] <- dispFiU + 1
+                    elif rhsTyU = (int PrimType.Arena) then
+                        ast.F5.[stmtN] <- -2
+                    else
+                        ast.F5.[stmtN] <- 0
+                        recordTypeDiag kwOffU kwLenU (int DiagKind.UseNotDisposable) sym st
+                    ast.Ty.[stmtN] <- nodeIndex rhsTyU
+                    if uTok >= 0 then
+                        pushLocalEx sym st (tokStart tok uTok) (tokLen tok uTok) rhsTyU 268435456 (int LocKind.Normal) dispFiU
+                        if useCnt < 16 then
+                            useToks.[useCnt] <- uTok
+                            useCnt <- useCnt + 1
+                    lastTy <- (int PrimType.Unit)
                 else
                     if inHdr && sk <> (int NodeKind.Require) && sk <> (int NodeKind.Decreases) && sk <> (int NodeKind.ProveLet) && sk <> (int NodeKind.RequireLet) && sk <> (int NodeKind.RequireLetTup) && sk <> (int NodeKind.ProveLetTup) && sk <> (int NodeKind.DeclRequireLet) && sk <> (int NodeKind.DeclProveLet) then
                         inHdr <- false
                     let exp = if i = bCnt - 1 then expectedTy else (int PrimType.Unit)
                     lastTy <- checkExpr stmtN exp src tok ast ex sym strBuf st
+                    // Set 0144/0224 (`rule.use.no-escape`): propagate `use`-handle taint through `let`/`let (a,b)` aliases
+                    // and reject storing a `use`-tainted handle into any mutable variable/field/ref/array (`CLEF4016`).
+                    if useCnt > 0 then
+                        if sk = (int NodeKind.Let) && ast.F1.[stmtN].Idx >= 0 && ast.F4.[stmtN].Idx >= 0 then
+                            let mutable taintedL = false
+                            let mutable tui = 0
+                            while tui < useCnt && not taintedL do
+                                let utL = useToks.[tui]
+                                if utL >= 0 && tcExprEscapesUseLocal ast.F4.[stmtN].Idx (tokStart tok utL) (tokLen tok utL) src tok ast ex 0 then
+                                    taintedL <- true
+                                tui <- tui + 1
+                            if taintedL then
+                                if useCnt < 16 then
+                                    useToks.[useCnt] <- ast.F1.[stmtN].Idx
+                                    useCnt <- useCnt + 1
+                                else
+                                    let ltT = ast.F1.[stmtN].Idx
+                                    recordTypeDiag (tokStart tok ltT) (tokLen tok ltT) (int DiagKind.UseEscapesScope) sym st
+                        elif sk = (int NodeKind.LetTup) && ast.F3.[stmtN].Idx >= 0 then
+                            let mutable taintedT = false
+                            let mutable tui = 0
+                            while tui < useCnt && not taintedT do
+                                let utT = useToks.[tui]
+                                if utT >= 0 && tcExprEscapesUseLocal ast.F3.[stmtN].Idx (tokStart tok utT) (tokLen tok utT) src tok ast ex 0 then
+                                    taintedT <- true
+                                tui <- tui + 1
+                            if taintedT then
+                                let nStartT = ast.F1.[stmtN].Idx
+                                let arityT = ast.F2.[stmtN].Idx
+                                let mutable tiT = 0
+                                while tiT < arityT do
+                                    if nStartT + tiT >= 0 && nStartT + tiT < ex.Length then
+                                        let vTokT = ex.[nStartT + tiT]
+                                        if vTokT >= 0 then
+                                            if useCnt < 16 then
+                                                useToks.[useCnt] <- vTokT
+                                                useCnt <- useCnt + 1
+                                            else
+                                                recordTypeDiag (tokStart tok vTokT) (tokLen tok vTokT) (int DiagKind.UseEscapesScope) sym st
+                                    tiT <- tiT + 1
+                        elif sk = (int NodeKind.AssignVar) || sk = (int NodeKind.AssignField) || sk = (int NodeKind.AssignIdx) then
+                            let storeRhs = if sk = (int NodeKind.AssignVar) then ast.F2.[stmtN].Idx else ast.F3.[stmtN].Idx
+                            if storeRhs >= 0 then
+                                let mutable tui = 0
+                                let mutable escapedStore = false
+                                while tui < useCnt && not escapedStore do
+                                    let utS = useToks.[tui]
+                                    if utS >= 0 && tcExprEscapesUseLocal storeRhs (tokStart tok utS) (tokLen tok utS) src tok ast ex 0 then
+                                        escapedStore <- true
+                                        let stTok = tcAstTok ast storeRhs 0
+                                        recordTypeDiag (if stTok >= 0 then tokStart tok stTok else tokStart tok utS) (if stTok >= 0 then tokLen tok stTok else tokLen tok utS) (int DiagKind.UseEscapesScope) sym st
+                                    tui <- tui + 1
                     // Contextual Result sibling refinement for `let m = Ok x; match m with ...` (e.g. zero-closure inlined `do! Ok 0` in CE)
                     if i = bCnt - 2 && expectedTy >= (int TypeRange.ResBase) && expectedTy < (int TypeRange.FnBase) && sk = (int NodeKind.Let) && ast.F3.[stmtN].Idx < 0 then
                         let rhsL = ast.F4.[stmtN].Idx
@@ -5620,6 +5823,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let _ = checkExpr defEns.[dei] (int PrimType.Unit) src tok ast ex sym strBuf st
                     dei <- dei + 1
                 _sFn.RetTy.[curFiBlk] <- prevRetTy
+            if useCnt > 0 && bCnt > 0 then
+                let resStmtN = ex.[bStart + bCnt - 1]
+                let mutable ui = 0
+                while ui < useCnt do
+                    let ut = useToks.[ui]
+                    if ut >= 0 && tcExprEscapesUseLocal resStmtN (tokStart tok ut) (tokLen tok ut) src tok ast ex 0 then
+                        let rt = tcAstTok ast resStmtN 0
+                        recordTypeDiag (if rt >= 0 then tokStart tok rt else tokStart tok ut) (if rt >= 0 then tokLen tok rt else tokLen tok ut) (int DiagKind.UseEscapesScope) sym st
+                    ui <- ui + 1
             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
             ty <- lastTy
         | NodeKind.ParseErr ->

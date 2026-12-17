@@ -578,7 +578,8 @@ let openModLoadSnap (sym: SymStore) (snapId: int) : unit =
         else
             sym.Raw.[(symSlot SymRegion.OpenModCnt)] <- 0
 
-/// @spec-rule: rule.module.open-modules-only@0202
+/// @spec-rule: rule.module.open-modules-only@0202, rule.module.require-qualified-access.no-open@0160
+/// @spec-diag: CLEF6008@0160
 let openModApplyDecl (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
     if dn >= 0 && dn < ast.F1.Length then
         let modTok = ast.F1.[dn].Idx
@@ -586,10 +587,92 @@ let openModApplyDecl (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (s
             let ns = tokStart tok modTok
             let nl = tokLen tok modTok
             let mId = findMod src sym st ns nl
-            if mId >= 0 then openModPush sym mId ns nl st
+            if mId >= 0 then
+                if mId < SYM_CE_MOD_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + mId] &&& (int ModFlag.RequireQualifiedAccess)) <> 0 then
+                    if ast.Aux.[dn] = 0 then
+                        ast.Aux.[dn] <- 1
+                        recordTypeDiag ns nl (int DiagKind.OpenRequireQualified) sym st
+                    false
+                else
+                    openModPush sym mId ns nl st
             else false
         else false
     else false
+
+/// True iff `ty` is a compiler-interned `ref<'T>` single-field mutable record (`RecFlag.RefCell`, Set 0207).
+let isRefRecTy (sym: SymStore) (ty: int) : bool =
+    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.RefCell)) <> 0
+    else false
+
+/// Element type `'T` of a compiler-interned `ref<'T>` cell, or `PrimType.Unknown`.
+let refRecElemTy (sym: SymStore) (ty: int) : int =
+    if isRefRecTy sym ty then
+        let ri = ty - (int TypeRange.RecBase)
+        let fs = sym.Core.Rec.FldStart.[ri]
+        if fs >= 0 && fs < sym.Core.RecFld.Ty.Length then sym.Core.RecFld.Ty.[fs] else (int PrimType.Unknown)
+    else (int PrimType.Unknown)
+
+/// Intern built-in `ref<'T>` (`{ mutable contents: 'T }`) as a real 1-field mutable record in `sym.Core.Rec` (Set 0207).
+/// @spec-rule: rule.ref-cell.supplied@0207
+let internRefRecType (elemTy: int) (sym: SymStore) (st: int array) : int =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+    let mutable found = -1
+    let mutable ri = 0
+    while ri < recCnt && found < 0 do
+        if ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.RefCell)) <> 0 then
+            let fs = _sRec.FldStart.[ri]
+            if fs >= 0 && fs < _sRecFld.Ty.Length && _sRecFld.Ty.[fs] = elemTy then
+                found <- ri
+        ri <- ri + 1
+    if found >= 0 then
+        (int TypeRange.RecBase) + found
+    elif recCnt >= 0 && recCnt < SYM_REC_CAP then
+        let newRi = recCnt
+        st.[(stSlotIdx StateSlot.RecCnt)] <- newRi + 1
+        let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
+        st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + 1
+        _sRec.NameOff.[newRi] <- 0
+        _sRec.NameLen.[newRi] <- 0
+        _sRec.FldStart.[newRi] <- fldStart
+        _sRec.FldCnt.[newRi] <- 1
+        _sRec.DeclNode.[newRi] <- -1
+        _sRec.OwnerMod.[newRi] <- 0
+        if newRi < SYM_REC_FLAGS_CAP then
+            sym.Raw.[(symSlot SymRegion.RecFlagsBase) + newRi] <- (int RecFlag.RefCell) ||| (int RecFlag.HasMutFld)
+        if newRi < SYM_REC_INV_CAP then
+            sym.Raw.[(symSlot SymRegion.RecInvBase) + newRi] <- 0
+        _sRecFld.NameOff.[fldStart] <- -2
+        _sRecFld.NameLen.[fldStart] <- 8
+        _sRecFld.Ty.[fldStart] <- elemTy
+        _sRecFld.Flags.[fldStart] <- newRi ||| (int RecFldFlag.Mutable)
+        (int TypeRange.RecBase) + newRi
+    else
+        (int PrimType.Unknown)
+
+/// Locate the synthesized `member this.Dispose () : unit` function index for record type `ty`, or `-1`.
+let findTypeDisposeFn (ty: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        if ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.HasDispose)) <> 0 then
+            let _sFn = sym.Core.Fn
+            let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+            let mutable hit = -1
+            let mutable fi = 0
+            while fi < fnCnt && hit < 0 do
+                let dn = _sFn.DeclNode.[fi]
+                if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx < 0 && _sFn.ParamCnt.[fi] = 1
+                   && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] "Dispose" then
+                    let p0 = ex.[_sFn.ParamStart.[fi]]
+                    if p0 >= 0 && p0 < ast.Ty.Length && ast.Ty.[p0].Idx = ty then
+                        hit <- fi
+                fi <- fi + 1
+            hit
+        else -1
+    else -1
 
 let openModApplyAndCapture (dn: int) (curSnap: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     if openModApplyDecl dn src tok ast sym st then

@@ -2892,6 +2892,9 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: AstSoA) (ex: int array) (rea
                     reachScanExpr ast.F4.[o].Idx fnCnt ast ex reachBits qBuf qTail (depth + 1)
         | NodeKind.For ->
             reachScanExpr ast.F2.[o].Idx fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            let fStepN = forLoopStepNode ast.F4.[o].Idx
+            if fStepN >= 0 then
+                reachScanExpr fStepN fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.F3.[o].Idx fnCnt ast ex reachBits qBuf qTail (depth + 1)
             reachScanExpr ast.F5.[o] fnCnt ast ex reachBits qBuf qTail (depth + 1)
         | NodeKind.Match ->
@@ -2935,6 +2938,10 @@ let rec reachScanExpr (nid: int) (fnCnt: int) (ast: AstSoA) (ex: int array) (rea
                 ei <- ei + 1
         | NodeKind.CeYield ->
             reachScanExpr ast.F1.[o].Idx fnCnt ast ex reachBits qBuf qTail (depth + 1)
+        | NodeKind.CeUse ->
+            reachScanExpr ast.F2.[o].Idx fnCnt ast ex reachBits qBuf qTail (depth + 1)
+            if ast.F5.[o] > 0 then
+                reachMarkFn (ast.F5.[o] - 1) fnCnt reachBits qBuf qTail
         | _ -> ()
 
 /// Compute transitive reachability from `ST_ENTRY_FN` and/or `FnFlag.CExport` roots into a dense bitset

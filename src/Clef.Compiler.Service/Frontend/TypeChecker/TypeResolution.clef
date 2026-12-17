@@ -705,6 +705,9 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
             elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 then
                 let et = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 internOptType sym st et
+            elif tokEqLit src tok nt "ref" && aCnt >= 1 then
+                let et = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
+                internRefRecType et sym st
             elif (tokEqLit src tok nt "Result" || tokEqLit src tok nt "result") && aCnt >= 2 then
                 let ot = resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
                 let et = resolveTypeNodeRec 0 ex.[aStart + 1] 0 0 0 0 src tok ast ex sym st
@@ -1199,6 +1202,8 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
                             ai <- ai + 1
             elif (tokEqLit src tok nt "Option" || tokEqLit src tok nt "option") && aCnt >= 1 && actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase) then
                 tcUnifyTypePattern ex.[aStart] sym.Raw.[(symSlot SymRegion.OptBase) + (actTy - (int TypeRange.OptBase))] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+            elif tokEqLit src tok nt "ref" && aCnt >= 1 && isRefRecTy sym actTy then
+                tcUnifyTypePattern ex.[aStart] (refRecElemTy sym actTy) tpStart tpCnt inferred src tok ast ex sym (depth + 1)
             elif (tokEqLit src tok nt "Result" || tokEqLit src tok nt "result") && aCnt >= 2 && actTy >= (int TypeRange.ResBase) && actTy < (int TypeRange.FnBase) then
                 let ro = actTy - (int TypeRange.ResBase)
                 tcUnifyTypePattern ex.[aStart] _sRes.OkTy.[ro] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
@@ -2512,6 +2517,7 @@ let classifyCastName (src: int array) (tok: TokenSoA) (t: int) : int =
     elif tokEqLit src tok t "atan2Pi" then (int CallKind.Atan2Pi)
     elif tokEqLit src tok t "fma" then (int CallKind.Fma)
     elif tokEqLit src tok t "dot" then (int CallKind.Dot)
+    elif tokEqLit src tok t "ref" then (int CallKind.RefNew)
     else -1
 
 let getFnTypeTag (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =

@@ -646,6 +646,21 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
         if dk = (int NodeKind.DeclModHdr) then
             openModReset sym
             pass0aSnap <- 0
+            // Set 0160 (`rule.module.require-qualified-access.no-open`): register file-level `module Foo : requireQualifiedAccess`
+            if (ast.F5.[dn] &&& (int ModFlag.RequireQualifiedAccess)) <> 0 && ast.F2.[dn].Idx > 0 then
+                let hdrTok = ast.F2.[dn].Idx
+                let hdrModId = st.[(stSlotIdx StateSlot.ModCnt)]
+                if hdrModId >= 0 && hdrModId < SYM_MOD_CAP then
+                    st.[(stSlotIdx StateSlot.ModCnt)] <- hdrModId + 1
+                    _sMod.NameOff.[hdrModId] <- tokStart tok hdrTok
+                    _sMod.NameLen.[hdrModId] <- tokLen tok hdrTok
+                    insertModHash src sym hdrModId (tokStart tok hdrTok) (tokLen tok hdrTok)
+                    _sMod.C2.[hdrModId] <- 0
+                    _sMod.C3.[hdrModId] <- -1
+                    _sMod.C4.[hdrModId] <- 0
+                    _sMod.C5.[hdrModId] <- 0
+                    if hdrModId < SYM_CE_MOD_FLAGS_CAP then
+                        sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + hdrModId] <- ast.Ty.[dn].Idx ||| (ast.F5.[dn] &&& (int ModFlag.RequireQualifiedAccess))
         elif dk = (int NodeKind.DeclOpen) then
             pass0aSnap <- openModApplyAndCapture dn pass0aSnap src tok ast sym st
         elif dk = (int NodeKind.DeclSig) then
@@ -752,7 +767,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             _sMod.C4.[mo] <- subStart
             _sMod.C5.[mo] <- subCnt
             if modId >= 0 && modId < SYM_CE_MOD_FLAGS_CAP then
-                sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + modId] <- ast.Ty.[dn].Idx
+                sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + modId] <- ast.Ty.[dn].Idx ||| (ast.F5.[dn] &&& (int ModFlag.RequireQualifiedAccess))
             // RFC 0008: propagate module-level `gradeZero` trait from `DeclMod.F5` before overwriting `F5` with `modId`.
             if (ast.F5.[dn] &&& (int ModFlag.GradeZero)) <> 0 && subStart >= 0 && subCnt > 0 && subStart + subCnt <= ex.Length then
                 let mutable gzi = 0
@@ -764,6 +779,27 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         ast.Aux.[gdn] <- ast.Aux.[gdn] ||| (int FnFlag.GradeZero)
                     gzi <- gzi + 1
             ast.F5.[dn] <- modId
+            // Register nested sub-modules (e.g. `module Outer = module Inner : requireQualifiedAccess = ...`)
+            if subStart >= 0 && subCnt > 0 && subStart + subCnt <= ex.Length then
+                let mutable nmi = 0
+                while nmi < subCnt do
+                    let subDn = ex.[subStart + nmi]
+                    if subDn >= 0 && (int ast.Kind.[subDn]) = (int NodeKind.DeclMod) then
+                        let subNameTok = ast.F1.[subDn].Idx
+                        let subModId = st.[(stSlotIdx StateSlot.ModCnt)]
+                        if subModId >= 0 && subModId < SYM_MOD_CAP && subNameTok >= 0 then
+                            st.[(stSlotIdx StateSlot.ModCnt)] <- subModId + 1
+                            _sMod.NameOff.[subModId] <- tokStart tok subNameTok
+                            _sMod.NameLen.[subModId] <- tokLen tok subNameTok
+                            insertModHash src sym subModId (tokStart tok subNameTok) (tokLen tok subNameTok)
+                            _sMod.C2.[subModId] <- 0
+                            _sMod.C3.[subModId] <- -1
+                            _sMod.C4.[subModId] <- ast.F2.[subDn].Idx
+                            _sMod.C5.[subModId] <- ast.F3.[subDn].Idx
+                            if subModId < SYM_CE_MOD_FLAGS_CAP then
+                                sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + subModId] <- ast.Ty.[subDn].Idx ||| (ast.F5.[subDn] &&& (int ModFlag.RequireQualifiedAccess))
+                            ast.F5.[subDn] <- subModId
+                    nmi <- nmi + 1
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- modId + 1
             registerTypeNames subStart subCnt modId src tok ast ex sym st
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- 0

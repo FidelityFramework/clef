@@ -2209,7 +2209,16 @@ let rec phgMarkReachableCalls (nid: int) (ast: AstSoA) (ex: int array) (fnReachB
         | NodeKind.For ->
             phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
             phgMarkReachableCalls ast.F3.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+            let stepN = forLoopStepNode ast.F4.[o].Idx
+            if stepN >= 0 then
+                phgMarkReachableCalls stepN ast ex fnReachBits fnNextBits fnCnt (depth + 1)
             phgMarkReachableCalls ast.F5.[o] ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+        | NodeKind.CeUse ->
+            phgMarkReachableCalls ast.F2.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
+            let dispFiU = ast.F5.[o] - 1
+            if dispFiU >= 0 && dispFiU < fnCnt && phgBitsetTest fnReachBits dispFiU = 0 then
+                phgBitsetSet fnReachBits dispFiU
+                phgBitsetSet fnNextBits dispFiU
         | NodeKind.Match ->
             phgMarkReachableCalls ast.F1.[o].Idx ast ex fnReachBits fnNextBits fnCnt (depth + 1)
             let aStart = ast.F2.[o].Idx
@@ -2679,6 +2688,9 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
                 ()
         elif k = (int NodeKind.Call) && (ast.F4.[ao].Idx = (int CallKind.ArrZero) || ast.F4.[ao].Idx = (int CallKind.ArrCreate)) then
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RegionLifetime) (int ObligationStatus.Static) 0 0 (int PlacementKind.Heap)
+            ()
+        elif k = (int NodeKind.For) && forLoopMode ast.F4.[ao].Idx = ForLoopMode.RangeStepped then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.DivNonZero) (int ObligationStatus.Pending) 0 0 0
             ()
 
         aid <- aid + 1

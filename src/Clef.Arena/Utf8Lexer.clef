@@ -718,6 +718,14 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 pushTok tok st (int TokenKind.Coloncolon) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
+            elif c = 58 && c1 = 61 then
+                pushTok tok st (int TokenKind.ColonEq) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 33 && c1 <> 61 then
+                pushTok tok st (int TokenKind.Bang) s 1 scol atLineStart
+                i <- i + 1
+                col <- col + 1
             else
                 if c = 123 && interpTop > 0 && interpTop <= 16 then
                     let curE = interp.Entries.[interpTop - 1]

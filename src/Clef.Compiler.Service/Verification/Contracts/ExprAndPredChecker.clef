@@ -2149,6 +2149,30 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccPoolPop ccPool spFor2 fEnv relEnv fMeta
             else
                 ccCheckExpr loN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
+                let mutable stepSign = 1
+                if fMode = ForLoopMode.RangeDown then stepSign <- -1
+                elif fMode = ForLoopMode.RangeStepped then
+                    let stepN = forLoopStepNode ast.F4.[o].Idx
+                    if stepN >= 0 then
+                        ccCheckExpr stepN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
+                        let sB : int array = Array.zeroCreate 8
+                        ccEvalArith stepN src tok ast fEnv fMeta emptyP emptyA 0 sB 0
+                        let sPos = sB.[abSlot ArithBoundSlot.HasLo] <> 0 && sB.[abSlot ArithBoundSlot.Lo] > 0
+                        let sNeg = sB.[abSlot ArithBoundSlot.HasHi] <> 0 && sB.[abSlot ArithBoundSlot.Hi] < 0
+                        let sNeq = sB.[abSlot ArithBoundSlot.Neq0] <> 0
+                        if sPos then
+                            stepSign <- 1
+                            ccDischargeOblAtSite (nid + 1) (int ObligationKind.DivNonZero) (int ObligationStatus.Static) phgHdr phgObs
+                        elif sNeg then
+                            stepSign <- -1
+                            ccDischargeOblAtSite (nid + 1) (int ObligationKind.DivNonZero) (int ObligationStatus.Static) phgHdr phgObs
+                        elif sNeq then
+                            stepSign <- 0
+                            ccDischargeOblAtSite (nid + 1) (int ObligationKind.DivNonZero) (int ObligationStatus.Static) phgHdr phgObs
+                        else
+                            stepSign <- 0
+                            ccDischargeOblAtSite (nid + 1) (int ObligationKind.DivNonZero) (int ObligationStatus.Violated) phgHdr phgObs
+                            ccReportDiag "CCS8350 [DivisorNonZero]: stepped `for` range requires a proved non-zero step (`step <> 0`)" st
                 ccCheckExpr hiN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
                 // Collect leading `NK_INVARIANT` clauses for 3-obligation Floyd-Hoare `for` verification
                 let invList : int array = Array.zeroCreate 8
@@ -2231,7 +2255,19 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             elif sk = 3 && forSynVarH.[syi] <> vh && forSynVal.[syi] <> vh then feAddRelLe relEnv fMeta forSynVarH.[syi] forSynVal.[syi] forSynOff.[syi]
                         syi <- syi + 1
                 let spFor = ccPoolPush ccPool fEnv relEnv fMeta
-                ccApplyForLoopBounds vh loN hiN loB hiB src tok ast ex sym st fEnv relEnv fMeta
+                if stepSign > 0 then
+                    ccApplyForLoopBounds vh loN hiN loB hiB src tok ast ex sym st fEnv relEnv fMeta
+                elif stepSign < 0 then
+                    ccApplyForLoopBounds vh hiN loN hiB loB src tok ast ex sym st fEnv relEnv fMeta
+                else
+                    if vh <> 0 then
+                        feDropVar fEnv relEnv fMeta vh
+                        if loB.[abSlot ArithBoundSlot.HasLo] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                            let mLo = if loB.[abSlot ArithBoundSlot.Lo] <= hiB.[abSlot ArithBoundSlot.Lo] then loB.[abSlot ArithBoundSlot.Lo] else hiB.[abSlot ArithBoundSlot.Lo]
+                            feAddLo fEnv fMeta vh mLo
+                        if loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                            let mHi = if loB.[abSlot ArithBoundSlot.Hi] >= hiB.[abSlot ArithBoundSlot.Hi] then loB.[abSlot ArithBoundSlot.Hi] else hiB.[abSlot ArithBoundSlot.Hi]
+                            feAddHi fEnv fMeta vh mHi
                 // Inside `for` body, also assume synthesized `vh`-dependent invariants (`acc <= vh + off`)!
                 if forSynCnt > 0 && forSynVarH.Length >= CC_SYNTH_MAX_CANDS && forSynKind.Length >= CC_SYNTH_MAX_CANDS && forSynVal.Length >= CC_SYNTH_MAX_CANDS && forSynOff.Length >= CC_SYNTH_MAX_CANDS && forSynAct.Length >= CC_SYNTH_MAX_CANDS then
                     let mutable syi = 0

@@ -163,7 +163,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     _sRec.DeclNode.[ro] <- ownerModId
                     _sRec.OwnerMod.[ro] <- 0
                     if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
-                        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- if isStructRec then (int RecFlag.Struct) else 0
+                        let isNoCopyRec = (rawAttrW &&& ((int TypeTraitFlag.NoCopy) <<< 9)) <> 0
+                        sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- (if isStructRec then (int RecFlag.Struct) else 0) ||| (if isNoCopyRec then (int RecFlag.NoCopy) else 0)
                         let lo = ri
                         let mutable lFlags = 0
                         if hasPack1 then lFlags <- lFlags ||| (int RecLayoutFlag.HasPack1)
@@ -272,6 +273,8 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
                 _sRecFld.NameLen.[fo] <- tokLen tok fTok
                 _sRecFld.Ty.[fo] <- fTy
                 _sRecFld.Flags.[fo] <- ri ||| (if fIsMut then (int RecFldFlag.Mutable) else 0)
+                if fIsMut && ri >= 0 && ri < SYM_REC_FLAGS_CAP then
+                    sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <- sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] ||| (int RecFlag.HasMutFld)
                 if recLayoutKindOf sym ri = LayoutKind.Explicit && fo >= 0 && fo < SYM_REC_BITFLD_CAP then
                     let _sRecBitFld = sym.Ext.RecBitFld
                     if (ast.F3.[fn].Idx &&& (int FieldModFlag.HasOffset)) <> 0 then
@@ -382,6 +385,94 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
             _sEnum.MaxVal.[eo] <- hiV
             _sEnum.MetaWord.[eo] <- (packEnumMeta cb isU eb isChar omTag) ||| prevFlagsBit
         i <- i + 1
+    // Set 0139 (`rule.struct.not-cyclic-by-value`): reject any `struct` record/DU containing itself by value
+    // directly, mutually, or through tuples or other `struct` types (`CLEF3013`).
+    let rec tyReachesStructTarget (curTy: int) (tKind: int) (tId: int) (depth: int) : bool =
+        require (0 <= depth && depth <= 16)
+        decreases (16 - depth)
+        if depth >= 16 then false
+        elif curTy >= (int TypeRange.RecBase) && curTy < (int TypeRange.DuBase) then
+            let ri2 = curTy - (int TypeRange.RecBase)
+            if tKind = 0 && ri2 = tId then true
+            elif ri2 >= 0 && ri2 < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri2] &&& (int RecFlag.Struct)) <> 0 then
+                let fs2 = _sRec.FldStart.[ri2]
+                let fc2 = _sRec.FldCnt.[ri2]
+                let mutable fk = 0
+                let mutable hit = false
+                while fk < fc2 && not hit do
+                    if tyReachesStructTarget _sRecFld.Ty.[fs2 + fk] tKind tId (depth + 1) then hit <- true
+                    fk <- fk + 1
+                hit
+            else false
+        elif curTy >= (int TypeRange.DuBase) && curTy < (int TypeRange.TupBase) then
+            let di2 = curTy - (int TypeRange.DuBase)
+            if tKind = 1 && di2 = tId then true
+            elif di2 >= 0 && di2 < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di2] &&& (int DuFlag.Struct)) <> 0 then
+                let cs2 = _sDu.CaseStart.[di2]
+                let cc2 = _sDu.CaseCnt.[di2]
+                let mutable ck = 0
+                let mutable hit = false
+                while ck < cc2 && not hit do
+                    let co2 = cs2 + ck
+                    let pc2 = _sDuCase.PayCnt.[co2]
+                    if pc2 >= 1 && tyReachesStructTarget _sDuCase.P0.[co2] tKind tId (depth + 1) then hit <- true
+                    if not hit && pc2 >= 2 && tyReachesStructTarget _sDuCase.P1.[co2] tKind tId (depth + 1) then hit <- true
+                    if not hit && pc2 = 3 && tyReachesStructTarget _sDuCase.P2.[co2] tKind tId (depth + 1) then hit <- true
+                    elif not hit && pc2 > 3 then
+                        let exOff = _sDuCase.P2.[co2]
+                        let mutable ek = 0
+                        while ek < pc2 - 2 && not hit do
+                            if exOff + ek >= 0 && exOff + ek < SYM_CS_MONO_ARG_CAP then
+                                if tyReachesStructTarget sym.Raw.[(symSlot SymRegion.CsMonoArgBase) + exOff + ek] tKind tId (depth + 1) then hit <- true
+                            ek <- ek + 1
+                    ck <- ck + 1
+                hit
+            else false
+        elif curTy >= (int TypeRange.TupBase) && curTy < (int TypeRange.OptBase) then
+            let toff = curTy - (int TypeRange.TupBase)
+            let ar = sym.Core.Tup.Arity.[toff]
+            let mutable tk = 0
+            let mutable hit = false
+            while tk < ar && not hit do
+                if tyReachesStructTarget (phgTupElemTy sym toff tk) tKind tId (depth + 1) then hit <- true
+                tk <- tk + 1
+            hit
+        else false
+    let mutable ciS = 0
+    while ciS < dCnt do
+        let dnS = ex.[dStart + ciS]
+        let dkS = (int ast.Kind.[dnS])
+        if dkS = (int NodeKind.DeclRec) && ast.F4.[dnS].Idx >= 0 then
+            let riS = ast.F4.[dnS].Idx
+            if riS < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + riS] &&& (int RecFlag.Struct)) <> 0 then
+                let fsS = _sRec.FldStart.[riS]
+                let fcS = _sRec.FldCnt.[riS]
+                let mutable fkS = 0
+                let mutable cyc = false
+                while fkS < fcS && not cyc do
+                    if tyReachesStructTarget _sRecFld.Ty.[fsS + fkS] 0 riS 0 then cyc <- true
+                    fkS <- fkS + 1
+                if cyc then
+                    let ntS = ast.F1.[dnS].Idx
+                    recordTypeDiag (tokStart tok ntS) (tokLen tok ntS) (int DiagKind.StructCyclic) sym st
+        elif dkS = (int NodeKind.DeclDu) && ast.F4.[dnS].Idx >= 0 then
+            let diS = ast.F4.[dnS].Idx
+            if diS < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + diS] &&& (int DuFlag.Struct)) <> 0 then
+                let csS = _sDu.CaseStart.[diS]
+                let ccS = _sDu.CaseCnt.[diS]
+                let mutable ckS = 0
+                let mutable cyc = false
+                while ckS < ccS && not cyc do
+                    let coS = csS + ckS
+                    let pcS = _sDuCase.PayCnt.[coS]
+                    if pcS >= 1 && tyReachesStructTarget _sDuCase.P0.[coS] 1 diS 0 then cyc <- true
+                    if not cyc && pcS >= 2 && tyReachesStructTarget _sDuCase.P1.[coS] 1 diS 0 then cyc <- true
+                    if not cyc && pcS = 3 && tyReachesStructTarget _sDuCase.P2.[coS] 1 diS 0 then cyc <- true
+                    ckS <- ckS + 1
+                if cyc then
+                    let ntS = ast.F1.[dnS].Idx
+                    recordTypeDiag (tokStart tok ntS) (tokLen tok ntS) (int DiagKind.StructCyclic) sym st
+        ciS <- ciS + 1
 
 let sigHasElem (sigIdx: int) (wantKind: SigElemKind) (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : bool =
     let _sSigElem = sym.Core.SigElem
@@ -599,7 +690,8 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 let isCeOverloadMod =
                     ownerModId >= 0 && ownerModId < SYM_CE_MOD_FLAGS_CAP &&
                     ((sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + ownerModId] &&& ((int ModFlag.CeBuilder) ||| (int ModFlag.CeExtends) ||| (int ModFlag.CeExtension) ||| (int ModFlag.InterpHandler))) <> 0)
-                if dk = (int NodeKind.DeclFn) && not isCeOverloadMod && fNl > 0 && not (bytesEqLit src fNs fNl "_") then
+                let isTypeMemberFn = dk = (int NodeKind.DeclFn) && ast.Ty.[o].Idx < 0
+                if dk = (int NodeKind.DeclFn) && not isCeOverloadMod && not isTypeMemberFn && fNl > 0 && not (bytesEqLit src fNs fNl "_") then
                     let prevFi = findFnInMod src sym st ownerModId fNs fNl
                     if prevFi >= 0 && _sFn.NameOff.[prevFi] >= segStartOff then
                         recordTypeDiag fNs fNl (int DiagKind.DuplicateDecl) sym st
@@ -610,7 +702,14 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 _sFn.ParamCnt.[fo] <- pCnt
                 _sFn.RetTy.[fo] <- retTy
                 _sFn.Flags.[fo] <- flags
-                _sFn.Aux.[fo] <- if isExt = 1 then ast.F5.[o] elif gTpCnt > 0 then (tpStart <<< 8) ||| gTpCnt else -1
+                _sFn.Aux.[fo] <- if isExt = 1 then ast.F5.[o] elif isTypeMemberFn then (int FnAuxFlag.MonoTag) ||| (fi &&& 65535) elif gTpCnt > 0 then (tpStart <<< 8) ||| gTpCnt else -1
+                if isTypeMemberFn && pCnt = 1 && bytesEqLit src fNs fNl "Dispose" then
+                    let selfPn = ex.[pStart]
+                    let selfTy = if selfPn >= 0 && selfPn < ast.Ty.Length then ast.Ty.[selfPn].Idx else (int PrimType.Unknown)
+                    if selfTy >= (int TypeRange.RecBase) && selfTy < (int TypeRange.DuBase) then
+                        let selfRi = selfTy - (int TypeRange.RecBase)
+                        if selfRi >= 0 && selfRi < SYM_REC_FLAGS_CAP then
+                            sym.Raw.[(symSlot SymRegion.RecFlagsBase) + selfRi] <- sym.Raw.[(symSlot SymRegion.RecFlagsBase) + selfRi] ||| (int RecFlag.HasDispose)
                 if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then
                     if (dk = (int NodeKind.DeclProve) || dk = (int NodeKind.DeclProveLet)) && (baseFlags &&& (int ProveDeclFlag.MutualHead)) <> 0 then
                         if (baseFlags &&& (int ProveDeclFlag.MutualSibling)) = 0 then
