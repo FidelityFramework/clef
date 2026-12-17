@@ -2538,6 +2538,39 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     if negIdx || geLen then
                         ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                         ccReportDiag "CCS8350 [ArrayIndexBounds]: atomic buffer index is statically out of bounds" st
+            elif ck = (int CallKind.ViewItemRef) && aCnt >= 2 then
+                let arrN = ex.[aStart]
+                let idxN = ex.[aStart + 1]
+                let arrH = ccKeyHash arrN src tok ast emptyP emptyA 0 0
+                let iB : int array = Array.zeroCreate 8
+                ccEvalArith idxN src tok ast fEnv fMeta emptyP emptyA 0 iB 0
+                ccLinkSoaColLen arrN src tok ast sym fEnv relEnv fMeta emptyP emptyA 0 ccPool.Raw.[ccPoolSlot CcPoolRegion.SuppressInvTy]
+                let lenH = if arrH <> 0 then ccHashAppendLit arrH ".Length" else 0
+                let mutable ge0 = iB.[abSlot ArithBoundSlot.HasLo] <> 0 && iB.[abSlot ArithBoundSlot.Lo] >= 0
+                if not ge0 && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && idxN >= 0 then
+                    let dcG = fmGetNonNeg fMeta FMetaSlot.DefCnt
+                    let tVHG : int array = Array.zeroCreate PK_MAX_TERMS
+                    let tVCG : int array = Array.zeroCreate PK_MAX_TERMS
+                    let tMetaG : int array = Array.zeroCreate 4
+                    tMetaG.[ltmSlot LinTermMetaSlot.Valid] <- 1
+                    tMetaG.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
+                    tMetaG.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+                    let dHG : int array = Array.zeroCreate (if dcG > 0 then dcG else 1)
+                    let dNG : int array = Array.zeroCreate (if dcG > 0 then dcG else 1)
+                    let mutable diG = 0
+                    while diG < dcG do
+                        dHG.[diG] <- fDef.KeyH.[diG]
+                        dNG.[diG] <- fDef.AstN.[diG]
+                        diG <- diG + 1
+                    pkAccumLinear idxN 1 src tok ast ex sym st emptyP emptyA 0 dHG dNG dcG tVHG tVCG tMetaG 1 0
+                    if tMetaG.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tVHG tVCG tMetaG (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
+                        ge0 <- true
+                let ltLen = if ge0 then ccArrIdxLtLen idxN lenH iB src tok ast ex sym st fEnv relEnv fMeta else false
+                if ge0 && ltLen then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiag "CCS8350 [ArrayIndexBounds]: View.itemRef requires statically proved bounds (0 <= index && index < view.Length)" st
             elif (ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4)) && aCnt >= 1 then
                 ccSimdInvalidateDst ex.[aStart] src tok ast fEnv relEnv fMeta
             elif ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4) ||

@@ -359,16 +359,19 @@ let rejectUnknownTrait (tok: TokenSoA) (ast: AstSoA) (st: int array) (t: int) : 
     let _ = recordParseErrAst ast (tokStart tok t) (tokLen tok t) (int DiagKind.UnknownTrait) st
     skipBalancedTraitArgs tok ast st
 
-/// @spec-rule: rule.precedence.shortcut-or@0099, rule.precedence.shortcut-and@0099, rule.precedence.comparison@0099, rule.precedence.bitwise-exclusive-or@0099, rule.precedence.cons@0099, rule.precedence.additive@0099, rule.precedence.multiplicative@0099
+/// @spec-rule: rule.precedence.shortcut-or@0099, rule.precedence.shortcut-and@0099, rule.precedence.comparison@0099, rule.precedence.cons@0099, rule.precedence.bitwise-or@0099, rule.precedence.bitwise-exclusive-or@0099, rule.precedence.bitwise-and@0099, rule.precedence.shift@0099, rule.precedence.additive@0099, rule.precedence.multiplicative@0099
 let opPrec (k: int) : int =
     match toTokenKind (k) with
     | TokenKind.Or -> 2
     | TokenKind.And -> 3
-    | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Band | TokenKind.Bor | TokenKind.Shl | TokenKind.Shr | TokenKind.Pipe -> 4
-    | TokenKind.Bxor -> 5
-    | TokenKind.Coloncolon -> 6
-    | TokenKind.Plus | TokenKind.Minus -> 7
-    | TokenKind.Star | TokenKind.Slash | TokenKind.Mod -> 8
+    | TokenKind.Eq | TokenKind.Neq | TokenKind.Lt | TokenKind.Le | TokenKind.Gt | TokenKind.Ge | TokenKind.Pipe -> 4
+    | TokenKind.Coloncolon -> 5
+    | TokenKind.Bor -> 6
+    | TokenKind.Bxor -> 7
+    | TokenKind.Band -> 8
+    | TokenKind.Shl | TokenKind.Shr -> 9
+    | TokenKind.Plus | TokenKind.Minus -> 10
+    | TokenKind.Star | TokenKind.Slash | TokenKind.Mod -> 11
     | _ -> 0
 
 let canStartAtom (k: int) : bool =

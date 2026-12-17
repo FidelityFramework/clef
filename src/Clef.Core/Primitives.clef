@@ -96,29 +96,33 @@ val clamp<'T> (lo: 'T) (hi: 'T) (x: 'T) : 'T
 // IEEE-754 Floating-Point Rounding & Transcendental Math
 // =========================================================================
 
-/// Rounds `x` downward to the nearest integral floating-point value (`<= x`).
+/// Rounds `x` downward to the greatest integer `<= x`.
+/// @spec-rule: rule.conversion.to-integer-type@0049, rule.conversion.round-value@0049
 /// @param x: Floating-point input.
-/// @returns: Largest integral `float` not greater than `x`.
+/// @returns: Largest integer not greater than `x`.
 [<ClefIntrinsic("floor")>]
-val floor (x: float) : float
+val floor (x: float) : int
 
-/// Rounds `x` upward to the nearest integral floating-point value (`>= x`).
+/// Rounds `x` upward to the least integer `>= x`.
+/// @spec-rule: rule.conversion.to-integer-type@0049, rule.conversion.round-value@0049
 /// @param x: Floating-point input.
-/// @returns: Smallest integral `float` not less than `x`.
+/// @returns: Smallest integer not less than `x`.
 [<ClefIntrinsic("ceiling")>]
-val ceiling (x: float) : float
+val ceiling (x: float) : int
 
-/// Rounds `x` to the nearest integral floating-point value.
+/// Rounds `x` to the nearest integer, breaking halfway ties to even (IEEE 754 roundTiesToEven).
+/// @spec-rule: rule.conversion.to-integer-type@0049, rule.conversion.round-value@0049
 /// @param x: Floating-point input.
-/// @returns: Nearest integral `float` value.
+/// @returns: Nearest integer value (ties to even).
 [<ClefIntrinsic("round")>]
-val round (x: float) : float
+val round (x: float) : int
 
-/// Truncates the fractional part of `x` toward zero.
+/// Truncates the fractional part of `x` toward zero, returning an integer.
+/// @spec-rule: rule.conversion.to-integer-type@0049, rule.conversion.round-value@0049
 /// @param x: Floating-point input.
 /// @returns: Integral part of `x` truncated toward zero.
 [<ClefIntrinsic("truncate")>]
-val truncate (x: float) : float
+val truncate (x: float) : int
 
 /// Computes the sine of `x` in radians.
 /// @param x: Angle in radians.

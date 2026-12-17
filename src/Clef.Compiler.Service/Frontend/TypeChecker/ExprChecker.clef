@@ -1729,6 +1729,25 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             if t1 <> (int PrimType.Unknown) && not (isContiguousTy t1) && not (isTyVarTy t1) then
                                 reportOblDiagAt "CCS0001 [TypeMismatch]: View.disjoint requires contiguous view or array arguments" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
                         ty <- (int PrimType.Bool)
+                    | CallKind.ViewItemRef ->
+                        if argCnt <> 2 then
+                            reportOblDiagAt "CCS0013 [WrongArity]: View.itemRef requires exactly 2 arguments (view, index)" (tokStart tok memT) (tokLen tok memT) (int DiagKind.WrongArity) sym st
+                            ty <- internByRefType sym st (int PrimType.Int)
+                        else
+                            let srcN = ex.[argStart]
+                            let idxN = ex.[argStart + 1]
+                            let srcTy = ast.Ty.[srcN].Idx
+                            let idxTy = ast.Ty.[idxN].Idx
+                            checkAccessCompat (int PrimType.Int) idxTy (tokStart tok memT) (tokLen tok memT) sym st
+                            if isRoViewTy srcTy then
+                                reportOblDiagAt "CCS8022 [AccessWiden]: View.itemRef requires a mutable View<'T>, not ReadOnlyView<'T>" (tokStart tok memT) (tokLen tok memT) (int DiagKind.AccessWiden) sym st
+                                ty <- internByRefType sym st (accessElemTy sym srcTy)
+                            elif isViewTy srcTy || isWoViewTy srcTy || isAnyArrTy srcTy then
+                                checkStaticArrBounds srcN idxN srcTy src tok ast ex sym st
+                                ty <- internByRefType sym st (accessElemTy sym srcTy)
+                            else
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: View.itemRef requires a View<'T> argument" (tokStart tok memT) (tokLen tok memT) (int DiagKind.TypeMismatch) sym st
+                                ty <- internByRefType sym st (int PrimType.Int)
                     | CallKind.ArenaAlloc ->
                         if argCnt >= 1 then
                             let a0T = ast.Ty.[ex.[argStart]].Idx
@@ -3237,7 +3256,17 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         | CallKind.Min | CallKind.Max | CallKind.Clamp ->
                             let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Int)
                             ty <- a0Ty
-                        | CallKind.FloatConv | CallKind.FloatFloor | CallKind.FloatCeil | CallKind.FloatRound | CallKind.FloatTrunc | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt ->
+                        | CallKind.FloatFloor | CallKind.FloatCeil | CallKind.FloatRound | CallKind.FloatTrunc ->
+                            let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
+                            if argCnt >= 1 && a0Ty <> (int PrimType.Unknown) && not (isFloatTy a0Ty) then
+                                let at = tcAstTok ast ex.[argStart] 0
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: rounding conversion requires a float operand" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.TypeMismatch) sym st
+                                ty <- (int PrimType.Int)
+                            elif isFloatTy a0Ty && a0Ty > (int TypeRange.FloatDimBase) then
+                                ty <- (int TypeRange.IntDimBase) + (a0Ty - (int TypeRange.FloatDimBase))
+                            else
+                                ty <- (int PrimType.Int)
+                        | CallKind.FloatConv | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt ->
                             ty <- (int PrimType.Float)
                         | CallKind.CastChar -> ty <- (int PrimType.Char)
                         | CallKind.Ignore -> ty <- (int PrimType.Unit)
@@ -3917,6 +3946,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                         // RFC 0014: a row tail `..'Rest` bound by the arguments is substituted into the result shape.
                                         elif naIsTensorTy sym rawRet then naBindTailCall o pStart pCnt argStart argCnt rawRet src tok ast ex sym st
                                         else rawRet
+            if argCnt >= 2 && (int ast.Kind.[o]) = (int NodeKind.Call) && st.[(stSlotIdx StateSlot.InContract)] = (int ContractTier.Runtime) then
+                tcCheckCallBorrowAliasing o src tok ast ex sym st
         | NodeKind.Let ->
             let nameTok = ast.F1.[o].Idx
             let isMut = ast.F2.[o].Idx

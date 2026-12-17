@@ -1836,6 +1836,9 @@ let rec tcRefExprSafeKind (nid: int) (isAddrTarget: bool) (src: int array) (tok:
                     elif ck = (int CallKind.ViewSlice) && aC >= 3 then
                         let ak = tcRefExprSafeKind ex.[aS + 2] false src tok ast ex sym envHash envSafe cntRef (depth + 1)
                         if ak >= 1 then 1 else 0
+                    elif ck = (int CallKind.ViewItemRef) && aC >= 2 then
+                        let ak = tcRefExprSafeKind ex.[aS] false src tok ast ex sym envHash envSafe cntRef (depth + 1)
+                        if ak >= 1 then 2 else 0
                     else
                         let mutable hasRefArg = false
                         let mutable allSafe = true
@@ -1977,5 +1980,308 @@ let tcCheckRefReturnNoLocal (bodyN: int) (pStart: int) (pCnt: int) (src: int arr
         else
             let et = tcAstTok ast bodyN 0
             reportOblDiagAt "CCS8023 [BorrowedRefEscape]: cannot return borrowed reference to local variable, by-value parameter, or temporary" (if et >= 0 then tokStart tok et else 0) (if et >= 0 then tokLen tok et else 1) (int DiagKind.StructEscape) sym st
+
+// =========================================================================
+// Call-Site Overlapping Mutable Borrow Exclusion (CLEF7002, Sets 0168 & 0235)
+// =========================================================================
+
+let literal BORROW_MAX_ARGS = 16
+let literal BORROW_MAX_DEPTH = 8
+let literal BSEG_FIELD = 1
+let literal BSEG_CONST_IDX = 2
+let literal BSEG_DYN_IDX = 3
+let literal BSEG_CONST_SLICE = 4
+
+let tcBorrowFieldByteSize (fty: int) : int =
+    ensure fun r -> r >= 1
+    if fty = (int PrimType.Bool) then 1
+    elif fty = (int PrimType.Char) || fty = (int PrimType.Unit) then 4
+    else 8
+
+/// Check whether two distinct fields `fIdxA`, `fIdxB` of `LayoutKind.Explicit` record `recId` may overlap in storage.
+/// Fail-closed: returns `true` (overlap) whenever either field lacks an explicit `offset(n)` or their byte intervals overlap.
+let tcBorrowExplicitFieldsOverlap (recId: int) (fIdxA: int) (fIdxB: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sRecBitFld = sym.Ext.RecBitFld
+    if recId < 0 || recId >= _sRec.FldStart.Length || fIdxA < 0 || fIdxB < 0 then true
+    else
+        let rfStart = _sRec.FldStart.[recId]
+        let rfCnt = _sRec.FldCnt.[recId]
+        if rfStart < 0 || fIdxA >= rfCnt || fIdxB >= rfCnt then true
+        else
+            let gA = rfStart + fIdxA
+            let gB = rfStart + fIdxB
+            if gA < 0 || gA >= SYM_REC_BITFLD_CAP || gB < 0 || gB >= SYM_REC_BITFLD_CAP then true
+            elif _sRecBitFld.BitWidth.[gA] = 0 || _sRecBitFld.BitWidth.[gB] = 0 then true
+            else
+                let offA = _sRecBitFld.BitOff.[gA]
+                let offB = _sRecBitFld.BitOff.[gB]
+                let szA = if gA < _sRecFld.Ty.Length then tcBorrowFieldByteSize _sRecFld.Ty.[gA] else 8
+                let szB = if gB < _sRecFld.Ty.Length then tcBorrowFieldByteSize _sRecFld.Ty.[gB] else 8
+                not (offA + szA <= offB || offB + szB <= offA)
+
+/// Extract the borrow place root (`> 0` = local slot `li + 1`, `0` = non-trackable/temporary) and root-to-leaf
+/// projection segments into flat caller-supplied arrays starting at `segBase` (up to `BORROW_MAX_DEPTH` segments).
+/// Deeper projections truncate conservatively to their prefix (fail-closed: a prefix overlaps all its extensions).
+let rec tcBorrowExtractPath (nid: int) (segBase: int) (segKind: int array) (segV1: int array) (segV2: int array) (lenRef: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 32 && segBase >= 0 && segBase + BORROW_MAX_DEPTH <= segKind.Length && segKind.Length = segV1.Length && segKind.Length = segV2.Length && lenRef.Length >= 1)
+    ensure fun r -> r >= 0
+    decreases (32 - depth)
+    if nid < 0 || nid >= ast.Kind.Length || depth >= 32 then 0
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Var ->
+            let li = ast.F5.[o]
+            if toVarKind ast.F4.[o].Idx = VarKind.Local && li >= 0 && li < SYM_LOC_CAP then
+                li + 1
+            else 0
+        | NodeKind.Unary ->
+            if ast.F1.[o].Idx = (int TokenKind.Amp) then
+                let rU = tcBorrowExtractPath ast.F2.[o].Idx segBase segKind segV1 segV2 lenRef src tok ast ex sym st (depth + 1)
+                if rU > 0 then rU else 0
+            else 0
+        | NodeKind.Field ->
+            if toFieldKind ast.F4.[o].Idx = FieldKind.RecordField then
+                let recvN = ast.F1.[o].Idx
+                let rootId = tcBorrowExtractPath recvN segBase segKind segV1 segV2 lenRef src tok ast ex sym st (depth + 1)
+                if rootId > 0 then
+                    let curLen = lenRef.[0]
+                    if curLen >= 0 && curLen < BORROW_MAX_DEPTH then
+                        let recvTy = if recvN >= 0 && recvN < ast.Ty.Length then ast.Ty.[recvN].Idx else (int PrimType.Unknown)
+                        let rTy = if isPassingRefTy recvTy then accessElemTy sym recvTy else recvTy
+                        let recId = if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) then rTy - (int TypeRange.RecBase) else -1
+                        segKind.[segBase + curLen] <- BSEG_FIELD
+                        segV1.[segBase + curLen] <- recId
+                        segV2.[segBase + curLen] <- ast.F5.[o]
+                        lenRef.[0] <- curLen + 1
+                    rootId
+                else 0
+            else 0
+        | NodeKind.Index ->
+            let arrN = ast.F1.[o].Idx
+            let idxN = ast.F2.[o].Idx
+            let rootId = tcBorrowExtractPath arrN segBase segKind segV1 segV2 lenRef src tok ast ex sym st (depth + 1)
+            if rootId > 0 then
+                let curLen = lenRef.[0]
+                if curLen >= 0 && curLen < BORROW_MAX_DEPTH then
+                    let cv = evalConstIntScoped idxN src tok ast ex sym st
+                    if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                        segKind.[segBase + curLen] <- BSEG_CONST_IDX
+                        segV1.[segBase + curLen] <- cv
+                        segV2.[segBase + curLen] <- 0
+                    else
+                        segKind.[segBase + curLen] <- BSEG_DYN_IDX
+                        segV1.[segBase + curLen] <- 0
+                        segV2.[segBase + curLen] <- 0
+                    lenRef.[0] <- curLen + 1
+                rootId
+            else 0
+        | NodeKind.Slice ->
+            let arrN = ast.F1.[o].Idx
+            let loN = ast.F2.[o].Idx
+            let hiN = ast.F3.[o].Idx
+            let rootId = tcBorrowExtractPath arrN segBase segKind segV1 segV2 lenRef src tok ast ex sym st (depth + 1)
+            if rootId > 0 then
+                let curLen = lenRef.[0]
+                if curLen >= 0 && curLen < BORROW_MAX_DEPTH && loN >= 0 && hiN >= 0 then
+                    let loV = evalConstIntScoped loN src tok ast ex sym st
+                    let loOk = st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0
+                    let hiV = evalConstIntScoped hiN src tok ast ex sym st
+                    let hiOk = st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0
+                    if loOk && hiOk then
+                        segKind.[segBase + curLen] <- BSEG_CONST_SLICE
+                        segV1.[segBase + curLen] <- loV
+                        segV2.[segBase + curLen] <- hiV
+                        lenRef.[0] <- curLen + 1
+                rootId
+            else 0
+        | NodeKind.Call ->
+            let ck = ast.F4.[o].Idx
+            let aS = ast.F2.[o].Idx
+            let aC = ast.F3.[o].Idx
+            if aS >= 0 && aC >= 0 && aS + aC <= ex.Length then
+                if (ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo)) && aC >= 1 then
+                    let rV = tcBorrowExtractPath ex.[aS] segBase segKind segV1 segV2 lenRef src tok ast ex sym st (depth + 1)
+                    if rV > 0 then rV else 0
+                elif ck = (int CallKind.ViewSlice) && aC >= 3 then
+                    let rootId = tcBorrowExtractPath ex.[aS + 2] segBase segKind segV1 segV2 lenRef src tok ast ex sym st (depth + 1)
+                    if rootId > 0 then
+                        let curLen = lenRef.[0]
+                        if curLen >= 0 && curLen < BORROW_MAX_DEPTH then
+                            let loV = evalConstIntScoped ex.[aS] src tok ast ex sym st
+                            let loOk = st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0
+                            let hiV = evalConstIntScoped ex.[aS + 1] src tok ast ex sym st
+                            let hiOk = st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0
+                            if loOk && hiOk then
+                                segKind.[segBase + curLen] <- BSEG_CONST_SLICE
+                                segV1.[segBase + curLen] <- loV
+                                segV2.[segBase + curLen] <- hiV
+                                lenRef.[0] <- curLen + 1
+                        rootId
+                    else 0
+                elif ck = (int CallKind.ViewItemRef) && aC >= 2 then
+                    let rootId = tcBorrowExtractPath ex.[aS] segBase segKind segV1 segV2 lenRef src tok ast ex sym st (depth + 1)
+                    if rootId > 0 then
+                        let curLen = lenRef.[0]
+                        if curLen >= 0 && curLen < BORROW_MAX_DEPTH then
+                            let cv = evalConstIntScoped ex.[aS + 1] src tok ast ex sym st
+                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                                segKind.[segBase + curLen] <- BSEG_CONST_IDX
+                                segV1.[segBase + curLen] <- cv
+                                segV2.[segBase + curLen] <- 0
+                            else
+                                segKind.[segBase + curLen] <- BSEG_DYN_IDX
+                                segV1.[segBase + curLen] <- 0
+                                segV2.[segBase + curLen] <- 0
+                            lenRef.[0] <- curLen + 1
+                        rootId
+                    else 0
+                else 0
+            else 0
+        | _ -> 0
+
+/// Returns `true` iff borrow places `idxA` and `idxB` may alias in memory (fail-closed on dynamic indices, prefixes, or `Explicit` overlap).
+let tcBorrowPathsOverlap (rootA: int) (lenA: int) (baseA: int) (rootB: int) (lenB: int) (baseB: int) (segKind: int array) (segV1: int array) (segV2: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    require (lenA >= 0 && lenA <= BORROW_MAX_DEPTH && lenB >= 0 && lenB <= BORROW_MAX_DEPTH && baseA >= 0 && baseA + BORROW_MAX_DEPTH <= segKind.Length && baseB >= 0 && baseB + BORROW_MAX_DEPTH <= segKind.Length && segKind.Length = segV1.Length && segKind.Length = segV2.Length)
+    if rootA <= 0 || rootB <= 0 || rootA <> rootB then false
+    else
+        let minLen = if lenA < lenB then lenA else lenB
+        let mutable decided = false
+        let mutable overlap = true
+        let mutable k = 0
+        while k < minLen && not decided do
+            invariant (0 <= k && k <= minLen)
+            decreases (minLen - k)
+            let kA = segKind.[baseA + k]
+            let kB = segKind.[baseB + k]
+            if kA = BSEG_FIELD && kB = BSEG_FIELD then
+                let recA = segV1.[baseA + k]
+                let fA = segV2.[baseA + k]
+                let recB = segV1.[baseB + k]
+                let fB = segV2.[baseB + k]
+                if fA <> fB then
+                    if recA >= 0 && recA = recB then
+                        if recLayoutKindOf sym recA = LayoutKind.Explicit then
+                            overlap <- tcBorrowExplicitFieldsOverlap recA fA fB ast ex sym
+                        else
+                            overlap <- false
+                    else
+                        overlap <- true
+                    decided <- true
+            elif kA = BSEG_CONST_IDX && kB = BSEG_CONST_IDX then
+                if segV1.[baseA + k] <> segV1.[baseB + k] then
+                    overlap <- false
+                    decided <- true
+            elif kA = BSEG_CONST_SLICE && kB = BSEG_CONST_SLICE then
+                let loA = segV1.[baseA + k]
+                let hiA = segV2.[baseA + k]
+                let loB = segV1.[baseB + k]
+                let hiB = segV2.[baseB + k]
+                if hiA < loB || hiB < loA then
+                    overlap <- false
+                    decided <- true
+            elif kA = BSEG_CONST_IDX && kB = BSEG_CONST_SLICE then
+                let idxA = segV1.[baseA + k]
+                if idxA < segV1.[baseB + k] || idxA > segV2.[baseB + k] then
+                    overlap <- false
+                    decided <- true
+            elif kA = BSEG_CONST_SLICE && kB = BSEG_CONST_IDX then
+                let idxB = segV1.[baseB + k]
+                if idxB < segV1.[baseA + k] || idxB > segV2.[baseA + k] then
+                    overlap <- false
+                    decided <- true
+            elif kA = BSEG_DYN_IDX || kB = BSEG_DYN_IDX then
+                overlap <- true
+                decided <- true
+            k <- k + 1
+        overlap
+
+/// Enforce call-site overlapping mutable borrow exclusion (`CLEF7002`, Sets 0168 & 0235):
+/// rejects any call passing two overlapping borrows of the same root where at least one has write access.
+/// Dual read-only `inref` borrows, disjoint sequential record fields, disjoint `Explicit` offsets, and distinct constant indices are permitted.
+/// @spec-rule: rule.borrow.no-aliasing-write@0168, rule.borrow.disjoint-fields-allowed@0235
+/// @spec-diag: CLEF7002@0168
+let tcCheckCallBorrowAliasing (callNid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    let _sFn = sym.Core.Fn
+    if callNid >= 0 && callNid < ast.Kind.Length && (int ast.Kind.[callNid]) = (int NodeKind.Call) then
+        let argStart = ast.F2.[callNid].Idx
+        let rawArgCnt = ast.F3.[callNid].Idx
+        let argCnt = if rawArgCnt > BORROW_MAX_ARGS then BORROW_MAX_ARGS else rawArgCnt
+        if argCnt >= 2 && argStart >= 0 && argStart + argCnt <= ex.Length then
+            let ck = ast.F4.[callNid].Idx
+            let fi = ast.F5.[callNid]
+            let hasFnParams = (ck = (int CallKind.User) || ck = (int CallKind.FnLambda)) && fi >= 0 && fi < _sFn.ParamStart.Length
+            let pStart = if hasFnParams then _sFn.ParamStart.[fi] else -1
+            let pCnt = if hasFnParams then _sFn.ParamCnt.[fi] else 0
+            let roots : int array = Array.zeroCreate BORROW_MAX_ARGS
+            let lens : int array = Array.zeroCreate BORROW_MAX_ARGS
+            let isWrite : int array = Array.zeroCreate BORROW_MAX_ARGS
+            let isRefArg : int array = Array.zeroCreate BORROW_MAX_ARGS
+            let segKind : int array = Array.zeroCreate (BORROW_MAX_ARGS * BORROW_MAX_DEPTH)
+            let segV1 : int array = Array.zeroCreate (BORROW_MAX_ARGS * BORROW_MAX_DEPTH)
+            let segV2 : int array = Array.zeroCreate (BORROW_MAX_ARGS * BORROW_MAX_DEPTH)
+            let lenTmp : int array = Array.zeroCreate 1
+            let mutable refCount = 0
+            let mutable i = 0
+            while i < argCnt do
+                invariant (0 <= i && i <= argCnt)
+                decreases (argCnt - i)
+                let aN = ex.[argStart + i]
+                if aN >= 0 && aN < ast.Kind.Length then
+                    let aTy = ast.Ty.[aN].Idx
+                    let pTy =
+                        if pStart >= 0 && i < pCnt && pStart + i < ex.Length then
+                            let pn = ex.[pStart + i]
+                            if pn >= 0 && pn < ast.Ty.Length then ast.Ty.[pn].Idx else aTy
+                        else aTy
+                    let effTy = if isPassingRefTy pTy || isAnyViewTy pTy then pTy else aTy
+                    let isAmp = (int ast.Kind.[aN]) = (int NodeKind.Unary) && ast.F1.[aN].Idx = (int TokenKind.Amp)
+                    let isPRef = isPassingRefTy effTy || isAmp || isPassingRefTy aTy
+                    let isViewLike = isAnyViewTy effTy || isAnyArrTy effTy
+                    if isPRef || isViewLike then
+                        if isPRef then
+                            isRefArg.[i] <- 1
+                            refCount <- refCount + 1
+                        let wFlag =
+                            if isByRefTy effTy || isOutRefTy effTy then 1
+                            elif isInRefTy effTy then 0
+                            elif isViewTy effTy || isWoViewTy effTy || isAnyArrTy effTy then 1
+                            elif isRoViewTy effTy then 0
+                            elif isAmp || isPassingRefTy aTy then (if isInRefTy aTy then 0 else 1)
+                            else 0
+                        isWrite.[i] <- wFlag
+                        lenTmp.[0] <- 0
+                        let segBaseI = i * BORROW_MAX_DEPTH
+                        if segBaseI >= 0 && segBaseI + BORROW_MAX_DEPTH <= segKind.Length then
+                            let rId = tcBorrowExtractPath aN segBaseI segKind segV1 segV2 lenTmp src tok ast ex sym st 0
+                            roots.[i] <- rId
+                            let l0 = lenTmp.[0]
+                            lens.[i] <- if l0 >= 0 && l0 <= BORROW_MAX_DEPTH then l0 else BORROW_MAX_DEPTH
+                i <- i + 1
+            if refCount >= 1 then
+                let mutable reported = false
+                let mutable a = 0
+                while a < argCnt && not reported do
+                    invariant (0 <= a && a <= argCnt)
+                    decreases (argCnt - a)
+                    if roots.[a] > 0 then
+                        let la = if lens.[a] >= 0 && lens.[a] <= BORROW_MAX_DEPTH then lens.[a] else BORROW_MAX_DEPTH
+                        let baseA = a * BORROW_MAX_DEPTH
+                        let mutable b = a + 1
+                        while b < argCnt && not reported do
+                            invariant (a + 1 <= b && b <= argCnt)
+                            decreases (argCnt - b)
+                            if roots.[b] > 0 && (isRefArg.[a] <> 0 || isRefArg.[b] <> 0) && (isWrite.[a] <> 0 || isWrite.[b] <> 0) then
+                                let lb = if lens.[b] >= 0 && lens.[b] <= BORROW_MAX_DEPTH then lens.[b] else BORROW_MAX_DEPTH
+                                let baseB = b * BORROW_MAX_DEPTH
+                                if baseA >= 0 && baseA + BORROW_MAX_DEPTH <= segKind.Length && baseB >= 0 && baseB + BORROW_MAX_DEPTH <= segKind.Length then
+                                    if tcBorrowPathsOverlap roots.[a] la baseA roots.[b] lb baseB segKind segV1 segV2 ast ex sym then
+                                        let bt = tcAstTok ast ex.[argStart + b] 0
+                                        reportOblDiagAt "CLEF7002 [OverlappingMutableBorrow]: overlapping borrows with at least one mutable access are forbidden at a single call site" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.BorrowAliasingWrite) sym st
+                                        reported <- true
+                            b <- b + 1
+                    a <- a + 1
 
 

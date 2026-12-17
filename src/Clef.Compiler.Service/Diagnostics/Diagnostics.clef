@@ -201,6 +201,7 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.BareWireAxisStrideMismatch -> "CCS8567"
     | DiagKind.ReservedRuntimeExtern -> "CCS8428"
     | DiagKind.LexTabChar -> "CLEF2009"
+    | DiagKind.BorrowAliasingWrite -> "CLEF7002"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -213,6 +214,7 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.CoreRestrictedAttr -> "CoreRestrictedAttribute"
     | DiagKind.ReservedRuntimeExtern -> "ReservedRuntimeExtern"
     | DiagKind.LexTabChar -> "LexTabCharacter"
+    | DiagKind.BorrowAliasingWrite -> "OverlappingMutableBorrow"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -467,6 +469,7 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.SyntaxOffside -> "Syntax error: unexpected indentation (offside rule)"
     | DiagKind.LexInvalidEscape -> "Invalid escape sequence in string literal"
     | DiagKind.LexTabChar -> "Tab character (U+0009) is forbidden as whitespace in Clef source"
+    | DiagKind.BorrowAliasingWrite -> "Overlapping borrows with at least one mutable access are forbidden at a single call site"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 
@@ -533,6 +536,7 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.MissingRecField -> "Supply values for all fields declared on the record type"
     | DiagKind.LexInvalidEscape -> "Use valid \\uXXXX, \\UXXXXXXXX (non-surrogate <= 0x10FFFF), \\xXX, or \\ddd (<= 255) escapes"
     | DiagKind.LexTabChar -> "Replace tab characters with spaces"
+    | DiagKind.BorrowAliasingWrite -> "Borrow disjoint storage locations (e.g. distinct variables, distinct record fields, or distinct constant indices), or narrow both borrows to read-only `inref`"
     | _ -> ""
 
 // -------------------------------------------------------------------------

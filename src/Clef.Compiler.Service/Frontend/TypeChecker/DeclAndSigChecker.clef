@@ -272,6 +272,13 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
                 _sRecFld.NameLen.[fo] <- tokLen tok fTok
                 _sRecFld.Ty.[fo] <- fTy
                 _sRecFld.Flags.[fo] <- ri ||| (if fIsMut then (int RecFldFlag.Mutable) else 0)
+                if recLayoutKindOf sym ri = LayoutKind.Explicit && fo >= 0 && fo < SYM_REC_BITFLD_CAP then
+                    let _sRecBitFld = sym.Ext.RecBitFld
+                    if (ast.F3.[fn].Idx &&& (int FieldModFlag.HasOffset)) <> 0 then
+                        _sRecBitFld.BitOff.[fo] <- ast.F4.[fn].Idx
+                        _sRecBitFld.BitWidth.[fo] <- 1
+                    else
+                        _sRecBitFld.BitWidth.[fo] <- 0
                 ast.Ty.[fn] <- nodeIndex (fTy)
                 fi <- fi + 1
         elif dk = (int NodeKind.DeclDu) && ast.F4.[o].Idx >= 0 then

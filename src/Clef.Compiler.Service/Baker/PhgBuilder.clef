@@ -125,7 +125,7 @@ let phgCallArgIsNonEscaping (ck: int) (argIdx: int) : bool =
 /// Returns `true` iff argument `argIdx` of builtin call `ck` is a zero-copy borrow projection
 /// (`View.ofArray`, `View.asReadOnly`, `View.slice`) whose backing storage escapes iff the result escapes.
 let phgCallArgIsBorrowProjection (ck: int) (argIdx: int) : bool =
-    if ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo) then argIdx = 0
+    if ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo) || ck = (int CallKind.ViewItemRef) then argIdx = 0
     elif ck = (int CallKind.ViewSlice) then argIdx = 2
     else false
 
@@ -144,7 +144,7 @@ let rec phgViewBorrowSrcHash (nid: int) (sawProj: bool) (src: int array) (tok: T
                 let ck = ast.F4.[o].Idx
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
-                if (ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo)) && aCnt >= 1 then
+                if (ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo) || ck = (int CallKind.ViewItemRef)) && aCnt >= 1 then
                     phgViewBorrowSrcHash ex.[aStart] true src tok ast ex (depth + 1)
                 elif ck = (int CallKind.ViewSlice) && aCnt >= 3 then
                     phgViewBorrowSrcHash ex.[aStart + 2] true src tok ast ex (depth + 1)
@@ -298,7 +298,7 @@ let rec phgUnwrapViewBorrowArg (nid: int) (ast: AstSoA) (ex: int array) (depth: 
             let ck = ast.F4.[o].Idx
             let aStart = ast.F2.[o].Idx
             let aCnt = ast.F3.[o].Idx
-            if (ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo)) && aCnt >= 1 then
+            if (ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo) || ck = (int CallKind.ViewItemRef)) && aCnt >= 1 then
                 let inner = ex.[aStart]
                 let deeper = phgUnwrapViewBorrowArg inner ast ex (depth + 1)
                 if deeper >= 0 then deeper else inner
@@ -2179,7 +2179,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         elif k = (int NodeKind.Match) && ast.F1.[ao].Idx >= 0 && ast.F1.[ao].Idx < astCnt && isContiguousTy ast.Ty.[ast.F1.[ao].Idx].Idx then
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ast.F1.[ao].Idx)
             ()
-        elif k = (int NodeKind.Call) && (ast.F4.[ao].Idx = (int CallKind.AtomicLoadAt) || ast.F4.[ao].Idx = (int CallKind.AtomicStoreAt) || ast.F4.[ao].Idx = (int CallKind.AtomicFetchAddAt) || ast.F4.[ao].Idx = (int CallKind.AtomicExchangeAt) || ast.F4.[ao].Idx = (int CallKind.AtomicCompareExchangeAt)) && ast.F3.[ao].Idx >= 2 then
+        elif k = (int NodeKind.Call) && (ast.F4.[ao].Idx = (int CallKind.AtomicLoadAt) || ast.F4.[ao].Idx = (int CallKind.AtomicStoreAt) || ast.F4.[ao].Idx = (int CallKind.AtomicFetchAddAt) || ast.F4.[ao].Idx = (int CallKind.AtomicExchangeAt) || ast.F4.[ao].Idx = (int CallKind.AtomicCompareExchangeAt) || ast.F4.[ao].Idx = (int CallKind.ViewItemRef)) && ast.F3.[ao].Idx >= 2 then
             let idxN = ex.[ast.F2.[ao].Idx + 1]
             let mutable obSt = (int ObligationStatus.Pending)
             let mutable lo = 1

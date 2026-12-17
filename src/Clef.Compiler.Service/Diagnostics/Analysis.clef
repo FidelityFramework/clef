@@ -165,7 +165,7 @@ let rec accExprMask (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             let aS = ast.F2.[o].Idx
             let aC = ast.F3.[o].Idx
             if ck = (int CallKind.ViewAsRo) then (int AccessPerm.ReadOnly)
-            elif ck = (int CallKind.ViewOfArray) && aC >= 1 then
+            elif (ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewItemRef)) && aC >= 1 then
                 let outer = accExprMask ex.[aS] src tok ast ex sym fnRetAcc accEnv accCnt (depth + 1)
                 accProjectPerm outer (int AccessPerm.ReadWrite)
             elif ck = (int CallKind.ViewSlice) && aC >= 3 then

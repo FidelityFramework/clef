@@ -51,6 +51,15 @@ module View =
     [<ClefIntrinsic("View.disjoint")>]
     val disjoint<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool
 
+    /// Returns a mutable `byref<'T>` aliasing element `index` of `view`. Requires static bounds proof `0 <= index && index < view.Length` (`CCS8350`).
+    /// @spec-rule: rule.borrow.ref-return-tied-to-input@0235, rule.view.operations.supplied@0216
+    /// @param view: Mutable contiguous view.
+    /// @param index: Zero-based element index.
+    /// @returns: Mutable reference `byref<'T>` aliasing element `index` of `view`.
+    [<ClefIntrinsic("View.itemRef")>]
+    val itemRef<'T> (view: View<'T>) (index: int) : byref<'T>
+        require (0 <= index && index < view.Length)
+
 /// Deterministic bump-allocated memory arena operations (`Arena`).
 /// @spec-rule: rule.arena.supplied@0167, rule.arena.alloc-zero-inhabited@0167, rule.arena.backing-alignment@0167, rule.arena.alloc-capacity-required@0223
 [<ClefCorePrelude>]

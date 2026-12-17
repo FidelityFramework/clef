@@ -1870,6 +1870,7 @@ let classifyBuiltinQName (src: int array) (tok: TokenSoA) (modT: int) (memT: int
         elif tokEqLit src tok memT "slice" then (int CallKind.ViewSlice)
         elif tokEqLit src tok memT "toArray" then (int CallKind.ViewToArray)
         elif tokEqLit src tok memT "disjoint" then (int CallKind.ViewDisjoint)
+        elif tokEqLit src tok memT "itemRef" then (int CallKind.ViewItemRef)
         else -1
     elif tokEqLit src tok modT "List" then
         if tokEqLit src tok memT "map" then (int CallKind.ListMap)
