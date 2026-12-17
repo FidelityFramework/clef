@@ -325,6 +325,7 @@ let pkArrHasScalarElem (sym: SymStore) (ty: int) : bool =
 /// Fails closed via `tCnt.[3] <- 1` on depth > 16 or unresolved mutable-returning calls/comprehensions.
 let rec pkAddAliasRoots (targetH: int) (exprN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (tArr: int array) (tCnt: int array) (depth: int) : unit =
     if targetH = 0 || exprN < 0 || exprN >= ast.Kind.Length then ()
+    elif not (pkTyIsMutContainer sym ast.Ty.[exprN].Idx) then ()
     elif depth > 16 then
         if tCnt.Length > 3 then tCnt.[3] <- 1
     else
@@ -522,6 +523,7 @@ let rec pkAddPatAliasRoots (patN: int) (scrutN: int) (scrutTainted: bool) (src: 
 /// Fails closed via `tCnt.[3] <- 1` on depth > 16 or root overflow.
 let rec pkCollectRoots (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (outRoots: int array) (outCnt: int array) (tCnt: int array) (depth: int) : unit =
     if nid < 0 || nid >= ast.Kind.Length then ()
+    elif not (pkTyIsMutContainer sym ast.Ty.[nid].Idx) then ()
     elif depth > 16 then
         if tCnt.Length > 3 then tCnt.[3] <- 1
     else
