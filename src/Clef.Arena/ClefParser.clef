@@ -233,11 +233,11 @@ let literal RFC0008_HARD_CUTOVER = 1
 /// Bits 0..7 hold the `packDeclRecAttrWord` layout word (`DeclDu` reads bit 0, `DeclEnum` reads bit 1).
 let literal TYPE_TRAIT_F4_SHIFT = 9
 
-/// Mask of the nine `TypeTraitFlag` bits (`Struct` .. `RequireQualifiedAccess`).
-let literal TYPE_TRAIT_MASK = 511
+/// Mask of the `TypeTraitFlag` bits (`Struct` .. `RequireQualifiedAccess`, plus `Private`/`Internal` accessibility bits).
+let literal TYPE_TRAIT_MASK = 2047
 
 /// `ModFlag` bits that do not fit the 8-bit CE flag field of the packed `DeclMod`/`DeclModHdr` `Ty` word; stored in parse-time `F5`.
-let literal MOD_TRAIT_EXT_MASK = 1536
+let literal MOD_TRAIT_EXT_MASK = 7680
 
 /// Upper bound on items in one `:` trait list or `with` field-modifier list.
 let literal TRAIT_LIST_MAX = 32
@@ -3347,10 +3347,25 @@ let parseModuleHeaderTraits (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
     outM.[2] <- extStart
     outM.[3] <- extCnt
 
-/// LL(k) disambiguation at `module Name`: nested `module M = ...` / `module M : header =` (an `=` before the next line
-/// start, or an inline `signature`) versus a single-segment top-level `module M : trait-list` terminated by newline.
+/// True iff token `p` is an accessibility modifier (`private`, `internal`, or `public`).
+/// Returns `1` (`private`), `2` (`internal`), `3` (`public`), or `0` (none).
+/// @spec-rule: rule.accessibility.default-public@0161
+let accessModKindAt (src: int array) (tok: TokenSoA) (p: int) : int =
+    ensure fun r -> 0 <= r && r <= 3
+    if tokKind tok p <> (int TokenKind.Ident) then 0
+    elif tokEqLit src tok p "private" then 1
+    elif tokEqLit src tok p "internal" then 2
+    elif tokEqLit src tok p "public" then 3
+    else 0
+
+/// LL(k) disambiguation at `module [private|internal|public] Name`: nested `module [acc] M = ...` / `module [acc] M : header =`
+/// (an `=` before the next line start, or an inline `signature`) versus a single-segment top-level `module [acc] M : trait-list` terminated by newline.
 let isNestedModuleHeader (src: int array) (tok: TokenSoA) (st: int array) : bool =
-    let p = curTok st
+    let p0 = curTok st
+    let accOff =
+        if accessModKindAt src tok (p0 + 1) <> 0 && tokKind tok (p0 + 2) = (int TokenKind.Ident) then 1
+        else 0
+    let p = p0 + accOff
     if tokKind tok (p + 1) <> (int TokenKind.Ident) then false
     elif tokKind tok (p + 2) = (int TokenKind.Eq) then true
     elif tokKind tok (p + 2) <> (int TokenKind.Colon) then false
@@ -4088,6 +4103,8 @@ let applyTypeTraits (ast: AstSoA) (td: int) (traitBits: int) (traitW: int array)
             let sb = if (traitBits &&& (int TypeTraitFlag.Struct)) <> 0 then 1 else 0
             ast.F4.[td] <- nodeIndex (ast.F4.[td].Idx ||| sb ||| hi)
 
+/// @spec-rule: rule.accessibility.default-public@0161, rule.type-extension.members-only@0169
+/// @spec-diag: CLEF3022@0169
 let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (hdrOut: int array) : int =
     require (hdrOut.Length >= 4)
     hdrOut.[0] <- 0
@@ -4096,6 +4113,15 @@ let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
     hdrOut.[3] <- 0
     let tCol = curCol tok st
     let _ = advance tok st
+    // Optional access modifier: `type private Hidden = ...` / `type internal Shared = ...` / `type public Api = ...`
+    let mutable accKind = 0
+    let pAcc = curTok st
+    let ak0 = accessModKindAt src tok pAcc
+    let nkAcc = tokKind tok (pAcc + 1)
+    if ak0 <> 0 && (nkAcc = (int TokenKind.Ident) || nkAcc = (int TokenKind.Typar) || nkAcc = (int TokenKind.Lparen)) then
+        accKind <- ak0
+        let _ = advance tok st
+        ()
     let mutable tpStart = 0
     let mutable tpCnt = 0
     // ML-prefix generic type params: `type 'T mylist = ...` or `type ('A, 'B) mypair = ...`
@@ -4121,61 +4147,135 @@ let parseTypeDecl (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array)
         let _ = expect tok st (int TokenKind.Rparen)
         tpCnt <- st.[(stSlotIdx StateSlot.StkTop)] - tpBase
         tpStart <- flushStkToEx stk ex st tpBase
-    let nameTok = advance tok st
+    let mutable qualModTok = -1
+    let mutable nameTok = advance tok st
+    // Qualified type extension target: `type Mod.Point with ...`
+    while curKind tok st = (int TokenKind.Dot) do
+        let _ = advance tok st
+        qualModTok <- nameTok
+        nameTok <- advance tok st
     // Postfix generic type params + optional `when` closed-set constraints: `type Box<'T when ...> = ...`
     if curKind tok st = (int TokenKind.Lt) then
         parseGenericHeader src tok ast ex stk st hdrOut
         tpStart <- hdrOut.[0]
         tpCnt <- hdrOut.[1]
-    // RFC 0008 §3.1: optional `: trait-list` after the name and generic header (`type T<'K> : struct, noEquality = ...`).
-    let traitW : int array = Array.zeroCreate 6
-    let mutable traitBits = 0
-    if curKind tok st = (int TokenKind.Colon) then
+    // Type extension: `type [Mod.]T with member ...` (Set 0169)
+    if curKind tok st = (int TokenKind.With) then
         let _ = advance tok st
-        traitBits <- parseTypeTraitList src tok ast st traitW
-    let _ = expectAst tok ast st (int TokenKind.Eq)
-    let td =
-        parseTypeDeclBody tCol nameTok tpStart tpCnt src tok ast ex stk st hdrOut
-    if (traitBits &&& (int TypeTraitFlag.Struct)) <> 0 && td >= 0 && td < ast.Kind.Length then
-        let tdk = (int ast.Kind.[td])
-        if tdk <> (int NodeKind.DeclRec) && tdk <> (int NodeKind.DeclDu) then
-            let _ = recordParseErrAst ast (tokStart tok nameTok) (tokLen tok nameTok) (int DiagKind.StructWrongKind) st
+        if curKind tok st = (int TokenKind.Lbrace) then
+            let errTok = advance tok st
+            let _ = recordParseErrAst ast (tokStart tok errTok) (tokLen tok errTok) (int DiagKind.TypeExtFieldsNotAllowed) st
+            let mutable depth = 1
+            let mutable steps = 0
+            while depth > 0 && steps < TRAIT_SCAN_MAX && curKind tok st <> (int TokenKind.Eof) do
+                invariant (0 <= steps && steps <= TRAIT_SCAN_MAX && 0 <= depth && depth <= steps + 1)
+                decreases (TRAIT_SCAN_MAX - steps)
+                let k = curKind tok st
+                if k = (int TokenKind.Lbrace) then depth <- depth + 1
+                elif k = (int TokenKind.Rbrace) then depth <- depth - 1
+                let _ = advance tok st
+                steps <- steps + 1
+        elif curKind tok st = (int TokenKind.Bar) then
+            let errTok = advance tok st
+            let _ = recordParseErrAst ast (tokStart tok errTok) (tokLen tok errTok) (int DiagKind.TypeExtFieldsNotAllowed) st
+            let mutable steps = 0
+            while steps < TRAIT_SCAN_MAX && curKind tok st <> (int TokenKind.Eof) && not (isCol0DeclStart tok st) && not (curIsLineStart tok st && curCol tok st <= tCol) do
+                invariant (0 <= steps && steps <= TRAIT_SCAN_MAX)
+                decreases (TRAIT_SCAN_MAX - steps)
+                let _ = advance tok st
+                steps <- steps + 1
+        allocAst ast st (int NodeKind.DeclTypeExt) nameTok qualModTok tpStart tpCnt 0
+    else
+        // RFC 0008 §3.1: optional `: trait-list` after the name and generic header (`type T<'K> : struct, noEquality = ...`).
+        let traitW : int array = Array.zeroCreate 6
+        let mutable traitBits = 0
+        if curKind tok st = (int TokenKind.Colon) then
+            let _ = advance tok st
+            traitBits <- parseTypeTraitList src tok ast st traitW
+        if accKind = 1 then traitBits <- traitBits ||| (int TypeTraitFlag.Private)
+        elif accKind = 2 then traitBits <- traitBits ||| (int TypeTraitFlag.Internal)
+        let _ = expectAst tok ast st (int TokenKind.Eq)
+        let td =
+            parseTypeDeclBody tCol nameTok tpStart tpCnt src tok ast ex stk st hdrOut
+        if (traitBits &&& (int TypeTraitFlag.Struct)) <> 0 && td >= 0 && td < ast.Kind.Length then
+            let tdk = (int ast.Kind.[td])
+            if tdk <> (int NodeKind.DeclRec) && tdk <> (int NodeKind.DeclDu) then
+                let _ = recordParseErrAst ast (tokStart tok nameTok) (tokLen tok nameTok) (int DiagKind.StructWrongKind) st
+                ()
+        if (traitBits &&& (int TypeTraitFlag.NoCopy)) <> 0 && (traitBits &&& ((int TypeTraitFlag.Struct) ||| (int TypeTraitFlag.StructOfArrays))) = 0 then
+            let _ = recordParseErrAst ast (tokStart tok nameTok) (tokLen tok nameTok) (int DiagKind.NoCopyRequiresStruct) st
             ()
-    if (traitBits &&& (int TypeTraitFlag.NoCopy)) <> 0 && (traitBits &&& ((int TypeTraitFlag.Struct) ||| (int TypeTraitFlag.StructOfArrays))) = 0 then
-        let _ = recordParseErrAst ast (tokStart tok nameTok) (tokLen tok nameTok) (int DiagKind.NoCopyRequiresStruct) st
-        ()
-    applyTypeTraits ast td traitBits traitW
-    td
+        applyTypeTraits ast td traitBits traitW
+        td
 
-/// Parse optional instance members (`[with] member this.Dispose () [: unit] = body`) attached to a type declaration,
-/// emitting synthesized `DeclFn` nodes tagged via negative `ast.Ty.[d] = -(ownerNameTok + 1)`.
-let parseTypeDeclMembers (ownerTypeTok: int) (tCol: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
-    if curKind tok st = (int TokenKind.With) && tokKind tok (curTok st + 1) = (int TokenKind.Ident) && tokEqLit src tok (curTok st + 1) "member" then
+/// Parse optional instance and static members (`[with] [static] member [private|internal|public] [this.]Name [args] [: ret] = body`)
+/// attached to a type declaration or `type T with` extension, emitting synthesized `DeclFn` nodes tagged via negative `ast.Ty.[d] = -(ownerNameTok + 1)`.
+/// @spec-rule: rule.type-extension.members-only@0169, rule.accessibility.default-public@0161
+let parseTypeDeclMembers (ownerTypeTok: int) (ownerModTok: int) (tCol: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) : unit =
+    if curKind tok st = (int TokenKind.With) &&
+       ((tokKind tok (curTok st + 1) = (int TokenKind.Ident) && tokEqLit src tok (curTok st + 1) "member") ||
+        (tokKind tok (curTok st + 1) = (int TokenKind.Ident) && tokEqLit src tok (curTok st + 1) "static" &&
+         tokKind tok (curTok st + 2) = (int TokenKind.Ident) && tokEqLit src tok (curTok st + 2) "member")) then
         let _ = advance tok st
         ()
     let mutable moreMem = true
     while moreMem do
-        let isMem =
-            curKind tok st = (int TokenKind.Ident)
-            && tokEqLit src tok (curTok st) "member"
-            && (not (curIsLineStart tok st) || curCol tok st > tCol)
-        if not isMem then
+        let pCur = curTok st
+        let indOk = not (curIsLineStart tok st) || curCol tok st > tCol
+        let isStatic =
+            indOk
+            && curKind tok st = (int TokenKind.Ident)
+            && tokEqLit src tok pCur "static"
+            && tokKind tok (pCur + 1) = (int TokenKind.Ident)
+            && tokEqLit src tok (pCur + 1) "member"
+        let isInst =
+            not isStatic
+            && indOk
+            && curKind tok st = (int TokenKind.Ident)
+            && tokEqLit src tok pCur "member"
+        if not isStatic && not isInst then
             moreMem <- false
         else
             let memCol = curCol tok st
-            let _ = advance tok st
-            let selfTok = expectAst tok ast st (int TokenKind.Ident)
-            let _ = expectAst tok ast st (int TokenKind.Dot)
-            let memNameTok = expectAst tok ast st (int TokenKind.Ident)
-            // Parse parameter list: `()` (unit) or `(p: T)`
+            if isStatic then
+                let _ = advance tok st
+                let _ = advance tok st
+                ()
+            else
+                let _ = advance tok st
+                ()
+            // Optional member access modifier (`private` | `internal` | `public`)
+            let mutable memAccFlag = 0
+            let pM = curTok st
+            let akM = accessModKindAt src tok pM
+            if akM <> 0 then
+                let hasTarget =
+                    if isStatic then tokKind tok (pM + 1) = (int TokenKind.Ident)
+                    else tokKind tok (pM + 1) = (int TokenKind.Ident) && tokKind tok (pM + 2) = (int TokenKind.Dot)
+                if hasTarget then
+                    let _ = advance tok st
+                    if akM = 1 then memAccFlag <- int FnFlag.Private
+                    elif akM = 2 then memAccFlag <- int FnFlag.Internal
             let pBase = st.[(stSlotIdx StateSlot.StkTop)]
-            let selfTyN = allocAst ast st (int NodeKind.TyNamed) ownerTypeTok 0 0 0 0
-            let selfParamN = allocAst ast st (int NodeKind.Param) selfTok selfTyN 0 0 0
-            pushStk stk st selfParamN
+            let mutable memNameTok = -1
+            if isStatic then
+                memNameTok <- expectAst tok ast st (int TokenKind.Ident)
+            else
+                let selfTok = expectAst tok ast st (int TokenKind.Ident)
+                let _ = expectAst tok ast st (int TokenKind.Dot)
+                memNameTok <- expectAst tok ast st (int TokenKind.Ident)
+                let selfTyN = allocAst ast st (int NodeKind.TyNamed) ownerTypeTok 0 0 0 0
+                if ownerModTok >= 0 then ast.Ty.[selfTyN] <- nodeIndex (ownerModTok + 1)
+                let selfParamN = allocAst ast st (int NodeKind.Param) selfTok selfTyN 0 0 0
+                pushStk stk st selfParamN
+            // Parse parameter list: `()` (unit method), empty before `:`/`=` (property), or `(p: T)...` (method)
+            let mutable isProp = false
             if curKind tok st = (int TokenKind.Lparen) && tokKind tok (curTok st + 1) = (int TokenKind.Rparen) then
                 let _ = advance tok st
                 let _ = advance tok st
                 ()
+            elif curKind tok st = (int TokenKind.Colon) || curKind tok st = (int TokenKind.Eq) then
+                isProp <- true
             else
                 while curKind tok st <> (int TokenKind.Colon) && curKind tok st <> (int TokenKind.Eq) && not (isCol0DeclStart tok st) && curKind tok st <> (int TokenKind.Eof) do
                     let pn = parseParam src tok ast ex stk st
@@ -4190,7 +4290,13 @@ let parseTypeDeclMembers (ownerTypeTok: int) (tCol: int) (src: int array) (tok: 
             let bodyN = parseRec ParserMode.Block (memCol + 1) 0 src tok ast ex stk st
             let fnN = allocAst ast st (int NodeKind.DeclFn) memNameTok pStart pCnt retTyN bodyN
             ast.Ty.[fnN] <- nodeIndex (-(ownerTypeTok + 1))
-            ast.Aux.[fnN] <- int FnFlag.Hidden
+            let memFlags =
+                (int FnFlag.Hidden)
+                ||| (int FnFlag.TypeMember)
+                ||| (if isStatic then int FnFlag.StaticMember else 0)
+                ||| (if isProp then int FnFlag.PropMember else 0)
+                ||| memAccFlag
+            ast.Aux.[fnN] <- memFlags
             pushStk stk st fnN
 
 /// Parse `[<StructLayout(...)>]` argument list into `outW.[0..4]` (`layoutKind, alignKind, hasPack1, invalidArg, badPack`).
@@ -4273,10 +4379,17 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
         else
             let k = curKind tok st
             if k = (int TokenKind.Module) then
-                // Check nested `module Name [: SigName[<...>]] = ...` vs top-level `module A.B`
+                // Check nested `module [acc] Name [: SigName[<...>]] = ...` vs top-level `module [acc] A.B`
                 if isNestedModuleHeader src tok st then
                     let modCol = curCol tok st
                     let _ = advance tok st
+                    let mutable modAccFlag = 0
+                    let pMa = curTok st
+                    let akMa = accessModKindAt src tok pMa
+                    if akMa <> 0 && tokKind tok (pMa + 1) = (int TokenKind.Ident) then
+                        let _ = advance tok st
+                        if akMa = 1 then modAccFlag <- int ModFlag.Private
+                        elif akMa = 2 then modAccFlag <- int ModFlag.Internal
                     let mNameTok = advance tok st
                     let modW : int array = Array.zeroCreate 5
                     modW.[0] <- -1
@@ -4297,8 +4410,9 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                             parseDeclList subCol true allowCoreAttrs fileSpans trustedRt fileCnt src tok ast ex stk st
                     let subCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
                     let md = allocAst ast st (int NodeKind.DeclMod) mNameTok subStart subCnt pendingSig 0
-                    ast.Ty.[md] <- nodeIndex (packModTraitTyWord modW.[1] modW.[3] modW.[2])
-                    ast.F5.[md] <- modW.[1] &&& MOD_TRAIT_EXT_MASK
+                    let allModFlags = modW.[1] ||| modAccFlag
+                    ast.Ty.[md] <- nodeIndex (packModTraitTyWord allModFlags modW.[3] modW.[2])
+                    ast.F5.[md] <- allModFlags &&& MOD_TRAIT_EXT_MASK
                     ast.Aux.[md] <- sigRefTok
                     pendingSig <- -1
                     pushStk stk st md
@@ -4307,6 +4421,13 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                         pushStk stk st pendingSig
                         pendingSig <- -1
                     let modKw = advance tok st
+                    let mutable topAccFlag = 0
+                    let pTa = curTok st
+                    let akTa = accessModKindAt src tok pTa
+                    if akTa <> 0 && tokKind tok (pTa + 1) = (int TokenKind.Ident) && not (tokIsLineStart tok (pTa + 1)) then
+                        let _ = advance tok st
+                        if akTa = 1 then topAccFlag <- int ModFlag.Private
+                        elif akTa = 2 then topAccFlag <- int ModFlag.Internal
                     let mutable lastHdrName = 0
                     if curKind tok st = (int TokenKind.Ident) && not (curIsLineStart tok st) then
                         lastHdrName <- advance tok st
@@ -4319,6 +4440,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                         ()
                     let topW : int array = Array.zeroCreate 4
                     parseTopModuleTraits src tok ast ex stk st topW
+                    topW.[1] <- topW.[1] ||| topAccFlag
                     let mh = allocAst ast st (int NodeKind.DeclModHdr) modKw lastHdrName 0 0 0
                     applyTopModuleTraits ast mh topW
                     pushStk stk st mh
@@ -4358,16 +4480,20 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                 let hdrOut = Array.zeroCreate 4
                 let td = parseTypeDecl src tok ast ex stk st hdrOut
                 pushStk stk st td
-                if (int ast.Kind.[td]) <> (int NodeKind.DeclAbbrev) then
+                let tdk = (int ast.Kind.[td])
+                if tdk <> (int NodeKind.DeclAbbrev) && tdk <> (int NodeKind.DeclTypeExt) then
                     emitDeclConstrMeta ast stk st td hdrOut
-                parseTypeDeclMembers ast.F1.[td].Idx tColM src tok ast ex stk st
+                let ownerModTok = if tdk = (int NodeKind.DeclTypeExt) then ast.F2.[td].Idx else -1
+                parseTypeDeclMembers ast.F1.[td].Idx ownerModTok tColM src tok ast ex stk st
                 while curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "and" && (not (curIsLineStart tok st) || curCol tok st = tColM) do
                     let hdrAnd = Array.zeroCreate 4
                     let td2 = parseTypeDecl src tok ast ex stk st hdrAnd
                     pushStk stk st td2
-                    if (int ast.Kind.[td2]) <> (int NodeKind.DeclAbbrev) then
+                    let tdk2 = (int ast.Kind.[td2])
+                    if tdk2 <> (int NodeKind.DeclAbbrev) && tdk2 <> (int NodeKind.DeclTypeExt) then
                         emitDeclConstrMeta ast stk st td2 hdrAnd
-                    parseTypeDeclMembers ast.F1.[td2].Idx tColM src tok ast ex stk st
+                    let ownerModTok2 = if tdk2 = (int NodeKind.DeclTypeExt) then ast.F2.[td2].Idx else -1
+                    parseTypeDeclMembers ast.F1.[td2].Idx ownerModTok2 tColM src tok ast ex stk st
             else
                 if pendingSig >= 0 then
                     pushStk stk st pendingSig
@@ -4769,6 +4895,12 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                 elif curKind tok st = (int TokenKind.Module) && isNestedModuleHeader src tok st then
                     let modCol = curCol tok st
                     let _ = advance tok st
+                    let pMa2 = curTok st
+                    let akMa2 = accessModKindAt src tok pMa2
+                    if akMa2 <> 0 && tokKind tok (pMa2 + 1) = (int TokenKind.Ident) then
+                        let _ = advance tok st
+                        if akMa2 = 1 then ceModFlags <- ceModFlags ||| (int ModFlag.Private)
+                        elif akMa2 = 2 then ceModFlags <- ceModFlags ||| (int ModFlag.Internal)
                     let mNameTok = advance tok st
                     let modW : int array = Array.zeroCreate 5
                     modW.[0] <- -1
@@ -4834,16 +4966,20 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                     elif isStruct <> 0 then
                         ast.F4.[td] <- nodeIndex (ast.F4.[td].Idx ||| 1)
                     pushStk stk st td
-                    if (int ast.Kind.[td]) <> (int NodeKind.DeclAbbrev) then
+                    let tdkA = (int ast.Kind.[td])
+                    if tdkA <> (int NodeKind.DeclAbbrev) && tdkA <> (int NodeKind.DeclTypeExt) then
                         emitDeclConstrMeta ast stk st td hdrOut
-                    parseTypeDeclMembers ast.F1.[td].Idx tColT src tok ast ex stk st
+                    let ownerModTokA = if tdkA = (int NodeKind.DeclTypeExt) then ast.F2.[td].Idx else -1
+                    parseTypeDeclMembers ast.F1.[td].Idx ownerModTokA tColT src tok ast ex stk st
                     while curKind tok st = (int TokenKind.Ident) && tokEqLit src tok (curTok st) "and" && (not (curIsLineStart tok st) || curCol tok st = tColT) do
                         let hdrAnd = Array.zeroCreate 4
                         let td2 = parseTypeDecl src tok ast ex stk st hdrAnd
                         pushStk stk st td2
-                        if (int ast.Kind.[td2]) <> (int NodeKind.DeclAbbrev) then
+                        let tdkA2 = (int ast.Kind.[td2])
+                        if tdkA2 <> (int NodeKind.DeclAbbrev) && tdkA2 <> (int NodeKind.DeclTypeExt) then
                             emitDeclConstrMeta ast stk st td2 hdrAnd
-                        parseTypeDeclMembers ast.F1.[td2].Idx tColT src tok ast ex stk st
+                        let ownerModTokA2 = if tdkA2 = (int NodeKind.DeclTypeExt) then ast.F2.[td2].Idx else -1
+                        parseTypeDeclMembers ast.F1.[td2].Idx ownerModTokA2 tColT src tok ast ex stk st
                 elif curKind tok st = (int TokenKind.Val) && (isExtern = 1 || isCoreIntrinsic = 1 || isCoreAttr = 1) then
                     let valCol = curCol tok st
                     let _ = advance tok st
@@ -5021,12 +5157,35 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                         let d = parseLitDeclTail letCol src tok ast ex stk st
                         pushStk stk st d
                     elif isCtxModifierBeforeIdent src tok st "literal" then
-                        // RFC 0008 §3.3: `let literal NAME = expr` (`let literal = ...` still binds a variable named `literal`).
+                        // RFC 0008 §3.3: `let literal [private|internal|public] NAME = expr` (`let literal = ...` still binds a variable named `literal`).
                         let _ = advance tok st
+                        let mutable litAccFlag = 0
+                        let pLa = curTok st
+                        let akLa = accessModKindAt src tok pLa
+                        if akLa <> 0 && tokKind tok (pLa + 1) = (int TokenKind.Ident) then
+                            let _ = advance tok st
+                            if akLa = 1 then litAccFlag <- int FnFlag.Private
+                            elif akLa = 2 then litAccFlag <- int FnFlag.Internal
                         let d = parseLitDeclTail letCol src tok ast ex stk st
+                        if litAccFlag <> 0 then ast.Aux.[d] <- litAccFlag
                         pushStk stk st d
                     else
                         let mutable isRec = 0
+                        let mutable letAccFlag = 0
+                        // Optional access modifier before/after `rec`/`inline`/`gradeZero`: `let private x`, `let rec private f`, `let private literal X`
+                        let pLa1 = curTok st
+                        let akLa1 = accessModKindAt src tok pLa1
+                        let nkLa1 = tokKind tok (pLa1 + 1)
+                        if akLa1 <> 0 && (nkLa1 = (int TokenKind.Ident) || nkLa1 = (int TokenKind.Rec)) then
+                            let _ = advance tok st
+                            if akLa1 = 1 then letAccFlag <- int FnFlag.Private
+                            elif akLa1 = 2 then letAccFlag <- int FnFlag.Internal
+                        if isCtxModifierBeforeIdent src tok st "literal" then
+                            let _ = advance tok st
+                            let d = parseLitDeclTail letCol src tok ast ex stk st
+                            if letAccFlag <> 0 then ast.Aux.[d] <- letAccFlag
+                            pushStk stk st d
+                        else
                         // RFC 0008 §3.3: contextual `let gradeZero f ...` (before or after `inline`).
                         if isLetGradeZeroModifier src tok st then
                             let _ = advance tok st
@@ -5043,6 +5202,13 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                         if curKind tok st = (int TokenKind.Rec) then
                             isRec <- 1
                             let _ = advance tok st
+                        if letAccFlag = 0 then
+                            let pLa2 = curTok st
+                            let akLa2 = accessModKindAt src tok pLa2
+                            if akLa2 <> 0 && tokKind tok (pLa2 + 1) = (int TokenKind.Ident) then
+                                let _ = advance tok st
+                                if akLa2 = 1 then letAccFlag <- int FnFlag.Private
+                                elif akLa2 = 2 then letAccFlag <- int FnFlag.Internal
                         let nameTok = advance tok st
                         let hdrOut = Array.zeroCreate 4
                         if curKind tok st = (int TokenKind.Lt) then
@@ -5082,6 +5248,7 @@ let rec parseDeclList (minCol: int) (isNested: bool) (allowCoreAttrs: bool) (fil
                             ||| (if isCeOp <> 0 then (int FnFlag.CeOp) else 0)
                             ||| (if isCeCustomOp <> 0 then (int FnFlag.CeCustomOp) else 0)
                             ||| (if pCnt = 0 && isDirectEagerExpr bodyNode ast ex 0 then (int FnFlag.Eager) else 0)
+                            ||| letAccFlag
                         let d = allocAst ast st (int NodeKind.DeclFn) nameTok pStart pCnt retTyNode bodyNode
                         ast.Ty.[d] <- nodeIndex (if jsMetaTok >= 0 then jsMetaTok + 1 else 0)
                         ast.Aux.[d] <- flags

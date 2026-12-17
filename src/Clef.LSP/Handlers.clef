@@ -522,6 +522,8 @@ let lspEmitHoverMeta (resp: int array) (rpos: int array) (workBuf: int array) (a
                         elif cDs = (int ContractDischarge.Proved) then "proved statically (erased)"
                         elif cDs = (int ContractDischarge.Assumed) then "assumed"
                         elif cDs = (int ContractDischarge.Refuted) then "refuted"
+                        elif cDs = (int ContractDischarge.Falsifiable) then "falsifiable"
+                        elif cDs = (int ContractDischarge.Vacuous) then "vacuous"
                         elif cDs = (int ContractDischarge.Unsettled) then "unsettled"
                         else "runtime check"
                     bufEmitStr resp rpos "\\n- `"

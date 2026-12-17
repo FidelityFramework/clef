@@ -767,7 +767,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
             _sMod.C4.[mo] <- subStart
             _sMod.C5.[mo] <- subCnt
             if modId >= 0 && modId < SYM_CE_MOD_FLAGS_CAP then
-                sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + modId] <- ast.Ty.[dn].Idx ||| (ast.F5.[dn] &&& (int ModFlag.RequireQualifiedAccess))
+                sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + modId] <- ast.Ty.[dn].Idx ||| (ast.F5.[dn] &&& ((int ModFlag.RequireQualifiedAccess) ||| (int ModFlag.Private) ||| (int ModFlag.Internal)))
             // RFC 0008: propagate module-level `gradeZero` trait from `DeclMod.F5` before overwriting `F5` with `modId`.
             if (ast.F5.[dn] &&& (int ModFlag.GradeZero)) <> 0 && subStart >= 0 && subCnt > 0 && subStart + subCnt <= ex.Length then
                 let mutable gzi = 0
@@ -1291,7 +1291,11 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                     tcCheckRefReturnNoLocal bodyNode pStart pCnt src tok ast ex sym st
                 tcCheckArenaResetInvalidation bodyNode src tok ast ex sym st
                 if retTy = (int PrimType.Unknown) then
-                    _sFn.RetTy.[fo] <- if bodyTy <> (int PrimType.Unknown) then bodyTy else (int PrimType.Int)
+                    let infRet = if bodyTy <> (int PrimType.Unknown) then bodyTy else (int PrimType.Int)
+                    _sFn.RetTy.[fo] <- infRet
+                    let infOwnerMod = if ownerTag > 0 then ownerTag - 1 else -1
+                    let infAcc = tcFnAccessLevel flags infOwnerMod sym
+                    tcCheckTypeNoLeak infAcc infRet _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st
                     if ownerTag > 0 then
                         let mIdR = ownerTag - 1
                         let moR = mIdR

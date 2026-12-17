@@ -299,9 +299,19 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 ccReportDiagAt "CCS8484 [MisplacedRequire]: require clause is only valid at function or lemma entry" tok ast nid (int DiagKind.ContractPure) sym st
             else
                 ccCheckDefinedness predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
+                /// @spec-rule: rule.proof-view.vacuous-refused@0209
+                /// @spec-diag: CLEF1002@0209
+                let preOut = ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
                 ccAssumePred predN true src tok ast ex sym st fEnv relEnv fMeta emptyP emptyA 0 0
-                let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
-                ()
+                let isVacuous =
+                    preOut = (int ProofOutcome.Refuted)
+                    || ccStateIsContradictory fEnv relEnv fMeta
+                if isVacuous then
+                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Vacuous) 0 (-1)
+                    ccReportDiagAt "CLEF1002 [ProofVacuous]: contradictory or unsatisfiable require premises make this contract vacuous" tok ast nid (int DiagKind.ProofVacuous) sym st
+                else
+                    let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+                    ()
         | NodeKind.Ensure ->
             if depth > 0 then
                 ccReportDiagAt "CCS8484 [MisplacedEnsure]: ensure clause is only valid at function or lemma entry" tok ast nid (int DiagKind.ContractPure) sym st
@@ -416,8 +426,12 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                     ccReportDiag "CCS8482 [ContractRefuted]: prove predicate is statically false" st
                 else
                     if not (ccIsDeferredLawSchemaPred predN ownerNid src tok ast ex sym fEnv fMeta) then
-                        let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
-                        ccReportDiag "CCS8483 [ContractUnsettled]: prove predicate could not be discharged statically" st
+                        if ccTryFindCounterexample ownerNid predN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 then
+                            let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Falsifiable) 0 (-1)
+                            ccReportDiag "CCS8483 [ContractFalsifiable]: prove predicate is falsifiable (concrete counterexample exists)" st
+                        else
+                            let _ = phgAddContract phgHdr phgCts ownerNid (nid + 1) (predN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
+                            ccReportDiag "CCS8483 [ContractUnsettled]: prove predicate could not be discharged statically" st
         | NodeKind.Check ->
             let predN = ast.F2.[o].Idx
             let thenN = ast.F3.[o].Idx

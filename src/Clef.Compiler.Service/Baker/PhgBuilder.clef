@@ -2429,7 +2429,7 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
         let ao = aid
         let k = (int ast.Kind.[ao])
         let ty =
-            if k = (int NodeKind.DeclRec) || k = (int NodeKind.DeclDu) || k = (int NodeKind.DeclAbbrev) || k = (int NodeKind.SigElem) then
+            if k = (int NodeKind.DeclRec) || k = (int NodeKind.DeclDu) || k = (int NodeKind.DeclAbbrev) || k = (int NodeKind.DeclTypeExt) || k = (int NodeKind.SigElem) || (k = (int NodeKind.DeclFn) && ast.Ty.[ao].Idx < 0) then
                 (int PrimType.Unknown)
             else ast.Ty.[ao].Idx
         if nid < phgNodes.Core.Kind.Length && nid < phgNodes.Ana.Esc.Length then

@@ -7,6 +7,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.Directives
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
 open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
@@ -83,6 +84,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                     let isNoEqG = (rawAttrG &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
                     let isNoCmpG = (rawAttrG &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
                     let isRqaG = (rawAttrG &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
+                    let isPrivG = (rawAttrG &&& ((int TypeTraitFlag.Private) <<< 9)) <> 0
+                    let isIntG = (rawAttrG &&& ((int TypeTraitFlag.Internal) <<< 9)) <> 0
                     _sGType.NameOff.[go] <- ns
                     _sGType.NameLen.[go] <- nl
                     _sGType.Kind.[go] <-
@@ -92,6 +95,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                         ||| (if isNoEqG then (int GTypeFlag.NoEquality) else 0)
                         ||| (if isNoCmpG then (int GTypeFlag.NoComparison) else 0)
                         ||| (if isRqaG then (int GTypeFlag.RequireQualifiedAccess) else 0)
+                        ||| (if isPrivG then (int GTypeFlag.Private) else 0)
+                        ||| (if isIntG then (int GTypeFlag.Internal) else 0)
                     _sGType.DeclNode.[go] <- dn
                     _sGType.TpStart.[go] <- tpStart
                     _sGType.TpCnt.[go] <- ti
@@ -178,12 +183,16 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                         let isNoEqRec = (rawAttrW &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
                         let isNoCmpRec = (rawAttrW &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
                         let isRqaRec = (rawAttrW &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
+                        let isPrivRec = (rawAttrW &&& ((int TypeTraitFlag.Private) <<< 9)) <> 0
+                        let isIntRec = (rawAttrW &&& ((int TypeTraitFlag.Internal) <<< 9)) <> 0
                         sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] <-
                             (if isStructRec then (int RecFlag.Struct) else 0)
                             ||| (if isNoCopyRec then (int RecFlag.NoCopy) else 0)
                             ||| (if isNoEqRec then (int RecFlag.NoEquality) else 0)
                             ||| (if isNoCmpRec then (int RecFlag.NoComparison) else 0)
                             ||| (if isRqaRec then (int RecFlag.RequireQualifiedAccess) else 0)
+                            ||| (if isPrivRec then (int RecFlag.Private) else 0)
+                            ||| (if isIntRec then (int RecFlag.Internal) else 0)
                         let lo = ri
                         let mutable lFlags = 0
                         if hasPack1 then lFlags <- lFlags ||| (int RecLayoutFlag.HasPack1)
@@ -215,6 +224,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 let isNoEqDu = (rawDuW &&& ((int TypeTraitFlag.NoEquality) <<< 9)) <> 0
                 let isNoCmpDu = (rawDuW &&& ((int TypeTraitFlag.NoComparison) <<< 9)) <> 0
                 let isRqaDu = (rawDuW &&& ((int TypeTraitFlag.RequireQualifiedAccess) <<< 9)) <> 0
+                let isPrivDu = (rawDuW &&& ((int TypeTraitFlag.Private) <<< 9)) <> 0
+                let isIntDu = (rawDuW &&& ((int TypeTraitFlag.Internal) <<< 9)) <> 0
                 let invBlkD = ast.Ty.[o].Idx
                 let di = st.[(stSlotIdx StateSlot.DuCnt)]
                 st.[(stSlotIdx StateSlot.DuCnt)] <- di + 1
@@ -236,6 +247,8 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                         ||| (if isNoEqDu then (int DuFlag.NoEquality) else 0)
                         ||| (if isNoCmpDu then (int DuFlag.NoComparison) else 0)
                         ||| (if isRqaDu then (int DuFlag.RequireQualifiedAccess) else 0)
+                        ||| (if isPrivDu then (int DuFlag.Private) else 0)
+                        ||| (if isIntDu then (int DuFlag.Internal) else 0)
                 if di >= 0 && di < SYM_DU_INV_CAP then
                     sym.Raw.[(symSlot SymRegion.DuInvBase) + di] <- if invBlkD >= 0 then invBlkD + 1 else 0
                 insertDuHash src sym di dNs dNl
@@ -258,8 +271,11 @@ let registerTypeNames (dStart: int) (dCnt: int) (ownerModId: int) (src: int arra
                 _sEnum.MinVal.[eo] <- 0
                 _sEnum.MaxVal.[eo] <- 0
                 let omTag = if ownerModId >= 0 && ownerModId < 4095 then ownerModId + 1 else 0
-                let flagsBit = if (ast.F4.[o].Idx &&& 2) <> 0 then ENUM_META_FLAGS_BIT else 0
-                _sEnum.MetaWord.[eo] <- (packEnumMeta 8 1 1 0 omTag) ||| flagsBit
+                let rawEnumF4 = ast.F4.[o].Idx
+                let flagsBit = if (rawEnumF4 &&& 2) <> 0 then ENUM_META_FLAGS_BIT else 0
+                let privBitE = if (rawEnumF4 &&& ((int TypeTraitFlag.Private) <<< 9)) <> 0 then ENUM_META_PRIV_BIT else 0
+                let intBitE = if (rawEnumF4 &&& ((int TypeTraitFlag.Internal) <<< 9)) <> 0 then ENUM_META_INT_BIT else 0
+                _sEnum.MetaWord.[eo] <- (packEnumMeta 8 1 1 0 omTag) ||| flagsBit ||| privBitE ||| intBitE
                 _sEnum.DeclNode.[eo] <- dn
                 insertEnumHash src sym ei (tokStart tok nt) (tokLen tok nt)
                 ast.F4.[o] <- nodeIndex (ei)
@@ -296,6 +312,7 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
                 let fTyNode = ast.F2.[fn].Idx
                 let fIsMut = (ast.F3.[fn].Idx &&& (int FieldModFlag.Mutable)) <> 0
                 let fTy = resolveTypeNode fTyNode src tok ast ex sym st
+                tcCheckTypeNoLeak (tcRecAccessLevel ri sym) fTy (tokStart tok fTok) (tokLen tok fTok) sym st
                 noteBoxNeed sym fTy st
                 let fo = fldStart + fi
                 _sRecFld.NameOff.[fo] <- tokStart tok fTok
@@ -331,9 +348,16 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
                 let p0 = if pCnt >= 1 then resolveTypeNode ex.[pExStart] src tok ast ex sym st else (int PrimType.Unknown)
                 let p1 = if pCnt >= 2 then resolveTypeNode ex.[pExStart + 1] src tok ast ex sym st else (int PrimType.Unknown)
                 let mutable p2OrOff = if pCnt = 3 then resolveTypeNode ex.[pExStart + 2] src tok ast ex sym st else (int PrimType.Unknown)
-                if pCnt >= 1 then noteBoxNeed sym p0 st
-                if pCnt >= 2 then noteBoxNeed sym p1 st
-                if pCnt = 3 then noteBoxNeed sym p2OrOff st
+                let duAccB = tcDuAccessLevel di sym
+                if pCnt >= 1 then
+                    tcCheckTypeNoLeak duAccB p0 (tokStart tok cTok) (tokLen tok cTok) sym st
+                    noteBoxNeed sym p0 st
+                if pCnt >= 2 then
+                    tcCheckTypeNoLeak duAccB p1 (tokStart tok cTok) (tokLen tok cTok) sym st
+                    noteBoxNeed sym p1 st
+                if pCnt = 3 then
+                    tcCheckTypeNoLeak duAccB p2OrOff (tokStart tok cTok) (tokLen tok cTok) sym st
+                    noteBoxNeed sym p2OrOff st
                 elif pCnt > 3 then
                     let extraC = pCnt - 2
                     let exBase = sym.Raw.[(symSlot SymRegion.CsMonoArgCnt)]
@@ -374,7 +398,7 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
             let cCnt = ast.F3.[o].Idx
             let caseStart = _sEnum.CaseStart.[eo]
             let omTag = (_sEnum.MetaWord.[eo] >>> 17) &&& 4095
-            let prevFlagsBit = _sEnum.MetaWord.[eo] &&& ENUM_META_FLAGS_BIT
+            let prevFlagsBit = _sEnum.MetaWord.[eo] &&& (ENUM_META_FLAGS_BIT ||| ENUM_META_PRIV_BIT ||| ENUM_META_INT_BIT)
             let mutable minV = 0
             let mutable maxV = 0
             let mutable hasV = false
@@ -520,12 +544,16 @@ let sigHasElem (sigIdx: int) (wantKind: SigElemKind) (src: int array) (sym: SymS
     found
 
 /// @spec-rule: rule.contracts.position-permitted@0012, rule.contract.pure@0031, rule.module.no-duplicate-declaration@0160
-/// @spec-rule: rule.require.at-module-level@0012, rule.and.same-category@0037, rule.rec.names-in-bodies@0037, rule.rec.where-written@0037, rule.literal-definition.computed-when-read@0087, rule.generalization.function-definition@0111, rule.definition.result-annotation@0118, rule.type-variable.named.one-variable@0120, rule.accessibility.default-public@0161, rule.module.let.generalization@0163
-/// @spec-diag: CLEF5002@0159, CLEF5003@0031, CLEF6006@0160
+/// @spec-rule: rule.require.at-module-level@0012, rule.and.same-category@0037, rule.rec.names-in-bodies@0037, rule.rec.where-written@0037, rule.literal-definition.computed-when-read@0087, rule.generalization.function-definition@0111, rule.definition.result-annotation@0118, rule.type-variable.named.one-variable@0120, rule.accessibility.default-public@0161, rule.accessibility.no-leak@0161, rule.module.let.generalization@0163
+/// @spec-rule: rule.type-extension.no-abbreviation@0169, rule.type-extension.intrinsic.part-of-type@0169, rule.type-extension.intrinsic.no-clash@0169, rule.type-extension.optional.open-required@0169
+/// @spec-diag: CLEF5002@0159, CLEF5003@0031, CLEF6001@0161, CLEF6006@0160, CLEF3016@0169, CLEF3017@0169, CLEF3021@0169
 let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sTParam = sym.Ext.TParam
+    let _sRec = sym.Core.Rec
+    let _sDu = sym.Core.Du
+    let _sEnum = sym.Ext.Enum
     let mutable hasTyConstrF = false
     let mutable tciF = 0
     while tciF < dCnt && not hasTyConstrF do
@@ -535,6 +563,8 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
     let mutable curMutualGrp = 0
     let mutable segStartOff = 0
     let mutable curOpenSnap = openModCaptureSnap sym
+    let mutable curExtOwnerTy = (int PrimType.Unknown)
+    let mutable curExtIsOptional = false
     let mutable i = 0
     while i < dCnt do
         let dn = ex.[dStart + i]
@@ -546,11 +576,62 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
             if mtH >= 0 then segStartOff <- tokStart tok mtH
             openModReset sym
             curOpenSnap <- 0
+            curExtOwnerTy <- (int PrimType.Unknown)
+            curExtIsOptional <- false
         | NodeKind.DeclOpen ->
             curOpenSnap <- openModApplyAndCapture dn curOpenSnap src tok ast sym st
         | NodeKind.DeclMod ->
             if ownerModId < 0 && ast.F5.[o] >= 0 then
                 openModBindMod ast.F5.[o] curOpenSnap sym
+        | NodeKind.DeclRec ->
+            if ast.F4.[o].Idx >= 0 then
+                curExtOwnerTy <- (int TypeRange.RecBase) + ast.F4.[o].Idx
+                curExtIsOptional <- false
+        | NodeKind.DeclDu ->
+            if ast.F4.[o].Idx >= 0 then
+                curExtOwnerTy <- (int TypeRange.DuBase) + ast.F4.[o].Idx
+                curExtIsOptional <- false
+        | NodeKind.DeclEnum ->
+            if ast.F4.[o].Idx >= 0 then
+                curExtOwnerTy <- (int TypeRange.EnumBase) + ast.F4.[o].Idx
+                curExtIsOptional <- false
+        | NodeKind.DeclTypeExt ->
+            let eNameTok = ast.F1.[o].Idx
+            let eModTok = ast.F2.[o].Idx
+            let eNs = if eNameTok >= 0 then tokStart tok eNameTok else 0
+            let eNl = if eNameTok >= 0 then tokLen tok eNameTok else 1
+            let qModId = if eModTok >= 0 then findMod src sym st (tokStart tok eModTok) (tokLen tok eModTok) else -1
+            let abHit =
+                if qModId >= 0 then csFindAbbrevInScope src sym (qModId + 1) eNs eNl
+                else csFindAbbrev src sym eNs eNl
+            if abHit >= 0 then
+                reportOblDiagAt "CLEF3021 [TypeExtensionOnAbbreviation]: type extensions cannot be declared on a type abbreviation" eNs eNl (int DiagKind.TypeExtAbbrev) sym st
+                curExtOwnerTy <- (int PrimType.Unknown)
+                curExtIsOptional <- false
+            else
+                let riE = if qModId >= 0 then findRecInMod src sym qModId eNs eNl else findRecByNameScoped src sym st ownerModId eNs eNl
+                if riE >= 0 then
+                    curExtOwnerTy <- (int TypeRange.RecBase) + riE
+                    let tOwnerMod = _sRec.DeclNode.[riE]
+                    let tOff = _sRec.NameOff.[riE]
+                    curExtIsOptional <- (tOwnerMod <> ownerModId) || (dirFindFileIdx sym.Dir tOff <> dirFindFileIdx sym.Dir eNs)
+                else
+                    let diE = if qModId >= 0 then findDuInMod src sym qModId eNs eNl else findDuByNameScoped src sym st ownerModId eNs eNl
+                    if diE >= 0 then
+                        curExtOwnerTy <- (int TypeRange.DuBase) + diE
+                        let tOwnerMod = csDuOwnerMod sym diE
+                        let tOff = _sDu.NameOff.[diE]
+                        curExtIsOptional <- (tOwnerMod <> ownerModId) || (dirFindFileIdx sym.Dir tOff <> dirFindFileIdx sym.Dir eNs)
+                    else
+                        let eiE = if qModId >= 0 then findEnumInMod src sym qModId eNs eNl else findEnumByNameScoped src sym st ownerModId eNs eNl
+                        if eiE >= 0 then
+                            curExtOwnerTy <- (int TypeRange.EnumBase) + eiE
+                            let tOwnerMod = tcEnumOwnerMod sym eiE
+                            let tOff = _sEnum.NameOff.[eiE]
+                            curExtIsOptional <- (tOwnerMod <> ownerModId) || (dirFindFileIdx sym.Dir tOff <> dirFindFileIdx sym.Dir eNs)
+                        else
+                            curExtOwnerTy <- (int PrimType.Unknown)
+                            curExtIsOptional <- false
         | NodeKind.DeclDo ->
             let doTok = ast.F1.[o].Idx
             let doFlags = ast.Aux.[o]
@@ -722,6 +803,62 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                     ownerModId >= 0 && ownerModId < SYM_CE_MOD_FLAGS_CAP &&
                     ((sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + ownerModId] &&& ((int ModFlag.CeBuilder) ||| (int ModFlag.CeExtends) ||| (int ModFlag.CeExtension) ||| (int ModFlag.InterpHandler))) <> 0)
                 let isTypeMemberFn = dk = (int NodeKind.DeclFn) && ast.Ty.[o].Idx < 0
+                let mutable memOwnerTy = (int PrimType.Unknown)
+                let mutable finalFlags = flags
+                if isTypeMemberFn then
+                    if curExtOwnerTy > (int PrimType.Comparison) then
+                        memOwnerTy <- curExtOwnerTy
+                    elif not (hasFnFlag flags FnFlag.StaticMember) && pCnt >= 1 then
+                        let selfPn0 = ex.[pStart]
+                        if selfPn0 >= 0 && selfPn0 < ast.Ty.Length then
+                            memOwnerTy <- ast.Ty.[selfPn0].Idx
+                    if memOwnerTy > (int PrimType.Comparison) then
+                        ast.Ty.[o] <- nodeIndex (-(memOwnerTy + 1))
+                    if curExtIsOptional then
+                        finalFlags <- finalFlags ||| (int FnFlag.OptionalExt)
+                    elif memOwnerTy > (int PrimType.Comparison) then
+                        // Intrinsic member validation (`Set 0169`, `Set 0146`): no clash with fields/cases (`CLEF3016`) and distinct names (`CLEF3017`).
+                        let mutable clashesFldOrCase = false
+                        if memOwnerTy >= (int TypeRange.RecBase) && memOwnerTy < (int TypeRange.DuBase) then
+                            if findRecField src sym (memOwnerTy - (int TypeRange.RecBase)) fNs fNl >= 0 then clashesFldOrCase <- true
+                        elif memOwnerTy >= (int TypeRange.DuBase) && memOwnerTy < (int TypeRange.TupBase) then
+                            if findDuCaseForDu src sym (memOwnerTy - (int TypeRange.DuBase)) fNs fNl >= 0 then clashesFldOrCase <- true
+                        elif isEnumTy memOwnerTy then
+                            let eiC = memOwnerTy - (int TypeRange.EnumBase)
+                            if eiC >= 0 && eiC < SYM_ENUM_CAP && findEnumCase src sym eiC fNs fNl >= 0 then clashesFldOrCase <- true
+                        if clashesFldOrCase then
+                            reportOblDiagAt "CLEF3016 [MemberClashesWithFieldOrCase]: member name clashes with a field or union case of the same type" fNs fNl (int DiagKind.MemberClashFieldOrCase) sym st
+                        let wantEncDup = -(memOwnerTy + 1)
+                        let mutable dupMem = false
+                        let mutable pfiM = 0
+                        while pfiM < fi && not dupMem do
+                            let pfM = _sFn.Flags.[pfiM]
+                            if hasFnFlag pfM FnFlag.TypeMember && not (hasFnFlag pfM FnFlag.OptionalExt) then
+                                let pdnM = _sFn.DeclNode.[pfiM]
+                                if pdnM >= 0 && pdnM < ast.Ty.Length && ast.Ty.[pdnM].Idx = wantEncDup
+                                   && bytesEq src _sFn.NameOff.[pfiM] _sFn.NameLen.[pfiM] src fNs fNl then
+                                    dupMem <- true
+                            pfiM <- pfiM + 1
+                        if dupMem then
+                            reportOblDiagAt "CLEF3017 [DuplicateMemberName]: duplicate intrinsic member name on the same type" fNs fNl (int DiagKind.MemberDuplicate) sym st
+                // Set 0161 (`rule.accessibility.no-leak`): ensure no public/internal declaration exposes a less-accessible type (`CLEF6001`).
+                if dk = (int NodeKind.DeclFn) && gTpCnt = 0 then
+                    let baseFnAcc = tcFnAccessLevel finalFlags ownerModId sym
+                    let effFnAcc =
+                        if isTypeMemberFn && memOwnerTy > (int PrimType.Comparison) then
+                            let ownerAcc = tcTypeAccessLevel memOwnerTy sym 0
+                            if ownerAcc > baseFnAcc then ownerAcc else baseFnAcc
+                        else baseFnAcc
+                    if effFnAcc < 2 then
+                        let pStartChk = if isTypeMemberFn && not (hasFnFlag finalFlags FnFlag.StaticMember) then 1 else 0
+                        let mutable piAcc = pStartChk
+                        while piAcc < pCnt do
+                            let pnAcc = ex.[pStart + piAcc]
+                            if pnAcc >= 0 && pnAcc < ast.Ty.Length then
+                                tcCheckTypeNoLeak effFnAcc ast.Ty.[pnAcc].Idx fNs fNl sym st
+                            piAcc <- piAcc + 1
+                        if retTy <> (int PrimType.Unknown) then
+                            tcCheckTypeNoLeak effFnAcc retTy fNs fNl sym st
                 if dk = (int NodeKind.DeclFn) && not isCeOverloadMod && not isTypeMemberFn && fNl > 0 && not (bytesEqLit src fNs fNl "_") then
                     let prevFi = findFnInMod src sym st ownerModId fNs fNl
                     if prevFi >= 0 && _sFn.NameOff.[prevFi] >= segStartOff then
@@ -732,13 +869,11 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                 _sFn.ParamStart.[fo] <- pStart
                 _sFn.ParamCnt.[fo] <- pCnt
                 _sFn.RetTy.[fo] <- retTy
-                _sFn.Flags.[fo] <- flags
+                _sFn.Flags.[fo] <- finalFlags
                 _sFn.Aux.[fo] <- if isExt = 1 then ast.F5.[o] elif isTypeMemberFn then (int FnAuxFlag.MonoTag) ||| (fi &&& 65535) elif gTpCnt > 0 then (tpStart <<< 8) ||| gTpCnt else -1
-                if isTypeMemberFn && pCnt = 1 && bytesEqLit src fNs fNl "Dispose" then
-                    let selfPn = ex.[pStart]
-                    let selfTy = if selfPn >= 0 && selfPn < ast.Ty.Length then ast.Ty.[selfPn].Idx else (int PrimType.Unknown)
-                    if selfTy >= (int TypeRange.RecBase) && selfTy < (int TypeRange.DuBase) then
-                        let selfRi = selfTy - (int TypeRange.RecBase)
+                if isTypeMemberFn && pCnt = 1 && not (hasFnFlag finalFlags FnFlag.StaticMember) && bytesEqLit src fNs fNl "Dispose" then
+                    if memOwnerTy >= (int TypeRange.RecBase) && memOwnerTy < (int TypeRange.DuBase) then
+                        let selfRi = memOwnerTy - (int TypeRange.RecBase)
                         if selfRi >= 0 && selfRi < SYM_REC_FLAGS_CAP then
                             sym.Raw.[(symSlot SymRegion.RecFlagsBase) + selfRi] <- sym.Raw.[(symSlot SymRegion.RecFlagsBase) + selfRi] ||| (int RecFlag.HasDispose)
                 if fi >= 0 && fi < SYM_MUTUAL_GRP_CAP then

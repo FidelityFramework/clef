@@ -327,7 +327,7 @@ let dossierEmitJson
         let packed = phgCts.Packed.[ci]
         let ck = packed.Kind
         let ds = packed.Discharge
-        if ds = (int ContractDischarge.Refuted) || ds = (int ContractDischarge.Unsettled) then
+        if ds = (int ContractDischarge.Refuted) || ds = (int ContractDischarge.Unsettled) || ds = (int ContractDischarge.Falsifiable) || ds = (int ContractDischarge.Vacuous) then
             if fEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
@@ -336,7 +336,12 @@ let dossierEmitJson
             fdEmitStr outBuf pos "\",\"clauseKind\":\""
             fdEmitStr outBuf pos (dossierContractKindStr ck)
             fdEmitStr outBuf pos "\",\"status\":\""
-            fdEmitStr outBuf pos (if ds = (int ContractDischarge.Refuted) then "refuted" else "unsettled")
+            let stStr =
+                if ds = (int ContractDischarge.Refuted) then "refuted"
+                elif ds = (int ContractDischarge.Falsifiable) then "falsifiable"
+                elif ds = (int ContractDischarge.Vacuous) then "vacuous"
+                else "unsettled"
+            fdEmitStr outBuf pos stStr
             fdEmitStr outBuf pos "\"}"
             fEm <- fEm + 1
         ci <- ci + 1

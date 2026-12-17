@@ -516,6 +516,43 @@ let dirFindFileIdx (dir: DirState) (off: int) : int =
         i <- i + 1
     found
 
+/// Return the 1-based project ID of the file containing byte offset `off` (`0` for single-file/unassigned).
+/// @spec-rule: rule.accessibility.enforced@0161
+let dirFindProjId (dir: DirState) (off: int) : int =
+    let fi = dirFindFileIdx dir off
+    if fi >= 0 && fi < dir.FileProjId.Length then dir.FileProjId.[fi] else 0
+
+/// True iff `filePath` lies inside `dirPath` (separator-insensitive `/` vs `\`, ASCII case-insensitive for Windows paths).
+let dirPathHasDirPrefix (filePath: string) (dirPath: string) : bool =
+    let fb = String.toBytes filePath
+    let db = String.toBytes dirPath
+    let mutable dLen = db.Length
+    while dLen > 0 && (db.[dLen - 1] = 47 || db.[dLen - 1] = 92) do
+        invariant (0 <= dLen && dLen <= db.Length)
+        decreases dLen
+        dLen <- dLen - 1
+    if dLen <= 0 || fb.Length <= dLen then false
+    else
+        let nextC = fb.[dLen]
+        if nextC <> 47 && nextC <> 92 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < dLen && ok do
+                invariant (0 <= i && i <= dLen)
+                decreases (dLen - i)
+                let a0 = fb.[i]
+                let b0 = db.[i]
+                let aSep = a0 = 47 || a0 = 92
+                let bSep = b0 = 47 || b0 = 92
+                if aSep && bSep then ()
+                else
+                    let a = if a0 >= 65 && a0 <= 90 then a0 + 32 else a0
+                    let b = if b0 >= 65 && b0 <= 90 then b0 + 32 else b0
+                    if a <> b then ok <- false
+                i <- i + 1
+            ok
+
 let dirPathBaseName (p: string) : string =
     let bs = String.toBytes p
     let n = bs.Length

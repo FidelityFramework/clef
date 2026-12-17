@@ -7,6 +7,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.Directives
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
 open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
@@ -654,6 +655,334 @@ let internRefRecType (elemTy: int) (sym: SymStore) (st: int array) : int =
     else
         (int PrimType.Unknown)
 
+/// True iff module `modId` is currently open in the active `OpenMod` list.
+/// @spec-rule: rule.type-extension.optional.open-required@0169
+let openModContains (sym: SymStore) (modId: int) : bool =
+    if modId < 0 then false
+    else
+        let rawCnt = sym.Raw.[(symSlot SymRegion.OpenModCnt)]
+        let cnt = if rawCnt <= 0 then 0 elif rawCnt > OPEN_MOD_CAP then OPEN_MOD_CAP else rawCnt
+        let mutable i = 0
+        let mutable hit = false
+        while i < cnt && not hit do
+            invariant (0 <= i && i <= cnt)
+            decreases (cnt - i)
+            if sym.Raw.[(symSlot SymRegion.OpenModBase) + i] = modId then hit <- true
+            i <- i + 1
+        hit
+
+/// Accessibility level (`0 = public`, `1 = internal`, `2 = private`) of module `modId`.
+let tcModAccessLevel (sym: SymStore) (modId: int) : int =
+    ensure fun r -> 0 <= r && r <= 2
+    if modId >= 0 && modId < SYM_CE_MOD_FLAGS_CAP then
+        let mf = sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + modId]
+        if (mf &&& (int ModFlag.Private)) <> 0 then 2
+        elif (mf &&& (int ModFlag.Internal)) <> 0 then 1
+        else 0
+    else 0
+
+/// Enforce accessibility (`Set 0161`): `public (0)` always allowed, `internal (1)` requires same project (`dirFindProjId`),
+/// `private (2)` requires same file (`dirFindFileIdx`) AND same enclosing nested module block when declared inside a nested module.
+/// @spec-rule: rule.accessibility.enforced@0161, rule.accessibility.private-file-or-block@0161
+let tcCanAccess (accLevel: int) (declOwnerMod: int) (declOff: int) (useOff: int) (sym: SymStore) (st: int array) : bool =
+    if accLevel <= 0 then true
+    elif accLevel = 1 then
+        dirFindProjId sym.Dir declOff = dirFindProjId sym.Dir useOff
+    else
+        let sameFile = dirFindFileIdx sym.Dir declOff = dirFindFileIdx sym.Dir useOff
+        if not sameFile then false
+        elif declOwnerMod >= 0 then st.[(stSlotIdx StateSlot.CurMod)] = declOwnerMod
+        else true
+
+/// Effective accessibility level (`0 = public`, `1 = internal`, `2 = private`) of function/member `flags` in `ownerMod`.
+/// @spec-rule: rule.accessibility.default-public@0161
+let tcFnAccessLevel (flags: int) (ownerMod: int) (sym: SymStore) : int =
+    ensure fun r -> 0 <= r && r <= 2
+    let selfAcc =
+        if hasFnFlag flags FnFlag.Private then 2
+        elif hasFnFlag flags FnFlag.Internal then 1
+        else 0
+    let modAcc = tcModAccessLevel sym ownerMod
+    if selfAcc > modAcc then selfAcc else modAcc
+
+/// Emit `CLEF6002` when function/member `fi` is not accessible at byte offset `useOff`.
+/// @spec-rule: rule.accessibility.enforced@0161, rule.accessibility.private-file-or-block@0161
+/// @spec-diag: CLEF6002@0161
+let tcCheckFnAccess (fi: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
+    if fi >= 0 && fi < SYM_FN_CAP then
+        let _sFn = sym.Core.Fn
+        let flags = _sFn.Flags.[fi]
+        let uTag = (flags >>> 16) &&& 4095
+        let ownerMod = if uTag > 0 then uTag - 1 else -1
+        let acc = tcFnAccessLevel flags ownerMod sym
+        if acc > 0 && not (tcCanAccess acc ownerMod _sFn.NameOff.[fi] useOff sym st) then
+            reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: declaration is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
+
+/// Effective accessibility level (`0 = public`, `1 = internal`, `2 = private`) of record `ri`.
+let tcRecAccessLevel (ri: int) (sym: SymStore) : int =
+    ensure fun r -> 0 <= r && r <= 2
+    if ri >= 0 && ri < SYM_REC_FLAGS_CAP then
+        let rf = sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri]
+        let selfAcc =
+            if (rf &&& (int RecFlag.Private)) <> 0 then 2
+            elif (rf &&& (int RecFlag.Internal)) <> 0 then 1
+            else 0
+        let modAcc = tcModAccessLevel sym sym.Core.Rec.DeclNode.[ri]
+        if selfAcc > modAcc then selfAcc else modAcc
+    else 0
+
+/// Effective accessibility level (`0 = public`, `1 = internal`, `2 = private`) of discriminated union `di`.
+let tcDuAccessLevel (di: int) (sym: SymStore) : int =
+    ensure fun r -> 0 <= r && r <= 2
+    if di >= 0 && di < SYM_DU_FLAGS_CAP then
+        let df = sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di]
+        let selfAcc =
+            if (df &&& (int DuFlag.Private)) <> 0 then 2
+            elif (df &&& (int DuFlag.Internal)) <> 0 then 1
+            else 0
+        let modAcc = tcModAccessLevel sym sym.Core.Du.OwnerMod.[di]
+        if selfAcc > modAcc then selfAcc else modAcc
+    else 0
+
+/// Emit `CLEF6002` when record `ri` is not accessible at byte offset `useOff`.
+/// @spec-rule: rule.accessibility.enforced@0161
+/// @spec-diag: CLEF6002@0161
+let tcCheckRecAccess (ri: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
+    if ri >= 0 && ri < SYM_REC_CAP then
+        let acc = tcRecAccessLevel ri sym
+        if acc > 0 then
+            let _sRec = sym.Core.Rec
+            if not (tcCanAccess acc _sRec.DeclNode.[ri] _sRec.NameOff.[ri] useOff sym st) then
+                reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: type is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
+
+/// Emit `CLEF6002` when discriminated union `di` is not accessible at byte offset `useOff`.
+/// @spec-rule: rule.accessibility.enforced@0161
+/// @spec-diag: CLEF6002@0161
+let tcCheckDuAccess (di: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
+    if di >= 0 && di < SYM_DU_CAP then
+        let acc = tcDuAccessLevel di sym
+        if acc > 0 then
+            let _sDu = sym.Core.Du
+            if not (tcCanAccess acc _sDu.OwnerMod.[di] _sDu.NameOff.[di] useOff sym st) then
+                reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: type is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
+
+/// Effective accessibility level (`0 = public`, `1 = internal`, `2 = private`) of enum `ei`.
+let tcEnumAccessLevel (ei: int) (sym: SymStore) : int =
+    ensure fun r -> 0 <= r && r <= 2
+    if ei >= 0 && ei < SYM_ENUM_CAP then
+        let mw = sym.Ext.Enum.MetaWord.[ei]
+        let selfAcc =
+            if (mw &&& ENUM_META_PRIV_BIT) <> 0 then 2
+            elif (mw &&& ENUM_META_INT_BIT) <> 0 then 1
+            else 0
+        let omTag = (mw >>> 17) &&& 4095
+        let ownerMod = if omTag > 0 then omTag - 1 else -1
+        let modAcc = tcModAccessLevel sym ownerMod
+        if selfAcc > modAcc then selfAcc else modAcc
+    else 0
+
+/// Emit `CLEF6002` when enum `ei` is not accessible at byte offset `useOff`.
+/// @spec-rule: rule.accessibility.enforced@0161
+/// @spec-diag: CLEF6002@0161
+let tcCheckEnumAccess (ei: int) (useOff: int) (useLen: int) (sym: SymStore) (st: int array) : unit =
+    if ei >= 0 && ei < SYM_ENUM_CAP then
+        let acc = tcEnumAccessLevel ei sym
+        if acc > 0 then
+            let _sEnum = sym.Ext.Enum
+            let omTag = (_sEnum.MetaWord.[ei] >>> 17) &&& 4095
+            let ownerMod = if omTag > 0 then omTag - 1 else -1
+            if not (tcCanAccess acc ownerMod _sEnum.NameOff.[ei] useOff sym st) then
+                reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: enum type is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
+
+/// Emit `CLEF6002` when compile-time literal `ci` (`let literal [private|internal]`) is not accessible at byte offset `useOff`.
+/// @spec-rule: rule.accessibility.enforced@0161, rule.accessibility.private-file-or-block@0161
+/// @spec-diag: CLEF6002@0161
+let tcCheckConstAccess (ci: int) (useOff: int) (useLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if ci >= 0 && ci < SYM_CONST_CAP then
+        let cOff = sym.Core.Const.NameOff.[ci]
+        let mutable foundMod = -2
+        let mutable foundFlags = 0
+        let mTot = st.[(stSlotIdx StateSlot.ModCnt)]
+        let _sMod = sym.Core.Mod
+        let mutable mi = 0
+        while mi < mTot && foundMod = -2 do
+            let subS = _sMod.C4.[mi]
+            let subC = _sMod.C5.[mi]
+            let mutable di = 0
+            while di < subC && foundMod = -2 do
+                let dn = ex.[subS + di]
+                if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclLit) && ast.F1.[dn].Idx >= 0 && tokStart tok ast.F1.[dn].Idx = cOff then
+                    foundMod <- mi
+                    foundFlags <- ast.Aux.[dn]
+                di <- di + 1
+            mi <- mi + 1
+        if foundMod = -2 then
+            let dS = st.[(stSlotIdx StateSlot.DeclStart)]
+            let dC = st.[(stSlotIdx StateSlot.DeclCnt)]
+            let mutable di = 0
+            while di < dC && foundMod = -2 do
+                let dn = ex.[dS + di]
+                if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclLit) && ast.F1.[dn].Idx >= 0 && tokStart tok ast.F1.[dn].Idx = cOff then
+                    foundMod <- -1
+                    foundFlags <- ast.Aux.[dn]
+                di <- di + 1
+        if foundMod >= -1 then
+            let acc = tcFnAccessLevel foundFlags foundMod sym
+            if acc > 0 && not (tcCanAccess acc foundMod cOff useOff sym st) then
+                reportOblDiagAt "CLEF6002 [SymbolNotAccessible]: literal declaration is not accessible from this scope" useOff useLen (int DiagKind.AccessNotAccessible) sym st
+
+/// Strictest accessibility level (`0 = public`, `1 = internal`, `2 = private`) of any nominal type appearing in `ty`.
+/// @spec-rule: rule.accessibility.no-leak@0161
+let rec tcTypeAccessLevel (ty: int) (sym: SymStore) (depth: int) : int =
+    require (0 <= depth && depth <= 16)
+    ensure fun r -> 0 <= r && r <= 2
+    decreases (16 - depth)
+    if depth >= 16 || ty <= (int PrimType.Comparison) then 0
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        tcRecAccessLevel (ty - (int TypeRange.RecBase)) sym
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
+        tcDuAccessLevel (ty - (int TypeRange.DuBase)) sym
+    elif isEnumTy ty then
+        tcEnumAccessLevel (ty - (int TypeRange.EnumBase)) sym
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let toff = ty - (int TypeRange.TupBase)
+        let ar = sym.Core.Tup.Arity.[toff]
+        let mutable mx = 0
+        let mutable k = 0
+        while k < ar && mx < 2 do
+            invariant (0 <= mx && mx <= 2)
+            let a = tcTypeAccessLevel (phgTupElemTy sym toff k) sym (depth + 1)
+            if a > mx then mx <- a
+            k <- k + 1
+        mx
+    elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
+        let rid = ty - (int TypeRange.ResBase)
+        let a = tcTypeAccessLevel sym.Core.Res.OkTy.[rid] sym (depth + 1)
+        let b = tcTypeAccessLevel sym.Core.Res.ErrTy.[rid] sym (depth + 1)
+        if a > b then a else b
+    elif ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
+        let fid = ty - (int TypeRange.FnBase)
+        let _sFnSig = sym.Core.FnSig
+        let mutable mx = tcTypeAccessLevel _sFnSig.RetTy.[fid] sym (depth + 1)
+        let pc = _sFnSig.ParamCnt.[fid]
+        let mutable k = 0
+        while k < pc && mx < 2 do
+            invariant (0 <= mx && mx <= 2)
+            let a = tcTypeAccessLevel (phgFnParamTy sym fid k) sym (depth + 1)
+            if a > mx then mx <- a
+            k <- k + 1
+        mx
+    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.ViewBase) && ty <= (int TypeRangeMax.ViewMax) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.ViewBase) + (ty - (int TypeRange.ViewBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.RoViewBase) && ty <= (int TypeRangeMax.RoViewMax) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.RoViewBase) + (ty - (int TypeRange.RoViewBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.WoViewBase) && ty <= (int TypeRangeMax.WoViewMax) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.WoViewBase) + (ty - (int TypeRange.WoViewBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.ListBase) && ty <= (int TypeRangeMax.ListMax) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.ListBase) + (ty - (int TypeRange.ListBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.InRefBase) && ty <= (int TypeRangeMax.InRefMax) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.InRefBase) + (ty - (int TypeRange.InRefBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.OutRefBase) && ty <= (int TypeRangeMax.OutRefMax) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.OutRefBase) + (ty - (int TypeRange.OutRefBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.ByRefBase) && ty <= (int TypeRangeMax.ByRefMax) then
+        tcTypeAccessLevel sym.Raw.[(symSlot SymRegion.ByRefBase) + (ty - (int TypeRange.ByRefBase))] sym (depth + 1)
+    else 0
+
+/// Emit `CLEF6001` when a declaration of accessibility `declAcc` (`0=public`, `1=internal`, `2=private`) exposes a less-accessible type `ty`.
+/// @spec-rule: rule.accessibility.no-leak@0161
+/// @spec-diag: CLEF6001@0161
+let tcCheckTypeNoLeak (declAcc: int) (ty: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
+    if declAcc < 2 then
+        let tyAcc = tcTypeAccessLevel ty sym 0
+        if tyAcc > declAcc then
+            reportOblDiagAt "CLEF6001 [LessAccessibleTypeExposed]: declaration exposes a less-accessible type" off len (int DiagKind.AccessLeak) sym st
+
+/// Locate an instance (`wantStatic = false`) or static (`wantStatic = true`) member named `(ns, nl)` on nominal type `ownerTy`.
+/// Pass 1 checks original & intrinsic members (always in scope, highest precedence).
+/// Pass 2 checks optional extension members in the current module or any opened module (most recently opened wins).
+/// @spec-rule: rule.type-extension.intrinsic.part-of-type@0169, rule.type-extension.optional.open-required@0169, rule.type-extension.optional.precedence@0169
+let findTypeMemberFn (ownerTy: int) (wantStatic: bool) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =
+    if ownerTy <= (int PrimType.Comparison) then -1
+    else
+        let _sFn = sym.Core.Fn
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let wantOwnerEnc = -(ownerTy + 1)
+        let mutable hit = -1
+        // Pass 1: original & intrinsic members (always beat optional extensions)
+        let mutable fi = 0
+        while fi < fnCnt && hit < 0 do
+            let flags = _sFn.Flags.[fi]
+            if hasFnFlag flags FnFlag.TypeMember
+               && not (hasFnFlag flags FnFlag.OptionalExt)
+               && (hasFnFlag flags FnFlag.StaticMember = wantStatic) then
+                let dn = _sFn.DeclNode.[fi]
+                if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx = wantOwnerEnc
+                   && bytesEq src _sFn.NameOff.[fi] _sFn.NameLen.[fi] src ns nl then
+                    hit <- fi
+            fi <- fi + 1
+        if hit >= 0 then hit
+        else
+            // Pass 2: optional extension members from current module or open modules
+            let curMod = st.[(stSlotIdx StateSlot.CurMod)]
+            let mutable optHit = -1
+            fi <- 0
+            while fi < fnCnt do
+                let flags = _sFn.Flags.[fi]
+                if hasFnFlag flags FnFlag.TypeMember
+                   && hasFnFlag flags FnFlag.OptionalExt
+                   && (hasFnFlag flags FnFlag.StaticMember = wantStatic) then
+                    let dn = _sFn.DeclNode.[fi]
+                    if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx = wantOwnerEnc
+                       && bytesEq src _sFn.NameOff.[fi] _sFn.NameLen.[fi] src ns nl then
+                        let uTag = (flags >>> 16) &&& 4095
+                        let extMod = if uTag > 0 then uTag - 1 else -1
+                        let inScope =
+                            if extMod >= 0 then extMod = curMod || openModContains sym extMod
+                            else curMod < 0
+                        if inScope then
+                            optHit <- fi
+                fi <- fi + 1
+            optHit
+
+/// Fallback lookup for qualified calls `TopMod.fn` targeting a file-level `module TopMod` (`DeclModHdr`).
+let findTopModHdrFn (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (mns: int) (mnl: int) (fns: int) (fnl: int) : int =
+    let dStart = st.[(stSlotIdx StateSlot.DeclStart)]
+    let dCnt = st.[(stSlotIdx StateSlot.DeclCnt)]
+    let _sFn = sym.Core.Fn
+    let mutable hit = -1
+    let mutable i = 0
+    while i < dCnt && hit < 0 do
+        let dn = ex.[dStart + i]
+        if dn >= 0 && (int ast.Kind.[dn]) = (int NodeKind.DeclModHdr) && ast.F2.[dn].Idx >= 0 then
+            let hTok = ast.F2.[dn].Idx
+            if bytesEq src (tokStart tok hTok) (tokLen tok hTok) src mns mnl then
+                let segStart = tokStart tok hTok
+                let mutable segEnd = src.Length
+                let mutable j = i + 1
+                while j < dCnt && segEnd = src.Length do
+                    let dn2 = ex.[dStart + j]
+                    if dn2 >= 0 && (int ast.Kind.[dn2]) = (int NodeKind.DeclModHdr) && ast.F1.[dn2].Idx >= 0 then
+                        segEnd <- tokStart tok ast.F1.[dn2].Idx
+                    j <- j + 1
+                let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+                let mutable fi = 0
+                while fi < fnCnt && hit < 0 do
+                    let flags = _sFn.Flags.[fi]
+                    let isLam = (flags >>> 3) &&& 1
+                    let ownerTag = (flags >>> 16) &&& 4095
+                    let noff = _sFn.NameOff.[fi]
+                    if isLam = 0 && ownerTag = 0 && not (hasFnFlag flags FnFlag.TypeMember)
+                       && noff >= segStart && noff < segEnd
+                       && bytesEq src noff _sFn.NameLen.[fi] src fns fnl then
+                        hit <- fi
+                    fi <- fi + 1
+        i <- i + 1
+    hit
+
 /// Locate the synthesized `member this.Dispose () : unit` function index for record type `ty`, or `-1`.
 let findTypeDisposeFn (ty: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
@@ -661,15 +990,14 @@ let findTypeDisposeFn (ty: int) (src: int array) (ast: AstSoA) (ex: int array) (
         if ri >= 0 && ri < SYM_REC_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.RecFlagsBase) + ri] &&& (int RecFlag.HasDispose)) <> 0 then
             let _sFn = sym.Core.Fn
             let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+            let wantOwnerEnc = -(ty + 1)
             let mutable hit = -1
             let mutable fi = 0
             while fi < fnCnt && hit < 0 do
                 let dn = _sFn.DeclNode.[fi]
-                if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx < 0 && _sFn.ParamCnt.[fi] = 1
+                if dn >= 0 && dn < ast.Ty.Length && ast.Ty.[dn].Idx = wantOwnerEnc && _sFn.ParamCnt.[fi] = 1
                    && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] "Dispose" then
-                    let p0 = ex.[_sFn.ParamStart.[fi]]
-                    if p0 >= 0 && p0 < ast.Ty.Length && ast.Ty.[p0].Idx = ty then
-                        hit <- fi
+                    hit <- fi
                 fi <- fi + 1
             hit
         else -1
@@ -735,7 +1063,7 @@ let findFnInMod (src: int array) (sym: SymStore) (st: int array) (modId: int) (n
             let flags = _sFn.Flags.[o]
             let isLam = (flags >>> 3) &&& 1
             let ownerTag = (flags >>> 16) &&& 4095
-            if isLam = 0 && ownerTag = wantTag && bytesEq src _sFn.NameOff.[o] _sFn.NameLen.[o] src ns nl then
+            if isLam = 0 && ownerTag = wantTag && not (hasFnFlag flags FnFlag.TypeMember) && bytesEq src _sFn.NameOff.[o] _sFn.NameLen.[o] src ns nl then
                 found <- i
                 doneScan <- true
             else
@@ -2119,7 +2447,7 @@ let rec tcTypesTupleCompat (t1: int) (t2: int) (inTuple: bool) (sym: SymStore) (
         else not inTuple
 
 /// @spec-rule: rule.access-kind.narrowing-only@0145, rule.signature.abstract-type.opaque@0162, rule.ffi.handle-opaque@0172, rule.js-boundary.no-subsumption-or-ops@0180, rule.js-boundary.no-widening@0180, rule.tensor-symmetry.requirement-established@0204, rule.tensor-symmetry.per-slot-dimension@0204
-/// @spec-diag: CLEF3043@0204, CLEF3047@0204, CLEF3049@0183, CLEF4031@0180, CLEF6013@0162, CLEF7015@0180
+/// @spec-diag: CLEF3043@0204, CLEF3047@0204, CLEF3049@0183, CLEF4031@0180, CLEF6013@0169, CLEF7015@0180
 let checkForeignCompat (expTy: int) (actTy: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
     if expTy <> (int PrimType.Unknown) && actTy <> (int PrimType.Unknown) && expTy <> actTy then
         let expIsTvar = expTy >= (int TypeRange.TvarBase) && expTy < (int TypeRange.FloatDimBase)

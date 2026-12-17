@@ -1790,10 +1790,14 @@ let checkContractsIncrementalSharded
                                 ccReportDiagAt "CCS8482 [ContractRefuted]: prove declaration body is statically false" tok ast dn (int DiagKind.ProofRefuted) sym st
                         else
                             if not (ccIsDeferredLawSchemaPred bodyN (dn + 1) src tok ast ex sym fEnv fMeta) then
-                                let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
                                 if (flags &&& (int FnFlag.CsLaw)) <> 0 then
+                                    let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
                                     ccReportDiagAt "CCS8510 [CarriedLawFailed]: carried closed-set prove law could not be discharged statically for a member type" tok ast dn (int DiagKind.CsLawFailed) sym st
+                                elif ccTryFindCounterexample (dn + 1) bodyN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 then
+                                    let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Falsifiable) 0 (-1)
+                                    ccReportDiagAt "CCS8483 [ContractFalsifiable]: prove declaration body is falsifiable (concrete counterexample exists)" tok ast dn (int DiagKind.ContractFalsifiable) sym st
                                 else
+                                    let _ = phgAddContract phgHdr phgCts (dn + 1) (dn + 1) (bodyN + 1) (-1) (int ContractKind.Prove) (int ContractDischarge.Unsettled) 0 (-1)
                                     ccReportDiagAt "CCS8483 [ContractUnsettled]: prove declaration body could not be discharged statically" tok ast dn (int DiagKind.ProofUnsettled) sym st
                     let mutable expFlags = 0
                     let rwBefore = ccPool.Raw.[(ccPoolSlot CcPoolRegion.RwCnt)]

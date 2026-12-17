@@ -528,6 +528,8 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                 ||| (if (gkR &&& (int GTypeFlag.NoEquality)) <> 0 then (int RecFlag.NoEquality) else 0)
                                 ||| (if (gkR &&& (int GTypeFlag.NoComparison)) <> 0 then (int RecFlag.NoComparison) else 0)
                                 ||| (if (gkR &&& (int GTypeFlag.RequireQualifiedAccess)) <> 0 then (int RecFlag.RequireQualifiedAccess) else 0)
+                                ||| (if (gkR &&& (int GTypeFlag.Private)) <> 0 then (int RecFlag.Private) else 0)
+                                ||| (if (gkR &&& (int GTypeFlag.Internal)) <> 0 then (int RecFlag.Internal) else 0)
                         if ri >= 0 && ri < SYM_REC_INV_CAP then
                             let gInvR = ast.Ty.[dn].Idx
                             sym.Raw.[(symSlot SymRegion.RecInvBase) + ri] <- if gInvR >= 0 then -(gInvR + 2) else 0
@@ -636,7 +638,9 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             (if (gkD &&& (int GTypeFlag.NoCopy)) <> 0 then (int DuFlag.NoCopy) else 0) |||
                             (if (gkD &&& (int GTypeFlag.NoEquality)) <> 0 then (int DuFlag.NoEquality) else 0) |||
                             (if (gkD &&& (int GTypeFlag.NoComparison)) <> 0 then (int DuFlag.NoComparison) else 0) |||
-                            (if (gkD &&& (int GTypeFlag.RequireQualifiedAccess)) <> 0 then (int DuFlag.RequireQualifiedAccess) else 0)
+                            (if (gkD &&& (int GTypeFlag.RequireQualifiedAccess)) <> 0 then (int DuFlag.RequireQualifiedAccess) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.Private)) <> 0 then (int DuFlag.Private) else 0) |||
+                            (if (gkD &&& (int GTypeFlag.Internal)) <> 0 then (int DuFlag.Internal) else 0)
                     sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScMono
                     sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
                     (int TypeRange.DuBase) + di
@@ -987,6 +991,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         let roN = ri
                         if tcTypeIsHiddenOutside _sRec.DeclNode.[roN] _sRec.NameOff.[roN] _sRec.NameLen.[roN] src sym st then
                             reportOblDiagAt "CCS8460 [SignatureConformance]: hidden type not exposed by module signature" nOffN nLenN (int DiagKind.SigConform) sym st
+                        tcCheckRecAccess ri nOffN nLenN sym st
                         (int TypeRange.RecBase) + ri
                     else
                         let di =
@@ -999,6 +1004,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                             let dooN = di
                             if tcTypeIsHiddenOutside (csDuOwnerMod sym di) _sDu.NameOff.[dooN] _sDu.NameLen.[dooN] src sym st then
                                 reportOblDiagAt "CCS8460 [SignatureConformance]: hidden type not exposed by module signature" nOffN nLenN (int DiagKind.SigConform) sym st
+                            tcCheckDuAccess di nOffN nLenN sym st
                             (int TypeRange.DuBase) + di
                         else
                             let ei =
@@ -1010,6 +1016,7 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                                 let eoN = ei
                                 if tcTypeIsHiddenOutside (tcEnumOwnerMod sym ei) _sEnum.NameOff.[eoN] _sEnum.NameLen.[eoN] src sym st then
                                     reportOblDiagAt "CCS8460 [SignatureConformance]: hidden type not exposed by module signature" nOffN nLenN (int DiagKind.SigConform) sym st
+                                tcCheckEnumAccess ei nOffN nLenN sym st
                                 (int TypeRange.EnumBase) + ei
                             else
                                 // Inside a `signature ... end` scope (`SYM_CS_CUR_SCOPE < 0`), resolve abstract types declared in the signature (`type Secret`) to a dedicated nameless opaque record (Â§6.4)!
@@ -2553,7 +2560,7 @@ let getFnTypeTag (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: in
 
 /// @spec-rule: rule.pattern.name-type@0042, rule.pattern.tuple.type@0042, rule.pattern.constant.type@0042, rule.pattern.record.type@0051, rule.pattern.union-case.type@0053, rule.pattern.cons.is-case-pattern@0059, rule.pattern.cons.enumerable-only@0060, rule.signature.abstract-type.opaque@0162
 /// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.or.matches@0042, rule.pattern.name-is-case@0087, rule.pattern.enumeration-constant@0057, rule.enumeration.constant-qualified@0077, rule.union-case.qualified@0073, rule.union-case.qualified.case-exists@0073, rule.pattern.name-is-literal@0087
-/// @spec-diag: CLEF3049@0183, CLEF4058@0073, CLEF6012@0162, CLEF6013@0162
+/// @spec-diag: CLEF3049@0183, CLEF4058@0073, CLEF6012@0162, CLEF6013@0169
 let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : unit =
     let _sConst = sym.Core.Const
     let _sDu = sym.Core.Du

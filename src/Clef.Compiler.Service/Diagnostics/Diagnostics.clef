@@ -228,6 +228,14 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.NoCopyImplicitCopy -> "CLEF4049"
     | DiagKind.RqaCaseAlone -> "CLEF4059"
     | DiagKind.NotComparable -> "CLEF4008"
+    | DiagKind.AccessLeak -> "CLEF6001"
+    | DiagKind.AccessNotAccessible -> "CLEF6002"
+    | DiagKind.MemberClashFieldOrCase -> "CLEF3016"
+    | DiagKind.MemberDuplicate -> "CLEF3017"
+    | DiagKind.TypeExtAbbrev -> "CLEF3021"
+    | DiagKind.TypeExtFieldsNotAllowed -> "CLEF3022"
+    | DiagKind.ProofVacuous -> "CLEF1002"
+    | DiagKind.ContractFalsifiable -> "CCS8483"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -258,6 +266,14 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.NoCopyImplicitCopy -> "NoCopyImplicitCopy"
     | DiagKind.RqaCaseAlone -> "RequireQualifiedAccessCaseAlone"
     | DiagKind.NotComparable -> "TypeNotComparable"
+    | DiagKind.AccessLeak -> "LessAccessibleTypeExposed"
+    | DiagKind.AccessNotAccessible -> "SymbolNotAccessible"
+    | DiagKind.MemberClashFieldOrCase -> "MemberClashesWithFieldOrCase"
+    | DiagKind.MemberDuplicate -> "DuplicateMemberName"
+    | DiagKind.TypeExtAbbrev -> "TypeExtensionOnAbbreviation"
+    | DiagKind.TypeExtFieldsNotAllowed -> "TypeExtensionFieldsNotAllowed"
+    | DiagKind.ProofVacuous -> "ProofVacuous"
+    | DiagKind.ContractFalsifiable -> "ContractFalsifiable"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -530,6 +546,14 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.NoCopyImplicitCopy -> "Cannot implicitly copy a value of a `noCopy` type; pass by `inref`/`byref` or write an explicit copy `{ x }` / `{ x with ... }`"
     | DiagKind.RqaCaseAlone -> "Union case of a `requireQualifiedAccess` type must be written qualified with its type name (e.g. `T.Case`)"
     | DiagKind.NotComparable -> "Type does not support this equality or ordering comparison (`noEquality`, `noComparison`, or non-comparable element)"
+    | DiagKind.AccessLeak -> "Public or internal declaration exposes a less-accessible type in its signature or representation"
+    | DiagKind.AccessNotAccessible -> "Declaration is not accessible from this scope (`private` or `internal`)"
+    | DiagKind.MemberClashFieldOrCase -> "Member name clashes with a record field or union case of the same type"
+    | DiagKind.MemberDuplicate -> "Duplicate member name on the same type"
+    | DiagKind.TypeExtAbbrev -> "Type extensions cannot be declared on a type abbreviation"
+    | DiagKind.TypeExtFieldsNotAllowed -> "Type extensions may only declare members, not record fields or union cases"
+    | DiagKind.ProofVacuous -> "Contradictory or unsatisfiable `require` premises make this contract vacuous"
+    | DiagKind.ContractFalsifiable -> "Contract predicate is falsifiable: a concrete counterexample satisfies the premises and violates the obligation"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 
@@ -610,6 +634,14 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.UseEscapesScope -> "Consume the resource inside the `use` scope and return only owned/copied results that do not reference it"
     | DiagKind.UseNotDisposable -> "Define `member this.Dispose () : unit = ...` on the resource type, or bind with `let` instead of `use`"
     | DiagKind.UseManualDispose -> "Remove the explicit `.Dispose ()` call (or bind with `let` if manual disposal is intended)"
+    | DiagKind.AccessLeak -> "Lower the enclosing declaration's accessibility to match the referenced type, or widen the referenced type's accessibility"
+    | DiagKind.AccessNotAccessible -> "Widen the target declaration's accessibility (`internal` or `public`) or access it from its defining file/project"
+    | DiagKind.MemberClashFieldOrCase -> "Rename the member so it does not collide with any field or union case of the type"
+    | DiagKind.MemberDuplicate -> "Give each intrinsic member on the type a distinct name"
+    | DiagKind.TypeExtAbbrev -> "Extend the underlying nominal record, union, or enumeration type instead of its abbreviation"
+    | DiagKind.TypeExtFieldsNotAllowed -> "Use `type T with member ...` to attach members; fields and cases belong on the original type definition"
+    | DiagKind.ProofVacuous -> "Fix the contradictory `require` preconditions so at least one valid input satisfies them"
+    | DiagKind.ContractFalsifiable -> "Strengthen the `require` preconditions or fix the implementation/postcondition to handle the boundary case"
     | _ -> ""
 
 // -------------------------------------------------------------------------
@@ -765,11 +797,15 @@ let diagCollectAll (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array)
     let mutable ci = 0
     while ci < ctCnt do
         let cDs = phgContractDischarge phgCts ci
-        if cDs = (int ContractDischarge.Refuted) || cDs = (int ContractDischarge.Unsettled) then
+        if cDs = (int ContractDischarge.Refuted) || cDs = (int ContractDischarge.Unsettled) || cDs = (int ContractDischarge.Falsifiable) || cDs = (int ContractDischarge.Vacuous) then
             let siteN = phgContractSite phgCts ci
             let (off, len) = diagAstSpan tok ast (siteN - 1)
             let cKind = phgContractKind phgCts ci
-            let cid = if cDs = (int ContractDischarge.Refuted) then (int DiagKind.ProofRefuted) else (int DiagKind.ProofUnsettled)
+            let cid =
+                if cDs = (int ContractDischarge.Refuted) then (int DiagKind.ProofRefuted)
+                elif cDs = (int ContractDischarge.Falsifiable) then (int DiagKind.ContractFalsifiable)
+                elif cDs = (int ContractDischarge.Vacuous) then (int DiagKind.ProofVacuous)
+                else (int DiagKind.ProofUnsettled)
             diagPushDedup off len cid cKind diags cntRef cap
         ci <- ci + 1
     cntRef.[0]
@@ -826,7 +862,7 @@ let diagComputeAnalysisStats (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: Ph
         | ContractDischarge.Product ->
             outStats.[5] <- outStats.[5] + 1
             outStats.[14] <- outStats.[14] + 1
-        | ContractDischarge.Refuted -> outStats.[6] <- outStats.[6] + 1
+        | ContractDischarge.Refuted | ContractDischarge.Falsifiable | ContractDischarge.Vacuous -> outStats.[6] <- outStats.[6] + 1
         | ContractDischarge.Unsettled -> outStats.[7] <- outStats.[7] + 1
         | _ -> ()
         ci <- ci + 1

@@ -1408,7 +1408,177 @@ let ccIsDeferredLawSchemaPred (predN: int) (ownerNid: int) (src: int array) (tok
             sym.Raw.[(symSlot SymRegion.CsCurScope)] <- savedScL
             hit
 
-/// @spec-rule: rule.ensure.obligation@0038, rule.ensure.last-in-lemma@0039, rule.lemma.ends-in-ensure@0039, rule.contracts.erased-clauses-proof-only@0038, rule.bits.select.value@0140
+/// Sound certified counterexample finder for the 4th standing `Falsifiable` (`Set 0009`).
+/// Strictly enforces `rule.standing.unknown-not-reported-otherwise@0009`:
+///   - Bails out (returns `false` -> stays `Unsettled`) whenever e-graph terms, mutations, quantified facts,
+///     LIA constraints, or derived `let`-bindings could cause a conservative over-approximation.
+///   - Assigns concrete values ONLY to all formal integer parameters of `ownerNid` (never derived temps).
+///   - Certifies that EVERY `require` premise of `ownerNid` evaluates to `ProofOutcome.Proved` under the
+///     complete concrete parameter assignment AND `predN` evaluates to `ProofOutcome.Refuted`.
+/// @spec-rule: rule.standing.exactly-one@0009, rule.standing.unknown-not-reported-otherwise@0009
+let ccTryFindCounterexampleEx (ownerNid: int) (predN: int) (retNid: int) (rTok: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subP: int array) (subA: int array) (sc: int) : bool =
+    require (sc >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    if predN < 0 || ownerNid <= 0 ||
+       fMeta.[fmSlot FMetaSlot.QFactCnt] > 0 ||
+       fMeta.[fmSlot FMetaSlot.MutCnt] > 0 ||
+       fMeta.[fmSlot FMetaSlot.LinCnt] > 0 ||
+       fMeta.[fmSlot FMetaSlot.DefCnt] > 0 ||
+       relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 ||
+       ccStateIsContradictory fEnv relEnv fMeta then false
+    else
+        let dn = ownerNid - 1
+        let dKind = if dn >= 0 && dn < ast.Kind.Length then (int ast.Kind.[dn]) else 0
+        let isFnLike = dKind = (int NodeKind.DeclFn) || dKind = (int NodeKind.DeclProve)
+        if not isFnLike then false
+        else
+            let pStart = ast.F2.[dn].Idx
+            let pCnt = ast.F3.[dn].Idx
+            let bodyN = ast.F5.[dn]
+            if pCnt <= 0 || pCnt > 4 || pStart < 0 || pStart + pCnt > ex.Length then false
+            else
+                // Only certify when every formal parameter is an integer parameter present in `fEnv`.
+                let pHashes : int array = Array.zeroCreate 4
+                let pFIdx : int array = Array.create 4 (-1)
+                let mutable allIntParams = true
+                let mutable pi = 0
+                while pi < pCnt && allIntParams do
+                    invariant (0 <= pi && pi <= pCnt)
+                    decreases (pCnt - pi)
+                    let pn = ex.[pStart + pi]
+                    let pnt = if pn >= 0 && pn < ast.F1.Length then ast.F1.[pn].Idx else -1
+                    let pTy = if pn >= 0 && pn < ast.Ty.Length then ast.Ty.[pn].Idx else (int PrimType.Unknown)
+                    if pnt < 0 || (pTy <> (int PrimType.Int) && not (isIntDimType pTy)) then
+                        allIntParams <- false
+                    else
+                        let ph = ccHashSlice src (tokStart tok pnt) (tokLen tok pnt)
+                        let fi = feFind fEnv fMeta ph
+                        if fi < 0 then allIntParams <- false
+                        else
+                            pHashes.[pi] <- ph
+                            pFIdx.[pi] <- fi
+                    pi <- pi + 1
+                if not allIntParams then false
+                else
+                    let reqList : int array = Array.zeroCreate 16
+                    let ensListTmp : int array = Array.zeroCreate 16
+                    let cCnts : int array = Array.zeroCreate 2
+                    if bodyN >= 0 then ccCollectFnClauses bodyN ast ex reqList ensListTmp cCnts
+                    let reqCnt = cCnts.[ccntSlot ClauseCntSlot.Req]
+                    let sp = ccPoolPush ccPool fEnv relEnv fMeta
+                    if sp < 0 then false
+                    else
+                        let fv = fEnv.Var
+                        let emptyP : int array = Array.zeroCreate 1
+                        let wSubP : int array = Array.zeroCreate 2
+                        let wSubA : int array = Array.zeroCreate 2
+                        let canLateBind = sc = 0 && rTok >= 0 && retNid >= 0
+                        if canLateBind then
+                            wSubP.[0] <- ccHashSlice src (tokStart tok rTok) (tokLen tok rTok)
+                            wSubA.[0] <- retNid
+                        let mutable found = false
+                        // Helper check: given complete parameter pinning already in `fEnv`, verify ALL `require` premises are Proved and `predN` is Refuted.
+                        if pCnt = 1 then
+                            let idx0 = pFIdx.[0]
+                            let vh0 = pHashes.[0]
+                            let hLo = feHasLo fv idx0
+                            let loV = fv.Lo.[idx0]
+                            let hHi = feHasHi fv idx0
+                            let hiV = fv.Hi.[idx0]
+                            let cands : int array = Array.zeroCreate 5
+                            let mutable cCnt = 0
+                            if hLo <> 0 then
+                                cands.[cCnt] <- loV
+                                cCnt <- cCnt + 1
+                            if hHi <> 0 && (hLo = 0 || hiV <> loV) && cCnt < 5 then
+                                cands.[cCnt] <- hiV
+                                cCnt <- cCnt + 1
+                            if cCnt < 5 && (hLo = 0 || 0 >= loV) && (hHi = 0 || 0 <= hiV) then
+                                cands.[cCnt] <- 0
+                                cCnt <- cCnt + 1
+                            if cCnt < 5 && (hLo = 0 || -1 >= loV) && (hHi = 0 || -1 <= hiV) then
+                                cands.[cCnt] <- -1
+                                cCnt <- cCnt + 1
+                            if cCnt < 5 && (hLo = 0 || 1 >= loV) && (hHi = 0 || 1 <= hiV) then
+                                cands.[cCnt] <- 1
+                                cCnt <- cCnt + 1
+                            let mutable ci = 0
+                            while ci < cCnt && not found do
+                                invariant (0 <= ci && ci <= cCnt)
+                                decreases (cCnt - ci)
+                                let cVal = cands.[ci]
+                                ccPoolRestore ccPool sp fEnv relEnv fMeta
+                                feAddLo fEnv fMeta vh0 cVal
+                                feAddHi fEnv fMeta vh0 cVal
+                                if not (ccStateIsContradictory fEnv relEnv fMeta) then
+                                    let mutable allReqProved = true
+                                    let mutable ri = 0
+                                    while ri < reqCnt && allReqProved do
+                                        invariant (0 <= ri && ri <= reqCnt)
+                                        decreases (reqCnt - ri)
+                                        let rPred = ast.F2.[reqList.[ri]].Idx
+                                        if ccEvalPred rPred src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyP 0 0 <> (int ProofOutcome.Proved) then
+                                            allReqProved <- false
+                                        ri <- ri + 1
+                                    if allReqProved then
+                                        let ev =
+                                            if canLateBind && ccIsRuntimeArithSafe retNid src tok ast fEnv relEnv fMeta 0 then
+                                                ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool wSubP wSubA 1 0
+                                            else
+                                                ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+                                        if ev = (int ProofOutcome.Refuted) then
+                                            found <- true
+                                ci <- ci + 1
+                        else
+                            // Multi-parameter (`2 <= pCnt <= 4`): simultaneous complete boundary assignments (`all-lo/0`, `all-hi/0`, `all-0/lo/hi`)
+                            let mutable mode = 0
+                            while mode < 3 && not found do
+                                invariant (0 <= mode && mode <= 3)
+                                decreases (3 - mode)
+                                ccPoolRestore ccPool sp fEnv relEnv fMeta
+                                let mutable uj = 0
+                                while uj < pCnt do
+                                    invariant (0 <= uj && uj <= pCnt)
+                                    decreases (pCnt - uj)
+                                    let idx = pFIdx.[uj]
+                                    let vh = pHashes.[uj]
+                                    let hLo = feHasLo fv idx
+                                    let loV = fv.Lo.[idx]
+                                    let hHi = feHasHi fv idx
+                                    let hiV = fv.Hi.[idx]
+                                    let pickV =
+                                        if mode = 0 then (if hLo <> 0 then loV elif hHi <> 0 && hiV < 0 then hiV else 0)
+                                        elif mode = 1 then (if hHi <> 0 then hiV elif hLo <> 0 && loV > 0 then loV else 0)
+                                        else (if (hLo = 0 || 0 >= loV) && (hHi = 0 || 0 <= hiV) then 0 elif hLo <> 0 then loV else hiV)
+                                    feAddLo fEnv fMeta vh pickV
+                                    feAddHi fEnv fMeta vh pickV
+                                    uj <- uj + 1
+                                if not (ccStateIsContradictory fEnv relEnv fMeta) then
+                                    let mutable allReqProved = true
+                                    let mutable ri = 0
+                                    while ri < reqCnt && allReqProved do
+                                        invariant (0 <= ri && ri <= reqCnt)
+                                        decreases (reqCnt - ri)
+                                        let rPred = ast.F2.[reqList.[ri]].Idx
+                                        if ccEvalPred rPred src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyP 0 0 <> (int ProofOutcome.Proved) then
+                                            allReqProved <- false
+                                        ri <- ri + 1
+                                    if allReqProved then
+                                        let ev =
+                                            if canLateBind && ccIsRuntimeArithSafe retNid src tok ast fEnv relEnv fMeta 0 then
+                                                ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool wSubP wSubA 1 0
+                                            else
+                                                ccEvalPred predN src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc 0
+                                        if ev = (int ProofOutcome.Refuted) then
+                                            found <- true
+                                mode <- mode + 1
+                        ccPoolPop ccPool sp fEnv relEnv fMeta
+                        found
+
+let ccTryFindCounterexample (ownerNid: int) (predN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (subP: int array) (subA: int array) (sc: int) : bool =
+    require (sc >= 0 && fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    ccTryFindCounterexampleEx ownerNid predN (-1) (-1) src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc
+
+/// @spec-rule: rule.ensure.obligation@0038, rule.ensure.last-in-lemma@0039, rule.lemma.ends-in-ensure@0039, rule.contracts.erased-clauses-proof-only@0038, rule.bits.select.value@0140, rule.standing.exactly-one@0009
 let ccVerifyEnsuresAt (retNid: int) (ownerNid: int) (ensList: int array) (ensCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgCts: PhgCtsSoA) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -1660,8 +1830,12 @@ let ccVerifyEnsuresAt (retNid: int) (ownerNid: int) (ensList: int array) (ensCnt
                 ccIsDeferredLawSchemaPred predN ownerNid src tok ast ex sym fEnv fMeta ||
                 (rTok >= 0 && effRetNid >= 0 && ccIsDeferredLawSchemaPred effRetNid ownerNid src tok ast ex sym fEnv fMeta)
             if not deferSchema then
-                let _ = phgAddContract phgHdr phgCts ownerNid (en + 1) (predN + 1) (-1) (int ContractKind.Ensure) (int ContractDischarge.Unsettled) 0 (-1)
-                ccReportDiag "CCS8483 [ContractUnsettled]: ensure postcondition not discharged at return" st
+                if ccTryFindCounterexampleEx ownerNid predN retNid rTok src tok ast ex sym st fEnv relEnv fMeta ccPool subP subA sc then
+                    let _ = phgAddContract phgHdr phgCts ownerNid (en + 1) (predN + 1) (-1) (int ContractKind.Ensure) (int ContractDischarge.Falsifiable) 0 (-1)
+                    ccReportDiag "CCS8483 [ContractFalsifiable]: ensure postcondition is falsifiable (concrete counterexample exists)" st
+                else
+                    let _ = phgAddContract phgHdr phgCts ownerNid (en + 1) (predN + 1) (-1) (int ContractKind.Ensure) (int ContractDischarge.Unsettled) 0 (-1)
+                    ccReportDiag "CCS8483 [ContractUnsettled]: ensure postcondition not discharged at return" st
         ei <- ei + 1
 
 /// Resolve an immutable `let` binding (`FE_DEF`) for a distribution/trace pair variable.
