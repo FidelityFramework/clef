@@ -315,8 +315,19 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
                 tcCheckTypeNoLeak (tcRecAccessLevel ri sym) fTy (tokStart tok fTok) (tokLen tok fTok) sym st
                 noteBoxNeed sym fTy st
                 let fo = fldStart + fi
-                _sRecFld.NameOff.[fo] <- tokStart tok fTok
-                _sRecFld.NameLen.[fo] <- tokLen tok fTok
+                let fNs = tokStart tok fTok
+                let fNl = tokLen tok fTok
+                let mutable dupF = false
+                let mutable prevF = 0
+                while prevF < fi && not dupF do
+                    let pfo = fldStart + prevF
+                    if bytesEq src _sRecFld.NameOff.[pfo] _sRecFld.NameLen.[pfo] src fNs fNl then dupF <- true
+                    prevF <- prevF + 1
+                if dupF then
+                    /// @spec-diag: CLEF4047@0052
+                    recordTypeDiag fNs fNl (int DiagKind.RecFieldTwice) sym st
+                _sRecFld.NameOff.[fo] <- fNs
+                _sRecFld.NameLen.[fo] <- fNl
                 _sRecFld.Ty.[fo] <- fTy
                 _sRecFld.Flags.[fo] <- ri ||| (if fIsMut then (int RecFldFlag.Mutable) else 0)
                 if fIsMut && ri >= 0 && ri < SYM_REC_FLAGS_CAP then
@@ -384,6 +395,27 @@ let resolveTypeBodies (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA)
                 _sDuCase.P0.[co] <- p0
                 _sDuCase.P1.[co] <- p1
                 _sDuCase.P2.[co] <- p2OrOff
+                // Record optional named payload fields (`of width: int * height: int`) and check duplicates (`CLEF4056`)
+                /// @spec-rule: rule.pattern.union-case.by-field-name.field-once@0071
+                /// @spec-diag: CLEF4056@0071
+                let mutable np = 0
+                while np < pCnt && np < 3 do
+                    let pn = ex.[pExStart + np]
+                    if pn >= 0 && (int ast.Kind.[pn]) = (int NodeKind.TyNamedFld) then
+                        let fnTok = ast.F1.[pn].Idx
+                        let fnOff = tokStart tok fnTok
+                        let fnLen = tokLen tok fnTok
+                        let mutable dupPf = false
+                        let mutable pp = 0
+                        while pp < np && not dupPf do
+                            let po = phgDuCaseFldNameOff sym co pp
+                            let pl = phgDuCaseFldNameLen sym co pp
+                            if pl > 0 && bytesEq src po pl src fnOff fnLen then dupPf <- true
+                            pp <- pp + 1
+                        if dupPf then
+                            recordTypeDiag fnOff fnLen (int DiagKind.UnionFieldTwice) sym st
+                        phgSetDuCaseFldName sym co np fnOff fnLen
+                    np <- np + 1
                 let isRqaBody = di >= 0 && di < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + di] &&& (int DuFlag.RequireQualifiedAccess)) <> 0
                 if not isRqaBody then
                     insertDuCaseHash src sym (caseStart + ci) cNs cNl

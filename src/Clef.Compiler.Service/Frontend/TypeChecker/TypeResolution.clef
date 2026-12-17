@@ -186,6 +186,19 @@ let rec tcTypeContainsTvar (ty: int) (sym: SymStore) (depth: int) : bool =
                 if tcTypeContainsTvar (phgFnParamTy sym fso i) sym (depth + 1) then hit <- true
                 i <- i + 1
             hit
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) && hasRecFlag sym (ty - (int TypeRange.RecBase)) RecFlag.Anon then
+        let riA = ty - (int TypeRange.RecBase)
+        let rfStart = sym.Core.Rec.FldStart.[riA]
+        let fCnt = sym.Core.Rec.FldCnt.[riA]
+        let lim = if fCnt < 0 then 0 elif fCnt > 64 then 64 else fCnt
+        let mutable hit = false
+        let mutable fi = 0
+        while fi < lim && not hit do
+            invariant (0 <= fi && fi <= lim)
+            decreases (lim - fi)
+            if tcTypeContainsTvar sym.Core.RecFld.Ty.[rfStart + fi] sym (depth + 1) then hit <- true
+            fi <- fi + 1
+        hit
     elif (ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase)) || (ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase)) then
         let wantKind = if ty < (int TypeRange.DuBase) then GenericTypeKind.Record else GenericTypeKind.Union
         let targetId = if wantKind = GenericTypeKind.Record then ty - (int TypeRange.RecBase) else ty - (int TypeRange.DuBase)
@@ -627,6 +640,13 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                         _sDuCase.P0.[co] <- p0
                         _sDuCase.P1.[co] <- p1
                         _sDuCase.P2.[co] <- p2OrOff
+                        let mutable npG = 0
+                        while npG < pCnt && npG < 3 do
+                            let pnG = ex.[pExStart + npG]
+                            if pnG >= 0 && (int ast.Kind.[pnG]) = (int NodeKind.TyNamedFld) then
+                                let fnTokG = ast.F1.[pnG].Idx
+                                phgSetDuCaseFldName sym co npG (tokStart tok fnTokG) (tokLen tok fnTokG)
+                            npG <- npG + 1
                         ci <- ci + 1
                     _sDu.DeclNode.[doo] <- maxPay
                     if di >= 0 && di < SYM_DU_FLAGS_CAP then
@@ -1065,6 +1085,40 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
         | NodeKind.TyOpt ->
             let inner = resolveTypeNodeRec 0 ast.F1.[o].Idx 0 0 0 0 src tok ast ex sym st
             internOptType sym st inner
+        | NodeKind.TyNamedFld ->
+            resolveTypeNodeRec 0 ast.F2.[o].Idx 0 0 0 0 src tok ast ex sym st
+        | NodeKind.TyAnonRec ->
+            /// @spec-rule: rule.type.anonymous-record.same-type@0052
+            /// @spec-diag: CLEF4047@0052
+            let fStart = ast.F1.[o].Idx
+            let fCnt = ast.F2.[o].Idx
+            let isStructA = ast.F4.[o].Idx <> 0
+            if fCnt <= 0 then
+                (int PrimType.Unknown)
+            else
+                let nOffs : int array = Array.zeroCreate fCnt
+                let nLens : int array = Array.zeroCreate fCnt
+                let fTys : int array = Array.zeroCreate fCnt
+                let mutable fi = 0
+                while fi < fCnt do
+                    let fn = ex.[fStart + fi]
+                    let fTok = ast.F1.[fn].Idx
+                    let fNs = tokStart tok fTok
+                    let fNl = tokLen tok fTok
+                    let mutable dupA = false
+                    let mutable pi = 0
+                    while pi < fi && not dupA do
+                        if bytesEq src nOffs.[pi] nLens.[pi] src fNs fNl then dupA <- true
+                        pi <- pi + 1
+                    if dupA then
+                        recordTypeDiag fNs fNl (int DiagKind.RecFieldTwice) sym st
+                    nOffs.[fi] <- fNs
+                    nLens.[fi] <- fNl
+                    let ft = resolveTypeNodeRec 0 ast.F2.[fn].Idx 0 0 0 0 src tok ast ex sym st
+                    noteBoxNeed sym ft st
+                    fTys.[fi] <- ft
+                    fi <- fi + 1
+                internAnonRecType src sym st fCnt nOffs nLens fTys isStructA
         | NodeKind.TyTup ->
             let eStart = ast.F1.[o].Idx
             let cnt = ast.F2.[o].Idx
@@ -1349,6 +1403,23 @@ let rec tcUnifyTypePattern (tyNode: int) (actTy: int) (tpStart: int) (tpCnt: int
         | NodeKind.TyOpt ->
             if actTy >= (int TypeRange.OptBase) && actTy < (int TypeRange.ResBase) then
                 tcUnifyTypePattern ast.F1.[o].Idx sym.Raw.[(symSlot SymRegion.OptBase) + (actTy - (int TypeRange.OptBase))] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+        | NodeKind.TyNamedFld ->
+            tcUnifyTypePattern ast.F2.[o].Idx actTy tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+        | NodeKind.TyAnonRec ->
+            if actTy >= (int TypeRange.RecBase) && actTy < (int TypeRange.DuBase) then
+                let riA = actTy - (int TypeRange.RecBase)
+                if hasRecFlag sym riA RecFlag.Anon then
+                    let fStart = ast.F1.[o].Idx
+                    let fCnt = ast.F2.[o].Idx
+                    let rfStart = sym.Core.Rec.FldStart.[riA]
+                    let mutable i = 0
+                    while i < fCnt do
+                        let fn = ex.[fStart + i]
+                        let fTok = ast.F1.[fn].Idx
+                        let fIdx = findRecField src sym riA (tokStart tok fTok) (tokLen tok fTok)
+                        if fIdx >= 0 then
+                            tcUnifyTypePattern ast.F2.[fn].Idx sym.Core.RecFld.Ty.[rfStart + fIdx] tpStart tpCnt inferred src tok ast ex sym (depth + 1)
+                        i <- i + 1
         | NodeKind.TyTup ->
             if actTy >= (int TypeRange.TupBase) && actTy < (int TypeRange.OptBase) then
                 let eStart = ast.F1.[o].Idx
@@ -2766,10 +2837,108 @@ let rec checkPattern (pid: int) (scrutTy: int) (src: int array) (tok: TokenSoA) 
             let sStart = ast.F2.[o].Idx
             let sCnt = ast.F3.[o].Idx
             let qualPack = ast.Aux.[o]
+            let isNamedPayPat = ast.F5.[o] = 1
             if qualPack <> 0 then
                 ast.Aux.[o] <- 0
             if tcIsAbsAbbrevTy scrutTy sym then
                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on opaque abstract type outside its defining sealed module" (tokStart tok nt) (tokLen tok nt) (int DiagKind.OpaqueType) sym st
+            elif isNamedPayPat then
+                /// Named union payload pattern: `C (f1 = p1; ...)` (`Set 0071`)
+                /// Rewrites in place to positional `PatCtor` with `PatWild` in omitted slots.
+                /// @spec-rule: rule.pattern.union-case.by-field-name.matches@0071, rule.pattern.union-case.by-field-name.may-omit@0071, rule.pattern.union-case.by-field-name.field-exists@0071, rule.pattern.union-case.by-field-name.field-once@0071
+                /// @spec-diag: CLEF4056@0071, CLEF4057@0071
+                let mutable ciN = -1
+                let mutable qualOk = true
+                if qualPack <> 0 then
+                    let qualT = (qualPack &&& 1073741823) - 1
+                    let modT = (qualPack >>> 30) - 1
+                    let mutable qDi = -1
+                    if modT >= 0 then
+                        let mIdC = findMod src sym st (tokStart tok modT) (tokLen tok modT)
+                        if mIdC >= 0 then qDi <- findDuInMod src sym mIdC (tokStart tok qualT) (tokLen tok qualT)
+                    elif qualT >= 0 then
+                        qDi <- findDuByNameScoped src sym st st.[(stSlotIdx StateSlot.CurMod)] (tokStart tok qualT) (tokLen tok qualT)
+                    if qDi >= 0 && (scrutTy = (int PrimType.Unknown) || scrutTy = (int TypeRange.DuBase) + qDi) then
+                        ciN <- findDuCaseForDu src sym qDi (tokStart tok nt) (tokLen tok nt)
+                    else
+                        qualOk <- false
+                else
+                    if scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.TupBase) then
+                        let c0 = findDuCaseForDu src sym (scrutTy - (int TypeRange.DuBase)) (tokStart tok nt) (tokLen tok nt)
+                        ciN <- if c0 >= 0 then c0 else findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                    else
+                        ciN <- findDuCase src sym st (tokStart tok nt) (tokLen tok nt)
+                if qualOk && ciN >= 0 && _sDuCase.PayCnt.[ciN] > 0 then
+                    let co = ciN
+                    let pDuId = _sDuCase.DuId.[co]
+                    let pDooC = pDuId
+                    if qualPack = 0 && pDuId >= 0 && pDuId < SYM_DU_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.DuFlagsBase) + pDuId] &&& (int DuFlag.RequireQualifiedAccess)) <> 0 then
+                        recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.RqaCaseAlone) sym st
+                    elif tcTypeIsHiddenOutside (csDuOwnerMod sym pDuId) _sDu.NameOff.[pDooC] _sDu.NameLen.[pDooC] src sym st then
+                        reportOblDiagAt "CCS8460 [SignatureConformance]: hidden discriminated union not exposed by module signature" (tokStart tok nt) (tokLen tok nt) (int DiagKind.SigConform) sym st
+                    elif csDuIsAbstract sym pDuId && csDuOwnerMod sym pDuId <> st.[(stSlotIdx StateSlot.CurMod)] then
+                        reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot pattern-match on abstract discriminated union outside defining module" (tokStart tok nt) (tokLen tok nt) (int DiagKind.OpaqueType) sym st
+                    else
+                        checkForeignCompat scrutTy ((int TypeRange.DuBase) + pDuId) (tokStart tok nt) (tokLen tok nt) sym st
+                    let payCnt = _sDuCase.PayCnt.[co]
+                    let slots : int array = Array.create (if payCnt > 0 then payCnt else 1) (-1)
+                    let mutable piN = 0
+                    while piN < sCnt do
+                        let fTok = ex.[sStart + piN * 2]
+                        let subP = ex.[sStart + piN * 2 + 1]
+                        let fOff = tokStart tok fTok
+                        let fLen = tokLen tok fTok
+                        let mutable matchSlot = -1
+                        let mutable si = 0
+                        while si < payCnt && si < 3 && matchSlot < 0 do
+                            let dOff = phgDuCaseFldNameOff sym co si
+                            let dLen = phgDuCaseFldNameLen sym co si
+                            if dLen > 0 && bytesEq src dOff dLen src fOff fLen then
+                                matchSlot <- si
+                            si <- si + 1
+                        if matchSlot < 0 then
+                            recordTypeDiag fOff fLen (int DiagKind.UnionNoSuchField) sym st
+                        elif slots.[matchSlot] >= 0 then
+                            recordTypeDiag fOff fLen (int DiagKind.UnionFieldTwice) sym st
+                        else
+                            slots.[matchSlot] <- subP
+                        piN <- piN + 1
+                    let newStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if newStart >= 0 && newStart + payCnt <= ex.Length then
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- newStart + payCnt
+                        let mutable wi = 0
+                        while wi < payCnt do
+                            if slots.[wi] >= 0 then
+                                ex.[newStart + wi] <- slots.[wi]
+                            else
+                                let wildN = st.[(stSlotIdx StateSlot.AstCnt)]
+                                if wildN >= 0 && wildN < ast.Kind.Length then
+                                    st.[(stSlotIdx StateSlot.AstCnt)] <- wildN + 1
+                                    ast.Kind.[wildN] <- NodeKind.PatWild
+                                    ast.F1.[wildN] <- nodeIndex 0
+                                    ast.F2.[wildN] <- nodeIndex 0
+                                    ast.F3.[wildN] <- nodeIndex 0
+                                    ast.F4.[wildN] <- nodeIndex 0
+                                    ast.F5.[wildN] <- 0
+                                    ast.Ty.[wildN] <- nodeIndex 0
+                                    ast.Aux.[wildN] <- 0
+                                    ex.[newStart + wi] <- wildN
+                                else
+                                    ex.[newStart + wi] <- -1
+                            wi <- wi + 1
+                        ast.F2.[o] <- nodeIndex newStart
+                        ast.F3.[o] <- nodeIndex payCnt
+                        ast.F4.[o] <- nodeIndex (int PatCtorKind.DuCase)
+                        ast.F5.[o] <- _sDuCase.Tag.[co]
+                        let mutable ciCheck = 0
+                        while ciCheck < payCnt do
+                            let pTy = phgDuCasePayloadTy sym co ciCheck
+                            let spN = ex.[newStart + ciCheck]
+                            if spN >= 0 then
+                                checkPattern spN pTy src tok ast ex sym strBuf st
+                            ciCheck <- ciCheck + 1
+                else
+                    recordTypeDiag (tokStart tok nt) (tokLen tok nt) (int DiagKind.BadPattern) sym st
             elif qualPack <> 0 then
                 let qualT = (qualPack &&& 1073741823) - 1
                 let modT = (qualPack >>> 30) - 1

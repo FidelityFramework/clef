@@ -236,6 +236,10 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.TypeExtFieldsNotAllowed -> "CLEF3022"
     | DiagKind.ProofVacuous -> "CLEF1002"
     | DiagKind.ContractFalsifiable -> "CCS8483"
+    | DiagKind.RecFieldTwice -> "CLEF4047"
+    | DiagKind.UnionFieldTwice -> "CLEF4056"
+    | DiagKind.UnionNoSuchField -> "CLEF4057"
+    | DiagKind.AnonUpdateUnknownSource -> "CLEF4060"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -274,6 +278,10 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.TypeExtFieldsNotAllowed -> "TypeExtensionFieldsNotAllowed"
     | DiagKind.ProofVacuous -> "ProofVacuous"
     | DiagKind.ContractFalsifiable -> "ContractFalsifiable"
+    | DiagKind.RecFieldTwice -> "RecordFieldTwice"
+    | DiagKind.UnionFieldTwice -> "UnionFieldTwice"
+    | DiagKind.UnionNoSuchField -> "UnionNoSuchField"
+    | DiagKind.AnonUpdateUnknownSource -> "AnonymousCopyAndUpdateUnknownSource"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -554,6 +562,10 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.TypeExtFieldsNotAllowed -> "Type extensions may only declare members, not record fields or union cases"
     | DiagKind.ProofVacuous -> "Contradictory or unsatisfiable `require` premises make this contract vacuous"
     | DiagKind.ContractFalsifiable -> "Contract predicate is falsifiable: a concrete counterexample satisfies the premises and violates the obligation"
+    | DiagKind.RecFieldTwice -> "Record type or expression names the same field more than once"
+    | DiagKind.UnionFieldTwice -> "Union case declaration or pattern names the same payload field more than once"
+    | DiagKind.UnionNoSuchField -> "Union case has no payload field with that name"
+    | DiagKind.AnonUpdateUnknownSource -> "Source expression of anonymous record copy-and-update `{| e with ... |}` must have a statically known record type"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 

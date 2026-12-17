@@ -1237,12 +1237,12 @@ let findRecByField (src: int array) (sym: SymStore) (st: int array) (ns: int) (n
     let mutable i = 0
     let mutable found = -1
     while i < cnt && found < 0 do
-        if not (isMonoRecId sym i) && not (hasRecFlag sym i RecFlag.RequireQualifiedAccess) && findRecField src sym i ns nl >= 0 then found <- i
+        if not (isMonoRecId sym i) && not (hasRecFlag sym i RecFlag.RequireQualifiedAccess) && not (hasRecFlag sym i RecFlag.Anon) && findRecField src sym i ns nl >= 0 then found <- i
         i <- i + 1
     found
 
 /// Resolve a non-generic record type matching ALL provided literal fields `ex.[fStart + 2*k]`, preferring an exact field-count match.
-/// Skips records carrying `requireQualifiedAccess` (`rule.require-qualified-access.record-not-inferred@0138`).
+/// Skips records carrying `requireQualifiedAccess` (`rule.require-qualified-access.record-not-inferred@0138`) or `RecFlag.Anon` (`rule.type.anonymous-record.same-type@0052`).
 let findRecByAllFields (src: int array) (tok: TokenSoA) (ex: int array) (sym: SymStore) (st: int array) (fStart: int) (fCnt: int) : int =
     let _sRec = sym.Core.Rec
     let cnt = st.[(stSlotIdx StateSlot.RecCnt)]
@@ -1250,7 +1250,7 @@ let findRecByAllFields (src: int array) (tok: TokenSoA) (ex: int array) (sym: Sy
     let mutable partial = -1
     let mutable i = 0
     while i < cnt && exact < 0 do
-        if not (isMonoRecId sym i) && not (hasRecFlag sym i RecFlag.RequireQualifiedAccess) then
+        if not (isMonoRecId sym i) && not (hasRecFlag sym i RecFlag.RequireQualifiedAccess) && not (hasRecFlag sym i RecFlag.Anon) then
             let mutable allMatch = fCnt > 0
             let mutable fi = 0
             while fi < fCnt && allMatch do
@@ -1268,6 +1268,106 @@ let findRecByAllFields (src: int array) (tok: TokenSoA) (ex: int array) (sym: Sy
         let firstFTok = ex.[fStart]
         findRecByField src sym st (tokStart tok firstFTok) (tokLen tok firstFTok)
     else -1
+
+/// Lexicographical UTF-8 byte comparison between two slices in `src` (`<0`, `0`, `>0`).
+/// @spec-rule: rule.type.anonymous-record.same-type@0052, rule.ordering.anonymous-record@0054
+let bytesLexCmp (src: int array) (o1: int) (l1: int) (o2: int) (l2: int) : int =
+    let lim = if l1 < l2 then l1 else l2
+    let mutable k = 0
+    let mutable res = 0
+    while k < lim && res = 0 do
+        let b1 = if o1 + k >= 0 && o1 + k < src.Length then src.[o1 + k] else 0
+        let b2 = if o2 + k >= 0 && o2 + k < src.Length then src.[o2 + k] else 0
+        if b1 < b2 then res <- -1
+        elif b1 > b2 then res <- 1
+        k <- k + 1
+    if res <> 0 then res
+    elif l1 < l2 then -1
+    elif l1 > l2 then 1
+    else 0
+
+/// Intern a structural anonymous record type `{| f1: T1; ... |}` in canonical lexicographical field-name order.
+/// Two anonymous record types with the same field names and types (in any written order) always share one `TypeRange.RecBase + ri`.
+/// @spec-rule: rule.type.anonymous-record.same-type@0052, rule.anonymous-record-expression.type@0052, rule.equality.anonymous-record@0054, rule.ordering.anonymous-record@0054
+let internAnonRecType (src: int array) (sym: SymStore) (st: int array) (cnt: int) (nameOffs: int array) (nameLens: int array) (fldTys: int array) (isStruct: bool) : int =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    if cnt <= 0 || cnt > nameOffs.Length || cnt > nameLens.Length || cnt > fldTys.Length then
+        (int PrimType.Unknown)
+    else
+        // Sort fields into canonical lexicographical field-name order (insertion sort on copies)
+        let sOff : int array = Array.zeroCreate cnt
+        let sLen : int array = Array.zeroCreate cnt
+        let sTy : int array = Array.zeroCreate cnt
+        let mutable ci = 0
+        while ci < cnt do
+            sOff.[ci] <- nameOffs.[ci]
+            sLen.[ci] <- nameLens.[ci]
+            sTy.[ci] <- fldTys.[ci]
+            ci <- ci + 1
+        let mutable si = 1
+        while si < cnt do
+            let kO = sOff.[si]
+            let kL = sLen.[si]
+            let kT = sTy.[si]
+            let mutable sj = si - 1
+            let mutable moved = true
+            while sj >= 0 && moved do
+                if bytesLexCmp src sOff.[sj] sLen.[sj] kO kL > 0 then
+                    sOff.[sj + 1] <- sOff.[sj]
+                    sLen.[sj + 1] <- sLen.[sj]
+                    sTy.[sj + 1] <- sTy.[sj]
+                    sj <- sj - 1
+                else
+                    moved <- false
+            sOff.[sj + 1] <- kO
+            sLen.[sj + 1] <- kL
+            sTy.[sj + 1] <- kT
+            si <- si + 1
+        // Structural deduplication across existing anonymous records
+        let recCnt = st.[(stSlotIdx StateSlot.RecCnt)]
+        let mutable found = -1
+        let mutable ri = 0
+        while ri < recCnt && found < 0 do
+            if hasRecFlag sym ri RecFlag.Anon && hasRecFlag sym ri RecFlag.Struct = isStruct && _sRec.FldCnt.[ri] = cnt then
+                let rfStart = _sRec.FldStart.[ri]
+                let mutable eq = true
+                let mutable fi = 0
+                while fi < cnt && eq do
+                    let fo = rfStart + fi
+                    if fo < _sRecFld.Ty.Length && _sRecFld.Ty.[fo] = sTy.[fi] && bytesEq src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo] src sOff.[fi] sLen.[fi] then
+                        fi <- fi + 1
+                    else
+                        eq <- false
+                if eq then found <- ri
+            ri <- ri + 1
+        if found >= 0 then
+            (int TypeRange.RecBase) + found
+        else
+            let newRi = recCnt
+            let fldStart = st.[(stSlotIdx StateSlot.RecFldCnt)]
+            if newRi >= 0 && newRi < SYM_REC_CAP && fldStart >= 0 && fldStart + cnt <= SYM_REC_FLD_CAP then
+                st.[(stSlotIdx StateSlot.RecCnt)] <- newRi + 1
+                st.[(stSlotIdx StateSlot.RecFldCnt)] <- fldStart + cnt
+                _sRec.NameOff.[newRi] <- 0
+                _sRec.NameLen.[newRi] <- 0
+                _sRec.FldStart.[newRi] <- fldStart
+                _sRec.FldCnt.[newRi] <- cnt
+                _sRec.DeclNode.[newRi] <- -1
+                _sRec.OwnerMod.[newRi] <- 0
+                if newRi < SYM_REC_FLAGS_CAP then
+                    sym.Raw.[(symSlot SymRegion.RecFlagsBase) + newRi] <- (int RecFlag.Anon) ||| (if isStruct then (int RecFlag.Struct) else 0)
+                let mutable wi = 0
+                while wi < cnt do
+                    let fo = fldStart + wi
+                    _sRecFld.NameOff.[fo] <- sOff.[wi]
+                    _sRecFld.NameLen.[fo] <- sLen.[wi]
+                    _sRecFld.Ty.[fo] <- sTy.[wi]
+                    _sRecFld.Flags.[fo] <- newRi
+                    wi <- wi + 1
+                (int TypeRange.RecBase) + newRi
+            else
+                (int PrimType.Unknown)
 
 let insertDuHash (src: int array) (sym: SymStore) (di: int) (ns: int) (nl: int) : unit =
     let mutable slot = (hashSlice src ns nl 7) &&& SYM_HASH_DU_MASK
@@ -2045,10 +2145,78 @@ let rec tcTypeExplicitlyUncomparable (ty: int) (needOrd: bool) (sym: SymStore) (
         tcTypeExplicitlyUncomparable sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] needOrd sym (depth + 1)
     elif isViewTy ty || isRoViewTy ty then
         tcTypeExplicitlyUncomparable (contiguousElemTy sym ty) needOrd sym (depth + 1)
+    elif isWoViewTy ty then true
     elif isBuiltinListTy ty then
         tcTypeExplicitlyUncomparable (builtinListElemTy sym ty) needOrd sym (depth + 1)
     else false
 
+/// True iff `ty` is `string` or a composite type transitively containing `string` (needed so MLIR preamble emits `@__phg_str_cmp`).
+let rec tcTypeContainsStr (ty: int) (sym: SymStore) (depth: int) : bool =
+    require (0 <= depth && depth <= 12)
+    decreases (12 - depth)
+    if depth >= 12 then false
+    elif ty = (int PrimType.Str) || ty = (int PrimType.StrArr) then true
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        if ri >= 0 && ri < sym.Core.Rec.FldStart.Length then
+            let fs = sym.Core.Rec.FldStart.[ri]
+            let fc = sym.Core.Rec.FldCnt.[ri]
+            let mutable k = 0
+            let mutable hit = false
+            while k < fc && not hit do
+                if fs + k >= 0 && fs + k < sym.Core.RecFld.Ty.Length && tcTypeContainsStr sym.Core.RecFld.Ty.[fs + k] sym (depth + 1) then hit <- true
+                k <- k + 1
+            hit
+        else false
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
+        let di = ty - (int TypeRange.DuBase)
+        if di >= 0 && di < sym.Core.Du.CaseStart.Length then
+            let cs = sym.Core.Du.CaseStart.[di]
+            let cc = sym.Core.Du.CaseCnt.[di]
+            let mutable k = 0
+            let mutable hit = false
+            while k < cc && not hit do
+                let co = cs + k
+                if co >= 0 && co < sym.Core.DuCase.PayCnt.Length then
+                    let pc = sym.Core.DuCase.PayCnt.[co]
+                    let mutable pi = 0
+                    while pi < pc && not hit do
+                        if tcTypeContainsStr (phgDuCasePayloadTy sym co pi) sym (depth + 1) then hit <- true
+                        pi <- pi + 1
+                k <- k + 1
+            hit
+        else false
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let toff = ty - (int TypeRange.TupBase)
+        let ar = sym.Core.Tup.Arity.[toff]
+        let mutable k = 0
+        let mutable hit = false
+        while k < ar && not hit do
+            if tcTypeContainsStr (phgTupElemTy sym toff k) sym (depth + 1) then hit <- true
+            k <- k + 1
+        hit
+    elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+        tcTypeContainsStr sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))] sym (depth + 1)
+    elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
+        let ro = ty - (int TypeRange.ResBase)
+        tcTypeContainsStr sym.Core.Res.OkTy.[ro] sym (depth + 1) || tcTypeContainsStr sym.Core.Res.ErrTy.[ro] sym (depth + 1)
+    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then
+        tcTypeContainsStr sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))] sym (depth + 1)
+    elif isViewTy ty || isRoViewTy ty then
+        tcTypeContainsStr (contiguousElemTy sym ty) sym (depth + 1)
+    elif isBuiltinListTy ty then
+        tcTypeContainsStr (builtinListElemTy sym ty) sym (depth + 1)
+    else false
+
+let tcIsAbsAbbrevTy (ty: int) (sym: SymStore) : bool =
+    let _sRec = sym.Core.Rec
+    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ro = ty - (int TypeRange.RecBase)
+        ro < _sRec.NameOff.Length && _sRec.OwnerMod.[ro] >= 2
+    else false
+
+/// True iff `ty` supports runtime structural equality (`=`, `<>`) in MLIR/JSIR lowering (`Sets 0054, 0066`).
+/// @spec-rule: rule.equality.record@0054, rule.equality.anonymous-record@0054, rule.equality.union@0054, rule.equality.array@0066
 let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
     ensure (fun r ->
         (ty <> (int PrimType.Int) || r = true) &&
@@ -2056,25 +2224,31 @@ let tcSupportsRuntimeEq (ty: int) (sym: SymStore) : bool =
         (ty <> (int PrimType.Str) || r = true) &&
         (ty <> (int PrimType.Float) || r = true))
     if ty < (int PrimType.Unknown) then false
-    elif ty <= (int PrimType.Str) || ty = (int PrimType.ParseError) || ty = (int PrimType.Comparison) then true
-    elif ty < (int TypeRange.DuBase) then isBitPackedTy sym ty || isBoundedSingleIntStructTy sym ty
-    elif ty < (int TypeRange.TupBase) then isTagOnlyDuTy sym ty || isUnboxedScalarDuTy sym ty
-    elif ty < (int TypeRange.OptBase) then
-        let toff = ty - (int TypeRange.TupBase)
-        let ar = sym.Core.Tup.Arity.[toff]
-        let mutable okT = ar > 0
-        let mutable ti = 0
-        while ti < ar && okT do
-            let eT = phgTupElemTy sym toff ti
-            if not (eT <= (int PrimType.Str) || eT = (int PrimType.ParseError) || eT = (int PrimType.Comparison) || isFloatTy eT || isEnumTy eT || isTagOnlyDuTy sym eT || isUnboxedScalarDuTy sym eT || isIntDimType eT) then
-                okT <- false
-            ti <- ti + 1
-        okT
+    elif ty <= (int PrimType.OctetArr) || ty = (int PrimType.OctetView) || ty = (int PrimType.OctetRoView) || ty = (int PrimType.ParseError) || ty = (int PrimType.Comparison) then true
+    elif ty < (int TypeRange.FnBase) then
+        if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then not (tcIsAbsAbbrevTy ty sym)
+        else true
     elif ty < (int TypeRange.TvarBase) then false
     elif ty <= (int TypeRangeMax.FloatDimMax) then true
-    elif ty < (int TypeRange.EnumBase) then false
-    elif ty <= (int TypeRangeMax.EnumMax) then true
+    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then true
+    elif ty >= (int TypeRange.EnumBase) && ty <= (int TypeRangeMax.EnumMax) then true
+    elif isViewTy ty || isRoViewTy ty || isBuiltinListTy ty then true
     elif isCHandleTy ty || isFnPtrTy ty then true
+    else isIntDimType ty
+
+/// True iff `ty` supports runtime structural ordering (`<`, `<=`, `>`, `>=`) in MLIR/JSIR lowering (`Sets 0054, 0066`).
+/// @spec-rule: rule.ordering.record@0054, rule.ordering.anonymous-record@0054, rule.ordering.union@0054, rule.ordering.array@0066
+let tcSupportsRuntimeOrd (ty: int) (sym: SymStore) : bool =
+    if ty < (int PrimType.Unknown) then false
+    elif ty <= (int PrimType.OctetArr) || ty = (int PrimType.OctetView) || ty = (int PrimType.OctetRoView) || ty = (int PrimType.ParseError) || ty = (int PrimType.Comparison) then true
+    elif ty < (int TypeRange.FnBase) then
+        if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then not (tcIsAbsAbbrevTy ty sym)
+        else true
+    elif ty < (int TypeRange.TvarBase) then false
+    elif ty <= (int TypeRangeMax.FloatDimMax) then true
+    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then true
+    elif ty >= (int TypeRange.EnumBase) && ty <= (int TypeRangeMax.EnumMax) then true
+    elif isViewTy ty || isRoViewTy ty || isBuiltinListTy ty then true
     else isIntDimType ty
 
 prove tc_binop_type_guards_sound =
@@ -2084,13 +2258,6 @@ prove tc_binop_type_guards_sound =
         (int TypeRange.RecBase) < (int TypeRange.DuBase) && (int TypeRange.DuBase) < (int TypeRange.TvarBase) && (int TypeRange.TvarBase) < (int PrimType.Float) &&
         (int PrimType.Float) < (int TypeRange.ArrBase) && (int TypeRange.ArrBase) <= (int TypeRangeMax.ArrMax) && (int TypeRangeMax.ArrMax) < (int TypeRange.EnumBase)
     )
-
-let tcIsAbsAbbrevTy (ty: int) (sym: SymStore) : bool =
-    let _sRec = sym.Core.Rec
-    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
-        let ro = ty - (int TypeRange.RecBase)
-        ro < _sRec.NameOff.Length && _sRec.OwnerMod.[ro] >= 2
-    else false
 
 let tcIsAnyArrTy (ty: int) : bool =
     ty = (int PrimType.IntArr) || ty = (int PrimType.StrArr) || ty = (int PrimType.OctetArr) || (ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax))

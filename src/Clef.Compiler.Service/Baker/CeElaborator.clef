@@ -533,6 +533,19 @@ let rec ceTyNodeHasTypar (tyNode: int) (src: int array) (tok: TokenSoA) (ast: As
                 hit
             else false
         | NodeKind.TyOpt | NodeKind.TyArr -> ceTyNodeHasTypar ast.F1.[o].Idx src tok ast ex (depth + 1)
+        | NodeKind.TyNamedFld -> ceTyNodeHasTypar ast.F2.[o].Idx src tok ast ex (depth + 1)
+        | NodeKind.TyAnonRec ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable i = 0
+            let mutable hit = false
+            while i < c && not hit do
+                invariant (0 <= i)
+                decreases (c - i)
+                let fn = ex.[s + i]
+                if fn >= 0 && ceTyNodeHasTypar ast.F2.[fn].Idx src tok ast ex (depth + 1) then hit <- true
+                i <- i + 1
+            hit
         | NodeKind.TyTup ->
             let s = ast.F1.[o].Idx
             let c = ast.F2.[o].Idx

@@ -375,6 +375,19 @@ let rec tcCollectTypeVarsInNode (tyNode: int) (tpStart: int) (tpCntRef: int arra
                         ai <- ai + 1
         | NodeKind.TyArr | NodeKind.TyOpt ->
             tcCollectTypeVarsInNode ast.F1.[o].Idx tpStart tpCntRef src tok ast ex sym (depth + 1)
+        | NodeKind.TyNamedFld ->
+            tcCollectTypeVarsInNode ast.F2.[o].Idx tpStart tpCntRef src tok ast ex sym (depth + 1)
+        | NodeKind.TyAnonRec ->
+            let fStart = ast.F1.[o].Idx
+            let fCnt = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < fCnt do
+                invariant (0 <= i)
+                decreases (fCnt - i)
+                let fn = ex.[fStart + i]
+                if fn >= 0 then
+                    tcCollectTypeVarsInNode ast.F2.[fn].Idx tpStart tpCntRef src tok ast ex sym (depth + 1)
+                i <- i + 1
         | NodeKind.TyTup ->
             let eStart = ast.F1.[o].Idx
             let cnt = ast.F2.[o].Idx
@@ -426,12 +439,18 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
         | NodeKind.PatCtor ->
             let oldPS = ast.F2.[o].Idx
             let pCntP = ast.F3.[o].Idx
-            if pCntP > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + pCntP <= ex.Length then
+            let isNamedP = ast.F5.[o] = 1
+            let slotsNeed = if isNamedP then pCntP * 2 else pCntP
+            if pCntP > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + slotsNeed <= ex.Length then
                 let newPS = st.[(stSlotIdx StateSlot.ExCnt)]
-                st.[(stSlotIdx StateSlot.ExCnt)] <- newPS + pCntP
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newPS + slotsNeed
                 let mutable piP = 0
                 while piP < pCntP do
-                    ex.[newPS + piP] <- tcCloneAstSubtree ex.[oldPS + piP] ast ex st (depth + 1)
+                    if isNamedP then
+                        ex.[newPS + piP * 2] <- ex.[oldPS + piP * 2]
+                        ex.[newPS + piP * 2 + 1] <- tcCloneAstSubtree ex.[oldPS + piP * 2 + 1] ast ex st (depth + 1)
+                    else
+                        ex.[newPS + piP] <- tcCloneAstSubtree ex.[oldPS + piP] ast ex st (depth + 1)
                     piP <- piP + 1
                 ast.F2.[no] <- nodeIndex (newPS)
         | NodeKind.PatTup ->
@@ -654,7 +673,7 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
                     i <- i + 1
                 ast.F2.[no] <- nodeIndex (newS)
             if k = (int NodeKind.Call) then ast.Aux.[no] <- ast.Aux.[o]
-        | NodeKind.Record ->
+        | NodeKind.Record | NodeKind.AnonRecord ->
             ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
             let oldS = ast.F2.[o].Idx
             let fCnt = ast.F3.[o].Idx
@@ -670,12 +689,18 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
         | NodeKind.PatCtor ->
             let oldS = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
-            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + cnt <= ex.Length then
+            let isNamedP = ast.F5.[o] = 1
+            let slotsNeed = if isNamedP then cnt * 2 else cnt
+            if cnt > 0 && st.[(stSlotIdx StateSlot.ExCnt)] + slotsNeed <= ex.Length then
                 let newS = st.[(stSlotIdx StateSlot.ExCnt)]
-                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + cnt
+                st.[(stSlotIdx StateSlot.ExCnt)] <- newS + slotsNeed
                 let mutable i = 0
                 while i < cnt do
-                    ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
+                    if isNamedP then
+                        ex.[newS + i * 2] <- ex.[oldS + i * 2]
+                        ex.[newS + i * 2 + 1] <- tcCloneAstSubtree ex.[oldS + i * 2 + 1] ast ex st (depth + 1)
+                    else
+                        ex.[newS + i] <- tcCloneAstSubtree ex.[oldS + i] ast ex st (depth + 1)
                     i <- i + 1
                 ast.F2.[no] <- nodeIndex (newS)
         | NodeKind.Lambda ->
