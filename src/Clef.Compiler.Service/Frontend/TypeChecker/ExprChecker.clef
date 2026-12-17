@@ -7,6 +7,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.Directives
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
 open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetCore
@@ -454,6 +455,39 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     ast.F5.[o] <- ci
                     ast.Aux.[o] <- _sConst.Val.[ci]
                     ty <- _sConst.Ty.[ci]
+                elif tokEqLit src tok ti "__LINE__" then
+                    let fIdxL = dirFindFileIdx sym.Dir ns
+                    let fStartL = if fIdxL >= 0 && fIdxL < sym.Dir.FileStart.Length then sym.Dir.FileStart.[fIdxL] else 0
+                    let outFileL : string array = Array.create 1 ""
+                    let lineNumL = dirResolveLineAndFile sym.Dir src fIdxL fStartL ns outFileL
+                    ast.F4.[o] <- nodeIndex (int VarKind.ConstLit)
+                    ast.F5.[o] <- -1
+                    ast.Aux.[o] <- lineNumL
+                    ty <- (int PrimType.Int)
+                elif tokEqLit src tok ti "__SOURCE_FILE__" then
+                    let fIdxF = dirFindFileIdx sym.Dir ns
+                    let fStartF = if fIdxF >= 0 && fIdxF < sym.Dir.FileStart.Length then sym.Dir.FileStart.[fIdxF] else 0
+                    let outFileF : string array = Array.create 1 ""
+                    let _ = dirResolveLineAndFile sym.Dir src fIdxF fStartF ns outFileF
+                    let fName =
+                        if outFileF.[0].Length > 0 then outFileF.[0]
+                        elif fIdxF >= 0 && fIdxF < sym.Dir.FilePaths.Length && sym.Dir.FilePaths.[fIdxF].Length > 0 then
+                            dirPathBaseName sym.Dir.FilePaths.[fIdxF]
+                        else "<input>"
+                    let sidF = internConstStrLit fName sym strBuf st
+                    ast.F4.[o] <- nodeIndex (int VarKind.ConstLit)
+                    ast.F5.[o] <- -1
+                    ast.Aux.[o] <- sidF
+                    ty <- (int PrimType.Str)
+                elif tokEqLit src tok ti "__SOURCE_DIRECTORY__" then
+                    let fIdxD = dirFindFileIdx sym.Dir ns
+                    let rawPathD = if fIdxD >= 0 && fIdxD < sym.Dir.FilePaths.Length then sym.Dir.FilePaths.[fIdxD] else ""
+                    let dirName = if rawPathD.Length > 0 then dirPathDirectory rawPathD else "."
+                    let sidD = internConstStrLit dirName sym strBuf st
+                    ast.F4.[o] <- nodeIndex (int VarKind.ConstLit)
+                    ast.F5.[o] <- -1
+                    ast.Aux.[o] <- sidD
+                    ty <- (int PrimType.Str)
                 elif tokEqLit src tok ti "None" then
                     ast.F4.[o] <- nodeIndex (int VarKind.OptionNone)
                     ast.F5.[o] <- 0

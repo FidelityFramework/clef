@@ -1,0 +1,595 @@
+module Clef.Arena.Directives
+
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Clef.Arena.SyntaxKinds
+
+// =========================================================================
+// Byte-Preserving Lexical Directives Preprocessor & Source-Location Resolver
+//   - Conditional compilation: #if / #else / #endif (Sets 0021, 0221)
+//   - Line directives: #line N ["file"] / # N ["file"] (Set 0021)
+//   - Warning suppression: #nowarn (4 spellings, warnings-only, Set 0236)
+//   - Source-location literals: __LINE__, __SOURCE_FILE__, __SOURCE_DIRECTORY__ (Set 0236)
+// =========================================================================
+
+let literal DIR_COND_MAX_DEPTH = 32
+let literal DIR_ERR_CAP = 64
+
+let dirIsIdentStart (c: int) : bool =
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95
+
+let dirIsIdentCont (c: int) : bool =
+    dirIsIdentStart c || (c >= 48 && c <= 57)
+
+let dirStrEqBytes (src: int array) (off: int) (len: int) (s: string) : bool =
+    require (off >= 0 && len >= 0 && off + len <= src.Length)
+    let sb = String.toBytes s
+    if sb.Length <> len then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            if src.[off + i] <> sb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let dirSliceToString (src: int array) (off: int) (len: int) : string =
+    require (off >= 0 && len >= 0 && off + len <= src.Length)
+    if len = 0 then ""
+    else
+        let buf : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            buf.[i] <- src.[off + i]
+            i <- i + 1
+        String.fromBytes buf
+
+let dirRecordErr (off: int) (len: int) (code: int) (errOff: int array) (errLen: int array) (errCode: int array) (errCnt: int array) : unit =
+    require (errCnt.Length >= 1 && errOff.Length = errLen.Length && errOff.Length = errCode.Length)
+    let c = errCnt.[0]
+    if c >= 0 && c < errOff.Length then
+        errOff.[c] <- if off >= 0 then off else 0
+        errLen.[c] <- if len > 0 then len else 1
+        errCode.[c] <- code
+        errCnt.[0] <- c + 1
+
+/// Check compilation symbol status: `2` = defined (`true`), `1` = declared in `known_defines` (`false`), `0` = undeclared (`CLEF2010`).
+/// @spec-rule: rule.compilation-symbol.builtins@0221, rule.directive.conditional.declared-symbol@0221
+let dirCheckSymbol (src: int array) (off: int) (len: int) (defs: string array) (defCnt: int) (knowns: string array) (knownCnt: int) : int =
+    require (off >= 0 && len >= 0 && off + len <= src.Length && defCnt >= 0 && defCnt <= defs.Length && knownCnt >= 0 && knownCnt <= knowns.Length)
+    ensure fun r -> r >= 0 && r <= 2
+    let mutable found = 0
+    let mutable i = 0
+    while i < defCnt && found = 0 do
+        invariant (0 <= i && i <= defCnt && found >= 0 && found <= 2)
+        decreases (defCnt - i)
+        if dirStrEqBytes src off len defs.[i] then found <- 2
+        i <- i + 1
+    if found = 0 then
+        let mutable j = 0
+        while j < knownCnt && found = 0 do
+            invariant (0 <= j && j <= knownCnt && found >= 0 && found <= 2)
+            decreases (knownCnt - j)
+            if dirStrEqBytes src off len knowns.[j] then found <- 1
+            j <- j + 1
+    found
+
+/// Parse a single `#nowarn` code argument in any of the four spec spellings:
+/// quoted alphanumeric (`"CLEF2003"`), bare alphanumeric (`CLEF2003`), quoted number (`"2003"`), or bare number (`2003`).
+/// Returns the matching active warning `DiagKind` int, or `-1` for error-severity, unknown, or retired codes (`CLEF2012`).
+/// @spec-rule: rule.directive.nowarn.code-forms@0236, rule.directive.nowarn.warnings-only@0236
+/// @spec-diag: CLEF2012@0236
+let dirParseNoWarnArg (src: int array) (off: int) (len: int) : int =
+    require (off >= 0 && len >= 0 && off + len <= src.Length)
+    if len <= 0 then -1
+    else
+        let mutable s = off
+        let mutable n = len
+        if n >= 2 && src.[s] = 34 && src.[s + n - 1] = 34 then
+            s <- s + 1
+            n <- n - 2
+        elif src.[s] = 34 || src.[s + n - 1] = 34 then
+            n <- 0
+        if n <= 0 then -1
+        else
+            let mutable dStart = s
+            let mutable dLen = n
+            if n >= 5 && src.[s] = 67 && src.[s + 1] = 76 && src.[s + 2] = 69 && src.[s + 3] = 70 then
+                dStart <- s + 4
+                dLen <- n - 4
+            let mutable okDigits = dLen > 0 && dLen <= 6
+            let mutable acc = 0
+            let mutable k = 0
+            while k < dLen && okDigits do
+                invariant (0 <= k && k <= dLen)
+                decreases (dLen - k)
+                let c = src.[dStart + k]
+                if c >= 48 && c <= 57 then
+                    acc <- acc * 10 + (c - 48)
+                else
+                    okDigits <- false
+                k <- k + 1
+            if not okDigits then -1
+            elif acc = 2002 then int DiagKind.ExperimentalApi
+            elif acc = 2003 then int DiagKind.ObsoleteApi
+            elif acc = 6004 then int DiagKind.MustUse
+            else -1
+
+let dirSkipSpaces (src: int array) (p0: int) (lim: int) : int =
+    require (p0 >= 0 && lim >= p0 && lim <= src.Length)
+    ensure fun r -> r >= p0 && r <= lim
+    let mutable p = p0
+    while p < lim && src.[p] = 32 do
+        invariant (p0 <= p && p <= lim)
+        decreases (lim - p)
+        p <- p + 1
+    p
+
+let dirRestIsTrivia (src: int array) (p0: int) (lim: int) : bool =
+    require (p0 >= 0 && lim >= p0 && lim <= src.Length)
+    let p = dirSkipSpaces src p0 lim
+    if p >= lim then true
+    elif src.[p] = 47 && p + 1 < lim && src.[p + 1] = 47 then true
+    else false
+
+/// Recursive-descent evaluator for `#if` boolean expressions (`mode`: 0 = `||`, 1 = `&&`, 2 = `!`/`(...)`/ident).
+/// Always validates EVERY symbol in the expression (even when short-circuiting boolean value) so typos like `#if FIDELITY || DEUBG` are caught.
+/// `state`: `[0]=pos, [1]=syntaxErrOff (-1 if none), [2]=undefErrOff (-1 if none), [3]=undefErrLen`.
+/// @spec-rule: rule.directive.conditional.eval@0221, rule.directive.conditional.declared-symbol@0221
+/// @spec-diag: CLEF2010@0221
+let rec dirEvalCond (mode: int) (src: int array) (lim: int) (defs: string array) (defCnt: int) (knowns: string array) (knownCnt: int) (state: int array) (depth: int) : bool =
+    require (0 <= depth && depth <= 32 && lim >= 0 && lim <= src.Length && defCnt >= 0 && defCnt <= defs.Length && knownCnt >= 0 && knownCnt <= knowns.Length && state.Length >= 4)
+    decreases (32 - depth)
+    if depth >= 32 then
+        if state.[1] < 0 then state.[1] <- if state.[0] >= 0 then state.[0] else 0
+        false
+    elif mode = 0 then
+        let mutable acc = dirEvalCond 1 src lim defs defCnt knowns knownCnt state (depth + 1)
+        let mutable keep = true
+        let mutable steps = 0
+        while keep && steps < 64 do
+            invariant (0 <= steps && steps <= 64)
+            decreases (64 - steps)
+            let p0 = state.[0]
+            if p0 >= 0 && p0 <= lim then
+                let p = dirSkipSpaces src p0 lim
+                if p + 1 < lim && src.[p] = 124 && src.[p + 1] = 124 then
+                    state.[0] <- p + 2
+                    let rhs = dirEvalCond 1 src lim defs defCnt knowns knownCnt state (depth + 1)
+                    acc <- acc || rhs
+                else
+                    state.[0] <- p
+                    keep <- false
+            else
+                keep <- false
+            steps <- steps + 1
+        acc
+    elif mode = 1 then
+        let mutable acc = dirEvalCond 2 src lim defs defCnt knowns knownCnt state (depth + 1)
+        let mutable keep = true
+        let mutable steps = 0
+        while keep && steps < 64 do
+            invariant (0 <= steps && steps <= 64)
+            decreases (64 - steps)
+            let p0 = state.[0]
+            if p0 >= 0 && p0 <= lim then
+                let p = dirSkipSpaces src p0 lim
+                if p + 1 < lim && src.[p] = 38 && src.[p + 1] = 38 then
+                    state.[0] <- p + 2
+                    let rhs = dirEvalCond 2 src lim defs defCnt knowns knownCnt state (depth + 1)
+                    acc <- acc && rhs
+                else
+                    state.[0] <- p
+                    keep <- false
+            else
+                keep <- false
+            steps <- steps + 1
+        acc
+    else
+        let p0 = state.[0]
+        if p0 < 0 || p0 > lim then
+            if state.[1] < 0 then state.[1] <- if p0 >= 0 then p0 else 0
+            false
+        else
+            let p = dirSkipSpaces src p0 lim
+            state.[0] <- p
+            if p >= lim then
+                if state.[1] < 0 then state.[1] <- p
+                false
+            elif src.[p] = 33 then
+                state.[0] <- p + 1
+                not (dirEvalCond 2 src lim defs defCnt knowns knownCnt state (depth + 1))
+            elif src.[p] = 40 then
+                state.[0] <- p + 1
+                let v = dirEvalCond 0 src lim defs defCnt knowns knownCnt state (depth + 1)
+                let pClose = if state.[0] >= 0 && state.[0] <= lim then dirSkipSpaces src state.[0] lim else lim
+                if pClose < lim && src.[pClose] = 41 then
+                    state.[0] <- pClose + 1
+                else
+                    if state.[1] < 0 then state.[1] <- pClose
+                v
+            elif dirIsIdentStart src.[p] then
+                let mutable q = p + 1
+                while q < lim && dirIsIdentCont src.[q] do
+                    invariant (p < q && q <= lim)
+                    decreases (lim - q)
+                    q <- q + 1
+                state.[0] <- q
+                let symSt = dirCheckSymbol src p (q - p) defs defCnt knowns knownCnt
+                if symSt = 0 && state.[2] < 0 then
+                    state.[2] <- p
+                    state.[3] <- q - p
+                symSt = 2
+            else
+                if state.[1] < 0 then state.[1] <- p
+                false
+
+let dirBlankLine (src: int array) (ls: int) (le: int) : unit =
+    require (ls >= 0 && le >= ls && le <= src.Length)
+    let mutable k = ls
+    while k < le do
+        invariant (ls <= k && k <= le)
+        decreases (le - k)
+        if src.[k] <> 10 && src.[k] <> 13 then
+            src.[k] <- 32
+        k <- k + 1
+
+/// Check if an active non-directive line contains a mid-line `#if`, `#else`, or `#endif` outside strings/comments (`CLEF2001`).
+/// @spec-rule: rule.directive.conditional.alone-on-line@0021
+/// @spec-diag: CLEF2001@0021
+let dirFindMidLineCond (src: int array) (ls: int) (le: int) : int =
+    require (ls >= 0 && le >= ls && le <= src.Length)
+    let mutable i = ls
+    let mutable inStr = false
+    let mutable found = -1
+    while i < le && found < 0 do
+        invariant (ls <= i && i <= le)
+        decreases (le - i)
+        let c = src.[i]
+        if inStr then
+            if c = 92 && i + 1 < le then
+                i <- i + 2
+            else
+                if c = 34 then inStr <- false
+                i <- i + 1
+        elif c = 34 then
+            inStr <- true
+            i <- i + 1
+        elif c = 47 && i + 1 < le && src.[i + 1] = 47 then
+            i <- le
+        elif c = 40 && i + 1 < le && src.[i + 1] = 42 then
+            let mutable j = i + 2
+            let mutable cDepth = 1
+            while j < le && cDepth > 0 do
+                invariant (i + 2 <= j && j <= le)
+                decreases (le - j)
+                if src.[j] = 40 && j + 1 < le && src.[j + 1] = 42 then
+                    cDepth <- cDepth + 1
+                    j <- j + 2
+                elif src.[j] = 42 && j + 1 < le && src.[j + 1] = 41 then
+                    cDepth <- cDepth - 1
+                    j <- j + 2
+                else
+                    j <- j + 1
+            i <- j
+        elif c = 35 then
+            if i + 2 < le && src.[i + 1] = 105 && src.[i + 2] = 102 && (i + 3 >= le || not (dirIsIdentCont src.[i + 3])) then
+                found <- i
+            elif i + 4 < le && src.[i + 1] = 101 && src.[i + 2] = 108 && src.[i + 3] = 115 && src.[i + 4] = 101 && (i + 5 >= le || not (dirIsIdentCont src.[i + 5])) then
+                found <- i
+            elif i + 5 < le && src.[i + 1] = 101 && src.[i + 2] = 110 && src.[i + 3] = 100 && src.[i + 4] = 105 && src.[i + 5] = 102 && (i + 6 >= le || not (dirIsIdentCont src.[i + 6])) then
+                found <- i
+            i <- i + 1
+        else
+            i <- i + 1
+    found
+
+let dirBufHasHash (src: int array) (s0: int) (e0: int) : bool =
+    require (s0 >= 0 && e0 >= s0 && e0 <= src.Length)
+    let mutable i = s0
+    let mutable found = false
+    while i + 4 <= e0 && not found do
+        invariant (s0 <= i && i <= e0)
+        decreases (e0 - i)
+        if Simd.matchEq4 src i 35 <> 0 then found <- true
+        i <- i + 4
+    while i < e0 && not found do
+        invariant (s0 <= i && i <= e0)
+        decreases (e0 - i)
+        if src.[i] = 35 then found <- true
+        i <- i + 1
+    found
+
+let dirScanNoWarnToken (src: int array) (aStart: int) (lineEnd: int) : int =
+    require (aStart >= 0 && aStart < lineEnd && lineEnd <= src.Length)
+    ensure fun r -> r >= aStart && r <= lineEnd
+    if src.[aStart] = 34 then
+        let mutable aEnd = aStart + 1
+        while aEnd < lineEnd && src.[aEnd] <> 34 do
+            invariant (aStart < aEnd && aEnd <= lineEnd)
+            decreases (lineEnd - aEnd)
+            aEnd <- aEnd + 1
+        if aEnd < lineEnd && src.[aEnd] = 34 then aEnd + 1 else aEnd
+    else
+        let mutable aEnd = aStart
+        while aEnd < lineEnd && src.[aEnd] <> 32 && not (src.[aEnd] = 47 && aEnd + 1 < lineEnd && src.[aEnd + 1] = 47) do
+            invariant (aStart <= aEnd && aEnd <= lineEnd)
+            decreases (lineEnd - aEnd)
+            aEnd <- aEnd + 1
+        aEnd
+
+let dirProcessLineDir (dir: DirState) (src: int array) (fileIdx: int) (physLine: int) (ls: int) (kwEnd: int) (lineEnd: int) : unit =
+    require (0 <= ls && ls <= kwEnd && kwEnd <= lineEnd && lineEnd <= src.Length)
+    let pNum = dirSkipSpaces src kwEnd lineEnd
+    let mutable qNum = pNum
+    let mutable lineVal = 0
+    let mutable hasDigits = false
+    while qNum < lineEnd && src.[qNum] >= 48 && src.[qNum] <= 57 do
+        invariant (pNum <= qNum && qNum <= lineEnd)
+        decreases (lineEnd - qNum)
+        if lineVal < 100000000 then
+            lineVal <- lineVal * 10 + (src.[qNum] - 48)
+        hasDigits <- true
+        qNum <- qNum + 1
+    if hasDigits then
+        let mutable mappedName = ""
+        let pStr0 = dirSkipSpaces src qNum lineEnd
+        let pStr = if pStr0 + 1 < lineEnd && src.[pStr0] = 64 && src.[pStr0 + 1] = 34 then pStr0 + 1 else pStr0
+        if pStr < lineEnd && src.[pStr] = 34 then
+            let sStart = pStr + 1
+            let mutable sEnd = sStart
+            while sEnd < lineEnd && src.[sEnd] <> 34 do
+                invariant (sStart <= sEnd && sEnd <= lineEnd)
+                decreases (lineEnd - sEnd)
+                sEnd <- sEnd + 1
+            if sEnd < lineEnd && src.[sEnd] = 34 then
+                mappedName <- dirSliceToString src sStart (sEnd - sStart)
+        if dir.LineCnt.Length >= 1 then
+            let lc = dir.LineCnt.[0]
+            if lc >= 0 && lc < dir.LineFileIdx.Length && lc < dir.LinePhys.Length && lc < dir.LineLog.Length && lc < dir.LineName.Length then
+                dir.LineFileIdx.[lc] <- fileIdx
+                dir.LinePhys.[lc] <- physLine + 1
+                dir.LineLog.[lc] <- lineVal
+                dir.LineName.[lc] <- mappedName
+                dir.LineCnt.[0] <- lc + 1
+        dirBlankLine src ls lineEnd
+
+let dirProcessNoWarnDir (dir: DirState) (src: int array) (fileIdx: int) (ls: int) (pHash: int) (kwEnd: int) (lineEnd: int) (le: int) (errOff: int array) (errLen: int array) (errCode: int array) (errCnt: int array) : unit =
+    require (0 <= ls && ls <= pHash && pHash < lineEnd && ls <= kwEnd && kwEnd <= lineEnd && lineEnd <= src.Length && errCnt.Length >= 1 && errOff.Length = errLen.Length && errOff.Length = errCode.Length)
+    let mutable ap = dirSkipSpaces src kwEnd lineEnd
+    let mutable argCntNw = 0
+    while ap < lineEnd && not (src.[ap] = 47 && ap + 1 < lineEnd && src.[ap + 1] = 47) do
+        invariant (ls <= ap && ap <= lineEnd)
+        decreases (lineEnd - ap)
+        let aStart = ap
+        let aEnd = dirScanNoWarnToken src aStart lineEnd
+        if aEnd > aStart then
+            argCntNw <- argCntNw + 1
+            let dk = dirParseNoWarnArg src aStart (aEnd - aStart)
+            if dk < 0 then
+                dirRecordErr aStart (aEnd - aStart) (int DiagKind.InvalidNoWarn) errOff errLen errCode errCnt
+            elif dir.NoWarnCnt.Length >= 1 then
+                let nc = dir.NoWarnCnt.[0]
+                if nc >= 0 && nc < dir.NoWarnFileIdx.Length && nc < dir.NoWarnOff.Length && nc < dir.NoWarnDiagId.Length then
+                    dir.NoWarnFileIdx.[nc] <- fileIdx
+                    dir.NoWarnOff.[nc] <- le
+                    dir.NoWarnDiagId.[nc] <- dk
+                    dir.NoWarnCnt.[0] <- nc + 1
+        let afterTok = if aEnd > aStart then aEnd else aStart + 1
+        let nextAp = dirSkipSpaces src afterTok lineEnd
+        ap <- nextAp
+    if argCntNw = 0 then
+        dirRecordErr pHash 7 (int DiagKind.InvalidNoWarn) errOff errLen errCode errCnt
+    dirBlankLine src ls lineEnd
+
+/// Byte-preserving per-file preprocessor for `#if`/`#else`/`#endif`, `#line`, and `#nowarn` directives.
+/// Blanked directive and discarded-branch lines are overwritten with ASCII spaces (`0x20`), preserving `\n`/`\r` and all byte offsets.
+/// @spec-rule: rule.directive.conditional.keeps-one-branch@0021, rule.directive.conditional.discarded-text@0021, rule.directive.conditional.alone-on-line@0021, rule.directive.conditional.balanced@0221, rule.directive.conditional.declared-symbol@0221, rule.directive.conditional.eval@0221, rule.directive.line.applies-to-next-line@0021, rule.directive.nowarn.code-forms@0236, rule.directive.nowarn.warnings-only@0236
+/// @spec-diag: CLEF2001@0021, CLEF2010@0221, CLEF2011@0221, CLEF2012@0236
+let preprocessFileDirectives (src: int array) (fileIdx: int) (fileStart: int) (fileEnd: int) (dir: DirState) (defs: string array) (defCnt: int) (knowns: string array) (knownCnt: int) (errOff: int array) (errLen: int array) (errCode: int array) (errCnt: int array) : unit =
+    require (fileStart >= 0 && fileEnd >= fileStart && fileEnd <= src.Length && defCnt >= 0 && defCnt <= defs.Length && knownCnt >= 0 && knownCnt <= knowns.Length && errCnt.Length >= 1 && errOff.Length = errLen.Length && errOff.Length = errCode.Length)
+    if dirBufHasHash src fileStart fileEnd then
+        let stParentAct : int array = Array.zeroCreate DIR_COND_MAX_DEPTH
+        let stTaken : int array = Array.zeroCreate DIR_COND_MAX_DEPTH
+        let stSawElse : int array = Array.zeroCreate DIR_COND_MAX_DEPTH
+        let stIfOff : int array = Array.zeroCreate DIR_COND_MAX_DEPTH
+        let stIfLen : int array = Array.zeroCreate DIR_COND_MAX_DEPTH
+        let mutable sp = 0
+        let mutable curAct = 1
+        let mutable physLine = 1
+        let mutable pos = fileStart
+        let evalState : int array = Array.zeroCreate 4
+        while pos < fileEnd do
+            invariant (fileStart <= pos && pos <= fileEnd && 0 <= sp && sp <= DIR_COND_MAX_DEPTH)
+            decreases (fileEnd - pos)
+            let ls = pos
+            let mutable le = pos
+            while le < fileEnd && src.[le] <> 10 do
+                invariant (ls <= le && le <= fileEnd)
+                decreases (fileEnd - le)
+                le <- le + 1
+            let lineEnd = if le > ls && src.[le - 1] = 13 then le - 1 else le
+            let pHash = dirSkipSpaces src ls lineEnd
+            if pHash < lineEnd && src.[pHash] = 35 then
+                let kwStart = pHash + 1
+                let mutable kwEnd = kwStart
+                while kwEnd < lineEnd && dirIsIdentCont src.[kwEnd] do
+                    invariant (kwStart <= kwEnd && kwEnd <= lineEnd)
+                    decreases (lineEnd - kwEnd)
+                    kwEnd <- kwEnd + 1
+                let kwLen = kwEnd - kwStart
+                if kwLen = 2 && src.[kwStart] = 105 && src.[kwStart + 1] = 102 then
+                    // #if <expr>
+                    evalState.[0] <- kwEnd
+                    evalState.[1] <- -1
+                    evalState.[2] <- -1
+                    evalState.[3] <- 1
+                    let condV = dirEvalCond 0 src lineEnd defs defCnt knowns knownCnt evalState 0
+                    let afterP = if evalState.[0] >= 0 && evalState.[0] <= lineEnd then evalState.[0] else lineEnd
+                    let trailingOk = dirRestIsTrivia src afterP lineEnd
+                    if evalState.[2] >= 0 then
+                        dirRecordErr evalState.[2] evalState.[3] (int DiagKind.CompSymbolUndeclared) errOff errLen errCode errCnt
+                    elif evalState.[1] >= 0 || not trailingOk then
+                        let badOff = if evalState.[1] >= 0 then evalState.[1] else dirSkipSpaces src afterP lineEnd
+                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errOff errLen errCode errCnt
+                    if sp < DIR_COND_MAX_DEPTH then
+                        stParentAct.[sp] <- curAct
+                        let effCond = if curAct <> 0 && condV then 1 else 0
+                        stTaken.[sp] <- effCond
+                        stSawElse.[sp] <- 0
+                        stIfOff.[sp] <- pHash
+                        stIfLen.[sp] <- 3
+                        sp <- sp + 1
+                        curAct <- effCond
+                    else
+                        dirRecordErr pHash 3 (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+                    dirBlankLine src ls lineEnd
+                elif kwLen = 4 && src.[kwStart] = 101 && src.[kwStart + 1] = 108 && src.[kwStart + 2] = 115 && src.[kwStart + 3] = 101 then
+                    // #else
+                    if not (dirRestIsTrivia src kwEnd lineEnd) then
+                        let badOff = dirSkipSpaces src kwEnd lineEnd
+                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errOff errLen errCode errCnt
+                    if sp <= 0 then
+                        dirRecordErr pHash 5 (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+                    elif stSawElse.[sp - 1] <> 0 then
+                        dirRecordErr pHash 5 (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+                    else
+                        stSawElse.[sp - 1] <- 1
+                        curAct <- if stParentAct.[sp - 1] <> 0 && stTaken.[sp - 1] = 0 then 1 else 0
+                    dirBlankLine src ls lineEnd
+                elif kwLen = 5 && src.[kwStart] = 101 && src.[kwStart + 1] = 110 && src.[kwStart + 2] = 100 && src.[kwStart + 3] = 105 && src.[kwStart + 4] = 102 then
+                    // #endif
+                    if not (dirRestIsTrivia src kwEnd lineEnd) then
+                        let badOff = dirSkipSpaces src kwEnd lineEnd
+                        dirRecordErr badOff 1 (int DiagKind.DirectiveNotAlone) errOff errLen errCode errCnt
+                    if sp <= 0 then
+                        dirRecordErr pHash 6 (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+                    else
+                        sp <- sp - 1
+                        curAct <- stParentAct.[sp]
+                    dirBlankLine src ls lineEnd
+                elif curAct = 0 then
+                    dirBlankLine src ls lineEnd
+                elif (kwLen = 4 && src.[kwStart] = 108 && src.[kwStart + 1] = 105 && src.[kwStart + 2] = 110 && src.[kwStart + 3] = 101)
+                     || (kwLen = 0 && kwStart < lineEnd && src.[kwStart] = 32) then
+                    // #line <int> ["file"|@"file"] OR # <int> ["file"|@"file"]
+                    dirProcessLineDir dir src fileIdx physLine ls kwEnd lineEnd
+                elif kwLen = 6 && src.[kwStart] = 110 && src.[kwStart + 1] = 111 && src.[kwStart + 2] = 119 && src.[kwStart + 3] = 97 && src.[kwStart + 4] = 114 && src.[kwStart + 5] = 110 then
+                    // #nowarn <arg1> [<arg2> ...]
+                    dirProcessNoWarnDir dir src fileIdx ls pHash kwEnd lineEnd le errOff errLen errCode errCnt
+            else
+                if curAct = 0 then
+                    dirBlankLine src ls lineEnd
+                else
+                    let midBad = dirFindMidLineCond src ls lineEnd
+                    if midBad >= 0 then
+                        dirRecordErr midBad 1 (int DiagKind.DirectiveNotAlone) errOff errLen errCode errCnt
+            if le < fileEnd && src.[le] = 10 then
+                pos <- le + 1
+                physLine <- physLine + 1
+            else
+                pos <- fileEnd
+        while sp > 0 do
+            invariant (0 <= sp && sp <= DIR_COND_MAX_DEPTH)
+            decreases sp
+            sp <- sp - 1
+            dirRecordErr stIfOff.[sp] stIfLen.[sp] (int DiagKind.DirectiveUnbalanced) errOff errLen errCode errCnt
+
+let dirFindFileIdx (dir: DirState) (off: int) : int =
+    let fc0 = dir.FileCnt.[0]
+    let fc = if fc0 <= 0 then 0 elif fc0 <= dir.FileStart.Length && fc0 <= dir.FileEnd.Length then fc0 else 0
+    let mutable found = 0
+    let mutable hit = false
+    let mutable i = 0
+    while i < fc && not hit do
+        invariant (0 <= i && i <= fc)
+        decreases (fc - i)
+        if off >= dir.FileStart.[i] && off < dir.FileEnd.[i] then
+            found <- i
+            hit <- true
+        i <- i + 1
+    found
+
+let dirPathBaseName (p: string) : string =
+    let bs = String.toBytes p
+    let n = bs.Length
+    let mutable lastSep = -1
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        if bs.[i] = 47 || bs.[i] = 92 then lastSep <- i
+        i <- i + 1
+    if lastSep >= 0 && lastSep + 1 < n then
+        dirSliceToString bs (lastSep + 1) (n - lastSep - 1)
+    else p
+
+let dirPathDirectory (p: string) : string =
+    let bs = String.toBytes p
+    let n = bs.Length
+    let mutable lastSep = -1
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n && lastSep < n)
+        decreases (n - i)
+        if bs.[i] = 47 || bs.[i] = 92 then lastSep <- i
+        i <- i + 1
+    if lastSep > 0 && lastSep <= bs.Length then dirSliceToString bs 0 lastSep
+    elif lastSep = 0 then "/"
+    else "."
+
+/// Resolve 1-based `#line`-adjusted line number and logical file name for byte offset `off`.
+/// Sets `outFile.[0]` to the `#line` file override if active, else `""` (caller keeps physical path or basename).
+/// @spec-rule: rule.directive.line.applies-to-next-line@0021, rule.source-location.literals@0236
+let dirResolveLineAndFile (dir: DirState) (src: int array) (fileIdx: int) (fileStart: int) (off: int) (outFile: string array) : int =
+    require (outFile.Length >= 1)
+    ensure fun r -> r >= 1
+    outFile.[0] <- ""
+    let mutable physLine = 1
+    let lim = if off <= 0 then 0 elif off <= src.Length then off else src.Length
+    if fileStart >= 0 && fileStart < lim then
+        let mutable i = fileStart
+        while i < lim do
+            invariant (physLine >= 1 && fileStart <= i && i <= lim)
+            decreases (lim - i)
+            if src.[i] = 10 && physLine < 100000000 then
+                physLine <- physLine + 1
+            i <- i + 1
+    let lc0 = dir.LineCnt.[0]
+    let lc = if lc0 <= 0 then 0 elif lc0 <= dir.LineFileIdx.Length && lc0 <= dir.LinePhys.Length && lc0 <= dir.LineLog.Length && lc0 <= dir.LineName.Length then lc0 else 0
+    let mutable effLine = physLine
+    let mutable k = 0
+    while k < lc do
+        invariant (0 <= k && k <= lc && effLine >= 1)
+        decreases (lc - k)
+        if dir.LineFileIdx.[k] = fileIdx && dir.LinePhys.[k] <= physLine then
+            let cand = dir.LineLog.[k] + (physLine - dir.LinePhys.[k])
+            effLine <- if cand >= 1 then cand else 1
+            if dir.LineName.[k].Length > 0 then
+                outFile.[0] <- dir.LineName.[k]
+        k <- k + 1
+    effLine
+
+/// Returns `true` iff a `#nowarn` directive earlier in the same file suppresses warning `diagId` at byte offset `off`.
+/// @spec-rule: rule.directive.nowarn.warnings-only@0236
+let dirIsWarningSuppressed (dir: DirState) (off: int) (diagId: int) : bool =
+    let nc0 = dir.NoWarnCnt.[0]
+    let nc = if nc0 <= 0 then 0 elif nc0 <= dir.NoWarnFileIdx.Length && nc0 <= dir.NoWarnOff.Length && nc0 <= dir.NoWarnDiagId.Length then nc0 else 0
+    if nc = 0 then false
+    else
+        let fIdx = dirFindFileIdx dir off
+        let mutable hit = false
+        let mutable k = 0
+        while k < nc && not hit do
+            invariant (0 <= k && k <= nc)
+            decreases (nc - k)
+            if dir.NoWarnFileIdx.[k] = fIdx && dir.NoWarnOff.[k] <= off && dir.NoWarnDiagId.[k] = diagId then
+                hit <- true
+            k <- k + 1
+        hit

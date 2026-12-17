@@ -16,6 +16,7 @@ output_kind = "library"
 sources = [
     "SyntaxKinds.clef",
     "VmSoaArena.clef",
+    "Directives.clef",
     "Utf8Lexer.clef",
     "ClefParser.clef"
 ]

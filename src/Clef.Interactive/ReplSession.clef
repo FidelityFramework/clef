@@ -6,6 +6,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.Directives
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
@@ -386,6 +387,47 @@ let replCheckScriptSrc
     require (st.Length >= 64)
     let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
     st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
+    // Run lexical directives (`#if`/`#else`/`#endif`, `#line`, `#nowarn`) with `COMPILED` = false (script mode) and `FIDELITY` = (target <> jsir)
+    let scrDefs : string array = if target <> CompileTarget.Jsir then [ "FIDELITY" ] else Array.create 1 ""
+    let scrDefCnt = if target <> CompileTarget.Jsir then 1 else 0
+    let scrKnown : string array = [ "FIDELITY"; "COMPILED" ]
+    let scrErrOff : int array = Array.zeroCreate DIR_ERR_CAP
+    let scrErrLen : int array = Array.zeroCreate DIR_ERR_CAP
+    let scrErrCode : int array = Array.zeroCreate DIR_ERR_CAP
+    let scrErrCnt : int array = Array.zeroCreate 1
+    let dirS = sym.Dir
+    let effFc =
+        if fileCnt > 0 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length && fileCnt <= filePaths.Length then fileCnt
+        else 0
+    if dirS.FileCnt.Length >= 1 then
+        let dfLim = if effFc <= dirS.FileStart.Length && effFc <= dirS.FileEnd.Length && effFc <= dirS.FilePaths.Length then effFc else 0
+        dirS.FileCnt.[0] <- dfLim
+        let mutable fi = 0
+        while fi < dfLim do
+            invariant (0 <= fi && fi <= dfLim)
+            decreases (dfLim - fi)
+            dirS.FileStart.[fi] <- fileSpans.Start.[fi].Pos
+            dirS.FileEnd.[fi] <- fileSpans.End.[fi].Pos
+            dirS.FilePaths.[fi] <- filePaths.[fi]
+            fi <- fi + 1
+    let mutable dfi = 0
+    while dfi < effFc do
+        invariant (0 <= dfi && dfi <= effFc)
+        decreases (effFc - dfi)
+        let fS = fileSpans.Start.[dfi].Pos
+        let fE = fileSpans.End.[dfi].Pos
+        if fS >= 0 && fE >= fS && fE <= src.Length && scrDefCnt <= scrDefs.Length && 2 <= scrKnown.Length then
+            preprocessFileDirectives src dfi fS fE dirS scrDefs scrDefCnt scrKnown 2 scrErrOff scrErrLen scrErrCode scrErrCnt
+        dfi <- dfi + 1
+    if scrErrCnt.[0] > 0 then
+        let ec = if scrErrCnt.[0] <= DIR_ERR_CAP then scrErrCnt.[0] else DIR_ERR_CAP
+        let mutable ei = 0
+        while ei < ec do
+            invariant (0 <= ei && ei <= ec)
+            decreases (ec - ei)
+            recordTypeDiag scrErrCode.[ei] scrErrOff.[ei] scrErrLen.[ei] sym st
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+            ei <- ei + 1
     lexAll src tok st
     parseFile src tok ast ex stk st
     checkFile src tok ast ex sym strBuf st
