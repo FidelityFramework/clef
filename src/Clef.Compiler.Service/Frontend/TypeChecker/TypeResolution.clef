@@ -1867,27 +1867,15 @@ let rec tcComputeZeroInhabited (ty: int) (sym: SymStore) (depth: int) : bool =
                         fi <- fi + 1
                     ok
             elif classifyType rty = TypeKind.Union then
+                // Tag-only DUs are raw i64 tags (0 = valid case 0). Payload-bearing DUs
+                // (including unboxed scalar DUs in array storage) are not ZeroInhabited
+                // because all-zero array slots hold null/zero handles.
                 let di = rty - (int TypeRange.DuBase)
                 if di < 0 || di >= _sDu.CaseCnt.Length || _sDu.CaseCnt.[di] <= 0 then false
                 elif di < SYM_DU_INV_CAP && (symSlot SymRegion.DuInvBase) + di < sym.Raw.Length && sym.Raw.[(symSlot SymRegion.DuInvBase) + di] <> 0 then false
-                else
-                    let co = _sDu.CaseStart.[di]
-                    if co < 0 || co >= _sDuCase.PayCnt.Length then false
-                    else
-                        let pc = if _sDuCase.PayCnt.[co] > 64 then 64 elif _sDuCase.PayCnt.[co] < 0 then 0 else _sDuCase.PayCnt.[co]
-                        let mutable ok = true
-                        let mutable pi = 0
-                        while pi < pc && ok do
-                            invariant (0 <= pi && pi <= pc)
-                            decreases (pc - pi)
-                            let pt = phgDuCasePayloadTy sym co pi
-                            if pt <> ty && pt <> rty && not (tcComputeZeroInhabited pt sym (depth + 1)) then ok <- false
-                            pi <- pi + 1
-                        ok
+                else isTagOnlyDuTy sym rty
             elif classifyType rty = TypeKind.Result then
-                let ro = rty - (int TypeRange.ResBase)
-                if ro < 0 || ro >= _sRes.OkTy.Length then false
-                else tcComputeZeroInhabited _sRes.OkTy.[ro] sym (depth + 1)
+                false
             elif classifyType rty = TypeKind.Tuple then
                 let ti = rty - (int TypeRange.TupBase)
                 let toff = ti

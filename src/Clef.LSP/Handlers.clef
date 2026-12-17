@@ -3496,7 +3496,8 @@ let lspHandleClefDossier (idRaw: string) (docUri: string) (gen: int) (workBuf: i
     let pkgName = if ownerIdx >= 0 && ownerIdx < wsProjNames.Length then wsProjNames.[ownerIdx] else hostStemNoExt (basenameOfPath (lspUriToPath docUri))
     let stats : int array = Array.zeroCreate 28
     diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
-    let dBuf : int array = Array.zeroCreate 131072
+    let dBufCap = dossierRecommendedBufSize phgHdr st workBuf.Length
+    let dBuf : int array = Array.zeroCreate dBufCap
     let dLen = dossierEmitJson pkgName "0.0.0" workBuf tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
     let resp : int array = Array.zeroCreate (dLen + 512)
     let rpos : int array = Array.zeroCreate 1

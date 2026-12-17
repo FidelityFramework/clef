@@ -194,12 +194,91 @@ let ccSimdProveDisjoint (uOffN: int) (vOffN: int) (blocks4N: int) (src: int arra
 let ccSimdInvalidateDst (dstN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN)
     let dstH = ccKeyHash dstN src tok ast fMeta fMeta 0 0
-    if dstH <> 0 then
+    if dstH = 0 then
+        feInvalidateAllQFacts relEnv fMeta
+        feDropIndexedEntries fEnv relEnv fMeta
+    else
         feInvalidateArrayWrite dstH (-1) src tok ast fEnv relEnv fMeta
-        if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 then
+        if fEnv.Raw.[(feSlot FeRegion.EgEnabled)] <> 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)] > 0 && relEnv.Raw.[(egHdrIdx EgHeaderSlot.HasIndex)] <> 0 then
+            let cntBefore = relEnv.Raw.[(egHdrIdx EgHeaderSlot.Cnt)]
             let wArrEgH = pkKeyHash dstN src tok ast fMeta fMeta 0 0
             let skW = egFreshSkolem relEnv
-            if skW < 0 || wArrEgH = 0 || not (feSetArrEgId fEnv wArrEgH skW) then ccResetEg fEnv relEnv
+            if skW < 0 || wArrEgH = 0 || dstN < 0 || dstN >= ast.Kind.Length || (int ast.Kind.[dstN]) <> (int NodeKind.Var) || not (feSetArrEgId fEnv wArrEgH skW) then
+                ccResetEg fEnv relEnv
+            elif not (feIsFreshArr fEnv dstH) then
+                // Sound alias havoc in e-graph for non-fresh written array: advance every other
+                // potentially aliasing array (not provably disjoint from `dstH`) to a fresh Skolem!
+                let dstSymCur = egVarSym wArrEgH (egGetVarGen relEnv wArrEgH)
+                let hasVarGens = relEnv.Raw.[(egHdrIdx EgHeaderSlot.VarGenCnt)] > 0
+                let egCore = relEnv.EgCore
+                let mutable aliasedUnknown = false
+                let mutable ai2 = 0
+                while ai2 < cntBefore && not aliasedUnknown do
+                    if egCore.Kind.[ai2] = (int EgNodeKind.Index) then
+                        let oBase = egCore.Arg0.[ai2]
+                        if not hasVarGens && egCore.Kind.[oBase] = (int EgNodeKind.Var) then
+                            let oH = egCore.Sym.[oBase]
+                            if oH <> 0 && oH <> dstSymCur && not (ccArraysDisjoint fEnv dstH oH || feAreAssumedDisjoint relEnv dstH oH) then
+                                let skO = egFreshSkolem relEnv
+                                if skO < 0 || not (feSetArrEgId fEnv oH skO) then aliasedUnknown <- true
+                        elif egCore.Kind.[oBase] <> (int EgNodeKind.Var) || egCore.Sym.[oBase] <> dstSymCur then
+                            aliasedUnknown <- true
+                    ai2 <- ai2 + 1
+                if aliasedUnknown then ccResetEg fEnv relEnv
+
+/// Sound parameter-scoped interprocedural havoc: when `fi` has a valid, non-top, parameter-only
+/// array write summary (`(eff &&& 512) <> 0 && (eff &&& 4) = 0 && (eff &&& 8) = 0`) and every
+/// mutable argument at this call site is a direct array/view, invalidate only the written array
+/// parameter arguments (and their potential aliases) instead of bulk-dropping disjoint caller arrays!
+let ccHavocCalleeAtCall (fi: int) (fallbackBodyN: int) (aStart: int) (aCnt: int) (hasMutArg: bool) (allMutArrOnly: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    if not hasMutArg then
+        // Scalar-only call (no mutable explicit arg): a callee can still mutate captured or global arrays
+        // (bit 3 = non-param array write, bit 2 = top) or named fields of captured/global records (bit 1).
+        if fi >= 0 && fi < CC_INC_FN_CAP && ccPool.FnEff.Length >= CC_INC_FN_CAP && ccPool.FnEffFld.Length >= CC_INC_FN_CAP * 4 && (ccPool.FnEff.[fi] &&& 512) <> 0 then
+            let eff = ccPool.FnEff.[fi]
+            if (eff &&& 12) <> 0 then
+                feInvalidateAllQFacts relEnv fMeta
+                feDropIndexedEntries fEnv relEnv fMeta
+            if (eff &&& 2) <> 0 then
+                let fc = (eff >>> 4) &&& 7
+                let baseIdx = fi * 4
+                let mutable fk = 0
+                while fk < fc && fk < 4 do
+                    ccHavocFieldNameHash ccPool.FnEffFld.[baseIdx + fk] fEnv relEnv fMeta
+                    fk <- fk + 1
+        else
+            feInvalidateAllQFacts relEnv fMeta
+            feDropIndexedEntries fEnv relEnv fMeta
+    elif allMutArrOnly && fi >= 0 && fi < CC_INC_FN_CAP && ccPool.FnEff.Length >= CC_INC_FN_CAP && ccPool.FnEffFld.Length >= CC_INC_FN_CAP * 4 && (ccPool.FnEff.[fi] &&& 512) <> 0 && (ccPool.FnEff.[fi] &&& 4) = 0 && (ccPool.FnEff.[fi] &&& 8) = 0 then
+        let eff = ccPool.FnEff.[fi]
+        if (eff &&& 2) <> 0 then
+            let fc = (eff >>> 4) &&& 7
+            let baseIdx = fi * 4
+            let mutable fk = 0
+            while fk < fc && fk < 4 do
+                ccHavocFieldNameHash ccPool.FnEffFld.[baseIdx + fk] fEnv relEnv fMeta
+                fk <- fk + 1
+        if (eff &&& 1) <> 0 then
+            let pm = (eff >>> 11) &&& 0xFFFF
+            if pm = 0 then
+                feInvalidateAllQFacts relEnv fMeta
+                feDropIndexedEntries fEnv relEnv fMeta
+            else
+                let mutable pi = 0
+                let mutable bulkFallback = false
+                while pi < 16 && not bulkFallback do
+                    if ((pm >>> pi) &&& 1) <> 0 then
+                        if pi < aCnt then
+                            ccSimdInvalidateDst ex.[aStart + pi] src tok ast fEnv relEnv fMeta
+                        else
+                            bulkFallback <- true
+                    pi <- pi + 1
+                if bulkFallback then
+                    feInvalidateAllQFacts relEnv fMeta
+                    feDropIndexedEntries fEnv relEnv fMeta
+    else
+        ccHavocCalleeByEff fi fallbackBodyN src tok ast ex sym fEnv relEnv fMeta ccPool
 
 /// @spec-rule: rule.require.obligation@0038, rule.require.premise@0038, rule.ensure.premise@0038, rule.prove.obligation@0039, rule.prove.premise@0039, rule.prove.in-expression-position@0039, rule.lemma.only-in-prove@0039, rule.require.predicate-not-in-executable@0039, rule.prove-let.not-in-executable@0011, rule.require-let.not-in-executable@0011, rule.check.obligation@0034, rule.check.backstopped@0034, rule.check.elided-gives-then-branch@0034, rule.decreases.not-negative@0038, rule.decreases.smaller@0038, rule.decreases.in-loop-preamble@0041, rule.decreases.loop.not-negative@0041, rule.decreases.loop.smaller@0041, rule.invariant.in-loop-preamble@0012, rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041, rule.invariant.while.premise@0041, rule.invariant.for.range.obligation-entry@0041, rule.invariant.for.range.obligation-step@0041, rule.invariant.for.range.premise-body@0041, rule.invariant.for.range.premise-after@0041, rule.for.range.premise@0041, rule.while.premise-after@0041, rule.range.step-required@0183, rule.division.required@0044, rule.shift.required@0050, rule.index.required@0062, rule.element-assignment.partial@0062, rule.slice.required@0067, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.premise.definition@0035, rule.mutable-storage.reads-same-value@0040, rule.match.partial-unless-exhaustive@0043, rule.match.required@0043, rule.enumeration.open@0057, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013
 /// @spec-diag: CLEF5001@0011, CLEF5002@0159, CLEF5004@0032, CLEF5005@0037, CLEF3064@0170
@@ -2830,6 +2909,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                     ccReportDiagAt "CCS8350 [DotLength]: dot requires statically proved a.Length = b.Length" tok ast nid (int DiagKind.OblBounds) sym st
+            elif ck = (int CallKind.ArrBlit) && aCnt >= 3 then
+                ccSimdInvalidateDst ex.[aStart + 2] src tok ast fEnv relEnv fMeta
             elif (ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4)) && aCnt >= 1 then
                 ccSimdInvalidateDst ex.[aStart] src tok ast fEnv relEnv fMeta
             elif ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4) ||
@@ -3573,19 +3654,27 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         else true
                     if calleeMayWrite then
                         let mutable hasMutArg = false
+                        let mutable allMutArrOnly = true
                         let mutable rai = 0
                         while rai < aCnt do
                             let argN = ex.[aStart + rai]
                             let aty = ast.Ty.[argN].Idx
                             if isByRefTy aty || isOutRefTy aty then
                                 hasMutArg <- true
+                                allMutArrOnly <- false
                                 let tgtN = if argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Unary) && ast.F1.[argN].Idx = (int TokenKind.Amp) then ast.F2.[argN].Idx else argN
                                 let th = ccKeyHash tgtN src tok ast emptyP emptyA 0 0
                                 if th <> 0 then feDropVar fEnv relEnv fMeta th
-                            elif (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || isAnyArrTy aty || isViewTy aty || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then hasMutArg <- true
+                            elif isAnyArrTy aty || isViewTy aty then
+                                hasMutArg <- true
+                            elif (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || (aty >= (int TypeRange.DuBase) && aty < (int TypeRange.FnBase) && not (isTagOnlyDuTy sym aty)) || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then
+                                hasMutArg <- true
+                                allMutArrOnly <- false
                             rai <- rai + 1
-                        if hasMutArg then
-                            ccHavocCalleeByEff fi ast.F5.[dn] src tok ast ex sym fEnv relEnv fMeta ccPool
+                        let effU = if fi >= 0 && fi < CC_INC_FN_CAP then ccPool.FnEff.[fi] else 0
+                        let nonParamOrTop = (effU &&& 512) = 0 || (effU &&& 14) <> 0
+                        if hasMutArg || nonParamOrTop then
+                            ccHavocCalleeAtCall fi ast.F5.[dn] aStart aCnt hasMutArg allMutArrOnly src tok ast ex sym fEnv relEnv fMeta ccPool
             elif ck = (int CallKind.FnLambda) then
                 // Direct call to a nested local function or known local closure: ZERO proof-kernel bypass!
                 let fi = ast.F5.[o]
@@ -3669,13 +3758,20 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         else true
                     if nestedMayWrite then
                         let mutable hasMutArg = false
+                        let mutable allMutArrOnly = true
                         let mutable rai = 0
-                        while rai < aCnt && not hasMutArg do
+                        while rai < aCnt do
                             let aty = ast.Ty.[ex.[aStart + rai]].Idx
-                            if (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || isAnyArrTy aty || isViewTy aty || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then hasMutArg <- true
+                            if isAnyArrTy aty || isViewTy aty then
+                                hasMutArg <- true
+                            elif (aty >= (int TypeRange.RecBase) && aty < (int TypeRange.DuBase)) || (aty >= (int TypeRange.DuBase) && aty < (int TypeRange.FnBase) && not (isTagOnlyDuTy sym aty)) || (aty >= (int TypeRange.FnBase) && aty < (int TypeRange.TvarBase)) then
+                                hasMutArg <- true
+                                allMutArrOnly <- false
                             rai <- rai + 1
-                        if hasMutArg then
-                            ccHavocCalleeByEff fi cBody src tok ast ex sym fEnv relEnv fMeta ccPool
+                        let effL = if fi >= 0 && fi < CC_INC_FN_CAP then ccPool.FnEff.[fi] else 0
+                        let nonParamOrTopL = (effL &&& 512) = 0 || (effL &&& 14) <> 0
+                        if hasMutArg || nonParamOrTopL then
+                            ccHavocCalleeAtCall fi cBody aStart aCnt hasMutArg allMutArrOnly src tok ast ex sym fEnv relEnv fMeta ccPool
                 // Sound mutable-capture havoc: calling a nested fn/closure may mutate any mutable outer var it captures!
                 if lamId >= 0 && lamId < SYM_LAM_META_CAP then
                     let mo = lamId

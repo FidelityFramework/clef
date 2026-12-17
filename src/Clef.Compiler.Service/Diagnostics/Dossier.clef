@@ -165,22 +165,123 @@ let dossierEmitCondPremise (dst: int array) (pos: int array) (fi: int) (pIdx: in
     else
         fdEmitStr dst pos "bounds_premise"
 
-/// RFC 0007 §4.5: Emit O(1) settled layout JSON entries for all BitPacked, StructOfArrays, and Sequential Views records.
-/// @spec-rule: rule.ntu.alignment-resolution@0232, rule.ntu.coeffects-preserved@0232
-let dossierEmitLayoutsJson (src: int array) (sym: SymStore) (st: int array) (outBuf: int array) (pos: int array) : unit =
+// Fail-closed budget reservation laws: computing `maxExtBudget` AFTER emitting the variable-length package header
+// guarantees `headerEnd + 160 + exactExtLen <= bodyLimit` (and `bodyLimit + 768 = outBufLen`) when room remains,
+// and `exactExtLen = 0` when the variable-length header already exhausted `bodyLimit - 160`.
+prove dossier_extern_budget_fits (outBufLen: int) (headerEnd: int) (exactExtLen: int) =
+    require (outBufLen >= 4096 && headerEnd >= 0 && headerEnd + 160 < outBufLen - 768 && exactExtLen >= 0 && exactExtLen <= outBufLen - 768 - headerEnd - 160)
+    let bodyLimit = outBufLen - 768
+    let maxExtBudget = bodyLimit - headerEnd - 160
+    ensure (bodyLimit + 768 = outBufLen && maxExtBudget > 0 && exactExtLen <= maxExtBudget && headerEnd + 160 + exactExtLen <= bodyLimit)
+
+prove dossier_extern_budget_exhausted (outBufLen: int) (headerEnd: int) (exactExtLen: int) =
+    require (outBufLen >= 4096 && headerEnd >= 0 && outBufLen - 768 <= headerEnd + 160 && exactExtLen >= 0 && exactExtLen <= 0)
+    let bodyLimit = outBufLen - 768
+    let maxExtBudget = 0
+    ensure (bodyLimit + 768 = outBufLen && maxExtBudget = 0 && exactExtLen = 0)
+
+prove dossier_header_and_footer_sound (outBufLen: int) =
+    require (outBufLen >= 4096)
+    let bodyLimit = outBufLen - 768
+    let nameLimit = bodyLimit - 896
+    let verLimit = bodyLimit - 768
+    ensure (bodyLimit >= 3328 && nameLimit >= 2432 && verLimit >= 2560 && verLimit + 560 + 160 + 768 < outBufLen)
+
+/// Emit RFC 8259 JSON-escaped UTF-8 string interior into `buf` without crossing `limit`,
+/// never splitting an escape sequence or multi-byte UTF-8 character. Returns `true` iff all bytes fit.
+let dossierEmitJsonEscStrBounded (buf: int array) (pos: int array) (s: string) (limit: int) : bool =
     require (pos.Length >= 1)
+    let sb = String.toBytes s
+    let effLim = if limit < buf.Length then limit else buf.Length
+    let mutable i = 0
+    let mutable ok = true
+    while i < sb.Length && ok do
+        invariant (0 <= i && i <= sb.Length)
+        decreases (sb.Length - i)
+        let b = sb.[i] &&& 255
+        let p = pos.[0]
+        if b = 34 || b = 92 || b = 8 || b = 12 || b = 10 || b = 13 || b = 9 then
+            if p >= 0 && p + 2 <= effLim then
+                buf.[p] <- 92
+                buf.[p + 1] <-
+                    if b = 34 then 34
+                    elif b = 92 then 92
+                    elif b = 8 then 98
+                    elif b = 12 then 102
+                    elif b = 10 then 110
+                    elif b = 13 then 114
+                    else 116
+                pos.[0] <- p + 2
+                i <- i + 1
+            else
+                ok <- false
+                i <- sb.Length
+        elif b < 32 then
+            if p >= 0 && p + 6 <= effLim then
+                let hi = (b >>> 4) &&& 15
+                let lo = b &&& 15
+                buf.[p] <- 92; buf.[p + 1] <- 117; buf.[p + 2] <- 48; buf.[p + 3] <- 48
+                buf.[p + 4] <- if hi < 10 then 48 + hi else 87 + hi
+                buf.[p + 5] <- if lo < 10 then 48 + lo else 87 + lo
+                pos.[0] <- p + 6
+                i <- i + 1
+            else
+                ok <- false
+                i <- sb.Length
+        elif b >= 128 then
+            let seqLen =
+                if (b &&& 0xE0) = 0xC0 then 2
+                elif (b &&& 0xF0) = 0xE0 then 3
+                elif (b &&& 0xF8) = 0xF0 then 4
+                else 1
+            if p >= 0 && p + seqLen <= effLim then
+                buf.[p] <- b
+                pos.[0] <- p + 1
+                i <- i + 1
+            else
+                ok <- false
+                i <- sb.Length
+        else
+            if p >= 0 && p + 1 <= effLim then
+                buf.[p] <- b
+                pos.[0] <- p + 1
+                i <- i + 1
+            else
+                ok <- false
+                i <- sb.Length
+    ok
+
+/// Emit closing token `closeStr` and commit the transactional JSON entry iff all bytes of `closeStr`
+/// fit without clipping (`pos.[0] = beforeClose + closeStr.Length`) and stayed within `limit`;
+/// otherwise roll back `pos.[0]` to `savedPos`.
+let dossierCommitEntry (buf: int array) (pos: int array) (savedPos: int) (closeStr: string) (limit: int) : bool =
+    require (pos.Length >= 1)
+    let beforeClose = pos.[0]
+    fdEmitStr buf pos closeStr
+    if pos.[0] = beforeClose + closeStr.Length && pos.[0] <= limit then true
+    else
+        pos.[0] <- savedPos
+        false
+
+/// RFC 0007 §4.5: Emit O(1) settled layout JSON entries for all BitPacked, StructOfArrays, and Sequential Views records.
+/// Transactionally rolls back any entry that would cross `bodyLimit` and counts omitted layouts in `omitOut.[0]`.
+/// @spec-rule: rule.ntu.alignment-resolution@0232, rule.ntu.coeffects-preserved@0232
+let dossierEmitLayoutsJsonBounded (src: int array) (sym: SymStore) (st: int array) (outBuf: int array) (pos: int array) (bodyLimit: int) (omitOut: int array) : unit =
+    require (pos.Length >= 1 && omitOut.Length >= 1)
     let _sRec = sym.Core.Rec
     let rawRecCnt = st.[(stSlotIdx StateSlot.RecCnt)]
     let recLim = if rawRecCnt <= 0 then 0 elif rawRecCnt > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else rawRecCnt
     let mutable lEm = 0
+    let mutable lOmit = if rawRecCnt > SYM_REC_FLAGS_CAP then rawRecCnt - SYM_REC_FLAGS_CAP else 0
     let mutable ri = 0
-    while ri < recLim && pos.[0] + 256 < outBuf.Length do
+    while ri < recLim do
         invariant (0 <= ri && ri <= recLim)
         decreases (recLim - ri)
         let isBp = isBitPackedRec sym ri
         let isSoa = isSoaRec sym ri
         let isSeqV = not isBp && not isSoa && recIsAllContigViews sym ri
         if isBp || isSoa || isSeqV then
+            let savedPos = pos.[0]
             let ro = ri
             let ak = recLayoutAlignKind sym ri
             if lEm > 0 then fdEmitByte outBuf pos 44
@@ -209,9 +310,35 @@ let dossierEmitLayoutsJson (src: int array) (sym: SymStore) (st: int array) (out
             if ak = AlignmentKind.CacheLine then fdEmitStr outBuf pos "CacheLine"
             elif ak = AlignmentKind.Page then fdEmitStr outBuf pos "Page"
             else fdEmitStr outBuf pos "Natural"
-            fdEmitStr outBuf pos "\"}"
-            lEm <- lEm + 1
+            if dossierCommitEntry outBuf pos savedPos "\"}" bodyLimit then
+                lEm <- lEm + 1
+            else
+                lOmit <- lOmit + 1
         ri <- ri + 1
+    omitOut.[0] <- lOmit
+
+let dossierEmitLayoutsJson (src: int array) (sym: SymStore) (st: int array) (outBuf: int array) (pos: int array) : unit =
+    require (pos.Length >= 1)
+    let omitTmp : int array = Array.zeroCreate 1
+    let lim = if outBuf.Length > 512 then outBuf.Length - 512 else 0
+    dossierEmitLayoutsJsonBounded src sym st outBuf pos lim omitTmp
+
+/// Recommended JSON output buffer byte capacity for `dossierEmitJson` to avoid truncation.
+let dossierRecommendedBufSize (phgHdr: int array) (st: int array) (srcLen: int) : int =
+    require (phgHdr.Length >= 32)
+    ensure fun r -> r >= 262144 && r <= 16777216
+    let ctRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
+    let obRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+    let fnSlot = stSlotIdx StateSlot.FnCnt
+    let fnRaw = if fnSlot >= 0 && fnSlot < st.Length then st.[fnSlot] else 0
+    let ctC = if ctRaw <= 0 then 0 elif ctRaw > 65536 then 65536 else ctRaw
+    let obC = if obRaw <= 0 then 0 elif obRaw > 65536 then 65536 else obRaw
+    let fnC = if fnRaw <= 0 then 0 elif fnRaw > 32768 then 32768 else fnRaw
+    let sC = if srcLen <= 0 then 0 elif srcLen > 4194304 then 4194304 else srcLen
+    let est = 262144 + ctC * 192 + obC * 128 + fnC * 192 + sC * 2
+    if est < 262144 then 262144
+    elif est > 16777216 then 16777216
+    else est
 
 /// Emit a complete `"clef.dossier.v1"` SubstantiationDossier JSON document into `outBuf`. Returns byte length written.
 /// @spec-rule: rule.proof-view.single-authority-six-states@0209, rule.standing.exactly-one@0009, rule.guard.retained-not-reported-proved@0010
@@ -238,10 +365,19 @@ let dossierEmitJson
             | DossierVerdict.Open -> "admitted_with_open_assumptions"
             | _ -> "rejected"
 
+    // Emit variable-length package header and summary prefix FIRST with explicit byte limits
+    // (`nameLimit = bodyLimit - 896`, `verLimit = bodyLimit - 768`) so even pathological metadata
+    // can never clip the summary, section brackets, truncation object, or admission verdict!
+    let bodyLimit = outBuf.Length - 768
+    let nameLimit = bodyLimit - 896
+    let verLimit = bodyLimit - 768
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+
     fdEmitStr outBuf pos "{\"schema\":\"clef.dossier.v1\",\"package\":{\"name\":\""
-    bufEmitJsonEscStr outBuf pos pkgName
+    let pkgNameOk = dossierEmitJsonEscStrBounded outBuf pos pkgName nameLimit
     fdEmitStr outBuf pos "\",\"version\":\""
-    bufEmitJsonEscStr outBuf pos pkgVersion
+    let pkgVerOk = dossierEmitJsonEscStrBounded outBuf pos pkgVersion verLimit
+    let metaTrunc = (not pkgNameOk) || (not pkgVerOk)
     fdEmitStr outBuf pos "\",\"callableInterfaceDigest\":\""
     fdEmitStr outBuf pos (phgHex64 ifaceDigest)
     fdEmitStr outBuf pos "\",\"fnCount\":"
@@ -275,7 +411,45 @@ let dossierEmitJson
     fdEmitStr outBuf pos ",\"contractsDynamic\":"
     fdEmitInt outBuf pos stats.[15]
     fdEmitStr outBuf pos ",\"externAssumptions\":"
-    fdEmitInt outBuf pos externCnt
+
+    // Exact remaining extern budget derived from ACTUAL emitted header `pos.[0]` minus 160 bytes for the
+    // summary suffix (`oExtEm`, `incCacheHits`, `incCacheMisses`, and empty section separators).
+    // Pre-emit `open[].extern_ffi` into `extBuf` bounded by `maxExtBudget` with unclipped close-token check.
+    let maxExtBudget = if bodyLimit > pos.[0] + 160 then bodyLimit - pos.[0] - 160 else 0
+    let mutable extAllocNeed = 1
+    let mutable efi0 = 0
+    while efi0 < fnCnt do
+        let fl0 = _sFn.Flags.[efi0]
+        if hasFnFlag fl0 FnFlag.JsExtern || hasFnFlag fl0 FnFlag.Extern then
+            let nl0 = if efi0 < _sFn.NameLen.Length && _sFn.NameLen.[efi0] > 0 then _sFn.NameLen.[efi0] else 16
+            extAllocNeed <- extAllocNeed + nl0 * 6 + 128
+        efi0 <- efi0 + 1
+    let extBufCap =
+        if maxExtBudget <= 0 then 1
+        elif extAllocNeed < maxExtBudget then extAllocNeed + 16
+        else maxExtBudget + 16
+    let extBuf : int array = Array.zeroCreate extBufCap
+    let extPos : int array = Array.zeroCreate 1
+    let mutable oExtEm = 0
+    let mutable oExtOmit = 0
+    let mutable efi = 0
+    while efi < fnCnt do
+        let flags = _sFn.Flags.[efi]
+        if hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.Extern then
+            let savedExtPos = extPos.[0]
+            if oExtEm > 0 then fdEmitByte extBuf extPos 44
+            fdEmitStr extBuf extPos "{\"kind\":\"extern_ffi\",\"function\":\""
+            dossierEmitFnName extBuf extPos efi src sym st
+            fdEmitStr extBuf extPos "\",\"abi\":\""
+            fdEmitStr extBuf extPos (if hasFnFlag flags FnFlag.JsExtern then "js_extern" else "c_extern")
+            if dossierCommitEntry extBuf extPos savedExtPos "\",\"restsOn\":[\"foreign_abi_contract\"]}" maxExtBudget then
+                oExtEm <- oExtEm + 1
+            else
+                oExtOmit <- oExtOmit + 1
+        efi <- efi + 1
+    let exactExtLen = extPos.[0]
+
+    fdEmitInt outBuf pos oExtEm
     if stats.Length >= 30 then
         fdEmitStr outBuf pos ",\"incCacheHits\":"
         fdEmitInt outBuf pos stats.[28]
@@ -283,16 +457,21 @@ let dossierEmitJson
         fdEmitInt outBuf pos stats.[29]
     fdEmitStr outBuf pos "},\"guarantees\":["
 
-    // Guarantees (proved contracts, capped at 512 entries to bound JSON output)
+    // Exact byte reservation for pre-emitted `extern_ffi` block + section separator overhead (`64` bytes).
+    let guarLimit = if bodyLimit - pos.[0] > exactExtLen + 64 then bodyLimit - exactExtLen - 64 else pos.[0]
+
+    // Guarantees (all proved contracts; transactional rollback on buffer limit with explicit accounting)
     let rawCtCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
     let ctCnt = if rawCtCnt <= 0 then 0 elif rawCtCnt <= phgCts.Owner.Length then rawCtCnt else phgCts.Owner.Length
     let mutable gEm = 0
+    let mutable gOmit = 0
     let mutable ci = 0
-    while ci < ctCnt && gEm < 512 && pos.[0] + 256 < outBuf.Length do
+    while ci < ctCnt do
         let packed = phgCts.Packed.[ci]
         let ck = packed.Kind
         let ds = packed.Discharge
         if ds = (int ContractDischarge.Proved) || ds = (int ContractDischarge.Kernel) || ds = (int ContractDischarge.Product) then
+            let savedPos = pos.[0]
             if gEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
@@ -303,31 +482,38 @@ let dossierEmitJson
             fdEmitStr outBuf pos (dossierContractKindStr ck)
             fdEmitStr outBuf pos "\",\"tier\":\""
             fdEmitStr outBuf pos tierStr
-            fdEmitStr outBuf pos "\",\"status\":\"proved\"}"
-            gEm <- gEm + 1
+            if dossierCommitEntry outBuf pos savedPos "\",\"status\":\"proved\"}" guarLimit then
+                gEm <- gEm + 1
+            else
+                gOmit <- gOmit + 1
         ci <- ci + 1
 
     fdEmitStr outBuf pos "],\"falsified\":["
     let mutable fEm = 0
+    let mutable fOmit = 0
     let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
     let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
     let mutable oi = 0
-    while oi < obCnt && fEm < 128 && pos.[0] + 256 < outBuf.Length do
+    while oi < obCnt do
         if phgObs.Status.[oi] = ObligationStatus.Violated then
+            let savedPos = pos.[0]
             if fEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"kind\":\"obligation\",\"obligationKind\":"
             fdEmitInt outBuf pos (int phgObs.Kind.[oi])
             fdEmitStr outBuf pos ",\"site\":"
             fdEmitInt outBuf pos phgObs.Site.[oi].Idx
-            fdEmitStr outBuf pos ",\"status\":\"violated\"}"
-            fEm <- fEm + 1
+            if dossierCommitEntry outBuf pos savedPos ",\"status\":\"violated\"}" guarLimit then
+                fEm <- fEm + 1
+            else
+                fOmit <- fOmit + 1
         oi <- oi + 1
     ci <- 0
-    while ci < ctCnt && fEm < 128 && pos.[0] + 256 < outBuf.Length do
+    while ci < ctCnt do
         let packed = phgCts.Packed.[ci]
         let ck = packed.Kind
         let ds = packed.Discharge
         if ds = (int ContractDischarge.Refuted) || ds = (int ContractDischarge.Unsettled) || ds = (int ContractDischarge.Falsifiable) || ds = (int ContractDischarge.Vacuous) then
+            let savedPos = pos.[0]
             if fEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
@@ -342,18 +528,22 @@ let dossierEmitJson
                 elif ds = (int ContractDischarge.Vacuous) then "vacuous"
                 else "unsettled"
             fdEmitStr outBuf pos stStr
-            fdEmitStr outBuf pos "\"}"
-            fEm <- fEm + 1
+            if dossierCommitEntry outBuf pos savedPos "\"}" guarLimit then
+                fEm <- fEm + 1
+            else
+                fOmit <- fOmit + 1
         ci <- ci + 1
 
     fdEmitStr outBuf pos "],\"checks\":["
     let mutable kEm = 0
+    let mutable kOmit = 0
     ci <- 0
-    while ci < ctCnt && kEm < 256 && pos.[0] + 256 < outBuf.Length do
+    while ci < ctCnt do
         let packed = phgCts.Packed.[ci]
         let ck = packed.Kind
         let ds = packed.Discharge
         if ds = (int ContractDischarge.Dynamic) then
+            let savedPos = pos.[0]
             if kEm > 0 then fdEmitByte outBuf pos 44
             let ownerDn = phgCts.Owner.[ci].Idx - 1
             let ownerFi = if ownerDn >= 0 then dossierFindFnByDecl ownerDn sym st else -1
@@ -361,22 +551,30 @@ let dossierEmitJson
             dossierEmitFnName outBuf pos ownerFi src sym st
             fdEmitStr outBuf pos "\",\"kind\":\""
             fdEmitStr outBuf pos (dossierContractKindStr ck)
-            fdEmitStr outBuf pos "\",\"status\":\"dynamic\"}"
-            kEm <- kEm + 1
+            if dossierCommitEntry outBuf pos savedPos "\",\"status\":\"dynamic\"}" guarLimit then
+                kEm <- kEm + 1
+            else
+                kOmit <- kOmit + 1
         ci <- ci + 1
 
     fdEmitStr outBuf pos "],\"open\":["
     let mutable oEm = 0
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable oCondOmit = 0
     let fnLim = if fnCnt < COND_FN_CAP then fnCnt else COND_FN_CAP
-    // 1. Conditional bounds open-world / blocked rollups (`restsOn` premises!)
+    let condCapOmit = if fnCnt > COND_FN_CAP then fnCnt - COND_FN_CAP else 0
+    // 1. Copy exact pre-emitted `extern_ffi` block (guaranteed to fit inside `bodyLimit`!)
+    if exactExtLen > 0 then
+        fdEmitSlice outBuf pos extBuf 0 exactExtLen
+        oEm <- oExtEm
+    // 2. Conditional bounds open-world / blocked rollups (`restsOn` premises!)
     let cMeta = ccPool.CondFnMeta
     let mutable fi = 0
-    while fi < fnLim && oEm < 256 && pos.[0] + 512 < outBuf.Length do
+    while fi < fnLim do
         let pCntC = cMeta.PremCnt.[fi]
         let covCnt = cMeta.CovLeafCnt.[fi]
         let ms = cMeta.ModeShift.[fi]
         if pCntC > 0 && covCnt > 0 && (ms = (int ModeShiftState.OpenPending) || ms = (int ModeShiftState.ClosedBlocked)) then
+            let savedPos = pos.[0]
             if oEm > 0 then fdEmitByte outBuf pos 44
             fdEmitStr outBuf pos "{\"kind\":\"conditional_bounds\",\"function\":\""
             dossierEmitFnName outBuf pos fi src sym st
@@ -390,26 +588,38 @@ let dossierEmitJson
                 dossierEmitCondPremise outBuf pos fi (fi * COND_PREM_PER_FN + pi) ccPool src tok ast ex sym
                 fdEmitByte outBuf pos 34
                 pi <- pi + 1
-            fdEmitStr outBuf pos "]}"
-            oEm <- oEm + 1
-        fi <- fi + 1
-    // 2. Extern FFI assumptions (`FN_FLAG_EXTERN` / `FN_FLAG_JSEXTERN`)
-    fi <- 0
-    while fi < fnCnt && oEm < 384 && pos.[0] + 256 < outBuf.Length do
-        let flags = _sFn.Flags.[fi]
-        if hasFnFlag flags FnFlag.Extern || hasFnFlag flags FnFlag.Lambda then
-            if oEm > 0 then fdEmitByte outBuf pos 44
-            fdEmitStr outBuf pos "{\"kind\":\"extern_ffi\",\"function\":\""
-            dossierEmitFnName outBuf pos fi src sym st
-            fdEmitStr outBuf pos "\",\"abi\":\""
-            fdEmitStr outBuf pos (if hasFnFlag flags FnFlag.Extern then "c_extern" else "js_extern")
-            fdEmitStr outBuf pos "\",\"restsOn\":[\"foreign_abi_contract\"]}"
-            oEm <- oEm + 1
+            if dossierCommitEntry outBuf pos savedPos "]}" bodyLimit then
+                oEm <- oEm + 1
+            else
+                oCondOmit <- oCondOmit + 1
         fi <- fi + 1
 
     fdEmitStr outBuf pos "],\"layouts\":["
-    dossierEmitLayoutsJson src sym st outBuf pos
-    fdEmitStr outBuf pos "],\"admissionVerdict\":\""
+    let lOmitArr : int array = Array.zeroCreate 1
+    dossierEmitLayoutsJsonBounded src sym st outBuf pos bodyLimit lOmitArr
+    let lOmit = lOmitArr.[0]
+    let anyTrunc = metaTrunc || gOmit > 0 || fOmit > 0 || kOmit > 0 || oCondOmit > 0 || oExtOmit > 0 || lOmit > 0 || condCapOmit > 0
+    fdEmitStr outBuf pos "],\"truncation\":{\"truncated\":"
+    fdEmitStr outBuf pos (if anyTrunc then "true" else "false")
+    fdEmitStr outBuf pos ",\"metadataTruncated\":"
+    fdEmitStr outBuf pos (if metaTrunc then "true" else "false")
+    fdEmitStr outBuf pos ",\"guaranteesOmitted\":"
+    fdEmitInt outBuf pos gOmit
+    fdEmitStr outBuf pos ",\"falsifiedOmitted\":"
+    fdEmitInt outBuf pos fOmit
+    fdEmitStr outBuf pos ",\"checksOmitted\":"
+    fdEmitInt outBuf pos kOmit
+    fdEmitStr outBuf pos ",\"openCondBoundsOmitted\":"
+    fdEmitInt outBuf pos oCondOmit
+    fdEmitStr outBuf pos ",\"openExternEmitted\":"
+    fdEmitInt outBuf pos oExtEm
+    fdEmitStr outBuf pos ",\"openExternOmitted\":"
+    fdEmitInt outBuf pos oExtOmit
+    fdEmitStr outBuf pos ",\"layoutsOmitted\":"
+    fdEmitInt outBuf pos lOmit
+    fdEmitStr outBuf pos ",\"condFnCapOmitted\":"
+    fdEmitInt outBuf pos condCapOmit
+    fdEmitStr outBuf pos "},\"admissionVerdict\":\""
     fdEmitStr outBuf pos verdictStr
     fdEmitStr outBuf pos "\"}\n"
     pos.[0]

@@ -1167,6 +1167,25 @@ let checkContractsIncrementalSharded
                 ih <- (ih ^^^ csFh) * 1099511628211
             fnIface.[fi0] <- if ih = 0 then 1 else ih
             fi0 <- fi0 + 1
+        // Compute transitive interprocedural write-effect summaries once BEFORE building `allIfaceDigest`
+        // and fold each function's full `FnEff` (including 16-bit written-param mask + field hashes) into `fnIface.[efi]`,
+        // guaranteeing sound warm-cache invalidation whenever any callee's transitive write set changes!
+        ccComputeFnWriteEffects src tok ast ex sym st ccPool
+        if ccPool.FnEff.Length >= CC_INC_FN_CAP && ccPool.FnEffFld.Length >= CC_INC_FN_CAP * 4 then
+            let effFoldLim = if fnCnt < CC_INC_FN_CAP then fnCnt else CC_INC_FN_CAP
+            let mutable efi = 0
+            while efi < effFoldLim do
+                let effVal = ccPool.FnEff.[efi]
+                let mutable ihE = (fnIface.[efi] ^^^ (effVal + 0x9E3779B9)) * 1099511628211
+                if (effVal &&& 2) <> 0 then
+                    let fc = (effVal >>> 4) &&& 7
+                    let baseFld = efi * 4
+                    let mutable fk = 0
+                    while fk < fc && fk < 4 do
+                        ihE <- (ihE ^^^ ccPool.FnEffFld.[baseFld + fk]) * 1099511628211
+                        fk <- fk + 1
+                fnIface.[efi] <- if ihE = 0 then 1 else ihE
+                efi <- efi + 1
         // 1c. Collect module-level bare `prove (P)` declarations in source/AST order so they interleave strictly
         // in topological declaration order (`mdn < dn`) during step 3 — downstream bare `prove (P)` NEVER poison upstream packages!
         let obTotPre = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
@@ -1416,17 +1435,8 @@ let checkContractsIncrementalSharded
         let obTot = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
         ccCondReset ccPool fnCnt obTot (st.[(stSlotIdx StateSlot.EntryFn)] >= 0)
         ccCondScanEscapes ast sym st ccPool
-        let mutable didComputeEff = false
-        let mutable allPrevEffCached = true
-        if ccPool.FnEff.Length >= CC_INC_FN_CAP then
-            let effInitLim = if fnCnt < CC_INC_FN_CAP then fnCnt else CC_INC_FN_CAP
-            let mutable eii = 0
-            while eii < effInitLim do
-                let efFl = _sFn.Flags.[eii]
-                if (efFl &&& 1) <> 0 then ccPool.FnEff.[eii] <- 516
-                elif hasFnFlag efFl FnFlag.GenericTmpl || hasFnFlag efFl FnFlag.Lambda || hasFnFlag efFl FnFlag.LocalErased then ccPool.FnEff.[eii] <- 512
-                else ccPool.FnEff.[eii] <- 0
-                eii <- eii + 1
+        let mutable didComputeEff = true
+        let mutable allPrevEffCached = false
         // Package-modular `rwChainDigest` (`digBox.[0]`): seeded at FNV offset basis; bare `prove (P)` declarations interleave in
         // strict topological declaration order (`mdn < dn`) so downstream packages NEVER poison upstream `.fnproof` certificates!
         let digBox : int array = Array.zeroCreate 2
@@ -2034,7 +2044,7 @@ let checkContractsIncrementalSharded
                             fnCacheMeta.CtsCnt.[dstSlot] <- nodeIndex ctsCntFn
                             fnCacheMeta.T4Flags.[dstSlot] <- smallCount (st.[(stSlotIdx StateSlot.T4Flags)] &&& (~~~t4Before))
                             let effPack =
-                                if fi < CC_INC_FN_CAP && fi < ccPool.FnEff.Length && (ccPool.FnEff.[fi] &&& 512) <> 0 && (ccPool.FnEff.[fi] &&& 2) = 0 then
+                                if fi < CC_INC_FN_CAP && fi < ccPool.FnEff.Length && (ccPool.FnEff.[fi] &&& 512) <> 0 && (ccPool.FnEff.[fi] &&& 2) = 0 && (ccPool.FnEff.[fi] &&& 1) = 0 && (ccPool.FnEff.[fi] >>> 11) = 0 then
                                     (ccPool.FnEff.[fi] &&& 0x7FF) <<< 4
                                 else 0
                             fnCacheMeta.ExpFlags.[dstSlot] <- smallCount (1 ||| expFlags ||| effPack)
