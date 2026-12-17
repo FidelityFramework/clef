@@ -622,6 +622,14 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 pushTok tok st (int TokenKind.Bor) s 3 scol atLineStart
                 i <- i + 3
                 col <- col + 3
+            elif c = 124 && c1 = 124 && c2 = 62 then
+                pushTok tok st (int TokenKind.Pipe2) s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
+            elif c = 60 && c1 = 124 && c2 = 124 then
+                pushTok tok st (int TokenKind.PipeBack2) s 3 scol atLineStart
+                i <- i + 3
+                col <- col + 3
             elif c = 94 && c1 = 94 && c2 = 94 then
                 pushTok tok st (int TokenKind.Bxor) s 3 scol atLineStart
                 i <- i + 3
@@ -648,6 +656,22 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                 col <- col + 2
             elif c = 124 && c1 = 62 then
                 pushTok tok st (int TokenKind.Pipe) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 60 && c1 = 124 then
+                pushTok tok st (int TokenKind.PipeBack) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 62 && c1 = 62 then
+                pushTok tok st (int TokenKind.ComposeR) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 60 && c1 = 60 then
+                pushTok tok st (int TokenKind.ComposeL) s 2 scol atLineStart
+                i <- i + 2
+                col <- col + 2
+            elif c = 42 && c1 = 42 then
+                pushTok tok st (int TokenKind.Pow) s 2 scol atLineStart
                 i <- i + 2
                 col <- col + 2
             elif c = 124 && c1 = 124 then

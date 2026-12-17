@@ -1540,12 +1540,12 @@ let rec ccIsFloatExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 ast.F1.[nid].Idx = (int TokenKind.Minus) && ccIsFloatExpr ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1)
             | NodeKind.Binop ->
                 let op = ast.F1.[nid].Idx
-                (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash)) &&
+                (op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash) || op = (int TokenKind.Pow)) &&
                 (ccIsFloatExpr ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1) ||
                  ccIsFloatExpr ast.F3.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1))
             | NodeKind.Call ->
                 match toCallKind (ast.F4.[nid].Idx) with
-                | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt -> true
+                | CallKind.Sin | CallKind.Cos | CallKind.Tan | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt | CallKind.Asin | CallKind.Acos | CallKind.Atan | CallKind.Atan2 | CallKind.Sinh | CallKind.Cosh | CallKind.Tanh | CallKind.SinPi | CallKind.CosPi | CallKind.TanPi | CallKind.AsinPi | CallKind.AcosPi | CallKind.AtanPi | CallKind.Atan2Pi | CallKind.Fma | CallKind.Dot -> true
                 | _ -> false
             | NodeKind.If ->
                 ccIsFloatExpr ast.F2.[nid].Idx src tok ast subParamH subArgNode subCnt (depth + 1)

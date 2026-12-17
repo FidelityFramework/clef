@@ -573,9 +573,64 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ast.F5.[o] <- -1
                                 ast.Aux.[o] <- if tokEqLit src tok ti "Empty" then 0 elif tokEqLit src tok ti "InvalidSyntax" then 1 else 2
                                 ty <- (int PrimType.ParseError)
+                            elif tokEqLit src tok ti "pi" then
+                                ast.F4.[o] <- nodeIndex (int VarKind.BuiltinPi)
+                                ast.F5.[o] <- -1
+                                ty <- (int PrimType.Float)
+                            elif tokEqLit src tok ti "not" then
+                                let pN = allocAst ast st (int NodeKind.Param) ti (-1) 0 0 0
+                                let vN = allocAst ast st (int NodeKind.Var) ti 0 0 0 0
+                                let bN = allocAst ast st (int NodeKind.Unary) (int TokenKind.Not) vN 0 0 0
+                                let pStartN = st.[(stSlotIdx StateSlot.ExCnt)]
+                                if pStartN < ex.Length then
+                                    ex.[pStartN] <- pN
+                                    st.[(stSlotIdx StateSlot.ExCnt)] <- pStartN + 1
+                                ast.Kind.[o] <- NodeKind.Lambda
+                                ast.F1.[o] <- nodeIndex pStartN
+                                ast.F2.[o] <- nodeIndex 1
+                                ast.F3.[o] <- nodeIndex bN
+                                ast.F4.[o] <- nodeIndex (-1)
+                                ast.F5.[o] <- 0
+                                ast.Aux.[o] <- 0
+                                let notFnTy = internFnSig sym st 1 (int PrimType.Bool) (int PrimType.Bool) 0 0 0
+                                ty <- checkExpr o notFnTy src tok ast ex sym strBuf st
                             else
-                                recordTypeDiag ns nl (int DiagKind.UndefIdent) sym st
-                                ty <- (int PrimType.Int)
+                                let cckV = classifyCastName src tok ti
+                                let isUnaryMono =
+                                    cckV = (int CallKind.FloatFloor) || cckV = (int CallKind.FloatCeil) || cckV = (int CallKind.FloatRound) || cckV = (int CallKind.FloatTrunc)
+                                    || cckV = (int CallKind.FloatConv) || cckV = (int CallKind.CastChar)
+                                    || cckV = (int CallKind.Sin) || cckV = (int CallKind.Cos) || cckV = (int CallKind.Tan) || cckV = (int CallKind.Exp)
+                                    || cckV = (int CallKind.Log) || cckV = (int CallKind.Log10) || cckV = (int CallKind.Sqrt)
+                                    || cckV = (int CallKind.Asin) || cckV = (int CallKind.Acos) || cckV = (int CallKind.Atan)
+                                    || cckV = (int CallKind.Sinh) || cckV = (int CallKind.Cosh) || cckV = (int CallKind.Tanh)
+                                    || cckV = (int CallKind.SinPi) || cckV = (int CallKind.CosPi) || cckV = (int CallKind.TanPi)
+                                    || cckV = (int CallKind.AsinPi) || cckV = (int CallKind.AcosPi) || cckV = (int CallKind.AtanPi)
+                                if isUnaryMono then
+                                    let pTyV = if cckV = (int CallKind.FloatConv) || cckV = (int CallKind.CastChar) then (int PrimType.Int) else (int PrimType.Float)
+                                    let rTyV =
+                                        if cckV = (int CallKind.FloatFloor) || cckV = (int CallKind.FloatCeil) || cckV = (int CallKind.FloatRound) || cckV = (int CallKind.FloatTrunc) then (int PrimType.Int)
+                                        elif cckV = (int CallKind.CastChar) then (int PrimType.Char)
+                                        else (int PrimType.Float)
+                                    let pN = allocAst ast st (int NodeKind.Param) ti (-1) 0 0 0
+                                    let vN = allocAst ast st (int NodeKind.Var) ti 0 0 0 0
+                                    let exS = st.[(stSlotIdx StateSlot.ExCnt)]
+                                    if exS + 2 <= ex.Length then
+                                        ex.[exS] <- pN
+                                        ex.[exS + 1] <- vN
+                                        st.[(stSlotIdx StateSlot.ExCnt)] <- exS + 2
+                                    let bN = allocAst ast st (int NodeKind.Call) (-1) (exS + 1) 1 cckV 0
+                                    ast.Kind.[o] <- NodeKind.Lambda
+                                    ast.F1.[o] <- nodeIndex exS
+                                    ast.F2.[o] <- nodeIndex 1
+                                    ast.F3.[o] <- nodeIndex bN
+                                    ast.F4.[o] <- nodeIndex (-1)
+                                    ast.F5.[o] <- 0
+                                    ast.Aux.[o] <- 0
+                                    let monoFnTy = internFnSig sym st 1 rTyV pTyV 0 0 0
+                                    ty <- checkExpr o monoFnTy src tok ast ex sym strBuf st
+                                else
+                                    recordTypeDiag ns nl (int DiagKind.UndefIdent) sym st
+                                    ty <- (int PrimType.Int)
         | NodeKind.Field ->
             let lhsN = ast.F1.[o].Idx
             let fTok = ast.F2.[o].Idx
@@ -1130,6 +1185,165 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             let ltTok = tcAstTok ast lhsN 0
                             checkAccessCompat rtElem ht (if ltTok >= 0 then tokStart tok ltTok else 0) (if ltTok >= 0 then tokLen tok ltTok else 1) sym st
                         ty <- if rtElem <> (int PrimType.Unknown) then rt else internListType sym ht
+            elif op = (int TokenKind.Pipe2) || op = (int TokenKind.PipeBack2) then
+                let opTok = ast.Aux.[o]
+                let pairN = if op = (int TokenKind.Pipe2) then lhsN else rhsN
+                let fnN = if op = (int TokenKind.Pipe2) then rhsN else lhsN
+                let pairTy = checkExpr pairN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let isPair = pairTy >= (int TypeRange.TupBase) && pairTy < (int TypeRange.OptBase) && _sTup.Arity.[pairTy - (int TypeRange.TupBase)] = 2
+                if not isPair then
+                    let pTok = tcAstTok ast pairN 0
+                    let eOff = if pTok >= 0 then tokStart tok pTok elif opTok >= 0 then tokStart tok opTok else 0
+                    let eLen = if pTok >= 0 then tokLen tok pTok elif opTok >= 0 then tokLen tok opTok else 1
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: pair pipe '||>' / '<||' requires a 2-tuple (pair) operand" eOff eLen (int DiagKind.TypeMismatch) sym st
+                    let _ = checkExpr fnN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                    ty <- (int PrimType.Int)
+                else
+                    let isSimpleVar = pairN >= 0 && (int ast.Kind.[pairN]) = (int NodeKind.Var)
+                    let fstArg = if isSimpleVar then pairN else allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
+                    let sndArg = if isSimpleVar then pairN else allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
+                    let fsStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if fsStart + 2 <= ex.Length then
+                        ex.[fsStart] <- fstArg
+                        ex.[fsStart + 1] <- sndArg
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- fsStart + 2
+                    let fstN = allocAst ast st (int NodeKind.Call) (-1) fsStart 1 (int CallKind.Fst) 0
+                    let sndN = allocAst ast st (int NodeKind.Call) (-1) (fsStart + 1) 1 (int CallKind.Snd) 0
+                    let mutable callCallee = fnN
+                    let mutable newAStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                    let mutable newACnt = 2
+                    if fnN >= 0 && (int ast.Kind.[fnN]) = (int NodeKind.Call) then
+                        callCallee <- ast.F1.[fnN].Idx
+                        let oldS = ast.F2.[fnN].Idx
+                        let oldC = ast.F3.[fnN].Idx
+                        newACnt <- oldC + 2
+                        if newAStart + newACnt <= ex.Length then
+                            let mutable ai = 0
+                            while ai < oldC do
+                                ex.[newAStart + ai] <- ex.[oldS + ai]
+                                ai <- ai + 1
+                            ex.[newAStart + oldC] <- fstN
+                            ex.[newAStart + oldC + 1] <- sndN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- newAStart + newACnt
+                    else
+                        if newAStart + 2 <= ex.Length then
+                            ex.[newAStart] <- fstN
+                            ex.[newAStart + 1] <- sndN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- newAStart + 2
+                    if isSimpleVar then
+                        ast.Kind.[o] <- NodeKind.Call
+                        ast.F1.[o] <- nodeIndex callCallee
+                        ast.F2.[o] <- nodeIndex newAStart
+                        ast.F3.[o] <- nodeIndex newACnt
+                        ast.F4.[o] <- nodeIndex 0
+                        ast.F5.[o] <- 0
+                        ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
+                    else
+                        let letN = allocAst ast st (int NodeKind.Let) opTok 0 (-1) pairN 0
+                        ast.Ty.[letN] <- nodeIndex (int PrimType.Unit)
+                        ast.F5.[letN] <- pairTy
+                        let callN = allocAst ast st (int NodeKind.Call) callCallee newAStart newACnt 0 0
+                        let bStart = st.[(stSlotIdx StateSlot.ExCnt)]
+                        if bStart + 2 <= ex.Length then
+                            ex.[bStart] <- letN
+                            ex.[bStart + 1] <- callN
+                            st.[(stSlotIdx StateSlot.ExCnt)] <- bStart + 2
+                        ast.Kind.[o] <- NodeKind.Block
+                        ast.F1.[o] <- nodeIndex bStart
+                        ast.F2.[o] <- nodeIndex 2
+                        ast.F3.[o] <- nodeIndex 0
+                        ast.F4.[o] <- nodeIndex 0
+                        ast.F5.[o] <- 0
+                        let savedLocP = st.[(stSlotIdx StateSlot.LocCnt)]
+                        if opTok >= 0 then
+                            pushLocal sym st (tokStart tok opTok) (tokLen tok opTok) pairTy 0
+                        ty <- checkExpr callN expectedTy src tok ast ex sym strBuf st
+                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLocP
+            elif op = (int TokenKind.ComposeR) || op = (int TokenKind.ComposeL) then
+                let opTok = ast.Aux.[o]
+                let firstN = if op = (int TokenKind.ComposeR) then lhsN else rhsN
+                let secondN = if op = (int TokenKind.ComposeR) then rhsN else lhsN
+                let t1 = checkExpr firstN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let t2 = checkExpr secondN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let eOff = if opTok >= 0 then tokStart tok opTok else 0
+                let eLen = if opTok >= 0 then tokLen tok opTok else 1
+                let ok1 = t1 >= (int TypeRange.FnBase) && t1 < (int TypeRange.TvarBase) && _sFnSig.ParamCnt.[t1 - (int TypeRange.FnBase)] >= 1
+                let ok2 = t2 >= (int TypeRange.FnBase) && t2 < (int TypeRange.TvarBase) && _sFnSig.ParamCnt.[t2 - (int TypeRange.FnBase)] >= 1
+                if not ok1 || not ok2 then
+                    reportOblDiagAt "CCS0001 [TypeMismatch]: function composition '>>' / '<<' requires function operands" eOff eLen (int DiagKind.TypeMismatch) sym st
+                    ty <- (int PrimType.Int)
+                else
+                    let sig1 = t1 - (int TypeRange.FnBase)
+                    let sig2 = t2 - (int TypeRange.FnBase)
+                    let inTy = phgFnParamTy sym sig1 0
+                    let mid1 = _sFnSig.RetTy.[sig1]
+                    let mid2 = phgFnParamTy sym sig2 0
+                    let outTy = _sFnSig.RetTy.[sig2]
+                    if mid1 <> (int PrimType.Unknown) && mid2 <> (int PrimType.Unknown) && mid1 <> mid2 && not (isTyVarTy mid1) && not (isTyVarTy mid2) then
+                        if sameAccessFamily mid2 mid1 then
+                            checkAccessCompat mid2 mid1 eOff eLen sym st
+                        else
+                            let tmAux = ((mid2 &&& 65535) <<< 16) ||| (mid1 &&& 65535)
+                            reportOblDiagAtAux "CCS0001 [TypeMismatch]: function composition output type does not match next function input type" eOff eLen (int DiagKind.TypeMismatch) tmAux sym st
+                    let pN = allocAst ast st (int NodeKind.Param) opTok (-1) 0 0 0
+                    let xN = allocAst ast st (int NodeKind.Var) opTok 0 0 0 0
+                    let a1Start = st.[(stSlotIdx StateSlot.ExCnt)]
+                    if a1Start + 3 <= ex.Length then
+                        ex.[a1Start] <- pN
+                        ex.[a1Start + 1] <- xN
+                        st.[(stSlotIdx StateSlot.ExCnt)] <- a1Start + 3
+                    let call1 = allocAst ast st (int NodeKind.Call) firstN (a1Start + 1) 1 0 0
+                    if a1Start + 2 < ex.Length then ex.[a1Start + 2] <- call1
+                    let call2 = allocAst ast st (int NodeKind.Call) secondN (a1Start + 2) 1 0 0
+                    ast.Kind.[o] <- NodeKind.Lambda
+                    ast.F1.[o] <- nodeIndex a1Start
+                    ast.F2.[o] <- nodeIndex 1
+                    ast.F3.[o] <- nodeIndex call2
+                    ast.F4.[o] <- nodeIndex (-1)
+                    ast.F5.[o] <- 0
+                    ast.Aux.[o] <- 0
+                    let compHint = internFnSig sym st 1 outTy inTy 0 0 0
+                    ty <- checkExpr o compHint src tok ast ex sym strBuf st
+            elif op = (int TokenKind.Pow) then
+                let opTok = ast.Aux.[o]
+                let lt = checkExpr lhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let rt = checkExpr rhsN (int PrimType.Unknown) src tok ast ex sym strBuf st
+                let bTok = tcAstTok ast lhsN 0
+                let eOff = if bTok >= 0 then tokStart tok bTok elif opTok >= 0 then tokStart tok opTok else 0
+                let eLen = if bTok >= 0 then tokLen tok bTok elif opTok >= 0 then tokLen tok opTok else 1
+                if (lt = (int PrimType.Int) || isIntDimType lt) && rt = (int PrimType.Int) then
+                    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 1
+                    if isIntDimType lt then
+                        let rv = evalConstIntScoped rhsN src tok ast ex sym st
+                        if st.[(stSlotIdx StateSlot.ConstEvalOk)] = 0 then
+                            let rtTok = tcAstTok ast rhsN 0
+                            reportOblDiagAt "CLEF4032 [PowerMeasureNonConst]: raising a measured quantity to a power requires a compile-time constant integer exponent" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.PowerMeasureNonConst) sym st
+                            ty <- lt
+                        else
+                            ty <- scaleNumericDim lt rv sym st
+                    else
+                        ty <- (int PrimType.Int)
+                elif isFloatTy lt && rt = (int PrimType.Int) then
+                    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 2
+                    if lt > (int TypeRange.FloatDimBase) then
+                        let rv = evalConstIntScoped rhsN src tok ast ex sym st
+                        if st.[(stSlotIdx StateSlot.ConstEvalOk)] = 0 then
+                            let rtTok = tcAstTok ast rhsN 0
+                            reportOblDiagAt "CLEF4032 [PowerMeasureNonConst]: raising a measured quantity to a power requires a compile-time constant integer exponent" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.PowerMeasureNonConst) sym st
+                            ty <- lt
+                        else
+                            ty <- scaleNumericDim lt rv sym st
+                    else
+                        ty <- (int PrimType.Float)
+                elif isFloatTy lt && isFloatTy rt then
+                    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 4
+                    if lt <> (int PrimType.Float) || rt <> (int PrimType.Float) then
+                        reportOblDiagAt "CCS8040 [UnitMismatch]: real-exponent power '**' requires dimensionless float operands" eOff eLen (int DiagKind.UnitMismatch) sym st
+                    ty <- (int PrimType.Float)
+                else
+                    let tmAux = ((lt &&& 65535) <<< 16) ||| (rt &&& 65535)
+                    reportOblDiagAtAux "CCS0001 [TypeMismatch]: power operator '**' expects int ** int, float<'u> ** int, or float ** float" eOff eLen (int DiagKind.TypeMismatch) tmAux sym st
+                    ty <- lt
             else
             let lhsIsBareEmpty =
                 (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && lhsN >= 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) && ast.F1.[lhsN].Idx >= 0 &&
@@ -1440,6 +1654,34 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if argCnt >= 1 then
                     ty <- checkExpr ex.[argStart] (int PrimType.Unknown) src tok ast ex sym strBuf st
                 else ty <- (int PrimType.Unit)
+            elif callee < 0 && (ast.F4.[o].Idx = (int CallKind.Fst) || ast.F4.[o].Idx = (int CallKind.Snd)) then
+                let tTy = if argCnt >= 1 then checkExpr ex.[argStart] (int PrimType.Unknown) src tok ast ex sym strBuf st else (int PrimType.Unknown)
+                if tTy >= (int TypeRange.TupBase) && tTy < (int TypeRange.OptBase) then
+                    let toff = tTy - (int TypeRange.TupBase)
+                    ty <- if ast.F4.[o].Idx = (int CallKind.Fst) then _sTup.E0.[toff] else _sTup.E1.[toff]
+                else ty <- (int PrimType.Int)
+            elif callee < 0 && ast.F4.[o].Idx > 0 then
+                let sCk = ast.F4.[o].Idx
+                if argCnt >= 1 then
+                    let _ = checkExpr ex.[argStart] (int PrimType.Unknown) src tok ast ex sym strBuf st
+                    ()
+                let extBitS =
+                    match toCallKind sCk with
+                    | CallKind.SinPi -> 8
+                    | CallKind.CosPi -> 16
+                    | CallKind.TanPi -> 32
+                    | CallKind.AsinPi -> 64
+                    | CallKind.AcosPi -> 128
+                    | CallKind.AtanPi -> 256
+                    | _ -> 0
+                if extBitS <> 0 then
+                    sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| extBitS
+                if sCk = (int CallKind.FloatFloor) || sCk = (int CallKind.FloatCeil) || sCk = (int CallKind.FloatRound) || sCk = (int CallKind.FloatTrunc) then
+                    ty <- (int PrimType.Int)
+                elif sCk = (int CallKind.CastChar) then
+                    ty <- (int PrimType.Char)
+                else
+                    ty <- (int PrimType.Float)
             elif isMeasureConvertCallee callee src tok ast then
                 // RFC 0011 §3.5 `Measure.convert<'V> x`: typed here; scale checks and Baker elaboration run after checking.
                 let memT = ast.F2.[callee].Idx
@@ -1494,8 +1736,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                         // RFC 0013: reorienting a packed tensor permutes (and sign-flips) its slots.
                         sbCheckReorient callee gArgTys.[0] gArgCnt src tok ast ex sym st
                     else gfCheckIntrinsicCall gCode o callee gArgTys gArgCnt expectedTy src tok ast ex sym st
-            elif ck = (int NodeKind.Lambda) then
-                // Direct call to lambda literal (e.g. `(fun x -> x + 1) 5` or `5 |> (fun x -> x + 1)`)
+            elif ck = (int NodeKind.Lambda) || (ck = (int NodeKind.Binop) && (ast.F1.[callee].Idx = (int TokenKind.ComposeR) || ast.F1.[callee].Idx = (int TokenKind.ComposeL))) then
+                // Direct call to lambda or composition (e.g. `(fun x -> x + 1) 5` or `(dbl >> sq) 3`)
                 let acSafe = if argCnt > 0 then argCnt else 0
                 let asL : int array = Array.create (if acSafe > 0 then acSafe else 1) (int PrimType.Int)
                 let mutable ai = 0
@@ -1503,12 +1745,16 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     asL.[ai] <- checkExpr ex.[argStart + ai] (int PrimType.Unknown) src tok ast ex sym strBuf st
                     ai <- ai + 1
                 let hintFn = internFnSigArr sym st acSafe expectedTy asL
-                let _ = checkExpr callee hintFn src tok ast ex sym strBuf st
+                if ast.Ty.[callee].Idx < (int TypeRange.FnBase) || (int ast.Kind.[callee]) <> (int NodeKind.Lambda) then
+                    let _ = checkExpr callee hintFn src tok ast ex sym strBuf st
+                    ()
                 let fi = ast.F5.[callee]
-                if fi >= 0 then
+                if (int ast.Kind.[callee]) = (int NodeKind.Lambda) && fi >= 0 then
                     ast.F4.[o] <- nodeIndex ((int CallKind.FnLambda))
                     ast.F5.[o] <- fi
                     ty <- _sFn.RetTy.[fi]
+                else
+                    ty <- (int PrimType.Int)
             elif ck = (int NodeKind.Field) then
                 let lhsN = ast.F1.[callee].Idx
                 let memT = ast.F2.[callee].Idx
@@ -1564,13 +1810,20 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                             if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 && lv < 0 then
                                 let at = tcAstTok ast ex.[argStart] 0
                                 reportOblDiagAt "CCS8350 [ArrayIndexBounds]: negative static array allocation length" (if at >= 0 then tokStart tok at else tokStart tok memT) (if at >= 0 then tokLen tok at else tokLen tok memT) (int DiagKind.OblBounds) sym st
-                        if isAnyArrTy expectedTy then
-                            let elemZ = arrElemTy expectedTy sym
+                        let explicitArrZ =
+                            if callee >= 0 && ast.Aux.[callee] = 1 && ast.F3.[callee].Idx >= 0 then
+                                let eZ = resolveTypeNode ex.[ast.F3.[callee].Idx] src tok ast ex sym st
+                                if eZ <> (int PrimType.Unknown) then internArrType sym eZ else (int PrimType.Unknown)
+                            else (int PrimType.Unknown)
+                        let targetArrZ = if explicitArrZ <> (int PrimType.Unknown) then explicitArrZ elif isAnyArrTy expectedTy then expectedTy else (int PrimType.Unknown)
+                        if isAnyArrTy targetArrZ then
+                            let elemZ = arrElemTy targetArrZ sym
                             if tcTyContainsOpaqueOutside elemZ sym st 0 then
                                 reportOblDiagAt "CCS8461 [AbstractTypeOpacity]: cannot forge opaque abstract elements with Array.zeroCreate" (tokStart tok memT) (tokLen tok memT) (int DiagKind.OpaqueType) sym st
                             elif not (tcComputeZeroInhabited elemZ sym 0) then
                                 reportOblDiagAt "CCS8530 [NonZeroInhabited]: Array.zeroCreate requires ZeroInhabited('T); use Array.create instead" (tokStart tok memT) (tokLen tok memT) (int DiagKind.NonZeroInhabited) sym st
-                            ty <- expectedTy
+                            noteBoxNeed sym elemZ st
+                            ty <- targetArrZ
                         else ty <- (int PrimType.IntArr)
                     | CallKind.ArrBlit ->
                         if argCnt >= 1 then checkViewLoad ast.Ty.[ex.[argStart]].Idx (tokStart tok memT) (tokLen tok memT) sym st
@@ -3399,6 +3652,15 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     noteBoxNeed sym et st
                     if expectedTy >= (int TypeRange.ResBase) && expectedTy < (int TypeRange.FnBase) then ty <- expectedTy
                     else ty <- internResType sym st (int PrimType.Unknown) et
+                elif not hasPreFiVar && tokEqLit src tok nameTok "not" && argCnt = 1 then
+                    let arg0N = ex.[argStart]
+                    ast.Kind.[o] <- NodeKind.Unary
+                    ast.F1.[o] <- nodeIndex (int TokenKind.Not)
+                    ast.F2.[o] <- nodeIndex arg0N
+                    ast.F3.[o] <- nodeIndex 0
+                    ast.F4.[o] <- nodeIndex 0
+                    ast.F5.[o] <- 0
+                    ty <- checkExpr o expectedTy src tok ast ex sym strBuf st
                 else
                     let castKind0 = if hasPreFiVar then 0 else classifyCastName src tok nameTok
                     let shadowedByUserFn =
@@ -3455,8 +3717,85 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 ty <- (int TypeRange.IntDimBase) + (a0Ty - (int TypeRange.FloatDimBase))
                             else
                                 ty <- (int PrimType.Int)
-                        | CallKind.FloatConv | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt ->
+                        | CallKind.FloatConv ->
                             ty <- (int PrimType.Float)
+                        | CallKind.Sqrt ->
+                            let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
+                            if argCnt >= 1 && a0Ty <> (int PrimType.Unknown) && not (isFloatTy a0Ty) then
+                                let at = tcAstTok ast ex.[argStart] 0
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: sqrt requires a float operand" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.TypeMismatch) sym st
+                                ty <- (int PrimType.Float)
+                            elif isFloatTy a0Ty && a0Ty > (int TypeRange.FloatDimBase) then
+                                let sqTy = sqrtNumericDim a0Ty sym st
+                                if sqTy < 0 then
+                                    let at = tcAstTok ast ex.[argStart] 0
+                                    reportOblDiagAt "CCS8040 [UnitMismatch]: sqrt requires even measure exponents" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.UnitMismatch) sym st
+                                    ty <- (int PrimType.Float)
+                                else ty <- sqTy
+                            else ty <- (int PrimType.Float)
+                        | CallKind.Sin | CallKind.Cos | CallKind.Tan | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Asin | CallKind.Acos | CallKind.Atan | CallKind.Sinh | CallKind.Cosh | CallKind.Tanh | CallKind.SinPi | CallKind.CosPi | CallKind.TanPi | CallKind.AsinPi | CallKind.AcosPi | CallKind.AtanPi ->
+                            let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
+                            if argCnt >= 1 && a0Ty <> (int PrimType.Unknown) && not (isFloatTy a0Ty) then
+                                let at = tcAstTok ast ex.[argStart] 0
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: math function requires a float operand" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.TypeMismatch) sym st
+                            elif isFloatTy a0Ty && a0Ty > (int TypeRange.FloatDimBase) then
+                                let at = tcAstTok ast ex.[argStart] 0
+                                reportOblDiagAt "CCS8040 [UnitMismatch]: transcendental function requires a dimensionless float operand" (if at >= 0 then tokStart tok at else nns) (if at >= 0 then tokLen tok at else nnl) (int DiagKind.UnitMismatch) sym st
+                            let extBit =
+                                match toCallKind castKind with
+                                | CallKind.SinPi -> 8
+                                | CallKind.CosPi -> 16
+                                | CallKind.TanPi -> 32
+                                | CallKind.AsinPi -> 64
+                                | CallKind.AcosPi -> 128
+                                | CallKind.AtanPi -> 256
+                                | _ -> 0
+                            if extBit <> 0 then
+                                sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| extBit
+                            ty <- (int PrimType.Float)
+                        | CallKind.Atan2 | CallKind.Atan2Pi ->
+                            let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
+                            let a1Ty = if argCnt >= 2 then ast.Ty.[ex.[argStart + 1]].Idx else (int PrimType.Unknown)
+                            if argCnt < 2 || (a0Ty <> (int PrimType.Unknown) && not (isFloatTy a0Ty)) || (a1Ty <> (int PrimType.Unknown) && not (isFloatTy a1Ty)) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: atan2 / atan2Pi requires two float<'u> operands" nns nnl (int DiagKind.TypeMismatch) sym st
+                            elif isFloatTy a0Ty && isFloatTy a1Ty && a0Ty <> a1Ty then
+                                reportOblDiagAt "CCS8040 [UnitMismatch]: atan2 / atan2Pi operands must have matching units of measure" nns nnl (int DiagKind.UnitMismatch) sym st
+                            if castKind = (int CallKind.Atan2Pi) then
+                                sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 512
+                            ty <- (int PrimType.Float)
+                        | CallKind.Fma ->
+                            let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
+                            let a1Ty = if argCnt >= 2 then ast.Ty.[ex.[argStart + 1]].Idx else (int PrimType.Unknown)
+                            let a2Ty = if argCnt >= 3 then ast.Ty.[ex.[argStart + 2]].Idx else (int PrimType.Unknown)
+                            if argCnt < 3 || not (isFloatTy a0Ty) || not (isFloatTy a1Ty) || not (isFloatTy a2Ty) then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: fma requires three float operands" nns nnl (int DiagKind.TypeMismatch) sym st
+                                ty <- (int PrimType.Float)
+                            else
+                                let prodTy = combineNumericDim a0Ty a1Ty 1 sym st
+                                if a2Ty <> prodTy then
+                                    reportOblDiagAt "CCS8040 [UnitMismatch]: fma third operand measure must match product of first two operand measures" nns nnl (int DiagKind.UnitMismatch) sym st
+                                ty <- prodTy
+                        | CallKind.Dot ->
+                            let a0Ty = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
+                            let a1Ty = if argCnt >= 2 then ast.Ty.[ex.[argStart + 1]].Idx else (int PrimType.Unknown)
+                            if argCnt < 2 then
+                                reportOblDiagAt "CCS0001 [TypeMismatch]: dot requires two ReadOnlyView<float<'u>> operands" nns nnl (int DiagKind.TypeMismatch) sym st
+                                ty <- (int PrimType.Float)
+                            else
+                                if isWoViewTy a0Ty then checkViewLoad a0Ty nns nnl sym st
+                                if isWoViewTy a1Ty then checkViewLoad a1Ty nns nnl sym st
+                                if not (isAnyViewTy a0Ty || isAnyArrTy a0Ty) || not (isAnyViewTy a1Ty || isAnyArrTy a1Ty) then
+                                    reportOblDiagAt "CCS0001 [TypeMismatch]: dot requires two ReadOnlyView<float<'u>> operands" nns nnl (int DiagKind.TypeMismatch) sym st
+                                    ty <- (int PrimType.Float)
+                                else
+                                    let e0 = accessElemTy sym a0Ty
+                                    let e1 = accessElemTy sym a1Ty
+                                    if not (isFloatTy e0) || not (isFloatTy e1) then
+                                        reportOblDiagAt "CCS0001 [TypeMismatch]: dot element types must be float<'u>" nns nnl (int DiagKind.TypeMismatch) sym st
+                                        ty <- (int PrimType.Float)
+                                    else
+                                        sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 1024
+                                        ty <- combineNumericDim e0 e1 1 sym st
                         | CallKind.CastChar -> ty <- (int PrimType.Char)
                         | CallKind.Ignore -> ty <- (int PrimType.Unit)
                         | CallKind.Id ->

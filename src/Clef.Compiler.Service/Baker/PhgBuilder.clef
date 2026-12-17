@@ -2564,6 +2564,11 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.BitwiseBounds) obSt lo hi 0
             ()
 
+        // Power domain obligation (`PowerDomain`: int exp >= 0, or real base > 0 || (base >= 0 && exp >= 0))
+        if k = (int NodeKind.Binop) && ast.F1.[ao].Idx = (int TokenKind.Pow) then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RealRange) (int ObligationStatus.Pending) 0 0 0
+            ()
+
         // Array indexing, slicing, and contiguous cons/match bounds obligations (`ArrayIndexBounds`)
         if k = (int NodeKind.Index) || k = (int NodeKind.AssignIdx) then
             let idxN = ast.F2.[ao].Idx
@@ -2616,6 +2621,19 @@ let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array
               ast.F4.[ao].Idx = (int CallKind.SimdBarrettScale4) || ast.F4.[ao].Idx = (int CallKind.SimdBarrettMac4) ||
               ast.F4.[ao].Idx = (int CallKind.SimdBarrettMulVec4)) && ast.F3.[ao].Idx >= 9 then
             let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 (ex.[ast.F2.[ao].Idx + 1])
+            ()
+        elif k = (int NodeKind.Call) &&
+             (ast.F4.[ao].Idx = (int CallKind.Sqrt) || ast.F4.[ao].Idx = (int CallKind.Log) || ast.F4.[ao].Idx = (int CallKind.Log10) ||
+              ast.F4.[ao].Idx = (int CallKind.Asin) || ast.F4.[ao].Idx = (int CallKind.Acos) || ast.F4.[ao].Idx = (int CallKind.AsinPi) ||
+              ast.F4.[ao].Idx = (int CallKind.AcosPi) || ast.F4.[ao].Idx = (int CallKind.Atan2) || ast.F4.[ao].Idx = (int CallKind.Atan2Pi) ||
+              ast.F4.[ao].Idx = (int CallKind.TanPi)) then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RealRange) (int ObligationStatus.Pending) 0 0 0
+            ()
+        elif k = (int NodeKind.Call) && ast.F4.[ao].Idx = (int CallKind.Clamp) && ast.F3.[ao].Idx >= 3 then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.RangeBounds) (int ObligationStatus.Pending) 0 0 0
+            ()
+        elif k = (int NodeKind.Call) && ast.F4.[ao].Idx = (int CallKind.Dot) && ast.F3.[ao].Idx >= 2 then
+            let _ = phgAddObligation phgHdr phgObs nid (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 0 0 0
             ()
 
         // Comprehension stepped-range non-zero step obligation (`DivisorNonZero`)

@@ -1672,6 +1672,21 @@ let rec evalConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                             st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0
                             0
                         else lv >>> rv
+                    | TokenKind.Pow ->
+                        if rv < 0 || rv > 62 then
+                            st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0
+                            0
+                        else
+                            let mutable acc = 1
+                            let mutable b = lv
+                            let mutable e = rv
+                            let mutable step = 0
+                            while e > 0 && step < 64 do
+                                if (e &&& 1) <> 0 then acc <- acc * b
+                                b <- b * b
+                                e <- e >>> 1
+                                step <- step + 1
+                            acc
                     | _ ->
                         st.[(stSlotIdx StateSlot.ConstEvalOk)] <- 0
                         0
@@ -2479,6 +2494,24 @@ let classifyCastName (src: int array) (tok: TokenSoA) (t: int) : int =
     elif tokEqLit src tok t "exp" then (int CallKind.Exp)
     elif tokEqLit src tok t "log" then (int CallKind.Log)
     elif tokEqLit src tok t "sqrt" then (int CallKind.Sqrt)
+    elif tokEqLit src tok t "log10" then (int CallKind.Log10)
+    elif tokEqLit src tok t "tan" then (int CallKind.Tan)
+    elif tokEqLit src tok t "asin" then (int CallKind.Asin)
+    elif tokEqLit src tok t "acos" then (int CallKind.Acos)
+    elif tokEqLit src tok t "atan" then (int CallKind.Atan)
+    elif tokEqLit src tok t "atan2" then (int CallKind.Atan2)
+    elif tokEqLit src tok t "sinh" then (int CallKind.Sinh)
+    elif tokEqLit src tok t "cosh" then (int CallKind.Cosh)
+    elif tokEqLit src tok t "tanh" then (int CallKind.Tanh)
+    elif tokEqLit src tok t "sinPi" then (int CallKind.SinPi)
+    elif tokEqLit src tok t "cosPi" then (int CallKind.CosPi)
+    elif tokEqLit src tok t "tanPi" then (int CallKind.TanPi)
+    elif tokEqLit src tok t "asinPi" then (int CallKind.AsinPi)
+    elif tokEqLit src tok t "acosPi" then (int CallKind.AcosPi)
+    elif tokEqLit src tok t "atanPi" then (int CallKind.AtanPi)
+    elif tokEqLit src tok t "atan2Pi" then (int CallKind.Atan2Pi)
+    elif tokEqLit src tok t "fma" then (int CallKind.Fma)
+    elif tokEqLit src tok t "dot" then (int CallKind.Dot)
     else -1
 
 let getFnTypeTag (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =

@@ -2359,7 +2359,14 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 outB.[abSlot ArithBoundSlot.Neq0] <- iB.[abSlot ArithBoundSlot.Neq0]
         | NodeKind.Var | NodeKind.Field | NodeKind.Index | NodeKind.Forall | NodeKind.Param ->
             let mutable didSubstExpr = false
-            if k = (int NodeKind.Var) && subCnt > 0 then
+            if k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.BuiltinPi then
+                outB.[abSlot ArithBoundSlot.HasLo] <- (int BoundStrictness.Strict)
+                outB.[abSlot ArithBoundSlot.Lo] <- 3141592
+                outB.[abSlot ArithBoundSlot.HasHi] <- (int BoundStrictness.Strict)
+                outB.[abSlot ArithBoundSlot.Hi] <- 3141593
+                outB.[abSlot ArithBoundSlot.Neq0] <- 1
+                didSubstExpr <- true
+            elif k = (int NodeKind.Var) && subCnt > 0 then
                 let nt = ast.F1.[o].Idx
                 if nt >= 0 then
                     let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
@@ -2529,6 +2536,35 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                     let rPos = rB.[abSlot ArithBoundSlot.Lo] > 0 || rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)
                     outB.[abSlot ArithBoundSlot.HasLo] <- if lPos && rPos then 2 else 1
                     outB.[abSlot ArithBoundSlot.Lo] <- 0
+                elif lB.[abSlot ArithBoundSlot.BaseH] <> 0 && lB.[abSlot ArithBoundSlot.BaseH] = rB.[abSlot ArithBoundSlot.BaseH] && lB.[abSlot ArithBoundSlot.BaseOff] = rB.[abSlot ArithBoundSlot.BaseOff] then
+                    outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                    outB.[abSlot ArithBoundSlot.Lo] <- 0
+            | TokenKind.Pow ->
+                let rN = ast.F3.[o].Idx
+                if not (isFloatTy ast.Ty.[rN].Idx) then
+                    let rI : int array = Array.zeroCreate 8
+                    ccEvalArith rN src tok ast fEnv fMeta subParamH subArgNode subCnt rI (depth + 1)
+                    if rI.[abSlot ArithBoundSlot.HasLo] <> 0 && rI.[abSlot ArithBoundSlot.HasHi] <> 0 && rI.[abSlot ArithBoundSlot.Lo] = rI.[abSlot ArithBoundSlot.Hi] then
+                        let eVal = rI.[abSlot ArithBoundSlot.Lo]
+                        if eVal = 0 then
+                            outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                            outB.[abSlot ArithBoundSlot.Lo] <- LRA_SCALE
+                            outB.[abSlot ArithBoundSlot.HasHi] <- 1
+                            outB.[abSlot ArithBoundSlot.Hi] <- LRA_SCALE
+                        elif eVal > 0 && (eVal % 2) = 0 then
+                            outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                            outB.[abSlot ArithBoundSlot.Lo] <- 0
+                        elif eVal > 0 && lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0 then
+                            outB.[abSlot ArithBoundSlot.HasLo] <- lB.[abSlot ArithBoundSlot.HasLo]
+                            outB.[abSlot ArithBoundSlot.Lo] <- 0
+                else
+                    let aPos = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && (lB.[abSlot ArithBoundSlot.Lo] > 0 || (lB.[abSlot ArithBoundSlot.Lo] = 0 && lB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))
+                    if aPos then
+                        outB.[abSlot ArithBoundSlot.HasLo] <- (int BoundStrictness.Strict)
+                        outB.[abSlot ArithBoundSlot.Lo] <- 0
+                    elif lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0 && rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0 then
+                        outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                        outB.[abSlot ArithBoundSlot.Lo] <- 0
             | TokenKind.Slash ->
                 let rPos = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && (rB.[abSlot ArithBoundSlot.Lo] > 0 || (rB.[abSlot ArithBoundSlot.Lo] = 0 && rB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))
                 let rNeg = rB.[abSlot ArithBoundSlot.HasHi] <> 0 && (rB.[abSlot ArithBoundSlot.Hi] < 0 || (rB.[abSlot ArithBoundSlot.Hi] = 0 && rB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict)))
@@ -2580,7 +2616,100 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                         let hiM = if absL > absH then absL else absH
                         outB.[abSlot ArithBoundSlot.HasHi] <- 1
                         outB.[abSlot ArithBoundSlot.Hi] <- hiM
-            | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt ->
+            | CallKind.Min | CallKind.Max ->
+                if ast.F3.[o].Idx >= 2 then
+                    let aB : int array = Array.zeroCreate 8
+                    let bB : int array = Array.zeroCreate 8
+                    ccEvalFloat ex.[ast.F2.[o].Idx] src tok ast ex fEnv fMeta subParamH subArgNode subCnt aB (depth + 1)
+                    ccEvalFloat ex.[ast.F2.[o].Idx + 1] src tok ast ex fEnv fMeta subParamH subArgNode subCnt bB (depth + 1)
+                    if tck = (int CallKind.Max) then
+                        if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                            if aB.[abSlot ArithBoundSlot.Lo] > bB.[abSlot ArithBoundSlot.Lo] || (aB.[abSlot ArithBoundSlot.Lo] = bB.[abSlot ArithBoundSlot.Lo] && aB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)) then
+                                outB.[abSlot ArithBoundSlot.HasLo] <- aB.[abSlot ArithBoundSlot.HasLo]
+                                outB.[abSlot ArithBoundSlot.Lo] <- aB.[abSlot ArithBoundSlot.Lo]
+                            else
+                                outB.[abSlot ArithBoundSlot.HasLo] <- bB.[abSlot ArithBoundSlot.HasLo]
+                                outB.[abSlot ArithBoundSlot.Lo] <- bB.[abSlot ArithBoundSlot.Lo]
+                        elif aB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                            outB.[abSlot ArithBoundSlot.HasLo] <- aB.[abSlot ArithBoundSlot.HasLo]
+                            outB.[abSlot ArithBoundSlot.Lo] <- aB.[abSlot ArithBoundSlot.Lo]
+                        elif bB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                            outB.[abSlot ArithBoundSlot.HasLo] <- bB.[abSlot ArithBoundSlot.HasLo]
+                            outB.[abSlot ArithBoundSlot.Lo] <- bB.[abSlot ArithBoundSlot.Lo]
+                        if aB.[abSlot ArithBoundSlot.HasHi] <> 0 && bB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                            if aB.[abSlot ArithBoundSlot.Hi] > bB.[abSlot ArithBoundSlot.Hi] || (aB.[abSlot ArithBoundSlot.Hi] = bB.[abSlot ArithBoundSlot.Hi] && aB.[abSlot ArithBoundSlot.HasHi] = 1) then
+                                outB.[abSlot ArithBoundSlot.HasHi] <- aB.[abSlot ArithBoundSlot.HasHi]
+                                outB.[abSlot ArithBoundSlot.Hi] <- aB.[abSlot ArithBoundSlot.Hi]
+                            else
+                                outB.[abSlot ArithBoundSlot.HasHi] <- bB.[abSlot ArithBoundSlot.HasHi]
+                                outB.[abSlot ArithBoundSlot.Hi] <- bB.[abSlot ArithBoundSlot.Hi]
+                    else
+                        if aB.[abSlot ArithBoundSlot.HasHi] <> 0 && bB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                            if aB.[abSlot ArithBoundSlot.Hi] < bB.[abSlot ArithBoundSlot.Hi] || (aB.[abSlot ArithBoundSlot.Hi] = bB.[abSlot ArithBoundSlot.Hi] && aB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict)) then
+                                outB.[abSlot ArithBoundSlot.HasHi] <- aB.[abSlot ArithBoundSlot.HasHi]
+                                outB.[abSlot ArithBoundSlot.Hi] <- aB.[abSlot ArithBoundSlot.Hi]
+                            else
+                                outB.[abSlot ArithBoundSlot.HasHi] <- bB.[abSlot ArithBoundSlot.HasHi]
+                                outB.[abSlot ArithBoundSlot.Hi] <- bB.[abSlot ArithBoundSlot.Hi]
+                        elif aB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                            outB.[abSlot ArithBoundSlot.HasHi] <- aB.[abSlot ArithBoundSlot.HasHi]
+                            outB.[abSlot ArithBoundSlot.Hi] <- aB.[abSlot ArithBoundSlot.Hi]
+                        elif bB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                            outB.[abSlot ArithBoundSlot.HasHi] <- bB.[abSlot ArithBoundSlot.HasHi]
+                            outB.[abSlot ArithBoundSlot.Hi] <- bB.[abSlot ArithBoundSlot.Hi]
+                        if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && bB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                            if aB.[abSlot ArithBoundSlot.Lo] < bB.[abSlot ArithBoundSlot.Lo] || (aB.[abSlot ArithBoundSlot.Lo] = bB.[abSlot ArithBoundSlot.Lo] && aB.[abSlot ArithBoundSlot.HasLo] = 1) then
+                                outB.[abSlot ArithBoundSlot.HasLo] <- aB.[abSlot ArithBoundSlot.HasLo]
+                                outB.[abSlot ArithBoundSlot.Lo] <- aB.[abSlot ArithBoundSlot.Lo]
+                            else
+                                outB.[abSlot ArithBoundSlot.HasLo] <- bB.[abSlot ArithBoundSlot.HasLo]
+                                outB.[abSlot ArithBoundSlot.Lo] <- bB.[abSlot ArithBoundSlot.Lo]
+            | CallKind.Clamp ->
+                if ast.F3.[o].Idx >= 3 then
+                    let loB : int array = Array.zeroCreate 8
+                    let hiB : int array = Array.zeroCreate 8
+                    ccEvalFloat ex.[ast.F2.[o].Idx] src tok ast ex fEnv fMeta subParamH subArgNode subCnt loB (depth + 1)
+                    ccEvalFloat ex.[ast.F2.[o].Idx + 1] src tok ast ex fEnv fMeta subParamH subArgNode subCnt hiB (depth + 1)
+                    if loB.[abSlot ArithBoundSlot.HasLo] <> 0 then
+                        outB.[abSlot ArithBoundSlot.HasLo] <- loB.[abSlot ArithBoundSlot.HasLo]
+                        outB.[abSlot ArithBoundSlot.Lo] <- loB.[abSlot ArithBoundSlot.Lo]
+                    if hiB.[abSlot ArithBoundSlot.HasHi] <> 0 then
+                        outB.[abSlot ArithBoundSlot.HasHi] <- hiB.[abSlot ArithBoundSlot.HasHi]
+                        outB.[abSlot ArithBoundSlot.Hi] <- hiB.[abSlot ArithBoundSlot.Hi]
+            | CallKind.SinPi | CallKind.CosPi ->
+                outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                outB.[abSlot ArithBoundSlot.Lo] <- 0 - LRA_SCALE
+                outB.[abSlot ArithBoundSlot.HasHi] <- 1
+                outB.[abSlot ArithBoundSlot.Hi] <- LRA_SCALE
+            | CallKind.Cosh ->
+                outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                outB.[abSlot ArithBoundSlot.Lo] <- LRA_SCALE
+            | CallKind.Tanh ->
+                outB.[abSlot ArithBoundSlot.HasLo] <- (int BoundStrictness.Strict)
+                outB.[abSlot ArithBoundSlot.Lo] <- 0 - LRA_SCALE
+                outB.[abSlot ArithBoundSlot.HasHi] <- (int BoundStrictness.Strict)
+                outB.[abSlot ArithBoundSlot.Hi] <- LRA_SCALE
+            | CallKind.AsinPi ->
+                outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                outB.[abSlot ArithBoundSlot.Lo] <- 0 - (LRA_SCALE / 2)
+                outB.[abSlot ArithBoundSlot.HasHi] <- 1
+                outB.[abSlot ArithBoundSlot.Hi] <- LRA_SCALE / 2
+            | CallKind.AcosPi ->
+                outB.[abSlot ArithBoundSlot.HasLo] <- 1
+                outB.[abSlot ArithBoundSlot.Lo] <- 0
+                outB.[abSlot ArithBoundSlot.HasHi] <- 1
+                outB.[abSlot ArithBoundSlot.Hi] <- LRA_SCALE
+            | CallKind.AtanPi ->
+                outB.[abSlot ArithBoundSlot.HasLo] <- (int BoundStrictness.Strict)
+                outB.[abSlot ArithBoundSlot.Lo] <- 0 - (LRA_SCALE / 2)
+                outB.[abSlot ArithBoundSlot.HasHi] <- (int BoundStrictness.Strict)
+                outB.[abSlot ArithBoundSlot.Hi] <- LRA_SCALE / 2
+            | CallKind.Atan2Pi ->
+                outB.[abSlot ArithBoundSlot.HasLo] <- (int BoundStrictness.Strict)
+                outB.[abSlot ArithBoundSlot.Lo] <- 0 - LRA_SCALE
+                outB.[abSlot ArithBoundSlot.HasHi] <- 1
+                outB.[abSlot ArithBoundSlot.Hi] <- LRA_SCALE
+            | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt ->
                 if ast.F3.[o].Idx >= 1 then
                     // Wave 5 (M11): O(1) sound transcendental range & anchor transfer rules (fail-closed on domain violations!)
                     let aB : int array = Array.zeroCreate 8

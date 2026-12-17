@@ -58,8 +58,8 @@ foreach ($line in $trLines) {
         }
     }
 }
-# Add builtin DU ctors and Platform compile-time properties
-foreach ($extra in @('Some', 'None', 'Ok', 'Error', 'Empty', 'Platform.wordSize', 'Platform.is64Bit')) {
+# Add builtin DU ctors, builtin constants, and Platform compile-time properties
+foreach ($extra in @('Some', 'None', 'Ok', 'Error', 'Empty', 'pi', 'Platform.wordSize', 'Platform.is64Bit')) {
     $null = $compilerIntrinsics.Add($extra)
 }
 

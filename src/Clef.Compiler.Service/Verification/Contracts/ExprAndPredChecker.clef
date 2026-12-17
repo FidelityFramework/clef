@@ -995,6 +995,23 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                         feAddEq fEnv fMeta lh srcLenH 0
                         feAddRelLe relEnv fMeta lh srcLenH 0
                         feAddRelLe relEnv fMeta srcLenH lh 0
+                    elif srcArg >= 0 && (int ast.Kind.[srcArg]) = (int NodeKind.ArrLit) then
+                        let alen = ast.F2.[srcArg].Idx
+                        if alen >= 0 then
+                            feAddLo fEnv fMeta lh alen
+                            feAddHi fEnv fMeta lh alen
+                    elif srcArg >= 0 && (int ast.Kind.[srcArg]) = (int NodeKind.Call) && ast.F3.[srcArg].Idx >= 1 &&
+                         (ast.F4.[srcArg].Idx = (int CallKind.ArrZero) || ast.F4.[srcArg].Idx = (int CallKind.ArrCreate) || ast.F4.[srcArg].Idx = (int CallKind.ArrInit)) then
+                        let lenB : int array = Array.zeroCreate 8
+                        ccEvalArith ex.[ast.F2.[srcArg].Idx] src tok ast fEnv fMeta emptyP emptyA 0 lenB 0
+                        if lenB.[abSlot ArithBoundSlot.HasLo] <> 0 && lenB.[abSlot ArithBoundSlot.Lo] >= 0 then
+                            feAddLo fEnv fMeta lh lenB.[abSlot ArithBoundSlot.Lo]
+                        if lenB.[abSlot ArithBoundSlot.HasHi] <> 0 && lenB.[abSlot ArithBoundSlot.Hi] >= 0 then
+                            feAddHi fEnv fMeta lh lenB.[abSlot ArithBoundSlot.Hi]
+                        if lenB.[abSlot ArithBoundSlot.BaseH] <> 0 then
+                            feAddEq fEnv fMeta lh lenB.[abSlot ArithBoundSlot.BaseH] lenB.[abSlot ArithBoundSlot.BaseOff]
+                            feAddRelLe relEnv fMeta lh lenB.[abSlot ArithBoundSlot.BaseH] lenB.[abSlot ArithBoundSlot.BaseOff]
+                            feAddRelLe relEnv fMeta lenB.[abSlot ArithBoundSlot.BaseH] lh (0 - lenB.[abSlot ArithBoundSlot.BaseOff])
                 elif rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && (ast.F4.[rhsN].Idx = (int CallKind.ViewSlice) || ast.F4.[rhsN].Idx = (int CallKind.ArrSlice) || ast.F4.[rhsN].Idx = (int CallKind.ArrTake) || ast.F4.[rhsN].Idx = (int CallKind.ArrSkip)) && ast.F3.[rhsN].Idx >= 2 then
                     let lh = ccHashAppendLit vh ".Length"
                     feAddLo fEnv fMeta lh 0
@@ -2387,6 +2404,48 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 elif (rB.[abSlot ArithBoundSlot.HasHi] <> 0 && rB.[abSlot ArithBoundSlot.Hi] < 0) || (rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 64) then
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.BitwiseBounds) (int ObligationStatus.Violated) phgHdr phgObs
                     ccReportDiag "CCS8350 [BitwiseShiftBounds]: shift count is statically outside [0, 63]" st
+            elif op = (int TokenKind.Pow) then
+                let rTyP = if rN >= 0 then ast.Ty.[rN].Idx else (int PrimType.Unknown)
+                if not (isFloatTy rTyP) then
+                    let rB : int array = Array.zeroCreate 8
+                    ccEvalArithJoined rN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
+                    let mutable expNonNeg = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0
+                    if not expNonNeg && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 && rN >= 0 then
+                        let dcP = fmGetNonNeg fMeta FMetaSlot.DefCnt
+                        let tVHP : int array = Array.zeroCreate PK_MAX_TERMS
+                        let tVCP : int array = Array.zeroCreate PK_MAX_TERMS
+                        let tMetaP : int array = Array.zeroCreate 4
+                        tMetaP.[ltmSlot LinTermMetaSlot.Valid] <- 1
+                        tMetaP.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
+                        tMetaP.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+                        let dHP : int array = Array.zeroCreate (if dcP > 0 then dcP else 1)
+                        let dNP : int array = Array.zeroCreate (if dcP > 0 then dcP else 1)
+                        let mutable diP = 0
+                        while diP < dcP do
+                            dHP.[diP] <- fDef.KeyH.[diP]
+                            dNP.[diP] <- fDef.AstN.[diP]
+                            diP <- diP + 1
+                        pkAccumLinear rN 1 src tok ast ex sym st emptyP emptyA 0 dHP dNP dcP tVHP tVCP tMetaP 1 0
+                        if tMetaP.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tVHP tVCP tMetaP (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
+                            expNonNeg <- true
+                    if expNonNeg then
+                        ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Static) phgHdr phgObs
+                    else
+                        ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
+                        ccReportDiagAt "CCS8350 [PowerDomain]: integer power '**' requires statically proved exponent >= 0" tok ast rN (int DiagKind.OblBounds) sym st
+                else
+                    let lB : int array = Array.zeroCreate 8
+                    let rB : int array = Array.zeroCreate 8
+                    ccEvalFloatJoined lN src tok ast ex sym st fEnv relEnv fMeta ccPool lB 0
+                    ccEvalFloatJoined rN src tok ast ex sym st fEnv relEnv fMeta ccPool rB 0
+                    let aStrictPos = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && (lB.[abSlot ArithBoundSlot.Lo] > 0 || (lB.[abSlot ArithBoundSlot.Lo] = 0 && lB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))
+                    let aNonNeg = lB.[abSlot ArithBoundSlot.HasLo] <> 0 && lB.[abSlot ArithBoundSlot.Lo] >= 0
+                    let bNonNeg = rB.[abSlot ArithBoundSlot.HasLo] <> 0 && rB.[abSlot ArithBoundSlot.Lo] >= 0
+                    if aStrictPos || (aNonNeg && bNonNeg) then
+                        ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Static) phgHdr phgObs
+                    else
+                        ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
+                        ccReportDiagAt "CCS8350 [PowerDomain]: real power '**' requires statically proved base > 0.0 or (base >= 0.0 && exp >= 0.0)" tok ast nid (int DiagKind.OblBounds) sym st
         | NodeKind.Index | NodeKind.AssignIdx ->
             let arrN = ast.F1.[o].Idx
             let idxN = ast.F2.[o].Idx
@@ -2571,6 +2630,156 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 else
                     ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
                     ccReportDiag "CCS8350 [ArrayIndexBounds]: View.itemRef requires statically proved bounds (0 <= index && index < view.Length)" st
+            elif ck = (int CallKind.Sqrt) && aCnt >= 1 then
+                let aB : int array = Array.zeroCreate 8
+                ccEvalFloatJoined ex.[aStart] src tok ast ex sym st fEnv relEnv fMeta ccPool aB 0
+                if aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] >= 0 then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiagAt "CCS8350 [RealRange]: sqrt requires statically proved argument >= 0.0" tok ast nid (int DiagKind.OblBounds) sym st
+            elif (ck = (int CallKind.Log) || ck = (int CallKind.Log10)) && aCnt >= 1 then
+                let aB : int array = Array.zeroCreate 8
+                ccEvalFloatJoined ex.[aStart] src tok ast ex sym st fEnv relEnv fMeta ccPool aB 0
+                let posOk = aB.[abSlot ArithBoundSlot.HasLo] <> 0 && (aB.[abSlot ArithBoundSlot.Lo] > 0 || (aB.[abSlot ArithBoundSlot.Lo] = 0 && aB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))
+                if posOk then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiagAt "CCS8350 [RealRange]: log / log10 requires statically proved argument > 0.0" tok ast nid (int DiagKind.OblBounds) sym st
+            elif (ck = (int CallKind.Asin) || ck = (int CallKind.Acos) || ck = (int CallKind.AsinPi) || ck = (int CallKind.AcosPi)) && aCnt >= 1 then
+                let aB : int array = Array.zeroCreate 8
+                ccEvalFloatJoined ex.[aStart] src tok ast ex sym st fEnv relEnv fMeta ccPool aB 0
+                let unitOk = aB.[abSlot ArithBoundSlot.HasLo] <> 0 && aB.[abSlot ArithBoundSlot.Lo] >= (0 - LRA_SCALE) && aB.[abSlot ArithBoundSlot.HasHi] <> 0 && aB.[abSlot ArithBoundSlot.Hi] <= LRA_SCALE
+                if unitOk then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiagAt "CCS8350 [RealRange]: asin / acos / asinPi / acosPi requires statically proved -1.0 <= x <= 1.0" tok ast nid (int DiagKind.OblBounds) sym st
+            elif (ck = (int CallKind.Atan2) || ck = (int CallKind.Atan2Pi)) && aCnt >= 2 then
+                let yB : int array = Array.zeroCreate 8
+                let xB : int array = Array.zeroCreate 8
+                ccEvalFloatJoined ex.[aStart] src tok ast ex sym st fEnv relEnv fMeta ccPool yB 0
+                ccEvalFloatJoined ex.[aStart + 1] src tok ast ex sym st fEnv relEnv fMeta ccPool xB 0
+                let yNz = yB.[abSlot ArithBoundSlot.Neq0] <> 0 || (yB.[abSlot ArithBoundSlot.HasLo] <> 0 && (yB.[abSlot ArithBoundSlot.Lo] > 0 || (yB.[abSlot ArithBoundSlot.Lo] = 0 && yB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))) || (yB.[abSlot ArithBoundSlot.HasHi] <> 0 && (yB.[abSlot ArithBoundSlot.Hi] < 0 || (yB.[abSlot ArithBoundSlot.Hi] = 0 && yB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict))))
+                let xNz = xB.[abSlot ArithBoundSlot.Neq0] <> 0 || (xB.[abSlot ArithBoundSlot.HasLo] <> 0 && (xB.[abSlot ArithBoundSlot.Lo] > 0 || (xB.[abSlot ArithBoundSlot.Lo] = 0 && xB.[abSlot ArithBoundSlot.HasLo] = (int BoundStrictness.Strict)))) || (xB.[abSlot ArithBoundSlot.HasHi] <> 0 && (xB.[abSlot ArithBoundSlot.Hi] < 0 || (xB.[abSlot ArithBoundSlot.Hi] = 0 && xB.[abSlot ArithBoundSlot.HasHi] = (int BoundStrictness.Strict))))
+                if yNz || xNz then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiagAt "CCS8350 [RealRange]: atan2 / atan2Pi requires statically proved (y <> 0.0 || x <> 0.0)" tok ast nid (int DiagKind.OblBounds) sym st
+            elif ck = (int CallKind.TanPi) && aCnt >= 1 then
+                let aB : int array = Array.zeroCreate 8
+                ccEvalFloatJoined ex.[aStart] src tok ast ex sym st fEnv relEnv fMeta ccPool aB 0
+                let mutable safeTanPi = false
+                let sLo = aB.[abSlot ArithBoundSlot.HasLo]
+                let sHi = aB.[abSlot ArithBoundSlot.HasHi]
+                if sLo <> 0 && sHi <> 0 && aB.[abSlot ArithBoundSlot.Lo] <= aB.[abSlot ArithBoundSlot.Hi] then
+                    let effLo = if sLo = (int BoundStrictness.Strict) then aB.[abSlot ArithBoundSlot.Lo] + 1 else aB.[abSlot ArithBoundSlot.Lo]
+                    let effHi = if sHi = (int BoundStrictness.Strict) then aB.[abSlot ArithBoundSlot.Hi] - 1 else aB.[abSlot ArithBoundSlot.Hi]
+                    if effLo > effHi then
+                        safeTanPi <- true
+                    else
+                        let half = LRA_SCALE / 2
+                        let shifted = effLo - half
+                        let kMin = if shifted >= 0 then (shifted + LRA_SCALE - 1) / LRA_SCALE else shifted / LRA_SCALE
+                        let pMin = kMin * LRA_SCALE + half
+                        if pMin > effHi then safeTanPi <- true
+                if safeTanPi then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RealRange) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiagAt "CCS8350 [RealRange]: tanPi requires statically proved argument not equal to any half-integer k + 0.5" tok ast nid (int DiagKind.OblBounds) sym st
+            elif ck = (int CallKind.Clamp) && aCnt >= 3 then
+                let loN = ex.[aStart]
+                let hiN = ex.[aStart + 1]
+                let mutable clampOk = false
+                if isFloatTy ast.Ty.[loN].Idx then
+                    let loB : int array = Array.zeroCreate 8
+                    let hiB : int array = Array.zeroCreate 8
+                    ccEvalFloatJoined loN src tok ast ex sym st fEnv relEnv fMeta ccPool loB 0
+                    ccEvalFloatJoined hiN src tok ast ex sym st fEnv relEnv fMeta ccPool hiB 0
+                    if ccEvalFloatCmp (int TokenKind.Le) loB hiB relEnv fMeta = (int ProofOutcome.Proved) then
+                        clampOk <- true
+                else
+                    let loB : int array = Array.zeroCreate 8
+                    let hiB : int array = Array.zeroCreate 8
+                    ccEvalArithJoined loN src tok ast ex sym st fEnv relEnv fMeta ccPool loB 0
+                    ccEvalArithJoined hiN src tok ast ex sym st fEnv relEnv fMeta ccPool hiB 0
+                    if loB.[abSlot ArithBoundSlot.HasHi] <> 0 && hiB.[abSlot ArithBoundSlot.HasLo] <> 0 && loB.[abSlot ArithBoundSlot.Hi] <= hiB.[abSlot ArithBoundSlot.Lo] then
+                        clampOk <- true
+                    elif loB.[abSlot ArithBoundSlot.BaseH] <> 0 && hiB.[abSlot ArithBoundSlot.BaseH] <> 0 then
+                        let lbh = loB.[abSlot ArithBoundSlot.BaseH]
+                        let rbh = hiB.[abSlot ArithBoundSlot.BaseH]
+                        let delta = hiB.[abSlot ArithBoundSlot.BaseOff] - loB.[abSlot ArithBoundSlot.BaseOff]
+                        if (lbh = rbh && delta >= 0) || feCheckRelLe relEnv fMeta lbh rbh delta then
+                            clampOk <- true
+                    if not clampOk && fMeta.[fmSlot FMetaSlot.LinCnt] > 0 then
+                        let dcC = fmGetNonNeg fMeta FMetaSlot.DefCnt
+                        let tVHC : int array = Array.zeroCreate PK_MAX_TERMS
+                        let tVCC : int array = Array.zeroCreate PK_MAX_TERMS
+                        let tMetaC : int array = Array.zeroCreate 4
+                        tMetaC.[ltmSlot LinTermMetaSlot.Valid] <- 1
+                        tMetaC.[ltmSlot LinTermMetaSlot.ConstTerm] <- 0
+                        tMetaC.[ltmSlot LinTermMetaSlot.TermCnt] <- 0
+                        let dHC : int array = Array.zeroCreate (if dcC > 0 then dcC else 1)
+                        let dNC : int array = Array.zeroCreate (if dcC > 0 then dcC else 1)
+                        let mutable diC = 0
+                        while diC < dcC do
+                            dHC.[diC] <- fDef.KeyH.[diC]
+                            dNC.[diC] <- fDef.AstN.[diC]
+                            diC <- diC + 1
+                        pkAccumLinear hiN 1 src tok ast ex sym st emptyP emptyA 0 dHC dNC dcC tVHC tVCC tMetaC 1 0
+                        pkAccumLinear loN (-1) src tok ast ex sym st emptyP emptyA 0 dHC dNC dcC tVHC tVCC tMetaC 1 0
+                        if tMetaC.[ltmSlot LinTermMetaSlot.Valid] <> 0 && ccCheckLiaTermsOpt tVHC tVCC tMetaC (int TokenKind.Ge) true fEnv relEnv fMeta = (int ProofOutcome.Proved) then
+                            clampOk <- true
+                if clampOk then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RangeBounds) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.RangeBounds) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiagAt "CCS8350 [ClampBounds]: clamp requires statically proved lo <= hi" tok ast nid (int DiagKind.OblBounds) sym st
+            elif ck = (int CallKind.Dot) && aCnt >= 2 then
+                let aN = ex.[aStart]
+                let bN = ex.[aStart + 1]
+                let aH = ccKeyHash aN src tok ast emptyP emptyA 0 0
+                let bH = ccKeyHash bN src tok ast emptyP emptyA 0 0
+                let lenAH = if aH <> 0 then ccHashAppendLit aH ".Length" else 0
+                let lenBH = if bH <> 0 then ccHashAppendLit bH ".Length" else 0
+                let mutable dotLenOk = false
+                if lenAH <> 0 && lenAH = lenBH then
+                    dotLenOk <- true
+                elif lenAH <> 0 && lenBH <> 0 then
+                    if feCheckRelLe relEnv fMeta lenAH lenBH 0 && feCheckRelLe relEnv fMeta lenBH lenAH 0 then
+                        dotLenOk <- true
+                    else
+                        let idxA = feFind fEnv fMeta lenAH
+                        let idxB = feFind fEnv fMeta lenBH
+                        if idxA >= 0 && idxB >= 0 then
+                            if (feHasLo fv idxA) <> 0 && (feHasHi fv idxA) <> 0 && fv.Lo.[idxA] = fv.Hi.[idxA] &&
+                               (feHasLo fv idxB) <> 0 && (feHasHi fv idxB) <> 0 && fv.Lo.[idxB] = fv.Hi.[idxB] &&
+                               fv.Lo.[idxA] = fv.Lo.[idxB] then
+                                dotLenOk <- true
+                            elif (fv.EqBase.[idxA] = lenBH && fv.EqOff.[idxA] = 0) || (fv.EqBase.[idxB] = lenAH && fv.EqOff.[idxB] = 0) then
+                                dotLenOk <- true
+                            elif fv.EqBase.[idxA] <> 0 && fv.EqBase.[idxA] = fv.EqBase.[idxB] && fv.EqOff.[idxA] = fv.EqOff.[idxB] then
+                                dotLenOk <- true
+                if not dotLenOk then
+                    // Check direct ArrLit / View.asReadOnly(ArrLit) equal constant lengths
+                    let unwrapLen (n0: int) : int =
+                        let n1 =
+                            if n0 >= 0 && (int ast.Kind.[n0]) = (int NodeKind.Call) && ast.F3.[n0].Idx >= 1 &&
+                               (ast.F4.[n0].Idx = (int CallKind.ViewAsRo) || ast.F4.[n0].Idx = (int CallKind.ViewOfArray)) then
+                                ex.[ast.F2.[n0].Idx]
+                            else n0
+                        if n1 >= 0 && (int ast.Kind.[n1]) = (int NodeKind.ArrLit) then ast.F2.[n1].Idx else -1
+                    let laC = unwrapLen aN
+                    let lbC = unwrapLen bN
+                    if laC >= 0 && laC = lbC then dotLenOk <- true
+                if dotLenOk then
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Static) phgHdr phgObs
+                else
+                    ccDischargeOblAtSite (nid + 1) (int ObligationKind.ArrBounds) (int ObligationStatus.Violated) phgHdr phgObs
+                    ccReportDiagAt "CCS8350 [DotLength]: dot requires statically proved a.Length = b.Length" tok ast nid (int DiagKind.OblBounds) sym st
             elif (ck = (int CallKind.SimdOr4) || ck = (int CallKind.SimdAnd4)) && aCnt >= 1 then
                 ccSimdInvalidateDst ex.[aStart] src tok ast fEnv relEnv fMeta
             elif ck = (int CallKind.SimdBarrettButterflyFwd4) || ck = (int CallKind.SimdBarrettButterflyInv4) ||

@@ -333,6 +333,43 @@ let combineNumericDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int a
     let dimId = internDimVec vec sym st
     if dimId = 0 && baseTag = int TypeRange.IntDimBase then int PrimType.Int else baseTag + dimId
 
+/// Scale a measured numeric type's unit exponents by integer `exp` (`float<'u> ** n -> float<'u^n>`).
+/// @spec-rule: rule.power.measure@0098, rule.power.measure-needs-constant@0098, rule.power.type@0098, rule.power.zero-to-zero@0200
+/// @spec-diag: CLEF4032@0098
+let scaleNumericDim (t1: int) (exp: int) (sym: SymStore) (st: int array) : int =
+    let baseTag = if isFloatTy t1 then int TypeRange.FloatDimBase else int TypeRange.IntDimBase
+    let d1 = if t1 = int PrimType.Int then 0 else t1 - baseTag
+    if d1 = 0 || exp = 1 then t1
+    else
+        let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+        let o1 = (symSlot SymRegion.DimBase) + d1 * SYM_DIM_STRIDE
+        let mutable j = 0
+        while j < SYM_DIM_STRIDE do
+            vec.[j] <- sym.Raw.[o1 + j] * exp
+            j <- j + 1
+        let dimId = internDimVec vec sym st
+        if dimId = 0 && baseTag = int TypeRange.IntDimBase then int PrimType.Int else baseTag + dimId
+
+/// Halve a measured float type's unit exponents (`sqrt : float<'u^2> -> float<'u>`). Returns `-1` if any exponent is odd.
+/// @spec-rule: rule.sqrt.type@0083
+let sqrtNumericDim (t1: int) (sym: SymStore) (st: int array) : int =
+    if not (isFloatTy t1) then -1
+    else
+        let d1 = t1 - (int TypeRange.FloatDimBase)
+        if d1 = 0 then (int PrimType.Float)
+        else
+            let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
+            let o1 = (symSlot SymRegion.DimBase) + d1 * SYM_DIM_STRIDE
+            let mutable ok = true
+            let mutable j = 0
+            while j < SYM_DIM_STRIDE && ok do
+                let e = sym.Raw.[o1 + j]
+                if e % 2 <> 0 then ok <- false
+                else vec.[j] <- e / 2
+                j <- j + 1
+            if not ok then -1
+            else (int TypeRange.FloatDimBase) + internDimVec vec sym st
+
 // ---- `Measure.convert<'V> x` call shape (RFC 0011 Ãƒâ€šÃ‚Â§3.5) --------------------------------
 
 /// True iff `callee` is the `Measure.convert` intrinsic (`Field (Var Measure) convert`).

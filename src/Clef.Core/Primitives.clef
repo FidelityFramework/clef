@@ -154,6 +154,101 @@ val log (x: float) : float
 [<ClefIntrinsic("sqrt")>]
 val sqrt (x: float) : float
 
+/// The mathematical constant pi (ratio of a circle's circumference to its diameter, IEEE-754 float).
+/// @spec-rule: rule.pi.supplied@0105, rule.pi.rounded-for-each-use@0105
+[<ClefIntrinsic("pi")>]
+val pi : float
+
+/// Computes the base-10 logarithm of `x` (`x > 0.0`).
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.type@0104, rule.elementary.exponential-value@0104, rule.elementary.partial@0104, rule.elementary.required@0104
+[<ClefIntrinsic("log10")>]
+val log10 (x: float) : float
+
+/// Computes the tangent of `x` in radians.
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.type@0104, rule.elementary.trigonometric-value@0104, rule.elementary.tan.total-on-representations@0185
+[<ClefIntrinsic("tan")>]
+val tan (x: float) : float
+
+/// Computes the principal arc sine of `x` in `[-pi/2, pi/2]` (`-1.0 <= x <= 1.0`).
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.type@0104, rule.elementary.inverse-value@0104
+[<ClefIntrinsic("asin")>]
+val asin (x: float) : float
+
+/// Computes the principal arc cosine of `x` in `[0, pi]` (`-1.0 <= x <= 1.0`).
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.type@0104, rule.elementary.inverse-value@0104
+[<ClefIntrinsic("acos")>]
+val acos (x: float) : float
+
+/// Computes the principal arc tangent of `x` in `(-pi/2, pi/2)`.
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.type@0104, rule.elementary.inverse-value@0104
+[<ClefIntrinsic("atan")>]
+val atan (x: float) : float
+
+/// Computes the two-argument arc tangent `atan2(y, x)` in `(-pi, pi]` (`x <> 0.0 || y <> 0.0`).
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.atan2-type@0104, rule.elementary.inverse-value@0104
+[<ClefIntrinsic("atan2")>]
+val atan2 (y: float) (x: float) : float
+
+/// Computes the hyperbolic sine of `x`.
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.type@0104, rule.elementary.hyperbolic-value@0104
+[<ClefIntrinsic("sinh")>]
+val sinh (x: float) : float
+
+/// Computes the hyperbolic cosine of `x`.
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.type@0104, rule.elementary.hyperbolic-value@0104
+[<ClefIntrinsic("cosh")>]
+val cosh (x: float) : float
+
+/// Computes the hyperbolic tangent of `x`.
+/// @spec-rule: rule.elementary.supplied@0104, rule.elementary.type@0104, rule.elementary.hyperbolic-value@0104
+[<ClefIntrinsic("tanh")>]
+val tanh (x: float) : float
+
+/// Computes `sin(pi * x)` with exact values at integer and half-integer multiples.
+/// @spec-rule: rule.half-turn.supplied@0106, rule.half-turn.type@0106, rule.half-turn.value@0106
+[<ClefIntrinsic("sinPi")>]
+val sinPi (x: float) : float
+
+/// Computes `cos(pi * x)` with exact values at integer and half-integer multiples.
+/// @spec-rule: rule.half-turn.supplied@0106, rule.half-turn.type@0106, rule.half-turn.value@0106
+[<ClefIntrinsic("cosPi")>]
+val cosPi (x: float) : float
+
+/// Computes `tan(pi * x)` (`x` not a half-integer `k + 0.5`).
+/// @spec-rule: rule.half-turn.supplied@0106, rule.half-turn.type@0106, rule.half-turn.value@0106, rule.half-turn.partial@0106
+[<ClefIntrinsic("tanPi")>]
+val tanPi (x: float) : float
+
+/// Computes `asin(x) / pi` in `[-0.5, 0.5]` (`-1.0 <= x <= 1.0`).
+/// @spec-rule: rule.inverse-half-turn.supplied@0143, rule.inverse-half-turn.type@0143, rule.inverse-half-turn.value@0143, rule.inverse-half-turn.partial@0143
+[<ClefIntrinsic("asinPi")>]
+val asinPi (x: float) : float
+
+/// Computes `acos(x) / pi` in `[0.0, 1.0]` (`-1.0 <= x <= 1.0`).
+/// @spec-rule: rule.inverse-half-turn.supplied@0143, rule.inverse-half-turn.type@0143, rule.inverse-half-turn.value@0143, rule.inverse-half-turn.partial@0143
+[<ClefIntrinsic("acosPi")>]
+val acosPi (x: float) : float
+
+/// Computes `atan(x) / pi` in `(-0.5, 0.5)`.
+/// @spec-rule: rule.inverse-half-turn.supplied@0143, rule.inverse-half-turn.type@0143, rule.inverse-half-turn.value@0143
+[<ClefIntrinsic("atanPi")>]
+val atanPi (x: float) : float
+
+/// Computes `atan2(y, x) / pi` in `(-1.0, 1.0]` (`x <> 0.0 || y <> 0.0`).
+/// @spec-rule: rule.inverse-half-turn.supplied@0143, rule.inverse-half-turn.atan2pi-type@0143, rule.inverse-half-turn.value@0143, rule.inverse-half-turn.partial@0143
+[<ClefIntrinsic("atan2Pi")>]
+val atan2Pi (y: float) (x: float) : float
+
+/// Computes `a * b + c` with a single IEEE-754 rounding.
+/// @spec-rule: rule.fma.supplied@0108, rule.fma.type@0108, rule.fma.value@0108
+[<ClefIntrinsic("fma")>]
+val fma (a: float) (b: float) (c: float) : float
+
+/// Computes the exact single-rounding inner product of two equal-length float views.
+/// @spec-rule: rule.dot.supplied@0156, rule.dot.type@0156, rule.dot.value@0156, rule.dot.partial@0156, rule.dot.required@0156
+[<ClefIntrinsic("dot")>]
+val dot (a: ReadOnlyView<float>) (b: ReadOnlyView<float>) : float
+
 // =========================================================================
 // Builtin Discriminated Union Constructors (`Option`, `Result`, `List`)
 // =========================================================================
