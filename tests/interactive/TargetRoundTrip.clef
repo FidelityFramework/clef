@@ -1,0 +1,28 @@
+module Clef.Tests.Interactive.TargetRoundTrip
+open Clef.Interactive.ReplSession
+
+/// @spec-test: rule.setting.target.on-command-line@0006
+let checkTarget (name: string) (code: int) (expected: CompileTarget) : bool =
+    parseTargetName name = expected && targetDisplayName expected = name &&
+    targetFromCode code = expected && targetToCode expected = code
+
+/// @spec-test: rule.setting.target.on-command-line@0006
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if not (checkTarget "cpu" 0 CompileTarget.Cpu) then 1
+    elif not (checkTarget "jsir" 1 CompileTarget.Jsir) then 2
+    elif not (checkTarget "gpu" 2 CompileTarget.Gpu) then 3
+    elif not (checkTarget "fpga" 3 CompileTarget.Fpga) then 4
+    elif not (checkTarget "npu" 4 CompileTarget.Npu) then 5
+    elif not (checkTarget "mcu" 5 CompileTarget.Mcu) then 6
+    elif not (checkTarget "wasm" 6 CompileTarget.Wasm) then 7
+    elif targetFromCode 7 <> CompileTarget.Invalid then 8
+    elif targetFromCode (-1) <> CompileTarget.Invalid then 9
+    elif targetToCode CompileTarget.Invalid <> -1 then 10
+    elif targetDisplayName CompileTarget.Invalid <> "invalid" then 11
+    elif parseTargetName "wasm64" <> CompileTarget.Invalid then 12
+    elif parseTargetName "" <> CompileTarget.Invalid then 13
+    elif cliTargetValue ["--target"; "wasm"] 0 <> "wasm" then 14
+    elif cliTargetValue ["--target=wasm"] 0 <> "wasm" then 15
+    elif cliTargetValue ["--target"] 0 <> "" then 16
+    else 0

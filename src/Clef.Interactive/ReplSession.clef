@@ -50,6 +50,7 @@ type CompileTarget =
     | Fpga
     | Npu
     | Mcu
+    | Wasm
 
 type ReplInputKind =
     | Expr
@@ -61,6 +62,7 @@ type ColorMode =
     | Always
     | Never
 
+/// @spec-rule: rule.setting.target.on-command-line@0006
 let parseTargetName (t: string) : CompileTarget =
     if t = "cpu" then CompileTarget.Cpu
     elif t = "jsir" then CompileTarget.Jsir
@@ -68,6 +70,7 @@ let parseTargetName (t: string) : CompileTarget =
     elif t = "fpga" then CompileTarget.Fpga
     elif t = "npu" then CompileTarget.Npu
     elif t = "mcu" then CompileTarget.Mcu
+    elif t = "wasm" then CompileTarget.Wasm
     else CompileTarget.Invalid
 
 let targetDisplayName (t: CompileTarget) : string =
@@ -78,7 +81,8 @@ let targetDisplayName (t: CompileTarget) : string =
     | CompileTarget.Fpga -> "fpga"
     | CompileTarget.Npu -> "npu"
     | CompileTarget.Mcu -> "mcu"
-    | CompileTarget.Invalid -> "cpu"
+    | CompileTarget.Wasm -> "wasm"
+    | CompileTarget.Invalid -> "invalid"
 
 let targetToCode (t: CompileTarget) : int =
     match t with
@@ -89,6 +93,7 @@ let targetToCode (t: CompileTarget) : int =
     | CompileTarget.Fpga -> 3
     | CompileTarget.Npu -> 4
     | CompileTarget.Mcu -> 5
+    | CompileTarget.Wasm -> 6
 
 let targetFromCode (code: int) : CompileTarget =
     if code = 0 then CompileTarget.Cpu
@@ -97,6 +102,7 @@ let targetFromCode (code: int) : CompileTarget =
     elif code = 3 then CompileTarget.Fpga
     elif code = 4 then CompileTarget.Npu
     elif code = 5 then CompileTarget.Mcu
+    elif code = 6 then CompileTarget.Wasm
     else CompileTarget.Invalid
 
 let makeEscStr () : string =
@@ -366,7 +372,9 @@ let replEvalPrepareRun
         let phgCts2 = phgCtsSoaCreate (if phgN2 > 256 then phgN2 else 256)
         buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
         checkContracts runSrc tok ast ex sym st2 phgHdr2 phgObs2 phgCts2
-        if target = CompileTarget.Jsir then
+        if target = CompileTarget.Wasm || target = CompileTarget.Invalid then
+            statusOut.[0] <- 1
+        elif target = CompileTarget.Jsir then
             statusOut.[0] <- 3
         else
             runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2
@@ -455,6 +463,8 @@ let replCheckScriptSrc
     elif checkOnly then
         Console.writeln "check: OK"
         0
+    elif target = CompileTarget.Wasm || target = CompileTarget.Invalid then
+        1
     elif target = CompileTarget.Jsir then
         3
     else
@@ -466,6 +476,16 @@ let replCheckScriptSrc
             0
         else
             4
+
+/// Both CLI spellings share the same target parser. Missing values are invalid.
+/// @spec-rule: rule.setting.target.on-command-line@0006
+let cliTargetValue (argv: string array) (i: int) : string =
+    if i < 0 || i >= argv.Length then ""
+    else
+        let a = argv.[i]
+        if a = "--target" && i + 1 < argv.Length then argv.[i + 1]
+        elif strStartsWith a "--target=" then sliceStr (String.toBytes a) 9 (a.Length - 9)
+        else ""
 
 let replParseCliArgs (argv: string array) (startIdx: int) (strOut: string array) (intOut: int array) : unit =
     require (strOut.Length >= 2 && intOut.Length >= 4)
@@ -482,10 +502,11 @@ let replParseCliArgs (argv: string array) (startIdx: int) (strOut: string array)
             evalExpr <- argv.[i + 1]
             hasEval <- 1
             i <- i + 2
-        elif a = "--target" && i + 1 < argv.Length then
-            let t = parseTargetName argv.[i + 1]
-            if t <> CompileTarget.Invalid then target <- t
-            i <- i + 2
+        elif a = "--target" || strStartsWith a "--target=" then
+            target <- parseTargetName (cliTargetValue argv i)
+            if target = CompileTarget.Invalid || target = CompileTarget.Wasm then i <- argv.Length
+            elif a = "--target" then i <- i + 2
+            else i <- i + 1
         elif a = "--emit-ir" then
             emitIr <- 1
             i <- i + 1
@@ -570,7 +591,9 @@ let replStepInputLine
         let lbs = String.toBytes line
         let tname = sliceStr lbs 8 (lbs.Length - 8)
         let t = parseTargetName tname
-        if t <> CompileTarget.Invalid then
+        if t = CompileTarget.Wasm then
+            Console.ewriteln "clef repl: wasm requires a browser host. Use clef build --target wasm."
+        elif t <> CompileTarget.Invalid then
             flags.[0] <- targetToCode t
             Console.writeln (String.concat2 "target: " (targetDisplayName t))
         else

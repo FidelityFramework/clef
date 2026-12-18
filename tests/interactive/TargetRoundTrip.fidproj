@@ -1,0 +1,10 @@
+[package]
+name = "TargetRoundTrip"
+version = "0.1.0"
+
+[dependencies]
+Clef.Interactive = { path = "../../src/Clef.Interactive/Clef.Interactive.fidproj" }
+
+[build]
+output_kind = "executable"
+sources = ["TargetRoundTrip.clef"]
