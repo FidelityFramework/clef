@@ -280,8 +280,18 @@ let ccHavocCalleeAtCall (fi: int) (fallbackBodyN: int) (aStart: int) (aCnt: int)
     else
         ccHavocCalleeByEff fi fallbackBodyN src tok ast ex sym fEnv relEnv fMeta ccPool
 
+/// Set 0171 (`CLEF3067`): `RealSelect.commit` requires an observable bounded float range enclosure (bare or dimensioned).
+/// @spec-rule: rule.real-selection.unobservable-refused@0171
+/// @spec-diag: CLEF3067@0171
+let ccCheckRealSelectCommit (argN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) : unit =
+    require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
+    let fB : int array = Array.zeroCreate 8
+    ccEvalFloatJoined argN src tok ast ex sym st fEnv relEnv fMeta ccPool fB 0
+    if fB.[abSlot ArithBoundSlot.HasLo] = 0 || fB.[abSlot ArithBoundSlot.HasHi] = 0 then
+        ccReportDiagAt "CLEF3067 [UnobservableRealRange]: reachable real value has no observable bounded range enclosure at representation commitment" tok ast argN (int DiagKind.UnobservableRealRange) sym st
+
 /// @spec-rule: rule.require.obligation@0038, rule.require.premise@0038, rule.ensure.premise@0038, rule.prove.obligation@0039, rule.prove.premise@0039, rule.prove.in-expression-position@0039, rule.lemma.only-in-prove@0039, rule.require.predicate-not-in-executable@0039, rule.prove-let.not-in-executable@0011, rule.require-let.not-in-executable@0011, rule.check.obligation@0034, rule.check.backstopped@0034, rule.check.elided-gives-then-branch@0034, rule.decreases.not-negative@0038, rule.decreases.smaller@0038, rule.decreases.in-loop-preamble@0041, rule.decreases.loop.not-negative@0041, rule.decreases.loop.smaller@0041, rule.invariant.in-loop-preamble@0012, rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041, rule.invariant.while.premise@0041, rule.invariant.for.range.obligation-entry@0041, rule.invariant.for.range.obligation-step@0041, rule.invariant.for.range.premise-body@0041, rule.invariant.for.range.premise-after@0041, rule.for.range.premise@0041, rule.while.premise-after@0041, rule.range.step-required@0183, rule.division.required@0044, rule.shift.required@0050, rule.index.required@0062, rule.element-assignment.partial@0062, rule.slice.required@0067, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.premise.definition@0035, rule.mutable-storage.reads-same-value@0040, rule.match.partial-unless-exhaustive@0043, rule.match.required@0043, rule.enumeration.open@0057, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013
-/// @spec-diag: CLEF5001@0011, CLEF5002@0159, CLEF5004@0032, CLEF5005@0037, CLEF3064@0170
+/// @spec-diag: CLEF5001@0231, CLEF5002@0159, CLEF5004@0032, CLEF5005@0037, CLEF3064@0233
 let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int array) (ensCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fEnv: FEnvStore) (relEnv: RelEnvStore) (fMeta: int array) (ccPool: CcPoolStore) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (depth: int) : unit =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN && relEnv.Raw.Length >= REL_ENV_LEN && fMeta.Length >= FMETA_LEN && ccPool.Raw.Length >= CC_POOL_LEN)
     let _sFn = sym.Core.Fn
@@ -3540,6 +3550,14 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                             pkRecordKernelCert ownerNid (nid + 1) (decInfo.[decSlot DecInfoSlot.Expr0] + 1) (int ContractKind.Decreases) dv phgHdr phgCts
                             if dv <> (int ProofOutcome.Proved) then
                                 ccReportDiagAt "CCS8487 [DecreasesNotWellFounded]: recursive function call does not strictly decrease measure" tok ast nid (int DiagKind.DecreasesWf) sym st
+                    // Set 0171 (`CLEF3067`): RealSelect.commit requires an observable bounded float range enclosure (bare or dimensioned)!
+                    let cCallee = ast.F1.[o].Idx
+                    if cCallee >= 0 && (int ast.Kind.[cCallee]) = (int NodeKind.Field) && aCnt >= 1 then
+                        let rcObj = ast.F1.[cCallee].Idx
+                        let rcMem = ast.F2.[cCallee].Idx
+                        if rcObj >= 0 && (int ast.Kind.[rcObj]) = (int NodeKind.Var) && ast.F1.[rcObj].Idx >= 0 && rcMem >= 0 &&
+                           tokEqLit src tok ast.F1.[rcObj].Idx "RealSelect" && tokEqLit src tok rcMem "commit" then
+                            ccCheckRealSelectCommit ex.[aStart] src tok ast ex sym st fEnv relEnv fMeta ccPool
                     // Verify higher-order refined function-type arguments (`P_f => P_g` and `P_f && Q_g => Q_f`)!
                     if sym.Raw.[(symSlot SymRegion.RfnCnt)] > 0 then
                         let mutable rpi = 0

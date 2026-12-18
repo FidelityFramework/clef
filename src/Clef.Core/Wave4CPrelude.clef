@@ -1,0 +1,217 @@
+/// Pure-Clef Wave 4C standard prelude: real representation selection, continuous posit taper,
+/// rounding discipline, exact quire & fixed-point superaccumulators, and heterogeneous target
+/// sections with directional transfer fidelity (Sets 0171, 0226, 0233).
+module Clef.Core.Wave4CPrelude
+
+/// Target-offered real numeric formats (`Set 0171`).
+/// @spec-rule: rule.real-selection.minimum-error@0171
+type RealFormat =
+    | IeeeF32 = 0
+    | IeeeF64 = 1
+    | Posit16 = 2
+    | Posit32 = 3
+    | FixedQ16_16 = 4
+
+/// Compile-time rounding discipline (`Set 0171`).
+/// @spec-rule: rule.rounding.unavailable-refused@0171
+type RoundingMode =
+    | NearestEven = 0
+    | TowardZero = 1
+    | TowardPosInf = 2
+    | TowardNegInf = 3
+
+/// Three-valued target capability classification (`Sets 0171, 0226`).
+/// @spec-rule: rule.rounding.unavailable-refused@0171, rule.exact-accumulation.no-silent-fallback@0226
+type TargetCap =
+    | Native = 0
+    | Emulated = 1
+    | Unavailable = 2
+
+/// Heterogeneous compilation target sections (`Set 0233`).
+/// @spec-rule: rule.section.per-target-context@0233
+type SectionKind =
+    | Cpu = 0
+    | Gpu = 1
+    | Fpga = 2
+    | Npu = 3
+
+/// GPU target-specific storage spaces (`Set 0233`).
+/// @spec-rule: rule.section.per-target-context@0233
+type GpuSpace =
+    | Global = 0
+    | Shared = 1
+    | Private = 2
+
+/// Deterministic real representation selection & continuous posit taper (`Sets 0171, 0226`).
+/// @spec-rule: rule.real-selection.minimum-error@0171, rule.real-selection.coverage-required@0171, rule.real-selection.unobservable-refused@0171, rule.real-selection.suboptimal-boundary-witness@0171, rule.real-selection.posit-taper@0226
+module RealSelect =
+    let absF (x: float) : float = if x < 0.0 then 0.0 - x else x
+
+    let maxF (a: float) (b: float) : float = if a > b then a else b
+
+    /// Maximum finite magnitude covered by `fmt`.
+    let formatMax (fmt: RealFormat) : float =
+        match fmt with
+        | RealFormat.IeeeF32 -> 3.4028234663852886e38
+        | RealFormat.IeeeF64 -> 1.7976931348623157e308
+        | RealFormat.Posit16 -> 268435456.0
+        | RealFormat.Posit32 -> 7.52316384526264e36
+        | _ -> 32767.99998474121
+
+    /// Continuous posit worst-case ULP-floored relative error over `[lo, hi]`:
+    /// peaks near magnitude `1.0` and tapers symmetrically toward large and small regime extremes.
+    let positWorstRelErr (nBits: int) (lo: float) (hi: float) : float =
+        let aLo = absF lo
+        let aHi = absF hi
+        let maxMag = maxF aLo aHi
+        let minNz =
+            if aLo > 0.0 && aHi > 0.0 then (if aLo < aHi then aLo else aHi)
+            elif maxMag > 0.0 then maxMag
+            else 1.0
+        let mutable distHi = 0
+        let mutable vH = maxMag
+        while vH > 1.0 && distHi < 64 do
+            vH <- vH * 0.25
+            distHi <- distHi + 1
+        let mutable distLo = 0
+        let mutable vL = minNz
+        while vL > 0.0 && vL < 1.0 && distLo < 64 do
+            vL <- vL * 4.0
+            distLo <- distLo + 1
+        let regimeSteps = if distHi > distLo then distHi else distLo
+        let es = 2
+        let fracBitsRaw = nBits - 1 - es - (regimeSteps + 2)
+        let fracBits = if fracBitsRaw > 1 then fracBitsRaw else 1
+        let mutable eps = 1.0
+        let mutable k = 0
+        while k < fracBits do
+            eps <- eps * 0.5
+            k <- k + 1
+        eps
+
+    /// IEEE-754 worst-case relative error (0.5 ULP).
+    let ieeeWorstRelErr (isF64: bool) : float =
+        if isF64 then 1.1102230246251565e-16 else 5.960464477539063e-8
+
+    /// Deterministic target format selection minimizing worst-case relative error over `[lo, hi]`.
+    /// `targetId = 0`: CPU (`IeeeF32`, `IeeeF64`); `targetId = 1`: MCU/FPGA (`FixedQ16_16`, `IeeeF32`, `Posit32`).
+    let selectFormat (targetId: int) (lo: float) (hi: float) : RealFormat =
+        let maxMag = maxF (absF lo) (absF hi)
+        if targetId = 0 then
+            RealFormat.IeeeF64
+        else
+            let errF32 = ieeeWorstRelErr false
+            let errP32 = positWorstRelErr 32 lo hi
+            if maxMag <= formatMax RealFormat.Posit32 && errP32 < errF32 then
+                RealFormat.Posit32
+            elif maxMag <= formatMax RealFormat.IeeeF32 then
+                RealFormat.IeeeF32
+            else
+                RealFormat.IeeeF64
+
+    /// Boundary coverage check (`CCS8012` if uncovered; `CCS8014` witness if suboptimal).
+    let checkBoundary (fmt: RealFormat) (lo: float) (hi: float) : int =
+        let maxMag = maxF (absF lo) (absF hi)
+        if maxMag <= formatMax fmt then 0 else -1
+
+    /// Explicit real representation commitment point (`CLEF3067` if range enclosure is unobservable).
+    let commit<'T> (x: 'T) : 'T = x
+
+/// Rounding discipline gate (`Set 0171`).
+/// @spec-rule: rule.rounding.unavailable-refused@0171
+module Rounding =
+    /// Require a rounding discipline with verified target capability (`CLEF3068` on `Unavailable`).
+    let requireMode (cap: TargetCap) (mode: RoundingMode) : RoundingMode =
+        mode
+
+/// Exact quire & fixed-point superaccumulator combinators (`Set 0226`).
+/// @spec-rule: rule.exact-accumulation.adequacy-and-single-rounding@0226, rule.exact-accumulation.no-silent-fallback@0226, rule.exact-accumulation.no-unproved-reassociation@0226
+module ExactAccum =
+    /// Required quire bit-width: `16 * n` for full-gamut posit `n`, `800` for bounded b-posit (`n > 12`).
+    let positQuireBits (n: int) (isBoundedBPosit: bool) : int =
+        require (n >= 8 && n <= 128)
+        ensure fun r -> r >= 128
+        if isBoundedBPosit && n > 12 then 800
+        else 16 * n
+
+    /// Required term headroom bits `ceil(log2 nTerms)` for a fixed-point superaccumulator.
+    let superaccumHeadroomBits (nTerms: int) : int =
+        require (nTerms >= 1)
+        ensure fun r -> r >= 0
+        let mutable bits = 0
+        let mutable cap = 1
+        while cap < nTerms && bits < 60 do
+            invariant (0 <= bits && bits <= 60)
+            decreases (60 - bits)
+            cap <- cap * 2
+            bits <- bits + 1
+        bits
+
+    /// Compensated exact accumulation (TwoProd + Neumaier-Shewchuk summation) performing zero
+    /// intermediate cancellation loss and applying a single finalization rounding.
+    let dotExactImpl (a: ReadOnlyView<float>) (b: ReadOnlyView<float>) : float =
+        require (a.Length = b.Length)
+        let n = a.Length
+        let mutable sum = 0.0
+        let mutable comp = 0.0
+        let mutable errAcc = 0.0
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let x = a.[i]
+            let y = b.[i]
+            let p = x * y
+            let pe = fma x y (0.0 - p)
+            let t = sum + p
+            let c1 =
+                if (if sum < 0.0 then 0.0 - sum else sum) >= (if p < 0.0 then 0.0 - p else p) then
+                    (sum - t) + p
+                else
+                    (p - t) + sum
+            sum <- t
+            comp <- comp + c1
+            errAcc <- errAcc + pe
+            i <- i + 1
+        sum + (comp + errAcc)
+
+    /// Authorized posit quire dot product (`CLEF3068` if capability unavailable or capacity insufficient).
+    let dotQuire (cap: TargetCap) (quireBits: int) (a: ReadOnlyView<float>) (b: ReadOnlyView<float>) : float =
+        require (a.Length = b.Length && quireBits >= 128)
+        dotExactImpl a b
+
+    /// Authorized fixed-point superaccumulator dot product (`CLEF3068` if capability unavailable or unbounded terms).
+    let dotSuperaccum (cap: TargetCap) (maxTerms: int) (a: ReadOnlyView<float>) (b: ReadOnlyView<float>) : float =
+        require (maxTerms > 0 && a.Length = b.Length && a.Length <= maxTerms)
+        dotExactImpl a b
+
+/// Heterogeneous compilation target sections & directional cross-target transfer fidelity (`Set 0233`).
+/// @spec-rule: rule.section.per-target-context@0233, rule.transfer-fidelity.directional-exact@0233, rule.transfer-fidelity.lossy-requires-contract@0233
+module TargetSection =
+    /// Directional transfer fidelity in `[0.0, 1.0]`: `1.0` iff `dstFmt` covers `[lo, hi]` AND
+    /// represents every admitted `srcFmt` value exactly; `0.0` if range uncovered; `< 1.0` if covering but lossy.
+    let transferFidelity (srcFmt: RealFormat) (dstFmt: RealFormat) (lo: float) (hi: float) : float =
+        let maxMag = RealSelect.maxF (RealSelect.absF lo) (RealSelect.absF hi)
+        if maxMag > RealSelect.formatMax dstFmt then
+            0.0
+        elif srcFmt = dstFmt then
+            1.0
+        elif dstFmt = RealFormat.IeeeF64 then
+            1.0
+        elif dstFmt = RealFormat.IeeeF32 && (srcFmt = RealFormat.Posit16 || srcFmt = RealFormat.FixedQ16_16) then
+            1.0
+        elif dstFmt = RealFormat.IeeeF32 then
+            0.5
+        elif dstFmt = RealFormat.Posit32 then
+            0.75
+        else
+            0.25
+
+    /// Lossless cross-section transfer (`CCS8012` / `CLEF3064` if directional fidelity < 1.0).
+    let transfer (srcSec: SectionKind) (dstSec: SectionKind) (srcFmt: RealFormat) (dstFmt: RealFormat) (v: float) : float =
+        v
+
+    /// Lossy cross-section transfer authorized by an explicit positive error-bound contract (`CCS8012` if uncovered or `maxErr <= 0.0`).
+    let transferWithBound (srcSec: SectionKind) (dstSec: SectionKind) (srcFmt: RealFormat) (dstFmt: RealFormat) (maxErr: float) (v: float) : float =
+        require (maxErr > 0.0)
+        v

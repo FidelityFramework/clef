@@ -94,6 +94,79 @@ let literal MSP_FLAG_NONRAT = 2
 let literal MSP_FLAG_DIMNAME = 4
 let literal MSP_FLAG_UNKNOWN = 8
 let literal MSP_FLAG_OVERFLOW = 16
+let literal MSP_FLAG_ZERO_DEN = 32
+
+// Packed rational measure exponent encoding (`Sets 0125, 0126`):
+//   bit 60 = 0 -> plain signed integer exponent `e / 1` (100% compatible with existing integer dimensions)
+//   bit 60 = 1 -> reduced rational `num / den` (`den > 1`, `gcd(|num|, den) = 1`),
+//                 `den` in bits [32..55], two's-complement signed 32-bit `num` in bits [0..31].
+let literal RAT_EXP_TAG = 1152921504606846976
+
+let ratAbs64 (x: int) : int = if x < 0 then 0 - x else x
+
+let ratGcd64 (a0: int) (b0: int) : int =
+    let mutable a = ratAbs64 a0
+    let mutable b = ratAbs64 b0
+    let mutable steps = 0
+    while b <> 0 && steps < 128 do
+        let t = a % b
+        a <- b
+        b <- t
+        steps <- steps + 1
+    if a <= 0 then 1 else a
+
+/// Pack a rational exponent `num / den` into a canonical `int64` slot (integers store directly as `num`).
+/// @spec-rule: rule.measure.same@0125, rule.measure.fraction-exponent@0125
+let packRatExp (num0: int) (den0: int) : int =
+    if num0 = 0 || den0 = 0 then 0
+    else
+        let mutable n = num0
+        let mutable d = den0
+        if d < 0 then
+            n <- 0 - n
+            d <- 0 - d
+        let g = ratGcd64 n d
+        n <- n / g
+        d <- d / g
+        if d = 1 then n
+        else RAT_EXP_TAG ||| ((d &&& 16777215) <<< 32) ||| (n &&& 4294967295)
+
+let ratExpNum (raw: int) : int =
+    if raw < RAT_EXP_TAG then raw
+    else
+        let u = raw &&& 4294967295
+        if u >= 2147483648 then u - 4294967296 else u
+
+let ratExpDen (raw: int) : int =
+    if raw < RAT_EXP_TAG then 1
+    else
+        let d = (raw >>> 32) &&& 16777215
+        if d <= 0 then 1 else d
+
+let ratExpNeg (raw: int) : int =
+    if raw = 0 then 0
+    else packRatExp (0 - ratExpNum raw) (ratExpDen raw)
+
+let ratExpAdd (a: int) (b: int) (sign: int) : int =
+    if b = 0 then a
+    elif a = 0 then (if sign < 0 then ratExpNeg b else b)
+    else
+        let n1 = ratExpNum a
+        let d1 = ratExpDen a
+        let n2 = sign * ratExpNum b
+        let d2 = ratExpDen b
+        let g = ratGcd64 d1 d2
+        let num = n1 * (d2 / g) + n2 * (d1 / g)
+        let den = (d1 / g) * d2
+        packRatExp num den
+
+let ratExpMul (a: int) (num: int) (den: int) : int =
+    if a = 0 || num = 0 || den = 0 then 0
+    else packRatExp (ratExpNum a * num) (ratExpDen a * den)
+
+let ratExpMulPacked (a: int) (b: int) : int =
+    if a = 0 || b = 0 then 0
+    else packRatExp (ratExpNum a * ratExpNum b) (ratExpDen a * ratExpDen b)
 
 let findRegistryEntry (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) (wantDim: bool) : int =
     let cnt = st.[(stSlotIdx StateSlot.MeasCnt)]
@@ -134,38 +207,77 @@ let addRegistryEntry (sym: SymStore) (st: int array) (ns: int) (nl: int) (dimId:
         st.[(stSlotIdx StateSlot.MeasCnt)] <- cnt + 1
         true
 
-/// Reads an optional `^[-]k` exponent after token `mStart + i`; returns the exponent and writes the next index into `next.[0]`.
-let readSpanExponent (mStart: int) (mCnt: int) (i: int) (src: int array) (tok: TokenSoA) (next: int array) : int =
+/// Reads an optional `^[-]k` or `^([-]p / [-]q)` exponent after token `mStart + i`;
+/// writes `[num; den; nextIdx]` into `outRat` (`den = 0` signals `CLEF3051` zero-denominator error).
+/// @spec-rule: rule.measure.fraction-exponent@0125, rule.measure.exponent-denominator@0125
+let readSpanExponentRat (mStart: int) (mCnt: int) (i: int) (src: int array) (tok: TokenSoA) (outRat: int array) : unit =
     let mutable j = i + 1
-    let mutable expV = 1
+    let mutable numV = 1
+    let mutable denV = 1
     if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Caret) then
         j <- j + 1
-        let mutable expSign = 1
-        if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Minus) then
-            expSign <- -1
+        if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Lparen) then
             j <- j + 1
-        if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Int) then
-            expV <- expSign * parseIntVal src tok (mStart + j)
-            j <- j + 1
-    next.[0] <- j
-    expV
+            let mutable s1 = 1
+            if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Minus) then
+                s1 <- -1
+                j <- j + 1
+            if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Int) then
+                numV <- s1 * parseIntVal src tok (mStart + j)
+                j <- j + 1
+                if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Slash) then
+                    j <- j + 1
+                    let mutable s2 = 1
+                    if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Minus) then
+                        s2 <- -1
+                        j <- j + 1
+                    if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Int) then
+                        denV <- s2 * parseIntVal src tok (mStart + j)
+                        j <- j + 1
+                if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Rparen) then
+                    j <- j + 1
+        else
+            let mutable expSign = 1
+            if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Minus) then
+                expSign <- -1
+                j <- j + 1
+            if j < mCnt && tokKind tok (mStart + j) = (int TokenKind.Int) then
+                numV <- expSign * parseIntVal src tok (mStart + j)
+                j <- j + 1
+    outRat.[0] <- numV
+    outRat.[1] <- denV
+    outRat.[2] <- j
 
-/// Effective exponent of each factor, including enclosing quotients and powers.
+let readSpanExponent (mStart: int) (mCnt: int) (i: int) (src: int array) (tok: TokenSoA) (next: int array) : int =
+    let r : int array = Array.zeroCreate 3
+    readSpanExponentRat mStart mCnt i src tok r
+    next.[0] <- r.[2]
+    if r.[1] = 0 then 0 else packRatExp r.[0] r.[1]
+
+/// Effective packed rational exponent of each factor, including enclosing quotients and powers.
 let mcFactorPowers (start: int) (cnt: int) (src: int array) (tok: TokenSoA) : int array =
     let powers : int array = Array.zeroCreate cnt
     let stack : int array = Array.zeroCreate (cnt + 1)
-    let next : int array = Array.zeroCreate 1
+    let rOut : int array = Array.zeroCreate 3
     let mutable depth = 0
     let mutable i = 0
     while i < cnt do
         let tk = tokKind tok (start + i)
-        if tk = (int TokenKind.Lparen) then
+        if tk = (int TokenKind.Caret) && i + 1 < cnt && tokKind tok (start + i + 1) = (int TokenKind.Lparen) then
+            // Skip parenthesized rational exponent `^(p/q)` in the grouping pass.
+            readSpanExponentRat start cnt (i - 1) src tok rOut
+            i <- if rOut.[2] > i then rOut.[2] else i + 1
+        elif tk = (int TokenKind.Lparen) then
             stack.[depth] <- i
             depth <- depth + 1
+            i <- i + 1
         elif tk = (int TokenKind.Rparen) && depth > 0 then
             depth <- depth - 1
-            powers.[stack.[depth]] <- readSpanExponent start cnt i src tok next
-        i <- i + 1
+            readSpanExponentRat start cnt i src tok rOut
+            powers.[stack.[depth]] <- if rOut.[1] = 0 then 0 else packRatExp rOut.[0] rOut.[1]
+            i <- rOut.[2]
+        else
+            i <- i + 1
     stack.[0] <- 1
     let mutable sign = 1
     depth <- 0
@@ -177,19 +289,21 @@ let mcFactorPowers (start: int) (cnt: int) (src: int array) (tok: TokenSoA) : in
             i <- i + 1
         elif tk = (int TokenKind.Rparen) then
             if depth > 0 then depth <- depth - 1
-            let _ = readSpanExponent start cnt i src tok next
-            i <- next.[0]
+            readSpanExponentRat start cnt i src tok rOut
+            i <- rOut.[2]
         elif tk = (int TokenKind.Lparen) then
-            stack.[depth + 1] <- stack.[depth] * sign * powers.[i]
+            stack.[depth + 1] <- ratExpMul (ratExpMulPacked stack.[depth] powers.[i]) sign 1
             depth <- depth + 1
             sign <- 1
             i <- i + 1
         elif tk = (int TokenKind.Ident) && i + 1 < cnt && tokKind tok (start + i + 1) = (int TokenKind.Dot) then
             i <- i + 1
         elif tk = (int TokenKind.Ident) || tk = (int TokenKind.Typar) || tk = (int TokenKind.Int) || tk = (int TokenKind.Float) then
-            powers.[i] <- stack.[depth] * sign * readSpanExponent start cnt i src tok next
+            readSpanExponentRat start cnt i src tok rOut
+            let fExp = if rOut.[1] = 0 then 0 else packRatExp rOut.[0] rOut.[1]
+            powers.[i] <- ratExpMul (ratExpMulPacked stack.[depth] fExp) sign 1
             sign <- 1
-            i <- next.[0]
+            i <- rOut.[2]
         else i <- i + 1
     powers
 
@@ -198,7 +312,7 @@ let mcFactorPowers (start: int) (cnt: int) (src: int array) (tok: TokenSoA) : in
 let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (vec: int array) (info: int array) : unit =
     require (vec.Length >= SYM_DIM_STRIDE && info.Length >= MSP_LEN)
     let rat : int array = Array.zeroCreate 2
-    let next : int array = Array.zeroCreate 1
+    let rExp : int array = Array.zeroCreate 3
     let mutable z = 0
     while z < SYM_DIM_STRIDE do
         vec.[z] <- 0
@@ -241,7 +355,9 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
             sign <- 1
             i <- i + 1
         elif tk = (int TokenKind.Rparen) then
-            let e = readSpanExponent mStart mCnt i src tok next
+            readSpanExponentRat mStart mCnt i src tok rExp
+            if rExp.[1] = 0 then markBad MSP_FLAG_ZERO_DEN ti
+            let e = if rExp.[1] = 1 then rExp.[0] else 1
             if frame >= 3 then
                 frame <- frame - 3
                 let n = info.[MSP_NUM]
@@ -250,7 +366,7 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
                 info.[MSP_DEN] <- frames.[frame + 1]
                 applyScale n d (frames.[frame + 2] * e) ti
             sign <- 1
-            i <- next.[0]
+            i <- rExp.[2]
         elif tk = (int TokenKind.Minus) then
             markBad MSP_FLAG_NONRAT ti
             i <- i + 1
@@ -263,18 +379,21 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
                 let off = (symSlot SymRegion.DimBase) + dim * SYM_DIM_STRIDE
                 let mutable j = 0
                 while j < SYM_DIM_STRIDE do
-                    vec.[j] <- vec.[j] + sym.Raw.[off + j] * powers.[i]
+                    vec.[j] <- ratExpAdd vec.[j] (ratExpMulPacked sym.Raw.[off + j] powers.[i]) 1
                     j <- j + 1
-            let _ = readSpanExponent mStart mCnt i src tok next
-            i <- next.[0]
+            readSpanExponentRat mStart mCnt i src tok rExp
+            if rExp.[1] = 0 then markBad MSP_FLAG_ZERO_DEN ti
+            i <- rExp.[2]
         elif tk = (int TokenKind.Ident) && i + 1 < mCnt && tokKind tok (ti + 1) = (int TokenKind.Dot) then
             // Module qualifier (`Distance.m`): the measure name follows the dot.
             i <- i + 1
         elif tk = (int TokenKind.Int) || tk = (int TokenKind.Float) || tk = (int TokenKind.Ident) then
             let e = powers.[i]
-            let localExp = sign * readSpanExponent mStart mCnt i src tok next
+            readSpanExponentRat mStart mCnt i src tok rExp
+            if rExp.[1] = 0 then markBad MSP_FLAG_ZERO_DEN ti
+            let localExp = sign * (if rExp.[1] = 1 then rExp.[0] else 1)
             sign <- 1
-            i <- next.[0]
+            i <- rExp.[2]
             if tk = (int TokenKind.Float) then markBad MSP_FLAG_NONRAT ti
             elif tk = (int TokenKind.Int) then
                 let v = parseIntVal src tok ti
@@ -290,7 +409,7 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
                         let dOff = (symSlot SymRegion.DimBase) + mDim * SYM_DIM_STRIDE
                         let mutable j = 0
                         while j < SYM_DIM_STRIDE do
-                            vec.[j] <- vec.[j] + sym.Raw.[dOff + j] * e
+                            vec.[j] <- ratExpAdd vec.[j] (ratExpMulPacked sym.Raw.[dOff + j] e) 1
                             j <- j + 1
                 elif findDimensionName src sym st ns nl >= 0 then markBad MSP_FLAG_DIMNAME ti
                 else markBad MSP_FLAG_UNKNOWN ti
@@ -298,16 +417,20 @@ let mcParseMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA
             i <- i + 1
 
 /// Evaluate a raw measure token slice `[mStart .. mStart + mCnt)` into a canonical `dimId` (`0` = dimensionless, `-2` = measure variable `'u`).
-/// A dimension used where a measure is expected is a sort mismatch (`CCS8045`).
-/// @spec-rule: rule.argument.sort-matches@0026, rule.argument.read-by-parameter@0026
-/// @spec-diag: CLEF3001@0132
+/// A dimension used where a measure is expected is a sort mismatch (`CCS8045`); a zero-denominator fraction exponent raises `CLEF3051`.
+/// @spec-rule: rule.argument.sort-matches@0026, rule.argument.read-by-parameter@0026, rule.measure.exponent-denominator@0125
+/// @spec-diag: CLEF3001@0132, CLEF3051@0125
 let evalMeasureSpan (mStart: int) (mCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) : int =
     let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
     let info : int array = Array.zeroCreate MSP_LEN
     mcParseMeasureSpan mStart mCnt src tok sym st vec info
     let flags = info.[MSP_FLAGS]
+    if (flags &&& MSP_FLAG_ZERO_DEN) <> 0 then
+        reportOblDiagAt "CLEF3051 [MeasureExponentZeroDenominator]: measure exponent fraction cannot have denominator zero" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureExponentZeroDenominator) sym st
     if (flags &&& MSP_FLAG_DIMNAME) <> 0 then
         reportOblDiagAt "CCS8045 [MeasureSortMismatch]: a dimension is used where a measure is expected" info.[MSP_BAD_OFF] info.[MSP_BAD_LEN] (int DiagKind.MeasureSortMismatch) sym st
+    if info.[MSP_NUM] <> 1 || info.[MSP_DEN] <> 1 then
+        reportOblDiagAt "CCS8040 [UnitMismatch]: numeric factor is not a measure name (use parentheses for fractional exponents, e.g. m^(1/2))" (if info.[MSP_BAD_OFF] >= 0 then info.[MSP_BAD_OFF] else tokStart tok mStart) (if info.[MSP_BAD_LEN] > 0 then info.[MSP_BAD_LEN] else 1) (int DiagKind.UnitMismatch) sym st
     if (flags &&& MSP_FLAG_VAR) <> 0 then -2
     else internDimVec vec sym st
 
@@ -328,47 +451,37 @@ let combineNumericDim (t1: int) (t2: int) (sign: int) (sym: SymStore) (st: int a
     while j < SYM_DIM_STRIDE do
         let v1 = if d1 > 0 then sym.Raw.[o1 + j] else 0
         let v2 = if d2 > 0 then sym.Raw.[o2 + j] else 0
-        vec.[j] <- v1 + sign * v2
+        vec.[j] <- ratExpAdd v1 v2 sign
         j <- j + 1
     let dimId = internDimVec vec sym st
     if dimId = 0 && baseTag = int TypeRange.IntDimBase then int PrimType.Int else baseTag + dimId
 
-/// Scale a measured numeric type's unit exponents by integer `exp` (`float<'u> ** n -> float<'u^n>`).
-/// @spec-rule: rule.power.measure@0098, rule.power.measure-needs-constant@0098, rule.power.type@0098, rule.power.zero-to-zero@0200
-/// @spec-diag: CLEF4032@0098
-let scaleNumericDim (t1: int) (exp: int) (sym: SymStore) (st: int array) : int =
+/// Scale a measured numeric type's unit exponents by exact rational `num / den` (`float<'u> ** (p/q) -> float<'u^(p/q)>`).
+/// @spec-rule: rule.power.measure@0098, rule.power.measure-needs-constant@0126, rule.power.measure-real-constant@0126, rule.power.measure-exact-exponent@0126, rule.power.type@0098, rule.power.zero-to-zero@0200
+/// @spec-diag: CLEF4032@0126
+let scaleNumericDimRat (t1: int) (num: int) (den: int) (sym: SymStore) (st: int array) : int =
     let baseTag = if isFloatTy t1 then int TypeRange.FloatDimBase else int TypeRange.IntDimBase
     let d1 = if t1 = int PrimType.Int then 0 else t1 - baseTag
-    if d1 = 0 || exp = 1 then t1
+    if d1 = 0 || (num = 1 && den = 1) then t1
     else
         let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
         let o1 = (symSlot SymRegion.DimBase) + d1 * SYM_DIM_STRIDE
         let mutable j = 0
         while j < SYM_DIM_STRIDE do
-            vec.[j] <- sym.Raw.[o1 + j] * exp
+            vec.[j] <- ratExpMul sym.Raw.[o1 + j] num den
             j <- j + 1
         let dimId = internDimVec vec sym st
         if dimId = 0 && baseTag = int TypeRange.IntDimBase then int PrimType.Int else baseTag + dimId
 
-/// Halve a measured float type's unit exponents (`sqrt : float<'u^2> -> float<'u>`). Returns `-1` if any exponent is odd.
-/// @spec-rule: rule.sqrt.type@0083
+/// Scale a measured numeric type's unit exponents by integer `exp` (`float<'u> ** n -> float<'u^n>`).
+let scaleNumericDim (t1: int) (exp: int) (sym: SymStore) (st: int array) : int =
+    scaleNumericDimRat t1 exp 1 sym st
+
+/// Halve a measured float type's unit exponents (`sqrt : float<'u> -> float<'u^(1/2)>`, Set 0125).
+/// @spec-rule: rule.sqrt.type@0083, rule.measure.fraction-exponent@0125
 let sqrtNumericDim (t1: int) (sym: SymStore) (st: int array) : int =
     if not (isFloatTy t1) then -1
-    else
-        let d1 = t1 - (int TypeRange.FloatDimBase)
-        if d1 = 0 then (int PrimType.Float)
-        else
-            let vec : int array = Array.zeroCreate SYM_DIM_STRIDE
-            let o1 = (symSlot SymRegion.DimBase) + d1 * SYM_DIM_STRIDE
-            let mutable ok = true
-            let mutable j = 0
-            while j < SYM_DIM_STRIDE && ok do
-                let e = sym.Raw.[o1 + j]
-                if e % 2 <> 0 then ok <- false
-                else vec.[j] <- e / 2
-                j <- j + 1
-            if not ok then -1
-            else (int TypeRange.FloatDimBase) + internDimVec vec sym st
+    else scaleNumericDimRat t1 1 2 sym st
 
 // ---- `Measure.convert<'V> x` call shape (RFC 0011 Ãƒâ€šÃ‚Â§3.5) --------------------------------
 
@@ -627,3 +740,849 @@ let registerMeasureDecls (dStart: int) (dCnt: int) (src: int array) (tok: TokenS
         mcWalkDecls MC_PH_REG_ABBREV dStart dCnt g0 false src tok ast ex sym st 0
         let _ = mcBuildScaleGraph dStart dCnt true src tok ast ex sym st
         ()
+
+// =========================================================================
+// Wave 4C: Exact Real Constant Expressions & Single Rounding (Sets 0107, 0126, 0134)
+// =========================================================================
+
+let literal RC_SAFE_LIM = 100000000000000000
+let literal RC_PI_VAL = 3.14159265358979323846
+
+let rcPow10Float (exp10: int) : float =
+    let mutable p = 1.0
+    let mutable b = if exp10 >= 0 then 10.0 else 0.1
+    let mutable e = if exp10 >= 0 then exp10 else 0 - exp10
+    if e > 308 then e <- 308
+    while e > 0 do
+        if (e &&& 1) <> 0 then p <- p * b
+        b <- b * b
+        e <- e >>> 1
+    p
+
+/// Parse an ASCII decimal float literal `src.[off .. off+len)` into exact reduced rational `(outRat.[0]/outRat.[1])`
+/// (returning `1`) or exact float-only (`outF.[0]`, returning `2`) when exponent exceeds exact `int64` range.
+let parseExactDecimalRat (src: int array) (off: int) (len: int) (outRat: int array) (outF: float array) : int =
+    if off < 0 || len <= 0 || off + len > src.Length then 0
+    else
+        let mutable i = 0
+        let mutable neg = false
+        if src.[off] = 45 then
+            neg <- true
+            i <- 1
+        elif src.[off] = 43 then
+            i <- 1
+        let mutable mant = 0
+        let mutable mantF = 0.0
+        let mutable sigDigits = 0
+        let mutable exactOk = true
+        let mutable seenDot = false
+        let mutable fracDigits = 0
+        let mutable exp10 = 0
+        let mutable expNeg = false
+        let mutable inExp = false
+        while i < len do
+            let ch = src.[off + i]
+            if ch = 95 then ()
+            elif not inExp && ch = 46 then seenDot <- true
+            elif not inExp && (ch = 101 || ch = 69) then
+                inExp <- true
+                if i + 1 < len && src.[off + i + 1] = 45 then
+                    expNeg <- true
+                    i <- i + 1
+                elif i + 1 < len && src.[off + i + 1] = 43 then
+                    i <- i + 1
+            elif ch >= 48 && ch <= 57 then
+                let d = ch - 48
+                if inExp then
+                    if exp10 < 10000 then exp10 <- exp10 * 10 + d
+                else
+                    mantF <- mantF * 10.0 + float d
+                    if seenDot then fracDigits <- fracDigits + 1
+                    if exactOk then
+                        if mant > 0 || d > 0 then sigDigits <- sigDigits + 1
+                        if sigDigits <= 17 && mant <= 9000000000000000 then
+                            mant <- mant * 10 + d
+                        else
+                            exactOk <- false
+            i <- i + 1
+        let netExp = (if expNeg then 0 - exp10 else exp10) - fracDigits
+        let magF =
+            if netExp = 0 then mantF
+            elif netExp > 0 then mantF * rcPow10Float netExp
+            else mantF / rcPow10Float (0 - netExp)
+        let signedF = if neg then 0.0 - magF else magF
+        if exactOk && mant = 0 then
+            outRat.[0] <- 0
+            outRat.[1] <- 1
+            outF.[0] <- 0.0
+            1
+        elif exactOk && netExp >= -17 && netExp <= 17 then
+            let mutable num = mant
+            let mutable den = 1
+            let mutable k = 0
+            if netExp > 0 then
+                while k < netExp && exactOk do
+                    if num <= RC_SAFE_LIM / 10 then num <- num * 10 else exactOk <- false
+                    k <- k + 1
+            elif netExp < 0 then
+                let need = 0 - netExp
+                while k < need && exactOk do
+                    if den <= RC_SAFE_LIM / 10 then den <- den * 10 else exactOk <- false
+                    k <- k + 1
+            if exactOk then
+                let g = ratGcd64 num den
+                let rn = (if neg then 0 - num else num) / g
+                let rd = den / g
+                outRat.[0] <- rn
+                outRat.[1] <- rd
+                outF.[0] <- float rn / float rd
+                1
+            else
+                outRat.[0] <- 0
+                outRat.[1] <- 1
+                outF.[0] <- signedF
+                2
+        else
+            outRat.[0] <- 0
+            outRat.[1] <- 1
+            outF.[0] <- signedF
+            2
+
+/// Find the defining RHS AST node of a top-level or module-scoped `let literal` named `src.[ns..ns+nl)`.
+let rec findDeclLitValNodeIn (dStart: int) (dCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (ns: int) (nl: int) (depth: int) : int =
+    if depth > 8 || dStart < 0 || dCnt <= 0 then -1
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while i < dCnt && found < 0 do
+            if dStart + i < ex.Length then
+                let dn = ex.[dStart + i]
+                if dn >= 0 && dn < ast.Kind.Length then
+                    let dk = int ast.Kind.[dn]
+                    if dk = (int NodeKind.DeclLit) then
+                        let lt = ast.F1.[dn].Idx
+                        if lt >= 0 && bytesEq src (tokStart tok lt) (tokLen tok lt) src ns nl then
+                            found <- ast.F2.[dn].Idx
+                    elif dk = (int NodeKind.DeclMod) then
+                        found <- findDeclLitValNodeIn ast.F2.[dn].Idx ast.F3.[dn].Idx src tok ast ex ns nl (depth + 1)
+            i <- i + 1
+        found
+
+let findDeclLitValNode (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (ns: int) (nl: int) : int =
+    findDeclLitValNodeIn st.[(stSlotIdx StateSlot.DeclStart)] st.[(stSlotIdx StateSlot.DeclCnt)] src tok ast ex ns nl 0
+
+/// Evaluate a constant integer expression (for `**` integer exponents and Set 0134 no-value detection).
+/// Sets `outSt.[0]`: `1` = valid constant int, `0` = non-constant, `-1` = constant with NO VALUE (`1/0`, `2**-1`).
+/// @spec-rule: rule.power.measure-exponent-has-value@0134
+let rec evalRealConstIntExp (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (outSt: int array) (depth: int) : int =
+    if nid < 0 || nid >= ast.Kind.Length || depth > 24 then
+        outSt.[0] <- 0
+        0
+    else
+        let o = nid
+        match toNodeKind (int ast.Kind.[o]) with
+        | NodeKind.Int ->
+            let ti = ast.F1.[o].Idx
+            outSt.[0] <- 1
+            if ti >= 0 then parseIntVal src tok ti else ast.F2.[o].Idx
+        | NodeKind.Var ->
+            let vk = toVarKind ast.F4.[o].Idx
+            if vk = VarKind.ConstLit && ast.Ty.[o].Idx = (int PrimType.Int) then
+                outSt.[0] <- 1
+                ast.Aux.[o]
+            elif vk = VarKind.Local then
+                outSt.[0] <- 0
+                0
+            else
+                let nt = ast.F1.[o].Idx
+                if nt >= 0 then
+                    let ci = findConst src sym st (tokStart tok nt) (tokLen tok nt)
+                    if ci >= 0 && sym.Core.Const.Ty.[ci] = (int PrimType.Int) then
+                        outSt.[0] <- 1
+                        sym.Core.Const.Val.[ci]
+                    else
+                        outSt.[0] <- 0
+                        0
+                else
+                    outSt.[0] <- 0
+                    0
+        | NodeKind.Unary ->
+            if ast.F1.[o].Idx = (int TokenKind.Minus) then
+                let v = evalRealConstIntExp ast.F2.[o].Idx src tok ast ex sym st outSt (depth + 1)
+                if outSt.[0] = 1 then 0 - v else 0
+            else
+                outSt.[0] <- 0
+                0
+        | NodeKind.Binop ->
+            let op = ast.F1.[o].Idx
+            let s1 : int array = Array.zeroCreate 1
+            let s2 : int array = Array.zeroCreate 1
+            let v1 = evalRealConstIntExp ast.F2.[o].Idx src tok ast ex sym st s1 (depth + 1)
+            let v2 = evalRealConstIntExp ast.F3.[o].Idx src tok ast ex sym st s2 (depth + 1)
+            if s1.[0] = -1 || s2.[0] = -1 then
+                outSt.[0] <- -1
+                0
+            elif s1.[0] <> 1 || s2.[0] <> 1 then
+                outSt.[0] <- 0
+                0
+            elif op = (int TokenKind.Plus) then outSt.[0] <- 1; v1 + v2
+            elif op = (int TokenKind.Minus) then outSt.[0] <- 1; v1 - v2
+            elif op = (int TokenKind.Star) then outSt.[0] <- 1; v1 * v2
+            elif op = (int TokenKind.Slash) then
+                if v2 = 0 then outSt.[0] <- -1; 0
+                else outSt.[0] <- 1; v1 / v2
+            elif op = (int TokenKind.Mod) then
+                if v2 = 0 then outSt.[0] <- -1; 0
+                else outSt.[0] <- 1; v1 % v2
+            elif op = (int TokenKind.Pow) then
+                if v2 < 0 then outSt.[0] <- -1; 0
+                else
+                    let mutable acc = 1
+                    let mutable k = 0
+                    let lim = if v2 > 60 then 60 else v2
+                    while k < lim do
+                        acc <- acc * v1
+                        k <- k + 1
+                    outSt.[0] <- 1
+                    acc
+            else
+                outSt.[0] <- 0
+                0
+        | _ ->
+            outSt.[0] <- 0
+            0
+
+let rcFloatWithPi (num: int) (den: int) (piPow: int) : float =
+    let mutable r = if den = 0 then 0.0 else float num / float den
+    if piPow > 0 then
+        let mutable k = 0
+        while k < piPow do
+            r <- r * RC_PI_VAL
+            k <- k + 1
+    elif piPow < 0 then
+        let mutable k = 0
+        let lim = 0 - piPow
+        while k < lim do
+            r <- r / RC_PI_VAL
+            k <- k + 1
+    r
+
+/// Evaluate a real constant expression on the exact real numbers (`Sets 0107, 0126, 0134`).
+/// `outInfo`: `[0]=status (0=non-const, 1=exact rational, 2=pi/general real const, -1=no value),
+///             [1]=hasPi (0/1 syntactic), [2]=num, [3]=den, [4]=piPow (-999 if mixed)`.
+/// `outF.[0]`: single-rounded IEEE-754 float value.
+/// @spec-rule: rule.real-constant.value@0107, rule.real-constant.literal-definition@0107, rule.real-constant.must-have-value@0134
+let rec evalRealConstExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (outInfo: int array) (outF: float array) (depth: int) : unit =
+    outInfo.[0] <- 0; outInfo.[1] <- 0; outInfo.[2] <- 0; outInfo.[3] <- 1; outInfo.[4] <- 0
+    outF.[0] <- 0.0
+    if nid >= 0 && nid < ast.Kind.Length && depth < 24 then
+        let o = nid
+        match toNodeKind (int ast.Kind.[o]) with
+        | NodeKind.Float ->
+            let ti = ast.F1.[o].Idx
+            if ti >= 0 then
+                let r : int array = Array.zeroCreate 2
+                let stR = parseExactDecimalRat src (tokStart tok ti) (tokLen tok ti) r outF
+                outInfo.[0] <- stR
+                outInfo.[1] <- 0
+                outInfo.[2] <- r.[0]
+                outInfo.[3] <- r.[1]
+                outInfo.[4] <- if stR = 1 then 0 else -999
+            elif ti <= -2 && (ast.F4.[o].Idx &&& 1) <> 0 then
+                let lo = ast.F2.[o].Idx
+                let hi = ast.F3.[o].Idx
+                if (ast.F4.[o].Idx &&& 64) <> 0 && lo = hi then
+                    let g = ratGcd64 lo 1000000
+                    outInfo.[0] <- 1
+                    outInfo.[1] <- 0
+                    outInfo.[2] <- lo / g
+                    outInfo.[3] <- 1000000 / g
+                    outInfo.[4] <- 0
+                    outF.[0] <- (float lo) / 1000000.0
+                else
+                    outInfo.[0] <- 2
+                    outInfo.[1] <- 0
+                    outInfo.[2] <- lo
+                    outInfo.[3] <- 1000000
+                    outInfo.[4] <- -999
+                    outF.[0] <- ((float lo) + (float hi)) / 2000000.0
+        | NodeKind.Var ->
+            let vk = toVarKind ast.F4.[o].Idx
+            let nt = ast.F1.[o].Idx
+            if vk = VarKind.BuiltinPi || (nt >= 0 && vk <> VarKind.Local && bytesEqLit src (tokStart tok nt) (tokLen tok nt) "pi") then
+                outInfo.[0] <- 2
+                outInfo.[1] <- 1
+                outInfo.[2] <- 1
+                outInfo.[3] <- 1
+                outInfo.[4] <- 1
+                outF.[0] <- RC_PI_VAL
+            elif vk <> VarKind.Local && nt >= 0 then
+                let valN = findDeclLitValNode src tok ast ex st (tokStart tok nt) (tokLen tok nt)
+                if valN >= 0 then
+                    evalRealConstExpr valN src tok ast ex sym st outInfo outF (depth + 1)
+        | NodeKind.Unary ->
+            if ast.F1.[o].Idx = (int TokenKind.Minus) then
+                evalRealConstExpr ast.F2.[o].Idx src tok ast ex sym st outInfo outF (depth + 1)
+                if outInfo.[0] = 1 || outInfo.[0] = 2 then
+                    outInfo.[2] <- 0 - outInfo.[2]
+                    outF.[0] <- 0.0 - outF.[0]
+        | NodeKind.Binop ->
+            let op = ast.F1.[o].Idx
+            if op = (int TokenKind.Pow) then
+                let lInfo : int array = Array.zeroCreate 5
+                let lF : float array = Array.zeroCreate 1
+                evalRealConstExpr ast.F2.[o].Idx src tok ast ex sym st lInfo lF (depth + 1)
+                if lInfo.[0] = -1 then
+                    outInfo.[0] <- -1
+                elif lInfo.[0] = 1 || lInfo.[0] = 2 then
+                    let eSt : int array = Array.zeroCreate 1
+                    let expV = evalRealConstIntExp ast.F3.[o].Idx src tok ast ex sym st eSt (depth + 1)
+                    if eSt.[0] = -1 || (eSt.[0] = 1 && expV < 0) then
+                        outInfo.[0] <- -1
+                    elif eSt.[0] = 1 then
+                        outInfo.[1] <- lInfo.[1]
+                        if expV = 0 then
+                            outInfo.[0] <- 1; outInfo.[2] <- 1; outInfo.[3] <- 1; outInfo.[4] <- 0; outF.[0] <- 1.0
+                        elif lInfo.[4] <> -999 && expV <= 30 then
+                            let mutable pNum = 1
+                            let mutable pDen = 1
+                            let mutable exactOk = true
+                            let mutable k = 0
+                            while k < expV && exactOk do
+                                let an = ratAbs64 lInfo.[2]
+                                if an > 0 && ratAbs64 pNum > RC_SAFE_LIM / an then exactOk <- false
+                                elif lInfo.[3] > 0 && pDen > RC_SAFE_LIM / lInfo.[3] then exactOk <- false
+                                else
+                                    pNum <- pNum * lInfo.[2]
+                                    pDen <- pDen * lInfo.[3]
+                                k <- k + 1
+                            let newPiPow = lInfo.[4] * expV
+                            if exactOk then
+                                outInfo.[0] <- if newPiPow = 0 then 1 else 2
+                                outInfo.[2] <- pNum
+                                outInfo.[3] <- pDen
+                                outInfo.[4] <- newPiPow
+                                outF.[0] <- rcFloatWithPi pNum pDen newPiPow
+                            else
+                                let mutable accF = 1.0
+                                let mutable j = 0
+                                while j < expV do accF <- accF * lF.[0]; j <- j + 1
+                                outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- accF
+                        else
+                            let mutable accF = 1.0
+                            let mutable j = 0
+                            let lim = if expV > 1000 then 1000 else expV
+                            while j < lim do accF <- accF * lF.[0]; j <- j + 1
+                            outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- accF
+            elif op = (int TokenKind.Plus) || op = (int TokenKind.Minus) || op = (int TokenKind.Star) || op = (int TokenKind.Slash) then
+                let lInfo : int array = Array.zeroCreate 5
+                let rInfo : int array = Array.zeroCreate 5
+                let lF : float array = Array.zeroCreate 1
+                let rF : float array = Array.zeroCreate 1
+                evalRealConstExpr ast.F2.[o].Idx src tok ast ex sym st lInfo lF (depth + 1)
+                evalRealConstExpr ast.F3.[o].Idx src tok ast ex sym st rInfo rF (depth + 1)
+                if lInfo.[0] = -1 || rInfo.[0] = -1 then
+                    outInfo.[0] <- -1
+                elif (lInfo.[0] = 1 || lInfo.[0] = 2) && (rInfo.[0] = 1 || rInfo.[0] = 2) then
+                    let hasPi = if lInfo.[1] <> 0 || rInfo.[1] <> 0 then 1 else 0
+                    outInfo.[1] <- hasPi
+                    if op = (int TokenKind.Plus) || op = (int TokenKind.Minus) then
+                        let sgn = if op = (int TokenKind.Plus) then 1 else -1
+                        if lInfo.[4] <> -999 && rInfo.[4] <> -999 && lInfo.[4] = rInfo.[4] then
+                            let g = ratGcd64 lInfo.[3] rInfo.[3]
+                            let d1g = lInfo.[3] / g
+                            let d2g = rInfo.[3] / g
+                            let limOk =
+                                (d2g = 0 || ratAbs64 lInfo.[2] <= RC_SAFE_LIM / d2g) &&
+                                (d1g = 0 || ratAbs64 rInfo.[2] <= RC_SAFE_LIM / d1g) &&
+                                (rInfo.[3] = 0 || d1g <= RC_SAFE_LIM / rInfo.[3])
+                            if limOk then
+                                let rawN = lInfo.[2] * d2g + sgn * rInfo.[2] * d1g
+                                let rawD = d1g * rInfo.[3]
+                                if rawN = 0 then
+                                    outInfo.[0] <- 1; outInfo.[2] <- 0; outInfo.[3] <- 1; outInfo.[4] <- 0; outF.[0] <- 0.0
+                                else
+                                    let g2 = ratGcd64 rawN rawD
+                                    let rn = rawN / g2
+                                    let rd = rawD / g2
+                                    let pp = lInfo.[4]
+                                    outInfo.[0] <- if pp = 0 then 1 else 2
+                                    outInfo.[2] <- rn; outInfo.[3] <- rd; outInfo.[4] <- pp
+                                    outF.[0] <- rcFloatWithPi rn rd pp
+                            else
+                                outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- if sgn > 0 then lF.[0] + rF.[0] else lF.[0] - rF.[0]
+                        else
+                            outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- if sgn > 0 then lF.[0] + rF.[0] else lF.[0] - rF.[0]
+                    elif op = (int TokenKind.Star) then
+                        if lInfo.[4] <> -999 && rInfo.[4] <> -999 then
+                            let g1 = ratGcd64 lInfo.[2] rInfo.[3]
+                            let g2 = ratGcd64 rInfo.[2] lInfo.[3]
+                            let ln = lInfo.[2] / g1
+                            let rd = rInfo.[3] / g1
+                            let rn = rInfo.[2] / g2
+                            let ld = lInfo.[3] / g2
+                            let limOk =
+                                (ratAbs64 rn = 0 || ratAbs64 ln <= RC_SAFE_LIM / ratAbs64 rn) &&
+                                (rd = 0 || ld <= RC_SAFE_LIM / rd)
+                            if limOk then
+                                let nOut = ln * rn
+                                let dOut = ld * rd
+                                if nOut = 0 then
+                                    outInfo.[0] <- 1; outInfo.[2] <- 0; outInfo.[3] <- 1; outInfo.[4] <- 0; outF.[0] <- 0.0
+                                else
+                                    let pp = lInfo.[4] + rInfo.[4]
+                                    outInfo.[0] <- if pp = 0 then 1 else 2
+                                    outInfo.[2] <- nOut; outInfo.[3] <- dOut; outInfo.[4] <- pp
+                                    outF.[0] <- rcFloatWithPi nOut dOut pp
+                            else
+                                outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] * rF.[0]
+                        else
+                            outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] * rF.[0]
+                    else
+                        // Division: exact zero divisor check (`CLEF4036`, Set 0134)
+                        let rhsIsZero =
+                            (rInfo.[4] <> -999 && rInfo.[2] = 0) || (rInfo.[4] = -999 && rF.[0] = 0.0)
+                        if rhsIsZero then
+                            outInfo.[0] <- -1
+                        elif lInfo.[4] <> -999 && rInfo.[4] <> -999 then
+                            let mutable rN = rInfo.[2]
+                            let mutable rD = rInfo.[3]
+                            if rN < 0 then rN <- 0 - rN; rD <- 0 - rD
+                            let g1 = ratGcd64 lInfo.[2] rN
+                            let g2 = ratGcd64 rD lInfo.[3]
+                            let ln = lInfo.[2] / g1
+                            let rn = rN / g1
+                            let rd = rD / g2
+                            let ld = lInfo.[3] / g2
+                            let limOk =
+                                (ratAbs64 rd = 0 || ratAbs64 ln <= RC_SAFE_LIM / ratAbs64 rd) &&
+                                (rn = 0 || ld <= RC_SAFE_LIM / rn)
+                            if limOk then
+                                let mutable nOut = ln * rd
+                                let mutable dOut = ld * rn
+                                if dOut < 0 then nOut <- 0 - nOut; dOut <- 0 - dOut
+                                if nOut = 0 then
+                                    outInfo.[0] <- 1; outInfo.[2] <- 0; outInfo.[3] <- 1; outInfo.[4] <- 0; outF.[0] <- 0.0
+                                else
+                                    let pp = lInfo.[4] - rInfo.[4]
+                                    outInfo.[0] <- if pp = 0 then 1 else 2
+                                    outInfo.[2] <- nOut; outInfo.[3] <- dOut; outInfo.[4] <- pp
+                                    outF.[0] <- rcFloatWithPi nOut dOut pp
+                            else
+                                outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] / rF.[0]
+                        else
+                            outInfo.[0] <- 2; outInfo.[4] <- -999; outF.[0] <- lF.[0] / rF.[0]
+        | _ -> ()
+
+/// Format a single-rounded real constant into `strBuf` (17-digit IEEE-754 round-trip exact) and intern it, returning `sid`.
+let formatRealConstToStrBuf (outInfo: int array) (fVal: float) (sym: SymStore) (strBuf: int array) (st: int array) : int =
+    let rawOff = st.[(stSlotIdx StateSlot.StrBytes)]
+    let mutable outLen = 0
+    let pushCh (c: int) =
+        if rawOff + outLen < strBuf.Length then
+            strBuf.[rawOff + outLen] <- c
+            outLen <- outLen + 1
+    let pushStr (s: string) =
+        let mutable i = 0
+        while i < s.Length do
+            pushCh (int s.[i])
+            i <- i + 1
+    let pushUInt (v0: int) =
+        let digs : int array = Array.zeroCreate 24
+        let mutable v = if v0 < 0 then 0 - v0 else v0
+        let mutable dc = 0
+        if v = 0 then
+            digs.[0] <- 48; dc <- 1
+        else
+            while v > 0 && dc < 24 do
+                digs.[dc] <- 48 + (v % 10)
+                v <- v / 10
+                dc <- dc + 1
+        let mutable k = dc - 1
+        while k >= 0 do
+            pushCh digs.[k]
+            k <- k - 1
+    if outInfo.[0] = 2 && outInfo.[4] = 1 && outInfo.[2] = 1 && outInfo.[3] = 1 then
+        pushStr "3.14159265358979323846"
+    elif outInfo.[0] = 2 && outInfo.[4] = 1 && outInfo.[2] = -1 && outInfo.[3] = 1 then
+        pushStr "-3.14159265358979323846"
+    elif outInfo.[0] = 1 && outInfo.[3] > 0 then
+        let mutable n = outInfo.[2]
+        let d = outInfo.[3]
+        if n < 0 then
+            pushCh 45
+            n <- 0 - n
+        let q = n / d
+        let mutable rem = n % d
+        pushUInt q
+        pushCh 46
+        if rem = 0 then
+            pushCh 48
+        else
+            let mutable fd = 0
+            while rem > 0 && fd < 19 && rem <= 900000000000000000 do
+                rem <- rem * 10
+                let dig = rem / d
+                rem <- rem % d
+                pushCh (48 + dig)
+                fd <- fd + 1
+    else
+        let mutable v = fVal
+        if v = 0.0 then
+            pushStr "0.0"
+        else
+            if v < 0.0 then
+                pushCh 45
+                v <- 0.0 - v
+            let mutable e10 = 0
+            while v >= 10.0 && e10 < 308 do
+                v <- v / 10.0
+                e10 <- e10 + 1
+            while v < 1.0 && e10 > -308 do
+                v <- v * 10.0
+                e10 <- e10 - 1
+            let digs : int array = Array.zeroCreate 18
+            let mutable di = 0
+            while di < 18 do
+                let mutable d = int v
+                if d < 0 then d <- 0 elif d > 9 then d <- 9
+                digs.[di] <- d
+                v <- (v - float d) * 10.0
+                di <- di + 1
+            if digs.[17] >= 5 then
+                let mutable c = 1
+                let mutable k = 16
+                while k >= 0 && c > 0 do
+                    let s = digs.[k] + c
+                    if s >= 10 then digs.[k] <- 0; c <- 1
+                    else digs.[k] <- s; c <- 0
+                    k <- k - 1
+                if c > 0 then
+                    digs.[0] <- 1
+                    e10 <- e10 + 1
+            let mutable lastNz = 16
+            while lastNz > 1 && digs.[lastNz] = 0 do lastNz <- lastNz - 1
+            pushCh (48 + digs.[0])
+            pushCh 46
+            let mutable k = 1
+            while k <= lastNz do
+                pushCh (48 + digs.[k])
+                k <- k + 1
+            if e10 <> 0 then
+                pushCh 101
+                if e10 < 0 then
+                    pushCh 45
+                    pushUInt (0 - e10)
+                else
+                    pushUInt e10
+    internStrBufSlice sym strBuf st rawOff outLen
+
+/// Evaluate a single `DeclLit` RHS as an exact real constant; writes result into `outRes.[0]=ok (1=folded, -1=no-value, 0=not real const)`, `outRes.[1]=iv`.
+let tryEvalDeclLitRealConst (valNode: int) (nt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : int =
+    let rcInfo : int array = Array.zeroCreate 5
+    let rcF : float array = Array.zeroCreate 1
+    evalRealConstExpr valNode src tok ast ex sym st rcInfo rcF 0
+    if rcInfo.[0] = -1 then
+        reportOblDiagAt "CLEF4036 [RealConstantNoValue]: real literal definition has no value on the real numbers" (tokStart tok nt) (tokLen tok nt) (int DiagKind.RealConstantNoValue) sym st
+        -2000000
+    elif rcInfo.[0] = 1 || rcInfo.[0] = 2 then
+        let sid = formatRealConstToStrBuf rcInfo rcF.[0] sym strBuf st
+        -1000000 - sid
+    else 0
+
+/// Check integer constant exponent on a measured `**` power (Set 0134 `CLEF4035`).
+/// Returns `1` if valid int constant (with scaled type in `outTy`), `-1` if no-value (`CLEF4035` emitted), `0` if non-const.
+let tcCheckMeasuredPowInt (lt: int) (rhsN: int) (eOff: int) (eLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let eSt : int array = Array.zeroCreate 1
+    let rvI = evalRealConstIntExp rhsN src tok ast ex sym st eSt 0
+    if eSt.[0] = -1 then
+        let rtTok = tcAstTok ast rhsN 0
+        reportOblDiagAt "CLEF4035 [PowerMeasureExponentNoValue]: constant exponent on a measured power has no value" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.PowerMeasureExponentNoValue) sym st
+        -1
+    elif eSt.[0] = 1 then
+        scaleNumericDim lt rvI sym st
+    else 0
+
+/// Check real constant exponent on a measured `**` power (Sets 0126, 0134 `CLEF4032`/`CLEF4036`).
+let tcCheckMeasuredPowReal (lt: int) (rhsN: int) (eOff: int) (eLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    let rcInfo : int array = Array.zeroCreate 5
+    let rcF : float array = Array.zeroCreate 1
+    evalRealConstExpr rhsN src tok ast ex sym st rcInfo rcF 0
+    let rtTok = tcAstTok ast rhsN 0
+    if rcInfo.[0] = -1 then
+        reportOblDiagAt "CLEF4036 [RealConstantNoValue]: real constant exponent has no value on the real numbers" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.RealConstantNoValue) sym st
+        lt
+    elif rcInfo.[0] = 1 && rcInfo.[1] = 0 then
+        scaleNumericDimRat lt rcInfo.[2] rcInfo.[3] sym st
+    else
+        reportOblDiagAt "CLEF4032 [PowerMeasureNonConst]: measured power requires a constant integer or pi-free real constant exponent" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.PowerMeasureNonConst) sym st
+        lt
+
+/// Populate sound `LRA_SCALE` (`10^6`) bounds, `atto` (`10^-18`) metadata, and FNV-1a value hash
+/// directly onto a folded `NodeKind.Float` (`ast.F1.[o] = -2 - sid`) so ProofKernel and Analysis
+/// reason identically over folded real constant expressions and source float literals.
+let encodeFoldedFloatMeta (o: int) (sid: int) (sym: SymStore) (strBuf: int array) (ast: AstSoA) : unit =
+    ast.F2.[o] <- nodeIndex 0
+    ast.F3.[o] <- nodeIndex 0
+    ast.F4.[o] <- nodeIndex 0
+    ast.F5.[o] <- -1
+    ast.Aux.[o] <- 1
+    let _sStr = sym.Core.Str
+    if sid >= 0 && sid < _sStr.Off.Length then
+        let s = _sStr.Off.[sid]
+        let len = _sStr.Len.[sid]
+        if s >= 0 && len > 0 && s + len <= strBuf.Length then
+            // 1. FNV-1a value hash (matches `ccHashSlice`)
+            let mutable h = 2166136261
+            let mutable hi0 = 0
+            while hi0 < len do
+                h <- (h ^^^ strBuf.[s + hi0]) * 16777619
+                hi0 <- hi0 + 1
+            ast.Aux.[o] <- if h = 0 then 1 else h
+            // 2. Parse decimal representation for sound scaled bounds & atto metadata
+            let mutable i = 0
+            let mutable neg = false
+            if i < len && strBuf.[s + i] = 45 then
+                neg <- true
+                i <- i + 1
+            elif i < len && strBuf.[s + i] = 43 then
+                i <- i + 1
+            let mutable intPart = 0
+            let mutable overflowS = false
+            let mutable sawDigit = false
+            let mutable mant = 0
+            let mutable mantDigits = 0
+            let mutable fracDigitsA = 0
+            let mutable sawDot = false
+            let mutable overflowA = false
+            let mutable extraNonZeroA = false
+            let mutable fracPart = 0
+            let mutable fracDigitsS = 0
+            let mutable extraNonZeroS = false
+            while i < len && ((strBuf.[s + i] >= 48 && strBuf.[s + i] <= 57) || (strBuf.[s + i] = 46 && not sawDot)) do
+                let ch = strBuf.[s + i]
+                if ch = 46 then
+                    sawDot <- true
+                else
+                    sawDigit <- true
+                    let d = ch - 48
+                    if not sawDot then
+                        if intPart > 900000000 then overflowS <- true
+                        else intPart <- intPart * 10 + d
+                    else
+                        if fracDigitsS < 6 then
+                            fracPart <- fracPart * 10 + d
+                            fracDigitsS <- fracDigitsS + 1
+                        elif d <> 0 then
+                            extraNonZeroS <- true
+                    if mantDigits < 15 then
+                        if mant > 0 || d > 0 then mantDigits <- mantDigits + 1
+                        mant <- mant * 10 + d
+                        if sawDot then fracDigitsA <- fracDigitsA + 1
+                    else
+                        if d <> 0 then extraNonZeroA <- true
+                        if not sawDot then overflowA <- true
+                i <- i + 1
+            let mutable expVal = 0
+            let mutable hasExp = false
+            if i < len && (strBuf.[s + i] = 101 || strBuf.[s + i] = 69) then
+                hasExp <- true
+                i <- i + 1
+                let mutable expNeg = false
+                if i < len && strBuf.[s + i] = 45 then
+                    expNeg <- true
+                    i <- i + 1
+                elif i < len && strBuf.[s + i] = 43 then
+                    i <- i + 1
+                let mutable eMag = 0
+                let mutable sawExpD = false
+                while i < len && strBuf.[s + i] >= 48 && strBuf.[s + i] <= 57 do
+                    sawExpD <- true
+                    if eMag < 100 then eMag <- eMag * 10 + (strBuf.[s + i] - 48)
+                    i <- i + 1
+                if not sawExpD then
+                    overflowS <- true
+                    overflowA <- true
+                expVal <- if expNeg then -eMag else eMag
+            if sawDigit && i >= len then
+                let mutable flags = if neg then 32 else 0
+                // Scaled LRA_SCALE (10^6) sound bounds
+                if not overflowS then
+                    while fracDigitsS < 6 do
+                        fracPart <- fracPart * 10
+                        fracDigitsS <- fracDigitsS + 1
+                    let mutable scaled = intPart * 1000000 + fracPart
+                    let mutable inexact = extraNonZeroS
+                    if hasExp then
+                        if expVal > 9 || expVal < -12 then
+                            overflowS <- true
+                        elif expVal > 0 then
+                            let mutable e = 0
+                            while e < expVal && not overflowS do
+                                if scaled > 90000000000000 then overflowS <- true
+                                else scaled <- scaled * 10
+                                e <- e + 1
+                        elif expVal < 0 then
+                            let mutable e = 0
+                            let ne = -expVal
+                            while e < ne do
+                                if (scaled % 10) <> 0 then inexact <- true
+                                scaled <- scaled / 10
+                                e <- e + 1
+                    if not overflowS && scaled <= 900000000000000 then
+                        flags <- flags ||| 1
+                        if not inexact then
+                            let v = if neg then -scaled else scaled
+                            ast.F2.[o] <- nodeIndex v
+                            ast.F3.[o] <- nodeIndex v
+                            flags <- flags ||| 64
+                        elif neg then
+                            ast.F2.[o] <- nodeIndex (-(scaled + 1))
+                            ast.F3.[o] <- nodeIndex (-scaled)
+                            flags <- flags ||| 6
+                        else
+                            ast.F2.[o] <- nodeIndex scaled
+                            ast.F3.[o] <- nodeIndex (scaled + 1)
+                            flags <- flags ||| 6
+                // Atto (10^-18) and exact-dyadic metadata
+                if not overflowA then
+                    let netExp18 = 18 + expVal - fracDigitsA
+                    let mutable attoV = -1
+                    if mant = 0 && not extraNonZeroA then
+                        attoV <- 0
+                    elif not extraNonZeroA && netExp18 >= 0 && netExp18 <= 18 then
+                        let mutable v = mant
+                        let mutable okA = true
+                        let mutable s1 = 0
+                        while s1 < netExp18 && okA do
+                            if v > 100000000000000000 then okA <- false
+                            else v <- v * 10
+                            s1 <- s1 + 1
+                        if okA && v <= 1000000000000000000 then attoV <- v
+                    elif not extraNonZeroA && netExp18 < 0 && netExp18 >= -18 then
+                        let sh = 0 - netExp18
+                        let mutable div10 = 1
+                        let mutable s2 = 0
+                        while s2 < sh && div10 <= 100000000000000000 do
+                            div10 <- div10 * 10
+                            s2 <- s2 + 1
+                        if s2 = sh && div10 > 0 then attoV <- mant / div10
+                    if attoV >= 0 then
+                        flags <- flags ||| 16
+                        ast.F5.[o] <- attoV
+                    if mant = 0 && not extraNonZeroA then
+                        flags <- flags ||| 8
+                    elif not hasExp && not extraNonZeroA && fracDigitsA >= 0 && fracDigitsA <= 6 && mant <= 900000000000000 then
+                        let mutable p5 = 1
+                        let mutable k5 = 0
+                        while k5 < fracDigitsA do
+                            if p5 <= 3125 then p5 <- p5 * 5
+                            k5 <- k5 + 1
+                        if (mant % p5) = 0 then flags <- flags ||| 8
+                ast.F4.[o] <- nodeIndex flags
+
+/// Non-recursive helper for folding a single candidate maximal real constant node (`foldMaximalRealConsts`).
+let foldOneRealConst (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : bool =
+    let rcInfo : int array = Array.zeroCreate 5
+    let rcF : float array = Array.zeroCreate 1
+    evalRealConstExpr o src tok ast ex sym st rcInfo rcF 0
+    if rcInfo.[0] = -1 then
+        let bt = tcAstTok ast o 0
+        reportOblDiagAt "CLEF4036 [RealConstantNoValue]: real constant expression has no value on the real numbers" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.RealConstantNoValue) sym st
+        true
+    elif rcInfo.[0] = 1 || rcInfo.[0] = 2 then
+        let sid = formatRealConstToStrBuf rcInfo rcF.[0] sym strBuf st
+        ast.Kind.[o] <- toNodeKind (int NodeKind.Float)
+        ast.F1.[o] <- nodeIndex (-2 - sid)
+        encodeFoldedFloatMeta o sid sym strBuf ast
+        true
+    else false
+
+/// Top-down maximal real constant folder & Set 0134 no-value validator (`CLEF4036`).
+/// Rewrites every maximal real constant `Binop`/`Unary` node to a single-rounded `NodeKind.Float` (`F1 = -2 - sid`).
+/// @spec-rule: rule.real-constant.value@0107, rule.real-constant.must-have-value@0134
+/// @spec-diag: CLEF4036@0134
+let rec foldMaximalRealConsts (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (depth: int) : unit =
+    if nid >= 0 && nid < ast.Kind.Length && depth < 96 then
+        let o = nid
+        let k = int ast.Kind.[o]
+        let ty = ast.Ty.[o].Idx
+        let isRealCompound =
+            ty = (int PrimType.Float) &&
+            ((k = (int NodeKind.Binop) && (ast.F1.[o].Idx = (int TokenKind.Plus) || ast.F1.[o].Idx = (int TokenKind.Minus) || ast.F1.[o].Idx = (int TokenKind.Star) || ast.F1.[o].Idx = (int TokenKind.Slash) || ast.F1.[o].Idx = (int TokenKind.Pow))) ||
+             (k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus)))
+        let folded = if isRealCompound then foldOneRealConst o src tok ast ex sym strBuf st else false
+        if not folded then
+            match toNodeKind k with
+            | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+                let s = ast.F1.[o].Idx
+                let c = ast.F2.[o].Idx
+                let mutable i = 0
+                while i < c do
+                    if s + i >= 0 && s + i < ex.Length then
+                        foldMaximalRealConsts ex.[s + i] src tok ast ex sym strBuf st (depth + 1)
+                    i <- i + 1
+            | NodeKind.Let ->
+                foldMaximalRealConsts ast.F4.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.LetTup ->
+                foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.AssignVar ->
+                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.AssignField | NodeKind.AssignIdx ->
+                foldMaximalRealConsts ast.F1.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.Binop ->
+                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.Unary ->
+                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.If ->
+                foldMaximalRealConsts ast.F1.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.While | NodeKind.Index ->
+                foldMaximalRealConsts ast.F1.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.For ->
+                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F4.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.Call ->
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable i = 0
+                while i < aC do
+                    if aS + i >= 0 && aS + i < ex.Length then
+                        foldMaximalRealConsts ex.[aS + i] src tok ast ex sym strBuf st (depth + 1)
+                    i <- i + 1
+            | NodeKind.Match ->
+                foldMaximalRealConsts ast.F1.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                let aS = ast.F2.[o].Idx
+                let aC = ast.F3.[o].Idx
+                let mutable i = 0
+                while i < aC do
+                    if aS + i >= 0 && aS + i < ex.Length then
+                        let armN = ex.[aS + i]
+                        if armN >= 0 && armN < ast.Kind.Length then
+                            foldMaximalRealConsts ast.F2.[armN].Idx src tok ast ex sym strBuf st (depth + 1)
+                            foldMaximalRealConsts ast.F3.[armN].Idx src tok ast ex sym strBuf st (depth + 1)
+                    i <- i + 1
+            | NodeKind.Record ->
+                foldMaximalRealConsts ast.F1.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                let fS = ast.F2.[o].Idx
+                let fC = ast.F3.[o].Idx
+                let mutable i = 0
+                while i < fC do
+                    if fS + i * 2 + 1 >= 0 && fS + i * 2 + 1 < ex.Length then
+                        foldMaximalRealConsts ex.[fS + i * 2 + 1] src tok ast ex sym strBuf st (depth + 1)
+                    i <- i + 1
+            | NodeKind.Lambda ->
+                foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.Field | NodeKind.ArrLength | NodeKind.TyAnnot ->
+                foldMaximalRealConsts ast.F1.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | NodeKind.Check ->
+                foldMaximalRealConsts ast.F2.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F3.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+                foldMaximalRealConsts ast.F4.[o].Idx src tok ast ex sym strBuf st (depth + 1)
+            | _ -> ()

@@ -760,15 +760,29 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                         iv <- -(ast.F1.[subN].Idx + 1)
                         cty <- (int PrimType.Float)
                     else
+                        let rcRes = tryEvalDeclLitRealConst valNode nt src tok ast ex sym strBuf st
+                        if rcRes = -2000000 then
+                            cty <- (int PrimType.Float)
+                        elif rcRes <= -1000000 then
+                            iv <- rcRes
+                            cty <- (int PrimType.Float)
+                        else
+                            let cv = evalConstIntScoped valNode src tok ast ex sym st
+                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
+                                iv <- cv
+                                cty <- (int PrimType.Int)
+                | _ ->
+                    let rcRes = tryEvalDeclLitRealConst valNode nt src tok ast ex sym strBuf st
+                    if rcRes = -2000000 then
+                        cty <- (int PrimType.Float)
+                    elif rcRes <= -1000000 then
+                        iv <- rcRes
+                        cty <- (int PrimType.Float)
+                    else
                         let cv = evalConstIntScoped valNode src tok ast ex sym st
                         if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
                             iv <- cv
                             cty <- (int PrimType.Int)
-                | _ ->
-                    let cv = evalConstIntScoped valNode src tok ast ex sym st
-                    if st.[(stSlotIdx StateSlot.ConstEvalOk)] <> 0 then
-                        iv <- cv
-                        cty <- (int PrimType.Int)
             let ci = st.[(stSlotIdx StateSlot.ConstCnt)]
             st.[(stSlotIdx StateSlot.ConstCnt)] <- ci + 1
             let co = ci

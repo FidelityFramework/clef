@@ -1284,6 +1284,7 @@ let checkFileCore (isSuffix: bool) (pfx: int array) (src: int array) (tok: Token
                         if dkP2 = (int NodeKind.DeclRequireLet) then (int ContractTier.Check)
                         else (int ContractTier.Proof)
                 let bodyTy = checkExpr bodyNode retTy src tok ast ex sym strBuf st
+                foldMaximalRealConsts bodyNode src tok ast ex sym strBuf st 0
                 if bodyTy >= (int TypeRange.FnBase) && bodyTy < (int TypeRange.TvarBase) then
                     tcMarkEscapeExpr bodyNode ast ex sym st 0
                 let effRetP2 = if retTy <> (int PrimType.Unknown) then retTy else bodyTy

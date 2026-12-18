@@ -109,9 +109,10 @@ let diagTokName (tk: int) : string =
 let diagIsWarning (diagId: int) : bool =
     diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe) || diagId = (int DiagKind.NonUnitDiscarded)
         || diagId = (int DiagKind.TighterTensorSupport)
+        || diagId = (int DiagKind.SuboptimalRealBoundary)
 
-/// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008, rule.power.measure-needs-constant@0098, rule.module.require-qualified-access.no-open@0160, rule.struct.not-cyclic-by-value@0139, rule.struct.records-and-unions-only@0139, rule.inline-callback.parameter-only@0238, rule.use.no-escape@0144, rule.use.requires-disposable@0144, rule.use.no-manual-dispose@0224, rule.no-copy.requires-struct@0142, rule.no-copy.no-implicit-copy@0142, rule.require-qualified-access.case-alone-in-pattern@0074, rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075
-/// @spec-diag: CLEF1001@0231, CLEF4032@0098, CLEF6008@0160, CLEF3013@0139, CLEF3014@0139, CLEF6014@0238, CLEF4016@0224, CLEF4017@0144, CLEF4061@0224, CLEF3015@0142, CLEF4049@0142, CLEF4059@0184, CLEF4008@0094
+/// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008, rule.power.measure-needs-constant@0126, rule.module.require-qualified-access.no-open@0160, rule.struct.not-cyclic-by-value@0139, rule.struct.records-and-unions-only@0139, rule.inline-callback.parameter-only@0238, rule.use.no-escape@0144, rule.use.requires-disposable@0144, rule.use.no-manual-dispose@0224, rule.no-copy.requires-struct@0142, rule.no-copy.no-implicit-copy@0142, rule.require-qualified-access.case-alone-in-pattern@0074, rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075
+/// @spec-diag: CLEF1001@0231, CLEF4032@0126, CLEF6008@0160, CLEF3013@0139, CLEF3014@0139, CLEF6014@0238, CLEF4016@0224, CLEF4017@0144, CLEF4061@0224, CLEF3015@0142, CLEF4049@0142, CLEF4059@0184, CLEF4008@0094, CLEF3051@0125, CLEF4035@0134, CLEF4036@0134, CLEF3066@0171, CLEF3067@0171, CLEF3068@0226, CLEF3064@0233
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
@@ -142,6 +143,13 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.UncancelledNegativeResidual -> "CCS8476"
     | DiagKind.FractionalValueDischargeUnsat -> "CCS8477"
     | DiagKind.NumericalReversalUnwitnessed -> "CCS8478"
+    | DiagKind.MeasureExponentZeroDenominator -> "CLEF3051"
+    | DiagKind.PowerMeasureExponentNoValue -> "CLEF4035"
+    | DiagKind.RealConstantNoValue -> "CLEF4036"
+    | DiagKind.SuboptimalRealBoundary -> "CCS8014"
+    | DiagKind.UnobservableRealRange -> "CLEF3067"
+    | DiagKind.RoundingUnavailable -> "CLEF3068"
+    | DiagKind.TransferFidelityLossy -> "CCS8012"
     | DiagKind.ProofRefuted -> "CCS8482"
     | DiagKind.ProofUnsettled -> "CCS8483"
     | DiagKind.LemmaTotal -> "CCS8486"
@@ -322,6 +330,13 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.UncancelledNegativeResidual -> "UncancelledNegativeResidual"
     | DiagKind.FractionalValueDischargeUnsat -> "FractionalValueDischargeUnsat"
     | DiagKind.NumericalReversalUnwitnessed -> "NumericalReversalUnwitnessed"
+    | DiagKind.MeasureExponentZeroDenominator -> "MeasureExponentZeroDenominator"
+    | DiagKind.PowerMeasureExponentNoValue -> "PowerMeasureExponentNoValue"
+    | DiagKind.RealConstantNoValue -> "RealConstantNoValue"
+    | DiagKind.SuboptimalRealBoundary -> "SuboptimalRealBoundary"
+    | DiagKind.UnobservableRealRange -> "UnobservableRealRange"
+    | DiagKind.RoundingUnavailable -> "RoundingDisciplineUnavailable"
+    | DiagKind.TransferFidelityLossy -> "TransferFidelityLossy"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -626,6 +641,13 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.UncancelledNegativeResidual -> "Uncancelled `Neg<'A>` or `Frac<'A>` value cannot escape `main`, an FFI boundary, or a non-reversible entry point"
     | DiagKind.FractionalValueDischargeUnsat -> "`Frac.discharge` value-equality obligation is refuted statically by a counterexample"
     | DiagKind.NumericalReversalUnwitnessed -> "`Neg.adjoint` cannot reverse lossy floating-point arithmetic without an exactness witness"
+    | DiagKind.MeasureExponentZeroDenominator -> "Measure exponent fraction cannot have denominator zero"
+    | DiagKind.PowerMeasureExponentNoValue -> "Constant exponent on a measured power expression has no value"
+    | DiagKind.RealConstantNoValue -> "Real constant expression has no value on the real numbers (division by zero or negative integer exponent)"
+    | DiagKind.SuboptimalRealBoundary -> "Fixed boundary covers the analyzed real range enclosure but achieves worse worst-case relative error than another target representation (CLEF3066)"
+    | DiagKind.UnobservableRealRange -> "Reachable real value has no observable bounded range enclosure at concrete representation commitment"
+    | DiagKind.RoundingUnavailable -> "Required rounding discipline or exact-accumulation capability/capacity is unavailable on target"
+    | DiagKind.TransferFidelityLossy -> "Cross-section transfer has directional fidelity < 1.0 without an explicit boundary error-bound contract or range is uncovered (CLEF3064)"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 
@@ -719,6 +741,13 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.TypeExtFieldsNotAllowed -> "Use `type T with member ...` to attach members; fields and cases belong on the original type definition"
     | DiagKind.ProofVacuous -> "Fix the contradictory `require` preconditions so at least one valid input satisfies them"
     | DiagKind.ContractFalsifiable -> "Strengthen the `require` preconditions or fix the implementation/postcondition to handle the boundary case"
+    | DiagKind.MeasureExponentZeroDenominator -> "Use a non-zero integer denominator in rational measure exponents (e.g. `m^(1/2)`)"
+    | DiagKind.PowerMeasureExponentNoValue -> "Replace the invalid constant exponent with a well-defined integer or non-pi real constant expression"
+    | DiagKind.RealConstantNoValue -> "Eliminate zero divisors and negative integer exponents in real constant expressions"
+    | DiagKind.SuboptimalRealBoundary -> "Use a higher-accuracy target representation (e.g. `IeeeF64`) if tighter relative error is desired"
+    | DiagKind.UnobservableRealRange -> "Add `require (lo <= x && x <= hi)` or a guarded branch to establish a bounded range enclosure"
+    | DiagKind.RoundingUnavailable -> "Select a native/emulated target capability or establish finite quire/superaccumulator capacity bounds"
+    | DiagKind.TransferFidelityLossy -> "Use `TargetSection.transferWithBound` with a positive justified error bound and covered range, or widen to a lossless format"
     | _ -> ""
 
 // -------------------------------------------------------------------------

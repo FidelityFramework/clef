@@ -1518,6 +1518,24 @@ let ccParseFloatScaled (src: int array) (tok: TokenSoA) (t: int) (outVal: int ar
                         outVal.[3] <- 1
                     true
 
+/// Parse a `NodeKind.Float` AST node (either source token `F1 >= 0` or folded real constant `F1 <= -2`)
+/// into sound `LRA_SCALE` (`10^6`) bounds: `outVal.[0]=lo, outVal.[1]=hi, outVal.[2]=loStrict, outVal.[3]=hiStrict`.
+let ccParseFloatScaledNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outVal: int array) : bool =
+    require (outVal.Length >= 4)
+    if o < 0 || o >= ast.Kind.Length then false
+    else
+        let ft = ast.F1.[o].Idx
+        if ft >= 0 then
+            ccParseFloatScaled src tok ft outVal
+        elif ft <= -2 && (ast.F4.[o].Idx &&& 1) <> 0 then
+            let flags = ast.F4.[o].Idx
+            outVal.[0] <- ast.F2.[o].Idx
+            outVal.[1] <- ast.F3.[o].Idx
+            outVal.[2] <- if (flags &&& 2) <> 0 then 1 else 0
+            outVal.[3] <- if (flags &&& 4) <> 0 then 1 else 0
+            true
+        else false
+
 let rec ccIsFloatExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (subParamH: int array) (subArgNode: int array) (subCnt: int) (depth: int) : bool =
     require (0 <= depth && depth <= 12 && subCnt >= 0)
     decreases (12 - depth)
@@ -3045,6 +3063,10 @@ let rec ccSymKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let ft = ast.F1.[o].Idx
             if ft >= 0 then
                 let fh = ccHashSlice src (tokStart tok ft) (tokLen tok ft)
+                let h = (2166136261 ^^^ (fh * 16777619)) ^^^ 195935983
+                if h = 0 then 1 else h
+            elif ft <= -2 then
+                let fh = ast.Aux.[o]
                 let h = (2166136261 ^^^ (fh * 16777619)) ^^^ 195935983
                 if h = 0 then 1 else h
             else 0

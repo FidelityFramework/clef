@@ -155,7 +155,7 @@ val log (x: float) : float
 val sqrt (x: float) : float
 
 /// The mathematical constant pi (ratio of a circle's circumference to its diameter, IEEE-754 float).
-/// @spec-rule: rule.pi.supplied@0105, rule.pi.rounded-for-each-use@0105
+/// @spec-rule: rule.pi.supplied@0105, rule.pi.rounded-for-each-use@0107
 [<ClefIntrinsic("pi")>]
 val pi : float
 

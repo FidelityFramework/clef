@@ -2338,7 +2338,7 @@ let ccEvalArith (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (fEnv:
 
 /// Evaluate a floating-point / unit-of-measure (`float<'u>`) expression into exact scaled `LRA_SCALE` (10^6) open/closed intervals:
 /// `outB.[0]=hasLo(0=none,1=>=,2=>)`, `outB.[1]=lo`, `outB.[2]=hasHi(0=none,1=<=,2=<)`, `outB.[3]=hi`, `outB.[4]=neq0`, `outB.[5]=baseH`, `outB.[6]=off`.
-/// @spec-rule: rule.arithmetic.real-rounded@0047, rule.real.one-zero@0095, rule.sqrt.partial@0083, rule.sqrt.value@0083, rule.sqrt.zero-included@0185, rule.elementary.exponential-value@0104, rule.elementary.trigonometric-value@0104, rule.elementary.partial@0104
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.real.one-zero@0095, rule.sqrt.partial@0083, rule.sqrt.value@0083, rule.sqrt.zero-included@0185, rule.elementary.exponential-value@0104, rule.elementary.trigonometric-value@0104, rule.elementary.partial@0104
 let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) (outB: int array) (depth: int) : unit =
     require (0 <= depth && depth <= ast.Kind.Length && subCnt >= 0 && outB.Length >= 8)
     decreases (ast.Kind.Length - depth)
@@ -2358,7 +2358,7 @@ let rec ccEvalFloat (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
         match toNodeKind (k) with
         | NodeKind.Float ->
             let fv : int array = Array.zeroCreate 4
-            if ccParseFloatScaled src tok ast.F1.[o].Idx fv then
+            if ccParseFloatScaledNode o src tok ast fv then
                 outB.[abSlot ArithBoundSlot.HasLo] <- if fv.[2] <> 0 then 2 else 1
                 outB.[abSlot ArithBoundSlot.Lo] <- fv.[0]
                 outB.[abSlot ArithBoundSlot.HasHi] <- if fv.[3] <> 0 then 2 else 1

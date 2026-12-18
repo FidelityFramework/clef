@@ -67,7 +67,7 @@ let mbSetBinop (o: int) (op: int) (lhs: int) (rhs: int) (ty: int) (ast: AstSoA) 
     ast.Ty.[o] <- nodeIndex (ty)
 
 /// Elaborates the conversion at `o` from operand `xN` with exact scale `num / den`; `false` when the arenas are exhausted.
-/// @spec-rule: rule.measure-conversion.value@0129, rule.measure-conversion.real-ratio@0192
+/// @spec-rule: rule.measure-conversion.value@0129, rule.measure-conversion.real-ratio@0192, rule.rounding.power-of-two-convert-exact@0171
 let mbElaborate (o: int) (xN: int) (num: int) (den: int) (isInt: bool) (ast: AstSoA) (ex: int array) (st: int array) : bool =
     let ty = ast.Ty.[o].Idx
     let argStart = ast.F2.[o].Idx

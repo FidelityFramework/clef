@@ -2641,32 +2641,48 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                 if (lt = (int PrimType.Int) || isIntDimType lt) && rt = (int PrimType.Int) then
                     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 1
                     if isIntDimType lt then
-                        let rv = evalConstIntScoped rhsN src tok ast ex sym st
-                        if st.[(stSlotIdx StateSlot.ConstEvalOk)] = 0 then
-                            let rtTok = tcAstTok ast rhsN 0
-                            reportOblDiagAt "CLEF4032 [PowerMeasureNonConst]: raising a measured quantity to a power requires a compile-time constant integer exponent" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.PowerMeasureNonConst) sym st
+                        let scI = tcCheckMeasuredPowInt lt rhsN eOff eLen src tok ast ex sym st
+                        if scI < 0 then
                             ty <- lt
+                        elif scI > 0 then
+                            ty <- scI
                         else
-                            ty <- scaleNumericDim lt rv sym st
+                            let rv = evalConstIntScoped rhsN src tok ast ex sym st
+                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] = 0 then
+                                let rtTok = tcAstTok ast rhsN 0
+                                reportOblDiagAt "CLEF4032 [PowerMeasureNonConst]: raising a measured quantity to a power requires a compile-time constant exponent" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.PowerMeasureNonConst) sym st
+                                ty <- lt
+                            else
+                                ty <- scaleNumericDim lt rv sym st
                     else
                         ty <- (int PrimType.Int)
                 elif isFloatTy lt && rt = (int PrimType.Int) then
                     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 2
                     if lt > (int TypeRange.FloatDimBase) then
-                        let rv = evalConstIntScoped rhsN src tok ast ex sym st
-                        if st.[(stSlotIdx StateSlot.ConstEvalOk)] = 0 then
-                            let rtTok = tcAstTok ast rhsN 0
-                            reportOblDiagAt "CLEF4032 [PowerMeasureNonConst]: raising a measured quantity to a power requires a compile-time constant integer exponent" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.PowerMeasureNonConst) sym st
+                        let scF = tcCheckMeasuredPowInt lt rhsN eOff eLen src tok ast ex sym st
+                        if scF < 0 then
                             ty <- lt
+                        elif scF > 0 then
+                            ty <- scF
                         else
-                            ty <- scaleNumericDim lt rv sym st
+                            let rv = evalConstIntScoped rhsN src tok ast ex sym st
+                            if st.[(stSlotIdx StateSlot.ConstEvalOk)] = 0 then
+                                let rtTok = tcAstTok ast rhsN 0
+                                reportOblDiagAt "CLEF4032 [PowerMeasureNonConst]: raising a measured quantity to a power requires a compile-time constant exponent" (if rtTok >= 0 then tokStart tok rtTok else eOff) (if rtTok >= 0 then tokLen tok rtTok else eLen) (int DiagKind.PowerMeasureNonConst) sym st
+                                ty <- lt
+                            else
+                                ty <- scaleNumericDim lt rv sym st
                     else
                         ty <- (int PrimType.Float)
                 elif isFloatTy lt && isFloatTy rt then
                     sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] <- sym.Raw.[mlirFlagIdx MlirFlagSlot.UseExtMathMask] ||| 4
-                    if lt <> (int PrimType.Float) || rt <> (int PrimType.Float) then
-                        reportOblDiagAt "CCS8040 [UnitMismatch]: real-exponent power '**' requires dimensionless float operands" eOff eLen (int DiagKind.UnitMismatch) sym st
-                    ty <- (int PrimType.Float)
+                    if rt <> (int PrimType.Float) then
+                        reportOblDiagAt "CCS8040 [UnitMismatch]: exponent of power '**' must be dimensionless" eOff eLen (int DiagKind.UnitMismatch) sym st
+                        ty <- lt
+                    elif lt > (int TypeRange.FloatDimBase) then
+                        ty <- tcCheckMeasuredPowReal lt rhsN eOff eLen src tok ast ex sym st
+                    else
+                        ty <- (int PrimType.Float)
                 else
                     let mutable powOpFi = -1
                     let mutable powL = -1

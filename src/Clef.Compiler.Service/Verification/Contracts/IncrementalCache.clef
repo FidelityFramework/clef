@@ -146,7 +146,10 @@ let rec ccIncHashAst (nid: int) (useCalleeDigests: bool) (fnIface: int array) (f
         match toNodeKind (k) with
         | NodeKind.Int | NodeKind.Float | NodeKind.Str | NodeKind.Var ->
             let t = ast.F1.[o].Idx
-            let th = if t >= 0 then ccHashSlice src (tokStart tok t) (tokLen tok t) else 7
+            let th =
+                if t >= 0 then ccHashSlice src (tokStart tok t) (tokLen tok t)
+                elif k = (int NodeKind.Float) && t <= -2 then ast.Aux.[o]
+                else 7
             let auxV =
                 if k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.ConstLit then ast.Aux.[o]
                 elif k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then ast.F5.[o] * 31

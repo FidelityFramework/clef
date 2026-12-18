@@ -832,7 +832,7 @@ let naRecipDimId (did: int) (sym: SymStore) (st: int array) : int =
     let off = (symSlot SymRegion.DimBase) + did * SYM_DIM_STRIDE
     let mutable j = 0
     while j < SYM_DIM_STRIDE do
-        v.[j] <- if did > 0 then 0 - sym.Raw.[off + j] else 0
+        v.[j] <- if did > 0 then ratExpNeg sym.Raw.[off + j] else 0
         j <- j + 1
     internDimVec v sym st
 

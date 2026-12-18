@@ -951,6 +951,91 @@ let linCheckParallelKernel (cbNode: int) (src: int array) (tok: TokenSoA) (ast: 
             if badTok >= 0 then
                 reportOblDiagAt "CCS8473 [SequentialLaneConstraintViolation]: sequential DCont anchor or outer mutable write inside Parallel (Tensor/Inet) lane region" (tokStart tok badTok) (tokLen tok badTok) (int DiagKind.ParallelLaneViolation) sym st
 
+/// Extract enum member tag from a `Field (Var EnumType) Member` node, or `-1` if non-enum/dynamic.
+let wave4cEnumTag (nid: int) (ast: AstSoA) : int =
+    if nid >= 0 && nid < ast.Kind.Length && (int ast.Kind.[nid]) = (int NodeKind.Field) && toFieldKind ast.F4.[nid].Idx = FieldKind.EnumMember then
+        ast.F5.[nid]
+    else -1
+
+let wave4cFormatMaxVal (fmtTag: int) : float =
+    if fmtTag = 0 then 3.4028234663852886e38
+    elif fmtTag = 1 then 1.7976931348623157e308
+    elif fmtTag = 2 then 268435456.0
+    elif fmtTag = 3 then 7.52316384526264e36
+    elif fmtTag = 4 then 32767.99998474121
+    else 1.7976931348623157e308
+
+let wave4cIsLosslessTransfer (srcFmt: int) (dstFmt: int) : bool =
+    srcFmt = dstFmt || dstFmt = 1 || (dstFmt = 0 && (srcFmt = 2 || srcFmt = 4))
+
+/// Static compile-time enforcement for Wave 4C real selection, rounding, quire/superaccumulator,
+/// and heterogeneous cross-section transfer fidelity (Sets 0171, 0226, 0233).
+/// @spec-rule: rule.real-selection.coverage-required@0171, rule.real-selection.suboptimal-boundary-witness@0171, rule.rounding.unavailable-refused@0171, rule.exact-accumulation.no-silent-fallback@0226, rule.transfer-fidelity.directional-exact@0233, rule.transfer-fidelity.lossy-requires-contract@0233
+/// @spec-diag: CLEF3064@0233, CLEF3066@0171, CLEF3068@0226
+let wave4cCheckNumericCall (callN: int) (cN: int) (aStart: int) (aCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) then
+        let ct = tcAstTok ast callN 0
+        let cOff = if ct >= 0 then tokStart tok ct else 0
+        let cLen = if ct >= 0 then tokLen tok ct else 1
+        if isQNamePair cN src tok ast "RealSelect" "checkBoundary" && aCnt >= 3 then
+            let fmtTag = wave4cEnumTag ex.[aStart] ast
+            if fmtTag >= 0 then
+                let loI : int array = Array.zeroCreate 5
+                let loF : float array = Array.zeroCreate 1
+                let hiI : int array = Array.zeroCreate 5
+                let hiF : float array = Array.zeroCreate 1
+                evalRealConstExpr ex.[aStart + 1] src tok ast ex sym st loI loF 0
+                evalRealConstExpr ex.[aStart + 2] src tok ast ex sym st hiI hiF 0
+                if (loI.[0] = 1 || loI.[0] = 2) && (hiI.[0] = 1 || hiI.[0] = 2) then
+                    let aLo = if loF.[0] < 0.0 then 0.0 - loF.[0] else loF.[0]
+                    let aHi = if hiF.[0] < 0.0 then 0.0 - hiF.[0] else hiF.[0]
+                    let maxM = if aLo > aHi then aLo else aHi
+                    if maxM > wave4cFormatMaxVal fmtTag then
+                        reportOblDiagAt "CCS8012 [RangeOverflow]: real range enclosure is not covered by declared boundary format" cOff cLen (int DiagKind.TransferFidelityLossy) sym st
+                    elif fmtTag <> 1 then
+                        // Warning/informational witness (`CCS8014` / `CLEF3066`) — compilation succeeds!
+                        recordWarnDiag cOff cLen (int DiagKind.SuboptimalRealBoundary) 0 sym st
+        elif isQNamePair cN src tok ast "Rounding" "requireMode" && aCnt >= 2 then
+            let capTag = wave4cEnumTag ex.[aStart] ast
+            if capTag = 2 then
+                reportOblDiagAt "CLEF3068 [RoundingDisciplineUnavailable]: required rounding discipline is unavailable on target" cOff cLen (int DiagKind.RoundingUnavailable) sym st
+        elif isQNamePair cN src tok ast "ExactAccum" "dotQuire" && aCnt >= 4 then
+            let capTag = wave4cEnumTag ex.[aStart] ast
+            let bk : int array = Array.zeroCreate 1
+            let nBits = linTryEvalConst ex.[aStart + 1] src tok ast bk 0
+            if capTag = 2 || (bk.[0] = 1 && nBits < 128) then
+                reportOblDiagAt "CLEF3068 [RoundingDisciplineUnavailable]: exact quire accumulation capability or capacity requirement is unsatisfied" cOff cLen (int DiagKind.RoundingUnavailable) sym st
+        elif isQNamePair cN src tok ast "ExactAccum" "dotSuperaccum" && aCnt >= 4 then
+            let capTag = wave4cEnumTag ex.[aStart] ast
+            let tk : int array = Array.zeroCreate 1
+            let maxT = linTryEvalConst ex.[aStart + 1] src tok ast tk 0
+            if capTag = 2 || (tk.[0] = 1 && maxT <= 0) then
+                reportOblDiagAt "CLEF3068 [RoundingDisciplineUnavailable]: exact fixed-point superaccumulator capability or finite term-count bound is unsatisfied" cOff cLen (int DiagKind.RoundingUnavailable) sym st
+        elif isQNamePair cN src tok ast "TargetSection" "transfer" && aCnt >= 5 then
+            let srcFmt = wave4cEnumTag ex.[aStart + 2] ast
+            let dstFmt = wave4cEnumTag ex.[aStart + 3] ast
+            if srcFmt >= 0 && dstFmt >= 0 then
+                let vI : int array = Array.zeroCreate 5
+                let vF : float array = Array.zeroCreate 1
+                evalRealConstExpr ex.[aStart + 4] src tok ast ex sym st vI vF 0
+                let vMag = if (vI.[0] = 1 || vI.[0] = 2) then (if vF.[0] < 0.0 then 0.0 - vF.[0] else vF.[0]) else 0.0
+                if not (wave4cIsLosslessTransfer srcFmt dstFmt) || vMag > wave4cFormatMaxVal dstFmt then
+                    reportOblDiagAt "CCS8012 [TransferFidelityLossy]: cross-section transfer has directional fidelity < 1.0 without an explicit boundary error-bound contract" cOff cLen (int DiagKind.TransferFidelityLossy) sym st
+        elif isQNamePair cN src tok ast "TargetSection" "transferWithBound" && aCnt >= 6 then
+            let dstFmt = wave4cEnumTag ex.[aStart + 3] ast
+            let eI : int array = Array.zeroCreate 5
+            let eF : float array = Array.zeroCreate 1
+            let vI : int array = Array.zeroCreate 5
+            let vF : float array = Array.zeroCreate 1
+            evalRealConstExpr ex.[aStart + 4] src tok ast ex sym st eI eF 0
+            evalRealConstExpr ex.[aStart + 5] src tok ast ex sym st vI vF 0
+            let badErr = (eI.[0] = 1 || eI.[0] = 2) && eF.[0] <= 0.0
+            let badRange =
+                dstFmt >= 0 && (vI.[0] = 1 || vI.[0] = 2) &&
+                ((if vF.[0] < 0.0 then 0.0 - vF.[0] else vF.[0]) > wave4cFormatMaxVal dstFmt)
+            if badErr || badRange then
+                reportOblDiagAt "CCS8012 [TransferFidelityLossy]: cross-section transfer range is not covered by destination format or error bound is non-positive" cOff cLen (int DiagKind.TransferFidelityLossy) sym st
+
 /// @spec-rule: rule.negative-fractional.strict-linearity@0214, rule.negative-fractional.no-residual-escape@0214, rule.fractional.tiered-discharge@0214, rule.fractional.full-share-at-exit@0175, rule.fractional.separate-lra-query@0175, rule.memory.deterministic-region-lifecycle@0222, rule.memory.hosted-dynamic-owner-drop@0222, rule.memory.hosted-dynamic-ownership-recombined@0222
 /// @spec-diag: CLEF7016@0214, CLEF7017@0214, CLEF7018@0214, CLEF7012@0222
 let linCheckScopeExit (linTbl: LinTblSoA) (startIdx: int) (endIdx: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
@@ -1416,6 +1501,8 @@ let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok
                 linCheckParallelKernel ex.[aStart + 2] src tok ast ex sym st
             elif cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) && isQNamePair cN src tok ast "Parallel" "fillRange" && aCnt >= 4 then
                 linCheckParallelKernel ex.[aStart + 3] src tok ast ex sym st
+            else
+                wave4cCheckNumericCall o cN aStart aCnt src tok ast ex sym st
             if isAdjApplyCall then
                 let nArgA = ex.[aStart]
                 if nArgA >= 0 && (int ast.Kind.[nArgA]) = (int NodeKind.Var) then

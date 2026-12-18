@@ -43,7 +43,7 @@ prove cc_ieee754_half_ulp_envelope () =
 ///   outA.[1] = unsigned magnitude in 10^-18 atto-units (if |v| <= 1.0, else -1)
 ///   outA.[2] = isExactDyadic (1 iff exact IEEE-754 binary64 with 0 representation error, 0 otherwise)
 ///   outA.[3] = signed LRA_SCALE (10^6) value (when exact within LRA_SCALE, else 0)
-/// @spec-rule: rule.literal.float-rounded@0047
+/// @spec-rule: rule.literal.float-rounded@0107
 let ccParseFloatAtto (src: int array) (tok: TokenSoA) (t: int) (outA: int array) : bool =
     require (outA.Length >= 4)
     outA.[0] <- 0
@@ -169,6 +169,32 @@ let ccParseFloatAtto (src: int array) (tok: TokenSoA) (t: int) (outA: int array)
                     outA.[3] <- lraV
                     true
 
+/// Parse a `NodeKind.Float` AST node (either source token `F1 >= 0` or folded real constant `F1 <= -2`)
+/// into atto-units (`10^-18`) and exact-dyadic/LRA metadata.
+let ccParseFloatAttoNode (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (outA: int array) : bool =
+    require (outA.Length >= 4)
+    outA.[0] <- 0
+    outA.[1] <- -1
+    outA.[2] <- 0
+    outA.[3] <- 0
+    if o < 0 || o >= ast.Kind.Length then false
+    else
+        let ft = ast.F1.[o].Idx
+        if ft >= 0 then
+            ccParseFloatAtto src tok ft outA
+        elif ft <= -2 then
+            let flags = ast.F4.[o].Idx
+            let hasAtto = (flags &&& 16) <> 0
+            let hasLra = (flags &&& 64) <> 0
+            if not hasAtto && not hasLra then false
+            else
+                outA.[0] <- 1
+                outA.[1] <- if hasAtto then ast.F5.[o] else -1
+                outA.[2] <- if (flags &&& 8) <> 0 then 1 else 0
+                outA.[3] <- if hasLra then ast.F2.[o].Idx else 0
+                true
+        else false
+
 /// Sound upper bound on ½ ulp(v) in 10^-18 atto-units for |v| <= maxMagLra / 10^6.
 /// Returns -1 (fail-closed) if magnitude exceeds normal binary64 scaling cap (`2^20`).
 let ccFloatHalfUlpAtto (maxMagLra: int) : int =
@@ -202,7 +228,7 @@ let rec ccFloatPolyBuild (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Float) then
             let fa : int array = Array.zeroCreate 4
-            if ccParseFloatAtto src tok ast.F1.[o].Idx fa && pkAbs fa.[3] <= 1000000000 then
+            if ccParseFloatAttoNode o src tok ast fa && pkAbs fa.[3] <= 1000000000 then
                 ccPolyAddTerm terms cntBox fa.[3] 0 0 0
             else false
         elif k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Minus) then
@@ -342,7 +368,7 @@ let rec ccEvalFloatErrNode (nid: int) (src: int array) (tok: TokenSoA) (ast: Ast
         let k = (int ast.Kind.[o])
         if k = (int NodeKind.Float) then
             let fa : int array = Array.zeroCreate 4
-            if not (ccParseFloatAtto src tok ast.F1.[o].Idx fa) then false
+            if not (ccParseFloatAttoNode o src tok ast fa) then false
             else
                 let v = fa.[3]
                 if pkAbs v > CC_FLOAT_ERR_MAG_CAP then false
@@ -603,7 +629,7 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
         let symH = ccSymKeyHash nid src tok ast ex subParamH subArgNode subCnt 0
         if k = (int NodeKind.Float) then
             let fa : int array = Array.zeroCreate 4
-            if not (ccParseFloatAtto src tok ast.F1.[o].Idx fa) then false
+            if not (ccParseFloatAttoNode o src tok ast fa) then false
             else
                 let v = fa.[3]
                 if pkAbs v > CC_FLOAT_ERR_MAG_CAP then false
@@ -750,7 +776,7 @@ let rec ccEvalFloatAffineNode (nid: int) (src: int array) (tok: TokenSoA) (ast: 
 /// Check IEEE-754 directed-rounding error-envelope bound `abs(aN - bN) <= epsN` (or `<` when `isStrict`).
 /// Opt 8c: Uses correlated 1st-order affine error forms first so identical pure subexpressions cancel rounding error!
 /// Returns `CC_PROVED` iff sound rounding envelope + exact real gap is within `epsN`, else fails closed (`CC_UNSETTLED`).
-/// @spec-rule: rule.arithmetic.real-rounded@0047, rule.exact-accumulation.no-unproved-reassociation@0226, rule.standing.unknown-not-reported-otherwise@0009
+/// @spec-rule: rule.arithmetic.real-rounded@0107, rule.exact-accumulation.no-unproved-reassociation@0226, rule.standing.unknown-not-reported-otherwise@0009
 let ccEvalFloatErrorBound (aN: int) (bN: int) (epsN: int) (isStrict: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (fEnv: FEnvStore) (fMeta: int array) (subParamH: int array) (subArgNode: int array) (subCnt: int) : int =
     require (fEnv.Raw.Length >= CC_POOL_FENV_LEN)
     require (subCnt >= 0)
@@ -758,7 +784,7 @@ let ccEvalFloatErrorBound (aN: int) (bN: int) (epsN: int) (isStrict: bool) (src:
     if aN < 0 || bN < 0 || epsN < 0 || (int ast.Kind.[epsN]) <> (int NodeKind.Float) then (int ProofOutcome.Unsettled)
     else
         let epsA : int array = Array.zeroCreate 4
-        if not (ccParseFloatAtto src tok ast.F1.[epsN].Idx epsA) || epsA.[1] < 0 then (int ProofOutcome.Unsettled)
+        if not (ccParseFloatAttoNode epsN src tok ast epsA) || epsA.[1] < 0 then (int ProofOutcome.Unsettled)
         else
             let epsAtto = epsA.[1]
             let aAff : int array = Array.zeroCreate CC_AFF_LEN

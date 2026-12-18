@@ -938,7 +938,7 @@ let rec ccEvalPredCore (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                         let innerN = ex.[ast.F2.[absNode].Idx]
                         if innerN >= 0 && (int ast.Kind.[innerN]) = (int NodeKind.Binop) && ast.F1.[innerN].Idx = (int TokenKind.Minus) then
                             let epsCheck : int array = Array.zeroCreate 4
-                            if ccParseFloatAtto src tok ast.F1.[epsNode].Idx epsCheck && epsCheck.[1] >= 0 && epsCheck.[1] < CC_ATTO_SCALE_PER_LRA then
+                            if ccParseFloatAttoNode epsNode src tok ast epsCheck && epsCheck.[1] >= 0 && epsCheck.[1] < CC_ATTO_SCALE_PER_LRA then
                                 // Sub-1e-6 error-envelope regime: MUST discharge via directed-rounding IEEE-754 envelope (never unsound exact decimal)!
                                 handledFloatErr <- true
                                 fres <- ccEvalFloatErrorBound ast.F2.[innerN].Idx ast.F3.[innerN].Idx epsNode isStrictE src tok ast ex fEnv fMeta subParamH subArgNode subCnt
