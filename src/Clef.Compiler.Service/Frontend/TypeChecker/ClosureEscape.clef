@@ -139,6 +139,17 @@ let rec tcMarkEscapeExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore
                 let armN = ex.[armStart + ai]
                 tcMarkEscapeExpr ast.F3.[armN].Idx ast ex sym st (depth + 1)
                 ai <- ai + 1
+        | NodeKind.Call ->
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable ai = 0
+            while ai < aCnt do
+                let argN = ex.[aStart + ai]
+                if argN >= 0 then
+                    let at = ast.Ty.[argN].Idx
+                    if at >= (int TypeRange.FnBase) && at < (int TypeRange.TvarBase) then
+                        tcMarkEscapeExpr argN ast ex sym st (depth + 1)
+                ai <- ai + 1
         | _ -> ()
 
 let tcFindOuterLocByName (src: int array) (sym: SymStore) (outerLocLim: int) (ns: int) (nl: int) : int =
@@ -147,7 +158,9 @@ let tcFindOuterLocByName (src: int array) (sym: SymStore) (outerLocLim: int) (ns
     let mutable found = -1
     while i >= 0 && found < 0 do
         let lo = i
-        if bytesEq src _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] src ns nl then found <- i
+        if nl = 0 && ns <= -2 then
+            if _sLoc.NameLen.[lo] = 0 && _sLoc.NameOff.[lo] = ns then found <- i
+        elif bytesEq src _sLoc.NameOff.[lo] _sLoc.NameLen.[lo] src ns nl then found <- i
         i <- i - 1
     found
 
@@ -158,7 +171,9 @@ let tcAddCapDedup (src: int array) (sym: SymStore) (capStart: int) (capCntRef: i
     let mutable i = 0
     while i < curCnt && not dup do
         let co = capStart + i
-        if bytesEq src _sCap.Off.[co] _sCap.Len.[co] src off len then dup <- true
+        if len = 0 && off <= -2 then
+            if _sCap.Len.[co] = 0 && _sCap.Off.[co] = off then dup <- true
+        elif bytesEq src _sCap.Off.[co] _sCap.Len.[co] src off len then dup <- true
         i <- i + 1
     if not dup && (capStart + curCnt) < SYM_CAP_CAP then
         let co = capStart + curCnt
@@ -471,11 +486,16 @@ let rec tcCloneAstSubtree (nid: int) (ast: AstSoA) (ex: int array) (st: int arra
             ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
             ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
             ast.F4.[no] <- nodeIndex (tcCloneAstSubtree ast.F4.[o].Idx ast ex st (depth + 1))
-        | NodeKind.Index | NodeKind.While | NodeKind.PatOr | NodeKind.PatAnd | NodeKind.PatCons | NodeKind.TyPatOr | NodeKind.TyPatAnd ->
+        | NodeKind.Index | NodeKind.While | NodeKind.CeWhileBang | NodeKind.PatOr | NodeKind.PatAnd | NodeKind.PatCons | NodeKind.TyPatOr | NodeKind.TyPatAnd ->
             ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
             ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
-        | NodeKind.ArrLength | NodeKind.Eager | NodeKind.TyAnnot ->
+        | NodeKind.ArrLength | NodeKind.Eager | NodeKind.TyAnnot | NodeKind.LazyExpr | NodeKind.SeqExpr ->
             ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+        | NodeKind.SeqRange ->
+            ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
+            ast.F2.[no] <- nodeIndex (tcCloneAstSubtree ast.F2.[o].Idx ast ex st (depth + 1))
+            ast.F3.[no] <- nodeIndex (tcCloneAstSubtree ast.F3.[o].Idx ast ex st (depth + 1))
+            ast.F4.[no] <- nodeIndex (ast.F4.[o].Idx)
         | NodeKind.Field ->
             ast.F1.[no] <- nodeIndex (tcCloneAstSubtree ast.F1.[o].Idx ast ex st (depth + 1))
             ast.Aux.[no] <- ast.Aux.[o]

@@ -253,6 +253,8 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.ActivePatMultiPartial -> "CLEF4041"
     | DiagKind.ActivePatNotPure -> "CLEF4042"
     | DiagKind.OctetAbove127 -> "CLEF2008"
+    | DiagKind.WhileBangOutsideCe -> "CLEF4028"
+    | DiagKind.YieldOutsideSeq -> "CLEF4051"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -308,6 +310,8 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.ActivePatMultiPartial -> "MultiCasePartialActivePattern"
     | DiagKind.ActivePatNotPure -> "ActivePatternNotPure"
     | DiagKind.OctetAbove127 -> "OctetAbove127"
+    | DiagKind.WhileBangOutsideCe -> "WhileBangOutsideCe"
+    | DiagKind.YieldOutsideSeq -> "YieldOutsideSequenceExpression"
     | DiagKind.RemovedAttr -> "RemovedAttribute"
     | DiagKind.UnknownTrait -> "UnknownTrait"
     | DiagKind.MeasureSortMismatch -> "MeasureSortMismatch"
@@ -605,6 +609,8 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.ActivePatMultiPartial -> "Active pattern cannot define multiple cases and also end with `_`"
     | DiagKind.ActivePatNotPure -> "Active pattern function body must be pure"
     | DiagKind.OctetAbove127 -> "Octet literal character or escape exceeds single-octet range"
+    | DiagKind.WhileBangOutsideCe -> "`while!` loop is only permitted inside a computation expression"
+    | DiagKind.YieldOutsideSeq -> "`yield` / `yield!` is only permitted inside a sequence expression, array comprehension, or computation expression"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 

@@ -205,7 +205,7 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
             if toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then 0
             else
                 let nt = ast.F1.[o].Idx
-                let vh = pkHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let vh = if nt <= -2 then 1509949440 ^^^ nt else pkHashSlice src (tokStart tok nt) (tokLen tok nt)
                 let mutable found = -1
                 let mutable i = 0
                 while i < subCnt && found < 0 do
@@ -298,10 +298,16 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                     let ih = pkKeyHash ast.F5.[o] src tok ast subParamH subArgNode subCnt (depth + 1)
                     if ih = 0 then 0 else pkHashAppendLit ih "#old"
                 else 0
-            | CallKind.ArrLen | CallKind.ViewLength ->
+            | CallKind.ArrLen | CallKind.ViewLength | CallKind.ListLen ->
                 if ast.F5.[o] >= 0 then
                     let bh = pkKeyHash ast.F5.[o] src tok ast subParamH subArgNode subCnt (depth + 1)
                     if bh = 0 then 0 else pkHashAppendLit bh ".Length"
+                else 0
+            | CallKind.User ->
+                if ast.F5.[o] >= 0 && ast.Aux.[o] <= -2 then
+                    let a0N = -2 - ast.Aux.[o]
+                    let a0H = pkKeyHash a0N src tok ast subParamH subArgNode subCnt (depth + 1)
+                    if a0H = 0 then 0 else ((a0H ^^^ ((ast.F5.[o] + 1) * 2654435761)) * 1099511628211)
                 else 0
             | _ -> 0
         | _ -> 0
@@ -465,7 +471,7 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                     pkAccumLinear ast.F5.[o] scale src tok ast ex sym st subParamH subArgNode subCnt defHash defNode defCnt vHash vCoeff meta fuel (depth + 1)
                 else
                     meta.[0] <- 0
-            | CallKind.ContractOld | CallKind.ArrLen | CallKind.ViewLength ->
+            | CallKind.ContractOld | CallKind.ArrLen | CallKind.ViewLength | CallKind.ListLen ->
                 if ast.F5.[o] >= 0 then
                     let kh = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
                     if kh <> 0 then pkAddTerm vHash vCoeff meta kh scale
@@ -548,6 +554,11 @@ let rec pkAccumLinear (nid: int) (scale: int) (src: int array) (tok: TokenSoA) (
                         meta.[0] <- 0
                 else
                     meta.[0] <- 0
+                if meta.[0] = 0 && ast.F4.[o].Idx = (int CallKind.User) && ast.F5.[o] >= 0 && ast.Aux.[o] <= -2 then
+                    let khU = pkKeyHash nid src tok ast subParamH subArgNode subCnt 0
+                    if khU <> 0 then
+                        meta.[0] <- 1
+                        pkAddTerm vHash vCoeff meta khU scale
             | _ ->
                 meta.[0] <- 0
         | NodeKind.Var ->

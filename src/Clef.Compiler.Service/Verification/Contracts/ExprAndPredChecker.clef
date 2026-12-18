@@ -603,8 +603,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let rhsN = ast.F3.[o].Idx
             ccCheckDefinedness rhsN src tok ast ex sym st fEnv relEnv fMeta ccPool emptyP emptyA 0 0
             ccCheckExpr rhsN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-            if vTok >= 0 then
-                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+            if vTok >= 0 || vTok <= -2 then
+                let vh = if vTok <= -2 then 1509949440 ^^^ vTok else ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
                 let ownerIsProvePL = ownerNid > 0 && ((int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProve) || (int ast.Kind.[(ownerNid - 1)]) = (int NodeKind.DeclProveLet))
                 let isFltPL = ccIsFloatExpr rhsN src tok ast emptyP emptyA 0 0
                 let arithOkPL =
@@ -711,8 +711,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let isMut = ast.F2.[o].Idx
             let rhsN = ast.F4.[o].Idx
             ccCheckExpr rhsN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-            if vTok >= 0 then
-                let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+            if vTok >= 0 || vTok <= -2 then
+                let vh = if vTok <= -2 then 1509949440 ^^^ vTok else ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
                 let isFltLet = ccIsFloatExpr rhsN src tok ast emptyP emptyA 0 0
                 let rhsK0 = if rhsN >= 0 then (int ast.Kind.[rhsN]) else -1
                 let rhsIsSimpleLeaf = rhsK0 = (int NodeKind.Int) || rhsK0 = (int NodeKind.Var) || rhsK0 = (int NodeKind.Bool) || rhsK0 = (int NodeKind.Str) || rhsK0 = (int NodeKind.Float) || rhsK0 = (int NodeKind.ArrLength)
@@ -1496,7 +1496,7 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
             let vTok = ast.F1.[o].Idx
             let rhsN = ast.F2.[o].Idx
             ccCheckExpr rhsN ownerNid false ensList ensCnt src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
-            let vh = ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
+            let vh = if vTok <= -2 then 1509949440 ^^^ vTok else ccHashSlice src (tokStart tok vTok) (tokLen tok vTok)
             let isFltAsg = ccIsFloatExpr rhsN src tok ast emptyP emptyA 0 0
             let rB : int array = Array.zeroCreate 8
             if isFltAsg then

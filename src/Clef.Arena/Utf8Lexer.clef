@@ -60,6 +60,7 @@ let classifyKeyword (src: int array) (s: int) (l: int) : int =
             elif bytesEqLit src s l "else" then (int TokenKind.Else)
             else (int TokenKind.Ident)
         | 'o' -> if bytesEqLit src s l "open" then (int TokenKind.Open) else (int TokenKind.Ident)
+        | 'l' -> if bytesEqLit src s l "lazy" then (int TokenKind.Lazy) else (int TokenKind.Ident)
         | 'w' ->
             if bytesEqLit src s l "with" then (int TokenKind.With)
             elif bytesEqLit src s l "when" then (int TokenKind.When)
@@ -329,6 +330,7 @@ let lexRange (src: int array) (startOff: int) (endOff: int) (tok: TokenSoA) (st:
                     | TokenKind.Match -> (int TokenKind.MatchBang)
                     | TokenKind.Return -> (int TokenKind.ReturnBang)
                     | TokenKind.Yield -> (int TokenKind.YieldBang)
+                    | TokenKind.While -> (int TokenKind.WhileBang)
                     | _ ->
                         if l = 3 && bytesEqLit src s l "and" then (int TokenKind.AndBang)
                         else -1

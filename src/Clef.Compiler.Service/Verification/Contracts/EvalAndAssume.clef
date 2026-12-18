@@ -2054,7 +2054,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
                     outB.[outOff + abSlot ArithBoundSlot.Hi] <- bv
                     outB.[outOff + abSlot ArithBoundSlot.Neq0] <- if bv <> 0 then 1 else 0
-        elif k = (int NodeKind.Var) || k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) || k = (int NodeKind.Qname) || k = (int NodeKind.Index) || k = (int NodeKind.Forall) || k = (int NodeKind.Param) || (k = (int NodeKind.Call) && (ast.F4.[o].Idx = (int CallKind.ContractOld) || ast.F4.[o].Idx = (int CallKind.ArrLen) || ast.F4.[o].Idx = (int CallKind.ViewLength)) && ast.F5.[o] >= 0) then
+        elif k = (int NodeKind.Var) || k = (int NodeKind.Field) || k = (int NodeKind.ArrLength) || k = (int NodeKind.Qname) || k = (int NodeKind.Index) || k = (int NodeKind.Forall) || k = (int NodeKind.Param) || (k = (int NodeKind.Call) && (ast.F4.[o].Idx = (int CallKind.ContractOld) || ast.F4.[o].Idx = (int CallKind.ArrLen) || ast.F4.[o].Idx = (int CallKind.ViewLength) || ast.F4.[o].Idx = (int CallKind.ListLen)) && ast.F5.[o] >= 0) then
             // Handle substituted expression directly when `nid` is a formal param mapped to a complex arg expr
             let mutable didSubstExpr = false
             if k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu then
@@ -2154,7 +2154,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                             idx <- altIdx
                 outB.[outOff + abSlot ArithBoundSlot.BaseH] <- kh
                 outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- 0
-                if k = (int NodeKind.ArrLength) || (k = (int NodeKind.Call) && (ast.F4.[o].Idx = (int CallKind.ArrLen) || ast.F4.[o].Idx = (int CallKind.ViewLength))) then
+                if k = (int NodeKind.ArrLength) || (k = (int NodeKind.Call) && (ast.F4.[o].Idx = (int CallKind.ArrLen) || ast.F4.[o].Idx = (int CallKind.ViewLength) || ast.F4.[o].Idx = (int CallKind.ListLen))) then
                     outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
                     outB.[outOff + abSlot ArithBoundSlot.Lo] <- 0
                 if idx >= 0 then
@@ -2309,6 +2309,25 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                     if fv.EqBase.[cIdx] <> 0 && fv.EqBase.[cIdx] <> -2 then
                         outB.[outOff + abSlot ArithBoundSlot.BaseH] <- fv.EqBase.[cIdx]
                         outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- fv.EqOff.[cIdx]
+                // Also merge symbolic pure 1-arg user call assumptions (e.g. `if Set.count s > 0 then Set.minElement s`).
+                if callCk = (int CallKind.User) && ast.F5.[o] >= 0 && ast.Aux.[o] <= -2 then
+                    let khU = ccKeyHash nid src tok ast subParamH subArgNode subCnt 0
+                    if khU <> 0 then
+                        if outB.[outOff + abSlot ArithBoundSlot.BaseH] = 0 then
+                            outB.[outOff + abSlot ArithBoundSlot.BaseH] <- khU
+                            outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- 0
+                        let uIdx = feFind fEnv fMeta khU
+                        if uIdx >= 0 then
+                            if (feHasLo fv (uIdx)) <> 0 && (outB.[outOff + abSlot ArithBoundSlot.HasLo] = 0 || fv.Lo.[uIdx] > outB.[outOff + abSlot ArithBoundSlot.Lo]) then
+                                outB.[outOff + abSlot ArithBoundSlot.HasLo] <- 1
+                                outB.[outOff + abSlot ArithBoundSlot.Lo] <- fv.Lo.[uIdx]
+                            if (feHasHi fv (uIdx)) <> 0 && (outB.[outOff + abSlot ArithBoundSlot.HasHi] = 0 || fv.Hi.[uIdx] < outB.[outOff + abSlot ArithBoundSlot.Hi]) then
+                                outB.[outOff + abSlot ArithBoundSlot.HasHi] <- 1
+                                outB.[outOff + abSlot ArithBoundSlot.Hi] <- fv.Hi.[uIdx]
+                            if (feNeq0 fv (uIdx)) <> 0 then outB.[outOff + abSlot ArithBoundSlot.Neq0] <- 1
+                            if outB.[outOff + abSlot ArithBoundSlot.BaseH] = khU && fv.EqBase.[uIdx] <> 0 && fv.EqBase.[uIdx] <> -2 then
+                                outB.[outOff + abSlot ArithBoundSlot.BaseH] <- fv.EqBase.[uIdx]
+                                outB.[outOff + abSlot ArithBoundSlot.BaseOff] <- fv.EqOff.[uIdx]
 
 /// Compute linear decomposition (baseH, offset) OR interval bounds [hasLo, lo, hasHi, hi, neq0] into `outB` (size 8).
 /// outB: [0]=hasLo, [1]=lo, [2]=hasHi, [3]=hi, [4]=neq0, [5]=baseH, [6]=baseOff

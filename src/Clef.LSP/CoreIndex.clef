@@ -23,7 +23,7 @@ open Clef.LSP.Protocol
 //     and compiler [<Attributes>] directly from installed Clef.Core files.
 // =========================================================================
 
-let literal CORE_IDX_CAP = 512
+let literal CORE_IDX_CAP = 2048
 
 type CoreSymKind =
     | Fn = 0

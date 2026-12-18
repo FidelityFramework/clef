@@ -264,6 +264,18 @@ let rec ccIncHashAst (nid: int) (useCalleeDigests: bool) (fnIface: int array) (f
                     acc.[0] <- (acc.[0] ^^^ cnameH) * 1099511628211
                     if useCalleeDigests && cfi < fnIface.Length then
                         acc.[0] <- (acc.[0] ^^^ fnIface.[cfi]) * 1099511628211
+                    if acc.Length >= 5 && (acc.[4] &&& 4) = 0 then
+                        let cDn = _sFn.DeclNode.[cfo]
+                        if cDn >= 0 && cDn < ast.Kind.Length then
+                            let cB = ast.F5.[cDn]
+                            if cB >= 0 && cB < ast.Kind.Length then
+                                let cBk = int ast.Kind.[cB]
+                                if cBk = (int NodeKind.Require) then
+                                    acc.[4] <- acc.[4] ||| 4
+                                elif cBk = (int NodeKind.Block) && ast.F2.[cB].Idx > 0 then
+                                    let c0 = ex.[ast.F1.[cB].Idx]
+                                    if c0 >= 0 && c0 < ast.Kind.Length && ((int ast.Kind.[c0]) = (int NodeKind.Require) || (int ast.Kind.[c0]) = (int NodeKind.Decreases) || (int ast.Kind.[c0]) = (int NodeKind.Ensure)) then
+                                        acc.[4] <- acc.[4] ||| 4
                 else
                     acc.[1] <- 1
             elif (ck >= (int CallKind.TraceOf) && ck <= (int CallKind.DistDivergence)) || ck = (int CallKind.DistCompose) || ck = (int CallKind.DistGaussian) || ck = (int CallKind.DistRenyi) || ck = (int CallKind.ProofEqualsPointwise) then

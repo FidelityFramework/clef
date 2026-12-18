@@ -1,0 +1,1248 @@
+/// Pure-Clef Wave 4A standard prelude: Lazy<'T>, Seq<'T>, persistent AVL Map<'K,'V> & Set<'T>,
+/// and extended List / Array / View combinators (Sets 0090, 0093, 0096, 0097, 0157, 0205, 0208, 0216, 0237).
+module Clef.Core.Wave4APrelude
+
+/// Deferred single-evaluation memoized value (`Set 0096`, `Set 0097`).
+/// @spec-rule: rule.lazy-expression.type@0096, rule.comparison.lazy-refused@0097
+type Lazy<'T> : noEquality, noComparison =
+    { mutable Forced: bool; mutable Val: Option<'T>; Thunk: unit -> 'T }
+
+/// Operations on deferred `Lazy<'T>` values (`Set 0096`).
+/// @spec-rule: rule.lazy.force.supplied@0096, rule.lazy.force.type@0096, rule.lazy.force.once@0096
+module Lazy =
+    let __make<'T> (thunk: unit -> 'T) : Lazy<'T> =
+        { Forced = false; Val = None; Thunk = thunk }
+
+    let force<'T> (v: Lazy<'T>) : 'T =
+        if v.Forced then
+            match v.Val with
+            | Some x -> x
+            | None -> v.Thunk ()
+        else
+            let r = v.Thunk ()
+            v.Val <- Some r
+            v.Forced <- true
+            r
+
+/// Pull-based deferred sequence (`Set 0090`, `Set 0093`). Each call to `Iter ()` starts a fresh independent iteration.
+/// @spec-rule: rule.sequence-expression.type@0090, rule.sequence.iteration.independent@0090, rule.comparison.sequence-refused@0093
+type Seq<'T> : noEquality, noComparison =
+    { Iter: unit -> (unit -> Option<'T>) }
+
+type seq<'T> = Seq<'T>
+
+/// Deferred sequence producers and short-circuiting consumers (`Set 0157`, `Set 0237`).
+/// @spec-rule: rule.seq.producers.supplied@0157, rule.seq.producers.deferred@0157, rule.seq.take.at-most@0157, rule.seq.consumers.supplied@0157, rule.seq.consumers.short-circuit@0157, rule.collections.additional-ops-supplied@0237
+module Seq =
+    let empty<'T> : Seq<'T> =
+        { Iter = fun () -> fun () -> None }
+
+    let __empty<'T> (_u: unit) : Seq<'T> =
+        { Iter = fun () -> fun () -> None }
+
+    let __make<'T> (iter: unit -> (unit -> Option<'T>)) : Seq<'T> =
+        { Iter = iter }
+
+    let __range (lo: int) (hi: int) : Seq<int> =
+        { Iter = fun () ->
+            let mutable cur = lo
+            fun () ->
+                if cur <= hi then
+                    let v = cur
+                    cur <- cur + 1
+                    Some v
+                else None }
+
+    let __rangeStep (lo: int) (step: int) (hi: int) : Seq<int> =
+        require (step <> 0)
+        { Iter = fun () ->
+            let mutable cur = lo
+            fun () ->
+                if (if step > 0 then cur <= hi else cur >= hi) then
+                    let v = cur
+                    cur <- cur + step
+                    Some v
+                else None }
+
+    let __some<'T> (x: 'T) : Option<'T> = Some x
+
+    let __noneLike<'T> (_sample: 'T) : Option<'T> = None
+
+    let __singleton<'T> (x: 'T) : Seq<'T> =
+        { Iter = fun () ->
+            let mutable doneFlag = false
+            fun () ->
+                if doneFlag then None
+                else
+                    doneFlag <- true
+                    Some x }
+
+    let __delay<'T> (f: unit -> Seq<'T>) : Seq<'T> =
+        { Iter = fun () ->
+            let s = f ()
+            s.Iter () }
+
+    let __while<'T> (cond: unit -> bool) (body: unit -> Seq<'T>) : Seq<'T> =
+        { Iter = fun () ->
+            let mutable cur : Option<unit -> Option<'T>> = None
+            fun () ->
+                let mutable out : Option<'T> = None
+                let mutable go = true
+                while go do
+                    match cur with
+                    | Some it ->
+                        match it () with
+                        | Some v ->
+                            out <- Some v
+                            go <- false
+                        | None ->
+                            cur <- None
+                    | None ->
+                        if cond () then
+                            let sub = body ()
+                            cur <- Some (sub.Iter ())
+                        else
+                            go <- false
+                out }
+
+    let __ofRoView<'T> (v: ReadOnlyView<'T>) : Seq<'T> =
+        { Iter = fun () ->
+            let mutable idx = 0
+            fun () ->
+                if idx >= 0 && idx < v.Length then
+                    let x = v.[idx]
+                    idx <- idx + 1
+                    Some x
+                else None }
+
+    let __ofArray<'T> (arr: 'T array) : Seq<'T> =
+        { Iter = fun () ->
+            let mutable idx = 0
+            fun () ->
+                if idx >= 0 && idx < arr.Length then
+                    let v = arr.[idx]
+                    idx <- idx + 1
+                    Some v
+                else None }
+
+    let __ofList<'T> (xs: list<'T>) : Seq<'T> =
+        { Iter = fun () ->
+            let mutable cur = xs
+            fun () ->
+                match cur with
+                | Empty -> None
+                | h :: t ->
+                    cur <- t
+                    Some h }
+
+    let __ofSeq<'T> (s: Seq<'T>) : Seq<'T> = s
+
+    let map<'T, 'U> (mapping: 'T -> 'U) (source: Seq<'T>) : Seq<'U> =
+        { Iter = fun () ->
+            let it = source.Iter ()
+            fun () ->
+                match it () with
+                | Some x -> Some (mapping x)
+                | None -> None }
+
+    let filter<'T> (predicate: 'T -> bool) (source: Seq<'T>) : Seq<'T> =
+        { Iter = fun () ->
+            let it = source.Iter ()
+            fun () ->
+                let mutable found : Option<'T> = None
+                let mutable go = true
+                while go do
+                    match it () with
+                    | None -> go <- false
+                    | Some x ->
+                        if predicate x then
+                            found <- Some x
+                            go <- false
+                found }
+
+    let append<'T> (first: Seq<'T>) (second: Seq<'T>) : Seq<'T> =
+        { Iter = fun () ->
+            let it1 = first.Iter ()
+            let mutable inSecond = false
+            let mutable it2 : Option<unit -> Option<'T>> = None
+            fun () ->
+                if not inSecond then
+                    match it1 () with
+                    | Some x -> Some x
+                    | None ->
+                        inSecond <- true
+                        let s2 = second.Iter ()
+                        it2 <- Some s2
+                        s2 ()
+                else
+                    match it2 with
+                    | Some s2 -> s2 ()
+                    | None -> None }
+
+    let collect<'T, 'U> (mapping: 'T -> Seq<'U>) (source: Seq<'T>) : Seq<'U> =
+        { Iter = fun () ->
+            let outer = source.Iter ()
+            let mutable inner : Option<unit -> Option<'U>> = None
+            fun () ->
+                let mutable out : Option<'U> = None
+                let mutable go = true
+                while go do
+                    match inner with
+                    | Some inIt ->
+                        match inIt () with
+                        | Some y ->
+                            out <- Some y
+                            go <- false
+                        | None ->
+                            inner <- None
+                    | None ->
+                        match outer () with
+                        | None -> go <- false
+                        | Some x ->
+                            let sub = mapping x
+                            inner <- Some (sub.Iter ())
+                out }
+
+    let take<'T> (count: int) (source: Seq<'T>) : Seq<'T> =
+        { Iter = fun () ->
+            if count <= 0 then
+                fun () -> None
+            else
+                let mutable rem = count
+                let mutable itOpt : Option<unit -> Option<'T>> = None
+                fun () ->
+                    if rem <= 0 then None
+                    else
+                        let it =
+                            match itOpt with
+                            | Some f -> f
+                            | None ->
+                                let f = source.Iter ()
+                                itOpt <- Some f
+                                f
+                        match it () with
+                        | Some x ->
+                            rem <- rem - 1
+                            Some x
+                        | None ->
+                            rem <- 0
+                            None }
+
+    let fold<'S, 'T> (folder: 'S -> 'T -> 'S) (state: 'S) (source: Seq<'T>) : 'S =
+        let it = source.Iter ()
+        let mutable acc = state
+        let mutable go = true
+        while go do
+            match it () with
+            | Some x -> acc <- folder acc x
+            | None -> go <- false
+        acc
+
+    let iter<'T> (action: 'T -> unit) (source: Seq<'T>) : unit =
+        let it = source.Iter ()
+        let mutable go = true
+        while go do
+            match it () with
+            | Some x -> action x
+            | None -> go <- false
+
+    let exists<'T> (predicate: 'T -> bool) (source: Seq<'T>) : bool =
+        let it = source.Iter ()
+        let mutable found = false
+        let mutable go = true
+        while go do
+            match it () with
+            | Some x ->
+                if predicate x then
+                    found <- true
+                    go <- false
+            | None -> go <- false
+        found
+
+    let forall<'T> (predicate: 'T -> bool) (source: Seq<'T>) : bool =
+        let it = source.Iter ()
+        let mutable allOk = true
+        let mutable go = true
+        while go do
+            match it () with
+            | Some x ->
+                if not (predicate x) then
+                    allOk <- false
+                    go <- false
+            | None -> go <- false
+        allOk
+
+    let tryHead<'T> (source: Seq<'T>) : Option<'T> =
+        let it = source.Iter ()
+        it ()
+
+    let tryPick<'T, 'U> (chooser: 'T -> Option<'U>) (source: Seq<'T>) : Option<'U> =
+        let it = source.Iter ()
+        let mutable found : Option<'U> = None
+        let mutable go = true
+        while go do
+            match it () with
+            | Some x ->
+                match chooser x with
+                | Some v ->
+                    found <- Some v
+                    go <- false
+                | None -> ()
+            | None -> go <- false
+        found
+
+    let toList<'T> (source: Seq<'T>) : list<'T> =
+        let it = source.Iter ()
+        let mutable rev : list<'T> = Empty
+        let mutable go = true
+        while go do
+            match it () with
+            | Some x -> rev <- x :: rev
+            | None -> go <- false
+        let mutable res : list<'T> = Empty
+        let mutable cur = rev
+        let mutable go2 = true
+        while go2 do
+            match cur with
+            | Empty -> go2 <- false
+            | h :: t ->
+                res <- h :: res
+                cur <- t
+        res
+
+    let toArray<'T> (source: Seq<'T>) : 'T array =
+        let it = source.Iter ()
+        let mutable rev : list<'T> = Empty
+        let mutable cnt = 0
+        let mutable go = true
+        while go do
+            match it () with
+            | Some x ->
+                rev <- x :: rev
+                cnt <- cnt + 1
+            | None -> go <- false
+        match rev with
+        | Empty -> []
+        | first :: _ ->
+            if cnt <= 0 then []
+            else
+                let out = Array.create cnt first
+                let mutable idx = cnt - 1
+                let mutable cur = rev
+                while idx >= 0 do
+                    invariant (-1 <= idx && idx < cnt)
+                    decreases (idx + 1)
+                    let curIdx = idx
+                    match cur with
+                    | Empty -> ()
+                    | h :: t ->
+                        out.[curIdx] <- h
+                        cur <- t
+                    idx <- curIdx - 1
+                out
+
+/// Extended List module operations (`Set 0208`, `Set 0237`).
+/// Built-in `List.of`, `List.length`, `List.map`, `List.filter`, `List.exists` resolve first.
+/// @spec-rule: rule.list.operations.supplied@0208, rule.list.non-empty-ops.partial@0208, rule.list.non-empty-ops.required@0208, rule.list.tail.partial@0208, rule.collections.additional-ops-supplied@0237, rule.collections.equal-length-and-set-extremes-required@0237
+module List =
+    let empty<'T> : list<'T> = Empty
+
+    let isEmpty<'T> (xs: list<'T>) : bool =
+        match xs with
+        | Empty -> true
+        | _ -> false
+
+    let cons<'T> (head: 'T) (tail: list<'T>) : list<'T> = head :: tail
+
+    let tryHead<'T> (xs: list<'T>) : Option<'T> =
+        match xs with
+        | Empty -> None
+        | h :: _ -> Some h
+
+    let rec tryLast<'T> (xs: list<'T>) : Option<'T> =
+        match xs with
+        | Empty -> None
+        | h :: Empty -> Some h
+        | _ :: t -> tryLast t
+
+    let rec tryItem<'T> (index: int) (xs: list<'T>) : Option<'T> =
+        if index < 0 then None
+        else
+            match xs with
+            | Empty -> None
+            | h :: t ->
+                if index = 0 then Some h
+                else tryItem (index - 1) t
+
+    let head<'T> (xs: list<'T>) : 'T =
+        require (not (isEmpty xs))
+        match xs with
+        | h :: _ -> h
+        | Empty -> head xs
+
+    let tail<'T> (xs: list<'T>) : list<'T> =
+        require (not (isEmpty xs))
+        match xs with
+        | _ :: t -> t
+        | Empty -> Empty
+
+    let rec __lastFrom<'T> (cur: 'T) (rest: list<'T>) : 'T =
+        match rest with
+        | Empty -> cur
+        | h :: t -> __lastFrom h t
+
+    let last<'T> (xs: list<'T>) : 'T =
+        require (not (isEmpty xs))
+        match xs with
+        | h :: t -> __lastFrom h t
+        | Empty -> last xs
+
+    let rec fold<'S, 'T> (folder: 'S -> 'T -> 'S) (state: 'S) (xs: list<'T>) : 'S =
+        match xs with
+        | Empty -> state
+        | h :: t -> fold folder (folder state h) t
+
+    let rev<'T> (xs: list<'T>) : list<'T> =
+        fold (fun acc x -> x :: acc) Empty xs
+
+    let foldBack<'T, 'S> (folder: 'T -> 'S -> 'S) (xs: list<'T>) (state: 'S) : 'S =
+        fold (fun acc x -> folder x acc) state (rev xs)
+
+    let append<'T> (a: list<'T>) (b: list<'T>) : list<'T> =
+        fold (fun acc x -> x :: acc) b (rev a)
+
+    let collect<'T, 'U> (mapping: 'T -> list<'U>) (xs: list<'T>) : list<'U> =
+        let emptyU : list<'U> = Empty
+        let revAll =
+            fold (fun (acc: list<'U>) x ->
+                fold (fun (inner: list<'U>) y -> y :: inner) acc (mapping x)
+            ) emptyU xs
+        rev revAll
+
+    let rec forall<'T> (predicate: 'T -> bool) (xs: list<'T>) : bool =
+        match xs with
+        | Empty -> true
+        | h :: t -> if predicate h then forall predicate t else false
+
+    let rec contains<'T when 'T : equality> (value: 'T) (xs: list<'T>) : bool =
+        match xs with
+        | Empty -> false
+        | h :: t -> if h = value then true else contains value t
+
+    let rec tryPick<'T, 'U> (chooser: 'T -> Option<'U>) (xs: list<'T>) : Option<'U> =
+        match xs with
+        | Empty -> None
+        | h :: t ->
+            match chooser h with
+            | Some v -> Some v
+            | None -> tryPick chooser t
+
+    let rec tryFind<'T> (predicate: 'T -> bool) (xs: list<'T>) : Option<'T> =
+        match xs with
+        | Empty -> None
+        | h :: t -> if predicate h then Some h else tryFind predicate t
+
+    let reduce<'T> (reduction: 'T -> 'T -> 'T) (xs: list<'T>) : 'T =
+        require (not (isEmpty xs))
+        match xs with
+        | h :: t -> fold reduction h t
+        | Empty -> reduce reduction xs
+
+    let min<'T when 'T : comparison> (xs: list<'T>) : 'T =
+        require (not (isEmpty xs))
+        reduce (fun a b -> if b < a then b else a) xs
+
+    let max<'T when 'T : comparison> (xs: list<'T>) : 'T =
+        require (not (isEmpty xs))
+        reduce (fun a b -> if b > a then b else a) xs
+
+    let minBy<'T, 'K when 'K : comparison> (proj: 'T -> 'K) (xs: list<'T>) : 'T =
+        require (not (isEmpty xs))
+        reduce (fun a b -> if proj b < proj a then b else a) xs
+
+    let maxBy<'T, 'K when 'K : comparison> (proj: 'T -> 'K) (xs: list<'T>) : 'T =
+        require (not (isEmpty xs))
+        reduce (fun a b -> if proj b > proj a then b else a) xs
+
+    let sum (xs: list<int>) : int =
+        fold (fun acc x -> acc + x) 0 xs
+
+    let sumBy<'T> (proj: 'T -> int) (xs: list<'T>) : int =
+        fold (fun acc x -> acc + proj x) 0 xs
+
+    let average (xs: list<float>) : float =
+        let mutable total = 0.0
+        let mutable cnt = 0
+        let mutable cur = xs
+        let mutable go = true
+        while go do
+            match cur with
+            | Empty -> go <- false
+            | h :: t ->
+                total <- total + h
+                cnt <- cnt + 1
+                cur <- t
+        if cnt > 0 then total / float cnt else 0.0
+
+    let rec __insertSortedBy<'T, 'K when 'K : comparison> (proj: 'T -> 'K) (x: 'T) (xs: list<'T>) : list<'T> =
+        match xs with
+        | Empty -> x :: Empty
+        | h :: t ->
+            if proj x <= proj h then x :: xs
+            else h :: __insertSortedBy proj x t
+
+    let sortBy<'T, 'K when 'K : comparison> (proj: 'T -> 'K) (xs: list<'T>) : list<'T> =
+        fold (fun acc x -> __insertSortedBy proj x acc) Empty xs
+
+    let sort<'T when 'T : comparison> (xs: list<'T>) : list<'T> =
+        sortBy (fun x -> x) xs
+
+    let rec __zipRev<'A, 'B> (a: list<'A>) (b: list<'B>) (acc: list<'A * 'B>) : list<'A * 'B> =
+        match a, b with
+        | ha :: ta, hb :: tb -> __zipRev ta tb ((ha, hb) :: acc)
+        | _ -> acc
+
+    let zip<'A, 'B> (a: list<'A>) (b: list<'B>) : list<'A * 'B> =
+        require (List.length a = List.length b)
+        rev (__zipRev a b Empty)
+
+    let rec __map2Rev<'A, 'B, 'C> (f: 'A -> 'B -> 'C) (a: list<'A>) (b: list<'B>) (acc: list<'C>) : list<'C> =
+        match a, b with
+        | ha :: ta, hb :: tb -> __map2Rev f ta tb (f ha hb :: acc)
+        | _ -> acc
+
+    let map2<'A, 'B, 'C> (mapping: 'A -> 'B -> 'C) (a: list<'A>) (b: list<'B>) : list<'C> =
+        require (List.length a = List.length b)
+        rev (__map2Rev mapping a b Empty)
+
+    let rec __fold2<'S, 'A, 'B> (f: 'S -> 'A -> 'B -> 'S) (s: 'S) (a: list<'A>) (b: list<'B>) : 'S =
+        match a, b with
+        | ha :: ta, hb :: tb -> __fold2 f (f s ha hb) ta tb
+        | _ -> s
+
+    let fold2<'S, 'A, 'B> (folder: 'S -> 'A -> 'B -> 'S) (state: 'S) (a: list<'A>) (b: list<'B>) : 'S =
+        require (List.length a = List.length b)
+        __fold2 folder state a b
+
+/// Extended Array module operations (`Set 0216`, `Set 0237`).
+/// Built-in `zeroCreate`, `create`, `init`, `blit`, `length`, `map`, `filter`, `exists`, `slice`, `take`, `skip`, `copy` resolve first.
+/// @spec-rule: rule.array.operations.supplied@0216, rule.array.non-empty-ops.partial@0216, rule.array.non-empty-ops.required@0216, rule.collections.additional-ops-supplied@0237, rule.collections.equal-length-and-set-extremes-required@0237
+module Array =
+    let isEmpty<'T> (arr: 'T array) : bool = arr.Length = 0
+
+    let head<'T> (arr: 'T array) : 'T =
+        require (arr.Length > 0)
+        arr.[0]
+
+    let last<'T> (arr: 'T array) : 'T =
+        require (arr.Length > 0)
+        arr.[arr.Length - 1]
+
+    let tryHead<'T> (arr: 'T array) : Option<'T> =
+        if arr.Length > 0 then Some arr.[0] else None
+
+    let tryLast<'T> (arr: 'T array) : Option<'T> =
+        if arr.Length > 0 then Some arr.[arr.Length - 1] else None
+
+    let tryItem<'T> (index: int) (arr: 'T array) : Option<'T> =
+        if index >= 0 && index < arr.Length then Some arr.[index] else None
+
+    let tryFind<'T> (predicate: 'T -> bool) (arr: 'T array) : Option<'T> =
+        let n = arr.Length
+        let mutable i = 0
+        let mutable hit : Option<'T> = None
+        while i < n && Option.isNone hit do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            if predicate arr.[cur] then hit <- Some arr.[cur]
+            i <- cur + 1
+        hit
+
+    let fold<'S, 'T> (folder: 'S -> 'T -> 'S) (state: 'S) (arr: 'T array) : 'S =
+        let n = arr.Length
+        let mutable acc = state
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            acc <- folder acc arr.[cur]
+            i <- cur + 1
+        acc
+
+    let foldBack<'T, 'S> (folder: 'T -> 'S -> 'S) (arr: 'T array) (state: 'S) : 'S =
+        let mutable acc = state
+        let mutable i = arr.Length - 1
+        while i >= 0 do
+            invariant (-1 <= i && i < arr.Length)
+            decreases (i + 1)
+            let cur = i
+            acc <- folder arr.[cur] acc
+            i <- cur - 1
+        acc
+
+    let iter<'T> (action: 'T -> unit) (arr: 'T array) : unit =
+        let n = arr.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            action arr.[cur]
+            i <- cur + 1
+
+    let iteri<'T> (action: int -> 'T -> unit) (arr: 'T array) : unit =
+        let n = arr.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            action cur arr.[cur]
+            i <- cur + 1
+
+    let forall<'T> (predicate: 'T -> bool) (arr: 'T array) : bool =
+        let n = arr.Length
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            if not (predicate arr.[cur]) then ok <- false
+            i <- cur + 1
+        ok
+
+    let contains<'T when 'T : equality> (value: 'T) (arr: 'T array) : bool =
+        let n = arr.Length
+        let mutable hit = false
+        let mutable i = 0
+        while i < n && not hit do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            if arr.[i] = value then hit <- true
+            i <- i + 1
+        hit
+
+    let reduce<'T> (reduction: 'T -> 'T -> 'T) (arr: 'T array) : 'T =
+        require (arr.Length > 0)
+        let n = arr.Length
+        let mutable acc = arr.[0]
+        let mutable i = 1
+        while i < n do
+            invariant (1 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            acc <- reduction acc arr.[cur]
+            i <- cur + 1
+        acc
+
+    let min<'T when 'T : comparison> (arr: 'T array) : 'T =
+        require (arr.Length > 0)
+        reduce (fun a b -> if b < a then b else a) arr
+
+    let max<'T when 'T : comparison> (arr: 'T array) : 'T =
+        require (arr.Length > 0)
+        reduce (fun a b -> if b > a then b else a) arr
+
+    let minBy<'T, 'K when 'K : comparison> (proj: 'T -> 'K) (arr: 'T array) : 'T =
+        require (arr.Length > 0)
+        reduce (fun a b -> if proj b < proj a then b else a) arr
+
+    let maxBy<'T, 'K when 'K : comparison> (proj: 'T -> 'K) (arr: 'T array) : 'T =
+        require (arr.Length > 0)
+        reduce (fun a b -> if proj b > proj a then b else a) arr
+
+    let mapi<'T, 'U> (mapping: int -> 'T -> 'U) (arr: 'T array) : 'U array =
+        let n = arr.Length
+        if n <= 0 then []
+        else
+            let first = mapping 0 arr.[0]
+            let out = Array.create n first
+            let mutable i = 1
+            while i < n do
+                invariant (1 <= i && i <= n)
+                decreases (n - i)
+                let cur = i
+                out.[cur] <- mapping cur arr.[cur]
+                i <- cur + 1
+            out
+
+    let rev<'T> (arr: 'T array) : 'T array =
+        let n = arr.Length
+        if n <= 0 then []
+        else
+            let out = Array.create n arr.[n - 1]
+            let mutable i = 1
+            while i < n do
+                invariant (1 <= i && i <= n)
+                decreases (n - i)
+                out.[i] <- arr.[n - 1 - i]
+                i <- i + 1
+            out
+
+    let append<'T> (a: 'T array) (b: 'T array) : 'T array =
+        let na = a.Length
+        let nb = b.Length
+        let tot = na + nb
+        if tot <= 0 then []
+        else
+            let seed = if na > 0 then a.[0] else b.[0]
+            let out = Array.create tot seed
+            let mutable i = 0
+            while i < na do
+                invariant (0 <= i && i <= na)
+                decreases (na - i)
+                out.[i] <- a.[i]
+                i <- i + 1
+            let mutable j = 0
+            while j < nb do
+                invariant (0 <= j && j <= nb)
+                decreases (nb - j)
+                out.[na + j] <- b.[j]
+                j <- j + 1
+            out
+
+    let concat<'T> (arrays: ('T array) array) : 'T array =
+        let m = arrays.Length
+        let mutable tot = 0
+        let mutable firstNonEmpty = -1
+        let mutable k = 0
+        while k < m do
+            invariant (0 <= k && k <= m)
+            decreases (m - k)
+            let ak = arrays.[k]
+            if ak.Length > 0 then
+                if firstNonEmpty < 0 then firstNonEmpty <- k
+                tot <- tot + ak.Length
+            k <- k + 1
+        if tot <= 0 || firstNonEmpty < 0 then []
+        else
+            let seed = arrays.[firstNonEmpty].[0]
+            let out = Array.create tot seed
+            let mutable pos = 0
+            let mutable i = 0
+            while i < m do
+                invariant (0 <= i && i <= m && pos >= 0 && pos <= tot)
+                decreases (m - i)
+                let ai = arrays.[i]
+                let ni = ai.Length
+                let mutable j = 0
+                while j < ni && pos < tot do
+                    invariant (0 <= j && j <= ni && pos >= 0 && pos <= tot)
+                    decreases (ni - j)
+                    out.[pos] <- ai.[j]
+                    pos <- pos + 1
+                    j <- j + 1
+                i <- i + 1
+            out
+
+    let toList<'T> (arr: 'T array) : list<'T> = List.of arr
+
+    let toSeq<'T> (arr: 'T array) : Seq<'T> = Seq.__ofArray arr
+
+    let ofList<'T> (xs: list<'T>) : 'T array = Seq.toArray (Seq.__ofList xs)
+
+    let ofSeq<'T> (s: Seq<'T>) : 'T array = Seq.toArray s
+
+    let zip<'A, 'B> (a: 'A array) (b: 'B array) : ('A * 'B) array =
+        require (a.Length = b.Length)
+        let n = a.Length
+        if n <= 0 then []
+        else
+            let out = Array.create n (a.[0], b.[0])
+            let mutable i = 1
+            while i < n do
+                invariant (1 <= i && i <= n)
+                decreases (n - i)
+                out.[i] <- (a.[i], b.[i])
+                i <- i + 1
+            out
+
+    let map2<'A, 'B, 'C> (mapping: 'A -> 'B -> 'C) (a: 'A array) (b: 'B array) : 'C array =
+        require (a.Length = b.Length)
+        let n = a.Length
+        if n <= 0 then []
+        else
+            let out = Array.create n (mapping a.[0] b.[0])
+            let mutable i = 1
+            while i < n do
+                invariant (1 <= i && i <= n)
+                decreases (n - i)
+                let cur = i
+                out.[cur] <- mapping a.[cur] b.[cur]
+                i <- cur + 1
+            out
+
+    let iter2<'A, 'B> (action: 'A -> 'B -> unit) (a: 'A array) (b: 'B array) : unit =
+        require (a.Length = b.Length)
+        let n = a.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            action a.[cur] b.[cur]
+            i <- cur + 1
+
+    let sortInPlace<'T when 'T : comparison> (arr: 'T array) : unit =
+        let v = View.ofArray arr
+        let n = v.Length
+        if n > 1 then
+            let mutable i = 1
+            while i < n do
+                invariant (1 <= i && i <= n)
+                decreases (n - i)
+                let key = v.[i]
+                let mutable j = i - 1
+                while j >= 0 && v.[j] > key do
+                    invariant (-1 <= j && j < i)
+                    decreases (j + 1)
+                    v.[j + 1] <- v.[j]
+                    j <- j - 1
+                v.[j + 1] <- key
+                i <- i + 1
+
+/// Extended View module operations (`Set 0216`).
+/// Built-in `ofArray`, `asReadOnly`, `length`, `slice`, `toArray`, `disjoint`, `itemRef` resolve first.
+/// @spec-rule: rule.view.operations.supplied@0216
+module View =
+    let isEmpty<'T> (v: ReadOnlyView<'T>) : bool = v.Length = 0
+
+    let copyTo<'T> (src: ReadOnlyView<'T>) (dst: View<'T>) : unit =
+        require (src.Length <= dst.Length)
+        let n = src.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            dst.[i] <- src.[i]
+            i <- i + 1
+
+    let fold<'S, 'T> (folder: 'S -> 'T -> 'S) (state: 'S) (v: ReadOnlyView<'T>) : 'S =
+        let n = v.Length
+        let mutable acc = state
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            acc <- folder acc v.[cur]
+            i <- cur + 1
+        acc
+
+    let iter<'T> (action: 'T -> unit) (v: ReadOnlyView<'T>) : unit =
+        let n = v.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            action v.[cur]
+            i <- cur + 1
+
+    let exists<'T> (predicate: 'T -> bool) (v: ReadOnlyView<'T>) : bool =
+        let n = v.Length
+        let mutable hit = false
+        let mutable i = 0
+        while i < n && not hit do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            if predicate v.[cur] then hit <- true
+            i <- cur + 1
+        hit
+
+    let forall<'T> (predicate: 'T -> bool) (v: ReadOnlyView<'T>) : bool =
+        let n = v.Length
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let cur = i
+            if not (predicate v.[cur]) then ok <- false
+            i <- cur + 1
+        ok
+
+/// Persistent immutable AVL Map (`Set 0205`, `Set 0237`).
+/// @spec-rule: rule.map.supplied@0205, rule.map-and-set.sentinel-zero@0205, rule.map.find.partial@0205, rule.map.find.required@0205, rule.collections.additional-ops-supplied@0237
+type Map<'K, 'V> =
+    | MapEmpty
+    | MapNode of int * 'K * 'V * Map<'K, 'V> * Map<'K, 'V>
+
+module Map =
+    let empty<'K, 'V when 'K : comparison> : Map<'K, 'V> = MapEmpty
+
+    let __height<'K, 'V> (m: Map<'K, 'V>) : int =
+        match m with
+        | MapEmpty -> 0
+        | MapNode (h, _, _, _, _) -> h
+
+    let isEmpty<'K, 'V> (m: Map<'K, 'V>) : bool = __height m = 0
+
+    let rec count<'K, 'V> (m: Map<'K, 'V>) : int =
+        decreases m
+        ensure fun r -> r >= 0
+        match m with
+        | MapEmpty -> 0
+        | MapNode (_, _, _, l, r) ->
+            let total = 1 + count l + count r
+            if total >= 0 then total else 0
+
+    let __mk<'K, 'V> (k: 'K) (v: 'V) (l: Map<'K, 'V>) (r: Map<'K, 'V>) : Map<'K, 'V> =
+        let hl = __height l
+        let hr = __height r
+        let h = (if hl > hr then hl else hr) + 1
+        MapNode (h, k, v, l, r)
+
+    let __balance<'K, 'V> (k: 'K) (v: 'V) (l: Map<'K, 'V>) (r: Map<'K, 'V>) : Map<'K, 'V> =
+        let hl = __height l
+        let hr = __height r
+        if hl > hr + 1 then
+            match l with
+            | MapNode (_, lk, lv, ll, lr) ->
+                if __height ll >= __height lr then
+                    __mk lk lv ll (__mk k v lr r)
+                else
+                    match lr with
+                    | MapNode (_, lrk, lrv, lrl, lrr) ->
+                        __mk lrk lrv (__mk lk lv ll lrl) (__mk k v lrr r)
+                    | MapEmpty -> __mk k v l r
+            | MapEmpty -> __mk k v l r
+        elif hr > hl + 1 then
+            match r with
+            | MapNode (_, rk, rv, rl, rr) ->
+                if __height rr >= __height rl then
+                    __mk rk rv (__mk k v l rl) rr
+                else
+                    match rl with
+                    | MapNode (_, rlk, rlv, rll, rlr) ->
+                        __mk rlk rlv (__mk k v l rll) (__mk rk rv rlr rr)
+                    | MapEmpty -> __mk k v l r
+            | MapEmpty -> __mk k v l r
+        else
+            __mk k v l r
+
+    let rec tryFind<'K, 'V when 'K : comparison> (key: 'K) (m: Map<'K, 'V>) : Option<'V> =
+        match m with
+        | MapEmpty -> None
+        | MapNode (_, k, v, l, r) ->
+            if key < k then tryFind key l
+            elif key > k then tryFind key r
+            else Some v
+
+    let rec containsKey<'K, 'V when 'K : comparison> (key: 'K) (m: Map<'K, 'V>) : bool =
+        decreases m
+        match m with
+        | MapEmpty -> false
+        | MapNode (_, k, _, l, r) ->
+            if key < k then containsKey key l
+            elif key > k then containsKey key r
+            else true
+
+    let rec __findWithFallback<'K, 'V when 'K : comparison> (key: 'K) (fallback: 'V) (m: Map<'K, 'V>) : 'V =
+        match m with
+        | MapEmpty -> fallback
+        | MapNode (_, k, v, l, r) ->
+            if key < k then __findWithFallback key v l
+            elif key > k then __findWithFallback key v r
+            else v
+
+    let find<'K, 'V when 'K : comparison> (key: 'K) (m: Map<'K, 'V>) : 'V =
+        require (containsKey key m)
+        match m with
+        | MapNode (_, k, v, l, r) ->
+            if key < k then __findWithFallback key v l
+            elif key > k then __findWithFallback key v r
+            else v
+        | MapEmpty -> find key m
+
+    let rec add<'K, 'V when 'K : comparison> (key: 'K) (value: 'V) (m: Map<'K, 'V>) : Map<'K, 'V> =
+        match m with
+        | MapEmpty -> MapNode (1, key, value, MapEmpty, MapEmpty)
+        | MapNode (h, k, v, l, r) ->
+            if key < k then __balance k v (add key value l) r
+            elif key > k then __balance k v l (add key value r)
+            else MapNode (h, key, value, l, r)
+
+    let rec __removeMin<'K, 'V> (k: 'K) (v: 'V) (l: Map<'K, 'V>) (r: Map<'K, 'V>) : 'K * 'V * Map<'K, 'V> =
+        match l with
+        | MapEmpty -> (k, v, r)
+        | MapNode (_, lk, lv, ll, lr) ->
+            let (mk, mv, nl) = __removeMin lk lv ll lr
+            (mk, mv, __balance k v nl r)
+
+    let rec remove<'K, 'V when 'K : comparison> (key: 'K) (m: Map<'K, 'V>) : Map<'K, 'V> =
+        match m with
+        | MapEmpty -> MapEmpty
+        | MapNode (_, k, v, l, r) ->
+            if key < k then __balance k v (remove key l) r
+            elif key > k then __balance k v l (remove key r)
+            else
+                match l, r with
+                | MapEmpty, _ -> r
+                | _, MapEmpty -> l
+                | _, MapNode (_, rk, rv, rl, rr) ->
+                    let (mk, mv, nr) = __removeMin rk rv rl rr
+                    __balance mk mv l nr
+
+    let change<'K, 'V when 'K : comparison> (key: 'K) (f: Option<'V> -> Option<'V>) (m: Map<'K, 'V>) : Map<'K, 'V> =
+        match f (tryFind key m) with
+        | Some v -> add key v m
+        | None -> remove key m
+
+    let rec map<'K, 'V, 'U when 'K : comparison> (mapping: 'K -> 'V -> 'U) (m: Map<'K, 'V>) : Map<'K, 'U> =
+        match m with
+        | MapEmpty -> MapEmpty
+        | MapNode (h, k, v, l, r) -> MapNode (h, k, mapping k v, map mapping l, map mapping r)
+
+    let rec fold<'S, 'K, 'V> (folder: 'S -> 'K -> 'V -> 'S) (state: 'S) (m: Map<'K, 'V>) : 'S =
+        match m with
+        | MapEmpty -> state
+        | MapNode (_, k, v, l, r) ->
+            let s1 = fold folder state l
+            let s2 = folder s1 k v
+            fold folder s2 r
+
+    let filter<'K, 'V when 'K : comparison> (predicate: 'K -> 'V -> bool) (m: Map<'K, 'V>) : Map<'K, 'V> =
+        fold (fun acc k v -> if predicate k v then add k v acc else acc) MapEmpty m
+
+    let rec iter<'K, 'V> (action: 'K -> 'V -> unit) (m: Map<'K, 'V>) : unit =
+        match m with
+        | MapEmpty -> ()
+        | MapNode (_, k, v, l, r) ->
+            iter action l
+            action k v
+            iter action r
+
+    let rec forall<'K, 'V> (predicate: 'K -> 'V -> bool) (m: Map<'K, 'V>) : bool =
+        match m with
+        | MapEmpty -> true
+        | MapNode (_, k, v, l, r) ->
+            forall predicate l && predicate k v && forall predicate r
+
+    let rec exists<'K, 'V> (predicate: 'K -> 'V -> bool) (m: Map<'K, 'V>) : bool =
+        match m with
+        | MapEmpty -> false
+        | MapNode (_, k, v, l, r) ->
+            exists predicate l || predicate k v || exists predicate r
+
+    let rec __toListAcc<'K, 'V> (m: Map<'K, 'V>) (acc: list<'K * 'V>) : list<'K * 'V> =
+        match m with
+        | MapEmpty -> acc
+        | MapNode (_, k, v, l, r) ->
+            let rAcc = __toListAcc r acc
+            __toListAcc l ((k, v) :: rAcc)
+
+    let toList<'K, 'V> (m: Map<'K, 'V>) : list<'K * 'V> = __toListAcc m Empty
+
+    let toSeq<'K, 'V> (m: Map<'K, 'V>) : Seq<'K * 'V> = Seq.__ofList (toList m)
+
+    let keys<'K, 'V> (m: Map<'K, 'V>) : Seq<'K> = Seq.map (fun kv -> fst kv) (toSeq m)
+
+    let values<'K, 'V> (m: Map<'K, 'V>) : Seq<'V> = Seq.map (fun kv -> snd kv) (toSeq m)
+
+    let ofList<'K, 'V when 'K : comparison> (xs: list<'K * 'V>) : Map<'K, 'V> =
+        List.fold (fun acc kv -> add (fst kv) (snd kv) acc) MapEmpty xs
+
+    let ofSeq<'K, 'V when 'K : comparison> (s: Seq<'K * 'V>) : Map<'K, 'V> =
+        Seq.fold (fun acc kv -> add (fst kv) (snd kv) acc) MapEmpty s
+
+    let ofArray<'K, 'V when 'K : comparison> (arr: ('K * 'V) array) : Map<'K, 'V> =
+        Array.fold (fun acc kv -> add (fst kv) (snd kv) acc) MapEmpty arr
+
+/// Persistent immutable AVL Set (`Set 0205`, `Set 0237`).
+/// @spec-rule: rule.set.supplied@0205, rule.map-and-set.sentinel-zero@0205, rule.collections.additional-ops-supplied@0237, rule.collections.equal-length-and-set-extremes-required@0237
+type Set<'T> =
+    | SetEmpty
+    | SetNode of int * 'T * Set<'T> * Set<'T>
+
+module Set =
+    let empty<'T when 'T : comparison> : Set<'T> = SetEmpty
+
+    let __height<'T> (s: Set<'T>) : int =
+        match s with
+        | SetEmpty -> 0
+        | SetNode (h, _, _, _) -> h
+
+    let isEmpty<'T> (s: Set<'T>) : bool =
+        match s with
+        | SetEmpty -> true
+        | _ -> false
+
+    let rec count<'T> (s: Set<'T>) : int =
+        decreases s
+        ensure fun r -> r >= 0 && (r = 0 || not (isEmpty s))
+        match s with
+        | SetEmpty -> 0
+        | SetNode (_, _, l, r) ->
+            let total = 1 + count l + count r
+            if total >= 0 then total else 0
+
+    let singleton<'T when 'T : comparison> (x: 'T) : Set<'T> =
+        SetNode (1, x, SetEmpty, SetEmpty)
+
+    let __mk<'T> (x: 'T) (l: Set<'T>) (r: Set<'T>) : Set<'T> =
+        let hl = __height l
+        let hr = __height r
+        let h = (if hl > hr then hl else hr) + 1
+        SetNode (h, x, l, r)
+
+    let __balance<'T> (x: 'T) (l: Set<'T>) (r: Set<'T>) : Set<'T> =
+        let hl = __height l
+        let hr = __height r
+        if hl > hr + 1 then
+            match l with
+            | SetNode (_, lx, ll, lr) ->
+                if __height ll >= __height lr then
+                    __mk lx ll (__mk x lr r)
+                else
+                    match lr with
+                    | SetNode (_, lrx, lrl, lrr) ->
+                        __mk lrx (__mk lx ll lrl) (__mk x lrr r)
+                    | SetEmpty -> __mk x l r
+            | SetEmpty -> __mk x l r
+        elif hr > hl + 1 then
+            match r with
+            | SetNode (_, rx, rl, rr) ->
+                if __height rr >= __height rl then
+                    __mk rx (__mk x l rl) rr
+                else
+                    match rl with
+                    | SetNode (_, rlx, rll, rlr) ->
+                        __mk rlx (__mk x l rll) (__mk rx rlr rr)
+                    | SetEmpty -> __mk x l r
+            | SetEmpty -> __mk x l r
+        else
+            __mk x l r
+
+    let rec contains<'T when 'T : comparison> (x: 'T) (s: Set<'T>) : bool =
+        decreases s
+        match s with
+        | SetEmpty -> false
+        | SetNode (_, k, l, r) ->
+            if x < k then contains x l
+            elif x > k then contains x r
+            else true
+
+    let rec add<'T when 'T : comparison> (x: 'T) (s: Set<'T>) : Set<'T> =
+        match s with
+        | SetEmpty -> SetNode (1, x, SetEmpty, SetEmpty)
+        | SetNode (_, k, l, r) ->
+            if x < k then __balance k (add x l) r
+            elif x > k then __balance k l (add x r)
+            else s
+
+    let rec __removeMin<'T> (x: 'T) (l: Set<'T>) (r: Set<'T>) : 'T * Set<'T> =
+        match l with
+        | SetEmpty -> (x, r)
+        | SetNode (_, lx, ll, lr) ->
+            let (mx, nl) = __removeMin lx ll lr
+            (mx, __balance x nl r)
+
+    let rec remove<'T when 'T : comparison> (x: 'T) (s: Set<'T>) : Set<'T> =
+        match s with
+        | SetEmpty -> SetEmpty
+        | SetNode (_, k, l, r) ->
+            if x < k then __balance k (remove x l) r
+            elif x > k then __balance k l (remove x r)
+            else
+                match l, r with
+                | SetEmpty, _ -> r
+                | _, SetEmpty -> l
+                | _, SetNode (_, rk, rl, rr) ->
+                    let (mx, nr) = __removeMin rk rl rr
+                    __balance mx l nr
+
+    let rec fold<'S, 'T> (folder: 'S -> 'T -> 'S) (state: 'S) (s: Set<'T>) : 'S =
+        match s with
+        | SetEmpty -> state
+        | SetNode (_, x, l, r) ->
+            let s1 = fold folder state l
+            let s2 = folder s1 x
+            fold folder s2 r
+
+    let rec iter<'T> (action: 'T -> unit) (s: Set<'T>) : unit =
+        match s with
+        | SetEmpty -> ()
+        | SetNode (_, x, l, r) ->
+            iter action l
+            action x
+            iter action r
+
+    let rec forall<'T> (predicate: 'T -> bool) (s: Set<'T>) : bool =
+        match s with
+        | SetEmpty -> true
+        | SetNode (_, x, l, r) ->
+            forall predicate l && predicate x && forall predicate r
+
+    let rec exists<'T> (predicate: 'T -> bool) (s: Set<'T>) : bool =
+        match s with
+        | SetEmpty -> false
+        | SetNode (_, x, l, r) ->
+            exists predicate l || predicate x || exists predicate r
+
+    let isSubset<'T when 'T : comparison> (a: Set<'T>) (b: Set<'T>) : bool =
+        forall (fun x -> contains x b) a
+
+    let isSuperset<'T when 'T : comparison> (a: Set<'T>) (b: Set<'T>) : bool =
+        isSubset b a
+
+    let union<'T when 'T : comparison> (a: Set<'T>) (b: Set<'T>) : Set<'T> =
+        fold (fun acc x -> add x acc) a b
+
+    let intersect<'T when 'T : comparison> (a: Set<'T>) (b: Set<'T>) : Set<'T> =
+        fold (fun acc x -> if contains x b then add x acc else acc) SetEmpty a
+
+    let difference<'T when 'T : comparison> (a: Set<'T>) (b: Set<'T>) : Set<'T> =
+        fold (fun acc x -> remove x acc) a b
+
+    let rec __minFrom<'T> (cur: 'T) (l: Set<'T>) : 'T =
+        match l with
+        | SetEmpty -> cur
+        | SetNode (_, x, ll, _) -> __minFrom x ll
+
+    let rec __maxFrom<'T> (cur: 'T) (r: Set<'T>) : 'T =
+        match r with
+        | SetEmpty -> cur
+        | SetNode (_, x, _, rr) -> __maxFrom x rr
+
+    let minElement<'T when 'T : comparison> (s: Set<'T>) : 'T =
+        require (count s > 0)
+        match s with
+        | SetNode (_, x, l, _) -> __minFrom x l
+        | SetEmpty ->
+            let _ = count s
+            minElement s
+
+    let maxElement<'T when 'T : comparison> (s: Set<'T>) : 'T =
+        require (count s > 0)
+        match s with
+        | SetNode (_, x, _, r) -> __maxFrom x r
+        | SetEmpty ->
+            let _ = count s
+            maxElement s
+
+    let rec __toListAcc<'T> (s: Set<'T>) (acc: list<'T>) : list<'T> =
+        match s with
+        | SetEmpty -> acc
+        | SetNode (_, x, l, r) ->
+            let rAcc = __toListAcc r acc
+            __toListAcc l (x :: rAcc)
+
+    let toList<'T> (s: Set<'T>) : list<'T> = __toListAcc s Empty
+
+    let toSeq<'T> (s: Set<'T>) : Seq<'T> = Seq.__ofList (toList s)
+
+    let toArray<'T> (s: Set<'T>) : 'T array = Seq.toArray (toSeq s)
+
+    let ofList<'T when 'T : comparison> (xs: list<'T>) : Set<'T> =
+        List.fold (fun acc x -> add x acc) SetEmpty xs
+
+    let ofSeq<'T when 'T : comparison> (s: Seq<'T>) : Set<'T> =
+        Seq.fold (fun acc x -> add x acc) SetEmpty s
+
+    let ofArray<'T when 'T : comparison> (arr: 'T array) : Set<'T> =
+        Array.fold (fun acc x -> add x acc) SetEmpty arr

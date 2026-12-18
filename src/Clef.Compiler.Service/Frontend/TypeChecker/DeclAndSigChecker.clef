@@ -1167,7 +1167,8 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                     let tpT1 = ast.F1.[mcn].Idx
                     let memNT = ast.F3.[mcn].Idx
                     let sigTN = ast.F4.[mcn].Idx
-                    let isStatMc = ast.F5.[mcn] <> 0
+                    let mcKindD = ast.F5.[mcn]
+                    let isStatMc = mcKindD <> 0
                     // Look for closed-set constraint on the same `tpT1` in `cmF`
                     let mutable csi = 0
                     while csi < csCn do
@@ -1182,16 +1183,23 @@ let registerFnAndLitDecls (dStart: int) (dCnt: int) (ownerModId: int) (sigIdx: i
                                     let mTyN = ex.[mSt + mi]
                                     let mTy = resolveTypeNode mTyN src tok ast ex sym st
                                     if mTy <> (int PrimType.Unknown) && not (isTyVarTy mTy) then
-                                        let savedSubM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
-                                        if savedSubM + 1 <= SYM_TSUB_CAP then
-                                            sym.Ext.TSub.Off.[savedSubM] <- tokStart tok tpT1
-                                            sym.Ext.TSub.Len.[savedSubM] <- tokLen tok tpT1
-                                            sym.Ext.TSub.ConcreteTy.[savedSubM] <- mTy
-                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM + 1
-                                            let okM = tcCheckOneTypeMeetsMemConstr mTy isStatMc memNT sigTN src tok ast ex sym st
-                                            sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM
-                                            if not okM then
-                                                reportOblDiagAt "CLEF3030 [MemberConstraintNotMet]: closed-set member does not declare the member required by its member constraint" _sFn.NameOff.[mfi] _sFn.NameLen.[mfi] (int DiagKind.MemberConstraintNotMet) sym st
+                                        if mcKindD = 2 then
+                                            if tcTypeExplicitlyUncomparable mTy false sym 0 then
+                                                reportOblDiagAt "CLEF4008 [NotComparable]: closed-set member does not support structural equality" _sFn.NameOff.[mfi] _sFn.NameLen.[mfi] (int DiagKind.NotComparable) sym st
+                                        elif mcKindD = 3 then
+                                            if tcTypeExplicitlyUncomparable mTy true sym 0 then
+                                                reportOblDiagAt "CLEF4008 [NotComparable]: closed-set member does not support ordering comparison" _sFn.NameOff.[mfi] _sFn.NameLen.[mfi] (int DiagKind.NotComparable) sym st
+                                        else
+                                            let savedSubM = sym.Raw.[(symSlot SymRegion.TSubCnt)]
+                                            if savedSubM + 1 <= SYM_TSUB_CAP then
+                                                sym.Ext.TSub.Off.[savedSubM] <- tokStart tok tpT1
+                                                sym.Ext.TSub.Len.[savedSubM] <- tokLen tok tpT1
+                                                sym.Ext.TSub.ConcreteTy.[savedSubM] <- mTy
+                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM + 1
+                                                let okM = tcCheckOneTypeMeetsMemConstr mTy isStatMc memNT sigTN src tok ast ex sym st
+                                                sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSubM
+                                                if not okM then
+                                                    reportOblDiagAt "CLEF3030 [MemberConstraintNotMet]: closed-set member does not declare the member required by its member constraint" _sFn.NameOff.[mfi] _sFn.NameLen.[mfi] (int DiagKind.MemberConstraintNotMet) sym st
                                     mi <- mi + 1
                         csi <- csi + 1
                 mci <- mci + 1

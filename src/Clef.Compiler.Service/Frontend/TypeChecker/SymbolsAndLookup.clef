@@ -289,8 +289,12 @@ let rec tcAstTok (ast: AstSoA) (aid: int) (depth: int) : int =
             if ast.Aux.[o] >= 0 then ast.Aux.[o] else -1
         | NodeKind.Field | NodeKind.AssignField ->
             ast.F2.[o].Idx
-        | NodeKind.InterpStr | NodeKind.ArrLit | NodeKind.PatArr | NodeKind.PatCons | NodeKind.PatRec ->
+        | NodeKind.InterpStr | NodeKind.ArrLit | NodeKind.PatArr | NodeKind.PatCons | NodeKind.PatRec | NodeKind.CeWhileBang ->
             ast.F3.[o].Idx
+        | NodeKind.LazyExpr | NodeKind.SeqExpr ->
+            ast.F2.[o].Idx
+        | NodeKind.SeqRange ->
+            ast.F4.[o].Idx
         | NodeKind.Slice | NodeKind.Record ->
             ast.F5.[o]
         | NodeKind.Block ->
@@ -1092,6 +1096,32 @@ let findFnInMod (src: int array) (sym: SymStore) (st: int array) (modId: int) (n
             else
                 slot <- (slot + 1) &&& SYM_HASH_FN_MASK
                 probes <- probes + 1
+    if found < 0 && modId >= 0 then
+        let _sMod = sym.Core.Mod
+        let mCnt = st.[(stSlotIdx StateSlot.ModCnt)]
+        if modId < _sMod.NameOff.Length then
+            let mOff0 = _sMod.NameOff.[modId]
+            let mLen0 = _sMod.NameLen.[modId]
+            let mutable m2 = 0
+            while m2 < mCnt && found < 0 do
+                if m2 <> modId && m2 < _sMod.NameOff.Length && bytesEq src _sMod.NameOff.[m2] _sMod.NameLen.[m2] src mOff0 mLen0 then
+                    let want2 = m2 + 1
+                    let mutable s2 = (hashSlice src ns nl (want2 + 3)) &&& SYM_HASH_FN_MASK
+                    let mutable p2 = 0
+                    let mutable d2 = false
+                    while p2 <= SYM_HASH_FN_MASK && not d2 do
+                        let e2 = sym.Raw.[(symSlot SymRegion.HashFnBase) + s2]
+                        if e2 = 0 then d2 <- true
+                        else
+                            let i2 = e2 - 1
+                            let fl2 = _sFn.Flags.[i2]
+                            if ((fl2 >>> 3) &&& 1) = 0 && ((fl2 >>> 16) &&& 4095) = want2 && not (hasFnFlag fl2 FnFlag.TypeMember) && bytesEq src _sFn.NameOff.[i2] _sFn.NameLen.[i2] src ns nl then
+                                found <- i2
+                                d2 <- true
+                            else
+                                s2 <- (s2 + 1) &&& SYM_HASH_FN_MASK
+                                p2 <- p2 + 1
+                m2 <- m2 + 1
     found
 
 let findFn (src: int array) (sym: SymStore) (st: int array) (ns: int) (nl: int) : int =

@@ -3287,17 +3287,25 @@ let tcCheckFnMemConstrs (tmplFi: int) (tpStart: int) (tpCnt: int) (args: int arr
                         let tpTok2 = ast.F2.[cn].Idx
                         let memNameTok = ast.F3.[cn].Idx
                         let sigTyN = ast.F4.[cn].Idx
-                        let isStatic = ast.F5.[cn] <> 0
+                        let mcKind = ast.F5.[cn]
                         let ty1 = lookupTypeSub src sym (tokStart tok tpTok1) (tokLen tok tpTok1)
-                        let mutable sat = false
-                        if ty1 <> (int PrimType.Unknown) && not (isTyVarTy ty1) then
-                            sat <- tcCheckOneTypeMeetsMemConstr ty1 isStatic memNameTok sigTyN src tok ast ex sym st
-                        if not sat && tpTok2 >= 0 then
-                            let ty2 = lookupTypeSub src sym (tokStart tok tpTok2) (tokLen tok tpTok2)
-                            if ty2 <> (int PrimType.Unknown) && not (isTyVarTy ty2) then
-                                sat <- tcCheckOneTypeMeetsMemConstr ty2 isStatic memNameTok sigTyN src tok ast ex sym st
-                        if not sat then
-                            reportOblDiagAt "CLEF3030 [MemberConstraintNotMet]: type does not declare the member required by its member constraint" errOff errLen (int DiagKind.MemberConstraintNotMet) sym st
+                        if mcKind = 2 then
+                            if ty1 <> (int PrimType.Unknown) && not (isTyVarTy ty1) && (tcTypeExplicitlyUncomparable ty1 false sym 0 || not (tcSupportsRuntimeEq ty1 sym)) then
+                                recordTypeDiag errOff errLen (int DiagKind.NotComparable) sym st
+                        elif mcKind = 3 then
+                            if ty1 <> (int PrimType.Unknown) && not (isTyVarTy ty1) && (tcTypeExplicitlyUncomparable ty1 true sym 0 || not (tcSupportsRuntimeOrd ty1 sym)) then
+                                recordTypeDiag errOff errLen (int DiagKind.NotComparable) sym st
+                        else
+                            let isStatic = mcKind <> 0
+                            let mutable sat = false
+                            if ty1 <> (int PrimType.Unknown) && not (isTyVarTy ty1) then
+                                sat <- tcCheckOneTypeMeetsMemConstr ty1 isStatic memNameTok sigTyN src tok ast ex sym st
+                            if not sat && tpTok2 >= 0 then
+                                let ty2 = lookupTypeSub src sym (tokStart tok tpTok2) (tokLen tok tpTok2)
+                                if ty2 <> (int PrimType.Unknown) && not (isTyVarTy ty2) then
+                                    sat <- tcCheckOneTypeMeetsMemConstr ty2 isStatic memNameTok sigTyN src tok ast ex sym st
+                            if not sat then
+                                reportOblDiagAt "CLEF3030 [MemberConstraintNotMet]: type does not declare the member required by its member constraint" errOff errLen (int DiagKind.MemberConstraintNotMet) sym st
                     ci <- ci + 1
                 sym.Raw.[(symSlot SymRegion.TSubCnt)] <- savedSub
 

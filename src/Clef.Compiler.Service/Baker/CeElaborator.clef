@@ -1844,7 +1844,7 @@ let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt
                 let origBody = ast.F3.[armN].Idx
                 // Direct pattern fusion for `| Ctor pv -> contTok pv` eliminates intermediate `let` & JS TDZ (`let [v,s] = v`)!
                 let mutable fusedArm = -1
-                if contTok >= 0 && contBodyN >= 0 && contPatCnt = 1 && contPats.[0] <> -2 && origGuard < 0 &&
+                if contTok >= 0 && contBodyN >= 0 && contPatCnt = 1 && (contPats.[0] >= -1 || contPats.[0] <= -100) && origGuard < 0 &&
                    origPat >= 0 && (int ast.Kind.[origPat]) = (int NodeKind.PatCtor) && ast.F3.[origPat].Idx = 1 &&
                    origBody >= 0 && (int ast.Kind.[origBody]) = (int NodeKind.Call) && ast.F3.[origBody].Idx = 1 then
                     let subP = ex.[ast.F2.[origPat].Idx]
@@ -2032,6 +2032,9 @@ let rec ceCloneBeta (nid: int) (subToks: int array) (subVals: int array) (subCnt
                             if not sameVar then
                                 stmtTmp.[sc] <- allocAst ast st (int NodeKind.Let) pt 0 (-1) argN 0
                                 sc <- sc + 1
+                        elif pt <= -3 && pt > -100 then
+                            stmtTmp.[sc] <- allocAst ast st (int NodeKind.Let) pt 0 (-1) clonedArgs.[bi] 0
+                            sc <- sc + 1
                         bi <- bi + 1
                     stmtTmp.[sc] <- contBodyN
                     sc <- sc + 1
@@ -2153,7 +2156,7 @@ let ceTryFuseSourceMatch (srcElabN: int) (bindBodyN: int) (bindParamTok: int) (c
                                     // Direct pattern fusion: `| Some ipv -> Ok ipv` fused with `| Ok ov -> contTok ov` -> `| Some <contPat> -> contBodyN`!
                                     let iPat0 = ast.F1.[iArm].Idx
                                     let canDirectFuse =
-                                        contTok >= 0 && contBodyN >= 0 && contPatCnt = 1 && contPats.[0] <> -2 && ast.F2.[iArm].Idx < 0 &&
+                                        contTok >= 0 && contBodyN >= 0 && contPatCnt = 1 && (contPats.[0] >= -1 || contPats.[0] <= -100) && ast.F2.[iArm].Idx < 0 &&
                                         iPat0 >= 0 && (int ast.Kind.[iPat0]) = (int NodeKind.PatCtor) && ast.F3.[iPat0].Idx = 1 &&
                                         ex.[ast.F2.[iPat0].Idx] >= 0 && (int ast.Kind.[ex.[ast.F2.[iPat0].Idx]]) = (int NodeKind.PatVar) &&
                                         ast.F1.[ex.[ast.F2.[iPat0].Idx]].Idx >= 0 &&
@@ -3618,7 +3621,7 @@ let ceElabTypestate (modId: int) (stateArgN: int) (bodyN: int) (src: int array) 
         allocAst ast st (int NodeKind.Block) bs (flatCnt + 1) 0 0 0
 
 /// Elaborate a `ceAsync` suspension builder (`PromiseCe { let! a = ...; and! b = ...; return ... }`) directly into native JSIR `await` / `Promise.all`.
-let ceElabAsync (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+let rec ceElabAsync (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
     let stmts : int array = Array.zeroCreate 64
     let cnt = ceFlattenStmts bodyN ast ex stmts
     let outStmts : int array = Array.zeroCreate 128
@@ -3683,6 +3686,64 @@ let ceElabAsync (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex:
             else
                 outStmts.[oc] <- expr
             oc <- oc + 1
+        | NodeKind.CeWhileBang ->
+            let condN = ast.F1.[so].Idx
+            let bodyW = ast.F2.[so].Idx
+            let kwTokW = ast.F3.[so].Idx
+            let goTok = -2000 - sn * 4
+            let aStart1 = st.[(stSlotIdx StateSlot.ExCnt)]
+            ex.[aStart1] <- condN
+            st.[(stSlotIdx StateSlot.ExCnt)] <- aStart1 + 1
+            let await1 = allocAst ast st (int NodeKind.Call) (-1) aStart1 1 (int CallKind.PromiseAwait) 0
+            outStmts.[oc] <- allocAst ast st (int NodeKind.Let) goTok 1 (-1) await1 0
+            oc <- oc + 1
+            let wStmts : int array = Array.zeroCreate 64
+            let wCnt = ceFlattenStmts bodyW ast ex wStmts
+            let preStmts : int array = Array.zeroCreate 16
+            let mutable preCnt = 0
+            let remStmts : int array = Array.zeroCreate 64
+            let mutable remCnt = 0
+            let mutable inPre = true
+            let mutable wi = 0
+            while wi < wCnt do
+                let ws = wStmts.[wi]
+                let wk = if ws >= 0 then (int ast.Kind.[ws]) else -1
+                if inPre && (wk = (int NodeKind.Invariant) || wk = (int NodeKind.Decreases) || wk = (int NodeKind.RequireLet) || wk = (int NodeKind.ProveLet) || wk = (int NodeKind.RequireLetTup) || wk = (int NodeKind.ProveLetTup)) && preCnt < 16 then
+                    preStmts.[preCnt] <- ws
+                    preCnt <- preCnt + 1
+                else
+                    inPre <- false
+                    if remCnt < 64 then
+                        remStmts.[remCnt] <- ws
+                        remCnt <- remCnt + 1
+                wi <- wi + 1
+            let remBlk =
+                if remCnt = 0 then allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+                elif remCnt = 1 then remStmts.[0]
+                else
+                    let rs = st.[(stSlotIdx StateSlot.ExCnt)]
+                    let mutable rj = 0
+                    while rj < remCnt do ex.[rs + rj] <- remStmts.[rj]; rj <- rj + 1
+                    st.[(stSlotIdx StateSlot.ExCnt)] <- rs + remCnt
+                    allocAst ast st (int NodeKind.Block) rs remCnt 0 0 0
+            let elabRem = ceElabAsync remBlk src tok ast ex sym st
+            let emptyC : int array = Array.zeroCreate 1
+            let condClone = ceCloneBeta condN emptyC emptyC 0 (-1) emptyC 0 (-1) src tok ast ex st 0
+            let aStart2 = st.[(stSlotIdx StateSlot.ExCnt)]
+            ex.[aStart2] <- condClone
+            st.[(stSlotIdx StateSlot.ExCnt)] <- aStart2 + 1
+            let await2 = allocAst ast st (int NodeKind.Call) (-1) aStart2 1 (int CallKind.PromiseAwait) 0
+            let setGo = allocAst ast st (int NodeKind.AssignVar) goTok await2 0 0 0
+            let wbStart = st.[(stSlotIdx StateSlot.ExCnt)]
+            let mutable wbi = 0
+            while wbi < preCnt do ex.[wbStart + wbi] <- preStmts.[wbi]; wbi <- wbi + 1
+            ex.[wbStart + preCnt] <- elabRem
+            ex.[wbStart + preCnt + 1] <- setGo
+            st.[(stSlotIdx StateSlot.ExCnt)] <- wbStart + preCnt + 2
+            let wBodyBlk = allocAst ast st (int NodeKind.Block) wbStart (preCnt + 2) 0 0 0
+            let goVar = allocAst ast st (int NodeKind.Var) goTok 0 0 0 0
+            outStmts.[oc] <- allocAst ast st (int NodeKind.While) goVar wBodyBlk kwTokW 0 0
+            oc <- oc + 1
         | _ ->
             outStmts.[oc] <- sn
             oc <- oc + 1
@@ -3740,7 +3801,7 @@ let rec ceHasCeSyntax (nid: int) (modId: int) (src: int array) (tok: TokenSoA) (
     else
         let o = nid
         match toNodeKind ((int ast.Kind.[o])) with
-        | NodeKind.CeLetBang | NodeKind.CeDoBang | NodeKind.CeUse | NodeKind.CeMatchBang | NodeKind.CeReturn | NodeKind.CeYield -> true
+        | NodeKind.CeLetBang | NodeKind.CeDoBang | NodeKind.CeUse | NodeKind.CeMatchBang | NodeKind.CeReturn | NodeKind.CeYield | NodeKind.CeWhileBang -> true
         | NodeKind.Call ->
             let callee = ast.F1.[o].Idx
             if modId >= 0 && callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Var) && ast.F1.[callee].Idx >= 0 then
@@ -4280,6 +4341,135 @@ let rec ceElabMonadicSeq (stmts: int array) (idx: int) (cnt: int) (modId: int) (
                 let pats : int array = Array.zeroCreate 1
                 pats.[0] <- -2
                 ceEmitOpCallOrInline bindFi bArgs 1 true pats 1 matchNode src tok ast ex sym st
+        | NodeKind.CeWhileBang ->
+            /// @spec-rule: rule.while-bang.demand-and-bind@0147, rule.while-bang.preamble@0147
+            let condW = ast.F1.[so].Idx
+            let bodyW = ast.F2.[so].Idx
+            let kwTokW = ast.F3.[so].Idx
+            let kwOffW = if kwTokW >= 0 then tokStart tok kwTokW else 0
+            let kwLenW = if kwTokW >= 0 then tokLen tok kwTokW else 1
+            let rTyW = ceInferExprTy condW src tok ast ex sym st 0
+            let bindFiW =
+                if modId >= 0 then ceResolveOp modId (int CeOpKind.Bind) 0 0 0 rTyW (int PrimType.Unknown) (int PrimType.Unknown) 1 src tok ast ex sym
+                else ceResolveRecLitOp recLitN "Bind" src tok ast ex sym st
+            if bindFiW < 0 then
+                recordTypeDiag kwOffW kwLenW (int DiagKind.CeNoOverload) sym st
+                allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+            else
+                let zeroFiW =
+                    if modId >= 0 then ceResolveOp modId (int CeOpKind.Zero) 0 0 0 (int PrimType.Unknown) (int PrimType.Unknown) (int PrimType.Unknown) 0 src tok ast ex sym
+                    else ceResolveRecLitOp recLitN "Zero" src tok ast ex sym st
+                let mkZeroW () : int =
+                    if zeroFiW >= 0 then
+                        let zArgs : int array = Array.zeroCreate 1
+                        zArgs.[0] <- allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+                        ceEmitOpCallOrInline zeroFiW zArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+                    else
+                        let retFiW =
+                            if modId >= 0 then ceResolveOp modId (int CeOpKind.Return) 0 0 0 (int PrimType.Unit) (int PrimType.Unknown) (int PrimType.Unknown) 1 src tok ast ex sym
+                            else ceResolveRecLitOp recLitN "Return" src tok ast ex sym st
+                        if retFiW >= 0 then
+                            let rArgs : int array = Array.zeroCreate 1
+                            rArgs.[0] <- allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+                            ceEmitOpCallOrInline retFiW rArgs 1 false emptyP 0 (-1) src tok ast ex sym st
+                        else allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+                let goTok = -3000 - sn * 4
+                let resTok = -3001 - sn * 4
+                let bTok1 = -10
+                let bTok2 = -11
+                let wFlat : int array = Array.zeroCreate 64
+                let wFlatCnt = ceFlattenStmts bodyW ast ex wFlat
+                let preStmts : int array = Array.zeroCreate 16
+                let mutable preCnt = 0
+                let remStmts : int array = Array.zeroCreate 64
+                let mutable remCnt = 0
+                let mutable inPre = true
+                let mutable wi = 0
+                while wi < wFlatCnt do
+                    let ws = wFlat.[wi]
+                    let wk = if ws >= 0 then (int ast.Kind.[ws]) else -1
+                    if inPre && (wk = (int NodeKind.Invariant) || wk = (int NodeKind.Decreases) || wk = (int NodeKind.RequireLet) || wk = (int NodeKind.ProveLet) || wk = (int NodeKind.RequireLetTup) || wk = (int NodeKind.ProveLetTup)) && preCnt < 16 then
+                        preStmts.[preCnt] <- ws
+                        preCnt <- preCnt + 1
+                    else
+                        inPre <- false
+                        if remCnt < 64 then
+                            remStmts.[remCnt] <- ws
+                            remCnt <- remCnt + 1
+                    wi <- wi + 1
+                let elabBodyW =
+                    if remCnt = 0 then mkZeroW ()
+                    else ceElabMonadicSeq remStmts 0 remCnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                // Fast identity-monad path: if `Bind x f = f x` (`IdCe`) and `condW : bool`, lower directly to `while condW do [pre] elabBodyW` so ProofKernel directly assumes `condW = true` inside the loop body!
+                let bDnW = sym.Core.Fn.DeclNode.[bindFiW]
+                let bBodyW = if bDnW >= 0 then ast.F5.[bDnW] else -1
+                let bPsW = sym.Core.Fn.ParamStart.[bindFiW]
+                let bPcW = sym.Core.Fn.ParamCnt.[bindFiW]
+                let isIdBindW =
+                    bPcW = 2 && bBodyW >= 0 && (int ast.Kind.[bBodyW]) = (int NodeKind.Call) && ast.F3.[bBodyW].Idx = 1 &&
+                    ast.F1.[bBodyW].Idx >= 0 && (int ast.Kind.[ast.F1.[bBodyW].Idx]) = (int NodeKind.Var) &&
+                    ex.[ast.F2.[bBodyW].Idx] >= 0 && (int ast.Kind.[ex.[ast.F2.[bBodyW].Idx]]) = (int NodeKind.Var) &&
+                    ast.F1.[ex.[bPsW]].Idx >= 0 && ast.F1.[ex.[bPsW + 1]].Idx >= 0 &&
+                    bytesEq src (tokStart tok ast.F1.[ast.F1.[bBodyW].Idx].Idx) (tokLen tok ast.F1.[ast.F1.[bBodyW].Idx].Idx) src (tokStart tok ast.F1.[ex.[bPsW + 1]].Idx) (tokLen tok ast.F1.[ex.[bPsW + 1]].Idx) &&
+                    bytesEq src (tokStart tok ast.F1.[ex.[ast.F2.[bBodyW].Idx]].Idx) (tokLen tok ast.F1.[ex.[ast.F2.[bBodyW].Idx]].Idx) src (tokStart tok ast.F1.[ex.[bPsW]].Idx) (tokLen tok ast.F1.[ex.[bPsW]].Idx)
+                if isIdBindW then
+                    let wbS0 = st.[(stSlotIdx StateSlot.ExCnt)]
+                    let mutable wbi0 = 0
+                    while wbi0 < preCnt do ex.[wbS0 + wbi0] <- preStmts.[wbi0]; wbi0 <- wbi0 + 1
+                    ex.[wbS0 + preCnt] <- elabBodyW
+                    st.[(stSlotIdx StateSlot.ExCnt)] <- wbS0 + preCnt + 1
+                    let wBodyBlk0 = allocAst ast st (int NodeKind.Block) wbS0 (preCnt + 1) 0 0 0
+                    let whileN0 = allocAst ast st (int NodeKind.While) condW wBodyBlk0 kwTokW 0 0
+                    if idx = cnt - 1 then whileN0
+                    else
+                        let contN0 = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                        ceEmitCombine whileN0 contN0 modId recLitN src tok ast ex sym st
+                else
+                let mkBindCond (cExpr: int) (bTok: int) : int =
+                    let bVar = allocAst ast st (int NodeKind.Var) bTok 0 0 0 0
+                    let setGoB = allocAst ast st (int NodeKind.AssignVar) goTok bVar 0 0 0
+                    let zN = mkZeroW ()
+                    let bsK = st.[(stSlotIdx StateSlot.ExCnt)]
+                    ex.[bsK] <- setGoB
+                    ex.[bsK + 1] <- zN
+                    st.[(stSlotIdx StateSlot.ExCnt)] <- bsK + 2
+                    let kBody = allocAst ast st (int NodeKind.Block) bsK 2 0 0 0
+                    let bArgs : int array = Array.zeroCreate 1
+                    bArgs.[0] <- cExpr
+                    let bPats : int array = Array.zeroCreate 1
+                    bPats.[0] <- bTok
+                    ceEmitOpCallOrInline bindFiW bArgs 1 true bPats 1 kBody src tok ast ex sym st
+                let falseN = allocAst ast st (int NodeKind.Bool) 0 0 0 0 0
+                let letGoN = allocAst ast st (int NodeKind.Let) goTok 1 (-1) falseN 0
+                let initBindN = mkBindCond condW bTok1
+                let letResN = allocAst ast st (int NodeKind.Let) resTok 1 (-1) initBindN 0
+                let resetGoN = allocAst ast st (int NodeKind.AssignVar) goTok (allocAst ast st (int NodeKind.Bool) 0 0 0 0 0) 0 0 0
+                let condCloneW = ceCloneBeta condW emptyP emptyP 0 (-1) emptyP 0 (-1) src tok ast ex st 0
+                let nextBindN = mkBindCond condCloneW bTok2
+                let stepCombined = ceEmitCombine elabBodyW nextBindN modId recLitN src tok ast ex sym st
+                let setResN = allocAst ast st (int NodeKind.AssignVar) resTok stepCombined 0 0 0
+                let wbS = st.[(stSlotIdx StateSlot.ExCnt)]
+                let mutable wbi = 0
+                while wbi < preCnt do ex.[wbS + wbi] <- preStmts.[wbi]; wbi <- wbi + 1
+                ex.[wbS + preCnt] <- resetGoN
+                ex.[wbS + preCnt + 1] <- setResN
+                st.[(stSlotIdx StateSlot.ExCnt)] <- wbS + preCnt + 2
+                let wBodyBlk = allocAst ast st (int NodeKind.Block) wbS (preCnt + 2) 0 0 0
+                let goVarCond = allocAst ast st (int NodeKind.Var) goTok 0 0 0 0
+                let whileN = allocAst ast st (int NodeKind.While) goVarCond wBodyBlk kwTokW 0 0
+                let resVarN = allocAst ast st (int NodeKind.Var) resTok 0 0 0 0
+                let afterLoopN =
+                    if idx = cnt - 1 then resVarN
+                    else
+                        let contN = ceElabMonadicSeq stmts (idx + 1) cnt modId recLitN recVarN src tok ast ex sym st (depth + 1)
+                        ceEmitCombine resVarN contN modId recLitN src tok ast ex sym st
+                let outS = st.[(stSlotIdx StateSlot.ExCnt)]
+                ex.[outS] <- letGoN
+                ex.[outS + 1] <- letResN
+                ex.[outS + 2] <- whileN
+                ex.[outS + 3] <- afterLoopN
+                st.[(stSlotIdx StateSlot.ExCnt)] <- outS + 4
+                allocAst ast st (int NodeKind.Block) outS 4 0 0 0
         | NodeKind.If ->
             if ceHasCeSyntax sn modId src tok ast ex sym 0 then
                 let thenBuf : int array = Array.zeroCreate 64
@@ -4675,11 +4865,19 @@ let ceElaborateExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             let isIdDelay =
                 delayFi >= 0 && ceCanBetaInline delayFi ast ex sym &&
                 (let dBody = ast.F5.[_sFn.DeclNode.[delayFi]] in dBody >= 0 && (int ast.Kind.[dBody]) = (int NodeKind.Var))
+            let isDirectCallDelay =
+                runFi < 0 && delayFi >= 0 && ceCanBetaInline delayFi ast ex sym && _sFn.ParamCnt.[delayFi] = 1 &&
+                (let dBody = ast.F5.[_sFn.DeclNode.[delayFi]]
+                 dBody >= 0 && (int ast.Kind.[dBody]) = (int NodeKind.Call) && ast.F3.[dBody].Idx = 1 &&
+                 ast.F1.[dBody].Idx >= 0 && (int ast.Kind.[ast.F1.[dBody].Idx]) = (int NodeKind.Var) &&
+                 ex.[ast.F2.[dBody].Idx] >= 0 && (int ast.Kind.[ex.[ast.F2.[dBody].Idx]]) = (int NodeKind.Unit) &&
+                 ast.F1.[ex.[_sFn.ParamStart.[delayFi]]].Idx >= 0 && ast.F1.[ast.F1.[dBody].Idx].Idx >= 0 &&
+                 bytesEq src (tokStart tok ast.F1.[ast.F1.[dBody].Idx].Idx) (tokLen tok ast.F1.[ast.F1.[dBody].Idx].Idx) src (tokStart tok ast.F1.[ex.[_sFn.ParamStart.[delayFi]]].Idx) (tokLen tok ast.F1.[ex.[_sFn.ParamStart.[delayFi]]].Idx))
             let isIdRun =
                 not runTakesState && runFi >= 0 && ceCanBetaInline runFi ast ex sym &&
                 (let rBody = ast.F5.[_sFn.DeclNode.[runFi]] in rBody >= 0 && (int ast.Kind.[rBody]) = (int NodeKind.Call))
             outNode <-
-                if isIdDelay && isIdRun then
+                if (isIdDelay && isIdRun) || isDirectCallDelay then
                     coreElab
                 elif delayFi >= 0 then
                     let lamPStart = st.[(stSlotIdx StateSlot.ExCnt)]
