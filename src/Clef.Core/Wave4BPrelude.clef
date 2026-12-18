@@ -166,11 +166,3 @@ module ReplayCapture =
             log.Cursor <- idx + 1
             Some (log.Kinds.[idx], log.ActorIds.[idx], log.Payloads.[idx])
         else None
-
-/// Supervision-domain host entry boundary (`Set 0231`).
-/// @spec-rule: rule.actor.run-system-boundary@0231
-module Actor =
-    /// Boot a bounded actor supervision domain at the host boundary without granting scheduling authority to actor turns.
-    let runSystem<'T> (maxActors: int) (boot: unit -> 'T) : 'T =
-        require (maxActors > 0)
-        boot ()

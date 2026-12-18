@@ -856,7 +856,7 @@ let rec tcElabSeqExprNode (nid: int) (src: int array) (ast: AstSoA) (ex: int arr
 /// @spec-rule: rule.decreases.in-loop-preamble@0041, rule.for.range.variable-type@0041, rule.for.type-is-unit@0041, rule.range.bounds-one-integer-type@0041, rule.match.partial-unless-exhaustive@0043, rule.match.required@0043, rule.arithmetic.additive-type@0078, rule.arithmetic.negation-type@0044, rule.comparison.type@0044, rule.tuple.type@0045, rule.scope.fixed-where-written@0046, rule.scope.innermost@0046, rule.comparison.function-refused@0048, rule.conversion.to-real-type@0049, rule.bitwise.type@0076, rule.copy-and-update.is-record-expression@0051, rule.field-access.type@0051, rule.record-expression.field-exists@0051, rule.record-expression.field-type@0051, rule.record-expression.one-record@0051, rule.record-expression.type@0138
 /// @spec-rule: rule.union-case-expression.argument-type@0053, rule.union-case-expression.type@0053, rule.field-assignment.same-type@0055, rule.enumeration.constant-qualified@0077, rule.enumeration.constant-type@0057, rule.enumeration.from-integer@0057, rule.enumeration.from-integer-type@0057, rule.cons.is-case-expression@0059, rule.array-expression.type@0060, rule.mutable-array-expression.type@0061, rule.element-assignment.partial@0062, rule.element-assignment.same-type@0062, rule.index.operand-types@0062, rule.index.type@0062, rule.slice.operand-types@0067, rule.slice.type@0068, rule.array-comprehension.type@0069, rule.enumeration.to-integer@0072, rule.union-case.qualified@0073, rule.union-case.qualified.case-exists@0073
 /// @spec-rule: rule.concatenation.type@0078, rule.interpolated-string.hole-text@0079, rule.interpolated-string.type@0182, rule.not.supplied@0080, rule.min-max.type@0082, rule.sqrt.type@0083, rule.abs.type@0089, rule.array-comprehension.yield-type@0091, rule.elementary.type@0104, rule.instantiation.each-use@0110, rule.annotated-expression.is-its-expression@0118, rule.annotated-expression.same-type@0118, rule.annotated-expression.type@0118, rule.recursive.finite-instantiations@0136, rule.view.disjoint.erased-only@0154, rule.borrow.explicit-amp@0168, rule.borrow.mutable-for-write@0168, rule.atomic.requires-read-write@0177, rule.range.step-required@0183, rule.range.step-type@0183, rule.view.soa5-predicates-erased-only@0231, rule.atomic.load-accepts-inref@0234
-/// @spec-diag: CLEF3026@0027, CLEF3045@0204, CLEF3049@0183, CLEF3050@0132, CLEF4001@0150, CLEF4002@0150, CLEF4003@0150, CLEF4006@0150, CLEF4007@0166, CLEF4012@0164, CLEF4014@0182, CLEF4018@0163, CLEF4024@0136, CLEF4029@0180, CLEF4030@0145, CLEF4031@0180, CLEF4046@0051, CLEF4048@0051, CLEF4050@0046, CLEF5001@0011, CLEF5002@0159, CLEF5003@0031, CLEF5005@0037, CLEF6004@0211, CLEF6012@0162, CLEF6013@0169, CLEF7015@0180, CLEF7025@0216
+/// @spec-diag: CLEF3026@0027, CLEF3045@0204, CLEF3049@0183, CLEF3050@0132, CLEF4001@0150, CLEF4002@0150, CLEF4003@0150, CLEF4006@0150, CLEF4007@0166, CLEF4012@0164, CLEF4014@0182, CLEF4018@0163, CLEF4024@0136, CLEF4029@0180, CLEF4030@0145, CLEF4031@0180, CLEF4046@0051, CLEF4048@0051, CLEF4050@0046, CLEF5001@0231, CLEF5002@0159, CLEF5003@0031, CLEF5005@0037, CLEF6004@0211, CLEF6012@0162, CLEF6013@0169, CLEF7015@0180, CLEF7025@0216
 /// @spec-diag: CLEF1001@0231, CLEF4044@0199, CLEF4045@0199, CLEF4052@0182, CLEF4058@0073
 let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) : int =
     let _sConst = sym.Core.Const
@@ -2775,8 +2775,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let bt = tcAstTok ast lhsN 0
                     reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in equality comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
                 elif tcTypeExplicitlyUncomparable ltE false sym 0 || tcTypeExplicitlyUncomparable rtE false sym 0 then
-                    /// @spec-rule: rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.comparison.field-refused@0054, rule.comparison.element-refused@0066
-                    /// @spec-diag: CLEF4008@0075
+                    /// @spec-rule: rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.comparison.field-refused@0054, rule.comparison.element-refused@0066, rule.comparison.incremental-refused@0149, rule.comparison.observable-refused@0179
+                    /// @spec-diag: CLEF4008@0179
                     let bt = tcAstTok ast lhsN 0
                     recordTypeDiag (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.NotComparable) sym st
                 elif not (tcAreCmpOperandsCompat ltE rtE) then
@@ -2845,8 +2845,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                     let bt = tcAstTok ast lhsN 0
                     reportOblDiagAt "CCS8040 [UnitMismatch]: incompatible units of measure in comparison" (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.UnitMismatch) sym st
                 elif tcTypeExplicitlyUncomparable ltO true sym 0 || tcTypeExplicitlyUncomparable rtO true sym 0 then
-                    /// @spec-rule: rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.comparison.field-refused@0054, rule.comparison.element-refused@0066
-                    /// @spec-diag: CLEF4008@0075
+                    /// @spec-rule: rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.comparison.field-refused@0054, rule.comparison.element-refused@0066, rule.comparison.incremental-refused@0149, rule.comparison.observable-refused@0179
+                    /// @spec-diag: CLEF4008@0179
                     let bt = tcAstTok ast lhsN 0
                     recordTypeDiag (if bt >= 0 then tokStart tok bt else 0) (if bt >= 0 then tokLen tok bt else 1) (int DiagKind.NotComparable) sym st
                 elif not (tcAreCmpOperandsCompat ltO rtO) then
@@ -4736,6 +4736,22 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                 if topFiC >= 0 then
                                     modFi <- topFiC
                                     tcCheckFnAccess modFi (tokStart tok memT) (tokLen tok memT) sym st
+                    elif (int ast.Kind.[lhsN]) = (int NodeKind.Field) && ast.F1.[lhsN].Idx >= 0 && (int ast.Kind.[ast.F1.[lhsN].Idx]) = (int NodeKind.Var) then
+                        // 3-level nested module qualified call: `OuterMod.SubMod.fn args` (e.g. `Reactive.Signal.create`)
+                        let outerT = ast.F1.[ast.F1.[lhsN].Idx].Idx
+                        let innerT = ast.F2.[lhsN].Idx
+                        if outerT >= 0 && innerT >= 0 && findLocal src sym st (tokStart tok outerT) (tokLen tok outerT) < 0 &&
+                           findMod src sym st (tokStart tok outerT) (tokLen tok outerT) >= 0 then
+                            let subModId = findMod src sym st (tokStart tok innerT) (tokLen tok innerT)
+                            if subModId >= 0 then
+                                resolvedModId <- subModId
+                                if modFi < 0 then
+                                    modFi <- findFnInMod src sym st subModId (tokStart tok memT) (tokLen tok memT)
+                                if modFi >= 0 then
+                                    let flags = _sFn.Flags.[modFi]
+                                    if hasFnFlag flags FnFlag.Hidden && (st.[(stSlotIdx StateSlot.CurMod)] <> subModId || sym.Raw.[(symSlot SymRegion.CsCurScope)] < 0) then
+                                        reportOblDiagAt "CCS8460 [SignatureConformance]: hidden module member not exposed by signature" (tokStart tok memT) (tokLen tok memT) (int DiagKind.SigConform) sym st
+                                    tcCheckFnAccess modFi (tokStart tok memT) (tokLen tok memT) sym st
                     let modIsZeroArgFnVal = modFi >= 0 && _sFn.ParamCnt.[modFi] = 0 && argCnt > 0 && _sFn.RetTy.[modFi] >= (int TypeRange.FnBase) && _sFn.RetTy.[modFi] < (int TypeRange.TvarBase)
                     if modFi >= 0 && not modIsZeroArgFnVal then
                         let mFo = modFi
@@ -5607,8 +5623,8 @@ let rec checkExpr (nid: int) (expectedTy: int) (src: int array) (tok: TokenSoA) 
                                     ast.F5.[o] <- if callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Var) then ast.F1.[callee].Idx else 0
                                 ty <- refRecTy
                         | CallKind.Compare ->
-                            /// @spec-rule: rule.compare.supplied@0094, rule.compare.type@0094, rule.compare.ordered-type@0094, rule.compare.value@0094
-                            /// @spec-diag: CLEF4008@0094
+                            /// @spec-rule: rule.compare.supplied@0094, rule.compare.type@0094, rule.compare.ordered-type@0094, rule.compare.value@0094, rule.comparison.incremental-refused@0149, rule.comparison.observable-refused@0179
+                            /// @spec-diag: CLEF4008@0179
                             if argCnt <> 2 then
                                 reportOblDiagAt "CCS0001 [ArityMismatch]: compare requires exactly two arguments" nns nnl (int DiagKind.WrongArity) sym st
                                 ty <- (int PrimType.Comparison)

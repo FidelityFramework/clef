@@ -1036,6 +1036,344 @@ let wave4cCheckNumericCall (callN: int) (cN: int) (aStart: int) (aCnt: int) (src
             if badErr || badRange then
                 reportOblDiagAt "CCS8012 [TransferFidelityLossy]: cross-section transfer range is not covered by destination format or error bound is non-positive" cOff cLen (int DiagKind.TransferFidelityLossy) sym st
 
+// =========================================================================
+// Wave 4D Static Enforcement (Sets 0173, 0215, 0227, 0228, 0229, 0230)
+// Flat state layout inside `ws: int array` (length 512, allocated ONCE in `wave4dCheckFn`):
+//   [0]      = actorRefCnt (0..16),   base 16,  stride 4: [hash, prio, isDyn, slot]
+//   [1]      = incTokCnt   (0..16),   base 80,  stride 4: [tokHash, cpHash, slot, dead]
+//   [2]      = dcontCnt    (0..16),   base 144, stride 2: [hHash, maxCuts]
+//   [3]      = replyTokCnt (0..16),   base 176, stride 4: [tokHash, uses, off, len]
+//   [4]      = patProtoCnt (0..8),    base 240, stride 3: [pHash, sendBound, sentCnt]
+//   [5]      = patTblCnt   (0..8),    base 264, stride 3: [tHash, cap, tagMask]
+// =========================================================================
+
+let w4dConstBool (nid: int) (ast: AstSoA) : int =
+    if nid >= 0 && nid < ast.Kind.Length && (int ast.Kind.[nid]) = (int NodeKind.Bool) then
+        if ast.F1.[nid].Idx <> 0 then 1 else 0
+    else -1
+
+let w4dVarHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) : int =
+    if nid >= 0 && nid < ast.Kind.Length && (int ast.Kind.[nid]) = (int NodeKind.Var) then
+        let t = ast.F1.[nid].Idx
+        if t >= 0 then ccHashSlice src (tokStart tok t) (tokLen tok t) else 0
+    else 0
+
+let w4dConstInt (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (okBox: int array) : int =
+    linTryEvalConst nid src tok ast okBox 0
+
+let w4dRecordLetBinding (lhsH: int) (rhsN: int) (lhsOff: int) (lhsLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (ws: int array) : unit =
+    if lhsH <> 0 && rhsN >= 0 && rhsN < ast.Kind.Length && (int ast.Kind.[rhsN]) = (int NodeKind.Call) then
+        let cN = ast.F1.[rhsN].Idx
+        let aStart = ast.F2.[rhsN].Idx
+        let aCnt = ast.F3.[rhsN].Idx
+        if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) then
+            let okB : int array = Array.zeroCreate 1
+            if isQNamePair cN src tok ast "Actor" "makeRef" && aCnt >= 4 then
+                let idx = ws.[0]
+                if idx < 16 then
+                    let sl = w4dConstInt ex.[aStart + 1] src tok ast okB
+                    let pr = w4dConstInt ex.[aStart + 2] src tok ast okB
+                    let dy = w4dConstBool ex.[aStart + 3] ast
+                    let b = 16 + idx * 4
+                    ws.[b] <- lhsH
+                    ws.[b + 1] <- if okB.[0] = 1 then pr else 0
+                    ws.[b + 2] <- if dy = 1 then 1 else 0
+                    ws.[b + 3] <- sl
+                    ws.[0] <- idx + 1
+            elif (isQNamePair cN src tok ast "Prospero" "activateSlot" || isQNamePair cN src tok ast "Prospero" "currentToken") && aCnt >= 2 then
+                let idx = ws.[1]
+                if idx < 16 then
+                    let cpH = w4dVarHash ex.[aStart] src tok ast
+                    let sl = w4dConstInt ex.[aStart + 1] src tok ast okB
+                    let b = 80 + idx * 4
+                    ws.[b] <- lhsH
+                    ws.[b + 1] <- cpH
+                    ws.[b + 2] <- if okB.[0] = 1 then sl else 0
+                    ws.[b + 3] <- 0
+                    ws.[1] <- idx + 1
+            elif isQNamePair cN src tok ast "DCont" "create" && aCnt >= 1 then
+                let idx = ws.[2]
+                if idx < 16 then
+                    let mc = w4dConstInt ex.[aStart] src tok ast okB
+                    let b = 144 + idx * 2
+                    ws.[b] <- lhsH
+                    ws.[b + 1] <- if okB.[0] = 1 then mc else -1
+                    ws.[2] <- idx + 1
+            elif isQNamePair cN src tok ast "ReplyToken" "alloc" && aCnt >= 3 then
+                let idx = ws.[3]
+                if idx < 16 then
+                    let b = 176 + idx * 4
+                    ws.[b] <- lhsH
+                    ws.[b + 1] <- 0
+                    ws.[b + 2] <- lhsOff
+                    ws.[b + 3] <- lhsLen
+                    ws.[3] <- idx + 1
+            elif isQNamePair cN src tok ast "Pat" "createProtocol" && aCnt >= 2 then
+                let idx = ws.[4]
+                if idx < 8 then
+                    let sb = w4dConstInt ex.[aStart] src tok ast okB
+                    let b = 240 + idx * 3
+                    ws.[b] <- lhsH
+                    ws.[b + 1] <- if okB.[0] = 1 then sb else 1000000
+                    ws.[b + 2] <- 0
+                    ws.[4] <- idx + 1
+            elif isQNamePair cN src tok ast "Pat" "createSelectTable" && aCnt >= 1 then
+                let idx = ws.[5]
+                if idx < 8 then
+                    let cap = w4dConstInt ex.[aStart] src tok ast okB
+                    let b = 264 + idx * 3
+                    ws.[b] <- lhsH
+                    ws.[b + 1] <- if okB.[0] = 1 then cap else 64
+                    ws.[b + 2] <- 0
+                    ws.[5] <- idx + 1
+
+/// Non-recursive Wave 4D call verifier enforcing Sets 0173, 0215, 0227, 0228, 0229, 0230.
+/// @spec-rule: rule.rpc.deadlock-refused@0173, rule.rpc.unresolved-supervised@0173, rule.durability.capability-required@0215, rule.prospero.gen-wrap-bounded@0227, rule.prospero.foreign-handle-confinement@0227, rule.prospero.turn-fuel-opaque-ffi@0227, rule.prospero.platform-async-quiescence@0227, rule.prospero.stale-incarnation-refused@0227, rule.prospero.no-data-plane-contention@0227, rule.dcont.vc-state@0228, rule.dcont.vc-one@0228, rule.dcont.vc-multi@0228, rule.dcont.vc-abort-drop@0228, rule.rpc.reply-token-consumed@0228, rule.rpc.reply-token-no-double-use@0228, rule.pat-protocol.star-free@0229, rule.pat-protocol.multiset-conformance@0229, rule.pat-protocol.selective-receive-table@0229, rule.reactor.associative-join@0230
+/// @spec-diag: CLEF7009@0173, CLEF7010@0173, CLEF7011@0215, CLEF7029@0227, CLEF7030@0227, CLEF7031@0227, CLEF7032@0227, CLEF7033@0227, CLEF7034@0227, CLEF7035@0228, CLEF7036@0228, CLEF7037@0228, CLEF7038@0228, CLEF7039@0228, CLEF7040@0228, CLEF7041@0229, CLEF7042@0229, CLEF7043@0229, CLEF4062@0230
+let w4dCheckCall (callN: int) (cN: int) (aStart: int) (aCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ws: int array) : unit =
+    if cN >= 0 && (int ast.Kind.[cN]) = (int NodeKind.Field) then
+        let ct = tcAstTok ast callN 0
+        let cOff = if ct >= 0 then tokStart tok ct else 0
+        let cLen = if ct >= 0 then tokLen tok ct else 1
+        let okB : int array = Array.zeroCreate 1
+        // Set 0230: Reactor associative join proof requirement (`CCS8379`)
+        if isQNamePair cN src tok ast "Reactor" "parallelJoin" && aCnt >= 4 then
+            if w4dConstBool ex.[aStart] ast = 0 then
+                reportOblDiagAt "CCS8379 [ReactorCombineNotAssociative]: parallel reactor join lacks a discharged signature associativity proof" cOff cLen (int DiagKind.ReactorCombineNotAssoc) sym st
+        elif isQNamePair cN src tok ast "Reactor" "addJoin" && aCnt >= 5 then
+            if w4dConstBool ex.[aStart + 3] ast = 0 then
+                reportOblDiagAt "CCS8379 [ReactorCombineNotAssociative]: reactor join lacks a discharged signature associativity proof" cOff cLen (int DiagKind.ReactorCombineNotAssoc) sym st
+        // Set 0173: Synchronous RPC wait classification (`CLEF7009` error / `CLEF7010` warning)
+        elif isQNamePair cN src tok ast "Actor" "postAndReplyWithPriority" && aCnt >= 4 then
+            let callerPrio = w4dConstInt ex.[aStart] src tok ast okB
+            if okB.[0] = 1 then
+                let refH = w4dVarHash ex.[aStart + 1] src tok ast
+                let mutable i = 0
+                let mutable hit = false
+                while i < ws.[0] && i < 16 && not hit do
+                    let b = 16 + i * 4
+                    if ws.[b] = refH then
+                        hit <- true
+                        if callerPrio <= ws.[b + 1] then
+                            reportOblDiagAt "CLEF7009 [RpcDeadlockCycle]: synchronous RPC priority contradicts strict blocking dependency order" cOff cLen (int DiagKind.RpcDeadlockCycle) sym st
+                    i <- i + 1
+        elif isQNamePair cN src tok ast "Actor" "postAndReply" && aCnt >= 3 then
+            let refH = w4dVarHash ex.[aStart] src tok ast
+            let mutable i = 0
+            let mutable hit = false
+            while i < ws.[0] && i < 16 && not hit do
+                let b = 16 + i * 4
+                if ws.[b] = refH then
+                    hit <- true
+                    if ws.[b + 2] <> 0 then
+                        recordWarnDiag cOff cLen (int DiagKind.RpcUnresolvedWait) 0 sym st
+                i <- i + 1
+        // Set 0215: Freestanding durability capability gate (`CLEF7011`)
+        elif (isQNamePair cN src tok ast "Mbs" "create" || isQNamePair cN src tok ast "Nss" "create") && aCnt >= 2 then
+            let capTag = wave4cEnumTag ex.[aStart] ast
+            if capTag > 0 then
+                reportOblDiagAt "CLEF7011 [DurabilityCapMissing]: target lacks required Freestanding NV storage, atomic-write, digest, or 256-bit sealing capability" cOff cLen (int DiagKind.DurabilityCapMissing) sym st
+        // Set 0227: Prospero supervision & PlatformAsync (`CCS8370`..`CCS8375`)
+        elif isQNamePair cN src tok ast "Prospero" "createControlPlane" && aCnt >= 3 then
+            let gBits = w4dConstInt ex.[aStart + 1] src tok ast okB
+            let satB = w4dConstBool ex.[aStart + 2] ast
+            if okB.[0] = 1 && gBits < 32 && satB = 0 then
+                reportOblDiagAt "CCS8370 [ProsperoGenWrapUnbounded]: generation wrap horizon not proved and saturation to SlotRetired disabled" cOff cLen (int DiagKind.ProsperoGenWrapUnbounded) sym st
+        elif isQNamePair cN src tok ast "Prospero" "escapeForeignHandle" then
+            reportOblDiagAt "CCS8371 [ProsperoForeignHandleEscape]: TeardownLedger foreign handle escapes its single owning actor" cOff cLen (int DiagKind.ProsperoHandleEscape) sym st
+        elif isQNamePair cN src tok ast "Prospero" "callOpaqueFfi" && aCnt >= 2 then
+            if w4dConstBool ex.[aStart] ast = 0 then
+                reportOblDiagAt "CCS8372 [ProsperoOpaqueFfiNoWatchdog]: opaque FFI call in actor turn lacks watchdog backstop" cOff cLen (int DiagKind.ProsperoOpaqueFfiNoWatchdog) sym st
+        elif isQNamePair cN src tok ast "PlatformAsync" "onCompleteAfterQuiesce" then
+            reportOblDiagAt "CCS8373 [PlatformAsyncPostQuiescenceCompletion]: PlatformAsync onComplete fired after QuiescedNow" cOff cLen (int DiagKind.PlatformAsyncPostQuiesce) sym st
+        elif isQNamePair cN src tok ast "Prospero" "finalizeQuiescence" && aCnt >= 3 then
+            let cpH = w4dVarHash ex.[aStart] src tok ast
+            let sl = w4dConstInt ex.[aStart + 1] src tok ast okB
+            let mutable i = 0
+            while i < ws.[1] && i < 16 do
+                let b = 80 + i * 4
+                if ws.[b + 1] = cpH && (okB.[0] = 0 || ws.[b + 2] = sl) then
+                    ws.[b + 3] <- 1
+                i <- i + 1
+        elif isQNamePair cN src tok ast "Prospero" "useIncarnation" && aCnt >= 2 then
+            let tokH = w4dVarHash ex.[aStart + 1] src tok ast
+            let mutable i = 0
+            let mutable hit = false
+            while i < ws.[1] && i < 16 && not hit do
+                let b = 80 + i * 4
+                if ws.[b] = tokH then
+                    hit <- true
+                    if ws.[b + 3] <> 0 then
+                        reportOblDiagAt "CCS8374 [ProsperoStaleIncarnationUse]: IncarnationToken used after incarnation ended" cOff cLen (int DiagKind.ProsperoStaleIncarnation) sym st
+                i <- i + 1
+        elif isQNamePair cN src tok ast "Prospero" "controlPlaneContend" then
+            reportOblDiagAt "CCS8375 [ProsperoDataPlaneContention]: control-plane step contends for bounded data-plane capacity" cOff cLen (int DiagKind.ProsperoDataPlaneContention) sym st
+        // Set 0228: DCont VCs (`CCS8364`..`CCS8367`) & linear ReplyToken (`CCS8368`..`CCS8369`)
+        elif isQNamePair cN src tok ast "DCont" "setState" && aCnt >= 2 then
+            let hH = w4dVarHash ex.[aStart] src tok ast
+            let newSt = w4dConstInt ex.[aStart + 1] src tok ast okB
+            if okB.[0] = 1 then
+                let mutable i = 0
+                let mutable hit = false
+                while i < ws.[2] && i < 16 && not hit do
+                    let b = 144 + i * 2
+                    if ws.[b] = hH && ws.[b + 1] >= 0 then
+                        hit <- true
+                        if newSt < 0 || newSt > ws.[b + 1] + 1 then
+                            reportOblDiagAt "CCS8364 [DContVcStateViolation]: DCont frame discriminant outside [0, N + 1]" cOff cLen (int DiagKind.DContVcState) sym st
+                    i <- i + 1
+        elif isQNamePair cN src tok ast "DCont" "resumeWithoutClaim" then
+            reportOblDiagAt "CCS8365 [DContVcOneViolation]: suspended DCont frame resumed without atomic cutClaim" cOff cLen (int DiagKind.DContVcOne) sym st
+        elif isQNamePair cN src tok ast "DCont" "clone" && aCnt >= 3 then
+            let pureC = w4dConstBool ex.[aStart + 1] ast
+            let actF = w4dConstBool ex.[aStart + 2] ast
+            if pureC = 0 || actF = 1 then
+                reportOblDiagAt "CCS8366 [DContVcMultiViolation]: multi-shot DCont clone requires PureCopyable non-actor frame" cOff cLen (int DiagKind.DContVcMulti) sym st
+        elif isQNamePair cN src tok ast "DCont" "registerAbortDrop" && aCnt >= 3 then
+            let cov = w4dConstBool ex.[aStart + 1] ast
+            let ovl = w4dConstBool ex.[aStart + 2] ast
+            if cov = 0 || ovl = 1 then
+                reportOblDiagAt "CCS8367 [DContVcAbortDropViolation]: DCont abort drop map omits standalone region or overlaps TeardownLedger" cOff cLen (int DiagKind.DContVcAbortDrop) sym st
+        elif (isQNamePair cN src tok ast "ReplyToken" "reply" || isQNamePair cN src tok ast "ReplyToken" "resolveFault") && aCnt >= 3 then
+            let tokH = w4dVarHash ex.[aStart + 1] src tok ast
+            let mutable i = 0
+            let mutable hit = false
+            while i < ws.[3] && i < 16 && not hit do
+                let b = 176 + i * 4
+                if ws.[b] = tokH then
+                    hit <- true
+                    ws.[b + 1] <- ws.[b + 1] + 1
+                    if ws.[b + 1] > 1 then
+                        reportOblDiagAt "CCS8369 [ReplyTokenDoubleUse]: linear ReplyToken consumed more than once" cOff cLen (int DiagKind.ReplyTokenDoubleUse) sym st
+                i <- i + 1
+        // Set 0229: Pat mailbox protocols (`CCS8376`..`CCS8378`)
+        elif isQNamePair cN src tok ast "Pat" "createProtocol" && aCnt >= 2 then
+            let sb = w4dConstInt ex.[aStart] src tok ast okB
+            let sbOk = okB.[0] = 1
+            let rb = w4dConstInt ex.[aStart + 1] src tok ast okB
+            let rbOk = okB.[0] = 1
+            if (sbOk && sb < 0) || (rbOk && rb < 0) then
+                reportOblDiagAt "CCS8376 [PatProtocolUnboundedStar]: Pat mailbox protocol contains unbounded * repetition outside QF_LIA" cOff cLen (int DiagKind.PatUnboundedStar) sym st
+        elif isQNamePair cN src tok ast "Pat" "advanceOnRefused" then
+            reportOblDiagAt "CCS8377 [PatProtocolMultisetViolation]: Pat protocol state cannot advance on Error RpcAdmissionRefused" cOff cLen (int DiagKind.PatMultisetViolation) sym st
+        elif isQNamePair cN src tok ast "Pat" "send" && aCnt >= 3 then
+            let adm = w4dConstBool ex.[aStart + 2] ast
+            if adm = 1 then
+                let pH = w4dVarHash ex.[aStart] src tok ast
+                let mutable i = 0
+                let mutable hit = false
+                while i < ws.[4] && i < 8 && not hit do
+                    let b = 240 + i * 3
+                    if ws.[b] = pH then
+                        hit <- true
+                        ws.[b + 2] <- ws.[b + 2] + 1
+                        if ws.[b + 1] >= 0 && ws.[b + 2] > ws.[b + 1] then
+                            reportOblDiagAt "CCS8377 [PatProtocolMultisetViolation]: Pat send exceeds declared finite ! multiplicity bound" cOff cLen (int DiagKind.PatMultisetViolation) sym st
+                    i <- i + 1
+        elif isQNamePair cN src tok ast "Pat" "bindTag" && aCnt >= 3 then
+            let tH = w4dVarHash ex.[aStart] src tok ast
+            let tag = w4dConstInt ex.[aStart + 1] src tok ast okB
+            if okB.[0] = 1 then
+                let mutable i = 0
+                let mutable hit = false
+                while i < ws.[5] && i < 8 && not hit do
+                    let b = 264 + i * 3
+                    if ws.[b] = tH then
+                        hit <- true
+                        let cap = ws.[b + 1]
+                        if tag < 0 || tag >= cap then
+                            reportOblDiagAt "CCS8378 [PatSelectiveReceiveDuplicateTag]: Pat selective receive tag is out of range" cOff cLen (int DiagKind.PatDuplicateTag) sym st
+                        elif tag < 60 then
+                            let bit = 1 <<< tag
+                            if (ws.[b + 2] &&& bit) <> 0 then
+                                reportOblDiagAt "CCS8378 [PatSelectiveReceiveDuplicateTag]: duplicate tag discriminant in Pat O(1) selective receive table" cOff cLen (int DiagKind.PatDuplicateTag) sym st
+                            else
+                                ws.[b + 2] <- ws.[b + 2] ||| bit
+                    i <- i + 1
+
+let rec wave4dWalkExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (ws: int array) (depth: int) : unit =
+    if nid >= 0 && nid < ast.Kind.Length && depth < 64 then
+        let o = nid
+        match toNodeKind (int ast.Kind.[o]) with
+        | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
+            let s = ast.F1.[o].Idx
+            let c = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < c do
+                if s + i >= 0 && s + i < ex.Length then
+                    wave4dWalkExpr ex.[s + i] src tok ast ex sym st ws (depth + 1)
+                i <- i + 1
+        | NodeKind.Let ->
+            let nt = ast.F1.[o].Idx
+            let rhsN = ast.F4.[o].Idx
+            wave4dWalkExpr rhsN src tok ast ex sym st ws (depth + 1)
+            if nt >= 0 then
+                let lh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+                w4dRecordLetBinding lh rhsN (tokStart tok nt) (tokLen tok nt) src tok ast ex ws
+        | NodeKind.LetTup ->
+            wave4dWalkExpr ast.F3.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.AssignVar ->
+            wave4dWalkExpr ast.F2.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.AssignField | NodeKind.AssignIdx ->
+            wave4dWalkExpr ast.F1.[o].Idx src tok ast ex sym st ws (depth + 1)
+            wave4dWalkExpr ast.F2.[o].Idx src tok ast ex sym st ws (depth + 1)
+            wave4dWalkExpr ast.F3.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.If ->
+            wave4dWalkExpr ast.F1.[o].Idx src tok ast ex sym st ws (depth + 1)
+            wave4dWalkExpr ast.F2.[o].Idx src tok ast ex sym st ws (depth + 1)
+            if ast.F3.[o].Idx >= 0 then wave4dWalkExpr ast.F3.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.Match ->
+            wave4dWalkExpr ast.F1.[o].Idx src tok ast ex sym st ws (depth + 1)
+            let s = ast.F2.[o].Idx
+            let c = ast.F3.[o].Idx
+            let mutable i = 0
+            while i < c do
+                if s + i >= 0 && s + i < ex.Length then
+                    let armN = ex.[s + i]
+                    if armN >= 0 && armN < ast.Kind.Length then
+                        wave4dWalkExpr ast.F3.[armN].Idx src tok ast ex sym st ws (depth + 1)
+                i <- i + 1
+        | NodeKind.While ->
+            wave4dWalkExpr ast.F1.[o].Idx src tok ast ex sym st ws (depth + 1)
+            wave4dWalkExpr ast.F2.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.For ->
+            wave4dWalkExpr ast.F2.[o].Idx src tok ast ex sym st ws (depth + 1)
+            wave4dWalkExpr ast.F3.[o].Idx src tok ast ex sym st ws (depth + 1)
+            wave4dWalkExpr ast.F5.[o] src tok ast ex sym st ws (depth + 1)
+        | NodeKind.Lambda ->
+            wave4dWalkExpr ast.F3.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.Binop ->
+            wave4dWalkExpr ast.F2.[o].Idx src tok ast ex sym st ws (depth + 1)
+            wave4dWalkExpr ast.F3.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.Unary ->
+            wave4dWalkExpr ast.F2.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.Eager | NodeKind.TyAnnot | NodeKind.Field ->
+            wave4dWalkExpr ast.F1.[o].Idx src tok ast ex sym st ws (depth + 1)
+        | NodeKind.Call ->
+            let cN = ast.F1.[o].Idx
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            wave4dWalkExpr cN src tok ast ex sym st ws (depth + 1)
+            let mutable i = 0
+            while i < aCnt do
+                if aStart + i >= 0 && aStart + i < ex.Length then
+                    wave4dWalkExpr ex.[aStart + i] src tok ast ex sym st ws (depth + 1)
+                i <- i + 1
+            w4dCheckCall o cN aStart aCnt src tok ast ex sym st ws
+        | _ -> ()
+
+let wave4dCheckFn (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
+    if bodyN >= 0 then
+        let ws : int array = Array.zeroCreate 512
+        wave4dWalkExpr bodyN src tok ast ex sym st ws 0
+        // Check unconsumed linear ReplyToken bindings at function exit (`CCS8368`)
+        let mutable i = 0
+        while i < ws.[3] && i < 16 do
+            let b = 176 + i * 4
+            if ws.[b + 1] = 0 then
+                reportOblDiagAt "CCS8368 [ReplyTokenUnconsumed]: callee RPC handler path terminates without consuming its linear ReplyToken" ws.[b + 2] ws.[b + 3] (int DiagKind.ReplyTokenUnconsumed) sym st
+            i <- i + 1
+
 /// @spec-rule: rule.negative-fractional.strict-linearity@0214, rule.negative-fractional.no-residual-escape@0214, rule.fractional.tiered-discharge@0214, rule.fractional.full-share-at-exit@0175, rule.fractional.separate-lra-query@0175, rule.memory.deterministic-region-lifecycle@0222, rule.memory.hosted-dynamic-owner-drop@0222, rule.memory.hosted-dynamic-ownership-recombined@0222
 /// @spec-diag: CLEF7016@0214, CLEF7017@0214, CLEF7018@0214, CLEF7012@0222
 let linCheckScopeExit (linTbl: LinTblSoA) (startIdx: int) (endIdx: int) (off: int) (len: int) (sym: SymStore) (st: int array) : unit =
@@ -1062,7 +1400,7 @@ prove rocq_sem_fractional_share_forbids_write_and_dispose (n: int) (d: int) (p: 
     ensure (((accProjectPerm ro p &&& wo) = 0) && n <> d)
 
 /// @spec-rule: rule.access-kind.write-permitted@0145, rule.access-kind.read-permitted@0145, rule.borrow.mutable-for-write@0168, rule.negative-fractional.strict-linearity@0214, rule.negative-fractional.optional-nominal@0214, rule.fractional.split-and-recombine@0175, rule.fractional.full-share-at-exit@0175
-/// @spec-diag: CLEF4029@0180, CLEF4030@0145, CLEF4031@0180, CLEF7012@0175, CLEF7016@0214
+/// @spec-diag: CLEF4029@0180, CLEF4030@0145, CLEF4031@0180, CLEF7012@0222, CLEF7016@0214
 let rec checkAccessAndLinearExpr (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fnRetAcc: int array) (fnParamWriteMask: int array) (recFldWritten: int array) (accEnv: AccEnvSoA) (accCnt: int array) (linTbl: LinTblSoA) (linCnt: int array) (depth: int) : unit =
     let _sFn = sym.Core.Fn
     if nid < 0 || accCnt.[0] < 0 || accCnt.[0] > accEnv.Hash.Length then ()
@@ -4683,6 +5021,7 @@ let runNtuAnalysisCore (promoteOctets: bool) (startAst: int) (startFn: int) (fnR
                 pi <- pi + 1
             let bodyN = ast.F5.[dn]
             checkAccessAndLinearExpr bodyN false src tok ast ex sym st fnRetAcc fnParamWriteMask recFldWritten accEnv accCnt linTbl linCnt 0
+            wave4dCheckFn bodyN src tok ast ex sym st
             // Check uncancelled Neg<T> or unbalanced Frac<T> leaks on scope exit
             if not boundaryResidual then
                 linCheckScopeExit linTbl 0 linCnt.[0] _sFn.NameOff.[fo] _sFn.NameLen.[fo] sym st

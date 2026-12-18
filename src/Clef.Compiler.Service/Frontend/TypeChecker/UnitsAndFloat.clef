@@ -1501,7 +1501,7 @@ let foldOneRealConst (o: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
 /// Top-down maximal real constant folder & Set 0134 no-value validator (`CLEF4036`).
 /// Rewrites every maximal real constant `Binop`/`Unary` node to a single-rounded `NodeKind.Float` (`F1 = -2 - sid`).
 /// @spec-rule: rule.real-constant.value@0107, rule.real-constant.must-have-value@0134
-/// @spec-diag: CLEF4036@0134
+/// @spec-diag: CLEF4036@0185
 let rec foldMaximalRealConsts (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (depth: int) : unit =
     if nid >= 0 && nid < ast.Kind.Length && depth < 96 then
         let o = nid

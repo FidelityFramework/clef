@@ -2355,7 +2355,7 @@ let rec phgScanFnStackArrs (nid: int) (fnBody: int) (inLoop: bool) (fnEscMask: i
 
 /// Build full SoA PHG Revision + Reachability + Static Obligations from checked AST.
 /// @spec-rule: rule.region.lifetime-containment@0167, rule.borrow.no-escape@0168, rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225, rule.element-assignment.partial@0062, rule.range.step-required@0183
-/// @spec-diag: CLEF7003@0235, CLEF7027@0167
+/// @spec-diag: CLEF7003@0235, CLEF7027@0223
 let buildPhgCore (isSuffix: bool) (startAst: int) (startFn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) : unit =
     let _sFn = sym.Core.Fn
     let _sDu = sym.Core.Du

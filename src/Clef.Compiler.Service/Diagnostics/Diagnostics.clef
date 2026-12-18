@@ -110,9 +110,10 @@ let diagIsWarning (diagId: int) : bool =
     diagId = (int DiagKind.MustUse) || diagId = (int DiagKind.ExperimentalApi) || diagId = (int DiagKind.ObsoleteApi) || diagId = (int DiagKind.DeprecatedArrayPipe) || diagId = (int DiagKind.NonUnitDiscarded)
         || diagId = (int DiagKind.TighterTensorSupport)
         || diagId = (int DiagKind.SuboptimalRealBoundary)
+        || diagId = (int DiagKind.RpcUnresolvedWait)
 
-/// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008, rule.power.measure-needs-constant@0126, rule.module.require-qualified-access.no-open@0160, rule.struct.not-cyclic-by-value@0139, rule.struct.records-and-unions-only@0139, rule.inline-callback.parameter-only@0238, rule.use.no-escape@0144, rule.use.requires-disposable@0144, rule.use.no-manual-dispose@0224, rule.no-copy.requires-struct@0142, rule.no-copy.no-implicit-copy@0142, rule.require-qualified-access.case-alone-in-pattern@0074, rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075
-/// @spec-diag: CLEF1001@0231, CLEF4032@0126, CLEF6008@0160, CLEF3013@0139, CLEF3014@0139, CLEF6014@0238, CLEF4016@0224, CLEF4017@0144, CLEF4061@0224, CLEF3015@0142, CLEF4049@0142, CLEF4059@0184, CLEF4008@0094, CLEF3051@0125, CLEF4035@0134, CLEF4036@0134, CLEF3066@0171, CLEF3067@0171, CLEF3068@0226, CLEF3064@0233
+/// @spec-rule: rule.party.violation-is-diagnosed@0002, rule.phase.diagnosed-at-compile-time@0008, rule.power.measure-needs-constant@0126, rule.module.require-qualified-access.no-open@0160, rule.struct.not-cyclic-by-value@0139, rule.struct.records-and-unions-only@0139, rule.inline-callback.parameter-only@0238, rule.use.no-escape@0144, rule.use.requires-disposable@0144, rule.use.no-manual-dispose@0224, rule.no-copy.requires-struct@0142, rule.no-copy.no-implicit-copy@0142, rule.require-qualified-access.case-alone-in-pattern@0074, rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.incremental.equality-required@0149, rule.comparison.incremental-refused@0149, rule.comparison.observable-refused@0179, rule.rpc.deadlock-refused@0173, rule.rpc.unresolved-supervised@0173, rule.durability.capability-required@0215, rule.prospero.gen-wrap-bounded@0227, rule.prospero.foreign-handle-confinement@0227, rule.prospero.turn-fuel-opaque-ffi@0227, rule.prospero.platform-async-quiescence@0227, rule.prospero.stale-incarnation-refused@0227, rule.prospero.no-data-plane-contention@0227, rule.dcont.vc-state@0228, rule.dcont.vc-one@0228, rule.dcont.vc-multi@0228, rule.dcont.vc-abort-drop@0228, rule.rpc.reply-token-consumed@0228, rule.rpc.reply-token-no-double-use@0228, rule.pat-protocol.star-free@0229, rule.pat-protocol.multiset-conformance@0229, rule.pat-protocol.selective-receive-table@0229, rule.reactor.associative-join@0230
+/// @spec-diag: CLEF1001@0231, CLEF4032@0126, CLEF6008@0160, CLEF3013@0139, CLEF3014@0139, CLEF6014@0238, CLEF4016@0224, CLEF4017@0144, CLEF4061@0224, CLEF3015@0142, CLEF4049@0142, CLEF4059@0184, CLEF4008@0179, CLEF3051@0125, CLEF4035@0134, CLEF4036@0185, CLEF3066@0171, CLEF3067@0171, CLEF3068@0226, CLEF3064@0233, CLEF7009@0173, CLEF7010@0173, CLEF7011@0215, CLEF7029@0227, CLEF7030@0227, CLEF7031@0227, CLEF7032@0227, CLEF7033@0227, CLEF7034@0227, CLEF7035@0228, CLEF7036@0228, CLEF7037@0228, CLEF7038@0228, CLEF7039@0228, CLEF7040@0228, CLEF7041@0229, CLEF7042@0229, CLEF7043@0229, CLEF4062@0230
 let diagCodeStr (diagId: int) (aux: int) : string =
     match toDiagKind diagId with
     | DiagKind.SyntaxChar | DiagKind.SyntaxExpect | DiagKind.SyntaxAssign | DiagKind.SyntaxExpr | DiagKind.SyntaxPat | DiagKind.SyntaxExtern | DiagKind.LexUntermStr | DiagKind.LexUntermComment | DiagKind.SyntaxOffside | DiagKind.LexInvalidEscape -> "CCS0010"
@@ -268,6 +269,25 @@ let diagCodeStr (diagId: int) (aux: int) : string =
     | DiagKind.OctetAbove127 -> "CLEF2008"
     | DiagKind.WhileBangOutsideCe -> "CLEF4028"
     | DiagKind.YieldOutsideSeq -> "CLEF4051"
+    | DiagKind.RpcDeadlockCycle -> "CLEF7009"
+    | DiagKind.RpcUnresolvedWait -> "CLEF7010"
+    | DiagKind.DurabilityCapMissing -> "CLEF7011"
+    | DiagKind.ProsperoGenWrapUnbounded -> "CCS8370"
+    | DiagKind.ProsperoHandleEscape -> "CCS8371"
+    | DiagKind.ProsperoOpaqueFfiNoWatchdog -> "CCS8372"
+    | DiagKind.PlatformAsyncPostQuiesce -> "CCS8373"
+    | DiagKind.ProsperoStaleIncarnation -> "CCS8374"
+    | DiagKind.ProsperoDataPlaneContention -> "CCS8375"
+    | DiagKind.DContVcState -> "CCS8364"
+    | DiagKind.DContVcOne -> "CCS8365"
+    | DiagKind.DContVcMulti -> "CCS8366"
+    | DiagKind.DContVcAbortDrop -> "CCS8367"
+    | DiagKind.ReplyTokenUnconsumed -> "CCS8368"
+    | DiagKind.ReplyTokenDoubleUse -> "CCS8369"
+    | DiagKind.PatUnboundedStar -> "CCS8376"
+    | DiagKind.PatMultisetViolation -> "CCS8377"
+    | DiagKind.PatDuplicateTag -> "CCS8378"
+    | DiagKind.ReactorCombineNotAssoc -> "CCS8379"
     | _ -> "CCS0001"
 
 let diagCategoryStr (diagId: int) (aux: int) : string =
@@ -446,6 +466,25 @@ let diagCategoryStr (diagId: int) (aux: int) : string =
     | DiagKind.BitPackedInvalidTarget -> "BitPackedInvalidTarget"
     | DiagKind.ArenaAlignmentInsufficient -> "ArenaAlignmentInsufficient"
     | DiagKind.StructLayoutInvalidArg -> "StructLayoutInvalidArg"
+    | DiagKind.RpcDeadlockCycle -> "RpcDeadlockCycle"
+    | DiagKind.RpcUnresolvedWait -> "RpcUnresolvedWait"
+    | DiagKind.DurabilityCapMissing -> "DurabilityCapMissing"
+    | DiagKind.ProsperoGenWrapUnbounded -> "ProsperoGenWrapUnbounded"
+    | DiagKind.ProsperoHandleEscape -> "ProsperoForeignHandleEscape"
+    | DiagKind.ProsperoOpaqueFfiNoWatchdog -> "ProsperoOpaqueFfiNoWatchdog"
+    | DiagKind.PlatformAsyncPostQuiesce -> "PlatformAsyncPostQuiescenceCompletion"
+    | DiagKind.ProsperoStaleIncarnation -> "ProsperoStaleIncarnationUse"
+    | DiagKind.ProsperoDataPlaneContention -> "ProsperoDataPlaneContention"
+    | DiagKind.DContVcState -> "DContVcStateViolation"
+    | DiagKind.DContVcOne -> "DContVcOneViolation"
+    | DiagKind.DContVcMulti -> "DContVcMultiViolation"
+    | DiagKind.DContVcAbortDrop -> "DContVcAbortDropViolation"
+    | DiagKind.ReplyTokenUnconsumed -> "ReplyTokenUnconsumed"
+    | DiagKind.ReplyTokenDoubleUse -> "ReplyTokenDoubleUse"
+    | DiagKind.PatUnboundedStar -> "PatProtocolUnboundedStar"
+    | DiagKind.PatMultisetViolation -> "PatProtocolMultisetViolation"
+    | DiagKind.PatDuplicateTag -> "PatSelectiveReceiveDuplicateTag"
+    | DiagKind.ReactorCombineNotAssoc -> "ReactorCombineNotAssociative"
     | _ -> "TypeMismatch"
 
 let diagMessageStr (diagId: int) (aux: int) : string =
@@ -648,6 +687,25 @@ let diagMessageStr (diagId: int) (aux: int) : string =
     | DiagKind.UnobservableRealRange -> "Reachable real value has no observable bounded range enclosure at concrete representation commitment"
     | DiagKind.RoundingUnavailable -> "Required rounding discipline or exact-accumulation capability/capacity is unavailable on target"
     | DiagKind.TransferFidelityLossy -> "Cross-section transfer has directional fidelity < 1.0 without an explicit boundary error-bound contract or range is uncovered (CLEF3064)"
+    | DiagKind.RpcDeadlockCycle -> "Synchronous inter-actor call participates in a deadlock cycle or contradicts blocking priority order"
+    | DiagKind.RpcUnresolvedWait -> "Synchronous inter-actor call has unresolved wait classification (dynamic routing) and lowers to supervised timeout execution"
+    | DiagKind.DurabilityCapMissing -> "Target lacks required Freestanding durability, atomic-write, digest, or 256-bit authenticated sealing capability"
+    | DiagKind.ProsperoGenWrapUnbounded -> "Supervision domain establishes neither a QF_LIA generation wrap horizon bound nor permanent saturation to SlotRetired (CLEF7029)"
+    | DiagKind.ProsperoHandleEscape -> "Foreign handle recorded in an actor incarnation's TeardownLedger escapes its owning actor (CLEF7030)"
+    | DiagKind.ProsperoOpaqueFfiNoWatchdog -> "Actor turn invokes opaque foreign code with unproved fuel and no declared hardware/OS watchdog backstop (CLEF7031)"
+    | DiagKind.PlatformAsyncPostQuiesce -> "PlatformAsync binding permits onComplete after QuiescedNow or more than once per submit (CLEF7032)"
+    | DiagKind.ProsperoStaleIncarnation -> "Incarnation-pinned value is used after the incarnation it names has ended (CLEF7033)"
+    | DiagKind.ProsperoDataPlaneContention -> "Prospero control-plane step or spawn admission contends for bounded data-plane capacity (CLEF7034)"
+    | DiagKind.DContVcState -> "DCont frame discriminant store writes a value outside [0, N + 1] (VC-STATE / CLEF7035)"
+    | DiagKind.DContVcOne -> "Suspended DCont frame touched without winning its single atomic cutClaim first-claim (VC-ONE / CLEF7036)"
+    | DiagKind.DContVcMulti -> "Multi-shot DCont frame captures a non-PureCopyable slot or is declared on an actor frame (VC-MULTI / CLEF7037)"
+    | DiagKind.DContVcAbortDrop -> "DCont abort drop map omits a live standalone pi = 1 region or overlaps TeardownLedger (VC-ABORT-DROP / CLEF7038)"
+    | DiagKind.ReplyTokenUnconsumed -> "Callee RPC handler path terminates without consuming its linear ReplyToken (CLEF7039)"
+    | DiagKind.ReplyTokenDoubleUse -> "Callee RPC handler consumes its linear ReplyToken more than once on a path (CLEF7040)"
+    | DiagKind.PatUnboundedStar -> "Pat mailbox protocol declares an unbounded * repetition or non-finite multiplicity domain outside QF_LIA (CLEF7041)"
+    | DiagKind.PatMultisetViolation -> "Send or receive violates declared bounded !/? Pat mailbox protocol multiset or advances on Error RpcAdmissionRefused (CLEF7042)"
+    | DiagKind.PatDuplicateTag -> "Pat selective-receive O(1) tag dispatch table contains a duplicate, overlapping, or out-of-range tag discriminant (CLEF7043)"
+    | DiagKind.ReactorCombineNotAssoc -> "Parallel reactor join combine lacks a discharged signature associativity proof or balanced pi = 1 port rejoin (CLEF4062)"
     | DiagKind.TypeMismatch -> "Type mismatch"
     | _ -> "Type error in Clef source"
 
@@ -748,6 +806,25 @@ let diagHintStr (diagId: int) (aux: int) : string =
     | DiagKind.UnobservableRealRange -> "Add `require (lo <= x && x <= hi)` or a guarded branch to establish a bounded range enclosure"
     | DiagKind.RoundingUnavailable -> "Select a native/emulated target capability or establish finite quire/superaccumulator capacity bounds"
     | DiagKind.TransferFidelityLossy -> "Use `TargetSection.transferWithBound` with a positive justified error bound and covered range, or widen to a lossless format"
+    | DiagKind.RpcDeadlockCycle -> "Use strict ascending priority order with `Actor.postAndReplyWithPriority`, switch to async `Actor.tell`, or use `Actor.postAndReplySupervised`"
+    | DiagKind.RpcUnresolvedWait -> "Use a statically resolved actor reference or `Actor.postAndReplySupervised` to declare an explicit timeout contract"
+    | DiagKind.DurabilityCapMissing -> "Target a Freestanding profile declaring NV storage, atomic commit, digest, and 256-bit authenticated sealing (`DurabilityCap.FullFreestanding`)"
+    | DiagKind.ProsperoGenWrapUnbounded -> "Enable permanent saturation to `SlotRetired` (`saturateOnMax = true`) or use >= 32-bit generation counters covering the deployment horizon"
+    | DiagKind.ProsperoHandleEscape -> "Keep `TeardownLedger` foreign handles strictly confined to their owning actor incarnation"
+    | DiagKind.ProsperoOpaqueFfiNoWatchdog -> "Declare a hardware/OS watchdog backstop (`hasWatchdog = true`) or prove termination with `decreases`"
+    | DiagKind.PlatformAsyncPostQuiesce -> "Ensure `PlatformAsync.cancel` suppresses any subsequent `onComplete` once `QuiescedNow` is returned"
+    | DiagKind.ProsperoStaleIncarnation -> "Obtain a fresh `IncarnationToken` from the active incarnation after quiescence/restart"
+    | DiagKind.ProsperoDataPlaneContention -> "Keep control-plane steps pure, wait-free, and strictly isolated from bounded actor data-plane queues"
+    | DiagKind.DContVcState -> "Keep frame discriminant stores within `[0, N + 1]`"
+    | DiagKind.DContVcOne -> "Acquire the suspended cut's atomic `cutClaim` first-claim via `DCont.step` or `DCont.abort`"
+    | DiagKind.DContVcMulti -> "Use multi-shot `DCont.clone` only on non-actor frames capturing `PureCopyable` immutable slots"
+    | DiagKind.DContVcAbortDrop -> "Cover every live standalone `pi = 1` region in the abort drop map without overlapping `TeardownLedger`"
+    | DiagKind.ReplyTokenUnconsumed -> "Consume `ReplyToken` exactly once on every handler path via `ReplyToken.reply` or `ReplyToken.resolveFault`"
+    | DiagKind.ReplyTokenDoubleUse -> "Remove duplicate `ReplyToken.reply` / `ReplyToken.resolveFault` consumption on the same token"
+    | DiagKind.PatUnboundedStar -> "Supply compile-time finite non-negative multiplicity bounds for all Pat `!`/`?` protocol tags"
+    | DiagKind.PatMultisetViolation -> "Advance Pat protocol state only on `Ok` admission within the declared `!`/`?` multiset bounds"
+    | DiagKind.PatDuplicateTag -> "Assign distinct in-range tag discriminants (`0 <= tag < cap`) in the Pat O(1) selective receive table"
+    | DiagKind.ReactorCombineNotAssoc -> "Declare `combine` in a `signature ... end` with a discharged `prove` associativity law and balanced `pi = 1` port rejoin"
     | _ -> ""
 
 // -------------------------------------------------------------------------

@@ -335,6 +335,11 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
         let a0 = if ac >= 1 then args.[0] else (int PrimType.Int)
         let a1 = if ac >= 2 then args.[1] else 0
         let a2 = if ac >= 3 then args.[2] else 0
+        // Set 0149 (`rule.incremental.equality-required`): `Incremental<'T>` requires `'T : equality` (`CLEF4008`);
+        // Set 0179 (`rule.observable.no-equality-required`): `Observable<'T>` has no equality constraint.
+        if ac >= 1 && bytesEqLit src _sGType.NameOff.[go] _sGType.NameLen.[go] "Incremental" then
+            if a0 <> (int PrimType.Unknown) && not (isTyVarTy a0) && tcTypeExplicitlyUncomparable a0 false sym 0 then
+                recordTypeDiag _sGType.NameOff.[go] _sGType.NameLen.[go] (int DiagKind.NotComparable) sym st
         // Â§6.4: Look up any sealed-signature element for generic record/DU `gtId` (tracks both external closed-set narrowing & `AbstractType` opacity!).
         let mutable sigEiGt = -1
         let mutable isAbstractGt = false
@@ -2526,7 +2531,7 @@ let tcLamCapturesMutable (lfi: int) (sym: SymStore) : bool =
 
 /// Enforce strict static-pure & total callback gate for collection HOFs under `InContract >= 1` (`CCS8480`/`CCS8486`/`CCS8485`).
 /// @spec-rule: rule.contract.pure@0031, rule.recursive.decreases-in-contract@0037
-/// @spec-diag: CLEF5001@0011, CLEF5003@0031, CLEF5005@0037
+/// @spec-diag: CLEF5001@0231, CLEF5003@0031, CLEF5005@0037
 let tcCheckHofCallbackInContract (cbN: int) (errOff: int) (errLen: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : unit =
     let _sFn = sym.Core.Fn
     let tier = st.[(stSlotIdx StateSlot.InContract)]

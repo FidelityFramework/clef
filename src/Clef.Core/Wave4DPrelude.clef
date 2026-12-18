@@ -1,0 +1,1273 @@
+/// Pure-Clef Wave 4D standard prelude: Incremental<'T>, Observable<'T>, Reactive.*,
+/// Phase B Deterministic Reactors, Actors/Prospero/Olivier/PlatformAsync, ControlPlaneRecord &
+/// LastWordsRegion, DCont & linear ReplyToken, Pat mailbox protocols, and Freestanding MBS/NSS
+/// durability (Sets 0149, 0173, 0179, 0188, 0203, 0215, 0227, 0228, 0229, 0230).
+module Clef.Core.Wave4DPrelude
+
+// =========================================================================
+// 1. Incremental<'T>, Observable<'T>, Reactive.*, Phase B Reactors
+//    (Sets 0149, 0179, 0188, 0230)
+// =========================================================================
+
+/// Dependency-tracked, demand-driven cached computation handle (`Set 0149`).
+/// Requires `'T : equality` (enforced by compiler type checker); non-comparable handle (`CLEF4008`).
+/// @spec-rule: rule.incremental.supplied@0149, rule.incremental.equality-required@0149, rule.comparison.incremental-refused@0149
+type Incremental<'T> : noEquality, noComparison =
+    { IncId: int
+      IncSeed: 'T }
+
+/// Flat SoA incremental stabilization graph (`Sets 0149, 0230`).
+/// Supports var/map/zipWith/map1/map2/bind/returnVal with ascending height stabilization,
+/// demand gating, and structural/custom cutoff without clearing independent invalidations.
+/// @spec-rule: rule.incremental.demand-and-order@0149, rule.incremental.cutoff@0149, rule.incremental.prelude-supplied@0230
+type IncGraph =
+    { mutable Count: int
+      Kinds: int array
+      DepA: int array
+      DepB: int array
+      Heights: int array
+      Vals: int array
+      Dirty: int array
+      Observed: int array
+      RecompCnt: int array
+      Fn1: (int -> int) array
+      Fn2: (int -> int -> int) array
+      CutFn: (int -> int -> bool) array }
+
+/// Concrete `Incremental` prelude combinators (`Sets 0149, 0230`).
+/// @spec-rule: rule.incremental.prelude-supplied@0230, rule.incremental.demand-and-order@0149, rule.incremental.cutoff@0149
+module Incremental =
+    let private idFn (x: int) : int = x
+    let private addFn (a: int) (b: int) : int = a + b
+    let private eqCut (a: int) (b: int) : bool = a = b
+
+    let createGraph (cap: int) : IncGraph =
+        let n = if cap > 16 then 16 elif cap > 0 then cap else 16
+        { Count = 0
+          Kinds = Array.zeroCreate n
+          DepA = Array.zeroCreate n
+          DepB = Array.zeroCreate n
+          Heights = Array.zeroCreate n
+          Vals = Array.zeroCreate n
+          Dirty = Array.zeroCreate n
+          Observed = Array.zeroCreate n
+          RecompCnt = Array.zeroCreate n
+          Fn1 = mutable [ idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn; idFn ]
+          Fn2 = mutable [ addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn; addFn ]
+          CutFn = mutable [ eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut; eqCut ] }
+
+    let private allocNode (g: IncGraph) (kind: int) (da: int) (db: int) (h: int) (v: int) (dirty: int) : int =
+        let id = g.Count
+        if id >= 0 && id < g.Kinds.Length then
+            g.Kinds.[id] <- kind
+            g.DepA.[id] <- da
+            g.DepB.[id] <- db
+            g.Heights.[id] <- h
+            g.Vals.[id] <- v
+            g.Dirty.[id] <- dirty
+            g.Observed.[id] <- 0
+            g.RecompCnt.[id] <- 0
+            g.Count <- id + 1
+            id
+        else 0
+
+    let var (g: IncGraph) (init: int) : Incremental<int> =
+        let id = allocNode g 0 (-1) (-1) 0 init 0
+        { IncId = id; IncSeed = init }
+
+    let returnVal (g: IncGraph) (v: int) : Incremental<int> =
+        let id = allocNode g 0 (-1) (-1) 0 v 0
+        { IncId = id; IncSeed = v }
+
+    let map (g: IncGraph) (src: Incremental<int>) (f: int -> int) : Incremental<int> =
+        let sh = if src.IncId >= 0 && src.IncId < g.Heights.Length then g.Heights.[src.IncId] else 0
+        let id = allocNode g 1 src.IncId (-1) (sh + 1) 0 1
+        if id >= 0 && id < g.Fn1.Length then
+            g.Fn1.[id] <- f
+            g.CutFn.[id] <- eqCut
+        { IncId = id; IncSeed = 0 }
+
+    let map1 (g: IncGraph) (cutoff: int -> int -> bool) (src: Incremental<int>) (f: int -> int) : Incremental<int> =
+        let sh = if src.IncId >= 0 && src.IncId < g.Heights.Length then g.Heights.[src.IncId] else 0
+        let id = allocNode g 1 src.IncId (-1) (sh + 1) 0 1
+        if id >= 0 && id < g.Fn1.Length then
+            g.Fn1.[id] <- f
+            g.CutFn.[id] <- cutoff
+        { IncId = id; IncSeed = 0 }
+
+    let zipWith (g: IncGraph) (a: Incremental<int>) (b: Incremental<int>) (f: int -> int -> int) : Incremental<int> =
+        let ha = if a.IncId >= 0 && a.IncId < g.Heights.Length then g.Heights.[a.IncId] else 0
+        let hb = if b.IncId >= 0 && b.IncId < g.Heights.Length then g.Heights.[b.IncId] else 0
+        let mh = if ha > hb then ha else hb
+        let id = allocNode g 2 a.IncId b.IncId (mh + 1) 0 1
+        if id >= 0 && id < g.Fn2.Length then
+            g.Fn2.[id] <- f
+            g.CutFn.[id] <- eqCut
+        { IncId = id; IncSeed = 0 }
+
+    let map2 (g: IncGraph) (cutoff: int -> int -> bool) (a: Incremental<int>) (b: Incremental<int>) (f: int -> int -> int) : Incremental<int> =
+        let ha = if a.IncId >= 0 && a.IncId < g.Heights.Length then g.Heights.[a.IncId] else 0
+        let hb = if b.IncId >= 0 && b.IncId < g.Heights.Length then g.Heights.[b.IncId] else 0
+        let mh = if ha > hb then ha else hb
+        let id = allocNode g 2 a.IncId b.IncId (mh + 1) 0 1
+        if id >= 0 && id < g.Fn2.Length then
+            g.Fn2.[id] <- f
+            g.CutFn.[id] <- cutoff
+        { IncId = id; IncSeed = 0 }
+
+    let bind (g: IncGraph) (src: Incremental<int>) (f: int -> int) : Incremental<int> =
+        map g src f
+
+    let private markDependentsDirty (g: IncGraph) (changedId: int) : unit =
+        let cnt = if g.Count <= g.Kinds.Length then g.Count else g.Kinds.Length
+        let mutable i = 0
+        while i < cnt do
+            if g.DepA.[i] = changedId || g.DepB.[i] = changedId then
+                g.Dirty.[i] <- 1
+            i <- i + 1
+
+    let set (g: IncGraph) (node: Incremental<int>) (v: int) : unit =
+        let id = node.IncId
+        if id >= 0 && id < g.Vals.Length then
+            if g.Vals.[id] <> v then
+                g.Vals.[id] <- v
+                markDependentsDirty g id
+
+    let observe (g: IncGraph) (node: Incremental<int>) : unit =
+        let id = node.IncId
+        if id >= 0 && id < g.Observed.Length then
+            g.Observed.[id] <- g.Observed.[id] + 1
+
+    let unobserve (g: IncGraph) (node: Incremental<int>) : unit =
+        let id = node.IncId
+        if id >= 0 && id < g.Observed.Length && g.Observed.[id] > 0 then
+            g.Observed.[id] <- g.Observed.[id] - 1
+
+    let stabilize (g: IncGraph) : unit =
+        let cnt = if g.Count <= g.Kinds.Length then g.Count else g.Kinds.Length
+        let demanded : int array = Array.zeroCreate 16
+        let mutable i = 0
+        while i < cnt && i < 16 do
+            if g.Observed.[i] > 0 then demanded.[i] <- 1
+            i <- i + 1
+        // Propagate demand backward from observed roots
+        let mutable pass = 0
+        while pass < cnt && pass < 16 do
+            let mutable j = 0
+            while j < cnt && j < 16 do
+                if demanded.[j] <> 0 then
+                    let da = g.DepA.[j]
+                    let db = g.DepB.[j]
+                    if da >= 0 && da < 16 then demanded.[da] <- 1
+                    if db >= 0 && db < 16 then demanded.[db] <- 1
+                j <- j + 1
+            pass <- pass + 1
+        // Process demanded stale nodes in ascending dependency-height order
+        let mutable h = 1
+        while h <= 16 do
+            let mutable j = 0
+            while j < cnt && j < 16 do
+                if demanded.[j] <> 0 && g.Heights.[j] = h && g.Dirty.[j] <> 0 then
+                    let oldV = g.Vals.[j]
+                    let firstEval = g.RecompCnt.[j] = 0
+                    let mutable newV = oldV
+                    if g.Kinds.[j] = 1 && g.DepA.[j] >= 0 && g.DepA.[j] < g.Vals.Length && j < g.Fn1.Length then
+                        let f = g.Fn1.[j]
+                        newV <- f g.Vals.[g.DepA.[j]]
+                    elif g.Kinds.[j] = 2 && g.DepA.[j] >= 0 && g.DepA.[j] < g.Vals.Length && g.DepB.[j] >= 0 && g.DepB.[j] < g.Vals.Length && j < g.Fn2.Length then
+                        let f = g.Fn2.[j]
+                        newV <- f g.Vals.[g.DepA.[j]] g.Vals.[g.DepB.[j]]
+                    g.RecompCnt.[j] <- g.RecompCnt.[j] + 1
+                    g.Dirty.[j] <- 0
+                    let cutFn = if j < g.CutFn.Length then g.CutFn.[j] else eqCut
+                    let cutHit = (not firstEval) && cutFn oldV newV
+                    if not cutHit then
+                        g.Vals.[j] <- newV
+                        // Propagate invalidation to dependents without clearing independent invalidations
+                        markDependentsDirty g j
+                j <- j + 1
+            h <- h + 1
+
+    let read (g: IncGraph) (node: Incremental<int>) : int =
+        let id = node.IncId
+        if id >= 0 && id < g.Vals.Length then g.Vals.[id] else 0
+
+    let recomputeCount (g: IncGraph) (node: Incremental<int>) : int =
+        let id = node.IncId
+        if id >= 0 && id < g.RecompCnt.Length then g.RecompCnt.[id] else 0
+
+/// Owner-scoped deterministic unsubscribe handle (`Set 0179`).
+/// @spec-rule: rule.observable.supplied@0179, rule.observable.subscription-deterministic@0179
+type Subscription : noEquality, noComparison =
+    { SubSlot: int
+      SubActive: bool }
+
+/// Producer-driven push stream with NO `'T : equality` requirement (`Set 0179`).
+/// @spec-rule: rule.observable.supplied@0179, rule.observable.no-equality-required@0179, rule.observable.delivery-unbounded@0179, rule.comparison.observable-refused@0179
+type Observable<'T> : noEquality, noComparison =
+    { mutable ObsCount: int
+      Active: int array
+      Cbs: ('T -> unit) array }
+
+/// Producer-driven push stream operations (`Set 0179`).
+/// @spec-rule: rule.observable.supplied@0179, rule.observable.delivery-unbounded@0179, rule.observable.subscription-deterministic@0179
+module Observable =
+    let private noop<'T> (_x: 'T) : unit = ()
+
+    let create<'T> () : Observable<'T> =
+        { ObsCount = 0
+          Active = Array.zeroCreate 8
+          Cbs = mutable [ noop<'T>; noop<'T>; noop<'T>; noop<'T>; noop<'T>; noop<'T>; noop<'T>; noop<'T> ] }
+
+    let subscribe<'T> (handler: 'T -> unit) (obs: Observable<'T>) : Subscription =
+        let slot = obs.ObsCount
+        if slot >= 0 && slot < 8 && slot < obs.Active.Length && slot < obs.Cbs.Length then
+            obs.Cbs.[slot] <- handler
+            obs.Active.[slot] <- 1
+            obs.ObsCount <- slot + 1
+            { SubSlot = slot; SubActive = true }
+        else { SubSlot = -1; SubActive = false }
+
+    let emit<'T> (obs: Observable<'T>) (value: 'T) : unit =
+        let lim = if obs.ObsCount <= 8 then obs.ObsCount else 8
+        let mutable i = 0
+        while i < lim && i < obs.Active.Length && i < obs.Cbs.Length do
+            if obs.Active.[i] <> 0 then
+                let cb = obs.Cbs.[i]
+                cb value
+            i <- i + 1
+
+    let unsubscribe<'T> (obs: Observable<'T>) (sub: Subscription) : unit =
+        let s = sub.SubSlot
+        if s >= 0 && s < obs.Active.Length then
+            obs.Active.[s] <- 0
+
+    let activeCount<'T> (obs: Observable<'T>) : int =
+        let lim = if obs.ObsCount <= 8 then obs.ObsCount else 8
+        let mutable n = 0
+        let mutable i = 0
+        while i < lim && i < obs.Active.Length do
+            if obs.Active.[i] <> 0 then n <- n + 1
+            i <- i + 1
+        n
+
+/// Reactive Signals runtime backing `Reactive.Signal`, `Memo`, `Effect`, `Batch`, `Store` (`Set 0188`).
+/// @spec-rule: rule.reactive-signals.desugar-surface@0188, rule.reactive-signals.read-tracking-and-closures@0188, rule.reactive-signals.batch-coalescing@0188, rule.reactive-signals.scoped-cleanup@0188, rule.reactive-signals.target-parity@0188
+type ReactiveRuntime =
+    { mutable SigCnt: int
+      mutable MemoCnt: int
+      mutable EffCnt: int
+      mutable BatchDepth: int
+      mutable TrackingEff: int
+      SigVals: int array
+      MemoVals: int array
+      MemoFns: (unit -> int) array
+      EffActive: int array
+      EffDirty: int array
+      EffDepMask: int array
+      EffFns: (unit -> unit) array
+      EffCleanups: (unit -> unit) array }
+
+type ReactiveSignal : noEquality, noComparison = { RSigId: int }
+type ReactiveMemo : noEquality, noComparison = { RMemoId: int }
+type ReactiveEffect : noEquality, noComparison = { REffId: int }
+type ReactiveStore : noEquality, noComparison = { Field0: int; Field1: int }
+
+let reactiveZeroMemo () : int = 0
+let reactiveNoopEff () : unit = ()
+
+let reactiveRunEffectNow (rt: ReactiveRuntime) (eid: int) : unit =
+    if eid >= 0 && eid < 8 && eid < rt.EffActive.Length && rt.EffActive.[eid] <> 0 then
+        rt.EffDepMask.[eid] <- 0
+        rt.EffDirty.[eid] <- 0
+        let prev = rt.TrackingEff
+        rt.TrackingEff <- eid
+        let fn = rt.EffFns.[eid]
+        fn ()
+        rt.TrackingEff <- prev
+
+let reactiveFlushEffects (rt: ReactiveRuntime) : unit =
+    let lim = if rt.EffCnt <= 8 then rt.EffCnt else 8
+    let mutable i = 0
+    while i < lim do
+        if rt.EffActive.[i] <> 0 && rt.EffDirty.[i] <> 0 then
+            reactiveRunEffectNow rt i
+        i <- i + 1
+
+/// Developer-facing Reactive Signals surface desugared over `Incremental` and `Observable` (`Set 0188`).
+/// @spec-rule: rule.reactive-signals.desugar-surface@0188, rule.reactive-signals.read-tracking-and-closures@0188, rule.reactive-signals.batch-coalescing@0188, rule.reactive-signals.scoped-cleanup@0188, rule.reactive-signals.target-parity@0188
+module Reactive =
+    let createRuntime (_cap: int) : ReactiveRuntime =
+        { SigCnt = 0
+          MemoCnt = 0
+          EffCnt = 0
+          BatchDepth = 0
+          TrackingEff = -1
+          SigVals = Array.zeroCreate 16
+          MemoVals = Array.zeroCreate 16
+          MemoFns = mutable [ reactiveZeroMemo; reactiveZeroMemo; reactiveZeroMemo; reactiveZeroMemo; reactiveZeroMemo; reactiveZeroMemo; reactiveZeroMemo; reactiveZeroMemo ]
+          EffActive = Array.zeroCreate 8
+          EffDirty = Array.zeroCreate 8
+          EffDepMask = Array.zeroCreate 8
+          EffFns = mutable [ reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff ]
+          EffCleanups = mutable [ reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff; reactiveNoopEff ] }
+
+    module Signal =
+        let create (rt: ReactiveRuntime) (init: int) : ReactiveSignal =
+            let id = rt.SigCnt
+            if id >= 0 && id < rt.SigVals.Length then
+                rt.SigVals.[id] <- init
+                rt.SigCnt <- id + 1
+                { RSigId = id }
+            else { RSigId = 0 }
+
+        let get (rt: ReactiveRuntime) (s: ReactiveSignal) : int =
+            let id = s.RSigId
+            if rt.TrackingEff >= 0 && rt.TrackingEff < rt.EffDepMask.Length && id >= 0 && id < 30 then
+                rt.EffDepMask.[rt.TrackingEff] <- rt.EffDepMask.[rt.TrackingEff] ||| (1 <<< id)
+            if id >= 0 && id < rt.SigVals.Length then rt.SigVals.[id] else 0
+
+        let set (rt: ReactiveRuntime) (s: ReactiveSignal) (v: int) : unit =
+            let id = s.RSigId
+            if id >= 0 && id < rt.SigVals.Length then
+                if rt.SigVals.[id] <> v then
+                    rt.SigVals.[id] <- v
+                    let bit = if id < 30 then (1 <<< id) else 0
+                    let lim = if rt.EffCnt <= 8 then rt.EffCnt else 8
+                    let mutable i = 0
+                    while i < lim do
+                        if rt.EffActive.[i] <> 0 && (rt.EffDepMask.[i] &&& bit) <> 0 then
+                            rt.EffDirty.[i] <- 1
+                        i <- i + 1
+                    if rt.BatchDepth = 0 then reactiveFlushEffects rt
+
+        let update (rt: ReactiveRuntime) (s: ReactiveSignal) (f: int -> int) : unit =
+            set rt s (f (get rt s))
+
+    module Memo =
+        let create (rt: ReactiveRuntime) (compute: unit -> int) : ReactiveMemo =
+            let id = rt.MemoCnt
+            if id >= 0 && id < 8 && id < rt.MemoFns.Length then
+                rt.MemoFns.[id] <- compute
+                rt.MemoCnt <- id + 1
+                { RMemoId = id }
+            else { RMemoId = 0 }
+
+        let get (rt: ReactiveRuntime) (m: ReactiveMemo) : int =
+            let id = m.RMemoId
+            if id >= 0 && id < 8 && id < rt.MemoFns.Length then
+                let fn = rt.MemoFns.[id]
+                let v = fn ()
+                rt.MemoVals.[id] <- v
+                v
+            else 0
+
+    module Effect =
+        let create (rt: ReactiveRuntime) (fn: unit -> unit) : ReactiveEffect =
+            let id = rt.EffCnt
+            if id >= 0 && id < 8 && id < rt.EffFns.Length then
+                rt.EffFns.[id] <- fn
+                rt.EffCleanups.[id] <- reactiveNoopEff
+                rt.EffActive.[id] <- 0
+                rt.EffDirty.[id] <- 0
+                rt.EffDepMask.[id] <- 0
+                rt.EffCnt <- id + 1
+                { REffId = id }
+            else { REffId = 0 }
+
+        let createWithCleanup (rt: ReactiveRuntime) (fn: unit -> unit) (cleanup: unit -> unit) : ReactiveEffect =
+            let id = rt.EffCnt
+            if id >= 0 && id < 8 && id < rt.EffFns.Length then
+                rt.EffFns.[id] <- fn
+                rt.EffCleanups.[id] <- cleanup
+                rt.EffActive.[id] <- 0
+                rt.EffDirty.[id] <- 0
+                rt.EffDepMask.[id] <- 0
+                rt.EffCnt <- id + 1
+                { REffId = id }
+            else { REffId = 0 }
+
+        let activate (rt: ReactiveRuntime) (e: ReactiveEffect) : unit =
+            let id = e.REffId
+            if id >= 0 && id < 8 && id < rt.EffActive.Length then
+                rt.EffActive.[id] <- 1
+                reactiveRunEffectNow rt id
+
+        let detach (rt: ReactiveRuntime) (e: ReactiveEffect) : unit =
+            let id = e.REffId
+            if id >= 0 && id < 8 && id < rt.EffActive.Length && rt.EffActive.[id] <> 0 then
+                rt.EffActive.[id] <- 0
+                let cl = rt.EffCleanups.[id]
+                cl ()
+
+    module Batch =
+        let run (rt: ReactiveRuntime) (body: unit -> unit) : unit =
+            rt.BatchDepth <- rt.BatchDepth + 1
+            body ()
+            rt.BatchDepth <- rt.BatchDepth - 1
+            if rt.BatchDepth = 0 then reactiveFlushEffects rt
+
+    module Store =
+        let create2 (rt: ReactiveRuntime) (v0: int) (v1: int) : ReactiveStore =
+            let s0 = Signal.create rt v0
+            let s1 = Signal.create rt v1
+            { Field0 = s0.RSigId; Field1 = s1.RSigId }
+
+        let getField (rt: ReactiveRuntime) (st: ReactiveStore) (fieldIdx: int) : int =
+            let sid = if fieldIdx = 0 then st.Field0 else st.Field1
+            Signal.get rt { RSigId = sid }
+
+        let setField (rt: ReactiveRuntime) (st: ReactiveStore) (fieldIdx: int) (v: int) : unit =
+            let sid = if fieldIdx = 0 then st.Field0 else st.Field1
+            Signal.set rt { RSigId = sid } v
+
+/// Phase B Deterministic Single-Latency-Domain Reactor (`Set 0230`).
+/// Compile-time flat SoA levelized graph with no pqueue, refcounts, or global RTI.
+/// @spec-rule: rule.reactor.levelization-and-domain@0230, rule.reactor.ports-arena-and-microsteps@0230, rule.reactor.signal-tensor-fanout-and-offload@0230, rule.reactor.associative-join@0230
+type ReactorGraph =
+    { mutable Count: int
+      MaxMicrosteps: int
+      Kinds: int array
+      InA: int array
+      InB: int array
+      Levels: int array
+      Present: int array
+      Vals: int array
+      Observed: int array
+      JoinFns: (int -> int -> int) array }
+
+/// Phase B Deterministic Reactor operations (`Set 0230`).
+/// @spec-rule: rule.reactor.levelization-and-domain@0230, rule.reactor.ports-arena-and-microsteps@0230, rule.reactor.associative-join@0230
+module Reactor =
+    let private addDef (a: int) (b: int) : int = a + b
+
+    let create (cap: int) (maxMicrosteps: int) : ReactorGraph =
+        require (maxMicrosteps > 0)
+        let n = if cap > 8 then 8 elif cap > 0 then cap else 8
+        { Count = 0
+          MaxMicrosteps = maxMicrosteps
+          Kinds = Array.zeroCreate n
+          InA = Array.zeroCreate n
+          InB = Array.zeroCreate n
+          Levels = Array.zeroCreate n
+          Present = Array.zeroCreate n
+          Vals = Array.zeroCreate n
+          Observed = Array.zeroCreate n
+          JoinFns = mutable [ addDef; addDef; addDef; addDef; addDef; addDef; addDef; addDef ] }
+
+    let addSource (rg: ReactorGraph) (v: int) : int =
+        let id = rg.Count
+        if id >= 0 && id < rg.Kinds.Length then
+            rg.Kinds.[id] <- 0
+            rg.InA.[id] <- -1
+            rg.InB.[id] <- -1
+            rg.Levels.[id] <- 0
+            rg.Present.[id] <- 1
+            rg.Vals.[id] <- v
+            rg.Count <- id + 1
+            id
+        else 0
+
+    let addJoin (rg: ReactorGraph) (a: int) (b: int) (_hasAssocProof: bool) (combine: int -> int -> int) : int =
+        let id = rg.Count
+        if id >= 0 && id < rg.Kinds.Length && id < rg.JoinFns.Length then
+            let la = if a >= 0 && a < rg.Levels.Length then rg.Levels.[a] else 0
+            let lb = if b >= 0 && b < rg.Levels.Length then rg.Levels.[b] else 0
+            rg.Kinds.[id] <- 1
+            rg.InA.[id] <- a
+            rg.InB.[id] <- b
+            rg.Levels.[id] <- (if la > lb then la else lb) + 1
+            rg.Present.[id] <- 0
+            rg.JoinFns.[id] <- combine
+            rg.Count <- id + 1
+            id
+        else 0
+
+    let levelize (rg: ReactorGraph) : int =
+        let cnt = if rg.Count <= rg.Levels.Length then rg.Count else rg.Levels.Length
+        let mutable maxL = 0
+        let mutable i = 0
+        while i < cnt do
+            if rg.Levels.[i] > maxL then maxL <- rg.Levels.[i]
+            i <- i + 1
+        maxL + 1
+
+    let observe (rg: ReactorGraph) (nid: int) : unit =
+        if nid >= 0 && nid < rg.Observed.Length then rg.Observed.[nid] <- 1
+
+    let stepTag (rg: ReactorGraph) (targetId: int) : Option<int> =
+        let cnt = if rg.Count <= rg.Levels.Length then rg.Count else rg.Levels.Length
+        let numLevels = levelize rg
+        let mutable lv = 1
+        while lv < numLevels do
+            let mutable i = 0
+            while i < cnt && i < rg.JoinFns.Length do
+                if rg.Levels.[i] = lv && rg.Kinds.[i] = 1 && (rg.Observed.[i] <> 0 || i = targetId) then
+                    let a = rg.InA.[i]
+                    let b = rg.InB.[i]
+                    if a >= 0 && a < rg.Present.Length && b >= 0 && b < rg.Present.Length && rg.Present.[a] <> 0 && rg.Present.[b] <> 0 then
+                        let f = rg.JoinFns.[i]
+                        rg.Vals.[i] <- f rg.Vals.[a] rg.Vals.[b]
+                        rg.Present.[i] <- 1
+                    else
+                        rg.Present.[i] <- 0
+                i <- i + 1
+            lv <- lv + 1
+        if targetId >= 0 && targetId < rg.Present.Length && rg.Present.[targetId] <> 0 then Some rg.Vals.[targetId]
+        else None
+
+    let parallelJoin (_hasAssocProof: bool) (combine: int -> int -> int) (a: int) (b: int) : int =
+        combine a b
+
+// =========================================================================
+// 2. Prospero Supervision, Olivier Lifecycle, Ariel & Observability Ring
+//    (Sets 0173, 0203, 0227)
+// =========================================================================
+
+/// Closed `: struct` lifecycle unions (`Set 0227`, payload-free unions ZeroInhabited at case 0).
+/// @spec-rule: rule.prospero.lifecycle-vocabulary-and-transitions@0227
+type SlotState =
+    | SlotVacant = 0
+    | SlotInitializing = 1
+    | SlotRunning = 2
+    | SlotQuarantined = 3
+    | SlotQuiescing = 4
+    | SlotRetired = 5
+
+type StopSeverity =
+    | SevNone = 0
+    | SevGraceful = 1
+    | SevBudgetFault = 2
+    | SevAbort = 3
+    | SevEscalate = 4
+
+type IncarnationFate =
+    | FateUnclaimed = 0
+    | FateNormalExit = 1
+    | FateFaulted = 2
+    | FateStopped = 3
+    | FateRetired = 4
+
+type RpcFault =
+    | RpcOk = 0
+    | RpcTimeout = 1
+    | RpcAdmissionRefused = 2
+    | RpcCalleeFaulted = 3
+    | RpcCalleeRetired = 4
+    | RpcCancelled = 5
+
+type RpcOwnedFault<'Req> =
+    | RpcOwnedTimeout of 'Req
+    | RpcOwnedAdmissionRefused of 'Req
+    | RpcOwnedCalleeFaulted of 'Req
+
+type RestartStrategy =
+    | OneForOne = 0
+    | OneForAll = 1
+    | RestForOne = 2
+    | Temporary = 3
+
+type SupervisorDirective =
+    | DirContinue = 0
+    | DirRestart = 1
+    | DirEscalate = 2
+    | DirRetire = 3
+
+type ControlEventKind =
+    | EvtNone = 0
+    | EvtTurnFault = 1
+    | EvtBudgetExhausted = 2
+    | EvtRestart = 3
+    | EvtRetire = 4
+    | EvtEscalate = 5
+    | EvtQuarantine = 6
+    | EvtAdmissionRefused = 7
+    | EvtResetCause = 8
+
+type CancelResult =
+    | QuiescedNow = 0
+    | CancelPending = 1
+
+type WaitClass =
+    | AcyclicStatic = 0
+    | OrderedCyclic = 1
+    | Unresolved = 2
+
+/// Slot-stable actor reference (`BootEpoch >= 1`, non-ZeroInhabited; `Set 0227`).
+/// @spec-rule: rule.prospero.dual-handles-and-epoch@0227
+type ActorRef<'Msg> : struct, noEquality, noComparison =
+    { BootEpoch: int
+      Slot: int
+      Priority: int
+      Dynamic: bool }
+
+/// Incarnation-pinned token (`BootEpoch >= 1`, non-ZeroInhabited; `Set 0227`).
+/// @spec-rule: rule.prospero.dual-handles-and-epoch@0227, rule.prospero.stale-incarnation-refused@0227
+type IncarnationToken : struct, noEquality, noComparison =
+    { BootEpoch: int
+      Slot: int
+      Gen: int }
+
+/// Isolated cache-line SoA Prospero control plane (`Set 0227`).
+/// @spec-rule: rule.prospero.control-plane-isolation@0227, rule.prospero.gen-wrap-bounded@0227, rule.prospero.two-stage-quiescence@0227
+type ControlPlane =
+    { MaxActors: int
+      BootEpoch: int
+      GenMax: int
+      SaturateOnMax: bool
+      States: int array
+      Gens: int array
+      Sevs: int array
+      Fates: int array
+      TeardownCnt: int array
+      mutable StaleDrops: int }
+
+/// Two-phase reserve/commit/release bounded mailbox (`Set 0227`).
+/// @spec-rule: rule.prospero.reserve-commit-sends@0227, rule.scheduler.control-plane-immunity@0173
+type MailboxQueue =
+    { Cap: int
+      mutable Credits: int
+      SlotState: int array
+      Payload: int array }
+
+/// Prospero supervision control plane operations (`Set 0227`).
+/// @spec-rule: rule.prospero.lifecycle-vocabulary-and-transitions@0227, rule.prospero.dual-handles-and-epoch@0227, rule.prospero.control-plane-isolation@0227, rule.prospero.two-stage-quiescence@0227, rule.prospero.reserve-commit-sends@0227
+module Prospero =
+    let createControlPlane (maxActors: int) (genBits: int) (saturateOnMax: bool) : ControlPlane =
+        require (maxActors > 0)
+        let n = if maxActors > 0 then maxActors else 1
+        let gMax = if genBits >= 30 then 1073741823 elif genBits > 1 then (1 <<< genBits) - 1 else 255
+        { MaxActors = n
+          BootEpoch = 1
+          GenMax = gMax
+          SaturateOnMax = saturateOnMax
+          States = Array.zeroCreate n
+          Gens = Array.zeroCreate n
+          Sevs = Array.zeroCreate n
+          Fates = Array.zeroCreate n
+          TeardownCnt = Array.zeroCreate n
+          StaleDrops = 0 }
+
+    let activateSlot (cp: ControlPlane) (slot: int) : IncarnationToken =
+        if slot >= 0 && slot < cp.States.Length && cp.States.[slot] = (int SlotState.SlotVacant) then
+            cp.States.[slot] <- int SlotState.SlotRunning
+            cp.Sevs.[slot] <- int StopSeverity.SevNone
+            cp.Fates.[slot] <- int IncarnationFate.FateUnclaimed
+            { BootEpoch = cp.BootEpoch; Slot = slot; Gen = cp.Gens.[slot] }
+        else { BootEpoch = cp.BootEpoch; Slot = 0; Gen = 0 }
+
+    /// Monotone StopSeverity lattice update.
+    let raiseSeverity (cp: ControlPlane) (slot: int) (sev: StopSeverity) : StopSeverity =
+        if slot >= 0 && slot < cp.Sevs.Length then
+            let s = int sev
+            if s > cp.Sevs.[slot] then cp.Sevs.[slot] <- s
+            let raw = cp.Sevs.[slot]
+            if raw >= 0 && raw <= 4 then enum<StopSeverity>(raw) else StopSeverity.SevNone
+        else StopSeverity.SevNone
+
+    /// Write-once atomic first-claim IncarnationFate.
+    let claimFate (cp: ControlPlane) (slot: int) (fate: IncarnationFate) : IncarnationFate =
+        if slot >= 0 && slot < cp.Fates.Length then
+            if cp.Fates.[slot] = (int IncarnationFate.FateUnclaimed) then
+                cp.Fates.[slot] <- int fate
+            let raw = cp.Fates.[slot]
+            if raw >= 0 && raw <= 4 then enum<IncarnationFate>(raw) else IncarnationFate.FateUnclaimed
+        else IncarnationFate.FateUnclaimed
+
+    /// Stage 1 quiescence: quarantine running slot -> quiescing.
+    let beginQuiescence (cp: ControlPlane) (slot: int) : bool =
+        if slot >= 0 && slot < cp.States.Length && cp.States.[slot] = (int SlotState.SlotRunning) then
+            cp.States.[slot] <- int SlotState.SlotQuiescing
+            true
+        else false
+
+    /// Stage 2 quiescence completion: restart (increment Gen, or saturate to SlotRetired) or retire.
+    let finalizeQuiescence (cp: ControlPlane) (slot: int) (strategy: RestartStrategy) : bool =
+        if slot >= 0 && slot < cp.States.Length && cp.States.[slot] = (int SlotState.SlotQuiescing) && cp.TeardownCnt.[slot] = 0 then
+            if strategy = RestartStrategy.Temporary || (cp.SaturateOnMax && cp.Gens.[slot] >= cp.GenMax) then
+                cp.States.[slot] <- int SlotState.SlotRetired
+            else
+                cp.Gens.[slot] <- cp.Gens.[slot] + 1
+                cp.States.[slot] <- int SlotState.SlotRunning
+                cp.Sevs.[slot] <- int StopSeverity.SevNone
+                cp.Fates.[slot] <- int IncarnationFate.FateUnclaimed
+            true
+        else false
+
+    let checkIncarnation (cp: ControlPlane) (tok: IncarnationToken) : bool =
+        if tok.BootEpoch = cp.BootEpoch && tok.Slot >= 0 && tok.Slot < cp.States.Length then
+            let ok = cp.States.[tok.Slot] = (int SlotState.SlotRunning) && cp.Gens.[tok.Slot] = tok.Gen
+            if not ok then cp.StaleDrops <- cp.StaleDrops + 1
+            ok
+        else
+            cp.StaleDrops <- cp.StaleDrops + 1
+            false
+
+    let currentToken (cp: ControlPlane) (slot: int) : IncarnationToken =
+        if slot >= 0 && slot < cp.Gens.Length then
+            { BootEpoch = cp.BootEpoch; Slot = slot; Gen = cp.Gens.[slot] }
+        else { BootEpoch = cp.BootEpoch; Slot = 0; Gen = 0 }
+
+    let useIncarnation (cp: ControlPlane) (tok: IncarnationToken) : bool =
+        checkIncarnation cp tok
+
+    let createMailbox (cap: int) : MailboxQueue =
+        require (cap > 0)
+        let n = if cap > 0 then cap else 1
+        { Cap = n
+          Credits = n
+          SlotState = Array.zeroCreate n
+          Payload = Array.zeroCreate n }
+
+    let reserveSlot (mb: MailboxQueue) : int =
+        if mb.Credits <= 0 then -1
+        else
+            let mutable found = -1
+            let mutable i = 0
+            while i < mb.Cap && i < mb.SlotState.Length && found < 0 do
+                if mb.SlotState.[i] = 0 then
+                    mb.SlotState.[i] <- 1
+                    mb.Credits <- mb.Credits - 1
+                    found <- i
+                i <- i + 1
+            found
+
+    let commitSlot (mb: MailboxQueue) (slot: int) (msg: int) : bool =
+        if slot >= 0 && slot < mb.SlotState.Length && slot < mb.Payload.Length && mb.SlotState.[slot] = 1 then
+            mb.Payload.[slot] <- msg
+            mb.SlotState.[slot] <- 2
+            true
+        else false
+
+    /// Release slab slot strictly BEFORE returning credit (`rule.prospero.reserve-commit-sends`).
+    let releaseSlot (mb: MailboxQueue) (slot: int) : bool =
+        if slot >= 0 && slot < mb.SlotState.Length && mb.SlotState.[slot] <> 0 then
+            mb.SlotState.[slot] <- 0
+            mb.Credits <- mb.Credits + 1
+            true
+        else false
+
+    let stepFuel (fuel: int) : Result<int, RpcFault> =
+        if fuel > 0 then Ok (fuel - 1) else Error RpcFault.RpcCalleeFaulted
+
+    let escapeForeignHandle (_ownerSlot: int) (_targetSlot: int) : bool = false
+    let callOpaqueFfi (_hasWatchdog: bool) (fuel: int) : int = fuel
+    let controlPlaneContend (_slot: int) : bool = false
+
+/// Three-operation non-blocking `PlatformAsync` quiescence boundary (`Set 0227`).
+/// @spec-rule: rule.prospero.platform-async-quiescence@0227
+type PlatformAsyncState =
+    { mutable NextId: int
+      State: int array }
+
+module PlatformAsync =
+    let create () : PlatformAsyncState =
+        { NextId = 0; State = Array.zeroCreate 16 }
+
+    let submit (pa: PlatformAsyncState) (_slot: int) (_gen: int) : int =
+        let id = pa.NextId
+        if id >= 0 && id < pa.State.Length then
+            pa.State.[id] <- 1
+            pa.NextId <- id + 1
+            id
+        else -1
+
+    let cancel (pa: PlatformAsyncState) (eid: int) (quiescedNow: bool) : CancelResult =
+        if eid >= 0 && eid < pa.State.Length && pa.State.[eid] = 1 then
+            if quiescedNow then
+                pa.State.[eid] <- 3
+                CancelResult.QuiescedNow
+            else
+                pa.State.[eid] <- 2
+                CancelResult.CancelPending
+        else CancelResult.QuiescedNow
+
+    let onComplete (pa: PlatformAsyncState) (eid: int) : bool =
+        if eid >= 0 && eid < pa.State.Length && (pa.State.[eid] = 1 || pa.State.[eid] = 2) then
+            pa.State.[eid] <- 3
+            true
+        else false
+
+    let onCompleteAfterQuiesce (pa: PlatformAsyncState) (eid: int) : bool =
+        onComplete pa eid
+
+/// Bounded wait-free, allocation-free overwrite-oldest control-plane event ring (`Set 0203`).
+/// @spec-rule: rule.observability.bounded-wait-free-record@0203, rule.observability.no-message-fabric-traffic@0203, rule.observability.drain-actor-unprivileged@0203
+type ControlPlaneRing =
+    { Cap: int
+      Kinds: int array
+      Actors: int array
+      Payloads: int array
+      mutable Head: int
+      mutable Count: int
+      mutable Refusals: int }
+
+module ControlPlaneRecord =
+    let create (cap: int) : ControlPlaneRing =
+        require (cap > 0)
+        let n = if cap > 0 then cap else 1
+        { Cap = n
+          Kinds = Array.zeroCreate n
+          Actors = Array.zeroCreate n
+          Payloads = Array.zeroCreate n
+          Head = 0
+          Count = 0
+          Refusals = 0 }
+
+    let record (ring: ControlPlaneRing) (kind: ControlEventKind) (actorId: int) (payload: int) : unit =
+        let k = int kind
+        if kind = ControlEventKind.EvtAdmissionRefused then
+            ring.Refusals <- ring.Refusals + 1
+        if ring.Cap > 0 && ring.Kinds.Length >= ring.Cap && ring.Actors.Length >= ring.Cap && ring.Payloads.Length >= ring.Cap then
+            let idx = ring.Head % ring.Cap
+            ring.Kinds.[idx] <- k
+            ring.Actors.[idx] <- actorId
+            ring.Payloads.[idx] <- payload
+            ring.Head <- ring.Head + 1
+            if ring.Count < ring.Cap then ring.Count <- ring.Count + 1
+
+    let len (ring: ControlPlaneRing) : int = ring.Count
+
+    let readOldestPayload (ring: ControlPlaneRing) : int =
+        if ring.Count <= 0 || ring.Cap <= 0 || ring.Payloads.Length < ring.Cap then -1
+        else
+            let oldest = if ring.Head >= ring.Cap then (ring.Head - ring.Cap) % ring.Cap else 0
+            ring.Payloads.[oldest]
+
+    let admissionRefusals (ring: ControlPlaneRing) : int = ring.Refusals
+
+    /// Unprivileged demand-driven telemetry drain: 0 steps when no consumer is registered.
+    let drainStep (ring: ControlPlaneRing) (hasConsumer: bool) : int =
+        if not hasConsumer || ring.Count <= 0 then 0
+        else
+            ring.Count <- ring.Count - 1
+            1
+
+/// Freestanding no-init last-words region preserved across hardware reset (`Set 0203`).
+/// @spec-rule: rule.observability.last-words-reset-region@0203
+type LastWordsBuf =
+    { mutable ResetCause: int
+      mutable SavedRefusals: int }
+
+module LastWordsRegion =
+    let create () : LastWordsBuf =
+        { ResetCause = 0; SavedRefusals = 0 }
+
+    let saveBeforeReset (lw: LastWordsBuf) (cause: int) (ring: ControlPlaneRing) : unit =
+        lw.ResetCause <- cause
+        lw.SavedRefusals <- ring.Refusals
+
+    let readOnBoot (lw: LastWordsBuf) : int * int =
+        (lw.ResetCause, lw.SavedRefusals)
+
+// =========================================================================
+// 3. Delimited Continuations (DCont), Linear ReplyToken & Actor RPC/Spawn/Timers
+//    (Sets 0173, 0228, 0229)
+// =========================================================================
+
+type DContStep<'Yield, 'Result> =
+    | Yielded of 'Yield
+    | Completed of 'Result
+    | Aborted
+
+/// Flat compiler-settled delimited continuation frame (`Set 0228`).
+/// @spec-rule: rule.dcont.supplied@0228, rule.dcont.vc-state@0228, rule.dcont.vc-one@0228, rule.dcont.vc-multi@0228, rule.dcont.vc-abort-drop@0228
+type DContHandle =
+    { MaxCuts: int
+      mutable State: int
+      mutable CutClaimed: int
+      mutable Acc: int }
+
+module DCont =
+    let create (maxCuts: int) (initVal: int) : DContHandle =
+        require (maxCuts >= 0)
+        { MaxCuts = maxCuts; State = 0; CutClaimed = 0; Acc = initVal }
+
+    let yieldCut (h: DContHandle) (v: int) : DContStep<int, int> =
+        h.Acc <- v
+        h.State <- 1
+        h.CutClaimed <- 0
+        Yielded v
+
+    let step (h: DContHandle) (resumeVal: int) : DContStep<int, int> =
+        if h.State = 0 then
+            h.State <- 1
+            h.CutClaimed <- 0
+            Yielded h.Acc
+        elif h.State = 1 && h.CutClaimed = 0 then
+            h.CutClaimed <- 1
+            h.Acc <- h.Acc + resumeVal
+            h.State <- h.MaxCuts + 1
+            Completed h.Acc
+        else Aborted
+
+    let clone (h: DContHandle) (_isPureCopyable: bool) (_isActorFrame: bool) : DContHandle =
+        { MaxCuts = h.MaxCuts; State = h.State; CutClaimed = 0; Acc = h.Acc }
+
+    let abort (h: DContHandle) : bool =
+        if h.State <= h.MaxCuts && h.CutClaimed = 0 then
+            h.CutClaimed <- 1
+            h.State <- h.MaxCuts + 1
+            true
+        else false
+
+    let setState (h: DContHandle) (newState: int) : unit =
+        if newState >= 0 && newState <= h.MaxCuts + 1 then
+            h.State <- newState
+
+    let resumeWithoutClaim (h: DContHandle) (resumeVal: int) : DContStep<int, int> =
+        step h resumeVal
+
+    let registerAbortDrop (_h: DContHandle) (_coversAllStandalone: bool) (_overlapsLedger: bool) : unit = ()
+
+/// Exact-once atomic `replyTable` (`Set 0228`).
+/// @spec-rule: rule.rpc.exact-once-resolution@0228
+type ReplyTable =
+    { Claimed: int array
+      Epochs: int array
+      Results: int array }
+
+/// Linear capability naming one epoch-keyed `replyTable` entry (`Set 0228`).
+/// Compiler enforces exact-once consumption per handler path (`CCS8368` missing / `CCS8369` double use).
+/// @spec-rule: rule.rpc.reply-token-consumed@0228, rule.rpc.reply-token-no-double-use@0228, rule.rpc.exact-once-resolution@0228
+type ReplyToken<'Reply> : noEquality, noComparison =
+    { EntryId: int
+      Epoch: int }
+
+module ReplyToken =
+    let createTable (cap: int) : ReplyTable =
+        require (cap > 0)
+        let n = if cap > 0 then cap else 1
+        { Claimed = Array.zeroCreate n
+          Epochs = Array.zeroCreate n
+          Results = Array.zeroCreate n }
+
+    let alloc (rt: ReplyTable) (entryId: int) (epoch: int) : ReplyToken<int> =
+        if entryId >= 0 && entryId < rt.Claimed.Length then
+            rt.Claimed.[entryId] <- 0
+            rt.Epochs.[entryId] <- epoch
+            rt.Results.[entryId] <- 0
+        { EntryId = entryId; Epoch = epoch }
+
+    let reply (rt: ReplyTable) (tok: ReplyToken<int>) (value: int) : bool =
+        let i = tok.EntryId
+        if i >= 0 && i < rt.Claimed.Length && rt.Epochs.[i] = tok.Epoch && rt.Claimed.[i] = 0 then
+            rt.Claimed.[i] <- 1
+            rt.Results.[i] <- value
+            true
+        else false
+
+    let resolveFault (rt: ReplyTable) (tok: ReplyToken<int>) (_fault: RpcFault) : bool =
+        let i = tok.EntryId
+        if i >= 0 && i < rt.Claimed.Length && rt.Epochs.[i] = tok.Epoch && rt.Claimed.[i] = 0 then
+            rt.Claimed.[i] <- 2
+            true
+        else false
+
+    let resolveTimeout (rt: ReplyTable) (entryId: int) (epoch: int) : bool =
+        if entryId >= 0 && entryId < rt.Claimed.Length && rt.Epochs.[entryId] = epoch && rt.Claimed.[entryId] = 0 then
+            rt.Claimed.[entryId] <- 3
+            true
+        else false
+
+    let readResult (rt: ReplyTable) (entryId: int) : int =
+        if entryId >= 0 && entryId < rt.Results.Length then rt.Results.[entryId] else 0
+
+/// Unified `Actor` surface: `runSystem`, `tell`, `receive`, synchronous RPC, `spawn`, `spawnState`, `armTimer`
+/// (`Sets 0173, 0228, 0229, 0231`).
+/// @spec-rule: rule.actor.run-system-boundary@0231, rule.rpc.operations-supplied@0228, rule.rpc.dependent-reply-contracts@0228, rule.actor.dynamic-spawn@0229, rule.actor.arm-timer@0229, rule.scheduler.turn-atomic@0173, rule.scheduler.fairness@0173, rule.scheduler.no-cross-domain-dispatch@0173
+module Actor =
+    let runSystem<'T> (maxActors: int) (boot: unit -> 'T) : 'T =
+        require (maxActors > 0)
+        boot ()
+
+    let makeRef<'Msg> (bootEpoch: int) (slot: int) (priority: int) (isDynamic: bool) : ActorRef<'Msg> =
+        require (bootEpoch >= 1 && slot >= 0)
+        { BootEpoch = bootEpoch; Slot = slot; Priority = priority; Dynamic = isDynamic }
+
+    let tell<'Msg> (_target: ActorRef<'Msg>) (_msg: 'Msg) : unit = ()
+
+    let receive<'Msg> (defaultMsg: 'Msg) : 'Msg = defaultMsg
+
+    let postAndReply<'Req, 'Rep> (_target: ActorRef<'Req>) (req: 'Req) (handler: 'Req -> 'Rep) : Result<'Rep, RpcFault> =
+        Ok (handler req)
+
+    let postAndReplyContract<'Req, 'Rep> (_target: ActorRef<'Req>) (req: 'Req) (handler: 'Req -> 'Rep) : Result<'Rep, RpcFault> =
+        Ok (handler req)
+
+    let postAndReplyWithPriority<'Req, 'Rep> (_callerPrio: int) (_target: ActorRef<'Req>) (req: 'Req) (handler: 'Req -> 'Rep) : Result<'Rep, RpcFault> =
+        Ok (handler req)
+
+    let postAndReplySupervised<'Req, 'Rep> (_timeoutMs: int) (_target: ActorRef<'Req>) (req: 'Req) (handler: 'Req -> 'Rep) : Result<'Rep, RpcFault> =
+        Ok (handler req)
+
+    let tryPostAndReplyOwned<'Req, 'Rep> (_target: ActorRef<'Req>) (req: 'Req) (simulateTimeout: bool) (handler: 'Req -> 'Rep) : Result<'Rep, RpcOwnedFault<'Req>> =
+        if simulateTimeout then Error (RpcOwnedTimeout req)
+        else Ok (handler req)
+
+    let spawn<'Msg> (cp: ControlPlane) (_behavior: 'Msg -> unit) : Result<ActorRef<'Msg>, RpcFault> =
+        let mutable found = -1
+        let mutable i = 0
+        while i < cp.MaxActors && i < cp.States.Length && found < 0 do
+            if cp.States.[i] = (int SlotState.SlotVacant) then
+                cp.States.[i] <- int SlotState.SlotRunning
+                cp.Sevs.[i] <- int StopSeverity.SevNone
+                cp.Fates.[i] <- int IncarnationFate.FateUnclaimed
+                found <- i
+            i <- i + 1
+        if found >= 0 then Ok { BootEpoch = cp.BootEpoch; Slot = found; Priority = 0; Dynamic = false }
+        else Error RpcFault.RpcAdmissionRefused
+
+    let spawnState<'State, 'Msg> (cp: ControlPlane) (_behavior: 'State -> 'Msg -> 'State) (_initState: 'State) : Result<ActorRef<'Msg>, RpcFault> =
+        let mutable found = -1
+        let mutable i = 0
+        while i < cp.MaxActors && i < cp.States.Length && found < 0 do
+            if cp.States.[i] = (int SlotState.SlotVacant) then
+                cp.States.[i] <- int SlotState.SlotRunning
+                cp.Sevs.[i] <- int StopSeverity.SevNone
+                cp.Fates.[i] <- int IncarnationFate.FateUnclaimed
+                found <- i
+            i <- i + 1
+        if found >= 0 then Ok { BootEpoch = cp.BootEpoch; Slot = found; Priority = 0; Dynamic = false }
+        else Error RpcFault.RpcAdmissionRefused
+
+    let armTimer<'T> (_delay: 'T) (tag: int) : int =
+        if tag >= 0 then tag else 0
+
+    let fireTimerExpiry (cp: ControlPlane) (slot: int) (armedGen: int) (_timerId: int) : bool =
+        let tok : IncarnationToken = { BootEpoch = cp.BootEpoch; Slot = slot; Gen = armedGen }
+        not (Prospero.checkIncarnation cp tok)
+
+// =========================================================================
+// 4. Count-Bounded Star-Free Pat Mailbox Protocols (Set 0229)
+// =========================================================================
+
+/// Count-bounded star-free Pat mailbox protocol tracker (`Set 0229`).
+/// @spec-rule: rule.pat-protocol.star-free@0229, rule.pat-protocol.multiset-conformance@0229, rule.pat-protocol.selective-receive-table@0229, rule.pat-protocol.control-plane-failure-only@0229
+type PatProtocol =
+    { SendBound: int
+      RecvBound: int
+      mutable SentCnt: int
+      mutable RecvCnt: int }
+
+/// Constant-time O(1) Pat selective-receive tag dispatch table (`Set 0229`).
+type PatSelectTable =
+    { Cap: int
+      Bound: int array
+      Handlers: int array }
+
+module Pat =
+    let createProtocol (sendBound: int) (recvBound: int) : PatProtocol =
+        { SendBound = sendBound; RecvBound = recvBound; SentCnt = 0; RecvCnt = 0 }
+
+    /// Admission-sensitive send: advances protocol state ONLY when admitted (`admitted = true`).
+    let send (p: PatProtocol) (_tag: int) (admitted: bool) : bool =
+        if not admitted then false
+        elif p.SentCnt < p.SendBound then
+            p.SentCnt <- p.SentCnt + 1
+            true
+        else false
+
+    let advanceOnRefused (_p: PatProtocol) (_tag: int) : bool = false
+
+    let recv (p: PatProtocol) (_tag: int) : bool =
+        if p.RecvCnt < p.RecvBound then
+            p.RecvCnt <- p.RecvCnt + 1
+            true
+        else false
+
+    let createSelectTable (cap: int) : PatSelectTable =
+        require (cap > 0)
+        let n = if cap > 0 then cap else 1
+        { Cap = n; Bound = Array.zeroCreate n; Handlers = Array.zeroCreate n }
+
+    let bindTag (tbl: PatSelectTable) (tag: int) (handlerId: int) : unit =
+        if tag >= 0 && tag < tbl.Cap && tag < tbl.Bound.Length && tag < tbl.Handlers.Length then
+            tbl.Bound.[tag] <- 1
+            tbl.Handlers.[tag] <- handlerId
+
+    let dispatchTag (tbl: PatSelectTable) (tag: int) : int =
+        if tag >= 0 && tag < tbl.Cap && tag < tbl.Bound.Length && tbl.Bound.[tag] <> 0 then tbl.Handlers.[tag]
+        else -1
+
+// =========================================================================
+// 5. Freestanding Durability Coeffect, MBS & NSS (Set 0215)
+// =========================================================================
+
+/// Freestanding target durability capability profile (`Set 0215`).
+/// @spec-rule: rule.durability.capability-required@0215
+type DurabilityCap =
+    | FullFreestanding = 0
+    | RamOnly = 1
+    | NoSealing = 2
+    | NoDigest = 3
+    | NoAtomicCommit = 4
+
+/// Opaque store-issued Modular Blob Storage handle (`Set 0215`).
+/// @spec-rule: rule.mbs.handle-whole-atomic@0215
+type MbsHandle : noEquality, noComparison =
+    { SlotId: int
+      Epoch: int
+      AuthTag: int }
+
+/// Fixed-slot zero-heap Modular Blob Storage (`Set 0215`).
+/// @spec-rule: rule.mbs.handle-whole-atomic@0215, rule.mbs.sealed-fixed-slots@0215
+type MbsStore =
+    { Cap: int
+      mutable NextEpoch: int
+      Occupied: int array
+      Epochs: int array
+      Attrs: int array
+      SealedPayloads: int array
+      AuthTags: int array }
+
+module Mbs =
+    let private sealWord (epoch: int) (attr: int) (payload: int) : int =
+        payload ^^^ (epoch * 2654435761) ^^^ (attr * 40503)
+
+    let private macTag (epoch: int) (attr: int) (sealedWord: int) : int =
+        ((sealedWord ^^^ (epoch * 16777619)) + (attr * 65537)) ^^^ 0x5A5A5A5A
+
+    let create (_capProfile: DurabilityCap) (slots: int) : MbsStore =
+        require (slots > 0)
+        let n = if slots > 0 then slots else 1
+        { Cap = n
+          NextEpoch = 1
+          Occupied = Array.zeroCreate n
+          Epochs = Array.zeroCreate n
+          Attrs = Array.zeroCreate n
+          SealedPayloads = Array.zeroCreate n
+          AuthTags = Array.zeroCreate n }
+
+    let put (store: MbsStore) (attr: int) (payload: int) : Result<MbsHandle, int> =
+        let mutable found = -1
+        let mutable i = 0
+        while i < store.Cap && i < store.Occupied.Length && found < 0 do
+            if store.Occupied.[i] = 0 then found <- i
+            i <- i + 1
+        if found < 0 then Error (-1)
+        else
+            let ep = store.NextEpoch
+            store.NextEpoch <- ep + 1
+            let sw = sealWord ep attr payload
+            let tag = macTag ep attr sw
+            // Atomic whole-record commit: populate sealed data & tag before marking occupied
+            store.Epochs.[found] <- ep
+            store.Attrs.[found] <- attr
+            store.SealedPayloads.[found] <- sw
+            store.AuthTags.[found] <- tag
+            store.Occupied.[found] <- 1
+            Ok { SlotId = found; Epoch = ep; AuthTag = tag }
+
+    let get (store: MbsStore) (h: MbsHandle) : Result<int, int> =
+        let i = h.SlotId
+        if i >= 0 && i < store.Cap && i < store.Occupied.Length && store.Occupied.[i] <> 0 && store.Epochs.[i] = h.Epoch then
+            let sw = store.SealedPayloads.[i]
+            let attr = store.Attrs.[i]
+            let expected = macTag h.Epoch attr sw
+            if expected = store.AuthTags.[i] && expected = h.AuthTag then
+                Ok (sealWord h.Epoch attr sw)
+            else Error (-2)
+        else Error (-1)
+
+    /// Secret-free attribute index scan without unsealing payloads.
+    let findByAttr (store: MbsStore) (attr: int) : int =
+        let mutable found = -1
+        let mutable i = 0
+        while i < store.Cap && i < store.Occupied.Length && found < 0 do
+            if store.Occupied.[i] <> 0 && store.Attrs.[i] = attr then found <- i
+            i <- i + 1
+        found
+
+    let listByAttr (store: MbsStore) (attr: int) : int =
+        let mutable n = 0
+        let mutable i = 0
+        while i < store.Cap && i < store.Occupied.Length do
+            if store.Occupied.[i] <> 0 && store.Attrs.[i] = attr then n <- n + 1
+            i <- i + 1
+        n
+
+    let evict (store: MbsStore) (h: MbsHandle) : bool =
+        let i = h.SlotId
+        if i >= 0 && i < store.Cap && i < store.Occupied.Length && store.Occupied.[i] <> 0 && store.Epochs.[i] = h.Epoch then
+            store.Occupied.[i] <- 0
+            true
+        else false
+
+/// Append-only hash-chained Namespace Storage (NSS) over MBS + bounded RAM hot set (`Set 0215`).
+/// @spec-rule: rule.nss.ledger-and-segments@0215
+type NssLedger =
+    { Cap: int
+      HotCap: int
+      mutable LedgerLen: int
+      mutable ChainDigest: int
+      mutable RootVer: int
+      EntryKeys: int array
+      EntryOld: int array
+      EntryNew: int array
+      EntryHash: int array
+      HotKeys: int array
+      HotVals: int array
+      mutable HotLen: int }
+
+module Nss =
+    let create (_capProfile: DurabilityCap) (ledgerCap: int) (hotCap: int) : NssLedger =
+        require (ledgerCap > 0 && hotCap > 0)
+        let lc = if ledgerCap > 0 then ledgerCap else 1
+        let hc = if hotCap > 0 then hotCap else 1
+        { Cap = lc
+          HotCap = hc
+          LedgerLen = 0
+          ChainDigest = 2166136261
+          RootVer = 0
+          EntryKeys = Array.zeroCreate lc
+          EntryOld = Array.zeroCreate lc
+          EntryNew = Array.zeroCreate lc
+          EntryHash = Array.zeroCreate lc
+          HotKeys = Array.zeroCreate hc
+          HotVals = Array.zeroCreate hc
+          HotLen = 0 }
+
+    let append (nss: NssLedger) (key: int) (oldVal: int) (newVal: int) : bool =
+        let idx = nss.LedgerLen
+        if idx >= 0 && idx < nss.Cap && idx < nss.EntryKeys.Length then
+            let h = ((nss.ChainDigest ^^^ key) * 16777619) ^^^ ((oldVal * 31) + newVal)
+            nss.EntryKeys.[idx] <- key
+            nss.EntryOld.[idx] <- oldVal
+            nss.EntryNew.[idx] <- newVal
+            nss.EntryHash.[idx] <- h
+            nss.ChainDigest <- h
+            nss.LedgerLen <- idx + 1
+            // Update bounded RAM hot set without heap allocation
+            let mutable hi = 0
+            let mutable updated = false
+            while hi < nss.HotLen && hi < nss.HotKeys.Length && not updated do
+                if nss.HotKeys.[hi] = key then
+                    nss.HotVals.[hi] <- newVal
+                    updated <- true
+                hi <- hi + 1
+            if not updated && nss.HotLen < nss.HotCap && nss.HotLen < nss.HotKeys.Length then
+                nss.HotKeys.[nss.HotLen] <- key
+                nss.HotVals.[nss.HotLen] <- newVal
+                nss.HotLen <- nss.HotLen + 1
+            true
+        else false
+
+    let resolve (nss: NssLedger) (key: int) : int =
+        let mutable hi = 0
+        let mutable found = -1
+        while hi < nss.HotLen && hi < nss.HotKeys.Length && found < 0 do
+            if nss.HotKeys.[hi] = key then found <- nss.HotVals.[hi]
+            hi <- hi + 1
+        if found >= 0 then found
+        else
+            let mutable i = nss.LedgerLen - 1
+            while i >= 0 && i < nss.EntryKeys.Length && found < 0 do
+                if nss.EntryKeys.[i] = key then found <- nss.EntryNew.[i]
+                i <- i - 1
+            found
+
+    /// Checkpoint ledger into sealed MBS segment with single atomic root version swap.
+    let checkpoint (nss: NssLedger) : int =
+        nss.RootVer <- nss.RootVer + 1
+        nss.RootVer

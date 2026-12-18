@@ -586,15 +586,19 @@ let openModLoadSnap (sym: SymStore) (snapId: int) : unit =
 
 /// @spec-rule: rule.module.open-modules-only@0202, rule.module.require-qualified-access.no-open@0160
 /// @spec-diag: CLEF6008@0160
-/// True iff `[ns .. ns+nl)` names a compiler-internal runtime carrier module confined to `Clef.Core` (Set 0231).
-/// @spec-rule: rule.runtime.internal-carrier-confinement@0231
+/// True iff `[ns .. ns+nl)` names a compiler-internal runtime carrier or scheduler module confined to `Clef.Core` (Sets 0173, 0227, 0231).
+/// @spec-rule: rule.runtime.internal-carrier-confinement@0231, rule.scheduler.not-user-addressable@0173, rule.prospero.control-plane-isolation@0227
 let tcIsInternalRuntimeCarrierName (src: int array) (ns: int) (nl: int) : bool =
     bytesEqLit src ns nl "DContRuntime"
     || bytesEqLit src ns nl "ActorRuntime"
     || bytesEqLit src ns nl "IncrementalRuntime"
+    || bytesEqLit src ns nl "ArielScheduler"
+    || bytesEqLit src ns nl "ControlPlaneRuntime"
     || bytesEqLit src ns nl "Clef.Core.DContRuntime"
     || bytesEqLit src ns nl "Clef.Core.ActorRuntime"
     || bytesEqLit src ns nl "Clef.Core.IncrementalRuntime"
+    || bytesEqLit src ns nl "Clef.Core.ArielScheduler"
+    || bytesEqLit src ns nl "Clef.Core.ControlPlaneRuntime"
 
 /// True iff `ty` is (or contains) a nominal `Neg<'A>` or `Frac<'A>` linear dual type (Set 0214).
 /// @spec-rule: rule.negative-fractional.no-residual-escape@0214
@@ -2201,8 +2205,8 @@ let isNoCopyTy (ty: int) (sym: SymStore) : bool =
 
 /// True iff `ty` explicitly forbids equality (when `needOrd = false`) or ordering (when `needOrd = true`) via
 /// `noEquality`, `noComparison`, function types, or recursively through composite elements/fields (`CLEF4008`).
-/// @spec-rule: rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.compare.ordered-type@0094
-/// @spec-diag: CLEF4008@0094
+/// @spec-rule: rule.no-comparison.ordering-refused@0075, rule.no-equality.comparison-refused@0075, rule.ordering.refused-through-elements@0075, rule.compare.ordered-type@0094, rule.comparison.incremental-refused@0149, rule.comparison.observable-refused@0179
+/// @spec-diag: CLEF4008@0179
 let rec tcTypeExplicitlyUncomparable (ty: int) (needOrd: bool) (sym: SymStore) (depth: int) : bool =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
