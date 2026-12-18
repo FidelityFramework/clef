@@ -309,6 +309,8 @@ let rec pkKeyHash (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sub
                     let a0H = pkKeyHash a0N src tok ast subParamH subArgNode subCnt (depth + 1)
                     if a0H = 0 then 0 else ((a0H ^^^ ((ast.F5.[o] + 1) * 2654435761)) * 1099511628211)
                 else 0
+            | CallKind.ViewSlice | CallKind.ViewOfArray | CallKind.ViewAsRo ->
+                1371784000000 ^^^ (nid + 1)
             | _ -> 0
         | _ -> 0
 

@@ -2067,7 +2067,7 @@ let rec ccEvalArithInto (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 didSubstExpr <- true
             elif k = (int NodeKind.Var) && subCnt > 0 then
                 let nt = ast.F1.[o].Idx
-                let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+                let vh = ccHashTokSynth src tok nt
                 let mutable si = 0
                 while si < subCnt && not didSubstExpr do
                     if subParamH.[si] = vh then
@@ -3231,7 +3231,7 @@ let rec ccExprMentionsAny (nid: int) (src: int array) (tok: TokenSoA) (ast: AstS
         if k = (int NodeKind.Int) || k = (int NodeKind.Float) || k = (int NodeKind.Bool) || k = (int NodeKind.Unit) || k = (int NodeKind.Str) then false
         elif k = (int NodeKind.Var) then
             let nt = ast.F1.[o].Idx
-            let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+            let vh = ccHashTokSynth src tok nt
             let mutable i = 0
             let mutable hit = false
             while i < cnt && not hit do

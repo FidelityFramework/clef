@@ -533,7 +533,7 @@ let rec ccResolveViewProvExpr (nid0: int) (src: int array) (tok: TokenSoA) (ast:
         let mutable curSubCnt = subCnt
         if (int ast.Kind.[nid]) = (int NodeKind.Var) && curSubCnt > 0 then
             let nt = ast.F1.[nid].Idx
-            let vh = ccHashSlice src (tokStart tok nt) (tokLen tok nt)
+            let vh = ccHashTokSynth src tok nt
             let mutable si = 0
             let mutable hit = -1
             while si < curSubCnt && hit < 0 do

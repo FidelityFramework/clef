@@ -15,6 +15,7 @@ sources = [
     "Primitives.clef",
     "Collections.clef",
     "Wave4APrelude.clef",
+    "Wave4BPrelude.clef",
     "StructOfArrays.clef",
     "ViewsAndMemory.clef",
     "TextAndIO.clef",

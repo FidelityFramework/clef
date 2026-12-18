@@ -1230,19 +1230,26 @@ let ccHashStep (h0: int) (b: int) : int =
     (h0 ^^^ (b &&& 255)) * 1099511628211
 
 let ccHashSlice (src: int array) (off: int) (len: int) : int =
-    let mutable h = -3750763034362895579
-    let mutable i = 0
-    while i + 4 <= len do
-        let p = off + i
-        h <- (h ^^^ (src.[p] &&& 255)) * 1099511628211
-        h <- (h ^^^ (src.[p + 1] &&& 255)) * 1099511628211
-        h <- (h ^^^ (src.[p + 2] &&& 255)) * 1099511628211
-        h <- (h ^^^ (src.[p + 3] &&& 255)) * 1099511628211
-        i <- i + 4
-    while i < len do
-        h <- (h ^^^ (src.[off + i] &&& 255)) * 1099511628211
-        i <- i + 1
-    if h = 0 then 1 else h
+    if off < 0 || len <= 0 || off + len > src.Length then 1
+    else
+        let mutable h = -3750763034362895579
+        let mutable i = 0
+        while i + 4 <= len do
+            let p = off + i
+            h <- (h ^^^ (src.[p] &&& 255)) * 1099511628211
+            h <- (h ^^^ (src.[p + 1] &&& 255)) * 1099511628211
+            h <- (h ^^^ (src.[p + 2] &&& 255)) * 1099511628211
+            h <- (h ^^^ (src.[p + 3] &&& 255)) * 1099511628211
+            i <- i + 4
+        while i < len do
+            h <- (h ^^^ (src.[off + i] &&& 255)) * 1099511628211
+            i <- i + 1
+        if h = 0 then 1 else h
+
+let ccHashTokSynth (src: int array) (tok: TokenSoA) (ti: int) : int =
+    if ti <= -2 then 1509949440 ^^^ ti
+    elif ti >= 0 && ti < tok.Start.Length then ccHashSlice src (tokStart tok ti) (tokLen tok ti)
+    else 0
 
 let ccHashAppendLit (baseH: int) (lit: string) : int =
     let mutable h = baseH

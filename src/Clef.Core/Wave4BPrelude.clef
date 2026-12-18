@@ -1,0 +1,176 @@
+/// Pure-Clef Wave 4B standard prelude: optional Neg<'A> & Frac<'A> compact-closed duals,
+/// Parallel Tensor/Inet lane combinators, Split32Seqlock wait-free 32-bit telemetry carrier,
+/// ReplayCapture deterministic scheduler log, and Actor.runSystem host boundary
+/// (Sets 0175, 0214, 0222, 0231).
+module Clef.Core.Wave4BPrelude
+
+/// Nominal optional linear negative type (`Set 0214`).
+/// Zero implicit subtyping with `'A`; strictly consumed once via `Neg.eps`.
+/// @spec-rule: rule.negative-fractional.optional-nominal@0214, rule.negative-fractional.strict-linearity@0214
+type Neg<'A> : noEquality, noComparison =
+    | NegWire of int
+
+/// Nominal optional value-indexed linear fractional type (`Set 0214`).
+/// Carries the allocated witness value for tiered `Frac.discharge` cancellation.
+/// @spec-rule: rule.negative-fractional.optional-nominal@0214, rule.fractional.tiered-discharge@0214
+type Frac<'A> : noEquality, noComparison =
+    | FracDebt of 'A
+
+/// Additive compact-closed dual combinators over `Neg<'A>` (`Set 0214`).
+/// @spec-rule: rule.negative-fractional.optional-nominal@0214, rule.negative-fractional.strict-linearity@0214, rule.negative.adjoint-exactness@0214
+module Neg =
+    /// Introduce a dual pair `('A * Neg<'A>)` for a zero-inhabited scalar carrier `'A`.
+    let eta<'A when 'A : (int | float | bool | char)> (_u: unit) : 'A * Neg<'A> =
+        let buf : 'A array = Array.zeroCreate 1
+        (buf.[0], NegWire 0)
+
+    /// Introduce a dual pair `('A * Neg<'A>)` seeded with an explicit value `seed` of any type `'A`.
+    let etaWith<'A> (seed: 'A) : 'A * Neg<'A> =
+        (seed, NegWire 0)
+
+    /// Annihilate a linear `Neg<'A>` consumer wire against a matching value `'A`.
+    let eps<'A> (_x: 'A) (_n: Neg<'A>) : unit =
+        ()
+
+    /// Contravariantly reverse a pure discrete transformation `'A -> 'B` into `Neg<'B> -> Neg<'A>`.
+    let adjoint<'A, 'B> (_f: 'A -> 'B) : Neg<'B> -> Neg<'A> =
+        fun (nb: Neg<'B>) ->
+            match nb with
+            | NegWire t -> NegWire t
+
+/// Value-indexed multiplicative dual combinators over `Frac<'A>` (`Set 0214`).
+/// @spec-rule: rule.negative-fractional.optional-nominal@0214, rule.fractional.tiered-discharge@0214
+module Frac =
+    /// Allocate a value-indexed multiplicative debt paired with `v`.
+    let alloc<'A> (v: 'A) : 'A * Frac<'A> =
+        (v, FracDebt v)
+
+    /// Discharge a `Frac<'A>` debt against `w` (Tier 0 elides proved equalities; Tier 1 checks `w = v`; Tier 2 refutes `w <> v` statically with `CCS8477`).
+    let discharge<'A when 'A : equality> (w: 'A) (d: Frac<'A>) : Result<unit, int> =
+        match d with
+        | FracDebt expected -> if w = expected then Ok () else Error (-1)
+
+/// Parallel-lane (`Tensor` / `Inet`) combinators (`Set 0175`).
+/// Callbacks are statically checked to contain no `DCont` sequential-lane anchors (`CCS8473`).
+/// @spec-rule: rule.execution-lane.parallel-constraint@0175
+module Parallel =
+    /// Execute a pure data-parallel kernel over `[lo .. hi - 1]`.
+    let forRange (lo: int) (hi: int) (body: int -> unit) : unit =
+        require (lo <= hi)
+        let mutable i = lo
+        while i < hi do
+            invariant (lo <= i && i <= hi)
+            decreases (hi - i)
+            let cur = i
+            body cur
+            i <- cur + 1
+
+    /// Populate disjoint elements `dst.[lo .. hi - 1]` with a pure data-parallel kernel.
+    let fillRange<'T> (lo: int) (hi: int) (dst: View<'T>) (kernel: int -> 'T) : unit =
+        require (0 <= lo && lo <= hi && hi <= dst.Length)
+        let mutable i = lo
+        while i < hi do
+            invariant (0 <= lo && lo <= i && i <= hi && hi <= dst.Length)
+            decreases (hi - i)
+            let cur = i
+            dst.[cur] <- kernel cur
+            i <- cur + 1
+
+/// Wait-free SPSC 32-bit telemetry slot governed by `Split32Seqlock` (`Set 0231`).
+/// @spec-rule: rule.atomic.split32-seqlock@0231
+type Split32Slot =
+    { mutable Seq: int
+      mutable Lo32: int
+      mutable Hi32: int }
+
+/// Wait-free SPSC odd/even Release/Acquire sequence lock for 32-bit multi-word telemetry slots (`Set 0231`).
+/// @spec-rule: rule.atomic.split32-seqlock@0231
+module Split32Seqlock =
+    /// Allocate a quiescent slot at sequence 0.
+    let create () : Split32Slot =
+        { Seq = 0; Lo32 = 0; Hi32 = 0 }
+
+    /// Single-writer wait-free publish: store odd seq (Release), write payload words, store next even seq (Release).
+    let write (slot: Split32Slot) (lo32: int) (hi32: int) : unit =
+        let cur = Atomic.Acquire.load &slot.Seq
+        let oddSeq = if (cur &&& 1) = 0 then cur + 1 else cur
+        Atomic.Release.store &slot.Seq oddSeq
+        slot.Lo32 <- lo32
+        slot.Hi32 <- hi32
+        Atomic.Release.store &slot.Seq (oddSeq + 1)
+
+    /// Pure tearing-free sample acceptance check (`even s1 && s1 = s2`).
+    let verifySample (s1: int) (lo32: int) (hi32: int) (s2: int) : Option<int * int> =
+        if (s1 &&& 1) = 0 && s1 = s2 then Some (lo32, hi32) else None
+
+    /// Wait-free reader: Acquire seq before & after payload read, discarding odd or torn slots.
+    let tryRead (slot: Split32Slot) : Option<int * int> =
+        let s1 = Atomic.Acquire.load &slot.Seq
+        let lo = slot.Lo32
+        let hi = slot.Hi32
+        let s2 = Atomic.Acquire.load &slot.Seq
+        verifySample s1 lo hi s2
+
+/// Nondeterministic decision categories captured for deterministic scheduler replay (`Set 0231`).
+/// @spec-rule: rule.scheduler.deterministic-replay-capture@0231
+type ReplayEventKind =
+    | Admission = 0
+    | Dispatch = 1
+    | IncarnationFate = 2
+    | CutClaim = 3
+    | ReplyResolution = 4
+    | RestartIntensity = 5
+    | ExternalInput = 6
+
+/// Fixed-capacity deterministic replay capture log (`Set 0231`).
+/// @spec-rule: rule.scheduler.deterministic-replay-capture@0231
+type ReplayLog =
+    { Kinds: int array
+      ActorIds: int array
+      Payloads: int array
+      mutable Count: int
+      mutable Cursor: int }
+
+/// Deterministic replay capture and exact reproduction operations (`Set 0231`).
+/// @spec-rule: rule.scheduler.deterministic-replay-capture@0231
+module ReplayCapture =
+    /// Allocate a replay capture log with capacity `cap`.
+    let create (cap: int) : ReplayLog =
+        require (cap > 0)
+        { Kinds = Array.zeroCreate cap
+          ActorIds = Array.zeroCreate cap
+          Payloads = Array.zeroCreate cap
+          Count = 0
+          Cursor = 0 }
+
+    /// Append one nondeterministic decision event if capacity remains.
+    let record (log: ReplayLog) (kind: ReplayEventKind) (actorId: int) (payload: int) : unit =
+        let c = log.Count
+        if c >= 0 && c < log.Kinds.Length && c < log.ActorIds.Length && c < log.Payloads.Length then
+            log.Kinds.[c] <- int kind
+            log.ActorIds.[c] <- actorId
+            log.Payloads.[c] <- payload
+            log.Count <- c + 1
+
+    /// Return the number of recorded replay events.
+    let count (log: ReplayLog) : int = log.Count
+
+    /// Reset replay cursor to the start of the captured log.
+    let resetCursor (log: ReplayLog) : unit =
+        log.Cursor <- 0
+
+    /// Replay the next recorded decision event and advance the internal cursor.
+    let replayNext (log: ReplayLog) : Option<int * int * int> =
+        let idx = log.Cursor
+        if idx >= 0 && idx < log.Count && idx < log.Kinds.Length && idx < log.ActorIds.Length && idx < log.Payloads.Length then
+            log.Cursor <- idx + 1
+            Some (log.Kinds.[idx], log.ActorIds.[idx], log.Payloads.[idx])
+        else None
+
+/// Supervision-domain host entry boundary (`Set 0231`).
+/// @spec-rule: rule.actor.run-system-boundary@0231
+module Actor =
+    /// Boot a bounded actor supervision domain at the host boundary without granting scheduling authority to actor turns.
+    let runSystem<'T> (maxActors: int) (boot: unit -> 'T) : 'T =
+        require (maxActors > 0)
+        boot ()

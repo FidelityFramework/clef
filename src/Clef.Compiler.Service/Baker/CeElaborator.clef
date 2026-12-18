@@ -2531,6 +2531,96 @@ let ceCheckAndBangConflict (andStart: int) (armCnt: int) (src: int array) (tok: 
             i <- i + 1
         conflictTok
 
+/// True iff `nid` references identifier `[ns .. ns+nl)` outside a `View.slice` sub-slicing call.
+let rec ceExprUsesIdentNotSliced (nid: int) (ns: int) (nl: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (depth: int) : bool =
+    if nid < 0 || depth > 48 then false
+    else
+        let o = nid
+        match toNodeKind (int ast.Kind.[o]) with
+        | NodeKind.Var ->
+            let nt = ast.F1.[o].Idx
+            nt >= 0 && bytesEq src (tokStart tok nt) (tokLen tok nt) src ns nl
+        | NodeKind.Call ->
+            let callee = ast.F1.[o].Idx
+            let isViewSlice =
+                callee >= 0 && (int ast.Kind.[callee]) = (int NodeKind.Field) &&
+                ast.F1.[callee].Idx >= 0 && (int ast.Kind.[ast.F1.[callee].Idx]) = (int NodeKind.Var) &&
+                ast.F1.[ast.F1.[callee].Idx].Idx >= 0 && ast.F2.[callee].Idx >= 0 &&
+                tokEqLit src tok ast.F1.[ast.F1.[callee].Idx].Idx "View" &&
+                tokEqLit src tok ast.F2.[callee].Idx "slice"
+            let aStart = ast.F2.[o].Idx
+            let aCnt = ast.F3.[o].Idx
+            let mutable hit = ceExprUsesIdentNotSliced callee ns nl src tok ast ex (depth + 1)
+            let mutable i = 0
+            while i < aCnt && not hit do
+                if not (isViewSlice && i = 2) then
+                    hit <- ceExprUsesIdentNotSliced ex.[aStart + i] ns nl src tok ast ex (depth + 1)
+                i <- i + 1
+            hit
+        | NodeKind.Block ->
+            let bs = ast.F1.[o].Idx
+            let bc = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < bc && not hit do
+                hit <- ceExprUsesIdentNotSliced ex.[bs + i] ns nl src tok ast ex (depth + 1)
+                i <- i + 1
+            hit
+        | NodeKind.Binop ->
+            ceExprUsesIdentNotSliced ast.F2.[o].Idx ns nl src tok ast ex (depth + 1)
+            || ceExprUsesIdentNotSliced ast.F3.[o].Idx ns nl src tok ast ex (depth + 1)
+        | NodeKind.Unary | NodeKind.Field | NodeKind.TyAnnot ->
+            ceExprUsesIdentNotSliced ast.F1.[o].Idx ns nl src tok ast ex (depth + 1)
+            || (if (int ast.Kind.[o]) = (int NodeKind.Unary) then ceExprUsesIdentNotSliced ast.F2.[o].Idx ns nl src tok ast ex (depth + 1) else false)
+        | NodeKind.Let ->
+            ceExprUsesIdentNotSliced ast.F4.[o].Idx ns nl src tok ast ex (depth + 1)
+        | NodeKind.If ->
+            ceExprUsesIdentNotSliced ast.F1.[o].Idx ns nl src tok ast ex (depth + 1)
+            || ceExprUsesIdentNotSliced ast.F2.[o].Idx ns nl src tok ast ex (depth + 1)
+            || ceExprUsesIdentNotSliced ast.F3.[o].Idx ns nl src tok ast ex (depth + 1)
+        | NodeKind.Index ->
+            ceExprUsesIdentNotSliced ast.F1.[o].Idx ns nl src tok ast ex (depth + 1)
+            || ceExprUsesIdentNotSliced ast.F2.[o].Idx ns nl src tok ast ex (depth + 1)
+        | NodeKind.Tuple | NodeKind.ArrLit ->
+            let es = ast.F1.[o].Idx
+            let ec = ast.F2.[o].Idx
+            let mutable hit = false
+            let mutable i = 0
+            while i < ec && not hit do
+                hit <- ceExprUsesIdentNotSliced ex.[es + i] ns nl src tok ast ex (depth + 1)
+                i <- i + 1
+            hit
+        | _ -> false
+
+/// Verify no `WriteOnly` capability (`WriteOnlyView<'T>` / `outref<'T>`) is fractionally split across sibling `and!` arms without disjoint sub-slicing (`CCS8472` / `CLEF7013`, Set 0175).
+/// @spec-rule: rule.fractional.implicit-in-source@0175, rule.fractional.split-and-recombine@0175, rule.fractional.no-write-only-split@0175
+/// @spec-diag: CLEF7013@0175
+let ceCheckAndBangWriteOnlySplit (andStart: int) (armCnt: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : int =
+    if armCnt <= 1 then -1
+    else
+        let _sLoc = sym.Core.Loc
+        let locCnt = st.[(stSlotIdx StateSlot.LocCnt)]
+        let mutable hitTok = -1
+        let mutable li = 0
+        while li < locCnt && li < _sLoc.Ty.Length && hitTok < 0 do
+            let lty = _sLoc.Ty.[li]
+            if (isWoViewTy lty || isOutRefTy lty) && _sLoc.NameLen.[li] > 0 then
+                let mutable armUses = 0
+                let mutable firstTok = -1
+                let mutable ai = 0
+                while ai < armCnt do
+                    let armExpr = ex.[andStart + ai * 2 + 1]
+                    if ceExprUsesIdentNotSliced armExpr _sLoc.NameOff.[li] _sLoc.NameLen.[li] src tok ast ex 0 then
+                        armUses <- armUses + 1
+                        if firstTok < 0 then
+                            let pT = ex.[andStart + ai * 2]
+                            firstTok <- if pT >= 0 then pT else tcAstTok ast armExpr 0
+                    ai <- ai + 1
+                if armUses >= 2 then
+                    hitTok <- if firstTok >= 0 then firstTok else 0
+            li <- li + 1
+        hitTok
+
 /// Copy all 8 SoA words of AST node `srcN` into `dstN` in-place (replaces `NK_CE_EXPR` with its elaborated Pure-NTU AST).
 let ceReplaceNodeInPlace (dstN: int) (srcN: int) (ast: AstSoA) : unit =
     if dstN >= 0 && srcN >= 0 && dstN <> srcN then
@@ -3652,6 +3742,9 @@ let rec ceElabAsync (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 let confTok = ceCheckAndBangConflict andStart armCnt src tok ast ex
                 if confTok >= 0 then
                     recordTypeDiag (tokStart tok confTok) (tokLen tok confTok) (int DiagKind.LinearLeak) sym st
+                let woSplitTok = ceCheckAndBangWriteOnlySplit andStart armCnt src tok ast ex sym st
+                if woSplitTok >= 0 then
+                    recordTypeDiag (tokStart tok woSplitTok) (tokLen tok woSplitTok) (int DiagKind.WriteOnlySplit) sym st
                 // Emit `NK_LET_TUP [p0, p1, ...] = NK_CE_ASYNC_ALL [e0, e1, ...]`!
                 let pStart = st.[(stSlotIdx StateSlot.ExCnt)]
                 let mutable ai = 0
@@ -4186,6 +4279,9 @@ let rec ceElabMonadicSeq (stmts: int array) (idx: int) (cnt: int) (modId: int) (
                 let confTok = ceCheckAndBangConflict andStart armCnt src tok ast ex
                 if confTok >= 0 then
                     recordTypeDiag (tokStart tok confTok) (tokLen tok confTok) (int DiagKind.LinearLeak) sym st
+                let woSplitTok = ceCheckAndBangWriteOnlySplit andStart armCnt src tok ast ex sym st
+                if woSplitTok >= 0 then
+                    recordTypeDiag (tokStart tok woSplitTok) (tokLen tok woSplitTok) (int DiagKind.WriteOnlySplit) sym st
                 let tailIsRet = (idx + 1 = cnt - 1) && (int ast.Kind.[stmts.[idx + 1]]) = (int NodeKind.CeReturn) && ast.F2.[stmts.[idx + 1]].Idx = 0
                 let retExpr = if tailIsRet then ast.F1.[stmts.[idx + 1]].Idx else -1
                 let r0 = ex.[andStart + 1]

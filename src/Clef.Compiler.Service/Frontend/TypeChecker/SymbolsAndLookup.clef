@@ -586,12 +586,83 @@ let openModLoadSnap (sym: SymStore) (snapId: int) : unit =
 
 /// @spec-rule: rule.module.open-modules-only@0202, rule.module.require-qualified-access.no-open@0160
 /// @spec-diag: CLEF6008@0160
+/// True iff `[ns .. ns+nl)` names a compiler-internal runtime carrier module confined to `Clef.Core` (Set 0231).
+/// @spec-rule: rule.runtime.internal-carrier-confinement@0231
+let tcIsInternalRuntimeCarrierName (src: int array) (ns: int) (nl: int) : bool =
+    bytesEqLit src ns nl "DContRuntime"
+    || bytesEqLit src ns nl "ActorRuntime"
+    || bytesEqLit src ns nl "IncrementalRuntime"
+    || bytesEqLit src ns nl "Clef.Core.DContRuntime"
+    || bytesEqLit src ns nl "Clef.Core.ActorRuntime"
+    || bytesEqLit src ns nl "Clef.Core.IncrementalRuntime"
+
+/// True iff `ty` is (or contains) a nominal `Neg<'A>` or `Frac<'A>` linear dual type (Set 0214).
+/// @spec-rule: rule.negative-fractional.no-residual-escape@0214
+let rec tcTypeContainsNegOrFrac (ty: int) (src: int array) (sym: SymStore) (depth: int) : bool =
+    if depth > 8 || ty <= (int PrimType.Comparison) then false
+    elif ty >= (int TypeRange.DuBase) && ty < (int TypeRange.TupBase) then
+        let di = ty - (int TypeRange.DuBase)
+        if di >= 0 && di < sym.Core.Du.NameOff.Length then
+            let dOff = sym.Core.Du.NameOff.[di]
+            let dLen = sym.Core.Du.NameLen.[di]
+            if dOff >= 0 && dLen > 0 && dOff + dLen <= src.Length then
+                bytesEqLit src dOff dLen "Neg"
+                || bytesEqLit src dOff dLen "Frac"
+                || (dLen > 4 && bytesEqLit src dOff 4 "Neg$")
+                || (dLen > 5 && bytesEqLit src dOff 5 "Frac$")
+            else false
+        else false
+    elif ty >= (int TypeRange.TupBase) && ty < (int TypeRange.OptBase) then
+        let ti = ty - (int TypeRange.TupBase)
+        if ti >= 0 && ti < sym.Core.Tup.Arity.Length then
+            let ar = sym.Core.Tup.Arity.[ti]
+            let mutable hit = false
+            let mutable i = 0
+            while i < ar && not hit do
+                if tcTypeContainsNegOrFrac (phgTupElemTy sym ti i) src sym (depth + 1) then
+                    hit <- true
+                i <- i + 1
+            hit
+        else false
+    elif ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+        let oi = ty - (int TypeRange.OptBase)
+        let oSlot = (symSlot SymRegion.OptBase) + oi
+        if oi >= 0 && oi < 4096 && oSlot < sym.Raw.Length then
+            tcTypeContainsNegOrFrac sym.Raw.[oSlot] src sym (depth + 1)
+        else false
+    elif ty >= (int TypeRange.ResBase) && ty < (int TypeRange.FnBase) then
+        let ri = ty - (int TypeRange.ResBase)
+        if ri >= 0 && ri < sym.Core.Res.OkTy.Length then
+            tcTypeContainsNegOrFrac sym.Core.Res.OkTy.[ri] src sym (depth + 1) || tcTypeContainsNegOrFrac sym.Core.Res.ErrTy.[ri] src sym (depth + 1)
+        else false
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        if ri >= 0 && ri < sym.Core.Rec.FldStart.Length then
+            let fs = sym.Core.Rec.FldStart.[ri]
+            let fc = sym.Core.Rec.FldCnt.[ri]
+            let mutable hit = false
+            let mutable i = 0
+            while i < fc && not hit do
+                if fs >= 0 && fs + i < sym.Core.RecFld.Ty.Length && tcTypeContainsNegOrFrac sym.Core.RecFld.Ty.[fs + i] src sym (depth + 1) then
+                    hit <- true
+                i <- i + 1
+            hit
+        else false
+    else false
+
+/// @spec-rule: rule.runtime.internal-carrier-confinement@0231
 let openModApplyDecl (dn: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
     if dn >= 0 && dn < ast.F1.Length then
         let modTok = ast.F1.[dn].Idx
         if modTok >= 0 then
             let ns = tokStart tok modTok
             let nl = tokLen tok modTok
+            if tcIsInternalRuntimeCarrierName src ns nl then
+                if ast.Aux.[dn] = 0 then
+                    ast.Aux.[dn] <- 1
+                    reportOblDiagAt "CCS0039 [UndefinedIdent]: compiler-internal runtime carrier module is confined to Clef.Core" ns nl (int DiagKind.UndefIdent) sym st
+                false
+            else
             let mId = findMod src sym st ns nl
             if mId >= 0 then
                 if mId < SYM_CE_MOD_FLAGS_CAP && (sym.Raw.[(symSlot SymRegion.CeModFlagsBase) + mId] &&& (int ModFlag.RequireQualifiedAccess)) <> 0 then

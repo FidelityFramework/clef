@@ -772,7 +772,9 @@ let rec resolveTypeNodeRec (mode: int) (tnidOrGt: int) (acIn: int) (a0In: int) (
                 (int PrimType.ParseError)
             elif tokEqLit src tok nt "Comparison" && aCnt = 0 then
                 (int PrimType.Comparison)
-            elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac" || tokEqLit src tok nt "Promise") && aCnt >= 1 then
+            elif (tokEqLit src tok nt "Neg" || tokEqLit src tok nt "Frac") && aCnt >= 1 && findGenericTypeScoped src sym st (tcScopePreferredMod ast sym st) (tokStart tok nt) (tokLen tok nt) < 0 then
+                resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
+            elif tokEqLit src tok nt "Promise" && aCnt >= 1 then
                 resolveTypeNodeRec 0 ex.[aStart] 0 0 0 0 src tok ast ex sym st
             elif tokLen tok nt >= 2 && src.[tokStart tok nt] = 39 then
                 // Active type substitution `'T -> concreteTy` takes priority during monomorphization!

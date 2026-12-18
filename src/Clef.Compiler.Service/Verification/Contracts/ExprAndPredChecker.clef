@@ -3834,6 +3834,8 @@ let rec ccCheckExpr (nid: int) (ownerNid: int) (isRetPos: bool) (ensList: int ar
                 if arHR <> 0 then feDropArenaAllocs relEnv arHR
             elif ck = (int CallKind.NativeZeroed) then
                 ccDischargeZeroInitInv ast.Ty.[o].Idx nid ownerNid src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgCts 0
+            elif ck = (int CallKind.ViewSlice) || ck = (int CallKind.ViewOfArray) || ck = (int CallKind.ViewAsRo) then
+                ccRecordLetViewProv (1371784000000 ^^^ (nid + 1)) nid src tok ast ex sym fEnv relEnv fMeta
         | NodeKind.Record ->
             if ast.F1.[o].Idx >= 0 then
                 ccCheckExpr ast.F1.[o].Idx ownerNid false ensList 0 src tok ast ex sym st fEnv relEnv fMeta ccPool phgHdr phgObs phgCts (depth + 1)
